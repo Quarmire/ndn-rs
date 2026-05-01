@@ -331,17 +331,27 @@
      outer-header-start to end-of-SigInfo. Because both sides of
      ndn-rs agree on the wrong shape, ndn-rs↔ndn-rs signed
      Interests round-trip; ndn-rs↔ndn-cxx/NFD/NDNts do not.
-- **Severity:** BLOCKER (confirmed).
+- **Severity:** ~~BLOCKER~~ **RESOLVED 2026-05-01**.
 - **Category:** CRYPTO / WIRE.
 - **Cross-ref:** #17 (no path parses signed command Interests) and
-  #18 (ndn-ctl now signs, but via this bugged path).
-- **Remediation:** rewrite `build_signed_interest_region` to emit
+  #18 (ndn-ctl now signs via the fixed path).
+- **Fix:** `crates/foundation/ndn-packet/src/encode/interest.rs`
+  — `sign_sync` / `sign` / `build_signed_interest_parts` now emit
   the signed region as the spec two-range concatenation
-  (Name-without-PSDC || AppParameters || SigInfo); compute PSDC
-  *after* the signer returns, using the spec hash inputs
-  (AppParams ‖ SigInfo ‖ SigValue TLVs); then assemble the outer
-  wire with all Interest body fields in spec order. Mirror the
-  same two-range model in `compute_interest_signed_region`.
+  (Name-without-PSDC component TLVs) || (AppParameters TLV) ||
+  (InterestSignatureInfo TLV), compute the PSDC *after* the signer
+  returns using the spec hash inputs (AppParams ‖ SigInfo ‖
+  SigValue TLVs), then assemble the outer Interest with all body
+  fields in spec order. Mirrored in
+  `crates/foundation/ndn-packet/src/interest.rs::compute_interest_signed_region`
+  which now returns owned `Option<Bytes>` and reconstructs the same
+  two-range concatenation on the receive side.
+- **Regression witness:** `ndn-packet`'s new
+  `interest_builder_sign_sync_signed_region_matches_extractor`
+  unit test captures the bytes passed to `sign_fn` and asserts they
+  equal the bytes `Interest::signed_region` reconstructs from the
+  wire. Any future divergence between emit-side and receive-side
+  signed regions breaks this test.
 
 ### A.10 — `DataBuilder::build()` emits invalid `DigestSha256` signature (32 zero bytes)
 
