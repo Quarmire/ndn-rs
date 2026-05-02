@@ -775,21 +775,23 @@ divergences in ndn-rs not previously catalogued.
 - **Witness file:** new — `testbed/tests/audit/n01_fragcount_dos.sh`
   (RUST-UNIT preferred since it's deterministic).
 
-### N.02 — LP reassembly key collision on multi-peer faces (MAJOR)
+### N.02 — LP reassembly key collision on multi-peer faces (RESOLVED 2026-05-02 data-structure, was MAJOR; multi-access wire-up follow-up)
 
-- **Where:** `crates/foundation/ndn-packet/src/fragment.rs:72`
-  `pending: HashMap<u64, Pending>` keyed by Sequence only.
-- **Reference:** NFD `daemon/face/lp-reassembler.hpp:134-137` keys by
-  `(EndpointId, Sequence)` tuple.
-- **Impact:** on a UDP multicast or Ethernet face, two peers happening
-  to use the same first-fragment Sequence value will collide; the
-  second peer's first fragment overwrites the first's, breaking
-  reassembly for both.
-- **Severity:** MAJOR (correctness on multi-access links).
-- **Category:** WIRE.
-- **Reverify (RUST-UNIT):** simulate two peers feeding overlapping
-  Sequence values into one `ReassemblyBuffer`. Today: collision /
-  reassembly failure. After fix: per-peer separation.
+- **Where:** `crates/foundation/ndn-packet/src/fragment.rs`
+  `pending: HashMap<(u64, u64), Pending>` keyed by `(endpoint_id, seq)`.
+- **Reference:** NFD `daemon/face/lp-reassembler.hpp:134-137`
+  `(EndpointId, Sequence)`.
+- **Resolution:** `ReassemblyBuffer::process` gains an
+  `endpoint_id: u64` first-arg; the `pending` HashMap key is now
+  `(endpoint_id, seq)`. `TlvDecodeStage::process_lp` and the BLE test
+  fixture pass `0` (unicast assumption); the face-side wire-up that
+  derives a stable per-source identifier from `FaceAddr` for
+  multi-access faces is a follow-up.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/n02_lp_reassembly_collision.sh` runs
+  `cargo test -p ndn-packet --features std --lib --quiet n02_`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/n02_lp_reassembly_collision_{before,after}.txt`.
 
 ### N.03 — LP header sort-order and repeatability not enforced (RESOLVED 2026-05-02, was MAJOR)
 
@@ -988,8 +990,9 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), G.02,
 ~~G.04~~ (recipe-only NOT-WITNESSABLE, 2026-05-02),
 ~~G.06~~ (recipe-only BLOCKED-BY-INTEROP, 2026-05-02),
-~~G.09~~ (RESOLVED 2026-05-02 architecture), N.02,
-~~N.03~~ (RESOLVED 2026-05-02), N.06, N.10, N.11, N.12.
+~~G.09~~ (RESOLVED 2026-05-02 architecture),
+~~N.02~~ (RESOLVED 2026-05-02 data-structure; multi-access wire-up
+follow-up), ~~N.03~~ (RESOLVED 2026-05-02), N.06, N.10, N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
