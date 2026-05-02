@@ -2051,6 +2051,19 @@ touched only for the enrollment client in Phase H.
 
 ### D.10 — Strategy name lacks the version component NFD uses
 
+- **Severity: RESOLVED 2026-05-02.** `BestRouteStrategy::strategy_name`
+  and `MulticastStrategy::strategy_name` now append `Version(5)` (TLV
+  0x36) per NFD `daemon/fw/best-route-strategy.cpp:56` and
+  `multicast-strategy.cpp:56` (`appendVersion(5)`). Resolves E.06 in
+  the same change since the management `strategy-choice set` accept
+  rule keyed off the same name. Witness:
+  `testbed/tests/audit/d10_strategy_name_version.sh` runs the
+  RUST-UNIT pair
+  `best_route::tests::d10_strategy_name_ends_with_version_v5` and
+  `multicast::tests::d10_strategy_name_ends_with_version_v5`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/d10_strategy_name_version_{before,after}.txt`.
+
 - **Where:** `crates/engine/ndn-strategy/src/best_route.rs:
   16-23` (`strategy_name = /localhost/nfd/strategy/best-route`),
   similar pattern in `multicast.rs`.
@@ -2474,6 +2487,9 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 - **Category:** MGMT.
 
 ### E.06 — Strategy-choice `set` accepts a strategy Name with no `%FD%01` version suffix
+
+- **Severity: RESOLVED 2026-05-02.** Rolled into D.10 — strategy names
+  now carry `Version(5)`. See § D.10 for the resolution detail.
 
 - **Where:** `mgmt_ndn.rs` strategy-choice dispatch (verb
   `set`), referenced via `ndn_strategy::BestRouteStrategy::

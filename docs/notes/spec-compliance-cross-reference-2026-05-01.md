@@ -545,14 +545,18 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   at
   `testbed/tests/audit/transcripts/d09_bestroute_nack_retry_{before,after}.txt`.
 
-### D.10 / E.06 — Strategy names lack Version component (MAJOR/MINOR)
+### D.10 / E.06 — Strategy names lack Version component (RESOLVED 2026-05-02, was MAJOR/MINOR)
 
 - **Reference:** NFD `best-route-strategy.cpp:56`
-  `Name("/localhost/nfd/strategy/best-route").appendVersion(5)`.
-- **ndn-rs:** `crates/engine/ndn-strategy/src/best_route.rs:16-23`
-  no version component.
-- **Reverify (RUST-UNIT):** assert
-  `BestRouteStrategy::strategy_name().last().is_version()` — today: false.
+  `Name("/localhost/nfd/strategy/best-route").appendVersion(5)`;
+  `multicast-strategy.cpp:56` `appendVersion(5)`.
+- **Resolution:** `BestRouteStrategy::strategy_name()` and
+  `MulticastStrategy::strategy_name()` chain `.append_version(5)`.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/d10_strategy_name_version.sh` runs
+  `cargo test -p ndn-strategy --lib --quiet d10_` (2 tests, one per
+  strategy). Before/after transcripts at
+  `testbed/tests/audit/transcripts/d10_strategy_name_version_{before,after}.txt`.
 
 ### D.13 / I.08 — `ValidationStage` blanket `/localhost/` skip (RESOLVED 2026-05-01)
 
@@ -946,9 +950,9 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~C.14~~ (RESOLVED 2026-05-02), ~~D.03~~ (RESOLVED 2026-05-02),
 ~~D.04~~ (RESOLVED 2026-05-02 architecture),
 ~~D.07~~ (RESOLVED 2026-05-02),
-~~D.09~~ (RESOLVED 2026-05-02 architecture), D.10, E.03, E.05,
-F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11,
-N.12.
+~~D.09~~ (RESOLVED 2026-05-02 architecture),
+~~D.10/E.06~~ (RESOLVED 2026-05-02), E.03, E.05, F.01/F.03/F.06, G.02,
+G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
