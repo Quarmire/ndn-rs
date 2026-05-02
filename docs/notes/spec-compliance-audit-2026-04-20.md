@@ -170,6 +170,24 @@
 
 ### A.03 — Unknown critical TLVs silently ignored inside packet bodies
 
+- **Severity: RESOLVED 2026-05-02.** New `is_critical_tlv_type` helper in
+  `crates/foundation/ndn-packet/src/lib.rs` encodes the
+  `tlv.html` §"TLV-TYPE" rule (types 0-31 always critical; types ≥ 32
+  odd-critical / even-non-critical). Wired into four body-level
+  decoders: `Interest::decode` and `Data::decode` got new
+  `validate_interest_body_structure` / `validate_data_body_structure`
+  passes that walk the body once and abort on any unknown critical
+  TLV-TYPE; `MetaInfo::decode` and `SignatureInfo::decode` got the
+  same gate inside their own match-arm fallthroughs (covers N.04).
+  Cross-referenced against ndn-cxx `interest.cpp:286-300`,
+  `data.cpp:182`, `signature-info.cpp:158`. Non-critical unknowns
+  remain preserved-and-skipped (forward-compat). Witness: 10
+  RUST-UNIT tests under `a03_*` / `n04_*` filters; shell wrapper at
+  `testbed/tests/audit/a03_unknown_critical_tlv.sh`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/a03_unknown_critical_tlv_{before,after}.txt`.
+  Resolves A.04 and N.04 in the same pass.
+
 - **Where:**
   - `crates/foundation/ndn-packet/src/interest.rs:170-178, 181-196, 198-212, 214-239, 241-258, 260-290, 314-329`
     (every field-scanning loop uses `_ => {}` to skip unknown TLVs).
@@ -197,6 +215,18 @@
 - **Category:** WIRE / SEMANTICS.
 
 ### A.04 — TLV field ordering not enforced on decode
+
+- **Severity: RESOLVED 2026-05-02.** The `validate_interest_body_structure`
+  / `validate_data_body_structure` passes added for A.03 also track a
+  `last_element` cursor mirroring ndn-cxx `interest.cpp:183-300`. Spec
+  order for Interest is Name=1, CanBePrefix=2, MustBeFresh=3,
+  ForwardingHint=4, Nonce=5, InterestLifetime=6, HopLimit=7,
+  ApplicationParameters=8, InterestSignatureInfo=9,
+  InterestSignatureValue=10. Spec order for Data is Name=1, MetaInfo=2,
+  Content=3, SignatureInfo=4, SignatureValue=5. Out-of-order or
+  duplicate spec elements produce `PacketError::MalformedPacket`. See
+  § A.03 for the witness pair (`a04_*` filter under
+  `testbed/tests/audit/a03_unknown_critical_tlv.sh`).
 
 - **Where:** same loop sites as A.03.
 - **Claim in code:** `decode_selectors`, `decode_nonce`,

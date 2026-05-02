@@ -169,23 +169,26 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `a02_decode_rejects_multiple_psdc`). Before/after transcripts at
   `testbed/tests/audit/transcripts/a02_psdc_structural_{before,after}.txt`.
 
-### A.03 / A.04 — Unknown critical TLVs silently ignored; element ordering not enforced (MAJOR)
+### A.03 / A.04 / N.04 — Unknown critical TLVs silently ignored; element ordering not enforced (RESOLVED 2026-05-02, was MAJOR)
 
 - **Reference:** ndn-cxx aborts on unknown criticals at every body level
-  (`interest.cpp:290`, `data.cpp:182`, `signature-info.cpp:158`,
+  (`interest.cpp:286-300`, `data.cpp:182`, `signature-info.cpp:158`,
   `link.cpp:67`, `prefix-announcement.cpp:60`). Order-tracking via
   `lastElement` cursor in `interest.cpp:183-300`.
-- **ndn-rs:** every `decode_*` helper uses `_ => {}` to skip unknowns
-  (e.g. `interest.rs:170-178`, `data.rs:175-199`, `meta_info.rs:40-68`,
-  `signature.rs:72-112`).
-- **Reverify (RUST-UNIT):**
-  1. Encode an Interest where the Name TLV is followed by an unknown
-     even-typed (i.e. critical) TLV before `Nonce`. Today
-     `Interest::decode` returns Ok; after fix must return Err.
-  2. Encode an Interest with `MustBeFresh` *before* `CanBePrefix`.
-     Today decodes; after fix must error.
-- **Witness file:** `testbed/tests/audit/a03_unknown_critical_tlv.sh`
-  (exists in EXPECTED_FAILURES.md as skeleton; expand as per reverify).
+- **Resolution:** new `ndn_packet::is_critical_tlv_type` helper encodes
+  the `tlv.html` rule. New body-level structural passes
+  `validate_interest_body_structure` and `validate_data_body_structure`
+  walk the body once after `Name::decode`, tracking a `last_element`
+  cursor (A.04) and rejecting unknown critical TLV-TYPEs (A.03). The
+  same critical-bit check landed in the match-arm fallthroughs of
+  `MetaInfo::decode` and `SignatureInfo::decode` (N.04). Pre-existing
+  test wire `wire_ndnd_data_no_metainfo_decode` had a stale outer
+  length (0x15 vs the actual 0x17); fixed in the same pass.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/a03_unknown_critical_tlv.sh` runs three filters
+  (`a03_`, `a04_`, `n04_`) covering 10 regression tests in
+  `ndn-packet`. Before/after transcripts at
+  `testbed/tests/audit/transcripts/a03_unknown_critical_tlv_{before,after}.txt`.
 
 ### A.10 — `DataBuilder::build()` forges DigestSha256 (RESOLVED 2026-05-01, was MAJOR)
 
@@ -736,20 +739,15 @@ divergences in ndn-rs not previously catalogued.
 - **Reverify (RUST-UNIT):** craft an LpPacket with two `IncomingFaceId`
   headers; today decodes without error. After fix: error.
 
-### N.04 — Critical-bit blind spot inside MetaInfo and SignatureInfo bodies (MAJOR)
+### N.04 — Critical-bit blind spot inside MetaInfo and SignatureInfo bodies (RESOLVED 2026-05-02, was MAJOR)
 
-- **Where:** `crates/foundation/ndn-packet/src/meta_info.rs:40-68`,
-  `crates/foundation/ndn-packet/src/signature.rs:72-112`.
-- **Reference:** ndn-cxx enforces criticality at every body level
-  including `signature-info.cpp:158`.
-- **Note:** this is the same class of bug as A.03/A.04 but specifically
-  inside MetaInfo and SignatureInfo, which the original audit catalogued
-  under A.03 generically. Worth a dedicated entry because the fix
-  cannot just patch `Interest::decode` and `Data::decode` — every body-level
-  decoder needs the `is_critical` check.
-- **Severity:** MAJOR (rolled into A.03 in the audit; here as a sub-finding).
-- **Reverify (RUST-UNIT):** SignatureInfo with an unknown even-typed
-  TLV inside; today decodes; after fix: error.
+- **Resolution:** rolled into the A.03 fix. `MetaInfo::decode` and
+  `SignatureInfo::decode` now call `is_critical_tlv_type` in their
+  fallthrough arm and abort on unknown critical types. Witness rolled
+  into `testbed/tests/audit/a03_unknown_critical_tlv.sh` under the
+  `n04_` filter (4 regression tests covering both critical and
+  non-critical paths in MetaInfo and SignatureInfo). See § A.03 / A.04
+  / N.04 for detail.
 
 ### N.05 — `Nack::decode` coerces missing NackReason to `Other(0)` (MINOR)
 
@@ -909,10 +907,11 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 12. **D.13 / I.08 + N.07** — `/localhost` validation skip + Data ingress
     scope (RESOLVED 2026-05-01)
 
-Tier-2 (15 MAJOR): ~~A.02/A.21~~ (RESOLVED 2026-05-02), A.03/A.04,
-~~A.10~~ (RESOLVED 2026-05-01), C.02, C.03, C.06, C.11, C.14, D.03, D.04,
-D.07, D.09, D.10, E.03, E.05, F.01/F.03/F.06, G.02, G.04, G.06, G.09,
-N.02, N.03, N.04, N.06, N.10, N.11, N.12.
+Tier-2 (15 MAJOR): ~~A.02/A.21~~ (RESOLVED 2026-05-02),
+~~A.03/A.04/N.04~~ (RESOLVED 2026-05-02), ~~A.10~~ (RESOLVED 2026-05-01),
+C.02, C.03, C.06, C.11, C.14, D.03, D.04, D.07, D.09, D.10, E.03, E.05,
+F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11,
+N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
