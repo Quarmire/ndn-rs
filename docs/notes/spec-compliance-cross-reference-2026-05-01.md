@@ -343,14 +343,20 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   transcripts at
   `testbed/tests/audit/transcripts/c08_{before,after}.txt`.
 
-### C.11 — No Interest signature validation path (MAJOR)
+### C.11 — No Interest signature validation path (RESOLVED 2026-05-01)
 
 - **Reference:** ndn-cxx has `Validator::validate(const Interest&, ...)`
   at `security/validator.cpp:60`.
-- **ndn-rs:** searched — no such method exists on `Validator`.
-- **Reverify (GREP-PROOF):**
-  `grep -nE 'fn validate.*Interest' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-security/src/validator/`
-  must return zero hits today.
+- **Resolution:** `Validator::validate_interest(&Interest)` returns
+  the new `InterestValidationOutcome` (Valid / Invalid / Pending),
+  routing through `verify_by_sig_type` with the Interest's signed
+  region (`Interest::signed_region()`, A.09 spec form), KeyLocator
+  cert lookup, and trust schema check. DigestSha256 short-circuits
+  the cert lookup since the integrity check is unkeyed.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/e01_mgmt_unauth.sh` (rolled with E.01) runs
+  `c11_validate_signed_interest_returns_valid` +
+  `c11_unsigned_interest_returns_invalid` in ndn-security.
 
 ### C.13 — NDNCERT 0.3 CHALLENGE parameters still JSON (RESOLVED 2026-05-01 encoder side, was BLOCKER)
 
@@ -488,13 +494,29 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 - **Reverify:** `d13_localhost_unvalidated.sh` (skeleton). Pass: forged
   `/localhost/...` Data with zeroed signature is dropped.
 
-### E.01 / I.07 — Command Interests dispatched without signature verification (BLOCKER)
+### E.01 / I.07 — Command Interests dispatched without signature verification (RESOLVED 2026-05-01 architecture; default-on flip + trust anchor wiring deferred)
 
 - **Reference:** NFD `daemon/mgmt/command-authenticator.cpp:127,194,244`
   invokes `Validator::validate(interest, ...)` per module; ndn-cxx
   `mgmt/dispatcher.cpp:166-185` wires auth into every `addControlCommand`.
-- **ndn-rs:** `binaries/ndn-fwd/src/mgmt_ndn.rs:339-393` — no auth.
-- **Reverify:** existing `testbed/tests/audit/e01_mgmt_unauth.sh`.
+- **Resolution:** new `authorize_command` gate in
+  `binaries/ndn-fwd/src/mgmt_ndn.rs` runs ahead of dispatch and
+  rejects an Interest with `status::UNAUTHORIZED` when
+  `require_signed_commands=true` and the Interest fails
+  `Validator::validate_interest` (audit C.11). New
+  `MgmtHandles::{command_validator, require_signed_commands}` fields
+  carry the policy; defaults are `None` / `false` for now so
+  existing deployments keep dispatching unsigned commands. The
+  flag is the operator opt-in for the wire-level enforcement step.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/e01_mgmt_unauth.sh` runs the C.11 cargo tests
+  in `ndn-security` plus four `mgmt_ndn::e01_tests` cases covering
+  the require-signed combinations. Before/after transcripts at
+  `testbed/tests/audit/transcripts/e01_mgmt_unauth_{before,after}.txt`.
+- **Still pending:** flipping `require_signed_commands` to `true`
+  by default needs (1) a trust-anchor population path so operators
+  don't get instantly locked out, and (2) live `ndn-ctl` /
+  `nfd-status` integration tests. Both are tracked as follow-up.
 
 ### E.03 — Extended mgmt modules unsigned (MAJOR)
 
@@ -827,7 +849,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 6. **G.03** — PSync IBF hash family (architecture RESOLVED 2026-05-01; live interop still BLOCKED-BY-INTEROP)
 7. **E.04** — Status datasets not segmented (RESOLVED 2026-05-01 RUST-UNIT; live `nfdc` interop BLOCKED-BY-INTEROP)
 8. **E.01 / I.07** — Command Interests dispatched without validation
-   (BLOCKER, security; needs C.05 + C.11 first)
+   (architecture RESOLVED 2026-05-01; default-on flip + trust anchor wiring deferred). C.11 also RESOLVED.
 9. **D.01 / I.09** — HopLimit not decremented (BLOCKER, semantics)
 10. **N.01** — FragCount allocation DoS (BLOCKER, security; new)
 11. **D.02 / I.11** — `/localhop` scope unenforced (MAJOR, semantics)

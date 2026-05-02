@@ -1306,6 +1306,14 @@ Now the findings.
 
 ### C.11 — `ValidationStage` only validates Data, not signed Interests
 
+- **Severity:** RESOLVED 2026-05-01.
+- **Resolution:** new `Validator::validate_interest(&Interest)`
+  returns `InterestValidationOutcome` and routes through
+  `verify_by_sig_type` over the spec-correct Interest signed region
+  (Name without trailing PSDC ‖ AppParams ‖ InterestSignatureInfo).
+  Witness rolled into `e01_mgmt_unauth.sh`.
+- **Original entry:**
+
 - **Where:** `crates/engine/ndn-security/src/validator/mod.rs`
   exposes `validate` methods for `Data` but not for signed
   Interests. There is no Interest-signature validation path.
@@ -2080,6 +2088,20 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   wrong; the behaviour is correct.
 
 ### E.01 — Command Interests are accepted without ANY signature verification
+
+- **Severity:** RESOLVED 2026-05-01 (architecture); default-on flip + trust-anchor population deferred.
+- **Resolution:** new `authorize_command` gate in
+  `binaries/ndn-fwd/src/mgmt_ndn.rs` runs before dispatch. When
+  `MgmtHandles::require_signed_commands=true` and the Interest fails
+  `Validator::validate_interest`, the management handler returns
+  `status::UNAUTHORIZED` instead of executing the command. The
+  policy fields default to `None` / `false`; flipping them to
+  enforce is the operator opt-in for the wire-level enforcement
+  step (a follow-up that needs trust-anchor wiring).
+- **Witness:** `testbed/tests/audit/e01_mgmt_unauth.sh` (RUST-UNIT;
+  C.11 + E.01 unit tests). Live `ndn-ctl` interop is still
+  BLOCKED-BY-INTEROP.
+- **Original entry:**
 
 - **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:
   320-345` (`run_ndn_mgmt_handler`) does
