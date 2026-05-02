@@ -639,15 +639,20 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   each Interest at the base name; an in-memory storage layer per
   ndn-cxx's `SendDestination::IMS` is the natural follow-up.
 
-### E.05 — Notification streams missing (MAJOR)
+### E.05 — Notification streams missing (RESOLVED 2026-05-02 architecture, was MAJOR; live `nfdc events` interop still BLOCKED-BY-INTEROP)
 
-- **Reference:** NFD `face-manager.cpp:70-71,499-503`
+- **Reference:** NFD `face-manager.cpp:70-71`
   `registerNotificationStream("events")`; ndn-cxx
-  `mgmt/dispatcher.cpp:299-310` `addNotificationStream`.
-- **ndn-rs:** zero infrastructure (grep across `crates/`/`binaries/`).
-- **Reverify (GREP-PROOF):**
-  `grep -rnE 'NotificationStream|notifications/' /Users/pmle/Documents/Dev/ndn-rs/binaries/ /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
-  returns 0 today (excluding test fixtures).
+  `mgmt/dispatcher.cpp:299-329` `addNotificationStream` /
+  `postNotification` appends a `SequenceNumberComponent` per emitted
+  notification.
+- **Resolution:** new `ndn_config::NotificationStream` publishing
+  primitive emits Data on `<prefix>/<seq>` per call. Wiring to actual
+  event sources + live subscriber interop deferred.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/e05_notification_streams.sh` runs the `e05_*`
+  filter against `ndn-config`. Before/after transcripts at
+  `testbed/tests/audit/transcripts/e05_notification_streams_{before,after}.txt`.
 
 ### F.01 / F.03 / F.06 — FaceUri scheme deviations (RESOLVED 2026-05-02, was MAJOR)
 
@@ -973,7 +978,8 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~D.07~~ (RESOLVED 2026-05-02),
 ~~D.09~~ (RESOLVED 2026-05-02 architecture),
 ~~D.10/E.06~~ (RESOLVED 2026-05-02),
-~~E.03~~ (RESOLVED 2026-05-02 privilege gate), E.05,
+~~E.03~~ (RESOLVED 2026-05-02 privilege gate),
+~~E.05~~ (RESOLVED 2026-05-02 architecture),
 ~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), G.02, G.04, G.06, G.09, N.02,
 N.03, N.06, N.10, N.11, N.12.
 

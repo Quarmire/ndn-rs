@@ -2491,6 +2491,22 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 ### E.05 — Notification streams are absent
 
+- **Severity: RESOLVED 2026-05-02 (architecture; live `nfdc events`
+  interop still BLOCKED-BY-INTEROP).** New
+  `ndn_config::NotificationStream` publishing primitive
+  (`crates/engine/ndn-config/src/notifications.rs`). Each `publish`
+  allocates the next `u64` sequence and emits a self-signed Data on
+  `<prefix>/<SequenceNumberComponent>` (TLV-TYPE 0x3A), mirroring
+  ndn-cxx `mgmt/dispatcher.cpp:299-329` `addNotificationStream` /
+  `postNotification`. The live subscriber path (ndn-cxx `nfdc events`)
+  needs the binary in the testbed image; wiring the publisher into the
+  actual face / route / strategy-choice event sources lands as a
+  follow-up. Witness: RUST-UNIT trio `e05_*` in
+  `ndn-config::notifications::tests`; shell wrapper at
+  `testbed/tests/audit/e05_notification_streams.sh`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/e05_notification_streams_{before,after}.txt`.
+
 - **Where:** `mgmt_ndn.rs` offers no `/localhost/nfd/<module>/
   notifications/<seq>` producer path. Grep across
   `crates/engine/ndn-config/` and `binaries/ndn-fwd/` finds
