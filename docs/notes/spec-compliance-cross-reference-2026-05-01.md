@@ -144,21 +144,30 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `testbed/tests/audit/transcripts/a01_{before,after}.txt`.
 - **Witness file:** `testbed/tests/audit/a01_blake3_name_component.sh`.
 
-### A.02 / A.21 — `ParametersSha256DigestComponent` structural validation missing (MAJOR)
+### A.02 / A.21 — `ParametersSha256DigestComponent` structural validation missing (RESOLVED 2026-05-02, was MAJOR)
 
-- **Reference:** ndn-cxx `interest.cpp:303-305` — `isParametersDigestValid()`
-  throws when `hasApplicationParameters() && findParametersDigestComponent == -1`.
-  Default `s_autoCheckParametersDigest = true`.
-- **ndn-rs:** `crates/foundation/ndn-packet/src/interest.rs:60-101` — explicitly skips.
-- **Reverify (RUST-UNIT):** add a unit test in `ndn-packet`:
-  - Build TLV bytes for an Interest with a `Name` containing only a
-    GenericNameComponent and an `ApplicationParameters` field but no
-    PSDC. Call `Interest::decode`. Today: returns `Ok(Interest)`.
-    After fix: must return `Err(MalformedPacket)`.
-  - Pass criterion: `assert!(Interest::decode(bytes).is_err())` for the
-    no-PSDC case AND for the PSDC-not-final case.
-- **Witness file:** `testbed/tests/audit/a02_psdc_structural.sh` (skeleton
-  in `EXPECTED_FAILURES.md`; pair with the unit test).
+- **Reference:** ndn-cxx `interest.cpp:171-173,303,692-710` —
+  `wireDecode` rejects >1 PSDC and `s_autoCheckParametersDigest`
+  invokes `isParametersDigestValid` (which returns false on
+  AppParams-without-PSDC). ndnd `std/ndn/spec_2022/spec.go:513-518`
+  rejects when the *last* Name component isn't PSDC and AppParams is
+  present.
+- **Resolution:** new `validate_psdc_structure` + `body_has_app_params`
+  helpers in `crates/foundation/ndn-packet/src/interest.rs`. Called from
+  `Interest::decode` immediately after `Name::decode`. Three rejection
+  paths: AppParams without PSDC, PSDC not at last position, more than
+  one PSDC. Digest *value* validation remains out of scope (still
+  application-layer per spec). Pre-existing test
+  `decode_app_params_without_digest_accepted` was inverted to
+  `decode_app_params_without_digest_rejected`.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/a02_psdc_structural.sh` runs
+  `cargo test -p ndn-packet --features std --lib --quiet a02_` which
+  matches three regression tests
+  (`a02_decode_rejects_app_params_without_psdc`,
+  `a02_a21_decode_rejects_psdc_not_last`,
+  `a02_decode_rejects_multiple_psdc`). Before/after transcripts at
+  `testbed/tests/audit/transcripts/a02_psdc_structural_{before,after}.txt`.
 
 ### A.03 / A.04 — Unknown critical TLVs silently ignored; element ordering not enforced (MAJOR)
 
@@ -900,10 +909,10 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 12. **D.13 / I.08 + N.07** — `/localhost` validation skip + Data ingress
     scope (RESOLVED 2026-05-01)
 
-Tier-2 (15 MAJOR): A.02/A.21, A.03/A.04, ~~A.10~~ (RESOLVED 2026-05-01),
-C.02, C.03, C.06, C.11, C.14, D.03, D.04, D.07, D.09, D.10, E.03, E.05,
-F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.04, N.06, N.10,
-N.11, N.12.
+Tier-2 (15 MAJOR): ~~A.02/A.21~~ (RESOLVED 2026-05-02), A.03/A.04,
+~~A.10~~ (RESOLVED 2026-05-01), C.02, C.03, C.06, C.11, C.14, D.03, D.04,
+D.07, D.09, D.10, E.03, E.05, F.01/F.03/F.06, G.02, G.04, G.06, G.09,
+N.02, N.03, N.04, N.06, N.10, N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.

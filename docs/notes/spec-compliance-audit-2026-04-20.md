@@ -118,6 +118,28 @@
 
 ### A.02 — `ParametersSha256DigestComponent` placement and cardinality not enforced
 
+- **Severity: RESOLVED 2026-05-02.** `Interest::decode` now invokes a new
+  `validate_psdc_structure(&name, has_app_params)` immediately after
+  `Name::decode` (`crates/foundation/ndn-packet/src/interest.rs`).
+  The check rejects three malformed shapes that the old decoder accepted:
+  (i) `ApplicationParameters` with no PSDC anywhere in the Name; (ii) any
+  PSDC not at the *last* component position; (iii) more than one PSDC.
+  `body_has_app_params` performs a single forked-reader scan over the
+  Interest body to know whether AppParams is present without
+  short-circuiting the lazy decode of other fields. Digest *value*
+  validation remains application-layer (out of scope per spec) — this
+  finding only covers structural rules. Cross-referenced against
+  ndn-cxx `interest.cpp:171-173,303,692-710` (cardinality + auto-check)
+  and ndnd `std/ndn/spec_2022/spec.go:513-518` (last-component rule).
+  The ex-test `decode_app_params_without_digest_accepted` was inverted
+  to `decode_app_params_without_digest_rejected`. Witness: RUST-UNIT
+  trio (`a02_decode_rejects_app_params_without_psdc`,
+  `a02_a21_decode_rejects_psdc_not_last`,
+  `a02_decode_rejects_multiple_psdc`) with shell wrapper at
+  `testbed/tests/audit/a02_psdc_structural.sh`. Before/after transcripts
+  at `testbed/tests/audit/transcripts/a02_psdc_structural_{before,after}.txt`.
+  Resolves A.21 simultaneously.
+
 - **Where:** `crates/foundation/ndn-packet/src/interest.rs:60-101`
   (`Interest::decode` accepts any Interest without structural
   validation of the Name); tests in the same file and
@@ -610,6 +632,14 @@
 - **Category:** SEMANTICS / DX.
 
 ### A.21 — `Interest::decode` allows the `PARAMETERS_SHA256` digest in the middle of the Name
+
+- **Severity: RESOLVED 2026-05-02.** Subsumed by A.02's structural-validation
+  fix: `validate_psdc_structure` rejects any Name where a PSDC appears at
+  position `k != n-1`. See § A.02 for the resolution detail and witness
+  list. Cross-referenced against ndnd `spec_2022/spec.go:516`
+  (`name.At(-1).Typ != enc.TypeParametersSha256DigestComponent`); ndn-cxx
+  enforces the same invariant only implicitly because
+  `Interest::addOrReplaceParametersDigestComponent` always appends.
 
 - **Where:** `crates/foundation/ndn-packet/src/name.rs:222-230`
   (`Name::decode` builds components in order as read, with no placement
