@@ -505,13 +505,30 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `ls /Users/pmle/Documents/Dev/NFD/daemon/mgmt/*manager*.cpp`
   vs grep modules in `mgmt_ndn.rs`. Symmetric difference is the unsigned surface.
 
-### E.04 — Status datasets not segmented (BLOCKER)
+### E.04 — Status datasets not segmented (RESOLVED 2026-05-01 RUST-UNIT; live `nfdc status` still BLOCKED-BY-INTEROP)
 
 - **Reference:** ndn-cxx `mgmt/dispatcher.cpp:282-297`
-  `setFinalBlock(dataName[-1])`; rejects pre-versioned requests at lines 251-255.
-- **ndn-rs:** `binaries/ndn-fwd/src/mgmt_ndn.rs:2556-2561` — single Data.
-- **Reverify:** `e04_dataset_segmentation.sh` (skeleton). Pass: `nfdc status`
-  against ndn-fwd parses successfully when the dataset exceeds one MTU.
+  `setFinalBlock(dataName[-1])`; ndn-cxx
+  `mgmt/status-dataset-context.cpp` chunks payloads at
+  `MAX_NDN_PACKET_SIZE - 800` and names each segment
+  `<prefix>/v=<version>/seg=<n>`.
+- **Resolution:** new `build_segmented_dataset(base, version, content)`
+  helper in `binaries/ndn-fwd/src/mgmt_ndn.rs` wraps a status dataset
+  into versioned segments at the same 8000-byte payload budget. The
+  last segment carries `FinalBlockId = seg=<last>`. `send_dataset`
+  routes through it, so every dataset response is now versioned and
+  segmented even when the payload fits in one segment.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/e04_dataset_segmentation.sh` runs two cargo
+  tests in `mgmt_ndn::e04_tests`. Before/after transcripts at
+  `testbed/tests/audit/transcripts/e04_dataset_segmentation_{before,after}.txt`.
+- **Still pending:** live verification with `nfdc status` against
+  the segmented response is BLOCKED-BY-INTEROP until the ndn-cxx
+  `nfdc` binary lands in the testclient image. Multi-segment
+  on-demand fetch (`/v=<v>/seg=N` with N > 0) is not yet served —
+  the current implementation re-emits the full segment series on
+  each Interest at the base name; an in-memory storage layer per
+  ndn-cxx's `SendDestination::IMS` is the natural follow-up.
 
 ### E.05 — Notification streams missing (MAJOR)
 
@@ -808,7 +825,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 4. **C.13** — NDNCERT JSON CHALLENGE parameters (encoder RESOLVED 2026-05-01; interop leg still BLOCKED-BY-INTEROP)
 5. **C.01 / C.05 / I.04** — Validator hardwired Ed25519 (RESOLVED 2026-05-01; RSA/ECDSA crypto deferred)
 6. **G.03** — PSync IBF hash family (architecture RESOLVED 2026-05-01; live interop still BLOCKED-BY-INTEROP)
-7. **E.04** — Status datasets not segmented (BLOCKER, wire/mgmt)
+7. **E.04** — Status datasets not segmented (RESOLVED 2026-05-01 RUST-UNIT; live `nfdc` interop BLOCKED-BY-INTEROP)
 8. **E.01 / I.07** — Command Interests dispatched without validation
    (BLOCKER, security; needs C.05 + C.11 first)
 9. **D.01 / I.09** — HopLimit not decremented (BLOCKER, semantics)

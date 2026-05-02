@@ -2175,6 +2175,17 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 ### E.04 — Status datasets are not wrapped in the spec's SegmentedData convention
 
+- **Severity:** RESOLVED 2026-05-01 (RUST-UNIT); live `nfdc status` interop still BLOCKED-BY-INTEROP.
+- **Resolution:** new `build_segmented_dataset` in
+  `binaries/ndn-fwd/src/mgmt_ndn.rs` chunks status datasets at the
+  same `MAX_NDN_PACKET_SIZE - 800` (= 8000 byte) payload budget as
+  ndn-cxx `mgmt/status-dataset-context.cpp`, names each segment
+  `<base>/v=<version>/seg=<n>`, and sets `FinalBlockId` on the last
+  segment. `send_dataset` routes every response through it.
+- **Witness:** `testbed/tests/audit/e04_dataset_segmentation.sh`
+  (RUST-UNIT, two `mgmt_ndn::e04_tests` cargo tests).
+- **Original entry:**
+
 - **Where:** `mgmt_ndn.rs` dataset responses (`MgmtResponse::
   Dataset`) are sent as a single Data packet carrying the
   concatenation of type-0x80 entries. No segmentation, no
