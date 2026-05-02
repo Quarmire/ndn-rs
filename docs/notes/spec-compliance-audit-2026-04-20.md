@@ -1795,6 +1795,27 @@ touched only for the enrollment client in Phase H.
 
 ### D.03 — `NextHopFaceId` is decoded into the tag set but never consulted
 
+- **Severity: RESOLVED 2026-05-02.** New pure helper
+  `next_hop_override(&AnyMap, face_exists) -> NextHopOverride` in
+  `crates/engine/ndn-engine/src/stages/strategy.rs` returns one of three
+  outcomes: `None` (no tag → run strategy normally),
+  `Forward(face_id)` (tag set, face exists in face table),
+  `DropFaceGone` (tag set, face missing or value out of `u32` range).
+  `StrategyStage::process` consults the helper before any FIB / strategy
+  work and short-circuits to `Action::Send` or
+  `Action::Drop(DropReason::UnknownFace)` accordingly, mirroring NFD
+  `daemon/fw/forwarder.cpp:205-218` (the inner `if` guards the call but
+  the outer `return` runs unconditionally — strategy never sees a
+  NextHopFaceId-tagged Interest). Decode-stage `/localhost` /
+  `/localhop` scope checks have already run by the time the override is
+  consulted, so no scope re-check is needed. Witness: GREP-PROOF +
+  RUST-UNIT quartet
+  (`d03_next_hop_override_absent_falls_through`,
+  `…_forwards_when_face_exists`, `…_drops_when_face_unknown`,
+  `…_drops_when_face_id_overflows_u32`); shell wrapper at
+  `testbed/tests/audit/d03_nexthop_faceid.sh`. Before/after transcripts
+  at `testbed/tests/audit/transcripts/d03_nexthop_faceid_{before,after}.txt`.
+
 - **Where:**
   - Decode: `crates/engine/ndn-engine/src/stages/decode.rs:25`
     (`struct NextHopFaceId(pub u64)`), `decode.rs:178-180`
