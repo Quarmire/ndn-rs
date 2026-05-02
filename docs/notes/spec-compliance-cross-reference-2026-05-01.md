@@ -542,13 +542,28 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   components). Insert each into the state map; today they're treated
   as different peers (2 entries). After fix: 1 entry.
 
-### G.03 — PSync IBF custom hash (BLOCKER)
+### G.03 — PSync IBF custom hash (RESOLVED 2026-05-01 architecture; PSync wire interop still BLOCKED-BY-INTEROP)
 
-- **Reference:** PSync C++ at `named-data/PSync` uses MurmurHash3 (per
-  deepwiki and the README; source not on disk for line cite).
-- **ndn-rs:** `crates/protocols/ndn-sync/src/psync.rs:7-90` uses
-  `splitmix64` finalizer + custom `cell_hash`.
-- **Reverify:** `g03_psync_interop.sh` (in EXPECTED_FAILURES.md).
+- **Reference:** PSync `detail/util.cpp::murmurHash3` is Austin
+  Appleby's `MurmurHash3_x86_32`; `detail/iblt.hpp` defines
+  `N_HASH = 3` (cell-selection seeds 0..2) and `N_HASHCHECK = 11`
+  (per-cell keyCheck seed).
+- **Resolution:** new `crates/protocols/ndn-sync/src/murmur3.rs`
+  ports MurmurHash3_x86_32 verified against canonical SMHasher test
+  vectors. `psync.rs::cell_hash` now returns
+  `murmur3_u64(value, N_HASHCHECK)`; `Ibf::cell_indices` returns
+  `murmur3_u64(value, i) % n` for `i in 0..k`. The previous
+  `splitmix64` + custom multiply path is removed.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/g03_psync_interop.sh` runs two cargo tests:
+  `g03_ibf_cell_hash_is_murmur3` and
+  `g03_ibf_cell_indices_use_murmur3_seeds`. Before/after transcripts
+  at `testbed/tests/audit/transcripts/g03_psync_interop_{before,after}.txt`.
+- **Still pending (interop side):** ndn-rs's IBF stores `u64` cells;
+  PSync wire format uses `uint32_t` (key_sum, key_check, count).
+  Full live interop with the PSync C++ peer also requires the IBF
+  TLV envelope and the segmented Sync Data flow. These are tracked
+  separately and remain BLOCKED-BY-INTEROP.
 
 ### G.04 — NLSR not implemented (MAJOR; NOT-WITNESSABLE)
 
@@ -792,7 +807,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
    (RESOLVED 2026-05-01)
 4. **C.13** — NDNCERT JSON CHALLENGE parameters (encoder RESOLVED 2026-05-01; interop leg still BLOCKED-BY-INTEROP)
 5. **C.01 / C.05 / I.04** — Validator hardwired Ed25519 (RESOLVED 2026-05-01; RSA/ECDSA crypto deferred)
-6. **G.03** — PSync IBF hash family (BLOCKER, wire)
+6. **G.03** — PSync IBF hash family (architecture RESOLVED 2026-05-01; live interop still BLOCKED-BY-INTEROP)
 7. **E.04** — Status datasets not segmented (BLOCKER, wire/mgmt)
 8. **E.01 / I.07** — Command Interests dispatched without validation
    (BLOCKER, security; needs C.05 + C.11 first)

@@ -2581,6 +2581,22 @@ entries that exhibit spec-visible behaviour.
 
 ### G.03 — PSync IBF uses custom hash functions, not the C++ PSync IBF
 
+- **Severity:** RESOLVED 2026-05-01 (architecture); live PSync interop still BLOCKED-BY-INTEROP.
+- **Resolution:** new `crates/protocols/ndn-sync/src/murmur3.rs`
+  ports `MurmurHash3_x86_32` (Austin Appleby's public-domain
+  algorithm, verified against SMHasher canonical vectors).
+  `psync.rs` switched cell-selection to `murmur3_u64(v, i)` with
+  seeds `0..N_HASH=3` and the per-cell keyCheck to
+  `murmur3_u64(v, N_HASHCHECK=11)`, matching PSync
+  `detail/util.cpp` + `detail/iblt.hpp`.
+- **Witness:** `testbed/tests/audit/g03_psync_interop.sh` (RUST-UNIT).
+- **Still pending:** ndn-rs's IBF cells store `u64`; PSync wire
+  uses `uint32_t` (key_sum, key_check, count). Full peer interop
+  also requires the IBF TLV envelope and the segmented Sync Data
+  flow. Tracked under future work; this fix closes the hash-family
+  half of the original audit finding.
+- **Original entry:**
+
 - **Where:** `crates/protocols/ndn-sync/src/psync.rs:7-90`.
 - **Claim in code:** "Invertible Bloom Filter over `u64` hash
   values."
