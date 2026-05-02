@@ -490,18 +490,21 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   helper tests in `ndn-engine`. Before/after transcripts at
   `testbed/tests/audit/transcripts/d03_nexthop_faceid_{before,after}.txt`.
 
-### D.04 — PIT key includes selectors + ForwardingHint (NUANCED, MAJOR)
+### D.04 — PIT key includes selectors + ForwardingHint (RESOLVED 2026-05-02 architecture, was MAJOR; MustBeFresh re-check deferred)
 
-- **Reference:** NFD `daemon/table/pit-entry.cpp:67-78` `canMatch` —
-  factors CanBePrefix and MustBeFresh into entry distinction. The bug
-  in ndn-rs is hashing them into a single `PitToken` and probing 5+
-  selector combinations on Data match, not the factoring per se.
-- **ndn-rs:** `crates/foundation/ndn-store/src/pit.rs:97-119`,
-  `crates/engine/ndn-engine/src/stages/pit.rs:117-175`.
-- **Reverify (RUST-UNIT):**
-  - Send two Interests `(N=/foo, MustBeFresh=true)` and `(N=/foo, MustBeFresh=false)`.
-    Assert PIT contains 2 entries today; after fix, 1 entry with both
-    in-records (or per spec — 2 entries but joined on Data match).
+- **Reference:** NFD `daemon/table/pit-entry.cpp` `canMatch` — entry
+  holds in-records (each with its own selectors); the key is the Name.
+- **Resolution:** `PitToken` keyed on `(Name, ForwardingHint)` only.
+  `InRecord` gains a `selector: Selector` field; the redundant
+  `PitEntry.selector` field is removed. `PitCheckStage` aggregates;
+  `PitMatchStage` does one token lookup per prefix length and filters
+  in-records by `selector.can_be_prefix` on the prefix walk.
+  `MustBeFresh` re-check at match time deferred (cache-side dep).
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/d04_pit_aggregation_selectors.sh` runs the
+  `d04_*` filter against `ndn-store` (3 tests). Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/d04_pit_aggregation_selectors_{before,after}.txt`.
 
 ### D.06 — Outgoing Interest pipeline misses out-record nonce dedup (MINOR)
 
@@ -927,9 +930,10 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 Tier-2 (15 MAJOR): ~~A.02/A.21~~ (RESOLVED 2026-05-02),
 ~~A.03/A.04/N.04~~ (RESOLVED 2026-05-02), ~~A.10~~ (RESOLVED 2026-05-01),
 C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
-~~C.14~~ (RESOLVED 2026-05-02), ~~D.03~~ (RESOLVED 2026-05-02), D.04,
-D.07, D.09, D.10, E.03, E.05, F.01/F.03/F.06, G.02, G.04, G.06, G.09,
-N.02, N.03, N.06, N.10, N.11, N.12.
+~~C.14~~ (RESOLVED 2026-05-02), ~~D.03~~ (RESOLVED 2026-05-02),
+~~D.04~~ (RESOLVED 2026-05-02 architecture), D.07, D.09, D.10, E.03,
+E.05, F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10,
+N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.

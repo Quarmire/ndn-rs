@@ -1837,6 +1837,31 @@ touched only for the enrollment client in Phase H.
 
 ### D.04 — PIT is keyed on (name-hash, selectors, forwarding-hint); Data matching resorts to enumerating selector combinations
 
+- **Severity: RESOLVED 2026-05-02 (architecture; MustBeFresh re-check deferred).**
+  `PitToken` is now keyed on `(Name, ForwardingHint)` only. Selectors live
+  on each `InRecord` (`crates/foundation/ndn-store/src/pit.rs`,
+  `pub struct InRecord { ... selector: Selector }`); the redundant
+  `PitEntry.selector` field is removed. `PitCheckStage` aggregates
+  same-Name Interests into a single entry with one in-record per
+  consumer. `PitMatchStage` does one token lookup per prefix length
+  instead of the previous 5 selector-combination probes; the prefix
+  walk filters in-records by `selector.can_be_prefix`, so a strict-name
+  pending Interest is no longer silently satisfied by a longer-name
+  Data. Mirrors NFD `daemon/table/pit-entry.cpp`,
+  `pit-in-record.hpp`. **Deferred:** the `MustBeFresh` re-check at match
+  time (vs `data.freshness_period`) — depends on cache-side first-seen
+  / age tracking. Each in-record now retains its originator selector so
+  the check can land in `PitMatchStage` without another PIT shape
+  change. Call-site updates in `ndn-engine` (`engine.rs`,
+  `dispatcher/pipeline.rs`, `stages/pit.rs`) and the pipeline benches.
+  Witness: RUST-UNIT trio in `ndn-store`
+  (`d04_pit_token_does_not_factor_selector`,
+  `d04_in_record_carries_originator_selector`,
+  `d04_aggregation_same_name_different_selectors`); shell wrapper at
+  `testbed/tests/audit/d04_pit_aggregation_selectors.sh`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/d04_pit_aggregation_selectors_{before,after}.txt`.
+
 - **Where:**
   - PIT key construction in new entry:
     `crates/foundation/ndn-store/src/pit.rs:106-121`
