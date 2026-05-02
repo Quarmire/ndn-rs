@@ -727,15 +727,18 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 - **Reverify (GREP-PROOF):** confirm `hello/` and `gossip/` directories exist;
   no `ndn-autoconfig` equivalent.
 
-### G.09 — `PrefixAnnouncement` LP header decoded but unused (MAJOR)
+### G.09 — `PrefixAnnouncement` LP header decoded but unused (RESOLVED 2026-05-02 architecture, was MAJOR; consumer = D.14)
 
 - **Reference:** NFD `daemon/fw/self-learning-strategy.cpp:122-245`
   reads `data.getTag<lp::PrefixAnnouncementTag>()` and inserts a route.
-- **ndn-rs:** `crates/foundation/ndn-packet/src/lp/decode.rs:113,144`
-  decodes; only test reads it.
-- **Reverify (GREP-PROOF):**
-  `grep -rn 'prefix_announcement\b' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
-  returns 0 (or only test files).
+- **Resolution:** new `PrefixAnnouncement(Bytes)` newtype in
+  `stages/decode.rs`; LP-unwrap path inserts it into `ctx.tags`. The
+  consumer side (self-learning strategy) is tracked as D.14.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/g09_prefix_announcement_consume.sh` runs
+  `cargo test -p ndn-engine --lib --quiet g09_`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/g09_prefix_announcement_consume_{before,after}.txt`.
 
 ---
 
@@ -982,8 +985,9 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~E.05~~ (RESOLVED 2026-05-02 architecture),
 ~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), G.02,
 ~~G.04~~ (recipe-only NOT-WITNESSABLE, 2026-05-02),
-~~G.06~~ (recipe-only BLOCKED-BY-INTEROP, 2026-05-02), G.09, N.02,
-N.03, N.06, N.10, N.11, N.12.
+~~G.06~~ (recipe-only BLOCKED-BY-INTEROP, 2026-05-02),
+~~G.09~~ (RESOLVED 2026-05-02 architecture), N.02, N.03, N.06, N.10,
+N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.

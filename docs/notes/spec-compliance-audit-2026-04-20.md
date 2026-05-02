@@ -3049,6 +3049,21 @@ entries that exhibit spec-visible behaviour.
 
 ### G.09 — Discovery's `prefix-announce` attaches NDNLPv2 `PrefixAnnouncement` (0x0350) but it is not forwarded through the ordinary forward path
 
+- **Severity: RESOLVED 2026-05-02 (architecture; consumer = D.14
+  follow-up).** New `PrefixAnnouncement(Bytes)` newtype alongside the
+  existing `CongestionMark` / `NextHopFaceId` / `LpCachePolicy` tags in
+  `stages/decode.rs`. The LP-unwrap path now inserts it into
+  `ctx.tags` whenever an inbound LP frame carries the 0x0350 header,
+  matching the surfacing pattern for the other LP headers. The
+  self-learning strategy that *consumes* the tag (NFD
+  `self-learning-strategy.cpp:122-245`) lands separately as audit
+  D.14. Witness: RUST-UNIT
+  `g09_decode_stage_surfaces_prefix_announcement_tag` in `ndn-engine`;
+  shell wrapper at
+  `testbed/tests/audit/g09_prefix_announcement_consume.sh`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/g09_prefix_announcement_consume_{before,after}.txt`.
+
 - **Where:**
   - `ndn-packet/src/lp/decode.rs:112-114` captures
     `prefix_announcement: Option<Bytes>` on incoming LpPackets.
