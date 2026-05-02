@@ -528,15 +528,22 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `ndn-packet` and `ndn-engine`. Before/after transcripts at
   `testbed/tests/audit/transcripts/d07_pit_token_echo_{before,after}.txt`.
 
-### D.09 — `BestRouteStrategy` no Nack retry (MAJOR)
+### D.09 — `BestRouteStrategy` no Nack retry (RESOLVED 2026-05-02 architecture, was MAJOR)
 
-- **Reference:** NFD `best-route-strategy.cpp:120-125` `afterReceiveNack`
+- **Reference:** NFD `best-route-strategy.cpp` `afterReceiveNack`
   → `processNack` → tries another upstream.
-- **ndn-rs:** `crates/engine/ndn-strategy/src/best_route.rs:54-66` —
-  only `after_receive_interest` and `after_receive_data`; no nack hook.
-- **Reverify (GREP-PROOF):**
-  `grep -nE 'fn after_receive_nack|fn on_nack' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-strategy/`
-  returns 0.
+- **Resolution:** `BestRouteStrategy::on_nack` now overrides the
+  default `Suppress` and forwards to the next-best FIB nexthop
+  excluding `in_face`; returns `ForwardingAction::Nack(reason)` when
+  no other nexthop is available or no FIB entry exists. Per-PIT
+  out-record tracking of tried-upstreams is deferred; HopLimit + PIT
+  lifetime + nonce loop detection bound the bounce risk in the
+  meantime.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/d09_bestroute_nack_retry.sh` runs the `d09_*`
+  filter against `ndn-strategy` (3 tests). Before/after transcripts
+  at
+  `testbed/tests/audit/transcripts/d09_bestroute_nack_retry_{before,after}.txt`.
 
 ### D.10 / E.06 — Strategy names lack Version component (MAJOR/MINOR)
 
@@ -938,7 +945,8 @@ Tier-2 (15 MAJOR): ~~A.02/A.21~~ (RESOLVED 2026-05-02),
 C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~C.14~~ (RESOLVED 2026-05-02), ~~D.03~~ (RESOLVED 2026-05-02),
 ~~D.04~~ (RESOLVED 2026-05-02 architecture),
-~~D.07~~ (RESOLVED 2026-05-02), D.09, D.10, E.03, E.05,
+~~D.07~~ (RESOLVED 2026-05-02),
+~~D.09~~ (RESOLVED 2026-05-02 architecture), D.10, E.03, E.05,
 F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11,
 N.12.
 

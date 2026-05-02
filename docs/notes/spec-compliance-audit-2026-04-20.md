@@ -2013,6 +2013,26 @@ touched only for the enrollment client in Phase H.
 
 ### D.09 — `BestRouteStrategy` does not implement NFD's nack retry logic
 
+- **Severity: RESOLVED 2026-05-02 (out-record tracking deferred).**
+  `BestRouteStrategy::on_nack` now overrides the trait default
+  (`crates/engine/ndn-strategy/src/best_route.rs`) and tries another
+  FIB nexthop via `nexthops_excluding(ctx.in_face)`; propagates the
+  Nack downstream when no other nexthop remains or no FIB entry
+  exists. Mirrors NFD `best-route-strategy.cpp` `afterReceiveNack`
+  → `processNack`. **Deferred:** per-PIT-entry out-record tracking
+  of which upstreams have already been tried — without it, two
+  nexthops that both Nack each other can ping-pong this strategy.
+  HopLimit (rewritten on each retry through the decode pipeline),
+  the PIT entry lifetime, and nonce-based loop detection bound the
+  practical impact. Witness: RUST-UNIT trio in
+  `ndn-strategy::best_route::tests`
+  (`d09_on_nack_retries_another_nexthop`,
+  `d09_on_nack_propagates_when_exhausted`,
+  `d09_on_nack_propagates_when_no_fib`); shell wrapper at
+  `testbed/tests/audit/d09_bestroute_nack_retry.sh`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/d09_bestroute_nack_retry_{before,after}.txt`.
+
 - **Where:** `crates/engine/ndn-strategy/src/best_route.rs:
   38-67`. The `Strategy` trait's `on_nack` hook is unimplemented
   for this strategy (`after_receive_data` returns empty).
