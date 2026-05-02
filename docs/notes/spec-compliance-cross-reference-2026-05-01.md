@@ -402,14 +402,23 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   that image lands in the testclient container. The encoder-side
   RUST-UNIT is the strongest local proof available today.
 
-### C.14 — NDNCERT ErrorCode names diverge (MAJOR; numeric values OK)
+### C.14 — NDNCERT ErrorCode names diverge (RESOLVED 2026-05-02, was MAJOR)
 
 - **Reference:** NDNCERT 0.3 wiki canonical names.
-- **ndn-rs:** `crates/protocols/ndn-cert/src/protocol.rs:109-146`.
-- **Reverify (GREP-PROOF):** `grep -E 'BadInterest\b|BadApplicationParameters\b|InvalidSignature\b' …/protocol.rs` — present today. Spec names are `BadInterestFormat`, `BadParameterFormat`, `BadSignature`.
-- **Cross-reference correction:** numeric assignments DO match the
-  spec (1-9). Only the symbolic names diverge. Audit text was correct
-  on numbers but the rationale should mention this.
+- **Resolution:** five `ErrorCode` variants renamed in
+  `crates/protocols/ndn-cert/src/protocol.rs`: `BadInterest` →
+  `BadInterestFormat`, `BadApplicationParameters` →
+  `BadParameterFormat`, `InvalidSignature` → `BadSignature`,
+  `OutOfTries` → `RunOutOfTries`, `OutOfTime` → `RunOutOfTime`.
+  Numeric codes 1..=9 unchanged. No external usages of the old names
+  existed in the workspace.
+- **Reverify (GREP-PROOF + RUST-UNIT):** witness
+  `testbed/tests/audit/c14_ndncert_error_names.sh` greps for the
+  diverged names (must be absent) and the canonical names (must be
+  present) in `protocol.rs`, then runs
+  `c14_error_code_canonical_names_and_numbers` to round-trip every
+  `(variant, code, name)` triple. Before/after transcripts at
+  `testbed/tests/audit/transcripts/c14_ndncert_error_names_{before,after}.txt`.
 
 ### C.18 — Cert ValidityPeriod encoded as raw u64 ms, not ISO-8601 (RESOLVED 2026-05-01, was BLOCKER)
 
@@ -913,9 +922,10 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 
 Tier-2 (15 MAJOR): ~~A.02/A.21~~ (RESOLVED 2026-05-02),
 ~~A.03/A.04/N.04~~ (RESOLVED 2026-05-02), ~~A.10~~ (RESOLVED 2026-05-01),
-C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11, C.14, D.03, D.04, D.07,
-D.09, D.10, E.03, E.05, F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02,
-N.03, N.06, N.10, N.11, N.12.
+C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
+~~C.14~~ (RESOLVED 2026-05-02), D.03, D.04, D.07, D.09, D.10, E.03,
+E.05, F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10,
+N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.

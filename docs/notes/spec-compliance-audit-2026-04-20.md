@@ -1493,6 +1493,20 @@ Now the findings.
 
 ### C.14 — NDNCERT 0.3 ErrorCode set diverges from the spec
 
+- **Severity: RESOLVED 2026-05-02.** Renamed five `ErrorCode` variants to
+  the canonical NDNCERT 0.3 wiki names: `BadInterest`→
+  `BadInterestFormat`, `BadApplicationParameters`→`BadParameterFormat`,
+  `InvalidSignature`→`BadSignature`, `OutOfTries`→`RunOutOfTries`,
+  `OutOfTime`→`RunOutOfTime`. Numeric codes (1..=9) were already correct
+  and stayed put; the wire never moved. No external usages of the old
+  variants existed in the workspace, so the rename was a pure-source
+  change. Witness: GREP-PROOF (old names absent + canonical names
+  present in `protocol.rs`) plus RUST-UNIT round-trip
+  `c14_error_code_canonical_names_and_numbers`; shell wrapper at
+  `testbed/tests/audit/c14_ndncert_error_names.sh`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/c14_ndncert_error_names_{before,after}.txt`.
+
 - **Where:**
   `crates/protocols/ndn-cert/src/protocol.rs:109-146`:
   ```
