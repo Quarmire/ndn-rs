@@ -2909,6 +2909,24 @@ entries that exhibit spec-visible behaviour.
 
 ### G.02 — SVS state map uses stringified Name as key — interop risk for non-canonical name renderings
 
+- **Severity: RESOLVED 2026-05-02.** `SvsNode.vector` is now keyed
+  by canonical `Name` (was `HashMap<String, u64>`). The legacy
+  `merge(received: &[(String, u64)])` and
+  `seq_for(node_key: &str)` API surface is preserved by parsing
+  through `Name::from_str` at the boundary; two callers that render
+  the same NodeID with different `Display` shorthands (typed
+  components, percent-escaping) canonicalize to the same HashMap
+  bucket on the way in and the same `to_string()` form on the way
+  out. New `merge_names` / `local_name` Name-keyed entry points
+  avoid the round-trip for callers that already hold parsed `Name`
+  values. Mirrors ndn-svs `common.hpp:41`
+  `using NodeID = ndn::Name` and `version-vector.hpp:83`
+  `std::map<NodeID, SeqNo>`. Witness: RUST-UNIT pair `g02_*` in
+  `ndn-sync::svs::tests`; shell wrapper at
+  `testbed/tests/audit/g02_svs_typed_components.sh`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/g02_svs_typed_components_{before,after}.txt`.
+
 - **Where:** `crates/protocols/ndn-sync/src/svs.rs:30-37` —
   `local_key = local_name.to_string()`; subsequent operations
   on `HashMap<String, u64>` use the URI-string form.

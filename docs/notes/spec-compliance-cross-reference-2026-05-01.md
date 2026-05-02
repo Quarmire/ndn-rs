@@ -674,16 +674,19 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   hard-coded `udp4://`; TCP / WS similar.
 - **Reverify:** `f01_ipv6_faceuri.sh`, `f03_faceuri_schemes.sh` (skeletons).
 
-### G.02 — SVS state map keyed by stringified Name (MAJOR)
+### G.02 — SVS state map keyed by stringified Name (RESOLVED 2026-05-02, was MAJOR)
 
 - **Reference:** ndn-svs `common.hpp:41` `using NodeID = ndn::Name`;
-  `version-vector.hpp:83` `std::map<NodeID, SeqNo>` — keyed by Name
-  (component-wise canonical), not URI string.
-- **ndn-rs:** `crates/protocols/ndn-sync/src/svs.rs:24-37` uses `Name::to_string()`.
-- **Reverify (RUST-UNIT):** construct two NodeIDs that have identical
-  canonical wire bytes but different `Display` strings (e.g. typed
-  components). Insert each into the state map; today they're treated
-  as different peers (2 entries). After fix: 1 entry.
+  `version-vector.hpp:83` `std::map<NodeID, SeqNo>`.
+- **Resolution:** `SvsNode.vector` keys on canonical `Name` (component-wise
+  via `Name`'s derived `Hash + Eq`). Legacy String-based API parses
+  through `Name::from_str` at the boundary; new `merge_names` /
+  `local_name` Name-keyed entry points avoid the round-trip.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/g02_svs_typed_components.sh` runs
+  `cargo test -p ndn-sync --lib --quiet g02_`. Before/after transcripts
+  at
+  `testbed/tests/audit/transcripts/g02_svs_typed_components_{before,after}.txt`.
 
 ### G.03 — PSync IBF custom hash (RESOLVED 2026-05-01 architecture; PSync wire interop still BLOCKED-BY-INTEROP)
 
@@ -987,7 +990,7 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~D.10/E.06~~ (RESOLVED 2026-05-02),
 ~~E.03~~ (RESOLVED 2026-05-02 privilege gate),
 ~~E.05~~ (RESOLVED 2026-05-02 architecture),
-~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), G.02,
+~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), ~~G.02~~ (RESOLVED 2026-05-02),
 ~~G.04~~ (recipe-only NOT-WITNESSABLE, 2026-05-02),
 ~~G.06~~ (recipe-only BLOCKED-BY-INTEROP, 2026-05-02),
 ~~G.09~~ (RESOLVED 2026-05-02 architecture),
