@@ -904,19 +904,27 @@ divergences in ndn-rs not previously catalogued.
   end-to-end). Before/after transcripts at
   `testbed/tests/audit/transcripts/n10_command_replay_{before,after}.txt`.
 
-### N.11 — ControlParameters location not bound to signature (MAJOR; depends on E.01)
+### N.11 — ControlParameters location not bound to signature (RESOLVED 2026-05-02, was MAJOR)
 
-- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:367-374` accepts ControlParameters
-  from either Name or ApplicationParameters with no PSDC binding check.
-- **Impact:** a signed command's parameter integrity is not bound to
-  the signature once signing is added; an adversary can swap parameters
-  between Name and AppParams without invalidating the signature
-  (assuming the digest component is also missing or incorrect, which
-  follows from A.02).
-- **Severity:** MAJOR (depends on E.01 + A.02).
-- **Reverify (RUST-UNIT, post-fix-E.01):** craft a command with
-  parameters in AppParameters but no matching PSDC; today: dispatched.
-  After fix: rejected.
+- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs`.
+- **Resolution:** the binding question splits into two sub-cases, both
+  now closed:
+  1. **For signed commands** — A.09's signed-region calculation
+     covers Name + AppParameters + InterestSignatureInfo, so any
+     modification to either location invalidates the signature.
+     A.02's PSDC enforcement (RESOLVED 2026-05-02) additionally
+     requires the Name's last component to commit to AppParameters'
+     SHA-256 whenever AppParameters is present.
+  2. **For all commands** — new `resolve_control_parameters` pure
+     helper rejects the dual-location shape (CP in BOTH Name and
+     AppParameters) with `BAD_PARAMS` at the dispatch boundary,
+     making the choice explicit instead of silently preferring the
+     Name-side value.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/n11_control_params_binding.sh` runs `n11_*`
+  filter against `ndn-fwd::mgmt_ndn::tests` (4 cases). Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/n11_control_params_binding_{before,after}.txt`.
 
 ### N.12 — All mgmt responses use DigestSha256 only (MAJOR)
 
@@ -1003,7 +1011,7 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~N.02~~ (RESOLVED 2026-05-02 data-structure; multi-access wire-up
 follow-up), ~~N.03~~ (RESOLVED 2026-05-02), N.06,
 ~~N.10~~ (RESOLVED 2026-05-02 architecture; cache off-by-default),
-N.11, N.12.
+~~N.11~~ (RESOLVED 2026-05-02), N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
