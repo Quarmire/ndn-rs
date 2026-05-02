@@ -1607,6 +1607,16 @@ touched only for the enrollment client in Phase H.
 
 ### D.01 — HopLimit is checked on ingress but never decremented on forward
 
+- **Severity:** RESOLVED 2026-05-01.
+- **Resolution:** new `ndn_packet::interest::decrement_hop_limit`
+  rewrites the HopLimit byte; `TlvDecodeStage::decode_interest`
+  decrements after the zero-check per NFD
+  `daemon/fw/forwarder.cpp:104-111`.
+- **Witness:** `testbed/tests/audit/d01_hoplimit_decrement.sh`
+  (RUST-UNIT). Live tcpdump verification still
+  BLOCKED-BY-INTEROP.
+- **Original entry:**
+
 - **Where:**
   - Ingress check: `crates/engine/ndn-engine/src/stages/decode.rs:
     118-121` drops Interests with `hop_limit() == Some(0)`.

@@ -406,14 +406,24 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   Before/after transcripts at
   `testbed/tests/audit/transcripts/c18_{before,after}.txt`.
 
-### D.01 / I.09 — HopLimit not decremented on forward (BLOCKER)
+### D.01 / I.09 — HopLimit not decremented on forward (RESOLVED 2026-05-01)
 
 - **Reference:** NFD `daemon/fw/forwarder.cpp:104-111`, ndnd
   `fw/fw/thread.go:190-195` — both decrement on incoming pipeline (after
   the zero-check).
-- **ndn-rs:** `crates/engine/ndn-engine/src/stages/decode.rs:118-121`
-  drops on zero only.
-- **Reverify:** existing `testbed/tests/audit/d01_hoplimit_decrement.sh`.
+- **Resolution:** new `ndn_packet::interest::decrement_hop_limit(&Bytes)`
+  rewrites the HopLimit value byte in-place and returns
+  `(new_wire, new_value)`. `TlvDecodeStage::decode_interest` now
+  decrements after its existing zero-check; downstream stages
+  observe the new value via the re-decoded Interest.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/d01_hoplimit_decrement.sh` runs two helper
+  tests in `ndn-packet` and three decode-stage tests in `ndn-engine`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/d01_hoplimit_decrement_{before,after}.txt`.
+  Live tcpdump verification on the egress face is still
+  BLOCKED-BY-INTEROP until the testbed wires up a
+  tcpdump-capable peer container.
 
 ### D.02 / I.11 — `/localhop` scope unenforced (MAJOR)
 
@@ -850,7 +860,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 7. **E.04** — Status datasets not segmented (RESOLVED 2026-05-01 RUST-UNIT; live `nfdc` interop BLOCKED-BY-INTEROP)
 8. **E.01 / I.07** — Command Interests dispatched without validation
    (architecture RESOLVED 2026-05-01; default-on flip + trust anchor wiring deferred). C.11 also RESOLVED.
-9. **D.01 / I.09** — HopLimit not decremented (BLOCKER, semantics)
+9. **D.01 / I.09** — HopLimit not decremented (RESOLVED 2026-05-01)
 10. **N.01** — FragCount allocation DoS (BLOCKER, security; new)
 11. **D.02 / I.11** — `/localhop` scope unenforced (MAJOR, semantics)
 12. **D.13 / I.08 + N.07** — `/localhost` validation skip + Data ingress
