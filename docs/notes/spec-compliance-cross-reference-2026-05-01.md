@@ -980,7 +980,9 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~D.10/E.06~~ (RESOLVED 2026-05-02),
 ~~E.03~~ (RESOLVED 2026-05-02 privilege gate),
 ~~E.05~~ (RESOLVED 2026-05-02 architecture),
-~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), G.02, G.04, G.06, G.09, N.02,
+~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), G.02,
+~~G.04~~ (recipe-only NOT-WITNESSABLE, 2026-05-02),
+~~G.06~~ (recipe-only BLOCKED-BY-INTEROP, 2026-05-02), G.09, N.02,
 N.03, N.06, N.10, N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
