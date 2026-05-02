@@ -1943,6 +1943,31 @@ touched only for the enrollment client in Phase H.
 
 ### D.07 — PIT in-records store `lp_pit_token` but outbound Data/Nack paths do not echo it
 
+- **Severity: RESOLVED 2026-05-02.** Three coupled fixes:
+  1. New `ndn_packet::lp::encode_lp_nack_with_pit_token` helper writes
+     a `PitToken` LP header alongside the existing `Nack` header (in
+     ascending TLV-TYPE order: PitToken 0x62 → Nack 0x320 → Fragment
+     0x50 last).
+  2. New `PacketContext.out_pit_tokens: SmallVec<[Option<Bytes>; 4]>`
+     field parallel to `out_faces`. `PitMatchStage` populates it from
+     each in-record's `lp_pit_token` on both the exact-name and
+     CanBePrefix paths.
+  3. `PacketDispatcher::satisfy` now wraps egress Data in
+     `encode_lp_with_headers` with the consumer's PitToken when one is
+     attached; the Nack arm uses `ctx.lp_pit_token` (already populated
+     at decode time) to call `encode_lp_nack_with_pit_token` and
+     fall back to `encode_nack` when absent.
+  Mirrors NFD `forwarder.cpp:234`
+  (`data.setTag(interest.getTag<lp::PitToken>())`). Per-egress-face
+  tokens (different consumers attaching different tokens to the same
+  Name) are correctly preserved by the parallel-vector layout.
+  Witness: RUST-UNIT pair
+  (`d07_encode_lp_nack_with_pit_token_emits_token` in `ndn-packet`,
+  `d07_pit_match_propagates_lp_token_to_out_tokens` in `ndn-engine`);
+  shell wrapper at `testbed/tests/audit/d07_pit_token_echo.sh`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/d07_pit_token_echo_{before,after}.txt`.
+
 - **Where:**
   - Storage: `pit.rs:129, 168-176` (InRecord carries
     `lp_pit_token: Option<bytes::Bytes>`), pipeline writes it

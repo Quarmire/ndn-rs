@@ -515,12 +515,18 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 - **Reverify (RUST-UNIT):** repeated Interest with same nonce; ndn-rs
   forwards twice today. After fix: forwards once.
 
-### D.07 — PitToken not echoed on Data/Nack outgoing (MAJOR)
+### D.07 — PitToken not echoed on Data/Nack outgoing (RESOLVED 2026-05-02, was MAJOR)
 
 - **Reference:** NFD `forwarder.cpp:234`
   `data.setTag(interest.getTag<lp::PitToken>())`.
-- **ndn-rs:** `crates/engine/ndn-engine/src/dispatcher/outbound.rs:74-103` and Nack path 59-68 ignore `InRecord.lp_pit_token`.
-- **Reverify:** `testbed/tests/audit/d07_pit_token_echo.sh` (skeleton).
+- **Resolution:** new `encode_lp_nack_with_pit_token` helper in
+  `ndn-packet`; new `PacketContext.out_pit_tokens` field populated by
+  `PitMatchStage` from each in-record's `lp_pit_token`; dispatcher
+  Satisfy + Nack paths now LP-wrap egress with the consumer's token.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/d07_pit_token_echo.sh` runs `d07_*` filters on
+  `ndn-packet` and `ndn-engine`. Before/after transcripts at
+  `testbed/tests/audit/transcripts/d07_pit_token_echo_{before,after}.txt`.
 
 ### D.09 — `BestRouteStrategy` no Nack retry (MAJOR)
 
@@ -931,9 +937,10 @@ Tier-2 (15 MAJOR): ~~A.02/A.21~~ (RESOLVED 2026-05-02),
 ~~A.03/A.04/N.04~~ (RESOLVED 2026-05-02), ~~A.10~~ (RESOLVED 2026-05-01),
 C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~C.14~~ (RESOLVED 2026-05-02), ~~D.03~~ (RESOLVED 2026-05-02),
-~~D.04~~ (RESOLVED 2026-05-02 architecture), D.07, D.09, D.10, E.03,
-E.05, F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10,
-N.11, N.12.
+~~D.04~~ (RESOLVED 2026-05-02 architecture),
+~~D.07~~ (RESOLVED 2026-05-02), D.09, D.10, E.03, E.05,
+F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11,
+N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
