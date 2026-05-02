@@ -931,17 +931,29 @@ divergences in ndn-rs not previously catalogued.
   transcripts at
   `testbed/tests/audit/transcripts/n11_control_params_binding_{before,after}.txt`.
 
-### N.12 — All mgmt responses use DigestSha256 only (MAJOR)
+### N.12 — All mgmt responses use DigestSha256 only (RESOLVED 2026-05-02 architecture, was MAJOR; live `nfdc` trust-schema interop still BLOCKED-BY-INTEROP)
 
-- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:2549,2557` calls
-  `encode_data_unsigned` (which is DigestSha256-signed despite the name).
-- **Reference:** NFD signs control responses with the daemon's NFD key.
-  ndn-cxx `nfd::Controller` configured for NFD's trust schema rejects
-  DigestSha256 control responses.
-- **Severity:** MAJOR (depends on C.07/C.08 for ndn-rs to even produce
-  a usable signing identity).
-- **Reverify (INTEROP-SCRIPT, post-cert-fix):** `nfdc status` against
-  ndn-fwd configured with ndn-cxx-style trust schema; today: rejected.
+- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs`.
+- **Reference:** NFD signs control responses with the daemon's
+  identity key; ndn-cxx `nfd::Controller` configured for an NFD trust
+  schema rejects bare-digest responses.
+- **Resolution:** new `build_mgmt_response_wire` helper plus
+  `MgmtHandles.command_response_signer: Option<Arc<dyn Signer>>`
+  field. When the operator wires a signer, `send_response` builds Data
+  via `DataBuilder::sign_sync` with the signer's `sig_type()` and a
+  KeyLocator (cert name if available, else key name); when `None`,
+  falls back to the legacy `encode_data_unsigned` (DigestSha256) for
+  back-compat. Default off; operators populate the field once a
+  daemon identity is provisioned (depends on C.07/C.08 — both already
+  RESOLVED 2026-05-01).
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/n12_mgmt_response_signing.sh` runs `n12_*`
+  filter against `ndn-fwd::mgmt_ndn::tests`. Before/after transcripts
+  at
+  `testbed/tests/audit/transcripts/n12_mgmt_response_signing_{before,after}.txt`.
+  Live `nfdc status` against ndn-fwd with an ndn-cxx-style trust
+  schema stays BLOCKED-BY-INTEROP until the testclient image carries
+  the ndn-cxx `nfdc` binary.
 
 ### N.13 — Custom non-TLV cert serialization for transport / requests (RESOLVED 2026-05-01, was MAJOR)
 
@@ -1017,7 +1029,13 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 follow-up), ~~N.03~~ (RESOLVED 2026-05-02),
 ~~N.06~~ (RESOLVED 2026-05-02 data-structure; engine wire-up follow-up),
 ~~N.10~~ (RESOLVED 2026-05-02 architecture; cache off-by-default),
-~~N.11~~ (RESOLVED 2026-05-02), N.12.
+~~N.11~~ (RESOLVED 2026-05-02),
+~~N.12~~ (RESOLVED 2026-05-02 architecture; live `nfdc` interop
+BLOCKED-BY-INTEROP).
+
+**All Tier-2 entries from the 2026-05-01 cross-reference doc are now
+either RESOLVED or have a recipe-witness in place — see the matching
+finding section above for the per-entry resolution notes.**
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
