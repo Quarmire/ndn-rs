@@ -791,19 +791,21 @@ divergences in ndn-rs not previously catalogued.
   Sequence values into one `ReassemblyBuffer`. Today: collision /
   reassembly failure. After fix: per-peer separation.
 
-### N.03 — LP header sort-order and repeatability not enforced (MAJOR)
+### N.03 — LP header sort-order and repeatability not enforced (RESOLVED 2026-05-02, was MAJOR)
 
-- **Where:** `crates/foundation/ndn-packet/src/lp/decode.rs:54-122`.
-- **Reference:** ndn-cxx `lp/packet.cpp:128-135` enforces ascending
-  TLV-TYPE order across LP headers and rejects repeated non-repeatable
-  fields (e.g. duplicate `Nack`, `IncomingFaceId`).
-- **Impact:** ndn-rs silently last-write-wins on duplicate LP headers
-  and accepts any header order. Spec violation per NDNLPv2 §"Element
-  Order."
-- **Severity:** MAJOR (decoder strictness).
-- **Category:** WIRE.
-- **Reverify (RUST-UNIT):** craft an LpPacket with two `IncomingFaceId`
-  headers; today decodes without error. After fix: error.
+- **Where:** `crates/foundation/ndn-packet/src/lp/decode.rs`.
+- **Reference:** ndn-cxx `lp/packet.cpp:128-135`; NDNLPv2 §"Element
+  Order".
+- **Resolution:** `LpPacket::decode` now tracks a `last_typ` cursor
+  plus a `fragment_seen` flag. Rejects (i) duplicate non-repeatable
+  headers, (ii) out-of-order headers, (iii) any header after
+  `Fragment`. Only `Ack` (0x0344) is repeatable.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/n03_lp_header_order.sh` runs `n03_*` filter
+  against `ndn-packet` (4 tests: duplicate-IncomingFaceId,
+  out-of-order, repeated-Ack sanity, header-after-Fragment).
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/n03_lp_header_order_{before,after}.txt`.
 
 ### N.04 — Critical-bit blind spot inside MetaInfo and SignatureInfo bodies (RESOLVED 2026-05-02, was MAJOR)
 
@@ -986,8 +988,8 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), G.02,
 ~~G.04~~ (recipe-only NOT-WITNESSABLE, 2026-05-02),
 ~~G.06~~ (recipe-only BLOCKED-BY-INTEROP, 2026-05-02),
-~~G.09~~ (RESOLVED 2026-05-02 architecture), N.02, N.03, N.06, N.10,
-N.11, N.12.
+~~G.09~~ (RESOLVED 2026-05-02 architecture), N.02,
+~~N.03~~ (RESOLVED 2026-05-02), N.06, N.10, N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
