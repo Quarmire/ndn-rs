@@ -1264,6 +1264,25 @@ Now the findings.
 
 ### C.06 — `KeyChain` hard-codes Ed25519 for `sign_data` and `sign_interest`
 
+- **Severity: RESOLVED 2026-05-02.** `KeyChain::sign_data` and
+  `KeyChain::sign_interest`
+  (`crates/engine/ndn-security/src/keychain.rs`) now resolve the active
+  `Signer` once and pass `signer.sig_type()` to
+  `DataBuilder::sign_sync` / `InterestBuilder::sign_sync`. The hardcoded
+  `SignatureType::SignatureEd25519` literal is removed. New
+  `SecurityManager::install_signer<S: Signer>` lets NDNCERT / future
+  hardware signers register HmacSha256, Blake3, YubiKey, etc. by their
+  `Signer::key_name()`. Mirrors ndn-cxx
+  `key-chain.cpp:751-776`. Sub-fix in the same pass:
+  `SignatureInfo::decode` now recognizes `ValidityPeriod` (TLV 0xFD,
+  critical per Cert Format v2 / ndn-cxx `validity-period.cpp`); the
+  N.04 strict-criticality gate would otherwise reject every certificate
+  wire. Witness: RUST-UNIT pair in `ndn-security`
+  (`c06_sign_data_uses_signer_sigtype_hmac` and the Interest twin) plus
+  shell wrapper `testbed/tests/audit/c06_keychain_sigtype_label.sh`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/c06_keychain_sigtype_label_{before,after}.txt`.
+
 - **Where:**
   `crates/engine/ndn-security/src/keychain.rs:204-230`
   (`sign_data` and `sign_interest` pass

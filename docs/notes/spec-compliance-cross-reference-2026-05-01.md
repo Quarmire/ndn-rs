@@ -313,17 +313,21 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   Ed25519 verify branch. So a bare DigestSha256 Data fails on the basic path.
 - **Reverify (RUST-UNIT):** call `Validator::new(...).validate(&digest_sha256_data)` (no chain). Today: `Invalid`. After fix: `Valid`.
 
-### C.06 — `KeyChain` hardcodes Ed25519 SignatureType label (MAJOR)
+### C.06 — `KeyChain` hardcodes Ed25519 SignatureType label (RESOLVED 2026-05-02, was MAJOR)
 
 - **Reference:** ndn-cxx `key-chain.cpp:751-776` derives the type from
   the signing key.
-- **ndn-rs:** `crates/engine/ndn-security/src/keychain.rs:208,226`.
-- **Reverify (RUST-UNIT):**
-  1. Construct `KeyChain` from a `HmacSha256Signer`.
-  2. `kc.sign_data(&mut data)`.
-  3. Decode the resulting Data; assert
-     `data.signature_info().sig_type == SignatureType::SignatureHmacWithSha256`.
-     Today: type is `SignatureEd25519`.
+- **Resolution:** `KeyChain::sign_data` and `sign_interest` resolve the
+  active `Signer` once and forward `signer.sig_type()` to the builder.
+  New `SecurityManager::install_signer<S: Signer>` lets non-Ed25519
+  signers be registered by `Signer::key_name()`. Sub-fix:
+  `SignatureInfo::decode` recognises `ValidityPeriod` (TLV 0xFD,
+  critical) so the N.04 gate doesn't reject cert wires.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/c06_keychain_sigtype_label.sh` runs
+  `cargo test -p ndn-security --lib --quiet c06_` covering both Data
+  and Interest paths. Before/after transcripts at
+  `testbed/tests/audit/transcripts/c06_keychain_sigtype_label_{before,after}.txt`.
 
 ### C.07 — Certificate naming wrong (RESOLVED 2026-05-01, was BLOCKER)
 
@@ -909,9 +913,9 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 
 Tier-2 (15 MAJOR): ~~A.02/A.21~~ (RESOLVED 2026-05-02),
 ~~A.03/A.04/N.04~~ (RESOLVED 2026-05-02), ~~A.10~~ (RESOLVED 2026-05-01),
-C.02, C.03, C.06, C.11, C.14, D.03, D.04, D.07, D.09, D.10, E.03, E.05,
-F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11,
-N.12.
+C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11, C.14, D.03, D.04, D.07,
+D.09, D.10, E.03, E.05, F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02,
+N.03, N.06, N.10, N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
