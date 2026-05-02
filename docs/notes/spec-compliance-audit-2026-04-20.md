@@ -2404,6 +2404,26 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 ### E.03 — `/localhost/nfd` module and verb namespace is superset of NFD's
 
+- **Severity: RESOLVED 2026-05-02 (privilege gate; discoverability deferred).**
+  Two new helpers in `binaries/ndn-fwd/src/mgmt_ndn.rs`:
+  `is_extended_module(module)` classifies a module name as
+  ndn-rs-extended (anything beyond NFD's `faces / fib / rib / cs /
+  strategy-choice / status`); `effective_require_signed(module,
+  global_flag)` ORs `is_extended_module` into the global flag so the
+  ndn-rs extensions (`security`, `routing`, `discovery`, `neighbors`,
+  `service`, `measurements`, `config`, `log`) always require signed
+  commands regardless of the operator's `require_signed_commands`
+  setting. The mgmt dispatch site computes `effective_required`
+  per-Interest and passes it into `authorize_command` (which gained no
+  new arguments — the escalation happens at the call-site).
+  **Deferred:** the *discoverability* concern from the audit text — no
+  dataset advertises which extended modules / verbs the router exposes;
+  that lands separately when the dataset surface is fleshed out.
+  Witness: RUST-UNIT trio `e03_*` in `ndn-fwd::mgmt_ndn::tests`; shell
+  wrapper at `testbed/tests/audit/e03_extended_modules_unsigned.sh`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/e03_extended_modules_unsigned_{before,after}.txt`.
+
 - **Where:** `nfd_command.rs:20-35` (modules) and `nfd_command.rs:
   37-79` (verbs).
 - **Observation:** modules include NFD-standard (`faces`,

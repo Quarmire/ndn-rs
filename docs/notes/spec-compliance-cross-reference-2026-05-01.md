@@ -596,14 +596,23 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   don't get instantly locked out, and (2) live `ndn-ctl` /
   `nfd-status` integration tests. Both are tracked as follow-up.
 
-### E.03 — Extended mgmt modules unsigned (MAJOR)
+### E.03 — Extended mgmt modules unsigned (RESOLVED 2026-05-02 privilege gate, was MAJOR; discoverability deferred)
 
-- **ndn-rs:** `binaries/ndn-fwd/src/mgmt_ndn.rs:441-473` handles
-  `routing/discovery/neighbors/service/measurements/config/security/log`
-  modules. NFD's `daemon/mgmt/` directory contains only the standard set.
-- **Reverify (GREP-PROOF):**
-  `ls /Users/pmle/Documents/Dev/NFD/daemon/mgmt/*manager*.cpp`
-  vs grep modules in `mgmt_ndn.rs`. Symmetric difference is the unsigned surface.
+- **Reference:** NFD's canonical management surface is `faces / fib /
+  rib / cs / strategy-choice / status`
+  (`daemon/mgmt/*-manager.cpp`).
+- **Resolution:** new `is_extended_module` + `effective_require_signed`
+  helpers in `mgmt_ndn.rs`. The mgmt dispatch site OR-escalates the
+  global `require_signed_commands` flag whenever the parsed module is
+  an ndn-rs extension — so `security/*` etc. always require signed
+  commands. Discoverability dataset deferred.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/e03_extended_modules_unsigned.sh` runs
+  `cargo test -p ndn-fwd --bin ndn-fwd --quiet e03_` covering the
+  classifier, the escalation logic, and end-to-end rejection of an
+  unsigned `/localhost/nfd/security/identity-generate`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/e03_extended_modules_unsigned_{before,after}.txt`.
 
 ### E.04 — Status datasets not segmented (RESOLVED 2026-05-01 RUST-UNIT; live `nfdc status` still BLOCKED-BY-INTEROP)
 
@@ -951,8 +960,9 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~D.04~~ (RESOLVED 2026-05-02 architecture),
 ~~D.07~~ (RESOLVED 2026-05-02),
 ~~D.09~~ (RESOLVED 2026-05-02 architecture),
-~~D.10/E.06~~ (RESOLVED 2026-05-02), E.03, E.05, F.01/F.03/F.06, G.02,
-G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11, N.12.
+~~D.10/E.06~~ (RESOLVED 2026-05-02),
+~~E.03~~ (RESOLVED 2026-05-02 privilege gate), E.05, F.01/F.03/F.06,
+G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
