@@ -651,9 +651,16 @@ These were not in `spec-compliance-audit-2026-04-20.md`. They were
 identified by reading the reference implementations and noting absences /
 divergences in ndn-rs not previously catalogued.
 
-### N.01 — FragCount allocation DoS (BLOCKER security)
+### N.01 — FragCount allocation DoS (RESOLVED 2026-05-01, was BLOCKER security)
 
-- **Where:** `crates/foundation/ndn-packet/src/fragment.rs:100`
+- **Resolution:** new `MAX_FRAGMENTS = 400` constant + early
+  rejection in `ReassemblyBuffer::process` matching NFD's
+  `nMaxFragments`. The `vec![None; count]` allocation now runs only
+  for `frag_count <= 400`. Witness:
+  `testbed/tests/audit/n01_fragcount_dos.sh` (RUST-UNIT). Before
+  transcript captures the `timeout 5` cutoff after the 32 GB-shape
+  allocation hangs the test process; after transcript exits 0.
+- **Original where:** `crates/foundation/ndn-packet/src/fragment.rs:100`
   — `vec![None; count]` where `count` is attacker-controlled `frag_count: u64`.
 - **Reference:** NFD `daemon/face/lp-reassembler.hpp:52-56` enforces
   `nMaxFragments = 400` *before* allocation; rejects packets with
@@ -861,7 +868,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 8. **E.01 / I.07** — Command Interests dispatched without validation
    (architecture RESOLVED 2026-05-01; default-on flip + trust anchor wiring deferred). C.11 also RESOLVED.
 9. **D.01 / I.09** — HopLimit not decremented (RESOLVED 2026-05-01)
-10. **N.01** — FragCount allocation DoS (BLOCKER, security; new)
+10. **N.01** — FragCount allocation DoS (RESOLVED 2026-05-01)
 11. **D.02 / I.11** — `/localhop` scope unenforced (MAJOR, semantics)
 12. **D.13 / I.08 + N.07** — `/localhost` validation skip + Data ingress
     scope (MAJOR, security)
