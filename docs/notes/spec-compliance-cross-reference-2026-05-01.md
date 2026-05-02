@@ -253,16 +253,29 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `b01_b09_fragmented_reliable_carries_both_sequences` test asserts
   both fields are present on a fragmented frame.
 
-### C.01 / C.05 / I.04 — Validator hardwired to Ed25519 (BLOCKER)
+### C.01 / C.05 / I.04 — Validator hardwired to Ed25519 (RESOLVED 2026-05-01 architecture; RSA/ECDSA deferred)
 
 - **Reference:** ndn-cxx dispatches via `transform::VerifierFilter` keyed
   on `DigestAlgorithm` derived from SignatureType
   (`security/verification-helpers.cpp:222-246`); supports RSA(1)/ECDSA(3)
   /HMAC(4)/Ed25519(5)/DigestSha256(0).
-- **ndn-rs:** `crates/engine/ndn-security/src/validator/mod.rs:34,158`,
-  `crates/engine/ndn-security/src/validator/chain.rs:87,119` — concrete
-  `Ed25519Verifier` field, no SignatureType dispatch.
-- **Reverify:** existing `testbed/tests/audit/c01_ecdsa_verify.sh`.
+- **Resolution:** new `verify_by_sig_type(sig_type, region, sig, key)`
+  helper in `crates/engine/ndn-security/src/verifier.rs` dispatches on
+  `SignatureType`. The Validator's `verifier: Ed25519Verifier` field is
+  removed; `validate` and `validate_chain` route through the dispatcher.
+  Concrete verifiers wired: DigestSha256 (new), HmacSha256 (new — also
+  C.02), Ed25519 (existing), Blake3-plain / Blake3-keyed (existing).
+  RSA and ECDSA surface as `TrustError::UnsupportedSignatureType`
+  (explicit, distinct from `Invalid`) per the audit's recommendation 3 —
+  the underlying crypto is a follow-up that needs ring's RSA / ECDSA
+  primitives plus DER-SPKI parsing of the public key.
+- **Reverify (RUST-UNIT):** witness `testbed/tests/audit/c01_ecdsa_verify.sh`
+  runs three cargo tests: `c02_hmac_signed_data_validates_through_dispatch`,
+  `c03_digest_sha256_data_validates_through_dispatch`, and
+  `c01_rsa_and_ecdsa_return_unsupported_not_invalid`. Before/after
+  transcripts at `testbed/tests/audit/transcripts/c01_ecdsa_verify_{before,after}.txt`.
+- **Adjacent findings closed by this fix:** C.02 (no HmacSha256Verifier),
+  C.03 (no DigestSha256 on basic validate path).
 
 ### C.02 — `HmacSha256Signer` exists; no `HmacSha256Verifier` (MAJOR)
 
@@ -778,7 +791,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 3. **C.07 + C.08 + C.18 + N.13** — Certificate Format v2 cluster
    (RESOLVED 2026-05-01)
 4. **C.13** — NDNCERT JSON CHALLENGE parameters (encoder RESOLVED 2026-05-01; interop leg still BLOCKED-BY-INTEROP)
-5. **C.01 / C.05 / I.04** — Validator hardwired Ed25519 (BLOCKER, crypto)
+5. **C.01 / C.05 / I.04** — Validator hardwired Ed25519 (RESOLVED 2026-05-01; RSA/ECDSA crypto deferred)
 6. **G.03** — PSync IBF hash family (BLOCKER, wire)
 7. **E.04** — Status datasets not segmented (BLOCKER, wire/mgmt)
 8. **E.01 / I.07** — Command Interests dispatched without validation

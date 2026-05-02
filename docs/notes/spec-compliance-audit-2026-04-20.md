@@ -1040,6 +1040,14 @@ Now the findings.
 
 ### C.01 — `SignatureSha256WithRsa` and `SignatureSha256WithEcdsa` are type-code-declared but cryptographically absent
 
+- **Severity:** RESOLVED 2026-05-01 (architecture); RSA / ECDSA crypto still deferred.
+- **Resolution:** Validator dispatches via `verify_by_sig_type` per
+  SignatureType (commit see audit progress). RSA / ECDSA surface as
+  `TrustError::UnsupportedSignatureType` (explicit, not `Invalid`) per
+  the audit's recommendation 3. Witness:
+  `testbed/tests/audit/c01_ecdsa_verify.sh` (RUST-UNIT).
+- **Original entry:**
+
 - **Where:**
   - Types declared: `crates/foundation/ndn-packet/src/signature.rs:
     14-43` (`SignatureType::SignatureSha256WithRsa`,
@@ -1077,6 +1085,14 @@ Now the findings.
 
 ### C.02 — `HmacSha256Signer` exists but there is no `HmacSha256Verifier`
 
+- **Severity:** RESOLVED 2026-05-01.
+- **Resolution:** new `HmacSha256Verifier` in
+  `crates/engine/ndn-security/src/verifier.rs`, wired into
+  `verify_by_sig_type` for SignatureType code 4 (`SignatureHmacWithSha256`).
+- **Witness:** rolled into `c01_ecdsa_verify.sh` (the
+  `c02_hmac_signed_data_validates_through_dispatch` cargo test).
+- **Original entry:**
+
 - **Where:**
   - Signer present: `signer.rs:87-118` (`HmacSha256Signer`).
   - No matching verifier in `verifier.rs`.
@@ -1093,6 +1109,16 @@ Now the findings.
 - **Category:** CRYPTO.
 
 ### C.03 — `DigestSha256` (type 0) has no verifier
+
+- **Severity:** RESOLVED 2026-05-01.
+- **Resolution:** new `DigestSha256Verifier` in
+  `crates/engine/ndn-security/src/verifier.rs`, reachable from
+  `Validator::validate` (the basic, non-chain path) without requiring
+  a KeyLocator. The chain validator's existing DigestSha256 short-circuit
+  is unchanged.
+- **Witness:** rolled into `c01_ecdsa_verify.sh` (the
+  `c03_digest_sha256_data_validates_through_dispatch` cargo test).
+- **Original entry:**
 
 - **Where:** `verifier.rs` has no `DigestSha256Verifier`.
 - **Claim in code / docs:** `DigestSha256` is supported
@@ -1134,6 +1160,16 @@ Now the findings.
 - **Cross-ref:** #12.
 
 ### C.05 — `Validator` hard-wires `Ed25519Verifier` as the only verifier
+
+- **Severity:** RESOLVED 2026-05-01.
+- **Resolution:** the concrete `verifier: Ed25519Verifier` field is
+  removed from `Validator`. Both `validate` and `validate_chain` now
+  route through `verify_by_sig_type(sig_type, region, sig, key)` which
+  picks the right concrete verifier per `SignatureType`. Cert chain
+  walks pull `cert.sig_type` (new field) at each hop so each level
+  uses the algorithm declared in that level's SignatureInfo.
+- **Witness:** rolled into `c01_ecdsa_verify.sh`.
+- **Original entry:**
 
 - **Where:** `crates/engine/ndn-security/src/validator/mod.rs:31-40`
   — `pub(super) verifier: Ed25519Verifier` is a concrete struct
