@@ -364,6 +364,22 @@
 
 ### A.10 — `DataBuilder::build()` emits invalid `DigestSha256` signature (32 zero bytes)
 
+- **Severity: RESOLVED 2026-05-01.** `DataBuilder::build()` is now a thin
+  wrapper over the existing `sign_digest_sha256()` fast path
+  (`crates/foundation/ndn-packet/src/encode/data.rs`), so the emitted
+  `SignatureValue` is the real `ring::digest::SHA256` over the signed
+  region (Name‖MetaInfo‖Content‖SignatureInfo) per NDN Packet Format §6.3.2
+  / ndn-cxx `security/transform/digest-filter.cpp`. The forged `[0u8; 32]`
+  literal is gone. The "honest non-conformant" alternative `sign_none()`
+  remains available for benchmarks. `build()` is now `#[cfg(feature =
+  "std")]` since SHA-256 needs `ring`; no in-tree no_std caller used it
+  (`ndn-embedded` and `ndn-wasm` were the two non-std consumers and
+  neither references `DataBuilder`). Witness: RUST-UNIT
+  `a10_databuilder_build_emits_real_sha256` in `ndn-packet` plus the
+  shell wrapper at `testbed/tests/audit/a10_databuilder_build_sig.sh`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/a10_databuilder_build_sig_{before,after}.txt`.
+
 - **Where:** `crates/foundation/ndn-packet/src/encode/data.rs:294-317`
   (`DataBuilder::build`). Lines 311-314:
   `w.write_nested(tlv_type::SIGNATURE_INFO, |w| { w.write_tlv(tlv_type::SIGNATURE_TYPE, &[0u8]); }); w.write_tlv(tlv_type::SIGNATURE_VALUE, &[0u8; 32]);`

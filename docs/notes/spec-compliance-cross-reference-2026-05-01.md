@@ -178,21 +178,27 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 - **Witness file:** `testbed/tests/audit/a03_unknown_critical_tlv.sh`
   (exists in EXPECTED_FAILURES.md as skeleton; expand as per reverify).
 
-### A.10 — `DataBuilder::build()` forges DigestSha256 (MAJOR)
+### A.10 — `DataBuilder::build()` forges DigestSha256 (RESOLVED 2026-05-01, was MAJOR)
 
 - **Reference:** ndn-cxx `security/transform/digest-filter.cpp` defines
   the SHA-256 of the signed region as the only valid SignatureValue for
   type-0 signatures.
-- **ndn-rs:** `crates/foundation/ndn-packet/src/encode/data.rs:294-317`
-  literally writes `[0u8; 32]`.
-- **Reverify (RUST-UNIT):**
-  - Build Data via `DataBuilder::build()`. Read bytes back via
-    `Data::decode`. Compute SHA-256 over the signed region. Assert the
-    extracted SignatureValue equals the digest. Today: panics or
-    asserts inequality. After fix: `build()` must either compute the
-    digest correctly OR be removed/renamed to `build_nonconformant`.
-- **Witness file:** `testbed/tests/audit/a10_databuilder_build_sig.sh`
-  (skeleton in EXPECTED_FAILURES.md).
+- **Resolution:** `DataBuilder::build()` is now a thin wrapper around the
+  pre-existing `sign_digest_sha256()` fast path
+  (`crates/foundation/ndn-packet/src/encode/data.rs`); the wire layout
+  is unchanged but the `SignatureValue` is the real
+  `ring::digest::SHA256` over the signed region. `build()` is gated on
+  `feature = "std"` — both no_std consumers in the workspace
+  (`ndn-embedded`, `ndn-wasm`) avoid `DataBuilder` so this introduces no
+  caller breakage. The honest "non-conformant, no signature fields"
+  helper remains `sign_none()`.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/a10_databuilder_build_sig.sh` runs
+  `cargo test -p ndn-packet --features std --lib --quiet
+  a10_databuilder_build_emits_real_sha256` which builds a Data via
+  `.build()`, decodes it, and asserts
+  `sig_value() == SHA-256(signed_region())`. Before/after transcripts
+  at `testbed/tests/audit/transcripts/a10_databuilder_build_sig_{before,after}.txt`.
 
 ### A.12 — Invented "bare Nack TLV (0x0320)" form (MAJOR)
 
@@ -894,9 +900,10 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 12. **D.13 / I.08 + N.07** — `/localhost` validation skip + Data ingress
     scope (RESOLVED 2026-05-01)
 
-Tier-2 (15 MAJOR): A.02/A.21, A.03/A.04, A.10, C.02, C.03, C.06, C.11,
-C.14, D.03, D.04, D.07, D.09, D.10, E.03, E.05, F.01/F.03/F.06, G.02,
-G.04, G.06, G.09, N.02, N.03, N.04, N.06, N.10, N.11, N.12.
+Tier-2 (15 MAJOR): A.02/A.21, A.03/A.04, ~~A.10~~ (RESOLVED 2026-05-01),
+C.02, C.03, C.06, C.11, C.14, D.03, D.04, D.07, D.09, D.10, E.03, E.05,
+F.01/F.03/F.06, G.02, G.04, G.06, G.09, N.02, N.03, N.04, N.06, N.10,
+N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
