@@ -2619,6 +2619,17 @@ Phase I respectively.
 
 ### F.01 — Face URI scheme is always `udp4://` regardless of IP family
 
+- **Severity: RESOLVED 2026-05-02.** New `ndn_transport::ip_face_uri`
+  helper formats `<scheme>4://` for IPv4 and `<scheme>6://[…]:port` for
+  IPv6 (relying on `SocketAddr` Display for the bracketed-IPv6 host
+  form NFD's parser expects). `UdpFace::remote_uri` /
+  `UdpFace::local_uri` consume it; the same helper resolves F.03 for
+  TCP. Witness: RUST-UNIT in `ndn-transport`
+  (`f01_ip_face_uri_ipv4_uses_scheme4`,
+  `f01_ip_face_uri_ipv6_uses_scheme6_with_brackets`); shell wrapper
+  `testbed/tests/audit/f01_faceuri_schemes.sh`. Before/after transcripts
+  at `testbed/tests/audit/transcripts/f01_faceuri_schemes_{before,after}.txt`.
+
 - **Where:** `crates/faces/ndn-faces/src/net/udp.rs:103-112`
   (`remote_uri` / `local_uri`) — hard-coded `udp4://{ip}:{port}`.
 - **Claim in code:** emits an NFD-compatible FaceUri.
@@ -2656,6 +2667,12 @@ Phase I respectively.
 - **Category:** WIRE / DEFAULTS.
 
 ### F.03 — FaceKind enum is used in place of NFD FaceUri scheme strings
+
+- **Severity: RESOLVED 2026-05-02.** TCP `tcp_face_from_stream` now
+  routes both peer and local addresses through
+  `ndn_transport::ip_face_uri("tcp", …)` so the scheme suffix tracks
+  the IP family (`tcp4`/`tcp6`). `udp.rs` uses the same helper. Shares
+  the F.01 fix surface; rolled witness.
 
 - **Where:** `crates/foundation/ndn-transport/src/` (`FaceKind`
   enum — `Udp`, `Tcp`, `WebSocket`, `Multicast`, etc.).
@@ -2713,6 +2730,18 @@ Phase I respectively.
   finding.
 
 ### F.06 — WebSocket URI scheme mismatches NFD's distinct `wsclient` / `wsserver` / `wss`
+
+- **Severity: RESOLVED 2026-05-02.** New `WsDirection { Client, Server }`
+  enum stored on `WebSocketFace`. `WebSocketFace::connect` (outbound)
+  sets `Client`; `WebSocketFace::from_stream` (server listener) sets
+  `Server`. `WsDirection::scheme(tls)` returns NFD's `wsclient` /
+  `wsserver` / `wssclient` / `wss` per (direction × TLS) pair. The
+  plain `Face for WebSocketFace` impl emits `wsclient://` or
+  `wsserver://`; `Face for TlsWebSocketFace` emits `wss://`. Witness:
+  RUST-UNIT pair in `ndn-faces`
+  (`f06_ws_direction_scheme_matches_nfd_face_uri_registry`,
+  `f06_websocket_face_uri_distinguishes_client_and_server`); rolled
+  shell wrapper at `testbed/tests/audit/f01_faceuri_schemes.sh`.
 
 - **Where:** `net/websocket.rs:211` `local_uri` (not shown in
   the snippet grep — verify on remediation), plus

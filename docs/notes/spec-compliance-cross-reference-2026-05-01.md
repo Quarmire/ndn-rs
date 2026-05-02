@@ -649,7 +649,19 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `grep -rnE 'NotificationStream|notifications/' /Users/pmle/Documents/Dev/ndn-rs/binaries/ /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
   returns 0 today (excluding test fixtures).
 
-### F.01 / F.03 / F.06 — FaceUri scheme deviations (MAJOR)
+### F.01 / F.03 / F.06 — FaceUri scheme deviations (RESOLVED 2026-05-02, was MAJOR)
+
+- **Resolution:** new `ndn_transport::ip_face_uri(scheme_base, addr)`
+  helper formats UDP/TCP face URIs with the spec-correct family suffix
+  (`udp4`/`udp6`, `tcp4`/`tcp6`); `UdpFace` and TCP face wrappers
+  consume it. New `WsDirection` enum on `WebSocketFace` plus
+  `WsDirection::scheme(tls)` returns NFD's `wsclient` / `wsserver` /
+  `wssclient` / `wss` per (direction × TLS); `connect` and `from_stream`
+  set the direction. `TlsWebSocketFace` advertises `wss://`. Witness:
+  `testbed/tests/audit/f01_faceuri_schemes.sh` runs the `f01_*` filter
+  in `ndn-transport` and the `f06_*` filter in `ndn-faces`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/f01_faceuri_schemes_{before,after}.txt`.
 
 - **Reference:** ndn-cxx FaceUri registry distinguishes `udp4`/`udp6`,
   `tcp4`/`tcp6`, `wsclient`/`wsserver`/`wss`.
@@ -961,8 +973,9 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~D.07~~ (RESOLVED 2026-05-02),
 ~~D.09~~ (RESOLVED 2026-05-02 architecture),
 ~~D.10/E.06~~ (RESOLVED 2026-05-02),
-~~E.03~~ (RESOLVED 2026-05-02 privilege gate), E.05, F.01/F.03/F.06,
-G.02, G.04, G.06, G.09, N.02, N.03, N.06, N.10, N.11, N.12.
+~~E.03~~ (RESOLVED 2026-05-02 privilege gate), E.05,
+~~F.01/F.03/F.06~~ (RESOLVED 2026-05-02), G.02, G.04, G.06, G.09, N.02,
+N.03, N.06, N.10, N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
