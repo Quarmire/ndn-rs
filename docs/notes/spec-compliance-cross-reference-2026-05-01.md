@@ -1,0 +1,851 @@
+# NDN Spec-Compliance Cross-Reference — 2026-05-01
+
+> **Status:** complementary to `spec-compliance-audit-2026-04-20.md`. That
+> audit drew evidence only from public NDN documents and open issues; this
+> document is the cross-reference pass against on-disk reference
+> implementations and the named-data deepwikis. Each finding is paired with
+> a reverification recipe so a future session can prove the finding is real
+> before fixing it.
+>
+> **Sources consulted (not in original audit):**
+>
+> - `/Users/pmle/Documents/Dev/ndn-cxx/` — ndn-cxx C++ reference (`master` checkout)
+> - `/Users/pmle/Documents/Dev/NFD/` — NFD C++ daemon (`master`)
+> - `/Users/pmle/Documents/Dev/ndnd/` — ndnd Go forwarder + std library
+> - `/Users/pmle/Documents/Dev/ndn-svs/` — ndn-svs C++ sync reference
+> - `/Users/pmle/Documents/Dev/ndn-tools/` — reference NDN tools
+> - https://deepwiki.com/named-data/ndn-cxx
+> - https://deepwiki.com/named-data/NFD
+> - https://deepwiki.com/named-data/ndnd
+> - https://redmine.named-data.net/projects/ndn-tlv/wiki/SignatureType
+>   (current TLV registry, post-yoursunny BLAKE3 registration)
+
+## How to read this document
+
+Each entry has the shape:
+
+```
+### <ID> — <short title>
+
+- Status:       CONFIRMED | REFUTED | NUANCED | NEW
+- Reference:    <ndn-cxx / NFD / ndnd / ndn-svs file:line>
+- ndn-rs:       <crate path:line>
+- Reverify:     RUST-UNIT  | INTEROP-SCRIPT | GREP-PROOF | WIRE-CAPTURE
+- Witness:      <executable recipe — exact command(s) and pass/fail criterion>
+- Witness file: <testbed/tests/audit/<name>.sh — existing or to-add>
+```
+
+**Reverification taxonomy:**
+
+- **RUST-UNIT** — assertable inside `cargo test -p <crate>`; no external
+  daemon needed. Cheapest. Used when the bug is observable purely in
+  encode/decode behaviour of ndn-rs types.
+- **GREP-PROOF** — the finding is the absence (or presence) of a string
+  in the source tree. A `grep` invocation with a known-empty/known-non-empty
+  expectation suffices.
+- **INTEROP-SCRIPT** — needs the `testbed/` docker-compose harness
+  (ndn-fwd + NFD + yanfd + ndn-cxx tools). Bash script under
+  `testbed/tests/audit/`.
+- **WIRE-CAPTURE** — needs `tshark` / `tcpdump` against a running peer
+  pair; the script captures bytes and asserts a TLV-level shape.
+
+**Pass/fail rule** (mirrors `testbed/tests/audit/_template.sh`):
+
+- Exit `0` ⇒ ndn-rs matches spec. After the fix, this is the steady state.
+- Exit `1` ⇒ spec violation present. Today every CONFIRMED/NEW finding
+  must exit `1` to count as proven.
+- Exit `2` ⇒ dependency missing (skip; not a result).
+
+The cross-reference itself does NOT include witness execution — running
+the harness against live containers is left for the future session.
+What this document GUARANTEES is that every finding has a recipe whose
+outcome is binary and reproducible by any subsequent operator.
+
+---
+
+## Section 1 — Refutations (REMOVE from audit)
+
+These findings, originally in `spec-compliance-audit-2026-04-20.md`, are
+**withdrawn** based on the reference cross-reference. The audit doc
+should be updated in a separate commit; this section records the evidence.
+
+### R.1 — A.17 / C.04 (BLAKE3 SignatureType codes 6/7 in spec-reserved range)
+
+- **Original claim:** "Codes 6 and 7 are *reserved*, not unassigned. Using
+  a reserved code stakes out a number that the registry may officially
+  assign to something else."
+- **Refutation evidence:** the NDN TLV registry at
+  https://redmine.named-data.net/projects/ndn-tlv/wiki/SignatureType now
+  lists `6 = Blake3` and `7 = Blake3Keyed` (yoursunny's registration;
+  ndn-rs memory entry `project_blake3_sig_types_reserved.md` already
+  noted this). ndn-cxx's `security/security-common.hpp` and
+  `encoding/tlv.hpp` have not yet caught up to the registry — but the
+  registry, not ndn-cxx headers, is authoritative.
+- **What needs to change:**
+  - Remove A.17 from `spec-compliance-audit-2026-04-20.md` MAJOR list.
+  - Update stale comments in `crates/foundation/ndn-packet/src/encode/data.rs:12,219-220`
+    and `crates/foundation/ndn-packet/src/name.rs:55-60` that still
+    describe codes 6/7 as "experimental, not yet in the registry."
+- **Reverify (REFUTATION, GREP-PROOF):** assert the registry page lists
+  6 and 7. Single command:
+  `curl -s https://redmine.named-data.net/projects/ndn-tlv/wiki/SignatureType | grep -E '\b6 = Blake3\b'`
+  must exit 0.
+- **Witness file:** none required (refutation is documentation-only).
+
+### R.2 — B.03 (LP decoder accepts bare Interest/Data as fragment)
+
+- **Original claim:** "LP decoder synthesizes a fragment from a bare
+  Interest/Data inside the LpPacket body … no spec-compliant peer will
+  ever emit this form."
+- **Refutation evidence:** ndn-cxx `lp/packet.cpp:107-110` treats a
+  top-level `tlv::Interest` or `tlv::Data` inside an `LpPacket` body as
+  the implicit Fragment. This is a reference-implementation tolerance,
+  not an ndn-rs invention.
+- **Reverify (REFUTATION, GREP-PROOF):** `grep -nE 'Interest|Data' /Users/pmle/Documents/Dev/ndn-cxx/ndn-cxx/lp/packet.cpp`
+  shows the relevant branch around lines 107-110. No witness script needed.
+
+### R.3 — B.04 (PitToken 1-32 byte bound is overstrict)
+
+- **Original claim:** "PitToken length bounded to 1-32 bytes but the spec
+  says only 'one or more bytes.'"
+- **Refutation evidence:** ndn-cxx `lp/pit-token.cpp:28-37` defines the
+  bound `LENGTH_MIN = 1` and `LENGTH_MAX = 32` and rejects out-of-range.
+  ndn-rs's bound matches the reference exactly.
+- **Reverify:** ndn-cxx file:line above. No witness needed.
+
+---
+
+## Section 2 — Confirmations (already in audit, now cross-validated)
+
+For findings already in `spec-compliance-audit-2026-04-20.md`, cross-reference
+adds the **specific reference-implementation citation** that proves the
+spec interpretation. Listed by audit ID with the new evidence and the
+reverification recipe. Severity is unchanged from the audit unless noted.
+
+### A.01 — `BLAKE3_DIGEST` TLV-TYPE 0x03 (RESOLVED 2026-05-01, was BLOCKER)
+
+- **Reference:** ndn-cxx `encoding/tlv.hpp:73-80` — type 3 unassigned.
+  Critical-bit rule at `tlv.hpp:161-165` (`type ≤ 31 || type & 1`).
+- **Resolution:** the BLAKE3_DIGEST 0x03 surface was removed from
+  ndn-rs. The `tlv_type::BLAKE3_DIGEST` constant, the
+  `NameComponent::blake3_digest` / `as_blake3_digest` helpers, the
+  `Name::append_blake3_digest` / `zone_root_from_hash` / `is_zone_root`
+  helpers, and the `blake3digest=` Display alt-form were deleted from
+  `crates/foundation/ndn-packet/src/`. The `ZoneKey` module was deleted
+  from `crates/engine/ndn-security/src/zone.rs`; the
+  `build_zone_did_document` / `build_zone_succession_document` builders
+  were deleted from `did/convert.rs`; the `is_zone_root()`-dispatched
+  zone branch was removed from `did/resolver/ndn.rs`.
+- **Reverify (GREP-PROOF, replaces INTEROP-SCRIPT):** witness
+  `testbed/tests/audit/a01_blake3_name_component.sh` greps for the
+  forbidden surface; exits 0 today, trips back to FAIL on regression.
+  The original interop test became vacuous because ndn-rs cannot emit
+  type-3 bytes anymore. Before/after transcripts at
+  `testbed/tests/audit/transcripts/a01_{before,after}.txt`.
+- **Witness file:** `testbed/tests/audit/a01_blake3_name_component.sh`.
+
+### A.02 / A.21 — `ParametersSha256DigestComponent` structural validation missing (MAJOR)
+
+- **Reference:** ndn-cxx `interest.cpp:303-305` — `isParametersDigestValid()`
+  throws when `hasApplicationParameters() && findParametersDigestComponent == -1`.
+  Default `s_autoCheckParametersDigest = true`.
+- **ndn-rs:** `crates/foundation/ndn-packet/src/interest.rs:60-101` — explicitly skips.
+- **Reverify (RUST-UNIT):** add a unit test in `ndn-packet`:
+  - Build TLV bytes for an Interest with a `Name` containing only a
+    GenericNameComponent and an `ApplicationParameters` field but no
+    PSDC. Call `Interest::decode`. Today: returns `Ok(Interest)`.
+    After fix: must return `Err(MalformedPacket)`.
+  - Pass criterion: `assert!(Interest::decode(bytes).is_err())` for the
+    no-PSDC case AND for the PSDC-not-final case.
+- **Witness file:** `testbed/tests/audit/a02_psdc_structural.sh` (skeleton
+  in `EXPECTED_FAILURES.md`; pair with the unit test).
+
+### A.03 / A.04 — Unknown critical TLVs silently ignored; element ordering not enforced (MAJOR)
+
+- **Reference:** ndn-cxx aborts on unknown criticals at every body level
+  (`interest.cpp:290`, `data.cpp:182`, `signature-info.cpp:158`,
+  `link.cpp:67`, `prefix-announcement.cpp:60`). Order-tracking via
+  `lastElement` cursor in `interest.cpp:183-300`.
+- **ndn-rs:** every `decode_*` helper uses `_ => {}` to skip unknowns
+  (e.g. `interest.rs:170-178`, `data.rs:175-199`, `meta_info.rs:40-68`,
+  `signature.rs:72-112`).
+- **Reverify (RUST-UNIT):**
+  1. Encode an Interest where the Name TLV is followed by an unknown
+     even-typed (i.e. critical) TLV before `Nonce`. Today
+     `Interest::decode` returns Ok; after fix must return Err.
+  2. Encode an Interest with `MustBeFresh` *before* `CanBePrefix`.
+     Today decodes; after fix must error.
+- **Witness file:** `testbed/tests/audit/a03_unknown_critical_tlv.sh`
+  (exists in EXPECTED_FAILURES.md as skeleton; expand as per reverify).
+
+### A.10 — `DataBuilder::build()` forges DigestSha256 (MAJOR)
+
+- **Reference:** ndn-cxx `security/transform/digest-filter.cpp` defines
+  the SHA-256 of the signed region as the only valid SignatureValue for
+  type-0 signatures.
+- **ndn-rs:** `crates/foundation/ndn-packet/src/encode/data.rs:294-317`
+  literally writes `[0u8; 32]`.
+- **Reverify (RUST-UNIT):**
+  - Build Data via `DataBuilder::build()`. Read bytes back via
+    `Data::decode`. Compute SHA-256 over the signed region. Assert the
+    extracted SignatureValue equals the digest. Today: panics or
+    asserts inequality. After fix: `build()` must either compute the
+    digest correctly OR be removed/renamed to `build_nonconformant`.
+- **Witness file:** `testbed/tests/audit/a10_databuilder_build_sig.sh`
+  (skeleton in EXPECTED_FAILURES.md).
+
+### A.12 — Invented "bare Nack TLV (0x0320)" form (MAJOR)
+
+- **Reference:** ndn-cxx `lp/nack.cpp:28-40` — `lp::Nack` wraps an
+  Interest plus an LpPacket NackHeader; no top-level decode path. Type
+  800 (=0x320) is parsed only as an `lp::Packet` header field via
+  `field-decl.hpp` machinery.
+- **ndn-rs:** `crates/foundation/ndn-packet/src/nack.rs:51-102`,
+  `build_nack` at lines 112-126 emits the invented form.
+- **Reverify (RUST-UNIT + INTEROP-SCRIPT):**
+  - Unit: capture bytes from `build_nack`, then attempt to parse with
+    a minimal LpPacket decoder. Must fail.
+  - Interop: send the bytes from `build_nack` over a UDP face to NFD;
+    NFD must drop with a "malformed packet" log line.
+- **Witness file:** new — `testbed/tests/audit/a12_bare_nack_tlv.sh` (to add).
+
+### B.01 / I.03 — TxSequence (0x0348) vs Sequence (0x51) confusion (RESOLVED 2026-05-01, was BLOCKER)
+
+- **Reference:** NFD `daemon/face/lp-reliability.cpp:222` calls
+  `assignTxSequence` writing `TxSequenceField`. ndn-cxx
+  `lp/tlv.hpp:39,51` defines `Sequence = 81` (0x51) distinct from
+  `TxSequence = 840` (0x0348).
+- **Resolution:** three coupled fixes:
+  1. `encode_lp_reliable` in `crates/foundation/ndn-packet/src/lp/encode.rs`
+     now writes `LP_TX_SEQUENCE` (0x0348). Signature changed: third arg
+     became `frag_info: Option<(u64, u64, u64)>` carrying
+     `(sequence, frag_index, frag_count)` for fragmented frames so the
+     network-packet `Sequence` (0x51) is emitted *orthogonally* to the
+     per-LP `TxSequence`.
+  2. `extract_acks` in `crates/foundation/ndn-packet/src/lp/fragment.rs`
+     now reads `0x0348` for the peer's TxSequence (was `0x51`).
+  3. `LpReliability` in `crates/faces/ndn-faces/src/net/reliability.rs`
+     split `next_seq` into `next_seq` (network-packet, increments per
+     packet) and `next_tx_seq` (per-LP, increments per fragment); the
+     `unacked` map keys on TxSequence (Acks reference TxSequence values).
+- **Reverify (RUST-UNIT, replaces INTEROP-SCRIPT):** witness
+  `testbed/tests/audit/b01_reliability_txsequence.sh` runs
+  `cargo test -p ndn-packet b01_b09_` which exercises:
+  `b01_b09_reliable_wire_uses_tx_sequence` (asserts the `FD 03 48`
+  varnumber appears in the wire) and
+  `b01_b09_fragmented_reliable_carries_both_sequences` (asserts both
+  the `0x51 01 07` Sequence header and the `FD 03 48 01 64` TxSequence
+  header appear in a fragmented frame). Before/after transcripts at
+  `testbed/tests/audit/transcripts/b01_{before,after}.txt`.
+- **Witness file:** `testbed/tests/audit/b01_reliability_txsequence.sh`.
+
+### B.09 — Fragmentation+reliability composition broken (RESOLVED 2026-05-01, was BLOCKER)
+
+- **Reference:** NFD `daemon/face/lp-reliability.cpp:73-83` — fragments
+  carry both `SequenceField` and `TxSequenceField` orthogonally on the
+  same packet.
+- **Resolution:** rolled into the B.01 fix. `encode_lp_reliable`'s new
+  signature emits `Sequence` (0x51) shared by fragments AND `TxSequence`
+  (0x0348) per LP transmission; `LpReliability::on_send` advances
+  `next_seq` once per network packet and `next_tx_seq` once per
+  fragment.
+- **Reverify:** rolled into B.01's witness; the
+  `b01_b09_fragmented_reliable_carries_both_sequences` test asserts
+  both fields are present on a fragmented frame.
+
+### C.01 / C.05 / I.04 — Validator hardwired to Ed25519 (BLOCKER)
+
+- **Reference:** ndn-cxx dispatches via `transform::VerifierFilter` keyed
+  on `DigestAlgorithm` derived from SignatureType
+  (`security/verification-helpers.cpp:222-246`); supports RSA(1)/ECDSA(3)
+  /HMAC(4)/Ed25519(5)/DigestSha256(0).
+- **ndn-rs:** `crates/engine/ndn-security/src/validator/mod.rs:34,158`,
+  `crates/engine/ndn-security/src/validator/chain.rs:87,119` — concrete
+  `Ed25519Verifier` field, no SignatureType dispatch.
+- **Reverify:** existing `testbed/tests/audit/c01_ecdsa_verify.sh`.
+
+### C.02 — `HmacSha256Signer` exists; no `HmacSha256Verifier` (MAJOR)
+
+- **Reference:** ndn-cxx `security/transform/verifier-filter.cpp:53`
+  symmetric HMAC support.
+- **ndn-rs:** `crates/engine/ndn-security/src/signer.rs:87-118`;
+  `verifier.rs` has no `HmacSha256Verifier` struct.
+- **Reverify (RUST-UNIT):** `let s = HmacSha256Signer::new(k); let d = build_signed_data_via(s); validator.validate(&d).await` ⇒ today returns `Invalid`. After fix: returns `Valid`.
+- **Witness file:** `testbed/tests/audit/c02_hmac_roundtrip.sh` (skeleton).
+
+### C.03 — No `DigestSha256Verifier` on basic validator path (NUANCED, MAJOR)
+
+- **Reference:** ndn-cxx supports DigestSha256 verify on both basic
+  and chain-validator paths (`security/verification-helpers.cpp:224,240`).
+- **ndn-rs:** chain mode handles it (`chain.rs:25-38`); basic
+  `validate()` (mod.rs:130) requires a key locator and falls into the
+  Ed25519 verify branch. So a bare DigestSha256 Data fails on the basic path.
+- **Reverify (RUST-UNIT):** call `Validator::new(...).validate(&digest_sha256_data)` (no chain). Today: `Invalid`. After fix: `Valid`.
+
+### C.06 — `KeyChain` hardcodes Ed25519 SignatureType label (MAJOR)
+
+- **Reference:** ndn-cxx `key-chain.cpp:751-776` derives the type from
+  the signing key.
+- **ndn-rs:** `crates/engine/ndn-security/src/keychain.rs:208,226`.
+- **Reverify (RUST-UNIT):**
+  1. Construct `KeyChain` from a `HmacSha256Signer`.
+  2. `kc.sign_data(&mut data)`.
+  3. Decode the resulting Data; assert
+     `data.signature_info().sig_type == SignatureType::SignatureHmacWithSha256`.
+     Today: type is `SignatureEd25519`.
+
+### C.07 — Certificate naming wrong (RESOLVED 2026-05-01, was BLOCKER)
+
+- **Reference:** ndn-cxx `security/certificate.hpp:152-158` —
+  `MIN_CERT_NAME_LENGTH = 4`, version offset −1, `Certificate::isValidName`
+  rejects shorter names.
+- **Resolution:** `KeyChain::ephemeral` now constructs cert names as
+  `/<identity>/KEY/<keyid>/<issuer>/<version>` with at least 4 trailing
+  components. `<keyid>` is a fresh 16-char hex from
+  `ephemeral_keyid()`. The `auto_init` PIB path's
+  `append_key_component` helper still produces 2-trailing names but no
+  longer participates in cert wire emission since
+  `encode_cert_data` reads the cert name from its argument.
+- **Reverify (RUST-UNIT, replaces INTEROP-SCRIPT):** witness
+  `testbed/tests/audit/c07_cert_naming.sh` runs
+  `cargo test -p ndn-security --test cert_format \
+   c07_keychain_ephemeral_cert_name_has_four_trailing_components`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/c07_{before,after}.txt`.
+
+### C.08 — Certificate Content is raw pubkey (RESOLVED 2026-05-01, was BLOCKER)
+
+- **Reference:** ndn-cxx `security/transform/public-key.cpp:101`
+  `loadPkcs8` requires DER SubjectPublicKeyInfo;
+  `security/certificate.cpp:148` invokes it on Content.
+- **Resolution:** `encode_cert_data` now writes the Content body as raw
+  DER SPKI bytes (no inner TLV wrap). For Ed25519 keys this is a
+  44-byte envelope per RFC 8410 wrapping the 32-byte raw key, produced
+  by the new `ndn_security::spki::wrap_ed25519` helper. The buggy
+  `signed.write_tlv(0x00, raw_key)` is gone. `Certificate::decode`
+  reverses this via `spki::unwrap_ed25519` and falls back to passing
+  bytes through for non-Ed25519 keys.
+- **Reverify (RUST-UNIT):** `cargo test -p ndn-security --test
+  cert_format c08_cert_content_body_is_der_spki`. Before/after
+  transcripts at
+  `testbed/tests/audit/transcripts/c08_{before,after}.txt`.
+
+### C.11 — No Interest signature validation path (MAJOR)
+
+- **Reference:** ndn-cxx has `Validator::validate(const Interest&, ...)`
+  at `security/validator.cpp:60`.
+- **ndn-rs:** searched — no such method exists on `Validator`.
+- **Reverify (GREP-PROOF):**
+  `grep -nE 'fn validate.*Interest' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-security/src/validator/`
+  must return zero hits today.
+
+### C.13 — NDNCERT 0.3 CHALLENGE parameters still JSON (BLOCKER)
+
+- **Reference:** NDNCERT 0.3 wiki §2.4.3.
+- **ndn-rs:** `crates/protocols/ndn-cert/src/client.rs:183-185`,
+  `crates/protocols/ndn-cert/src/ca.rs:274-275`.
+- **Reverify (RUST-UNIT + INTEROP-SCRIPT):**
+  - Unit: build a CHALLENGE request via `EnrollmentSession`; assert the
+    plaintext (post-AES-GCM-decrypt) is NOT JSON — i.e., `serde_json::from_slice`
+    on the plaintext fails. Today: passes.
+  - Interop: `c13_ndncert_challenge_tlv.sh` blocked-by-interop until
+    ndncert-ca-server is in the testclient image.
+
+### C.14 — NDNCERT ErrorCode names diverge (MAJOR; numeric values OK)
+
+- **Reference:** NDNCERT 0.3 wiki canonical names.
+- **ndn-rs:** `crates/protocols/ndn-cert/src/protocol.rs:109-146`.
+- **Reverify (GREP-PROOF):** `grep -E 'BadInterest\b|BadApplicationParameters\b|InvalidSignature\b' …/protocol.rs` — present today. Spec names are `BadInterestFormat`, `BadParameterFormat`, `BadSignature`.
+- **Cross-reference correction:** numeric assignments DO match the
+  spec (1-9). Only the symbolic names diverge. Audit text was correct
+  on numbers but the rationale should mention this.
+
+### C.18 — Cert ValidityPeriod encoded as raw u64 ms, not ISO-8601 (RESOLVED 2026-05-01, was BLOCKER)
+
+- **Reference:** ndn-cxx `security/validity-period.cpp:64-65,102-108`
+  uses `time::toIsoString`, validates `ISO_DATETIME_SIZE = 15`.
+  ndnd uses `time.Format(TimeFmt)`.
+- **Resolution:** new `ndn_security::iso8601` module formats
+  unix-ns timestamps as 15-byte ASCII `YYYYMMDDTHHMMSS` and parses them
+  back. `encode_cert_data` writes ValidityPeriod inside SignatureInfo
+  (the spec-correct location, ndn-cxx
+  `security/certificate.cpp:92`) using these strings; the buggy
+  placement inside Content is gone. `Certificate::decode` walks
+  SignatureInfo for ValidityPeriod and parses ISO strings to u64 ns.
+- **Reverify (RUST-UNIT):** `cargo test -p ndn-security --test
+  cert_format c18_cert_validity_period_is_iso8601_inside_signature_info`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/c18_{before,after}.txt`.
+
+### D.01 / I.09 — HopLimit not decremented on forward (BLOCKER)
+
+- **Reference:** NFD `daemon/fw/forwarder.cpp:104-111`, ndnd
+  `fw/fw/thread.go:190-195` — both decrement on incoming pipeline (after
+  the zero-check).
+- **ndn-rs:** `crates/engine/ndn-engine/src/stages/decode.rs:118-121`
+  drops on zero only.
+- **Reverify:** existing `testbed/tests/audit/d01_hoplimit_decrement.sh`.
+
+### D.02 / I.11 — `/localhop` scope unenforced (MAJOR)
+
+- **Reference:** NFD `daemon/fw/scope-prefix.hpp:58`
+  (`LOCALHOP{"/localhop"}`); ndnd `fw/fw/thread.go:330-342`.
+- **ndn-rs:** zero hits for `localhop` in `crates/engine/ndn-engine/src/`.
+- **Reverify (GREP-PROOF + INTEROP-SCRIPT):**
+  - Grep: `grep -rn localhop /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
+    returns 0. After fix: returns ≥ 1.
+  - Interop: `d02_localhop_scope.sh` (skeleton in EXPECTED_FAILURES.md).
+    Pass criterion: a `/localhop/*` Interest received by ndn-fwd over a
+    UDP face is dropped, not forwarded onto a second face.
+
+### D.03 — `NextHopFaceId` LP header ignored (MAJOR)
+
+- **Reference:** NFD `daemon/fw/forwarder.cpp:205-220` — bypasses
+  strategy when `NextHopFaceId` is present.
+- **ndn-rs:** `crates/engine/ndn-engine/src/stages/decode.rs:178-179`
+  inserts the tag; nothing reads it.
+- **Reverify (GREP-PROOF):**
+  `grep -rn 'NextHopFaceId\b' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
+  must today list only `decode.rs`. After fix: must include a
+  read-site under `stages/strategy.rs` or `dispatcher/`.
+
+### D.04 — PIT key includes selectors + ForwardingHint (NUANCED, MAJOR)
+
+- **Reference:** NFD `daemon/table/pit-entry.cpp:67-78` `canMatch` —
+  factors CanBePrefix and MustBeFresh into entry distinction. The bug
+  in ndn-rs is hashing them into a single `PitToken` and probing 5+
+  selector combinations on Data match, not the factoring per se.
+- **ndn-rs:** `crates/foundation/ndn-store/src/pit.rs:97-119`,
+  `crates/engine/ndn-engine/src/stages/pit.rs:117-175`.
+- **Reverify (RUST-UNIT):**
+  - Send two Interests `(N=/foo, MustBeFresh=true)` and `(N=/foo, MustBeFresh=false)`.
+    Assert PIT contains 2 entries today; after fix, 1 entry with both
+    in-records (or per spec — 2 entries but joined on Data match).
+
+### D.06 — Outgoing Interest pipeline misses out-record nonce dedup (MINOR)
+
+- **Reference:** NFD `forwarder.cpp:265` `insertOrUpdateOutRecord` +
+  `BestRouteStrategy::afterReceiveInterest` (`best-route-strategy.cpp:73-78`)
+  uses `isNextHopEligible` and retx suppression.
+- **ndn-rs:** `crates/engine/ndn-strategy/src/best_route.rs:43-52` returns `nexthops.first()` unconditionally.
+- **Reverify (RUST-UNIT):** repeated Interest with same nonce; ndn-rs
+  forwards twice today. After fix: forwards once.
+
+### D.07 — PitToken not echoed on Data/Nack outgoing (MAJOR)
+
+- **Reference:** NFD `forwarder.cpp:234`
+  `data.setTag(interest.getTag<lp::PitToken>())`.
+- **ndn-rs:** `crates/engine/ndn-engine/src/dispatcher/outbound.rs:74-103` and Nack path 59-68 ignore `InRecord.lp_pit_token`.
+- **Reverify:** `testbed/tests/audit/d07_pit_token_echo.sh` (skeleton).
+
+### D.09 — `BestRouteStrategy` no Nack retry (MAJOR)
+
+- **Reference:** NFD `best-route-strategy.cpp:120-125` `afterReceiveNack`
+  → `processNack` → tries another upstream.
+- **ndn-rs:** `crates/engine/ndn-strategy/src/best_route.rs:54-66` —
+  only `after_receive_interest` and `after_receive_data`; no nack hook.
+- **Reverify (GREP-PROOF):**
+  `grep -nE 'fn after_receive_nack|fn on_nack' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-strategy/`
+  returns 0.
+
+### D.10 / E.06 — Strategy names lack Version component (MAJOR/MINOR)
+
+- **Reference:** NFD `best-route-strategy.cpp:56`
+  `Name("/localhost/nfd/strategy/best-route").appendVersion(5)`.
+- **ndn-rs:** `crates/engine/ndn-strategy/src/best_route.rs:16-23`
+  no version component.
+- **Reverify (RUST-UNIT):** assert
+  `BestRouteStrategy::strategy_name().last().is_version()` — today: false.
+
+### D.13 / I.08 — `ValidationStage` blanket `/localhost/` skip (MAJOR)
+
+- **Reference:** NFD uses an explicit `m_localhostValidator` config
+  (`daemon/mgmt/rib-manager.cpp:60,87,348-350`), not blanket accept.
+- **ndn-rs:** `crates/engine/ndn-engine/src/stages/validation.rs:150-160`.
+- **Reverify:** `d13_localhost_unvalidated.sh` (skeleton). Pass: forged
+  `/localhost/...` Data with zeroed signature is dropped.
+
+### E.01 / I.07 — Command Interests dispatched without signature verification (BLOCKER)
+
+- **Reference:** NFD `daemon/mgmt/command-authenticator.cpp:127,194,244`
+  invokes `Validator::validate(interest, ...)` per module; ndn-cxx
+  `mgmt/dispatcher.cpp:166-185` wires auth into every `addControlCommand`.
+- **ndn-rs:** `binaries/ndn-fwd/src/mgmt_ndn.rs:339-393` — no auth.
+- **Reverify:** existing `testbed/tests/audit/e01_mgmt_unauth.sh`.
+
+### E.03 — Extended mgmt modules unsigned (MAJOR)
+
+- **ndn-rs:** `binaries/ndn-fwd/src/mgmt_ndn.rs:441-473` handles
+  `routing/discovery/neighbors/service/measurements/config/security/log`
+  modules. NFD's `daemon/mgmt/` directory contains only the standard set.
+- **Reverify (GREP-PROOF):**
+  `ls /Users/pmle/Documents/Dev/NFD/daemon/mgmt/*manager*.cpp`
+  vs grep modules in `mgmt_ndn.rs`. Symmetric difference is the unsigned surface.
+
+### E.04 — Status datasets not segmented (BLOCKER)
+
+- **Reference:** ndn-cxx `mgmt/dispatcher.cpp:282-297`
+  `setFinalBlock(dataName[-1])`; rejects pre-versioned requests at lines 251-255.
+- **ndn-rs:** `binaries/ndn-fwd/src/mgmt_ndn.rs:2556-2561` — single Data.
+- **Reverify:** `e04_dataset_segmentation.sh` (skeleton). Pass: `nfdc status`
+  against ndn-fwd parses successfully when the dataset exceeds one MTU.
+
+### E.05 — Notification streams missing (MAJOR)
+
+- **Reference:** NFD `face-manager.cpp:70-71,499-503`
+  `registerNotificationStream("events")`; ndn-cxx
+  `mgmt/dispatcher.cpp:299-310` `addNotificationStream`.
+- **ndn-rs:** zero infrastructure (grep across `crates/`/`binaries/`).
+- **Reverify (GREP-PROOF):**
+  `grep -rnE 'NotificationStream|notifications/' /Users/pmle/Documents/Dev/ndn-rs/binaries/ /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
+  returns 0 today (excluding test fixtures).
+
+### F.01 / F.03 / F.06 — FaceUri scheme deviations (MAJOR)
+
+- **Reference:** ndn-cxx FaceUri registry distinguishes `udp4`/`udp6`,
+  `tcp4`/`tcp6`, `wsclient`/`wsserver`/`wss`.
+- **ndn-rs:** `crates/faces/ndn-faces/src/net/udp.rs:103-112`
+  hard-coded `udp4://`; TCP / WS similar.
+- **Reverify:** `f01_ipv6_faceuri.sh`, `f03_faceuri_schemes.sh` (skeletons).
+
+### G.02 — SVS state map keyed by stringified Name (MAJOR)
+
+- **Reference:** ndn-svs `common.hpp:41` `using NodeID = ndn::Name`;
+  `version-vector.hpp:83` `std::map<NodeID, SeqNo>` — keyed by Name
+  (component-wise canonical), not URI string.
+- **ndn-rs:** `crates/protocols/ndn-sync/src/svs.rs:24-37` uses `Name::to_string()`.
+- **Reverify (RUST-UNIT):** construct two NodeIDs that have identical
+  canonical wire bytes but different `Display` strings (e.g. typed
+  components). Insert each into the state map; today they're treated
+  as different peers (2 entries). After fix: 1 entry.
+
+### G.03 — PSync IBF custom hash (BLOCKER)
+
+- **Reference:** PSync C++ at `named-data/PSync` uses MurmurHash3 (per
+  deepwiki and the README; source not on disk for line cite).
+- **ndn-rs:** `crates/protocols/ndn-sync/src/psync.rs:7-90` uses
+  `splitmix64` finalizer + custom `cell_hash`.
+- **Reverify:** `g03_psync_interop.sh` (in EXPECTED_FAILURES.md).
+
+### G.04 — NLSR not implemented (MAJOR; NOT-WITNESSABLE)
+
+- **ndn-rs:** `crates/protocols/ndn-routing/src/lib.rs:27-30` exports
+  only `StaticProtocol` and `DvrProtocol`.
+- **ndnd note:** ndnd has `dv/` (distance-vector, NOT NLSR — explicit at
+  `ndnd/dv/SPEC.md:1-3`); ndn-rs would also need an NLSR client to peer
+  with the deployed `named-data/NLSR` C++ daemon.
+- **Reverify (GREP-PROOF):**
+  `grep -rn 'NLSR\|nlsr' /Users/pmle/Documents/Dev/ndn-rs/crates/protocols/ndn-routing/`
+  returns 0.
+
+### G.06 — SWIM-over-NDN, not NDN AutoConfig (MAJOR)
+
+- **Reference:** NDN AutoConfig is the DNS-SRV/PROBE protocol bundled
+  in ndn-tools. Not interoperable with SWIM/Serf-style gossip.
+- **ndn-rs:** `crates/engine/ndn-discovery/src/{hello,gossip}/`.
+- **Reverify (GREP-PROOF):** confirm `hello/` and `gossip/` directories exist;
+  no `ndn-autoconfig` equivalent.
+
+### G.09 — `PrefixAnnouncement` LP header decoded but unused (MAJOR)
+
+- **Reference:** NFD `daemon/fw/self-learning-strategy.cpp:122-245`
+  reads `data.getTag<lp::PrefixAnnouncementTag>()` and inserts a route.
+- **ndn-rs:** `crates/foundation/ndn-packet/src/lp/decode.rs:113,144`
+  decodes; only test reads it.
+- **Reverify (GREP-PROOF):**
+  `grep -rn 'prefix_announcement\b' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
+  returns 0 (or only test files).
+
+---
+
+## Section 3 — New findings discovered during cross-reference
+
+These were not in `spec-compliance-audit-2026-04-20.md`. They were
+identified by reading the reference implementations and noting absences /
+divergences in ndn-rs not previously catalogued.
+
+### N.01 — FragCount allocation DoS (BLOCKER security)
+
+- **Where:** `crates/foundation/ndn-packet/src/fragment.rs:100`
+  — `vec![None; count]` where `count` is attacker-controlled `frag_count: u64`.
+- **Reference:** NFD `daemon/face/lp-reassembler.hpp:52-56` enforces
+  `nMaxFragments = 400` *before* allocation; rejects packets with
+  larger FragCount.
+- **Impact:** a peer sending a single LpPacket with `FragCount = 2^60`
+  triggers an `usize::MAX` allocation → process crash / OOM. Triggerable
+  on any face that delivers fragments without trusted peer assumptions
+  (UDP multicast, Ethernet, TCP from external peers).
+- **Severity:** BLOCKER (DoS, no authentication required).
+- **Category:** SECURITY / WIRE.
+- **Reverify (RUST-UNIT):** craft an LpPacket with `FragCount` set to a
+  huge value (e.g. `u32::MAX as u64`) and a tiny payload; call
+  `ReassemblyBuffer::feed`. Today: panics or allocates GB. After fix:
+  returns Err with a clear "FragCount exceeds limit" error.
+- **Witness file:** new — `testbed/tests/audit/n01_fragcount_dos.sh`
+  (RUST-UNIT preferred since it's deterministic).
+
+### N.02 — LP reassembly key collision on multi-peer faces (MAJOR)
+
+- **Where:** `crates/foundation/ndn-packet/src/fragment.rs:72`
+  `pending: HashMap<u64, Pending>` keyed by Sequence only.
+- **Reference:** NFD `daemon/face/lp-reassembler.hpp:134-137` keys by
+  `(EndpointId, Sequence)` tuple.
+- **Impact:** on a UDP multicast or Ethernet face, two peers happening
+  to use the same first-fragment Sequence value will collide; the
+  second peer's first fragment overwrites the first's, breaking
+  reassembly for both.
+- **Severity:** MAJOR (correctness on multi-access links).
+- **Category:** WIRE.
+- **Reverify (RUST-UNIT):** simulate two peers feeding overlapping
+  Sequence values into one `ReassemblyBuffer`. Today: collision /
+  reassembly failure. After fix: per-peer separation.
+
+### N.03 — LP header sort-order and repeatability not enforced (MAJOR)
+
+- **Where:** `crates/foundation/ndn-packet/src/lp/decode.rs:54-122`.
+- **Reference:** ndn-cxx `lp/packet.cpp:128-135` enforces ascending
+  TLV-TYPE order across LP headers and rejects repeated non-repeatable
+  fields (e.g. duplicate `Nack`, `IncomingFaceId`).
+- **Impact:** ndn-rs silently last-write-wins on duplicate LP headers
+  and accepts any header order. Spec violation per NDNLPv2 §"Element
+  Order."
+- **Severity:** MAJOR (decoder strictness).
+- **Category:** WIRE.
+- **Reverify (RUST-UNIT):** craft an LpPacket with two `IncomingFaceId`
+  headers; today decodes without error. After fix: error.
+
+### N.04 — Critical-bit blind spot inside MetaInfo and SignatureInfo bodies (MAJOR)
+
+- **Where:** `crates/foundation/ndn-packet/src/meta_info.rs:40-68`,
+  `crates/foundation/ndn-packet/src/signature.rs:72-112`.
+- **Reference:** ndn-cxx enforces criticality at every body level
+  including `signature-info.cpp:158`.
+- **Note:** this is the same class of bug as A.03/A.04 but specifically
+  inside MetaInfo and SignatureInfo, which the original audit catalogued
+  under A.03 generically. Worth a dedicated entry because the fix
+  cannot just patch `Interest::decode` and `Data::decode` — every body-level
+  decoder needs the `is_critical` check.
+- **Severity:** MAJOR (rolled into A.03 in the audit; here as a sub-finding).
+- **Reverify (RUST-UNIT):** SignatureInfo with an unknown even-typed
+  TLV inside; today decodes; after fix: error.
+
+### N.05 — `Nack::decode` coerces missing NackReason to `Other(0)` (MINOR)
+
+- **Where:** `crates/foundation/ndn-packet/src/nack.rs:75,82-86`.
+- **Reference:** ndn-cxx `lp/nack-header.cpp:101` treats absent
+  NackReason as `NackReason::NONE`.
+- **Impact:** strategies switching on `NackReason::None` won't match
+  the `Other(0)` variant.
+- **Severity:** MINOR (semantic divergence).
+- **Reverify (RUST-UNIT):** decode a Nack header with no NackReason TLV; assert reason == `NackReason::None`.
+
+### N.06 — No Dead Nonce List (MAJOR)
+
+- **Where:** `crates/foundation/ndn-store/src/pit.rs:144` — nonce
+  history (`nonces_seen`) lives on the PIT entry only; gone when entry
+  is satisfied/erased.
+- **Reference:** NFD `daemon/fw/forwarder.cpp:341,374` consults a
+  separate `DeadNonceList` that survives PIT erasure.
+- **Impact:** a re-entered Interest with a recently-used nonce that
+  arrives after PIT erasure is not detected as a loop; HopLimit (D.01)
+  is the only backstop, and it isn't applied.
+- **Severity:** MAJOR (loop detection coverage).
+- **Reverify (GREP-PROOF):**
+  `grep -rni 'DeadNonce\|dead_nonce' /Users/pmle/Documents/Dev/ndn-rs/crates/`
+  returns 0 today.
+
+### N.07 — `/localhost` Data **ingress** scope check missing (MAJOR)
+
+- **Where:** ndn-rs has the `/localhost` egress check at
+  `dispatcher/outbound.rs:84-93` but no ingress check on Data.
+- **Reference:** NFD `daemon/fw/forwarder.cpp:303-309` drops Data
+  violating `/localhost` scope from a non-local face.
+- **Impact:** a non-local peer can inject `/localhost/...` Data into
+  the CS, masquerading as forwarder-internal management content.
+  Combined with D.13 (ValidationStage skips /localhost), this is a
+  significant trust-boundary failure.
+- **Severity:** MAJOR (security).
+- **Reverify (INTEROP-SCRIPT):** new — `n07_localhost_data_ingress.sh`.
+  Inject a `/localhost/forged` Data over a UDP face; ndn-rs must drop.
+
+### N.08 — Unsolicited Data has no policy hook (MINOR)
+
+- **Where:** `crates/engine/ndn-engine/src/stages/pit.rs:178` — PIT
+  miss returns `Action::Drop(DropReason::Other)` unconditionally.
+- **Reference:** NFD `forwarder.cpp:394-407` `onDataUnsolicited`
+  consults `m_unsolicitedDataPolicy` to optionally cache.
+- **Severity:** MINOR (operational; default-secure today).
+- **Reverify (GREP-PROOF):**
+  `grep -rn 'unsolicited' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
+  returns 0.
+
+### N.09 — Ad-hoc / multi-access link-type Nack handling missing (MINOR)
+
+- **Where:** Nack ingress in ndn-rs has no link-type concept.
+- **Reference:** NFD `forwarder.cpp:441-447` drops Nacks from
+  non-point-to-point faces.
+- **Severity:** MINOR (avoids a reflection class of issue NFD already mitigates).
+
+### N.10 — No CommandIdentifier replay protection (MAJOR; depends on E.01)
+
+- **Where:** ndn-rs's mgmt path has no `SignatureTime` window per signer.
+- **Reference:** ndn-cxx `ValidationPolicyCommandInterest` enforces a
+  sliding timestamp window.
+- **Impact:** even after E.01 is fixed, a captured signed command can
+  be replayed indefinitely. ndn-cxx's sliding window prevents this.
+- **Severity:** MAJOR (depends on E.01 to even apply).
+- **Reverify (RUST-UNIT after E.01):** sign command at T0; replay it
+  at T0+1h; today: accepted. After fix: rejected.
+
+### N.11 — ControlParameters location not bound to signature (MAJOR; depends on E.01)
+
+- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:367-374` accepts ControlParameters
+  from either Name or ApplicationParameters with no PSDC binding check.
+- **Impact:** a signed command's parameter integrity is not bound to
+  the signature once signing is added; an adversary can swap parameters
+  between Name and AppParams without invalidating the signature
+  (assuming the digest component is also missing or incorrect, which
+  follows from A.02).
+- **Severity:** MAJOR (depends on E.01 + A.02).
+- **Reverify (RUST-UNIT, post-fix-E.01):** craft a command with
+  parameters in AppParameters but no matching PSDC; today: dispatched.
+  After fix: rejected.
+
+### N.12 — All mgmt responses use DigestSha256 only (MAJOR)
+
+- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:2549,2557` calls
+  `encode_data_unsigned` (which is DigestSha256-signed despite the name).
+- **Reference:** NFD signs control responses with the daemon's NFD key.
+  ndn-cxx `nfd::Controller` configured for NFD's trust schema rejects
+  DigestSha256 control responses.
+- **Severity:** MAJOR (depends on C.07/C.08 for ndn-rs to even produce
+  a usable signing identity).
+- **Reverify (INTEROP-SCRIPT, post-cert-fix):** `nfdc status` against
+  ndn-fwd configured with ndn-cxx-style trust schema; today: rejected.
+
+### N.13 — Custom non-TLV cert serialization for transport / requests (RESOLVED 2026-05-01, was MAJOR)
+
+- **Reference:** NDNCERT 0.3 expects a real NDN Data packet (the
+  requester's self-signed cert) for the request, and a real cert Data
+  for the issued cert.
+- **Resolution:** `serialize_cert` (in `crates/protocols/ndn-cert/src/ca.rs`)
+  now reconstitutes a Data TLV from `Certificate.signed_region` and
+  `Certificate.sig_value`; `deserialize_cert` parses bytes via
+  `ndn_packet::Data::decode` followed by `Certificate::decode`.
+  `SecurityManager::issue_self_signed` and `certify` now populate
+  `signed_region`/`sig_value` on the returned `Certificate` so it can
+  round-trip through the wire transport.
+  *Note:* the parallel `encode_cert_request_bytes` /
+  `decode_cert_request_bytes` path in `client.rs`/`ca.rs` (NDNCERT NEW
+  request body) still uses the legacy custom blob; that's tracked
+  separately and rolls together with the broader NDNCERT
+  parameter-format work in C.13.
+- **Reverify (RUST-UNIT):** `cargo test -p ndn-cert --test
+  n13_serialize_data n13_serialize_cert_returns_parseable_data_tlv`.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/n13_{before,after}.txt`.
+
+### N.14 — `add_trust_anchor` skips validity-period check (MINOR)
+
+- **Where:** `crates/engine/ndn-security/src/validator/mod.rs:77`
+  inserts; `chain.rs:81` only checks during chain walk.
+- **Impact:** an expired anchor stays trusted until a chain walk
+  exercises the path.
+- **Severity:** MINOR (defense-in-depth).
+- **Reverify (RUST-UNIT):** insert an anchor whose `not_after` is in
+  the past; today: succeeds without error. After fix: rejects on insert.
+
+---
+
+## Section 4 — Re-ranked priority (cross-reference adjusted)
+
+The audit's executive summary listed 12 BLOCKERs. Cross-reference
+adjusts the ranking as follows. The **top 12** by combined wire-impact
++ security-impact + dependency-graph order:
+
+1. **A.01** — `BLAKE3_DIGEST` 0x03 critical-range squat (RESOLVED 2026-05-01)
+2. **B.01 / B.09 / I.03** — TxSequence vs Sequence (RESOLVED 2026-05-01)
+3. **C.07 + C.08 + C.18 + N.13** — Certificate Format v2 cluster
+   (RESOLVED 2026-05-01)
+4. **C.13** — NDNCERT JSON CHALLENGE parameters (BLOCKER, wire)
+5. **C.01 / C.05 / I.04** — Validator hardwired Ed25519 (BLOCKER, crypto)
+6. **G.03** — PSync IBF hash family (BLOCKER, wire)
+7. **E.04** — Status datasets not segmented (BLOCKER, wire/mgmt)
+8. **E.01 / I.07** — Command Interests dispatched without validation
+   (BLOCKER, security; needs C.05 + C.11 first)
+9. **D.01 / I.09** — HopLimit not decremented (BLOCKER, semantics)
+10. **N.01** — FragCount allocation DoS (BLOCKER, security; new)
+11. **D.02 / I.11** — `/localhop` scope unenforced (MAJOR, semantics)
+12. **D.13 / I.08 + N.07** — `/localhost` validation skip + Data ingress
+    scope (MAJOR, security)
+
+Tier-2 (15 MAJOR): A.02/A.21, A.03/A.04, A.10, C.02, C.03, C.06, C.11,
+C.14, D.03, D.04, D.07, D.09, D.10, E.03, E.05, F.01/F.03/F.06, G.02,
+G.04, G.06, G.09, N.02, N.03, N.04, N.06, N.10, N.11, N.12.
+
+Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
+N.14, plus all original audit MINORs.
+
+---
+
+## Section 5 — Refutations to land in the audit doc
+
+When the audit is next revised, the following entries should be marked
+withdrawn (not deleted — keep the record, with a `**RETRACTED 2026-05-01:**`
+note):
+
+- A.17 — codes 6/7 are now registered (per redmine TLV registry).
+- C.04 — same as A.17.
+- B.03 — bare Interest/Data inside LpPacket is ndn-cxx-compatible.
+- B.04 — 1-32 byte PitToken bound matches ndn-cxx exactly.
+
+Additionally, A.06 / A.07 / A.08 are already DOCS-tier in the audit; no
+action change, but the wiki rewrite should remove the offending wiki
+claims (see audit I.13).
+
+---
+
+## Section 6 — Deferred (cannot reverify in this session)
+
+The following findings cannot be witnessed without infrastructure that
+the testbed harness does not yet provide:
+
+- **C.13 interop** — needs ndncert-ca-server in the testclient image.
+- **E.05 notifications** — feature-absence; witness must show that
+  `nfdc events` against ndn-fwd produces an "unknown route" rather
+  than a stream. Requires ndn-cxx `nfdc` binary in the test image.
+- **G.03 PSync interop** — needs PSync C++ peer in a container.
+- **G.04 NLSR** — feature-absence; tracked as roadmap, not test.
+
+For these, the reverification recipe in this document is the spec
+citation + reference-implementation pointer; running the witness
+requires container additions logged in `testbed/EXPECTED_FAILURES.md`
+under `BLOCKED-BY-INTEROP`.
+
+---
+
+## Section 7 — How to act on this document in a future session
+
+1. **Treat each entry's "Reverify" line as an executable task.** The
+   recipe is binary: it produces exit 0, exit 1, or exit 2.
+2. **For each BLOCKER and MAJOR entry without an existing witness file**,
+   add one under `testbed/tests/audit/` named per the convention, and
+   add the row to `testbed/EXPECTED_FAILURES.md` with status
+   `EXPECTED-FAIL` until the fix lands.
+3. **Run the witness BEFORE the fix.** Capture the exit-1 transcript.
+4. **Fix the finding.**
+5. **Run the witness AFTER the fix.** Capture the exit-0 transcript.
+6. **Attach both transcripts to the PR.** This is the project's "no
+   compliance claim without evidence" rule (per
+   `testbed/tests/audit/README.md`).
+7. **Update the audit doc** (`spec-compliance-audit-2026-04-20.md`)
+   only after the witness flips: change `Severity:` to
+   `RESOLVED <yyyy-mm-dd>` and link the PR.
+
+The reason this rule exists: in 2026-04-20 the original audit was
+based on documentation reading alone. A.09 in particular went from
+"suspected" to "confirmed" only after `extractSignedRanges` was read
+out of the on-disk ndn-cxx tree. The cross-reference pass formalised
+that lesson — every claim now has a counter-citation. The witness
+harness is the next layer: every claim must also be reproducible at
+the wire level.
