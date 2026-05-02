@@ -503,13 +503,19 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 - **Reverify (RUST-UNIT):** assert
   `BestRouteStrategy::strategy_name().last().is_version()` — today: false.
 
-### D.13 / I.08 — `ValidationStage` blanket `/localhost/` skip (MAJOR)
+### D.13 / I.08 — `ValidationStage` blanket `/localhost/` skip (RESOLVED 2026-05-01)
 
 - **Reference:** NFD uses an explicit `m_localhostValidator` config
   (`daemon/mgmt/rib-manager.cpp:60,87,348-350`), not blanket accept.
-- **ndn-rs:** `crates/engine/ndn-engine/src/stages/validation.rs:150-160`.
-- **Reverify:** `d13_localhost_unvalidated.sh` (skeleton). Pass: forged
-  `/localhost/...` Data with zeroed signature is dropped.
+- **Resolution:** the blanket /localhost skip was removed from
+  `crates/engine/ndn-engine/src/stages/validation.rs`. /localhost
+  Data now goes through the same `validate_chain` path as any
+  other Data; mgmt responses (DigestSha256-signed) verify via the
+  dispatch added in C.01.
+- **Reverify (GREP-PROOF):** witness
+  `testbed/tests/audit/d13_localhost_unvalidated.sh` greps for the
+  removed `skipping /localhost` trace line. Live forgery interop
+  is still BLOCKED-BY-INTEROP.
 
 ### E.01 / I.07 — Command Interests dispatched without signature verification (RESOLVED 2026-05-01 architecture; default-on flip + trust anchor wiring deferred)
 
@@ -755,9 +761,17 @@ divergences in ndn-rs not previously catalogued.
   `grep -rni 'DeadNonce\|dead_nonce' /Users/pmle/Documents/Dev/ndn-rs/crates/`
   returns 0 today.
 
-### N.07 — `/localhost` Data **ingress** scope check missing (MAJOR)
+### N.07 — `/localhost` Data **ingress** scope check missing (RESOLVED 2026-05-01)
 
-- **Where:** ndn-rs has the `/localhost` egress check at
+- **Note:** the audit claim turned out to be stale by the time of
+  this review. The decode stage's `check_scope` already covers Data
+  on the ingress path because it keys on `ctx.name`, not packet
+  kind. RUST-UNIT
+  `stages::decode::d02_tests::n07_is_localhost_name_recognises_prefix`
+  in `ndn-engine` confirms the helper. Combined with D.13's removal
+  of the validation-stage blanket trust, the trust-boundary failure
+  the audit described is closed.
+- **Original where:** ndn-rs has the `/localhost` egress check at
   `dispatcher/outbound.rs:84-93` but no ingress check on Data.
 - **Reference:** NFD `daemon/fw/forwarder.cpp:303-309` drops Data
   violating `/localhost` scope from a non-local face.
@@ -878,7 +892,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 10. **N.01** — FragCount allocation DoS (RESOLVED 2026-05-01)
 11. **D.02 / I.11** — `/localhop` scope unenforced (RESOLVED 2026-05-01 RUST-UNIT + GREP-PROOF)
 12. **D.13 / I.08 + N.07** — `/localhost` validation skip + Data ingress
-    scope (MAJOR, security)
+    scope (RESOLVED 2026-05-01)
 
 Tier-2 (15 MAJOR): A.02/A.21, A.03/A.04, A.10, C.02, C.03, C.06, C.11,
 C.14, D.03, D.04, D.07, D.09, D.10, E.03, E.05, F.01/F.03/F.06, G.02,

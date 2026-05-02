@@ -1921,6 +1921,15 @@ touched only for the enrollment client in Phase H.
 
 ### D.13 — `ValidationStage` treats every name starting with `/localhost` as "management — no validation needed"
 
+- **Severity:** RESOLVED 2026-05-01.
+- **Resolution:** the blanket /localhost skip was removed from
+  `crates/engine/ndn-engine/src/stages/validation.rs`. /localhost
+  Data goes through the same chain walk as any other Data; mgmt
+  responses validate via the C.01 SignatureType dispatch
+  (DigestSha256 wired). Witness:
+  `testbed/tests/audit/d13_localhost_unvalidated.sh` (GREP-PROOF).
+- **Original entry:**
+
 - **Where:** `crates/engine/ndn-engine/src/stages/validation.rs:
   150-160` skips validation if the first name component is
   literally `localhost`.
