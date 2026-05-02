@@ -887,16 +887,22 @@ divergences in ndn-rs not previously catalogued.
   non-point-to-point faces.
 - **Severity:** MINOR (avoids a reflection class of issue NFD already mitigates).
 
-### N.10 — No CommandIdentifier replay protection (MAJOR; depends on E.01)
+### N.10 — No CommandIdentifier replay protection (RESOLVED 2026-05-02 architecture, was MAJOR; cache off-by-default)
 
-- **Where:** ndn-rs's mgmt path has no `SignatureTime` window per signer.
+- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs`.
 - **Reference:** ndn-cxx `ValidationPolicyCommandInterest` enforces a
-  sliding timestamp window.
-- **Impact:** even after E.01 is fixed, a captured signed command can
-  be replayed indefinitely. ndn-cxx's sliding window prevents this.
-- **Severity:** MAJOR (depends on E.01 to even apply).
-- **Reverify (RUST-UNIT after E.01):** sign command at T0; replay it
-  at T0+1h; today: accepted. After fix: rejected.
+  sliding timestamp window per signer.
+- **Resolution:** new `check_sig_time` pure helper + `CommandReplayCache`
+  (`Arc<Mutex<HashMap<Name, u64>>>`) wired into `authorize_command`.
+  When the operator passes a cache, the gate enforces a ±120s window
+  around the local clock AND a strictly-greater rule per signer's
+  KeyLocator. `MgmtHandles.command_replay_cache` defaults to `None`
+  (back-compat); operators flip it on by populating the field.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/n10_command_replay.sh` runs `n10_*` filter
+  against `ndn-fwd::mgmt_ndn::tests` (5 pure-helper cases + 1
+  end-to-end). Before/after transcripts at
+  `testbed/tests/audit/transcripts/n10_command_replay_{before,after}.txt`.
 
 ### N.11 — ControlParameters location not bound to signature (MAJOR; depends on E.01)
 
@@ -995,7 +1001,9 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~G.06~~ (recipe-only BLOCKED-BY-INTEROP, 2026-05-02),
 ~~G.09~~ (RESOLVED 2026-05-02 architecture),
 ~~N.02~~ (RESOLVED 2026-05-02 data-structure; multi-access wire-up
-follow-up), ~~N.03~~ (RESOLVED 2026-05-02), N.06, N.10, N.11, N.12.
+follow-up), ~~N.03~~ (RESOLVED 2026-05-02), N.06,
+~~N.10~~ (RESOLVED 2026-05-02 architecture; cache off-by-default),
+N.11, N.12.
 
 Tier-3 (MINOR/refinement): D.06, D.10 (E.06 alias), N.05, N.08, N.09,
 N.14, plus all original audit MINORs.
