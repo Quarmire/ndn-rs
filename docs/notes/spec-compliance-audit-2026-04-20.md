@@ -77,16 +77,30 @@
 
 ### A.01 — BLAKE3_DIGEST (type 0x03) is a forged critical-type name-component extension
 
-- **Where:**
-  `crates/foundation/ndn-packet/src/lib.rs:45-51` (constant declaration),
-  `crates/foundation/ndn-packet/src/name.rs:60-74, 269-285` (typed
-  constructor, `Name::zone_root_from_hash`, `Name::is_zone_root`,
-  `NameComponent::blake3_digest`), `src/name.rs:445-450` (`Display` alt
-  form `blake3digest=<hex>`).
-- **Claim in code:** TLV-TYPE `0x03` is used for a 32-byte BLAKE3-digest
-  name component ("Named Data Architecture zone-root"). The comment in
-  `lib.rs:45-51` admits the assignment is not in the NDN registry and
-  says a formal request "will be filed."
+- **Severity:** RESOLVED 2026-05-01 (was BLOCKER).
+- **Resolution:** the entire BLAKE3_DIGEST 0x03 surface was removed
+  from ndn-rs. Specifically:
+  - `tlv_type::BLAKE3_DIGEST` constant deleted
+    (`crates/foundation/ndn-packet/src/lib.rs`).
+  - `NameComponent::blake3_digest` and `as_blake3_digest` deleted
+    (`crates/foundation/ndn-packet/src/name.rs`).
+  - `Name::append_blake3_digest`, `Name::zone_root_from_hash`,
+    `Name::is_zone_root` deleted (same file).
+  - `BLAKE3_DIGEST` arm in `Display for Name` (the `blake3digest=` URI
+    alt-form) deleted.
+  - `crates/engine/ndn-security/src/zone.rs` (the `ZoneKey` module)
+    deleted; `pub mod zone` and `pub use zone::*` re-exports removed.
+  - `build_zone_did_document` and `build_zone_succession_document`
+    deleted from `crates/engine/ndn-security/src/did/convert.rs`.
+  - The `is_zone_root()`-dispatched zone branch removed from
+    `crates/engine/ndn-security/src/did/resolver/ndn.rs`. The
+    CA-anchored branch (cert at `<name>/KEY`) is retained.
+- **Witness:** `testbed/tests/audit/a01_blake3_name_component.sh`
+  (now a GREP-PROOF — exits 0 today; trips back to FAIL the moment
+  any of the listed surface re-appears). Before/after transcripts at
+  `testbed/tests/audit/transcripts/a01_{before,after}.txt`.
+- **Original claim in code:** TLV-TYPE `0x03` was used for a 32-byte
+  BLAKE3-digest name component ("Named Data Architecture zone-root").
 - **Spec says:** `docs.named-data.net/NDN-packet-spec/current/types.html`
   lists assignments for types 1–2 (ImplicitSha256DigestComponent,
   ParametersSha256DigestComponent) then jumps to 7 (Name) and 8
@@ -94,14 +108,9 @@
   component. Because `3 ≤ 31`, it is grandfathered-critical
   (`tlv.html` §"TLV-TYPE"). A conforming decoder receiving an unknown
   critical TLV **MUST** abort decoding.
-- **Impact:** any `Name` that contains a `BLAKE3_DIGEST` component is
-  wire-incompatible. NFD / ndn-cxx / NDNts / ndnd / python-ndn will reject
-  the enclosing Interest or Data on decode. Every feature built on top
-  (the `ZoneKey` zone-root scheme in `ndn-security`; `did:ndn:v1:…` DID
-  bridging in `ndn-did`; `Name::zone_root_from_hash` / `is_zone_root`
-  helpers; `blake3digest=` URI alt-form) is therefore unreachable from
-  any other NDN implementation.
-- **Severity:** BLOCKER.
+- **Impact (pre-fix):** any `Name` that contained a `BLAKE3_DIGEST`
+  component was wire-incompatible. NFD / ndn-cxx / NDNts / ndnd /
+  python-ndn would reject the enclosing Interest or Data on decode.
 - **Category:** WIRE / INTEROP / NAMING.
 - **Cross-ref:** related to but distinct from #12 (which concerns a
   BLAKE3 **SignatureType** code; that is a separate registry from name
@@ -545,11 +554,10 @@
 
 ### A.19 — URI round-trip breaks for several typed components
 
-- **Where:** `crates/foundation/ndn-packet/src/name.rs:437-489`
-  (`Display` emits `blake3digest=`, `sha256digest=`, `params-sha256=`,
-  `keyword=` alternates for the corresponding component types);
-  `src/name.rs:288-368` (`FromStr`) only knows `seg=`, `v=`, `t=`,
-  `seq=`, `off=` and treats anything else as generic.
+- **Where:** `crates/foundation/ndn-packet/src/name.rs` `Display`
+  emits `sha256digest=`, `params-sha256=`, `keyword=` alternates for
+  the corresponding component types; `FromStr` only knows `seg=`,
+  `v=`, `t=`, `seq=`, `off=` and treats anything else as generic.
 - **Claim in code:** supports the well-known typed-component URI
   short forms for segment, version, timestamp, sequence, byte offset.
 - **Spec says:** `name.html` defines canonical `<type-number>=<value>`
@@ -561,7 +569,7 @@
   parse it.
 - **Impact:** a `Name` displayed by ndn-rs containing
   `ImplicitSha256DigestComponent`, `ParametersSha256DigestComponent`,
-  `Keyword`, or (invented) `BLAKE3_DIGEST` components round-trips to
+  or `Keyword` components round-trips to
   the wrong thing on parse — those URI tokens become generic
   components whose value is the raw `blake3digest=…` / `sha256digest=…`
   / `keyword=…` / `params-sha256=…` ASCII string.
@@ -611,7 +619,7 @@
 
 **BLOCKER-tier (must fix before wire compatibility claims):**
 
-- A.01 `BLAKE3_DIGEST` name-component type 0x03
+- A.01 `BLAKE3_DIGEST` name-component type 0x03 — **RESOLVED 2026-05-01**
 - A.09 Signed Interest signs placeholder, emits real digest
   (pending spec confirmation in Phase C)
 
@@ -692,7 +700,23 @@ Now the findings.
 
 ### B.01 — `LpReliability` emits `Sequence` (0x51) where the spec requires `TxSequence` (0x0348)
 
-- **Where:**
+- **Severity:** RESOLVED 2026-05-01 (was BLOCKER).
+- **Resolution:** three coupled fixes:
+  1. `encode_lp_reliable` (`crates/foundation/ndn-packet/src/lp/encode.rs`)
+     now writes `LP_TX_SEQUENCE` (0x0348). Signature changed —
+     `frag_info: Option<(u64, u64, u64)>` carries
+     `(sequence, frag_index, frag_count)` so the network-packet
+     `Sequence` (0x51) is emitted orthogonally to the per-LP `TxSequence`.
+  2. `extract_acks` (`crates/foundation/ndn-packet/src/lp/fragment.rs`)
+     now reads `0x0348` for the peer's TxSequence (was 0x51).
+  3. `LpReliability` (`crates/faces/ndn-faces/src/net/reliability.rs`)
+     split `next_seq` into `next_seq` (network-packet) and `next_tx_seq`
+     (per-LP); `unacked` keys on TxSequence (since Acks reference it).
+- **Witness:** `testbed/tests/audit/b01_reliability_txsequence.sh`
+  (RUST-UNIT, runs `b01_b09_reliable_wire_uses_tx_sequence` +
+  `b01_b09_fragmented_reliable_carries_both_sequences`). Before/after
+  transcripts at `testbed/tests/audit/transcripts/b01_{before,after}.txt`.
+- **Original where:**
   - Encoder: `crates/foundation/ndn-packet/src/lp/encode.rs:32-55`
     (`encode_lp_reliable`) writes `LP_SEQUENCE` (0x51) as the
     reliability sequence.
@@ -883,7 +907,13 @@ Now the findings.
 
 ### B.09 — `fragment_packet` does not attach a `TxSequence` — reliability on fragmented packets is incoherent
 
-- **Where:** `crates/foundation/ndn-packet/src/fragment.rs:33-61`
+- **Severity:** RESOLVED 2026-05-01 (was BLOCKER).
+- **Resolution:** rolled into the B.01 fix. `encode_lp_reliable` now
+  emits `Sequence` (0x51) shared by fragments and `TxSequence` (0x0348)
+  per LP transmission; `LpReliability::on_send` advances `next_seq`
+  once per network packet and `next_tx_seq` once per fragment.
+- **Witness:** rolled into B.01's `b01_b09_fragmented_reliable_carries_both_sequences`.
+- **Original where:** `crates/foundation/ndn-packet/src/fragment.rs:33-61`
   (`fragment_packet`) writes only `Sequence`, `FragIndex`,
   `FragCount`, `Fragment`. `LpReliability::on_send` in
   `faces/.../net/reliability.rs:210-272` writes *its own*
@@ -965,9 +995,9 @@ Now the findings.
 **BLOCKER-tier:**
 
 - B.01 `Sequence` vs `TxSequence` confusion in
-  reliability emit / ack extraction
+  reliability emit / ack extraction — **RESOLVED 2026-05-01**
 - B.09 Fragmentation + reliability composition broken
-  (consequence of B.01)
+  (consequence of B.01) — **RESOLVED 2026-05-01**
 
 **MINOR-tier:**
 
@@ -1141,7 +1171,15 @@ Now the findings.
 
 ### C.07 — Certificate naming deviates from Certificate Format v2
 
-- **Where:** `crates/engine/ndn-security/src/keychain.rs:68`
+- **Severity:** RESOLVED 2026-05-01 (was MAJOR).
+- **Resolution:** `KeyChain::ephemeral` now constructs cert names as
+  `/<identity>/KEY/<keyid>/<issuer>/<version>` with at least 4 trailing
+  components per ndn-cxx `Certificate::isValidName`. `<keyid>` is a
+  fresh 16-char hex; `<version>` is a `VersionNameComponent`
+  (TLV-TYPE 0x36). Witness:
+  `testbed/tests/audit/c07_cert_naming.sh` (RUST-UNIT). Before/after
+  transcripts at `testbed/tests/audit/transcripts/c07_{before,after}.txt`.
+- **Original where:** `crates/engine/ndn-security/src/keychain.rs:68`
   — `key_name = name.clone().append("KEY").append("v=0")`.
 - **Claim in code:** builds an NDN certificate key name.
 - **Spec says:** Certificate Format v2 (`docs.named-data.net/
@@ -1164,7 +1202,15 @@ Now the findings.
 
 ### C.08 — Certificate Content layout is not DER-wrapped `SubjectPublicKeyInfo`
 
-- **Where:**
+- **Severity:** RESOLVED 2026-05-01 (was MAJOR).
+- **Resolution:** the cert encoder writes the Content body as raw DER
+  SubjectPublicKeyInfo bytes per RFC 8410. For Ed25519 keys this is
+  the 44-byte envelope produced by the new
+  `ndn_security::spki::wrap_ed25519` helper. The buggy
+  `signed.write_tlv(0x00, raw_key)` is gone. `Certificate::decode`
+  reverses the wrap via `spki::unwrap_ed25519`. Witness:
+  `testbed/tests/audit/c08_cert_content.sh` (RUST-UNIT).
+- **Original where:**
   `crates/engine/ndn-security/src/keychain.rs:72-73`
   (`pubkey = signer.public_key().unwrap_or_default()` —
   `Ed25519Signer::public_key()` at `signer.rs:72-74` returns
@@ -1403,7 +1449,16 @@ Now the findings.
 
 ### C.18 — Certificate ValidityPeriod TLV type is correct, but NotBefore/NotAfter encoding is undefined in this crate
 
-- **Where:** `crates/foundation/ndn-packet/src/lib.rs:95-97`
+- **Severity:** RESOLVED 2026-05-01 (was MAJOR).
+- **Resolution:** new `ndn_security::iso8601` module formats unix-ns
+  timestamps as 15-byte ASCII `YYYYMMDDTHHMMSS` strings and parses them
+  back. `encode_cert_data` writes ValidityPeriod inside SignatureInfo
+  (the spec-correct location, ndn-cxx
+  `security/certificate.cpp:92`); the buggy placement inside Content
+  is gone. `Certificate::decode` walks SignatureInfo for ValidityPeriod
+  and parses the ISO strings to u64 ns. Witness:
+  `testbed/tests/audit/c18_validity_period_iso8601.sh` (RUST-UNIT).
+- **Original where:** `crates/foundation/ndn-packet/src/lib.rs:95-97`
   declares `VALIDITY_PERIOD = 0xFD`, `NOT_BEFORE = 0xFE`,
   `NOT_AFTER = 0xFF`. Certificate encoding in `ndn-cert::tlv`
   does not appear in the inspected snippet (file not fully
@@ -2980,9 +3035,10 @@ change.
 ### I.12 — Misunderstanding: "NDN-RT architecture novelty frees us from the spec"
 
 - **Symptoms across findings:**
-  - `BLAKE3_DIGEST = 0x03` name component (A.01) —
-    self-certifying naming invented on top of NDN with a
-    critical-range TLV-TYPE that will be rejected.
+  - `BLAKE3_DIGEST = 0x03` name component (A.01, RESOLVED 2026-05-01) —
+    self-certifying naming had been invented on top of NDN with a
+    critical-range TLV-TYPE that conforming peers reject. The surface
+    was removed; the zone-rooting concept is preserved out-of-tree.
   - `Blake3` / `Blake3Keyed` SignatureType codes 6/7 in the
     spec-reserved range (A.17).
   - Proprietary transports `shm://`, `serial://`, `ble://`
@@ -3082,8 +3138,9 @@ The twelve highest-severity items are:
 
 1. **A.01** — `BLAKE3_DIGEST` uses TLV-TYPE 0x03 for a name
    component in the grandfathered-critical range. All names
-   carrying it are rejected by any conforming peer. Takes the
-   `ZoneKey` / DID features with it.
+   carrying it are rejected by any conforming peer. Took the
+   `ZoneKey` / zone-bound DID features with it.
+   **RESOLVED 2026-05-01** — surface deleted from ndn-rs.
 2. **A.09 / I.05** — Signed Interest signing likely signs
    placeholder bytes, then patches the real
    `ParametersSha256DigestComponent` in post-sign. Every
@@ -3213,9 +3270,9 @@ Not a commitment — sequenced by severity and dependency:
    name.html#parameters-digest-component` and then fix
    `InterestBuilder::sign_sync`. All other signed-Interest
    work depends on this.
-2. **Remove A.01** — stop emitting `BLAKE3_DIGEST` as
-   TLV-TYPE 0x03. Either use the `OtherTypeComponent` range
-   (>32, even) or abandon the zone-rooting naming scheme.
+2. **A.01 — DONE 2026-05-01.** The `BLAKE3_DIGEST` 0x03 name-component
+   surface was removed entirely. The `ZoneKey` / zone-bound DID
+   builders went with it; the CA-anchored DID resolver stays.
 3. **Rewire `Validator` to dispatch on `SignatureType`
    (C.05).** Add at minimum DigestSha256 (C.03) and
    HmacSha256 (C.02) verifiers; flag RSA/ECDSA as deferred
