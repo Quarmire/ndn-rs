@@ -425,17 +425,24 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   BLOCKED-BY-INTEROP until the testbed wires up a
   tcpdump-capable peer container.
 
-### D.02 / I.11 — `/localhop` scope unenforced (MAJOR)
+### D.02 / I.11 — `/localhop` scope unenforced (RESOLVED 2026-05-01 RUST-UNIT + GREP-PROOF; live interop still BLOCKED-BY-INTEROP)
 
-- **Reference:** NFD `daemon/fw/scope-prefix.hpp:58`
-  (`LOCALHOP{"/localhop"}`); ndnd `fw/fw/thread.go:330-342`.
-- **ndn-rs:** zero hits for `localhop` in `crates/engine/ndn-engine/src/`.
-- **Reverify (GREP-PROOF + INTEROP-SCRIPT):**
-  - Grep: `grep -rn localhop /Users/pmle/Documents/Dev/ndn-rs/crates/engine/`
-    returns 0. After fix: returns ≥ 1.
-  - Interop: `d02_localhop_scope.sh` (skeleton in EXPECTED_FAILURES.md).
-    Pass criterion: a `/localhop/*` Interest received by ndn-fwd over a
-    UDP face is dropped, not forwarded onto a second face.
+- **Reference:** NFD `daemon/fw/scope-prefix.hpp:46-58`
+  (`LOCALHOP{"/localhop"}`); `daemon/fw/algorithm.cpp:45-49`
+  `wouldViolateScope` — "/localhop Interests can be forwarded to
+  a non-local face only if it comes from a local face."
+- **Resolution:** new `is_localhop_name` helper in
+  `crates/engine/ndn-engine/src/stages/decode.rs`; `check_scope`
+  drops `/localhop` Interests received on a non-local face. ndn-rs
+  takes the conservative drop-at-ingress shape; NFD's exact
+  semantics permit /localhop from a non-local face when a local
+  consumer exists. Refining to that finer-grained rule is a
+  follow-up — first pass closes the audit's "scope unenforced"
+  blocker.
+- **Reverify (GREP-PROOF + RUST-UNIT):** witness
+  `testbed/tests/audit/d02_localhop_scope.sh` runs both checks.
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/d02_localhop_scope_{before,after}.txt`.
 
 ### D.03 — `NextHopFaceId` LP header ignored (MAJOR)
 
@@ -869,7 +876,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
    (architecture RESOLVED 2026-05-01; default-on flip + trust anchor wiring deferred). C.11 also RESOLVED.
 9. **D.01 / I.09** — HopLimit not decremented (RESOLVED 2026-05-01)
 10. **N.01** — FragCount allocation DoS (RESOLVED 2026-05-01)
-11. **D.02 / I.11** — `/localhop` scope unenforced (MAJOR, semantics)
+11. **D.02 / I.11** — `/localhop` scope unenforced (RESOLVED 2026-05-01 RUST-UNIT + GREP-PROOF)
 12. **D.13 / I.08 + N.07** — `/localhost` validation skip + Data ingress
     scope (MAJOR, security)
 

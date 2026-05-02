@@ -1650,6 +1650,16 @@ touched only for the enrollment client in Phase H.
 
 ### D.02 — `/localhop` scope is not enforced anywhere
 
+- **Severity:** RESOLVED 2026-05-01 (RUST-UNIT + GREP-PROOF); live
+  interop still BLOCKED-BY-INTEROP.
+- **Resolution:** new `is_localhop_name` helper + extension to
+  `check_scope` in `crates/engine/ndn-engine/src/stages/decode.rs`.
+  Drops `/localhop` Interests received on a non-local face. ndn-rs
+  is conservatively wider than NFD's outbound-only check; refining
+  to "permit if local consumer exists" is a follow-up.
+- **Witness:** `testbed/tests/audit/d02_localhop_scope.sh`.
+- **Original entry:**
+
 - **Where:** grep across `crates/engine/` for `localhop` returns
   zero hits. Both `stages/decode.rs::check_scope` and
   `dispatcher/outbound.rs` only guard `/localhost`.
