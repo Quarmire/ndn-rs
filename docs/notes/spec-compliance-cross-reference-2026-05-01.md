@@ -832,20 +832,25 @@ divergences in ndn-rs not previously catalogued.
 - **Severity:** MINOR (semantic divergence).
 - **Reverify (RUST-UNIT):** decode a Nack header with no NackReason TLV; assert reason == `NackReason::None`.
 
-### N.06 — No Dead Nonce List (MAJOR)
+### N.06 — No Dead Nonce List (RESOLVED 2026-05-02 data-structure, was MAJOR; engine wire-up follow-up)
 
-- **Where:** `crates/foundation/ndn-store/src/pit.rs:144` — nonce
-  history (`nonces_seen`) lives on the PIT entry only; gone when entry
-  is satisfied/erased.
+- **Where:** `crates/foundation/ndn-store/src/dead_nonce_list.rs`.
 - **Reference:** NFD `daemon/fw/forwarder.cpp:341,374` consults a
-  separate `DeadNonceList` that survives PIT erasure.
-- **Impact:** a re-entered Interest with a recently-used nonce that
-  arrives after PIT erasure is not detected as a loop; HopLimit (D.01)
-  is the only backstop, and it isn't applied.
-- **Severity:** MAJOR (loop detection coverage).
-- **Reverify (GREP-PROOF):**
-  `grep -rni 'DeadNonce\|dead_nonce' /Users/pmle/Documents/Dev/ndn-rs/crates/`
-  returns 0 today.
+  separate `DeadNonceList`; `daemon/table/dead-nonce-list.cpp:32`
+  configures the default 6 s entry lifetime.
+- **Resolution:** new `DeadNonceList` type with `insert` /
+  `contains` / `purge_expired` API and the matching 6 s default.
+  Entries key on `NonceFingerprint { name_hash: u64, nonce: u32 }`
+  so the table size is bounded by collision rate, not by name length.
+  Wiring into `Pit::remove` (push retiring nonces) and the
+  incoming-Interest decode pipeline (consult before PIT lookup, drop
+  as loop on hit) is the engine-side follow-up.
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/n06_dead_nonce_list.sh` runs `n06_*` filter
+  against `ndn-store` (6 cases: insert/lookup, absent, reinsert-bumps,
+  purge-expired, distinct-nonces, default-lifetime).
+  Before/after transcripts at
+  `testbed/tests/audit/transcripts/n06_dead_nonce_list_{before,after}.txt`.
 
 ### N.07 — `/localhost` Data **ingress** scope check missing (RESOLVED 2026-05-01)
 
@@ -1009,7 +1014,8 @@ C.02, C.03, ~~C.06~~ (RESOLVED 2026-05-02), C.11,
 ~~G.06~~ (recipe-only BLOCKED-BY-INTEROP, 2026-05-02),
 ~~G.09~~ (RESOLVED 2026-05-02 architecture),
 ~~N.02~~ (RESOLVED 2026-05-02 data-structure; multi-access wire-up
-follow-up), ~~N.03~~ (RESOLVED 2026-05-02), N.06,
+follow-up), ~~N.03~~ (RESOLVED 2026-05-02),
+~~N.06~~ (RESOLVED 2026-05-02 data-structure; engine wire-up follow-up),
 ~~N.10~~ (RESOLVED 2026-05-02 architecture; cache off-by-default),
 ~~N.11~~ (RESOLVED 2026-05-02), N.12.
 
