@@ -339,17 +339,27 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `grep -nE 'fn validate.*Interest' /Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-security/src/validator/`
   must return zero hits today.
 
-### C.13 — NDNCERT 0.3 CHALLENGE parameters still JSON (BLOCKER)
+### C.13 — NDNCERT 0.3 CHALLENGE parameters still JSON (RESOLVED 2026-05-01 encoder side, was BLOCKER)
 
 - **Reference:** NDNCERT 0.3 wiki §2.4.3.
-- **ndn-rs:** `crates/protocols/ndn-cert/src/client.rs:183-185`,
-  `crates/protocols/ndn-cert/src/ca.rs:274-275`.
-- **Reverify (RUST-UNIT + INTEROP-SCRIPT):**
-  - Unit: build a CHALLENGE request via `EnrollmentSession`; assert the
-    plaintext (post-AES-GCM-decrypt) is NOT JSON — i.e., `serde_json::from_slice`
-    on the plaintext fails. Today: passes.
-  - Interop: `c13_ndncert_challenge_tlv.sh` blocked-by-interop until
-    ndncert-ca-server is in the testclient image.
+- **Resolution (encoder side):** `EnrollmentSession::challenge_request_body`
+  in `client.rs` and `CertAuthority::handle_challenge` in `ca.rs` now
+  use a new `encode_challenge_parameters` / `decode_challenge_parameters`
+  codec in `tlv.rs` that emits a sequence of `ParameterKey` (0x85) /
+  `ParameterValue` (0x87) TLV pairs. The handler-facing
+  `serde_json::Map<String, Value>` interface is preserved (string
+  values pass through unchanged; non-string JSON values are written
+  in compact JSON text form so they still round-trip).
+- **Reverify (RUST-UNIT):** witness
+  `testbed/tests/audit/c13_ndncert_challenge_tlv.sh` runs
+  `cargo test -p ndn-cert --lib c13_challenge_request_plaintext_is_tlv_not_json`
+  which asserts the AES-GCM-decrypted plaintext starts with TLV-TYPE
+  0x85. Before/after transcripts at
+  `testbed/tests/audit/transcripts/c13_ndncert_challenge_tlv_{before,after}.txt`.
+- **Still pending (interop side):** running ndn-rs's enrollment client
+  against the upstream `ndncert-ca-server` is BLOCKED-BY-INTEROP until
+  that image lands in the testclient container. The encoder-side
+  RUST-UNIT is the strongest local proof available today.
 
 ### C.14 — NDNCERT ErrorCode names diverge (MAJOR; numeric values OK)
 
@@ -767,7 +777,7 @@ adjusts the ranking as follows. The **top 12** by combined wire-impact
 2. **B.01 / B.09 / I.03** — TxSequence vs Sequence (RESOLVED 2026-05-01)
 3. **C.07 + C.08 + C.18 + N.13** — Certificate Format v2 cluster
    (RESOLVED 2026-05-01)
-4. **C.13** — NDNCERT JSON CHALLENGE parameters (BLOCKER, wire)
+4. **C.13** — NDNCERT JSON CHALLENGE parameters (encoder RESOLVED 2026-05-01; interop leg still BLOCKED-BY-INTEROP)
 5. **C.01 / C.05 / I.04** — Validator hardwired Ed25519 (BLOCKER, crypto)
 6. **G.03** — PSync IBF hash family (BLOCKER, wire)
 7. **E.04** — Status datasets not segmented (BLOCKER, wire/mgmt)

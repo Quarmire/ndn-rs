@@ -1307,7 +1307,19 @@ Now the findings.
 
 ### C.13 — NDNCERT 0.3 still carries JSON in ApplicationParameters for CHALLENGE request parameters
 
-- **Where:**
+- **Severity:** RESOLVED 2026-05-01 (encoder side, was BLOCKER); interop leg still BLOCKED-BY-INTEROP.
+- **Resolution:** new `encode_challenge_parameters` /
+  `decode_challenge_parameters` in `crates/protocols/ndn-cert/src/tlv.rs`
+  emit and parse `ParameterKey` (0x85) / `ParameterValue` (0x87) TLV
+  pairs per NDNCERT 0.3 §2.4.3. `EnrollmentSession::challenge_request_body`
+  and `CertAuthority::handle_challenge` were swapped over to the new
+  codec. The handler-facing `serde_json::Map<String, Value>` interface
+  is preserved so existing challenge handlers don't change.
+- **Witness:** `testbed/tests/audit/c13_ndncert_challenge_tlv.sh`
+  (RUST-UNIT, encoder side). Before/after transcripts at
+  `testbed/tests/audit/transcripts/c13_ndncert_challenge_tlv_{before,after}.txt`.
+  Interop verification against `ndncert-ca-server` is still pending.
+- **Original where:**
   - `crates/protocols/ndn-cert/src/ca.rs:274-275`:
     `let parameters: serde_json::Map<String, serde_json::Value>
       = serde_json::from_slice(&params_json)?;`
@@ -1508,7 +1520,7 @@ Now the findings.
 - C.11 No Interest-signature validation path
 - C.12 `ndn-ctl` emits unsigned command Interests (full
   detail in Phase H)
-- C.13 NDNCERT CHALLENGE parameters still JSON (wiki says
+- C.13 NDNCERT CHALLENGE parameters still JSON — **RESOLVED 2026-05-01** (encoder side; interop leg still BLOCKED-BY-INTEROP) (wiki says
   "removed")
 - C.14 NDNCERT ErrorCode set diverges from spec names/codes
 - C.16 LVS user functions fail-unsafe by default
