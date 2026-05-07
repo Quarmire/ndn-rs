@@ -2410,25 +2410,32 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 ### E.01 — Command Interests are accepted without ANY signature verification
 
-- **Severity:** RESOLVED 2026-05-01 (architecture; RUST-UNIT). Live
-  signed-command enforcement is PENDING — not BLOCKED-BY-INTEROP.
-- **Resolution:** `authorize_command` gate in
-  `binaries/ndn-fwd/src/mgmt_ndn.rs` rejects commands when
-  `require_signed_commands=true` and Interest fails
-  `Validator::validate_interest`. Defaults to `false`; opt-in.
-- **Witness:** `testbed/tests/audit/e01_mgmt_unauth.sh` (RUST-UNIT).
-- **Live interop blocker:** two items required before
-  `require_signed_commands=true` can be toggled in testbed config:
-  1. **Trust anchor wiring** — `ndn-fwd.toml` needs an
-     `[security.trust_anchor]` block pointing to a cert file. Without a
-     trust anchor, `Validator::validate_interest` always fails even for
-     legitimately signed commands.
-  2. **ndn-ctl key provisioning** — the testclient image needs an
-     identity file (ed25519 cert + key) and the `--pib` / `--identity`
-     flags introduced in commit `c20bea5` to sign commands.
-  Once both are in the testbed setup, the live witness is:
-  `ndn-ctl --identity /etc/ndn/site.id face list` succeeds (signed);
-  bare `ndn-ctl face list` returns 401 (unsigned, rejected).
+- **Severity:** RESOLVED 2026-05-07 (testbed leg). Architecture resolved
+  2026-05-01 (RUST-UNIT); trust-anchor wiring and default-on flip landed
+  2026-05-07.
+- **Resolution (full):**
+  1. `authorize_command` gate in `binaries/ndn-fwd/src/mgmt_ndn.rs`
+     rejects DigestSha256 and unsigned Interests when a key validator is
+     wired; key-backed signatures (Ed25519, ECDSA, BLAKE3) are passed to
+     `Validator::validate_interest` for cert-cache lookup and crypto
+     verification.
+  2. `[security.mgmt]` config section in `ndn-config` with
+     `require_signed_commands` (default: `true`) and `trust_anchor_pib`.
+     Startup aborts if the PIB path is set but missing or contains no anchors.
+     Operators must either populate a PIB or set
+     `require_signed_commands = false` to opt out.
+  3. `testbed/configs/identities/gen_identities.sh` creates the `/test`
+     anchor and `/test/admin` signing key in a PIB.
+  4. `testbed/configs/ndn-fwd.toml` sets `require_signed_commands = false`
+     to preserve unsigned-command behavior for existing compliance scripts.
+- **Witness:** `testbed/tests/audit/e01_signed_mgmt_ndn_fwd.sh`
+  (INTEROP-SCRIPT, 4 sub-cases: unsigned rejected, trusted accepted,
+  untrusted rejected, dev-mode regression guard).
+- **Operator upgrade note:** Deployments upgrading from before 2026-05-07
+  that omit `[security.mgmt]` will have `require_signed_commands = true`
+  (the new default) with no validator, causing all management commands to
+  be rejected. Add `require_signed_commands = false` for dev mode, or
+  provision a trust-anchor PIB for production.
 - **Original entry:**
 
 - **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:
