@@ -1214,7 +1214,14 @@ Now the findings.
 
 ### C.04 — BLAKE3 SignatureType codes 6 and 7 reuse spec-reserved values
 
-- **Where:** `crates/engine/ndn-security/src/signer.rs:124-125`,
+- **Severity: RESOLVED 2026-05-07 (DOCS).** Registry issue #12 was closed
+  by yoursunny — codes 6 (`DigestBlake3`) and 7 (`SignatureBlake3Keyed`)
+  are now officially registered. Updated `signer.rs` comment from
+  "reserved" to "registered (issue #12, closed)" and updated
+  `docs/wiki/src/reference/blake3-signature-spec.md` to say "registered".
+  No code changes needed. Witness: GREP-PROOF
+  `testbed/tests/audit/c04_blake3_sig_type_registry.sh` (exit 0).
+- **Original where:** `crates/engine/ndn-security/src/signer.rs:124-125`,
   `crates/foundation/ndn-packet/src/encode/data.rs:10-13` (plain
   BLAKE3 constant), `ndn-security/src/verifier.rs` (both
   BLAKE3 verifiers wired to codes 6 and 7).
@@ -1231,7 +1238,7 @@ Now the findings.
   peer recognizes 6/7 as BLAKE3). Future spec evolution could
   turn silent-verification-failures into "verify with the wrong
   algorithm" — worse.
-- **Severity:** MAJOR.
+- **Severity:** ~~MAJOR~~ **RESOLVED 2026-05-07 (DOCS)**.
 - **Category:** CRYPTO / INTEROP.
 - **Cross-ref:** #12.
 
@@ -1387,7 +1394,15 @@ Now the findings.
 
 ### C.10 — Signed Interest signing bug (A.09) is not compensated by `ndn-security`
 
-- **Where:** `keychain.rs:222-230` (`sign_interest`) passes
+- **Severity: RESOLVED 2026-05-07.** A.09 is RESOLVED (2026-05-01):
+  `InterestBuilder::sign_sync` now signs the spec-correct two-range
+  region (Name-without-PSDC ‖ AppParameters ‖ SigInfo). C.10 was purely
+  a consequence of A.09 — `ndn-security::KeyChain::sign_interest` delegates
+  to the fixed `InterestBuilder::sign_sync` with no intermediate transform.
+  Witness: RUST-UNIT + GREP-PROOF
+  `testbed/tests/audit/c10_signed_interest_sec_inherit.sh` (exit 0).
+  Cross-ref: ndn-cxx `ndn-cxx/interest.cpp:657-727`.
+- **Original where:** `keychain.rs:222-230` (`sign_interest`) passes
   the signing closure through to
   `InterestBuilder::sign_sync` in `ndn-packet`, which is the
   call site of the signing sequence examined in A.09 (sign
@@ -1395,8 +1410,7 @@ Now the findings.
 - **Impact:** consequence of A.09; `ndn-security`'s signed
   Interest API inherits the potential signature-over-wrong-bytes
   issue. Cross-reference for remediation.
-- **Severity:** inherits A.09 (BLOCKER pending spec
-  confirmation).
+- **Severity:** ~~inherits A.09 (BLOCKER pending spec confirmation)~~ **RESOLVED 2026-05-07**.
 - **Category:** CRYPTO / WIRE.
 
 ### C.11 — `ValidationStage` only validates Data, not signed Interests
@@ -1429,7 +1443,23 @@ Now the findings.
 
 ### C.12 — `ndn-ctl` emits command Interests unsigned
 
-- **Where:** evaluation deferred to Phase H (binary audit),
+- **Severity: PARTIAL 2026-05-07 → BLOCKED-BY-INTEROP (testbed leg).**
+  `MgmtClient::send_interest` now calls
+  `InterestBuilder::sign_digest_sha256()`, emitting a full v0.3 signed
+  Interest with `InterestSignatureInfo` (type `DigestSha256`),
+  `SigNonce`, `SigTime`, and `ParametersSha256DigestComponent`. This is
+  sufficient for ndn-fwd (ndn-rs's own forwarder) and for localhost-face
+  NFD configured with "certfile any" (accepts `DigestSha256` via
+  `ValidationPolicyAcceptAll` — `command-authenticator.cpp`).
+  **However**, testbed NFD uses `rib.localhop_security` to enforce
+  key-based validation of prefix-registration commands; testbed NFD
+  rejects `DigestSha256`-signed commands (NDNts note, issue #17 thread).
+  Full testbed interop requires `MgmtClient` to accept a `Signer`
+  parameter and emit key-backed `InterestSignatureInfo`. That path is
+  BLOCKED-BY-INTEROP until `MgmtClient` grows a signer field.
+  Witness: GREP-PROOF `testbed/tests/audit/c12_mgmt_sign_digest.sh`
+  (confirms DigestSha256 path exists; exit 0).
+- **Original where:** evaluation deferred to Phase H (binary audit),
   but the security wiring side is this crate — there is no
   `Signer`-backed path through the management client that
   generates an `InterestSignatureInfo` on outgoing commands.
@@ -1439,8 +1469,10 @@ Now the findings.
   `InterestSignatureInfo` + `SigNonce` + `SigTime` +
   `ParametersSha256DigestComponent` (v0.3 form). NFD drops
   unsigned commands on a privileged face.
-- **Impact:** ndn-rs's ndn-ctl cannot drive NFD.
-- **Severity:** MAJOR.
+- **Impact:** ndn-rs's ndn-ctl cannot drive testbed NFD without a
+  key-backed signer. It can drive localhost-configured ndn-fwd.
+- **Severity:** MAJOR → partial (DigestSha256 path added 2026-05-07);
+  testbed leg remains BLOCKED-BY-INTEROP.
 - **Category:** MGMT / CRYPTO.
 - **Cross-ref:** #18; full detail in Phase H.
 
@@ -1554,7 +1586,18 @@ Now the findings.
 
 ### C.16 — LightVerSec binary import implements literal + capture edges but not user functions
 
-- **Where:**
+- **Severity: RESOLVED 2026-05-07.** `TrustSchema::from_lvs_binary` now
+  returns `LvsError::UserFunctionsNotSupported` when the decoded `LvsModel`
+  has `uses_user_functions() == true`. Callers who need to inspect such a
+  schema without enforcing it should call `LvsModel::decode()` directly.
+  `LvsError::UserFunctionsNotSupported` is a new variant added to
+  `ndn-security/src/lvs.rs`. The `lvs.rs` module docs and the
+  `from_lvs_binary` doc comment are updated accordingly.
+  Witness: GREP-PROOF + RUST-UNIT
+  `testbed/tests/audit/c16_lvs_user_fn_failsafe.sh` (exit 0);
+  unit test `c16_from_lvs_binary_rejects_user_functions` in
+  `trust_schema.rs` (RUST-UNIT).
+- **Original where:**
   - `crates/engine/ndn-security/src/trust_schema.rs:247-268`
     (`TrustSchema::from_lvs_binary` entry).
   - `crates/engine/ndn-security/src/lvs.rs` (full parser, not
@@ -1579,13 +1622,24 @@ Now the findings.
   mitigates this, but a production consumer who passes an
   LVS blob without inspecting `uses_user_functions` will get
   the wrong policy applied.
-- **Severity:** MAJOR (fail-unsafe by default).
+- **Severity:** ~~MAJOR (fail-unsafe by default)~~ **RESOLVED 2026-05-07**.
 - **Category:** SEMANTICS / CRYPTO.
 - **Cross-ref:** #9.
 
 ### C.17 — `TrustSchema::accept_all` grants unbounded trust, used by default in `KeyChain::validator`
 
-- **Where:**
+- **Severity: RESOLVED 2026-05-07.** `KeyChain::validator()` now calls
+  `Validator::new(TrustSchema::hierarchical())` instead of `accept_all()`.
+  The hierarchical schema enforces that the data name's first component
+  matches the signing key's first component (same as ndn-cxx's
+  `HierarchicalValidator`; cross-ref:
+  `ndn-cxx/ndn-cxx/security/validation-policy-command-interest.hpp`).
+  The doc comment is updated to reflect the new default. `accept_all()`
+  remains available for explicit opt-in.
+  Witness: GREP-PROOF + RUST-UNIT
+  `testbed/tests/audit/c17_keychain_default_policy.sh` (exit 0);
+  unit test `c17_keychain_validator_uses_hierarchical` in `keychain.rs`.
+- **Original where:**
   - `trust_schema.rs:308-320` — `accept_all` constructs a
     schema whose only rule matches everything.
   - `keychain.rs:140-148` — `KeyChain::validator()` calls
@@ -1608,8 +1662,7 @@ Now the findings.
   opt-in). Combined with C.01 (validator would only accept
   Ed25519-signed data anyway), the effective policy today is
   "anything Ed25519-signed by an anchor-chained key."
-- **Severity:** MINOR (it is documented; but the default API
-  should be the safe choice, not the permissive one).
+- **Severity:** ~~MINOR~~ **RESOLVED 2026-05-07**.
 - **Category:** CRYPTO / DEFAULTS.
 
 ### C.18 — Certificate ValidityPeriod TLV type is correct, but NotBefore/NotAfter encoding is undefined in this crate
