@@ -3120,6 +3120,18 @@ entries that exhibit spec-visible behaviour.
 - **Severity:** MAJOR (missing feature; blocks testbed
   participation).
 - **Category:** SEMANTICS / MISSING-FEATURE.
+- **Phase 0 (2026-05-07):** Module skeleton landed —
+  `NlsrProtocol` stub, 7-phase implementation plan at
+  `docs/notes/nlsr-implementation-plan-2026-05-07.md`.
+  Witness: `testbed/tests/audit/g04_nlsr_skeleton.sh` → PASS.
+- **Phase 1 (2026-05-07):** LSA wire format implemented.
+  TLV constants cross-referenced to `NLSR/src/tlv-nlsr.hpp`.
+  14 round-trip tests pass against C++ golden byte vectors
+  from `NLSR/tests/lsa/test-{adj,name,coordinate}-lsa.cpp`.
+  ExpirationTime uses Howard Hinnant calendar arithmetic to
+  match ndn-cxx "YYYY-MM-DD HH:MM:SS" (UTC, second precision).
+  Witness: `testbed/tests/audit/g04_nlsr_lsa_roundtrip.sh` → PASS.
+  Remaining: phases 2–7 (LSDB, Hello, Sync, routing, full wiring).
 
 ### G.05 — `DvrProtocol` is an ndn-rs-invented distance-vector routing protocol
 
