@@ -3107,7 +3107,30 @@ entries that exhibit spec-visible behaviour.
   ExpirationTime uses Howard Hinnant calendar arithmetic to
   match ndn-cxx "YYYY-MM-DD HH:MM:SS" (UTC, second precision).
   Witness: `testbed/tests/audit/g04_nlsr_lsa_roundtrip.sh` → PASS.
-  Remaining: phases 2–7 (LSDB, Hello, Sync, routing, full wiring).
+- **Phase 2 (2026-05-07):** LSDB with install / expire / refresh.
+  Witness: `testbed/tests/audit/g04_nlsr_lsdb_lifecycle.sh` → PASS.
+- **Phase 3 (2026-05-07):** Hello protocol — neighbor liveness,
+  AdjLSA origination.
+  Witness: `testbed/tests/audit/g04_nlsr_hello.sh` → PASS.
+- **Phases 4-5 (2026-05-07):** PSync sync adapter + Dijkstra
+  routing-table calculation + NamePrefixTable.
+  Witnesses: `g04_nlsr_sync_loop.sh` → PASS,
+  `g04_nlsr_dijkstra.sh` → PASS.
+- **Phase 6 (2026-05-07):** `RoutingProtocol` engine integration
+  complete.  `NlsrProtocol::start()` wires all sub-components;
+  LSDB events drive Dijkstra re-runs; NPT diffs are applied to
+  the RIB via `rib.add` / `rib.remove`.  Config surface added at
+  `[routing.nlsr]` in `ndn-config`.
+  `NlsrProtocol` exported from `ndn-routing`.
+  Witness: `testbed/tests/audit/g04_nlsr_interop.sh` →
+  **BLOCKED-BY-INTEROP** (exits 1): C++ NLSR Docker service not
+  yet integrated into testbed stack; script diagnoses the gap.
+  G.04 remains conditionally RESOLVED pending live interop run.
+- **Known limitation (Phase 6):** trust-chain validation of LSAs
+  is gated behind `permissive_validation = true` until RSA/ECDSA
+  verifiers land (cert-cluster follow-ups).  The interop test
+  requires this flag for now.
+- **Reverify:** `cargo test -p ndn-routing -p ndn-sync -p ndn-config`
 
 ### G.05 — `DvrProtocol` is an ndn-rs-invented distance-vector routing protocol
 
