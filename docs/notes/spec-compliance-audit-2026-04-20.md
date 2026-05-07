@@ -3276,17 +3276,27 @@ entries that exhibit spec-visible behaviour.
 
 ### H.01 — Signed Interest signing bug (A.09) poisons every `ndn-ctl` management command
 
-- **Where:** `mgmt_client.rs:665` calls
+- **Severity:** RESOLVED 2026-05-07 (inherited via A.09 + C.12).
+- **Resolution:** `MgmtClient::send_interest` at `mgmt_client.rs:706`
+  calls `InterestBuilder::sign_digest_sha256()`, which routes through
+  the A.09-fixed `build_signed_interest_parts` / `concat_signed_region`
+  path. Signed region = name components (excl. PSDC) + ApplicationParameters
+  + InterestSignatureInfo (with SigNonce and SigTime). Witness
+  `h01_mgmt_signed_region.sh` confirms SHA-256(signed_region) ==
+  sig_value on a live rib/register Interest. Testbed NFD (localhop_security)
+  still requires key-backed signing; that path is covered by the
+  `SigningPolicy::Key` branch, tested in
+  `key_signer_produces_verifiable_ed25519_interest`.
+- **Where (original):** `mgmt_client.rs:665` calls
   `InterestBuilder::new(name).sign_digest_sha256()` which
   routes through `sign_sync` → `build_signed_interest_region`
   (A.09).
-- **Impact:** every `ndn-ctl` → NFD command Interest is
+- **Impact (original):** every `ndn-ctl` → NFD command Interest is
   mis-signed. Within ndn-rs the ndn-fwd handler does not
   verify command Interest signatures at all (E.01), so
   round-trip `ndn-ctl` → `ndn-fwd` works by accident.
   Round-trip `ndn-ctl` → `nfd` or `ndn-ctl` → `ndnd`
   management fails because those verify DigestSha256.
-- **Severity:** BLOCKER (inherits A.09).
 - **Category:** CRYPTO / MGMT.
 - **Cross-ref:** #18 (apparent status change — signing *is*
   wired up; its correctness is the new blocker).
@@ -3376,7 +3386,17 @@ entries that exhibit spec-visible behaviour.
 
 ### H.10 — `ndn-app` consumer / producer APIs inherit the signed-Interest bug and hard-coded Ed25519 cert path
 
-- **Where:**
+- **Severity:** RESOLVED 2026-05-07 (inherited via A.09 + C.06).
+- **Resolution:** `crates/engine/ndn-app/src/security.rs` re-exports
+  `ndn_security::KeyChain` directly. `KeyChain::sign_interest` at
+  `ndn-security/src/keychain.rs:247` calls `builder.sign_sync(sig_type, ...)`
+  using `signer.sig_type()` (C.06 fix) and the A.09-fixed
+  `build_signed_interest_parts` path. Witness `h10_app_signed_interest.sh`
+  confirms signed_region is non-empty and the Ed25519 signature verifies.
+  Consumer `fetch()` sends unsigned Interests by default (correct for NDN);
+  signed Interests are produced only when the caller explicitly passes a
+  signed builder or uses `KeyChain::sign_interest`.
+- **Where (original):**
   - Consumer: `crates/engine/ndn-app/src/consumer.rs` builds
     Interests via `InterestBuilder`. When signing is
     requested, it uses `sign_sync` (A.09).
@@ -3387,18 +3407,17 @@ entries that exhibit spec-visible behaviour.
   - Security: `crates/engine/ndn-app/src/security.rs` uses
     `KeyChain::sign_interest` (C.06 hard-codes Ed25519
     label).
-- **Impact:** Consumer-side signed Interests inherit A.09.
+- **Impact (original):** Consumer-side signed Interests inherit A.09.
   Producer-side Data signing is correct modulo C.07/C.08
   for cert generation.
-- **Severity:** BLOCKER (inherits A.09).
 - **Category:** CRYPTO.
 
 ### Phase H summary
 
 **BLOCKER-tier (all inherited from earlier phases):**
 
-- H.01 `ndn-ctl` signed command Interests malformed (A.09)
-- H.10 `ndn-app` consumer signed Interests malformed (A.09)
+- H.01 `ndn-ctl` signed command Interests malformed (A.09) — **RESOLVED 2026-05-07**
+- H.10 `ndn-app` consumer signed Interests malformed (A.09) — **RESOLVED 2026-05-07**
 
 **MAJOR-tier (inherited):**
 
@@ -3778,13 +3797,13 @@ Verdicts (`COMPLIANT`, `PARTIAL`, `NON-COMPLIANT`,
 | `ndn-cert` | NON-COMPLIANT | NDNCERT 0.3 CHALLENGE parameters JSON-carried (C.13); ErrorCode set diverges from spec (C.14); certificate validity-period encoding suspected wrong (C.18). NDNCERT TLV codes correct (C.15). |
 | `ndn-engine` | NON-COMPLIANT | No HopLimit decrement (D.01); no `/localhop` scope (D.02); `NextHopFaceId` ignored (D.03); PitMatchStage selector enumeration (D.04); PitToken in-record unused on egress (D.07); ValidationStage blanket `/localhost` skip (D.13); default validator=None admits anything (D.12); Interest validation absent (C.11). |
 | `ndn-config` | PARTIAL (wire-correct) | ControlParameters/ControlResponse/Dataset TLV codes all match NFD (E.00); command name shape correct; modules/verbs extended beyond NFD (E.03); dataset segmentation RESOLVED (E.04). |
-| `ndn-ipc` | PARTIAL | MgmtClient signs commands via DigestSha256 (inherits A.09); dataset queries unsigned (correct). |
+| `ndn-ipc` | PARTIAL | MgmtClient signs commands via DigestSha256 (H.01 RESOLVED 2026-05-07); signed region verifies; dataset queries unsigned (correct). |
 | `ndn-discovery` | OUT-OF-SPEC | Hello protocol, SWIM gossip, service discovery, prefix announcement all ndn-rs-proprietary (G.06, G.07). Not NDN-standard. |
 | `ndn-routing` | OUT-OF-SPEC | StaticProtocol fine; DvrProtocol ndn-rs-invented (G.05). No NLSR (G.04). |
 | `ndn-sync` | NON-COMPLIANT | SVS TLV codes correct (G.01); peer identity via stringified Name risks mismatch (G.02); PSync IBF not wire-compatible with reference C++ (G.03). |
 | `ndn-did` | OUT-OF-SPEC | W3C DID method defined by ndn-rs's own `did-ndn-spec.md`; relies on A.01 BLAKE3 component. |
 | `ndn-identity` | PARTIAL | Wraps NDNCERT client; inherits C.13/C.14. |
-| `ndn-app` | PARTIAL | Consumer signed Interests inherit A.09; Producer Data signing inherits C.07/C.08 for its own cert. |
+| `ndn-app` | PARTIAL | Consumer signed Interests: H.10 RESOLVED 2026-05-07 (KeyChain::sign_interest verified end-to-end); Producer Data signing inherits C.07/C.08 for its own cert. |
 | `ndn-compute` | OUT-OF-SPEC | Named-function compute; no NDN standard. |
 | `ndn-research` | OUT-OF-SPEC | Flow-observer / nl80211 netlink; experimental. |
 | `ndn-sim` | OUT-OF-SPEC | Simulation framework; not a wire compliance target. |
@@ -3794,7 +3813,7 @@ Verdicts (`COMPLIANT`, `PARTIAL`, `NON-COMPLIANT`,
 | `ndn-mobile` | OUT-OF-SPEC | Android/iOS wrapper. |
 | `ndn-tools-core` | PARTIAL | `ndn-put` / `ndn-peek` segmented naming correct (H.00); ping/iperf OUT-OF-SPEC prefixes. |
 | `ndn-fwd` (bin) | NON-COMPLIANT | No management-command signature verification (E.01); `encode_data_unsigned` misnamed but correct (E.00); UDP/TCP listeners correct. |
-| `ndn-tools` (bin) | NON-COMPLIANT | `ndn-ctl` signs commands via buggy sign path (H.01); `ndn-sec` certs malformed (H.05); `ndn-bench` uses forged signatures (H.09); `ndn-put`/`ndn-peek` spec-correct (H.00). |
+| `ndn-tools` (bin) | NON-COMPLIANT | `ndn-ctl` signs commands via DigestSha256 — sign path RESOLVED (H.01 2026-05-07); `ndn-sec` certs malformed (H.05); `ndn-bench` uses forged signatures (H.09); `ndn-put`/`ndn-peek` spec-correct (H.00). |
 | `ndn-bench` (bin) | OUT-OF-SPEC | Benchmarks use `DataBuilder::build` forged sigs (A.10). |
 | `did-ndn-driver` (bin) | NON-COMPLIANT | Relies on A.01 BLAKE3 component for DID resolution. |
 | `ndn-dashboard` (tool) | PARTIAL | Uses NDN-over-WebSocket with TLV-encoded management Interests (positive I.14); UI code out-of-scope for wire compliance. |
