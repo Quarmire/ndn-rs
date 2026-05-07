@@ -1116,12 +1116,16 @@ Now the findings.
 
 ### C.01 — `SignatureSha256WithRsa` and `SignatureSha256WithEcdsa` are type-code-declared but cryptographically absent
 
-- **Severity:** RESOLVED 2026-05-01 (architecture); RSA / ECDSA crypto still deferred.
-- **Resolution:** Validator dispatches via `verify_by_sig_type` per
-  SignatureType (commit see audit progress). RSA / ECDSA surface as
-  `TrustError::UnsupportedSignatureType` (explicit, not `Invalid`) per
-  the audit's recommendation 3. Witness:
-  `testbed/tests/audit/c01_ecdsa_verify.sh` (RUST-UNIT).
+- **Severity:** RESOLVED 2026-05-07 (crypto implemented).
+- **Resolution:** `RsaSha256Verifier` (PKCS#1 v1.5 / SHA-256) and
+  `EcdsaSha256Verifier` (P-256 / SHA-256 / DER) added to
+  `crates/engine/ndn-security/src/verifier.rs` and wired into
+  `verify_by_sig_type` for codes 1 and 3. Public keys are decoded as
+  DER SPKI (`rsa::pkcs8::DecodePublicKey`, `p256::pkcs8::DecodePublicKey`).
+  Malformed keys surface as `TrustError::InvalidKey`; wrong signatures
+  as `VerifyOutcome::Invalid`. Witness:
+  `testbed/tests/audit/c01_rsa_ecdsa_verifiers.sh` (GREP-PROOF + RUST-UNIT,
+  7 tests, exit 0 2026-05-07).
 - **Original entry:**
 
 - **Where:**
