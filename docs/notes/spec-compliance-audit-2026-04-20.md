@@ -3048,57 +3048,33 @@ entries that exhibit spec-visible behaviour.
 
 ### G.03 — PSync IBF uses custom hash functions, not the C++ PSync IBF
 
-- **Severity:** RESOLVED 2026-05-01 (murmur3 hash family, RUST-UNIT).
-  Live PSync interop is PENDING — not BLOCKED-BY-INTEROP.
-- **Resolution:** `crates/protocols/ndn-sync/src/murmur3.rs` ports
-  `MurmurHash3_x86_32`. Cell-selection uses `murmur3_u64(v, seed)` for
-  seeds `0..N_HASH=3`; keyCheck uses seed `N_HASHCHECK=11`.
-- **Witness:** `testbed/tests/audit/g03_psync_interop.sh` (RUST-UNIT).
-- **Live PSync interop blockers (three items, all in
-  `crates/protocols/ndn-sync/src/psync.rs`):**
-  1. **Cell width mismatch.** ndn-rs `IbfCell` uses `xor_sum: u64`,
-     `hash_sum: u64`, `count: i64` (24 bytes/cell). PSync C++
-     `HashTableEntry` (`PSync/detail/iblt.hpp:81-83`) uses
-     `keySum: uint32_t`, `keyCheck: uint32_t`, `count: int32_t`
-     (12 bytes/cell, big-endian). Fix: switch `IbfCell` to `u32/i32`.
-  2. **Key hashing domain.** PSync `ibltUpdate` takes `uint32_t key`
-     and hashes a 32-bit value. ndn-rs calls `murmur3_u64(v, seed)`
-     where `v: u64` (64-bit name hash). Must use a 32-bit name hash
-     to match PSync — either truncate or re-derive from
-     `MurmurHash3_x86_32` of the name bytes directly.
-  3. **Wire encoding.** PSync encodes the IBLT as a zlib-compressed
-     byte blob (12 bytes × N_CELLS, big-endian) embedded as a
-     name component value (`iblt.cpp:140-155`). ndn-rs uses a
-     different layout. Fix: serialize each cell as
-     `[count_be(4), keySum_be(4), keyCheck_be(4)]`, compress
-     with zlib, embed as a GenericNameComponent.
-  Once all three are fixed the live witness is:
-  two containers running ndn-rs and PSync C++ `full-producer` on the
-  same `/localhop/psync/test` prefix; assert IBF exchange succeeds and
-  both peers converge on the same namespace state within 5 seconds.
-- **Original entry:**
-
-- **Where:** `crates/protocols/ndn-sync/src/psync.rs:7-90`.
-- **Claim in code:** "Invertible Bloom Filter over `u64` hash
-  values."
-- **Spec says:** the PSync wire format is specified by
-  `github.com/named-data/PSync` (C++). Its IBF uses a
-  specific murmur-hash mixing for cell selection, and the
-  wire encoding carries `(xor_sum, hash_sum, count)` with
-  fixed endianness and a fixed k (hash-function count). The
-  C++ implementation's hash parameters are not easily
-  reverse-engineered from the wire alone.
-- **Observation:** ndn-rs uses a splitmix64 finalizer for
-  cell-index mixing and `cell_hash(v) = v * 0x517c...`
-  rotate + add for the cell-integrity hash. These are
-  ndn-rs-authored, not PSync-compatible.
-- **Impact:** ndn-rs PSync cannot exchange IBFs with the
-  reference C++ PSync implementation or any downstream
-  (ndn-repo-ng, NDN-RTC app, etc.). The underlying state
-  machine runs, but diff-detection only works ndn-rs ↔
-  ndn-rs.
-- **Severity:** BLOCKER for cross-implementation PSync.
-- **Category:** WIRE / INTEROP.
+- **Severity:** PARTIALLY RESOLVED 2026-05-07 — all three wire-format
+  blockers fixed; live interop transcript PENDING (BLOCKED-BY-INTEROP
+  marker retained until `g03_psync_interop.sh` exits 0).
+- **Resolution 2026-05-07:** Three interop bugs fixed in
+  `crates/protocols/ndn-sync/src/psync.rs` and `psync_sync.rs`:
+  1. `IbfCell` switched from `u64/i64` (24 bytes/cell) to
+     `u32/i32` (12 bytes/cell) matching `PSync/detail/iblt.hpp:81-83`.
+  2. Cell selection changed to sectioned table:
+     `cell = i*(n/N_HASH) + murmurHash3(i, key) % (n/N_HASH)`,
+     matching `PSync/detail/iblt.cpp::ibltUpdate` (lines 113-118).
+  3. Wire encoding now 12-byte big-endian cells, zlib-compressed,
+     matching `iblt.cpp::appendToName` (lines 139-154).
+  4. Name hash changed from FNV-1a to `murmurHash3(N_HASHCHECK, name_tlv_value)`
+     matching `PSync/detail/util.cpp::murmurHash3(seed, Name)` (lines 117-121).
+  5. Added `murmur3_u32` to `murmur3.rs` for `murmurHash3(seed, uint32_t)`.
+- **Witnesses (RUST-UNIT):**
+  - `testbed/tests/audit/g03_psync_iblt_roundtrip.sh` — PASS (C++ test
+    vector from `PSync/tests/test-iblt.cpp`: keySum=0x5C5BF267,
+    keyCheck=0x4224EE6C verified).
+  - `testbed/tests/audit/g03_psync_reconcile.sh` — PASS (N=5, N=20,
+    decode-failure cases all pass).
+  - `testbed/tests/audit/g03_psync_interop.sh` — FAIL/SKIP (live
+    C++ interop not yet wired; BLOCKED-BY-INTEROP until transcript).
+- **Remaining work:** implement `ndn-tools/src/bin/psync_consumer.rs`,
+  wire it to the `PSyncConfig` + `join_psync_group` API, and update
+  `g03_psync_interop.sh` with a live convergence assertion.
+- **Reverify:** `cargo test -p ndn-sync psync -- --nocapture`
 
 ### G.04 — NLSR is not implemented
 
