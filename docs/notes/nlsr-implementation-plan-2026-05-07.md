@@ -14,7 +14,7 @@
 | 0 | `phase0-scope-and-skeleton.md` | Plan + module skeleton | All → `protocols/nlsr/` | Module tree compiles; no logic |
 | 1 | `phase1-lsa-tlv.md` | LSA TLV codecs | `lsa/lsa.hpp`, `adj-lsa.hpp`, `name-lsa.hpp`, `coordinate-lsa.hpp` → `lsa/` | `Lsa` enum + `WireEncode`/`WireDecode` impls; round-trip unit tests |
 | 2 | `phase2-lsdb.md` | Link-state database | `lsdb.hpp/cpp` → `lsdb.rs` | `Lsdb::install`, `expire_or_refresh`, `processInterest` stub; `LsdbModified` channel |
-| 3 | `phase3-hello.md` | Hello / neighbor discovery | `hello-protocol.hpp/cpp` → `hello.rs` | `HelloProtocol::start`; `NeighborEvent` channel; drives adj LSA build |
+| 3 | `phase3-hello.md` | Hello / neighbor discovery | `hello-protocol.hpp/cpp` → `hello.rs` | **DONE 2026-05-07** — `HelloProtocol::start`; `AdjacencySnapshot` watch; `Lsdb::build_own_adj_lsa`; 5 unit tests pass |
 | 4 | `phase4-psync.md` | PSync IBF sync (G.03 blocker) | `~/Dev/PSync/` + `communication/sync-*.{hpp,cpp}` → `ndn-sync` add-on | `SyncAdapter` trait; PSync `FullProducer`/`Consumer` standalone |
 | 5 | `phase5-sync-and-routing.md` | Wire LSDB+sync; Dijkstra | `route/routing-calculator-link-state.cpp`, `route/{routing-table,name-prefix-table,fib}.{cpp,hpp}` → `routing_table.rs`, `name_prefix_table.rs` | `RoutingTable::calculate`; FIB `update`; NPT → RIB writes |
 | 6 | `phase6-engine-and-interop.md` | `RoutingProtocol` impl; config; testbed interop | `nlsr.hpp/cpp`, `conf-parameter.hpp` → `protocol.rs`, `ndn-config` | `NlsrProtocol: RoutingProtocol`; full interop witness exit 0 |

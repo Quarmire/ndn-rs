@@ -711,16 +711,18 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   TLV envelope and the segmented Sync Data flow. These are tracked
   separately and remain BLOCKED-BY-INTEROP.
 
-### G.04 — NLSR not implemented (MAJOR; NOT-WITNESSABLE)
+### G.04 — NLSR not implemented (MAJOR; PARTIAL 2026-05-07)
 
-- **ndn-rs:** `crates/protocols/ndn-routing/src/lib.rs:27-30` exports
-  only `StaticProtocol` and `DvrProtocol`.
-- **ndnd note:** ndnd has `dv/` (distance-vector, NOT NLSR — explicit at
-  `ndnd/dv/SPEC.md:1-3`); ndn-rs would also need an NLSR client to peer
-  with the deployed `named-data/NLSR` C++ daemon.
-- **Reverify (GREP-PROOF):**
-  `grep -rn 'NLSR\|nlsr' /Users/pmle/Documents/Dev/ndn-rs/crates/protocols/ndn-routing/`
-  returns 0.
+- **Status 2026-05-07:** phases 1-3 landed (LSA codecs, LSDB, Hello protocol).
+  Phases 4-6 (PSync adapter, routing calc, engine integration) remain.
+- **ndn-rs:** `crates/protocols/ndn-routing/src/protocols/nlsr/`
+  — `lsa/`, `lsdb.rs`, `hello.rs` (phases 1-3 complete).
+- **Witness (RUST-UNIT):**
+  `cargo test -p ndn-routing nlsr::hello` — 5 tests pass.
+  `testbed/tests/audit/g04_nlsr_hello.sh` exits 0.
+- **Hello name format:** `/<neighbor>/nlsr/INFO/<own_router_wire>` matching
+  `NLSR/src/hello-protocol.cpp:97-103`.
+- **Remaining:** live interop with C++ NLSR deferred to phase 6.
 
 ### G.06 — SWIM-over-NDN, not NDN AutoConfig (MAJOR)
 
