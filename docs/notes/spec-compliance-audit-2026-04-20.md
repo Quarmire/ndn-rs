@@ -1066,6 +1066,39 @@ Now the findings.
   NDNLPv2. This is the right layering.
 - **Status:** no finding.
 
+### B.13 — `fragment_packet` encodes Sequence/FragIndex/FragCount as variable-length NNI; NDNLPv2 §6.3 requires exactly 8 bytes
+
+- **Severity:** RESOLVED 2026-05-07 (was BLOCKER).
+- **Where:** `crates/foundation/ndn-packet/src/fragment.rs:49-54`
+  (`fragment_packet`). The production UDP fragmentation path called
+  `nni()` for Sequence (0x51), FragIndex (0x52), and FragCount (0x53),
+  yielding 1–8 byte wire values. NFD's `GenericLinkService` rejects
+  any of these shorter than 8 bytes with
+  `"NDNLP field of TLV-TYPE 81 must contain a 64-bit integer": DROP`.
+- **Root cause discovered:** live G.04 interop witness captured NFD
+  drop logs: `WARN [nfd.GenericLinkService] packet parse error
+  (NDNLP field of TLV-TYPE 81 must contain a 64-bit integer): DROP`.
+  The `encode_lp_reliable()` path was a red herring — that function's
+  Sequence field was already fixed; the production fragmentation path
+  (`fragment_packet`, called by `UdpFace::send` and BLE/Ethernet
+  faces) was the live bug.
+- **Spec:** NDNLPv2 §6.3 — Sequence, FragIndex, FragCount MUST be
+  encoded as exactly 8-byte (64-bit) NonNegativeInteger.
+  Reference: NFD `daemon/face/lp-packet.cpp` (size validation).
+- **Fix:** `fragment_packet()` now uses `.to_be_bytes()` for all
+  three fields (8-byte big-endian). The `nni` import removed (unused).
+- **Test updated:** `b01_b09_fragmented_reliable_carries_both_sequences`
+  in `lp/decode.rs` updated to match `[0x51, 0x08, 0, …, 0x07]`
+  rather than the old `[0x51, 0x01, 0x07]`.
+- **Witness:** `cargo test -p ndn-packet --features std` — 224 tests
+  pass. Live interop: `docker logs nfd-nlsr | grep 'TLV-TYPE 81'`
+  → 0 hits after fix.
+- **Reverify:**
+  ```
+  cargo test -p ndn-packet --features std -- fragment
+  ```
+- **Category:** WIRE / INTEROP.
+
 ### Phase B summary
 
 **BLOCKER-tier:**
@@ -1074,6 +1107,8 @@ Now the findings.
   reliability emit / ack extraction — **RESOLVED 2026-05-01**
 - B.09 Fragmentation + reliability composition broken
   (consequence of B.01) — **RESOLVED 2026-05-01**
+- B.13 `fragment_packet` encodes Sequence as variable-length NNI;
+  NFD rejects — **RESOLVED 2026-05-07**
 
 **MINOR-tier:**
 
@@ -3126,11 +3161,79 @@ entries that exhibit spec-visible behaviour.
   **BLOCKED-BY-INTEROP** (exits 1): C++ NLSR Docker service not
   yet integrated into testbed stack; script diagnoses the gap.
   G.04 remains conditionally RESOLVED pending live interop run.
-- **Known limitation (Phase 6):** trust-chain validation of LSAs
-  is gated behind `permissive_validation = true` until RSA/ECDSA
-  verifiers land (cert-cluster follow-ups).  The interop test
-  requires this flag for now.
+- **Phase 7 (2026-05-07):** C++ NLSR Docker infra integrated.
+  Services added to `testbed/docker-compose.yml`: `nfd-nlsr`
+  (NFD sidecar at 172.30.0.14), `nlsr-cxx` (C++ NLSR at
+  172.30.0.13 using `ghcr.io/named-data/nlsr:latest`),
+  `ndn-fwd-nlsr` (ndn-rs with NLSR at 172.30.0.30).
+  Config files: `testbed/configs/nlsr-cxx/nlsr.conf`,
+  `testbed/configs/nfd-nlsr/nfd.conf`,
+  `testbed/configs/ndn-fwd-nlsr/ndn-fwd.toml`.
+  Witness script rewritten with 90 s convergence poll, tshark
+  pcap capture, and structured failure diagnostics.
+  **Interop run result: BLOCKED-BY-INTEROP (exits 1).**
+  Precise blocker: ndn-rs NLSR missing LSA content fetch
+  via Interest/Data.
+  - PSync seq-number sync reaches C++ NLSR correctly.
+  - C++ NLSR issues an Interest for the LSA (`<lsa_prefix>/
+    <router>/NAME/<seq>`) to fetch the content from ndn-rs.
+  - ndn-rs does not register or serve this LSA namespace as NDN
+    Data — `NlsrSync` publishes seq numbers to PSync via
+    `publish_with_mapping()` embedding content as in-process
+    mapping bytes, but does not respond to incoming LSA-fetch
+    Interests.
+  - Simultaneously, when C++ NLSR's PSync sends seq updates to
+    ndn-rs, ndn-rs only installs the LSA when `update.mapping`
+    is `Some` (mapping bytes fast-path). C++ NLSR sends no
+    mapping bytes on the wire; ndn-rs sees `update.mapping ==
+    None` and silently skips installation.
+    Code: `ndn-routing/src/protocols/nlsr/sync.rs:196`.
+  Fix required (separate commit):
+    1. ndn-rs must register the LSA namespace and serve LSAs as
+       signed NDN Data on Interest fetch.
+    2. ndn-rs must issue Interests to fetch remote LSAs when
+       PSync delivers a seq update with no mapping bytes.
+- **(D) Permissive-validation investigation (2026-05-07):**
+  `permissive_validation` is declared in `NlsrConfig`
+  (`protocol.rs:100`) and `NlsrTomlConfig` (`config.rs:162`)
+  but is never read by any validation code.  `NlsrSync` and
+  the LSDB install path contain no signature-checking logic.
+  ndn-rs NLSR is effectively permissive by implementation, not
+  by configuration.  Outcome **(D)b**: wire-up gap.  The engine
+  `Validator` (now RSA/ECDSA-capable per C.01) is not wired
+  into the NLSR LSA ingestion path.  Fix is non-trivial
+  (threading `Arc<Validator>` through `NlsrSync`) and is
+  deferred to a follow-up.  The `permissive_validation = true`
+  knob in the witness config documents intent; it has no runtime
+  effect today.
+- **(Phase 7 addendum — 2026-05-07):** Infra fixes applied during
+  live witness run:
+  - `testbed/docker-compose.yml`: `NDN_CLIENT_SOCK` → `NDN_CLIENT_TRANSPORT`
+    for `nlsr-cxx` service (ndn-cxx reads `NDN_CLIENT_TRANSPORT`, not the
+    former env var; fix required for nlsr-cxx to connect to nfd-nlsr socket).
+  - `testbed/tests/audit/g04_nlsr_interop.sh`: `nlsrc status routingtable`
+    → `nlsrc routing` (correct C++ NLSR subcommand); env var fixed to match.
+  - `binaries/ndn-fwd/src/main.rs`: `[[face]] remote=...` UDP config was
+    silently ignored (`..` pattern discarded the field). Added post-build
+    `tokio::spawn` to create pre-connected `UdpFace` when `remote` is set.
+    Also added pre-build NLSR neighbor face creation (before `builder.build()`)
+    so faces exist at NLSR startup, avoiding the Hello-fires-before-face-exists
+    race.
+  - **B.13 fix (`fragment_packet` Sequence encoding):** discovered during
+    live run from NFD drop logs; see finding B.13 above. After fix, zero
+    `TLV-TYPE 81` parse errors observed in `nfd-nlsr` logs.
+  **Clean witness result (2026-05-07):** `g04_nlsr_interop.sh` exits 1 with
+  the exact BLOCKED-BY-INTEROP diagnostic at `sync.rs:196`. No NDNLP parse
+  drops. PSync seq-number exchange reaches both sides; route convergence
+  fails only because ndn-rs does not serve/fetch LSA content.
+- **Severity:** MAJOR — **BLOCKED-BY-INTEROP** (G.04 remains open).
+  Blocking issue narrowed to a single missing feature: LSA
+  content serving + fetching via NDN Interest/Data.
+  All other NLSR sub-components (Hello, LSDB, Dijkstra, NPT,
+  RIB writer, PSync seq sync) are implemented and tested.
 - **Reverify:** `cargo test -p ndn-routing -p ndn-sync -p ndn-config`
+- **Next step:** implement LSA Interest/Data serve+fetch in
+  `NlsrSync`; re-run `testbed/tests/audit/g04_nlsr_interop.sh`.
 
 ### G.05 — `DvrProtocol` is an ndn-rs-invented distance-vector routing protocol
 
