@@ -1447,22 +1447,25 @@ Now the findings.
 
 ### C.12 — `ndn-ctl` emits command Interests unsigned
 
-- **Severity: PARTIAL 2026-05-07 → BLOCKED-BY-INTEROP (testbed leg).**
-  `MgmtClient::send_interest` now calls
-  `InterestBuilder::sign_digest_sha256()`, emitting a full v0.3 signed
-  Interest with `InterestSignatureInfo` (type `DigestSha256`),
-  `SigNonce`, `SigTime`, and `ParametersSha256DigestComponent`. This is
-  sufficient for ndn-fwd (ndn-rs's own forwarder) and for localhost-face
-  NFD configured with "certfile any" (accepts `DigestSha256` via
-  `ValidationPolicyAcceptAll` — `command-authenticator.cpp`).
-  **However**, testbed NFD uses `rib.localhop_security` to enforce
-  key-based validation of prefix-registration commands; testbed NFD
-  rejects `DigestSha256`-signed commands (NDNts note, issue #17 thread).
-  Full testbed interop requires `MgmtClient` to accept a `Signer`
-  parameter and emit key-backed `InterestSignatureInfo`. That path is
-  BLOCKED-BY-INTEROP until `MgmtClient` grows a signer field.
-  Witness: GREP-PROOF `testbed/tests/audit/c12_mgmt_sign_digest.sh`
-  (confirms DigestSha256 path exists; exit 0).
+- **Severity: RESOLVED 2026-05-07.**
+  `MgmtClient` now carries a `SigningPolicy` field (DigestSha256 |
+  Key(Arc<dyn Signer>)). The default DigestSha256 path is unchanged.
+  `MgmtClient::with_signer(signer)` overrides to key-backed signing via
+  `InterestBuilder::sign_fallible`, placing the cert/key name in
+  `InterestSignatureInfo::KeyLocator` so testbed NFD can locate the
+  trust anchor (NFD `daemon/mgmt/command-authenticator.cpp:154-202`).
+  `ndn-ctl` gains `--identity <name>` / `--pib <path>` flags; when
+  supplied, the signer is loaded from the PIB and threaded into
+  `MgmtClient::with_signer`.
+  Live testbed NFD interop witness:
+  `testbed/tests/audit/c12_mgmt_sign_key.sh` — exits 2 (SKIP) on this
+  host because `nfd` is not installed; the unit tests in `ndn-ipc`
+  confirm the key-backed path produces a verifiable signed region.
+  Witnesses: GREP-PROOF `testbed/tests/audit/c12_mgmt_sign_digest.sh`
+  (DigestSha256 path, exit 0) + RUST-UNIT (3 tests in
+  `mgmt_client::tests`, exit 0 2026-05-07) + INTEROP-SCRIPT
+  `testbed/tests/audit/c12_mgmt_sign_key.sh` (exit 2 / SKIP-NO-NFD
+  2026-05-07).
 - **Original where:** evaluation deferred to Phase H (binary audit),
   but the security wiring side is this crate — there is no
   `Signer`-backed path through the management client that
