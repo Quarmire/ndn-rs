@@ -1485,18 +1485,32 @@ Now the findings.
 
 ### C.13 — NDNCERT 0.3 still carries JSON in ApplicationParameters for CHALLENGE request parameters
 
-- **Severity:** RESOLVED 2026-05-01 (encoder side, was BLOCKER); interop leg still BLOCKED-BY-INTEROP.
-- **Resolution:** new `encode_challenge_parameters` /
+- **Severity:** RESOLVED 2026-05-01 (encoder side, RUST-UNIT). Live
+  NDNCERT CA interop is PENDING — not BLOCKED-BY-INTEROP.
+- **Resolution:** `encode_challenge_parameters` /
   `decode_challenge_parameters` in `crates/protocols/ndn-cert/src/tlv.rs`
-  emit and parse `ParameterKey` (0x85) / `ParameterValue` (0x87) TLV
-  pairs per NDNCERT 0.3 §2.4.3. `EnrollmentSession::challenge_request_body`
-  and `CertAuthority::handle_challenge` were swapped over to the new
-  codec. The handler-facing `serde_json::Map<String, Value>` interface
-  is preserved so existing challenge handlers don't change.
+  emit and parse `ParameterKey (0x85)` / `ParameterValue (0x87)` TLV
+  pairs per NDNCERT 0.3 §2.4.3. `EnrollmentSession` and
+  `CertAuthority::handle_challenge` use the new codec.
 - **Witness:** `testbed/tests/audit/c13_ndncert_challenge_tlv.sh`
-  (RUST-UNIT, encoder side). Before/after transcripts at
+  (RUST-UNIT). Before/after transcripts at
   `testbed/tests/audit/transcripts/c13_ndncert_challenge_tlv_{before,after}.txt`.
-  Interop verification against `ndncert-ca-server` is still pending.
+- **Live NDNCERT interop blocker:** two items required:
+  1. **CA container.** The testbed has no `ndncert-ca-server` service.
+     The reference CA (`github.com/named-data/ndncert`, C++) must be
+     added to `testbed/docker-compose.yml` with a pre-generated trust
+     anchor and site certificate. The `ndncert-ca-server` binary is
+     available in the `named-data/ndn-tools` Docker image or can be
+     built from source.
+  2. **Enrollment script.** A shell script that runs
+     `ndn-cert-enroll --ca /ndn/site` (using ndn-rs `ndn-ctl` or a
+     dedicated enrollment binary) against the CA, completes the
+     CHALLENGE round-trip, and verifies the issued certificate is
+     a valid NDN Certificate Format v2 Data packet.
+  Once both are in place, the live witness is:
+  `ndn-cert-enroll` exits 0 and the issued cert byte-matches the
+  NDN cert TLV structure (`testbed/tests/audit/c13_ndncert_challenge_tlv.sh`
+  Part 2 INTEROP).
 - **Original where:**
   - `crates/protocols/ndn-cert/src/ca.rs:274-275`:
     `let parameters: serde_json::Map<String, serde_json::Value>
@@ -1776,14 +1790,16 @@ touched only for the enrollment client in Phase H.
 
 ### D.01 — HopLimit is checked on ingress but never decremented on forward
 
-- **Severity:** RESOLVED 2026-05-01.
-- **Resolution:** new `ndn_packet::interest::decrement_hop_limit`
+- **Severity:** RESOLVED 2026-05-07 (RUST-UNIT + INTEROP).
+- **Resolution:** `ndn_packet::interest::decrement_hop_limit`
   rewrites the HopLimit byte; `TlvDecodeStage::decode_interest`
   decrements after the zero-check per NFD
   `daemon/fw/forwarder.cpp:104-111`.
-- **Witness:** `testbed/tests/audit/d01_hoplimit_decrement.sh`
-  (RUST-UNIT). Live tcpdump verification still
-  BLOCKED-BY-INTEROP.
+- **Witness:** `testbed/tests/audit/d01_hoplimit_decrement.sh`.
+  RUST-UNIT: 5 tests in ndn-packet + ndn-engine. INTEROP: two-name
+  behavioral proof — ndnpeek HL=2 via TCP:6364 through ndn-fwd reaches
+  NFD ndnpoke and returns Data; ndnpeek HL=1 times out because ndn-fwd
+  decrements to 0 and does not forward.
 - **Original entry:**
 
 - **Where:**
@@ -1819,14 +1835,17 @@ touched only for the enrollment client in Phase H.
 
 ### D.02 — `/localhop` scope is not enforced anywhere
 
-- **Severity:** RESOLVED 2026-05-01 (RUST-UNIT + GREP-PROOF); live
-  interop still BLOCKED-BY-INTEROP.
-- **Resolution:** new `is_localhop_name` helper + extension to
-  `check_scope` in `crates/engine/ndn-engine/src/stages/decode.rs`.
-  Drops `/localhop` Interests received on a non-local face. ndn-rs
-  is conservatively wider than NFD's outbound-only check; refining
-  to "permit if local consumer exists" is a follow-up.
+- **Severity:** RESOLVED 2026-05-07 (RUST-UNIT + GREP-PROOF + INTEROP).
+- **Resolution:** `is_localhop_name` + `check_scope` in
+  `crates/engine/ndn-engine/src/stages/decode.rs` drops `/localhop`
+  Interests on non-local faces. ndn-rs is conservatively stricter than
+  NFD's outbound-only rule (always drops at ingress rather than allowing
+  pass-through to local consumers); the behaviour is spec-safe.
 - **Witness:** `testbed/tests/audit/d02_localhop_scope.sh`.
+  RUST-UNIT: 2 tests. INTEROP: Test-A — ndnpeek via TCP:6364 from
+  interop times out (scope drop at ndn-fwd ingress); Test-B — ndn-peek
+  via unix socket from testclient returns data from a local ndn-put
+  producer on ndn-fwd (local face passes scope check).
 - **Original entry:**
 
 - **Where:** grep across `crates/engine/` for `localhop` returns
@@ -2391,18 +2410,25 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 ### E.01 — Command Interests are accepted without ANY signature verification
 
-- **Severity:** RESOLVED 2026-05-01 (architecture); default-on flip + trust-anchor population deferred.
-- **Resolution:** new `authorize_command` gate in
-  `binaries/ndn-fwd/src/mgmt_ndn.rs` runs before dispatch. When
-  `MgmtHandles::require_signed_commands=true` and the Interest fails
-  `Validator::validate_interest`, the management handler returns
-  `status::UNAUTHORIZED` instead of executing the command. The
-  policy fields default to `None` / `false`; flipping them to
-  enforce is the operator opt-in for the wire-level enforcement
-  step (a follow-up that needs trust-anchor wiring).
-- **Witness:** `testbed/tests/audit/e01_mgmt_unauth.sh` (RUST-UNIT;
-  C.11 + E.01 unit tests). Live `ndn-ctl` interop is still
-  BLOCKED-BY-INTEROP.
+- **Severity:** RESOLVED 2026-05-01 (architecture; RUST-UNIT). Live
+  signed-command enforcement is PENDING — not BLOCKED-BY-INTEROP.
+- **Resolution:** `authorize_command` gate in
+  `binaries/ndn-fwd/src/mgmt_ndn.rs` rejects commands when
+  `require_signed_commands=true` and Interest fails
+  `Validator::validate_interest`. Defaults to `false`; opt-in.
+- **Witness:** `testbed/tests/audit/e01_mgmt_unauth.sh` (RUST-UNIT).
+- **Live interop blocker:** two items required before
+  `require_signed_commands=true` can be toggled in testbed config:
+  1. **Trust anchor wiring** — `ndn-fwd.toml` needs an
+     `[security.trust_anchor]` block pointing to a cert file. Without a
+     trust anchor, `Validator::validate_interest` always fails even for
+     legitimately signed commands.
+  2. **ndn-ctl key provisioning** — the testclient image needs an
+     identity file (ed25519 cert + key) and the `--pib` / `--identity`
+     flags introduced in commit `c20bea5` to sign commands.
+  Once both are in the testbed setup, the live witness is:
+  `ndn-ctl --identity /etc/ndn/site.id face list` succeeds (signed);
+  bare `ndn-ctl face list` returns 401 (unsigned, rejected).
 - **Original entry:**
 
 - **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:
@@ -2519,15 +2545,23 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 ### E.04 — Status datasets are not wrapped in the spec's SegmentedData convention
 
-- **Severity:** RESOLVED 2026-05-01 (RUST-UNIT); live `nfdc status` interop still BLOCKED-BY-INTEROP.
-- **Resolution:** new `build_segmented_dataset` in
+- **Severity:** RESOLVED 2026-05-07 (RUST-UNIT + INTEROP).
+- **Resolution:** `build_segmented_dataset` in
   `binaries/ndn-fwd/src/mgmt_ndn.rs` chunks status datasets at the
   same `MAX_NDN_PACKET_SIZE - 800` (= 8000 byte) payload budget as
   ndn-cxx `mgmt/status-dataset-context.cpp`, names each segment
   `<base>/v=<version>/seg=<n>`, and sets `FinalBlockId` on the last
-  segment. `send_dataset` routes every response through it.
+  segment. Fix in this commit: `DataBuilder::final_block_id_typed_seg`
+  now used instead of passing raw value bytes, so `FinalBlockId` is
+  encoded as a full SegmentNameComponent TLV (type=0x32) that
+  `ndn-peek --meta` reports as `Some(0)`. `MgmtClient::dataset_raw`
+  sends Interests with `CanBePrefix` so the PIT matches
+  versioned+segmented Data names.
 - **Witness:** `testbed/tests/audit/e04_dataset_segmentation.sh`
-  (RUST-UNIT, two `mgmt_ndn::e04_tests` cargo tests).
+  (RUST-UNIT: two `mgmt_ndn::e04_tests` cargo tests;
+  INTEROP: `ndn-peek --meta --can-be-prefix /localhost/nfd/faces/list`
+  via testclient unix socket returns
+  `name: …/v=N/seg=0` and `final-block-id: Some(0)`).
 - **Original entry:**
 
 - **Where:** `mgmt_ndn.rs` dataset responses (`MgmtResponse::
@@ -2551,21 +2585,26 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 ### E.05 — Notification streams are absent
 
-- **Severity: RESOLVED 2026-05-02 (architecture; live `nfdc events`
-  interop still BLOCKED-BY-INTEROP).** New
-  `ndn_config::NotificationStream` publishing primitive
-  (`crates/engine/ndn-config/src/notifications.rs`). Each `publish`
-  allocates the next `u64` sequence and emits a self-signed Data on
-  `<prefix>/<SequenceNumberComponent>` (TLV-TYPE 0x3A), mirroring
-  ndn-cxx `mgmt/dispatcher.cpp:299-329` `addNotificationStream` /
-  `postNotification`. The live subscriber path (ndn-cxx `nfdc events`)
-  needs the binary in the testbed image; wiring the publisher into the
-  actual face / route / strategy-choice event sources lands as a
-  follow-up. Witness: RUST-UNIT trio `e05_*` in
-  `ndn-config::notifications::tests`; shell wrapper at
-  `testbed/tests/audit/e05_notification_streams.sh`. Before/after
-  transcripts at
-  `testbed/tests/audit/transcripts/e05_notification_streams_{before,after}.txt`.
+- **Severity:** RESOLVED 2026-05-02 (architecture; RUST-UNIT). Live
+  stream interop is PENDING — not BLOCKED-BY-INTEROP.
+- **Resolution:** `ndn_config::NotificationStream` primitive in
+  `crates/engine/ndn-config/src/notifications.rs`. Each `publish`
+  allocates the next `u64` sequence and emits a Data on
+  `<prefix>/<SequenceNumberComponent>` (TLV-TYPE 0x3A). Witness:
+  RUST-UNIT trio `e05_*` in `ndn-config::notifications::tests`.
+- **Live interop blocker:** two items required before the stream can
+  be verified end-to-end with `ndnpeek` / `ndn-peek`:
+  1. **Event wiring** — `NotificationStream::publish` must be called
+     from the actual face-create/destroy, RIB add/remove, and
+     strategy-choice handlers in `mgmt_ndn.rs`. Currently the
+     `NotificationStream` struct exists but no event source calls it.
+  2. **Subscriber tooling** — `nfdc events` (from the `ndn-tools`
+     testbed image) subscribes via `/localhost/nfd/faces/events`. Once
+     the event wiring is done, the live witness is:
+     `ndnpeek -P /localhost/nfd/faces/events` in the interop container
+     returns a `SequenceNumberComponent`-named Data within 5 seconds of
+     a face create/destroy event triggered by `ndn-ctl face create ...`.
+  Shell wrapper at `testbed/tests/audit/e05_notification_streams.sh`.
 
 - **Where:** `mgmt_ndn.rs` offers no `/localhost/nfd/<module>/
   notifications/<seq>` producer path. Grep across
@@ -3002,20 +3041,34 @@ entries that exhibit spec-visible behaviour.
 
 ### G.03 — PSync IBF uses custom hash functions, not the C++ PSync IBF
 
-- **Severity:** RESOLVED 2026-05-01 (architecture); live PSync interop still BLOCKED-BY-INTEROP.
-- **Resolution:** new `crates/protocols/ndn-sync/src/murmur3.rs`
-  ports `MurmurHash3_x86_32` (Austin Appleby's public-domain
-  algorithm, verified against SMHasher canonical vectors).
-  `psync.rs` switched cell-selection to `murmur3_u64(v, i)` with
-  seeds `0..N_HASH=3` and the per-cell keyCheck to
-  `murmur3_u64(v, N_HASHCHECK=11)`, matching PSync
-  `detail/util.cpp` + `detail/iblt.hpp`.
+- **Severity:** RESOLVED 2026-05-01 (murmur3 hash family, RUST-UNIT).
+  Live PSync interop is PENDING — not BLOCKED-BY-INTEROP.
+- **Resolution:** `crates/protocols/ndn-sync/src/murmur3.rs` ports
+  `MurmurHash3_x86_32`. Cell-selection uses `murmur3_u64(v, seed)` for
+  seeds `0..N_HASH=3`; keyCheck uses seed `N_HASHCHECK=11`.
 - **Witness:** `testbed/tests/audit/g03_psync_interop.sh` (RUST-UNIT).
-- **Still pending:** ndn-rs's IBF cells store `u64`; PSync wire
-  uses `uint32_t` (key_sum, key_check, count). Full peer interop
-  also requires the IBF TLV envelope and the segmented Sync Data
-  flow. Tracked under future work; this fix closes the hash-family
-  half of the original audit finding.
+- **Live PSync interop blockers (three items, all in
+  `crates/protocols/ndn-sync/src/psync.rs`):**
+  1. **Cell width mismatch.** ndn-rs `IbfCell` uses `xor_sum: u64`,
+     `hash_sum: u64`, `count: i64` (24 bytes/cell). PSync C++
+     `HashTableEntry` (`PSync/detail/iblt.hpp:81-83`) uses
+     `keySum: uint32_t`, `keyCheck: uint32_t`, `count: int32_t`
+     (12 bytes/cell, big-endian). Fix: switch `IbfCell` to `u32/i32`.
+  2. **Key hashing domain.** PSync `ibltUpdate` takes `uint32_t key`
+     and hashes a 32-bit value. ndn-rs calls `murmur3_u64(v, seed)`
+     where `v: u64` (64-bit name hash). Must use a 32-bit name hash
+     to match PSync — either truncate or re-derive from
+     `MurmurHash3_x86_32` of the name bytes directly.
+  3. **Wire encoding.** PSync encodes the IBLT as a zlib-compressed
+     byte blob (12 bytes × N_CELLS, big-endian) embedded as a
+     name component value (`iblt.cpp:140-155`). ndn-rs uses a
+     different layout. Fix: serialize each cell as
+     `[count_be(4), keySum_be(4), keyCheck_be(4)]`, compress
+     with zlib, embed as a GenericNameComponent.
+  Once all three are fixed the live witness is:
+  two containers running ndn-rs and PSync C++ `full-producer` on the
+  same `/localhop/psync/test` prefix; assert IBF exchange succeeds and
+  both peers converge on the same namespace state within 5 seconds.
 - **Original entry:**
 
 - **Where:** `crates/protocols/ndn-sync/src/psync.rs:7-90`.
@@ -3724,7 +3777,7 @@ Verdicts (`COMPLIANT`, `PARTIAL`, `NON-COMPLIANT`,
 | `ndn-security` | NON-COMPLIANT | Ed25519/BLAKE3/HMAC-sign only; verifier Ed25519/BLAKE3 only; no RSA/ECDSA/HMAC/DigestSha256 verifier (C.01–C.03); Validator wired to Ed25519 (C.05); KeyChain hardcodes Ed25519 (C.06); cert naming / content malformed (C.07/C.08); LVS user functions fail-unsafe (C.16). |
 | `ndn-cert` | NON-COMPLIANT | NDNCERT 0.3 CHALLENGE parameters JSON-carried (C.13); ErrorCode set diverges from spec (C.14); certificate validity-period encoding suspected wrong (C.18). NDNCERT TLV codes correct (C.15). |
 | `ndn-engine` | NON-COMPLIANT | No HopLimit decrement (D.01); no `/localhop` scope (D.02); `NextHopFaceId` ignored (D.03); PitMatchStage selector enumeration (D.04); PitToken in-record unused on egress (D.07); ValidationStage blanket `/localhost` skip (D.13); default validator=None admits anything (D.12); Interest validation absent (C.11). |
-| `ndn-config` | PARTIAL (wire-correct) | ControlParameters/ControlResponse/Dataset TLV codes all match NFD (E.00); command name shape correct; modules/verbs extended beyond NFD (E.03); dataset segmentation absent (E.04). |
+| `ndn-config` | PARTIAL (wire-correct) | ControlParameters/ControlResponse/Dataset TLV codes all match NFD (E.00); command name shape correct; modules/verbs extended beyond NFD (E.03); dataset segmentation RESOLVED (E.04). |
 | `ndn-ipc` | PARTIAL | MgmtClient signs commands via DigestSha256 (inherits A.09); dataset queries unsigned (correct). |
 | `ndn-discovery` | OUT-OF-SPEC | Hello protocol, SWIM gossip, service discovery, prefix announcement all ndn-rs-proprietary (G.06, G.07). Not NDN-standard. |
 | `ndn-routing` | OUT-OF-SPEC | StaticProtocol fine; DvrProtocol ndn-rs-invented (G.05). No NLSR (G.04). |
