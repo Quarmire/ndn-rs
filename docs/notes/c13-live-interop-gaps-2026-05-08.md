@@ -245,28 +245,32 @@ maintain the counter across rounds.
 
 ## Summary
 
-| Gap | Severity | Scope |
-|-----|----------|-------|
-| L1 cert_request is custom blob, not NDN Certificate | BLOCKER | ndn-cert + signing key access |
-| L2 request-id in AppParams, not Interest name | BLOCKER | client.rs + enrollment helper |
-| L3 CHALLENGE AppParams outer TLV layout wrong | BLOCKER | ChallengeRequestTlv redesign |
-| L4 SelectedChallenge outside encrypted plaintext | BLOCKER | encode_challenge_parameters |
-| L5 CHALLENGE response not decrypted | BLOCKER | handle_challenge_response |
-| L6 cert not embedded in response | BLOCKER | client.rs + cert-fetch step |
-| L7 Interests unsigned | BLOCKER | EnrollmentSession API + signing key |
-| L8 IV counter semantics | MINOR | ecdh.rs encrypt |
+| Gap | Severity | Status (2026-05-08) |
+|-----|----------|---------------------|
+| L1 cert_request is custom blob, not NDN Certificate | BLOCKER | **CLOSED** — `new_request_body()` builds self-signed NDN Certificate via `encode_cert_data()` |
+| L2 request-id in AppParams, not Interest name | BLOCKER | **CLOSED** — `request_id_bytes()` accessor; callers append as name component |
+| L3 CHALLENGE AppParams outer TLV layout wrong | BLOCKER | **CLOSED** — `ChallengeRequestTlv` is now `{IV, AuthTag, EncryptedPayload}` only |
+| L4 SelectedChallenge outside encrypted plaintext | BLOCKER | **CLOSED** — `challenge_request_body()` prepends `SelectedChallenge (0xA1)` inside plaintext |
+| L5 CHALLENGE response not decrypted | BLOCKER | **CLOSED** — `handle_challenge_response()` calls `open_envelope()` first |
+| L6 cert not embedded in response | BLOCKER | **CLOSED** — `issued_cert_name()` returns name; callers fetch cert separately |
+| L7 Interests unsigned | BLOCKER | **CLOSED** — `signer()` accessor exposed; callers (enroll.rs, mgmt_ndn.rs) sign Interests |
+| L8 IV counter semantics | MINOR | **CLOSED** — `new_encryption_iv()` + `advance_iv_counter()` in ecdh.rs |
 
-Gaps L1–L7 are all blockers. The fix requires:
+## Resolution (2026-05-08)
 
-1. Redesigning `ChallengeRequestTlv` (L2, L3, L4).
-2. Adding a cert-fetch step to `EnrollmentSession` (L6).
-3. AES-GCM-decrypting the CHALLENGE response before parsing (L5).
-4. Passing a signing key into `EnrollmentSession` (L7).
-5. Building a proper self-signed NDN Certificate for NEW (L1) — the largest
-   scope change, requiring the caller to provide a key pair and construct a
-   cert with NDN naming conventions, ValidityPeriod TLV, and a valid signature.
+All 8 gaps closed in commits 8891a3d–335f5d5 on branch `main`.
 
-The RUST-UNIT witness (`c13_ndncert_challenge_tlv.sh`) proves that
-`encode_challenge_parameters` / `decode_challenge_parameters` emit correct
-0x85/0x87 TLV pairs. That part of the 2026-05-01 work is sound. The gaps
-are in the layers that surround those parameter pairs.
+Remaining gate: **live interop against `ndncert-ca-server`** — BLOCKED on CA
+network infrastructure. The `INTEROP-SCRIPT` witness (`g04_nlsr_interop.sh`
+pattern) cannot run until a CA is reachable. Protocol-level RUST-UNIT tests
+all pass (`cargo test -p ndn-cert`).
+
+Reverify recipe:
+```
+# RUST-UNIT
+cargo test -p ndn-cert -- ecdh tlv c13  # expected: all pass
+
+# INTEROP-SCRIPT (blocked on CA infra)
+# ndncert-ca-server --config ca.conf &
+# cargo run --bin ndn-fwd -- enroll /ca-prefix pin:TOKEN
+```
