@@ -2205,6 +2205,32 @@ touched only for the enrollment client in Phase H.
 
 ### D.12 — ContentStore admission does NOT check that Data has been validated
 
+- **Severity:** RESOLVED 2026-05-08.
+- **Resolution:**
+  - **Bypass site:** `PacketContext.verified: bool` existed but
+    `ValidationStage::process` never set it to `true`, and
+    `CsInsertStage::process` never checked it. The `SafeData`
+    type was constructed on the valid path but immediately
+    discarded without propagating the trust verdict.
+  - **Fix:** `ValidationStage` now sets `ctx.verified = true`
+    on `ValidationResult::Valid`, and on the disabled-validator
+    permissive path. The local-face trusted path in
+    `data_pipeline` also sets `ctx.verified = true`.
+    `CsInsertStage::process` gates on `ctx.verified` before
+    any other admission check — Data with `verified=false`
+    returns `Action::Satisfy` without touching the CS.
+  - **Default-on:** `SecurityConfig.profile` default changed
+    from `"disabled"` to `"default"`. Without a `[security]`
+    block, the router uses `AcceptSigned` (any signed Data,
+    no hierarchy) rather than accepting unsigned Data. The
+    explicit opt-out is `validator_enabled = false` in the
+    `[security]` section; this sets the permissive path where
+    `ValidationStage` skips crypto but still sets
+    `ctx.verified = true` so CS admission is consistent.
+  - Witnesses: `testbed/tests/audit/d12_cs_unvalidated_rejected.sh`
+    (RUST-UNIT, 5 tests in `ndn-engine`).
+- **Original entry:**
+
 - **Where:**
   - `stages/cs.rs::CsInsertStage::process` at lines 42-77
     calls `self.admission.should_admit(data)` after NoCache
@@ -2226,9 +2252,10 @@ touched only for the enrollment client in Phase H.
   admission policy rejects FreshnessPeriod=0 Data".
 - **Spec says:** NFD §4.4 — CS admission is after ingress
   validation. Data that fails validation MUST NOT be
-  admitted. In NFD, validation is enforceable per-CS (some
-  deployments run untrusted-data CSes for benchmarking, but
-  the policy is explicit).
+  admitted. In NFD `daemon/fw/forwarder.cpp:322,404`, CS
+  insert follows the PIT match + validation pipeline;
+  `daemon/table/cs.cpp` admission is gated by the upstream
+  pipeline's validation outcome.
 - **Impact:** the default `validator: None` path admits Data
   with arbitrary signatures (including the DataBuilder::build
   forged DigestSha256 zero-bytes from A.10) to the CS.
@@ -2361,8 +2388,10 @@ touched only for the enrollment client in Phase H.
 - D.07 PitToken in-record not echoed on Data/Nack return path
 - D.09 `BestRouteStrategy` does not retry on Nack
 - D.12 Default `validator: None` admits unvalidated Data into CS
+  — **RESOLVED 2026-05-08** (ctx.verified gate + default-on validator)
 - D.13 ValidationStage bypasses *all* `/localhost` Data as
   "unsigned management" — NFD signs management responses
+  — **RESOLVED 2026-05-01**
 
 **MINOR-tier:**
 
@@ -3968,7 +3997,7 @@ Verdicts (`COMPLIANT`, `PARTIAL`, `NON-COMPLIANT`,
 | `ndn-strategy` | PARTIAL | BestRoute/Multicast correct in principle; no `on_nack` retry on BestRoute (D.09); strategy names unversioned (D.10); `ForwardAfter` OUT-OF-SPEC. |
 | `ndn-security` | NON-COMPLIANT | Ed25519/BLAKE3/HMAC-sign only; verifier Ed25519/BLAKE3 only; no RSA/ECDSA/HMAC/DigestSha256 verifier (C.01–C.03); Validator wired to Ed25519 (C.05); KeyChain hardcodes Ed25519 (C.06); cert naming / content malformed (C.07/C.08); LVS user functions fail-unsafe (C.16). |
 | `ndn-cert` | NON-COMPLIANT | NDNCERT 0.3 CHALLENGE parameters JSON-carried (C.13); ErrorCode set diverges from spec (C.14); certificate validity-period encoding suspected wrong (C.18). NDNCERT TLV codes correct (C.15). |
-| `ndn-engine` | NON-COMPLIANT | No HopLimit decrement (D.01); no `/localhop` scope (D.02); `NextHopFaceId` ignored (D.03); PitMatchStage selector enumeration (D.04); PitToken in-record unused on egress (D.07); ValidationStage blanket `/localhost` skip (D.13); default validator=None admits anything (D.12); Interest validation absent (C.11). |
+| `ndn-engine` | NON-COMPLIANT | No HopLimit decrement (D.01); no `/localhop` scope (D.02); `NextHopFaceId` ignored (D.03); PitMatchStage selector enumeration (D.04); PitToken in-record unused on egress (D.07); Interest validation absent (C.11). D.12 RESOLVED 2026-05-08; D.13 RESOLVED 2026-05-01. |
 | `ndn-config` | PARTIAL (wire-correct) | ControlParameters/ControlResponse/Dataset TLV codes all match NFD (E.00); command name shape correct; modules/verbs extended beyond NFD (E.03); dataset segmentation RESOLVED (E.04). |
 | `ndn-ipc` | PARTIAL | MgmtClient signs commands via DigestSha256 (H.01 RESOLVED 2026-05-07); signed region verifies; dataset queries unsigned (correct). |
 | `ndn-discovery` | OUT-OF-SPEC | Hello protocol, SWIM gossip, service discovery, prefix announcement all ndn-rs-proprietary (G.06, G.07). Not NDN-standard. |
