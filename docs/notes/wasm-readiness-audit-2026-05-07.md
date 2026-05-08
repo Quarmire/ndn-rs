@@ -215,3 +215,70 @@ cargo clippy -p ndn-runtime -p ndn-packet -p ndn-transport \
 4. Replace `tokio::time::interval` in `run_face_sender` and the discovery tick
    with `loop { runtime.sleep(tick_dur).await; ... }`.
 5. Wire `ndn-engine` into `ndn-wasm` as the actual forwarding pipeline.
+
+---
+
+## 7. Phase 1.5a addendum — JoinSet/interval swap (2026-05-08)
+
+Phase 1.5 was scoped to unblock `cargo build --target wasm32-unknown-unknown
+-p ndn-engine`. Path A landed the runtime-abstraction half of the work; the
+deps refactor (split `ndn-discovery`, `ndn-security`, `ndn-faces`) was
+deferred to a focused follow-up session because `EngineInner` carries
+`ndn_discovery::*`, `ndn_security::*`, and `ndn_faces::*` types as struct
+fields and public API parameters — refactoring those is structurally an API
+change that the original prompt's stop condition flags.
+
+### Landed in this slice
+
+- **TaskTracker replaces `tokio::task::JoinSet`.** New helper in
+  `engine.rs` wraps `runtime.spawn` with a per-task `oneshot` drain so
+  `ShutdownHandle::shutdown()` still waits for tasks to exit. Field rename:
+  `ShutdownHandle.tasks` → `tracker`. Existing `shutdown_completes_promptly`
+  test passes unchanged; semantics preserved (cancel → drain).
+- **`tokio::time::interval` → `runtime.sleep` loops** at three production
+  sites:
+    - `builder.rs` discovery tick.
+    - `dispatcher/pipeline.rs` validation drain.
+    - `engine.rs` `run_face_sender` retx tick (sleep-per-iteration; behaves
+      like the previous `MissedTickBehavior::Skip` configuration).
+- **`FaceRunnerCtx.runtime`** added so `run_face_sender` can access the
+  runtime without per-callsite threading.
+- **Witness:** `testbed/tests/audit/wasm_engine_buildable.sh` runs
+  `cargo build --target wasm32-unknown-unknown -p ndn-engine`. Still exits 1
+  after this slice — the swap removes Tokio time dependencies but
+  `ndn-discovery`/`ndn-security`/`ndn-faces` remain hard deps.
+
+### Still NATIVE-ONLY after Phase 1.5a
+
+- `ndn-engine` hard-deps `ndn-discovery` (uses `DiscoveryProtocol`,
+  `NeighborTable`, `InboundMeta`, `MacAddr`, `scope::is_link_local`).
+- `ndn-engine` hard-deps `ndn-security` (uses `SecurityManager`, `Validator`,
+  `CertFetcher`).
+- `ndn-engine` hard-deps `ndn-faces` (behind default-on `face-net` feature)
+  for `LpReliability` and `DEFAULT_UDP_MTU`.
+- `tokio::time::timeout` in `expiry.rs` and `builder.rs` test modules — only
+  affects native test builds, no wasm impact.
+- `tokio::time::sleep` in `expiry.rs` production loops — these tasks are
+  spawned via `runtime.spawn` but the sleep inside is still tokio-bound.
+  Trivially convertible when needed.
+
+### Remaining work for full wasm-buildability (Phase 1.5b)
+
+1. Crypto split: pick stub-on-wasm or RustCrypto split. Recommended:
+   stub-on-wasm to minimize blast radius. Gate `ndn-security` behind a
+   feature in `ndn-engine`; provide trait shapes (`Verifier`, `Signer`,
+   `KeyChain`) accessible regardless.
+2. Discovery trait-crate split: move `DiscoveryProtocol` + `InboundMeta` +
+   `NeighborTable` + `MacAddr` + `scope::*` to a new wasm-safe
+   `ndn-discovery-core` crate; keep the UDP impl in
+   `ndn-discovery-native`.
+3. Move `LpReliability` and `DEFAULT_UDP_MTU` into `ndn-transport` (or a
+   wasm-safe sibling) so the engine's `face-net` reliability path is
+   wasm-buildable. Alternative: hard-cfg-gate the reliability path to
+   non-wasm.
+4. `EngineBuilder::build()` should split: programmatic-construction path
+   (wasm-safe) vs config-driven path (native; may live in a new
+   `ndn-engine-config` or fold into `ndn-config`). `LruCs` allocation in
+   builder is already cfg-gated to non-wasm in `ndn-store`.
+5. Re-run wasm bench (`docs/notes/wasm-phase1-bench-methodology-2026-05-08.md`)
+   and append fresh raw numbers to `docs/notes/`.
