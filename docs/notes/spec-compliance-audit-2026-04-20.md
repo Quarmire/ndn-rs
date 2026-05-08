@@ -3226,14 +3226,51 @@ entries that exhibit spec-visible behaviour.
   the exact BLOCKED-BY-INTEROP diagnostic at `sync.rs:196`. No NDNLP parse
   drops. PSync seq-number exchange reaches both sides; route convergence
   fails only because ndn-rs does not serve/fetch LSA content.
-- **Severity:** MAJOR — **BLOCKED-BY-INTEROP** (G.04 remains open).
-  Blocking issue narrowed to a single missing feature: LSA
-  content serving + fetching via NDN Interest/Data.
-  All other NLSR sub-components (Hello, LSDB, Dijkstra, NPT,
-  RIB writer, PSync seq sync) are implemented and tested.
-- **Reverify:** `cargo test -p ndn-routing -p ndn-sync -p ndn-config`
-- **Next step:** implement LSA Interest/Data serve+fetch in
-  `NlsrSync`; re-run `testbed/tests/audit/g04_nlsr_interop.sh`.
+- **(Phase 8 — 2026-05-08): LSA serve+fetch, Hello race fix, PSync wire format.**
+  Three interop blockers resolved in this phase:
+
+  1. **PSync wire format (ndn-sync/psync_sync.rs):**
+     - `parse_sync_data_names` now unwraps PSyncContent TLV (type=0x80)
+       before reading inner Name TLVs.
+       C++ ref: `PSync/detail/state.hpp:27 — enum { PSyncContent = 128 }`.
+     - `encode_sync_data_names` wraps names in 0x80 TLV and uses
+       `<interest_name>/<version(µs)>/<seg=0>` as the Data name to match
+       C++ SegmentPublisher format.
+       C++ ref: `PSync/detail/segment-publisher.cpp:37`.
+     - Sync Interests now set `CanBePrefix` so NFD can match the segmented
+       Data response with extra name components.
+     - NFD strategy for `/localhop` changed to `multicast` in
+       `testbed/configs/nfd-nlsr/nfd.conf` so C++ NLSR's sync Interests
+       reach ndn-rs's private sync face.
+
+  2. **Hello protocol race fix (binaries/ndn-fwd/main.rs, protocol.rs):**
+     - Engine-registered Face 1 (Hello) was stolen by the engine's
+       `run_face_reader`, causing every Hello to time out. Fix: Face 1 is
+       now a private Hello face (not engine-registered). ndn-rs sends Hello
+       Interests via this face and reads Data responses exclusively.
+     - Incoming Hello Interests from C++ NLSR now handled by a
+       `CallbackFace` (engine-registered at `/<own_router>/nlsr/INFO`).
+       The `CallbackFace` calls `HelloProtocol::handle_incoming_interest()`
+       and returns Hello Data through the engine pipeline.
+       C++ ref: `NLSR/src/hello-protocol.cpp:111 processInterest`.
+
+  3. **Convergence timing (testbed configs):**
+     - `hello_interval`, `adj-lsa-build-interval`, `routing-calc-interval`
+       reduced to 5/2/5 s in both `ndn-fwd.toml` and `nlsr.conf` for the
+       two-node witness. Production defaults (60/10/15 s) unchanged.
+
+  **Witness result (2026-05-08):**
+  `testbed/tests/audit/g04_nlsr_interop.sh` exits 0.
+  Both sides converged within 90 s:
+  - ndn-fwd-nlsr learned `/test/r1/data` from nlsr-cxx.
+  - nlsr-cxx learned `/test/r2/data` from ndn-rs.
+  C++ NLSR image: `ghcr.io/named-data/nlsr:latest`.
+  LSA serve+fetch path: `sync.rs` (fetch) and `protocol.rs`
+  `lsa_io_task` / `serve_lsa_interest` (serve), both landed in phase 7.
+
+- **Severity:** RESOLVED 2026-05-08.
+- **Reverify:** `testbed/tests/audit/g04_nlsr_interop.sh` exits 0.
+  `cargo test -p ndn-routing -p ndn-sync`.
 
 ### G.05 — `DvrProtocol` is an ndn-rs-invented distance-vector routing protocol
 
