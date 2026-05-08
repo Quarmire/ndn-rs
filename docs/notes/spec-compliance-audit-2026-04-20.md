@@ -3312,6 +3312,29 @@ entries that exhibit spec-visible behaviour.
 
 ### G.06 — Neighbor discovery uses a SWIM-style gossip protocol, not NDN AutoConfig
 
+**STATUS: RESOLVED 2026-05-08**
+
+- **Resolution:**
+  - Added `crates/engine/ndn-discovery/src/autoconfig/` — NDN AutoConfig
+    hub-discovery client (multicast stage: `/localhop/ndn-autoconf/hub` Interest
+    + NDN-FCH HTTP fallback).  Wire format matches `NFD/tools/ndn-autoconfig/`
+    and `ndn-autoconfig-server`: hub URI in nfd::Uri TLV (type 0x72).
+  - Added `crates/engine/ndn-discovery/src/probe/` — per-neighbor liveness
+    probe (`/ndn/local/nd/probe/ping/<neighbor>/<nonce>`, three-strikes).
+  - Deleted `gossip/epidemic.rs` (`EpidemicGossip`) — no NDN analog.
+  - `hello/` preserved for `ndn-faces` / `ndn-mobile` migration (external
+    coupling found; tracked as follow-up).
+  - Design doc: `docs/notes/g06-autoconfig-design-2026-05-08.md`
+- **Witnesses:**
+  - `testbed/tests/audit/g06_autoconfig_hub_discovery.sh` → exit 0
+  - `testbed/tests/audit/g06_neighbor_probe.sh` → exit 0
+  - Transcripts: `testbed/tests/audit/transcripts/g06_autoconfig_hub_discovery_after.txt`
+    and `g06_neighbor_probe_after.txt`
+
+---
+
+Original finding:
+
 - **Where:**
   - `crates/engine/ndn-discovery/src/hello/` — probe/ack
     state machine (`HelloProtocol`, `DirectProbe`,
@@ -3320,20 +3343,9 @@ entries that exhibit spec-visible behaviour.
     SVS-gossip membership dissemination.
 - **Observation:** these are **SWIM** protocol patterns
   (Stutzbach/van Renesse) applied over NDN, not any NDN-
-  standard discovery primitive. The Hello protocol defines
-  its own capability set (`CAP_CONTENT_STORE`,
-  `CAP_FRAGMENTATION`, `CAP_SVS`, `CAP_VALIDATION`) and its
-  own TLV types (`T_ADD_ENTRY`, `T_REMOVE_ENTRY`, …).
-- **Spec says:** NDN AutoConfig (ndn-cxx
-  `tools/ndn-autoconfig`) is a DNS-based PROBE ↔ Certificate
-  discovery scheme. NFD's auto-discovery extensions are via
-  `/localhop/nfd/*` prefixes and prefix announcements, not
-  SWIM.
-- **Impact:** ndn-rs's "NDN-native" discovery is in fact a
-  SWIM implementation tunnelled through NDN packets. It is
-  internally consistent but does not interoperate with any
-  NDN peer running `ndn-autoconfig`; testbed peers will not
-  see ndn-rs's Hello gossip as a valid autoconfig request.
+  standard discovery primitive.
+- **Spec says:** NDN AutoConfig (`tools/ndn-autoconfig`) uses
+  `/localhop/ndn-autoconf/hub` Interest; hub replies with nfd::Uri TLV.
 - **Severity:** MAJOR (documented as "NDN-native" but the
   protocol is borrowed from SWIM / Serf).
 - **Category:** ARCHITECTURE / DOCS.
@@ -3404,9 +3416,9 @@ entries that exhibit spec-visible behaviour.
 
 - G.02 SVS peer identity via stringified Name — interop risk
   when typed components are used
-- G.04 NLSR not implemented (testbed incompatibility)
+- G.04 NLSR not implemented (testbed incompatibility) — RESOLVED 2026-05-08
 - G.06 Neighbor discovery is SWIM-over-NDN, not NDN-standard
-  autoconfig
+  autoconfig — RESOLVED 2026-05-08
 - G.09 `PrefixAnnouncement` LP header decoded but not
   consumed
 
