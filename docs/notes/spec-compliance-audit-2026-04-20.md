@@ -2443,6 +2443,56 @@ lru_cs, fjall_cs, fib — skimmed), `ndn-engine` (stages/decode,
 pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 (best_route, multicast — skimmed).
 
+### D.19 — Check-then-act race on PIT and FIB under parallel pipeline
+
+- **Severity:** RESOLVED 2026-05-08 (was BLOCKER under default
+  `pipeline_threads = available_parallelism()`).
+- **Pre-fix sites:**
+  - `crates/engine/ndn-engine/src/stages/pit.rs:54-100` —
+    `PitCheckStage::process` did
+    `with_entry_mut(...) → if None { insert(...) }`. The
+    per-shard lock was released between the lookup and the
+    insert. Two pipeline threads racing on the same
+    `(name, forwarding_hint)` token could both observe "no
+    entry" and both fall through; the second `insert` silently
+    overwrote the first's in-records.
+  - `crates/foundation/ndn-store/src/fib.rs::Fib::add_nexthop`
+    had the symmetric `get(...) → insert(...)` race on the
+    FIB's `NameTrie`.
+- **Reproducer (PIT):** N=100 concurrent consumer faces calling
+  `next_spark()` for the same name on a fresh engine reliably
+  lost 1–3 in-records per startup on M-series macOS. Workaround
+  prior to fix: `EngineConfig { pipeline_threads: 1, .. }`.
+- **Resolution:** atomic check-and-insert at the data-structure
+  boundary.
+  - `Pit::with_entry_or_insert` holds the per-shard write lock
+    (DashMap entry API on native; `HashMap::entry` under
+    `Mutex` on wasm32) across the lookup and the insert.
+    Stage code calls it instead of the racy
+    `with_entry_mut → insert` pair.
+  - `NameTrie::update` holds the leaf node's `RwLock` write
+    guard across a closure-style read-modify-write.
+    `Fib::add_nexthop` uses it.
+- **Witnesses:**
+  - `testbed/tests/audit/d19_pit_concurrent_in_records.sh`
+    (driver). Runs:
+    - `cargo test -p ndn-engine --lib stages::pit::d19_tests`
+      (N=2, N=10, N=100×5 iterations of barrier-released
+      threads through `PitCheckStage::process`; asserts all
+      in-records survive).
+    - `cargo test -p ndn-store --lib
+      fib::tests::d19_concurrent_add_nexthop_preserves_all`
+      (N=50 barrier-released `add_nexthop` calls; asserts all
+      nexthops survive).
+- **Spec context:** the architecture brief (`ARCHITECTURE.md`
+  "DashMap PIT — no global lock on the hot path") is correct
+  for read-then-mutate-existing patterns. It is NOT correct for
+  check-then-insert patterns when the shard-level atomicity is
+  not held across both halves. The `entry`-API codifies the
+  contract.
+- **Category:** CORRECTNESS / CONCURRENCY (not spec-compliance;
+  filed in the audit as the project's correctness ledger).
+
 ---
 
 ## Phase E — NFD-compatible management protocol

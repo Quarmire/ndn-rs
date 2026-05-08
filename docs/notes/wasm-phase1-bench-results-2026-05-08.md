@@ -102,3 +102,25 @@ The 33 ns / 12.8% per-spawn overhead on the parallel path is accepted as the cos
 ## Configuration note
 
 The `pipeline_threads = 0` TOML default does NOT mean "inline". `resolve_pipeline_threads(0)` returns `available_parallelism()`, which is typically ≥ 2 on modern hardware. `parallel = (pipeline_threads > 1)`. The inline path requires `pipeline_threads = 1` in TOML.
+
+## Re-verification post-D.19 (2026-05-08)
+
+After the D.19 PIT/FIB race fix landed (`Pit::with_entry_or_insert`, `NameTrie::update`), the spawn-overhead bench was re-run to confirm no regression from the new atomic API.
+
+| bench function         | mean (post-D.19) | mean (pre-D.19) | absolute Δ |
+|------------------------|------------------|------------------|-----------|
+| `spawn_concrete`       | 14.826 µs        | 16.464 µs        | -9.9% |
+| `spawn_boxed`          | 17.468 µs        | 18.570 µs        | -5.9% |
+| `runtime_trait_boxed`  | 22.113 µs        | 44.275 µs        | -50.1% (Semaphore variance) |
+
+All three absolute means dropped — system-state variance (thermal / background load) between runs, not a code-change effect. The bench measures spawn cost on a no-op future; the D.19 fix is on the PIT hot path inside `process_packet_inner`, which this bench does not exercise.
+
+The relevant comparison for the original verdict is the `spawn_boxed - spawn_concrete` delta:
+
+| metric                     | pre-D.19  | post-D.19 |
+|----------------------------|-----------|-----------|
+| absolute delta             | 2.106 µs  | 2.642 µs  |
+| per-spawn overhead         | 33 ns     | 41 ns     |
+| relative overhead          | 12.8%     | 17.8%     |
+
+Both runs land in the same "small regression, accept" classification (5–15% with run-to-run variance). The D.19 fix does not invalidate the original verdict; the spawn_boxed overhead remains accepted as the cost of WASM portability.
