@@ -1514,31 +1514,47 @@ Now the findings.
 ### C.13 — NDNCERT 0.3 still carries JSON in ApplicationParameters for CHALLENGE request parameters
 
 - **Severity:** RESOLVED 2026-05-01 (encoder side, RUST-UNIT). Live
-  NDNCERT CA interop is PENDING — not BLOCKED-BY-INTEROP.
-- **Resolution:** `encode_challenge_parameters` /
+  NDNCERT CA interop is BLOCKED — 8 structural wire-format gaps diagnosed
+  2026-05-08 (see `docs/notes/c13-live-interop-gaps-2026-05-08.md`).
+- **Resolution (encoder side):** `encode_challenge_parameters` /
   `decode_challenge_parameters` in `crates/protocols/ndn-cert/src/tlv.rs`
   emit and parse `ParameterKey (0x85)` / `ParameterValue (0x87)` TLV
   pairs per NDNCERT 0.3 §2.4.3. `EnrollmentSession` and
   `CertAuthority::handle_challenge` use the new codec.
-- **Witness:** `testbed/tests/audit/c13_ndncert_challenge_tlv.sh`
+- **Witness (encoder side):** `testbed/tests/audit/c13_ndncert_challenge_tlv.sh`
   (RUST-UNIT). Before/after transcripts at
   `testbed/tests/audit/transcripts/c13_ndncert_challenge_tlv_{before,after}.txt`.
-- **Live NDNCERT interop blocker:** two items required:
-  1. **CA container.** The testbed has no `ndncert-ca-server` service.
-     The reference CA (`github.com/named-data/ndncert`, C++) must be
-     added to `testbed/docker-compose.yml` with a pre-generated trust
-     anchor and site certificate. The `ndncert-ca-server` binary is
-     available in the `named-data/ndn-tools` Docker image or can be
-     built from source.
-  2. **Enrollment script.** A shell script that runs
-     `ndn-cert-enroll --ca /ndn/site` (using ndn-rs `ndn-ctl` or a
-     dedicated enrollment binary) against the CA, completes the
-     CHALLENGE round-trip, and verifies the issued certificate is
-     a valid NDN Certificate Format v2 Data packet.
-  Once both are in place, the live witness is:
-  `ndn-cert-enroll` exits 0 and the issued cert byte-matches the
-  NDN cert TLV structure (`testbed/tests/audit/c13_ndncert_challenge_tlv.sh`
-  Part 2 INTEROP).
+- **Witness (live interop):** `testbed/tests/audit/c13_ndncert_live_interop.sh`
+  — exits 1 today; documents the 8 gaps; will exit 0 once gaps L1–L7 are
+  fixed and the CA container is in place.
+- **Live interop diagnosis 2026-05-08:** Compared `EnrollmentSession` /
+  `ChallengeRequestTlv` against `ndncert/src/requester-request.cpp`,
+  `ndncert/src/detail/request-encoder.cpp`,
+  `ndncert/src/detail/crypto-helpers.cpp`, and
+  `ndncert/src/challenge/challenge-pin.cpp`. Found 8 structural gaps
+  (L1–L8); all of L1–L7 are blockers:
+  - **L1** `cert_request` in NEW must be a self-signed NDN Certificate
+    (ref: `request-encoder.cpp:63-68`); ndn-rs sends a custom binary blob.
+  - **L2** CHALLENGE Interest name must carry request-id as a name
+    component at `caPrefix.size() + 2` (ref: `requester-request.cpp:217`,
+    `ca-module.cpp:477`); ndn-rs embeds it in ApplicationParameters.
+  - **L3** CHALLENGE ApplicationParameters outer TLV must be
+    `{IV, AuthTag, EncryptedPayload}` (ref: `crypto-helpers.cpp:388-413`);
+    ndn-rs sends `{RequestId, SelectedChallenge, IV, EncryptedPayload, AuthTag}`.
+  - **L4** `SelectedChallenge (0xA1)` must be first element inside the
+    AES-GCM plaintext (ref: `challenge-pin.cpp:117-118`); ndn-rs puts it
+    in the outer cleartext wrapper.
+  - **L5** CHALLENGE response Content is AES-GCM encrypted
+    (ref: `challenge-encoder.cpp:48-51`); ndn-rs parses it as plaintext TLV.
+  - **L6** Issued cert is returned by `IssuedCertName` only; a separate
+    cert-fetch Interest is required (ref: `requester-request.cpp:242-248`);
+    ndn-rs expects cert bytes embedded in the response.
+  - **L7** Both NEW and CHALLENGE Interests must be signed with the
+    requester's key (ref: `requester-request.cpp:148, 227`); ndn-rs
+    produces unsigned bodies.
+  - **L8** IV must use `{random-8 || counter-4}` structured layout (minor;
+    only matters for multi-round challenges).
+  Full details: `docs/notes/c13-live-interop-gaps-2026-05-08.md`.
 - **Original where:**
   - `crates/protocols/ndn-cert/src/ca.rs:274-275`:
     `let parameters: serde_json::Map<String, serde_json::Value>
