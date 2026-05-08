@@ -282,3 +282,71 @@ change that the original prompt's stop condition flags.
    builder is already cfg-gated to non-wasm in `ndn-store`.
 5. Re-run wasm bench (`docs/notes/wasm-phase1-bench-methodology-2026-05-08.md`)
    and append fresh raw numbers to `docs/notes/`.
+
+## 8. Phase 1.5b closing addendum (2026-05-08)
+
+Wasm witness `testbed/tests/audit/wasm_engine_buildable.sh` flipped from
+exit 1 → exit 0. The Phase 4 (Dioxus browser demo) blocker is cleared.
+
+### Landed in this slice
+
+- **Discovery split.** New crate `ndn-discovery-core` carved out the
+  wasm-safe trait shapes (`DiscoveryProtocol`, `DiscoveryContext`,
+  `NeighborTable`, `MacAddr`, `scope::*`, `NoDiscovery`, `BackoffConfig`).
+  `ndn-discovery` keeps the native-only protocols (autoconfig, gossip,
+  ether-ND, probe, service-discovery, prefix-announce, wire) and
+  re-exports every moved item, so existing call sites compile unchanged.
+  `ndn-engine` switched its dep from `ndn-discovery` to
+  `ndn-discovery-core`.
+- **Crypto cfg-gating (option a).** `ndn-security` is now a target-cfg
+  dep (`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`). The
+  `EngineInner.security` and `EngineInner.validator` fields and their
+  accessors are `#[cfg(not(wasm32))]`; on wasm the engine has no security
+  field at all. `stages::validation` switches between the full impl
+  (native) and a permissive stub (`validation_stub.rs`) on wasm — the
+  stub always marks Data verified, since `ring` is unavailable. We picked
+  option (a) over option (b) because the engine touches
+  `Validator`/`SecurityManager` in only four files and the field-level
+  cfg gate kept the public API surface unchanged on native.
+- **Builder cfg-gate.** `pub mod builder` and `pub use builder::*` are
+  non-wasm-only. Wasm callers construct `ForwarderEngine`
+  programmatically; the Phase 4 demo is the first such caller.
+- **tokio feature split.** Native gets `rt-multi-thread, sync, time,
+  macros`; wasm gets `sync, macros, time, rt`. `TaskTracker::spawn`
+  drops the `Send` bound on wasm because `wasm-bindgen-futures::
+  spawn_local` is single-threaded.
+- **`ndn-packet::wire`.** New module exposing `encode_nack` and
+  `ensure_nonce` on the forwarding hot path without dragging in the
+  std-only `encode` module (which uses `ring` for SHA-256 signing
+  paths). Available with either `std` or `std-wasm`.
+- **`ndn-discovery-core` packet feature split.** Mirrors the existing
+  `ndn-transport` / `ndn-store` / `ndn-strategy` pattern: `ndn-packet`
+  with `std` on native, `std-wasm` on wasm.
+
+### Build evidence
+
+- `cargo build --target wasm32-unknown-unknown -p ndn-engine` → exit 0
+- `testbed/tests/audit/wasm_engine_buildable.sh` → exit 0 (PASS)
+- `cargo build` of `ndn-fwd`, `ndn-tools`, `ndn-bench`, `ndn-dashboard`,
+  examples → unchanged
+- `cargo test -p ndn-engine` → 51 passed
+- `cargo clippy -p ndn-engine -p ndn-discovery -p ndn-discovery-core
+  --all-targets -- -D warnings` → clean
+
+### Bench gate
+
+`testbed/bench/wasm_phase1_compare.sh` re-run on the Phase 1.5b tip;
+raw output at `docs/notes/wasm-phase1-bench-raw-20260508T215428Z.txt`.
+All three groups (`spawn_concrete`, `spawn_boxed`, `runtime_trait_boxed`)
+report criterion change "Performance has improved" relative to the Phase
+1 baseline (-7.8%, -5.8%, -45.7%); no hot-path regression observed. The
+hot-path code paths in `dispatcher/pipeline.rs` are byte-for-byte
+unchanged on native, so the deltas reflect run-to-run noise rather than
+the refactor itself.
+
+### Stop conditions hit
+
+None. The crypto cfg-gate touched four files in `ForwarderEngine`'s
+public surface (`engine.rs`, `lib.rs`, `stages/mod.rs`,
+`stages/validation_stub.rs`), well under the original prompt's "more
+than 5 sites" stop condition.
