@@ -1,0 +1,62 @@
+=== wasm_phase1_compare — 20260508T194754Z ===
+Repo: /Users/pmle/Documents/Dev/ndn-rs
+
+=== environment ===
+Darwin 25.1.0 arm64
+Apple M4 Pro
+12
+12
+WARNING: system load average 2.46 > 1.0 — results may have high variance
+
+=== build ===
+   Compiling ndn-faces v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/faces/ndn-faces)
+   Compiling ndn-security v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-security)
+   Compiling ndn-discovery v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-discovery)
+   Compiling ndn-engine v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-engine)
+    Finished `release` profile [optimized] target(s) in 8.00s
+
+=== criterion run ===
+Command: RUSTFLAGS=-C target-cpu=native cargo bench -p ndn-engine --bench pipeline -- spawn_overhead --save-baseline d19_post
+
+   Compiling ndn-store v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/foundation/ndn-store)
+   Compiling ndn-security v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-security)
+   Compiling ndn-strategy v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-strategy)
+   Compiling ndn-discovery v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-discovery)
+   Compiling ndn-engine v0.1.0 (/Users/pmle/Documents/Dev/ndn-rs/crates/engine/ndn-engine)
+    Finished `bench` profile [optimized] target(s) in 5.14s
+     Running benches/pipeline.rs (target/release/deps/pipeline-895986e74a562010)
+Gnuplot not found, using plotters backend
+Benchmarking spawn_overhead/spawn_concrete
+Benchmarking spawn_overhead/spawn_concrete: Warming up for 3.0000 s
+Benchmarking spawn_overhead/spawn_concrete: Collecting 100 samples in estimated 5.0579 s (338k iterations)
+Benchmarking spawn_overhead/spawn_concrete: Analyzing
+spawn_overhead/spawn_concrete
+                        time:   [14.765 µs 14.826 µs 14.882 µs]
+                        thrpt:  [4.3004 Melem/s 4.3168 Melem/s 4.3347 Melem/s]
+Found 5 outliers among 100 measurements (5.00%)
+  2 (2.00%) low mild
+  3 (3.00%) high mild
+Benchmarking spawn_overhead/spawn_boxed
+Benchmarking spawn_overhead/spawn_boxed: Warming up for 3.0000 s
+Benchmarking spawn_overhead/spawn_boxed: Collecting 100 samples in estimated 5.0179 s (273k iterations)
+Benchmarking spawn_overhead/spawn_boxed: Analyzing
+spawn_overhead/spawn_boxed
+                        time:   [17.392 µs 17.468 µs 17.542 µs]
+                        thrpt:  [3.6483 Melem/s 3.6639 Melem/s 3.6799 Melem/s]
+Found 4 outliers among 100 measurements (4.00%)
+  3 (3.00%) high mild
+  1 (1.00%) high severe
+Benchmarking spawn_overhead/runtime_trait_boxed
+Benchmarking spawn_overhead/runtime_trait_boxed: Warming up for 3.0000 s
+Benchmarking spawn_overhead/runtime_trait_boxed: Collecting 100 samples in estimated 5.1061 s (232k iterations)
+Benchmarking spawn_overhead/runtime_trait_boxed: Analyzing
+spawn_overhead/runtime_trait_boxed
+                        time:   [22.056 µs 22.113 µs 22.172 µs]
+                        thrpt:  [2.8865 Melem/s 2.8942 Melem/s 2.9017 Melem/s]
+Found 3 outliers among 100 measurements (3.00%)
+  2 (2.00%) high mild
+  1 (1.00%) high severe
+
+
+Raw output: /Users/pmle/Documents/Dev/ndn-rs/docs/notes/wasm-phase1-bench-raw-20260508T194754Z.txt
+Criterion HTML: /Users/pmle/Documents/Dev/ndn-rs/target/criterion/spawn_overhead/
