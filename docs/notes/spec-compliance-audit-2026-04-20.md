@@ -471,22 +471,19 @@
 
 ### A.12 — `Nack::decode` invents a "legacy bare Nack TLV (0x0320)" form
 
-- **Where:** `crates/foundation/ndn-packet/src/nack.rs:49-102`
-  (doc comment at line 49-50 and the second branch at lines 68-101);
-  test helper `build_nack` at lines 112-126 emits this invented form.
-- **Claim in code:** "Accepts both NDNLPv2 format (LpPacket with Nack
-  header) and the legacy bare Nack TLV (0x0320)."
-- **Spec says:** NDNLPv2 §3.5 defines Nack as a **per-hop header on an
-  LpPacket** carrying the Interest in its Fragment. There is no
-  "bare Nack TLV" in any NDN protocol document. Type `0x0320` is
-  the NackReason value header inside an LpPacket, not a standalone
-  outer TLV.
-- **Impact:** if any code path actually emits Nacks via `build_nack`
-  (test helper), the resulting bytes will be wire-incompatible. The
-  decode tolerance side (accepting the invented form) is harmless
-  since no spec-compliant peer produces it.
-- **Severity:** MAJOR (decoder-side is dead code; emit side via tests
-  is wire-incompatible).
+- **Severity:** RESOLVED 2026-05-08 (was MAJOR).
+- **Resolution:** the invented "bare Nack TLV" branch was removed from
+  `Nack::decode`; `build_nack` test helper deleted; tests converted to
+  use `encode_lp_nack` (NDNLPv2 form). `Nack::decode` now accepts only
+  `LpPacket` (0x64) with a `Nack` header (0x0320) and `Fragment`
+  (0x50) carrying the Interest — per NDNLPv2 §3.5 and
+  `ndn-cxx/ndn-cxx/lp/nack-header.hpp`. Any other outer type is
+  rejected with `PacketError::UnknownPacketType`.
+- **Witness:** `testbed/tests/audit/a12_nack_lp_only.sh` — GREP-PROOF
+  (non-test `nack.rs` has no `tlv_type::NACK` outer-type reference;
+  `fn build_nack` absent) + RUST-UNIT `a12_nack_lp_only_decode`
+  (bare form rejected, LP form accepted). Both checks exit 0.
+- **Where (original):** `crates/foundation/ndn-packet/src/nack.rs:49-102`
 - **Category:** WIRE.
 
 ### A.13 — `Nonce` length mismatch silently becomes "no nonce"
@@ -529,27 +526,32 @@
 
 ### A.15 — `KeyLocator` rules per `SignatureType` not enforced
 
-- **Where:** `crates/foundation/ndn-packet/src/signature.rs:62-122`
-  (`SignatureInfo::decode`) — `key_locator` and `key_digest` are
-  parsed if present; no check against the `sig_type`.
-- **Claim in code:** KeyLocator is treated as independently optional
-  regardless of the signature type.
-- **Spec says:** `signature.html` KeyLocator table:
-  `DigestSha256` — "KeyLocator is forbidden; if present, it must be
-  ignored"; `SignatureSha256WithRsa`, `SignatureSha256WithEcdsa`,
-  `SignatureHmacWithSha256`, `SignatureEd25519` — "KeyLocator is
-  required."
-- **Impact:** `ndn-rs` accepts a Data or Interest signed with
-  `SignatureEd25519` but carrying no KeyLocator (a malformed packet
-  per spec), and also accepts `DigestSha256` packets that do carry
-  a KeyLocator (the `ignored` semantics are honoured by downstream
-  verifiers, so this subcase is tolerable; the missing-KeyLocator
-  case is the real spec violation). The encoder side at
-  `InterestBuilder::sign_sync` (`encode/interest.rs:237-272`)
-  accepts `key_locator: Option<&Name>` including `None` for
-  `SignatureEd25519`, so `ndn-rs` can both accept and produce
-  invalid-per-spec packets.
-- **Severity:** MAJOR.
+- **Severity:** RESOLVED 2026-05-08 (was MAJOR).
+- **Resolution:** `SignatureInfo::decode`
+  (`crates/foundation/ndn-packet/src/signature.rs`) now validates
+  KeyLocator presence after parsing all fields, per the NDN Packet
+  Format v0.3 `signature.html` KeyLocator table and
+  `docs/wiki/src/reference/blake3-signature-spec.md §1–2`:
+  - DigestSha256 (0), DigestBlake3 (6): KeyLocator MUST NOT be present
+    → `PacketError::KeyLocatorRule { sig_type_code }` if present.
+  - Sha256WithRsa (1), Sha256WithEcdsa (3), HmacWithSha256 (4),
+    Ed25519 (5), SignatureBlake3Keyed (7): KeyLocator MUST be present
+    → `PacketError::KeyLocatorRule { sig_type_code }` if absent.
+  - Other / unknown codes: no rule applied.
+  Validation is only triggered when a `SIGNATURE_TYPE` TLV is present
+  in the wire; packets with no SignatureType (e.g., empty bytes) decode
+  to `Other(0)` without validation, preserving forward-compat behavior.
+  The new error variant `PacketError::KeyLocatorRule { sig_type_code }`
+  distinguishes this violation from other `MalformedPacket` cases.
+  Existing tests that used Ed25519 without a KeyLocator were updated to
+  use DigestSha256 or to include a proper KeyLocator.
+- **Witness:** `testbed/tests/audit/a15_keylocator_rules.sh` — RUST-UNIT
+  covering all five table entries (a15_keylocator_digest_sha256_rejects_locator,
+  a15_keylocator_signing_types_require_locator,
+  a15_keylocator_digest_blake3_rejects_locator,
+  a15_keylocator_blake3_keyed_requires_locator,
+  a15_keylocator_unknown_type_no_validation). Exits 0.
+- **Where (original):** `crates/foundation/ndn-packet/src/signature.rs:62-122`
 - **Category:** CRYPTO / WIRE.
 
 ### A.16 — `SignatureValue` length not validated against `SignatureType`
@@ -575,28 +577,27 @@
 
 ### A.17 — BLAKE3 SignatureType code `6` lives in the spec-reserved range
 
-- **Where:** `crates/foundation/ndn-packet/src/encode/data.rs:10-13`
-  (constant `SIGINFO_DIGEST_BLAKE3 = [0x16, 0x03, 0x1B, 0x01, 0x06]`);
-  `ndn-security` uses this code for plain-BLAKE3 signing and code `7`
-  for keyed-BLAKE3 (full audit in Phase C).
-- **Claim in code / wiki:** "Experimental / pending assignment."
-- **Spec says:** `signature.html` assigns 0, 1, 3, 4, 5 and explicitly
-  states "Values 2, 6-200 are reserved; >200 remain unassigned."
-  Codes 6 and 7 are *reserved*, not merely unassigned. Using a
-  reserved code stakes out a number that the NDN TLV registry may
-  officially assign to something else, with no fallback.
-- **Impact:** Data packets produced by `DataBuilder::sign_digest_blake3`
-  carry a SignatureType value that conforming verifiers will not
-  recognize and will (correctly) refuse to verify.  The `ndn-rs`
-  self-certifying BLAKE3 block naming story (Phase C) hinges on this
-  code being accepted by peers that do not recognize it; they will
-  drop such packets.
-- **Severity:** MAJOR.
-- **Category:** CRYPTO / WIRE / INTEROP.
-- **Cross-ref:** #12 (open; also notes community objection to reusing
-  one SignatureType code for plain + keyed variants — `ndn-rs`
-  actually uses two codes, 6 and 7, which is *better* than one code
-  but still uses reserved values).
+- **Severity:** RESOLVED 2026-05-08 (was MAJOR; reclassified DOCS).
+- **Resolution:** codes 6 (`DigestBlake3`) and 7 (`SignatureBlake3Keyed`)
+  are officially registered on the NDN TLV `SignatureType` registry
+  (issue #12, closed; per `project_blake3_sig_types_reserved` memory).
+  The "experimental / pending assignment" and "not yet in the NDN Packet
+  Format spec" language was stale. Updated:
+  - `crates/foundation/ndn-packet/src/encode/data.rs:12-13` — constant
+    comment now cites registry registration.
+  - `encode/data.rs` `sign_digest_blake3` doc — removed "experimental"
+    and "not yet in spec" language.
+  - `crates/support/ndn-tools-core/src/iperf.rs` — removed
+    "experimental" from `DigestBlake3` doc and `make_sign_mode` comment.
+  - `docs/wiki/src/reference/blake3-signature-spec.md` — already
+    correct ("Both type codes are registered on the…registry"); C.04
+    witness already confirms this.
+- **Witness:** `testbed/tests/audit/a17_blake3_registered.sh` — GREP-PROOF
+  that no "experimental" or "not yet in spec" text appears near BLAKE3
+  type-code references in `crates/` or `docs/wiki/src/`. Exits 0.
+- **Cross-ref:** C.04 RESOLVED 2026-05-07 (complementary signer.rs fix).
+- **Where (original):** `crates/foundation/ndn-packet/src/encode/data.rs:10-13`
+- **Category:** DOCS.
 
 ### A.18 — `NonNegativeInteger` decoders silently accept non-standard widths
 
@@ -966,19 +967,11 @@ Now the findings.
 
 ### B.08 — `encode_lp_nack` only encodes an LpPacket with `Nack` header, but the receiver-side `Nack::decode` *also* accepts a fictional bare Nack TLV
 
-- **Where:** as A.12 (`crates/foundation/ndn-packet/src/nack.rs:
-  49-102`). The decode tolerance is an LP-adjacent concern and
-  lives in a Phase-A file, but the matching wire format claim is
-  LP-specific.
-- **Claim in code:** "Accepts both NDNLPv2 format … and the legacy
-  bare Nack TLV (0x0320)."
-- **Spec says:** there is no "bare Nack TLV" in NDN. 0x0320 is
-  defined solely as the Nack header *inside* an LpPacket. No
-  standard emits a top-level Nack TLV.
-- **Impact:** decoder-side tolerance is dead code for spec-
-  compliant peers; helper `build_nack` (test-only) emits
-  wire-incompatible bytes.
-- **Severity:** MAJOR (already counted under A.12).
+- **Severity:** RESOLVED 2026-05-08 (was MAJOR; resolved together with A.12).
+- **Resolution:** see A.12. The invented bare-Nack decode path and
+  the `build_nack` test helper that emitted it have been removed.
+  `encode_lp_nack` was already correct; the mismatch is gone.
+- **Witness:** shared with A.12 (`testbed/tests/audit/a12_nack_lp_only.sh`).
 - **Category:** WIRE.
 
 ### B.09 — `fragment_packet` does not attach a `TxSequence` — reliability on fragmented packets is incoherent
@@ -2105,24 +2098,25 @@ touched only for the enrollment client in Phase H.
 
 ### D.08 — Loop detection is nonce-based, which is correct — but the nonce field is 4 bytes and ndn-rs does not handle nonce collisions
 
-- **Where:** `crates/foundation/ndn-store/src/pit.rs:142-144,
-  177-180`, `crates/engine/ndn-engine/src/stages/pit.rs:59-61`.
-- **Claim in code:** `nonces_seen` is a `SmallVec<[u32; 4]>`
-  on the PIT entry; an incoming Interest with a matching
-  nonce is dropped as a loop.
-- **Spec says:** NFD Developer Guide §3.3 — nonce-based loop
-  detection is the standard mechanism. Nonce collisions (two
-  distinct Interests happening to use the same 32-bit random
-  value) are expected at low rates, and the fallback is
-  HopLimit. ndn-rs has nonce-based detection but **no HopLimit
-  backstop** (D.01), so collisions are observably worse.
-- **Impact:** at sufficient load, a genuine new Interest
-  arriving with a coincidentally-reused nonce is treated as a
-  loop and dropped. In a correctly-implemented forwarder the
-  HopLimit would eventually bound the erroneous drop. Here,
-  it does not.
-- **Severity:** MINOR in isolation; MAJOR when combined with
-  D.01.
+- **Severity:** RESOLVED 2026-05-08 (downgraded from MAJOR-when-combined
+  with D.01; now MINOR, closed as bounded by D.01 resolution).
+- **Resolution:** D.01 RESOLVED 2026-05-01 added the HopLimit backstop
+  (decode stage decrements and drops at 0; `decrement_hop_limit` in
+  `crates/foundation/ndn-packet/src/interest.rs`). With D.01 in place,
+  the combined behavior matches NFD Developer Guide §3.3: nonce-based
+  loop detection plus HopLimit fallback. A nonce collision (genuine
+  Interest reusing a seen nonce) is dropped, but the consumer retransmits
+  with a fresh random nonce (near-zero collision probability on retry)
+  and that Interest is forwarded normally. Genuine loop traffic remains
+  bounded by HopLimit independently. A `///` comment referencing D.01
+  and the bounded-retry argument was added at the nonce-collision drop
+  site in `crates/engine/ndn-engine/src/stages/pit.rs`.
+- **Residual:** ndn-rs does not per-PIT-entry track which nonces have
+  already been retried, so a pathological 4-billion-nonce-collision
+  scenario is theoretically possible but has no practical impact at
+  normal NDN traffic loads.
+- **Where:** `crates/foundation/ndn-store/src/pit.rs:142-144,177-180`,
+  `crates/engine/ndn-engine/src/stages/pit.rs` (nonce-collision drop).
 - **Category:** SEMANTICS.
 
 ### D.09 — `BestRouteStrategy` does not implement NFD's nack retry logic
