@@ -3084,6 +3084,26 @@ Phase I respectively.
 - **Severity:** MINOR.
 - **Category:** NAMING.
 
+### F.13 — issue #14 — Server-side WebTransport listener — RESOLVED 2026-05-08
+
+- **Where:** new crate
+  `crates/faces/ndn-face-webtransport/` (server-side WT
+  listener; `wts://host:port` FaceUri).  Datagram framing
+  mirrors ndnd's `HTTP3Transport` choice in
+  `~/Documents/Dev/ndnd/fw/face/http3-transport.go`
+  (`SendDatagram` / `ReceiveDatagram`).
+- **ACME path:** `crates/foundation/ndn-acme/`
+  (`CertSource = Pem | Acme | SelfSignedDev`, DNS-01 via a
+  `DnsProvider` trait; Cloudflare impl shipped, others left
+  as trait stubs).  Forwarder TOML wiring at
+  `[listeners.webtransport]`.
+- **Witnesses:** `testbed/tests/audit/i14_wt_loopback.sh`
+  (loopback, exit 0 today); `testbed/tests/audit/acme_dns01.sh`
+  (Pebble DNS-01, exit 0 with Docker available).
+- **Browser interop:** deferred to phase 3 of the WASM
+  rollout (Playwright witnesses brokering full browser ↔
+  server WT round-trips).
+
 ### Phase F summary
 
 **MAJOR-tier:**
