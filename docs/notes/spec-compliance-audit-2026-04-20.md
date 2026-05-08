@@ -1513,9 +1513,20 @@ Now the findings.
 
 ### C.13 — NDNCERT 0.3 still carries JSON in ApplicationParameters for CHALLENGE request parameters
 
-- **Severity:** RESOLVED 2026-05-01 (encoder side, RUST-UNIT). Live
-  NDNCERT CA interop is BLOCKED — 8 structural wire-format gaps diagnosed
-  2026-05-08 (see `docs/notes/c13-live-interop-gaps-2026-05-08.md`).
+- **Severity:** RESOLVED 2026-05-08 (live CA interop). Both RUST-UNIT
+  (encoder side) and INTEROP-SCRIPT witnesses pass.
+- **RESOLVED addendum 2026-05-08 (live CA interop):** All 8 wire-format
+  gaps (L1–L8, diagnosed 2026-05-08) closed in commits 8891a3d–335f5d5.
+  `handle_challenge_response` extended to accept STATUS_CHALLENGE (1) from
+  the pin-challenge CA response (challenge-pin.cpp returns Status::CHALLENGE,
+  not Status::PENDING, after round-1 trigger). ndncert-ca Docker service
+  added at `testbed/docker-compose.yml` (nfd-ndncert sidecar + ndncert-ca,
+  IPs .15/.16). `enroll-ndncert` binary added at `binaries/enroll-ndncert`
+  to drive the full NEW → CHALLENGE (pin, 2 rounds) → cert-fetch flow.
+  Issued cert validated through ndn-rs Certificate v2 decoder; issuer
+  chains back to `/test/ndncert/CA`.
+  INTEROP-SCRIPT witness: `testbed/tests/audit/c13_ndncert_live_interop.sh`.
+  Wire capture: `testbed/tests/audit/transcripts/c13_ndncert_live_interop_after.{pcap,txt}`.
 - **Resolution (encoder side):** `encode_challenge_parameters` /
   `decode_challenge_parameters` in `crates/protocols/ndn-cert/src/tlv.rs`
   emit and parse `ParameterKey (0x85)` / `ParameterValue (0x87)` TLV
