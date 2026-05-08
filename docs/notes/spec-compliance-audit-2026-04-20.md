@@ -3322,12 +3322,19 @@ entries that exhibit spec-visible behaviour.
   - Added `crates/engine/ndn-discovery/src/probe/` — per-neighbor liveness
     probe (`/ndn/local/nd/probe/ping/<neighbor>/<nonce>`, three-strikes).
   - Deleted `gossip/epidemic.rs` (`EpidemicGossip`) — no NDN analog.
-  - `hello/` preserved for `ndn-faces` / `ndn-mobile` migration (external
-    coupling found; tracked as follow-up).
+  - Deleted `crates/engine/ndn-discovery/src/hello/` (SWIM machinery)
+    and `crates/engine/ndn-discovery/src/strategy/swim.rs` (`SwimScheduler`).
+  - Migrated `ndn-mobile` from `UdpNeighborDiscovery` to `NeighborProbeProtocol`.
+  - Added `crates/engine/ndn-discovery/src/ether_nd.rs` — thin
+    `EtherNeighborDiscovery` wrapper around `NeighborProbeProtocol`.
+  - Deleted orphan `crates/faces/ndn-faces/src/l2/ether_nd.rs`.
   - Design doc: `docs/notes/g06-autoconfig-design-2026-05-08.md`
 - **Witnesses:**
+  - `testbed/tests/audit/g06_swim_deleted.sh` → exit 0
+  - `testbed/tests/audit/g06_swim_vs_autoconfig.sh` → exit 0
   - `testbed/tests/audit/g06_autoconfig_hub_discovery.sh` → exit 0
   - `testbed/tests/audit/g06_neighbor_probe.sh` → exit 0
+  - `testbed/tests/audit/g06_ethernet_probe.sh` → exit 0 (SKIP on non-Linux)
   - Transcripts: `testbed/tests/audit/transcripts/g06_autoconfig_hub_discovery_after.txt`
     and `g06_neighbor_probe_after.txt`
 
@@ -4012,7 +4019,7 @@ Verdicts (`COMPLIANT`, `PARTIAL`, `NON-COMPLIANT`,
 | `ndn-engine` | NON-COMPLIANT | No HopLimit decrement (D.01); no `/localhop` scope (D.02); `NextHopFaceId` ignored (D.03); PitMatchStage selector enumeration (D.04); PitToken in-record unused on egress (D.07); Interest validation absent (C.11). D.12 RESOLVED 2026-05-08; D.13 RESOLVED 2026-05-01. |
 | `ndn-config` | PARTIAL (wire-correct) | ControlParameters/ControlResponse/Dataset TLV codes all match NFD (E.00); command name shape correct; modules/verbs extended beyond NFD (E.03); dataset segmentation RESOLVED (E.04). |
 | `ndn-ipc` | PARTIAL | MgmtClient signs commands via DigestSha256 (H.01 RESOLVED 2026-05-07); signed region verifies; dataset queries unsigned (correct). |
-| `ndn-discovery` | OUT-OF-SPEC | Hello protocol, SWIM gossip, service discovery, prefix announcement all ndn-rs-proprietary (G.06, G.07). Not NDN-standard. |
+| `ndn-discovery` | PARTIAL | SWIM hello machinery removed; `NeighborProbeProtocol` + `AutoConfigDiscovery` wired (G.06 RESOLVED). Service discovery proprietary (G.07 open). |
 | `ndn-routing` | OUT-OF-SPEC | StaticProtocol fine; DvrProtocol ndn-rs-invented (G.05). No NLSR (G.04). |
 | `ndn-sync` | NON-COMPLIANT | SVS TLV codes correct (G.01); peer identity via stringified Name risks mismatch (G.02); PSync IBF not wire-compatible with reference C++ (G.03). |
 | `ndn-did` | OUT-OF-SPEC | W3C DID method defined by ndn-rs's own `did-ndn-spec.md`; zone-root (A.01) path removed 2026-05-01 (H.08 RESOLVED). |

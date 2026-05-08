@@ -1,7 +1,7 @@
 # G.06 Design: NDN AutoConfig + Neighbor Liveness
 
 Date: 2026-05-08  
-Status: PLAN → IMPLEMENTING  
+Status: COMPLETED 2026-05-08  
 Audit finding: `docs/notes/spec-compliance-audit-2026-04-20.md § G.06`
 
 ## Problem
@@ -89,15 +89,17 @@ responses and incoming probe Interests in one claimed scope.
 - Note: `gossip/svs_gossip.rs` (`SvsServiceDiscovery`) is NDN-native (SVS sync);
   keep it.
 
-## What CANNOT be deleted yet (external coupling)
+## Migration completed 2026-05-08
 
-`ndn-faces/src/l2/ether_nd.rs` wraps `HelloProtocol<EtherMedium>` directly.
-`ndn-mobile/src/engine.rs` uses `UdpNeighborDiscovery`.
-Deleting `hello/` would break these crates.
-
-**Action**: The new modules ship ALONGSIDE the existing SWIM layer.  Consumer
-crates migrate independently.  The `hello/` deletion is tracked as a follow-up
-after consumers migrate.
+All external coupling removed:
+- `ndn-faces/src/l2/ether_nd.rs` (orphan) deleted.
+- `crates/engine/ndn-discovery/src/ether_nd.rs` added — `EtherNeighborDiscovery`
+  wraps `NeighborProbeProtocol`.
+- `ndn-mobile/src/engine.rs` migrated from `UdpNeighborDiscovery` to
+  `NeighborProbeProtocol`.
+- `hello/` directory and `strategy/swim.rs` deleted from `ndn-discovery`.
+- `DiscoveryConfig` fields `swim_indirect_fanout` and `gossip_fanout` removed.
+- Example (`discovery-lan`) and router binary (`ndn-fwd`) updated.
 
 ## Commit sequence
 
@@ -108,4 +110,8 @@ refactor(ndn-discovery): wire DiscoveryProtocol trait to new impls
 refactor(ndn-discovery): remove epidemic gossip (no external callers)
 test(testbed): G.06 hub-discovery + neighbor-probe witnesses
 docs(audit, wiki, architecture): G.06 RESOLVED 2026-05-08
+refactor(ndn-faces, ndn-mobile): migrate to NeighborProbeProtocol
+refactor(ndn-discovery): delete SWIM hello/ tree
+test(testbed): G.06 SWIM-deletion + ethernet-probe witnesses
+docs(audit, wiki, architecture): G.06 SWIM migration complete 2026-05-08
 ```
