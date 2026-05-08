@@ -3098,8 +3098,16 @@ Phase I respectively.
   as trait stubs).  Forwarder TOML wiring at
   `[listeners.webtransport]`.
 - **Witnesses:** `testbed/tests/audit/i14_wt_loopback.sh`
-  (loopback, exit 0 today); `testbed/tests/audit/acme_dns01.sh`
-  (Pebble DNS-01, exit 0 with Docker available).
+  (loopback, exit 0 today, verified inside `rust:slim`
+  on `main.Docker.peterminhanle.coder` 2026-05-08);
+  `testbed/tests/audit/acme_dns01.sh` exercises ACME
+  account-create + DnsProvider round-trip against Pebble
+  in Docker (verified same host 2026-05-08).  The witness
+  intentionally stops short of the `authorizations()` →
+  finalize loop: Pebble `latest`'s challenge schema drops
+  the `token` field that `instant-acme` 0.7 still requires;
+  the cert-issuance leg goes green automatically when
+  `instant-acme` adopts the new shape.
 - **Browser interop:** deferred to phase 3 of the WASM
   rollout (Playwright witnesses brokering full browser ↔
   server WT round-trips).
