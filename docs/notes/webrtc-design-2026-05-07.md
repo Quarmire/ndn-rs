@@ -191,5 +191,6 @@ references stay valid for exactly the channel lifetime — no
 | `tests/native_loopback.rs::rtc_native_native_round_trip` | ✅ |
 | Wasm `RtcChannel` + `WebRtcConnector` build clean | ✅ |
 | `ndn-rtc-signaling-relay` server + native↔native via relay | ✅ |
-| `tests/browser_native.spec.ts` | ⏭ next session (depends on the wasm build of the demo + a launcher that hosts the relay alongside `ndn-fwd`) |
-| `tests/browser_browser.spec.ts` | ⏭ next session |
+| dioxus-demo `WebRtcPanel` driving the wasm connector | ✅ |
+| `testbed/tests/browser/rtc_browser_browser.spec.ts` (headline) | ✅ playwright spec lands; needs live `dx serve` to run |
+| Browser↔native (playwright) | ⏭ blocked on `ndn-fwd [listeners.webrtc]` |
