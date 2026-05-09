@@ -143,17 +143,40 @@ ndn-cert --no-default-features --features wasm-client` succeeds.
    `sqlite-pib` (rusqlite) does not transitively reach the wasm
    build.
 
-**Remaining work for Item B (revised estimate: 4–6 hours):**
+**Items 5–7 status update 2026-05-09 (later in same session):**
 
-5. Verify p256 ECDH + aes-gcm round-trip tests in wasm (smoke test:
-   `wasm-pack test --headless --chrome`). `cargo build` succeeds at
-   the type level; need to confirm runtime behaviour.
-6. Build the actual browser client: web_sys SubtleCrypto for
-   non-extractable ECDSA P-256 key generation, IndexedDB for cached
-   issued cert (use the `idb` crate or hand-roll), `ndncert::client`
-   wrapper that drives NEW/CHALLENGE.
-7. dioxus-demo UX: "request demo cert" button, status indicator,
-   error surface.
+5. ⏭ wasm-pack runtime smoke test deferred — `cargo build --target
+   wasm32-unknown-unknown -p dioxus-demo` succeeds with the full
+   enrollment + signed-Interest plumbing wired in. Runtime
+   verification will be the next session's first task (load the
+   demo, watch the browser console for "NDNCERT issued cert: …").
+6. ✅ Browser NDNCERT client landed at
+   `crates/research/dioxus-demo/src/enroll.rs::enroll`. Generates a
+   fresh ECDSA P-256 keypair via `KeyChain::ephemeral` (which uses
+   `getrandom/js` under the hood), drives the NEW + CHALLENGE
+   round-trip against `/demo/CA` via the existing
+   `BrowserWebTransportFace`, fetches the issued cert with a final
+   Interest, and returns an `EnrolledIdentity { signer, cert_name,
+   cert_wire }`. Pending-key registration uses the post-encode
+   Interest name (with PSDC) recovered from the wire — robust
+   against any encoder digest changes.
+
+   **Deviation from the original design**: web_sys SubtleCrypto and
+   IndexedDB are NOT used. The pure-Rust path through ndn-security's
+   `EcdsaP256Signer` already runs in wasm now that ring is gone, so
+   the JS-bridge dependency is unnecessary. IndexedDB caching is
+   deferred — current cut regenerates a fresh identity per browser
+   load, which is fine for the demo (the CA auto-approves; cost is
+   one extra round-trip per page reload).
+7. ✅ `Engine::register_producer_signed(prefix, &identity)` builds a
+   spec-compliant signed Interest:
+   - name: `/localhop/nfd/rib/register`
+   - AppParameters: `ControlParameters{name=prefix}` (TLV 0x68)
+   - SignatureType: `SignatureSha256WithEcdsa`
+   - KeyLocator: the issued cert name from NDNCERT
+   The connection flow in `app.rs::FacePanel::connect` enrolls
+   first, then registers; the legacy `register_producer` (5th-
+   component / DigestSha256) path stays compiled but unused.
 
 **Architectural alternative — option B'**: extract a
 `ndn-cert-wasm-client` crate that depends only on the minimal subset
