@@ -96,9 +96,13 @@ This crate ships two signaling helpers:
    Used by the integration test and one-off demos. No external
    infra.
 2. **HTTP relay** (`crates/research/ndn-rtc-signaling-relay/`,
-   follow-up): a tiny axum binary that mediates one-shot
-   rendezvous. The test harness uses it for browser↔native and
-   browser↔browser playwright runs.
+   landed 2026-05-09): a tiny axum binary that mediates one-shot
+   rendezvous. Wire shape: `POST/GET /rendezvous/<id>/{offer,
+   answer,candidate}`. Long-poll with a 30s server-side cap;
+   each rendezvous slot lives until both peers consume the
+   other's blob. The crate ships a `RelayClient` so the native
+   `ndn-fwd` and integration tests can drive it; the wasm side
+   reuses the same wire shape via `web_sys::Request`.
 
 ### Why NDN-native signaling is deferred
 
@@ -186,5 +190,6 @@ references stay valid for exactly the channel lifetime — no
 |--|--|
 | `tests/native_loopback.rs::rtc_native_native_round_trip` | ✅ |
 | Wasm `RtcChannel` + `WebRtcConnector` build clean | ✅ |
-| `tests/browser_native.spec.ts` | ⏭ blocked on HTTP relay |
-| `tests/browser_browser.spec.ts` | ⏭ blocked on HTTP relay |
+| `ndn-rtc-signaling-relay` server + native↔native via relay | ✅ |
+| `tests/browser_native.spec.ts` | ⏭ next session (depends on the wasm build of the demo + a launcher that hosts the relay alongside `ndn-fwd`) |
+| `tests/browser_browser.spec.ts` | ⏭ next session |
