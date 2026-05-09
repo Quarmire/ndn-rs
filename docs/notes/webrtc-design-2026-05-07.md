@@ -193,4 +193,7 @@ references stay valid for exactly the channel lifetime — no
 | `ndn-rtc-signaling-relay` server + native↔native via relay | ✅ |
 | dioxus-demo `WebRtcPanel` driving the wasm connector | ✅ |
 | `testbed/tests/browser/rtc_browser_browser.spec.ts` (headline) | ✅ playwright spec lands; needs live `dx serve` to run |
-| Browser↔native (playwright) | ⏭ blocked on `ndn-fwd [listeners.webrtc]` |
+| `WebRtcFace` impls `ndn_transport::Face` | ✅ |
+| `WebRtcListener::accept_one` (forwarder-side) | ✅ via relay |
+| `ndn-fwd [listeners.webrtc]` config block + spawn | ⏭ next step |
+| Browser↔native (playwright) | ⏭ unblocks once the config block is in `ndn-fwd` |
