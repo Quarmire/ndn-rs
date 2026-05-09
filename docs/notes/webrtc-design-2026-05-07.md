@@ -157,17 +157,34 @@ emits candidates asynchronously even when we'd rather block.
   `ndn-fwd`). The face exists; the operator can already wire it
   manually via the `WebRtcConnector` API. Fully integrating it
   with the engine's face table is next session.
-- Wasm `RtcChannel` impl. The crate is wired to compile for
-  wasm32 and the dep set is in place; the actual `web-sys`
-  callback bridge is the bulk of the next-session work.
+- HTTP-relay signaling binary
+  (`crates/research/ndn-rtc-signaling-relay/`). Manual signaling
+  works for tests; the relay is what the playwright runs need.
 - Browser↔native and browser↔browser playwright witnesses.
   These are the "headline" deliverables and depend on the wasm
   impl + HTTP relay.
+
+## Threading on wasm32
+
+`wasm32-unknown-unknown` is single-threaded by construction —
+there is no `std::thread`, and `web_sys` types are explicitly
+`!Send`. The `RtcChannel` trait splits its bounds at the cfg
+boundary: native gets `Send + Sync + 'static`; wasm gets
+`'static` only. Tokio's sync primitives (`mpsc::UnboundedSender`,
+`oneshot::Sender`) work on wasm because their `Send` bounds are
+vacuous when the runtime never crosses threads.
+
+Closures handed to `web_sys` must outlive the JS handler that
+holds them. The wasm impl tracks them in a `ClosureBag` carried
+by the `WasmRtcChannel` / `PendingFace`, so the JS side's
+references stay valid for exactly the channel lifetime — no
+`Closure::forget()` leaks.
 
 ## Witness status (2026-05-09)
 
 | Witness | Status |
 |--|--|
 | `tests/native_loopback.rs::rtc_native_native_round_trip` | ✅ |
-| `tests/browser_native.spec.ts` | ⏭ next session |
-| `tests/browser_browser.spec.ts` | ⏭ next session |
+| Wasm `RtcChannel` + `WebRtcConnector` build clean | ✅ |
+| `tests/browser_native.spec.ts` | ⏭ blocked on HTTP relay |
+| `tests/browser_browser.spec.ts` | ⏭ blocked on HTTP relay |
