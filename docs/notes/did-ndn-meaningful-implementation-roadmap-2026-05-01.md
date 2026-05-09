@@ -22,6 +22,13 @@ had:
 
 ## Tier 1 — make it actually resolve (~2 days)
 
+**Status: ✅ landed 2026-05-09.** `NdnFetchFn` is gone;
+`NdnDidResolver` takes `Arc<CertFetcher>`;
+`UniversalResolver::with_cert_fetcher(fetcher)` is the recommended
+construction path; the stub mode returns `InternalError` loudly.
+Witness: `crates/engine/ndn-security/tests/did_ndn_resolution.rs`
+— two tests, one for the wired path and one for the stub mode.
+
 The single most leveraged change. Without this, no other tier matters
 because the load-bearing path is broken by default.
 
