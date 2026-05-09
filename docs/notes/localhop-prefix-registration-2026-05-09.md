@@ -51,7 +51,29 @@ compatible and must go away once `/localhop` works.
 
 ## Remaining work
 
-### Item A — Forwarder-hosted `/demo/CA`
+### Item A — Forwarder-hosted `/demo/CA` ✅ LANDED 2026-05-09
+
+Implementation:
+- `crates/protocols/ndn-cert/src/challenge/nop.rs` — `NopChallenge`
+  (auto-approve handler, exported as `ndn_cert::NopChallenge`).
+- `crates/engine/ndn-config/src/config.rs` — `[demo_ca]` block
+  (`enabled`, `prefix`, `identity`).
+- `binaries/ndn-fwd/src/demo_ca.rs` — `prepare`/`install_localhop_anchor`/
+  `spawn`. Pre-build mints an ephemeral `KeyChain` under `cfg.identity`,
+  creates an `InProcFace` for the engine, and merges the self-signed
+  cert into the `/localhop` validator anchor set. Post-build adds a
+  FIB entry for `prefix` and spawns `NdncertCa::serve`.
+- `crates/protocols/ndn-identity/src/identity.rs` —
+  `NdnIdentity::from_keychain_public` exposed so `demo_ca.rs` can wrap
+  the ephemeral keychain into an identity for `NdncertCa::builder`.
+- `testbed/configs/dioxus-demo-fwd.toml` — `[demo_ca]` block enabled.
+
+The CA ships with the `ndn-fwd` binary unconditionally (no
+`demo-ca` feature flag — the cost is one extra struct + ~140 LoC, not
+worth a feature gate).
+
+(Original spec for Item A retained below for reference.)
+
 
 Acceptance: `ndn-fwd` (when started with the demo config) listens at
 `/demo/CA` and answers `INFO`, `NEW`, `CHALLENGE/<id>` per NDNCERT 0.3.
@@ -73,7 +95,77 @@ Surface to touch:
 Estimate: ~1 hour. The CA logic is already done (`ndn-cert::CaState`,
 `ndn-identity::NdncertCa`). It's plumbing.
 
-### Item B — Browser NDNCERT client (the hard one)
+### Item B — Browser NDNCERT client (the hard one) — 2026-05-09 status update
+
+**Scope was understated.** First-pass `cargo build --target
+wasm32-unknown-unknown -p ndn-cert --no-default-features --features
+wasm-client` revealed:
+
+- `ndn-cert → ndn-security → rusqlite` (sqlite C library) is on the
+  default path. `rusqlite` is *already* feature-gated (`sqlite-pib`,
+  default-on); disabling default features on `ndn-security` removes
+  it.
+- `ndn-cert → ndn-security → ring` AND `ndn-cert → ndn-packet → ring`.
+  `ndn-packet` has a partial `std-wasm` feature that omits ring/blake3
+  for the `Data::implicit_digest` API, but the encode modules
+  (`encode/interest.rs`, `encode/data.rs`) still call
+  `ring::digest::SHA256` *unconditionally* in ~25 sites for
+  `ParametersSha256DigestComponent` and signed-region digesting. These
+  call sites are needed in wasm (signing Interests is the whole
+  point).
+- `ndn-security` uses ring at ~10 call sites: SystemRandom (5),
+  HMAC-SHA256 (signer.rs+verifier.rs, 3), digest::SHA256 (yubikey.rs +
+  pib.rs, 2). All replaceable with `rand_core::OsRng`,
+  `hmac::Hmac<sha2::Sha256>`, and `sha2::Sha256::digest`.
+- `getrandom 0.2` needs the `js` feature wherever it's transitive
+  under wasm32. Currently set on no crate.
+
+**Status update 2026-05-09 (later in the same session): items 1–4
+now landed.** `cargo build --target wasm32-unknown-unknown -p
+ndn-cert --no-default-features --features wasm-client` succeeds.
+
+1. ✅ Gated `yubikey-challenge` in ndn-cert (now `dep:ring`-gated).
+2. ✅ Replaced `ring` in `ndn-packet` (~30 edits): all
+   `ring::digest::SHA256` calls → `sha2::Sha256::digest`,
+   `ring::rand::SystemRandom` → `getrandom::getrandom`,
+   `Data::implicit_digest()` returns `[u8; 32]`. The `std-wasm`
+   feature is now an alias for `std` (legacy compat).
+3. ✅ Replaced `ring` in `ndn-security`: HMAC-SHA256 via new
+   internal `crate::hmac_sha256` module (RFC 2104 by hand on top of
+   `sha2`, ~50 LoC + RFC 4231 test vector). RNG via `getrandom`. SHA256
+   via `sha2`. Cfg-gated `std::os::unix::fs::PermissionsExt` for
+   wasm. Did NOT need a `native-tpm` feature; `safe_bag.rs` /
+   `file_tpm.rs` already compile cleanly with the unix gate.
+4. ✅ `getrandom` is now a workspace dep with the `js` feature
+   conditionally enabled per-crate via
+   `[target.'cfg(target_arch = "wasm32")'.dependencies]`. ndn-cert
+   pulls `ndn-security` with `default-features = false` so
+   `sqlite-pib` (rusqlite) does not transitively reach the wasm
+   build.
+
+**Remaining work for Item B (revised estimate: 4–6 hours):**
+
+5. Verify p256 ECDH + aes-gcm round-trip tests in wasm (smoke test:
+   `wasm-pack test --headless --chrome`). `cargo build` succeeds at
+   the type level; need to confirm runtime behaviour.
+6. Build the actual browser client: web_sys SubtleCrypto for
+   non-extractable ECDSA P-256 key generation, IndexedDB for cached
+   issued cert (use the `idb` crate or hand-roll), `ndncert::client`
+   wrapper that drives NEW/CHALLENGE.
+7. dioxus-demo UX: "request demo cert" button, status indicator,
+   error surface.
+
+**Architectural alternative — option B'**: extract a
+`ndn-cert-wasm-client` crate that depends only on the minimal subset
+of ndn-packet and ndn-tlv needed to encode NEW/CHALLENGE Interests,
+provide its own ECDH+HKDF+AES-GCM via rustcrypto, and never touch
+ndn-security. This sidesteps the ndn-security port. But the
+ndn-packet ring removal (item 2) still has to happen, since the
+wasm-client must encode signed Interests. Net win: skip steps 3 and
+roughly half of 4. Trade-off: code duplication for cert
+encode/decode.
+
+(Original spec and pre-discovery breakdown retained below.)
 
 Acceptance: browser tab generates an ECDSA P-256 keypair on first load,
 runs NDNCERT NEW + CHALLENGE against `/demo/CA` via the existing WT
