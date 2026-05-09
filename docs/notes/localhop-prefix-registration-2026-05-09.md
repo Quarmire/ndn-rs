@@ -1,6 +1,54 @@
 # Testbed-aligned `/localhop` prefix registration — design + remaining work
 
-Status: in-flight. Foundation landed; demo CA + browser NDNCERT client + witnesses pending.
+Status: ✅ end-to-end witnessed 2026-05-09. Browser tab enrolls
+against `/demo/CA`, fetches its issued cert, signs
+`/localhop/nfd/rib/register`, the localhop validator accepts it, and
+the route is installed in the FIB. `nfdc route list` shows the new
+prefix; the browser-served counter round-trips.
+
+## `/localhop` semantics — confirmed against NFD
+
+The `/localhop/nfd` namespace is **the** spec-correct path for
+cert-authenticated remote RIB commands. Cross-checked against
+`~/Documents/Dev/NFD`:
+
+- `daemon/mgmt/rib-manager.hpp:233` defines
+  `LOCALHOP_TOP_PREFIX{"/localhop/nfd"}`.
+- `rib-manager.cpp:106-110` registers both `/localhost/nfd` (always)
+  and `/localhop/nfd` (when `m_isLocalhopEnabled`, i.e. when
+  `rib.localhop_security` is set).
+- `rib-manager.cpp:348-350` dispatches each Interest to the
+  matching validator: `/localhost` → `m_localhostValidator`
+  (loopback-only), `/localhop` → `m_localhopValidator` (chains to
+  configured trust anchor).
+
+Per NDN naming convention §4.2 (TR-22), `/localhop` is the **single-
+hop** scope: forwarders must not propagate `/localhop` Interests
+across more than one hop. Our forwarder enforces this in
+`crates/engine/ndn-engine/src/stages/strategy.rs::wouldViolateScope`
+(the egress filter mirrors NFD `daemon/fw/algorithm.cpp:45-49`). The
+dioxus-demo browser is one hop away from `ndn-fwd` (over WebTransport
+to the same host), so the requester is in scope and the path is
+applicable.
+
+What the browser does:
+1. Enrolls via NDNCERT against the embedded `/demo/CA` (loopback,
+   served by the in-process `NdncertCa`).
+2. Signs the rib/register Interest with the issued cert.
+3. The forwarder routes `/localhop/nfd/...` to the management face,
+   which selects the localhop validator. The validator finds the
+   leaf cert in its `cert_cache` (shared with the CA's
+   `SecurityManager`), verifies the Ed25519 signature, and accepts.
+4. `RibManager` adds the route to the RIB and applies it to the
+   FIB.
+
+This is exactly the workflow NFD's testbed deployments use: a remote
+neighbor with a cert chaining to the operator's trust anchor calls
+`nfdc register --remote` (which sends a signed
+`/localhop/nfd/rib/register`), and the receiving forwarder admits
+the route. We're using the same protocol shape; the only
+demo-specific simplification is the auto-approve `nop` challenge
+(production paths would use `pin` / `email` / `token`).
 
 ## Goal
 
