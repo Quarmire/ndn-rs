@@ -2,7 +2,7 @@
 
 Date: 2026-05-09 (file dated for the phase 5 prompt's reference).
 
-This is the technical record behind `crates/faces/ndn-face-webrtc/`.
+This is the technical record behind `crates/extension/ndn-face-webrtc/`.
 The user-facing version is `docs/wiki/src/transports/webrtc.md`.
 
 ## Why
@@ -95,7 +95,7 @@ This crate ships two signaling helpers:
    SDP-plus-gathered-candidates bundle, paste over Slack/email/QR.
    Used by the integration test and one-off demos. No external
    infra.
-2. **HTTP relay** (`crates/research/ndn-rtc-signaling-relay/`,
+2. **HTTP relay** (`crates/extension/ndn-rtc-signaling-relay/`,
    landed 2026-05-09): a tiny axum binary that mediates one-shot
    rendezvous. Wire shape: `POST/GET /rendezvous/<id>/{offer,
    answer,candidate}`. Long-poll with a 30s server-side cap;
@@ -162,7 +162,7 @@ emits candidates asynchronously even when we'd rather block.
   manually via the `WebRtcConnector` API. Fully integrating it
   with the engine's face table is next session.
 - HTTP-relay signaling binary
-  (`crates/research/ndn-rtc-signaling-relay/`). Manual signaling
+  (`crates/extension/ndn-rtc-signaling-relay/`). Manual signaling
   works for tests; the relay is what the playwright runs need.
 - Browser↔native and browser↔browser playwright witnesses.
   These are the "headline" deliverables and depend on the wasm

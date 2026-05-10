@@ -4,7 +4,7 @@
 
 ## What changed
 
-Commit `8f8a2e7` (SWIM deletion / ndn-runtime wiring) converted two `tokio::spawn` call sites in `crates/engine/ndn-engine/src/dispatcher/pipeline.rs` from:
+Commit `8f8a2e7` (SWIM deletion / ndn-runtime wiring) converted two `tokio::spawn` call sites in `crates/spec/ndn-engine/src/dispatcher/pipeline.rs` from:
 
 ```rust
 tokio::spawn(async move { d.process_packet(pkt).await });
@@ -61,7 +61,7 @@ Representing before/after as two bench functions in the same run is more reliabl
 
 ## Workload
 
-The existing `crates/engine/ndn-engine/benches/pipeline.rs` is used as the bench harness. A new `spawn_overhead` group is added that isolates spawn cost using a batch of 64 tasks (matching `PacketDispatcher::BATCH_SIZE = 64`) on a 4-worker multi-thread runtime.
+The existing `crates/spec/ndn-engine/benches/pipeline.rs` is used as the bench harness. A new `spawn_overhead` group is added that isolates spawn cost using a batch of 64 tasks (matching `PacketDispatcher::BATCH_SIZE = 64`) on a 4-worker multi-thread runtime.
 
 Per-spawn latency is derived by dividing the criterion-measured batch time by 64.
 

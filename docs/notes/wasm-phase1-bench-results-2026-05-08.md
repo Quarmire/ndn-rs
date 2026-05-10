@@ -3,7 +3,7 @@
 **Date**: 2026-05-08  
 **Methodology**: `docs/notes/wasm-phase1-bench-methodology-2026-05-08.md`  
 **Runner**: `testbed/bench/wasm_phase1_compare.sh`  
-**Bench**: `crates/engine/ndn-engine/benches/pipeline.rs` — `spawn_overhead` group  
+**Bench**: `crates/spec/ndn-engine/benches/pipeline.rs` — `spawn_overhead` group  
 
 ## Hardware
 

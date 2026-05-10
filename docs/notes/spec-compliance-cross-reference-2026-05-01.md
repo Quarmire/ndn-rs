@@ -83,8 +83,8 @@ should be updated in a separate commit; this section records the evidence.
   registry, not ndn-cxx headers, is authoritative.
 - **What needs to change:**
   - Remove A.17 from `spec-compliance-audit-2026-04-20.md` MAJOR list.
-  - Update stale comments in `crates/foundation/ndn-packet/src/encode/data.rs:12,219-220`
-    and `crates/foundation/ndn-packet/src/name.rs:55-60` that still
+  - Update stale comments in `crates/spec/ndn-packet/src/encode/data.rs:12,219-220`
+    and `crates/spec/ndn-packet/src/name.rs:55-60` that still
     describe codes 6/7 as "experimental, not yet in the registry."
 - **Reverify (REFUTATION, GREP-PROOF):** assert the registry page lists
   6 and 7. Single command:
@@ -131,8 +131,8 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `NameComponent::blake3_digest` / `as_blake3_digest` helpers, the
   `Name::append_blake3_digest` / `zone_root_from_hash` / `is_zone_root`
   helpers, and the `blake3digest=` Display alt-form were deleted from
-  `crates/foundation/ndn-packet/src/`. The `ZoneKey` module was deleted
-  from `crates/engine/ndn-security/src/zone.rs`; the
+  `crates/spec/ndn-packet/src/`. The `ZoneKey` module was deleted
+  from `crates/spec/ndn-security/src/zone.rs`; the
   `build_zone_did_document` / `build_zone_succession_document` builders
   were deleted from `did/convert.rs`; the `is_zone_root()`-dispatched
   zone branch was removed from `did/resolver/ndn.rs`.
@@ -153,7 +153,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   rejects when the *last* Name component isn't PSDC and AppParams is
   present.
 - **Resolution:** new `validate_psdc_structure` + `body_has_app_params`
-  helpers in `crates/foundation/ndn-packet/src/interest.rs`. Called from
+  helpers in `crates/spec/ndn-packet/src/interest.rs`. Called from
   `Interest::decode` immediately after `Name::decode`. Three rejection
   paths: AppParams without PSDC, PSDC not at last position, more than
   one PSDC. Digest *value* validation remains out of scope (still
@@ -197,7 +197,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   type-0 signatures.
 - **Resolution:** `DataBuilder::build()` is now a thin wrapper around the
   pre-existing `sign_digest_sha256()` fast path
-  (`crates/foundation/ndn-packet/src/encode/data.rs`); the wire layout
+  (`crates/spec/ndn-packet/src/encode/data.rs`); the wire layout
   is unchanged but the `SignatureValue` is the real
   `ring::digest::SHA256` over the signed region. `build()` is gated on
   `feature = "std"` — both no_std consumers in the workspace
@@ -218,7 +218,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   Interest plus an LpPacket NackHeader; no top-level decode path. Type
   800 (=0x320) is parsed only as an `lp::Packet` header field via
   `field-decl.hpp` machinery.
-- **ndn-rs:** `crates/foundation/ndn-packet/src/nack.rs:51-102`,
+- **ndn-rs:** `crates/spec/ndn-packet/src/nack.rs:51-102`,
   `build_nack` at lines 112-126 emits the invented form.
 - **Reverify (RUST-UNIT + INTEROP-SCRIPT):**
   - Unit: capture bytes from `build_nack`, then attempt to parse with
@@ -234,15 +234,15 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `lp/tlv.hpp:39,51` defines `Sequence = 81` (0x51) distinct from
   `TxSequence = 840` (0x0348).
 - **Resolution:** three coupled fixes:
-  1. `encode_lp_reliable` in `crates/foundation/ndn-packet/src/lp/encode.rs`
+  1. `encode_lp_reliable` in `crates/spec/ndn-packet/src/lp/encode.rs`
      now writes `LP_TX_SEQUENCE` (0x0348). Signature changed: third arg
      became `frag_info: Option<(u64, u64, u64)>` carrying
      `(sequence, frag_index, frag_count)` for fragmented frames so the
      network-packet `Sequence` (0x51) is emitted *orthogonally* to the
      per-LP `TxSequence`.
-  2. `extract_acks` in `crates/foundation/ndn-packet/src/lp/fragment.rs`
+  2. `extract_acks` in `crates/spec/ndn-packet/src/lp/fragment.rs`
      now reads `0x0348` for the peer's TxSequence (was `0x51`).
-  3. `LpReliability` in `crates/faces/ndn-faces/src/net/reliability.rs`
+  3. `LpReliability` in `crates/spec/ndn-faces/src/net/reliability.rs`
      split `next_seq` into `next_seq` (network-packet, increments per
      packet) and `next_tx_seq` (per-LP, increments per fragment); the
      `unacked` map keys on TxSequence (Acks reference TxSequence values).
@@ -278,7 +278,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   (`security/verification-helpers.cpp:222-246`); supports RSA(1)/ECDSA(3)
   /HMAC(4)/Ed25519(5)/DigestSha256(0).
 - **Resolution:** new `verify_by_sig_type(sig_type, region, sig, key)`
-  helper in `crates/engine/ndn-security/src/verifier.rs` dispatches on
+  helper in `crates/spec/ndn-security/src/verifier.rs` dispatches on
   `SignatureType`. The Validator's `verifier: Ed25519Verifier` field is
   removed; `validate` and `validate_chain` route through the dispatcher.
   Concrete verifiers wired: DigestSha256 (new), HmacSha256 (new — also
@@ -299,7 +299,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 
 - **Reference:** ndn-cxx `security/transform/verifier-filter.cpp:53`
   symmetric HMAC support.
-- **ndn-rs:** `crates/engine/ndn-security/src/signer.rs:87-118`;
+- **ndn-rs:** `crates/spec/ndn-security/src/signer.rs:87-118`;
   `verifier.rs` has no `HmacSha256Verifier` struct.
 - **Reverify (RUST-UNIT):** `let s = HmacSha256Signer::new(k); let d = build_signed_data_via(s); validator.validate(&d).await` ⇒ today returns `Invalid`. After fix: returns `Valid`.
 - **Witness file:** `testbed/tests/audit/c02_hmac_roundtrip.sh` (skeleton).
@@ -406,7 +406,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 
 - **Reference:** NDNCERT 0.3 wiki canonical names.
 - **Resolution:** five `ErrorCode` variants renamed in
-  `crates/protocols/ndn-cert/src/protocol.rs`: `BadInterest` →
+  `crates/spec/ndn-cert/src/protocol.rs`: `BadInterest` →
   `BadInterestFormat`, `BadApplicationParameters` →
   `BadParameterFormat`, `InvalidSignature` → `BadSignature`,
   `OutOfTries` → `RunOutOfTries`, `OutOfTime` → `RunOutOfTime`.
@@ -463,7 +463,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `wouldViolateScope` — "/localhop Interests can be forwarded to
   a non-local face only if it comes from a local face."
 - **Resolution:** new `is_localhop_name` helper in
-  `crates/engine/ndn-engine/src/stages/decode.rs`; `check_scope`
+  `crates/spec/ndn-engine/src/stages/decode.rs`; `check_scope`
   drops `/localhop` Interests received on a non-local face. ndn-rs
   takes the conservative drop-at-ingress shape; NFD's exact
   semantics permit /localhop from a non-local face when a local
@@ -481,7 +481,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   strategy when `NextHopFaceId` is present.
 - **Resolution:** new pure helper
   `next_hop_override(&AnyMap, face_exists)` in
-  `crates/engine/ndn-engine/src/stages/strategy.rs` and an early-return
+  `crates/spec/ndn-engine/src/stages/strategy.rs` and an early-return
   branch in `StrategyStage::process` that forwards directly to the
   named face (or drops with `UnknownFace` when the face is missing).
 - **Reverify (GREP-PROOF + RUST-UNIT):** witness
@@ -511,7 +511,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 - **Reference:** NFD `forwarder.cpp:265` `insertOrUpdateOutRecord` +
   `BestRouteStrategy::afterReceiveInterest` (`best-route-strategy.cpp:73-78`)
   uses `isNextHopEligible` and retx suppression.
-- **ndn-rs:** `crates/engine/ndn-strategy/src/best_route.rs:43-52` returns `nexthops.first()` unconditionally.
+- **ndn-rs:** `crates/spec/ndn-strategy/src/best_route.rs:43-52` returns `nexthops.first()` unconditionally.
 - **Reverify (RUST-UNIT):** repeated Interest with same nonce; ndn-rs
   forwards twice today. After fix: forwards once.
 
@@ -563,7 +563,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 - **Reference:** NFD uses an explicit `m_localhostValidator` config
   (`daemon/mgmt/rib-manager.cpp:60,87,348-350`), not blanket accept.
 - **Resolution:** the blanket /localhost skip was removed from
-  `crates/engine/ndn-engine/src/stages/validation.rs`. /localhost
+  `crates/spec/ndn-engine/src/stages/validation.rs`. /localhost
   Data now goes through the same `validate_chain` path as any
   other Data; mgmt responses (DigestSha256-signed) verify via the
   dispatch added in C.01.
@@ -578,7 +578,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   invokes `Validator::validate(interest, ...)` per module; ndn-cxx
   `mgmt/dispatcher.cpp:166-185` wires auth into every `addControlCommand`.
 - **Resolution:** new `authorize_command` gate in
-  `binaries/ndn-fwd/src/mgmt_ndn.rs` runs ahead of dispatch and
+  `binaries/spec/ndn-fwd/src/mgmt_ndn.rs` runs ahead of dispatch and
   rejects an Interest with `status::UNAUTHORIZED` when
   `require_signed_commands=true` and the Interest fails
   `Validator::validate_interest` (audit C.11). New
@@ -622,7 +622,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   `MAX_NDN_PACKET_SIZE - 800` and names each segment
   `<prefix>/v=<version>/seg=<n>`.
 - **Resolution:** new `build_segmented_dataset(base, version, content)`
-  helper in `binaries/ndn-fwd/src/mgmt_ndn.rs` wraps a status dataset
+  helper in `binaries/spec/ndn-fwd/src/mgmt_ndn.rs` wraps a status dataset
   into versioned segments at the same 8000-byte payload budget. The
   last segment carries `FinalBlockId = seg=<last>`. `send_dataset`
   routes through it, so every dataset response is now versioned and
@@ -670,7 +670,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 
 - **Reference:** ndn-cxx FaceUri registry distinguishes `udp4`/`udp6`,
   `tcp4`/`tcp6`, `wsclient`/`wsserver`/`wss`.
-- **ndn-rs:** `crates/faces/ndn-faces/src/net/udp.rs:103-112`
+- **ndn-rs:** `crates/spec/ndn-faces/src/net/udp.rs:103-112`
   hard-coded `udp4://`; TCP / WS similar.
 - **Reverify:** `f01_ipv6_faceuri.sh`, `f03_faceuri_schemes.sh` (skeletons).
 
@@ -694,7 +694,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
   Appleby's `MurmurHash3_x86_32`; `detail/iblt.hpp` defines
   `N_HASH = 3` (cell-selection seeds 0..2) and `N_HASHCHECK = 11`
   (per-cell keyCheck seed).
-- **Resolution:** new `crates/protocols/ndn-sync/src/murmur3.rs`
+- **Resolution:** new `crates/spec/ndn-sync/src/murmur3.rs`
   ports MurmurHash3_x86_32 verified against canonical SMHasher test
   vectors. `psync.rs::cell_hash` now returns
   `murmur3_u64(value, N_HASHCHECK)`; `Ibf::cell_indices` returns
@@ -715,7 +715,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 
 - **Status 2026-05-07:** phases 1-3 landed (LSA codecs, LSDB, Hello protocol).
   Phases 4-6 (PSync adapter, routing calc, engine integration) remain.
-- **ndn-rs:** `crates/protocols/ndn-routing/src/protocols/nlsr/`
+- **ndn-rs:** `crates/spec/ndn-routing/src/protocols/nlsr/`
   — `lsa/`, `lsdb.rs`, `hello.rs` (phases 1-3 complete).
 - **Witness (RUST-UNIT):**
   `cargo test -p ndn-routing nlsr::hello` — 5 tests pass.
@@ -728,7 +728,7 @@ reverification recipe. Severity is unchanged from the audit unless noted.
 
 - **Reference:** NDN AutoConfig is the DNS-SRV/PROBE protocol bundled
   in ndn-tools. Not interoperable with SWIM/Serf-style gossip.
-- **ndn-rs:** `crates/engine/ndn-discovery/src/{hello,gossip}/`.
+- **ndn-rs:** `crates/spec/ndn-discovery/src/{hello,gossip}/`.
 - **Reverify (GREP-PROOF):** confirm `hello/` and `gossip/` directories exist;
   no `ndn-autoconfig` equivalent.
 
@@ -762,7 +762,7 @@ divergences in ndn-rs not previously catalogued.
   `testbed/tests/audit/n01_fragcount_dos.sh` (RUST-UNIT). Before
   transcript captures the `timeout 5` cutoff after the 32 GB-shape
   allocation hangs the test process; after transcript exits 0.
-- **Original where:** `crates/foundation/ndn-packet/src/fragment.rs:100`
+- **Original where:** `crates/spec/ndn-packet/src/fragment.rs:100`
   — `vec![None; count]` where `count` is attacker-controlled `frag_count: u64`.
 - **Reference:** NFD `daemon/face/lp-reassembler.hpp:52-56` enforces
   `nMaxFragments = 400` *before* allocation; rejects packets with
@@ -782,7 +782,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.02 — LP reassembly key collision on multi-peer faces (RESOLVED 2026-05-02 data-structure, was MAJOR; multi-access wire-up follow-up)
 
-- **Where:** `crates/foundation/ndn-packet/src/fragment.rs`
+- **Where:** `crates/spec/ndn-packet/src/fragment.rs`
   `pending: HashMap<(u64, u64), Pending>` keyed by `(endpoint_id, seq)`.
 - **Reference:** NFD `daemon/face/lp-reassembler.hpp:134-137`
   `(EndpointId, Sequence)`.
@@ -800,7 +800,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.03 — LP header sort-order and repeatability not enforced (RESOLVED 2026-05-02, was MAJOR)
 
-- **Where:** `crates/foundation/ndn-packet/src/lp/decode.rs`.
+- **Where:** `crates/spec/ndn-packet/src/lp/decode.rs`.
 - **Reference:** ndn-cxx `lp/packet.cpp:128-135`; NDNLPv2 §"Element
   Order".
 - **Resolution:** `LpPacket::decode` now tracks a `last_typ` cursor
@@ -826,7 +826,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.05 — `Nack::decode` coerces missing NackReason to `Other(0)` (MINOR)
 
-- **Where:** `crates/foundation/ndn-packet/src/nack.rs:75,82-86`.
+- **Where:** `crates/spec/ndn-packet/src/nack.rs:75,82-86`.
 - **Reference:** ndn-cxx `lp/nack-header.cpp:101` treats absent
   NackReason as `NackReason::NONE`.
 - **Impact:** strategies switching on `NackReason::None` won't match
@@ -836,7 +836,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.06 — No Dead Nonce List (RESOLVED 2026-05-02 data-structure, was MAJOR; engine wire-up follow-up)
 
-- **Where:** `crates/foundation/ndn-store/src/dead_nonce_list.rs`.
+- **Where:** `crates/spec/ndn-store/src/dead_nonce_list.rs`.
 - **Reference:** NFD `daemon/fw/forwarder.cpp:341,374` consults a
   separate `DeadNonceList`; `daemon/table/dead-nonce-list.cpp:32`
   configures the default 6 s entry lifetime.
@@ -878,7 +878,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.08 — Unsolicited Data has no policy hook (MINOR)
 
-- **Where:** `crates/engine/ndn-engine/src/stages/pit.rs:178` — PIT
+- **Where:** `crates/spec/ndn-engine/src/stages/pit.rs:178` — PIT
   miss returns `Action::Drop(DropReason::Other)` unconditionally.
 - **Reference:** NFD `forwarder.cpp:394-407` `onDataUnsolicited`
   consults `m_unsolicitedDataPolicy` to optionally cache.
@@ -896,7 +896,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.10 — No CommandIdentifier replay protection (RESOLVED 2026-05-02 architecture, was MAJOR; cache off-by-default)
 
-- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs`.
+- **Where:** `binaries/spec/ndn-fwd/src/mgmt_ndn.rs`.
 - **Reference:** ndn-cxx `ValidationPolicyCommandInterest` enforces a
   sliding timestamp window per signer.
 - **Resolution:** new `check_sig_time` pure helper + `CommandReplayCache`
@@ -913,7 +913,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.11 — ControlParameters location not bound to signature (RESOLVED 2026-05-02, was MAJOR)
 
-- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs`.
+- **Where:** `binaries/spec/ndn-fwd/src/mgmt_ndn.rs`.
 - **Resolution:** the binding question splits into two sub-cases, both
   now closed:
   1. **For signed commands** — A.09's signed-region calculation
@@ -935,7 +935,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.12 — All mgmt responses use DigestSha256 only (RESOLVED 2026-05-02 architecture, was MAJOR; live `nfdc` trust-schema interop still BLOCKED-BY-INTEROP)
 
-- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs`.
+- **Where:** `binaries/spec/ndn-fwd/src/mgmt_ndn.rs`.
 - **Reference:** NFD signs control responses with the daemon's
   identity key; ndn-cxx `nfd::Controller` configured for an NFD trust
   schema rejects bare-digest responses.
@@ -962,7 +962,7 @@ divergences in ndn-rs not previously catalogued.
 - **Reference:** NDNCERT 0.3 expects a real NDN Data packet (the
   requester's self-signed cert) for the request, and a real cert Data
   for the issued cert.
-- **Resolution:** `serialize_cert` (in `crates/protocols/ndn-cert/src/ca.rs`)
+- **Resolution:** `serialize_cert` (in `crates/spec/ndn-cert/src/ca.rs`)
   now reconstitutes a Data TLV from `Certificate.signed_region` and
   `Certificate.sig_value`; `deserialize_cert` parses bytes via
   `ndn_packet::Data::decode` followed by `Certificate::decode`.
@@ -981,7 +981,7 @@ divergences in ndn-rs not previously catalogued.
 
 ### N.14 — `add_trust_anchor` skips validity-period check (MINOR)
 
-- **Where:** `crates/engine/ndn-security/src/validator/mod.rs:77`
+- **Where:** `crates/spec/ndn-security/src/validator/mod.rs:77`
   inserts; `chain.rs:81` only checks during chain walk.
 - **Impact:** an expired anchor stays trusted until a chain walk
   exercises the path.

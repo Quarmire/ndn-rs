@@ -93,7 +93,7 @@ responses and incoming probe Interests in one claimed scope.
 
 All external coupling removed:
 - `ndn-faces/src/l2/ether_nd.rs` (orphan) deleted.
-- `crates/engine/ndn-discovery/src/ether_nd.rs` added — `EtherNeighborDiscovery`
+- `crates/spec/ndn-discovery/src/ether_nd.rs` added — `EtherNeighborDiscovery`
   wraps `NeighborProbeProtocol`.
 - `ndn-mobile/src/engine.rs` migrated from `UdpNeighborDiscovery` to
   `NeighborProbeProtocol`.

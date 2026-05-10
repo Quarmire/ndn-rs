@@ -14,10 +14,10 @@ had:
 - `NdnDidResolver` with **zero tests, zero default wiring**, and a
   cert-fetcher abstraction that does not connect to the rest of
   `ndn-security`'s `CertFetcher` machinery.
-- `NdnIdentity` (904 LOC across 7 files in `crates/protocols/ndn-identity/`)
+- `NdnIdentity` (904 LOC across 7 files in `crates/spec/ndn-identity/`)
   with **zero tests and zero non-test callers** anywhere in the
   workspace.
-- `binaries/did-ndn-driver` that boots a fetcher-less resolver — every
+- `binaries/tooling/did-ndn-driver` that boots a fetcher-less resolver — every
   `did:ndn:*` request returns `InternalError`.
 
 ## Tier 1 — make it actually resolve (~2 days)
@@ -26,7 +26,7 @@ had:
 `NdnDidResolver` takes `Arc<CertFetcher>`;
 `UniversalResolver::with_cert_fetcher(fetcher)` is the recommended
 construction path; the stub mode returns `InternalError` loudly.
-Witness: `crates/engine/ndn-security/tests/did_ndn_resolution.rs`
+Witness: `crates/spec/ndn-security/tests/did_ndn_resolution.rs`
 — two tests, one for the wired path and one for the stub mode.
 
 The single most leveraged change. Without this, no other tier matters
@@ -35,9 +35,9 @@ because the load-bearing path is broken by default.
 ### T1.1 — Unify the two cert-fetching abstractions
 
 **Where:**
-- `crates/engine/ndn-security/src/cert_fetcher.rs` — `CertFetcher`
+- `crates/spec/ndn-security/src/cert_fetcher.rs` — `CertFetcher`
   type + `FetchFn` (used by `Validator`, has cache + dedup).
-- `crates/engine/ndn-security/src/did/resolver/ndn.rs` — `NdnFetchFn`
+- `crates/spec/ndn-security/src/did/resolver/ndn.rs` — `NdnFetchFn`
   type (parallel definition, no cache, no dedup).
 
 **What:** drop `NdnFetchFn`. `NdnDidResolver` takes `Arc<CertFetcher>`
@@ -57,7 +57,7 @@ resolver with no `did:ndn` capability, surfaced in error messages).
 
 ### T1.3 — Integration test
 
-**What:** in `crates/engine/ndn-security/`, spin up an in-memory NDN
+**What:** in `crates/spec/ndn-security/`, spin up an in-memory NDN
 forwarder + a stub face. Publish a cert at `/test/alice/KEY/v=1/self`.
 Resolve `did:ndn:<base64url(/test/alice)>`. Assert the resulting
 `DidDocument` has the expected `id`, `verificationMethod[0]`, and
@@ -71,8 +71,8 @@ them ndn-rs's `did:ndn` is a draft method, not a registry-ready one.
 
 ### T2.1 — Cert revocation → `deactivated: true`
 
-**Where:** `crates/engine/ndn-security/src/did/resolver/ndn.rs`
-`resolve_ca_did` and `crates/engine/ndn-security/src/did/metadata.rs`
+**Where:** `crates/spec/ndn-security/src/did/resolver/ndn.rs`
+`resolve_ca_did` and `crates/spec/ndn-security/src/did/metadata.rs`
 `DidDocumentMetadata::deactivated`.
 
 **What:** when the resolver fetches a cert, check whether the cert's
@@ -91,7 +91,7 @@ using existing NDN primitives.
 
 ### T2.3 — DID URL path/query dereferencing
 
-**Where:** `crates/engine/ndn-security/src/did/url.rs::deref_did_url`.
+**Where:** `crates/spec/ndn-security/src/did/url.rs::deref_did_url`.
 
 **What:** today `deref_did_url` honors fragments. Add path
 (service-name lookup) and query (versionId, service type filter).
@@ -104,7 +104,7 @@ T1+T2 work is technically present but no application uses it.
 
 ### T3.1 — Decide `NdnIdentity` fate
 
-`crates/protocols/ndn-identity/` is 904 LOC with zero callers. Two
+`crates/spec/ndn-identity/` is 904 LOC with zero callers. Two
 options:
 
 - **Adopt:** wire `NdnIdentity` into `ndn-fwd`'s key-loading path or
@@ -127,7 +127,7 @@ implements it.
 
 ### T3.3 — `did-ndn-driver` self-sufficient mode
 
-**Where:** `binaries/did-ndn-driver/src/main.rs`.
+**Where:** `binaries/tooling/did-ndn-driver/src/main.rs`.
 
 **What:** when launched without an external NDN context, connect to
 a local forwarder over a Unix socket (or the loopback UDP face),

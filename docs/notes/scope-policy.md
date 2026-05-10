@@ -2,7 +2,7 @@
 
 `ndn-rs` is one workspace but four kinds of work. The boundary
 matters: a spec-conformance bug in `ndn-tlv` and a UX tweak in
-`tools/ndn-dashboard` should not face the same review bar. This
+`crates/tooling/ndn-dashboard` should not face the same review bar. This
 document defines the four categories, what each commits to, and
 the rule that decides which bucket a new crate or change lands in.
 
@@ -20,7 +20,7 @@ contributors don't.
 ### `spec` — implements an NDN community specification
 
 **Examples:** `ndn-tlv`, `ndn-packet`, `ndn-engine`, `ndn-cert`,
-`ndn-did`, `ndn-routing`, `ndn-safebag`, `binaries/ndn-fwd`.
+`ndn-did`, `ndn-routing`, `ndn-safebag`, `binaries/spec/ndn-fwd`.
 
 **What it commits to:**
 - Wire-level conformance with the cited spec (NDN Packet Format
@@ -56,8 +56,8 @@ upstream spec citation in the changelog.
 
 **Examples:** `ndn-acme`, `ndn-runtime`, `ndn-pib-idb`,
 `ndn-face-{webtransport-wasm,webrtc,shared-worker}`,
-`ndn-rtc-signaling-relay`, `ndn-config`, `binaries/ndn-fwd-tokens`,
-`tools/ndn-dashboard`, `bindings/ndn-{python,boltffi}`.
+`ndn-rtc-signaling-relay`, `ndn-config`, `binaries/extension/ndn-fwd-tokens`,
+`crates/tooling/ndn-dashboard`, `bindings/ndn-{python,boltffi}`.
 
 **What it commits to:**
 - Reasonable API stability *between releases*; not stability
@@ -82,12 +82,12 @@ upstream spec citation in the changelog.
 **Release cadence:** medium. Faster than `spec`; major bumps
 allowed when the platform demands.
 
-### `research` — author-led; no stability promise
+### `draft` — author-led, no stability promise
 
-**Examples:** `crates/research/dioxus-demo`,
-`crates/research/ndn-research`, `crates/research/ndn-compute`,
-`crates/sim/{ndn-sim,ndn-wasm,ndn-strategy-wasm}`,
-`crates/platform/{ndn-embedded,ndn-mobile}`, `examples/*`.
+**Examples:** `crates/draft/ndn-research`, `crates/draft/ndn-compute`.
+A crate is in `draft` when it's exploratory and the author hasn't
+yet decided what shape it should take. `examples/*` aren't formal
+crates in the workspace classification but follow the same spirit.
 
 **What it commits to:**
 - Compiling. (Yes, that's the bar.)
@@ -97,18 +97,18 @@ allowed when the platform demands.
 - Whatever the author decides.
 
 **What changes are rejected:**
-- Attempts to depend on `research` crates from `spec` or
-  `extension` crates. Research is a leaf in the dependency
-  graph, never a node.
+- Attempts to depend on `draft` crates from `spec` / `extension`
+  / `tooling`. Draft crates are leaves in the dependency graph,
+  never nodes.
 
 **Release cadence:** ad-hoc. Consumers track HEAD; pinning to
 versions is at consumer's risk.
 
 ### `tooling` — operator-facing CLIs and shared tool libs
 
-**Examples:** `binaries/ndn-tools`, `binaries/ndn-bench`,
-`binaries/did-ndn-driver`, `binaries/enroll-ndncert`,
-`crates/support/ndn-tools-core`.
+**Examples:** `binaries/tooling/ndn-tools`, `binaries/tooling/ndn-bench`,
+`binaries/tooling/did-ndn-driver`, `binaries/tooling/enroll-ndncert`,
+`crates/tooling/ndn-tools-core`.
 
 **What it commits to:**
 - CLI surface stability between releases (operators write
@@ -122,7 +122,7 @@ versions is at consumer's risk.
   break stdout-parsing scripts unannounced).
 
 **Release cadence:** medium. Tools evolve faster than spec but
-slower than research.
+slower than research-grade scratch.
 
 ## Decision rule
 
@@ -135,19 +135,19 @@ implementing?**
 - **No, but the project needs it for serious deployment** →
   `extension`. Document the threat model and the API stability
   promise.
-- **No, and it's exploratory** → `research`. Ship as-is.
+- **No, and it's exploratory** → `draft`. Ship as-is.
 - **It's an operator-facing CLI** → `tooling`. Don't break stdout.
 
-When the answer is "I don't know yet," default to `research` and
+When the answer is "I don't know yet," default to `draft` and
 revisit.
 
 ## Dependency direction
 
 ```text
-   research → tooling → extension → spec
+   draft → tooling → extension → spec
 ```
 
-A `research` crate may depend on anything. A `tooling` crate may
+A `draft` crate may depend on anything. A `tooling` crate may
 depend on `extension` + `spec`. An `extension` crate may depend
 on `spec`. A `spec` crate may depend only on other `spec` crates.
 
@@ -167,9 +167,9 @@ changes in that PR — pure metadata + this doc.
 This is **soft signal only**. If after a month it doesn't suffice,
 the next escalations (in order) are:
 
-1. Move directories to `crates/{spec,extension,research,tooling}/...`.
+1. Move directories to `crates/{spec,extension,draft,tooling}/...`.
 2. Split `default-members` so `cargo build` defaults to spec set.
-3. Carve `extension` + `research` + `tooling` into a sibling
+3. Carve `extension` + `draft` + `tooling` into a sibling
    workspace / repo, depending on published `spec` crates.
 
 Each step is reversible to the previous one; none invalidates

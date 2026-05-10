@@ -25,7 +25,7 @@ cert-authenticated remote RIB commands. Cross-checked against
 Per NDN naming convention §4.2 (TR-22), `/localhop` is the **single-
 hop** scope: forwarders must not propagate `/localhop` Interests
 across more than one hop. Our forwarder enforces this in
-`crates/engine/ndn-engine/src/stages/strategy.rs::wouldViolateScope`
+`crates/spec/ndn-engine/src/stages/strategy.rs::wouldViolateScope`
 (the egress filter mirrors NFD `daemon/fw/algorithm.cpp:45-49`). The
 dioxus-demo browser is one hop away from `ndn-fwd` (over WebTransport
 to the same host), so the requester is in scope and the path is
@@ -76,7 +76,7 @@ compatible and must go away once `/localhop` works.
 ## What's landed (durable)
 
 1. **Scope realignment** (`ab42861`)
-   `crates/engine/ndn-engine/src/stages/{decode,strategy}.rs`
+   `crates/spec/ndn-engine/src/stages/{decode,strategy}.rs`
    - `/localhop` no longer dropped at ingress; the egress filter in the
      strategy stage drops it from non-local out-faces unless it arrived
      on a local face.
@@ -84,15 +84,15 @@ compatible and must go away once `/localhop` works.
      addition to the existing ingress drop.
 
 2. **Per-prefix mgmt validator hook** (`ab42861`)
-   `binaries/ndn-fwd/src/{mgmt_ndn,main}.rs`
+   `binaries/spec/ndn-fwd/src/{mgmt_ndn,main}.rs`
    - `MgmtHandles.localhop_command_validator: Option<Arc<Validator>>`.
    - `/localhop/nfd/...` Interests dispatch through the localhop
      validator with `require_signed = true`. `None` → STATUS 403 with
      `"localhop registration disabled (no trust anchor configured)"`.
 
 3. **Trust-anchor loader** (`5b71a08`)
-   `crates/engine/ndn-config/src/config.rs`,
-   `binaries/ndn-fwd/src/main.rs::load_localhop_validator`
+   `crates/extension/ndn-config/src/config.rs`,
+   `binaries/spec/ndn-fwd/src/main.rs::load_localhop_validator`
    - `[security.mgmt] localhop_trust_anchor_pib = "/path/to/pib"` opens a
      `FilePib`, walks its trust anchors, builds a `Validator` with
      `TrustSchema::accept_all`, plugs it into `MgmtHandles`.
@@ -102,16 +102,16 @@ compatible and must go away once `/localhop` works.
 ### Item A — Forwarder-hosted `/demo/CA` ✅ LANDED 2026-05-09
 
 Implementation:
-- `crates/protocols/ndn-cert/src/challenge/nop.rs` — `NopChallenge`
+- `crates/spec/ndn-cert/src/challenge/nop.rs` — `NopChallenge`
   (auto-approve handler, exported as `ndn_cert::NopChallenge`).
-- `crates/engine/ndn-config/src/config.rs` — `[demo_ca]` block
+- `crates/extension/ndn-config/src/config.rs` — `[demo_ca]` block
   (`enabled`, `prefix`, `identity`).
-- `binaries/ndn-fwd/src/demo_ca.rs` — `prepare`/`install_localhop_anchor`/
+- `binaries/spec/ndn-fwd/src/demo_ca.rs` — `prepare`/`install_localhop_anchor`/
   `spawn`. Pre-build mints an ephemeral `KeyChain` under `cfg.identity`,
   creates an `InProcFace` for the engine, and merges the self-signed
   cert into the `/localhop` validator anchor set. Post-build adds a
   FIB entry for `prefix` and spawns `NdncertCa::serve`.
-- `crates/protocols/ndn-identity/src/identity.rs` —
+- `crates/spec/ndn-identity/src/identity.rs` —
   `NdnIdentity::from_keychain_public` exposed so `demo_ca.rs` can wrap
   the ephemeral keychain into an identity for `NdncertCa::builder`.
 - `testbed/configs/dioxus-demo-fwd.toml` — `[demo_ca]` block enabled.
@@ -129,11 +129,11 @@ The CA's root cert is added to the localhop trust anchor set in the same
 boot, so a cert it issues is implicitly trusted for rib/register.
 
 Surface to touch:
-- `binaries/ndn-fwd/src/main.rs`: spawn a `ndn_identity::NdncertCa` on
+- `binaries/spec/ndn-fwd/src/main.rs`: spawn a `ndn_identity::NdncertCa` on
   an `ndn_app::Producer` built from an in-proc face attached to the
   forwarder's engine. Use `NoOpChallenge` (auto-approve) for the demo
   profile; testbed deployments would use `pin` or `email`.
-- New `binaries/ndn-fwd/src/demo_ca.rs` (gated by a `demo-ca` cargo
+- New `binaries/spec/ndn-fwd/src/demo_ca.rs` (gated by a `demo-ca` cargo
   feature so it doesn't bloat production builds).
 - New TOML block: `[demo_ca] enabled = true, prefix = "/demo/CA",
   identity = "/demo/CA"`. On enable, generate (or load) a P-256 keypair
@@ -199,7 +199,7 @@ ndn-cert --no-default-features --features wasm-client` succeeds.
    verification will be the next session's first task (load the
    demo, watch the browser console for "NDNCERT issued cert: …").
 6. ✅ Browser NDNCERT client landed at
-   `crates/research/dioxus-demo/src/enroll.rs::enroll`. Generates a
+   `crates/tooling/dioxus-demo/src/enroll.rs::enroll`. Generates a
    fresh ECDSA P-256 keypair via `KeyChain::ephemeral` (which uses
    `getrandom/js` under the hood), drives the NEW + CHALLENGE
    round-trip against `/demo/CA` via the existing
@@ -277,13 +277,13 @@ in slot N-1, `ApplicationParameters` carrying `ControlParameters`,
 the issued cert name, `InterestSignatureValue` over the signed region.
 
 Surface:
-- `crates/research/dioxus-demo/src/engine.rs::register_producer`:
+- `crates/tooling/dioxus-demo/src/engine.rs::register_producer`:
   swap from name-component ControlParameters to AppParams form, hook
   `InterestBuilder::sign_async` (already exists per
   `ndn-security/validator/mod.rs::c11_validate_signed_interest`).
 - Update demo URL: `/localhost/nfd/rib/register` →
   `/localhop/nfd/rib/register`.
-- **Revert** `crates/foundation/ndn-transport/src/face.rs` WT scope
+- **Revert** `crates/spec/ndn-transport/src/face.rs` WT scope
   back to `NonLocal` — no longer needed once we use `/localhop`.
 
 Estimate: 1 hour, blocked on Item B.
@@ -331,7 +331,7 @@ Already on disk:
 
 To begin Item A:
 1. Add a `[demo_ca]` block to `dioxus-demo-fwd.toml`.
-2. Implement `binaries/ndn-fwd/src/demo_ca.rs::spawn_demo_ca`.
+2. Implement `binaries/spec/ndn-fwd/src/demo_ca.rs::spawn_demo_ca`.
 3. On startup, if enabled: generate keypair → mint root cert → add to
    in-memory localhop validator anchor set → spawn `NdncertCa::serve`.
 

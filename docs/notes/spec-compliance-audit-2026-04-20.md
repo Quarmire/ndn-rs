@@ -81,19 +81,19 @@
 - **Resolution:** the entire BLAKE3_DIGEST 0x03 surface was removed
   from ndn-rs. Specifically:
   - `tlv_type::BLAKE3_DIGEST` constant deleted
-    (`crates/foundation/ndn-packet/src/lib.rs`).
+    (`crates/spec/ndn-packet/src/lib.rs`).
   - `NameComponent::blake3_digest` and `as_blake3_digest` deleted
-    (`crates/foundation/ndn-packet/src/name.rs`).
+    (`crates/spec/ndn-packet/src/name.rs`).
   - `Name::append_blake3_digest`, `Name::zone_root_from_hash`,
     `Name::is_zone_root` deleted (same file).
   - `BLAKE3_DIGEST` arm in `Display for Name` (the `blake3digest=` URI
     alt-form) deleted.
-  - `crates/engine/ndn-security/src/zone.rs` (the `ZoneKey` module)
+  - `crates/spec/ndn-security/src/zone.rs` (the `ZoneKey` module)
     deleted; `pub mod zone` and `pub use zone::*` re-exports removed.
   - `build_zone_did_document` and `build_zone_succession_document`
-    deleted from `crates/engine/ndn-security/src/did/convert.rs`.
+    deleted from `crates/spec/ndn-security/src/did/convert.rs`.
   - The `is_zone_root()`-dispatched zone branch removed from
-    `crates/engine/ndn-security/src/did/resolver/ndn.rs`. The
+    `crates/spec/ndn-security/src/did/resolver/ndn.rs`. The
     CA-anchored branch (cert at `<name>/KEY`) is retained.
 - **Witness:** `testbed/tests/audit/a01_blake3_name_component.sh`
   (now a GREP-PROOF — exits 0 today; trips back to FAIL the moment
@@ -120,7 +120,7 @@
 
 - **Severity: RESOLVED 2026-05-02.** `Interest::decode` now invokes a new
   `validate_psdc_structure(&name, has_app_params)` immediately after
-  `Name::decode` (`crates/foundation/ndn-packet/src/interest.rs`).
+  `Name::decode` (`crates/spec/ndn-packet/src/interest.rs`).
   The check rejects three malformed shapes that the old decoder accepted:
   (i) `ApplicationParameters` with no PSDC anywhere in the Name; (ii) any
   PSDC not at the *last* component position; (iii) more than one PSDC.
@@ -140,7 +140,7 @@
   at `testbed/tests/audit/transcripts/a02_psdc_structural_{before,after}.txt`.
   Resolves A.21 simultaneously.
 
-- **Where:** `crates/foundation/ndn-packet/src/interest.rs:60-101`
+- **Where:** `crates/spec/ndn-packet/src/interest.rs:60-101`
   (`Interest::decode` accepts any Interest without structural
   validation of the Name); tests in the same file and
   `decode_app_params_wrong_digest_accepted`, `decode_app_params_without_digest_accepted`
@@ -171,7 +171,7 @@
 ### A.03 — Unknown critical TLVs silently ignored inside packet bodies
 
 - **Severity: RESOLVED 2026-05-02.** New `is_critical_tlv_type` helper in
-  `crates/foundation/ndn-packet/src/lib.rs` encodes the
+  `crates/spec/ndn-packet/src/lib.rs` encodes the
   `tlv.html` §"TLV-TYPE" rule (types 0-31 always critical; types ≥ 32
   odd-critical / even-non-critical). Wired into four body-level
   decoders: `Interest::decode` and `Data::decode` got new
@@ -189,12 +189,12 @@
   Resolves A.04 and N.04 in the same pass.
 
 - **Where:**
-  - `crates/foundation/ndn-packet/src/interest.rs:170-178, 181-196, 198-212, 214-239, 241-258, 260-290, 314-329`
+  - `crates/spec/ndn-packet/src/interest.rs:170-178, 181-196, 198-212, 214-239, 241-258, 260-290, 314-329`
     (every field-scanning loop uses `_ => {}` to skip unknown TLVs).
-  - `crates/foundation/ndn-packet/src/data.rs:175-199, 230-241`
+  - `crates/spec/ndn-packet/src/data.rs:175-199, 230-241`
     (same pattern).
-  - `crates/foundation/ndn-packet/src/meta_info.rs:40-68`.
-  - `crates/foundation/ndn-packet/src/signature.rs:72-112`.
+  - `crates/spec/ndn-packet/src/meta_info.rs:40-68`.
+  - `crates/spec/ndn-packet/src/signature.rs:72-112`.
 - **Claim in code:** Decoders iterate every inner TLV and only match on
   target types; any other type, critical or not, is silently skipped.
 - **Spec says:** `tlv.html` §"TLV-TYPE": "The LSB of TLV-TYPE indicates
@@ -254,7 +254,7 @@
 
 ### A.05 — `read_varu64` accepts 9-byte form for TLV-TYPE (spec forbids)
 
-- **Where:** `crates/foundation/ndn-tlv/src/reader.rs:31-35` calls
+- **Where:** `crates/spec/ndn-tlv/src/reader.rs:31-35` calls
   `read_varu64` for `read_type()` without any ceiling; `read_varu64`
   at `lib.rs:61-72` accepts 1/3/5/9-byte forms.
 - **Claim in code:** Reader treats TLV-TYPE and TLV-LENGTH identically
@@ -272,7 +272,7 @@
 
 ### A.06 — Wiki claim "no `Ord` impl on Name or NameComponent" is wrong (code is fine, docs are stale)
 
-- **Where:** `crates/foundation/ndn-packet/src/name.rs:24-41`
+- **Where:** `crates/spec/ndn-packet/src/name.rs:24-41`
   (`impl Ord for NameComponent`) and `src/name.rs:170-185`
   (`impl Ord for Name`).
 - **Claim in docs:**
@@ -292,7 +292,7 @@
 
 ### A.07 — Wiki claim "zero-component Names are rejected at decode time" is wrong for `Name::decode`
 
-- **Where:** `crates/foundation/ndn-packet/src/name.rs:222-230`
+- **Where:** `crates/spec/ndn-packet/src/name.rs:222-230`
   (`Name::decode` creates an empty `Name` for an empty `Bytes` input
   and passes test `decode_empty_name` at `src/name.rs:560-563`).
 - **Claim in docs:**
@@ -310,7 +310,7 @@
 
 ### A.08 — `Interest::forwarding_hint` accepts the value correctly, but the code comment pointing at `RFC 8569` in `ensure_nonce` is a CCNx-vs-NDN category error
 
-- **Where:** `crates/foundation/ndn-packet/src/encode/interest.rs:37`
+- **Where:** `crates/spec/ndn-packet/src/encode/interest.rs:37`
   (`/// Per RFC 8569 §4.2, a forwarder MUST add a Nonce before forwarding.`).
 - **Claim in code:** the behaviour is sourced from RFC 8569.
 - **Spec says:** RFC 8569 is the IRTF *CCNx 1.0 Semantics* document and
@@ -329,7 +329,7 @@
 
 ### A.09 — Signed Interest wire construction may sign the wrong bytes
 
-- **Where:** `crates/foundation/ndn-packet/src/encode/interest.rs:237-272`
+- **Where:** `crates/spec/ndn-packet/src/encode/interest.rs:237-272`
   (`InterestBuilder::sign_sync`) and `277-342`
   (`build_signed_interest_region`).
 - **Claim in code:** `build_signed_interest_region` writes the `Name`
@@ -396,7 +396,7 @@
 - **Category:** CRYPTO / WIRE.
 - **Cross-ref:** #17 (no path parses signed command Interests) and
   #18 (ndn-ctl now signs via the fixed path).
-- **Fix:** `crates/foundation/ndn-packet/src/encode/interest.rs`
+- **Fix:** `crates/spec/ndn-packet/src/encode/interest.rs`
   — `sign_sync` / `sign` / `build_signed_interest_parts` now emit
   the signed region as the spec two-range concatenation
   (Name-without-PSDC component TLVs) || (AppParameters TLV) ||
@@ -404,7 +404,7 @@
   returns using the spec hash inputs (AppParams ‖ SigInfo ‖
   SigValue TLVs), then assemble the outer Interest with all body
   fields in spec order. Mirrored in
-  `crates/foundation/ndn-packet/src/interest.rs::compute_interest_signed_region`
+  `crates/spec/ndn-packet/src/interest.rs::compute_interest_signed_region`
   which now returns owned `Option<Bytes>` and reconstructs the same
   two-range concatenation on the receive side.
 - **Regression witness:** `ndn-packet`'s new
@@ -418,7 +418,7 @@
 
 - **Severity: RESOLVED 2026-05-01.** `DataBuilder::build()` is now a thin
   wrapper over the existing `sign_digest_sha256()` fast path
-  (`crates/foundation/ndn-packet/src/encode/data.rs`), so the emitted
+  (`crates/spec/ndn-packet/src/encode/data.rs`), so the emitted
   `SignatureValue` is the real `ring::digest::SHA256` over the signed
   region (Name‖MetaInfo‖Content‖SignatureInfo) per NDN Packet Format §6.3.2
   / ndn-cxx `security/transform/digest-filter.cpp`. The forged `[0u8; 32]`
@@ -432,7 +432,7 @@
   Before/after transcripts at
   `testbed/tests/audit/transcripts/a10_databuilder_build_sig_{before,after}.txt`.
 
-- **Where:** `crates/foundation/ndn-packet/src/encode/data.rs:294-317`
+- **Where:** `crates/spec/ndn-packet/src/encode/data.rs:294-317`
   (`DataBuilder::build`). Lines 311-314:
   `w.write_nested(tlv_type::SIGNATURE_INFO, |w| { w.write_tlv(tlv_type::SIGNATURE_TYPE, &[0u8]); }); w.write_tlv(tlv_type::SIGNATURE_VALUE, &[0u8; 32]);`
 - **Claim in code:** a convenience "unsigned" Data constructor that
@@ -455,7 +455,7 @@
 
 ### A.11 — `NackReason::NotYet = 160` is not in the NDNLPv2 registry
 
-- **Where:** `crates/foundation/ndn-packet/src/nack.rs:8-35`.
+- **Where:** `crates/spec/ndn-packet/src/nack.rs:8-35`.
 - **Claim in code:** `NackReason` enum includes `NotYet` with
   code `160` alongside `Congestion=50`, `Duplicate=100`, `NoRoute=150`.
 - **Spec says:** NDNLPv2 (redmine.named-data.net/projects/nfd/wiki/
@@ -483,12 +483,12 @@
   (non-test `nack.rs` has no `tlv_type::NACK` outer-type reference;
   `fn build_nack` absent) + RUST-UNIT `a12_nack_lp_only_decode`
   (bare form rejected, LP form accepted). Both checks exit 0.
-- **Where (original):** `crates/foundation/ndn-packet/src/nack.rs:49-102`
+- **Where (original):** `crates/spec/ndn-packet/src/nack.rs:49-102`
 - **Category:** WIRE.
 
 ### A.13 — `Nonce` length mismatch silently becomes "no nonce"
 
-- **Where:** `crates/foundation/ndn-packet/src/interest.rs:181-196`
+- **Where:** `crates/spec/ndn-packet/src/interest.rs:181-196`
   (`decode_nonce`): `if val.len() != 4 { return Ok(None); }`.
 - **Claim in code:** any Nonce not exactly 4 octets is treated as
   absent.
@@ -505,7 +505,7 @@
 
 ### A.14 — `MetaInfo::ContentType` enum is missing `Manifest (4)` and `PrefixAnn (5)` as typed variants
 
-- **Where:** `crates/foundation/ndn-packet/src/meta_info.rs:8-55`.
+- **Where:** `crates/spec/ndn-packet/src/meta_info.rs:8-55`.
 - **Claim in code:** `ContentType` enum is `Blob | Link | Key | Nack |
   Other(u64)`. The wiki page
   `docs/wiki/src/reference/spec-compliance.md:32` claims
@@ -528,7 +528,7 @@
 
 - **Severity:** RESOLVED 2026-05-08 (was MAJOR).
 - **Resolution:** `SignatureInfo::decode`
-  (`crates/foundation/ndn-packet/src/signature.rs`) now validates
+  (`crates/spec/ndn-packet/src/signature.rs`) now validates
   KeyLocator presence after parsing all fields, per the NDN Packet
   Format v0.3 `signature.html` KeyLocator table and
   `docs/wiki/src/reference/blake3-signature-spec.md §1–2`:
@@ -551,12 +551,12 @@
   a15_keylocator_digest_blake3_rejects_locator,
   a15_keylocator_blake3_keyed_requires_locator,
   a15_keylocator_unknown_type_no_validation). Exits 0.
-- **Where (original):** `crates/foundation/ndn-packet/src/signature.rs:62-122`
+- **Where (original):** `crates/spec/ndn-packet/src/signature.rs:62-122`
 - **Category:** CRYPTO / WIRE.
 
 ### A.16 — `SignatureValue` length not validated against `SignatureType`
 
-- **Where:** `crates/foundation/ndn-packet/src/data.rs` (no length
+- **Where:** `crates/spec/ndn-packet/src/data.rs` (no length
   check in `Data::decode` or `scan_for_sig_value`); test helper
   `build_data_packet` at `data.rs:202-228` uses `sig_value=&[0x00]`
   (1 byte) with `sig_type_code=5` (Ed25519 requires 64 bytes).
@@ -583,11 +583,11 @@
   (issue #12, closed; per `project_blake3_sig_types_reserved` memory).
   The "experimental / pending assignment" and "not yet in the NDN Packet
   Format spec" language was stale. Updated:
-  - `crates/foundation/ndn-packet/src/encode/data.rs:12-13` — constant
+  - `crates/spec/ndn-packet/src/encode/data.rs:12-13` — constant
     comment now cites registry registration.
   - `encode/data.rs` `sign_digest_blake3` doc — removed "experimental"
     and "not yet in spec" language.
-  - `crates/support/ndn-tools-core/src/iperf.rs` — removed
+  - `crates/tooling/ndn-tools-core/src/iperf.rs` — removed
     "experimental" from `DigestBlake3` doc and `make_sign_mode` comment.
   - `docs/wiki/src/reference/blake3-signature-spec.md` — already
     correct ("Both type codes are registered on the…registry"); C.04
@@ -596,12 +596,12 @@
   that no "experimental" or "not yet in spec" text appears near BLAKE3
   type-code references in `crates/` or `docs/wiki/src/`. Exits 0.
 - **Cross-ref:** C.04 RESOLVED 2026-05-07 (complementary signer.rs fix).
-- **Where (original):** `crates/foundation/ndn-packet/src/encode/data.rs:10-13`
+- **Where (original):** `crates/spec/ndn-packet/src/encode/data.rs:10-13`
 - **Category:** DOCS.
 
 ### A.18 — `NonNegativeInteger` decoders silently accept non-standard widths
 
-- **Where:** `crates/foundation/ndn-packet/src/interest.rs:314-329`
+- **Where:** `crates/spec/ndn-packet/src/interest.rs:314-329`
   (`decode_lifetime`); `src/signature.rs:76-80, 95-102, 104-109`
   (`SignatureType`, `SignatureTime`, `SignatureSeqNum`);
   `src/meta_info.rs:44-55, 57-63`; `src/data.rs` (`decode_meta_info`
@@ -623,7 +623,7 @@
 
 ### A.19 — URI round-trip breaks for several typed components
 
-- **Where:** `crates/foundation/ndn-packet/src/name.rs` `Display`
+- **Where:** `crates/spec/ndn-packet/src/name.rs` `Display`
   emits `sha256digest=`, `params-sha256=`, `keyword=` alternates for
   the corresponding component types; `FromStr` only knows `seg=`,
   `v=`, `t=`, `seq=`, `off=` and treats anything else as generic.
@@ -648,7 +648,7 @@
 
 ### A.20 — `FinalBlockId` stored as opaque bytes; not parsed as a `NameComponent`
 
-- **Where:** `crates/foundation/ndn-packet/src/meta_info.rs:64-66`.
+- **Where:** `crates/spec/ndn-packet/src/meta_info.rs:64-66`.
 - **Claim in code:** `FinalBlockId` is a raw `Bytes` blob.
 - **Spec says:** `data.html` — `FinalBlockId` is a NameComponent (TLV
   inside FinalBlockId that is itself a NameComponent), used to tell
@@ -672,7 +672,7 @@
   enforces the same invariant only implicitly because
   `Interest::addOrReplaceParametersDigestComponent` always appends.
 
-- **Where:** `crates/foundation/ndn-packet/src/name.rs:222-230`
+- **Where:** `crates/spec/ndn-packet/src/name.rs:222-230`
   (`Name::decode` builds components in order as read, with no placement
   constraints per type).
 - **Claim in code:** Name decode preserves component order verbatim.
@@ -758,7 +758,7 @@ For the record, before the findings:
   `CongestionMark 0x0340`, `Ack 0x0344`, `TxSequence 0x0348`,
   `NonDiscovery 0x034C`, `PrefixAnnouncement 0x0350`) are declared
   with the spec-correct hex values in
-  `crates/foundation/ndn-packet/src/lib.rs`.
+  `crates/spec/ndn-packet/src/lib.rs`.
 - `encode_lp_with_headers` in `src/lp/encode.rs:69-96` writes
   headers in ascending TLV-TYPE order as the spec recommends.
 - `fragment_packet` / `ReassemblyBuffer` in
@@ -768,7 +768,7 @@ For the record, before the findings:
 - `Nack` encoding in `src/lp/encode.rs:7-17` emits
   `LpPacket { Nack { NackReason } Fragment }` — spec-conformant
   shape.
-- The BLE face at `crates/faces/ndn-faces/src/l2/bluetooth/mod.rs`
+- The BLE face at `crates/spec/ndn-faces/src/l2/bluetooth/mod.rs`
   explicitly uses NDNLPv2 fragmentation and refuses to define its
   own framing header — the situation issue #10 flagged has
   been addressed in the audited tree.
@@ -779,14 +779,14 @@ Now the findings.
 
 - **Severity:** RESOLVED 2026-05-01 (was BLOCKER).
 - **Resolution:** three coupled fixes:
-  1. `encode_lp_reliable` (`crates/foundation/ndn-packet/src/lp/encode.rs`)
+  1. `encode_lp_reliable` (`crates/spec/ndn-packet/src/lp/encode.rs`)
      now writes `LP_TX_SEQUENCE` (0x0348). Signature changed —
      `frag_info: Option<(u64, u64, u64)>` carries
      `(sequence, frag_index, frag_count)` so the network-packet
      `Sequence` (0x51) is emitted orthogonally to the per-LP `TxSequence`.
-  2. `extract_acks` (`crates/foundation/ndn-packet/src/lp/fragment.rs`)
+  2. `extract_acks` (`crates/spec/ndn-packet/src/lp/fragment.rs`)
      now reads `0x0348` for the peer's TxSequence (was 0x51).
-  3. `LpReliability` (`crates/faces/ndn-faces/src/net/reliability.rs`)
+  3. `LpReliability` (`crates/spec/ndn-faces/src/net/reliability.rs`)
      split `next_seq` into `next_seq` (network-packet) and `next_tx_seq`
      (per-LP); `unacked` keys on TxSequence (since Acks reference it).
 - **Witness:** `testbed/tests/audit/b01_reliability_txsequence.sh`
@@ -794,7 +794,7 @@ Now the findings.
   `b01_b09_fragmented_reliable_carries_both_sequences`). Before/after
   transcripts at `testbed/tests/audit/transcripts/b01_{before,after}.txt`.
 - **Original where:**
-  - Encoder: `crates/foundation/ndn-packet/src/lp/encode.rs:32-55`
+  - Encoder: `crates/spec/ndn-packet/src/lp/encode.rs:32-55`
     (`encode_lp_reliable`) writes `LP_SEQUENCE` (0x51) as the
     reliability sequence.
   - Fragment fast path: `src/fragment.rs:50` also writes
@@ -805,7 +805,7 @@ Now the findings.
     `tx_seq`. The doc comment on `LpPacket::tx_sequence` at
     `src/lp/decode.rs:24` even notes they are "distinct", yet the
     extraction helper looks at the wrong field.
-  - Consumer: `crates/faces/ndn-faces/src/net/reliability.rs:274-291`
+  - Consumer: `crates/spec/ndn-faces/src/net/reliability.rs:274-291`
     — `LpReliability::on_receive` takes the value returned from
     `extract_acks` as `tx_seq` and queues an `Ack` referencing it,
     then `on_send` echoes that ack in `LP_ACK` (0x0344).
@@ -843,7 +843,7 @@ Now the findings.
 
 ### B.02 — Unknown LP header TLVs silently ignored (critical-if-unrecognized not respected)
 
-- **Where:** `crates/foundation/ndn-packet/src/lp/decode.rs:120`
+- **Where:** `crates/spec/ndn-packet/src/lp/decode.rs:120`
   (`_ => {}` terminal arm of the LpPacket field loop).
 - **Claim in code:** all unrecognized TLV-TYPEs inside an LpPacket
   are silently skipped.
@@ -867,7 +867,7 @@ Now the findings.
 ### B.03 — LP decoder synthesizes a fragment from a bare Interest/Data inside the LpPacket body
 
 - **Where:**
-  `crates/foundation/ndn-packet/src/lp/decode.rs:115-119`:
+  `crates/spec/ndn-packet/src/lp/decode.rs:115-119`:
   ```rust
   tlv_type::INTEREST | tlv_type::DATA => {
       let mut w = ndn_tlv::TlvWriter::new();
@@ -892,7 +892,7 @@ Now the findings.
 
 ### B.04 — PitToken length bounded to 1-32 bytes but the spec says only "one or more bytes"
 
-- **Where:** `crates/foundation/ndn-packet/src/lp/decode.rs:78-85`
+- **Where:** `crates/spec/ndn-packet/src/lp/decode.rs:78-85`
   — rejects `v.is_empty() || v.len() > 32` with a `MalformedPacket`
   error.
 - **Claim in code:** PitToken length must be 1-32 bytes.
@@ -911,9 +911,9 @@ Now the findings.
 ### B.05 — PitToken is decoded/encoded on the wire but not generated or consumed by the forwarder
 
 - **Where:**
-  - `crates/foundation/ndn-packet/src/lp/{decode,encode}.rs` — full
+  - `crates/spec/ndn-packet/src/lp/{decode,encode}.rs` — full
     wire support.
-  - `crates/engine/ndn-engine/**` — no generator / no consumer.
+  - `crates/spec/ndn-engine/**` — no generator / no consumer.
 - **Claim in docs:** `docs/wiki/src/reference/spec-compliance.md`
   "Not Yet Implemented" row: "PitToken LP header is encoded/decoded
   on the wire, but is not generated or consumed by the forwarder
@@ -929,7 +929,7 @@ Now the findings.
 
 ### B.06 — `LpReliability` does not honour the "LinkService" NFD architecture split
 
-- **Where:** `crates/faces/ndn-faces/src/net/reliability.rs:
+- **Where:** `crates/spec/ndn-faces/src/net/reliability.rs:
   139-377` (`LpReliability` struct embedded per-face).
 - **Claim in code:** each face manages its own reliability state.
 - **Spec says:** NFD Developer Guide §3 — the *face* is a
@@ -982,7 +982,7 @@ Now the findings.
   per LP transmission; `LpReliability::on_send` advances `next_seq`
   once per network packet and `next_tx_seq` once per fragment.
 - **Witness:** rolled into B.01's `b01_b09_fragmented_reliable_carries_both_sequences`.
-- **Original where:** `crates/foundation/ndn-packet/src/fragment.rs:33-61`
+- **Original where:** `crates/spec/ndn-packet/src/fragment.rs:33-61`
   (`fragment_packet`) writes only `Sequence`, `FragIndex`,
   `FragCount`, `Fragment`. `LpReliability::on_send` in
   `faces/.../net/reliability.rs:210-272` writes *its own*
@@ -1007,7 +1007,7 @@ Now the findings.
 
 ### B.10 — Reassembly does not bound pending-fragment buffer memory
 
-- **Where:** `crates/foundation/ndn-packet/src/fragment.rs:71-140`
+- **Where:** `crates/spec/ndn-packet/src/fragment.rs:71-140`
   (`ReassemblyBuffer`) holds an unbounded `HashMap<u64, Pending>`.
   Entries are purged only on explicit `purge_expired()` calls by
   whatever higher layer remembers to tick.
@@ -1026,7 +1026,7 @@ Now the findings.
 
 ### B.11 — BLE face framing is spec-consistent (issue #10 appears resolved)
 
-- **Where:** `crates/faces/ndn-faces/src/l2/bluetooth/mod.rs:26-53`
+- **Where:** `crates/spec/ndn-faces/src/l2/bluetooth/mod.rs:26-53`
   (module-level doc-comment), `bluetooth/linux.rs:169-251` and
   `bluetooth/macos.rs:269-293` (TX / RX glue).
 - **Claim in code:** "The NDN-BLE protocol itself does not define
@@ -1049,7 +1049,7 @@ Now the findings.
 
 ### B.12 — Serial/COBS framing is independent of NDNLPv2 and correctly so
 
-- **Where:** `crates/faces/ndn-faces/src/serial/cobs.rs:47-102`.
+- **Where:** `crates/spec/ndn-faces/src/serial/cobs.rs:47-102`.
 - **Claim in code:** COBS delimits frames with `0x00`; payload
   inside each frame is an arbitrary NDN/LP byte stream.
 - **Spec says:** NDN does not specify a serial transport;
@@ -1062,7 +1062,7 @@ Now the findings.
 ### B.13 — `fragment_packet` encodes Sequence/FragIndex/FragCount as variable-length NNI; NDNLPv2 §6.3 requires exactly 8 bytes
 
 - **Severity:** RESOLVED 2026-05-07 (was BLOCKER).
-- **Where:** `crates/foundation/ndn-packet/src/fragment.rs:49-54`
+- **Where:** `crates/spec/ndn-packet/src/fragment.rs:49-54`
   (`fragment_packet`). The production UDP fragmentation path called
   `nni()` for Sequence (0x51), FragIndex (0x52), and FragCount (0x53),
   yielding 1–8 byte wire values. NFD's `GenericLinkService` rejects
@@ -1147,7 +1147,7 @@ Now the findings.
 - **Severity:** RESOLVED 2026-05-07 (crypto implemented).
 - **Resolution:** `RsaSha256Verifier` (PKCS#1 v1.5 / SHA-256) and
   `EcdsaSha256Verifier` (P-256 / SHA-256 / DER) added to
-  `crates/engine/ndn-security/src/verifier.rs` and wired into
+  `crates/spec/ndn-security/src/verifier.rs` and wired into
   `verify_by_sig_type` for codes 1 and 3. Public keys are decoded as
   DER SPKI (`rsa::pkcs8::DecodePublicKey`, `p256::pkcs8::DecodePublicKey`).
   Malformed keys surface as `TrustError::InvalidKey`; wrong signatures
@@ -1157,18 +1157,18 @@ Now the findings.
 - **Original entry:**
 
 - **Where:**
-  - Types declared: `crates/foundation/ndn-packet/src/signature.rs:
+  - Types declared: `crates/spec/ndn-packet/src/signature.rs:
     14-43` (`SignatureType::SignatureSha256WithRsa`,
     `SignatureSha256WithEcdsa` variants with codes 1, 3).
-  - Signers: `crates/engine/ndn-security/src/signer.rs` — only
+  - Signers: `crates/spec/ndn-security/src/signer.rs` — only
     `Ed25519Signer`, `HmacSha256Signer`, `Blake3Signer`,
     `Blake3KeyedSigner`. **No RSA or ECDSA signer implementation.**
-  - Verifiers: `crates/engine/ndn-security/src/verifier.rs` —
+  - Verifiers: `crates/spec/ndn-security/src/verifier.rs` —
     only `Ed25519Verifier`, `Blake3DigestVerifier`,
     `Blake3KeyedVerifier`. **No RSA, ECDSA, HMAC, or DigestSha256
     verifier.**
   - Validator wiring:
-    `crates/engine/ndn-security/src/validator/mod.rs:31-40`
+    `crates/spec/ndn-security/src/validator/mod.rs:31-40`
     hard-codes `verifier: Ed25519Verifier` as a struct field.
     Every chain walk and every trust-schema-gated validate dispatches
     to Ed25519 regardless of the packet's `SignatureType`.
@@ -1195,7 +1195,7 @@ Now the findings.
 
 - **Severity:** RESOLVED 2026-05-01.
 - **Resolution:** new `HmacSha256Verifier` in
-  `crates/engine/ndn-security/src/verifier.rs`, wired into
+  `crates/spec/ndn-security/src/verifier.rs`, wired into
   `verify_by_sig_type` for SignatureType code 4 (`SignatureHmacWithSha256`).
 - **Witness:** rolled into `c01_ecdsa_verify.sh` (the
   `c02_hmac_signed_data_validates_through_dispatch` cargo test).
@@ -1220,7 +1220,7 @@ Now the findings.
 
 - **Severity:** RESOLVED 2026-05-01.
 - **Resolution:** new `DigestSha256Verifier` in
-  `crates/engine/ndn-security/src/verifier.rs`, reachable from
+  `crates/spec/ndn-security/src/verifier.rs`, reachable from
   `Validator::validate` (the basic, non-chain path) without requiring
   a KeyLocator. The chain validator's existing DigestSha256 short-circuit
   is unchanged.
@@ -1253,8 +1253,8 @@ Now the findings.
   `docs/wiki/src/reference/blake3-signature-spec.md` to say "registered".
   No code changes needed. Witness: GREP-PROOF
   `testbed/tests/audit/c04_blake3_sig_type_registry.sh` (exit 0).
-- **Original where:** `crates/engine/ndn-security/src/signer.rs:124-125`,
-  `crates/foundation/ndn-packet/src/encode/data.rs:10-13` (plain
+- **Original where:** `crates/spec/ndn-security/src/signer.rs:124-125`,
+  `crates/spec/ndn-packet/src/encode/data.rs:10-13` (plain
   BLAKE3 constant), `ndn-security/src/verifier.rs` (both
   BLAKE3 verifiers wired to codes 6 and 7).
 - **Claim in code / docs:** "Experimental BLAKE3 digest, type 6
@@ -1286,7 +1286,7 @@ Now the findings.
 - **Witness:** rolled into `c01_ecdsa_verify.sh`.
 - **Original entry:**
 
-- **Where:** `crates/engine/ndn-security/src/validator/mod.rs:31-40`
+- **Where:** `crates/spec/ndn-security/src/validator/mod.rs:31-40`
   — `pub(super) verifier: Ed25519Verifier` is a concrete struct
   field, not a `Box<dyn Verifier>` or a dispatch table keyed by
   `SignatureType`.
@@ -1305,7 +1305,7 @@ Now the findings.
 
 - **Severity: RESOLVED 2026-05-02.** `KeyChain::sign_data` and
   `KeyChain::sign_interest`
-  (`crates/engine/ndn-security/src/keychain.rs`) now resolve the active
+  (`crates/spec/ndn-security/src/keychain.rs`) now resolve the active
   `Signer` once and pass `signer.sig_type()` to
   `DataBuilder::sign_sync` / `InterestBuilder::sign_sync`. The hardcoded
   `SignatureType::SignatureEd25519` literal is removed. New
@@ -1323,7 +1323,7 @@ Now the findings.
   `testbed/tests/audit/transcripts/c06_keychain_sigtype_label_{before,after}.txt`.
 
 - **Where:**
-  `crates/engine/ndn-security/src/keychain.rs:204-230`
+  `crates/spec/ndn-security/src/keychain.rs:204-230`
   (`sign_data` and `sign_interest` pass
   `SignatureType::SignatureEd25519` to the builder regardless of
   what algorithm the underlying `Signer` actually uses).
@@ -1349,7 +1349,7 @@ Now the findings.
   (TLV-TYPE 0x36). Witness:
   `testbed/tests/audit/c07_cert_naming.sh` (RUST-UNIT). Before/after
   transcripts at `testbed/tests/audit/transcripts/c07_{before,after}.txt`.
-- **Original where:** `crates/engine/ndn-security/src/keychain.rs:68`
+- **Original where:** `crates/spec/ndn-security/src/keychain.rs:68`
   — `key_name = name.clone().append("KEY").append("v=0")`.
 - **Claim in code:** builds an NDN certificate key name.
 - **Spec says:** Certificate Format v2 (`docs.named-data.net/
@@ -1381,7 +1381,7 @@ Now the findings.
   reverses the wrap via `spki::unwrap_ed25519`. Witness:
   `testbed/tests/audit/c08_cert_content.sh` (RUST-UNIT).
 - **Original where:**
-  `crates/engine/ndn-security/src/keychain.rs:72-73`
+  `crates/spec/ndn-security/src/keychain.rs:72-73`
   (`pubkey = signer.public_key().unwrap_or_default()` —
   `Ed25519Signer::public_key()` at `signer.rs:72-74` returns
   the raw 32-byte Ed25519 public key, not a DER-wrapped
@@ -1403,7 +1403,7 @@ Now the findings.
 
 ### C.09 — SafeBag wire format is spec-compliant
 
-- **Where:** `crates/engine/ndn-security/src/safe_bag.rs`.
+- **Where:** `crates/spec/ndn-security/src/safe_bag.rs`.
 - **Observation:** SafeBag outer type 0x80, EncryptedKey inner
   type 0x81, PKCS#8 EncryptedPrivateKeyInfo via rustcrypto
   `pkcs8` with PBES2 / PBKDF2-HMAC-SHA256 / AES-256-CBC —
@@ -1455,7 +1455,7 @@ Now the findings.
   Witness rolled into `e01_mgmt_unauth.sh`.
 - **Original entry:**
 
-- **Where:** `crates/engine/ndn-security/src/validator/mod.rs`
+- **Where:** `crates/spec/ndn-security/src/validator/mod.rs`
   exposes `validate` methods for `Data` but not for signed
   Interests. There is no Interest-signature validation path.
 - **Claim in code / docs:** the wiki at
@@ -1521,14 +1521,14 @@ Now the findings.
   the pin-challenge CA response (challenge-pin.cpp returns Status::CHALLENGE,
   not Status::PENDING, after round-1 trigger). ndncert-ca Docker service
   added at `testbed/docker-compose.yml` (nfd-ndncert sidecar + ndncert-ca,
-  IPs .15/.16). `enroll-ndncert` binary added at `binaries/enroll-ndncert`
+  IPs .15/.16). `enroll-ndncert` binary added at `binaries/tooling/enroll-ndncert`
   to drive the full NEW → CHALLENGE (pin, 2 rounds) → cert-fetch flow.
   Issued cert validated through ndn-rs Certificate v2 decoder; issuer
   chains back to `/test/ndncert/CA`.
   INTEROP-SCRIPT witness: `testbed/tests/audit/c13_ndncert_live_interop.sh`.
   Wire capture: `testbed/tests/audit/transcripts/c13_ndncert_live_interop_after.{pcap,txt}`.
 - **Resolution (encoder side):** `encode_challenge_parameters` /
-  `decode_challenge_parameters` in `crates/protocols/ndn-cert/src/tlv.rs`
+  `decode_challenge_parameters` in `crates/spec/ndn-cert/src/tlv.rs`
   emit and parse `ParameterKey (0x85)` / `ParameterValue (0x87)` TLV
   pairs per NDNCERT 0.3 §2.4.3. `EnrollmentSession` and
   `CertAuthority::handle_challenge` use the new codec.
@@ -1567,17 +1567,17 @@ Now the findings.
     only matters for multi-round challenges).
   Full details: `docs/notes/c13-live-interop-gaps-2026-05-08.md`.
 - **Original where:**
-  - `crates/protocols/ndn-cert/src/ca.rs:274-275`:
+  - `crates/spec/ndn-cert/src/ca.rs:274-275`:
     `let parameters: serde_json::Map<String, serde_json::Value>
       = serde_json::from_slice(&params_json)?;`
-  - `crates/protocols/ndn-cert/src/client.rs:172-183`: accepts
+  - `crates/spec/ndn-cert/src/client.rs:172-183`: accepts
     `parameters: serde_json::Map<String, serde_json::Value>`
     and writes `serde_json::to_vec(&parameters)?` into the
     Interest's ApplicationParameters.
-  - `crates/protocols/ndn-cert/src/protocol.rs` is 190 lines
+  - `crates/spec/ndn-cert/src/protocol.rs` is 190 lines
     of `#[derive(Serialize, Deserialize)]` JSON types,
     re-exported from the crate root via `ndn-cert::lib.rs:53-56`.
-  - `crates/protocols/ndn-cert/src/lib.rs:9-11` comment still
+  - `crates/spec/ndn-cert/src/lib.rs:9-11` comment still
     describes the JSON-based protocol.
 - **Claim in docs:**
   `docs/wiki/src/reference/spec-compliance.md:73`: "NDNCERT 0.3
@@ -1616,7 +1616,7 @@ Now the findings.
   `testbed/tests/audit/transcripts/c14_ndncert_error_names_{before,after}.txt`.
 
 - **Where:**
-  `crates/protocols/ndn-cert/src/protocol.rs:109-146`:
+  `crates/spec/ndn-cert/src/protocol.rs:109-146`:
   ```
   BadInterest = 1
   BadApplicationParameters = 2
@@ -1647,7 +1647,7 @@ Now the findings.
 
 ### C.15 — NDNCERT 0.3 TLV type assignments appear spec-consistent
 
-- **Where:** `crates/protocols/ndn-cert/src/tlv.rs:43-66`
+- **Where:** `crates/spec/ndn-cert/src/tlv.rs:43-66`
   declares 24 NDNCERT TLV constants from 0x81 through 0xAF.
 - **Observation:** the code matches the values the NDNCERT 0.3
   wiki ascribes to protocol messages (ca-prefix 0x81, …,
@@ -1674,9 +1674,9 @@ Now the findings.
   unit test `c16_from_lvs_binary_rejects_user_functions` in
   `trust_schema.rs` (RUST-UNIT).
 - **Original where:**
-  - `crates/engine/ndn-security/src/trust_schema.rs:247-268`
+  - `crates/spec/ndn-security/src/trust_schema.rs:247-268`
     (`TrustSchema::from_lvs_binary` entry).
-  - `crates/engine/ndn-security/src/lvs.rs` (full parser, not
+  - `crates/spec/ndn-security/src/lvs.rs` (full parser, not
     shown but exercised by the fixture tests at
     `trust_schema.rs:538-676`).
   - `LvsModel::uses_user_functions()` exists to let callers
@@ -1752,7 +1752,7 @@ Now the findings.
   is gone. `Certificate::decode` walks SignatureInfo for ValidityPeriod
   and parses the ISO strings to u64 ns. Witness:
   `testbed/tests/audit/c18_validity_period_iso8601.sh` (RUST-UNIT).
-- **Original where:** `crates/foundation/ndn-packet/src/lib.rs:95-97`
+- **Original where:** `crates/spec/ndn-packet/src/lib.rs:95-97`
   declares `VALIDITY_PERIOD = 0xFD`, `NOT_BEFORE = 0xFE`,
   `NOT_AFTER = 0xFF`. Certificate encoding in `ndn-cert::tlv`
   does not appear in the inspected snippet (file not fully
@@ -1858,7 +1858,7 @@ touched only for the enrollment client in Phase H.
 - **Original entry:**
 
 - **Where:**
-  - Ingress check: `crates/engine/ndn-engine/src/stages/decode.rs:
+  - Ingress check: `crates/spec/ndn-engine/src/stages/decode.rs:
     118-121` drops Interests with `hop_limit() == Some(0)`.
   - Strategy stage `src/stages/strategy.rs` — no decrement.
   - Dispatcher outbound `src/dispatcher/outbound.rs:30-52` — sends
@@ -1892,7 +1892,7 @@ touched only for the enrollment client in Phase H.
 
 - **Severity:** RESOLVED 2026-05-07 (RUST-UNIT + GREP-PROOF + INTEROP).
 - **Resolution:** `is_localhop_name` + `check_scope` in
-  `crates/engine/ndn-engine/src/stages/decode.rs` drops `/localhop`
+  `crates/spec/ndn-engine/src/stages/decode.rs` drops `/localhop`
   Interests on non-local faces. ndn-rs is conservatively stricter than
   NFD's outbound-only rule (always drops at ingress rather than allowing
   pass-through to local consumers); the behaviour is spec-safe.
@@ -1931,7 +1931,7 @@ touched only for the enrollment client in Phase H.
 
 - **Severity: RESOLVED 2026-05-02.** New pure helper
   `next_hop_override(&AnyMap, face_exists) -> NextHopOverride` in
-  `crates/engine/ndn-engine/src/stages/strategy.rs` returns one of three
+  `crates/spec/ndn-engine/src/stages/strategy.rs` returns one of three
   outcomes: `None` (no tag → run strategy normally),
   `Forward(face_id)` (tag set, face exists in face table),
   `DropFaceGone` (tag set, face missing or value out of `u32` range).
@@ -1951,7 +1951,7 @@ touched only for the enrollment client in Phase H.
   at `testbed/tests/audit/transcripts/d03_nexthop_faceid_{before,after}.txt`.
 
 - **Where:**
-  - Decode: `crates/engine/ndn-engine/src/stages/decode.rs:25`
+  - Decode: `crates/spec/ndn-engine/src/stages/decode.rs:25`
     (`struct NextHopFaceId(pub u64)`), `decode.rs:178-180`
     inserts it into `ctx.tags` on LP unwrap.
   - Strategy: `stages/strategy.rs:74-197` never reads
@@ -1973,7 +1973,7 @@ touched only for the enrollment client in Phase H.
 
 - **Severity: RESOLVED 2026-05-02 (architecture; MustBeFresh re-check deferred).**
   `PitToken` is now keyed on `(Name, ForwardingHint)` only. Selectors live
-  on each `InRecord` (`crates/foundation/ndn-store/src/pit.rs`,
+  on each `InRecord` (`crates/spec/ndn-store/src/pit.rs`,
   `pub struct InRecord { ... selector: Selector }`); the redundant
   `PitEntry.selector` field is removed. `PitCheckStage` aggregates
   same-Name Interests into a single entry with one in-record per
@@ -1998,7 +1998,7 @@ touched only for the enrollment client in Phase H.
 
 - **Where:**
   - PIT key construction in new entry:
-    `crates/foundation/ndn-store/src/pit.rs:106-121`
+    `crates/spec/ndn-store/src/pit.rs:106-121`
     (`PitToken::from_name_hash(name_hash, selector,
     forwarding_hint)`).
   - PitCheckStage inserts with the Interest's actual
@@ -2040,7 +2040,7 @@ touched only for the enrollment client in Phase H.
 
 ### D.05 — PIT comment cites RFC 8569 (CCNx) as the aggregation rule source
 
-- **Where:** `crates/foundation/ndn-store/src/pit.rs:91-93`
+- **Where:** `crates/spec/ndn-store/src/pit.rs:91-93`
   doc comment: `/// Per RFC 8569 sect. 4.2, PIT aggregation uses
   (Name, Selectors, ForwardingHint) as the key.`
 - **Claim in code:** RFC 8569 is the authoritative source.
@@ -2129,7 +2129,7 @@ touched only for the enrollment client in Phase H.
   with D.01; now MINOR, closed as bounded by D.01 resolution).
 - **Resolution:** D.01 RESOLVED 2026-05-01 added the HopLimit backstop
   (decode stage decrements and drops at 0; `decrement_hop_limit` in
-  `crates/foundation/ndn-packet/src/interest.rs`). With D.01 in place,
+  `crates/spec/ndn-packet/src/interest.rs`). With D.01 in place,
   the combined behavior matches NFD Developer Guide §3.3: nonce-based
   loop detection plus HopLimit fallback. A nonce collision (genuine
   Interest reusing a seen nonce) is dropped, but the consumer retransmits
@@ -2137,20 +2137,20 @@ touched only for the enrollment client in Phase H.
   and that Interest is forwarded normally. Genuine loop traffic remains
   bounded by HopLimit independently. A `///` comment referencing D.01
   and the bounded-retry argument was added at the nonce-collision drop
-  site in `crates/engine/ndn-engine/src/stages/pit.rs`.
+  site in `crates/spec/ndn-engine/src/stages/pit.rs`.
 - **Residual:** ndn-rs does not per-PIT-entry track which nonces have
   already been retried, so a pathological 4-billion-nonce-collision
   scenario is theoretically possible but has no practical impact at
   normal NDN traffic loads.
-- **Where:** `crates/foundation/ndn-store/src/pit.rs:142-144,177-180`,
-  `crates/engine/ndn-engine/src/stages/pit.rs` (nonce-collision drop).
+- **Where:** `crates/spec/ndn-store/src/pit.rs:142-144,177-180`,
+  `crates/spec/ndn-engine/src/stages/pit.rs` (nonce-collision drop).
 - **Category:** SEMANTICS.
 
 ### D.09 — `BestRouteStrategy` does not implement NFD's nack retry logic
 
 - **Severity: RESOLVED 2026-05-02 (out-record tracking deferred).**
   `BestRouteStrategy::on_nack` now overrides the trait default
-  (`crates/engine/ndn-strategy/src/best_route.rs`) and tries another
+  (`crates/spec/ndn-strategy/src/best_route.rs`) and tries another
   FIB nexthop via `nexthops_excluding(ctx.in_face)`; propagates the
   Nack downstream when no other nexthop remains or no FIB entry
   exists. Mirrors NFD `best-route-strategy.cpp` `afterReceiveNack`
@@ -2168,7 +2168,7 @@ touched only for the enrollment client in Phase H.
   transcripts at
   `testbed/tests/audit/transcripts/d09_bestroute_nack_retry_{before,after}.txt`.
 
-- **Where:** `crates/engine/ndn-strategy/src/best_route.rs:
+- **Where:** `crates/spec/ndn-strategy/src/best_route.rs:
   38-67`. The `Strategy` trait's `on_nack` hook is unimplemented
   for this strategy (`after_receive_data` returns empty).
 - **Spec says:** NFD `best-route` strategy (Developer Guide §5)
@@ -2199,7 +2199,7 @@ touched only for the enrollment client in Phase H.
   Before/after transcripts at
   `testbed/tests/audit/transcripts/d10_strategy_name_version_{before,after}.txt`.
 
-- **Where:** `crates/engine/ndn-strategy/src/best_route.rs:
+- **Where:** `crates/spec/ndn-strategy/src/best_route.rs:
   16-23` (`strategy_name = /localhost/nfd/strategy/best-route`),
   similar pattern in `multicast.rs`.
 - **Spec says:** NFD strategy names are versioned:
@@ -2217,7 +2217,7 @@ touched only for the enrollment client in Phase H.
 ### D.11 — ContentStore freshness at match time: LRU/Fjall honour `MustBeFresh`; the pipeline does not separately check for "MustBeFresh miss → fall through to upstream"
 
 - **Where:**
-  - Backend-level: `crates/foundation/ndn-store/src/lru_cs.rs:
+  - Backend-level: `crates/spec/ndn-store/src/lru_cs.rs:
     83` and `fjall_cs.rs:267` both check
     `interest.selectors().must_be_fresh && !entry.is_fresh(now)`
     and return `None` in that case. ✓
@@ -2298,14 +2298,14 @@ touched only for the enrollment client in Phase H.
 
 - **Severity:** RESOLVED 2026-05-01.
 - **Resolution:** the blanket /localhost skip was removed from
-  `crates/engine/ndn-engine/src/stages/validation.rs`. /localhost
+  `crates/spec/ndn-engine/src/stages/validation.rs`. /localhost
   Data goes through the same chain walk as any other Data; mgmt
   responses validate via the C.01 SignatureType dispatch
   (DigestSha256 wired). Witness:
   `testbed/tests/audit/d13_localhost_unvalidated.sh` (GREP-PROOF).
 - **Original entry:**
 
-- **Where:** `crates/engine/ndn-engine/src/stages/validation.rs:
+- **Where:** `crates/spec/ndn-engine/src/stages/validation.rs:
   150-160` skips validation if the first name component is
   literally `localhost`.
 - **Claim in code:** comment at line 150: "/localhost/
@@ -2327,7 +2327,7 @@ touched only for the enrollment client in Phase H.
 
 ### D.14 — `Strategy::ForwardingAction::ForwardAfter` delayed-send is an ndn-rs innovation not in the NFD strategy model
 
-- **Where:** `crates/engine/ndn-engine/src/stages/strategy.rs:
+- **Where:** `crates/spec/ndn-engine/src/stages/strategy.rs:
   159-182` — `tokio::spawn` a sleep-then-send task, with PIT
   re-check before send.
 - **Claim in code:** trace log line labels it "ForwardAfter".
@@ -2348,7 +2348,7 @@ touched only for the enrollment client in Phase H.
 
 ### D.15 — MulticastStrategy: not re-inspected in detail; strategy composition via `StrategyFilter` is ndn-rs-specific
 
-- **Where:** `crates/engine/ndn-strategy/src/{multicast,filter}.rs`.
+- **Where:** `crates/spec/ndn-strategy/src/{multicast,filter}.rs`.
 - **Spec says:** NFD has per-prefix **strategy choice** (one
   strategy per namespace), not filter chains on top of
   strategies. Composition filters are an ndn-rs architectural
@@ -2362,8 +2362,8 @@ touched only for the enrollment client in Phase H.
 
 ### D.16 — FIB / RIB separation is present but FIB updates are not distinct from RIB updates at the management surface
 
-- **Where:** `crates/engine/ndn-engine/src/{fib,rib,routing}.rs`,
-  `crates/foundation/ndn-store/src/fib.rs` (NameTrie-backed
+- **Where:** `crates/spec/ndn-engine/src/{fib,rib,routing}.rs`,
+  `crates/spec/ndn-store/src/fib.rs` (NameTrie-backed
   longest-prefix match).
 - **Observation:** NFD keeps FIB and RIB as distinct tables
   served by distinct managers (`fib-mgmt` vs `rib-mgmt`).
@@ -2387,7 +2387,7 @@ touched only for the enrollment client in Phase H.
 
 ### D.18 — No `/localhost/nfd/strategy/...` strategy names registered by default — default strategy applies globally
 
-- **Where:** `crates/engine/ndn-engine/src/stages/strategy.rs:
+- **Where:** `crates/spec/ndn-engine/src/stages/strategy.rs:
   121-124`: if the StrategyTable LPM lookup fails, fall through
   to `default_strategy`.
 - **Spec says:** NFD ships with a default StrategyChoice of
@@ -2448,7 +2448,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 - **Severity:** RESOLVED 2026-05-08 (was BLOCKER under default
   `pipeline_threads = available_parallelism()`).
 - **Pre-fix sites:**
-  - `crates/engine/ndn-engine/src/stages/pit.rs:54-100` —
+  - `crates/spec/ndn-engine/src/stages/pit.rs:54-100` —
     `PitCheckStage::process` did
     `with_entry_mut(...) → if None { insert(...) }`. The
     per-shard lock was released between the lookup and the
@@ -2456,7 +2456,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
     `(name, forwarding_hint)` token could both observe "no
     entry" and both fall through; the second `insert` silently
     overwrote the first's in-records.
-  - `crates/foundation/ndn-store/src/fib.rs::Fib::add_nexthop`
+  - `crates/spec/ndn-store/src/fib.rs::Fib::add_nexthop`
     had the symmetric `get(...) → insert(...)` race on the
     FIB's `NameTrie`.
 - **Reproducer (PIT):** N=100 concurrent consumer faces calling
@@ -2518,7 +2518,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   `Uri 0x72`, `LocalUri 0x81`, `Capacity 0x83`, `Count 0x84`,
   `FacePersistency 0x85`, `BaseCongestionMarkingInterval 0x87`,
   `DefaultCongestionThreshold 0x88`, `Mtu 0x89`) match the NFD
-  TLV registry (`crates/engine/ndn-config/src/control_parameters.rs:
+  TLV registry (`crates/extension/ndn-config/src/control_parameters.rs:
   18-38`).
 - `ControlResponse` TLV-TYPE `0x65`, `StatusCode 0x66`,
   `StatusText 0x67` (`control_response.rs:14-18`).
@@ -2539,7 +2539,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   (`nfd_command.rs:84-93, 114-138`).
 - Management responses are **DigestSha256-signed** despite the
   misleading function name `encode_data_unsigned`
-  (`crates/foundation/ndn-packet/src/encode/mod.rs:18-22`
+  (`crates/spec/ndn-packet/src/encode/mod.rs:18-22`
   calls `DataBuilder::sign_digest_sha256()`). The name is
   wrong; the behaviour is correct.
 
@@ -2549,7 +2549,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   2026-05-01 (RUST-UNIT); trust-anchor wiring and default-on flip landed
   2026-05-07.
 - **Resolution (full):**
-  1. `authorize_command` gate in `binaries/ndn-fwd/src/mgmt_ndn.rs`
+  1. `authorize_command` gate in `binaries/spec/ndn-fwd/src/mgmt_ndn.rs`
      rejects DigestSha256 and unsigned Interests when a key validator is
      wired; key-backed signatures (Ed25519, ECDSA, BLAKE3) are passed to
      `Validator::validate_interest` for cert-cache lookup and crypto
@@ -2573,7 +2573,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   provision a trust-anchor PIB for production.
 - **Original entry:**
 
-- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:
+- **Where:** `binaries/spec/ndn-fwd/src/mgmt_ndn.rs:
   320-345` (`run_ndn_mgmt_handler`) does
   `Interest::decode(raw)` and immediately dispatches on module
   / verb. No call to any verify / validator / signature check
@@ -2633,7 +2633,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 ### E.03 — `/localhost/nfd` module and verb namespace is superset of NFD's
 
 - **Severity: RESOLVED 2026-05-02 (privilege gate; discoverability deferred).**
-  Two new helpers in `binaries/ndn-fwd/src/mgmt_ndn.rs`:
+  Two new helpers in `binaries/spec/ndn-fwd/src/mgmt_ndn.rs`:
   `is_extended_module(module)` classifies a module name as
   ndn-rs-extended (anything beyond NFD's `faces / fib / rib / cs /
   strategy-choice / status`); `effective_require_signed(module,
@@ -2689,7 +2689,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 - **Severity:** RESOLVED 2026-05-07 (RUST-UNIT + INTEROP).
 - **Resolution:** `build_segmented_dataset` in
-  `binaries/ndn-fwd/src/mgmt_ndn.rs` chunks status datasets at the
+  `binaries/spec/ndn-fwd/src/mgmt_ndn.rs` chunks status datasets at the
   same `MAX_NDN_PACKET_SIZE - 800` (= 8000 byte) payload budget as
   ndn-cxx `mgmt/status-dataset-context.cpp`, names each segment
   `<base>/v=<version>/seg=<n>`, and sets `FinalBlockId` on the last
@@ -2730,7 +2730,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 - **Severity:** RESOLVED 2026-05-02 (architecture; RUST-UNIT). Live
   stream interop is PENDING — not BLOCKED-BY-INTEROP.
 - **Resolution:** `ndn_config::NotificationStream` primitive in
-  `crates/engine/ndn-config/src/notifications.rs`. Each `publish`
+  `crates/extension/ndn-config/src/notifications.rs`. Each `publish`
   allocates the next `u64` sequence and emits a Data on
   `<prefix>/<SequenceNumberComponent>` (TLV-TYPE 0x3A). Witness:
   RUST-UNIT trio `e05_*` in `ndn-config::notifications::tests`.
@@ -2750,7 +2750,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 - **Where:** `mgmt_ndn.rs` offers no `/localhost/nfd/<module>/
   notifications/<seq>` producer path. Grep across
-  `crates/engine/ndn-config/` and `binaries/ndn-fwd/` finds
+  `crates/extension/ndn-config/` and `binaries/spec/ndn-fwd/` finds
   no such naming.
 - **Spec says:** NFD publishes event streams on
   `/localhost/nfd/<module>/notifications` for face
@@ -2841,7 +2841,7 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 
 **Crates touched in Phase E:** `ndn-config` (nfd_command,
 nfd_dataset, control_parameters, control_response),
-`binaries/ndn-fwd` (mgmt_ndn). `ndn-ipc` (mgmt_client) and
+`binaries/spec/ndn-fwd` (mgmt_ndn). `ndn-ipc` (mgmt_client) and
 `ndn-dashboard` WS management bridge deferred to Phase H and
 Phase I respectively.
 
@@ -2887,7 +2887,7 @@ Phase I respectively.
   `testbed/tests/audit/f01_faceuri_schemes.sh`. Before/after transcripts
   at `testbed/tests/audit/transcripts/f01_faceuri_schemes_{before,after}.txt`.
 
-- **Where:** `crates/faces/ndn-faces/src/net/udp.rs:103-112`
+- **Where:** `crates/spec/ndn-faces/src/net/udp.rs:103-112`
   (`remote_uri` / `local_uri`) — hard-coded `udp4://{ip}:{port}`.
 - **Claim in code:** emits an NFD-compatible FaceUri.
 - **Spec says:** NFD FaceUri schemes: `udp4://` for IPv4
@@ -2931,7 +2931,7 @@ Phase I respectively.
   the IP family (`tcp4`/`tcp6`). `udp.rs` uses the same helper. Shares
   the F.01 fix surface; rolled witness.
 
-- **Where:** `crates/foundation/ndn-transport/src/` (`FaceKind`
+- **Where:** `crates/spec/ndn-transport/src/` (`FaceKind`
   enum — `Udp`, `Tcp`, `WebSocket`, `Multicast`, etc.).
   Each face's `local_uri` / `remote_uri` hand-formats a URI
   with the scheme baked in, rather than dispatching on
@@ -2955,7 +2955,7 @@ Phase I respectively.
 
 ### F.04 — TCP face framing: length-prefixed via `TlvCodec` — correct shape but no explicit LP wrapping
 
-- **Where:** `crates/faces/ndn-faces/src/net/tcp.rs` uses
+- **Where:** `crates/spec/ndn-faces/src/net/tcp.rs` uses
   `StreamFace<TlvCodec>` from `ndn-transport`.
 - **Spec says:** NFD's TCP face decodes a stream of NDN-TLV
   packets by reading TLV-TYPE and TLV-LENGTH to determine the
@@ -2978,7 +2978,7 @@ Phase I respectively.
 
 ### F.05 — WebSocket framing: one LpPacket per binary WebSocket frame
 
-- **Where:** `crates/faces/ndn-faces/src/net/websocket.rs`
+- **Where:** `crates/spec/ndn-faces/src/net/websocket.rs`
   (tungstenite binary messages).
 - **Spec says:** NDN WebSocket face (NDNts,
   `@ndn-cxx/websocket-face`): one LpPacket per binary
@@ -3016,7 +3016,7 @@ Phase I respectively.
 
 ### F.07 — Shared-memory SPSC face is a non-NDN transport
 
-- **Where:** `crates/faces/ndn-faces/src/local/shm/{mod,spsc}.rs`
+- **Where:** `crates/spec/ndn-faces/src/local/shm/{mod,spsc}.rs`
   (the SPSC ring-buffer implementation noted by the scoping
   agent at 47 FIXMEs).
 - **Observation:** there is no NDN standard for a shared-
@@ -3029,7 +3029,7 @@ Phase I respectively.
 
 ### F.08 — Serial / COBS face likewise uses a non-NDN FaceUri scheme
 
-- **Where:** `crates/faces/ndn-faces/src/serial/serial.rs`
+- **Where:** `crates/spec/ndn-faces/src/serial/serial.rs`
   (serial backend) emits `serial://dev_path:baud`.
 - **Spec says:** no NDN standard for serial transport.
 - **Observation:** esp8266ndn-style NDN-over-serial does
@@ -3077,7 +3077,7 @@ Phase I respectively.
 
 - **Where:** NFD has a canonical `InternalFace` used by the
   management dispatcher; ndn-rs uses `InProcHandle` /
-  `InProcFace` (`crates/faces/ndn-faces/src/local/in_proc.rs`)
+  `InProcFace` (`crates/spec/ndn-faces/src/local/in_proc.rs`)
   for the same purpose. The FaceUri scheme
   (`internal://`) is present in NFD but absent from the
   ndn-rs URI formatter.
@@ -3087,12 +3087,12 @@ Phase I respectively.
 ### F.13 — issue #14 — Server-side WebTransport listener — RESOLVED 2026-05-08
 
 - **Where:** new crate
-  `crates/faces/ndn-face-webtransport/` (server-side WT
+  `crates/spec/ndn-face-webtransport/` (server-side WT
   listener; `wts://host:port` FaceUri).  Datagram framing
   mirrors ndnd's `HTTP3Transport` choice in
   `~/Documents/Dev/ndnd/fw/face/http3-transport.go`
   (`SendDatagram` / `ReceiveDatagram`).
-- **ACME path:** `crates/foundation/ndn-acme/`
+- **ACME path:** `crates/extension/ndn-acme/`
   (`CertSource = Pem | Acme | SelfSignedDev`, DNS-01 via a
   `DnsProvider` trait; Cloudflare impl shipped, others left
   as trait stubs).  Forwarder TOML wiring at
@@ -3161,7 +3161,7 @@ entries that exhibit spec-visible behaviour.
 
 ### G.01 — SVS wire format matches ndn-svs C++ (positive)
 
-- **Where:** `crates/protocols/ndn-sync/src/svs_sync.rs:51-58`.
+- **Where:** `crates/spec/ndn-sync/src/svs_sync.rs:51-58`.
 - **Observation:** the TLV constants
   `TLV_STATE_VECTOR = 201 (0xC9)`,
   `TLV_SV_ENTRY = 202 (0xCA)`,
@@ -3196,7 +3196,7 @@ entries that exhibit spec-visible behaviour.
   transcripts at
   `testbed/tests/audit/transcripts/g02_svs_typed_components_{before,after}.txt`.
 
-- **Where:** `crates/protocols/ndn-sync/src/svs.rs:30-37` —
+- **Where:** `crates/spec/ndn-sync/src/svs.rs:30-37` —
   `local_key = local_name.to_string()`; subsequent operations
   on `HashMap<String, u64>` use the URI-string form.
 - **Impact:** if a peer sends a `Name` that contains typed
@@ -3215,7 +3215,7 @@ entries that exhibit spec-visible behaviour.
   blockers fixed; live interop transcript PENDING (BLOCKED-BY-INTEROP
   marker retained until `g03_psync_interop.sh` exits 0).
 - **Resolution 2026-05-07:** Three interop bugs fixed in
-  `crates/protocols/ndn-sync/src/psync.rs` and `psync_sync.rs`:
+  `crates/spec/ndn-sync/src/psync.rs` and `psync_sync.rs`:
   1. `IbfCell` switched from `u64/i64` (24 bytes/cell) to
      `u32/i32` (12 bytes/cell) matching `PSync/detail/iblt.hpp:81-83`.
   2. Cell selection changed to sectioned table:
@@ -3241,7 +3241,7 @@ entries that exhibit spec-visible behaviour.
 
 ### G.04 — NLSR is not implemented
 
-- **Where:** `crates/protocols/ndn-routing/src/lib.rs:27-30`
+- **Where:** `crates/spec/ndn-routing/src/lib.rs:27-30`
   exports only `StaticProtocol` and `DvrProtocol`.
 - **Claim in code:** `docs/wiki/src/reference/spec-compliance.md`
   routing narrative is silent on NLSR; `ARCHITECTURE.md`
@@ -3341,7 +3341,7 @@ entries that exhibit spec-visible behaviour.
     former env var; fix required for nlsr-cxx to connect to nfd-nlsr socket).
   - `testbed/tests/audit/g04_nlsr_interop.sh`: `nlsrc status routingtable`
     → `nlsrc routing` (correct C++ NLSR subcommand); env var fixed to match.
-  - `binaries/ndn-fwd/src/main.rs`: `[[face]] remote=...` UDP config was
+  - `binaries/spec/ndn-fwd/src/main.rs`: `[[face]] remote=...` UDP config was
     silently ignored (`..` pattern discarded the field). Added post-build
     `tokio::spawn` to create pre-connected `UdpFace` when `remote` is set.
     Also added pre-build NLSR neighbor face creation (before `builder.build()`)
@@ -3371,7 +3371,7 @@ entries that exhibit spec-visible behaviour.
        `testbed/configs/nfd-nlsr/nfd.conf` so C++ NLSR's sync Interests
        reach ndn-rs's private sync face.
 
-  2. **Hello protocol race fix (binaries/ndn-fwd/main.rs, protocol.rs):**
+  2. **Hello protocol race fix (binaries/spec/ndn-fwd/main.rs, protocol.rs):**
      - Engine-registered Face 1 (Hello) was stolen by the engine's
        `run_face_reader`, causing every Hello to time out. Fix: Face 1 is
        now a private Hello face (not engine-registered). ndn-rs sends Hello
@@ -3402,7 +3402,7 @@ entries that exhibit spec-visible behaviour.
 
 ### G.05 — `DvrProtocol` is an ndn-rs-invented distance-vector routing protocol
 
-- **Where:** `crates/protocols/ndn-routing/src/protocols/dvr.rs`
+- **Where:** `crates/spec/ndn-routing/src/protocols/dvr.rs`
   (five FIXMEs per Phase 1 scoping; not re-read in detail).
 - **Observation:** ndn-rs publishes distance-vector routing
   over NDN. The protocol is an original design with no
@@ -3420,19 +3420,19 @@ entries that exhibit spec-visible behaviour.
 **STATUS: RESOLVED 2026-05-08**
 
 - **Resolution:**
-  - Added `crates/engine/ndn-discovery/src/autoconfig/` — NDN AutoConfig
+  - Added `crates/spec/ndn-discovery/src/autoconfig/` — NDN AutoConfig
     hub-discovery client (multicast stage: `/localhop/ndn-autoconf/hub` Interest
     + NDN-FCH HTTP fallback).  Wire format matches `NFD/tools/ndn-autoconfig/`
     and `ndn-autoconfig-server`: hub URI in nfd::Uri TLV (type 0x72).
-  - Added `crates/engine/ndn-discovery/src/probe/` — per-neighbor liveness
+  - Added `crates/spec/ndn-discovery/src/probe/` — per-neighbor liveness
     probe (`/ndn/local/nd/probe/ping/<neighbor>/<nonce>`, three-strikes).
   - Deleted `gossip/epidemic.rs` (`EpidemicGossip`) — no NDN analog.
-  - Deleted `crates/engine/ndn-discovery/src/hello/` (SWIM machinery)
-    and `crates/engine/ndn-discovery/src/strategy/swim.rs` (`SwimScheduler`).
+  - Deleted `crates/spec/ndn-discovery/src/hello/` (SWIM machinery)
+    and `crates/spec/ndn-discovery/src/strategy/swim.rs` (`SwimScheduler`).
   - Migrated `ndn-mobile` from `UdpNeighborDiscovery` to `NeighborProbeProtocol`.
-  - Added `crates/engine/ndn-discovery/src/ether_nd.rs` — thin
+  - Added `crates/spec/ndn-discovery/src/ether_nd.rs` — thin
     `EtherNeighborDiscovery` wrapper around `NeighborProbeProtocol`.
-  - Deleted orphan `crates/faces/ndn-faces/src/l2/ether_nd.rs`.
+  - Deleted orphan `crates/spec/ndn-faces/src/l2/ether_nd.rs`.
   - Design doc: `docs/notes/g06-autoconfig-design-2026-05-08.md`
 - **Witnesses:**
   - `testbed/tests/audit/g06_swim_deleted.sh` → exit 0
@@ -3448,10 +3448,10 @@ entries that exhibit spec-visible behaviour.
 Original finding:
 
 - **Where:**
-  - `crates/engine/ndn-discovery/src/hello/` — probe/ack
+  - `crates/spec/ndn-discovery/src/hello/` — probe/ack
     state machine (`HelloProtocol`, `DirectProbe`,
     `IndirectProbe`, SWIM failure detector).
-  - `crates/engine/ndn-discovery/src/gossip/` — epidemic /
+  - `crates/spec/ndn-discovery/src/gossip/` — epidemic /
     SVS-gossip membership dissemination.
 - **Observation:** these are **SWIM** protocol patterns
   (Stutzbach/van Renesse) applied over NDN, not any NDN-
@@ -3464,7 +3464,7 @@ Original finding:
 
 ### G.07 — `service_discovery` uses a browse/announce/withdraw model specific to ndn-rs
 
-- **Where:** `crates/engine/ndn-discovery/src/service_discovery/`
+- **Where:** `crates/spec/ndn-discovery/src/service_discovery/`
   plus verbs `BROWSE`, `ANNOUNCE`, `WITHDRAW` in
   `nfd_command.rs`.
 - **Spec says:** NDN has no standard service-discovery
@@ -3503,7 +3503,7 @@ Original finding:
 - **Where:**
   - `ndn-packet/src/lp/decode.rs:112-114` captures
     `prefix_announcement: Option<Bytes>` on incoming LpPackets.
-  - `crates/engine/ndn-discovery/src/prefix_announce.rs`
+  - `crates/spec/ndn-discovery/src/prefix_announce.rs`
     (builds the out-of-band ServiceRecord).
 - **Spec says:** NDNLPv2 `PrefixAnnouncement` is a per-hop
   header used by self-learning strategy to notify a peer that
@@ -3565,13 +3565,13 @@ Original finding:
   `/<prefix>/v=<µs-timestamp>/<seg>` using `VersionNameComponent`
   (TLV 0x36) for the version and `SegmentNameComponent`
   (TLV 0x32) for segments. Matches ndn-cxx `ndnputchunks`
-  (`crates/support/ndn-tools-core/src/put.rs:1-6`).
+  (`crates/tooling/ndn-tools-core/src/put.rs:1-6`).
 - `ndn-peek` uses ndn-cxx compatible segmented fetch
-  (`binaries/ndn-tools/src/peek.rs:3-22`): `FinalBlockId` from
+  (`binaries/tooling/ndn-tools/src/peek.rs:3-22`): `FinalBlockId` from
   first response, then progressive fetch with SegmentName
   component.
 - `ndn-ctl` sends management commands via `MgmtClient`
-  (`crates/engine/ndn-ipc/src/mgmt_client.rs`). **Command
+  (`crates/spec/ndn-ipc/src/mgmt_client.rs`). **Command
   Interests are signed with DigestSha256**
   (`mgmt_client.rs:659-665` calls
   `InterestBuilder::new(name).sign_digest_sha256()`). Dataset
@@ -3608,7 +3608,7 @@ Original finding:
 
 ### H.02 — `ndn-ping` default prefix `/ping` is not ndn-cxx `ndnping`-compatible naming
 
-- **Where:** `binaries/ndn-tools/src/ping.rs:68, 85` default
+- **Where:** `binaries/tooling/ndn-tools/src/ping.rs:68, 85` default
   prefix `/ping`.
 - **Spec says:** ndn-cxx's `ndnping` server default publishes
   under `/<host>/ping` and client probes at
@@ -3621,7 +3621,7 @@ Original finding:
 
 ### H.03 — `ndn-iperf` uses an ndn-rs-specific name convention
 
-- **Where:** `binaries/ndn-tools/src/iperf.rs:45, 59` default
+- **Where:** `binaries/tooling/ndn-tools/src/iperf.rs:45, 59` default
   prefix `/iperf`, plus `sign_mode` parameter (line 89).
 - **Spec says:** no ndn-cxx equivalent exists; naming is
   entirely ndn-rs-defined.
@@ -3630,7 +3630,7 @@ Original finding:
 
 ### H.04 — `ndn-traffic` uses `encode_data_unsigned` (misleading name — actually DigestSha256)
 
-- **Where:** `binaries/ndn-tools/src/traffic.rs:21-124`
+- **Where:** `binaries/tooling/ndn-tools/src/traffic.rs:21-124`
   imports and calls `encode_data_unsigned`. The function
   name is misleading (it produces DigestSha256-signed Data,
   not unsigned — see E.00) but the output bytes are
@@ -3643,7 +3643,7 @@ Original finding:
 
 - **Severity:** RESOLVED 2026-05-07 (inherited C.07/C.08 fix did NOT propagate
   automatically — required a separate `fix(ndn-tools)` commit).
-- **Resolution:** `cmd_keygen` in `binaries/ndn-tools/src/sec.rs` now:
+- **Resolution:** `cmd_keygen` in `binaries/tooling/ndn-tools/src/sec.rs` now:
   (1) builds a cert name via `build_cert_name()` producing
   `<identity>/KEY/<keyid>/self/v=0` (per Certificate Format v2
   `Certificate::isValidName`);
@@ -3655,7 +3655,7 @@ Original finding:
   Spot-check: `ndn-sec keygen /test/id` now produces a cert name with
   four components after the identity (KEY / keyid / self / v=0) and a
   44-byte SPKI-wrapped public key (vs. 32 raw bytes before).
-- **Where (original):** `binaries/ndn-tools/src/sec.rs:150-195` built
+- **Where (original):** `binaries/tooling/ndn-tools/src/sec.rs:150-195` built
   a key name and issued a self-signed certificate. The key
   name flowed through the same `key_name = name.append("KEY")
   .append("v=0")` mechanism (C.07) and the Content was the
@@ -3666,7 +3666,7 @@ Original finding:
 
 ### H.06 — `ndn-fwd` UDP listener uses a listener-socket-shared send path (`send_to`) rather than per-peer sockets — off-NDN-but-correct
 
-- **Where:** `binaries/ndn-fwd/src/mgmt_ndn.rs:179-260`.
+- **Where:** `binaries/spec/ndn-fwd/src/mgmt_ndn.rs:179-260`.
 - **Observation:** the listener owns the socket; new peers
   get a send-only `UdpFace` referencing the same socket,
   pushing received bytes into the pipeline via
@@ -3691,7 +3691,7 @@ Original finding:
   The `did:ndn` method remains ndn-rs-proprietary (no NDN standard), which is a
   documentation matter, not a BLOCKER bug. Residual DOCS note: the driver's own
   spec (`docs/did-ndn-spec.md`) should clarify that the zone-root path is removed.
-- **Where (original):** `binaries/did-ndn-driver/src/main.rs`
+- **Where (original):** `binaries/tooling/did-ndn-driver/src/main.rs`
   (not inspected in detail).
 - **Spec says:** W3C DID and `did:ndn:v1:...` are defined in
   `docs/did-ndn-spec.md` (the project's own spec, not an
@@ -3701,7 +3701,7 @@ Original finding:
 
 ### H.09 — `ndn-bench` does not emit spec-compliant wire
 
-- **Where:** `binaries/ndn-bench/src/main.rs`. Scoping agent
+- **Where:** `binaries/tooling/ndn-bench/src/main.rs`. Scoping agent
   noted it uses `DataBuilder::build()` (A.10) for the
   benchmark load Data, which produces forged-DigestSha256
   signatures.
@@ -3713,7 +3713,7 @@ Original finding:
 ### H.10 — `ndn-app` consumer / producer APIs inherit the signed-Interest bug and hard-coded Ed25519 cert path
 
 - **Severity:** RESOLVED 2026-05-07 (inherited via A.09 + C.06).
-- **Resolution:** `crates/engine/ndn-app/src/security.rs` re-exports
+- **Resolution:** `crates/spec/ndn-app/src/security.rs` re-exports
   `ndn_security::KeyChain` directly. `KeyChain::sign_interest` at
   `ndn-security/src/keychain.rs:247` calls `builder.sign_sync(sig_type, ...)`
   using `signer.sig_type()` (C.06 fix) and the A.09-fixed
@@ -3723,14 +3723,14 @@ Original finding:
   signed Interests are produced only when the caller explicitly passes a
   signed builder or uses `KeyChain::sign_interest`.
 - **Where (original):**
-  - Consumer: `crates/engine/ndn-app/src/consumer.rs` builds
+  - Consumer: `crates/spec/ndn-app/src/consumer.rs` builds
     Interests via `InterestBuilder`. When signing is
     requested, it uses `sign_sync` (A.09).
-  - Producer: `crates/engine/ndn-app/src/producer.rs` signs
+  - Producer: `crates/spec/ndn-app/src/producer.rs` signs
     Data via `DataBuilder::sign_sync` (which does not have
     the A.09 flow — Data signed region is well-defined by
     spec and ndn-rs computes it correctly, per C.09).
-  - Security: `crates/engine/ndn-app/src/security.rs` uses
+  - Security: `crates/spec/ndn-app/src/security.rs` uses
     `KeyChain::sign_interest` (C.06 hard-codes Ed25519
     label).
 - **Impact (original):** Consumer-side signed Interests inherit A.09.
@@ -3766,10 +3766,10 @@ Original finding:
   SegmentName / VersionName conventions; `ndn-ctl` actually
   signs command Interests (issue #18 apparent status change).
 
-**Crates touched in Phase H:** `binaries/ndn-fwd` (mgmt_ndn
-re-read for UDP/TCP listeners), `binaries/ndn-tools` (ctl,
-peek, ping, put, iperf, sec, traffic), `binaries/ndn-bench`,
-`binaries/did-ndn-driver` (surveyed), `ndn-ipc` (mgmt_client,
+**Crates touched in Phase H:** `binaries/spec/ndn-fwd` (mgmt_ndn
+re-read for UDP/TCP listeners), `binaries/tooling/ndn-tools` (ctl,
+peek, ping, put, iperf, sec, traffic), `binaries/tooling/ndn-bench`,
+`binaries/tooling/did-ndn-driver` (surveyed), `ndn-ipc` (mgmt_client,
 forwarder_client), `ndn-tools-core` (put), `ndn-app`
 (consumer, producer, security).
 
@@ -3989,7 +3989,7 @@ that the code contradicts:
   is cleaner than NFD's inheritance-chain design.
 - SafeBag with rustcrypto PKCS#8 encryption matches ndn-cxx
   (C.09).
-- NDN-over-WebSocket dashboard bridge (`tools/ndn-dashboard::
+- NDN-over-WebSocket dashboard bridge (`crates/tooling/ndn-dashboard::
   ws_mgmt`) uses TLV-encoded management Interests, not
   JSON-RPC — honours the "NDN-native" design intent.
 - BLE face uses NDNLPv2 with no private framing (B.11).
