@@ -85,12 +85,20 @@ multiplexing key, two replayed signed Interests with identical
 guard prevents that. Treat it as a structural prerequisite of the
 universal-strip choice, not as a best-practice add-on.
 
-**Wired by default in production builders.** `EngineBuilder::build()`
-constructs a `ReplayGuard` from `EngineConfig.replay_guard` and
-installs it on `PitCheckStage`.  The default
+**Wired by default in production builders, native and wasm.** Both
+`EngineBuilder::build()` (native) and `WasmEngineBuilder::build()`
+(wasm) construct a `ReplayGuard` from `{Wasm,}EngineConfig.replay_guard`
+and install it on `PitCheckStage`.  The default
 ([`ReplayGuardConfig::default()`]) is `enabled: true,
 per_key_capacity: 64, monotonic: false` — the safe baseline for
 general-purpose forwarders.
+
+Wasm engines forward signed Interests just like native: NDNCERT
+enrollment runs in the browser via `dioxus-demo`, dashboard
+management commands run signed.  The integrity floor argument is
+identical on both targets, so the wiring is too.  `PitCheckStage`'s
+`replay_guard` field is ungated; the replay check in
+`PitCheckStage::process` runs on both targets.
 
 Rationale for `monotonic: false` as default: NDF subscribers,
 NDNCERT clients, and ndn-mgmt callers can legitimately re-attach
