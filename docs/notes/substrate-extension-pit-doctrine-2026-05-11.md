@@ -85,10 +85,33 @@ multiplexing key, two replayed signed Interests with identical
 guard prevents that. Treat it as a structural prerequisite of the
 universal-strip choice, not as a best-practice add-on.
 
-The current wiring in `PitCheckStage` accepts an
-`Option<Arc<ReplayGuard>>` for migration; production deployments
-must populate it. Builders that don't set it should be considered
-test-only.
+**Wired by default in production builders.** `EngineBuilder::build()`
+constructs a `ReplayGuard` from `EngineConfig.replay_guard` and
+installs it on `PitCheckStage`.  The default
+([`ReplayGuardConfig::default()`]) is `enabled: true,
+per_key_capacity: 64, monotonic: false` — the safe baseline for
+general-purpose forwarders.
+
+Rationale for `monotonic: false` as default: NDF subscribers,
+NDNCERT clients, and ndn-mgmt callers can legitimately re-attach
+after clock skew, device sleep, or process restart.  Enforcing
+monotonic timestamps at the engine level would reject those
+re-attaches as replays.  Engines that know their callers emit
+strictly monotonic signed Interests (a hardened CA setup, for
+instance) can opt in via `ReplayGuardConfig::monotonic()`.
+
+Escape hatches:
+
+- `EngineBuilder::with_replay_guard(Some(arc))` — share a
+  pre-built guard across multiple engines.
+- `EngineBuilder::with_replay_guard(None)` /
+  `EngineBuilder::replay_guard_disabled()` — turn the guard off.
+  **Test-only.**  Production code should never reach for this; any
+  call site that disables the guard should fail code review.
+
+The doctrine witness is `default_build_has_replay_guard_active` in
+`crates/spec/ndn-engine/src/builder.rs` — a default-config build
+must observe `engine.replay_guard().is_some()`.
 
 ## What ndn-rs has explicitly *not* done
 
