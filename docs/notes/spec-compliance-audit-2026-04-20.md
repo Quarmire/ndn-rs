@@ -267,7 +267,10 @@
   `u32::MAX` will be interpreted out of the valid TLV-TYPE range.
   Not exploitable against peers that follow the spec (they don't emit
   such forms), but a strict decoder should reject.
-- **Severity:** MINOR.
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `TlvReader::read_type`
+  rejects 9-byte VAR-NUMBER forms and values >`u32::MAX` with
+  `TlvError::TypeOutOfRange`; witness
+  `testbed/tests/audit/a05_a18_tlv_strictness.sh`).
 - **Category:** WIRE.
 
 ### A.06 — Wiki claim "no `Ord` impl on Name or NameComponent" is wrong (code is fine, docs are stale)
@@ -466,7 +469,11 @@
   it as an opaque integer, then treat the Nack as generic / drop it).
   Not wire-incompatible (the TLV decodes), but semantically a
   private extension masquerading as a standard NackReason.
-- **Severity:** MINOR (extension, not incorrect framing).
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; `NackReason` enum
+  doc declares `NotYet` as an ndn-rs-private extension; new
+  `is_registered()` method returns `false` for `NotYet` so callers
+  can distinguish; the wire round-trip is preserved for internal use;
+  witness `testbed/tests/audit/a11_nack_reason_documented.sh`).
 - **Category:** WIRE / SEMANTICS.
 
 ### A.12 — `Nack::decode` invents a "legacy bare Nack TLV (0x0320)" form
@@ -574,7 +581,13 @@
   accepted rather than rejected. Validator (Phase C) may or may not
   catch it depending on the underlying `ring`/`ed25519-dalek` API
   behaviour on wrong-width input.
-- **Severity:** MINOR (strictness).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `SignatureType::
+  required_signature_value_len` returns the fixed width when the
+  algorithm has one (Sha256/Hmac=32, Ed25519=64, BLAKE3=32) and
+  `validate_data_body_structure` rejects mismatched
+  `SignatureValue` widths with `PacketError::MalformedPacket`;
+  RSA/ECDSA stay variable; witness
+  `testbed/tests/audit/a16_signature_value_length.sh`).
 - **Category:** WIRE.
 
 ### A.17 — BLAKE3 SignatureType code `6` lives in the spec-reserved range
@@ -620,7 +633,13 @@
   case the underlying `Bytes` slice actually rejects (and only
   because `varu64_size` would not produce that length in the first
   place). A strict decoder rejects any width not in {1,2,4,8}.
-- **Severity:** MINOR.
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; new
+  `ndn_packet::decode_nni` helper enforces NNI width ∈ {1, 2, 4, 8}
+  and returns `PacketError::MalformedPacket` otherwise; all
+  shift-accumulator call sites — InterestLifetime, FreshnessPeriod,
+  ContentType, SignatureType, SignatureTime, SignatureSeqNum — now
+  route through it; witness
+  `testbed/tests/audit/a05_a18_tlv_strictness.sh`).
 - **Category:** WIRE.
 
 ### A.19 — URI round-trip breaks for several typed components
