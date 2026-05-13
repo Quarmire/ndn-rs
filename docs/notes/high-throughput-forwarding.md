@@ -470,25 +470,27 @@ Added 2026-05-11.
 computed during decode-stage ingress.  This is a **forwarder-internal
 artifact** — NOT a standard NDN digest and must not propagate wire-visibly.
 
-Motivation: NDF's `SignedBlock::from_wire` spends ~110 µs/Block at 64 KB
-recomputing `SHA-256(payload)` for content-addressed integrity verification.
-With the forwarder-cached hash available, NDF's constructor becomes a
-one-`==`-comparison (measured upper bound: 8.5 K → 315 K Blocks/s at 64 KB,
-37×).
+Motivation: a downstream content-addressed-block consumer would
+spend ~110 µs/Block at 64 KB recomputing `SHA-256(payload)` for
+integrity verification. With the forwarder-cached hash available,
+the consumer's constructor becomes a one-`==`-comparison (measured
+upper bound: 8.5 K → 315 K Blocks/s at 64 KB, 37×).
 
 ### Configurable target: `ContentHashTarget`
 
-Many NDN apps wrap their payload in a TLV envelope inside Content (NDF,
-NDNCERT, SVS, FileSegmenter).  `SHA-256(whole Content) ≠ SHA-256(payload)` in
-those cases — the whole-Content hash is useless to the consumer.  The
+Many NDN apps wrap their payload in a TLV envelope inside Content
+(application-block envelopes, NDNCERT, SVS, FileSegmenter).
+`SHA-256(whole Content) ≠ SHA-256(payload)` in those cases — the
+whole-Content hash is useless to the consumer.  The
 `ContentHashTarget` enum handles both cases:
 
 | Variant | Hashes | Use case |
 |---------|--------|----------|
 | `WholeContent` | entire Content value bytes | opaque payloads |
-| `InnerTlvType(t)` | value bytes of first inner TLV of type `t` | envelope-wrapped payloads (NDF type 364, NDNCERT, SVS, …) |
+| `InnerTlvType(t)` | value bytes of first inner TLV of type `t` | envelope-wrapped payloads (e.g. application-block type 364, NDNCERT, SVS, …) |
 
-NDF Phase C will set `Some(InnerTlvType(364))` on its consumer faces.
+Downstream block-store consumers wire `Some(InnerTlvType(364))` on
+their consumer faces.
 
 ### Implementation
 
@@ -506,5 +508,5 @@ NDF Phase C will set `Some(InnerTlvType(364))` on its consumer faces.
 | Phase | Repo | Status |
 |-------|------|--------|
 | A — forwarder sidecar (configurable target) | ndn-rs | Done (2026-05-11) |
-| B — NDF consumer constructor | ndf-rs | Pending |
-| C — NDF transport wire-up (InnerTlvType(364)) | ndf-rs | Pending (needs A + B) |
+| B — downstream consumer constructor | downstream consumer crate | Pending |
+| C — downstream transport wire-up (InnerTlvType(364)) | downstream consumer crate | Pending (needs A + B) |

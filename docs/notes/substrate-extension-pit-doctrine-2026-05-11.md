@@ -1,14 +1,13 @@
 # PIT substrate-extension doctrine
 
 **Status:** active doctrine, landed 2026-05-11.
-**Audience:** ndn-rs contributors, NDF substrate team, future
-spec-compliance auditors.
+**Audience:** ndn-rs contributors, persistent-attach substrate
+implementers, future spec-compliance auditors.
 
 This note records the design choices that govern signed-Interest
 handling and persistent-attach semantics in the ndn-rs PIT, and the
 constraints they impose on callers. It is the written form of an
-agreement reached between the ndn-rs and NDF sides on the
-SparkStream substrate.
+agreement with the downstream substrate maintainers.
 
 ## What ndn-rs has chosen
 
@@ -41,7 +40,7 @@ All current callers already comply:
   — request-id components in the Name disambiguate concurrent
   challenges from different clients before any PSDC-bearing tail.
 
-### 2. NDF persistent-attach marker is the *only* gate on persistent state
+### 2. The persistent-attach marker is the *only* gate on persistent state
 
 The marker is the existing `SubscriptionRequest` sub-TLV inside
 `ApplicationParameters`. It does **not** gate strip-at-insert; it
@@ -64,9 +63,9 @@ its own credit pool, deadline, and lifecycle.
 
 **Trust-model consequence.** Revocation, expiry, and ACL evaluation
 are per-subscriber, not per-entry. One subscriber's credit
-exhaustion does not silently terminate another's. Mediator policy
-code (NDF side) must scope these decisions per `InRecord`, not per
-`PitEntry`.
+exhaustion does not silently terminate another's. Application-side
+mediator policy code must scope these decisions per `InRecord`, not
+per `PitEntry`.
 
 A back-compat `PitEntry::persistent` field is retained and mirrored
 on every decrement so existing callers that read entry-level credit
@@ -100,9 +99,10 @@ identical on both targets, so the wiring is too.  `PitCheckStage`'s
 `replay_guard` field is ungated; the replay check in
 `PitCheckStage::process` runs on both targets.
 
-Rationale for `monotonic: false` as default: NDF subscribers,
-NDNCERT clients, and ndn-mgmt callers can legitimately re-attach
-after clock skew, device sleep, or process restart.  Enforcing
+Rationale for `monotonic: false` as default: persistent-attach
+subscribers, NDNCERT clients, and ndn-mgmt callers can legitimately
+re-attach after clock skew, device sleep, or process restart.
+Enforcing
 monotonic timestamps at the engine level would reject those
 re-attaches as replays.  Engines that know their callers emit
 strictly monotonic signed Interests (a hardened CA setup, for
@@ -136,7 +136,7 @@ caller consumes the property it would deliver.
 If NFD-producer interop becomes a real requirement with a concrete
 workload, the secondary index is the right local fix and remains
 available. It is local to `ndn-store::pit` and does not touch
-SparkStream semantics.
+persistent-attach semantics.
 
 ### Sync-driven subscription as a replacement
 
