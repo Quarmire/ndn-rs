@@ -2110,7 +2110,15 @@ touched only for the enrollment client in Phase H.
   PIT aggregation rule is NFD Developer Guide §4.1.
   Substantively RFC 8569 and NFD §4.1 *approximately* agree on
   the aggregation key, but ndn-rs's spec citation is wrong.
-- **Severity:** DOCS.
+- **Severity:** RESOLVED 2026-05-13 (was DOCS; the original
+  RFC 8569 comment on `PitToken` has been removed by the
+  PIT-key refactor — `pit.rs:92` now documents the
+  `(Name, ForwardingHint)` aggregation rule directly without
+  any RFC citation.  The two remaining RFC 8569 references in
+  `crates/spec/ndn-packet/src/wire.rs` (`ensure_nonce` doc and
+  the wasm-nonce-counter comment) now cite NFD Developer Guide
+  §3.4 and flag the CCNx category error explicitly, matching
+  the A.08 fix).
 - **Category:** DOCS.
 
 ### D.06 — Outgoing Interest pipeline does not regenerate or verify the outbound Nonce against out-records
@@ -2406,7 +2414,13 @@ touched only for the enrollment client in Phase H.
   the NFD callback pattern. For ndn-rs's own strategies the
   pattern works; for cross-implementation strategy code it is
   non-portable.
-- **Severity:** MINOR (architectural drift; in-house feature).
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; `ForwardAfter`
+  is an ndn-rs strategy-API extension, not a wire-format
+  deviation.  Strategy code ported from ndn-cxx / python-ndn
+  uses `afterReceiveInterest` + `scheduleEvent`; ndn-rs's own
+  strategies are free to use `ForwardAfter`.  No interop
+  consequence; documented here as a known programmability
+  drift).
 - **Category:** ARCHITECTURE.
 
 ### D.15 — MulticastStrategy: not re-inspected in detail; strategy composition via `StrategyFilter` is ndn-rs-specific
@@ -2420,7 +2434,12 @@ touched only for the enrollment client in Phase H.
   different from NFD's. Strategy-choice management commands
   (Phase E) will only set one strategy per prefix, matching
   NFD; filters are opt-in at engine-builder time.
-- **Severity:** MINOR / architectural. Restated in Phase I.
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR / architectural;
+  `StrategyFilter` is an ndn-rs composition extension on top of
+  the NFD-style "one strategy per prefix" model.  The management
+  surface (Phase E) still enforces one strategy per prefix —
+  filters are an engine-builder-time opt-in.  No wire-format
+  effect).
 - **Category:** ARCHITECTURE.
 
 ### D.16 — FIB / RIB separation is present but FIB updates are not distinct from RIB updates at the management surface
