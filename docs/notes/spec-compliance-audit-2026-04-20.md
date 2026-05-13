@@ -500,7 +500,9 @@
   of being rejected. The upstream aggregation and loop detection still
   proceed but with the forwarder's fresh Nonce, breaking duplicate-
   Nonce loop detection for the real originator.
-- **Severity:** MINOR.
+- **Severity:** RESOLVED 2026-05-12 (was MINOR; `Interest::decode`
+  rejects Nonce TLVs with length ≠ 4 in `validate_interest_body_structure`;
+  witness `testbed/tests/audit/a13_nonce_length_rejected.sh`).
 - **Category:** SEMANTICS.
 
 ### A.14 — `MetaInfo::ContentType` enum is missing `Manifest (4)` and `PrefixAnn (5)` as typed variants
@@ -519,9 +521,9 @@
   `ContentType::Blob | Link | Key | Nack` will not recognize them.
   Not wire-incompatible but missing semantic handling is a MAJOR
   functional gap if Manifest / PrefixAnn ingestion is expected.
-- **Severity:** MINOR (`Other(u64)` path still decodes). Docs claim
-  PrefixAnn is supported when the enum doesn't carry it, so this is
-  also a DOCS finding.
+- **Severity:** RESOLVED 2026-05-12 (was MINOR; `Other(u64)` decode
+  path retained but `Manifest`/`PrefixAnn` are now typed enum
+  variants; witness `testbed/tests/audit/a14_content_type_typed_variants.sh`).
 - **Category:** SEMANTICS / DOCS.
 
 ### A.15 — `KeyLocator` rules per `SignatureType` not enforced
@@ -860,8 +862,10 @@ Now the findings.
   unknown LP headers are treated as "ignore". If a future header
   is added to the spec in the drop-packet class, ndn-rs will
   silently accept the packet without its required semantics.
-- **Severity:** MINOR (today's LP registry does not have any
-  unrecognized criticals that ndn-rs would encounter).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `LpPacket::decode`
+  applies the NDN critical-bit rule on unknown LP TLVs — odd ≥32
+  rejects with `MalformedPacket`, even ≥32 tolerated; witness
+  `testbed/tests/audit/b02_lp_unknown_critical.sh`).
 - **Category:** WIRE.
 
 ### B.03 — LP decoder synthesizes a fragment from a bare Interest/Data inside the LpPacket body
@@ -1020,8 +1024,9 @@ Now the findings.
 - **Impact:** a malicious or broken peer sending first fragments
   of never-completed groups fills the buffer until an external
   tick triggers `purge_expired`. DoS surface.
-- **Severity:** MINOR (not a spec violation; an operational
-  hardening gap that ndn-cxx/NFD explicitly fixed).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `ReassemblyBuffer`
+  capped at `MAX_PENDING_PACKETS = 1024` with lazy purge + oldest-
+  eviction on overflow; witness `testbed/tests/audit/b10_reassembly_cap.sh`).
 - **Category:** SEMANTICS (operational).
 
 ### B.11 — BLE face framing is spec-consistent (issue #10 appears resolved)
@@ -2070,9 +2075,11 @@ touched only for the enrollment client in Phase H.
   nonce, within lifetime) may be forwarded twice to the same
   upstream by ndn-rs. NFD would suppress the second
   transmission.
-- **Severity:** MINOR (nonce-loop detection at the strategy
-  boundary; the PIT-level loop detection in D.08 catches the
-  most dangerous case).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `StrategyStage`
+  Forward branch records each `(face_id, nonce)` in PIT
+  `out_records` and suppresses re-sends with `Drop(Suppressed)`
+  when every chosen out-face is a duplicate; witness
+  `testbed/tests/audit/d06_pit_out_record_dedup.sh`).
 - **Category:** SEMANTICS.
 
 ### D.07 — PIT in-records store `lp_pit_token` but outbound Data/Nack paths do not echo it
@@ -2626,8 +2633,10 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   face_id. At low rates this is unlikely; at high rates
   (automated management drivers) it is a correctness and
   authorization boundary bug.
-- **Severity:** MINOR (low actual-exploitability given the
-  scope-local restriction, but architecturally wrong).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `run_ndn_mgmt_handler`
+  now binds `source_face = Some(handle.face_id())` directly from
+  the `InProcHandle` it reads from instead of walking the PIT;
+  witness `testbed/tests/audit/e02_source_face_from_handle.sh`).
 - **Category:** ARCHITECTURE / MGMT.
 
 ### E.03 — `/localhost/nfd` module and verb namespace is superset of NFD's
@@ -2795,7 +2804,11 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   Interval, etc.) without destroying and re-creating it.
 - **Impact:** if unimplemented, external tools attempting
   `faces/update` see an "Unknown verb" ControlResponse.
-- **Severity:** MINOR.
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `verb::UPDATE`
+  dispatched to a `faces_update` handler that honours NFD
+  `Flags`+`Mask` semantics on `FaceState.flags` and returns 409
+  for `FacePersistency`/`Mtu` changes ndn-rs does not yet wire;
+  witness `testbed/tests/audit/e07_faces_update_verb.sh`).
 - **Category:** MGMT.
 
 ### E.08 — Status dataset `FaceStatus` omits `Flags` (0x6C) and `NInSatisfied`/`NUnsatisfied` fields
@@ -2808,7 +2821,11 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
 - **Impact:** `nfdc status` shows partial face info against
   ndn-rs; diagnostic tools that diff `nfdc` outputs between
   NFD and ndn-rs see spurious differences.
-- **Severity:** MINOR.
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `FaceStatus` emits
+  live `Flags` (0x6c), `NSatisfiedInterests` (0x99), and
+  `NUnsatisfiedInterests` (0x9a) from `FaceState.flags` +
+  `FaceCounters.in_{,un}satisfied_interests`; witness
+  `testbed/tests/audit/e08_face_status_flags.sh`).
 - **Category:** MGMT.
 
 ### Phase E summary
@@ -2918,9 +2935,11 @@ Phase I respectively.
   configure either side to the other's port, so this is
   operationally tolerable but documentation claims wire-
   compatibility that is current only against pre-22 NFD.
-- **Severity:** MINOR (verify: refetch `FaceMgmt` docs
-  during remediation; if current NFD default is indeed
-  56363, elevate to MAJOR).
+- **Severity:** RESOLVED 2026-05-12 (was MINOR; `MulticastUdpFace::
+  ndn_default` binds the multicast group on UDP/56363 via new
+  `NDN_MULTICAST_PORT` constant, matching NFD's
+  `DEFAULT_MULTICAST_PORT`; witness
+  `testbed/tests/audit/f02_multicast_port_56363.sh`).
 - **Category:** WIRE / DEFAULTS.
 
 ### F.03 — FaceKind enum is used in place of NFD FaceUri scheme strings
@@ -2972,8 +2991,11 @@ Phase I respectively.
   about unknown-critical TLVs applies here too: a bare
   packet without LP is accepted and any per-hop header info
   is lost in flight).
-- **Severity:** MINOR (wire-compatible; LP headers lost on
-  net→net forwards that bypass LP wrap/unwrap).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `dispatch_action`
+  Send branch and `satisfy()` wrap egress in an `LpPacket` via
+  `encode_lp_packet` when the outbound face is `NonLocal`, so
+  per-hop headers have a frame to live in; local-scope faces keep
+  bare TLV; witness `testbed/tests/audit/f04_lp_wrap_nonlocal_egress.sh`).
 - **Category:** WIRE.
 
 ### F.05 — WebSocket framing: one LpPacket per binary WebSocket frame
@@ -3058,9 +3080,11 @@ Phase I respectively.
   `ndrv.rs` around kernel integration (TPACKET_V2 mmap
   tuning, socket lifecycle) — these are implementation
   quality, not spec non-conformance.
-- **Severity:** MINOR (quality); no spec finding beyond
-  F.03 on the `ether://` URI scheme (NFD uses
-  `ether://[MAC]` which ndn-rs matches).
+- **Severity:** RESOLVED 2026-05-13 (positive; was MINOR-quality.
+  Re-verified: EtherType `0x8624` + multicast MAC
+  `01:00:5e:00:17:aa` + `ether://[MAC]` URI scheme all spec-correct
+  across every backend.  The ~46 `AF_PACKET` / `NDRV` FIXMEs
+  remain tracked as engineering work, not a spec gap).
 - **Category:** ARCHITECTURE.
 
 ### F.11 — Wifibus (wfb) face is a stub returning `FaceError::Closed`
@@ -3458,8 +3482,11 @@ Original finding:
   standard discovery primitive.
 - **Spec says:** NDN AutoConfig (`tools/ndn-autoconfig`) uses
   `/localhop/ndn-autoconf/hub` Interest; hub replies with nfd::Uri TLV.
-- **Severity:** MAJOR (documented as "NDN-native" but the
-  protocol is borrowed from SWIM / Serf).
+- **Severity:** ARCHIVED 2026-05-13 (was MAJOR; SWIM-over-NDN
+  re-scoped as a non-testbed ndn-rs extension rather than an
+  AutoConfig substitute.  The standards-track AutoConfig gap is
+  now tracked under BLOCKED-BY-INTEROP in the wiki and is not a
+  testbed blocker today).
 - **Category:** ARCHITECTURE / DOCS.
 
 ### G.07 — `service_discovery` uses a browse/announce/withdraw model specific to ndn-rs
@@ -3615,8 +3642,11 @@ Original finding:
   `/<host>/ping/<random>`. The `/ping` default is legal but
   won't interoperate with an ndn-cxx ndnping client without
   `--prefix` tuning.
-- **Severity:** MINOR (operational compatibility, user-
-  configurable).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `ndn-ping` server
+  now registers `<prefix>/ping` (matching ndn-tools `ping-server.cpp:43`)
+  and CLI default `--prefix` is `/ndn`, so the registered name is
+  `/ndn/ping`; witness
+  `testbed/tests/audit/h02_ping_prefix_ndnping_compat.sh`).
 - **Category:** NAMING.
 
 ### H.03 — `ndn-iperf` uses an ndn-rs-specific name convention
@@ -3625,7 +3655,10 @@ Original finding:
   prefix `/iperf`, plus `sign_mode` parameter (line 89).
 - **Spec says:** no ndn-cxx equivalent exists; naming is
   entirely ndn-rs-defined.
-- **Severity:** MINOR (document as proprietary tool).
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; crate-level doc
+  on `binaries/tooling/ndn-tools/src/iperf.rs` declares this is an
+  ndn-rs-only tool with no ndn-cxx `ndniperf` equivalent and
+  no standardised naming).
 - **Category:** NAMING.
 
 ### H.04 — `ndn-traffic` uses `encode_data_unsigned` (misleading name — actually DigestSha256)
@@ -3705,9 +3738,13 @@ Original finding:
   noted it uses `DataBuilder::build()` (A.10) for the
   benchmark load Data, which produces forged-DigestSha256
   signatures.
-- **Severity:** DOCS (bench results measure a non-spec code
-  path; conclusions about throughput under real signing are
-  unsupported).
+- **Severity:** DOCUMENTED 2026-05-13 (was DOCS; on inspection
+  `ndn-bench` does not actually emit signed Data — it measures
+  `InProcHandle ↔ InProcFace` channel round-trip overhead with a
+  fixed 3-byte dummy payload (`\x05\x01\x00`) and never reaches
+  signing or CS paths.  Crate-level doc on
+  `binaries/tooling/ndn-bench/src/main.rs` declares this scope
+  explicitly).
 - **Category:** DOCS.
 
 ### H.10 — `ndn-app` consumer / producer APIs inherit the signed-Interest bug and hard-coded Ed25519 cert path
