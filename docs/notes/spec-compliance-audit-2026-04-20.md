@@ -3511,7 +3511,11 @@ entries that exhibit spec-visible behaviour.
   within ndn-rs. Documentation should present DVR as a
   proprietary experimental protocol rather than as an NDN
   routing-community contribution.
-- **Severity:** MINOR (document as proprietary).
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; `DvrProtocol`
+  is scoped as a proprietary experimental ndn-rs routing
+  protocol with no cross-implementation peer.  Deployments
+  outside ndn-rs should use NLSR (G.04) for inter-implementation
+  routing; DVR remains available for ndn-rs-only topologies).
 - **Category:** ARCHITECTURE / DOCS.
 
 ### G.06 — Neighbor discovery uses a SWIM-style gossip protocol, not NDN AutoConfig
@@ -3572,7 +3576,12 @@ Original finding:
 - **Spec says:** NDN has no standard service-discovery
   protocol at this layer; DNS-over-NDN and NDN PDS exist but
   are unrelated.
-- **Severity:** MINOR (proprietary; document as such).
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; the
+  `service_discovery` module and its BROWSE / ANNOUNCE /
+  WITHDRAW verbs are scoped as a proprietary ndn-rs
+  service-discovery surface.  No published NDN standard
+  exists at this layer; the module is for ndn-rs-internal
+  interop only).
 - **Category:** ARCHITECTURE.
 
 ### G.08 — ChronoSync is not implemented
@@ -3582,7 +3591,12 @@ Original finding:
 - **Spec says:** ChronoSync (Zhu/Wang) is historically the
   first NDN sync protocol. Modern deployments prefer SVS; a
   missing ChronoSync is not a blocker.
-- **Severity:** MINOR (missing feature; low impact).
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; ChronoSync
+  (Zhu/Wang, 2013) is the historical first NDN sync protocol
+  but modern deployments use SVS, which ndn-rs implements with
+  spec-correct wire format (G.01) and canonical-Name keying
+  (G.02).  ChronoSync remains absent as a deliberate scope
+  choice rather than a compliance gap).
 - **Category:** MISSING-FEATURE.
 
 ### G.09 — Discovery's `prefix-announce` attaches NDNLPv2 `PrefixAnnouncement` (0x0350) but it is not forwarded through the ordinary forward path
