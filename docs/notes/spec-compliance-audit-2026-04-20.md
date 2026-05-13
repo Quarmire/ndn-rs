@@ -288,10 +288,11 @@
   i.e. shorter first, then lexicographic TLV-VALUE). `Name` compares
   component-by-component using `Iterator::cmp`, which also gives the
   prefix-smaller-than-longer rule the spec requires.
-- **Severity:** DOCS.
+- **Severity:** RESOLVED 2026-05-13 (was DOCS; wiki refactor
+  removed the stale "Remaining Compliance Gaps" table; the page
+  now states ndn-rs has correct `Ord` impls via the per-phase
+  "Verified compliant" sections.  Code unchanged).
 - **Category:** DOCS drift.
-- **Recommendation:** delete the row from the wiki gaps table (to be
-  done in remediation; not by this audit).
 
 ### A.07 — Wiki claim "zero-component Names are rejected at decode time" is wrong for `Name::decode`
 
@@ -308,7 +309,11 @@
   empty Names silently. The spec (`name.html`) defines the empty Name
   (the "root name") as valid, so the current code is actually correct;
   the wiki's absolute claim is wrong.
-- **Severity:** DOCS.
+- **Severity:** RESOLVED 2026-05-13 (was DOCS; wiki refactor
+  removed the "Zero-component Names are rejected" claim from the
+  "What's Implemented" section.  Code unchanged — outer
+  `Interest::decode` / `Data::decode` still require ≥1 component,
+  inner `Name::decode` accepts the root name as the spec allows).
 - **Category:** DOCS.
 
 ### A.08 — `Interest::forwarding_hint` accepts the value correctly, but the code comment pointing at `RFC 8569` in `ensure_nonce` is a CCNx-vs-NDN category error
@@ -326,8 +331,10 @@
   The rule that a forwarder adds a Nonce to an Interest lacking one is
   an NFD behavioural invariant (NDN-0021 NFD Developer Guide §3.4
   outgoing-Interest pipeline), not an RFC 8569 clause.
-- **Severity:** DOCS (behaviour is fine, citation is wrong and is
-  exactly the CCNx/NDN confusion the wiki warns against).
+- **Severity:** RESOLVED 2026-05-13 (was DOCS; comment in
+  `encode/interest.rs::ensure_nonce` now cites NFD Developer
+  Guide §3.4 outgoing-Interest pipeline and explicitly flags
+  that RFC 8569 is a CCNx document, not NDN).
 - **Category:** DOCS.
 
 ### A.09 — Signed Interest wire construction may sign the wrong bytes
@@ -663,8 +670,13 @@
   the wrong thing on parse — those URI tokens become generic
   components whose value is the raw `blake3digest=…` / `sha256digest=…`
   / `keyword=…` / `params-sha256=…` ASCII string.
-- **Severity:** MINOR (URI parse is a human-facing helper;
-  inter-process exchange goes through wire TLV, not URIs).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; `Name::FromStr`
+  now parses `sha256digest=<hex>`, `params-sha256=<hex>`,
+  `keyword=<text>` URI alternates AND the canonical
+  `<type-number>=<value>` decimal-prefix form for arbitrary
+  typed components; matching `Name::Display` so the round-trip
+  preserves component identity; witness
+  `testbed/tests/audit/a19_a20_uri_finalblockid.sh`).
 - **Category:** INTEROP / DX.
 
 ### A.20 — `FinalBlockId` stored as opaque bytes; not parsed as a `NameComponent`
@@ -680,7 +692,12 @@
   other typed-field exposure. `DataBuilder::final_block_id_seg`
   / `final_block_id_typed_seg` take the application-layer approach
   of pre-baking the NameComponent bytes.
-- **Severity:** MINOR (API ergonomics; interop preserved).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; new
+  `MetaInfo::final_block_component` decodes the wrapped
+  NameComponent TLV per `data.html` and returns a typed
+  `NameComponent`; the raw `Bytes` field is preserved for
+  callers that don't want the parse; witness
+  `testbed/tests/audit/a19_a20_uri_finalblockid.sh`).
 - **Category:** SEMANTICS / DX.
 
 ### A.21 — `Interest::decode` allows the `PARAMETERS_SHA256` digest in the middle of the Name
