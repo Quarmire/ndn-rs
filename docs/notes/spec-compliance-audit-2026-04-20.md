@@ -2708,10 +2708,21 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   face_id. At low rates this is unlikely; at high rates
   (automated management drivers) it is a correctness and
   authorization boundary bug.
-- **Severity:** RESOLVED 2026-05-13 (was MINOR; `run_ndn_mgmt_handler`
-  now binds `source_face = Some(handle.face_id())` directly from
-  the `InProcHandle` it reads from instead of walking the PIT;
-  witness `testbed/tests/audit/e02_source_face_from_handle.sh`).
+- **Severity:** RESOLVED 2026-05-13 (was MINOR).  First attempt
+  (commit 97e25a9) bound `source_face = Some(handle.face_id())`
+  but that returns the mgmt channel's *own* face, not the
+  originator — caused a 170× ndn-fwd throughput regression because
+  `rib/register` installed the mgmt face as nexthop for app
+  prefixes (hotfix revert in a5f7792).  Proper fix (a2f7b6b)
+  mirrors NFD: dispatcher wraps egress to a `LocalFieldsEnabled`
+  face with NDNLPv2 `IncomingFaceId`, mgmt handler decodes LP and
+  prefers the LP-carried id, fall-back is the PIT lookup.
+  Companion fix X.01 (this push) widens `FaceId` to monotonic
+  `u64` so the stamped id cannot ABA-flip if the originating face
+  closes mid-handler.  Witnesses
+  `testbed/tests/audit/e02_source_face_from_handle.sh` (LP path),
+  `testbed/tests/audit/x01_face_id_monotonic.sh` (no recycling).
+  Lessons: `memory/feedback_face_id_provenance.md`.
 - **Category:** ARCHITECTURE / MGMT.
 
 ### E.03 — `/localhost/nfd` module and verb namespace is superset of NFD's
