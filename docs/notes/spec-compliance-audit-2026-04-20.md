@@ -2708,21 +2708,25 @@ pit, cs, strategy, validation; dispatcher/outbound), `ndn-strategy`
   face_id. At low rates this is unlikely; at high rates
   (automated management drivers) it is a correctness and
   authorization boundary bug.
-- **Severity:** RESOLVED 2026-05-13 (was MINOR).  First attempt
-  (commit 97e25a9) bound `source_face = Some(handle.face_id())`
-  but that returns the mgmt channel's *own* face, not the
-  originator — caused a 170× ndn-fwd throughput regression because
-  `rib/register` installed the mgmt face as nexthop for app
-  prefixes (hotfix revert in a5f7792).  Proper fix (a2f7b6b)
-  mirrors NFD: dispatcher wraps egress to a `LocalFieldsEnabled`
-  face with NDNLPv2 `IncomingFaceId`, mgmt handler decodes LP and
-  prefers the LP-carried id, fall-back is the PIT lookup.
-  Companion fix X.01 (this push) widens `FaceId` to monotonic
-  `u64` so the stamped id cannot ABA-flip if the originating face
-  closes mid-handler.  Witnesses
-  `testbed/tests/audit/e02_source_face_from_handle.sh` (LP path),
-  `testbed/tests/audit/x01_face_id_monotonic.sh` (no recycling).
-  Lessons: `memory/feedback_face_id_provenance.md`.
+- **Severity:** RESOLVED 2026-05-13 (was MINOR).  Three-step
+  evolution: (a) first attempt (97e25a9) bound
+  `source_face = Some(handle.face_id())` — wrong (channel face,
+  not originator); caused 170× throughput regression, reverted in
+  a5f7792.  (b) LP-`IncomingFaceId` path (a2f7b6b): dispatcher
+  wrapped egress to `LocalFieldsEnabled` face, mgmt handler
+  LP-decoded.  (c) Tag-bag path (this push): mirrors NFD's
+  in-process `IncomingFaceIdTag` (`daemon/face/face-common.hpp`).
+  `Face::send_with_source` is the trait-level extension point;
+  `InProcFace` overrides it to deliver a `TaggedBytes { wire,
+  source_face }` on the app channel; mgmt reads via
+  `recv_tagged()`.  No LP encode/decode, no `LocalFieldsEnabled`
+  opt-in, no PIT lookup on the hot path.  `set_local_fields`
+  preserved as a no-op flag setter for NFD-mgmt FaceStatus
+  parity.  Companion fix X.01 widens `FaceId` to monotonic `u64`
+  so the stamped id cannot ABA-flip mid-handler.  Witnesses
+  `testbed/tests/audit/e02_source_face_from_handle.sh` and
+  `…/x01_face_id_monotonic.sh`.  Lessons:
+  `memory/feedback_face_id_provenance.md`.
 - **Category:** ARCHITECTURE / MGMT.
 
 ### E.03 — `/localhost/nfd` module and verb namespace is superset of NFD's
