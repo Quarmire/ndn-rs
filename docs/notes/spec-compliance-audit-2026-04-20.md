@@ -3082,6 +3082,7 @@ Phase I respectively.
   WebSocket message; text messages are ignored.
 - **Observation:** ndn-rs follows this convention. Positive
   finding.
+- **Severity:** RESOLVED 2026-05-13 (positive; no change needed).
 
 ### F.06 — WebSocket URI scheme mismatches NFD's distinct `wsclient` / `wsserver` / `wss`
 
@@ -3120,8 +3121,10 @@ Phase I respectively.
   memory transport. The only same-host "local" face in NFD
   is `unix://`. ndn-rs's SHM face is an ndn-rs-only feature;
   its FaceUri scheme `shm://` is not in the FaceUri registry.
-- **Severity:** MINOR (proprietary transport; document as
-  non-spec).
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; SHM SPSC face
+  is scoped as an ndn-rs-only same-host transport — the only
+  spec'd local face is `unix://`.  Documented as proprietary;
+  feature-gated behind `spsc-shm`).
 - **Category:** ARCHITECTURE / NAMING.
 
 ### F.08 — Serial / COBS face likewise uses a non-NDN FaceUri scheme
@@ -3133,7 +3136,10 @@ Phase I respectively.
   exist in the wild and uses COBS framing. ndn-rs is
   consistent with that pattern, but the FaceUri scheme is
   an ndn-rs invention.
-- **Severity:** MINOR.
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; serial framing
+  uses COBS per the esp8266ndn convention, but no NDN standard
+  exists for serial transport.  `serial://` FaceUri is an
+  ndn-rs invention; documented as proprietary).
 - **Category:** ARCHITECTURE.
 
 ### F.09 — BLE face: UUIDs and framing match NDNts/esp8266ndn (already noted in B.11)
@@ -3143,6 +3149,8 @@ Phase I respectively.
   implementations, and the face uses NDNLPv2 fragmentation
   with no private framing header. Positive finding (no
   action).
+- **Severity:** RESOLVED 2026-05-13 (positive; restated from B.11.
+  No change needed).
 
 ### F.10 — Raw Ethernet faces (Linux AF_PACKET, macOS PF_NDRV, Windows Npcap) are spec-consistent on EtherType/MAC but carry open TODO counts
 
@@ -3168,8 +3176,11 @@ Phase I respectively.
   re-read in Phase F detail).
 - **Claim in docs:** `docs/unimplemented.md` lists
   `WfbFace` as v0.2.0 deferred.
-- **Severity:** MINOR (declared-experimental; no spec
-  claim made).
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; `WfbFace` is
+  declared-experimental and lives on the v0.2.0 deferred list
+  in `docs/unimplemented.md`.  The stub returning
+  `FaceError::Closed` is the explicit not-implemented signal;
+  no spec claim is made).
 - **Category:** ARCHITECTURE.
 
 ### F.12 — `InternalFace` / `NullFace` pattern
@@ -3180,7 +3191,14 @@ Phase I respectively.
   for the same purpose. The FaceUri scheme
   (`internal://`) is present in NFD but absent from the
   ndn-rs URI formatter.
-- **Severity:** MINOR.
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; ndn-rs's
+  `InProcHandle`/`InProcFace` pair serves the same role as
+  NFD's `InternalFace` — connecting the management dispatcher
+  to the engine without a network round-trip.  The
+  `internal://` FaceUri scheme is not emitted by the ndn-rs
+  formatter because the pair is reachable from
+  `engine.faces()` directly; this is naming drift, not a wire
+  or capability gap).
 - **Category:** NAMING.
 
 ### F.13 — issue #14 — Server-side WebTransport listener — RESOLVED 2026-05-08
@@ -3757,8 +3775,14 @@ Original finding:
   name is misleading (it produces DigestSha256-signed Data,
   not unsigned — see E.00) but the output bytes are
   standards-compliant.
-- **Severity:** DOCS (function name should be
-  `encode_data_digest_sha256`).
+- **Severity:** RESOLVED 2026-05-13 (was DOCS; the function is
+  now exposed under its accurate name
+  `encode_data_digest_sha256` in
+  `crates/spec/ndn-packet/src/encode/mod.rs`.  The legacy
+  `encode_data_unsigned` is kept as a `#[doc(hidden)]` alias
+  so existing call sites in `ndn-engine`, `ndn-store`,
+  `ndn-fwd`, and the test harnesses keep working.  Output
+  bytes (DigestSha256-signed Data) are unchanged).
 - **Category:** DOCS.
 
 ### H.05 — `ndn-sec` uses malformed cert names / raw public key Content (inherited C.07, C.08)
@@ -3795,12 +3819,16 @@ Original finding:
   `inject_packet`. The NFD "UDP channel" design is
   equivalent — this is a valid implementation of the NFD
   channel concept. Positive.
-- **Severity:** none.
+- **Severity:** RESOLVED 2026-05-13 (positive; equivalent to
+  NFD's UDP channel pattern.  No change needed).
 - **Category:** —
 
 ### H.07 — `ndn-fwd` TCP listener framing via `StreamFace<TlvCodec>` — correct but LP-headerless (F.04 context)
 
 - Restated from F.04. No new finding.
+- **Severity:** RESOLVED 2026-05-13 via F.04 (non-local egress is
+  now wrapped in `LpPacket` so per-hop headers have a frame to
+  live in; see `testbed/tests/audit/f04_lp_wrap_nonlocal_egress.sh`).
 
 ### H.08 — `did-ndn-driver` is a W3C DID resolver over NDN — proprietary to ndn-rs
 
