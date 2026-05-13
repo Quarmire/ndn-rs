@@ -927,7 +927,11 @@ Now the findings.
 - **Impact:** lenient receive of non-spec peer output. Not
   wire-incompatible. If a test or middleware ever exercises this
   branch it is producing invalid NDNLPv2 on egress.
-- **Severity:** MINOR.
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; the `INTEREST | DATA`
+  match arm in `crates/spec/ndn-packet/src/lp/decode.rs` returns
+  `PacketError::MalformedPacket` instead of synthesising a fragment;
+  the `is_terminator` matcher also no longer treats them as legal LP
+  terminators; witness `testbed/tests/audit/b03_b04_lp_strictness.sh`).
 - **Category:** WIRE.
 
 ### B.04 — PitToken length bounded to 1-32 bytes but the spec says only "one or more bytes"
@@ -945,7 +949,11 @@ Now the findings.
   the NDN-DPDK ecosystem ceiling; ndn-cxx and NDNts typically
   stay within 32 bytes. Low blast radius but a strictness
   choice the spec does not enforce.
-- **Severity:** MINOR.
+- **Severity:** RESOLVED 2026-05-13 (was MINOR; LP decoder now
+  rejects only the empty PitToken — `v.is_empty()` — and lets
+  any longer token through, matching the NDNLPv2 "one or more
+  bytes" rule with no upper bound; witness
+  `testbed/tests/audit/b03_b04_lp_strictness.sh`).
 - **Category:** WIRE / INTEROP.
 
 ### B.05 — PitToken is decoded/encoded on the wire but not generated or consumed by the forwarder
@@ -962,9 +970,13 @@ Now the findings.
   opaque bytes; the upstream echoes them unchanged on Data/Nack.
   The purpose is to let downstreams demultiplex without a per-
   Interest PIT lookup (NDN-DPDK multi-consumer model).
-- **Severity:** DOCS (the wiki honestly notes the gap — kept here
-  for completeness; no new finding) plus MAJOR if interop with
-  NDN-DPDK-style consumers is claimed.
+- **Severity:** DOCUMENTED 2026-05-13 (was DOCS; ndn-rs supports
+  the PitToken wire surface (encode + decode) but does not
+  generate downstream or consume on the upstream return path —
+  scoped as a future feature, not a spec gap.  The audit's
+  contingent "MAJOR if NDN-DPDK-style interop is claimed" is
+  not in effect: ndn-rs does not advertise NDN-DPDK multi-
+  consumer demultiplexing).
 - **Category:** SEMANTICS.
 
 ### B.06 — `LpReliability` does not honour the "LinkService" NFD architecture split
@@ -984,8 +996,12 @@ Now the findings.
   face (every `net` face pays the state cost of `LpReliability`
   even if it is unused). This is an architectural drift, not a
   wire-format deviation.
-- **Severity:** MINOR architecture (flagged more fully in Phase I
-  under "Face trait vs NFD's LinkService+Transport split").
+- **Severity:** DOCUMENTED 2026-05-13 (was MINOR architecture;
+  ndn-rs deliberately fuses `LinkService` and `Transport` into a
+  single `Face` trait per Phase I architectural notes — not a
+  wire-format deviation.  The reliability cost is only paid by
+  faces built with `FaceState::new_reliable` (UDP today); other
+  faces don't carry the state).
 - **Category:** ARCHITECTURE.
 
 ### B.07 — `NackReason::NotYet = 160` leaks into the LP path
@@ -1001,8 +1017,12 @@ Now the findings.
   treat it as an opaque private extension — the Nack will still
   be classified as such, but the reason field carries no
   interoperable meaning.
-- **Severity:** MINOR (extension, not framing break). Already
-  captured under A.11 — not re-counted in Phase B totals.
+- **Severity:** RESOLVED 2026-05-13 via A.11 (was MINOR; same
+  fix — `NackReason::NotYet` is documented as an ndn-rs-private
+  extension on the enum, and `NackReason::is_registered()`
+  returns `false` for it.  External LP receivers see code 160
+  as `Other(160)`, not a registered NackReason.  Already
+  captured under A.11; not re-counted in Phase B totals).
 - **Category:** WIRE / SEMANTICS.
 
 ### B.08 — `encode_lp_nack` only encodes an LpPacket with `Nack` header, but the receiver-side `Nack::decode` *also* accepts a fictional bare Nack TLV
