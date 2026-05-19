@@ -4,7 +4,7 @@
 >
 > **What this isn't.** Another design pass. If during implementation a design question surfaces that isn't covered in the committed doc or this prompt, raise it as an issue or follow-up note — don't redesign in this session.
 >
-> **Note on this revision (2026-05-13).** This prompt supersedes an earlier draft that contained file-shaped wire-shape recommendations (JSON-on-disk for audit log, schema journal, mgmt-access posture). Those were drift; the corrected substrate-grounded shape is below. If you read the earlier draft, discard it.
+> **Note on this revision (2026-05-13).** This prompt supersedes an earlier draft that contained file-shaped wire-shape recommendations (JSON-on-disk for audit log, schema journal, mgmt-access policy). Those were drift; the corrected substrate-grounded shape is below. If you read the earlier draft, discard it.
 
 ## Source-of-truth documents
 
@@ -22,7 +22,7 @@ These are the structural commitments the implementation honors. They reflect bot
 
 ### 1. Declarative state lives as signed NDN Data packets, not files
 
-Anything with **trust implications** — mgmt-access posture, audit log entries, schema journal entries — is a **signed NDN Data packet** with the dashboard's active identity. Not a JSON or TOML file on disk; not a SQLite blob; not an in-process struct alone. The Data packet is the substrate-correct wire artifact; everything else is presentation or storage.
+Anything with **trust implications** — mgmt-access policy, audit log entries, schema journal entries — is a **signed NDN Data packet** with the dashboard's active identity. Not a JSON or TOML file on disk; not a SQLite blob; not an in-process struct alone. The Data packet is the substrate-correct wire artifact; everything else is presentation or storage.
 
 **Pure ndn-rs path (no NDF substrate):** signed Data packet at a deterministic Name; dashboard's local store is just a cache of these Data packets keyed by Name + content_hash; chain semantics carried in the Content.
 
@@ -32,7 +32,7 @@ Anything with **trust implications** — mgmt-access posture, audit log entries,
 
 ### 2. Chain pattern: parent_ref-equivalent in Content + seq=N in Name
 
-For each chained artifact (audit log, schema journal, mgmt-access posture, etc.):
+For each chained artifact (audit log, schema journal, etc.):
 
 - **Name format**: `/<operator-namespace>/<chain-root-segment>/<seq>` where `<seq>` is a typed `SequenceNumber` component (NDN's typed-component encoding; the analog of NDF's `NameComponent::SequenceNumber(N)`)
 - **Genesis**: `<seq>=0`, content's `prev_entry_hash` field is `Hash::zero()` (or absent — pick one and stick to it)
@@ -74,7 +74,7 @@ If for any reason the dashboard implements its own struct without sharing with N
 Per `nda_ext10 §BA.1`, **one SemanticManifest per type, not per-instance**. A SemanticManifest is itself a signed Data packet at `/<schema-authority>/schema/<type>/v=N`, containing all field definitions for blocks of that type plus version compatibility contracts.
 
 **v1 dashboard implementation**:
-- Hardcode rendering for the canonical block types the dashboard ships with knowledge of (OperatorPosture, audit log entry, schema journal entry)
+- Hardcode rendering for the canonical block types the dashboard ships with knowledge of (MgmtAccessPolicy, audit log entry, schema journal entry)
 - Reserve the `SemanticManifest` reference shape in the renderer trait (so v2 transition is mechanical)
 - No SemanticManifest fetching in v1 (no manifests are published yet)
 
@@ -175,12 +175,12 @@ These are pending on the NDF side; the dashboard implementation does not depend 
 Three phases. Each ships standalone (no half-states).
 
 **Phase A — gate + chip + chain stores** (~1-2 weeks):
-- `SignedDataChainStore<T>` primitive + the two instantiations (AuditLogChain, SchemaJournalChain). No SecurityPostureChain — posture is forwarder-internal config per §11.10, not a substrate-shaped chain.
+- `SignedDataChainStore<T>` primitive + the two instantiations (AuditLogChain, SchemaJournalChain). No MgmtAccessPolicyChain — mgmt-access policy is forwarder-internal config per §11.10, not a substrate-shaped chain in v1.
 - `SecurityGate` modal with all three states
 - `IdentityChip` + `sec_dot` always-rendered
 - The §6 state machine
 - The §7 mgmt verb shapes (`security/mgmt/{get_policy,set_policy}`, `security/validate`, `security/validation/stats`) — define and return stubs initially; wire to real data in Phase B. `set_policy` success writes a policy-change entry into AuditLogChain (the §11.10 audit bridge); the policy itself is forwarder-internal config, not a chain.
-- Define struct shapes (`AuditLogEntry`, `SchemaJournalEntry`) using ndn-rs's existing TLV codec — explicit per-field `u16` tag IDs (tag 0 = `schema_version`, tag 1 = reserved `authored_under: Option<Hash>` (empty in v1), tag 2 = `prev_entry_hash`, tags 3+ = type-defined), `TlvEncode + TlvDecode` impls (hand-written or via whatever derive ndn-rs already ships). No `OperatorPosture` struct in Phase A — posture is forwarder-internal config, not a chained signed Data packet (per §11.10).
+- Define struct shapes (`AuditLogEntry`, `SchemaJournalEntry`) using ndn-rs's existing TLV codec — explicit per-field `u16` tag IDs (tag 0 = `schema_version`, tag 1 = reserved `authored_under: Option<Hash>` (empty in v1), tag 2 = `prev_entry_hash`, tags 3+ = type-defined), `TlvEncode + TlvDecode` impls (hand-written or via whatever derive ndn-rs already ships). `MgmtAccessPolicy` struct also defined in Phase A but as a plain serializable type (not a chained signed Data packet) — it's the value type returned by `policy-get` and accepted by `policy-set`; lives in `ndn-mgmt/src/lib.rs` as forwarder-internal config per §11.10.
 
 Ship when: gate fires correctly; chip reflects state; chain stores accept signed Data packets and walk correctly; new mgmt verbs respond with stub data.
 
@@ -188,7 +188,7 @@ Ship when: gate fires correctly; chip reflects state; chain stores accept signed
 - Identities tab (`IdentityTree` + `IdentityInspector` + `CertCard` + `ValidityTimeline`)
 - Trust anchors & Schema tab (`TrustAnchorList` + `TrustSchemaList` + `LiveValidationChart`)
 - CAs tab (`CaList` + the CA-discovery flow per §11.4)
-- Mgmt access tab (`MgmtAccessConfig` per §4.5.1) — full publish-new-posture flow on edit
+- Mgmt access tab (`MgmtAccessConfig` per §4.5.1) — full publish-new-policy flow on edit (writes new `MgmtAccessPolicy` via signed `policy-set` verb; the resulting audit-chain entry records the change)
 - Audit log tab (`AuditLogStream`)
 - `TrustPathInspector` sidesheet
 - `EduGloss` everywhere + the `glossary.toml` data file + CI guard
@@ -254,7 +254,7 @@ Reference, not requirement:
 - The `ndn-cert-challenge-attestation-NEXT.md` follow-up opens
 - v1.5 picks up `NofMCombinator` + `WebAuthnChallengeHandler`
 - v2 manifest-driven rendering as NDF (and other authorities) publish SemanticManifests for canonical types
-- v2 cross-forwarder posture replication when NDF substrate is present (depends on NDF's F5 chain wrapper supporting OperatorPosture chains)
+- v2 cross-forwarder policy replication when NDF substrate is present (depends on NDF's F5 chain wrapper supporting MgmtAccessPolicy chains)
 - The NDF side's renderer plugin (consumes the §4.8 trait) is built independently
 
 None of these gate v1's release. v1 ships as a stock ndn-rs operator tool the moment Phase C is green.
