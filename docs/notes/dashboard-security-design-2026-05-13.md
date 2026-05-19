@@ -29,6 +29,57 @@ their head. The dashboard educates by showing, not by docs. Every
 actor (identity, key, cert, anchor, schema, CA) carries a one-line
 plain-English label and links into the wiki at decision points.
 
+## Implementation status
+
+v1 ships in three phases — A (foundations), B (security view tabs),
+C (sub-flows + extensibility). Each checkpoint commits separately
+and passes the dashboard's full quality bar (desktop build, wasm32
+web + browser-engine builds, clippy `-D warnings`, scoped tests, no
+new EduGloss callsites without glossary entries).
+
+| Phase | Surfaces | Landed | Commit range |
+|---|---|---|---|
+| A | §2 gate, §3.1 chip, §3.2 sec_dot, signed-data chain primitive, state model, mgmt verb shapes | 2026-05-13 → 2026-05-15 | `5efe2f6` → `467d055` |
+| B | §4.1–§4.6 tabs, audit + schema journal bridges, validator trace + counters, anchor verbs, TOFU promote wire | 2026-05-16 → 2026-05-18 | `03547f6` → `ab75ec6` |
+| C | §4.7 DID lens, §4.8 ext registry, §5.1 SafeBag import, §5.2 NDNCERT wizard, §5.3 key rotation, §5.5 device-approval, §5.6 AllOf/AnyOf, §8 engine pill, §11.2 FDE warning | 2026-05-19 | `9d1cfb0` → `15f052e` |
+
+**§11 questions resolved during implementation:**
+- §11.1 (desktop FilePib, web IdbPib): pinned in Phase A.
+- §11.2 (in-browser PIB encryption): Option B (OS FDE + warning)
+  pinned; v1 ships the honest "can't verify from the sandbox"
+  warning on the first PIB-IDB write path.
+- §11.3 (audit log scrubbing): pinned in Phase A.
+- §11.4 (CA TOFU via service discovery): pinned in Phase B step D.
+- §11.5 (structural bootstrap): pinned in Phase A / §2 gate.
+- §11.6 (guided editor + raw-text tab): pinned in Phase B.
+- §11.7 (no circuit metaphor): pinned and respected throughout.
+- §11.8 (i18n deferred): strings carry `dash::txt!` markers; no
+  extraction pass.
+- §11.9 (operator-vs-user): RESOLVED in §5.2 step 1 — see this doc's
+  §11.9 (Pinned 2026-05-19) and
+  `dashboard-security-design-followups-NEXT.md`.
+- §11.10 (mgmt-access policy shape): pinned in Phase B as
+  forwarder-internal config; audit-bridge journals each set.
+- §11.11 (`?engine=local` convergence with sibling apps): NOT v1;
+  reserved for a v1.5 note.
+- §11.12 (`challenge_attestation` cert field): NOT v1; the
+  `TrustValidationResult.challenge_attestations` field is the
+  forward-compat hook.
+
+**v1.5 / v2 follow-ups surfaced during Phase C:**
+- Cross-process device-approval (signed by the approver's cert,
+  verified by the CA) — the `ApprovalRequest.signed_approval` field
+  is the v1.5 wire-shape hook.
+- NofM (k-out-of-N) challenge combinator beyond AllOf / AnyOf.
+- Real FDE probe on native (`fdesetup` / `manage-bde` /
+  `cryptsetup`) so the `FdeDetection::On` / `Off` branches stop
+  returning `Unknown` on desktop.
+- Public-key bytes on `security/identity-list` so the DID Document
+  view shows real `publicKeyMultibase` instead of the "verification
+  methods carry no `publicKey*` material yet" note.
+- Cross-forwarder DID Document resolution trace (the current §4.7.3
+  L2 frame is render-only over the L1 cert-chain trace).
+
 ---
 
 ## 1. Design principles
