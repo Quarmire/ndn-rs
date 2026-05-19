@@ -1,125 +1,188 @@
-# DVR ↔ ndnd `dv/` alignment — v0.2 options
+# ndn-dv implementation plan (v0.2)
 
 Tracking note opened **2026-05-19** as part of the pre-v0.1.0 audit
-honesty pass ([[project-audit-honesty-pass]]). Captures the alignment
-options for `crates/spec/ndn-routing/src/protocols/dvr.rs` so the
-choice is visible and revisitable before v0.2 work begins.
+honesty pass ([[project-audit-honesty-pass]]). Captures the
+implementation plan for bringing `crates/spec/ndn-routing/src/protocols/dvr.rs`
+into compliance with the published ndn-dv specification.
 
 This is a tracking note, not a design. **Do not implement from this
-alone — the chosen option needs a real design before code lands.**
+alone — write the design doc first.** The plan here exists to make
+the scope visible during v0.1.0 disposition decisions, and to give
+the future design doc a starting outline.
 
-## Background
+## Authoritative references
 
-ndn-rs's `DvrProtocol` was originally intended to be derived from
-ndnd's `dv/` package (`~/Documents/Dev/ndnd/dv/`). The implementation
-drifted from that intent without the drift being documented. The
-G.05 audit finding (2026-05-19 honest closure) now records the drift
-explicitly; this note tracks the v0.2 alignment work.
+- **Spec:** `~/Documents/Dev/ndnd/dv/SPEC.md` — also at
+  `https://github.com/named-data/ndnd/blob/main/dv/SPEC.md`.
+  Read this end-to-end before the design doc.
+- **Paper:** Patil, Theeranantachai, B. Zhang, L. Zhang,
+  *Poster: Distance Vector Routing for Named Data Networking*,
+  CoNEXT '24, ACM. DOI `10.1145/3680121.3699885`.
+  Local copy at `~/Downloads/ndn-drv.pdf`.
+- **Reference implementation:** `~/Documents/Dev/ndnd/dv/` —
+  Go implementation by the spec authors. Use as ground truth
+  for behavioural questions the spec does not cover.
 
-### Divergence summary
+## v0.1.0 disposition
 
-| Dimension      | ndn-rs (`dvr.rs`)                 | ndnd (`dv/`)                                     |
-|----------------|-----------------------------------|--------------------------------------------------|
-| Architecture   | 30 s Interest broadcast to `/ndn/local/dvr/adv` | SVS-driven advertisement sync; signed Data fetched on notification |
-| Adv root TLV   | `T_DVR_UPDATE 0xD0` (AppParams)   | `Advertisement 0xC9` (Data content)              |
-| Entry list     | inline                            | `Entries 0xCA`                                   |
-| Identity       | `T_NODE_NAME 0xD1`                | `Destination 0xCC`                               |
-| Next-hop       | (absent — prefix-vector)          | `NextHop 0xCE`                                   |
-| Cost           | `T_DVR_COST 0xD4` (u32)           | `Cost 0xD0` + `OtherCost 0xD2`                   |
-| Prefix ops     | (none — flat table)               | `PrefixOpList 0x12D` (Add/Remove/Reset packets)  |
-| Sec model      | Unsigned Interest                 | Signed Advertisement Data via trust schema       |
-| Algorithm      | Prefix-vector Bellman-Ford        | Destination-vector with SPT computation          |
+The current `dvr.rs` does not implement the spec (see
+audit finding G.05 for the gap enumeration). For v0.1.0 we
+have two acceptable options; pick one before tag:
 
-Reference files (read these before any design work):
+1. **Feature-flag.** Move `DvrProtocol` behind an
+   `experimental-pvr` Cargo feature, off by default.
+   Rename the type to `PrefixVectorProtocol` so the name no
+   longer claims DV. Default builds ship without it.
+2. **Remove.** Delete `dvr.rs` and references from the
+   default build. Users who needed it run on a pre-v0.1.0
+   tag until the spec-aligned implementation lands.
 
-- ndnd: `~/Documents/Dev/ndnd/dv/tlv/definitions.go`,
-  `~/Documents/Dev/ndnd/dv/dv/{router.go, advert_sync.go,
-  advert_data.go, table_algo.go}`, `~/Documents/Dev/ndnd/dv/table/{rib.go,
-  prefix_table.go}`.
-- ndn-rs: `crates/spec/ndn-routing/src/protocols/dvr.rs`.
+Either way, v0.1.0 ships **no** type called `DvrProtocol`
+that claims to implement ndn-dv. Recommendation: option 1
+(feature-flag + rename) — preserves the prefix-vector code
+for ndn-rs-only experimentation without claiming DV.
 
-## Options
+## v0.2 implementation plan
 
-### A — Replace with ndnd-aligned implementation
+Spec-aligned `DvrProtocol` lands in v0.2. The work breaks
+down into five tracks; they can be staged.
 
-Rewrite `dvr.rs` against ndnd's wire format and SVS-driven architecture.
-ndn-rs's `crates/spec/ndn-sync/` already implements SVS, so the substrate
-exists. The protocol type would adopt ndnd's TLV codes (0xC9 / 0xCA /
-0xCC / 0xCE / 0xD0 / 0xD2 / 0x12D) and the SvsALO-based propagation
-shape.
+### Track 1 — Wire format
 
-- **Pros:** Interop with ndnd's `dv/` router. One DV protocol in the
-  NDN ecosystem to interop against. Honest naming (`DvrProtocol`
-  actually does what ndnd's `dv/` does).
-- **Cons:** Largest code change. ndnd's protocol carries a signed-Data
-  trust-schema dependency that our current ad-hoc prefix-vector skips.
-  Loses our split-horizon prefix-vector code path (small loss — it has
-  no production deployments).
-- **Effort estimate:** 1–2 weeks for an attentive Rust engineer with
-  Go reading skill, plus interop witness against a containerised
-  ndnd `dv/` instance.
+Implement the TLV codec for ndn-dv's `Advertisement`,
+`AdvEntry`, `Destination`, `NextHop`, `Cost`, `OtherCost`,
+`PrefixOpList`, `PrefixOpReset`, `PrefixOpAdd`,
+`PrefixOpRemove`, and the auxiliary `Status` / `Neighbor` /
+`Interface` types (SPEC.md §3, decimal codes 201/202/204/206/208/210/301/302/304/306/...).
 
-### B — Rename + dual-stack
+Lives under `crates/spec/ndn-routing/src/protocols/dv/tlv.rs`.
+Mirror the structure of `~/Documents/Dev/ndnd/dv/tlv/definitions.go`.
 
-Rename the current implementation to `PrefixVectorProtocol` (honest
-about what it is — prefix-vector, not full DV) and add a separate
-`DvrProtocol` that implements ndnd's wire format. Both ship; users
-choose at config time.
+Witness: a unit test that encodes a fixture Advertisement,
+hashes the bytes, and compares against a fixture produced by
+ndnd's `dv/tlv/zz_generated.go` over the same logical
+structure.
 
-- **Pros:** Preserves the simpler prefix-vector path for ndn-rs-only
-  deployments. Gives users a clean choice. Audit text becomes
-  uncontroversial: the proprietary protocol is honestly named, and
-  the interop protocol is honestly named.
-- **Cons:** Two routing protocols to maintain. Risk of "use the wrong
-  one in production" footgun. Docs need to be very clear about which
-  is interop-compatible.
-- **Effort estimate:** Option A's work, plus the rename + config
-  surface for the prefix-vector path. Adds ~2 days of polish.
+### Track 2 — Advertisement Sync (SVS-ALO)
 
-### C — Rename only; document drift; defer interop
+ndn-dv uses a per-router SVS-ALO group as its
+Advertisement Sync transport. ndn-rs already has SVS in
+`crates/spec/ndn-sync/`. The work is:
 
-Rename to `PrefixVectorProtocol` now (or leave the name and add a doc
-banner). Do not add a real `DvrProtocol`. Mark ndnd interop as
-"deferred indefinitely; use NLSR (G.04) for cross-implementation
-routing."
+1. Build a thin adapter around the existing SVS impl that
+   matches ndn-dv's "local variant of SVS v3" semantics
+   (SPEC.md §4 *Advertisement Broadcast*): state vector
+   contains only the router's own sequence; HopLimit=2;
+   `/localhop` scope.
+2. Active vs passive Sync Interest distinction. Active goes
+   to explicitly-registered neighbors via FIB entry on
+   `/localhop/<network>/32=DV/32=ADS/32=ACT`; passive goes
+   on the incoming face of a neighbor's Sync Interest via
+   FIB entry on `/localhop/<network>/32=DV/32=ADS/32=PSV`.
+3. The fetch leg: when a neighbor's sequence advances,
+   fetch their Advertisement Data from
+   `/localhop/<router>/32=DV/32=ADV/t=<boot>/v=<seq>`.
 
-- **Pros:** Smallest code change. Honest naming. Doesn't promise
-  interop we don't deliver.
-- **Cons:** Closes the door on DV interop in the ndn-rs roadmap.
-  Users who want DV interop with ndnd are routed to NLSR, which is
-  a different protocol with different operational characteristics.
-- **Effort estimate:** Half a day (rename, doc update, config alias
-  for backward compat).
+Cross-check against `~/Documents/Dev/ndnd/dv/dv/advert_sync.go`
+for behavioural detail.
 
-## Recommendation
+### Track 3 — RIB / update processing
 
-For v0.1.0: **none of the above** — the audit honesty pass (G.05
-closure on 2026-05-19) documents the drift; that's enough to ship.
+Implement the destination-vector update algorithm from
+SPEC.md §4 *Update Processing*:
 
-For v0.2: lean toward **Option A** unless a deeper review of ndnd's
-trust-schema requirement turns up a real blocker. The ndnd `dv/`
-design is the closest thing the NDN community has to a working DV
-reference. Adopting it removes ambiguity about what "DVR" means in
-the ndn-rs codebase.
+```
+for n in neighbors:
+  for entry in n.advertisement:
+    cost = entry.cost + 1
+    if entry.nexthop is self:
+      cost = (entry.other + 1) if entry.other < INFINITY else INFINITY
+    if cost >= INFINITY: continue
+    rib[entry.destination][n.interface] = cost
+```
 
-If Option A's trust-schema dependency turns out to be heavier than
-expected, fall back to Option B so the prefix-vector path remains
-available without claiming the "DV" label.
+`INFINITY = 16`. This replaces the current prefix-vector
+`cost+1` logic. RIB key changes from `Name` (prefix) to
+`(destination_router_name, interface)`.
+
+Tie-breaking: lexicographically lowest next-hop name when
+multiple next hops share a cost (SPEC.md §4 Notes).
+
+Cross-check: `~/Documents/Dev/ndnd/dv/dv/table_algo.go`.
+
+### Track 4 — Prefix Sync (separate global SVS group)
+
+Spec separates prefix reachability from router reachability.
+A second SVS group `/<network>/32=DV/32=PFS/32=svs` carries
+`PrefixOpList` messages (Reset / Add / Remove), processed
+in strict sequence order.
+
+Implementation:
+
+1. Each router publishes a `PrefixOpReset` on startup to
+   clear stale entries at all peers.
+2. RIB-to-FIB resolution becomes: for each prefix in the
+   global prefix table, look up the destination router in
+   the local RIB, install FIB entry for the lowest-cost
+   interface to that router.
+3. Multi-exit-router prefixes: resolve by lowest cost to
+   the exit router (SPEC.md §4 *FIB Computation*).
+
+Cross-check: `~/Documents/Dev/ndnd/dv/table/prefix_table.go`,
+`~/Documents/Dev/ndnd/dv/dv/prefix.go` (if it exists).
+
+### Track 5 — Security / trust schema
+
+All Advertisement and PrefixOp Data must be signed under a
+LightVerSec schema with a network trust anchor (SPEC.md §4
+*Security*). The schema config lives at
+`~/Documents/Dev/ndnd/dv/config/schema.trust` in the
+reference; port it to ndn-rs's `ndn-security` schema
+loader.
+
+Open question for the design doc: does ndn-rs's LVS
+implementation cover the pattern set ndn-dv needs? If gaps
+are found, file them as `ndn-security` follow-ups before
+this track lands.
+
+## Witnesses
+
+When the v0.2 implementation lands:
+
+1. **Wire-format witness:** encode/decode round-trip plus
+   byte-equality against ndnd-generated fixtures.
+2. **Interop witness:** containerised ndn-rs DV router and
+   ndnd DV router exchange Advertisements over a shared
+   `/localhop` Ethernet bridge; both converge to the same
+   FIB. This is the gating witness for closing G.05.
+3. **Update existing G.05 drift witness**
+   (`testbed/tests/audit/g05_dvr_wire_drift.sh`): currently
+   asserts the spec's codes are NOT present in our code.
+   When alignment lands, flip the assertions — spec codes
+   MUST be present.
+
+## Risks and unknowns
+
+- **Trust-schema cost.** Track 5 may surface gaps in
+  `ndn-security`'s LightVerSec implementation. Investigate
+  before committing to a date.
+- **SVS-ALO local-variant semantics.** SPEC.md describes
+  ndn-dv's SVS use as "a local variant of SVS v3" — the
+  divergence from canonical SVS (state vector contains only
+  self) is unusual and may need a dedicated code path in
+  `ndn-sync`, not a thin wrapper.
+- **`ndn-sync` PSync gap.** G.03 documents PSync IBF
+  incompatibility. ndn-dv does not depend on PSync, so this
+  is not a blocker for G.05, but verify before assuming the
+  SVS path is independent.
 
 ## When to revisit
 
-Triggers that should reopen this note:
+The plan should be revised if:
 
-1. A user reports they wanted ndn-rs DVR to interop with ndnd `dv/`
-   and were surprised it doesn't.
-2. NLSR (G.04) shows operational issues in production that DV would
-   handle better.
-3. ndnd `dv/` changes its wire format — affects which option remains
-   the right call.
-4. A non-ndnd third party publishes an NDN DV spec, which would shift
-   the "what does DV mean in NDN?" question to that spec instead of
-   ndnd.
-
-The G.05 witness (`testbed/tests/audit/g05_dvr_wire_drift.sh`) flips
-to FAIL if any partial alignment lands without updating the audit
-text — that's the regression catch that keeps this note honest.
+- ndn-dv `SPEC.md` changes (watch the upstream commit
+  history).
+- A subsequent paper supersedes the CoNEXT '24 poster with
+  a different design — the poster is preliminary.
+- ndnd's `dv/` implementation diverges from `SPEC.md` —
+  decide whether to follow code or spec.
