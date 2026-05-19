@@ -1340,7 +1340,7 @@ Overview view (Effort-B-next) carries the circuit-board metaphor.
 `dash::txt!(…)` macro from day one** so a later extraction pass is
 mechanical.
 
-### 11.9 Open — operator-vs-user identity
+### 11.9 Pinned — operator-vs-user identity
 
 The dashboard's user is an **operator** — someone managing a
 forwarder. An identity model that's user-content-shaped (one identity
@@ -1349,15 +1349,27 @@ per principal across all roles) and an operator-role model
 the operator's primary identity) push the §5.2 enrollment wizard in
 different directions.
 
-Today the design treats operator and user as the same identity. May
-not survive contact with deployments where an org operator manages a
-household forwarder on behalf of a separate user-principal. Worth
-thinking through before §5.2 commits to a model.
+Pinned at §5.2 step 1: support both — the wizard asks "is this a
+personal identity or a separate operator role?" via the
+`IdentityRole::{Operator, Primary}` radio. The dashboard records the
+selection and groups operator-roles under their primary identity in
+the §4.1 tree. The underlying cert-chain shape (distinct DID, distinct
+cert under the same key, or `controller`-relationship in the DID
+Document) stays unchanged in v1 — the operator-vs-user distinction is
+UX-layer metadata that the wizard surfaces; the wire path is the
+existing `security/ca-enroll` verb. v2 may deepen the chain shape
+(e.g., a `controller`-relationship modelled directly in the DID
+Document) without breaking the v1 UX contract.
 
-Provisional answer: support both — the §5.2 wizard's first step asks
-"is this a personal identity or a separate operator role?", and the
-identity tree groups operator-roles under their primary identity if
-any. Defer the actual decision to a follow-up pass.
+Rationale for landing both branches: solo-operator deployments treat
+the two as identical (default Operator), but household and
+multi-operator deployments need the distinction surfaced before the
+identity exists. Asking the question at enrollment time costs nothing
+and the recorded answer informs the identity-tree grouping
+immediately.
+
+Status: PINNED 2026-05-19 with the §5.2 wizard's first step (commit
+landing this section).
 
 ### 11.10 Open — mgmt-access posture as a signed declarative block
 

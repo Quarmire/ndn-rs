@@ -27,8 +27,11 @@ shapes the §4.7 DID lens and the §4.5 mgmt-access posture.
   controller-relationship.
 - Update §5.2 wizard step 1 with the pinned answer + rationale.
 
-**Status.** OPEN. Not blocking v1 if the wizard's first step ships
-the provisional "ask the user" branch.
+**Status.** RESOLVED 2026-05-19. The §5.2 wizard landed the "ask the
+user" branch (`IdentityRole::{Operator, Primary}` radio) and the
+design doc §11.9 is back-edited from Open → Pinned. The underlying
+cert-chain shape stays unchanged in v1; v2 may deepen it without
+breaking the v1 UX contract.
 
 ---
 
