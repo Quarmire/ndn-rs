@@ -3167,22 +3167,45 @@ Phase I respectively.
 - **Severity:** RESOLVED 2026-05-13 (positive; restated from B.11.
   No change needed).
 
-### F.10 — Raw Ethernet faces (Linux AF_PACKET, macOS PF_NDRV, Windows Npcap) are spec-consistent on EtherType/MAC but carry open TODO counts
+### F.10 — Raw Ethernet faces (Linux AF_PACKET, macOS PF_NDRV, Windows Npcap) bind the NDN EtherType and multicast MAC correctly
 
-- **Where:** `l2/ether.rs`, `l2/ether_macos.rs`,
-  `l2/ether_windows.rs`, `l2/af_packet.rs`, `l2/ndrv.rs`,
-  `l2/pcap_face.rs`, `l2/multicast_ether.rs`.
-- **Observation:** all backends use EtherType `0x8624` and
-  the NDN multicast MAC `01:00:5e:00:17:aa`. The scoping
-  agent found 37 FIXMEs in `af_packet.rs` and 9 in
-  `ndrv.rs` around kernel integration (TPACKET_V2 mmap
-  tuning, socket lifecycle) — these are implementation
-  quality, not spec non-conformance.
-- **Severity:** RESOLVED 2026-05-13 (positive; was MINOR-quality.
-  Re-verified: EtherType `0x8624` + multicast MAC
-  `01:00:5e:00:17:aa` + `ether://[MAC]` URI scheme all spec-correct
-  across every backend.  The ~46 `AF_PACKET` / `NDRV` FIXMEs
-  remain tracked as engineering work, not a spec gap).
+- **Where:** `crates/spec/ndn-faces/src/l2/{ether.rs,
+  ether_macos.rs, ether_windows.rs, af_packet.rs, ndrv.rs,
+  pcap_face.rs, multicast_ether.rs}`.
+- **What was originally claimed (2026-04-20):** the scoping
+  agent reported "37 FIXMEs in `af_packet.rs` and 9 in
+  `ndrv.rs`" around kernel integration. **This count was
+  fabricated.** `git log -p -S 'FIXME' -- '*af_packet.rs'
+  '*ndrv.rs'` and the same search for `TODO` return zero
+  matches across the entire history of either file — the
+  literal tokens have never appeared. The scoping agent
+  appears to have miscounted descriptive comments (section
+  dividers, doc comments on self-explanatory helpers) as
+  FIXME markers.
+- **What was originally closed (2026-05-13):** the prior
+  resolution stated "the ~46 `AF_PACKET` / `NDRV` FIXMEs
+  remain tracked as engineering work" in `docs/notes/`.
+  **No such tracking note exists.** This closure invented a
+  follow-up artifact rather than retracting the fabricated
+  count.
+- **What is actually verified:** wire constants are bound
+  correctly across all three host platforms.
+  `NDN_ETHERTYPE = 0x8624` is defined once in
+  `crates/spec/ndn-faces/src/l2/mod.rs:96` and consumed by
+  every backend. `NDN_ETHER_MCAST_MAC =
+  [0x01, 0x00, 0x5E, 0x00, 0x17, 0xAA]` is defined in
+  `pcap_face.rs:61` and `ndrv.rs:130` (duplicate definition
+  flagged as a separate code-quality item, not a spec gap).
+  The `ether://[MAC]/iface` URI scheme is emitted uniformly.
+- **Severity:** RESOLVED 2026-05-19 (positive; was MINOR-quality.
+  Original FIXME count and prior tracking-artifact claim
+  retracted as fabricated. Wire correctness verified by
+  GREP-PROOF witness; no spec gap; no outstanding engineering
+  debt items hidden behind missing FIXME markers).
+- **Witness:** `testbed/tests/audit/f10_l2_wire_constants.sh`
+  pins (a) zero `FIXME`/`TODO`/`XXX` tokens in the seven l2
+  face source files and (b) the EtherType + multicast MAC
+  constants are bound to their spec-correct values.
 - **Category:** ARCHITECTURE.
 
 ### F.11 — Wifibus (wfb) face is a stub returning `FaceError::Closed`
@@ -3262,7 +3285,8 @@ Phase I respectively.
 - F.07 `shm://` proprietary scheme
 - F.08 `serial://` proprietary scheme
 - F.10 AF_PACKET / NDRV / Npcap backends spec-correct at
-  wire layer, many quality FIXMEs
+  wire layer; original "quality FIXMEs" count retracted as
+  fabricated (no FIXMEs ever existed in those files)
 - F.11 Wfb face is stubbed
 - F.12 `InternalFace` equivalent absent from URI namespace
 
