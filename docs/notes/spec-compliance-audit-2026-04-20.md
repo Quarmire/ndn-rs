@@ -3556,23 +3556,78 @@ entries that exhibit spec-visible behaviour.
 - **Reverify:** `testbed/tests/audit/g04_nlsr_interop.sh` exits 0.
   `cargo test -p ndn-routing -p ndn-sync`.
 
-### G.05 — `DvrProtocol` is an ndn-rs-invented distance-vector routing protocol
+### G.05 — `DvrProtocol` diverged from its intended ndnd-DV derivation; current implementation is a prefix-vector protocol that does not interop with ndnd
 
-- **Where:** `crates/spec/ndn-routing/src/protocols/dvr.rs`
-  (five FIXMEs per Phase 1 scoping; not re-read in detail).
-- **Observation:** ndn-rs publishes distance-vector routing
-  over NDN. The protocol is an original design with no
-  published specification, no reference implementation
-  outside ndn-rs, and no cross-implementation peer.
-- **Impact:** DVR-peered topologies are entirely contained
-  within ndn-rs. Documentation should present DVR as a
-  proprietary experimental protocol rather than as an NDN
-  routing-community contribution.
-- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; `DvrProtocol`
-  is scoped as a proprietary experimental ndn-rs routing
-  protocol with no cross-implementation peer.  Deployments
-  outside ndn-rs should use NLSR (G.04) for inter-implementation
-  routing; DVR remains available for ndn-rs-only topologies).
+- **Where:** `crates/spec/ndn-routing/src/protocols/dvr.rs`.
+- **What was originally claimed (2026-04-20):** "five FIXMEs
+  per Phase 1 scoping; not re-read in detail." **This count
+  was fabricated.** `git log -p -S 'FIXME' -- '*dvr.rs'` and
+  the same search for `TODO` return zero matches across the
+  entire history of the file. Third confirmed fabrication of
+  this kind in the 2026-04-20 scoping pass (see F.10, F.07).
+- **What was originally closed (2026-05-13):** "scoped as a
+  proprietary experimental ndn-rs routing protocol with no
+  cross-implementation peer." **This framing is misleading
+  on two counts:**
+    1. ndnd's `dv/` package (`~/Documents/Dev/ndnd/dv/`) is a
+       working reference implementation of distance-vector
+       routing in the NDN ecosystem. Calling ndn-rs's DVR
+       "no peer" is true only by the technicality that wire
+       formats diverged — which hides the divergence rather
+       than acknowledging it.
+    2. The original design intent was for ndn-rs's
+       `DvrProtocol` to be derived from ndnd's `dv/`. The
+       implementation drifted from that intent without the
+       drift being documented.
+- **Actual divergence from ndnd's DV** (verified against
+  `~/Documents/Dev/ndnd/dv/`):
+    - **Architecture:** ndnd uses SVS-driven advertisement
+      sync — each router has a sequence number, sync notifies
+      peers, and advertisements are fetched as signed Data
+      packets (`dv/dv/advert_sync.go`, `dv/dv/router.go` —
+      `pfxSvs *ndn_sync.SvsALO`). ndn-rs broadcasts AppParams
+      Interest packets to `/ndn/local/dvr/adv` on a 30 s
+      timer (`dvr.rs:122`). These are not compatible.
+    - **Wire format (TLV codes):**
+      |               | ndn-rs            | ndnd                             |
+      |---------------|-------------------|----------------------------------|
+      | Adv root      | `T_DVR_UPDATE 0xD0` | `Advertisement 0xC9`           |
+      | Entries list  | (inline)          | `Entries 0xCA` (seq of AdvEntry) |
+      | Sender ident. | `T_NODE_NAME 0xD1`  | `Destination 0xCC` (Name)      |
+      | Next-hop      | (absent)            | `NextHop 0xCE` (Destination)   |
+      | Cost          | `T_DVR_COST 0xD4` (u32) | `Cost 0xD0` (NonNegInt)      |
+      | Other-cost    | (absent)            | `OtherCost 0xD2` (NonNegInt)   |
+      | Prefix ops    | (absent)            | `PrefixOpList 0x12D` (separate pkt) |
+      Reference: `~/Documents/Dev/ndnd/dv/tlv/definitions.go`
+      vs `crates/spec/ndn-routing/src/protocols/dvr.rs:108-118`.
+      Note that ndn-rs's `0xD0` collides with ndnd's `Cost
+      0xD0` at the byte level but means a different thing,
+      so a wire frame from one cannot be parsed by the other.
+    - **Semantics:** ndn-rs is **prefix-vector** —
+      `(prefix, cost)` tuples with hop-count addition. ndnd
+      is **destination-vector** — each AdvEntry carries
+      `Destination` (router name), `NextHop` (router name),
+      `Cost`, and `OtherCost` (cost without NextHop, for
+      shortest-path-tree computation). The richer ndnd model
+      supports poison-reverse and SPT, neither of which
+      ndn-rs implements.
+- **Severity:** DOCUMENTED 2026-05-19 (was MINOR; closure
+  re-stated honestly. ndn-rs's `dvr.rs` is not derived from
+  ndnd's `dv/` despite the original intent and is not
+  interop-compatible with it. The current implementation is
+  functional for ndn-rs-only topologies. The name
+  "DvrProtocol" is misleading — it is a prefix-vector
+  protocol, not a distance-vector protocol in the sense
+  ndnd's `dv/` uses).
+- **v0.2 alignment track:** see
+  `docs/notes/dvr-ndnd-alignment-NEXT.md` for the option
+  matrix — wire-format alignment, dual-stack registration,
+  or explicit rename to `PrefixVectorProtocol`. Out of
+  scope for the audit honesty pass.
+- **Witness:** `testbed/tests/audit/g05_dvr_wire_drift.sh`
+  pins the current TLV codes (regression catch) and asserts
+  that ndnd's distinct codes are not present — making the
+  drift mechanically visible.
 - **Category:** ARCHITECTURE / DOCS.
 
 ### G.06 — Neighbor discovery uses a SWIM-style gossip protocol, not NDN AutoConfig
@@ -3709,7 +3764,9 @@ Original finding:
 
 **MINOR-tier:**
 
-- G.05 DVR is proprietary
+- G.05 DVR diverged from its intended ndnd-DV derivation;
+  current impl is a prefix-vector protocol, not interop with
+  ndnd's `dv/`
 - G.07 Service discovery is proprietary
 - G.08 ChronoSync missing
 
@@ -4134,8 +4191,9 @@ change.
     spec-reserved range (A.17).
   - Proprietary transports `shm://`, `serial://`, `ble://`
     (F.07, F.08, F.09).
-  - DVR routing protocol (G.05), SWIM discovery (G.06),
-    bespoke service discovery (G.07).
+  - DVR routing protocol (G.05 — diverged from ndnd's `dv/`
+    wire format despite the original intent), SWIM discovery
+    (G.06), bespoke service discovery (G.07).
   - `ForwardAfter` strategy action (D.14).
   - `StrategyFilter` composition (D.15).
 - **Correct posture:** innovation is fine, but taking TLV-
@@ -4206,8 +4264,9 @@ axes:
    Sequence-vs-TxSequence (I.03), and PitToken not round-
    tripped (D.07).
 5. **Ecosystem replacement**: SWIM/Serf-style discovery
-   presented as NDN-native (I.10), proprietary DVR /
-   service-discovery protocols (G.05, G.07), PSync IBF not
+   presented as NDN-native (I.10), DVR diverged from its
+   intended ndnd-DV derivation (G.05) and proprietary
+   service-discovery protocol (G.07), PSync IBF not
    wire-compatible (G.03).
 
 **Crates touched in Phase I:** cross-cuts all of the above;
@@ -4318,7 +4377,7 @@ Verdicts (`COMPLIANT`, `PARTIAL`, `NON-COMPLIANT`,
 | `ndn-config` | PARTIAL (wire-correct) | ControlParameters/ControlResponse/Dataset TLV codes all match NFD (E.00); command name shape correct; modules/verbs extended beyond NFD (E.03); dataset segmentation RESOLVED (E.04). |
 | `ndn-ipc` | PARTIAL | MgmtClient signs commands via DigestSha256 (H.01 RESOLVED 2026-05-07); signed region verifies; dataset queries unsigned (correct). |
 | `ndn-discovery` | PARTIAL | SWIM hello machinery removed; `NeighborProbeProtocol` + `AutoConfigDiscovery` wired (G.06 RESOLVED). Service discovery proprietary (G.07 open). |
-| `ndn-routing` | OUT-OF-SPEC | StaticProtocol fine; DvrProtocol ndn-rs-invented (G.05). No NLSR (G.04). |
+| `ndn-routing` | OUT-OF-SPEC | StaticProtocol fine; DvrProtocol diverged from ndnd-DV intent (G.05). NLSR (G.04) RESOLVED 2026-05-08. |
 | `ndn-sync` | NON-COMPLIANT | SVS TLV codes correct (G.01); peer identity via stringified Name risks mismatch (G.02); PSync IBF not wire-compatible with reference C++ (G.03). |
 | `ndn-did` | OUT-OF-SPEC | W3C DID method defined by ndn-rs's own `did-ndn-spec.md`; zone-root (A.01) path removed 2026-05-01 (H.08 RESOLVED). |
 | `ndn-identity` | PARTIAL | Wraps NDNCERT client; C.13 RESOLVED 2026-05-01, C.14 RESOLVED 2026-05-02 — inherited blockers cleared. |
