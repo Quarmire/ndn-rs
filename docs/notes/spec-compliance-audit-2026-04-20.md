@@ -3764,6 +3764,41 @@ Original finding:
   strategy gap).
 - **Category:** SEMANTICS.
 
+### G.10 — Routing protocols ship without management surface (NLSR mgmt parity gap)
+
+- **Where:** `crates/spec/ndn-routing/src/protocols/nlsr/` exposes
+  no mgmt verbs; `crates/spec/ndn-mgmt/src/lib.rs::handle_routing`
+  only wires the legacy `verb::DVR_STATUS` / `verb::DVR_CONFIG`
+  (which currently return NOT_FOUND — see G.05 disposition).
+- **NFD parity:** NFD's NLSR exposes `nlsrc` for management —
+  status, neighbor list, LSDB query, prefix announce/withdraw,
+  runtime config edits. ndn-rs's NLSR has zero equivalent verbs.
+  Operators cannot inspect or steer the protocol at runtime.
+- **Severity:** OPEN 2026-05-19 (was: undocumented gap). Filed
+  during the G.05 Stage 6 design-check after the X1 audit
+  confirmed no NLSR mgmt verbs exist. Not a wire-protocol gap
+  (NLSR's spec compliance is tracked under G.04, RESOLVED) — this
+  is an operational / observability gap.
+- **Disposition:** post-v0.1 work item. Needs:
+    1. A way for `ndn-mgmt` to access NlsrProtocol state — likely
+       via an `Arc<NlsrProtocol>` field on `MgmtHandles` mirroring
+       the existing `discovery_cfg` pattern.
+    2. Verb constants in `ndn-config::nfd_command::verb` (e.g.
+       `NLSR_STATUS`, `NLSR_NEIGHBORS`, `NLSR_LSDB`).
+    3. Handler functions in `ndn-mgmt::handle_routing` that dump
+       per-protocol state.
+    4. IPC client methods in `ndn-ipc::mgmt_client` so the dashboard
+       and CLI tools can query NLSR.
+    5. The same shape for the future ndn-dv (G.05) — DV mgmt verbs
+       land alongside Stage 6 of the ndn-dv implementation since the
+       verb constants `DVR_STATUS` / `DVR_CONFIG` already exist and
+       just need wiring.
+- **Why not v0.1:** NLSR's purpose in ndn-rs is testbed interop
+  (G.04 closure). Operational mgmt is nice-to-have but not a wire
+  compatibility issue. Documented honestly so the gap isn't
+  invisible.
+- **Category:** ARCHITECTURE / MGMT.
+
 ### Phase G summary
 
 **BLOCKER-tier:**
@@ -3789,6 +3824,8 @@ Original finding:
 
 - G.07 Service discovery is proprietary
 - G.08 ChronoSync missing
+- G.10 Routing protocols (NLSR, future ndn-dv) ship without
+  management surface — NFD parity gap, post-v0.1 work item
 
 **Positive:**
 
