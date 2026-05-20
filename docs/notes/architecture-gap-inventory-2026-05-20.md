@@ -382,20 +382,29 @@ Conventions:
 - **Severity:** MINOR.
 - **Cross-ref:** audit D.15 (DOCUMENTED).
 
-## ARCH-15 — Management notifications are missing entirely
+## ARCH-15 — Management notifications missing — **RESOLVED 2026-05-20 (Tier-4 / S17)**
 
-- **Where:** no `/localhost/nfd/<module>/notifications/<seq>` producer
-  in `crates/spec/ndn-mgmt/src/lib.rs`. The mgmt surface is pull-only.
-- **Why it is drift:** NFD publishes notification streams for face
-  create/destroy, RIB update, strategy change. Tools like
-  `nfd-status-http-server` and ndn-cxx's autoconfig server subscribe
-  to them; without notifications, observers either poll status
-  datasets (E.04) or run blind.
-- **Proposed fix shape:** add a `NotificationStream<T>` primitive
-  under `ndn-mgmt`; each module that mutates state pushes to its
-  stream, which is exposed as a long-lived persistent-Interest
-  producer.
-- **Severity:** MAJOR.
+- **Where (was):** no `/localhost/nfd/<module>/notifications/<seq>`
+  producer; the mgmt surface was pull-only.
+- **Resolution (2026-05-20, Tier-4 / S17):**
+  `crates/spec/ndn-mgmt/src/notification.rs` ships
+  `NotificationStream<T>` + the `NotificationEvent` trait. Three
+  streams are mounted by [`mount_management`] (`FaceEvent` /
+  `RouteEvent` / `StrategyEvent`) at `/localhost/nfd/{faces, rib,
+  strategy-choice}/notifications`. Each per-module `MgmtModule::dispatch`
+  publishes on successful state changes (faces create/destroy, rib
+  register/unregister, strategy-choice set/unset). Subscribers issue
+  a persistent Interest at `<prefix>/seg=<N>`; the producer serves the
+  cached Data immediately when seq `N` is already in the ring, or
+  holds the Interest on a `tokio::sync::Notify` until the next
+  publish raises seq to `N`. Wire shape is `Data` with name
+  `<prefix>/seg=<seq>`, content = `NotificationEvent::encode()`
+  (per-event minimum-viable TLV; NFD-canonical
+  `FaceEventNotification` shape is queued as Phase-2b).
+- **Witness:**
+  `testbed/tests/audit/arch15_notifications.sh` (GREP-PROOF +
+  RUST-INTEG against the two new tests in
+  `crates/spec/ndn-mgmt/tests/notifications.rs`). PASS 2026-05-20.
 - **Cross-ref:** audit E.05 (MAJOR).
 
 ## ARCH-16 — Embedded engine vs. external forwarder is plumbed twice in ndn-app
