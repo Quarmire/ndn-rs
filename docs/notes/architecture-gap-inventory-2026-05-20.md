@@ -348,7 +348,7 @@ Conventions:
 - **Witness:** `testbed/tests/audit/arch12_mgmt_modules_split.sh`
   (GREP-PROOF + RUST-UNIT) — PASS 2026-05-20.
 
-## ARCH-13 — `binaries/spec/ndn-fwd/src/main.rs` wiring monolith — **PARTIAL 2026-05-20 (Tier-4 / S18)**
+## ARCH-13 — `binaries/spec/ndn-fwd/src/main.rs` wiring monolith — **RESOLVED 2026-05-20 (Tier-4 / S18 + Phase-2b)**
 
 - **Where:** previously `main()` ran from line 304 to 1826 with inline
   NLSR / DV / demo-CA / discovery / mgmt blocks intermixed with face
@@ -368,12 +368,14 @@ Conventions:
   entry. `binaries/spec/ndn-fwd/src/installs/{nlsr.rs, dv.rs}` host
   the per-protocol install adapters; `main.rs` collapses the NLSR + DV
   setup to a pair of `prepare → install` calls and a single
-  `post_build.apply(&engine, &cancel)` after `build()`. `main.rs`
-  shrunk from 2602 to 2050 lines; the architectural goal (no inline
-  per-protocol blocks, no protocol-specific FIB-writes from main) is
-  met. Further extraction (face listeners, tracing init) is queued as
-  follow-up work — the prompt's aspirational `< 800 lines` cap is not
-  yet reached.
+  `post_build.apply(&engine, &cancel)` after `build()`. Phase-2b
+  (2026-05-20) finished the trim by extracting face listeners +
+  WT/WebRTC mounts + auto-multicast + hotplug watcher to
+  `face_setup.rs`, tracing setup to `tracing_init.rs`, transport
+  listeners to `transport_listeners.rs`, security identity loading
+  to `security_init.rs`, and small utilities to `host_helpers.rs`.
+  `main.rs` is now **727 lines** (under the 800-line cap the
+  witness gates on, down from 2602 originally).
 - **Witness:** `testbed/tests/audit/arch13_protocol_install.sh`
   (GREP-PROOF + RUST-UNIT). PASS 2026-05-20.
 
