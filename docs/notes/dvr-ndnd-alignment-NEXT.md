@@ -1,188 +1,156 @@
-# ndn-dv implementation plan (v0.2)
+# ndn-dv implementation plan
 
-Tracking note opened **2026-05-19** as part of the pre-v0.1.0 audit
-honesty pass ([[project-audit-honesty-pass]]). Captures the
-implementation plan for bringing `crates/spec/ndn-routing/src/protocols/dvr.rs`
-into compliance with the published ndn-dv specification.
-
-This is a tracking note, not a design. **Do not implement from this
-alone — write the design doc first.** The plan here exists to make
-the scope visible during v0.1.0 disposition decisions, and to give
-the future design doc a starting outline.
+Tracking note for the spec-compliant ndn-dv implementation (G.05
+closure). Opened 2026-05-19 as part of [[project-audit-honesty-pass]];
+updated as stages land.
 
 ## Authoritative references
 
-- **Spec:** `~/Documents/Dev/ndnd/dv/SPEC.md` — also at
-  `https://github.com/named-data/ndnd/blob/main/dv/SPEC.md`.
-  Read this end-to-end before the design doc.
-- **Paper:** Patil, Theeranantachai, B. Zhang, L. Zhang,
-  *Poster: Distance Vector Routing for Named Data Networking*,
-  CoNEXT '24, ACM. DOI `10.1145/3680121.3699885`.
-  Local copy at `~/Downloads/ndn-drv.pdf`.
-- **Reference implementation:** `~/Documents/Dev/ndnd/dv/` —
-  Go implementation by the spec authors. Use as ground truth
-  for behavioural questions the spec does not cover.
+- **Spec:** `~/Documents/Dev/ndnd/dv/SPEC.md`, also at
+  <https://github.com/named-data/ndnd/blob/main/dv/SPEC.md>. Read
+  end-to-end before any non-trivial work.
+- **Paper:** Patil, Theeranantachai, B. Zhang, L. Zhang, *Poster:
+  Distance Vector Routing for Named Data Networking*, CoNEXT '24,
+  DOI `10.1145/3680121.3699885`. Local copy at `~/Downloads/ndn-drv.pdf`.
+- **Reference implementation:** `~/Documents/Dev/ndnd/dv/` (Go).
+  Use for behavioural questions the spec does not cover.
 
-## v0.1.0 disposition
+## Status (2026-05-19)
 
-The current `dvr.rs` does not implement the spec (see
-audit finding G.05 for the gap enumeration). For v0.1.0 we
-have two acceptable options; pick one before tag:
+| Stage | Subject | Status |
+|---|---|---|
+| 0 | Rename + feature-gate prior `DvrProtocol` | landed (commits 4a4bc54 + 09a6459) |
+| 0.5 | Delete prefix-vector code outright | landed (bbbbf97) |
+| 1 | TLV codec — `dv/tlv.rs` | landed (ae84968) |
+| 2a | `SvsLocal` in `ndn-sync` | landed (9b818ca) |
+| 2b | `DvSync` — Sync Interest + face/active | landed (b65f04d) |
+| 3 | `DvRib` — destination-vector RIB | landed (7f5742c) |
+| 4a | `SvsLocal::encode_full_state_vector` | landed (67822e5) |
+| 4b | `PrefixTable` | landed (5cd3b38) |
+| 4c | `compute_fib_updates` FIB-join | landed (5a54a16) |
+| X3 | Routing protocol mgmt surface (NLSR + DV) | next |
+| 6 | Engine wiring via `ndn-app` | after X3 |
+| 5 | LightVerSec signing | after 6 |
+| 7 | Docker interop witness vs ndnd `dv/` | gating witness for G.05 |
 
-1. **Feature-flag.** Move `DvrProtocol` behind an
-   `experimental-pvr` Cargo feature, off by default.
-   Rename the type to `PrefixVectorProtocol` so the name no
-   longer claims DV. Default builds ship without it.
-2. **Remove.** Delete `dvr.rs` and references from the
-   default build. Users who needed it run on a pre-v0.1.0
-   tag until the spec-aligned implementation lands.
+102 dv-related tests pass across the four landed modules (codec, sync,
+rib, prefix+fib).
 
-Either way, v0.1.0 ships **no** type called `DvrProtocol`
-that claims to implement ndn-dv. Recommendation: option 1
-(feature-flag + rename) — preserves the prefix-vector code
-for ndn-rs-only experimentation without claiming DV.
+## Engine integration choice (Stage 6 design, captured 2026-05-19)
 
-## v0.2 implementation plan
+ndn-dv uses ndn-rs's `ndn-app` Consumer/Producer API rather than
+NLSR's private-face loop. Decision details and the X1 audit findings
+that supported it are in [[routing-engine-integration-2026-05-19]].
 
-Spec-aligned `DvrProtocol` lands in v0.2. The work breaks
-down into five tracks; they can be staged.
+Summary:
 
-### Track 1 — Wire format
+| Operation | Mechanism |
+|---|---|
+| Send active Sync Interest | `Consumer::fetch` on `/localhop/<network>/32=DV/32=ADS/32=ACT`; `MulticastStrategy` at that prefix fans across configured neighbour faces |
+| Receive Sync Interest | `Producer::serve` registered on the active/passive Sync prefixes |
+| Passive Sync routing | Dynamic FIB entry per neighbour, set at receipt of their Sync Interest |
+| Fetch Advertisement Data | `Consumer::fetch` to `/localhop/<peer>/32=DV/32=ADV/t=<boot>/v=<seq>`; per-router FIB entry from Stage 4c routes it to the correct neighbour face |
+| Serve Advertisement Data | `Producer::serve` on `/localhop/<self>/32=DV/32=ADV/...` |
+| Prefix Sync (full vector) | Same Consumer/Producer pattern with `SvsLocal::encode_full_state_vector` (Stage 4a) |
 
-Implement the TLV codec for ndn-dv's `Advertisement`,
-`AdvEntry`, `Destination`, `NextHop`, `Cost`, `OtherCost`,
-`PrefixOpList`, `PrefixOpReset`, `PrefixOpAdd`,
-`PrefixOpRemove`, and the auxiliary `Status` / `Neighbor` /
-`Interface` types (SPEC.md §3, decimal codes 201/202/204/206/208/210/301/302/304/306/...).
+`MulticastStrategy` is installed at the active-sync prefix at engine
+build time (the strategy table is fully runtime-mutable, but the
+multicast strategy itself is the right default and shouldn't change).
 
-Lives under `crates/spec/ndn-routing/src/protocols/dv/tlv.rs`.
-Mirror the structure of `~/Documents/Dev/ndnd/dv/tlv/definitions.go`.
+## Stage 6 sub-stages
 
-Witness: a unit test that encodes a fixture Advertisement,
-hashes the bytes, and compares against a fixture produced by
-ndnd's `dv/tlv/zz_generated.go` over the same logical
-structure.
+| Sub-stage | Subject |
+|---|---|
+| 6a | `DvProtocol` skeleton + `RoutingProtocol` impl, using `ndn-app`'s `InProcFace` for the producer/consumer endpoints |
+| 6b | Adv-sync-tx + Adv-sync-rx via Consumer/Producer + active-prefix MulticastStrategy |
+| 6c | Adv-fetch (Consumer) + Adv-producer (Producer) — the Advertisement Data round-trip |
+| 6d | Prefix Sync send/recv via canonical SVS (full state vector) |
+| 6e | FIB-updater task (calls `compute_fib_updates` from Stage 4c on RIB/prefix-table change) |
+| 6f | Dead-neighbour ticker + face-binding TTL |
+| 6g | Rust-level integration test: two `DvProtocol` instances on linked `InProcFace`s converge on RIB + FIB |
 
-### Track 2 — Advertisement Sync (SVS-ALO)
+Stage 5 (LightVerSec signing of the inner Data) lands after Stage 6 —
+Stage 6 ships unsigned-DigestSha256 placeholder; Stage 7 Docker
+interop requires Stage 5.
 
-ndn-dv uses a per-router SVS-ALO group as its
-Advertisement Sync transport. ndn-rs already has SVS in
-`crates/spec/ndn-sync/`. The work is:
+## v0.1.0 disposition: already resolved
 
-1. Build a thin adapter around the existing SVS impl that
-   matches ndn-dv's "local variant of SVS v3" semantics
-   (SPEC.md §4 *Advertisement Broadcast*): state vector
-   contains only the router's own sequence; HopLimit=2;
-   `/localhop` scope.
-2. Active vs passive Sync Interest distinction. Active goes
-   to explicitly-registered neighbors via FIB entry on
-   `/localhop/<network>/32=DV/32=ADS/32=ACT`; passive goes
-   on the incoming face of a neighbor's Sync Interest via
-   FIB entry on `/localhop/<network>/32=DV/32=ADS/32=PSV`.
-3. The fetch leg: when a neighbor's sequence advances,
-   fetch their Advertisement Data from
-   `/localhop/<router>/32=DV/32=ADV/t=<boot>/v=<seq>`.
+The previous version of this note proposed feature-flagging or
+removing the prefix-vector code. Stage 0.5 (commit bbbbf97) chose
+deletion. v0.1.0 ships **no** `DvrProtocol` until Stage 6 lands the
+spec-compliant implementation. Until then ndn-rs has no DV
+implementation; NLSR and StaticProtocol cover the gap.
 
-Cross-check against `~/Documents/Dev/ndnd/dv/dv/advert_sync.go`
-for behavioural detail.
+## Open follow-ups (filed, not blocking)
 
-### Track 3 — RIB / update processing
+- **Per-face Interest control in `ndn-app`.** NLSR's hello protocol
+  needs it; ndn-dv doesn't. Tracked in [[routing-engine-integration-2026-05-19]].
+- **Plugin strategy registration.** `create_strategy_by_name` is
+  hardcoded today; needs a registry for WASM/operator strategies.
+  Tracked in [[routing-as-wasm-NEXT]].
+- **NLSR migration to `ndn-app`.** Independent of ndn-dv; can move
+  after per-face control lands.
 
-Implement the destination-vector update algorithm from
-SPEC.md §4 *Update Processing*:
+## Spec details to nail at implementation time
+
+### Update Processing pseudocode (SPEC §4)
 
 ```
-for n in neighbors:
-  for entry in n.advertisement:
-    cost = entry.cost + 1
-    if entry.nexthop is self:
-      cost = (entry.other + 1) if entry.other < INFINITY else INFINITY
-    if cost >= INFINITY: continue
-    rib[entry.destination][n.interface] = cost
+for each AdvEntry in peer's advertisement:
+    cost = entry.cost + LOCAL_COST          # LOCAL_COST = 1
+    if entry.next_hop == self:              # poison reverse
+        cost = (entry.other_cost + LOCAL_COST)
+               if entry.other_cost < INFINITY else INFINITY
+    if cost >= INFINITY: skip               # INFINITY = 16
+    rib[entry.destination][peer] = cost
 ```
 
-`INFINITY = 16`. This replaces the current prefix-vector
-`cost+1` logic. RIB key changes from `Name` (prefix) to
-`(destination_router_name, interface)`.
+Landed in `dv/rib.rs::DvRib::apply_advertisement` (Stage 3).
 
-Tie-breaking: lexicographically lowest next-hop name when
-multiple next hops share a cost (SPEC.md §4 Notes).
+### Sync Interest construction
 
-Cross-check: `~/Documents/Dev/ndnd/dv/dv/table_algo.go`.
+- Outer Interest: name = active/passive sync prefix; HopLimit = 2;
+  AppParam = inner Data packet bytes (Stage 5 LVS-signed, Stage 6
+  DigestSha256 placeholder).
+- Inner Data: name = `/localhop/<self>/32=DV/32=ADV/32=SYNC`,
+  content = SVS v3 state vector (self-only for Adv Sync; full
+  vector for Prefix Sync).
 
-### Track 4 — Prefix Sync (separate global SVS group)
+Landed in `dv/sync.rs::DvSync::build_sync_interest` (Stage 2b).
 
-Spec separates prefix reachability from router reachability.
-A second SVS group `/<network>/32=DV/32=PFS/32=svs` carries
-`PrefixOpList` messages (Reset / Add / Remove), processed
-in strict sequence order.
+### FIB computation
 
-Implementation:
+Two outputs per known router (other than self):
 
-1. Each router publishes a `PrefixOpReset` on startup to
-   clear stale entries at all peers.
-2. RIB-to-FIB resolution becomes: for each prefix in the
-   global prefix table, look up the destination router in
-   the local RIB, install FIB entry for the lowest-cost
-   interface to that router.
-3. Multi-exit-router prefixes: resolve by lowest cost to
-   the exit router (SPEC.md §4 *FIB Computation*).
+1. Per-router subscription prefix `<network>/32=DV/32=PFS/<router>`
+   at cost = RIB cost to reach that router. Enables PrefixOpList
+   Data fetches to be FIB-routable.
+2. Every prefix that router announced in the global prefix table,
+   at composed cost = `announce_cost + rib_cost`.
 
-Cross-check: `~/Documents/Dev/ndnd/dv/table/prefix_table.go`,
-`~/Documents/Dev/ndnd/dv/dv/prefix.go` (if it exists).
+Landed in `dv/fib.rs::compute_fib_updates` (Stage 4c). Stage 6e
+calls this on every RIB/prefix-table change.
 
-### Track 5 — Security / trust schema
+### Risks and unknowns (still open)
 
-All Advertisement and PrefixOp Data must be signed under a
-LightVerSec schema with a network trust anchor (SPEC.md §4
-*Security*). The schema config lives at
-`~/Documents/Dev/ndnd/dv/config/schema.trust` in the
-reference; port it to ndn-rs's `ndn-security` schema
-loader.
+- **SVS-ALO local-variant catch-up.** Stage 2 handles the steady-state
+  "neighbour seq advanced by 1" case via the fetch trigger; the
+  "missed many syncs" catch-up (snapshot fetch) isn't yet modelled.
+  ndnd's `Snap()` pattern is what we'd extend to.
 
-Open question for the design doc: does ndn-rs's LVS
-implementation cover the pattern set ndn-dv needs? If gaps
-are found, file them as `ndn-security` follow-ups before
-this track lands.
+- **LightVerSec schema fit.** SPEC.md §4 *Security* references
+  `dv/config/schema.trust`. Whether ndn-rs's existing LVS impl in
+  `ndn-security/src/lvs.rs` covers the schema patterns ndn-dv uses
+  needs verification before Stage 5 commits.
 
-## Witnesses
-
-When the v0.2 implementation lands:
-
-1. **Wire-format witness:** encode/decode round-trip plus
-   byte-equality against ndnd-generated fixtures.
-2. **Interop witness:** containerised ndn-rs DV router and
-   ndnd DV router exchange Advertisements over a shared
-   `/localhop` Ethernet bridge; both converge to the same
-   FIB. This is the gating witness for closing G.05.
-3. **Update existing G.05 drift witness**
-   (`testbed/tests/audit/g05_dvr_wire_drift.sh`): currently
-   asserts the spec's codes are NOT present in our code.
-   When alignment lands, flip the assertions — spec codes
-   MUST be present.
-
-## Risks and unknowns
-
-- **Trust-schema cost.** Track 5 may surface gaps in
-  `ndn-security`'s LightVerSec implementation. Investigate
-  before committing to a date.
-- **SVS-ALO local-variant semantics.** SPEC.md describes
-  ndn-dv's SVS use as "a local variant of SVS v3" — the
-  divergence from canonical SVS (state vector contains only
-  self) is unusual and may need a dedicated code path in
-  `ndn-sync`, not a thin wrapper.
-- **`ndn-sync` PSync gap.** G.03 documents PSync IBF
-  incompatibility. ndn-dv does not depend on PSync, so this
-  is not a blocker for G.05, but verify before assuming the
-  SVS path is independent.
+- **Dead-neighbour interval.** SPEC.md doesn't fix this; ndnd's
+  config uses 60s. Will mirror.
 
 ## When to revisit
 
-The plan should be revised if:
+Revise if:
 
-- ndn-dv `SPEC.md` changes (watch the upstream commit
-  history).
-- A subsequent paper supersedes the CoNEXT '24 poster with
-  a different design — the poster is preliminary.
-- ndnd's `dv/` implementation diverges from `SPEC.md` —
-  decide whether to follow code or spec.
+- SPEC.md changes (watch upstream commits).
+- A paper supersedes the CoNEXT '24 poster.
+- ndnd's `dv/` diverges from SPEC.md in a way that forces a
+  follow-the-code vs follow-the-spec choice.
