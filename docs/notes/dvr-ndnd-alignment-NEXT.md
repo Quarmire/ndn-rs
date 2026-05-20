@@ -28,10 +28,20 @@ updated as stages land.
 | 4a | `SvsLocal::encode_full_state_vector` | landed (67822e5) |
 | 4b | `PrefixTable` | landed (5cd3b38) |
 | 4c | `compute_fib_updates` FIB-join | landed (5a54a16) |
-| X3 | Routing protocol mgmt surface (NLSR + DV) | next |
-| 6 | Engine wiring via `ndn-app` | after X3 |
-| 5 | LightVerSec signing | after 6 |
-| 7 | Docker interop witness vs ndnd `dv/` | gating witness for G.05 |
+| 6a | DvProtocol skeleton + RoutingProtocol impl | landed (25ee611) |
+| 6b | Adv Sync I/O via DiscoveryProtocol | landed (81752a7) |
+| 6c | Adv Data fetch + serve via ndn-app | landed (5226440) |
+| 6d | Pfx Sync canonical SVS + dispatch | landed (301b451) |
+| 6e | FIB-updater task | landed (1886ead) |
+| 6f | Dead-neighbour ticker | landed (dc9470b) |
+| 6g | Two-engine integration witness | landed 2026-05-19 (`crates/spec/ndn-routing/tests/dv_integration.rs`) |
+| 6h | Bootstrap FIB for Adv Data fetch on first sync | landed 2026-05-19 — `on_inbound` installs `/localhop/<peer>/DV/ADV → incoming_face` via `DiscoveryContext::add_fib_entry` on every face_change; witness no longer needs a test-side `/localhop` shim |
+| 5a | Pluggable signer via `DvTrust` (`InsecureTrust` default → `DigestSha256`, `StaticTrust`/`LvsTrust` for keyed signing) | landed 2026-05-19 |
+| 5b | Verifier on receive path — `DvTrust::validate` runs inside `DvSync::process_sync_interest`, `fetch_and_apply_adv`, and `fetch_and_apply_pfx`; `StaticTrust` accepts `DigestSha256` (configurable) and key-based sigs whose `KeyLocator` resolves in a trusted-keys map | landed 2026-05-19 — witness `forged_signed_peer_is_rejected_by_static_trust` (negative case: forged peer cannot inject state) + `ed25519_signed_routers_converge` (positive case: pre-shared keys round-trip) |
+| 5c | `LvsTrust` — wraps an `LvsModel`; `validate` runs `model.check(data_name, key_name)` then dispatches `ndn_security::verify_by_sig_type` | landed 2026-05-19 — unit witness `lvs_trust_rejects_when_schema_walk_finds_no_signing_path` |
+| 5c+ | LVS-walk-driven signer selection (ndnd `client.SuggestSigner`) — `LvsTrust::suggest_signer` currently returns the configured default; full schema walk requires a runtime keychain | deferred to v0.2 |
+| M | Mount DV in `ndn-fwd` (`[routing.dv]` config section + `DvProtocol::with_io` + InProcFace pair + dual `DiscoveryProtocol`/`RoutingProtocol` registration; `[[routing.dv.neighbor]]` block opens a UDP face per peer, seeds the NeighborTable, installs `/<network>/DV/PFS` FIB) | landed 2026-05-19 |
+| 7a + 7b | Docker interop witness vs ndnd `dv/` — full two-way convergence with `ghcr.io/named-data/ndnd:latest`. Closed three wire gaps: (1) rdr_2024 segmentation — Adv/Pfx Data published at `/.../t=/v=/seg=0` with `FinalBlockId=seg=0`; (2) NDN-LP reliability (TxSequence/Ack, type 0x0348/0x0344) defaulted **OFF** for UDP faces — ndnd's link-service rejects these as unknown critical fields; (3) bare-content Adv/Pfx encoding — content is the inner field sequence (no outer 0xC9 / 0x12D wrapper) per ndnd's `client.Produce` semantics, despite SPEC.md §3 showing the wrapper. Witness `testbed/tests/audit/g05_dv_interop.sh` PASSES in ~6 s; transcript at `testbed/tests/audit/transcripts/g05_dv_interop_after.txt`. | **landed + PASSING 2026-05-20** |
 
 102 dv-related tests pass across the four landed modules (codec, sync,
 rib, prefix+fib).
