@@ -183,26 +183,27 @@ Conventions:
   and authz).
 - **Cross-ref:** audit F.12 (DOCUMENTED).
 
-## ARCH-6 — Routing-protocol status surface ships in two parallel shapes
+## ARCH-6 — Routing-protocol status surface — **RESOLVED 2026-05-20 (Tier-4 / S11)**
 
-- **Where:**
-  - **Binary TLV:** `crates/spec/ndn-routing/src/protocols/dv/...` Status TLV
-    codec landed in 98e7d33, ndnd-compatible per `ndnd/dv/SPEC.md`.
-  - **Text via mgmt:** `crates/spec/ndn-engine/src/routing.rs:41-65`
-    surfaces `status_text() / lsdb_text() / config_text()`; mgmt verbs
-    return `ControlResponse` with the text as the body (audit G.10 close).
-- **Why it is drift:** ndnd queries `/localhost/nlsr/status` (and DV
-  equivalent) by Interest, getting back a Data carrying the binary
-  Status TLV. ndn-rs offers the same data via the NFD-style mgmt verb
-  surface (`/localhost/nfd/routing/dvr-status`) returning a
-  `ControlResponse`. Two namespaces, two formats — operators wishing to
-  swap a forwarder must run two clients.
-- **Proposed fix shape:** mgmt verb returns a `ControlResponse` whose
-  `Content` is the binary Status TLV (single format); a thin
-  pretty-printer in `ndn-ipc` / `ndn-tools` handles the human-text view.
-  Optionally, expose the ndnd-shape `/localhost/<proto>/status` Producer
-  in parallel for cross-impl tooling.
-- **Severity:** MINOR (interop convenience, not wire correctness).
+- **Where (was):** two parallel shapes — binary Status TLV under
+  `ndn-routing/protocols/dv/tlv.rs::Status`, vs text via the NFD-style
+  mgmt verb `routing/dvr-status`. ndnd's `dvc status` could not query
+  ndn-rs without a custom adapter.
+- **Resolution (2026-05-20, Tier-4 / S11):** new
+  `crates/spec/ndn-mgmt/src/status_bridge.rs::mount_routing_status`
+  helper. `DvInstaller::install` now mounts a Producer at
+  `/localhost/nlsr/status` (the prefix ndnd's `dvc` consumer
+  expresses, per
+  `~/Documents/Dev/ndnd/tools/dvc/dvc_status.go:22`); the Data
+  Content is the binary `Status` TLV encoded by
+  `ndn_routing::protocols::dv::tlv::Status::encode_content`. The
+  NFD-style text mgmt verbs (`/localhost/nfd/routing/dvr-status` etc.)
+  stay in place — operators get both formats. NLSR doesn't have a
+  binary status codec today; its status producer is queued as
+  Phase-2b.
+- **Witness:** `testbed/tests/audit/arch6_status_bridge.sh`
+  (GREP-PROOF + RUST-INTEG against
+  `crates/spec/ndn-mgmt/tests/status_bridge.rs`). PASS 2026-05-20.
 - **Cross-ref:** audit G.10 close commits 1b1edb9, b12eb51, c57a6bc.
 
 ## ARCH-7 — Service discovery is a management-verb surface, not a library API

@@ -1209,7 +1209,7 @@ for review before Tier-1.
 | S8  | ARCH-3 | Tier-1 | ✅ landed | arch3_routing_status.sh |
 | S9  | ARCH-11 | Tier-0 | ✅ landed | arch11_routing_lifecycle.sh |
 | S10 | ARCH-18 | Tier-2 | ✅ landed | arch18_discovery_context.sh |
-| S11 | ARCH-6 | Tier-4 | ⏳ pending | arch6_status_bridge.sh |
+| **S11** | **ARCH-6** | **Tier-4** | **✅ landed 2026-05-20 (DV only; NLSR queued Phase-2b)** | **arch6_status_bridge.sh** |
 | S12 | ARCH-8 (signing) | Tier-3 | ✅ landed | a09 / sign_packet tests |
 | S13 | ARCH-8 (validation) | Tier-3 | ✅ landed | ChainedPolicy tests |
 | S14 | ARCH-20 | Tier-3 | ✅ landed | arch20_trust_handle_uniform.sh |
