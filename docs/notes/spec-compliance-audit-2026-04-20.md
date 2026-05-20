@@ -3861,37 +3861,43 @@ Original finding:
 
 ### G.10 — Routing protocols ship without management surface (NLSR mgmt parity gap)
 
-- **Where:** `crates/spec/ndn-routing/src/protocols/nlsr/` exposes
-  no mgmt verbs; `crates/spec/ndn-mgmt/src/lib.rs::handle_routing`
-  only wires the legacy `verb::DVR_STATUS` / `verb::DVR_CONFIG`
-  (which currently return NOT_FOUND — see G.05 disposition).
-- **NFD parity:** NFD's NLSR exposes `nlsrc` for management —
-  status, neighbor list, LSDB query, prefix announce/withdraw,
-  runtime config edits. ndn-rs's NLSR has zero equivalent verbs.
-  Operators cannot inspect or steer the protocol at runtime.
-- **Severity:** OPEN 2026-05-19 (was: undocumented gap). Filed
-  during the G.05 Stage 6 design-check after the X1 audit
-  confirmed no NLSR mgmt verbs exist. Not a wire-protocol gap
-  (NLSR's spec compliance is tracked under G.04, RESOLVED) — this
-  is an operational / observability gap.
-- **Disposition:** post-v0.1 work item. Needs:
-    1. A way for `ndn-mgmt` to access NlsrProtocol state — likely
-       via an `Arc<NlsrProtocol>` field on `MgmtHandles` mirroring
-       the existing `discovery_cfg` pattern.
-    2. Verb constants in `ndn-config::nfd_command::verb` (e.g.
-       `NLSR_STATUS`, `NLSR_NEIGHBORS`, `NLSR_LSDB`).
-    3. Handler functions in `ndn-mgmt::handle_routing` that dump
-       per-protocol state.
-    4. IPC client methods in `ndn-ipc::mgmt_client` so the dashboard
-       and CLI tools can query NLSR.
-    5. The same shape for the future ndn-dv (G.05) — DV mgmt verbs
-       land alongside Stage 6 of the ndn-dv implementation since the
-       verb constants `DVR_STATUS` / `DVR_CONFIG` already exist and
-       just need wiring.
-- **Why not v0.1:** NLSR's purpose in ndn-rs is testbed interop
-  (G.04 closure). Operational mgmt is nice-to-have but not a wire
-  compatibility issue. Documented honestly so the gap isn't
-  invisible.
+- **Severity:** RESOLVED 2026-05-20 (was OPEN). Minimal
+  text-based mgmt surface landed:
+    - `RoutingProtocol::status_text(&self) -> String` default
+      trait method (`crates/spec/ndn-engine/src/routing.rs`).
+      Default impl returns empty.
+    - `RoutingManager::protocol(origin) -> Option<Arc<dyn RoutingProtocol>>`
+      so handlers can reach the running protocol instance via the
+      origin code.
+    - `verb::NLSR_STATUS = b"nlsr-status"` added; existing
+      `verb::DVR_STATUS = b"dvr-status"` rewired from a stub
+      NOT_FOUND to a real status dispatch.
+    - `handle_routing` in `crates/spec/ndn-mgmt/src/lib.rs`
+      dispatches both verbs through `routing_status_text(engine,
+      origin, not_running_msg)`, calling `status_text()` on the
+      running protocol or returning NOT_FOUND when the origin
+      isn't running.
+    - `DvProtocol::status_text` reports `ndn-dv status` with
+      network / router / boot / adv_seq / pfx_seq / nRibEntries /
+      nNeighbors / nPrefixEntries (mirrors ndnd's `dv status`
+      shape from `~/Documents/Dev/ndnd/tools/dvc/dvc_status.go`).
+    - `NlsrProtocol::status_text` reports `nlsr status` with
+      network / router / nNeighbors / nLsdbEntries / nRoutingEntries.
+    - Unit witness in `dv/protocol.rs::status_text_lists_ndnd_style_keys`
+      pins the key set so the field names don't drift silently.
+- **Original context:** ndn-rs's NLSR exposed no mgmt verbs;
+  operators couldn't inspect protocol state at runtime. The fix
+  delivers an operationally-useful text status without modelling
+  the full ndnd `tlv.Status` TLV codec (which is a v0.2 nice-to-
+  have if anyone needs binary status interop).
+- **Deferred to v0.2:**
+    - `NLSR_NEIGHBORS` / `NLSR_LSDB` enumeration verbs (text-list
+      payloads).
+    - DV `DVR_CONFIG` runtime config edits (currently returns
+      NOT_FOUND with a clear message).
+    - IPC client methods in `ndn-ipc::mgmt_client` (a basic
+      command-Interest tool can already query the status verbs
+      via `/localhost/nfd/routing/{nlsr,dvr}-status`).
 - **Category:** ARCHITECTURE / MGMT.
 
 ### Phase G summary
