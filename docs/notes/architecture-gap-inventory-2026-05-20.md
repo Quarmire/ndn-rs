@@ -314,27 +314,27 @@ Conventions:
   await task → drop Arc → flush RIB.
 - **Severity:** MINOR.
 
-## ARCH-12 — `ndn-mgmt/src/lib.rs` is a 5632-line monolith
+## ARCH-12 — `ndn-mgmt/src/lib.rs` is a 5632-line monolith — **RESOLVED 2026-05-20 (Tier-4 / S16)**
 
-- **Where:** `crates/spec/ndn-mgmt/src/lib.rs` (only file in the
-  crate). Twenty `handle_<module>` functions
-  (`handle_rib`, `handle_routing`, `handle_discovery`, `handle_faces`,
-  `handle_fib`, `handle_strategy`, `handle_coding`, `handle_rate_limit`,
-  `handle_cs`, `handle_status`, `handle_neighbors`, `handle_service`,
-  `handle_measurements`, `handle_security`, `handle_config`,
-  `handle_log`, ...) live in one file.
-- **Why it is drift:** NFD splits each module into its own file under
-  `daemon/mgmt/` (`fib-manager.cpp`, `face-manager.cpp`,
-  `strategy-choice-manager.cpp`, etc.). One module = one extension
-  point; ndn-rs collapses them all into one crate with the only
-  module boundary being function names.
-- **Proposed fix shape:** split into `crates/spec/ndn-mgmt/src/{mod.rs,
-  rib.rs, routing.rs, faces.rs, fib.rs, strategy.rs, cs.rs, status.rs,
-  service.rs, security.rs, config.rs, log.rs, ...}`. A
-  `MgmtModule` trait (name + verb list + handler) makes adding
-  modules a registry write instead of a giant match.
-- **Severity:** MAJOR (touching mgmt is increasingly unsafe; PR diffs
-  collide).
+- **Where:** previously `crates/spec/ndn-mgmt/src/lib.rs` (only file in
+  the crate). Twenty `handle_<module>` functions in one file.
+- **Why it was drift:** NFD splits each module into its own file under
+  `daemon/mgmt/` (`fib-manager.cpp`, `face-manager.cpp`, etc.). One
+  module = one extension point; ndn-rs collapsed them all into one
+  crate with the only boundary being function names.
+- **Resolution (2026-05-20, Tier-4 / S16):** split into per-module
+  files under `crates/spec/ndn-mgmt/src/modules/{rib, faces, fib,
+  strategy, cs, status, routing, discovery, neighbors, service,
+  measurements, security, config, log, coding, rate_limit}.rs`. Each
+  is a stateless unit struct implementing the new `MgmtModule` trait
+  (in `module.rs`). `MgmtRouter` dispatches by module-name lookup;
+  `modules::register_builtins` wires the full set. Auth helpers
+  moved to `auth.rs`, wire helpers to `wire.rs`, listeners to
+  `listeners.rs`. `lib.rs` is 512 lines (witness cap: 800). All
+  54 ndn-mgmt unit tests + 11 integration tests still pass; wire
+  bytes unchanged.
+- **Witness:** `testbed/tests/audit/arch12_mgmt_modules_split.sh`
+  (GREP-PROOF + RUST-UNIT) — PASS 2026-05-20.
 
 ## ARCH-13 — `binaries/spec/ndn-fwd/src/main.rs` is a 2512-line wiring monolith
 
