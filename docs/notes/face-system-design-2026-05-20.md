@@ -32,6 +32,17 @@ All §10 questions resolved as recommended:
 
 Tier 0 may begin. Tier-boundary review required between each tier.
 
+**Prompt revision (2026-05-20 post-Tier-0):** the source prompt added a
+"Prior art" subsection under §9 citing Kobayashi et al. and folding in
+four lessons (PIT aggregation as first-class concern, Nonce-derived
+fallback trace ID, segment-splitting heuristic, overhead-benchmark
+requirement). These do **not** reverse any Q1–Q6 answer — Q4
+(LP-frame-level TraceContext) is reaffirmed. They are folded into
+§9.5–§9.10 and **shape Tier 1's TraceContextFeature scope**: Tier 1
+now ships the codec + the Nonce fallback + the PIT in-record
+`trace_ids` field + tag-bag stamping. Span emission, OTel SDK, OTLP
+exporter, segment heuristic remain Phase-3 scope.
+
 **Reading order:** §0 (what's already on disk) → §1 (the feature trait)
 → §2-§4 (parity gaps) → §5 (semantic events) → §6 (error taxonomy)
 → §7 (wire compat) → §8 (ndn-ctl) → §9 (Phase-3 OTel hook)
@@ -697,6 +708,161 @@ encoder. Lives in `ndn-packet` because the LP layer is the right
 home; `LinkServiceFeature` consumers in `ndn-transport` call into it
 via a thin Bytes ↔ struct shim.
 
+### §9.5 Prior art — cite, do not interoperate
+
+Kobayashi, Kanai, Nakazato & Detti, *Distributed Tracing for Service
+Function Chaining in Named Data Networking* (`~/Downloads/ndn_opentel.pdf`,
+2024-12; source repo
+`github.com/kobayashiharuto/NDN-FC-WorkflowPlus-Tracing`) proposes an
+**external-agent** tracing model: separate processes alongside each
+unmodified NFD router maintain Incoming / Outgoing tables keyed by
+IP+content-name, with the Interest Nonce reused as the trace ID, logs
+aggregated to a central server and reconstructed into OpenTelemetry
+format post-hoc.
+
+Their model is **subsumed** by ours: an in-forwarder
+`LinkServiceFeature` + LP `TraceContext` TLV gives us everything they
+get and more, with lower overhead and real-time emission. We do not
+target compat with their tooling.
+
+What we deliberately do **not** inherit:
+
+- No external agent binary, no `Incoming Table` / `Outgoing Table`
+  IPC matching, no central log-server reconstruction step.
+- No assumption that "every NDN node has an IP." Our trace shape is
+  FaceId-keyed and works for WebRTC / SHM / EtherMulticast / browser
+  engines transparently.
+- No tooling compat with their GitHub repo. If they reach out, we
+  reciprocate; otherwise we ship our model.
+
+Four lessons we do fold in:
+
+### §9.6 PIT aggregation is a first-class tracing concern
+
+The Kobayashi paper handles aggregation as an afterthought; ours
+treats it as the load-bearing observability problem. Three sub-cases
+the engine must handle, all rooted at the PIT layer
+(`crates/spec/ndn-engine/src/stages/pit.rs`):
+
+1. **Aggregation on Interest.** Consumer-2's Interest meets
+   consumer-1's already-pending PIT record. The PIT record must
+   carry an **additive list of trace IDs**, not overwrite. The
+   upstream Interest carries the **first** trace ID only — keeps the
+   wire short and respects NFD's per-Interest Nonce-uniqueness
+   convention. Field on PIT in-record:
+   `trace_ids: SmallVec<[TraceId; 1]>` (heap-free common case).
+2. **Fan-out on Data.** The Data response satisfies all PIT records.
+   The dispatcher's outbound stage emits **one span per PIT
+   in-record**, each parented to that consumer's trace ID. A single
+   Data event produces N spans, one per aggregated consumer. This is
+   the trace shape no IP-based system can produce — document it as
+   "the NDN signature in your Jaeger UI."
+3. **Nack fan-out.** Nack to all PIT-record consumers; each gets a
+   `nack_received` span linked to its trace.
+
+**Tier 1 obligation:** when `TraceContextFeature::on_ingress`
+extracts a trace context, it stamps a tag on the inbound packet
+(`packet.tags.insert::<TraceContext>(ctx)`). The PIT stage reads the
+tag and appends to `trace_ids` (aggregation) or initialises it (first
+record). Phase-3 OTel then drives span emission off the list. Tier 1
+ships the **tag stamping + the SmallVec field**; Phase-3 ships the
+span emission.
+
+### §9.7 Nonce-derived fallback trace ID
+
+When an inbound LP frame **lacks** `TraceContext` (peer is NFD,
+ndnd, or has not opted in), `TraceContextFeature::on_ingress`
+synthesises a 128-bit trace ID:
+
+```
+trace_id = blake3(Nonce ‖ Name ‖ router-id)[..16]
+span_id  = random()
+flags    = 0  // sampled = false unless head sampler hits
+```
+
+Properties:
+
+- Stable per `(Nonce, Name)` — retransmits of the same logical
+  Interest stitch to the same trace.
+- Internal-only fallback, **never** appears on the wire. Outbound
+  Interests on faces that didn't carry a real trace get the
+  synthesised one inserted only at the local pipeline boundary; the
+  next-hop sees a real `TraceContext` TLV from us (it became
+  observable at our hop). Same Nonce going further upstream stays
+  the upstream peer's responsibility per NFD's Nonce-uniqueness
+  rules; aggregation on a downstream PIT entry handles the case
+  where two synthesised traces collide.
+- Not a wire-compat path with the Kobayashi tooling — we use
+  blake3, they use Nonce-as-trace-id verbatim. Documented here so
+  no one tries to extend it for that purpose later.
+
+**Tier 1 obligation:** ship the fallback decode path
+(`TraceContext::from_nonce_and_name(nonce, name, router_id)`) in
+`crates/spec/ndn-packet/src/lp/trace_context.rs` alongside the
+W3C-binary codec. Phase-3 wires it into `on_ingress`.
+
+### §9.8 Segment-splitting heuristic
+
+Segmented fetches (`ndncatchunks`, `ndnputchunks`, BigData) produce
+hundreds-to-thousands of Interest/Data pairs for one logical
+transfer. Emitting one span per pair drowns the collector. Adopt the
+Kobayashi heuristic verbatim:
+
+- **Emit a span only for the first Interest** of a segmented fetch —
+  segment component absent, or segment == 0.
+- **Emit a span only for the last Data** — segment == `FinalBlockId`.
+- Intermediate chunks **bump a counter** on the parent span
+  (`segments_in_flight`, `bytes_transferred`) but do not create new
+  spans.
+
+This makes a 10000-segment fetch produce 2 spans + counters, not
+20000 spans. Trade-off: the per-segment latency distribution is
+hidden inside the counter — operators who need it run with
+`--detail-spans` (Phase-3 flag) and accept the volume.
+
+**Tier 1 obligation:** none. The heuristic is a Phase-3 emitter
+concern; the LP-frame-level `TraceContext` TLV carries everything
+needed. Documented here so Phase-3 doesn't re-decide.
+
+### §9.9 Overhead benchmark — not deferred
+
+The Kobayashi paper's §VII calls out "future work" on overhead
+measurement. We don't get to defer that. Tier 4 adds a benchmark
+witness:
+
+- `face_otel_overhead.sh` — at sample rate 0.01, the per-Interest
+  latency p99 with `TraceContextFeature` ON is within 5% of OFF.
+
+The 5% number reflects: head-based sampling is the lever; the codec
+is small (33 bytes), tag-stamping is cache-local, and the fallback
+hash path is the dominant cost. If we miss 5%, the trade-off is
+either reduce the sample rate further or move the fallback hash to a
+dedicated worker. Either way the headroom must be measured, not
+assumed.
+
+**Tier 4 obligation:** ship the witness scaffold (a Criterion
+benchmark + a Bash wrapper that fails if p99 delta > 5%). Phase-3
+OTel populates the "feature ON" datapoint by enabling its sampler.
+
+### §9.10 The shape Tier 1 actually ships
+
+| Component                              | Tier 1 | Phase-3 |
+| ---                                    | ---    | ---     |
+| `TraceContext` LP TLV codec (W3C binary form) | ✓ | — |
+| `TraceContext::from_nonce_and_name`  fallback | ✓ | — |
+| `TraceContextFeature` (stub: extract + tag-stamp, no span emit) | ✓ | — |
+| Packet tag-bag entry `TraceContext`           | ✓ | — |
+| PIT in-record `trace_ids: SmallVec<[TraceId; 1]>` | ✓ | — |
+| OTel SDK dependency                            | — | ✓ |
+| OTLP exporter wiring                           | — | ✓ |
+| Span emission on Data fan-out                  | — | ✓ |
+| Segment-splitting heuristic in emitter         | — | ✓ |
+| Cross-router witness                            | — | ✓ |
+| `face_otel_overhead.sh` (Criterion + bash)     | Tier 4 | populated by Phase-3 |
+
+Tier 1's job is to make Phase-3 a config-flip + emitter wire-up,
+nothing more.
+
 ---
 
 ## §10 Sign-off questions (need answers before code lands)
@@ -816,7 +982,12 @@ accessor.
   `OutboundLpFrame`.
 - Re-shape `LpLinkService` to a composer.
 - Ship six inert features: Fragmentation, Reassembly, LocalFields,
-  IncomingFaceId, Nack, TraceContext (codec only).
+  IncomingFaceId, Nack, TraceContext.
+- `TraceContextFeature` per §9.10: codec + Nonce fallback + tag-bag
+  stamp on ingress.  No OTel SDK dep, no span emission.
+- PIT in-record gains `trace_ids: SmallVec<[TraceId; 1]>` (per §9.6
+  aggregation requirement) populated from the tag bag.  No reader of
+  the field in Tier 1; Phase-3 OTel consumes it.
 - Wasm: trait + LpFrame compile on wasm32 (no tokio in
   `LinkServiceFeature::on_egress` / `on_ingress` signatures).
 
@@ -825,7 +996,13 @@ Witnesses (in `testbed/tests/audit/`):
   composer holds `Vec<Arc<dyn LinkServiceFeature>>`, no
   per-feature `if let Some(reliability)` in `LpLinkService`.
 - `lp_trace_context_codec.sh` — RUST-UNIT: round-trip the
-  TraceContext LP TLV. Used by Phase-3 OTel.
+  TraceContext LP TLV; round-trip the Nonce fallback synthesis (same
+  Nonce+Name twice produces the same trace ID; different Nonce
+  produces different IDs).  Used by Phase-3 OTel.
+- `pit_trace_id_aggregation.sh` — GREP-PROOF + RUST-UNIT: PIT
+  in-record has `trace_ids: SmallVec<[TraceId; 1]>`; second
+  aggregating Interest appends rather than overwrites; first record
+  keeps its trace ID at index 0.
 
 ### Tier 2 — typed `FaceOption` + `Transport` mutability
 
@@ -875,6 +1052,10 @@ Witnesses:
   `--remote/--local`, `--watch` filters.
 - `ndn-ctl face show <id>` shortcut.
 - Optional: idempotent `faces/create` (§6).
+- Ship `face_otel_overhead.sh` scaffold per §9.9 — Criterion bench +
+  Bash wrapper that asserts p99 delta within 5%.  The "feature ON"
+  datapoint stays blank until Phase-3 wires the sampler; the
+  scaffold lands now so Phase-3 can't skip the witness.
 
 Witnesses:
 - `face_notification_semantic_events.sh` — RUST-INTEG: subscribe,
@@ -885,6 +1066,9 @@ Witnesses:
 - `nfdc_interop_face_list.sh` (deferred) — live nfdc against an
   ndn-rs forwarder, dataset decodes cleanly. Skip if nfdc isn't on
   the testbed.
+- `face_otel_overhead.sh` — Criterion bench harness; today exits 2
+  (SKIP — Phase-3 sampler not wired); Tier 4 lands the scaffold +
+  the OFF baseline measurement so Phase-3 sees the existing floor.
 
 ### Tier 5 — docs revisit + ARCHITECTURE.md + wiki
 
