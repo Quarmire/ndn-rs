@@ -3713,21 +3713,78 @@ Original finding:
   testbed blocker today).
 - **Category:** ARCHITECTURE / DOCS.
 
-### G.07 — `service_discovery` uses a browse/announce/withdraw model specific to ndn-rs
+### G.07 — `service_discovery` differs from NDNSD (Dulal & Wang 2023) in API shape, not in transport choice
 
-- **Where:** `crates/spec/ndn-discovery/src/service_discovery/`
-  plus verbs `BROWSE`, `ANNOUNCE`, `WITHDRAW` in
-  `nfd_command.rs`.
-- **Spec says:** NDN has no standard service-discovery
-  protocol at this layer; DNS-over-NDN and NDN PDS exist but
-  are unrelated.
-- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; the
-  `service_discovery` module and its BROWSE / ANNOUNCE /
-  WITHDRAW verbs are scoped as a proprietary ndn-rs
-  service-discovery surface.  No published NDN standard
-  exists at this layer; the module is for ndn-rs-internal
-  interop only).
-- **Category:** ARCHITECTURE.
+- **Where:**
+  - Wire protocol: `crates/spec/ndn-discovery/src/service_discovery/`
+    operating on SVS via `<root>/updates`, Data records under
+    `<root>/services` and `<root>/service-info`
+    (`crates/spec/ndn-discovery-core/src/scope.rs:39-65`).
+  - Management surface: NFD-style verbs
+    `verb::ANNOUNCE` / `WITHDRAW` / `BROWSE` on
+    `module::SERVICE` registered at
+    `crates/spec/ndn-mgmt/src/lib.rs:2539-2543`, with a
+    matching `mgmt_client.rs:300-330` for app→engine commands.
+- **Prior work (corrects an earlier audit claim):** the
+  previous version of this finding said "NDN has no standard
+  service-discovery protocol at this layer; DNS-over-NDN and
+  NDN PDS exist but are unrelated." That overstates the
+  vacuum. Saurab Dulal & Lan Wang, *NDNSD: Service Publishing
+  and Discovery in NDN*, arXiv:2301.05218 (12 Jan 2023, local
+  copy `~/Downloads/ndnsd.pdf`), describes a fully-distributed
+  service discovery protocol for NDN that:
+  - uses NDN Sync as the discovery transport;
+  - publishes service info under a hierarchical namespace
+    `/root/scope/type/identifier/NDNSD/{discovery,service-info}`;
+  - exposes a *library* API (`Service Publisher` /
+    `Service Finder`) rather than a forwarder-management
+    command surface;
+  - optionally gates `service-info` access via NAC-ABE
+    attribute-based encryption.
+  NDNSD is academic prior art, not an IRTF/NDN-WG standard,
+  but it is the closest existing design and the honest
+  baseline for any comparison.
+- **Where ndn-rs and NDNSD agree (architecture):** both use
+  NDN Sync (SVS) as the discovery transport, both publish a
+  separate "service info" Data namespace alongside the Sync
+  group, and both rely on signed Data rather than a central
+  registry.
+- **Where ndn-rs and NDNSD diverge (deliberate scope):**
+  - **API surface.** NDNSD ships a `Service Publisher` /
+    `Service Finder` library on top of `client.Produce` /
+    `client.Consume`. ndn-rs exposes ANNOUNCE / WITHDRAW /
+    BROWSE as **NFD-style management verbs**
+    (`module::SERVICE`) — an app talks to its local forwarder
+    over the management socket, not directly to the Sync
+    layer. This is a control-plane shape choice, not a wire
+    incompatibility.
+  - **Namespace.** NDNSD: `/root/scope/type/identifier/NDNSD/{discovery,service-info}`.
+    ndn-rs: `/root/{services,service-info,updates}` with a
+    flat per-root layout
+    (`sd_services_under` / `sd_service_info_under` /
+    `sd_updates_under`). Different shapes; neither follows a
+    spec, since NDNSD is academic and ndn-rs predates that work.
+  - **Access control.** NDNSD §III-E uses NAC-ABE for
+    sensitive service-info encryption. ndn-rs has an
+    `encryption.rs` hook (`EncryptionHook` trait) but the
+    default `NoEncryption` impl is what ships; no NAC-ABE
+    integration today. Filed as an explicit gap.
+- **Severity:** DOCUMENTED 2026-05-20 — the design choices are
+  deliberate and consistent within ndn-rs. The compliance
+  question (interop with another implementation) doesn't
+  apply because no other NDN forwarder ships service
+  discovery under either the NDNSD layout *or* the ndn-rs
+  ANNOUNCE/WITHDRAW/BROWSE management surface — this is a
+  genuinely empty interop niche, not a spec divergence.
+- **Category:** ARCHITECTURE / PRIOR-ART CROSS-REFERENCE.
+- **Follow-ups (not blocking v0.1.0):**
+  - If a v0.2 deployment wants NDNSD interop, add an adapter
+    that publishes / consumes under
+    `/root/<scope>/<type>/.../NDNSD/{discovery,service-info}`
+    in parallel with the native layout.
+  - Wire a NAC-ABE encryption hook through the existing
+    `EncryptionHook` trait if access-controlled service-info
+    becomes a real requirement.
 
 ### G.08 — ChronoSync is not implemented
 
