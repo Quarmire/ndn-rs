@@ -1,0 +1,1 @@
+PASS: face-system Tier 3 §B — CongestionMarkingFeature emits LP CongestionMark on saturated egress queue.

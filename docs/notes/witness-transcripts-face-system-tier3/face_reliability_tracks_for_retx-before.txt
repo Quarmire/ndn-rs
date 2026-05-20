@@ -1,0 +1,4 @@
+grep: crates/spec/ndn-transport/src/link_service/features/reliability.rs: No such file or directory
+FAIL: n_lp_resent_packets counter — pattern "n_lp_resent_packets" not found under crates/spec/ndn-transport/src/link_service/features/reliability.rs
+grep: crates/spec/ndn-transport/src/link_service/features/reliability.rs: No such file or directory
+FAIL: wraps existing LpReliability state machine — pattern "Mutex<LpReliability>" not found under crates/spec/ndn-transport/src/link_service/features/reliability.rs
