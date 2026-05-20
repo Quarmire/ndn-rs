@@ -996,12 +996,26 @@ Now the findings.
   face (every `net` face pays the state cost of `LpReliability`
   even if it is unused). This is an architectural drift, not a
   wire-format deviation.
-- **Severity:** DOCUMENTED 2026-05-13 (was MINOR architecture;
-  ndn-rs deliberately fuses `LinkService` and `Transport` into a
-  single `Face` trait per Phase I architectural notes — not a
-  wire-format deviation.  The reliability cost is only paid by
-  faces built with `FaceState::new_reliable` (UDP today); other
-  faces don't carry the state).
+- **Severity:** DOCUMENTED 2026-05-13, updated 2026-05-20
+  (was MINOR architecture; ndn-rs deliberately fuses
+  `LinkService` and `Transport` into a single `Face` trait per
+  Phase I architectural notes — not a wire-format deviation).
+- **2026-05-20 update (Stage 7b interop fix):** the prior
+  statement "reliability cost is only paid by faces built with
+  `FaceState::new_reliable` (UDP today); other faces don't
+  carry the state" is no longer accurate. Per the G.05 Stage
+  7b ndnd interop run, `dispatcher::spawn`
+  (`crates/spec/ndn-engine/src/dispatcher/mod.rs:84`) and the
+  two `add_face*` paths in
+  `crates/spec/ndn-engine/src/engine.rs` now use
+  `FaceState::new` (no reliability) for *all* face kinds,
+  including UDP. NDN-LP-Reliable (`TxSequence` 0x0348 / `Ack`
+  0x0344) is not interop-compatible with ndnd's link-service —
+  ndnd rejects packets carrying those headers as "unknown
+  critical type". NFD's default is also OFF; ndn-rs now
+  matches that default. Re-enabling reliability becomes an
+  explicit opt-in (no API today; future v0.2 addition if
+  needed).
 - **Category:** ARCHITECTURE.
 
 ### B.07 — `NackReason::NotYet = 160` leaks into the LP path
@@ -3144,16 +3158,26 @@ Phase I respectively.
 ### F.07 — Shared-memory SPSC face is a non-NDN transport
 
 - **Where:** `crates/spec/ndn-faces/src/local/shm/{mod,spsc}.rs`
-  (the SPSC ring-buffer implementation noted by the scoping
-  agent at 47 FIXMEs).
+  (1102 lines total: 1043 `spsc.rs` + 59 `mod.rs`).
+- **Retraction (2026-05-20):** an earlier version of this
+  finding cited "47 FIXMEs noted by the scoping agent" as
+  evidence of incompleteness. `grep FIXME` against the
+  current tree returns zero matches, and
+  `git log -S FIXME` against the SHM files returns zero
+  matches across all history — the 47 figure was never
+  grep-confirmable on disk and is retracted. Same falsification
+  pattern as F.10's retracted FIXME count (see
+  `project-audit-honesty-pass` memory and commit 9597bd8).
 - **Observation:** there is no NDN standard for a shared-
   memory transport. The only same-host "local" face in NFD
   is `unix://`. ndn-rs's SHM face is an ndn-rs-only feature;
   its FaceUri scheme `shm://` is not in the FaceUri registry.
-- **Severity:** DOCUMENTED 2026-05-13 (was MINOR; SHM SPSC face
-  is scoped as an ndn-rs-only same-host transport — the only
-  spec'd local face is `unix://`.  Documented as proprietary;
-  feature-gated behind `spsc-shm`).
+  The transport is the only NDN impl that ships a shared-
+  memory face today (cross-ref `shm-faces-unique` memory).
+- **Severity:** DOCUMENTED 2026-05-13 (re-verified 2026-05-20;
+  SHM SPSC face is scoped as an ndn-rs-only same-host transport;
+  `shm://` FaceUri is an ndn-rs invention; feature-gated behind
+  `spsc-shm`).
 - **Category:** ARCHITECTURE / NAMING.
 
 ### F.08 — Serial / COBS face likewise uses a non-NDN FaceUri scheme
