@@ -863,6 +863,42 @@ OTel populates the "feature ON" datapoint by enabling its sampler.
 Tier 1's job is to make Phase-3 a config-flip + emitter wire-up,
 nothing more.
 
+### §9.11 NDN-native span transport — codec is in-band only
+
+Standard OTel assumes IP-based push (OTLP/gRPC).  The
+`TraceContextFeature` codec landed in Tier 1 is **confined to
+in-frame propagation** and deliberately does not assume an OTLP/gRPC
+exporter at the receiving end.  When the time comes to actually emit
+spans somewhere, the natural NDN-native answer is to publish spans as
+Data under a configurable prefix, let the Content Store be the on-disk
+log, and let consumers Interest by trace ID.  PIT aggregation means N
+consumers fetching the same trace pay one network cost.
+
+Full rationale: `docs/notes/ndn-native-observability-2026-05-20.md`.
+
+Phase-3 deliverables (separate prompt, not in this prompt's scope):
+
+- `crates/extension/ndn-observability` — `SpanPublisher` turns
+  completed `tracing-opentelemetry` spans into NDN Data under a
+  configurable prefix (default `/localhost/nfd/observability`).
+- `binaries/tooling/ndn-otel-bridge` (~200 LOC) — consumes the prefix
+  and forwards OTLP/gRPC to standard collectors for ecosystem
+  interop.  Optional; the dashboard reads NDN-native directly.
+
+**Constraints binding Tier 1's `TraceContextFeature` (already
+shipped):**
+- No dependency on `opentelemetry`, `opentelemetry-otlp`,
+  `tracing-opentelemetry`, or `tonic`.  Confirm: the Cargo.toml
+  delta in `commit 1593dba` introduces none of these.
+- No exporter URL or IP-layer config.  Confirm: the feature struct
+  is a unit struct with `name()` only.
+- The codec touches the LP TLV (TYPE `0x520`) and the tag-bag entry
+  only.  Span emission is Phase-3's job.
+
+These constraints are honoured by the Tier 1 commit.  See the
+`trace_context.rs` feature module's doc comment for the in-code
+pointer to this section and to the rationale doc.
+
 ---
 
 ## §10 Sign-off questions (need answers before code lands)
