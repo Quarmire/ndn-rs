@@ -473,7 +473,31 @@ Conventions:
   `ndn-security` as the canonical "signing+validation policy" type,
   parameterised by protocol. DV, NLSR, ndn-cert all consume the same
   primitive. Ties into ARCH-8 (SigningInfo composition).
-- **Severity:** MINOR.
+- **Severity:** RESOLVED 2026-05-20.
+- **Closure note:** S14 lifted the trust handle to
+  `crates/spec/ndn-security/src/trust.rs` as the
+  `TrustPolicy` trait + three built-ins (`InsecureTrust`,
+  `StaticTrust`, `LvsTrust`). `TrustPolicy::signer(for_name)`
+  returns an `Arc<dyn Signer>` (or `None` for DigestSha256
+  fallback); `TrustPolicy::validator()` returns the ndn-security
+  `Validator` the policy wants applied. NLSR's
+  `permissive_validation: bool` field is gone — the protocol-side
+  config now accepts `trust_policy: Option<Arc<dyn TrustPolicy>>`,
+  matching the operator-facing shape DV already had. DV's signing
+  module re-exports `ndn_security::TrustPolicy`; ndn-cert's
+  policy module does the same so future CA acceptors can compose
+  trust + namespace + challenge + issuance policies on one
+  handle. ndn-fwd's `nlsr_toml.permissive_validation` lookup is
+  retired (the TOML key still parses for back-compat but is
+  ignored). Witness:
+  `testbed/tests/audit/arch20_trust_handle_uniform.sh` — PASSES.
+
+  Phase-2b follow-up: thread `StaticTrust::from_keychain(engine_kc)`
+  through ndn-fwd's NLSR + DV wiring so production deployments stop
+  defaulting to `InsecureTrust`. The `Validator` recomposition into
+  `Arc<dyn ValidationPolicy>` + fetcher + anchors + cache (S13's
+  full design) likewise stages here once every consumer is on
+  `TrustPolicy`.
 
 ---
 
@@ -488,7 +512,7 @@ Conventions:
 | ARCH-5 | MINOR | `App` FaceKind as escape hatch |
 | ARCH-6 | MINOR | Status surface in two shapes |
 | ARCH-7 | MINOR | Service discovery as mgmt verbs |
-| ARCH-8 | MINOR | KeyChain lacks SigningInfo composition |
+| ARCH-8 | RESOLVED 2026-05-20 | SigningInfo (S12) + ValidationPolicy (S13) composition |
 | ARCH-9 | MINOR | `ForwardAfter` not in NFD model |
 | ARCH-10 | DOCS | Mixed Arc/Weak ownership undocumented |
 | ARCH-11 | MINOR | Routing-protocol shutdown not joined |
@@ -500,6 +524,6 @@ Conventions:
 | ARCH-17 | DOCS | `shm://` / `serial://` FaceUri proprietary |
 | ARCH-18 | MINOR | Discovery+routing share one context |
 | ARCH-19 | RESOLVED 2026-05-20 | FaceId sentinels in ndn-fwd |
-| ARCH-20 | MINOR | Three trust-policy patterns across crates |
+| ARCH-20 | RESOLVED 2026-05-20 | TrustPolicy lifted to ndn-security (S14) |
 
 Phasing and remediation: see `refactorability-assessment-2026-05-20.md`.
