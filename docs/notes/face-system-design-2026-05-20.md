@@ -1162,3 +1162,73 @@ Witnesses:
 
 Listed at §10 (Q1–Q6). Halt for sign-off; do not start Tier 0 until
 those five (six) are answered.
+
+---
+
+## Post-implementation addendum — 2026-05-20
+
+Tiers 0–5 landed in a single multi-tier session.  Architectural shape on
+disk is **unchanged from sign-off**; the only surprises were ergonomic.
+Recording them here so the next reader doesn't re-discover them.
+
+### What's exactly as the doc said
+
+- `LinkServiceFeature` is the sole extension point.  Eight features in the
+  default pipeline (six inert Tier-1 + two Tier-3) compose into
+  `LpLinkService` exactly as §1 sketched.
+- `PassthroughLinkService` is a separate impl (not the composer with an
+  empty Vec) — §"Decisions captured" remained the right call.
+- Wire format is NFD-canonical on every existing byte; every new code sits
+  in the project-private 0xDA..=0xE2 + 0xD0..=0xD9 ranges documented in
+  `ndn-rs-tlv-allocations-2026-05-20.md`.
+- Three operator-visible error variants (`NotSupportedByTransport` / `Immutable`
+  / `OutOfRange`) map 1:1 to `503 / 409 / 400`.  Management-face protection
+  promoted to `423 LOCKED` as planned.
+
+### Surprises folded in
+
+- **`Reliability::on_send_track` is a side-effect-only tracking variant.**
+  Tier 3 §A picks up frames the composer has already LP-wrapped; re-encoding
+  through `on_send` would require LP-decode → reshape → LP-encode for every
+  egress frame, an unjustified cost.  The non-canonical retx path (no
+  `TxSequence` in the wire so receivers can't Ack) is the explicit Tier 3
+  scope.  Composer routing through `LpReliability::on_send` directly is the
+  Tier 4 / 5 follow-up that retires `on_send_track`.
+- **`CongestionMarkingFeature::queue_depth_fn` is an Arc closure, not a
+  trait.**  Decouples `ndn-transport` from `ndn-engine::EgressItem` so the
+  feature stays wasm-portable.  The engine injects the closure at face-add
+  time (production wiring lands as the `EngineBuilder` follow-up).
+- **`NetworkFeatureSet` bundle.**  The composer holds typed Arc handles
+  alongside the trait-erased `Vec<Arc<dyn LinkServiceFeature>>` so
+  `apply()` flips a feature directly without a name lookup or `dyn`-cast.
+  Cheap optimisation; no protocol impact.
+- **`FaceEvent` enum, not struct.**  The pre-Tier-4 `struct { kind, face_id }`
+  shape couldn't carry per-event payloads.  Tier 4 §B reshaped it into an
+  enum; lifecycle wire bytes are byte-identical (regression test pins this)
+  but the call sites publishing events look different (`FaceEvent::Created { face_id }`
+  instead of `FaceEvent { kind: Created, face_id }`).
+
+### Tier 5 deferred items
+
+These were called out at Tier 4's halt point and tracked into Tier 5 / a
+future tier:
+
+| Item                                           | Lives in        | Status |
+| ---                                            | ---             | ---    |
+| `--detailed` / `--watch` ndn-ctl flags         | Tier 5 §G       | landed |
+| `--scheme` / `--remote` / `--local` filters    | Tier 5 §G       | landed |
+| Idempotent `faces/create` + `partial_failures` | Tier 5 §H       | landed |
+| `face_notification_semantic_events.sh`         | Tier 5 §F       | landed |
+| Per-face `Up`/`Down` emission from face tasks  | Engine follow-up| deferred — needs face-task wiring; tracked separately |
+| `ReliabilityFeature` retx pump → `FaceState.send_tx` | Engine follow-up | deferred — feature ships counter, pump is the next step |
+| `CongestionMarkingFeature::queue_depth_fn` injection from `EngineBuilder` | Engine follow-up | deferred — closure defaults to `\|\| 0` until then |
+| `nfdc_interop_face_list.sh` cross-impl witness | Testbed         | deferred — needs nfdc installed on testbed |
+| Phase-3 OTel sampler                           | Separate prompt | deferred — Tier 4 §D ships the bench scaffold |
+
+### Cross-references
+
+- Operator guide: `docs/wiki/src/operations/faces.md`.
+- Design reference: `docs/wiki/src/design/link-service.md`.
+- Architecture: `ARCHITECTURE.md` §"Face system".
+- TLV allocations: `docs/notes/ndn-rs-tlv-allocations-2026-05-20.md`.
+- Witness transcripts: `docs/notes/witness-transcripts-face-system-tier{2,3,4,5}/`.
