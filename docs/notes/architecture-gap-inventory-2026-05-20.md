@@ -130,8 +130,28 @@ Conventions:
   IncomingFaceId tagging, fragmentation) traits, with a `Face` struct
   that composes them. Existing impls become `Transport` impls; the
   default `LinkService` is the current LP-encode-if-non-local rule.
-- **Severity:** MAJOR.
+- **Severity:** RESOLVED 2026-05-20.
 - **Cross-ref:** audit B.06 (DOCUMENTED) + E.02 (RESOLVED via tag-bag).
+- **Closure note:** S3 landed with the prescribed shape — `Transport`
+  (`crates/spec/ndn-transport/src/transport.rs`) +
+  `LinkService` (`…/src/link_service.rs`) +
+  `Face` struct (`…/src/face.rs`). The fused trait is deleted; every
+  pre-split `impl Face for …` block (StreamFace, UdpFace,
+  MulticastUdpFace, CallbackFace, InProcFace, SpscFace, Bluetooth,
+  Ethernet, WebSocket, WebTransport, WebRtc, SharedWorker, SimFace,
+  ComputeFace, dioxus-demo AppFace, dashboard browser AppFace,
+  WebRtcFaceAdapter, ndn-routing MemoryLink, ndn-engine decode-test
+  MockFace) is now `impl Transport for …`. `EngineBuilder::face` takes
+  a `T: Transport` and wraps with the default LinkService;
+  `EngineBuilder::face_composed` accepts a pre-composed `Face` for
+  callers picking a non-default LinkService. LP-encode + fragmentation
+  for the core transports (StreamFace / UdpFace / MulticastUdpFace)
+  moved into `LpLinkService`; legacy LP code in the
+  platform-specific transports (Ethernet, BLE, WebSocket,
+  WebTransport) is now dead-but-safe under the LpLinkService's
+  idempotent `is_lp_packet` passthrough and is queued for a Phase-2b
+  follow-up. F.04, E.02, ARCH-1, ARCH-19 witnesses remain green
+  alongside the new `arch4_passthrough_no_lp_encode.sh`.
 
 ## ARCH-5 — `InProcFace` (FaceKind::App) is reused as a generic in-process escape hatch
 
@@ -464,7 +484,7 @@ Conventions:
 | ARCH-1 | RESOLVED 2026-05-20 | NLSR private-face workaround |
 | ARCH-2 | MINOR | Strategy registry hardcoded |
 | ARCH-3 | MAJOR | RoutingProtocol trait grows `*_text` |
-| ARCH-4 | MAJOR | Face fuses LinkService + Transport |
+| ARCH-4 | RESOLVED 2026-05-20 | Face split into Transport + LinkService |
 | ARCH-5 | MINOR | `App` FaceKind as escape hatch |
 | ARCH-6 | MINOR | Status surface in two shapes |
 | ARCH-7 | MINOR | Service discovery as mgmt verbs |
