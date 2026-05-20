@@ -1,0 +1,14 @@
+FAIL: FaceStatus.n_lp_resent_packets field — pattern "pub n_lp_resent_packets" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: FaceStatus.n_congestion_marks_sent field — pattern "pub n_congestion_marks_sent" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: FaceStatus.n_congestion_marks_received field — pattern "pub n_congestion_marks_received" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: FaceStatus.effective_mtu field — pattern "pub effective_mtu" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: FaceStatus.feature_set field — pattern "pub feature_set" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: FaceStatus.rto_micros field — pattern "pub rto_micros" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: tlv::N_LP_RESENT_PACKETS constant — pattern "N_LP_RESENT_PACKETS: u64 = 0x" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: tlv::N_CONGESTION_MARKS_SENT constant — pattern "N_CONGESTION_MARKS_SENT: u64 = 0x" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: tlv::N_CONGESTION_MARKS_RECEIVED constant — pattern "N_CONGESTION_MARKS_RECEIVED: u64 = 0x" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: tlv::EFFECTIVE_MTU constant — pattern "EFFECTIVE_MTU: u64 = 0x" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: tlv::FEATURE_SET constant — pattern "FEATURE_SET: u64 = 0x" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: tlv::FEATURE_NAME constant — pattern "FEATURE_NAME: u64 = 0x" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: tlv::RTO_MICROS constant — pattern "RTO_MICROS: u64 = 0x" not found under crates/extension/ndn-config/src/nfd_dataset.rs
+FAIL: faces/list writer reads LpLinkService snapshot + feature counters — pattern "snapshot\(\)|n_lp_resent_packets\(\)|n_lp_congestion_marked\(\)" not found under crates/spec/ndn-mgmt/src/modules/faces.rs

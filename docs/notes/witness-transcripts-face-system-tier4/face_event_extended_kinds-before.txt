@@ -1,0 +1,9 @@
+FAIL: FaceEventKind::MtuChanged — pattern "MtuChanged" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
+FAIL: FaceEventKind::PersistencyChanged — pattern "PersistencyChanged" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
+FAIL: FaceEventKind::ReliabilityBackoff — pattern "ReliabilityBackoff" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
+FAIL: FaceEventKind::OptionRefused — pattern "OptionRefused" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
+FAIL: FaceEvent::MtuChanged payload — pattern "MtuChanged \{" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
+FAIL: FaceEvent::PersistencyChanged payload — pattern "PersistencyChanged \{" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
+FAIL: FaceEvent::OptionRefused payload — pattern "OptionRefused \{" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
+FAIL: faces/update emits MtuChanged — pattern "MtuChanged" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
+FAIL: faces/update emits OptionRefused — pattern "OptionRefused" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
