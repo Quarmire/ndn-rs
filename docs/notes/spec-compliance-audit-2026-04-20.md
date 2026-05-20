@@ -1837,6 +1837,20 @@ Now the findings.
   of `ndn-cert/src/ca.rs` and certificate encode path).
 - **Category:** WIRE / NAMING / INTEROP.
 
+### C.19 — `cert_cache` + `cert_fetcher` test fixtures predate the A.15 KeyLocator-strictness rule
+
+- **Filed:** 2026-05-20 (surfaced by Stage 7b workspace test run).
+- **Resolved:** 2026-05-20 — both `make_cert_data` helpers (`cert_cache.rs:186`, `cert_fetcher.rs:102`) and the inline fixture in `decode_certificate_no_content_fails` now write a self-`KeyLocator` (type 0x1c carrying the cert's own name) into `SignatureInfo` so the Ed25519 decode rule (audit A.15, at `crates/spec/ndn-packet/src/signature.rs:189`) is satisfied. Side-finding: the `deduplication_sends_one_interest` deadlock was a downstream effect of the leader future panicking on cert decode — once the leader's decode succeeds, the follower receives the cached result and `tokio::join!` completes; no separate dedup hardening needed. **Witness:** `cargo test --workspace` now reports `1674 passed, 0 failed` (no `--skip` required, up from the prior 22+ min hang + 4 visible failures). The latent dedup-leader-panic deadlock is still a real bug if any other panic source occurs on the leader's path; recommended hardening (oneshot + Drop) is left as a deferred follow-up since this stage closes the immediate symptom.
+- **Severity:** MINOR (tests fail/hang; production code paths are correct).
+- **Category:** TEST FIXTURES.
+- **Symptom:**
+  - `cert_cache::tests::{decode_certificate_from_data, decode_certificate_empty_key_fails, decode_certificate_no_content_fails}` panic with `KeyLocatorRule { sig_type_code: 5 }`.
+  - `cert_fetcher::tests::successful_fetch_caches_result` panics with the same error.
+  - `cert_fetcher::tests::deduplication_sends_one_interest` **hangs indefinitely** (caused 22+ min stall in `cargo test --workspace` on 2026-05-20). Root cause: the dedup-leader future panics on cert decode; the follower future awaits the leader's completion signal which never arrives → `tokio::join!` blocks forever.
+- **Root cause:** commit `33cb45d` ("fix(audit): resolve A.05 / A.11 / A.16 / A.18 strictness gaps") added the KeyLocator-presence check at `crates/spec/ndn-packet/src/signature.rs:189` — Ed25519 (sig type 5) decode now requires a `KeyLocator` per NDN Packet Format v0.3 (audit finding A.15). The test helpers `make_cert_data` in `cert_cache.rs` and `cert_fetcher.rs` predate that change and emit Ed25519-signed Data with `SignatureInfo` but no `KeyLocator` TLV. Decode now correctly rejects this; the tests were never updated to construct spec-conformant fixtures.
+- **Cross-ref:** confirmed pre-existing on `main` — Stage 7b stash experiment 2026-05-20 reproduces the same 3 cert_cache failures + same hang on clean main. Independent of any Stage 6 / Stage 7 work.
+- **Fix:** update `make_cert_data` in both files to write a `KeyLocator` (type 0x1c) name containing the signing key name into `SignatureInfo`. ~5 lines per file. Also harden `cert_fetcher::deduplication` so a panicked leader doesn't deadlock followers (e.g. `oneshot` channel with `Drop` propagating an error to all waiters). Witness: re-run `cargo test -p ndn-security --lib cert_cache::tests cert_fetcher` — all green; no `--skip` needed in workspace runs.
+
 ### Phase C summary
 
 **BLOCKER-tier:**
