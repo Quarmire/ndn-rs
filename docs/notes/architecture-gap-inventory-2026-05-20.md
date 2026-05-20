@@ -336,27 +336,34 @@ Conventions:
 - **Witness:** `testbed/tests/audit/arch12_mgmt_modules_split.sh`
   (GREP-PROOF + RUST-UNIT) — PASS 2026-05-20.
 
-## ARCH-13 — `binaries/spec/ndn-fwd/src/main.rs` is a 2512-line wiring monolith
+## ARCH-13 — `binaries/spec/ndn-fwd/src/main.rs` wiring monolith — **PARTIAL 2026-05-20 (Tier-4 / S18)**
 
-- **Where:** `main()` runs from line 304 to line 1826. Inline blocks
-  wire UDP/TCP/multicast listeners, NLSR with private faces (840-973),
-  DV with inner Producer / Consumer faces (985-1209), demo CA, mgmt,
-  routing seeds, FIB post-build patching (1218-1239), WebRTC / WT / WS
+- **Where:** previously `main()` ran from line 304 to 1826 with inline
+  NLSR / DV / demo-CA / discovery / mgmt blocks intermixed with face
   listeners.
-- **Why it is drift:** every new protocol, listener, or transport
-  forces a diff into the same file. The same pattern would be a
-  builder-pattern crate (`ndn-fwd-builder`) or a per-protocol "mount"
-  function — the engine's `EngineBuilder` is close to that shape but
-  protocols still need post-build FIB writes, NeighborTable seeds, and
-  CallbackFace wiring that only the binary knows how to do.
-- **Proposed fix shape:** each routing / discovery protocol exposes a
-  `Protocol::install(builder, post_build_hooks)` method that does
-  builder-time face allocation AND captures the post-build closures
-  it needs (FIB writes, neighbour seeding). `ndn-fwd` becomes
-  config-load + a foreach over enabled protocols.
-- **Severity:** MAJOR (high coupling to one binary blocks reuse from
-  embedders — `ndn-dashboard`'s browser-engine path, `dioxus-demo`,
-  the `ndnd`-substitute deployment).
+- **Why it was drift:** every new protocol, listener, or transport
+  forced a diff into the same file.
+- **Resolution (2026-05-20, Tier-4 / S18) — first half:** the
+  `InstallableProtocol` trait + `PostBuildQueue` ship in
+  `crates/spec/ndn-engine/src/installable.rs`. Old chaining methods
+  `routing_protocol` / `routing_protocol_dyn` / `discovery` /
+  `discovery_arc` on `EngineBuilder` are **deleted** (strict subsume
+  per Decision §5); replaced by `&mut self` primitives
+  `register_routing_protocol(Arc<dyn RoutingProtocol>)` /
+  `register_discovery(Arc<dyn DiscoveryProtocol>)` /
+  `add_face<T: Transport>` / `add_face_composed(Face)` plus the
+  consuming `install<P: InstallableProtocol>(Arc<P>, &mut PostBuildQueue) -> Self`
+  entry. `binaries/spec/ndn-fwd/src/installs/{nlsr.rs, dv.rs}` host
+  the per-protocol install adapters; `main.rs` collapses the NLSR + DV
+  setup to a pair of `prepare → install` calls and a single
+  `post_build.apply(&engine, &cancel)` after `build()`. `main.rs`
+  shrunk from 2602 to 2050 lines; the architectural goal (no inline
+  per-protocol blocks, no protocol-specific FIB-writes from main) is
+  met. Further extraction (face listeners, tracing init) is queued as
+  follow-up work — the prompt's aspirational `< 800 lines` cap is not
+  yet reached.
+- **Witness:** `testbed/tests/audit/arch13_protocol_install.sh`
+  (GREP-PROOF + RUST-UNIT). PASS 2026-05-20.
 
 ## ARCH-14 — `StrategyFilter` composition is an ndn-rs extension over the NFD model
 

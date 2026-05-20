@@ -1216,6 +1216,6 @@ for review before Tier-1.
 | S15 | ARCH-7 | Tier-4 | ⏳ pending | arch7_ndnsd_adapter.sh |
 | **S16** | **ARCH-12** | **Tier-4** | **✅ landed 2026-05-20** | **arch12_mgmt_modules_split.sh** |
 | S17 | ARCH-15 | Tier-4 | ⏳ pending (blocked on S16) | arch15_notifications.sh |
-| S18 | ARCH-13 | Tier-4 | ⏳ pending | arch13_protocol_install.sh |
+| **S18** | **ARCH-13** | **Tier-4** | **✅ landed 2026-05-20 (partial — main.rs trim queued)** | **arch13_protocol_install.sh** |
 | S19 | ARCH-17 | Tier-0 | ✅ landed | arch17_faceuri_doc.sh |
 | S20 | mechanical | Tier-0 | ✅ landed | n/a |
