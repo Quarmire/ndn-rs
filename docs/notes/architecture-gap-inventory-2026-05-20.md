@@ -366,20 +366,26 @@ Conventions:
 - **Witness:** `testbed/tests/audit/arch13_protocol_install.sh`
   (GREP-PROOF + RUST-UNIT). PASS 2026-05-20.
 
-## ARCH-14 — `StrategyFilter` composition is an ndn-rs extension over the NFD model
+## ARCH-14 — `StrategyFilter` composition — **RESOLVED 2026-05-20 (Tier-4 / S7, DOCS-only)**
 
-- **Where:** `crates/spec/ndn-strategy/src/{filter.rs, filters/}`,
-  plumbed through `StrategyStage` (`crates/spec/ndn-engine/src/stages/
-  strategy.rs`).
-- **Why it is drift:** NFD ties one strategy per namespace; ndn-rs
-  layers `StrategyFilter` chains atop it. Strategy code ported in
-  from upstream doesn't see the filters and operators reading the
-  config can't predict the effective decision without tracing.
-  Audit D.15 documents this as a known fork.
-- **Proposed fix shape:** keep filters but expose them only via the
-  builder API, never via the mgmt surface; document them as an
-  "advanced" extension. Re-examine when the Extend-tier API lands
-  (see assessment).
+- **Where (was):** `crates/spec/ndn-strategy/src/{filter.rs, filters/}`,
+  plumbed through `StrategyStage`. Filters not exposed via the
+  NFD-canonical mgmt surface but unmarked in code/docs as "builder-only".
+- **Decision (sign-off 2026-05-20, Decision §1):** keep
+  `StrategyFilter` as an ndn-rs-specific engine-builder extension; the
+  mgmt surface stays NFD-parity (one strategy per prefix). No API
+  change in v0.1 — document the scope.
+- **Resolution (2026-05-20, Tier-4 / S7):**
+  - `crates/spec/ndn-strategy/src/filter.rs` gained a module-level
+    `//!` doc + a trait-level scope warning: "advanced engine-builder
+    use only; never wired into the mgmt surface".
+  - `docs/wiki/src/design/strategy-composition.md` gained the
+    "Scope — engine-builder only" subsection with rationale and a
+    worked `ComposedStrategy::new` example.
+  - `crates/spec/ndn-mgmt/src/modules/strategy.rs` verified clean of
+    any `StrategyFilter` reference (GREP witness).
+- **Witness:** `testbed/tests/audit/arch14_strategy_filter_docs.sh`
+  (GREP-PROOF only — DOCS-only finding). PASS 2026-05-20.
 - **Severity:** MINOR.
 - **Cross-ref:** audit D.15 (DOCUMENTED).
 

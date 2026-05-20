@@ -1205,7 +1205,7 @@ for review before Tier-1.
 | S4  | ARCH-5 | Tier-2 | ✅ landed | arch5_facekind.sh |
 | S5  | ARCH-2 | Tier-1 | ✅ landed | arch2_strategy_registry.sh |
 | S6  | ARCH-9 | Tier-1 | ✅ landed | arch9_strategy_schedule.sh |
-| S7  | ARCH-14 | Tier-4 | ⏳ pending (DOCS-only) | arch14_strategy_filter_docs.sh |
+| **S7** | **ARCH-14** | **Tier-4** | **✅ landed 2026-05-20 (DOCS-only)** | **arch14_strategy_filter_docs.sh** |
 | S8  | ARCH-3 | Tier-1 | ✅ landed | arch3_routing_status.sh |
 | S9  | ARCH-11 | Tier-0 | ✅ landed | arch11_routing_lifecycle.sh |
 | S10 | ARCH-18 | Tier-2 | ✅ landed | arch18_discovery_context.sh |
