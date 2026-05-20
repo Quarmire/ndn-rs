@@ -1853,9 +1853,11 @@ Now the findings.
 
 ### C.19 — `cert_cache` + `cert_fetcher` test fixtures predate the A.15 KeyLocator-strictness rule
 
+- **Severity:** RESOLVED 2026-05-20 (was MINOR — tests fail/hang; production code paths were correct). Two commits:
+    1. Commit 55e06f5 — `make_cert_data` in both `cert_cache.rs:186` and `cert_fetcher.rs:102`, plus the inline fixture in `decode_certificate_no_content_fails`, now write a self-`KeyLocator` (type 0x1c carrying the cert's own name) into `SignatureInfo` so the Ed25519 decode rule (audit A.15, at `crates/spec/ndn-packet/src/signature.rs:189`) is satisfied. The three cert_cache test failures + the `successful_fetch_caches_result` panic are gone; the `deduplication_sends_one_interest` deadlock cleared up as a downstream effect once the leader's decode stopped panicking.
+    2. Commit acf0828 (panic-safety hardening) — `InFlightGuard` with `Drop` removes the `in_flight` map entry on stack unwind, so a future leader-panic (from any source, not just the fixture bug) propagates `RecvError::Closed → CertNotFound` to followers instead of deadlocking them. Regression test `leader_panic_unblocks_follower_via_drop_guard` pins the contract with a 2 s join timeout.
 - **Filed:** 2026-05-20 (surfaced by Stage 7b workspace test run).
-- **Resolved:** 2026-05-20 — both `make_cert_data` helpers (`cert_cache.rs:186`, `cert_fetcher.rs:102`) and the inline fixture in `decode_certificate_no_content_fails` now write a self-`KeyLocator` (type 0x1c carrying the cert's own name) into `SignatureInfo` so the Ed25519 decode rule (audit A.15, at `crates/spec/ndn-packet/src/signature.rs:189`) is satisfied. Side-finding: the `deduplication_sends_one_interest` deadlock was a downstream effect of the leader future panicking on cert decode — once the leader's decode succeeds, the follower receives the cached result and `tokio::join!` completes; no separate dedup hardening needed. **Witness:** `cargo test --workspace` now reports `1674 passed, 0 failed` (no `--skip` required, up from the prior 22+ min hang + 4 visible failures). The latent dedup-leader-panic deadlock is still a real bug if any other panic source occurs on the leader's path; recommended hardening (oneshot + Drop) is left as a deferred follow-up since this stage closes the immediate symptom.
-- **Severity:** MINOR (tests fail/hang; production code paths are correct).
+- **Witness:** `cargo test --workspace` reports `1676 passed, 0 failed` (no `--skip` required, up from the prior 22+ min hang + 4 visible failures).
 - **Category:** TEST FIXTURES.
 - **Symptom:**
   - `cert_cache::tests::{decode_certificate_from_data, decode_certificate_empty_key_fails, decode_certificate_no_content_fails}` panic with `KeyLocatorRule { sig_type_code: 5 }`.
