@@ -1,0 +1,11 @@
+FAIL: Transport::set_send_mtu — pattern "fn set_send_mtu" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: Transport::set_persistency — pattern "fn set_persistency" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: MtuError enum — pattern "enum MtuError" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: PersistencyError enum — pattern "enum PersistencyError" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: Error variant NotSupported — pattern "NotSupported" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: Error variant Immutable — pattern "Immutable" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: Error variant OutOfRange — pattern "OutOfRange" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: ErasedTransport::set_send_mtu — pattern "fn set_send_mtu" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: ErasedTransport::set_persistency — pattern "fn set_persistency" not found under crates/spec/ndn-transport/src/transport.rs
+FAIL: UdpFace::set_send_mtu override — pattern "fn set_send_mtu" not found under crates/spec/ndn-faces/src/net
+FAIL: ShmFace Immutable setter response — pattern "Immutable" not found under crates/spec/ndn-faces/src/local

@@ -1,0 +1,1 @@
+PASS: face-system Tier 2 §B — Transport runtime mutability seam + override matrix.

@@ -1,0 +1,1 @@
+PASS: face-system Tier 2 §A — typed FaceOption surface + LinkService apply/snapshot seam.
