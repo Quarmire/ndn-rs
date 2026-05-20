@@ -1213,7 +1213,7 @@ for review before Tier-1.
 | S12 | ARCH-8 (signing) | Tier-3 | ✅ landed | a09 / sign_packet tests |
 | S13 | ARCH-8 (validation) | Tier-3 | ✅ landed | ChainedPolicy tests |
 | S14 | ARCH-20 | Tier-3 | ✅ landed | arch20_trust_handle_uniform.sh |
-| S15 | ARCH-7 | Tier-4 | ⏳ pending | arch7_ndnsd_adapter.sh |
+| **S15** | **ARCH-7** | **Tier-4** | **✅ landed 2026-05-20** | **arch7_ndnsd_adapter.sh** |
 | **S16** | **ARCH-12** | **Tier-4** | **✅ landed 2026-05-20** | **arch12_mgmt_modules_split.sh** |
 | **S17** | **ARCH-15** | **Tier-4** | **✅ landed 2026-05-20** | **arch15_notifications.sh** |
 | **S18** | **ARCH-13** | **Tier-4** | **✅ landed 2026-05-20 (partial — main.rs trim queued)** | **arch13_protocol_install.sh** |

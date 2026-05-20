@@ -206,20 +206,31 @@ Conventions:
   `crates/spec/ndn-mgmt/tests/status_bridge.rs`). PASS 2026-05-20.
 - **Cross-ref:** audit G.10 close commits 1b1edb9, b12eb51, c57a6bc.
 
-## ARCH-7 — Service discovery is a management-verb surface, not a library API
+## ARCH-7 — Service discovery — **RESOLVED 2026-05-20 (Tier-4 / S15)**
 
-- **Where:** `crates/spec/ndn-mgmt/src/lib.rs:2614-2821`
-  (`handle_service` for ANNOUNCE / WITHDRAW / BROWSE) over a flat
-  `/root/{services,service-info,updates}` namespace.
-- **Why it is drift:** NDNSD (Dulal & Wang, 2023; `~/Downloads/ndnsd.pdf`)
-  defines a library API on top of `client.Produce` / `client.Consume`
-  under `/root/scope/type/identifier/NDNSD/{discovery,service-info}`.
-  ndn-rs's choice was deliberate (predates the academic work, see G.07
-  re-frame in 4aac799), but it's not a shape another impl will adopt.
-- **Proposed fix shape:** keep current mgmt verbs as the local-control
-  plane; add an optional `ndn-service-discovery` library crate that
-  exposes NDNSD-layout Producer/Consumer wrappers for cross-impl interop.
-- **Severity:** MINOR (no interop counterparty exists today).
+- **Where (was):** the mgmt `module::SERVICE` verbs
+  (ANNOUNCE / WITHDRAW / BROWSE) under
+  `/root/{services,service-info,updates}` were the only surface; no
+  NDNSD-layout Producer/Consumer wrappers for cross-impl interop.
+- **Decision (sign-off 2026-05-20):** keep the NFD-style mgmt verbs
+  as the local control plane; add an optional adapter that
+  publishes/consumes under the NDNSD layout in parallel.
+- **Resolution (2026-05-20, Tier-4 / S15):**
+  `crates/spec/ndn-mgmt/src/ndnsd_adapter.rs` ships
+  `NdnsdServiceInfo` + `mount_ndnsd_discovery(builder, post_build,
+  root_prefix, list_provider)`. The helper mounts a long-lived
+  Producer at `<root>/NDNSD/discovery`; on each Interest the
+  `list_provider` snapshot is encoded via `encode_service_list` into
+  the Data Content. v1 encoding is a flat `<name>\tfreshness=<ms>\n`
+  text line per service — the canonical NDNSD `service-info` TLV is
+  queued as Phase-2b. Per-service variants at
+  `<root>/<identifier>/NDNSD/service-info` likewise queued.
+  ANNOUNCE/WITHDRAW/BROWSE mgmt surface unchanged.
+- **Witness:** `testbed/tests/audit/arch7_ndnsd_adapter.sh`
+  (GREP-PROOF + RUST-INTEG against
+  `crates/spec/ndn-mgmt/tests/ndnsd_adapter.rs`). PASS 2026-05-20.
+  Note: no NDNSD reference impl exists in ndnd / ndn-cxx / NFD today
+  so the witness is in-proc only.
 - **Cross-ref:** audit G.07 (DOCUMENTED 2026-05-20).
 
 ## ARCH-8 — `KeyChain::signer()` and `Validator` lack ndn-cxx-style composition
