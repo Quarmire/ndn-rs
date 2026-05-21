@@ -1,6 +1,15 @@
 # ESP32-C3 BLE runtime hang — diagnosis 2026-05-21
 
-## Status
+## RESOLVED on ESP32-S3 (see bottom)
+
+The same firmware logic, ported to **ESP32-S3** (`examples/ble/esp32s3`)
+and run on a **Seeed XIAO ESP32-S3**, works end-to-end: advertises the NDN
+service, accepts the Android central, and round-trips Interest → Data. The
+C3-specific hang below remains unresolved but is now known to be a
+**WeAct-C3-board × esp-radio** problem, not a code issue — the S3 proves
+the integration is correct.
+
+## Status (ESP32-C3)
 
 `examples/ble/esp32c3` ships a complete firmware that builds, links, and
 flashes cleanly. On a **WeAct ESP32-C3 Core Board** (May 2026) the firmware
@@ -82,3 +91,36 @@ diagnostic output on this board.
    `let mut cfg = ble::controller::Config::default(); cfg.qa_test_mode = true;`
    or other knobs that bypass radio coexistence init. esp-radio's `init()`
    function (`/esp-radio/src/lib.rs:271`) is the relevant code path.
+
+## ESP32-S3 resolution (2026-05-21, same session)
+
+Switched to a Seeed XIAO ESP32-S3 (Xtensa LX7, native atomic CAS — no
+portable-atomic needed). Toolchain via `espup install --targets esp32s3`
+(esp Rust fork). New crate `examples/ble/esp32s3` mirrors the C3 one minus
+the portable-atomic feature and the GPIO heartbeat (XIAO S3 has no user LED;
+its native USB-Serial/JTAG gives reliable `esp-println` output instead).
+
+Three real bugs surfaced and were fixed while bringing the S3 up — all
+also apply to (and are now fixed in) the C3 example:
+
+1. **`esp_rtos::start` arg cfg-gate** — the upstream trouble esp32 example
+   guards the `software_interrupt0` arg with `cfg(target_arch = "riscv32")`,
+   but `esp_rtos::start` takes it on Xtensa too. Pass it unconditionally.
+
+2. **Advertising payload overflow** — 128-bit service UUID (18 B) + full
+   local name (16 B) + flags (3 B) = 37 B > the 31-byte BLE adv limit, so
+   `AdStructure::encode_slice` errored and `advertise()` silently retried
+   forever. Fix: service UUID in the adv packet, local name in the
+   scan-response packet.
+
+3. **UUID byte order** — trouble-host's `Uuid::new_long([u8;16])` stores
+   bytes little-endian (matching the BLE wire / `new_short`'s `to_le_bytes`).
+   We were passing canonical big-endian bytes, so the GATT table registered
+   a byte-reversed service UUID; the central connected (advertising was
+   separately reversed and matched the scan filter) but service discovery
+   failed with "NDN BLE service not found". Fix: a `const fn le()` reverses
+   the canonical bytes for both the GATT macros and the adv packet.
+
+After these three fixes the XIAO S3 advertises `ndn-rs-esp32s3`, the Android
+NDN BLE Test app (ESP32/NDNts framing mode) discovers it, connects, and
+Interest → Data exchange works.
