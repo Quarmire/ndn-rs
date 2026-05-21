@@ -1,0 +1,1 @@
+SKIP: nfdc not on PATH — install the C++ NFD tools to enable this witness.
