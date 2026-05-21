@@ -1,13 +1,23 @@
 # ESP32-C3 BLE runtime hang — diagnosis 2026-05-21
 
-## RESOLVED on ESP32-S3 (see bottom)
+## RESOLVED — root cause was esp-radio 0.17 (fixed by upgrade)
 
-The same firmware logic, ported to **ESP32-S3** (`examples/ble/esp32s3`)
-and run on a **Seeed XIAO ESP32-S3**, works end-to-end: advertises the NDN
-service, accepts the Android central, and round-trips Interest → Data. The
-C3-specific hang below remains unresolved but is now known to be a
-**WeAct-C3-board × esp-radio** problem, not a code issue — the S3 proves
-the integration is correct.
+The hang was a bug in the **esp-radio 0.17 / esp-rtos 0.2** revision pinned
+via the lulf/esp-hal fork. Upgrading both examples to the current published
+release set — **esp-hal 1.1.1 / esp-radio 0.18 / esp-rtos 0.3 / esp-alloc
+0.10 / esp-printf 0.17 / esp-backtrace 0.19 / esp-bootloader-esp-idf 0.5,
+with NO `[patch.crates-io]`** — fixed it. Both the WeAct ESP32-C3 and the
+Seeed XIAO ESP32-S3 now advertise the NDN service, accept the Android
+central, and round-trip Interest → Data.
+
+The C3 was never a hardware fault: the upstream trouble reference also hung
+at the old pin (it carried the same lulf rev), and the same code worked on
+the S3 — both pointed at the esp-radio revision, which the version bump
+confirmed. The diagnostic narrative below is preserved for reference.
+
+API deltas the upgrade required: embassy-executor 0.9 → 0.10 (the `#[task]`
+macro now returns `Result<SpawnToken, _>` and `Spawner::spawn` takes the
+bare token, so `spawner.spawn(task().unwrap())`); `must_spawn` removed.
 
 ## Status (ESP32-C3)
 
