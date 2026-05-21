@@ -1,1 +1,0 @@
-PASS: face-system Tier 2 §C — faces/update typed options + named-field error taxonomy.

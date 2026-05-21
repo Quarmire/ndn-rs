@@ -1,8 +1,0 @@
-FAIL: faces/update still bails out with the dead "not yet supported" guard
-crates/spec/ndn-mgmt/src/modules/faces.rs:306:            "ndn-rs faces/update: FacePersistency and Mtu changes are not yet supported",
-FAIL: faces/update calls LinkService::apply — pattern "link_service\(\)\.apply\(" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
-FAIL: status::LOCKED (423) constant — pattern "\bLOCKED\b" not found under crates/extension/ndn-config/src/control_response.rs
-FAIL: faces/update returns 423 LOCKED on management-face guard — pattern "status::LOCKED" not found under crates/spec/ndn-mgmt/src/modules/faces.rs
-FAIL: ControlParameters::base_cong_interval — pattern "base_cong_interval" not found under crates/extension/ndn-config/src/control_parameters.rs
-FAIL: ControlParameters::def_cong_threshold — pattern "def_cong_threshold" not found under crates/extension/ndn-config/src/control_parameters.rs
-FAIL: RUST-UNIT faces_update_* tests in ndn-mgmt

@@ -1,1 +1,0 @@
-PASS: face-system Tier 5 §G — ndn-ctl face list --scheme / --remote / --local filters land.

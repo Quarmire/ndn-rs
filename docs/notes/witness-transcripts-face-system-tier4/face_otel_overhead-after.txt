@@ -1,3 +1,0 @@
-SKIP: face_otel_overhead — Phase-3 sampler not wired yet
-  Run `cargo bench -p ndn-transport --bench face_otel_overhead` to see the OFF baseline.
-  Phase-3 OTel populates the ON-sample-0.01 datapoint and flips this script to a real assertion.

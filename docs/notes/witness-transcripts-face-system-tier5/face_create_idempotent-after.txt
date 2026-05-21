@@ -1,1 +1,0 @@
-PASS: face-system Tier 5 §H — idempotent faces/create + partial_failures body.

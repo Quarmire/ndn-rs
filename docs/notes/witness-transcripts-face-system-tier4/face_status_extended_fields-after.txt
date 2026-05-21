@@ -1,1 +1,0 @@
-PASS: face-system Tier 4 §A — FaceStatus extension TLVs encode + decode + populate from LinkService.

@@ -1,1 +1,0 @@
-PASS: face-system Tier 4 §B — FaceEvent extended kinds round-trip + emit from mgmt handlers.

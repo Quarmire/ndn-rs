@@ -1,1 +1,0 @@
-PASS: face-system Tier 5 §F — faces/update refused paths publish semantic events end-to-end.

@@ -1,7 +1,0 @@
-FAIL: print_face_list reads FaceStatus.feature_set — pattern "feature_set" not found under binaries/tooling/ndn-tools/src/ctl.rs
-FAIL: print_face_list reads FaceStatus.n_lp_resent_packets — pattern "n_lp_resent_packets" not found under binaries/tooling/ndn-tools/src/ctl.rs
-FAIL: print_face_list reads FaceStatus.n_congestion_marks_sent — pattern "n_congestion_marks_sent" not found under binaries/tooling/ndn-tools/src/ctl.rs
-FAIL: print_face_list reads FaceStatus.rto_micros — pattern "rto_micros" not found under binaries/tooling/ndn-tools/src/ctl.rs
-FAIL: flag label 'local-fields' — pattern "local-fields" not found under binaries/tooling/ndn-tools/src/ctl.rs
-FAIL: flag label 'lp-reliability' — pattern "lp-reliability" not found under binaries/tooling/ndn-tools/src/ctl.rs
-FAIL: flag label 'congestion-marking' — pattern "congestion-marking" not found under binaries/tooling/ndn-tools/src/ctl.rs
