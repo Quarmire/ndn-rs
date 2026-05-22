@@ -107,8 +107,12 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
     origination needs no new API — a node issues the reverse Interest via an
     in-process consumer and this routing delivers it. Witness
     `reflexive_reverse_routing_forwards_to_install_face`.
-4. Hardening witnesses W-RF-2 (unpredictable/single-use), W-RF-5, W-RF-7, and
-    `testbed/tests/audit/rf*.sh` wrappers.
+4. **Landed.** Hardening witnesses: W-RF-2 (unpredictable names, ndn-packet),
+    W-RF-5 (`reflexive_no_route_is_not_reverse_routed`), W-RF-7
+    (`reflexive_route_does_not_widen_reachability`), plus three
+    `testbed/tests/audit/rf_*.sh` RUST-UNIT wrappers. (W-RF-2 single-use is
+    generation-side; the engine refuses cross-face collisions but allows
+    same-face refresh for retransmits.)
 5. End-to-end I1→I2→D2→D1 against the embedded engine.
 6. `ndn-compute` §8 layer + cross-impl interop (where peers support it).
 
