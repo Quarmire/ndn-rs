@@ -1,0 +1,42 @@
+# In-network compute
+
+`ndn-compute` (`crates/extension/ndn-compute`) lets a forwarder answer Interests
+with *computed* Data. A synthetic `ComputeFace` routes matching Interests to a
+named function and injects the result back into the pipeline, so it caches in
+the Content Store and aggregates in the PIT exactly like fetched Data.
+
+## Layers
+
+| Tier | Entry point | Use |
+|------|-------------|-----|
+| 0 | `ComputeHandler` (`&Interest -> Data`) | full control over the wire Data |
+| 1 | `ComputeService::function` / `ComputeClient::call` | typed Rust args/results |
+
+`ComputeService::attach(&engine)` allocates the compute face on a live engine;
+each `register`/`function` call wires a FIB route for the function prefix to
+that face. Because the face is local-scope, injected results skip validation and
+are admitted to the CS on the engine's local-trust path.
+
+## Determinism (caching contract)
+
+Every function is transparent or opaque:
+
+- **Transparent** (`function`) — the result is fully determined by the
+  invocation name. The result Data carries a freshness period, so it caches and
+  identical concurrent calls coalesce in the PIT into a single execution.
+- **Opaque** (`opaque_function`) — the client adds an unpredictable nonce name
+  component and the result is non-fresh, so calls never alias or serve stale.
+
+Opaque calls **must** disambiguate via a name component, never via the
+`ApplicationParameters` digest: the engine strips the
+`ParametersSha256DigestComponent` before PIT/CS keying (see the PIT
+substrate-extension doctrine in [`ARCHITECTURE.md`](../ARCHITECTURE.md)), so two
+otherwise-identical opaque calls would otherwise collapse onto one entry.
+
+## Cross-implementation spec
+
+The wire conventions (naming, determinism flags, thunks for long-running
+compute, reflexive parameter pull) are specified for other NDN libraries in
+`docs/notes/compute-wire-spec-2026-05-21.md`, aligned with NFN and RICE. The
+architecture and API rationale are in `docs/notes/compute-design-2026-05-21.md`.
+WASM-sandboxed executors and thunks are planned tiers, not yet implemented.
