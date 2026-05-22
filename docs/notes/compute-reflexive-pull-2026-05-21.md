@@ -85,4 +85,6 @@ surfaces the signer (witnesses `reflexive_authenticated_*`). The
 **confidentiality** leg also landed: `function_reflexive_sealed` (X25519+AES-GCM
 sealed box, `sealed-params` feature) encrypts params over the reverse path, and
 `function_reflexive_secure` combines auth + confidentiality (MITM-resistant).
-Remaining: multi-hop interop across non-reflexive forwarders.
+Multi-hop is witnessed across two ndn-rs forwarders
+(`reflexive_multi_hop_traverses_intermediate_forwarder`). Remaining: cross-impl
+interop with a non-ndn-rs reflexive-aware forwarder (none ships one yet).

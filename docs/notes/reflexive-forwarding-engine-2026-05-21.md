@@ -129,5 +129,10 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
 
 All of §1–§5 plus the authorization, confidentiality, and combined
 (`function_reflexive_secure` — validated **and** sealed, MITM-resistant) legs are
-committed and witnessed. Remaining: multi-hop cross-impl interop where peers
-support reflexive forwarding.
+committed and witnessed. **Multi-hop** is also witnessed: two ndn-rs forwarders
+joined by a link, with the reverse Interest traversing the intermediate hop
+(`reflexive_multi_hop_traverses_intermediate_forwarder` + `rf_multi_hop.sh`),
+exercising the §2 all-hops property. Remaining: **cross-implementation** interop —
+a reverse path crossing a *non-ndn-rs* reflexive-aware forwarder — which depends
+on another NDN implementation shipping reflexive forwarding (none does yet), so
+it is a testbed/ecosystem item, not library work.
