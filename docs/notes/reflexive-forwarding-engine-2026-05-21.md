@@ -117,8 +117,12 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
     `ndn-compute` §8 layer (`ComputeService::function_reflexive`): the node
     reads `R`, Interests `R/params` over the reverse path, computes, answers.
     Witness `reflexive_function_end_to_end` + `testbed/tests/audit/rf_compute_end_to_end.sh`.
-6. Cross-impl interop (where peers support reflexive forwarding) and the
-    authenticated I2/D2 key-exchange leg remain future work.
+6. **Authorization leg landed.** `ComputeService::function_reflexive_authenticated`
+    validates the consumer's signed params Data (D2) against a `Validator`
+    before computing, and surfaces the signer's key name. Witnesses
+    `reflexive_authenticated_{validates_and_computes,rejects_unsigned}`.
+    Remaining: the **confidentiality** key-exchange (encrypted params) and
+    multi-hop cross-impl interop where peers support reflexive forwarding.
 
-All of §1–§5 are committed and witnessed. Remaining: multi-hop cross-impl
-interop and authenticated parameter exchange.
+All of §1–§5 plus the authorization leg are committed and witnessed. Remaining:
+confidentiality (DH/encrypted params) and multi-hop cross-impl interop.

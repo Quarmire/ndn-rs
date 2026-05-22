@@ -69,5 +69,7 @@ The wire conventions (naming, determinism flags, thunks for long-running
 compute, reflexive parameter pull) are specified for other NDN libraries in
 `docs/notes/compute-wire-spec-2026-05-21.md`, aligned with NFN and RICE. The
 architecture and API rationale are in `docs/notes/compute-design-2026-05-21.md`.
-Authenticated parameter exchange and multi-hop interop across non-reflexive
+`function_reflexive_authenticated` adds RICE's authorization leg: the node
+validates the consumer's signed params before computing and learns the signer.
+Confidentiality (encrypted params) and multi-hop interop across non-reflexive
 forwarders remain future work.

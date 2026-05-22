@@ -79,5 +79,8 @@ the `REFLEXIVE_NAME` Interest element, a hardened `ReflexiveTable`,
 install-on-ingress, and reverse routing. `ndn-compute` exposes it as
 `ComputeService::function_reflexive`, witnessed end-to-end by
 `reflexive_function_end_to_end` (full RICE I1→I2→D2→D1 on the embedded engine).
-Remaining: the authenticated I2/D2 key-exchange leg and multi-hop interop across
+The **authorization leg** also landed: `function_reflexive_authenticated`
+validates the consumer's signed D2 against a `Validator` before computing and
+surfaces the signer (witnesses `reflexive_authenticated_*`). Remaining: the
+**confidentiality** key-exchange (encrypted params) and multi-hop interop across
 non-reflexive forwarders.
