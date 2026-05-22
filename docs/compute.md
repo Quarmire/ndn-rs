@@ -13,6 +13,7 @@ the Content Store and aggregates in the PIT exactly like fetched Data.
 | 1 | `ComputeService::function` / `ComputeClient::call` | typed Rust args/results |
 | 2 | `ComputeService::executor_function` + `ComputeExecutor` | sandboxed/native bytes→bytes kernels |
 | 3 | `ComputeService::job` + `ComputeClient::call_job` | long-running jobs via thunks |
+| — | `ComputeService::function_ref` + `ComputeContext` | pull a parameter by name |
 
 `ComputeExecutor` is the backend seam: a native kernel or a `WasmExecutor`
 (`wasm-exec` feature — wasmtime, per-invocation fuel) plug in behind the same
@@ -46,6 +47,19 @@ Opaque calls **must** disambiguate via a name component, never via the
 `ParametersSha256DigestComponent` before PIT/CS keying (see the PIT
 substrate-extension doctrine in [`ARCHITECTURE.md`](../ARCHITECTURE.md)), so two
 otherwise-identical opaque calls would otherwise collapse onto one entry.
+
+## Parameters by reference
+
+When an input is too large to encode in the name, a `function_ref` handler can
+take the parameter's *name* as its argument and pull it with
+`ComputeContext::fetch`, which issues an in-process Interest. This is the
+NFN-style "dereference an argument name" model and requires the parameter name
+to be routable to a producer.
+
+It is **not** RICE reflexive forwarding (wire spec §8), which would let a node
+call back an unroutable consumer over a reverse path. That needs engine-level
+reflexive-forwarding support; the design and hardening plan are in
+`docs/notes/reflexive-forwarding-engine-2026-05-21.md`.
 
 ## Cross-implementation spec
 

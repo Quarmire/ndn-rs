@@ -54,6 +54,16 @@ producer for the parameter name, and it would be documented as such rather than
 as §8. It is implementable in `ndn-compute` alone (an internal fetch face +
 `ComputeContext::fetch`), ~80 lines, no engine changes.
 
+**Landed 2026-05-21** as `ComputeService::function_ref` + `ComputeContext::fetch`.
+One caveat surfaced: the handler re-enters the pipeline, so it **deadlocks on a
+single-threaded async runtime** and requires a multi-threaded one (the
+production default). Root cause is suspected to be the engine holding a `DashMap`
+(PIT/CS) shard guard across an `.await`: on a current-thread runtime the nested
+packet, scheduled on the same thread, blocks on that shard while the guard
+holder is suspended. This is a latent engine hazard for *any* re-entrant path,
+not just compute — worth a separate engine investigation (audit witness: drive a
+re-entrant fetch on a current-thread runtime and assert no deadlock).
+
 ## Recommendation
 
 Reflexive forwarding is a general engine capability (it benefits NDNCERT, RICE,

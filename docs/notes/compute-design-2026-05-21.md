@@ -273,9 +273,21 @@ before and 0 after, per the project's witness-first workflow.
    `thunk.rs` unit round-trip. **Opaque jobs landed 2026-05-21**
    (`ComputeService::opaque_job` / `ComputeClient::call_opaque_job`): a per-call
    nonce makes each invocation a distinct thunk with a non-fresh result, so
-   jobs never share — witness `opaque_job_runs_each_call_separately`. Reflexive
-   parameter pull (§8) remains future work. (Job store currently never evicts;
-   add TTL/eviction before production use with opaque jobs.)
+   jobs never share — witness `opaque_job_runs_each_call_separately`. (Job store
+   currently never evicts; add TTL/eviction before production use with opaque
+   jobs.)
+
+   **Argument-by-reference landed 2026-05-21** (`ComputeService::function_ref` +
+   `ComputeContext::fetch`): a handler pulls a parameter *by name* via an
+   in-process sub-Interest (NFN-style dereference, wire spec §3.2). The
+   referenced name must be routable to a producer; one shared in-process
+   consumer serializes fetches. Witness:
+   `tests/end_to_end.rs::function_ref_pulls_parameter_by_reference`. This is
+   **not** RICE reflexive forwarding (§8): calling back an unroutable consumer
+   needs engine-level support — gap analysis in
+   [`compute-reflexive-pull-2026-05-21.md`](compute-reflexive-pull-2026-05-21.md),
+   hardened engine design in
+   [`reflexive-forwarding-engine-2026-05-21.md`](reflexive-forwarding-engine-2026-05-21.md).
 7. **C-COMPUTE-07 — landed 2026-05-21.** Testbed audit witnesses
    `testbed/tests/audit/compute0{1,2,5,6}_*.sh` (GREP-PROOF for promotion +
    RUST-UNIT wrappers around the crate tests, exit 0 today) and the user-facing

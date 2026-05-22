@@ -1,0 +1,101 @@
+# Reflexive forwarding — hardened engine primitive (design)
+
+Status: design draft, 2026-05-21. Spec-scope (touches `ndn-packet` and
+`ndn-engine`); needs sign-off before code. Motivated by compute wire spec §8
+(see [`compute-reflexive-pull-2026-05-21.md`](compute-reflexive-pull-2026-05-21.md)),
+but specified as a **general** forwarding capability, not a compute-only hack.
+
+## 1. What it is, and why it's general
+
+Reflexive forwarding lets a producer send an Interest *back toward a consumer*
+along a temporary reverse path the consumer's original Interest established —
+without the consumer holding any routable prefix. It is the primitive under
+RICE's I1→I2→D2→D1 handshake, and it is independently useful for any
+request/callback pattern (NDNCERT challenge exchange, authenticated/parameterized
+compute, key exchange). Reference: `draft-oran-icnrg-reflexive-forwarding`.
+
+## 2. The all-hops property (deployment contract)
+
+Interests route by FIB; Data routes by PIT breadcrumbs. The reverse Interest
+(I2) is a *new Interest* under the reflexive name, so it is FIB-routed — and no
+hop has a route for it unless that hop installed one when it saw the forward
+Interest. **Therefore every on-path forwarder between consumer and producer must
+implement reflexive forwarding.** A non-supporting hop yields `NoRoute` for I2;
+there is no transparent tunnel-through. Consequences:
+
+- First-hop / edge compute (consumer directly attached to the reflexive-aware
+  node) is the sweet spot: the only on-path forwarder is ours.
+- Homogeneous ndn-rs meshes work end to end.
+- A reverse path crossing a forwarder that lacks the feature does not traverse —
+  a documented interop limitation, not a bug. Endpoints fall back to L1 (no
+  reflexive params) per compute wire spec §8.
+
+## 3. Wire
+
+A single name component / LP field, `T_REFLEXIVE_NAME` (codepoint per the
+ICNRG draft), carrying an unpredictable ≥64-bit value `R`. It appears once, as a
+high-order component, on the forward Interest. `ndn-packet` gains encode/decode
++ a structural witness.
+
+## 4. The reverse-FIB primitive
+
+On an Interest carrying `R`, a forwarder installs a **reflexive route**
+`R → incoming FaceId`, distinct from the normal FIB, scoped to the matching PIT
+entry's lifetime. I2 (named under `R`) longest-prefix-matches the reflexive
+route and is forwarded to that single face — the exact inverse of I1's path, hop
+by hop. Producer-side, a face/handler gains the ability to **originate** an
+Interest under `R` and await its Data (via a PIT token or a dedicated in-proc
+consumer wired to the engine).
+
+## 5. Hardening — witnessed requirements
+
+The abuse surface reduces to "temporary reverse state that points only backward
+and expires with the PIT," hardened with the disciplines the engine already
+uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
+0 after.
+
+- **W-RF-1 Backward-only (structural anti-amplification).** A reflexive route
+  points *only* at the exact face the forward Interest arrived on; it can never
+  be set to an operator- or attacker-chosen face. Witness: attempt to steer a
+  reflexive route elsewhere → rejected. This kills reflection: I2 can only reach
+  whoever actually sent I1.
+- **W-RF-2 Unpredictable, single-use names.** `R` must be ≥64-bit and rejected
+  if reused while live (reuse the per-key replay discipline). Witness: a guessable
+  / replayed `R` is refused.
+- **W-RF-3 PIT-bound lifetime.** The reflexive route is created with the PIT
+  entry and removed on satisfy *or* expiry — no orphaned reverse state. Witness:
+  drive an Interest to expiry, assert the reflexive route is gone.
+- **W-RF-4 Per-face state cap + rate limit.** Reflexive routes per incoming face
+  are bounded and rate-limited through the existing `rate_limit_hook`; floods
+  are shed, not buffered unbounded. Witness: flood beyond the cap → excess
+  refused, established routes intact.
+- **W-RF-5 Scope confinement.** A reverse Interest is forwarded only along
+  reflexive routes, never re-injected into normal FIB forwarding, and does not
+  itself spawn further reflexive state. Witness: a reverse Interest with no
+  matching reflexive route is dropped, not FIB-routed.
+- **W-RF-6 Monotonic face identity.** The reverse target is a `FaceId` that is
+  never recycled (existing engine invariant), so a closed-then-reopened face
+  cannot inherit a stale reverse route. Witness: reuse-after-close → no misroute.
+- **W-RF-7 No privilege escalation.** Reflexive routes grant reachability only
+  to the originating consumer face; they never widen FIB visibility or bypass
+  scope/trust checks that a normal Interest from that face would face.
+
+## 6. API sketch
+
+- `ndn-packet`: `ReflexiveName` TLV with encode/decode.
+- `ndn-engine`: reflexive-route table (mirrors FIB ergonomics, PIT-lifetime
+  bound); `EngineConfig` knobs for per-face cap + rate; a `reflexive_origin`
+  capability for faces/handlers to emit an Interest under `R` and await Data.
+- `ndn-compute` (later): a `job`/`function` variant whose handler pulls the
+  declared parameter set over the reflexive path, then computes (realizes §8).
+
+## 7. Phasing
+
+1. `ndn-packet` `T_REFLEXIVE_NAME` + witness.
+2. `ndn-engine` reflexive-route table + PIT-bound lifecycle (W-RF-1,3,6).
+3. Producer-initiated Interest origination + await.
+4. Hardening knobs + W-RF-2,4,5,7 witnesses.
+5. End-to-end I1→I2→D2→D1 against the embedded engine.
+6. `ndn-compute` §8 layer + cross-impl interop (where peers support it).
+
+Each phase is independently witnessed; nothing ships until its witnesses pass.
