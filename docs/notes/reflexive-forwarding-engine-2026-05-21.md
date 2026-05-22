@@ -81,6 +81,29 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
   to the originating consumer face; they never widen FIB visibility or bypass
   scope/trust checks that a normal Interest from that face would face.
 
+## Management surface (landed 2026-05-22)
+
+Reflexive forwarding is operable at runtime via an ndn-rs-extension mgmt module
+`/localhost/nfd/reflexive` (signed-command gated, like other non-NFD modules):
+
+- `enable` / `disable` — toggle installing new reverse routes. `disable` is a
+  **graceful drain**: existing routes keep being served until they expire, so
+  in-flight handshakes complete; only new invocations lose the reflexive
+  callback (spec-conformant L1 degradation — apps treat reflexive pull as
+  best-effort).
+- `config` — set the per-face cap (`Capacity`, W-RF-4) and lifetime ceiling
+  (`ExpirationPeriod` ms, W-RF-3); echoes current settings.
+- `flush` — immediately drop all routes (the abrupt stop; breaks in-flight).
+- `info` — settings + live route count + counters (installs/refused/expired/
+  lookup-hits).
+
+Backed by runtime-mutable `ReflexiveTable` knobs (atomics) + an `enabled` flag +
+counters; `EngineConfig.reflexive` carries the boot-time defaults. Witnesses:
+`ndn_engine::reflexive::tests` (knobs) + `ndn_mgmt::modules::reflexive::tests`
+(dispatch) + `rf_mgmt.sh`. Still TOML-config-only gap: a `[reflexive]` block in
+the forwarder config to seed the defaults (the live module already overrides
+them).
+
 ## 6. API sketch
 
 - `ndn-packet`: `ReflexiveName` TLV with encode/decode.
