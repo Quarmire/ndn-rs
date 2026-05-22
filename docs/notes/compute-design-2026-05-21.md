@@ -264,8 +264,14 @@ before and 0 after, per the project's witness-first workflow.
    `tests/wasm_exec.rs` (echo round-trip + fuel-trap) and
    `tests/end_to_end.rs::wasm_executor_function_round_trip`. Run with
    `cargo test -p ndn-compute --features wasm-exec`.
-6. **C-COMPUTE-06** — Tier 3 thunks. Witness: RUST-UNIT deferred outcome →
-   thunk Data → poll → result; INTEROP later.
+6. **C-COMPUTE-06 — landed 2026-05-21.** Tier 3 thunks (transparent jobs).
+   `ComputeService::job` registers an invoke endpoint (`<prefix>`) that spawns
+   the background computation and returns a `Thunk` (spec §7/§11 TLV in
+   `thunk.rs`) plus a poll endpoint (`<prefix>/thunk`); `ComputeClient::call_job`
+   runs the handshake (fetch → thunk → poll until result). Identical args share
+   one job. Witness: `tests/end_to_end.rs::job_thunk_handshake_and_sharing` +
+   `thunk.rs` unit round-trip. Reflexive parameter pull (§8) and opaque jobs
+   remain future work.
 7. **C-COMPUTE-07** — wire-spec conformance witnesses + cross-impl interop stub.
 
 Docs (wiki) land with the code per the docs-with-code convention: a single
