@@ -254,8 +254,8 @@ before and 0 after, per the project's witness-first workflow.
    (appends a nonce component, requests fresh). Witnesses:
    `transparent_concurrent_calls_coalesce` (two concurrent identical calls → one
    execution) and `opaque_calls_do_not_coalesce` (two opaque calls → two).
-   Note: witnesses are crate `tests/` (run via `cargo test -p ndn-compute`); the
-   `testbed/tests/audit/*.sh` RUST-UNIT wrappers are deferred to C-COMPUTE-07.
+   Crate `tests/` witnesses (run via `cargo test -p ndn-compute`) are wrapped by
+   `testbed/tests/audit/compute02_typed_determinism.sh` (see C-COMPUTE-07).
 5. **C-COMPUTE-05 — landed 2026-05-21.** `ComputeExecutor` seam (sync
    bytes→bytes; blanket impl for `Fn(&[u8]) -> Result<Bytes>`) + `WasmExecutor`
    (`wasm-exec` feature, wasmtime 31, per-invocation fuel, `ndn_compute`
@@ -272,7 +272,14 @@ before and 0 after, per the project's witness-first workflow.
    one job. Witness: `tests/end_to_end.rs::job_thunk_handshake_and_sharing` +
    `thunk.rs` unit round-trip. Reflexive parameter pull (§8) and opaque jobs
    remain future work.
-7. **C-COMPUTE-07** — wire-spec conformance witnesses + cross-impl interop stub.
+7. **C-COMPUTE-07 — landed 2026-05-21.** Testbed audit witnesses
+   `testbed/tests/audit/compute0{1,2,5,6}_*.sh` (GREP-PROOF for promotion +
+   RUST-UNIT wrappers around the crate tests, exit 0 today) and the user-facing
+   wiki page `docs/wiki/src/guides/in-network-compute.md` (registered in
+   SUMMARY, within the 30-page cap and phase4 length/word witnesses). A
+   cross-implementation interop test (ndn-rs compute answered by a non-Rust
+   consumer) remains future work — it depends on the wire-spec TLV codes
+   stabilizing past provisional.
 
 Docs (wiki) land with the code per the docs-with-code convention: a single
 user-facing `docs/wiki/src/...` compute page (kept within the page cap), the
