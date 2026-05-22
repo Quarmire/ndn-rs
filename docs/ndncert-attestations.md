@@ -103,10 +103,16 @@ sub-challenges were met and their per-sub evidence — not just the kinds.
   under `challenge_attestations` (empty when the cert carries none).
 - **Dashboard:** the trust-path inspector renders each leaf as a `kind` chip
   plus a rendered detail line.
-- **Issuance policy:** `IssuancePolicy` (the post-challenge gate) runs *before*
-  issuance, so it can't read a cert's own attestations; it is the natural home
-  for a *future* rule that gates on the attestations of a *requester's existing*
-  cert.
+- **Issuance policy:** the satisfied challenge's `AttestationSet` is exposed to
+  `IssuancePolicy` via `IssuanceContext::attestation`, so a policy can gate on
+  *how* the challenge was met — beyond what `challenge_type` alone conveys. The
+  built-in `RequireAttestationKind { prefix, required_kind, require_signed }`
+  does this: e.g. names under `/high-trust` must carry a `device-approval`
+  leaf, optionally an independently *signed* one (distinguishing a
+  cross-process approval from an in-process one). (This gates on the
+  *just-satisfied* challenge; gating on a renewal requester's *prior* cert's
+  attestations would additionally need the existing cert threaded into the
+  context — not built.)
 
 ## Independently-signed leaves (cross-process device-approval)
 
