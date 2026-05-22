@@ -32,10 +32,11 @@ there is no transparent tunnel-through. Consequences:
 
 ## 3. Wire
 
-A single name component / LP field, `T_REFLEXIVE_NAME` (codepoint per the
-ICNRG draft), carrying an unpredictable ≥64-bit value `R`. It appears once, as a
-high-order component, on the forward Interest. `ndn-packet` gains encode/decode
-+ a structural witness.
+A top-level Interest element `REFLEXIVE_NAME` carrying an unpredictable Name `R`,
+on the forward Interest. **Landed** in `ndn-packet` (provisional codepoint
+`0x0402`, even/non-critical so non-implementing forwarders ignore it): the
+`Interest::reflexive_name()` accessor, `InterestBuilder::reflexive_name()`, and
+`random_reflexive_name()` (`/rfx/<16 CSPRNG bytes>`), with round-trip witnesses.
 
 ## 4. The reverse-FIB primitive
 
@@ -91,11 +92,19 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
 
 ## 7. Phasing
 
-1. `ndn-packet` `T_REFLEXIVE_NAME` + witness.
-2. `ndn-engine` reflexive-route table + PIT-bound lifecycle (W-RF-1,3,6).
-3. Producer-initiated Interest origination + await.
-4. Hardening knobs + W-RF-2,4,5,7 witnesses.
+1. **Landed.** `ndn-packet` `REFLEXIVE_NAME` + round-trip witness.
+2a. **Landed.** `ndn-engine::ReflexiveTable` (reverse routes, LPM, expiry,
+    per-face cap) with unit witnesses for W-RF-1/3/4/6.
+2b. `ndn-engine` wiring: install the route on Interest ingress (when a
+    `reflexive_name` is present), sweep expired routes in the expiry task,
+    `remove` on satisfy, `remove_face` on teardown. Hot-path; do carefully.
+3. Reverse routing: consult `ReflexiveTable` before FIB so an Interest under
+    `R` routes to its reverse face, scope-confined (W-RF-5); plus a
+    producer-initiated Interest-origination + await API.
+4. Hardening witnesses W-RF-2 (unpredictable/single-use), W-RF-5, W-RF-7, and
+    `testbed/tests/audit/rf*.sh` wrappers.
 5. End-to-end I1→I2→D2→D1 against the embedded engine.
 6. `ndn-compute` §8 layer + cross-impl interop (where peers support it).
 
 Each phase is independently witnessed; nothing ships until its witnesses pass.
+Phases 1 and 2a are committed; 2b onward is the hot-path engine integration.
