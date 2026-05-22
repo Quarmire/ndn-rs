@@ -113,8 +113,12 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
     `testbed/tests/audit/rf_*.sh` RUST-UNIT wrappers. (W-RF-2 single-use is
     generation-side; the engine refuses cross-face collisions but allows
     same-face refresh for retransmits.)
-5. End-to-end I1→I2→D2→D1 against the embedded engine.
-6. `ndn-compute` §8 layer + cross-impl interop (where peers support it).
+5. **Landed.** End-to-end I1→I2→D2→D1 against the embedded engine plus the
+    `ndn-compute` §8 layer (`ComputeService::function_reflexive`): the node
+    reads `R`, Interests `R/params` over the reverse path, computes, answers.
+    Witness `reflexive_function_end_to_end` + `testbed/tests/audit/rf_compute_end_to_end.sh`.
+6. Cross-impl interop (where peers support reflexive forwarding) and the
+    authenticated I2/D2 key-exchange leg remain future work.
 
-Each phase is independently witnessed; nothing ships until its witnesses pass.
-Phases 1 and 2a are committed; 2b onward is the hot-path engine integration.
+All of §1–§5 are committed and witnessed. Remaining: multi-hop cross-impl
+interop and authenticated parameter exchange.

@@ -56,10 +56,12 @@ take the parameter's *name* as its argument and pull it with
 NFN-style "dereference an argument name" model and requires the parameter name
 to be routable to a producer.
 
-It is **not** RICE reflexive forwarding (wire spec §8), which would let a node
-call back an unroutable consumer over a reverse path. That needs engine-level
-reflexive-forwarding support; the design and hardening plan are in
-`docs/notes/reflexive-forwarding-engine-2026-05-21.md`.
+For a consumer that holds no routable prefix, `function_reflexive` pulls the
+params over the **reflexive reverse path** instead (RICE §8): the invocation
+Interest carries an unpredictable reflexive name `R`, the node Interests
+`R/params` back along the path the Interest arrived on, and the consumer answers
+without registering any prefix. This builds on the engine's reflexive-forwarding
+support — see `docs/notes/reflexive-forwarding-engine-2026-05-21.md`.
 
 ## Cross-implementation spec
 
@@ -67,5 +69,5 @@ The wire conventions (naming, determinism flags, thunks for long-running
 compute, reflexive parameter pull) are specified for other NDN libraries in
 `docs/notes/compute-wire-spec-2026-05-21.md`, aligned with NFN and RICE. The
 architecture and API rationale are in `docs/notes/compute-design-2026-05-21.md`.
-Reflexive parameter pull (large/authenticated inputs) is planned, not yet
-implemented.
+Authenticated parameter exchange and multi-hop interop across non-reflexive
+forwarders remain future work.

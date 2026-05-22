@@ -67,6 +67,17 @@ re-entrant fetches fine on one thread.)
 
 Reflexive forwarding is a general engine capability (it benefits NDNCERT, RICE,
 and any callback pattern), so it deserves its own spec-scope design + sign-off
-rather than being bolted on under the compute crate. Until then, §8 stays
-documented-but-unimplemented. The argument-by-reference middle step is available
-if a concrete use case wants pull-by-reference sooner.
+rather than being bolted on under the compute crate. The argument-by-reference
+middle step is available for pull-by-reference where the consumer is routable.
+
+## Update: implemented 2026-05-22
+
+§8 reflexive forwarding is now implemented end-to-end. The engine gained
+reflexive-forwarding support (design + invariants in
+[`reflexive-forwarding-engine-2026-05-21.md`](reflexive-forwarding-engine-2026-05-21.md)):
+the `REFLEXIVE_NAME` Interest element, a hardened `ReflexiveTable`,
+install-on-ingress, and reverse routing. `ndn-compute` exposes it as
+`ComputeService::function_reflexive`, witnessed end-to-end by
+`reflexive_function_end_to_end` (full RICE I1→I2→D2→D1 on the embedded engine).
+Remaining: the authenticated I2/D2 key-exchange leg and multi-hop interop across
+non-reflexive forwarders.
