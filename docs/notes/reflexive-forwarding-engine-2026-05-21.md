@@ -98,11 +98,12 @@ Reflexive forwarding is operable at runtime via an ndn-rs-extension mgmt module
   lookup-hits).
 
 Backed by runtime-mutable `ReflexiveTable` knobs (atomics) + an `enabled` flag +
-counters; `EngineConfig.reflexive` carries the boot-time defaults. Witnesses:
+counters; `EngineConfig.reflexive` carries the boot-time defaults, seeded from a
+`[reflexive]` block in the forwarder TOML (`enabled` / `max_per_face` /
+`max_lifetime_ms`; the live module overrides at runtime). Witnesses:
 `ndn_engine::reflexive::tests` (knobs) + `ndn_mgmt::modules::reflexive::tests`
-(dispatch) + `rf_mgmt.sh`. Still TOML-config-only gap: a `[reflexive]` block in
-the forwarder config to seed the defaults (the live module already overrides
-them).
+(dispatch) + `ndn_config` `reflexive_config_parses_and_defaults` + `rf_mgmt.sh` +
+`rf_config.sh`.
 
 ## 6. API sketch
 
