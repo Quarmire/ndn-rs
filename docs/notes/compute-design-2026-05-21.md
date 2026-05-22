@@ -270,8 +270,12 @@ before and 0 after, per the project's witness-first workflow.
    `thunk.rs`) plus a poll endpoint (`<prefix>/thunk`); `ComputeClient::call_job`
    runs the handshake (fetch → thunk → poll until result). Identical args share
    one job. Witness: `tests/end_to_end.rs::job_thunk_handshake_and_sharing` +
-   `thunk.rs` unit round-trip. Reflexive parameter pull (§8) and opaque jobs
-   remain future work.
+   `thunk.rs` unit round-trip. **Opaque jobs landed 2026-05-21**
+   (`ComputeService::opaque_job` / `ComputeClient::call_opaque_job`): a per-call
+   nonce makes each invocation a distinct thunk with a non-fresh result, so
+   jobs never share — witness `opaque_job_runs_each_call_separately`. Reflexive
+   parameter pull (§8) remains future work. (Job store currently never evicts;
+   add TTL/eviction before production use with opaque jobs.)
 7. **C-COMPUTE-07 — landed 2026-05-21.** Testbed audit witnesses
    `testbed/tests/audit/compute0{1,2,5,6}_*.sh` (GREP-PROOF for promotion +
    RUST-UNIT wrappers around the crate tests, exit 0 today) and the user-facing

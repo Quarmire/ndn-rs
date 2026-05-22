@@ -23,7 +23,8 @@ A `job` answers the invocation Interest with a **thunk** — a `Thunk` TLV namin
 `<prefix>/thunk/<args>` plus a completion estimate — and runs the computation in
 the background. The client polls the thunk name until the result is ready.
 Identical arguments map to the same thunk, so concurrent callers share one
-execution.
+execution. An `opaque_job` (paired with `ComputeClient::call_opaque_job`)
+appends a per-call nonce instead, so every invocation runs as its own job.
 
 `ComputeService::attach(&engine)` allocates the compute face on a live engine;
 each `register`/`function` call wires a FIB route for the function prefix to
@@ -52,5 +53,5 @@ The wire conventions (naming, determinism flags, thunks for long-running
 compute, reflexive parameter pull) are specified for other NDN libraries in
 `docs/notes/compute-wire-spec-2026-05-21.md`, aligned with NFN and RICE. The
 architecture and API rationale are in `docs/notes/compute-design-2026-05-21.md`.
-Reflexive parameter pull (large/authenticated inputs) and opaque jobs are
-planned, not yet implemented.
+Reflexive parameter pull (large/authenticated inputs) is planned, not yet
+implemented.
