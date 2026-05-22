@@ -83,5 +83,6 @@ The **authorization leg** also landed: `function_reflexive_authenticated`
 validates the consumer's signed D2 against a `Validator` before computing and
 surfaces the signer (witnesses `reflexive_authenticated_*`). The
 **confidentiality** leg also landed: `function_reflexive_sealed` (X25519+AES-GCM
-sealed box, `sealed-params` feature) encrypts params over the reverse path.
+sealed box, `sealed-params` feature) encrypts params over the reverse path, and
+`function_reflexive_secure` combines auth + confidentiality (MITM-resistant).
 Remaining: multi-hop interop across non-reflexive forwarders.

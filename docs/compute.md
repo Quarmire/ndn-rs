@@ -72,6 +72,8 @@ architecture and API rationale are in `docs/notes/compute-design-2026-05-21.md`.
 `function_reflexive_authenticated` adds RICE's authorization leg: the node
 validates the consumer's signed params before computing and learns the signer.
 `function_reflexive_sealed` (`sealed-params` feature) adds confidentiality — an
-X25519/AES-256-GCM sealed box so the params are encrypted over the reverse path;
-compose both for an authenticated, confidential exchange. Multi-hop interop
-across non-reflexive forwarders remains future work.
+X25519/AES-256-GCM sealed box so the params are encrypted over the reverse path.
+`function_reflexive_secure` combines both — validated *and* encrypted, with the
+signature over the sealed blob defeating key-exchange MITM — the recommended
+default on an untrusted path. Multi-hop interop across non-reflexive forwarders
+remains future work.

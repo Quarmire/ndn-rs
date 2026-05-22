@@ -127,7 +127,7 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
     forward-secret per request. Witnesses `sealed::tests::*` +
     `reflexive_sealed_end_to_end`.
 
-All of §1–§5 plus the authorization and confidentiality legs are committed and
-witnessed. Remaining: a combined authenticated-**and**-sealed variant (today
-they compose by using both) and multi-hop cross-impl interop where peers support
-reflexive forwarding.
+All of §1–§5 plus the authorization, confidentiality, and combined
+(`function_reflexive_secure` — validated **and** sealed, MITM-resistant) legs are
+committed and witnessed. Remaining: multi-hop cross-impl interop where peers
+support reflexive forwarding.
