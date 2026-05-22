@@ -11,6 +11,12 @@ the Content Store and aggregates in the PIT exactly like fetched Data.
 |------|-------------|-----|
 | 0 | `ComputeHandler` (`&Interest -> Data`) | full control over the wire Data |
 | 1 | `ComputeService::function` / `ComputeClient::call` | typed Rust args/results |
+| 2 | `ComputeService::executor_function` + `ComputeExecutor` | sandboxed/native bytes→bytes kernels |
+
+`ComputeExecutor` is the backend seam: a native kernel or a `WasmExecutor`
+(`wasm-exec` feature — wasmtime, per-invocation fuel) plug in behind the same
+trait. An executor's input rides a single name component, so executor-backed
+functions remain transparent (cached, PIT-coalesced).
 
 `ComputeService::attach(&engine)` allocates the compute face on a live engine;
 each `register`/`function` call wires a FIB route for the function prefix to
@@ -39,4 +45,5 @@ The wire conventions (naming, determinism flags, thunks for long-running
 compute, reflexive parameter pull) are specified for other NDN libraries in
 `docs/notes/compute-wire-spec-2026-05-21.md`, aligned with NFN and RICE. The
 architecture and API rationale are in `docs/notes/compute-design-2026-05-21.md`.
-WASM-sandboxed executors and thunks are planned tiers, not yet implemented.
+Long-running thunks and reflexive parameter pull are planned tiers, not yet
+implemented.

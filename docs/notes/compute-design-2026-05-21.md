@@ -256,8 +256,14 @@ before and 0 after, per the project's witness-first workflow.
    execution) and `opaque_calls_do_not_coalesce` (two opaque calls → two).
    Note: witnesses are crate `tests/` (run via `cargo test -p ndn-compute`); the
    `testbed/tests/audit/*.sh` RUST-UNIT wrappers are deferred to C-COMPUTE-07.
-5. **C-COMPUTE-05** — `ComputeExecutor` seam + `WasmExecutor` (`wasm-exec`
-   feature). Witness: RUST-UNIT load a fixture `.wasm`, fuel-trap test.
+5. **C-COMPUTE-05 — landed 2026-05-21.** `ComputeExecutor` seam (sync
+   bytes→bytes; blanket impl for `Fn(&[u8]) -> Result<Bytes>`) + `WasmExecutor`
+   (`wasm-exec` feature, wasmtime 31, per-invocation fuel, `ndn_compute`
+   memory ABI) + `ComputeService::executor_function` (transparent; input rides
+   one name component, so caching/coalescing hold). Witnesses:
+   `tests/wasm_exec.rs` (echo round-trip + fuel-trap) and
+   `tests/end_to_end.rs::wasm_executor_function_round_trip`. Run with
+   `cargo test -p ndn-compute --features wasm-exec`.
 6. **C-COMPUTE-06** — Tier 3 thunks. Witness: RUST-UNIT deferred outcome →
    thunk Data → poll → result; INTEROP later.
 7. **C-COMPUTE-07** — wire-spec conformance witnesses + cross-impl interop stub.
