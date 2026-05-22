@@ -95,12 +95,18 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
 1. **Landed.** `ndn-packet` `REFLEXIVE_NAME` + round-trip witness.
 2a. **Landed.** `ndn-engine::ReflexiveTable` (reverse routes, LPM, expiry,
     per-face cap) with unit witnesses for W-RF-1/3/4/6.
-2b. `ndn-engine` wiring: install the route on Interest ingress (when a
-    `reflexive_name` is present), sweep expired routes in the expiry task,
-    `remove` on satisfy, `remove_face` on teardown. Hot-path; do carefully.
-3. Reverse routing: consult `ReflexiveTable` before FIB so an Interest under
-    `R` routes to its reverse face, scope-confined (W-RF-5); plus a
-    producer-initiated Interest-origination + await API.
+2b. **Landed.** Wiring: `ReflexiveTable` in `EngineInner` (+ `reflexive()`
+    accessor) and `PacketDispatcher` (native + wasm); install-on-ingress after
+    the PIT check; expiry-task sweep. Witness `reflexive_route_installed_on_ingress`.
+    (`remove`-on-satisfy / `remove_face`-on-teardown deferred — expiry GC bounds
+    the table; routes to dead faces are harmless since FaceIds never recycle.)
+3. **Landed.** Reverse routing: an Interest matching a live reflexive route is
+    forwarded only along it (never FIB; W-RF-5 holds because reflexive names
+    never appear in FIB), reusing the `Action::Send` path. Guarded by
+    `ReflexiveTable::is_empty()` so the common path skips the lookup. Producer
+    origination needs no new API — a node issues the reverse Interest via an
+    in-process consumer and this routing delivers it. Witness
+    `reflexive_reverse_routing_forwards_to_install_face`.
 4. Hardening witnesses W-RF-2 (unpredictable/single-use), W-RF-5, W-RF-7, and
     `testbed/tests/audit/rf*.sh` wrappers.
 5. End-to-end I1→I2→D2→D1 against the embedded engine.
