@@ -71,5 +71,7 @@ compute, reflexive parameter pull) are specified for other NDN libraries in
 architecture and API rationale are in `docs/notes/compute-design-2026-05-21.md`.
 `function_reflexive_authenticated` adds RICE's authorization leg: the node
 validates the consumer's signed params before computing and learns the signer.
-Confidentiality (encrypted params) and multi-hop interop across non-reflexive
-forwarders remain future work.
+`function_reflexive_sealed` (`sealed-params` feature) adds confidentiality — an
+X25519/AES-256-GCM sealed box so the params are encrypted over the reverse path;
+compose both for an authenticated, confidential exchange. Multi-hop interop
+across non-reflexive forwarders remains future work.

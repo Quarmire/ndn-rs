@@ -81,6 +81,7 @@ install-on-ingress, and reverse routing. `ndn-compute` exposes it as
 `reflexive_function_end_to_end` (full RICE I1→I2→D2→D1 on the embedded engine).
 The **authorization leg** also landed: `function_reflexive_authenticated`
 validates the consumer's signed D2 against a `Validator` before computing and
-surfaces the signer (witnesses `reflexive_authenticated_*`). Remaining: the
-**confidentiality** key-exchange (encrypted params) and multi-hop interop across
-non-reflexive forwarders.
+surfaces the signer (witnesses `reflexive_authenticated_*`). The
+**confidentiality** leg also landed: `function_reflexive_sealed` (X25519+AES-GCM
+sealed box, `sealed-params` feature) encrypts params over the reverse path.
+Remaining: multi-hop interop across non-reflexive forwarders.

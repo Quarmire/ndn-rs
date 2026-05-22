@@ -121,8 +121,13 @@ uses. Each is a binary witness (`testbed/tests/audit/rf*.sh`), exit 1 before /
     validates the consumer's signed params Data (D2) against a `Validator`
     before computing, and surfaces the signer's key name. Witnesses
     `reflexive_authenticated_{validates_and_computes,rejects_unsigned}`.
-    Remaining: the **confidentiality** key-exchange (encrypted params) and
-    multi-hop cross-impl interop where peers support reflexive forwarding.
+    The **confidentiality** leg also landed: `function_reflexive_sealed` +
+    `sealed` module (X25519 ECDH + HKDF-SHA256 + AES-256-GCM sealed box via
+    ring, `sealed-params` feature) encrypt the params over the reverse path,
+    forward-secret per request. Witnesses `sealed::tests::*` +
+    `reflexive_sealed_end_to_end`.
 
-All of §1–§5 plus the authorization leg are committed and witnessed. Remaining:
-confidentiality (DH/encrypted params) and multi-hop cross-impl interop.
+All of §1–§5 plus the authorization and confidentiality legs are committed and
+witnessed. Remaining: a combined authenticated-**and**-sealed variant (today
+they compose by using both) and multi-hop cross-impl interop where peers support
+reflexive forwarding.
