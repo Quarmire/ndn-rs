@@ -119,7 +119,7 @@ self-dismiss stale prompts — see `dashboard-security-design …` §5.5.4.
 
 ## NDNCERT integration
 
-`NdncertCa::serve_with_feed(ca_producer, ApproveFeed { … })` runs the `/CA/*`
+`NdncertCa::serve_with_feed(ca_producer, CaApproveFeed { … })` runs the `/CA/*`
 service and an approve-feed together, sharing the `PendingApprovalStore` the
-`DeviceApprovalChallenge` reads. (`ApproveFeed` is the NDNCERT-specific config
+`DeviceApprovalChallenge` reads. (`CaApproveFeed` is the NDNCERT-specific config
 struct; `ApprovalFeed` above is the standalone builder.)
