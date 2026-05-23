@@ -112,7 +112,7 @@ the `Produced`/`Consumed` role split keeps that honest.
   pending a trust-model doctrine memo. This is the genuinely hard NDN
   problem and is intentionally not attempted here.
 - **F3 (COPE-style inter-flow MAC NC)** — link-layer; belongs in an
-  `ndn-faces` link driver, not this crate.
+  `ndn-face-native` link driver, not this crate.
 - **NDNLP per-hop link-FEC** — a separate `ndn-transport` feature for
   known-lossy faces (BLE/WebRTC).
 
