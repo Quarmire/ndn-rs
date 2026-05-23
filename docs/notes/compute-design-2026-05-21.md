@@ -206,7 +206,7 @@ function under the transparent API and to emit/require the nonce on the client.
 
 ## 10. Crate layout & scope
 
-Promote `ndn-compute` from `crates/draft/` to `crates/extension/`:
+Promote `ndn-compute` from `crates/draft/` to `crates/`:
 
 - There is **no adopted community spec** for compute-over-NDN (NFN is research;
   RICE is an individual ICNRG draft). Therefore the crate is `extension`
@@ -240,7 +240,7 @@ Each step ships with a `testbed/tests/audit/<id>_<slug>.sh` witness that exits 1
 before and 0 after, per the project's witness-first workflow.
 
 1. **C-COMPUTE-01 — landed 2026-05-21.** Crate promoted `crates/draft/` →
-   `crates/extension/`, scope metadata + workspace paths updated, stale README
+   `crates/`, scope metadata + workspace paths updated, stale README
    rewritten to the real API, `docs/compute.md` created (was a dead
    `ARCHITECTURE.md` link), crate `//!` docs added.
 2. **C-COMPUTE-02 — landed 2026-05-21.** `ComputeService::attach` (allocates a

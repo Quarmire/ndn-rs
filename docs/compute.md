@@ -1,6 +1,6 @@
 # In-network compute
 
-`ndn-compute` (`crates/extension/ndn-compute`) lets a forwarder answer Interests
+`ndn-compute` (`crates/ndn-compute`) lets a forwarder answer Interests
 with *computed* Data. A synthetic `ComputeFace` routes matching Interests to a
 named function and injects the result back into the pipeline, so it caches in
 the Content Store and aggregates in the PIT exactly like fetched Data.

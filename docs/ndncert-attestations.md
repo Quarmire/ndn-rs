@@ -70,7 +70,7 @@ order and the AND/OR shape survive the wire.
 }
 ```
 
-The Rust types are in `crates/spec/ndn-cert/src/attestation.rs`
+The Rust types are in `crates/ndn-cert/src/attestation.rs`
 (`AttestationSet`, `ChallengeAttestation`, `Combinator`).
 
 ## How a leaf is produced
