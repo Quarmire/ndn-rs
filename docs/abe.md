@@ -35,7 +35,7 @@ the decrypt).
 // CP-ABE, single authority
 let policy = PolicyExpr::parse("dept:eng AND clearance:high")?;
 let (mp, ms) = bsw_setup()?;
-let hash = master_params_hash(&mp.public_key_bytes);
+let hash = Hash::of(&mp.public_key_bytes);
 let ct = encrypt(&policy, payload, &("/example/kgc".parse()?, hash, mp.clone()))?;
 
 // A consumer with the right attribute keys decrypts; others cannot.
