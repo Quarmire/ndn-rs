@@ -1,12 +1,14 @@
 # ndn-coding F2 wire spec (in-network RLNC recoding)
 
-Status: author-led wire spec, 2026-05-23. **Provisional** — gated behind
-`f2-recode`, not implemented. Companion to the trust-model doctrine
+Status: author-led wire spec, 2026-05-23 (rev. 2026-05-24). **Interop v1**,
+gated behind `f2-recode`. Companion to the trust-model doctrine
 [`../doctrine/nc-recoding-trust-model-2026-05-23.md`](../doctrine/nc-recoding-trust-model-2026-05-23.md)
 and the F1 spec [`coding-wire-spec-2026-05-22.md`](coding-wire-spec-2026-05-22.md).
 Not community-authoritative; RFC 9273 is the nearest anchor and specifies no
-NC wire format. TLV codes (§6) extend the F1 block and stay provisional until
-F2 lands.
+NC wire format. The TLV codes (§6) are **pinned** by golden byte-vectors in
+`crates/ndn-coding/tests/recode_interop.rs` — another implementation matches
+those bytes. They are frozen for interop v1 (they will be formally registered
+on first cross-impl validation, not changed silently).
 
 This document is what another NDN library implements to interoperate with
 ndn-rs F2: produce, recode, and decode random-linear-combination packets of
@@ -135,8 +137,14 @@ Fingerprint = FINGERPRINT-TYPE TLV-LENGTH      ; 0xE8
 ```
 
 For a coded packet `(vector c, payload y)`, `<r, y>` must equal `Σ c[s]·h[s]`.
-Caveat: if `r` is public before an adaptive attacker, it can be defeated —
-use delayed-seed reveal / consumer challenge in adversarial settings.
+
+**Delayed-seed mode** (adaptive-resistant): the descriptor may carry
+`FpSeedHash = SHA-256(r)` (0xF4) and an **empty** `FpR` — `r` is withheld until
+the producer reveals it later. Coders cannot filter in flight (the seed is
+secret), but once `r` is revealed a verifier checks `SHA-256(r)` against the
+commitment and then the homomorphic check retroactively, identifying polluters
+an attacker who committed before the reveal cannot pass. With public `r`
+(`FpR` non-empty, no `FpSeedHash`) the filter runs in flight.
 
 ### 3.4 RecodeToken (for `token-required`)
 
@@ -206,7 +214,7 @@ MAY emit a coded packet:
 A recoder MUST NOT alter `GenerationId`, `K`, `SymbolSize`, `Field`, or mix
 packets from different generations (intra-flow invariant, §1).
 
-## 6. TLV type codes (PROVISIONAL)
+## 6. TLV type codes (interop v1 — pinned by `recode_interop.rs`)
 
 F1 block (0xC8–0xD6) unchanged; F2 continues it. Even, non-critical.
 
@@ -234,6 +242,7 @@ F1 block (0xC8–0xD6) unchanged; F2 continues it. Even, non-critical.
 | RecodeToken | 0xEE | F2 |
 | TokenRecoder | 0xF0 | F2 |
 | TokenSig | 0xF2 | F2 |
+| FpSeedHash | 0xF4 | F2 (delayed fingerprint) |
 
 > Resolved (implementation pass, 2026-05-24): the §8 `SymbolSize` /
 > `GEN-DESCRIPTOR` collision is settled by giving `SymbolSize` the distinct
@@ -275,16 +284,15 @@ Also resolved 2026-05-24:
 
 - `token-required` capability wire form — `RecodeToken` (§3.4, codes 0xEE–0xF2),
   with `issue_token` / `verify_token_recoder` in `recode_face`.
-- In-flight pollution filter — `Fingerprint` (§3.3, codes 0xE8–0xEC).
-- Multi-hop lossy multicast — landed as NC.05b (two forwarders, two consumers,
-  per-consumer loss; both recover). Still simulated loss, not an RTT-vs-no-
-  recode throughput benchmark.
+- In-flight pollution filter — `Fingerprint` (§3.3, codes 0xE8–0xEC), plus the
+  **delayed-seed** adaptive-resistant variant (`FpSeedHash` 0xF4).
+- Multi-hop lossy multicast (NC.05b); RTT/throughput sim (NC.16) + wall-clock
+  live-stack (NC.17); interop golden vectors pin the codes (NC.20).
 
 Still open:
 
-- Cross-implementation interop test once the TLV codes leave provisional.
-- Delayed-seed / consumer-challenge variant of the fingerprint for adaptive
-  adversaries (§3.3 caveat).
+- Formal cross-impl validation against a *second* implementation (the golden
+  vectors are the contract; no second impl exists yet).
+- Consumer-chosen-challenge fingerprint variant (delayed-seed is built).
 - Pairing-based homomorphic *signature* profile (open-network in-flight
   authenticity) — deliberately deferred (doctrine §3c: curve-pinned, anti-PQ).
-- An RTT-vs-no-recode throughput benchmark over a lossy topology.

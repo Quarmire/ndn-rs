@@ -337,6 +337,9 @@ two layering constraints are **resolved in place** (both built, no core change):
   rejected*: it would bloat the PIT hot path (and brush the documented
   face-provenance perf hazards) for a niche feature, when the out-`FaceId`
   already names the recipient under a one-face-per-neighbor deployment.
+  `cope_mesh::CopeMesh` (feature `f3-link-mesh`) auto-installs these member
+  faces per neighbor on a live engine (from a routing/neighbor set), plus a
+  single ingress face and a report/flush ticker.
 - *Reception reports (seam B):* a `TAG_REPORT` link frame (`encode_report`)
   carries a neighbor's held frame ids; `announce()` broadcasts them and
   `recv_event()` applies inbound reports to the coder automatically (replacing
@@ -518,6 +521,36 @@ hook, an engine that cannot afford recoding simply never installs it, and
 F2 remains a strict optional superset — F1 and plain-NDN nodes interoperate
 with an F2 network unchanged.
 
+### Performance levers (both layers)
+
+RLNC's cost is the GF(2^8) linear algebra; the wall-clock bench (NC.17) showed
+~8× clean-path overhead before tuning. Levers, by impact:
+
+- **Systematic-first (built, biggest win).** Serve the K source packets
+  (identity vectors) first and mint random repair only beyond K; the decoder
+  takes a unit-vector fast path (index, no Gauss-Jordan) and the recoder does
+  no GF combine for sources. This dropped the clean-path overhead **~8× → ~1.2×**
+  (NC.17) — the common (low-loss) case pays almost nothing.
+- **Cache decoded sources (built).** `GenerationBuffer` solves once at full
+  rank and reuses for `recode_exact`/`decode` (`OnceLock`).
+- **SIMD GF(2^8) (available).** The `simd` Cargo feature gives `field::mul_add`
+  an AVX2/NEON path; the dominant cost (combine/decode over `symbol_size`
+  bytes) speeds up several-fold. Off by default (scalar is the reference);
+  enable on native hot paths.
+- **Smaller field / sparse codes (lever).** GF(2^4) or XOR-only (fountain/LT
+  style) cut per-byte cost at the price of higher linear-dependence (more
+  over-fetch); sparse coding vectors cut the number of `mul_add`s per combine.
+- **Generation size K (lever).** Decode is O(K²·symbol); smaller K is cheaper
+  but codes less, larger K codes more but costs quadratically — tune per link.
+- **Incremental decode (lever).** `RankBasis` already reduces incrementally;
+  extending to full online elimination spreads decode cost and cuts latency.
+
+F3 (COPE) is XOR-only (no GF mul), so it is already cheap; its levers are
+*airtime*, not CPU: larger coding sets (more natives per frame, needs more
+overhearing), and cheaper control — piggyback reception reports on data frames
+and compress them (id ranges / Bloom) rather than separate `announce`
+broadcasts.
+
 ## 8. Recode-as-named-computation (built 2026-05-24)
 
 A consumer can name the linear combination it wants (the coding vector in
@@ -591,10 +624,20 @@ the other.
   recode ≈ ARQ (no win on a clean path, per the doctrine), multicast (M=16)
   recode beats ARQ on source transmissions (~1.5–2.0× at 10–50% loss).
 - **Wall-clock live-stack benchmark** (`tests/recode_wallclock.rs`): times
-  recovery through the real engine, recode (mint+decode) vs plain segments —
-  measures coding's CPU overhead on a clean lossless path (~8× in-proc),
-  confirming the doctrine's "clean-path coding is overhead" from the other
-  direction.
+  recovery through the real engine, recode vs plain segments. With
+  systematic-first the clean-path overhead is **~1.2×** (was ~8×).
+- **Performance (§7 "Performance levers"):** systematic-first serving + decode
+  fast path + cached sources (recode_exact/decode reuse); the `simd` GF feature
+  and other levers documented.
+- **Delayed-seed fingerprint** (§6): `LinearFingerprint::delayed`/`reveal` +
+  `GenerationBuffer::verify_with_revealed_seed` — adaptive-resistant
+  retroactive pollution detection (`FpSeedHash` wire code 0xF4).
+- **Cross-impl interop vectors** (`tests/recode_interop.rs`): golden bytes pin
+  the `CodedMetadata` head + canonical descriptor/token round-trips; the F2
+  wire codes are frozen for interop v1.
+- **CopeMesh auto-install** (`cope_mesh`, `f3-link-mesh`): installs one egress
+  `CopeMemberFace` per neighbor (from a neighbor/routing set) + a single ingress
+  face on a live engine, with a report/flush ticker.
 
 **Simplification fork (B) bought:** distinct `_req/<j>` components are
 distinct names, so coded requests are **not aggregated** by construction — no
@@ -604,12 +647,13 @@ admission lives in `GenerationBuffer` (consumer + recoder), not as an engine
 `ContentStore` admission policy.
 
 **Deferred (deliberately):** the pairing-based **homomorphic signature**
-profile (§3c — curve-pinned, anti-PQ, non-portable); the delayed-seed /
-consumer-challenge fingerprint variant for adaptive adversaries (§6);
-cert-chain *certificate* resolution to the anchor (the schema gate + signature
-are checked here; chain resolution reuses the engine validator); and engine-side
-auto-installation of `CopeMemberFace`s from a routing/neighbor table (the faces
-+ link are built; an operator wires them today).
+profile (§3c — curve-pinned, anti-PQ, non-portable); the consumer-chosen-
+challenge fingerprint variant (delayed-seed is built); cert-chain *certificate*
+resolution to the anchor (the schema gate + signature are checked here; chain
+resolution reuses the engine validator); and formal cross-impl validation
+against a second implementation (golden vectors are the contract). Feeding the
+`CopeMesh` neighbor set from a live routing protocol and distributing reception
+reports are operational hooks; the mechanism is built.
 
 ## 10. Witnesses
 
@@ -658,7 +702,15 @@ zero-match false pass):
 - `nc16_rtt_throughput.sh` — RUST-UNIT: structural loss-channel benchmark —
   unicast recode ≈ ARQ, multicast (M=16) recode beats ARQ ~1.5–2.0×.
 - `nc17_wallclock_livestack.sh` — RUST-UNIT: wall-clock through the real engine,
-  recode vs plain — measures coding's clean-path CPU overhead (~8× in-proc).
+  recode vs plain — clean-path overhead ~1.2× with systematic-first.
+- `nc18_systematic_first.sh` — RUST-UNIT: req<K served as systematic sources
+  (unit vectors), repair beyond K (the perf optimization).
+- `nc19_delayed_fingerprint.sh` — RUST-UNIT: delayed-seed fingerprint detects
+  pollution retroactively after the seed is revealed.
+- `nc20_interop_vectors.sh` — RUST-UNIT: F2 wire golden bytes + canonical
+  round-trips (the cross-impl contract).
+- `nc21_cope_mesh.sh` — RUST-UNIT: CopeMesh installs member+ingress faces on a
+  live engine and codes over the medium.
 
 ## 11. Cross-references
 

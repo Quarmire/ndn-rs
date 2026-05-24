@@ -87,6 +87,7 @@ homomorphic verification as a far-future opt-in profile. Wire format:
 `docs/notes/coding-f2-wire-spec-2026-05-23.md`. The `_nc/<vector>` deterministic
 recode can also be registered as an `ndn-compute` function
 (`f2-recode-compute`). F3 (link-layer inter-flow COPE-style coding) ships its
-coding core behind `f3-link` (`cope` module) plus a `CopeBroadcastLink` over a
-broadcast `Transport` behind `f3-link-face`; feeding next-hop from the engine
-egress and the reception-report protocol are the remaining face-driver seams.
+coding core behind `f3-link` (`cope`), a `CopeBroadcastLink` + per-neighbor
+`CopeMemberFace` (next-hop = out-`FaceId`) + reception-report frames behind
+`f3-link-face`, and `CopeMesh` auto-installation from a neighbor table behind
+`f3-link-mesh`.
