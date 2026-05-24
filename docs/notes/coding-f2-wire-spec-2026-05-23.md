@@ -37,6 +37,8 @@ Per the doctrine §4a fork, F2 uses **request-index-in-name, vector-in-packet**:
 Generation : <object>/_gen/<id>            ; the coding scope (immutable)
 Descriptor : <object>/_gen/<id>/_desc       ; signed Data (§3)
 Coded req  : <object>/_gen/<id>/_req/<j>    ; one coded packet per request j
+Named comb : <object>/_gen/<id>/_nc/<vec>   ; deterministic combination (§8)
+Challenge  : <object>/_gen/<id>/_chal/<r>   ; consumer fingerprint challenge (§3.3)
 ```
 
 - `_gen`, `_req`, `_desc` are the (provisional) marker components as built
@@ -145,6 +147,13 @@ secret), but once `r` is revealed a verifier checks `SHA-256(r)` against the
 commitment and then the homomorphic check retroactively, identifying polluters
 an attacker who committed before the reveal cannot pass. With public `r`
 (`FpR` non-empty, no `FpSeedHash`) the filter runs in flight.
+
+**Consumer-challenge mode** (also adaptive-resistant): the consumer picks a
+fresh `r` and fetches `<object>/_gen/<id>/_chal/<r>`; a holder with
+descriptor-verified sources answers with a signed `Fingerprint` TLV (the
+`for_sources(r, …)` projections) as `Content`. The consumer then checks its
+held packets against it. Because `r` is chosen after packets are in flight, an
+attacker cannot have crafted pollution to pass.
 
 ### 3.4 RecodeToken (for `token-required`)
 
@@ -293,6 +302,7 @@ Still open:
 
 - Formal cross-impl validation against a *second* implementation (the golden
   vectors are the contract; no second impl exists yet).
-- Consumer-chosen-challenge fingerprint variant (delayed-seed is built).
 - Pairing-based homomorphic *signature* profile (open-network in-flight
   authenticity) — deliberately deferred (doctrine §3c: curve-pinned, anti-PQ).
+- Delayed-disclosure homomorphic MAC (both fingerprint adaptive variants —
+  delayed-seed and consumer-challenge — are built).

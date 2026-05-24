@@ -492,9 +492,15 @@ strictly on the resilience axis.
 linear-fingerprint rung — `LinearFingerprint` (descriptor-committed, wire
 spec §3.3) is checked in `GenerationBuffer::absorb` so a polluted packet is
 rejected before it enters the rank basis, plus a per-generation decode budget
-and rejection-threshold quarantine (`with_limits`). The delayed-seed /
-consumer-challenge fingerprint variant and a delayed-disclosure homomorphic
-MAC remain deferred (§9).
+and rejection-threshold quarantine (`with_limits`). **Both adaptive-resistant
+variants are also built:** the *delayed-seed* mode (`LinearFingerprint::delayed`
+/ `reveal`, wire `FpSeedHash`; verified retroactively via
+`verify_with_revealed_seed`), and the *consumer-challenge* mode — the consumer
+picks a fresh `r`, a holder with descriptor-verified sources answers
+(`GenerationBuffer::answer_challenge`, served at `…/_chal/<r>`), and the
+consumer checks its held packets (`verify_against_challenge`); since `r` is
+chosen after packets are in flight, an attacker cannot have crafted pollution
+to pass. Only a delayed-disclosure homomorphic MAC remains deferred (§9).
 
 ## 7. Cross-engine portability (the constraint that picked the floor)
 
@@ -629,15 +635,18 @@ the other.
 - **Performance (§7 "Performance levers"):** systematic-first serving + decode
   fast path + cached sources (recode_exact/decode reuse); the `simd` GF feature
   and other levers documented.
-- **Delayed-seed fingerprint** (§6): `LinearFingerprint::delayed`/`reveal` +
-  `GenerationBuffer::verify_with_revealed_seed` — adaptive-resistant
-  retroactive pollution detection (`FpSeedHash` wire code 0xF4).
+- **Adaptive-resistant fingerprints** (§6): *delayed-seed*
+  (`LinearFingerprint::delayed`/`reveal` + `verify_with_revealed_seed`,
+  `FpSeedHash` 0xF4) **and** *consumer-challenge* (`answer_challenge` /
+  `verify_against_challenge`, served at `…/_chal/<r>`).
 - **Cross-impl interop vectors** (`tests/recode_interop.rs`): golden bytes pin
   the `CodedMetadata` head + canonical descriptor/token round-trips; the F2
   wire codes are frozen for interop v1.
-- **CopeMesh auto-install** (`cope_mesh`, `f3-link-mesh`): installs one egress
-  `CopeMemberFace` per neighbor (from a neighbor/routing set) + a single ingress
-  face on a live engine, with a report/flush ticker.
+- **CopeMesh auto-install + live routing feed** (`cope_mesh`, `f3-link-mesh`):
+  installs one egress `CopeMemberFace` per neighbor + a single ingress face on a
+  live engine, with a report/flush ticker; `add_neighbor`/`remove_neighbor`/
+  `sync_neighbors` (per-neighbor child cancel tokens) track a routing protocol's
+  neighbor-table changes at runtime.
 
 **Simplification fork (B) bought:** distinct `_req/<j>` components are
 distinct names, so coded requests are **not aggregated** by construction — no
@@ -647,13 +656,13 @@ admission lives in `GenerationBuffer` (consumer + recoder), not as an engine
 `ContentStore` admission policy.
 
 **Deferred (deliberately):** the pairing-based **homomorphic signature**
-profile (§3c — curve-pinned, anti-PQ, non-portable); the consumer-chosen-
-challenge fingerprint variant (delayed-seed is built); cert-chain *certificate*
-resolution to the anchor (the schema gate + signature are checked here; chain
-resolution reuses the engine validator); and formal cross-impl validation
-against a second implementation (golden vectors are the contract). Feeding the
-`CopeMesh` neighbor set from a live routing protocol and distributing reception
-reports are operational hooks; the mechanism is built.
+profile (§3c — curve-pinned, anti-PQ, non-portable); a delayed-disclosure
+homomorphic MAC (§6); cert-chain *certificate* resolution to the anchor (the
+schema gate + signature are checked here; chain resolution reuses the engine
+validator); and formal cross-impl validation against a second implementation
+(golden vectors are the contract). The `CopeMesh` `sync_neighbors` hook is
+built; wiring it to a *specific* routing protocol's event stream and a
+distributed reception-report broadcast schedule are operator integration.
 
 ## 10. Witnesses
 
@@ -711,6 +720,10 @@ zero-match false pass):
   round-trips (the cross-impl contract).
 - `nc21_cope_mesh.sh` — RUST-UNIT: CopeMesh installs member+ingress faces on a
   live engine and codes over the medium.
+- `nc22_consumer_challenge.sh` — RUST-UNIT: consumer-challenge fingerprint —
+  fresh consumer-chosen `r`, holder answers, consumer catches pollution.
+- `nc23_mesh_routing.sh` — RUST-UNIT: `sync_neighbors` tracks routing
+  adjacency changes (evict dropped, install new, idempotent add).
 
 ## 11. Cross-references
 
