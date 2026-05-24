@@ -170,7 +170,11 @@ packet is then **ordinary signed Data** whose signer is schema-authorized.
 - **Cost we already pay:** ndn-rs ships NDNCERT issuance, trust schemas,
   and KeyId matching. A recoder obtains an NDNCERT-issued cert under the
   delegated namespace; verification reuses the existing pipeline. This is
-  why delegation is "nearly free" *here* specifically.
+  why delegation is "nearly free" *here* specifically. As built, three
+  strengths are available: `verify_delegated_recoder` (namespace prefix +
+  a supplied key), `_schema` (a producer `TrustSchema` gate + one signature),
+  and `_chained` (full certificate-chain resolution to a trust anchor via the
+  engine `Validator` — the strongest, with no key supplied out of band).
 - **Honest limit:** it requires a bounded trust domain. It does **not**
   give open-network in-flight verification — for that you need the
   homomorphic profile. It also inherits RFC 9273 §7.3's line-rate caveat:
@@ -646,7 +650,14 @@ the other.
   installs one egress `CopeMemberFace` per neighbor + a single ingress face on a
   live engine, with a report/flush ticker; `add_neighbor`/`remove_neighbor`/
   `sync_neighbors` (per-neighbor child cancel tokens) track a routing protocol's
-  neighbor-table changes at runtime.
+  neighbor-table changes at runtime; `spawn_neighbor_sync` drives reconciliation
+  from a routing `watch<Vec<NeighborId>>` (the NLSR `adjacency_watch` adapter is
+  integration-layer glue — `ndn-coding` stays decoupled from the routing crate).
+- **Cert-chain delegated verify** (`verify_delegated_recoder_chained`): the
+  strongest delegated check — resolves the recoded Data's signer cert
+  (KeyLocator → cache/fetcher), walks the chain to a trust anchor, and enforces
+  the producer `TrustSchema`, all via the engine's `Validator::validate_chain`,
+  with the descriptor's delegation namespace as a cheap pre-check.
 
 **Simplification fork (B) bought:** distinct `_req/<j>` components are
 distinct names, so coded requests are **not aggregated** by construction — no
@@ -657,12 +668,12 @@ admission lives in `GenerationBuffer` (consumer + recoder), not as an engine
 
 **Deferred (deliberately):** the pairing-based **homomorphic signature**
 profile (§3c — curve-pinned, anti-PQ, non-portable); a delayed-disclosure
-homomorphic MAC (§6); cert-chain *certificate* resolution to the anchor (the
-schema gate + signature are checked here; chain resolution reuses the engine
-validator); and formal cross-impl validation against a second implementation
-(golden vectors are the contract). The `CopeMesh` `sync_neighbors` hook is
-built; wiring it to a *specific* routing protocol's event stream and a
-distributed reception-report broadcast schedule are operator integration.
+homomorphic MAC (§6); and formal cross-impl validation against a second
+implementation (golden vectors are the contract). The NLSR→`spawn_neighbor_sync`
+adapter (a few lines mapping `adjacency_watch` to neighbor ids) and a
+distributed reception-report broadcast schedule are operator integration that
+lives in the binary, not `ndn-coding`; the mechanisms (`spawn_neighbor_sync`,
+`announce`/ticker) are built and tested.
 
 ## 10. Witnesses
 
@@ -724,6 +735,11 @@ zero-match false pass):
   fresh consumer-chosen `r`, holder answers, consumer catches pollution.
 - `nc23_mesh_routing.sh` — RUST-UNIT: `sync_neighbors` tracks routing
   adjacency changes (evict dropped, install new, idempotent add).
+- `nc24_chained_cert_verify.sh` — RUST-UNIT: a recoded Data is accepted by
+  walking its cert chain (recoder cert → producer anchor) via the engine
+  `Validator`; namespace mismatch and un-anchored signer rejected.
+- `nc25_mesh_routing_driver.sh` — RUST-UNIT: `spawn_neighbor_sync` reconciles
+  the mesh from a routing `watch<Vec<NeighborId>>` stream through the engine.
 
 ## 11. Cross-references
 
