@@ -71,7 +71,9 @@ opaque/nonce variant in F1.
 
 Even, non-critical, single-byte codes in the ndn-rs application block.
 Final allocations land alongside F2 so both phases share a coherent block;
-treat these as provisional until then.
+treat these as provisional until then. F2 continues this block (0xD8…0xE4)
+and adds `Role` value 2 (coded) — see
+[`coding-f2-wire-spec-2026-05-23.md`](coding-f2-wire-spec-2026-05-23.md) §6.
 
 | Element        | Type |
 |----------------|------|

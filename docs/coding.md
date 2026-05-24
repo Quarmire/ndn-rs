@@ -8,8 +8,9 @@ signed Data object, so the Content Store, the PIT, and signature
 verification apply unchanged — intermediate forwarders are never modified.
 *Coded Data is just Data.*
 
-This is phase **F1** (end-to-end). In-network recoding (F2) and link-layer
-coding (F3) are out of scope; see "Scope" below.
+This is phase **F1** (end-to-end), the default. In-network recoding (F2) and
+link-layer inter-flow coding (F3) are implemented behind off-by-default
+features; see "Scope" below.
 
 ## Layers
 
@@ -73,7 +74,19 @@ Vandermonde generator. Full layout and provisional TLV codes:
 ## Scope
 
 `extension` — pragmatic engineering with no adopted community wire format
-(RFC 9273 is the nearest anchor). F2 in-network RLNC recoding is gated
-behind the `f2-recode` feature, pending a trust-model doctrine for
-authenticating recoded Data the producer never signed. F3 (link-layer
-inter-flow coding) belongs in a face driver.
+(RFC 9273 is the nearest anchor). F2 in-network RLNC recoding is implemented
+behind the `f2-recode` (pure core: descriptor/vector codec, generation
+buffer, verify-on-decode) and `f2-recode-face` (native synthetic `RecoderFace`
++ delegated signing) features — **off by default**, provisional wire codes.
+Its trust model — how a forwarder authenticates recoded Data the producer
+never signed — is decided in
+`docs/doctrine/nc-recoding-trust-model-2026-05-23.md`: verify-on-decode
+against a producer-signed generation descriptor as the portable floor,
+delegated-recoder signing as the in-flight upgrade inside a trust domain,
+homomorphic verification as a far-future opt-in profile. Wire format:
+`docs/notes/coding-f2-wire-spec-2026-05-23.md`. The `_nc/<vector>` deterministic
+recode can also be registered as an `ndn-compute` function
+(`f2-recode-compute`). F3 (link-layer inter-flow COPE-style coding) ships its
+coding core behind `f3-link` (`cope` module) plus a `CopeBroadcastLink` over a
+broadcast `Transport` behind `f3-link-face`; feeding next-hop from the engine
+egress and the reception-report protocol are the remaining face-driver seams.

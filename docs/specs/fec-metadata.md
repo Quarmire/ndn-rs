@@ -1,11 +1,14 @@
 # FEC metadata sub-TLV
 
 > **Status:** ndn-rs-proprietary, **draft** (F1 phase). Wire format
-> is not yet stable across the F1/F2 boundary — re-spec when F2 (in-
-> network RLNC recoding) lands.
+> is not yet stable across the F1/F2 boundary. The F2 (in-network RLNC
+> recoding) extension — coded `Role`, coding vectors, generation
+> descriptor — is specified in
+> [`../notes/coding-f2-wire-spec-2026-05-23.md`](../notes/coding-f2-wire-spec-2026-05-23.md)
+> and gated behind `f2-recode` (not yet implemented).
 > **TLV-TYPE:** `0xC8` plus seven contiguous sub-TLVs (`0xCA`,
 > `0xCC`, `0xCE`, `0xD0`, `0xD2`, `0xD4`, `0xD6`).
-> **Reference impl:** [`crates/draft/ndn-coding/src/metadata.rs`](../../crates/draft/ndn-coding/src/metadata.rs).
+> **Reference impl:** [`crates/ndn-coding/src/metadata.rs`](../../crates/ndn-coding/src/metadata.rs).
 
 Per-segment metadata declaring the FEC parameters of a coded Data
 segment. Lets the consumer reconstruct the generation from any
@@ -13,7 +16,7 @@ segment. Lets the consumer reconstruct the generation from any
 
 The codec itself — a systematic K-of-N Vandermonde code over
 GF(2^8) — is implemented in
-[`crates/draft/ndn-coding/src/fec.rs`](../../crates/draft/ndn-coding/src/fec.rs).
+[`crates/ndn-coding/src/fec.rs`](../../crates/ndn-coding/src/fec.rs).
 This spec covers only the wire format.
 
 ## Phase F1
