@@ -37,3 +37,6 @@ stops being provisional and starts gating merges.
 - [`nc-recoding-trust-model-2026-05-23.md`](nc-recoding-trust-model-2026-05-23.md)
   — how in-network RLNC recoding (`ndn-coding` F2, `f2-recode` gate)
   authenticates Data the producer never signed.
+- [`shared-medium-endpoint-faces-2026-06-13.md`](shared-medium-endpoint-faces-2026-06-13.md)
+  — why ndn-rs binds one face per local socket and keys remotes by endpoint
+  id, where NFD mints an on-demand face per remote endpoint.
