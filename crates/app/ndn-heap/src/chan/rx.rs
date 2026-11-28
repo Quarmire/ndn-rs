@@ -693,6 +693,28 @@ impl ChannelRx {
         (st.held.len(), st.held_bytes)
     }
 
+    /// The octets of frames held that no slot charges for any more (their slot was judged or
+    /// forgotten) and that are not charged to the share either: what the node's bound does not
+    /// cover (a test asks; it is 0 once the recharge has run for every frame that lost its slot).
+    #[cfg(test)]
+    pub(crate) fn held_uncharged_without_slot(&self) -> usize {
+        let st = self.state.lock();
+        let Some(v) = st.verify.as_ref() else {
+            return 0;
+        };
+        st.held
+            .iter()
+            .filter(|d| d.covered && !v.kept_pending(d.seq0))
+            .map(|d| d.bytes)
+            .sum()
+    }
+
+    /// The octets the held frames are charged to the share for (a test asks).
+    #[cfg(test)]
+    pub(crate) fn held_charged(&self) -> usize {
+        self.state.lock().held.iter().map(Deferred::charged).sum()
+    }
+
     /// Whether this channel is holding frames for the `Prompt` lane for want of a verified
     /// checkpoint (a test asks).
     #[cfg(test)]
@@ -1260,6 +1282,7 @@ impl ChannelRx {
             }
         };
         let mut covered = false;
+        let mut gone: Vec<u64> = Vec::new();
         if let (Some(v), Some(kept)) = (st.verify.as_mut(), kept) {
             if resumed {
                 // The frame waited for room and is accepted: the stream was not read meanwhile.
@@ -1287,6 +1310,7 @@ impl ChannelRx {
             if kept == Err(NotKept::Starved) {
                 node.chan.rx.starved(self, stats, now);
             }
+            gone = v.take_forgotten();
             let silence = v.silence(now);
             let why = (silence == Silence::End).then(|| unverifiable(v, now));
             match (silence, why) {
@@ -1300,6 +1324,7 @@ impl ChannelRx {
                 _ => {}
             }
         }
+        self.uncover(st, stats, lanes, gone);
         let verified_wanted = st.verify.is_some() && !lanes.verified.is_empty();
         if verified_wanted && st.verified.is_none() {
             st.verified = Some(Pipe::new(&self.session.terms().table, true));
@@ -1441,19 +1466,60 @@ impl ChannelRx {
         }
     }
 
+    /// The slots at `gone` were forgotten for room: a frame held for a lane whose octets such a
+    /// slot charged is charged for itself **now**, or dropped and told when the share cannot take
+    /// it (the cap, or the node's bytes), so the hold is never outside the node's bound, not even
+    /// until the next checkpoint or tick. The held frames are in the order they were accepted, so
+    /// each is found by a search, not a walk: the cost of a frame is the slots it forgot, not the
+    /// frames held. (A frame the search misses is caught by [`ChannelRx::recharge`].)
+    fn uncover(&self, st: &mut RxState, stats: &RxStats, lanes: &Lanes, gone: Vec<u64>) {
+        if gone.is_empty() || st.held.is_empty() {
+            return;
+        }
+        let Some(share) = st.share.clone() else {
+            return;
+        };
+        for seq0 in gone {
+            let at = st.held.partition_point(|d| d.seq0 < seq0);
+            let Some(d) = st.held.get_mut(at) else {
+                continue;
+            };
+            if d.seq0 != seq0 || !d.covered {
+                continue;
+            }
+            if share.try_charge(d.bytes) == Charge::Granted {
+                d.covered = false;
+            } else if let Some(d) = st.held.remove(at) {
+                self.lose(st, stats, lanes, &d);
+                st.give_back(d.bytes, 0);
+            }
+        }
+    }
+
     /// Give back what the channel holds above its part of the node's bytes: its frames kept for
     /// checkpoints (farthest first), then its held frames, oldest first (told as lost). The part
     /// shrinks when a channel is added, so the channels that came first make room for it here.
     fn shed(&self, st: &mut RxState, stats: &RxStats, lanes: &Lanes) {
-        if let Some(v) = st.verify.as_mut() {
-            stats.unchecked.add(v.shed());
-        }
+        let gone = st
+            .verify
+            .as_mut()
+            .map(|v| {
+                stats.unchecked.add(v.shed());
+                v.take_forgotten()
+            })
+            .unwrap_or_default();
+        self.uncover(st, stats, lanes, gone);
         self.recharge(st, stats, lanes);
         let Some(share) = st.share.clone() else {
             return;
         };
+        // A frame whose slot charges for it frees nothing when it goes: only the frames the share
+        // is charged for are dropped to get under it.
         while share.over() > 0 {
-            let Some(old) = st.held.pop_front() else {
+            let Some(at) = st.held.iter().position(|d| d.charged() > 0) else {
+                break;
+            };
+            let Some(old) = st.held.remove(at) else {
                 break;
             };
             st.give_back(old.bytes, old.charged());
@@ -1574,6 +1640,8 @@ impl ChannelRx {
                 rebinds: false,
             },
         );
+        let gone = v.take_forgotten();
+        self.uncover(st, stats, lanes, gone);
         // A frame at a sequence a verified checkpoint already listed is provably not the sender's
         // (a mismatch against that checkpoint: its face is barred and the host alerted). One set
         // against a frame nothing has vouched for yet is only a conflict, evidence and no more:

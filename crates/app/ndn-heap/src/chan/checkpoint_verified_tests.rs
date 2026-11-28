@@ -889,3 +889,147 @@ async fn a_frame_that_waited_for_room_and_was_accepted_restarts_the_silence_cloc
     assert!(matches!(second, Delivery::Delivered { .. }), "{second:?}");
     assert_eq!(ck.stats().held.get(), 0);
 }
+
+// ---- what the hold costs the node's bytes (security review 5, M-1) ---------------------------
+
+/// A frame is held past `unchecked_max` for the `Prompt` lane, and its kept slot is charged to
+/// the channel's share; the hold does not charge a frame of 32 KiB or more again. When the slot
+/// is forgotten for room the hold must charge the frame for itself **at once**, or be dropped and
+/// told: until the next checkpoint or tick it was charged nothing, and with N channels the node
+/// held up to N × 2 MiB outside its 8 MiB. 64 checkpointing channels on one node (a share is
+/// 128 KiB), a `Prompt` sink on one, frames of 100 KiB and no checkpoint: after every frame the
+/// share is charged, and the held frames that nothing charges for, at most twice the share.
+#[tokio::test(flavor = "current_thread")]
+async fn a_slot_forgotten_for_room_does_not_leave_its_held_frame_outside_the_nodes_bound() {
+    use super::verify::NODE_BYTES;
+    let ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+    ck.pause_tick();
+    let budget = Arc::clone(&ck.carol().inner.chan.rx.budget);
+    // The channel's own share is one; 63 more make 64.
+    let _others: Vec<_> = (0..63).map(|_| budget.share()).collect();
+    let share = NODE_BYTES / 64;
+    let rx_of = |ck: &Ck| {
+        ck.carol()
+            .inner
+            .chan
+            .rx
+            .channel(ck.info.channel)
+            .expect("carol holds the channel")
+    };
+    let s = ck.start();
+    let payload = vec![3u8; 100 * 1024];
+    for i in 0..40u64 {
+        let frame = sized(&ck, s + i, &payload);
+        // The first at 0, the rest past `unchecked_max` (100 ms): held for the `Prompt` lane.
+        let ms = if i == 0 { 0 } else { 200 + i };
+        ck.deliver(&frame, HONEST, ck.at(ms)).await;
+        let (charged, uncharged) = (budget.used(), rx_of(&ck).held_uncharged_without_slot());
+        assert!(
+            charged + uncharged <= 2 * share,
+            "after frame {i}: {charged} octets charged and {uncharged} held that nothing charges \
+             for, over twice a share ({share})"
+        );
+    }
+    assert!(
+        ck.stats().held_dropped.get() > 0,
+        "the frames that cannot be charged are dropped and told, not kept"
+    );
+}
+
+/// Two lanes, and a checkpoint that judges a frame but leaves the `Prompt` hold on for the older
+/// frames above its range: the frame is still held for `Prompt`, its slot is gone, and from then
+/// on the share is charged for it. The node's charge is exactly the slots of the frames above the
+/// range and the octets held, and a second checkpoint that releases them leaves it at 0.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_still_held_after_its_slot_was_judged_is_charged_for_itself_until_released() {
+    let ck = ck(ChannelMode::Reliable, verified(), LinkConfig::default()).await;
+    ck.pause_tick();
+    let _prompt = prompt_reader(&ck);
+    let budget = Arc::clone(&ck.carol().inner.chan.rx.budget);
+    let s = ck.start();
+    let payload = vec![5u8; 40 * 1024];
+    let f: Vec<Bytes> = (0..4).map(|i| sized(&ck, s + i, &payload)).collect();
+    // The first at 0; the rest past `unchecked_max`: held for both lanes.
+    for (i, frame) in f.iter().enumerate() {
+        let ms = if i == 0 { 0 } else { 200 + i as u64 * 10 };
+        ck.deliver(frame, HONEST, ck.at(ms)).await;
+    }
+    let rx = ck
+        .carol()
+        .inner
+        .chan
+        .rx
+        .channel(ck.info.channel)
+        .expect("carol holds the channel");
+    assert_eq!(
+        rx.held_charged(),
+        0,
+        "every held frame is charged by its slot"
+    );
+    // A checkpoint that lists the second frame only, at 320 ms: frames 2 and 3 (accepted at 220
+    // and 230 ms) still wait past 100 ms with no checkpoint, so the hold stays on.
+    let cp = ck.checkpoint(s + 4, s + 1, s + 2, &[&f[1]]);
+    ck.checkpoint_in(&cp, HONEST, 340).await;
+    assert!(
+        holding(&ck),
+        "the hold stays on for the frames above the range"
+    );
+    assert_eq!(rx.held_uncharged_without_slot(), 0);
+    let held = rx.held_charged();
+    assert!(
+        held > 0,
+        "the judged frame, still held for `Prompt`, is charged for itself"
+    );
+    assert_eq!(
+        budget.used(),
+        f[2].len() + f[3].len() + held,
+        "the slots of the two frames above the range, and the frame held"
+    );
+    // The checkpoint that reaches the rest releases them all.
+    let cp = ck.checkpoint(s + 5, s + 2, s + 4, &[&f[2], &f[3]]);
+    ck.checkpoint_in(&cp, HONEST, 350).await;
+    assert!(!holding(&ck));
+    assert_eq!((budget.used(), rx.held_charged()), (0, 0));
+}
+
+/// A share that shrinks (channels are added) while frames are held: the node's tick forgets
+/// slots to get under it, and the held frames whose slots went cannot be charged for themselves
+/// within it, so they are dropped and told; the frame whose slot stays is held as before. A
+/// frame its slot charges for is not dropped to get under the share (it frees nothing).
+#[tokio::test(flavor = "current_thread")]
+async fn a_shrinking_share_drops_the_held_frames_whose_slots_it_forgot_and_tells() {
+    use super::verify::NODE_BYTES;
+    let ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+    ck.pause_tick();
+    let budget = Arc::clone(&ck.carol().inner.chan.rx.budget);
+    let s = ck.start();
+    let payload = vec![7u8; 100 * 1024];
+    for i in 0..5u64 {
+        let frame = sized(&ck, s + i, &payload);
+        let ms = if i == 0 { 0 } else { 200 + i };
+        ck.deliver(&frame, HONEST, ck.at(ms)).await;
+    }
+    let rx = ck
+        .carol()
+        .inner
+        .chan
+        .rx
+        .channel(ck.info.channel)
+        .expect("carol holds the channel");
+    assert_eq!(rx.deferred().0, 4, "four frames held past `unchecked_max`");
+    let dropped = ck.stats().held_dropped.get();
+    // 63 channels more: a share is 128 KiB, and the five slots (500 KiB) are over it.
+    let _others: Vec<_> = (0..63).map(|_| budget.share()).collect();
+    sweep(&ck, 300);
+    assert!(
+        budget.used() <= NODE_BYTES / 64,
+        "the share is back under its part: {}",
+        budget.used()
+    );
+    assert_eq!(rx.held_uncharged_without_slot(), 0);
+    assert_eq!(
+        (rx.deferred().0, ck.stats().held_dropped.get() - dropped),
+        (1, 3),
+        "the frame whose slot stays is held; the three that lost theirs are dropped, told"
+    );
+}

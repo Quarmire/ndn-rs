@@ -443,6 +443,9 @@ pub(crate) struct Verify {
     forgotten_frames: usize,
     forgotten_octets: usize,
     forgotten_top: u64,
+    /// The `seq0` of each slot forgotten since the receiver last asked ([`Verify::take_forgotten`]):
+    /// a frame held for a lane whose octets the slot charged is charged for itself from then on.
+    forgotten_seqs: Vec<u64>,
     /// The highest `hi` of a verified checkpoint, if any verified.
     #[cfg(test)]
     verified_hi: Option<u64>,
@@ -466,6 +469,7 @@ impl Verify {
             forgotten_frames: 0,
             forgotten_octets: 0,
             forgotten_top: 0,
+            forgotten_seqs: Vec::new(),
             #[cfg(test)]
             verified_hi: None,
             #[cfg(test)]
@@ -521,8 +525,17 @@ impl Verify {
             self.forgotten_frames += n as usize;
             self.forgotten_octets += octets;
             self.forgotten_top = self.forgotten_top.max(seq0);
+            if self.forgotten_seqs.len() < SLOTS_MAX {
+                self.forgotten_seqs.push(seq0);
+            }
         }
         Some(n)
+    }
+
+    /// The `seq0` of each slot forgotten for room (by `offer`, `conflict` or `shed`) since the
+    /// last call, which the receiver asks after each of them.
+    pub(crate) fn take_forgotten(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.forgotten_seqs)
     }
 
     /// The slot at `seq0`, made if it is not there; the run starts around it are kept.
