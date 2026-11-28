@@ -1002,7 +1002,7 @@ async fn latest_values(
 async fn a_latest_message_behind_a_fragmented_one_in_the_queues_does_not_pin_the_checkpoints() {
     for large in [6 * MIB, 14 * MIB] {
         // The longest period: the time rule is not what this case guards (see the next case).
-        let mut ck = ck_with(
+        let ck = ck_with(
             ChannelMode::Latest,
             latest(),
             LinkConfig::default(),
@@ -1023,11 +1023,29 @@ async fn a_latest_message_behind_a_fragmented_one_in_the_queues_does_not_pin_the
                 .expect("a Latest emission never waits")
                 .expect("bob emits");
         }
-        let inner = Arc::clone(&ck.carol().inner);
-        latest_values(&mut ck.items, &sent, "the three messages", false, || {
-            rx_report(&inner.chan.stats.rx)
-        })
-        .await;
+        let carol = Arc::clone(&ck.carol().inner);
+        let tx = ck
+            .bob()
+            .inner
+            .chan
+            .tx
+            .get(&space(), ChannelMode::Latest)
+            .expect("bob's channel");
+        let report = || rx_report(&carol.chan.stats.rx);
+        // The run is completed whole and the sender writes everything it queued. (What the
+        // receiver's `Items` of 1 MiB then holds of messages of this size is its reader's pace,
+        // not what this case guards.)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while carol.chan.stats.rx.frag_completed.get() < 1 || !tx.is_idle() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the run was not completed in 30 s: {}",
+                report()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(carol.chan.stats.rx.held_dropped.get(), 0, "{}", report());
         let checkpoints = checkpoints_signed(&ck) - before;
         assert!(
             checkpoints <= (large / MIB) as u64 + 4,
@@ -1245,6 +1263,66 @@ async fn a_window_replay_of_twelve_mib_to_a_joiner_is_cut_by_checkpoints_and_end
     assert_eq!(
         alice.inner.chan.stats.rx.unverifiable.get(),
         0,
+        "{}",
+        report()
+    );
+}
+
+/// A `Latest` datagram emitted while a long fragmented run is being written goes after the run
+/// (security review 3, M-1). It took its sequence after every fragment and went out at once on the
+/// datagram lane, and no checkpoint of the run could cover it (a checkpoint covers what is below
+/// the lowest sequence still waiting, and that is the run's next fragment): it stayed the oldest
+/// frame accepted with no verified checkpoint, the receiver held the run after 100 ms (the default
+/// period's `unchecked_max`) and ended the session `Unverifiable` after 3 s, on honest traffic.
+/// The stream carries one fragment in 20 ms on a clock the test controls (tokio's, paused: both
+/// ends read it): 48 MiB in about 3.9 s, past the 3 s, and a checkpoint every 1 MiB, four
+/// fragments, 80 ms: under the receiver's 100 ms at the default period, so the run alone never
+/// trips the time rule (a stream slower than that does, whatever the datagram: §13.12 item 56).
+#[tokio::test(flavor = "current_thread")]
+async fn a_latest_datagram_emitted_during_a_run_that_takes_seconds_does_not_end_the_session() {
+    let mut ck = ck(ChannelMode::Latest, latest(), LinkConfig::default()).await;
+    ck.pause_tick();
+    tokio::time::pause();
+    let carol = Arc::clone(&ck.carol().inner);
+    let link = Arc::clone(&ck.link);
+    let pump = tokio::spawn({
+        let carol = Arc::clone(&carol);
+        async move {
+            loop {
+                // The datagrams first, as they come; the stream one fragment in 20 ms.
+                if let Some(frame) = link.pop_datagram() {
+                    carol.chan_deliver(frame, HONEST, Instant::now()).await;
+                } else if let Some(frame) = link.pop_stream() {
+                    carol.chan_deliver(frame, HONEST, Instant::now()).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+    });
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let sent = [(path(0), pattern(48 * MIB, 5)), (path(1), pattern(100, 6))];
+    for (at, bytes) in &sent {
+        bob.emit(at, bytes.clone(), EmitOptions::latest())
+            .now_or_never()
+            .expect("a Latest emission never waits")
+            .expect("bob emits");
+    }
+    let report = || rx_report(&carol.chan.stats.rx);
+    latest_values(
+        &mut ck.items,
+        &sent,
+        "the run and the datagram",
+        true,
+        report,
+    )
+    .await;
+    pump.abort();
+    let rx = &carol.chan.stats.rx;
+    assert_eq!(
+        (rx.unverifiable.get(), rx.held_dropped.get()),
+        (0, 0),
         "{}",
         report()
     );

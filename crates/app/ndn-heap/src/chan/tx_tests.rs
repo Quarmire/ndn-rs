@@ -578,18 +578,21 @@ async fn an_oversize_latest_message_goes_on_the_stream_and_still_replaces_an_uns
         })
     ));
 
-    // The other way: an oversize one that is not sent yet is replaced by a small one of its name,
-    // which goes as a datagram; the oversize one is never sent.
+    // The other way: an oversize one that is not sent yet is replaced by a small one of its name;
+    // the oversize one is never sent. (The small one follows the oversize one on the stream, not
+    // ahead of it as a datagram: a message that waits on the stream is not overtaken, so a
+    // checkpoint can cover what follows it, channel.md §15.3.)
     send(&rig, &a, &big, &latest, at(&rig, 1)).await;
     send(&rig, &a, b"newer", &latest, at(&rig, 1)).await;
     settle(&rig.tx).await;
     let dgrams = datagrams(&mut rig);
-    let payloads: Vec<&[u8]> = messages(&dgrams).iter().map(|m| &m.payload[..]).collect();
-    assert_eq!(payloads, [&b"newer"[..]]);
-    assert!(
-        messages(&stream(&mut rig)).is_empty(),
-        "the oversize one was replaced"
-    );
+    let streamed = stream(&mut rig);
+    let payloads: Vec<&[u8]> = messages(&dgrams)
+        .into_iter()
+        .chain(messages(&streamed))
+        .map(|m| &m.payload[..])
+        .collect();
+    assert_eq!(payloads, [&b"newer"[..]], "the oversize one was replaced");
     assert!(rig.stats.replaced.get() >= 2);
 }
 

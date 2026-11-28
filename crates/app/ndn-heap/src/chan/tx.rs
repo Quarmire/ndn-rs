@@ -1346,7 +1346,17 @@ impl TxChannel {
         } else {
             usize::MAX
         };
-        let big = self.mode == ChannelMode::Latest && need > datagram_room;
+        // A message that would take the datagram lane goes on the stream, behind what waits there,
+        // while a run of fragments or a `big` message waits on the stream and there is one to go
+        // on: it took its sequence after them, a checkpoint covers only what is below the lowest
+        // sequence still waiting, so a datagram written ahead of the run stays uncovered for the
+        // run's length (and a receiver holds, then ends the session at 3 s). On the stream the
+        // writer follows the sequences, and the next checkpoint covers it.
+        let behind = self.mode == ChannelMode::Latest
+            && stream
+            && !degraded
+            && (st.fifo.has_fragments() || !st.big.is_empty());
+        let big = self.mode == ChannelMode::Latest && (need > datagram_room || behind);
         if big && (!stream || degraded) {
             return Err(EmitError::TooLarge {
                 what: "message that fits no datagram on a path with no stream",
