@@ -60,7 +60,12 @@ impl History {
     }
 
     /// Hold a message that was just sent; the oldest that no longer fit the window are forgotten.
+    /// A message over the window's octets is not kept, and the older ones stay: pushing it first
+    /// would prune everything before it.
     pub(crate) fn record(&mut self, held: Held, window: &Window, now: Instant) {
+        if held.payload.len() > window.bytes {
+            return;
+        }
         self.bytes += held.payload.len();
         self.items.push_back(held);
         self.prune(window, now);
@@ -303,6 +308,29 @@ mod tests {
         h.record(held(1, 100, t0), &w, t0);
         assert_eq!(h.len(), 0);
         assert_eq!(h.bytes(), 0);
+    }
+
+    /// A message that no window could hold is not kept and costs the older messages nothing: it
+    /// is refused before it is pushed, not pushed and pruned from the front (which would evict
+    /// everything older first).
+    #[test]
+    fn a_message_larger_than_the_window_leaves_the_older_messages_held() {
+        let t0 = Instant::now();
+        let w = window(256, 250, 10);
+        let mut h = History::default();
+        for seq in 1..=2 {
+            h.record(held(seq, 100, t0), &w, t0);
+        }
+        h.record(held(3, 251, t0), &w, t0);
+        assert_eq!(
+            h.since(None, &w, t0)
+                .iter()
+                .map(|x| x.seq)
+                .collect::<Vec<_>>(),
+            [1, 2],
+            "the oversize message evicted the messages the window could hold"
+        );
+        assert_eq!(h.bytes(), 200);
     }
 
     #[test]
