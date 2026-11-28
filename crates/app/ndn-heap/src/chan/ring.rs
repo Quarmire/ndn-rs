@@ -106,7 +106,6 @@ impl SentFrames {
     }
 
     /// Frames held.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
     }
@@ -118,7 +117,6 @@ impl SentFrames {
     }
 
     /// Octets of frames held.
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }

@@ -39,6 +39,7 @@ use ndn_transport::SideKind;
 use super::checkpoint::Record;
 use super::replay::REPLAY_WINDOW;
 use super::ring::{HASH_LEN, RING_BYTES, RING_FRAMES, frame_hash};
+use super::tx::{CHECKPOINT_FRAMES, CHECKPOINT_OCTETS};
 use crate::rt::Instant;
 
 /// The most sequences a channel holds a slot for: the replay window's size.
@@ -138,6 +139,15 @@ impl Bucket {
         } else {
             false
         }
+    }
+
+    /// Credit what a frame that opened brought in: an honest sender signs a checkpoint for each
+    /// [`CHECKPOINT_OCTETS`] or [`CHECKPOINT_FRAMES`] it writes (`tx.rs`), so a frame earns the
+    /// larger of its share of the one and of the other, up to the burst. Time refills the bucket
+    /// as well ([`Self::take`]).
+    pub(crate) fn credit(&mut self, octets: usize) {
+        let earned = (octets as f64 / CHECKPOINT_OCTETS as f64).max(1.0 / CHECKPOINT_FRAMES as f64);
+        self.tokens = (self.tokens + earned).min(self.burst);
     }
 
     /// The tokens it holds, as of the last [`Self::take`] (no refill is counted).
@@ -1523,6 +1533,37 @@ mod tests {
                 now += period_ms;
             }
         }
+    }
+
+    /// What a sender writes earns the receiver the right to verify the checkpoints that cover it:
+    /// a sender signs one for each `CHECKPOINT_OCTETS` or `CHECKPOINT_FRAMES` it writes whatever
+    /// the time (`tx.rs`), more than two a period once it writes faster than about 200 MB/s at
+    /// the default period, and a bucket of time alone would drop the checkpoints of an honest
+    /// sender at the rate of the link, and with them the cover the silence rule counts. The
+    /// credit is what was accepted, so a holder earns tokens only by sending frames that opened,
+    /// at a bandwidth cost far over the verification's, and the bucket never holds more than its
+    /// burst.
+    #[test]
+    fn a_bucket_is_credited_by_what_was_accepted_up_to_its_burst() {
+        let mut bucket = Bucket::for_period(Duration::from_millis(20));
+        while bucket.take(at(0)) {}
+        assert!(!bucket.take(at(0)), "the burst is spent");
+        // A bound's worth of octets, one token.
+        bucket.credit(CHECKPOINT_OCTETS);
+        assert!(bucket.take(at(0)));
+        assert!(!bucket.take(at(0)), "one token for one bound's worth");
+        // Frames of a few octets earn a token for each CHECKPOINT_FRAMES of them.
+        for _ in 0..CHECKPOINT_FRAMES {
+            bucket.credit(10);
+        }
+        assert!(bucket.take(at(0)));
+        assert!(!bucket.take(at(0)));
+        // Never more than the burst.
+        for _ in 0..100 {
+            bucket.credit(CHECKPOINT_OCTETS);
+        }
+        let held = (0..1_000).filter(|_| bucket.take(at(0))).count();
+        assert_eq!(held, CHECKPOINT_BURST as usize);
     }
 
     /// The node's ceiling is one bucket for every channel: it spends its burst, then

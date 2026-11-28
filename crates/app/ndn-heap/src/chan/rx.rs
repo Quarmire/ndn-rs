@@ -1253,6 +1253,9 @@ impl ChannelRx {
                 v.restart_clock(now);
             }
             v.note_accepted(now);
+            // What was accepted earns the verification of the checkpoints that cover it
+            // ([`Bucket::credit`]): a sender at the rate of its link signs more than two a period.
+            st.checkpoint_bucket.credit(kept.len());
             let (forgot, kept) = v.offer(
                 header.seq0,
                 Accepted {

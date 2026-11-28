@@ -56,6 +56,7 @@ use super::ring::{SentFrames, frame_hash};
 use super::table::{self, Full, NameTooLong, Table, Use};
 use super::varint;
 use super::verbs::{Congestion, EmitError, EmitOptions, Mode, STAND_MAX, Window};
+use super::verify::{UNCOVERED_FRAMES, UNCOVERED_OCTETS};
 use super::wire::{self, ChannelMode};
 use crate::rt::{Instant, Tasks, sleep};
 
@@ -72,21 +73,35 @@ pub(crate) const BURST_GAP: Duration = Duration::from_micros(50);
 /// Payload octets a queue holds: 1 MiB.
 pub(crate) const QUEUE_BYTES: usize = 1 << 20;
 
-/// Payload octets of a `Reliable` or `Window` channel's messages a sender takes after the last
-/// checkpoint before it queues the next behind them, without waiting for the period: 512 KiB.
-/// Whatever the trigger, a sender queues no checkpoint within half a period of the last nor while
-/// one waits (`TxChannel::push_checkpoint`), so at most two a period: the receiver's own bucket.
-///
-/// A receiver whose silence clock runs holds the frames accepted since its last verified
-/// checkpoint, twice charged (kept for the checkpoint, and held), within its channel's 2 MiB: 1 MiB
-/// of frames. A late checkpoint finds only about the trigger's octets held **while the sender
-/// emits less than a trigger's worth in the half period the spacing keeps between two
-/// checkpoints** (the octets past the trigger wait for the half period to pass). A faster burst,
-/// more than about 1 MiB in half a period (at the longest period of 2 s: 1 MiB a second), has
-/// more frames held than the channel keeps: the receiver forgets the oldest (`unchecked`, and
-/// for a lane's held frames `held_dropped` and `Lagged`; never delivered unverified, never
-/// a mismatch) until a checkpoint lists the rest.
-pub(crate) const CHECKPOINT_OCTETS: usize = 512 << 10;
+/// Frame octets a sender writes after the last checkpoint before it queues the next behind what
+/// waits, whatever the clock says: a quarter of what a receiver accepts unverified
+/// ([`UNCOVERED_OCTETS`], 4 MiB), 1 MiB. A receiver holds, and at twice that ends the session,
+/// for the frames and octets accepted since its last verified checkpoint, not for time
+/// (channel.md §15.7), so an honest sender cuts its stream by what it wrote. What a receiver finds
+/// uncovered when a checkpoint arrives is what was written since the previous one was taken: the
+/// trigger, the frame that crossed it (at most [`limits::STREAM_FRAME_DEFAULT`]) and what the FIFO
+/// held ahead of the checkpoint (at most [`QUEUE_BYTES`]), under the receiver's bound by
+/// construction. One signature for each 1 MiB written at most: about 1,000 a second at 1 GB/s.
+pub(crate) const CHECKPOINT_OCTETS: usize = UNCOVERED_OCTETS / 4;
+
+/// Frames written after the last checkpoint before the next is queued: a quarter of what a
+/// receiver accepts unverified ([`UNCOVERED_FRAMES`]), 1,024. A frame holds up to 255 messages;
+/// the FIFO ahead of a checkpoint holds at most 1 MiB of payload, so a message under two octets
+/// on average is the only way past the frame bound.
+pub(crate) const CHECKPOINT_FRAMES: usize = UNCOVERED_FRAMES / 4;
+
+/// Octets written with no checkpoint taken after which the datagram lane waits for one: half of
+/// what a receiver accepts unverified, twice the trigger ([`CHECKPOINT_OCTETS`]), which leaves the
+/// stream's own frame in flight and its FIFO under the bound.
+pub(crate) const GATE_OCTETS: usize = UNCOVERED_OCTETS / 2;
+
+/// Frames written with no checkpoint taken after which the datagram lane waits for one.
+pub(crate) const GATE_FRAMES: usize = UNCOVERED_FRAMES / 2;
+
+const _: () = assert!(
+    CHECKPOINT_OCTETS + QUEUE_BYTES + limits::STREAM_FRAME_DEFAULT <= UNCOVERED_OCTETS,
+    "a checkpoint queued at the trigger, behind a full FIFO and a frame, is under the receiver's bound"
+);
 
 /// The largest datagram frame a session names (`S_FRAME_MAX`): what the default `path_mtu_max` of
 /// the link (9,000) carries.
@@ -276,9 +291,13 @@ struct Ckpt {
     /// When a checkpoint was last queued or written (the later), or the channel was made: the
     /// next is not queued within half a period of it ([`TxChannel::push_checkpoint`]).
     last: Option<Instant>,
-    /// Octets of `Reliable` or `Window` messages queued since a checkpoint was last queued
-    /// ([`CHECKPOINT_OCTETS`]).
+    /// Octets and frames recorded in the ring since the last checkpoint was written (what no
+    /// checkpoint has covered: [`CHECKPOINT_OCTETS`], [`CHECKPOINT_FRAMES`]).
     octets: usize,
+    frames: usize,
+    /// The datagram lane stopped for a checkpoint ([`TxChannel::datagram_gated`]): the writer of
+    /// the checkpoint starts it again.
+    gated: bool,
 }
 
 /// What asks for a checkpoint ([`TxChannel::push_checkpoint`]).
@@ -286,7 +305,8 @@ struct Ckpt {
 enum Why {
     /// The period's timer.
     Period,
-    /// [`CHECKPOINT_OCTETS`] of a burst.
+    /// Frames or octets written since the last checkpoint reached [`CHECKPOINT_OCTETS`] or
+    /// [`CHECKPOINT_FRAMES`] (or, for the datagram lane, the gate).
     Octets,
     /// An idle channel's liveness checkpoint.
     Idle,
@@ -820,13 +840,16 @@ impl TxChannel {
 
     /// Reserve a sequence for a checkpoint and queue it on the stream's FIFO, in the order of the
     /// sequences. What it lists is decided when it is written, not now. **Every checkpoint goes
-    /// through here**, and this is what bounds a sender to two a period (the receiver verifies
-    /// that many: [`Bucket::for_period`](super::verify::Bucket::for_period)): outside an `END`,
-    /// none is queued while one waits, nor within half a period of the last queued or written, so
-    /// two are never closer than half a period, whichever of the period's timer, the octets of a
-    /// burst and an idle channel's liveness asked for it. An `END` always gets its own, after it
-    /// (a checkpoint that waits before the `END` does not list it), once. `octets` is reset only
-    /// here, when one is queued: octets that were not covered stay owed.
+    /// through here.** Outside an `END` and a fragmented message's own (queued with the message),
+    /// none is queued while one waits (it lists everything sent by the time it is written). A
+    /// checkpoint asked for by the **period's timer or an idle channel** is also not queued within
+    /// half a period of the last queued or written, so those are never closer than half a period
+    /// (the receiver's bucket verifies two a period: [`Bucket::for_period`](super::verify::Bucket::for_period));
+    /// one asked for by the **octets or frames written** ([`Why::Octets`]) has no such spacing:
+    /// it is due by what was sent, not by the clock, and there is one for each
+    /// [`CHECKPOINT_OCTETS`] or [`CHECKPOINT_FRAMES`] written, so the signatures are bounded by
+    /// the traffic that was actually sent. An `END` always gets its own, after it (a checkpoint
+    /// that waits before the `END` does not list it), once.
     fn push_checkpoint(&self, st: &mut State, now: Instant, why: Why) -> Result<(), NotQueued> {
         let Some(cp) = &self.checkpointing else {
             return Err(NotQueued::Never);
@@ -838,38 +861,71 @@ impl TxChannel {
             if st.ckpt.queued > 0 {
                 return Err(NotQueued::Waiting);
             }
-            let gap = cp.period / 2;
-            if let Some(at) = st.ckpt.last {
-                let since = now.saturating_duration_since(at);
-                if since < gap {
-                    return Err(NotQueued::Soon(gap - since));
+            if why != Why::Octets {
+                let gap = cp.period / 2;
+                if let Some(at) = st.ckpt.last {
+                    let since = now.saturating_duration_since(at);
+                    if since < gap {
+                        return Err(NotQueued::Soon(gap - since));
+                    }
                 }
             }
         }
         let seq = st.take_seq();
         st.fifo.push(Item::Checkpoint { seq });
         st.ckpt.queued += 1;
-        st.ckpt.octets = 0;
         st.ckpt.last = Some(now);
         Ok(())
     }
 
-    /// `octets` of a `Reliable` or `Window` message were queued on the stream's FIFO: once
-    /// [`CHECKPOINT_OCTETS`] have been since the last checkpoint was queued, queue the next
-    /// behind them, whatever the period's timer has done (a timer that cannot run while the
-    /// runtime is busy would otherwise leave the whole burst unchecked). When
-    /// [`Self::push_checkpoint`] refuses (too soon after the last, or one waits) the octets stay
-    /// owed and the next message asks again; the period's timer, which runs again for what is
-    /// left of the half period, is the backstop for a burst that stops.
-    fn checkpoint_for_octets(&self, st: &mut State, octets: usize, now: Instant) {
+    /// A frame of `octets` was written (to the stream or as a datagram) and recorded in the ring:
+    /// once [`CHECKPOINT_OCTETS`] octets or [`CHECKPOINT_FRAMES`] frames have been written since
+    /// the last checkpoint was taken for writing, queue the next behind what waits, whatever the
+    /// clock says. A receiver counts what it accepted since its last verified checkpoint and
+    /// holds, and then ends the session, past a bound that does not depend on time
+    /// ([`UNCOVERED_OCTETS`], [`UNCOVERED_FRAMES`], channel.md §15.7): a sender that is cut only by
+    /// time, or whose octet checkpoints wait for a spacing, goes past it at a rate the link takes.
+    /// Nothing is queued while a checkpoint waits (the counters are reset when one is taken to be
+    /// written, so the next frame asks again), and only where a stream can carry it.
+    fn note_written(self: &Arc<Self>, st: &mut State, octets: usize) {
         if self.checkpointing.is_none() {
             return;
         }
         st.ckpt.octets = st.ckpt.octets.saturating_add(octets);
-        if st.ckpt.octets < CHECKPOINT_OCTETS {
+        st.ckpt.frames = st.ckpt.frames.saturating_add(1);
+        if st.ckpt.octets < CHECKPOINT_OCTETS && st.ckpt.frames < CHECKPOINT_FRAMES {
             return;
         }
-        let _ = self.push_checkpoint(st, now, Why::Octets);
+        if st.ended || st.ckpt.queued > 0 || !self.slot.get().is_some_and(|c| c.has_stream()) {
+            return;
+        }
+        if let Ok(true) = self.queue_checkpoint(st, Instant::now(), Why::Octets) {
+            self.spawn_stream();
+        }
+    }
+
+    /// Whether the datagram lane must wait for a checkpoint: this much has been written since the
+    /// last one was taken ([`GATE_OCTETS`], [`GATE_FRAMES`]) and it has not been written. The
+    /// stream's checkpoint is queued behind what the FIFO holds, and the datagram lane does not
+    /// go through the FIFO, so it is the lane that could run on past the receiver's bound while the
+    /// stream is slow. Back pressure, never loss: the messages wait in the `Latest` queue (a newer
+    /// message of a name replaces the older one, as it does for any wait) and the lane resumes
+    /// when the checkpoint is written ([`Self::finish_stream`]). The stream lane needs no gate: a
+    /// checkpoint queued is written before the frames queued after it. Nothing is gated when no
+    /// checkpoint can be queued (the sequences are spent: the channel is ending).
+    fn datagram_gated(self: &Arc<Self>, st: &mut State) -> bool {
+        if self.checkpointing.is_none()
+            || (st.ckpt.octets < GATE_OCTETS && st.ckpt.frames < GATE_FRAMES)
+        {
+            return false;
+        }
+        match self.queue_checkpoint(st, Instant::now(), Why::Octets) {
+            Ok(true) => self.spawn_stream(),
+            Ok(false) | Err(NotQueued::Waiting | NotQueued::Soon(_)) => {}
+            Err(NotQueued::Never) => return false,
+        }
+        st.ckpt.gated = true;
+        true
     }
 
     /// One past the highest sequence a checkpoint written now may vouch for: below the first
@@ -1452,9 +1508,7 @@ impl TxChannel {
                 self.stats.dropped.bump();
             }
         } else {
-            let octets = message.payload.len();
             st.fifo.push(Item::Data(message));
-            self.checkpoint_for_octets(st, octets, now);
         }
         Ok(Step::Done(self.kicks(st)))
     }
@@ -1752,6 +1806,7 @@ impl TxChannel {
         }
         if let Some(frame) = frame {
             st.sent.record(seq0, frame);
+            self.note_written(&mut st, frame.len());
             self.arm_checkpoint(&mut st);
             self.stats.note_frame(SideClass::Datagram, count);
         }
@@ -1823,6 +1878,10 @@ impl TxChannel {
             return Pack::Gone;
         }
         let stream = carrier.has_stream();
+        if stream && self.datagram_gated(&mut st) {
+            st.datagram_writing = false;
+            return Pack::Idle;
+        }
         loop {
             st.latest.prune_front();
             let Some(head) = st.latest.iter().next().map(|p| p.seq) else {
@@ -2069,6 +2128,7 @@ impl TxChannel {
     /// in the window, and wake the emitters that wait for room.
     fn finish_stream(self: &Arc<Self>, done: Done, sent: Option<(u64, &Bytes, usize)>) {
         let mut st = self.state.lock();
+        let mut resume = false;
         let window_mode = self.mode == ChannelMode::Window && sent.is_some();
         // A checkpoint frame is not recorded: it needs no hash (a forged one fails its signature
         // the moment a receiver reads it).
@@ -2078,8 +2138,15 @@ impl TxChannel {
             Done::Checkpoint { hi, empty } => {
                 st.fifo.finish(|_| {});
                 st.ckpt.queued = st.ckpt.queued.saturating_sub(1);
+                resume = std::mem::take(&mut st.ckpt.gated);
                 if sent.is_some() {
                     st.ckpt.hi = st.ckpt.hi.max(hi);
+                    // What the ring holds now was sent after the watermark this checkpoint was
+                    // taken at: that is what no checkpoint has covered. Counted from here, not
+                    // from when it was packed: until the carrier takes it (a stream that is slow)
+                    // it has not reached the receiver, and what is written meanwhile counts.
+                    st.ckpt.octets = st.sent.bytes();
+                    st.ckpt.frames = st.sent.len();
                     // The receiver sees it now, which is later than it was queued when the
                     // stream was busy: the half period is counted from the later.
                     let written = Instant::now();
@@ -2136,12 +2203,16 @@ impl TxChannel {
         if let Some((seq0, frame, count)) = sent {
             if record {
                 st.sent.record(seq0, frame);
+                self.note_written(&mut st, frame.len());
                 self.arm_checkpoint(&mut st);
             }
             self.stats.note_frame(SideClass::Stream, count);
         }
         drop(st);
         self.room.notify_waiters();
+        if resume && let Some(carrier) = self.slot.get() {
+            self.drain_from_carrier(&carrier);
+        }
     }
 
     /// The octets the frame packed from the head of `fifo` will have, header and tag included,

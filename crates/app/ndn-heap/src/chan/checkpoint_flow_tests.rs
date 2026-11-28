@@ -1735,11 +1735,13 @@ async fn a_flood_of_frames_costs_one_signature_per_period() {
     );
 }
 
-/// What a `Reliable` sender lets pass unchecked is bounded in octets as well as in time: after
-/// `CHECKPOINT_OCTETS` of messages since the last checkpoint one is queued behind them without
-/// waiting for the period, so a receiver whose silence clock runs (the sender, or the runtime it
-/// shares, was slow to write the period's checkpoint) holds at most that much and a late
-/// checkpoint is a delay, never a `Lagged`. At most two a period (the receiver's own bucket).
+/// A `Reliable` sender cuts its stream by what it wrote, not only by the period, **whatever the
+/// clock says**: after `CHECKPOINT_OCTETS` of frames written since the last checkpoint one is
+/// queued behind what waits, with no half-period spacing (that is for the period's timer: a
+/// receiver holds, and then ends the session, for what it accepted with no checkpoint, whatever
+/// the time, channel.md §15.7, and a spacing in time lets a sender at the link's rate pass that
+/// bound). One signature for each bound's worth of octets sent: bounded by the traffic, not by
+/// the clock. The clock is paused and never moved after the start.
 #[tokio::test(flavor = "current_thread")]
 async fn a_reliable_burst_is_cut_by_a_checkpoint_every_so_many_octets_not_only_every_period() {
     use super::tx::CHECKPOINT_OCTETS;
@@ -1756,69 +1758,56 @@ async fn a_reliable_burst_is_cut_by_a_checkpoint_every_so_many_octets_not_only_e
     ck.link.take_datagrams();
     let message = vec![7u8; 64 << 10];
     let burst = |octets: usize| octets.div_ceil(message.len());
-    let mut checkpoints = 0usize;
-    let mut sent = 0usize;
-    // Under the bound: no checkpoint, the clock has not moved.
-    for _ in 0..burst(CHECKPOINT_OCTETS - message.len()) {
-        ck.emit(0, &message).await;
-        sent += message.len();
-        checkpoints += ck
-            .link
-            .take_stream()
-            .iter()
-            .filter(|f| is_checkpoint(f))
-            .count();
+    // Emit `n` messages, one at a time with the link taken empty after each: the checkpoints
+    // that went out, and the octets of messages sent so far.
+    async fn send(ck: &Ck, message: &[u8], n: usize) -> usize {
+        let mut checkpoints = 0;
+        for _ in 0..n {
+            ck.emit(0, message).await;
+            checkpoints += ck
+                .link
+                .take_stream()
+                .iter()
+                .filter(|f| is_checkpoint(f))
+                .count();
+        }
+        checkpoints
     }
+    // Under the bound: no checkpoint, the clock has not moved.
+    let under = burst(CHECKPOINT_OCTETS) - 2;
+    let checkpoints = send(&ck, &message, under).await;
     assert_eq!(
-        checkpoints, 0,
-        "{sent} octets of messages are under the bound: no checkpoint before the period"
+        checkpoints,
+        0,
+        "{} octets of messages are under the bound: no checkpoint before the period",
+        under * message.len()
     );
     // Over it: one is queued behind the messages, with no time passed.
-    for _ in 0..2 {
-        ck.emit(0, &message).await;
-        sent += message.len();
-        checkpoints += ck
-            .link
-            .take_stream()
-            .iter()
-            .filter(|f| is_checkpoint(f))
-            .count();
-    }
+    let checkpoints = send(&ck, &message, 3).await;
     assert_eq!(
-        checkpoints, 1,
-        "{sent} octets of messages went with no checkpoint when {CHECKPOINT_OCTETS} had passed"
+        checkpoints,
+        1,
+        "{} octets of messages went with no checkpoint when {CHECKPOINT_OCTETS} had passed",
+        (under + 3) * message.len()
     );
-    // Another bound's worth at once: not another checkpoint within half a period (two a period
-    // is what the receiver verifies).
-    for _ in 0..burst(CHECKPOINT_OCTETS) {
-        ck.emit(0, &message).await;
-        checkpoints += ck
-            .link
-            .take_stream()
-            .iter()
-            .filter(|f| is_checkpoint(f))
-            .count();
-    }
-    assert_eq!(checkpoints, 1, "no second checkpoint inside half a period");
-    ck.advance(10).await;
-    ck.emit(0, &message).await;
-    checkpoints += ck
-        .link
-        .take_stream()
-        .iter()
-        .filter(|f| is_checkpoint(f))
-        .count();
-    assert_eq!(
-        checkpoints, 2,
-        "half a period on, the octets owed are checkpointed"
+    // Three bounds' worth more, the clock where it was: one checkpoint for each, none of them
+    // waiting for half a period.
+    let more = burst(3 * CHECKPOINT_OCTETS);
+    let checkpoints = send(&ck, &message, more).await;
+    assert!(
+        (3..=4).contains(&checkpoints),
+        "{} octets with the clock still: {checkpoints} checkpoints (one for each \
+         {CHECKPOINT_OCTETS} written, the clock not moved)",
+        more * message.len()
     );
 }
 
-/// Whatever asks for a checkpoint (the octets of a burst, the period's timer), a sender writes
-/// at most two in any one period (docs/specs/channel.md §15.3, §15.9: the receiver's own bucket
-/// verifies two a period). A burst that goes on for 400 ms at a 20 ms period, 640 KiB a
-/// millisecond, with the period's timer firing every third: the checkpoints it wrote are never
-/// closer than half a period, so no window of one period holds three.
+/// The period's timer and an idle channel's liveness never get a sender more than two signatures
+/// a period (docs/specs/channel.md §15.3, §15.9: the receiver's own bucket verifies two a
+/// period; rule L5). A burst of small messages that goes on for 400 ms at a 20 ms period, with
+/// the period's timer firing every third millisecond: the time-triggered checkpoints are never
+/// closer than half a period, so no window of one period holds three. (What a burst writes
+/// between them is far under what asks for a checkpoint by itself, `CHECKPOINT_OCTETS`.)
 #[tokio::test(flavor = "current_thread")]
 async fn a_sustained_burst_never_has_three_checkpoints_in_one_period() {
     let ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
@@ -1837,7 +1826,9 @@ async fn a_sustained_burst_never_has_three_checkpoints_in_one_period() {
     ck.advance(15).await;
     ck.link.take_stream();
     ck.link.take_datagrams();
-    let message = vec![7u8; 64 << 10];
+    // Small messages: what a burst writes between two time-triggered checkpoints is far under
+    // the octets and frames that ask for one by themselves.
+    let message = vec![7u8; 1 << 10];
     let mut written: Vec<u64> = Vec::new();
     for ms in 0..400u64 {
         for _ in 0..10 {
@@ -1879,16 +1870,19 @@ fn step(ms: u64) {
     let _ = tokio::time::advance(Duration::from_millis(ms)).now_or_never();
 }
 
-/// A checkpoint waits in the stream's FIFO at most one at a time: the octets that come while one
-/// waits are behind it, and it does not list them; the next is queued once it is written, and
-/// the octets are still owed then (a checkpoint that was not queued did not reset them).
+/// A checkpoint waits in the stream's FIFO at most one at a time (the exceptions are an `END`'s
+/// and a fragmented message's own, queued with the message): whatever asks for one (the period's
+/// timer, the octets and frames written) is told to wait while one is queued, and what is
+/// written after the one that waited asks again. Observed as the count queued, which never
+/// passes one, and on the stream, where two checkpoints are never adjacent (two queued at once
+/// would be written one after the other).
 ///
 /// The clock is tokio's, paused: the sender's period timer (a real 20 ms sleep otherwise, which a
-/// loaded machine lets fire while the stream's task runs, queueing the second checkpoint the test
-/// means to count) fires only when the test moves the clock and awaits, and every step the test
-/// takes is a whole number of milliseconds of the clock it moves itself.
+/// loaded machine lets fire while the stream's task runs, queueing a second checkpoint the test
+/// does not mean to count) fires only when the test moves the clock and awaits, and every step the
+/// test takes is a whole number of milliseconds of the clock it moves itself.
 #[tokio::test(flavor = "current_thread")]
-async fn two_checkpoints_are_never_queued_at_once_and_the_octets_owed_are_kept() {
+async fn two_checkpoints_are_never_queued_at_once() {
     use super::tx::CHECKPOINT_OCTETS;
     let ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
     ck.pause_tick();
@@ -1923,54 +1917,207 @@ async fn two_checkpoints_are_never_queued_at_once_and_the_octets_owed_are_kept()
         ck.link.take_stream().iter().all(|f| !is_checkpoint(f)),
         "a small message is written with no checkpoint: its period has not passed"
     );
-    // The paused clock, and nothing yields between the steps from here: the stream's task does
-    // not run, so what is queued stays queued. Half a period is 10 ms; step a clear 25 for each
-    // case.
+    // The paused clock, and nothing yields from here until the drain: the stream's task does not
+    // run, so what is queued stays queued.
     step(25);
     // The period's timer fires: one checkpoint waits.
     tx.checkpoint_due(Instant::now());
     assert_eq!(tx.checkpoints_queued(), 1, "the timer queued a checkpoint");
     step(25);
-    // A bound's worth of octets behind it, half a period later: the bound is met and the time
-    // is right, but one waits already, and a second would list nothing the first does not.
-    for _ in 0..CHECKPOINT_OCTETS / message.len() {
+    // A bound's worth of octets behind it (what the FIFO takes: 1 MiB): nothing is written yet,
+    // so nothing asks.
+    let batch = CHECKPOINT_OCTETS / message.len() - 1;
+    for _ in 0..batch {
         emit(message.clone());
+    }
+    assert_eq!(tx.checkpoints_queued(), 1, "a second checkpoint was queued");
+    // The stream's task runs, and the link takes what it is given each round: the checkpoint that
+    // waited is written first, the messages behind it after; a second batch, once the first is
+    // written, takes what was written past the bound, and a checkpoint is asked for by it. Never
+    // two queued, never two written one after the other.
+    let mut wire: Vec<bool> = Vec::new();
+    for round in 0..20 {
+        settle().await;
+        assert!(
+            tx.checkpoints_queued() <= 1,
+            "two checkpoints queued at once"
+        );
+        wire.extend(ck.link.take_stream().iter().map(is_checkpoint));
+        if round == 1 {
+            for _ in 0..batch {
+                emit(message.clone());
+            }
+        }
     }
     assert_eq!(
         tx.checkpoints_queued(),
-        1,
-        "a second checkpoint was queued behind the one that waits"
-    );
-    // The stream's task runs: the checkpoint is written, then the messages behind it. The clock
-    // does not move while it runs, so nothing but the one that waited can be queued.
-    settle().await;
-    let first = ck.link.take_stream();
-    let written = first.iter().filter(|f| is_checkpoint(f)).count();
-    assert_eq!(
-        written,
-        1,
-        "checkpoints written in the one drain ({} stream frames): only the one that waited, \
-         not one queued behind it by the octets of the burst",
-        first.len()
-    );
-    assert_eq!(
-        tx.checkpoints_queued(),
         0,
-        "the checkpoint that waited was written, and none was queued after it"
+        "everything queued was written, the checkpoints included"
     );
-    // One more small message, half a period on: the octets behind the first checkpoint are
-    // still owed (the one that was not queued reset nothing), so the next is queued now.
-    step(25);
-    emit(Bytes::from_static(b"one more"));
-    settle().await;
-    let second = ck.link.take_stream();
-    assert_eq!(
-        second.iter().filter(|f| is_checkpoint(f)).count(),
-        1,
-        "checkpoints written after the one more message ({} stream frames): the octets owed \
-         behind the first checkpoint were forgotten, so none was queued behind them",
-        second.len()
+    assert!(
+        wire.iter().filter(|c| **c).count() >= 2,
+        "the timer's checkpoint, and the one the octets written asked for: {wire:?}"
     );
+    assert!(
+        wire.windows(2).all(|w| !(w[0] && w[1])),
+        "two checkpoints were written one after the other: {wire:?}"
+    );
+}
+
+/// What an honest sender leaves with no written checkpoint is within what a receiver accepts
+/// unverified (`UNCOVERED_FRAMES`, `UNCOVERED_OCTETS`, channel.md §15.7), **whatever the clock**:
+/// the sender cuts its stream by what it has written, not only by time. The clock is paused and
+/// never moved, so no period passes and the half-period spacing of the time-triggered checkpoints
+/// never opens; the sender writes at the rate the link takes, frames of 64 KiB, of 16 octets
+/// (each its own frame) and of 400 KiB, and a message of 8 MiB in fragments. The receiver's
+/// constants are used, not copies of them: between two written checkpoints the frames and octets
+/// written never pass them.
+#[tokio::test(flavor = "current_thread")]
+async fn an_honest_sender_at_full_rate_never_leaves_more_than_the_receivers_bound_uncovered() {
+    use super::verify::{UNCOVERED_FRAMES, UNCOVERED_OCTETS};
+    let mut paused = false;
+    for (size, count) in [
+        (64usize << 10, 480usize),
+        (16, 6_000),
+        (400 << 10, 40),
+        (8 << 20, 3),
+    ] {
+        let ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+        ck.pause_tick();
+        if !std::mem::replace(&mut paused, true) {
+            tokio::time::pause();
+        }
+        // The records the setup sent armed the sender's timer: let that checkpoint go, so the
+        // case starts from a written checkpoint.
+        ck.advance(25).await;
+        ck.advance(15).await;
+        ck.link.take_stream();
+        ck.link.take_datagrams();
+        let bob = ck.bob().space(&space()).expect("bob holds the space");
+        // (checkpoints written, octets and frames since the last one, the worst of each)
+        let mut seen = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let account = |seen: &mut (usize, usize, usize, usize, usize)| {
+            for frame in ck.link.take_stream() {
+                if is_checkpoint(&frame) {
+                    *seen = (seen.0 + 1, 0, 0, seen.3, seen.4);
+                } else {
+                    seen.1 += frame.len();
+                    seen.2 += 1;
+                    seen.3 = seen.3.max(seen.1);
+                    seen.4 = seen.4.max(seen.2);
+                }
+            }
+        };
+        for i in 0..count {
+            let message = Bytes::from(vec![i as u8; size]);
+            let at = path(0);
+            let mut emission = Box::pin(bob.emit(&at, message, EmitOptions::reliable()));
+            loop {
+                match emission.as_mut().now_or_never() {
+                    Some(done) => {
+                        done.expect("bob emits");
+                        break;
+                    }
+                    None => {
+                        settle().await;
+                        account(&mut seen);
+                    }
+                }
+            }
+            settle().await;
+            account(&mut seen);
+        }
+        settle().await;
+        account(&mut seen);
+        let (checkpoints, _, _, octets, frames) = seen;
+        assert!(
+            checkpoints > 0,
+            "{count} messages of {size} octets were written and no checkpoint"
+        );
+        assert!(
+            octets <= UNCOVERED_OCTETS && frames <= UNCOVERED_FRAMES,
+            "{count} messages of {size} octets at full rate left {frames} frames and {octets} \
+             octets with no written checkpoint ({checkpoints} written); a receiver holds past \
+             {UNCOVERED_FRAMES} frames or {UNCOVERED_OCTETS} octets"
+        );
+    }
+}
+
+/// The datagram lane does not go through the stream's FIFO, so a checkpoint queued behind a slow
+/// stream does not hold it back by itself: a `Latest` sender whose stream the link does not take
+/// would write datagrams past what a receiver accepts unverified. The lane therefore **waits**
+/// for the checkpoint once `GATE_OCTETS` were written since the last one: the messages wait in
+/// the `Latest` queue (a newer one of a name replaces an older, as for any wait), the lane
+/// resumes when the checkpoint is written, and nothing is dropped or lost. The stream is made
+/// slow by a link that takes one frame and then no more until the test drains it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_datagram_lane_that_outruns_a_stalled_stream_waits_for_the_checkpoint_and_loses_nothing()
+{
+    use super::verify::UNCOVERED_OCTETS;
+    let ck = ck(
+        ChannelMode::Latest,
+        latest(),
+        LinkConfig {
+            stream_window: 1,
+            ..LinkConfig::default()
+        },
+    )
+    .await;
+    ck.pause_tick();
+    tokio::time::pause();
+    let tx = ck
+        .bob()
+        .inner
+        .chan
+        .tx
+        .get(&space(), ChannelMode::Latest)
+        .expect("bob's channel");
+    // The setup's checkpoint goes (the stream is empty: it takes the frame whole), and the link's
+    // stream is left holding a frame nobody takes, so no other frame of it is written.
+    ck.advance(25).await;
+    ck.advance(15).await;
+    ck.link.take_datagrams();
+    let stats = &ck.bob().inner.chan.tx.stats;
+    let mut last = stats.checkpoints.get();
+    let (mut since, mut worst) = (0usize, 0usize);
+    let payload = [7u8; 1_200];
+    for i in 0..4_000u32 {
+        ck.emit((i % 26) as u8, &payload).await;
+        let now = stats.checkpoints.get();
+        if now != last {
+            last = now;
+            since = 0;
+        }
+        since += ck
+            .link
+            .take_datagrams()
+            .iter()
+            .map(|f| f.len())
+            .sum::<usize>();
+        worst = worst.max(since);
+    }
+    assert!(
+        worst <= UNCOVERED_OCTETS,
+        "{worst} octets of datagrams were written with no checkpoint written after them (a \
+         receiver holds past {UNCOVERED_OCTETS}), the stream stalled"
+    );
+    assert!(
+        tx.pending() > 0,
+        "the lane did not wait: nothing is pending after 4,000 messages over a stalled stream"
+    );
+    // The link takes the stream again: the checkpoint is written, the lane resumes, what waited
+    // is sent. Nothing was dropped.
+    for _ in 0..50 {
+        ck.link.take_stream();
+        settle().await;
+        ck.link.take_datagrams();
+        if tx.pending() == 0 {
+            break;
+        }
+    }
+    assert_eq!(tx.pending(), 0, "what waited for the checkpoint was sent");
+    assert_eq!(stats.dropped.get(), 0, "nothing was dropped");
+    assert_eq!(stats.lost_closed.get(), 0, "nothing was lost");
 }
 
 /// A channel that sends nothing says it is alive every 5 s, with an empty checkpoint, and no more.
