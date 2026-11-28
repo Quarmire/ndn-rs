@@ -632,6 +632,23 @@ impl Verify {
             .is_some_and(|&top| seq0 > top.saturating_add(REPLAY_WINDOW))
     }
 
+    /// The lowest slot none of whose frames waits for a checkpoint.
+    fn lowest_settled(&self) -> Option<u64> {
+        if self.slots.len() <= self.pending.len() {
+            return None;
+        }
+        // Both are in order and `pending` is a subset of the slots: the first slot that is not
+        // the next pending one is settled.
+        let mut waiting = self.pending.iter().peekable();
+        self.slots.keys().copied().find(|seq0| {
+            let is_pending = waiting.peek() == Some(&seq0);
+            if is_pending {
+                waiting.next();
+            }
+            !is_pending
+        })
+    }
+
     /// Make room for `octets` more at `seq0`: forget this channel's own frames, the farthest
     /// first, until the channel's bound and its part of the node's hold. Returns the frames
     /// forgotten; a frame far above what is held is refused rather than pushing frames out.
@@ -686,11 +703,21 @@ impl Verify {
                 .is_none_or(|(&top, _)| seq0 > top || !self.slots.contains_key(&seq0));
         let octets = accepted.frame.len();
         if absent {
-            if self.far_above(seq0) {
+            // A slot that holds only settled frames (a checkpoint judged them: what is kept is
+            // a hash, to know a copy of the frame) has nothing left to protect, so it is the
+            // first to give way, whatever the sequence of the new frame. Only a table whose every
+            // slot waits for a checkpoint refuses a frame far above the rest, or forgets the
+            // sender's own frames: a sender that is flooded sends frames spaced by more than the
+            // replay window (the messages it replaced took sequences it never framed), and that
+            // must not read as a key holder sealing frames far ahead.
+            if let Some(settled) = self.lowest_settled() {
+                self.forget_slot(settled);
+            } else if self.far_above(seq0) {
                 self.not_kept(seq0, octets);
                 return (0, Err(NotKept::Far));
+            } else {
+                forgotten += self.forget_farthest().unwrap_or(0);
             }
-            forgotten += self.forget_farthest().unwrap_or(0);
         }
         match self.room(octets, seq0) {
             Ok(more) => forgotten += more,
@@ -1193,6 +1220,50 @@ mod tests {
         );
         assert_eq!(v.seen(0, &frame(0, each)), Dup::Unknown);
         assert_eq!(v.seen(1, &frame(1, each)), Dup::Same);
+    }
+
+    /// A `Latest` sender that is flooded replaces most of its messages before they are framed, so
+    /// the frames it sends are spaced by far more than the replay window in sequence, and pauses
+    /// (a datagram gate waiting for a checkpoint) widen the gap further. A channel whose 4,096
+    /// slots all hold **settled** frames has nothing to protect in them: the next frame is kept
+    /// at the cost of the lowest settled slot, however far it is above them. It is not refused as
+    /// a frame a holder sealed far ahead (which the test above covers for a table whose frames
+    /// still wait for a checkpoint), and nothing waiting is forgotten for it.
+    #[test]
+    fn a_gap_wider_than_the_window_after_settled_frames_keeps_the_senders_frames() {
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        let spacing = 7u64;
+        let frames: Vec<(u64, Bytes)> = (0..SLOTS_MAX as u64)
+            .map(|i| (i * spacing, frame(i, 64)))
+            .collect();
+        for (seq0, f) in &frames {
+            assert!(v.offer(*seq0, accepted(f, 1, 0)).1.is_ok());
+        }
+        let top = frames.last().unwrap().0;
+        let listed: Vec<(u64, &Bytes)> = frames.iter().map(|(s, f)| (*s, f)).collect();
+        v.judge(&record(0, top + 1, &listed), &frame(9_999, 64));
+        assert_eq!(
+            v.slots(),
+            SLOTS_MAX,
+            "the settled frames stay, to know a copy"
+        );
+        assert_eq!(v.uncovered(), (0, 0));
+
+        // The sender's next frames come after a gap of three windows.
+        let mut next = top + 3 * REPLAY_WINDOW;
+        for i in 0..600u64 {
+            let f = frame(100_000 + i, 64);
+            let (forgot, kept) = v.offer(next, accepted(&f, 1, 1));
+            assert_eq!((forgot, kept), (0, Ok(())), "frame {i} at {next}");
+            next += spacing;
+        }
+        assert_eq!(
+            v.uncovered(),
+            (600, 600 * 64),
+            "all 600 wait for a checkpoint and none was forgotten or refused"
+        );
+        assert_eq!(v.slots(), SLOTS_MAX);
     }
 
     /// A frame at a sequence already accepted costs a comparison; one that differs gets an AEAD
