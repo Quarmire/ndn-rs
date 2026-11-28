@@ -21,7 +21,9 @@
 //! - **It shrinks when idle.** A buffer not taken for between one and two
 //!   [`SWEEP_EVERY`] is freed ([`FramePool::sweep`], also run by every
 //!   [`take`](FramePool::take)); the owner calls `sweep` from the timer it has,
-//!   so a pool of an idle link is empty within two seconds.
+//!   so a pool of an idle link is empty within two seconds. When the owner ends (a link that
+//!   closed), [`FramePool::close`] frees what is idle and makes every buffer that returns
+//!   afterwards be freed: nothing sweeps the pool of an owner that ended.
 //! - **It never serves a buffer much larger than asked.** A buffer is taken only
 //!   when it is at most twice (and 64 octets) the request, so a frame never keeps
 //!   alive more than twice its own octets, and a fresh buffer is at most a quarter over.
@@ -75,6 +77,8 @@ struct State {
     bytes: usize,
     generation: u64,
     next_sweep: Option<Instant>,
+    /// [`FramePool::close`] was called: nothing is kept any more.
+    closed: bool,
 }
 
 struct Shared {
@@ -117,20 +121,31 @@ impl Shared {
             return;
         }
         let mut evicted = Vec::new();
-        {
+        let kept = {
             let mut st = self.lock();
-            // Past the budget the longest idle go: what a frame of this size wants is more
-            // likely a buffer of this size than one of the sizes that were asked for before.
-            while st.bytes + capacity > self.budget {
-                let oldest = st.idle.remove(0);
-                st.bytes -= oldest.buf.capacity();
-                evicted.push(oldest);
+            if st.closed {
+                false
+            } else {
+                // Past the budget the longest idle go: what a frame of this size wants is more
+                // likely a buffer of this size than one of the sizes that were asked for before.
+                while st.bytes + capacity > self.budget {
+                    let oldest = st.idle.remove(0);
+                    st.bytes -= oldest.buf.capacity();
+                    evicted.push(oldest);
+                }
+                st.bytes += capacity;
+                let generation = st.generation;
+                st.idle.push(Idle { buf, generation });
+                true
             }
-            st.bytes += capacity;
-            let generation = st.generation;
-            st.idle.push(Idle { buf, generation });
+        };
+        if kept {
+            self.returned.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // A closed pool keeps nothing: the buffer is freed when this function ends, with no
+            // lock held.
+            self.freed.fetch_add(1, Ordering::Relaxed);
         }
-        self.returned.fetch_add(1, Ordering::Relaxed);
         self.freed
             .fetch_add(evicted.len() as u64, Ordering::Relaxed);
         // Freed with no lock held.
@@ -162,6 +177,7 @@ impl FramePool {
                 bytes: 0,
                 generation: 0,
                 next_sweep: None,
+                closed: false,
             }),
             taken: AtomicU64::new(0),
             reused: AtomicU64::new(0),
@@ -238,6 +254,28 @@ impl FramePool {
             idle_bytes: st.bytes,
             idle: st.idle.len(),
         }
+    }
+
+    /// Ends the pool's keeping: frees every idle buffer now, and a buffer returned from now on
+    /// is freed instead of kept (a [`take`](Self::take) still serves one, freshly allocated). The
+    /// owner calls it when what the pool serves has ended (a link that closed): buffers still out
+    /// in frames somebody holds come back after that, and nothing would sweep them. Clones share
+    /// the pool, so it closes for all of them; it cannot be reopened.
+    pub fn close(&self) {
+        let gone = {
+            let mut st = self.0.lock();
+            st.closed = true;
+            st.bytes = 0;
+            std::mem::take(&mut st.idle)
+        };
+        self.0.freed.fetch_add(gone.len() as u64, Ordering::Relaxed);
+        // Freed with no lock held.
+        drop(gone);
+    }
+
+    /// Whether [`close`](Self::close) was called.
+    pub fn is_closed(&self) -> bool {
+        self.0.lock().closed
     }
 }
 
@@ -447,5 +485,31 @@ mod tests {
             1,
             "the large buffer was kept: {after:?}"
         );
+    }
+
+    #[test]
+    fn a_closed_pool_frees_what_it_holds_and_what_returns_later() {
+        let pool = FramePool::new(4 << 20);
+        let late = pool.take(100_000).freeze();
+        drop(pool.take(100_000));
+        assert_eq!(pool.stats().idle, 1);
+        assert!(!pool.is_closed());
+        pool.close();
+        assert!(pool.is_closed());
+        let stats = pool.stats();
+        assert_eq!((stats.idle, stats.idle_bytes), (0, 0), "{stats:?}");
+        assert_eq!(stats.freed, 1, "the idle buffer was freed, not kept");
+        // A handle that was out when the pool closed returns afterwards: freed, not kept.
+        drop(late);
+        let stats = pool.stats();
+        assert_eq!((stats.idle, stats.idle_bytes), (0, 0), "{stats:?}");
+        assert_eq!(stats.freed, 2, "{stats:?}");
+        // A closed pool still serves a buffer (a fresh allocation, freed when dropped).
+        let again = pool.take(100_000);
+        assert!(again.capacity() >= 100_000);
+        drop(again);
+        assert_eq!(pool.stats().idle, 0);
+        // Closing twice changes nothing.
+        pool.close();
     }
 }
