@@ -464,6 +464,81 @@ async fn a_forged_fragment_is_exposed_and_the_message_it_went_into_is_retracted(
     }
 }
 
+/// A key holder drops one genuine fragment of a message and seals a forged one in its place at
+/// the **next** sequence the sender will use (above the message's last fragment), wherever in
+/// the run the fragment is. Whatever the receiver delivers as that message must be inside the
+/// range the checkpoint then retracts: the message takes the sequence of its last fragment, and
+/// a retraction that began at the forged frame's sequence would miss it (security review M2).
+/// Here the run does not accept a fragment whose sequence does not rise, so the message is not
+/// delivered at all for a forgery in the first or the middle; one in the last place is the
+/// message and is retracted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_fragment_at_a_fresh_sequence_cannot_make_a_delivered_message_escape_retraction() {
+    for forged_at in [0usize, 1, 2, 3] {
+        let mut ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+        ck.pause_tick();
+        let s = ck.start();
+        let frame = |seq, k: usize, byte: u8| {
+            fragment_frame(
+                &ck,
+                SideClass::Stream,
+                seq,
+                0,
+                10 * k as u64,
+                40,
+                &[byte; 10],
+            )
+        };
+        let genuine: Vec<Bytes> = (0..4)
+            .map(|k| frame(s + k as u64, k, k as u8 + 1))
+            .collect();
+        // The frame the sender seals at the sequence the holder chose.
+        let next = ck.data(s + 4, 1, b"next");
+        let forged = frame(s + 4, forged_at, 9);
+        let fed: Vec<&Bytes> = (0..4)
+            .map(|k| if k == forged_at { &forged } else { &genuine[k] })
+            .collect();
+        for (i, f) in fed.iter().enumerate() {
+            let ingress = if i == forged_at { HOLDER } else { HONEST };
+            ck.data_in(f, ingress, 1 + i as u64).await;
+        }
+        // The sequence of the message, were it delivered: that of its last fragment.
+        let message_seq = if forged_at == 3 { s + 4 } else { s + 3 };
+        let cp = ck.checkpoint(
+            s + 5,
+            s,
+            s + 5,
+            &[&genuine[0], &genuine[1], &genuine[2], &genuine[3], &next],
+        );
+        let delivered = ck.events();
+        let before = delivered.iter().filter(|e| e.is_ok()).count();
+        ck.checkpoint_in(&cp, HONEST, 22).await;
+        let after = ck.events();
+        let retracted: Vec<(u64, u64)> = delivered
+            .iter()
+            .chain(after.iter())
+            .filter_map(|e| match e {
+                Err(GetNotice::Retracted { from, to, .. }) => Some((*from, *to)),
+                _ => None,
+            })
+            .collect();
+        let delivered_at_all = before + after.iter().filter(|e| e.is_ok()).count() > 0;
+        assert!(
+            !delivered_at_all
+                || retracted
+                    .iter()
+                    .any(|(from, to)| *from <= message_seq && message_seq <= *to),
+            "forged fragment {forged_at}: the message (sequence {message_seq}) was delivered and no \
+             retraction covers it: {retracted:?}"
+        );
+        assert_eq!(
+            ck.evidence().len(),
+            1,
+            "forged fragment {forged_at}: the forged frame is exposed"
+        );
+    }
+}
+
 /// A message in fragments, read with `Trust::Verified`, is delivered whole and only once a
 /// checkpoint has listed **every** fragment: not when the fragments are in, not when a checkpoint
 /// has listed all but the last. The fragments are of 40 KiB, a size a receiver keeps as the frame

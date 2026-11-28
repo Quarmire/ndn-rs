@@ -179,6 +179,10 @@ pub(crate) struct Assembly {
     buf: Vec<u8>,
     fragments: u32,
     first_seq: u64,
+    /// The sequence of the last fragment taken: the next must be above it (§19.5), so every
+    /// fragment that fed a message has a sequence at or below the message's, and a retraction
+    /// from a forged fragment's sequence reaches the message.
+    last_seq: u64,
     at: Instant,
     charge: Charge,
 }
@@ -258,7 +262,8 @@ impl Run {
                     && f.total == a.total
                     && f.id == a.id
                     && f.origin == a.origin
-                    && f.offset + len <= a.total;
+                    && f.offset + len <= a.total
+                    && f.seq > a.last_seq;
                 if !consistent {
                     t.inconsistent += 1;
                     t.lost += u64::from(a.fragments) + 1;
@@ -268,6 +273,7 @@ impl Run {
                 a.buf.extend_from_slice(f.payload);
                 a.fragments += 1;
                 a.at = now;
+                a.last_seq = f.seq;
                 if a.buf.len() < a.total {
                     return (None, t);
                 }
@@ -339,6 +345,7 @@ impl Run {
             buf,
             fragments: 1,
             first_seq: f.seq,
+            last_seq: f.seq,
             at: now,
             charge,
         }));
@@ -464,6 +471,24 @@ mod tests {
                 t.lost, 2,
                 "{what}: the received fragment and this one are told"
             );
+            assert!(run.is_idle(), "{what}");
+            assert_eq!(b.used(), 0, "{what}: the reservation went back");
+        }
+    }
+
+    /// A fragment whose frame sequence does not rise above the run's last is inconsistent: so a
+    /// fragment that fed a message never has a sequence above the message's own (§19.5), and a
+    /// retraction from a forged fragment's sequence reaches the message.
+    #[test]
+    fn a_fragment_whose_sequence_does_not_rise_abandons_the_run_and_tells() {
+        for (what, seq) in [("below", 3u64), ("equal", 5)] {
+            let b = budget(1 << 20);
+            let mut run = Run::Idle;
+            feed(&mut run, &b, &frag(1, 1, 30, 0, &[0; 10]));
+            feed(&mut run, &b, &frag(5, 1, 30, 10, &[0; 10]));
+            let (done, t) = feed(&mut run, &b, &frag(seq, 1, 30, 20, &[9; 10]));
+            assert!(done.is_none(), "{what}");
+            assert_eq!((t.inconsistent, t.lost), (1, 3), "{what}");
             assert!(run.is_idle(), "{what}");
             assert_eq!(b.used(), 0, "{what}: the reservation went back");
         }
