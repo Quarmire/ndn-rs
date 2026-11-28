@@ -1,7 +1,9 @@
 //! App-side client for a running `ndn-fwd`: opens the face socket
 //! (UnixFace) for control, optionally creates an SHM face for the
 //! data plane, registers prefixes via NFD `rib/{register,unregister}`,
-//! and shuttles packets. On Android / iOS use
+//! and shuttles packets and channel frames (one plane carries both: the
+//! unix socket as side records, an installed shared-memory ring on lanes of
+//! its own, `docs/specs/channel.md` §14.14). On Android / iOS use
 //! `ndn_engine::ForwarderEngine` with `ndn_face::local::AppFace`
 //! instead — there's no separate forwarder daemon to connect to.
 //!
