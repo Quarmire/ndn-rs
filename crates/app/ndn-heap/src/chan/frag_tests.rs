@@ -15,11 +15,13 @@ use tokio::task::JoinHandle;
 use super::carrier_kit::{Link, LinkConfig};
 use super::checkpoint_flow_tests::{Ck, HONEST, ck, ck_with, latest, path, verified};
 use super::items::Items;
+use super::rx::RxStats;
 use super::verbs::{EmitError, EmitOptions, GetNotice, GetOptions, Got, Select, Window};
 use super::wire::ChannelMode;
 use crate::node::Node;
 use crate::node::tests::space;
 use crate::rt::Instant;
+use futures::FutureExt;
 use ndn_foundation_types::Name;
 
 const MIB: usize = 1 << 20;
@@ -45,7 +47,9 @@ impl Pump {
         let (link, inner, flag) = (Arc::clone(link), Arc::clone(&node.inner), Arc::clone(&stop));
         let task = tokio::spawn(async move {
             while !flag.load(Ordering::Relaxed) {
-                match link.pop_stream() {
+                // What the sender wrote as datagrams is the host's reader's too: it reads them as
+                // they come, ahead of the stream's long runs.
+                match link.pop_datagram().or_else(|| link.pop_stream()) {
                     Some(frame) => {
                         inner.chan_deliver(frame, HONEST, Instant::now()).await;
                     }
@@ -899,6 +903,241 @@ async fn a_large_latest_message_arrives_whole() {
         &path(0),
         &big,
         "the Latest message",
+    );
+}
+
+/// The checkpoints bob's node signed.
+fn checkpoints_signed(ck: &Ck) -> u64 {
+    ck.bob().inner.chan.tx.stats.checkpoints.get()
+}
+
+/// What a receiver counted, for the message of a failing case.
+fn rx_report(rx: &RxStats) -> String {
+    format!(
+        "frames {}, accepted {}, duplicates {}, gaps {}, held {}, held_dropped {}, unchecked {}, \
+         checkpoints {}, verified {}, over_rate {}, unverifiable {}, frag started {} completed {} \
+         abandoned {} inconsistent {} orphans {} replaced {} refused {}, too_old {}, replayed {}, \
+         unknown_name {}, name_held {}, hold_full {}, no_sink {}, messages {}",
+        rx.frames.get(),
+        rx.accepted.get(),
+        rx.duplicates.get(),
+        rx.gaps.get(),
+        rx.held.get(),
+        rx.held_dropped.get(),
+        rx.unchecked.get(),
+        rx.checkpoints.get(),
+        rx.checkpoints_verified.get(),
+        rx.checkpoints_over_rate.get(),
+        rx.unverifiable.get(),
+        rx.frag_started.get(),
+        rx.frag_completed.get(),
+        rx.frag_abandoned.get(),
+        rx.frag_inconsistent.get(),
+        rx.frag_orphans.get(),
+        rx.frag_replaced.get(),
+        rx.frag_refused.get(),
+        rx.too_old.get(),
+        rx.replayed.get(),
+        rx.unknown_name.get(),
+        rx.name_held.get(),
+        rx.hold_full.get(),
+        rx.no_sink.get(),
+        rx.messages.get()
+    )
+}
+
+/// The messages of `want` (path, bytes) arrive at `items` in some order, and the last delivered
+/// for each path is the one wanted: `Latest` replaces an older message of a path, so only the
+/// last emission of each is owed. A reader that is slower than the arrivals is told what its
+/// queue of 1 MiB dropped (`lagged_ok`: that is not what the case guards). Panics, saying what
+/// came and what `report` says, when they do not all arrive in 30 s.
+async fn latest_values(
+    items: &mut Items,
+    want: &[(Name, Bytes)],
+    what: &str,
+    lagged_ok: bool,
+    report: impl Fn() -> String,
+) {
+    let mut seen: Vec<(Name, Bytes)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let have = |at: &Name, bytes: &Bytes| {
+            seen.iter()
+                .rev()
+                .find(|(p, _)| p == at)
+                .is_some_and(|(_, b)| b == bytes)
+        };
+        if want.iter().all(|(at, bytes)| have(at, bytes)) {
+            return;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, items.next()).await {
+            Ok(Some(Ok(got))) => seen.push((got.path, got.bytes)),
+            Ok(Some(Err(GetNotice::Lagged { missed }))) if lagged_ok || missed <= 4 => {}
+            Ok(Some(Err(notice))) => panic!(
+                "{what}: a notice where messages were due: {notice:?}: {}",
+                report()
+            ),
+            Ok(None) => panic!("{what}: the stream of the Items ended: {}", report()),
+            Err(_) => panic!(
+                "{what}: not every message arrived in 30 s; arrived: {:?}: {}",
+                seen.iter()
+                    .map(|(p, b)| (p.clone(), b.len()))
+                    .collect::<Vec<_>>(),
+                report()
+            ),
+        }
+    }
+}
+
+/// A `Latest` message over a datagram (one frame, on the stream) that was emitted before a
+/// fragmented one is written before it, whatever the FIFO holds (security review 2, H1). A
+/// checkpoint covers only what is below the lowest sequence still waiting: the frames of the long
+/// run were written ahead of the older message, every checkpoint of the run stood at that
+/// message's sequence and listed none of them, the counters stayed over their triggers (a
+/// signature for each frame) and a receiver that counts what it accepted with no checkpoint held
+/// and, at twice the bound, ended the session. The emissions are polled once each, so the
+/// stream's writer does not run between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_latest_message_behind_a_fragmented_one_in_the_queues_does_not_pin_the_checkpoints() {
+    for large in [6 * MIB, 14 * MIB] {
+        // The longest period: the time rule is not what this case guards (see the next case).
+        let mut ck = ck_with(
+            ChannelMode::Latest,
+            latest(),
+            LinkConfig::default(),
+            super::config::CHECKPOINT_MAX,
+        )
+        .await;
+        let _pump = Pump::start(&ck.link, ck.carol());
+        let bob = ck.bob().space(&space()).expect("bob holds the space");
+        let before = checkpoints_signed(&ck);
+        let sent = [
+            (path(0), pattern(100 << 10, 1)),
+            (path(1), pattern(large, 2)),
+            (path(2), pattern(200, 3)),
+        ];
+        for (at, bytes) in &sent {
+            bob.emit(at, bytes.clone(), EmitOptions::latest())
+                .now_or_never()
+                .expect("a Latest emission never waits")
+                .expect("bob emits");
+        }
+        let inner = Arc::clone(&ck.carol().inner);
+        latest_values(&mut ck.items, &sent, "the three messages", false, || {
+            rx_report(&inner.chan.stats.rx)
+        })
+        .await;
+        let checkpoints = checkpoints_signed(&ck) - before;
+        assert!(
+            checkpoints <= (large / MIB) as u64 + 4,
+            "{checkpoints} checkpoints for {} MiB: about one for each MiB of fragments, not one \
+             for each frame",
+            large / MIB
+        );
+        assert_eq!(
+            ck.stats().unverifiable.get(),
+            0,
+            "the receiver ended the session for what it accepted with no checkpoint"
+        );
+    }
+}
+
+/// `Latest` datagrams, mid-size messages (one frame on the stream) and fragmented messages of the
+/// same channel in turn, every one of its own path and emitted without the writer running between
+/// them: every fragmented message that was not evicted before it began is completed whole, every
+/// frame is accepted, nothing is held
+/// or dropped, no session ends, and the checkpoints are about one for each MiB written. (The
+/// receiver's `Items` of 1 MiB would tell a slow reader what it dropped of messages of 3 MiB;
+/// what the receiver counted is what the case reads.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn latest_datagrams_mid_size_and_fragmented_messages_mixed_all_arrive_and_the_session_stands()
+{
+    // The longest period: the time rule (100 ms for a 20 ms period) is not what these cases
+    // guard, and a debug build writes a long run slowly; the cadence by what was written is.
+    let ck = ck_with(
+        ChannelMode::Latest,
+        latest(),
+        LinkConfig::default(),
+        super::config::CHECKPOINT_MAX,
+    )
+    .await;
+    let _pump = Pump::start(&ck.link, ck.carol());
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let before = checkpoints_signed(&ck);
+    let mut written = 0usize;
+    const ROUNDS: u8 = 6;
+    for round in 0..ROUNDS {
+        let kinds = [
+            (path(round), pattern(300, round)),
+            (path(8 + round), pattern(80 << 10, round ^ 0x40)),
+            (path(16 + round), pattern(3 * MIB + 17, round ^ 0x80)),
+        ];
+        for (at, bytes) in kinds {
+            written += bytes.len();
+            bob.emit(&at, bytes, EmitOptions::latest())
+                .now_or_never()
+                .expect("a Latest emission never waits")
+                .expect("bob emits");
+        }
+    }
+    let carol = Arc::clone(&ck.carol().inner);
+    let tx = ck
+        .bob()
+        .inner
+        .chan
+        .tx
+        .get(&space(), ChannelMode::Latest)
+        .expect("bob's channel");
+    let report = || {
+        format!(
+            "{}; sender: pending {}, datagram lane {:?}, checkpoints queued {}",
+            rx_report(&carol.chan.stats.rx),
+            tx.pending(),
+            tx.datagram_lane(),
+            tx.checkpoints_queued()
+        )
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // A run a newer message evicted before it began is dropped, counted, and never sent (the
+    // mode): every other is completed.
+    let evicted = || ck.bob().inner.chan.tx.stats.dropped.get();
+    while carol.chan.stats.rx.frag_completed.get() + evicted() < u64::from(ROUNDS) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not every fragmented message was completed in 30 s: {}",
+            report()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // And the rest: the sender has written everything it queued (a datagram that waited for a
+    // checkpoint included: it is pending until it is written).
+    while !tx.is_idle() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the sender did not go idle in 30 s: {}",
+            report()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let rx = &carol.chan.stats.rx;
+    assert_eq!(
+        (
+            rx.unverifiable.get(),
+            rx.held_dropped.get(),
+            rx.frag_abandoned.get() + rx.frag_inconsistent.get() + rx.frag_orphans.get()
+        ),
+        (0, 0, 0),
+        "{}",
+        report()
+    );
+    let checkpoints = checkpoints_signed(&ck) - before;
+    assert!(
+        checkpoints <= (written / MIB) as u64 + 6,
+        "{checkpoints} checkpoints for {} MiB written: {}",
+        written / MIB,
+        report()
     );
 }
 
