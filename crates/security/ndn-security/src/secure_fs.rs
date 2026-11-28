@@ -212,8 +212,19 @@ fn repair_entry(path: &Path, meta: &std::fs::Metadata, euid: u32) -> io::Result<
         return Ok(());
     }
     for entry in std::fs::read_dir(path)? {
-        let child = entry?.path();
-        let child_meta = std::fs::symlink_metadata(&child)?;
+        // A store is written through temp files renamed into place, by this process or another
+        // (a daemon enrolling while a tool opens the PIB): an entry listed a moment ago may be
+        // gone by now, and an entry that is gone needs no repair.
+        let child = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let child_meta = match std::fs::symlink_metadata(&child) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
         if child_meta.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -223,7 +234,10 @@ fn repair_entry(path: &Path, meta: &std::fs::Metadata, euid: u32) -> io::Result<
                 ),
             ));
         }
-        repair_entry(&child, &child_meta, euid)?;
+        match repair_entry(&child, &child_meta, euid) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            repaired => repaired?,
+        }
     }
     Ok(())
 }
@@ -284,5 +298,43 @@ mod tests {
         let err = repair_entry(&f, &meta, other).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("owned by uid"));
+    }
+
+    /// A store another process writes to (a daemon enrolling while a tool opens the PIB) has
+    /// temp files that are renamed into place under the walk: the walk neither fails for one
+    /// that went between its listing and its look, nor for a directory that did.
+    #[test]
+    fn repair_tree_survives_entries_renamed_away_while_it_walks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().to_path_buf();
+        write_private(&store.join("keys"), b"k").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let (store, stop) = (store.clone(), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        write_private(&store.join(format!("f{w}-{}", n % 8)), b"x").unwrap();
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+        let mut failed = None;
+        while std::time::Instant::now() < until && failed.is_none() {
+            failed = repair_tree(&store).err();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert!(
+            failed.is_none(),
+            "repair_tree failed under a concurrent writer: {failed:?}"
+        );
     }
 }
