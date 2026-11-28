@@ -130,6 +130,41 @@ async fn a_64_mib_reliable_message_arrives_whole_and_in_order() {
     );
 }
 
+/// A name's fourth message, past the three that carry it on the stream and the 200 ms after its
+/// bind, is sent by bare id, and a message over a frame is still a run of fragments that each
+/// carry the name (§19.2). Every message of a path arrives at that path, and a small message
+/// after them resolves the id to the same path: no fragment may bind the id to an empty name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_message_of_a_name_the_stream_knows_by_id_arrives_at_its_path() {
+    let mut ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+    let _pump = Pump::start(&ck.link, ck.carol());
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let mut sent: Vec<Bytes> = (0..6u8)
+        .map(|i| pattern(MIB + 17 + usize::from(i), i))
+        .collect();
+    sent.push(pattern(100, 9));
+    let want = sent.clone();
+    let emitter = tokio::spawn(async move {
+        for (n, bytes) in sent.into_iter().enumerate() {
+            if n == 3 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            bob.emit(&path(0), bytes, EmitOptions::reliable())
+                .await
+                .expect("bob emits");
+        }
+    });
+    for (n, bytes) in want.iter().enumerate() {
+        let got = if n == 0 {
+            first(&mut ck.items).await
+        } else {
+            next(&mut ck.items).await
+        };
+        assert_whole(got, &path(0), bytes, &format!("message {n}"));
+    }
+    emitter.await.expect("the emitter ends");
+}
+
 /// A consumer that does not read gets back pressure: the sender's `emit` waits, nothing is lost,
 /// and when the consumer reads, every message comes whole and in order with no `Lagged`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

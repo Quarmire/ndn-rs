@@ -1412,9 +1412,11 @@ impl TxChannel {
 
         // Nothing can refuse the emission now.
         // The id `peek` read under this same lock: the path is not hashed again.
-        // Only a message that carries its name, a window's record, and a standing value read the
-        // name's octets after this: another one does not take a reference to them.
+        // Only a message that carries its name, a fragmented one (each fragment names itself,
+        // §19.2), a window's record, and a standing value read the name's octets after this:
+        // another one does not take a reference to them.
         let keep_name = named
+            || charge.is_some()
             || self.mode == ChannelMode::Window
             || opts.stand.is_some()
             || !st.standing.is_empty();
