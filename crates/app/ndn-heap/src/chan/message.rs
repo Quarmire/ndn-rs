@@ -3,12 +3,14 @@
 //! ```text
 //! message = flags (1) | [original sequence (varint)]  if STANDING or REPLAYED
 //!           | name id (varint) | [name length (varint) | name octets]  if NAMED
-//!           | [stand seconds (varint)]  if STAND | length (varint) | payload
+//!           | [stand seconds (varint)]  if STAND | [total (varint) | offset (varint)]  if FRAG
+//!           | length (varint) | payload
 //! flags:  bit 0 NAMED     the full name rides here
 //!         bit 1 STAND     the sender lets this emission stand
 //!         bit 2 STANDING  a replay of a standing value after a session start
 //!         bit 3 REPLAYED  a `Window` replay
-//!         bits 4-6        reserved, zero
+//!         bit 4 FRAG      the payload is a fragment of a larger message (§19 of channel.md)
+//!         bits 5-6        reserved, zero
 //!         bit 7 PAD       the octet 0x80, then zero octets to the end
 //! ```
 //!
@@ -36,11 +38,15 @@ pub(crate) const STAND: u8 = 0x02;
 pub(crate) const STANDING: u8 = 0x04;
 /// Flag: a `Window` replay; an original sequence follows the flags.
 pub(crate) const REPLAYED: u8 = 0x08;
+/// Flag: the payload is a fragment of a message that fits no frame; `total` and `offset` follow
+/// the stand seconds. A fragment is a frame of its own (`count` 1, the stream class), names
+/// itself (`NAMED`) and neither stands nor is a standing value.
+pub(crate) const FRAG: u8 = 0x10;
 /// The padding octet: a receiver stops parsing here and requires every octet
 /// after it to be zero.
 pub(crate) const PAD: u8 = 0x80;
 
-const RESERVED: u8 = 0x70;
+const RESERVED: u8 = 0x60;
 
 /// The most seconds a message may stand for: the sender's own limit (one hour). A reader refuses
 /// more, since the value goes to consumers that add it to a clock.
@@ -127,6 +133,9 @@ pub(crate) enum MessageError {
     /// A PAD flag followed by a non-zero octet.
     #[error("padding has a non-zero octet at {at}: drop the frame")]
     Padding { at: usize },
+    /// A fragment that breaks the rules of channel.md §19.2.
+    #[error("a fragment is not valid ({why}): drop the frame (a writer: never build it)")]
+    Fragment { why: &'static str },
     /// The buffer a frame's names are written to was not empty when the frame was read: a caller's
     /// mistake, not the frame's.
     #[error(
@@ -146,6 +155,9 @@ pub(crate) struct OutMessage<'a> {
     pub stand_secs: Option<u64>,
     /// Set when the message replays an earlier one.
     pub origin: Option<Origin>,
+    /// Set when the payload is a fragment: `(offset, total)` (channel.md §19.2). The message names
+    /// itself, and neither stands nor is a standing value.
+    pub frag: Option<(u64, u64)>,
     /// The payload.
     pub payload: &'a [u8],
 }
@@ -159,6 +171,7 @@ impl<'a> OutMessage<'a> {
             name: None,
             stand_secs: None,
             origin: None,
+            frag: None,
             payload,
         }
     }
@@ -199,6 +212,33 @@ impl<'a> OutMessage<'a> {
                 max,
             });
         }
+        if let Some((offset, total)) = self.frag {
+            if self.name.is_none() {
+                return Err(MessageError::Fragment {
+                    why: "it does not name itself",
+                });
+            }
+            if self.stand_secs.is_some() || matches!(self.origin, Some(Origin::Standing(_))) {
+                return Err(MessageError::Fragment {
+                    why: "a standing value is never fragmented",
+                });
+            }
+            let len = self.payload.len() as u64;
+            if len == 0 || total > crate::chan::frag::VALUE_MAX as u64 {
+                return Err(MessageError::Fragment {
+                    why: "it is empty, or its message is over 64 MiB",
+                });
+            }
+            if offset.checked_add(len).is_none_or(|end| end > total)
+                || (offset == 0 && len == total)
+            {
+                return Err(MessageError::Fragment {
+                    why: "its offset and length do not fit its total, or it is the whole message",
+                });
+            }
+            n += varint::len(total).expect("a total is at most 64 MiB")
+                + varint::len(offset).expect("an offset is at most 64 MiB");
+        }
         Ok(
             n + varint::len(self.payload.len() as u64).expect("a payload is at most 16 MiB")
                 + self.payload.len(),
@@ -215,6 +255,9 @@ impl<'a> OutMessage<'a> {
         }
         if let Some(origin) = self.origin {
             flags |= origin.flag();
+        }
+        if self.frag.is_some() {
+            flags |= FRAG;
         }
         flags
     }
@@ -233,6 +276,10 @@ impl<'a> OutMessage<'a> {
         }
         if let Some(secs) = self.stand_secs {
             varint::write(buf, secs)?;
+        }
+        if let Some((offset, total)) = self.frag {
+            varint::write(buf, total)?;
+            varint::write(buf, offset)?;
         }
         varint::write(buf, self.payload.len() as u64)?;
         buf.put_slice(self.payload);
@@ -304,6 +351,8 @@ impl MessageWriter {
         })
     }
 
+    /// [`new`](Self::new) with the buffer taken from `pool` (the sender's: a stream frame is
+    /// hundreds of KiB, and the buffer of the frame before it is the one it is built in).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_in(
         pool: &FramePool,
@@ -411,10 +460,12 @@ pub(crate) struct Message {
     stand: u32,
     /// The name id, 1 to 4,096.
     name_id: u16,
-    /// `NAMED`, `STAND`, `STANDING` and `REPLAYED` as the message carried them.
+    /// `NAMED`, `STAND`, `STANDING`, `REPLAYED` and `FRAG` as the message carried them.
     flags: u8,
     /// The place of this message's name among the frame's names, when `flags` has `NAMED`.
     name_ix: u8,
+    /// With `FRAG`: the whole message's payload length (`stand` then holds the fragment's offset).
+    frag_total: u32,
 }
 
 // 64 octets on a 64-bit target (`Bytes` is four words: 32 octets). A 32-bit target (wasm32) has
@@ -432,6 +483,35 @@ impl Message {
     /// The name id.
     pub(crate) fn name_id(&self) -> u64 {
         u64::from(self.name_id)
+    }
+
+    /// Whether this is a fragment of a larger message (channel.md §19.2).
+    pub(crate) fn is_fragment(&self) -> bool {
+        self.flags & FRAG != 0
+    }
+
+    /// For a fragment, `(offset, total)`: where its payload begins in the message, and the
+    /// message's whole length.
+    pub(crate) fn fragment(&self) -> Option<(usize, usize)> {
+        (self.flags & FRAG != 0).then_some((self.stand as usize, self.frag_total as usize))
+    }
+
+    /// The whole message gathered from its fragments (channel.md §19.5): `last` is its last
+    /// fragment, whose name and flags are the run's (the lane compared them with the first's),
+    /// `payload` the octets gathered and `seq` the sequence of the last fragment, which is the
+    /// message's. It pins its payload.
+    pub(crate) fn assembled(last: &Message, payload: Bytes, seq: u64) -> Message {
+        Message {
+            pinned: charge(payload.len()),
+            payload,
+            seq,
+            original: last.original,
+            stand: 0,
+            name_id: last.name_id,
+            flags: last.flags & !FRAG,
+            name_ix: 0,
+            frag_total: 0,
+        }
     }
 
     /// The octets this message is charged for while it is queued.
@@ -480,6 +560,8 @@ pub(crate) struct ReadMessage {
     pub payload: Bytes,
     /// The octets a queued message is charged for.
     pub pinned: usize,
+    /// For a fragment, `(offset, total)`.
+    pub frag: Option<(usize, usize)>,
 }
 
 #[cfg(test)]
@@ -494,6 +576,7 @@ impl ReadMessage {
             origin: message.origin(),
             payload: message.payload.clone(),
             pinned: message.pinned(),
+            frag: message.fragment(),
         }
     }
 }
@@ -508,6 +591,8 @@ pub(crate) struct Messages {
     seq: u64,
     count: usize,
     seen: usize,
+    /// The fragments among the messages read so far.
+    fragments: usize,
     max_message: usize,
     #[cfg(test)]
     done: bool,
@@ -522,10 +607,17 @@ impl Messages {
             seq: seq0,
             count,
             seen: 0,
+            fragments: 0,
             max_message: max_message.min(MESSAGE_MAX),
             #[cfg(test)]
             done: false,
         }
+    }
+
+    /// How many of the messages read so far are fragments (channel.md §19.2): the receiver
+    /// refuses a fragment in a datagram frame without looking at each message.
+    pub(crate) fn fragments(&self) -> usize {
+        self.fragments
     }
 
     fn varint(&mut self, what: &'static str) -> Result<u64, MessageError> {
@@ -590,6 +682,23 @@ impl Messages {
         if flags & RESERVED != 0 || flags & (STANDING | REPLAYED) == (STANDING | REPLAYED) {
             return Err(MessageError::Flags { flags });
         }
+        if flags & FRAG != 0 {
+            if flags & NAMED == 0 {
+                return Err(MessageError::Fragment {
+                    why: "it does not name itself",
+                });
+            }
+            if flags & (STAND | STANDING) != 0 {
+                return Err(MessageError::Fragment {
+                    why: "a standing value is never fragmented",
+                });
+            }
+            if self.count != 1 {
+                return Err(MessageError::Fragment {
+                    why: "a fragment is a frame of its own",
+                });
+            }
+        }
         self.pos += 1;
         let original = if flags & (STANDING | REPLAYED) != 0 {
             let original = self.sequence()?;
@@ -632,6 +741,18 @@ impl Messages {
         } else {
             0
         };
+        let (frag_offset, frag_total) = if flags & FRAG != 0 {
+            let total = self.varint("fragment total")?;
+            let offset = self.varint("fragment offset")?;
+            if total > crate::chan::frag::VALUE_MAX as u64 {
+                return Err(MessageError::Fragment {
+                    why: "its message is over 64 MiB",
+                });
+            }
+            (offset, total)
+        } else {
+            (0, 0)
+        };
         let len = self.varint("payload length")?;
         if len > self.max_message as u64 {
             return Err(MessageError::TooLarge {
@@ -639,16 +760,35 @@ impl Messages {
                 max: self.max_message,
             });
         }
+        if flags & FRAG != 0 {
+            if len == 0 {
+                return Err(MessageError::Fragment { why: "it is empty" });
+            }
+            if frag_offset
+                .checked_add(len)
+                .is_none_or(|end| end > frag_total)
+            {
+                return Err(MessageError::Fragment {
+                    why: "its offset and length pass its total",
+                });
+            }
+            self.fragments += 1;
+        }
         let (payload, pinned) = self.take_payload(len as usize)?;
         Ok(Message {
             payload,
             seq: self.seq,
             original,
             pinned,
-            stand,
+            stand: if flags & FRAG != 0 {
+                frag_offset as u32
+            } else {
+                stand
+            },
             name_id: name_id as u16,
-            flags: flags & (NAMED | STAND | STANDING | REPLAYED),
+            flags: flags & (NAMED | STAND | STANDING | REPLAYED | FRAG),
             name_ix,
+            frag_total: frag_total as u32,
         })
     }
 
@@ -851,6 +991,7 @@ mod tests {
             name: Some(name),
             stand_secs: Some(300),
             origin: Some(Origin::Replayed(1 << 40)),
+            frag: None,
             payload: b"payload",
         };
         let standing = OutMessage {
@@ -895,7 +1036,7 @@ mod tests {
                 let s = s % seq0;
                 if standing { Origin::Standing(s) } else { Origin::Replayed(s) }
             });
-            let m = OutMessage { name_id: id, name: name.as_deref(), stand_secs: stand, origin, payload: &payload };
+            let m = OutMessage { name_id: id, name: name.as_deref(), stand_secs: stand, origin, frag: None, payload: &payload };
             let plain = plaintext_of(&[m]);
             prop_assert_eq!(m.encoded_len(MESSAGE_DEFAULT).unwrap(), plain.len());
             let got = read_all(plain, seq0, 1).unwrap();
@@ -969,7 +1110,15 @@ mod tests {
                 1,
                 MessageError::NameId { id: 16_383 },
             ),
-            (&[0x10, 0x01, 0x00], 1, MessageError::Flags { flags: 0x10 }),
+            (&[0x20, 0x01, 0x00], 1, MessageError::Flags { flags: 0x20 }),
+            // A fragment that does not name itself, or stands, or shares its frame.
+            (
+                &[0x10, 0x01, 0x05, 0x00, 0x00],
+                1,
+                MessageError::Fragment {
+                    why: "it does not name itself",
+                },
+            ),
             (&[0x70, 0x01, 0x00], 1, MessageError::Flags { flags: 0x70 }),
             (
                 &[0x0c, 0x00, 0x01, 0x00],

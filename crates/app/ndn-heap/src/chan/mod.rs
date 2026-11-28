@@ -24,6 +24,7 @@ pub(crate) mod emit;
 pub(crate) mod error;
 pub mod evidence;
 pub(crate) mod fifo;
+pub(crate) mod frag;
 pub(crate) mod frame;
 pub(crate) mod gates;
 pub(crate) mod history;
@@ -91,6 +92,9 @@ mod get_tests;
 
 #[cfg(test)]
 mod honest_tests;
+
+#[cfg(test)]
+mod frag_tests;
 
 #[cfg(test)]
 mod heard_tests;

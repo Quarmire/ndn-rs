@@ -93,6 +93,7 @@ impl NodeInner {
                 Arc::clone(&tx.stats),
                 self.chan.pool.clone(),
                 fold_version,
+                Arc::clone(&tx.big),
             )
         })
     }

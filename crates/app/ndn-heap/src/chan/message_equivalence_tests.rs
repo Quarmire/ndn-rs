@@ -94,6 +94,23 @@ impl Old {
         if flags & RESERVED != 0 || flags & (STANDING | REPLAYED) == (STANDING | REPLAYED) {
             return Err(MessageError::Flags { flags });
         }
+        if flags & FRAG != 0 {
+            if flags & NAMED == 0 {
+                return Err(MessageError::Fragment {
+                    why: "it does not name itself",
+                });
+            }
+            if flags & (STAND | STANDING) != 0 {
+                return Err(MessageError::Fragment {
+                    why: "a standing value is never fragmented",
+                });
+            }
+            if self.count != 1 {
+                return Err(MessageError::Fragment {
+                    why: "a fragment is a frame of its own",
+                });
+            }
+        }
         self.pos += 1;
         let origin = if flags & STANDING != 0 {
             Some(Origin::Standing(self.varint("original sequence")?))
@@ -135,12 +152,34 @@ impl Old {
         } else {
             None
         };
+        let frag = if flags & FRAG != 0 {
+            let total = self.varint("fragment total")?;
+            let offset = self.varint("fragment offset")?;
+            if total > crate::chan::frag::VALUE_MAX as u64 {
+                return Err(MessageError::Fragment {
+                    why: "its message is over 64 MiB",
+                });
+            }
+            Some((offset, total))
+        } else {
+            None
+        };
         let len = self.varint("payload length")?;
         if len > self.max_message as u64 {
             return Err(MessageError::TooLarge {
                 len: usize::try_from(len).unwrap_or(usize::MAX),
                 max: self.max_message,
             });
+        }
+        if let Some((offset, total)) = frag {
+            if len == 0 {
+                return Err(MessageError::Fragment { why: "it is empty" });
+            }
+            if offset.checked_add(len).is_none_or(|end| end > total) {
+                return Err(MessageError::Fragment {
+                    why: "its offset and length pass its total",
+                });
+            }
         }
         let (payload, pinned) = self.take_payload(len as usize)?;
         Ok(ReadMessage {
@@ -151,6 +190,7 @@ impl Old {
             origin,
             payload,
             pinned,
+            frag: frag.map(|(offset, total)| (offset as usize, total as usize)),
         })
     }
 
@@ -232,6 +272,7 @@ fn variant(e: &MessageError) -> &'static str {
         MessageError::OriginalSequence { .. } => "OriginalSequence",
         MessageError::StandSeconds { .. } => "StandSeconds",
         MessageError::NamesNotEmpty { .. } => "NamesNotEmpty",
+        MessageError::Fragment { .. } => "Fragment",
     }
 }
 
@@ -1147,6 +1188,12 @@ fn every_boundary_of_the_format_reads_and_refuses_as_the_old_reader_did() {
 
     // 8. Every flags octet, followed by the fields it says.
     for flags in 0..=255u8 {
+        if flags & FRAG != 0 {
+            // A fragment reads the fields of its own (`total`, `offset`) that this table's frame
+            // does not hold: the reference reader and the production readers agree on it in the
+            // corpus above and in `a_fragment_...` below.
+            continue;
+        }
         let want = if flags == PAD {
             "Count"
         } else if flags & PAD != 0
@@ -1511,7 +1558,9 @@ fn every_boundary_of_the_format_reads_and_refuses_as_the_old_reader_did() {
         "{:?}",
         t.seen
     );
-    assert!(t.cases >= 400, "{} cases", t.cases);
+    // The table of flags octets leaves out the 128 that carry FRAG (their fields differ: the
+    // reference reader and both production readers are compared on them in the corpus).
+    assert!(t.cases >= 350, "{} cases", t.cases);
 }
 
 /// The rule for a **name**, which the reference does not share (it shares every name; production

@@ -723,6 +723,15 @@ impl Verify {
         self.pending_since.get_or_insert(now);
     }
 
+    /// The receiver did not read the stream for a while (it waited for room in an `Items`): the
+    /// frames waiting for a checkpoint start their wait again at `now`, since the sender's
+    /// checkpoints could not reach it meanwhile.
+    pub(crate) fn restart_clock(&mut self, now: Instant) {
+        if self.pending_since.is_some() {
+            self.pending_since = Some(now);
+        }
+    }
+
     /// What the age of the oldest frame accepted since the last verified checkpoint asks.
     pub(crate) fn silence(&self, now: Instant) -> Silence {
         let Some(since) = self.pending_since else {

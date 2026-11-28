@@ -42,12 +42,16 @@ use super::carrier::{Carrier, CarrierRefused, CarrierSlot};
 use super::channels::{Live, SendKey};
 use super::checkpoint;
 use super::control::Control;
+use super::frag::{
+    self, FRAGMENT_CHECKPOINT_OCTETS, LargeBudget, VALUE_MAX, checkpoints_between, fragment_size,
+    fragments_of,
+};
 use super::frame::{self, Header};
 use super::history::{Held, History, StandFull, Standing};
 use super::hub::Counter;
 use super::limits::{self, FRAME_OVERHEAD, MESSAGE_DEFAULT, MIN_FRAME_LEN, NAME_MAX};
 use super::message::{MessageWriter, Origin, OutMessage, WriteError};
-use super::queues::{Fifo, Item, LatestSet, Pending};
+use super::queues::{Fifo, FragPart, Item, LatestSet, Pending};
 use super::ring::{SentFrames, frame_hash};
 use super::table::{self, Full, NameTooLong, Table, Use};
 use super::varint;
@@ -173,6 +177,12 @@ pub(crate) struct TxStats {
     /// Frames no checkpoint can cover: the ring forgot them (4,096 frames or 4 MiB between two
     /// checkpoints) or they lie below the range the checkpoint could vouch for.
     pub(crate) unchecked: Counter,
+    /// Messages sent as a run of fragments (channel.md §19).
+    pub(crate) fragmented: Counter,
+    /// Fragments queued (a frame each, a sequence each).
+    pub(crate) fragments: Counter,
+    /// Messages the `Window` could not keep because they are over its octet limit.
+    pub(crate) window_oversize: Counter,
 }
 
 impl TxStats {
@@ -282,6 +292,9 @@ enum Why {
     Idle,
     /// The channel ended: its `END` needs a checkpoint after it.
     End,
+    /// A fragmented message's checkpoint between two of its fragments: queued with the message
+    /// whatever the period and the half-period rule say (channel.md §19.4).
+    Fragment,
 }
 
 /// Why a checkpoint was not queued.
@@ -444,7 +457,7 @@ impl State {
                 .fifo
                 .drain_all()
                 .iter()
-                .filter(|i| matches!(i, Item::Data(_)))
+                .filter(|i| matches!(i, Item::Data(p) if p.begins_message()))
                 .count();
         for _ in 0..lost {
             stats.lost_closed.bump();
@@ -462,6 +475,9 @@ pub(crate) struct TxChannel {
     tasks: Arc<Tasks>,
     slot: Arc<CarrierSlot>,
     stats: Arc<TxStats>,
+    /// The node's pool of large buffers: a stream frame is built in one taken from it, and the
+    /// buffer returns to it when the last handle of the frame (the ring, the carrier, the
+    /// checkpoint that listed it) is gone.
     pool: FramePool,
     aead: Aead,
     state: Mutex<State>,
@@ -478,6 +494,8 @@ pub(crate) struct TxChannel {
     datagram_room: AtomicU64,
     queue_bytes: usize,
     message_limit: usize,
+    /// The node's bound on the large messages it has queued to send ([`frag::SEND_NODE_MAX`]).
+    big: Arc<LargeBudget>,
     /// The space's fold version, to tell when the writer gate must be passed again.
     fold_version: Arc<AtomicU64>,
     gated_generation: AtomicU64,
@@ -588,6 +606,7 @@ enum StreamPack {
 
 impl TxChannel {
     /// The sender of the channel `key` names.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mode: ChannelMode,
         key: &SendKey,
@@ -597,6 +616,7 @@ impl TxChannel {
         stats: Arc<TxStats>,
         pool: FramePool,
         fold_version: Arc<AtomicU64>,
+        big: Arc<LargeBudget>,
     ) -> Arc<TxChannel> {
         let aead = Aead::preferred();
         let checkpointing = keys.checkpointing();
@@ -642,6 +662,7 @@ impl TxChannel {
             datagram_room: AtomicU64::new(0),
             queue_bytes: QUEUE_BYTES,
             message_limit: MESSAGE_DEFAULT,
+            big,
             fold_version,
             gated_generation: AtomicU64::new(0),
             gated_version: AtomicU64::new(0),
@@ -813,7 +834,7 @@ impl TxChannel {
         if st.next_seq + SEQ_HEADROOM >= SEQ_END {
             return Err(NotQueued::Never);
         }
-        if why != Why::End {
+        if why != Why::End && why != Why::Fragment {
             if st.ckpt.queued > 0 {
                 return Err(NotQueued::Waiting);
             }
@@ -1147,13 +1168,7 @@ impl TxChannel {
         let routed = carrier.filter(|_| self.live.receivers.load(Ordering::Acquire) > 0);
         let stand_secs = opts.stand.map(|d| d.as_secs().max(1));
         if st.next_seq + SEQ_HEADROOM >= SEQ_END {
-            // The last sequences are kept for this: the channel ends, and says so on the stream.
-            if let Some(key) = self.keys.current() {
-                self.queue_end(st, &key, carrier.is_some_and(|c| c.has_stream()));
-            }
-            st.ended = true;
-            self.keys.exhausted();
-            return Err(EmitError::SequenceExhausted.into());
+            return Err(self.exhausted(st, carrier.is_some_and(|c| c.has_stream())));
         }
         if let Some(c) = carrier {
             if self.mode != ChannelMode::Latest && !c.has_stream() {
@@ -1175,14 +1190,16 @@ impl TxChannel {
                 .into());
             }
         }
-        if payload.len() > self.message_limit {
+        if payload.len() > VALUE_MAX {
             return Err(EmitError::TooLarge {
                 what: "message",
                 size: payload.len(),
-                max: self.message_limit,
+                max: VALUE_MAX,
             }
             .into());
         }
+        // A message over one frame is sent as a run of fragments on the stream (channel.md §19).
+        let whole = payload.len() <= self.message_limit;
         let Some(carrier) = routed else {
             return self.quiet(st, path, payload, opts, stand_secs, now);
         };
@@ -1217,19 +1234,25 @@ impl TxChannel {
             name: named.then_some(&zeros[..name_len]),
             stand_secs,
             origin: None,
+            frag: None,
             payload,
         };
-        let need = FRAME_OVERHEAD
-            + probe
-                .encoded_len(self.message_limit)
-                .map_err(|e| EmitError::TooLarge {
-                    what: "message",
-                    size: payload.len(),
-                    max: match e {
-                        super::message::MessageError::TooLarge { max, .. } => max,
-                        _ => self.message_limit,
-                    },
-                })?;
+        // A message over one frame has no size of one frame: it is fragmented or refused below.
+        let need = if whole {
+            FRAME_OVERHEAD
+                + probe
+                    .encoded_len(self.message_limit)
+                    .map_err(|e| EmitError::TooLarge {
+                        what: "message",
+                        size: payload.len(),
+                        max: match e {
+                            super::message::MessageError::TooLarge { max, .. } => max,
+                            _ => self.message_limit,
+                        },
+                    })?
+        } else {
+            usize::MAX
+        };
         let datagram_room = if self.mode == ChannelMode::Latest {
             self.fitting_room(carrier, need, stream && !degraded)
         } else {
@@ -1244,16 +1267,32 @@ impl TxChannel {
             }
             .into());
         }
-        // A message for the stream must fit a frame the carrier's stream takes.
-        if stream && (big || self.mode != ChannelMode::Latest) {
-            let max = limits::STREAM_FRAME_DEFAULT.min(carrier.stream_frame_max());
-            if need > max {
-                return Err(EmitError::TooLarge {
-                    what: "message that fits no frame of the stream",
-                    size: need,
-                    max,
-                }
-                .into());
+        // A message for the stream goes in one frame the carrier's stream takes or, when it fits
+        // none, as a run of fragments (channel.md §19).
+        let stream_max = limits::STREAM_FRAME_DEFAULT.min(carrier.stream_frame_max());
+        let fragmenting = stream && (big || self.mode != ChannelMode::Latest) && need > stream_max;
+        let frag_size = if fragmenting {
+            fragment_size(stream_max, self.message_limit)
+        } else {
+            0
+        };
+        if fragmenting && frag_size == 0 {
+            return Err(EmitError::TooLarge {
+                what: "message that fits no frame of the stream",
+                size: payload.len(),
+                max: stream_max,
+            }
+            .into());
+        }
+        if fragmenting {
+            let count = fragments_of(payload.len(), frag_size);
+            let between = if self.checkpointing.is_some() {
+                checkpoints_between(count, frag_size)
+            } else {
+                0
+            };
+            if st.next_seq + SEQ_HEADROOM + (count + between) as u64 >= SEQ_END {
+                return Err(self.exhausted(st, true));
             }
         }
         let name_for_standing = fresh_octets.clone();
@@ -1266,22 +1305,45 @@ impl TxChannel {
                 return Err(stand_refused(full).into());
             }
         }
-        // Room, for the FIFO modes.
+        // The node's bound on large messages queued: a refusal changes nothing, so it is asked
+        // before the queue is touched.
+        let charge = if fragmenting {
+            match self.big.try_charge(payload.len()) {
+                Ok(charge) => Some(Arc::new(charge)),
+                Err(used) => {
+                    tracing::debug!(
+                        channel = self.id,
+                        used,
+                        size = payload.len(),
+                        "a large message was refused: this node holds as many as it may"
+                    );
+                    return Err(EmitError::Congested {
+                        retry_after: CONGESTED_RETRY,
+                    }
+                    .into());
+                }
+            }
+        } else {
+            None
+        };
+        // Room, for the FIFO modes. A message over one frame is admitted when nothing else waits.
         if self.mode != ChannelMode::Latest {
-            let over = st.fifo.data_bytes() + payload.len() > self.queue_bytes;
-            if over {
+            let allowed = if fragmenting {
+                0
+            } else {
+                self.queue_bytes.saturating_sub(payload.len())
+            };
+            if st.fifo.data_bytes() > allowed {
                 match opts.congestion {
                     Congestion::Block => return Ok(Step::Wait),
                     Congestion::Drop => {
-                        if st.fifo.data_bytes() + payload.len()
-                            > self.queue_bytes + st.fifo.evictable_bytes()
-                        {
+                        if st.fifo.data_bytes() > allowed + st.fifo.evictable_bytes() {
                             return Err(EmitError::Congested {
                                 retry_after: CONGESTED_RETRY,
                             }
                             .into());
                         }
-                        while st.fifo.data_bytes() + payload.len() > self.queue_bytes {
+                        while st.fifo.data_bytes() > allowed {
                             if st.fifo.evict_oldest_data().is_none() {
                                 break;
                             }
@@ -1308,6 +1370,41 @@ impl TxChannel {
                     .map_err(Refused::Error)?
             }
         };
+        if let Some(charge) = charge {
+            st.standing.clear(&used.octets);
+            if self.mode == ChannelMode::Latest {
+                // A newer message replaces the older ones of its name that were not begun; a
+                // run that has begun is written to its end. Older runs make room, the newest
+                // is kept alone however large.
+                let replaced = st.fifo.remove_unstarted_runs(used.id);
+                let (a, b) = (st.big.take(used.id), st.latest.take(used.id));
+                let lost = |old: Option<Pending>| old.is_some_and(|o| !o.inflight);
+                self.stats
+                    .replaced
+                    .add((replaced + usize::from(lost(a) | lost(b))) as u64);
+                while st.fifo.data_bytes() > 0
+                    && st.fifo.data_bytes() + payload.len() > self.queue_bytes
+                {
+                    if st.fifo.evict_oldest_data().is_none() {
+                        break;
+                    }
+                    self.stats.dropped.bump();
+                }
+            }
+            let whole = std::mem::take(payload);
+            self.stats.emitted.bump();
+            self.push_fragments(
+                st,
+                used.id,
+                used.octets,
+                None,
+                whole,
+                frag_size,
+                charge,
+                now,
+            );
+            return Ok(Step::Done(self.kicks(st)));
+        }
         let seq = st.take_seq();
         if let Some(stand) = opts.stand {
             let _ = st
@@ -1327,12 +1424,17 @@ impl TxChannel {
             repacked: false,
             at: now,
             inflight: false,
+            frag: None,
         };
         self.stats.emitted.bump();
         if self.mode == ChannelMode::Latest {
             // A message that is in a frame being written is sent whatever replaces it: only one
             // that was never going to be sent counts as replaced.
             let id = message.id;
+            if st.fifo.has_fragments() {
+                let removed = st.fifo.remove_unstarted_runs(id);
+                self.stats.replaced.add(removed as u64);
+            }
             let (older, other) = if big {
                 (st.big.put(message), st.latest.take(id))
             } else {
@@ -1355,6 +1457,91 @@ impl TxChannel {
             self.checkpoint_for_octets(st, octets, now);
         }
         Ok(Step::Done(self.kicks(st)))
+    }
+
+    /// The channel ran out of sequences: it ends, and says so on the stream. The refusal the
+    /// emission gets.
+    fn exhausted(&self, st: &mut State, stream: bool) -> Refused {
+        // The last sequences are kept for this: the channel ends, and says so on the stream.
+        if let Some(key) = self.keys.current() {
+            self.queue_end(st, &key, stream);
+        }
+        st.ended = true;
+        self.keys.exhausted();
+        EmitError::SequenceExhausted.into()
+    }
+
+    /// Queue a message that fits no frame as its run of fragments (channel.md §19.4): one
+    /// sequence and one FIFO item for each, in order, as slices of `payload`; a checkpoint
+    /// between every [`FRAGMENT_CHECKPOINT_OCTETS`] of them. The last fragment carries the whole
+    /// payload (what a `Window` keeps) and its sequence is the message's. Every fragment holds
+    /// `charge`, so the node's bound is given back when the last is written, dropped or lost.
+    #[allow(clippy::too_many_arguments)]
+    fn push_fragments(
+        &self,
+        st: &mut State,
+        id: u64,
+        name: Bytes,
+        origin: Option<Origin>,
+        payload: Bytes,
+        size: usize,
+        charge: Arc<frag::Charge>,
+        now: Instant,
+    ) {
+        let total = payload.len();
+        let count = fragments_of(total, size);
+        let per = (FRAGMENT_CHECKPOINT_OCTETS / size.max(1)).max(1);
+        let first_seq = st.next_seq;
+        let mut offset = 0usize;
+        for i in 0..count {
+            let len = size.min(total - offset);
+            let last = i + 1 == count;
+            let seq = st.take_seq();
+            st.fifo.push(Item::Data(Pending {
+                seq,
+                id,
+                name: name.clone(),
+                named: true,
+                stand: None,
+                origin,
+                payload: payload.slice(offset..offset + len),
+                repacked: false,
+                at: now,
+                inflight: false,
+                frag: Some(FragPart {
+                    offset: offset as u64,
+                    total: total as u64,
+                    first_seq,
+                    whole: last.then(|| payload.clone()),
+                    _charge: Some(Arc::clone(&charge)),
+                }),
+            }));
+            offset += len;
+            if !last && (i + 1) % per == 0 {
+                let _ = self.push_checkpoint(st, now, Why::Fragment);
+            }
+        }
+        self.stats.fragmented.bump();
+        self.stats.fragments.add(count as u64);
+    }
+
+    /// The sequences a message of `len` octets takes: one, or, over one frame, a fragment each
+    /// and the checkpoints between (`frag_size` is [`fragment_size`] for the carrier; 0: the
+    /// message could not be fragmented, and takes none).
+    fn sequences_of(&self, len: usize, frag_size: usize) -> usize {
+        if len <= self.message_limit {
+            return 1;
+        }
+        if frag_size == 0 {
+            return 0;
+        }
+        let count = fragments_of(len, frag_size);
+        count
+            + if self.checkpointing.is_some() {
+                checkpoints_between(count, frag_size)
+            } else {
+                0
+            }
     }
 
     /// An emission nobody receives: nothing is sent. A standing value is still held, and a
@@ -1404,6 +1591,9 @@ impl TxChannel {
                 at: now,
             };
             let w = st.window;
+            if held.payload.len() > w.bytes {
+                self.stats.window_oversize.bump();
+            }
             st.history.record(held, &w, now);
         }
         let _ = stand_secs;
@@ -1908,16 +2098,31 @@ impl TxChannel {
                         && window_mode
                         && p.origin.is_none()
                     {
-                        held.push(Held {
-                            seq: p.seq,
-                            name: p.name,
-                            payload: p.payload,
-                            at: p.at,
-                        });
+                        match p.frag {
+                            None => held.push(Held {
+                                seq: p.seq,
+                                name: p.name,
+                                payload: p.payload,
+                                at: p.at,
+                            }),
+                            // The last fragment: the whole message, under its sequence.
+                            Some(FragPart {
+                                whole: Some(whole), ..
+                            }) => held.push(Held {
+                                seq: p.seq,
+                                name: p.name,
+                                payload: whole,
+                                at: p.at,
+                            }),
+                            Some(_) => {}
+                        }
                     }
                 });
                 for h in held {
                     let at = h.at;
+                    if h.payload.len() > window.bytes {
+                        self.stats.window_oversize.bump();
+                    }
                     st.history.record(h, &window, at);
                 }
             }
@@ -1949,7 +2154,7 @@ impl TxChannel {
         let (mut total, mut expect) = (FRAME_OVERHEAD, seq0);
         for (at, item) in fifo.iter().enumerate() {
             let Item::Data(p) = item else { break };
-            if at == limits::MESSAGES_PER_FRAME || p.seq != expect {
+            if at == limits::MESSAGES_PER_FRAME || p.seq != expect || p.frag.is_some() {
                 break;
             }
             let Ok(need) = p.out().encoded_len(message_limit) else {
@@ -2022,7 +2227,19 @@ impl TxChannel {
                 }
             }
             Head::Data(seq0) => {
-                let capacity = Self::frame_octets(&st.fifo, seq0, limit, self.message_limit);
+                // A fragment is a frame of its own, sized to it; a message is never batched with
+                // one (channel.md §19.2).
+                let alone = match st.fifo.iter().next() {
+                    Some(Item::Data(p)) if p.frag.is_some() => p
+                        .out()
+                        .encoded_len(self.message_limit)
+                        .ok()
+                        .map(|n| limit.min(FRAME_OVERHEAD + n)),
+                    _ => None,
+                };
+                let capacity = alone.unwrap_or_else(|| {
+                    Self::frame_octets(&st.fifo, seq0, limit, self.message_limit)
+                });
                 let Ok(mut writer) = MessageWriter::new_in(
                     &self.pool,
                     SideClass::Stream,
@@ -2040,13 +2257,16 @@ impl TxChannel {
                 let mut bad = false;
                 for item in st.fifo.iter() {
                     let Item::Data(p) = item else { break };
-                    if p.seq != expect {
+                    if p.seq != expect || (p.frag.is_some() && items > 0) {
                         break;
                     }
                     match writer.push(&p.out()) {
                         Ok(()) => {
                             items += 1;
                             expect += 1;
+                            if p.frag.is_some() {
+                                break;
+                            }
                         }
                         Err(WriteError::Invalid(_)) => {
                             bad = items == 0;
@@ -2256,12 +2476,45 @@ impl TxChannel {
                     repacked: false,
                     at: now,
                     inflight: false,
+                    frag: None,
                 }));
             }
             st.control(&Control::StandingEnd);
         }
-        if room(&st, replay.len() as u64 + 1) {
+        // A window message over one frame is replayed as a run of fragments, as it was sent.
+        let frag_size = carrier.as_ref().map_or(0, |c| {
+            fragment_size(
+                limits::STREAM_FRAME_DEFAULT.min(c.stream_frame_max()),
+                self.message_limit,
+            )
+        });
+        let needed: usize = replay
+            .iter()
+            .map(|(held, _)| self.sequences_of(held.payload.len(), frag_size))
+            .sum();
+        if room(&st, needed as u64 + 1) {
             for (held, used) in replay {
+                if held.payload.len() > self.message_limit {
+                    let charge = (frag_size > 0)
+                        .then(|| self.big.try_charge(held.payload.len()).ok())
+                        .flatten();
+                    let Some(charge) = charge else {
+                        self.stats.replay_refused.bump();
+                        continue;
+                    };
+                    self.stats.replayed.bump();
+                    self.push_fragments(
+                        &mut st,
+                        used.id,
+                        used.octets,
+                        Some(Origin::Replayed(held.seq)),
+                        held.payload,
+                        frag_size,
+                        Arc::new(charge),
+                        now,
+                    );
+                    continue;
+                }
                 let seq = st.take_seq();
                 self.stats.replayed.bump();
                 st.fifo.push(Item::Data(Pending {
@@ -2275,6 +2528,7 @@ impl TxChannel {
                     repacked: false,
                     at: now,
                     inflight: false,
+                    frag: None,
                 }));
             }
         }
@@ -2375,7 +2629,8 @@ impl TxChannel {
             .since_replayed
             .map(|at| now.saturating_duration_since(at))
             .filter(|elapsed| *elapsed < SINCE_REPLAY_EVERY);
-        let fits = st.fifo.data_bytes().saturating_add(wanted) <= self.queue_bytes;
+        let fits = st.fifo.data_bytes() == 0
+            || st.fifo.data_bytes().saturating_add(wanted) <= self.queue_bytes;
         if since.is_some() || !fits {
             self.stats.replay_refused.bump();
             tracing::debug!(
@@ -2509,6 +2764,9 @@ pub(crate) struct Tx {
     pub(crate) carrier: Arc<CarrierSlot>,
     /// What the frame layer counted.
     pub(crate) stats: Arc<TxStats>,
+    /// The octets of large messages (channel.md §19) queued to send, across the node's channels:
+    /// [`frag::SEND_NODE_MAX`].
+    pub(crate) big: Arc<LargeBudget>,
     channels: parking_lot::RwLock<super::FastMap<Name, [Option<Arc<TxChannel>>; 3]>>,
     /// Counts every time a slot of `channels` was given another sender: what [`SenderCache`]
     /// checks to know its sender is still the one held here.

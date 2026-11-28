@@ -209,6 +209,23 @@ impl Sink {
         self.waker.wake();
     }
 
+    /// `missed` sequences of a channel of `mode` carried octets of a large message that could not
+    /// be gathered (channel.md §19.6): `Lagged` in its place for `Reliable` and `Window`, and the
+    /// queue's own count for `Latest`.
+    pub(crate) fn lost(&self, mode: ChannelMode, missed: u64) {
+        {
+            let mut st = self.state.lock();
+            if st.closed {
+                return;
+            }
+            match mode {
+                ChannelMode::Latest | ChannelMode::Ask => st.latest.lose(missed),
+                ChannelMode::Reliable | ChannelMode::Window => st.fifo.lagged(missed),
+            }
+        }
+        self.waker.wake();
+    }
+
     /// A session of this sink's space ended: told after what is queued.
     pub(crate) fn end(&self, channel: u64, end: LiveEnd) {
         {
@@ -254,7 +271,7 @@ impl Sink {
 
     /// Whether a `Reliable` or `Window` message cannot be taken now without discarding or
     /// passing the bound: the receiver does not take the next stream frame while this holds.
-    fn blocks(&self) -> bool {
+    pub(crate) fn blocks(&self) -> bool {
         let st = self.state.lock();
         !st.closed && self.overflow == Congestion::Block && st.fifo.is_full()
     }

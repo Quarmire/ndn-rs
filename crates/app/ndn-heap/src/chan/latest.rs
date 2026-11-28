@@ -227,6 +227,12 @@ impl<T> Coalescing<T> {
     pub(crate) fn pending_missed(&self) -> u64 {
         self.missed
     }
+
+    /// `n` messages never reached the queue (a large message that could not be gathered,
+    /// channel.md §19.6): told like the ones evicted for want of room.
+    pub(crate) fn lose(&mut self, n: u64) {
+        self.missed += n;
+    }
 }
 
 #[cfg(test)]

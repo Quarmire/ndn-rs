@@ -39,6 +39,7 @@ use super::aead::{Aead, FrameCipher};
 use super::checkpoint::Record;
 use super::control::Control;
 use super::evidence::{ChannelEvidence, EvidenceKind};
+use super::frag::{Fragment, LargeBudget, Run};
 use super::frame::{FrameError, Header, Opened, open_in};
 use super::hub::Counter;
 use super::items::{Out, Sink};
@@ -207,6 +208,23 @@ pub(crate) struct RxStats {
     pub(crate) no_sink: Counter,
     /// Sessions ended by the receiver (a removed sender, the sender's `END`).
     pub(crate) ended: Counter,
+    /// Large messages (channel.md §19) whose first fragment started a run in a lane.
+    pub(crate) frag_started: Counter,
+    /// Large messages gathered whole and delivered.
+    pub(crate) frag_completed: Counter,
+    /// Runs of a name that a newer message of the name dropped in `Latest` (the mode: not told).
+    pub(crate) frag_replaced: Counter,
+    /// Runs a message that began (or an expired lane) abandoned: told as missed.
+    pub(crate) frag_abandoned: Counter,
+    /// Fragments that did not continue their run (an offset that was not the next, another
+    /// total, name or origin): the run was dropped and told.
+    pub(crate) frag_inconsistent: Counter,
+    /// Fragments of a message whose start was lost, refused or abandoned: told as missed.
+    pub(crate) frag_orphans: Counter,
+    /// Starts the node's reassembly bound could not take: told as missed.
+    pub(crate) frag_refused: Counter,
+    /// Runs dropped for making no progress in 30 s.
+    pub(crate) frag_expired: Counter,
     /// Frames of a channel id this device holds no session of that were refused because the hold
     /// had no room for them: their own face held the most already, or the frame is larger than a
     /// face's share.
@@ -409,6 +427,8 @@ struct Pipe {
     /// This is the verified pipe: what it carries was listed by a verified checkpoint before it
     /// was given ([`Emitted::verified`]).
     verified: bool,
+    /// The message being gathered from fragments, if one is (channel.md §19.5).
+    run: Run,
 }
 
 impl Pipe {
@@ -422,6 +442,7 @@ impl Pipe {
             pending_since: None,
             reask_at: None,
             verified,
+            run: Run::Idle,
         }
     }
 
@@ -441,6 +462,7 @@ impl Pipe {
         self.names = Self::names(table);
         self.standing_open = false;
         self.out.clear();
+        self.run.clear();
         held
     }
 }
@@ -529,7 +551,27 @@ pub(crate) struct ChannelRx {
     period: Option<Duration>,
     sinks: RwLock<(u64, Arc<Lanes>)>,
     reasking: Arc<AtomicBool>,
+    /// How many frames of this channel wait for room in an `Items` that blocks (back pressure):
+    /// while one does, this receiver is not reading the stream, so the silence of the sender's
+    /// checkpoints is not counted (a checkpoint cannot arrive behind a frame that is not taken).
+    waiting: AtomicUsize,
     state: Mutex<RxState>,
+}
+
+/// Counts a frame that waits for room in an `Items`, for as long as it is held.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Waiting(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl ChannelRx {
@@ -561,6 +603,7 @@ impl ChannelRx {
                 }),
             )),
             reasking: Arc::new(AtomicBool::new(false)),
+            waiting: AtomicUsize::new(0),
             state: Mutex::new(RxState {
                 replay: ReplayWindow::new(),
                 prompt: Pipe::new(&terms.table, false),
@@ -646,11 +689,13 @@ impl ChannelRx {
     }
 
     fn sweep(&self, rx: &Receivers, stats: &RxStats, now: Instant) {
+        let lanes = self.lanes(rx);
         let mut st = self.state.lock();
         let mut dropped = st.prompt.names.sweep(now);
         if let Some(verified) = st.verified.as_mut() {
             dropped += verified.names.sweep(now);
         }
+        self.expire_runs(&mut st, stats, &lanes, now);
         drop(st);
         if dropped > 0 {
             rx.held.fetch_sub(dropped, Ordering::AcqRel);
@@ -684,6 +729,10 @@ impl ChannelRx {
         }
         self.shed(&mut st, stats, &lanes);
         self.drop_done(&mut st);
+        // A receiver that is not reading cannot be told by checkpoints: its silence is its own.
+        if self.waiting.load(Ordering::Acquire) > 0 {
+            return None;
+        }
         let (silence, period) = st.verify.as_ref().map(|v| (v.silence(now), v.period()))?;
         match silence {
             Silence::End => {
@@ -721,9 +770,24 @@ impl ChannelRx {
         }
         let lanes = self.lanes(&node.chan.rx);
         // Back pressure: a stream frame is not taken while an `Items` that blocks has no room.
+        let mut now = now;
         if fifo_mode && header.class == SideClass::Stream && header.kind == SideKind::Data {
-            for sink in lanes.prompt.iter().chain(lanes.verified.iter()) {
-                sink.wait_room().await;
+            let blocked = lanes
+                .prompt
+                .iter()
+                .chain(lanes.verified.iter())
+                .any(|sink| sink.blocks());
+            if blocked {
+                let _waiting = Waiting::new(&self.waiting);
+                for sink in lanes.prompt.iter().chain(lanes.verified.iter()) {
+                    sink.wait_room().await;
+                }
+                // The stream was not read meanwhile, so the sender's checkpoints (behind this
+                // frame) could not come: the silence clock starts again from now.
+                now = Instant::now();
+                if let Some(verify) = self.state.lock().verify.as_mut() {
+                    verify.restart_clock(now);
+                }
             }
         }
         // The generation check: the sender is judged again when the trust generation or the
@@ -971,6 +1035,9 @@ impl ChannelRx {
                 stats.unknown_name.bump();
             }
         }
+        if !st.prompt.run.is_idle() || st.verified.as_ref().is_some_and(|p| !p.run.is_idle()) {
+            self.expire_runs(st, stats, lanes, now);
+        }
         // A frame at a sequence the window has seen is a copy; but a frame that differs from the
         // one accepted there gets one AEAD attempt (at most three a sequence), because a second
         // authentic frame at one sequence is a conflict a key holder made.
@@ -1070,6 +1137,13 @@ impl ChannelRx {
                     .parse_into(&mut st.parsed.messages, &mut st.parsed.names)
                     .is_err()
                 {
+                    st.parsed.messages.clear();
+                    st.parsed.names.clear();
+                    stats.malformed.bump();
+                    return Delivery::Dropped(Dropped::Malformed);
+                }
+                if header.class != SideClass::Stream && messages.fragments() > 0 {
+                    // A fragment is a frame of the stream: a datagram carries none.
                     st.parsed.messages.clear();
                     st.parsed.names.clear();
                     stats.malformed.bump();
@@ -1875,7 +1949,7 @@ impl ChannelRx {
                 let count = parsed.messages.len();
                 node.chan.stats.rx.messages.add(count as u64);
                 for message in parsed.messages.drain(..) {
-                    self.accept(pipe, node, &parsed.names, message, now);
+                    self.accept(pipe, node, sinks, &parsed.names, message, now);
                 }
                 self.flush(pipe, node, sinks);
                 Delivery::Delivered { messages: count }
@@ -1931,6 +2005,7 @@ impl ChannelRx {
         &self,
         pipe: &mut Pipe,
         node: &NodeInner,
+        sinks: &[Arc<Sink>],
         names: &[Bytes],
         message: Message,
         now: Instant,
@@ -1953,7 +2028,19 @@ impl ChannelRx {
         };
         match resolved {
             Some((name, bound)) => {
-                self.resolve(pipe, node, message, name, bound);
+                if message.is_fragment() {
+                    self.fragment(pipe, node, sinks, message, name, bound, now);
+                } else {
+                    // A newer message of the name drops the run being gathered in `Latest`:
+                    // the older message could only be delivered to be dropped as older.
+                    if self.mode == ChannelMode::Latest
+                        && !pipe.run.is_idle()
+                        && pipe.run.replaced_by(id, message.seq)
+                    {
+                        stats.frag_replaced.bump();
+                    }
+                    self.resolve(pipe, node, message, name, bound);
+                }
                 if named.is_some() {
                     self.release_id(pipe, node, id, now);
                 }
@@ -1968,6 +2055,89 @@ impl ChannelRx {
                     stats.unknown_name.bump();
                 }
             },
+        }
+    }
+
+    /// A fragment of a message that fits no frame (channel.md §19.5): the lane's run takes it,
+    /// and the message goes on as one whole message when its last fragment came. What cannot be
+    /// delivered is counted and told (§19.6).
+    #[allow(clippy::too_many_arguments)]
+    fn fragment(
+        &self,
+        pipe: &mut Pipe,
+        node: &NodeInner,
+        sinks: &[Arc<Sink>],
+        message: Message,
+        name: Name,
+        bound: u32,
+        now: Instant,
+    ) {
+        let Some((offset, total)) = message.fragment() else {
+            return;
+        };
+        let stats = &node.chan.stats.rx;
+        let fragment = Fragment {
+            seq: message.seq,
+            id: message.name_id(),
+            origin: message.origin(),
+            total,
+            offset,
+            payload: &message.payload,
+        };
+        let seen = &pipe.seen;
+        let (done, t) = pipe.run.fragment(
+            &fragment,
+            self.mode == ChannelMode::Latest,
+            |original| seen.contains(original),
+            &node.chan.rx.large,
+            now,
+        );
+        stats.frag_started.add(t.started);
+        stats.frag_completed.add(t.completed);
+        stats.frag_replaced.add(t.replaced);
+        stats.frag_abandoned.add(t.abandoned);
+        stats.frag_inconsistent.add(t.inconsistent);
+        stats.frag_orphans.add(t.orphans);
+        stats.frag_refused.add(t.refused);
+        stats.duplicates.add(t.duplicates);
+        if t.refused > 0 {
+            tracing::warn!(
+                channel = self.channel,
+                held = node.chan.rx.large.used(),
+                limit = node.chan.rx.large.limit(),
+                "a message of {total} octets was refused: this node already holds as many octets \
+                 of large messages as it may; read the Items that hold them, or ask the sender \
+                 for less"
+            );
+        }
+        self.tell_lost(sinks, t.lost);
+        if let Some(done) = done {
+            let whole = Message::assembled(&message, done.payload, done.seq);
+            self.resolve(pipe, node, whole, name, bound);
+        }
+    }
+
+    /// `missed` sequences of a large message cannot be delivered: every `Items` of the lane is
+    /// told, in its place in the stream.
+    fn tell_lost(&self, sinks: &[Arc<Sink>], missed: u64) {
+        if missed > 0 {
+            for sink in sinks {
+                sink.lost(self.mode, missed);
+            }
+        }
+    }
+
+    /// A run that made no progress for 30 s is dropped, counted and told.
+    fn expire_runs(&self, st: &mut RxState, stats: &RxStats, lanes: &Lanes, now: Instant) {
+        if let Some(lost) = st.prompt.run.sweep(now) {
+            stats.frag_expired.bump();
+            self.tell_lost(&lanes.prompt, lost);
+        }
+        if let Some(verified) = st.verified.as_mut()
+            && let Some(lost) = verified.run.sweep(now)
+        {
+            stats.frag_expired.bump();
+            self.tell_lost(&lanes.verified, lost);
         }
     }
 
@@ -2107,6 +2277,9 @@ pub(crate) struct Receivers {
     /// The octets of accepted frames and held messages all channels keep for checkpoints, against
     /// the node's 8 MiB.
     pub(crate) budget: Arc<Budget>,
+    /// The octets of large messages (channel.md §19) this node reassembles or holds unread,
+    /// across its channels: [`ASSEMBLY_NODE_MAX`](super::frag::ASSEMBLY_NODE_MAX).
+    pub(crate) large: Arc<LargeBudget>,
     /// The node's ceiling on verified checkpoints across its channels.
     ceiling: Ceiling,
     /// When the last warning of budget starvation was told.

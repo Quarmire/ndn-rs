@@ -10,11 +10,28 @@
 //! sealed is not sent twice.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::frag::Charge;
 use super::message::{Origin, OutMessage};
 use crate::rt::Instant;
+
+/// What a fragment of a message that fits no frame carries beside its payload (channel.md §19).
+#[derive(Clone, Debug)]
+pub(crate) struct FragPart {
+    /// Where this fragment's payload begins in the message.
+    pub(crate) offset: u64,
+    /// The message's whole payload length.
+    pub(crate) total: u64,
+    /// The sequence of the message's first fragment: it names the run.
+    pub(crate) first_seq: u64,
+    /// On the last fragment only: the whole payload (what a `Window` keeps).
+    pub(crate) whole: Option<Bytes>,
+    /// The node's bound on queued large messages, charged until the last fragment is gone.
+    pub(crate) _charge: Option<Arc<Charge>>,
+}
 
 /// A message that took its sequence and waits to be written.
 #[derive(Clone, Debug)]
@@ -41,6 +58,8 @@ pub(crate) struct Pending {
     pub(crate) at: Instant,
     /// Whether the message is in a frame being written (set by the writer, under the lock).
     pub(crate) inflight: bool,
+    /// Set for a fragment of a message that fits no frame (channel.md §19).
+    pub(crate) frag: Option<FragPart>,
 }
 
 impl Pending {
@@ -52,7 +71,13 @@ impl Pending {
             stand_secs: self.stand,
             origin: self.origin,
             payload: &self.payload,
+            frag: self.frag.as_ref().map(|f| (f.offset, f.total)),
         }
+    }
+
+    /// Whether this is the first fragment of a message (or a message that is not fragmented).
+    pub(crate) fn begins_message(&self) -> bool {
+        self.frag.as_ref().is_none_or(|f| f.offset == 0)
     }
 }
 
@@ -303,10 +328,13 @@ pub(crate) struct Fifo {
     data_bytes: usize,
     /// The first this many items are in a frame being written.
     inflight: usize,
+    /// Items that are fragments (so a queue with none skips the scans below).
+    frags: usize,
 }
 
 impl Fifo {
     /// Items waiting, written ones excluded once committed.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
@@ -322,22 +350,48 @@ impl Fifo {
         self.data_bytes
     }
 
-    /// Payload octets of the data that a full queue may drop: all but a frame being written.
+    /// Payload octets of the data that a full queue may drop: all but a frame being written, and
+    /// all but the rest of a message that has begun to be written (a message is dropped whole or
+    /// kept whole, channel.md §19.4).
     pub(crate) fn evictable_bytes(&self) -> usize {
-        self.items
-            .iter()
-            .skip(self.inflight)
-            .map(|item| match item {
-                Item::Data(p) => p.payload.len(),
-                Item::Control { .. } | Item::Checkpoint { .. } => 0,
-            })
-            .sum()
+        let mut run = None;
+        let mut sum = 0;
+        for item in self.items.iter().skip(self.inflight) {
+            let Item::Data(p) = item else { continue };
+            match &p.frag {
+                None => sum += p.payload.len(),
+                Some(f) => {
+                    if f.offset == 0 {
+                        run = Some(f.first_seq);
+                    }
+                    if run == Some(f.first_seq) {
+                        sum += p.payload.len();
+                    }
+                }
+            }
+        }
+        sum
+    }
+
+    /// Whether any queued item is a fragment.
+    pub(crate) fn has_fragments(&self) -> bool {
+        self.frags > 0
+    }
+
+    fn forget(&mut self, p: &Pending) {
+        self.data_bytes -= p.payload.len();
+        if p.frag.is_some() {
+            self.frags -= 1;
+        }
     }
 
     /// Append at the end.
     pub(crate) fn push(&mut self, item: Item) {
         if let Item::Data(p) = &item {
             self.data_bytes += p.payload.len();
+            if p.frag.is_some() {
+                self.frags += 1;
+            }
         }
         self.items.push_back(item);
     }
@@ -357,7 +411,7 @@ impl Fifo {
         for _ in 0..self.inflight {
             if let Some(item) = self.items.pop_front() {
                 if let Item::Data(p) = &item {
-                    self.data_bytes -= p.payload.len();
+                    self.forget(p);
                 }
                 each(item);
             }
@@ -370,28 +424,88 @@ impl Fifo {
         self.inflight = 0;
     }
 
-    /// Drop the oldest data message that is not in a frame being written (control frames are
-    /// never dropped). `None` when there is none.
+    /// Drop the oldest data message that is not in a frame being written and has not begun to
+    /// be written (control frames are never dropped): all its fragments when it is fragmented.
+    /// `None` when there is none.
     pub(crate) fn evict_oldest_data(&mut self) -> Option<Pending> {
-        let at = self
+        let mut run = None;
+        let mut at = None;
+        for (i, item) in self.items.iter().enumerate().skip(self.inflight) {
+            let Item::Data(p) = item else { continue };
+            match &p.frag {
+                None => {
+                    at = Some((i, None));
+                    break;
+                }
+                Some(f) => {
+                    if f.offset == 0 {
+                        run = Some(f.first_seq);
+                    }
+                    if run == Some(f.first_seq) {
+                        at = Some((i, run));
+                        break;
+                    }
+                }
+            }
+        }
+        let (at, run) = at?;
+        let first = match self.items.remove(at) {
+            Some(Item::Data(p)) => p,
+            _ => return None,
+        };
+        self.forget(&first);
+        if let Some(run) = run {
+            self.remove_run(run);
+        }
+        Some(first)
+    }
+
+    /// Remove every fragment of the run that began at `first_seq` (checkpoints and control
+    /// items between them stay).
+    fn remove_run(&mut self, first_seq: u64) {
+        let (mut bytes, mut n) = (0usize, 0usize);
+        self.items.retain(|item| match item {
+            Item::Data(p) if p.frag.as_ref().is_some_and(|f| f.first_seq == first_seq) => {
+                bytes += p.payload.len();
+                n += 1;
+                false
+            }
+            _ => true,
+        });
+        self.data_bytes -= bytes;
+        self.frags -= n;
+    }
+
+    /// A newer message of name `id` replaces the older ones that have not begun to be written:
+    /// remove their fragments. Returns how many messages that was.
+    pub(crate) fn remove_unstarted_runs(&mut self, id: u64) -> usize {
+        if self.frags == 0 {
+            return 0;
+        }
+        let runs: Vec<u64> = self
             .items
             .iter()
-            .enumerate()
             .skip(self.inflight)
-            .find_map(|(i, item)| matches!(item, Item::Data(_)).then_some(i))?;
-        match self.items.remove(at) {
-            Some(Item::Data(p)) => {
-                self.data_bytes -= p.payload.len();
-                Some(p)
-            }
-            _ => None,
+            .filter_map(|item| match item {
+                Item::Data(p) if p.id == id => p
+                    .frag
+                    .as_ref()
+                    .filter(|f| f.offset == 0)
+                    .map(|f| f.first_seq),
+                _ => None,
+            })
+            .collect();
+        for run in &runs {
+            self.remove_run(*run);
         }
+        runs.len()
     }
 
     /// Everything, taken out (the channel is gone or the carrier closed).
     pub(crate) fn drain_all(&mut self) -> Vec<Item> {
         self.inflight = 0;
         self.data_bytes = 0;
+        self.frags = 0;
         self.items.drain(..).collect()
     }
 }
@@ -412,6 +526,7 @@ mod tests {
             repacked: false,
             at: Instant::now(),
             inflight: false,
+            frag: None,
         }
     }
 

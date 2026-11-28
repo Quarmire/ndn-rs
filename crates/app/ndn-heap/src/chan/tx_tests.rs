@@ -153,6 +153,7 @@ fn rig(mode: ChannelMode, cfg: LinkConfig) -> Rig {
         Arc::clone(&stats),
         FramePool::new(1 << 20),
         Arc::new(AtomicU64::new(0)),
+        super::frag::LargeBudget::default().into(),
     );
     Rig {
         tx,
@@ -1765,6 +1766,7 @@ async fn the_64_byte_latest_path_allocates_nothing_per_message_beyond_the_frame(
         Arc::new(TxStats::default()),
         FramePool::new(1 << 20),
         Arc::new(AtomicU64::new(0)),
+        super::frag::LargeBudget::default().into(),
     );
     let (path, payload, latest) = (name(1), Bytes::from(vec![7u8; 64]), EmitOptions::latest());
     // Warm up: the name is bound, the slots and queues have their room, the bind is written.
@@ -1837,7 +1839,7 @@ async fn a_message_over_the_limit_or_a_name_over_255_octets_is_refused_before_an
         rig.tx
             .emit(
                 &name(1),
-                &Bytes::from(vec![0u8; (1 << 20) + 1]),
+                &Bytes::from(vec![0u8; crate::wire::PAYLOAD_MAX as usize + 1]),
                 &EmitOptions::latest(),
                 rig.t0,
             )
@@ -1922,7 +1924,8 @@ async fn a_stream_frame_is_never_built_over_what_the_carrier_takes() {
     );
 }
 
-/// A message whose frame fits no frame the stream takes is refused at `emit`, saying what the
+/// A message over one frame is cut into fragments to fit what the stream takes; where the stream
+/// takes too little for a fragment to be worth a frame, it is refused at `emit`, saying what the
 /// stream takes; no sequence is taken.
 #[tokio::test]
 async fn a_message_that_fits_no_frame_the_stream_takes_is_refused_before_anything_changes() {
@@ -1930,7 +1933,7 @@ async fn a_message_that_fits_no_frame_the_stream_takes_is_refused_before_anythin
         ChannelMode::Latest,
         LinkConfig {
             datagram_max: 1_414,
-            stream_frame_max: 100_000,
+            stream_frame_max: 4_000,
             ..LinkConfig::default()
         },
     );
@@ -1949,7 +1952,7 @@ async fn a_message_that_fits_no_frame_the_stream_takes_is_refused_before_anythin
             refused,
             EmitError::TooLarge {
                 what: "message that fits no frame of the stream",
-                max: 100_000,
+                max: 4_000,
                 ..
             }
         ),
@@ -2225,7 +2228,7 @@ async fn emit_taking_takes_the_payload_it_queues_and_leaves_one_it_refuses() {
         "the same bytes leave"
     );
     // A message over the limit is refused, and the caller still has it.
-    let mut too_big = Bytes::from(vec![1u8; MESSAGE_MAX + 1]);
+    let mut too_big = Bytes::from(vec![1u8; crate::wire::PAYLOAD_MAX as usize + 1]);
     let refused = rig
         .tx
         .emit_taking(&name(1), &mut too_big, &latest, rig.t0)
@@ -2236,7 +2239,7 @@ async fn emit_taking_takes_the_payload_it_queues_and_leaves_one_it_refuses() {
     ));
     assert_eq!(
         too_big.len(),
-        MESSAGE_MAX + 1,
+        crate::wire::PAYLOAD_MAX as usize + 1,
         "a refusal leaves the payload"
     );
 }
@@ -2294,6 +2297,7 @@ async fn the_carrier_the_node_attaches_in_place_of_another_gets_the_next_emissio
         Arc::new(TxStats::default()),
         FramePool::new(1 << 20),
         Arc::new(AtomicU64::new(0)),
+        super::frag::LargeBudget::default().into(),
     );
     let latest = EmitOptions::latest();
     tx.emit(&name(1), &Bytes::from_static(b"one"), &latest, rig.t0)
