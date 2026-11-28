@@ -771,6 +771,12 @@ impl Verify {
         Conflict { first, settled_by }
     }
 
+    /// Whether a frame kept at `seq0` still waits for a checkpoint to judge it (its octets are
+    /// charged to the share by its slot).
+    pub(crate) fn kept_pending(&self, seq0: u64) -> bool {
+        self.pending.contains(&seq0)
+    }
+
     /// A frame was accepted at `now`: the clock of silence starts if it was not running.
     pub(crate) fn note_accepted(&mut self, now: Instant) {
         self.pending_since.get_or_insert(now);

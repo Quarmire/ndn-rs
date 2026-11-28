@@ -14,6 +14,7 @@ use bytes::Bytes;
 
 use super::limits::MESSAGE_FRAME_SLACK;
 use super::message::Origin;
+use super::verify::CHANNEL_BYTES;
 use crate::rt::Instant;
 
 /// The most octets one message carries: the heap's value cap, 64 MiB.
@@ -24,6 +25,21 @@ pub(crate) const FRAGMENT_SIZE: usize = 256 << 10;
 
 /// The fragment octets after which the sender queues a checkpoint between fragments: 1 MiB.
 pub(crate) const FRAGMENT_CHECKPOINT_OCTETS: usize = 1 << 20;
+
+/// The octets of the frames of one checkpoint group of a run: the fragments between two
+/// checkpoints, each a frame of its payload and at most [`MESSAGE_FRAME_SLACK`] more (the frame's
+/// and the message's headers). A receiver keeps each for the checkpoint that lists it and charges
+/// it **once** to the channel's share, whether it is also held for a lane or not (security review
+/// 4, H-1); a group, the frame that begins the next one and the one being taken must fit the share
+/// of one channel, [`CHANNEL_BYTES`], so a run is never lost to the hold on any link. The cadence
+/// and the share are one design: change one and this stops compiling.
+pub(crate) const GROUP_FRAME_OCTETS: usize =
+    (FRAGMENT_CHECKPOINT_OCTETS / FRAGMENT_SIZE) * (FRAGMENT_SIZE + MESSAGE_FRAME_SLACK);
+
+const _: () = assert!(
+    GROUP_FRAME_OCTETS + 2 * (FRAGMENT_SIZE + MESSAGE_FRAME_SLACK) <= CHANNEL_BYTES,
+    "a checkpoint group of fragments and two more frames must fit a channel's share"
+);
 
 /// The octets of large messages a node queues to send, across its channels: 256 MiB.
 pub(crate) const SEND_NODE_MAX: usize = 256 << 20;

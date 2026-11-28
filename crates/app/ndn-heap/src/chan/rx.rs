@@ -404,8 +404,20 @@ struct Deferred {
     at: Instant,
     /// The lanes that have not been given it ([`PROMPT`], [`VERIFIED`]).
     lanes: u8,
-    /// Octets it is charged for.
+    /// Octets it is held for (the hold's own bound, [`CHANNEL_BYTES`](super::verify::CHANNEL_BYTES)).
     bytes: usize,
+    /// Its octets are charged to the channel's share by the slot kept for the checkpoint (a frame
+    /// of 32 KiB or more is kept as a handle: the same frame, counted once, security review 4
+    /// H-1), so the hold does not charge them again. Cleared when the slot goes (judged,
+    /// forgotten) while the frame is still held: [`ChannelRx::recharge`].
+    covered: bool,
+}
+
+impl Deferred {
+    /// The octets this frame is charged to the share for: none while its slot is.
+    fn charged(&self) -> usize {
+        if self.covered { 0 } else { self.bytes }
+    }
 }
 
 /// What one class of sinks has been given of a channel: the name table it reads by, the
@@ -507,10 +519,10 @@ struct RxState {
 
 impl RxState {
     /// Held octets leave the hold: the node's budget has them back.
-    fn give_back(&mut self, octets: usize) {
-        self.held_bytes -= octets;
+    fn give_back(&mut self, held: usize, charged: usize) {
+        self.held_bytes -= held;
         if let Some(share) = &self.share {
-            share.release(octets);
+            share.release(charged);
         }
     }
 
@@ -1247,6 +1259,7 @@ impl ChannelRx {
                 matches!(control, Control::Bind { .. } | Control::Unbind { .. })
             }
         };
+        let mut covered = false;
         if let (Some(v), Some(kept)) = (st.verify.as_mut(), kept) {
             if resumed {
                 // The frame waited for room and is accepted: the stream was not read meanwhile.
@@ -1256,6 +1269,7 @@ impl ChannelRx {
             // What was accepted earns the verification of the checkpoints that cover it
             // ([`Bucket::credit`]): a sender at the rate of its link signs more than two a period.
             st.checkpoint_bucket.credit(kept.len());
+            let handle = kept.len() >= POOLED_MIN;
             let (forgot, kept) = v.offer(
                 header.seq0,
                 Accepted {
@@ -1269,6 +1283,7 @@ impl ChannelRx {
                 },
             );
             stats.unchecked.add(forgot + u64::from(kept.is_err()));
+            covered = handle && kept.is_ok();
             if kept == Err(NotKept::Starved) {
                 node.chan.rx.starved(self, stats, now);
             }
@@ -1330,6 +1345,7 @@ impl ChannelRx {
                 at: now,
                 lanes: waiting,
                 bytes: plain,
+                covered,
             };
             self.defer(st, node, now, lanes, deferred);
         }
@@ -1376,6 +1392,9 @@ impl ChannelRx {
         };
         loop {
             if st.held.len() < HELD_MAX && st.held_bytes + d.bytes <= super::verify::CHANNEL_BYTES {
+                if d.covered {
+                    break;
+                }
                 match share.try_charge(d.bytes) {
                     Charge::Granted => break,
                     Charge::Starved => {
@@ -1391,11 +1410,35 @@ impl ChannelRx {
                 self.lose(st, stats, lanes, &d);
                 return;
             };
-            st.give_back(old.bytes);
+            st.give_back(old.bytes, old.charged());
             self.lose(st, stats, lanes, &old);
         }
         st.held_bytes += d.bytes;
         st.held.push_back(d);
+    }
+
+    /// A held frame whose slot is gone (judged by a checkpoint that left it held, or forgotten for
+    /// room) is charged for itself from then on; the node's bytes taken, it is dropped, told.
+    fn recharge(&self, st: &mut RxState, stats: &RxStats, lanes: &Lanes) {
+        let (Some(share), Some(v)) = (st.share.clone(), st.verify.as_ref()) else {
+            return;
+        };
+        if !st.held.iter().any(|d| d.covered && !v.kept_pending(d.seq0)) {
+            return;
+        }
+        for mut d in std::mem::take(&mut st.held) {
+            let slot = st.verify.as_ref().is_some_and(|v| v.kept_pending(d.seq0));
+            if d.covered && !slot {
+                if share.try_charge(d.bytes) == Charge::Granted {
+                    d.covered = false;
+                } else {
+                    self.lose(st, stats, lanes, &d);
+                    st.give_back(d.bytes, 0);
+                    continue;
+                }
+            }
+            st.held.push_back(d);
+        }
     }
 
     /// Give back what the channel holds above its part of the node's bytes: its frames kept for
@@ -1405,6 +1448,7 @@ impl ChannelRx {
         if let Some(v) = st.verify.as_mut() {
             stats.unchecked.add(v.shed());
         }
+        self.recharge(st, stats, lanes);
         let Some(share) = st.share.clone() else {
             return;
         };
@@ -1412,7 +1456,7 @@ impl ChannelRx {
             let Some(old) = st.held.pop_front() else {
                 break;
             };
-            st.give_back(old.bytes);
+            st.give_back(old.bytes, old.charged());
             self.lose(st, stats, lanes, &old);
         }
     }
@@ -1459,21 +1503,22 @@ impl ChannelRx {
     fn lose_all_held(&self, st: &mut RxState, stats: &RxStats, lanes: &Lanes) {
         for d in std::mem::take(&mut st.held) {
             self.lose(st, stats, lanes, &d);
-            st.give_back(d.bytes);
+            st.give_back(d.bytes, d.charged());
         }
     }
 
     /// Drop held frames no lane waits for any more, giving their octets back.
     fn drop_done(&self, st: &mut RxState) {
-        let mut freed = 0;
+        let (mut held, mut charged) = (0, 0);
         st.held.retain(|d| {
             let keep = d.lanes != 0;
             if !keep {
-                freed += d.bytes;
+                held += d.bytes;
+                charged += d.charged();
             }
             keep
         });
-        st.give_back(freed);
+        st.give_back(held, charged);
     }
 
     /// A second frame opened under the key at a sequence that already holds one of other octets.
@@ -1889,9 +1934,11 @@ impl ChannelRx {
             if d.lanes != 0 {
                 st.held.push_back(d);
             } else {
-                st.give_back(d.bytes);
+                st.give_back(d.bytes, d.charged());
             }
         }
+        // A frame still held whose slot a checkpoint judged is charged for itself now.
+        self.recharge(st, stats, lanes);
     }
 
     /// The gap rule: in `Reliable` and `Window` each stream frame must start where the last one

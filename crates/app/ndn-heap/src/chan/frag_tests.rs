@@ -1497,3 +1497,115 @@ async fn a_latest_sender_that_closes_with_a_message_waiting_ends_its_receivers_c
     assert_eq!(told[1], "ended Closed", "{}", report());
     assert_eq!(rx.unverifiable.get(), 0, "{}", report());
 }
+
+// ---- a fragmented message read by a lane that holds (security review 4, H-1, M-1) ----------
+
+/// A `Trust::Verified` reader holds every fragment until a checkpoint lists it, and the receiver
+/// keeps the same frame for the checkpoint. Charged to the channel's 2 MiB share once for the
+/// kept frame and again for the held one, four fragments of a group (1 MiB, then the checkpoint)
+/// were 8 frames over the share: the oldest held fragment was dropped and told `Lagged`, on any
+/// link, and the message was lost. A frame that is both kept and held is the same octets and is
+/// charged once: a 3 MiB message arrives whole at the period's default and at the longest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verified_reader_gets_a_3_mib_message_whole_and_nothing_held_is_dropped() {
+    for period in [
+        super::config::ChannelConfig::default().checkpoint,
+        super::config::CHECKPOINT_MAX,
+    ] {
+        let mut ck = ck_with(
+            ChannelMode::Reliable,
+            verified(),
+            LinkConfig::default(),
+            period,
+        )
+        .await;
+        let _pump = Pump::start(&ck.link, ck.carol());
+        let bob = ck.bob().space(&space()).expect("bob holds the space");
+        let sent = pattern(3 * MIB, 4);
+        let want = sent.clone();
+        let emitter = tokio::spawn(async move {
+            bob.emit(&path(0), sent, EmitOptions::reliable())
+                .await
+                .expect("bob emits");
+        });
+        assert_whole(
+            first(&mut ck.items).await,
+            &path(0),
+            &want,
+            &format!("period {period:?}: {}", rx_report(ck.stats())),
+        );
+        emitter.await.expect("the emitter ends");
+        assert_eq!(
+            ck.stats().held_dropped.get(),
+            0,
+            "period {period:?}: {}",
+            rx_report(ck.stats())
+        );
+    }
+}
+
+/// A message in fragments over a **slow** stream arrives whole at a `Prompt` and at a `Verified`
+/// reader, and nothing is dropped from the hold (security review 4, M-1; §13.12 item 58). One
+/// frame in 300 ms is about 7 Mbit/s: a group of four fragments (one checkpoint's worth, 1 MiB)
+/// takes 1.2 s, so the receiver holds `Prompt` delivery past `unchecked_max` (100 ms at the
+/// default period) but not past the 3 s that ends the session; what it holds fits the share
+/// (charged once, above), so the checkpoint that follows the group releases it. The clock is
+/// tokio's, paused, so the pace is exact.
+#[tokio::test(flavor = "current_thread")]
+async fn a_run_at_300_ms_a_fragment_arrives_whole_at_a_prompt_and_a_verified_reader() {
+    let mut ck = ck(ChannelMode::Reliable, verified(), LinkConfig::default()).await;
+    ck.pause_tick();
+    tokio::time::pause();
+    let mut prompt = ck
+        .carol()
+        .space(&space())
+        .expect("carol is a member")
+        .get(
+            Select::Prefix(Name::root()),
+            GetOptions {
+                kept: false,
+                ..latest()
+            },
+        )
+        .expect("carol may read");
+    let carol = Arc::clone(&ck.carol().inner);
+    let link = Arc::clone(&ck.link);
+    let pump = tokio::spawn(async move {
+        loop {
+            if let Some(frame) = link.pop_stream() {
+                carol.chan_deliver(frame, HONEST, Instant::now()).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let sent = pattern(3 * MIB, 8);
+    bob.emit(&path(0), sent.clone(), EmitOptions::reliable())
+        .now_or_never()
+        .expect("a Reliable emission with room does not wait")
+        .expect("bob emits");
+    let what = format!("a run at 300 ms a fragment: {}", rx_report(ck.stats()));
+    assert_whole(first(&mut prompt).await, &path(0), &sent, &what);
+    assert_whole(first(&mut ck.items).await, &path(0), &sent, &what);
+    pump.abort();
+    assert_eq!(
+        (
+            ck.stats().held_dropped.get(),
+            ck.stats().unverifiable.get(),
+            // The rig's own setup gap, once for each of the two lanes.
+            ck.stats().gaps.get() <= 2
+        ),
+        (0, 0, true),
+        "{}",
+        rx_report(ck.stats())
+    );
+    // Charged once and given back once: the node's budget for kept and held frames is empty.
+    assert_eq!(
+        ck.carol().inner.chan.rx.budget.used(),
+        0,
+        "{}",
+        rx_report(ck.stats())
+    );
+}
