@@ -117,6 +117,7 @@ impl NodeHandle {
             name: Some(&octets),
             stand_secs: None,
             origin: None,
+            frag: None,
             payload,
         };
         writer.push(&message).ok()?;
