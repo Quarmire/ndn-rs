@@ -13,7 +13,7 @@ use bytes::Bytes;
 use tokio::task::JoinHandle;
 
 use super::carrier_kit::{Link, LinkConfig};
-use super::checkpoint_flow_tests::{Ck, HONEST, ck, latest, path, verified};
+use super::checkpoint_flow_tests::{Ck, HONEST, ck, ck_with, latest, path, verified};
 use super::items::Items;
 use super::verbs::{EmitError, EmitOptions, GetNotice, GetOptions, Got, Select, Window};
 use super::wire::ChannelMode;
@@ -647,7 +647,17 @@ async fn a_large_message_is_a_run_of_fragments_with_checkpoints_between_and_each
 /// What the writer puts on the stream for a message of 2.5 MiB, decoded: ten fragments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_writer_cuts_a_message_into_256_kib_fragments_with_the_name_in_each() {
-    let ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+    // The longest period (2 s): the frames the sender wrote before this message (the session's)
+    // armed its period timer, and a 20 ms timer that fires before the message is emitted puts a
+    // checkpoint ahead of the first fragment on a starved host. What is asserted is the
+    // octet-cut checkpoints between the fragments, not the timer's.
+    let ck = ck_with(
+        ChannelMode::Reliable,
+        latest(),
+        LinkConfig::default(),
+        super::config::CHECKPOINT_MAX,
+    )
+    .await;
     ck.pause_tick();
     let bob = ck.bob().space(&space()).expect("bob holds the space");
     let size = 2 * MIB + MIB / 2;
