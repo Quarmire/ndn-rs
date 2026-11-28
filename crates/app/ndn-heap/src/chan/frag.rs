@@ -162,6 +162,9 @@ pub(crate) struct Fragment<'a> {
     pub(crate) seq: u64,
     /// The name id (a lane compares fragments by it).
     pub(crate) id: u64,
+    /// The binding the id had when this fragment named it (`Binding::bound`): the same id bound
+    /// to another name is another binding, and a run is compared with its first fragment by both.
+    pub(crate) bound: u32,
     /// Set when the message is a `Window` replay.
     pub(crate) origin: Option<Origin>,
     /// The whole message's payload length.
@@ -174,6 +177,7 @@ pub(crate) struct Fragment<'a> {
 
 pub(crate) struct Assembly {
     id: u64,
+    bound: u32,
     origin: Option<Origin>,
     total: usize,
     buf: Vec<u8>,
@@ -249,7 +253,7 @@ impl Run {
         let len = f.payload.len();
         match self {
             Run::Assembling(a) if f.offset == 0 => {
-                if latest && a.id == f.id {
+                if latest && a.id == f.id && a.bound == f.bound {
                     t.replaced += 1;
                 } else {
                     t.abandoned += 1;
@@ -261,6 +265,7 @@ impl Run {
                 let consistent = f.offset == a.buf.len()
                     && f.total == a.total
                     && f.id == a.id
+                    && f.bound == a.bound
                     && f.origin == a.origin
                     && f.offset + len <= a.total
                     && f.seq > a.last_seq;
@@ -340,6 +345,7 @@ impl Run {
         t.started += 1;
         *self = Run::Assembling(Box::new(Assembly {
             id: f.id,
+            bound: f.bound,
             origin: f.origin,
             total: f.total,
             buf,
@@ -373,9 +379,9 @@ impl Run {
     /// A message of name `id` and sequence `seq` is newer than the run in progress, which is of
     /// the same name (`Latest`): the run is dropped, and the message is not told (the mode).
     /// Returns whether it was.
-    pub(crate) fn replaced_by(&mut self, id: u64, seq: u64) -> bool {
+    pub(crate) fn replaced_by(&mut self, id: u64, bound: u32, seq: u64) -> bool {
         match self {
-            Run::Assembling(a) if a.id == id && seq > a.first_seq => {
+            Run::Assembling(a) if a.id == id && a.bound == bound && seq > a.first_seq => {
                 *self = Run::Idle;
                 true
             }
@@ -414,6 +420,7 @@ mod tests {
         Fragment {
             seq,
             id,
+            bound: 1,
             origin: None,
             total,
             offset,
@@ -494,6 +501,40 @@ mod tests {
         }
     }
 
+    /// A run is compared with its first fragment by the binding of the id as well as the id
+    /// (§19.5): the same id bound to another name is another message.
+    #[test]
+    fn a_fragment_of_the_same_id_under_another_binding_abandons_the_run_and_tells() {
+        let b = budget(1 << 20);
+        let mut run = Run::Idle;
+        feed(&mut run, &b, &frag(1, 1, 30, 0, &[0; 10]));
+        let mut other = frag(2, 1, 30, 10, &[9; 10]);
+        other.bound = 2;
+        let (done, t) = feed(&mut run, &b, &other);
+        assert!(done.is_none());
+        assert_eq!((t.inconsistent, t.lost), (1, 2));
+        assert!(run.is_idle());
+        assert_eq!(b.used(), 0);
+    }
+
+    /// In `Latest` a start of the same id under another binding is another name, so the run it
+    /// drops is a message lost and told, not the mode's replacement.
+    #[test]
+    fn in_latest_a_start_of_the_same_id_under_another_binding_is_not_a_replacement() {
+        let b = budget(1 << 20);
+        let mut run = Run::Idle;
+        feed(&mut run, &b, &frag(1, 1, 30, 0, &[0; 10]));
+        let mut other = frag(2, 1, 20, 0, &[9; 10]);
+        other.bound = 2;
+        let (_, t) = run.fragment(&other, true, |_| false, &b, Instant::now());
+        assert_eq!((t.replaced, t.abandoned, t.lost), (0, 1, 1));
+        // A message of the id under another binding does not replace a run either.
+        let mut run = Run::Idle;
+        feed(&mut run, &b, &frag(1, 1, 30, 0, &[0; 10]));
+        assert!(!run.replaced_by(1, 2, 5));
+        assert!(run.replaced_by(1, 1, 5));
+    }
+
     #[test]
     fn a_fragment_with_no_run_is_an_orphan_and_told_as_one_sequence() {
         let b = budget(1 << 20);
@@ -544,9 +585,10 @@ mod tests {
         let b = budget(1 << 20);
         let mut run = Run::Idle;
         feed(&mut run, &b, &frag(10, 1, 40, 0, &[0; 10]));
-        assert!(!run.replaced_by(2, 11), "another name");
-        assert!(!run.replaced_by(1, 10), "not newer");
-        assert!(run.replaced_by(1, 11));
+        assert!(!run.replaced_by(2, 1, 11), "another name");
+        assert!(!run.replaced_by(1, 2, 11), "another binding");
+        assert!(!run.replaced_by(1, 1, 10), "not newer");
+        assert!(run.replaced_by(1, 1, 11));
         assert!(run.is_idle());
         assert_eq!(b.used(), 0);
     }

@@ -2048,7 +2048,7 @@ impl ChannelRx {
                     // the older message could only be delivered to be dropped as older.
                     if self.mode == ChannelMode::Latest
                         && !pipe.run.is_idle()
-                        && pipe.run.replaced_by(id, message.seq)
+                        && pipe.run.replaced_by(id, bound, message.seq)
                     {
                         stats.frag_replaced.bump();
                     }
@@ -2092,6 +2092,7 @@ impl ChannelRx {
         let fragment = Fragment {
             seq: message.seq,
             id: message.name_id(),
+            bound,
             origin: message.origin(),
             total,
             offset,

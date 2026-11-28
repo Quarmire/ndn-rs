@@ -1797,11 +1797,11 @@ Each **lane** of a channel (§15.8: the `Prompt` pipe and, when a `Verified` `It
 | `Idle` or `Skipping` | `offset` 0 | **start**: reserve `total` octets (below); a refusal is §19.6; a `REPLAYED` run whose original sequence was already delivered is **skipped**: its fragments are swallowed, counted `duplicates` once, with no buffer; else `Assembling` |
 | `Idle` | `offset` above 0 | an **orphan** (its start was lost, refused or abandoned): dropped, counted `frag_orphans`, and **told as one missed sequence** (§19.6) |
 | `Assembling` | `offset` 0 | the older run is **abandoned** and this starts. If it is the same name binding in `Latest`, that is the mode (counted `frag_replaced`, not told); otherwise the older message is lost: counted `frag_abandoned`, told as the fragments it had received (§19.6) |
-| `Assembling` | `offset` = octets received, same `total`, same name id, same origin | appended; at `offset + length = total` the message is **complete** and goes on as one message (§12.6) with `seq` the sequence of this, its last, fragment |
-| `Assembling` | anything else (an `offset` that is not the next, another `total`, another id or origin, a payload that would pass `total`, **a frame sequence that does not rise above the last fragment's**) | **inconsistent** (§19.10): the run is abandoned and told, counted `frag_inconsistent`; the lane goes `Idle` |
+| `Assembling` | `offset` = octets received, same `total`, same name id **and the same binding of it as the first fragment's**, same origin | appended; at `offset + length = total` the message is **complete** and goes on as one message (§12.6) with `seq` the sequence of this, its last, fragment |
+| `Assembling` | anything else (an `offset` that is not the next, another `total`, another id or **another binding of the id** (the same id naming another path), another origin, a payload that would pass `total`, **a frame sequence that does not rise above the last fragment's**) | **inconsistent** (§19.10): the run is abandoned and told, counted `frag_inconsistent`; the lane goes `Idle` |
 | `Skipping` | `offset` the next | swallowed; the run ends at `total` |
 
-**A newer message of a name in `Latest`**, of any size, whose sequence is above that of the run in progress and whose name id is the run's, abandons the run (counted `frag_replaced`): the older message could only be delivered to be dropped as older (§12.6).
+**A newer message of a name in `Latest`**, of any size, whose sequence is above that of the run in progress and whose name id **and binding** are the run's, abandons the run (counted `frag_replaced`): the older message could only be delivered to be dropped as older (§12.6). The same id bound to another name is another name: the run it drops is a message lost, counted `frag_abandoned` and told.
 
 **The bounds.** A run's buffer is reserved when it **starts**, at the `total` it declares (one allocation, never grown, so no fragment is copied twice and a lie about `total` costs no more than it reserved), and **charged** to two budgets until the message's last reference is dropped, which is after the message was **delivered and read** (the buffer is the `Bytes` the consumer holds; its owner releases the charge):
 
@@ -1859,6 +1859,7 @@ A holder of the channel key (§11.8) can seal fragments that disagree with what 
 | a run started again and again, each abandoning the last | each start reserves and the abandon releases | one run a lane |
 | a duplicate run (`REPLAYED` of what was delivered) | swallowed unassembled, `duplicates` | no memory |
 | a fragment under a forged name id or binding | the name is bound as any `NAMED` message binds (§12.4); a contradicted fragment retracts and resets the names (§19.7) | §12.4's 4,096 ids |
+| a fragment of the run's id that names **another path** (it rebinds the id) | inconsistent, as above: a run is compared with its first fragment by the id and by the **binding** (`Binding::bound`, which another name or an `UNBIND` and a bind again moves), so a message is never delivered under a path its first fragment did not name; the forged fragment is also exposed by the checkpoint (§19.7) | no memory |
 
 **What a holder cannot make a `Verified` receiver do** is deliver a message it did not list every fragment of. **What it can do to a `Prompt` receiver** is deliver a whole forged message inside the window `W` (§13.12 item 1), which the checkpoint then retracts (§19.7).
 

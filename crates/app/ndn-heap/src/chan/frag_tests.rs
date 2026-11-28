@@ -574,6 +574,56 @@ async fn a_forged_fragment_at_a_fresh_sequence_cannot_make_a_delivered_message_e
     }
 }
 
+/// A run is compared with its **first** fragment by name id *and binding*: a fragment of the same
+/// id that names another path (a holder rebinds the id, as any `NAMED` message may) is not part of
+/// the message. It is inconsistent, counted and told; the message is never delivered under a path
+/// the first fragment did not name (security review, Info on fragment consistency).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fragment_of_the_same_id_that_names_another_path_is_inconsistent() {
+    let mut ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+    ck.pause_tick();
+    let s = ck.start();
+    // Id 1 with the name `/a`, as the run's first fragment binds it; the forger's fragment is of
+    // id 1 too and carries `/b`; the genuine last fragment names `/a` again.
+    let frame = |seq, letter: u8, offset: u64, byte: u8| {
+        let octets = name(letter);
+        let mut w = MessageWriter::new(
+            SideClass::Stream,
+            ck.info.channel,
+            ck.send.key_epoch as u8,
+            seq,
+            64 * 1024,
+            64 * 1024,
+            MESSAGE_DEFAULT,
+        )
+        .unwrap();
+        w.push(&OutMessage {
+            name_id: 1,
+            name: Some(&octets),
+            stand_secs: None,
+            origin: None,
+            frag: Some((offset, 30)),
+            payload: &[byte; 10],
+        })
+        .unwrap();
+        w.seal(&ck.cipher).unwrap()
+    };
+    ck.data_in(&frame(s, 0, 0, 1), HONEST, 1).await;
+    ck.data_in(&frame(s + 1, 1, 10, 9), HOLDER, 2).await;
+    ck.data_in(&frame(s + 2, 0, 20, 3), HONEST, 3).await;
+    assert_eq!(
+        ck.got(),
+        Vec::<(Name, Vec<u8>)>::new(),
+        "a message with a fragment of another path in it is not delivered"
+    );
+    assert_eq!(
+        ck.stats().frag_inconsistent.get(),
+        1,
+        "the fragment that names another path is inconsistent"
+    );
+    assert_eq!(ck.carol().inner.chan.rx.large.used(), 0);
+}
+
 /// A message in fragments, read with `Trust::Verified`, is delivered whole and only once a
 /// checkpoint has listed **every** fragment: not when the fragments are in, not when a checkpoint
 /// has listed all but the last. The fragments are of 40 KiB, a size a receiver keeps as the frame
