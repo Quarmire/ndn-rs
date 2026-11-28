@@ -2752,7 +2752,7 @@ impl TxChannel {
                 .sum();
             let wanted = held
                 .iter()
-                .map(|h| weight(h.payload.len()))
+                .map(|h| h.payload.len())
                 .sum::<usize>()
                 .saturating_add(standing);
             self.replay_allowed(&mut st, wanted, held.len() <= 1, now, "ASK_NEW")?;
@@ -2776,7 +2776,9 @@ impl TxChannel {
         if held.is_empty() {
             return true;
         }
-        let wanted: usize = held.iter().map(|h| weight(h.payload.len())).sum();
+        // The payload: what already waits is weighed in `queued`, and a window that exactly fills
+        // the default (256 messages of 4,096 octets, 1 MiB) must fit an empty queue.
+        let wanted: usize = held.iter().map(|h| h.payload.len()).sum();
         self.replay_allowed(st, wanted, held.len() == 1, now, "ASK_SINCE")
             .is_ok()
     }

@@ -1211,6 +1211,33 @@ async fn a_since_ask_of_an_empty_fifo_is_replayed_one_message_over_the_queue() {
     let _ = rig.link.take_stream();
 }
 
+/// A full default window (256 messages, 1 MiB: `Window::DEFAULT`) of messages of 4,096 octets is
+/// exactly 1 MiB of payload, and an `ASK_SINCE` of a receiver that is not new is replayed it when
+/// the FIFO is empty. The limiter's `wanted` is the payload (the queue's weight of what already
+/// waits is counted in `queued`): with the per-message overhead added it was over `queue_bytes`
+/// and the replay of a window that exactly fills the default was refused for good (security review
+/// 3, M-3).
+#[tokio::test]
+async fn a_full_default_window_is_replayed_to_a_since_ask_of_an_empty_fifo() {
+    let rig = window_with_an_empty_fifo(
+        Window::DEFAULT.messages,
+        4_096,
+        Window::DEFAULT.bytes,
+        64 << 20,
+    )
+    .await;
+    rig.tx
+        .welcome(false, false, Some(0), true, at(&rig, 2))
+        .unwrap();
+    assert_eq!(
+        rig.stats.replay_refused.get(),
+        0,
+        "256 messages of 4,096 octets, 1 MiB of payload, were refused"
+    );
+    assert_eq!(rig.stats.replayed.get(), 256, "and replayed");
+    let _ = rig.link.take_stream();
+}
+
 /// The FIFO weighs a message with an overhead, as the receiver's does, so a queue of empty or
 /// one-octet messages is bounded in number: without it a megabyte of them is a million messages,
 /// 4,000 frames ahead of the checkpoint queued behind them (security review 2, L-b). The stream
