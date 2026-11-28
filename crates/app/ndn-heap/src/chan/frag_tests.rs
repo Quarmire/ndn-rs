@@ -901,3 +901,112 @@ async fn a_large_latest_message_arrives_whole() {
         "the Latest message",
     );
 }
+
+/// A receiver that joins a `Window` channel is replayed the window, up to 16 MiB, and a checkpoint
+/// goes into the replay every `CHECKPOINT_OCTETS` of it, as one goes between a message's
+/// fragments: a replay queued whole would be accepted with no checkpoint ahead of its first,
+/// past the 4 MiB a receiver holds at and the 8 MiB it ends at (security review 2, M1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_replay_of_twelve_mib_to_a_joiner_is_cut_by_checkpoints_and_ends_nothing() {
+    // The longest period: the count of what a receiver accepted with no checkpoint is what the
+    // case guards, not the 100 ms of the time rule, which a debug build can pass on its own.
+    let ck = ck_with(
+        ChannelMode::Window,
+        latest(),
+        LinkConfig {
+            stream_window: 64 * MIB,
+            ..LinkConfig::default()
+        },
+        super::config::CHECKPOINT_MAX,
+    )
+    .await;
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let window = Window {
+        messages: 4_096,
+        bytes: 12 * MIB,
+        age: Duration::from_secs(60),
+    };
+    let message = |i: u32| {
+        let mut bytes = vec![(i % 251) as u8; 4_096];
+        bytes[..4].copy_from_slice(&i.to_be_bytes());
+        Bytes::from(bytes)
+    };
+    for i in 0..3_000u32 {
+        bob.emit(&path(0), message(i), EmitOptions::window(window))
+            .await
+            .expect("bob emits");
+    }
+    // What was emitted is on the link once the sender's writer is idle (an emission returns when
+    // the message is queued, not written).
+    let tx = ck
+        .bob()
+        .inner
+        .chan
+        .tx
+        .get(&space(), ChannelMode::Window)
+        .expect("bob's channel");
+    while !tx.is_idle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    ck.link.take_stream();
+
+    // Alice joins now.
+    let alice = &ck.rig.nodes[0];
+    let mut items = alice
+        .space(&space())
+        .expect("alice holds the space")
+        .get(
+            Select::Prefix(Name::root()),
+            GetOptions {
+                kept: false,
+                ..latest()
+            },
+        )
+        .expect("alice may read");
+    alice
+        .ask_channel_in(&space(), ck.bob().name(), ChannelMode::Window)
+        .await
+        .expect("bob answers alice");
+    let _pump = Pump::start(&ck.link, alice);
+    let report = || {
+        let rx = &alice.inner.chan.stats.rx;
+        format!(
+            "frames {}, accepted {}, duplicates {}, gaps {}, held {}, held_dropped {}, unchecked {}, \
+             checkpoints {}, verified {}, over_rate {}, unverifiable {}, replayed {}, too_old {}",
+            rx.frames.get(),
+            rx.accepted.get(),
+            rx.duplicates.get(),
+            rx.gaps.get(),
+            rx.held.get(),
+            rx.held_dropped.get(),
+            rx.unchecked.get(),
+            rx.checkpoints.get(),
+            rx.checkpoints_verified.get(),
+            rx.checkpoints_over_rate.get(),
+            rx.unverifiable.get(),
+            rx.replayed.get(),
+            rx.too_old.get()
+        )
+    };
+    let mut next_index = 0u32;
+    while next_index < 3_000 {
+        match next(&mut items).await {
+            Ok(got) => {
+                let index = u32::from_be_bytes(got.bytes[..4].try_into().expect("four octets"));
+                assert_eq!(index, next_index, "the replay is in order: {}", report());
+                next_index += 1;
+            }
+            Err(GetNotice::Lagged { missed }) if missed <= 4 && next_index == 0 => {}
+            Err(notice) => panic!(
+                "after {next_index} of 3,000 replayed messages a notice came: {notice:?}: {}",
+                report()
+            ),
+        }
+    }
+    assert_eq!(
+        alice.inner.chan.stats.rx.unverifiable.get(),
+        0,
+        "{}",
+        report()
+    );
+}

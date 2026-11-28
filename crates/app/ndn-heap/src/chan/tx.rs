@@ -98,6 +98,33 @@ pub(crate) const GATE_OCTETS: usize = UNCOVERED_OCTETS / 2;
 /// Frames written with no checkpoint taken after which the datagram lane waits for one.
 pub(crate) const GATE_FRAMES: usize = UNCOVERED_FRAMES / 2;
 
+/// Where a checkpoint goes in a `Window` replay: after every [`CHECKPOINT_OCTETS`] of replayed
+/// payload or [`CHECKPOINT_FRAMES`] replayed messages (a message may be a frame of its own), none
+/// after the last, and none counted across a message that is fragmented (its fragments carry
+/// their own, §19.4 item 3).
+#[derive(Default)]
+struct ReplayCuts {
+    octets: usize,
+    messages: usize,
+}
+
+impl ReplayCuts {
+    /// Whether a checkpoint goes after a replayed message of `len` octets.
+    fn after(&mut self, len: usize, fragmented: bool, last: bool) -> bool {
+        if fragmented {
+            *self = Self::default();
+            return false;
+        }
+        self.octets += len;
+        self.messages += 1;
+        if last || (self.octets < CHECKPOINT_OCTETS && self.messages < CHECKPOINT_FRAMES) {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
 const _: () = assert!(
     CHECKPOINT_OCTETS + QUEUE_BYTES + limits::STREAM_FRAME_DEFAULT <= UNCOVERED_OCTETS,
     "a checkpoint queued at the trigger, behind a full FIFO and a frame, is under the receiver's bound"
@@ -2505,8 +2532,9 @@ impl TxChannel {
         if hello && room(&st, 1) {
             let next = st.next_seq + 1;
             st.control(&Control::Hello { seq: next });
-            for bound in rest {
-                if room(&st, 1) {
+            let total = rest.len();
+            for (i, bound) in rest.into_iter().enumerate() {
+                if room(&st, 2) {
                     st.control(&Control::Bind {
                         id: bound.id,
                         name: bound.octets,
@@ -2546,6 +2574,11 @@ impl TxChannel {
                     stand: Some(left),
                     origin: Some(Origin::Standing(stood.seq)),
                     payload: stood.payload,
+                    // A bind is a frame of its own: a checkpoint every `CHECKPOINT_FRAMES` of
+                    // them, as in a replay (up to 4,096 binds follow a full name table).
+                    if (i + 1) % CHECKPOINT_FRAMES == 0 && i + 1 < total {
+                        let _ = self.push_checkpoint(&mut st, now, Why::Fragment);
+                    }
                     repacked: false,
                     at: now,
                     inflight: false,
@@ -2564,9 +2597,11 @@ impl TxChannel {
         let needed: usize = replay
             .iter()
             .map(|(held, _)| self.sequences_of(held.payload.len(), frag_size))
-            .sum();
+            .sum::<usize>()
+            + cuts;
         if room(&st, needed as u64 + 1) {
-            for (held, used) in replay {
+            let (mut cut, total) = (ReplayCuts::default(), replay.len());
+            for (i, (held, used)) in replay.into_iter().enumerate() {
                 if held.payload.len() > self.message_limit {
                     let charge = (frag_size > 0)
                         .then(|| self.big.try_charge(held.payload.len()).ok())
@@ -2596,6 +2631,29 @@ impl TxChannel {
                     name: used.octets,
                     named: true,
                     stand: None,
+        // A checkpoint goes into the replay every `CHECKPOINT_OCTETS` of payload or
+        // `CHECKPOINT_FRAMES` messages (a message is at least a frame of its own at worst), as one
+        // goes between a message's fragments: a receiver that joined holds, and then ends the
+        // session, for what it accepted with no checkpoint, and the whole window of up to 16 MiB
+        // queued ahead of the first one would be 4 times what it accepts. They take sequences, so
+        // they are counted in the room the replay needs.
+        let cuts = if self.checkpointing.is_some() {
+            let mut cut = ReplayCuts::default();
+            let total = replay.len();
+            replay
+                .iter()
+                .enumerate()
+                .filter(|(i, (held, _))| {
+                    cut.after(
+                        held.payload.len(),
+                        held.payload.len() > self.message_limit,
+                        i + 1 == total,
+                    )
+                })
+                .count()
+        } else {
+            0
+        };
                     origin: Some(Origin::Replayed(held.seq)),
                     payload: held.payload,
                     repacked: false,
@@ -2621,10 +2679,12 @@ impl TxChannel {
     fn plan_welcome(
         &self,
         fresh: bool,
+                    cut.after(0, true, false);
         claim: bool,
         since: Option<u64>,
         now: Instant,
     ) -> Result<Plan, ClaimRefused> {
+                let len = held.payload.len();
         let mut st = self.state.lock();
         self.refresh_key(&mut st);
         if st.ended {
@@ -2638,6 +2698,9 @@ impl TxChannel {
         } else {
             Vec::new()
         };
+                if cut.after(len, false, i + 1 == total) {
+                    let _ = self.push_checkpoint(&mut st, now, Why::Fragment);
+                }
         if fresh {
             return Ok(Plan {
                 hello,
