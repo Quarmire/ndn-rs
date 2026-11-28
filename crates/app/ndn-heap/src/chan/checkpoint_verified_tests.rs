@@ -6,6 +6,7 @@
 //! to Carol's real node at a clock of the test's own, so every wait of 3 s is an injected
 //! instant and not a real wait. One test lets bob's real sender write the checkpoints.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,10 +15,13 @@ use ndn_foundation_types::Name;
 use ndn_transport::{FaceId, SideKind};
 
 use super::carrier_kit::LinkConfig;
-use super::checkpoint_flow_tests::{Ck, HOLDER, HONEST, ck, ck_with, latest, path, verified};
+use super::checkpoint_flow_tests::{Ck, HOLDER, HONEST, ck, ck_with, latest, name, path, verified};
 use super::evidence::EvidenceKind;
 use super::frame::Header;
 use super::items::Items;
+use super::limits::MESSAGE_DEFAULT;
+use super::message::{MessageWriter, OutMessage};
+use super::ring::RING_BYTES;
 use super::rx::{Delivery, Dropped};
 use super::sessions::EndReason;
 use super::verbs::{EmitOptions, GetNotice, GetOptions, LiveEnd, Select};
@@ -707,4 +711,181 @@ async fn an_emission_says_whether_a_checkpoint_listed_it_before_it_was_given() {
         [false],
         "a Prompt item is never marked verified, the checkpoint came after it or not"
     );
+}
+
+// ---- the silence rule while the consumer is slow (channel.md §15.7) -------------------------
+
+/// A `DATA` frame of one message of `payload` at `/a`, sealed as a holder of the key seals it,
+/// of any size a stream frame may be.
+fn sized(ck: &Ck, seq0: u64, payload: &[u8]) -> Bytes {
+    let mut w = MessageWriter::new(
+        ck.class(),
+        ck.info.channel,
+        ck.send.key_epoch as u8,
+        seq0,
+        1 << 20,
+        1 << 20,
+        MESSAGE_DEFAULT,
+    )
+    .unwrap();
+    let octets = name(0);
+    let mut m = OutMessage::new(1, payload);
+    m.name = Some(&octets);
+    w.push(&m).unwrap();
+    w.seal(&ck.cipher).unwrap()
+}
+
+/// Hand `frame` to Carol as the host's reader does, one step at a time: while she waits for room
+/// in the `Items`, the consumer reads **one** message (its own pace), and the wait is polled again.
+/// No clock is involved, only the order of the steps. `after_wait` runs once, between the step
+/// that found her waiting and the consumer's read. Returns what she did with the frame and how
+/// many reads it took.
+fn deliver_to_a_slow_consumer(
+    ck: &mut Ck,
+    frame: &Bytes,
+    mut after_wait: impl FnMut(),
+) -> (Delivery, usize) {
+    let inner = Arc::clone(&ck.carol().inner);
+    let now = Instant::now();
+    let mut fut = Box::pin(inner.chan_deliver(frame.clone(), HONEST, now));
+    let mut reads = 0;
+    loop {
+        match (&mut fut).now_or_never() {
+            Some(delivery) => return (delivery, reads),
+            None => {
+                if reads == 0 {
+                    after_wait();
+                }
+                reads += 1;
+                assert!(
+                    ck.items.next().now_or_never().is_some(),
+                    "she waits for room: a full queue has a message to read"
+                );
+            }
+        }
+    }
+}
+
+/// A key holder that floods authentic frames faster than the consumer reads, and withholds the
+/// checkpoints, must not keep unverified frames flowing: the receiver waits for room for each
+/// frame (the consumer's pace), and that wait used to restart the silence clock, so neither the
+/// hold nor the 3 s end was ever reached (security review M1). The bound is on what was accepted
+/// with no checkpoint (the most an honest sender leaves uncovered: the ring's 4,096 frames and
+/// 4 MiB, channel.md §13.2 item 9): past it the receiver holds, and at twice it the session ends
+/// `Unverifiable`, whatever the consumer's pace. The clock is tokio's, paused, so no time passes
+/// between the steps: only the count can end it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flood_of_authentic_frames_with_no_checkpoint_reaches_hold_and_end_at_the_consumers_pace()
+{
+    let mut ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+    ck.pause_tick();
+    tokio::time::pause();
+    let s = ck.start();
+    let payload = vec![7u8; 50_000];
+    let (mut delivered, mut held, mut reads) = (0usize, 0usize, 0usize);
+    let mut end = None;
+    let mut octets = 0usize;
+    for i in 0..240u64 {
+        let frame = sized(&ck, s + i, &payload);
+        octets += frame.len();
+        let (delivery, n) = deliver_to_a_slow_consumer(&mut ck, &frame, || {});
+        reads += n;
+        match delivery {
+            Delivery::Delivered { .. } => {
+                assert_eq!(held, 0, "nothing is delivered once the hold began");
+                delivered += 1;
+            }
+            Delivery::Deferred => held += 1,
+            Delivery::Ended(reason) => {
+                end = Some((i, reason, octets));
+                break;
+            }
+            other => panic!("frame {i}: {other:?}"),
+        }
+    }
+    assert!(
+        reads > 0,
+        "the consumer was slower than the sender: the receiver waited for room"
+    );
+    assert!(
+        held > 0,
+        "no hold in {delivered} frames ({octets} octets) with no checkpoint, the consumer reading \
+         one at a time: unverified frames keep flowing (unverifiable {})",
+        ck.stats().unverifiable.get()
+    );
+    let (at, reason, octets) = end.expect("the session ends past the bound");
+    // The hold began after the ring's worth of octets and the end at twice it, a frame of slack.
+    assert!(
+        delivered * 50_000 <= RING_BYTES && octets <= 2 * RING_BYTES + 100_000,
+        "frame {at}: {delivered} delivered, ended at {octets} octets"
+    );
+    let why = unverifiable(&reason);
+    assert!(
+        why.contains("with no checkpoint that verifies") && why.contains("ask the sender again"),
+        "it says what it counted and what to do: {why}"
+    );
+    assert_eq!(ck.stats().unverifiable.get(), 1);
+    assert!(!ck.session_held());
+}
+
+/// Three frames of 400 KiB fill the `Items` (1 MiB); the fourth, `waiting`, waits. The clock moves
+/// 200 ms (past `unchecked_max`, 100 ms) while it waits, the consumer reads one, and the frame
+/// then takes its turn. Returns what Carol did with it and then with an honest frame after it.
+fn after_a_pause(ck: &mut Ck, s: u64, waiting: &Bytes) -> (Delivery, Delivery) {
+    let big = vec![5u8; 400 * 1024];
+    for i in 0..3 {
+        let frame = sized(ck, s + i, &big);
+        let got = ck
+            .deliver(&frame, HONEST, ck.at(0))
+            .now_or_never()
+            .expect("a queue with room does not wait");
+        assert!(matches!(got, Delivery::Delivered { .. }), "{got:?}");
+    }
+    let (first, reads) = deliver_to_a_slow_consumer(ck, waiting, || {
+        let _ = tokio::time::advance(Duration::from_millis(200)).now_or_never();
+    });
+    assert_eq!(reads, 1, "one read gave the waiting frame room");
+    let next = sized(ck, s + 4, b"after the pause");
+    let (second, _) = deliver_to_a_slow_consumer(ck, &next, || {});
+    (first, second)
+}
+
+/// A frame that waited for room and has no key must not restart the silence clock: it is dropped
+/// as unauthentic, and what the receiver accepted before it still waits for a checkpoint since
+/// then, so the frame accepted next is held (security review L3). Only a frame that was accepted
+/// restarts the clock: see the test after this one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_without_the_key_that_waited_for_room_does_not_restart_the_silence_clock() {
+    let mut ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+    ck.pause_tick();
+    tokio::time::pause();
+    let s = ck.start();
+    let mut octets = sized(&ck, s + 3, b"no key").to_vec();
+    let last = octets.len() - 1;
+    octets[last] ^= 1;
+    let keyless = Bytes::from(octets);
+    let (first, second) = after_a_pause(&mut ck, s, &keyless);
+    assert_eq!(first, Delivery::Dropped(Dropped::Unauthentic));
+    assert_eq!(
+        second,
+        Delivery::Deferred,
+        "the frames accepted before waited past 100 ms for a checkpoint: this one is held"
+    );
+    assert_eq!(ck.stats().held.get(), 1);
+}
+
+/// The pause stays for an honest consumer's wait: the frame that waited for room is accepted, and
+/// the clock of the frames before it starts again from then, so a consumer that stalled the
+/// reader for longer than `unchecked_max` does not make the receiver hold what it reads next.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_that_waited_for_room_and_was_accepted_restarts_the_silence_clock() {
+    let mut ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
+    ck.pause_tick();
+    tokio::time::pause();
+    let s = ck.start();
+    let waiting = sized(&ck, s + 3, b"a genuine frame");
+    let (first, second) = after_a_pause(&mut ck, s, &waiting);
+    assert!(matches!(first, Delivery::Delivered { .. }), "{first:?}");
+    assert!(matches!(second, Delivery::Delivered { .. }), "{second:?}");
+    assert_eq!(ck.stats().held.get(), 0);
 }

@@ -56,7 +56,7 @@ use super::sessions::{EndReason, RecvSession, RecvSessions, Unknown};
 use super::verbs::{Author, Emitted, Got, Kind, LiveEnd, Trust};
 use super::verify::{
     Accepted, Bucket, Budget, Ceiling, Charge, Dup, Judged, Mismatch, NotKept, Share, Silence,
-    Verify,
+    UNCOVERED_FRAMES, UNCOVERED_OCTETS, Verify,
 };
 use super::wire::{Bind, ChannelMode};
 use crate::error::Timestamp;
@@ -733,14 +733,15 @@ impl ChannelRx {
         if self.waiting.load(Ordering::Acquire) > 0 {
             return None;
         }
-        let (silence, period) = st.verify.as_ref().map(|v| (v.silence(now), v.period()))?;
+        let silence = st.verify.as_ref().map(|v| v.silence(now))?;
         match silence {
             Silence::End => {
+                let why = unverifiable(st.verify.as_ref()?, now);
                 // The session ends with frames still waiting: each lane that was to be given one
                 // is told it missed it, before the end.
                 self.lose_all_held(&mut st, stats, &lanes);
                 stats.unverifiable.bump();
-                Some(unverifiable(period))
+                Some(why)
             }
             _ => None,
         }
@@ -771,6 +772,7 @@ impl ChannelRx {
         let lanes = self.lanes(&node.chan.rx);
         // Back pressure: a stream frame is not taken while an `Items` that blocks has no room.
         let mut now = now;
+        let mut waited = false;
         if fifo_mode && header.class == SideClass::Stream && header.kind == SideKind::Data {
             let blocked = lanes
                 .prompt
@@ -783,11 +785,12 @@ impl ChannelRx {
                     sink.wait_room().await;
                 }
                 // The stream was not read meanwhile, so the sender's checkpoints (behind this
-                // frame) could not come: the silence clock starts again from now.
+                // frame) could not come. The clock of the frames waiting for one starts again
+                // from now **if this frame is accepted** (`dispatch`): a frame that is not (no
+                // key, a copy, too old) says nothing about the path, and the wait it spent is
+                // not credited to a flood of frames.
                 now = Instant::now();
-                if let Some(verify) = self.state.lock().verify.as_mut() {
-                    verify.restart_clock(now);
-                }
+                waited = true;
             }
         }
         // The generation check: the sender is judged again when the trust generation or the
@@ -806,7 +809,8 @@ impl ChannelRx {
         let delivery = {
             let mut st = self.state.lock();
             self.process(
-                &mut st, node, &lanes, header, frame, limit, &key, epoch, ingress, now, &mut post,
+                &mut st, node, &lanes, header, frame, limit, &key, epoch, ingress, now, waited,
+                &mut post,
             )
         };
         self.finish(node, post, now, delivery)
@@ -1017,6 +1021,7 @@ impl ChannelRx {
         epoch: u32,
         ingress: u64,
         now: Instant,
+        resumed: bool,
         post: &mut Post,
     ) -> Delivery {
         let stats = &node.chan.stats.rx;
@@ -1186,7 +1191,7 @@ impl ChannelRx {
         };
         let plain = opened.plaintext().len() + FRAME_OVERHEAD;
         let delivery = self.dispatch(
-            st, node, lanes, header, body, kept, plain, ingress, epoch, now, post,
+            st, node, lanes, header, body, kept, plain, ingress, epoch, now, resumed, post,
         );
         self.after(st, now, post, delivery)
     }
@@ -1227,6 +1232,7 @@ impl ChannelRx {
         ingress: u64,
         epoch: u32,
         now: Instant,
+        resumed: bool,
         post: &mut Post,
     ) -> Delivery {
         let stats = &node.chan.stats.rx;
@@ -1242,6 +1248,10 @@ impl ChannelRx {
             }
         };
         if let (Some(v), Some(kept)) = (st.verify.as_mut(), kept) {
+            if resumed {
+                // The frame waited for room and is accepted: the stream was not read meanwhile.
+                v.restart_clock(now);
+            }
             v.note_accepted(now);
             let (forgot, kept) = v.offer(
                 header.seq0,
@@ -1259,17 +1269,17 @@ impl ChannelRx {
             if kept == Err(NotKept::Starved) {
                 node.chan.rx.starved(self, stats, now);
             }
-            let (silence, period) = (v.silence(now), v.period());
-            match silence {
-                Silence::End => {
-                    let why = unverifiable(period);
+            let silence = v.silence(now);
+            let why = (silence == Silence::End).then(|| unverifiable(v, now));
+            match (silence, why) {
+                (Silence::End, Some(why)) => {
                     self.lose_all_held(st, stats, lanes);
                     post.end = Some(why.clone());
                     stats.unverifiable.bump();
                     return Delivery::Ended(why);
                 }
-                Silence::Hold => st.hold_active = true,
-                Silence::Ok => {}
+                (Silence::Hold, _) => st.hold_active = true,
+                _ => {}
             }
         }
         let verified_wanted = st.verify.is_some() && !lanes.verified.is_empty();
@@ -2235,8 +2245,26 @@ impl ChannelRx {
     }
 }
 
-/// The reason a session ends when frames wait 3 s for a verified checkpoint.
-fn unverifiable(period: Duration) -> EndReason {
+/// The reason a session ends when frames wait 3 s for a verified checkpoint, or when more is
+/// accepted with none than an honest sender leaves uncovered.
+fn unverifiable(verify: &Verify, now: Instant) -> EndReason {
+    let period = verify.period();
+    if verify.ended_by_count(now) {
+        let (frames, octets) = verify.uncovered();
+        return EndReason::Unverifiable {
+            why: format!(
+                "{frames} frames ({octets} octets) of this channel were accepted with no checkpoint \
+                 that verifies (the sender's period is {} ms; an honest sender leaves at most {} \
+                 frames or {} octets uncovered, and this is more than twice that, however slowly \
+                 they were read), so they cannot be told from a key holder's: ask the sender \
+                 again; if it keeps happening the link drops the sender's stream (checkpoints \
+                 ride it), or the sender stopped signing",
+                period.as_millis(),
+                UNCOVERED_FRAMES,
+                UNCOVERED_OCTETS
+            ),
+        };
+    }
     EndReason::Unverifiable {
         why: format!(
             "frames of this channel waited 3 s for a checkpoint that verifies (the sender's period \

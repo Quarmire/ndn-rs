@@ -24,7 +24,9 @@
 //!   only rise, so no checkpoint will cover it.
 //! * **Silence.** [`Verify::silence`]: a frame accepted since the last verified checkpoint that is
 //!   older than `unchecked_max = max(4 x period, 100 ms)` is [`Silence::Hold`]; older than 3 s,
-//!   [`Silence::End`].
+//!   [`Silence::End`]. So is the **count**: more than [`UNCOVERED_FRAMES`] frames or
+//!   [`UNCOVERED_OCTETS`] accepted since then is `Hold`, more than twice that is `End`, whatever
+//!   the time (a consumer's pause restarts the clock, not the count): [`Verify::uncovered`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -36,7 +38,7 @@ use ndn_transport::SideKind;
 
 use super::checkpoint::Record;
 use super::replay::REPLAY_WINDOW;
-use super::ring::{HASH_LEN, RING_FRAMES, frame_hash};
+use super::ring::{HASH_LEN, RING_BYTES, RING_FRAMES, frame_hash};
 use crate::rt::Instant;
 
 /// The most sequences a channel holds a slot for: the replay window's size.
@@ -57,6 +59,18 @@ pub(crate) const ATTEMPTS_PER_SEQ: u8 = 3;
 
 /// How long a frame may wait for a verified checkpoint before the session ends: 3 s.
 pub(crate) const UNVERIFIED_MAX: Duration = Duration::from_secs(3);
+
+/// The frames a receiver accepts with no verified checkpoint behind them before it holds what
+/// follows, whatever the time: what an honest sender leaves uncovered at most, the ring's own
+/// bound (§13.2 item 9: a sender keeps 4,096 frames and 4 MiB to list). The count is of what was
+/// **accepted**, so it does not depend on how fast the consumer reads.
+pub(crate) const UNCOVERED_FRAMES: usize = RING_FRAMES;
+
+/// The octets accepted with no verified checkpoint before the receiver holds: the ring's 4 MiB.
+pub(crate) const UNCOVERED_OCTETS: usize = RING_BYTES;
+
+/// At this many times the two bounds above the session ends, as at 3 s for the time rule.
+pub(crate) const UNCOVERED_END: usize = 2;
 
 /// The age past which an unchecked frame makes the receiver hold what follows: four periods,
 /// at least 100 ms.
@@ -412,6 +426,13 @@ pub(crate) struct Verify {
     share: Arc<Share>,
     /// When the oldest frame accepted since the last verified checkpoint was.
     pending_since: Option<Instant>,
+    /// Frames accepted since the clock started that no checkpoint will judge now (forgotten for
+    /// room, or not kept), their octets, and the highest `seq0` among them. They stay counted as
+    /// uncovered until a verified checkpoint's range passes `forgotten_top` or the clock stops:
+    /// forgetting a frame to make room does not make it verified.
+    forgotten_frames: usize,
+    forgotten_octets: usize,
+    forgotten_top: u64,
     /// The highest `hi` of a verified checkpoint, if any verified.
     #[cfg(test)]
     verified_hi: Option<u64>,
@@ -432,6 +453,9 @@ impl Verify {
             extra: 0,
             share,
             pending_since: None,
+            forgotten_frames: 0,
+            forgotten_octets: 0,
+            forgotten_top: 0,
             #[cfg(test)]
             verified_hi: None,
             #[cfg(test)]
@@ -481,7 +505,14 @@ impl Verify {
         self.extra = self
             .extra
             .saturating_sub(slot.entries.len().saturating_sub(1));
-        Some(self.forget(slot.entries))
+        let octets: usize = slot.entries.iter().map(Entry::octets).sum();
+        let n = self.forget(slot.entries);
+        if n > 0 {
+            self.forgotten_frames += n as usize;
+            self.forgotten_octets += octets;
+            self.forgotten_top = self.forgotten_top.max(seq0);
+        }
+        Some(n)
     }
 
     /// The slot at `seq0`, made if it is not there; the run starts around it are kept.
@@ -611,6 +642,14 @@ impl Verify {
         forgotten
     }
 
+    /// A frame was accepted and delivered but cannot be kept: nothing will judge it, so it stays
+    /// counted as uncovered until a verified checkpoint's range passes `seq0`.
+    fn not_kept(&mut self, seq0: u64, octets: usize) {
+        self.forgotten_frames += 1;
+        self.forgotten_octets += octets;
+        self.forgotten_top = self.forgotten_top.max(seq0);
+    }
+
     /// Record the first frame accepted at `seq0`. Returns how many frames were forgotten to make
     /// room (counted `unchecked` by the caller), and whether this one was kept: a frame that
     /// cannot be kept is counted by the caller as unchecked too, and the reason says whether it
@@ -622,16 +661,20 @@ impl Verify {
                 .slots
                 .last_key_value()
                 .is_none_or(|(&top, _)| seq0 > top || !self.slots.contains_key(&seq0));
+        let octets = accepted.frame.len();
         if absent {
             if self.far_above(seq0) {
+                self.not_kept(seq0, octets);
                 return (0, Err(NotKept::Far));
             }
             forgotten += self.forget_farthest().unwrap_or(0);
         }
-        let octets = accepted.frame.len();
         match self.room(octets, seq0) {
             Ok(more) => forgotten += more,
-            Err(why) => return (forgotten, Err(why)),
+            Err(why) => {
+                self.not_kept(seq0, octets);
+                return (forgotten, Err(why));
+            }
         }
         self.bytes += octets;
         let entry = Entry {
@@ -738,13 +781,45 @@ impl Verify {
             return Silence::Ok;
         };
         let waited = now.saturating_duration_since(since);
-        if waited > UNVERIFIED_MAX {
+        let (frames, octets) = self.uncovered();
+        if waited > UNVERIFIED_MAX
+            || frames > UNCOVERED_FRAMES * UNCOVERED_END
+            || octets > UNCOVERED_OCTETS * UNCOVERED_END
+        {
             Silence::End
-        } else if waited > unchecked_max(self.period) {
+        } else if waited > unchecked_max(self.period)
+            || frames > UNCOVERED_FRAMES
+            || octets > UNCOVERED_OCTETS
+        {
             Silence::Hold
         } else {
             Silence::Ok
         }
+    }
+
+    /// What was accepted and no verified checkpoint has judged since the clock started, as
+    /// `(frames, octets)`: the frames held for a checkpoint and those forgotten for room or not
+    /// kept (still unverified: a delivered frame is not made verified by not being remembered).
+    pub(crate) fn uncovered(&self) -> (usize, usize) {
+        if self.pending_since.is_none() {
+            return (0, 0);
+        }
+        (
+            self.pending.len() + self.forgotten_frames,
+            self.bytes + self.forgotten_octets,
+        )
+    }
+
+    /// Whether the session ends for what was accepted with no checkpoint and not for the 3 s
+    /// of waiting (which had not passed): the reason of the end says which.
+    pub(crate) fn ended_by_count(&self, now: Instant) -> bool {
+        let waited = self
+            .pending_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        let (frames, octets) = self.uncovered();
+        waited <= UNVERIFIED_MAX
+            && (frames > UNCOVERED_FRAMES * UNCOVERED_END
+                || octets > UNCOVERED_OCTETS * UNCOVERED_END)
     }
 
     /// Judge the frames held by `record`, a checkpoint whose signature verified; `frame` is its
@@ -856,6 +931,14 @@ impl Verify {
             .filter(|e| matches!(e.state, State::Pending(_)))
             .map(|e| e.at)
             .min();
+        // What was forgotten below this range is dealt with: nothing is left to judge it. A
+        // checkpoint that does not reach it (a genuine one sealed again by a holder) clears
+        // nothing.
+        if self.pending_since.is_none() || range_hi > self.forgotten_top {
+            self.forgotten_frames = 0;
+            self.forgotten_octets = 0;
+            self.forgotten_top = 0;
+        }
         judged
     }
 
@@ -1314,6 +1397,91 @@ mod tests {
         // A checkpoint that reaches it settles it and the clock stops.
         v.judge(&record(3, 6, &[(5, &newer)]), &Bytes::new());
         assert_eq!(v.silence(at(9_000)), Silence::Ok);
+    }
+
+    /// What is accepted with no verified checkpoint is bounded whatever the time (security review
+    /// M1): past the ring's 4 MiB or 4,096 frames the receiver holds, and past twice that it
+    /// ends. The clock stands still here (`at(0)` throughout), and frames forgotten for room
+    /// count as much as those kept: a delivered frame is not made verified by being forgotten.
+    #[test]
+    fn what_is_accepted_with_no_checkpoint_holds_past_the_ring_and_ends_past_twice_it() {
+        let mib = 1 << 20;
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        let mut states = Vec::new();
+        for seq0 in 0..9u64 {
+            let f = frame(seq0, mib);
+            v.note_accepted(at(0));
+            let _ = v.offer(seq0, accepted(&f, 1, 0));
+            states.push(v.silence(at(0)));
+        }
+        // 4 MiB are not past the bound; the fifth frame is; 8 MiB are not past twice it, the ninth
+        // is. Only 2 MiB of them are kept as slots: the rest were forgotten and still count.
+        assert_eq!(
+            states,
+            [
+                Silence::Ok,
+                Silence::Ok,
+                Silence::Ok,
+                Silence::Ok,
+                Silence::Hold,
+                Silence::Hold,
+                Silence::Hold,
+                Silence::Hold,
+                Silence::End
+            ]
+        );
+        assert!(v.bytes() <= CHANNEL_BYTES);
+        assert!(v.ended_by_count(at(0)), "the count ended it, not the time");
+        assert_eq!(v.uncovered(), (9, 9 * mib));
+
+        // Frames, not octets: 4,097 small frames hold, 8,193 end.
+        let mut v = verify(&budget);
+        let mut first = (None, None);
+        for seq0 in 0..8_194u64 {
+            let f = frame(seq0, 16);
+            v.note_accepted(at(0));
+            let _ = v.offer(seq0, accepted(&f, 1, 0));
+            match v.silence(at(0)) {
+                Silence::Hold if first.0.is_none() => first.0 = Some(seq0 + 1),
+                Silence::End if first.1.is_none() => first.1 = Some(seq0 + 1),
+                _ => {}
+            }
+        }
+        assert_eq!(first, (Some(4_097), Some(8_193)));
+    }
+
+    /// What was forgotten stays uncovered until a verified checkpoint's range passes it: a
+    /// genuine checkpoint a holder seals again (an old range) clears nothing, one that reaches
+    /// the frames does, and the clock stops with them.
+    #[test]
+    fn forgotten_frames_stay_uncovered_until_a_checkpoint_reaches_them() {
+        let mib = 1 << 20;
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        for seq0 in 10..16u64 {
+            let f = frame(seq0, mib);
+            v.note_accepted(at(0));
+            let _ = v.offer(seq0, accepted(&f, 1, 0));
+        }
+        assert_eq!(v.silence(at(0)), Silence::Hold);
+        // An old checkpoint, sealed again: it covers none of them.
+        v.judge(&record(0, 5, &[]), &Bytes::new());
+        assert_eq!(
+            v.silence(at(0)),
+            Silence::Hold,
+            "an old range clears nothing"
+        );
+        assert_eq!(v.uncovered().1, 6 * mib);
+        // One that reaches them all, listing what is kept: nothing is left uncovered.
+        let kept: Vec<(u64, Bytes)> = (10..16u64)
+            .filter(|seq0| v.slots.contains_key(seq0))
+            .map(|seq0| (seq0, frame(seq0, mib)))
+            .collect();
+        let listed: Vec<(u64, &Bytes)> = kept.iter().map(|(s, f)| (*s, f)).collect();
+        v.judge(&record(0, 100, &listed), &Bytes::new());
+        assert_eq!(v.silence(at(0)), Silence::Ok);
+        assert_eq!(v.uncovered(), (0, 0));
     }
 
     /// A channel verifies a burst of checkpoints and then about two a period, whatever is sent
