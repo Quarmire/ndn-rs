@@ -74,6 +74,59 @@ pub trait DataPlane: Send + Sync {
     /// Router-side face id for this data plane — used for `rib/register` routing
     /// and `faces/destroy` on close.
     fn face_id(&self) -> u64;
+
+    /// The longest channel frame this data plane carries to the forwarder (channel.md §14.9);
+    /// `0`, the default, when it carries none: a data plane that predates channel frames, or
+    /// one the forwarder made no channel lanes for. A channel frame must reach the forwarder
+    /// over the face its Data went out on, which is this data plane's, so a plane that carries
+    /// none makes the client carry none. It says what the plane *can* carry; it carries none
+    /// until [`open_side`](Self::open_side).
+    fn side_frame_max(&self) -> usize {
+        0
+    }
+
+    /// Say to the forwarder that this client reads channel frames, which it must before a frame
+    /// goes either way (the forwarder sends none to a client that did not, and installs no
+    /// channel route to it). Takes effect before anything this client sends after the call.
+    /// No effect when [`side_frame_max`](Self::side_frame_max) is 0.
+    fn open_side(&self) {}
+
+    /// Whether [`open_side`](Self::open_side) took effect: the plane carries frames.
+    fn side_open(&self) -> bool {
+        false
+    }
+
+    /// Send one channel frame of `class`, waiting for room (a stream frame waits for as long as
+    /// the forwarder takes none: the back pressure that holds the sender, never a drop). The
+    /// default refuses [`NotCarried`](SideRefused::NotCarried).
+    async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        let _ = (frame, class);
+        Err(SideRefused::NotCarried)
+    }
+
+    /// [`send_side`](Self::send_side) that never waits: [`Full`](SideRefused::Full) when there is
+    /// no room.
+    fn try_send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        let _ = (frame, class);
+        Err(SideRefused::NotCarried)
+    }
+
+    /// Completes when [`try_send_side`](Self::try_send_side) may take a datagram frame again.
+    async fn side_ready(&self) {}
+
+    /// The next channel frame the forwarder routed to this client, with the id of the face it
+    /// arrived over at the forwarder; `None` when the plane is closed. The default never
+    /// completes (a plane that carries none receives none).
+    async fn recv_side(&self) -> Option<(Bytes, FaceId)> {
+        std::future::pending().await
+    }
+
+    /// How many channel frames were dropped because this client did not read them fast enough:
+    /// datagram frames only, since a stream frame waits (the plane stops reading its stream
+    /// until the reader takes one).
+    fn side_dropped(&self) -> u64 {
+        0
+    }
 }
 
 /// Builds a [`DataPlane`] on demand during [`ForwarderClient::connect`].
@@ -305,71 +358,97 @@ impl ForwarderClient {
         }
     }
 
-    /// The longest side frame (a channel frame, sent as a side record) this client can carry to
-    /// the forwarder: what its control face grants on the Unix data plane. `0` over an external
-    /// data plane (shared memory): a channel frame must reach the forwarder over the face its
-    /// Data went out on, which is the data plane's, and no data plane here carries one. Connect
-    /// with [`connect_unix_only`](Self::connect_unix_only) to carry channel frames. This says
+    /// The longest side frame (a channel frame) this client can carry to the forwarder: what
+    /// its control face grants on the Unix data plane (a record of up to 1 MiB), and what the
+    /// external data plane's channel lanes carry (the stream lane's slot, 128 KiB, over the
+    /// shared-memory plane; see [`DataPlane::side_frame_max`]). `0` over an external data plane
+    /// whose forwarder made no lanes for it (a forwarder that predates them): connect with
+    /// [`connect_unix_only`](Self::connect_unix_only) to carry channel frames there. This says
     /// what the client *can* do; it carries none until [`open_side`](Self::open_side).
     pub fn side_frame_max(&self) -> usize {
         match &self.transport {
             DataTransport::Unix if self.control.has_side_lane() => RECORD_MAX,
-            _ => 0,
+            DataTransport::Unix => 0,
+            DataTransport::External(dp) => dp.side_frame_max(),
         }
     }
 
-    /// Say to the forwarder that this client reads side records, which it must before it
-    /// carries a channel frame in either direction: a client built before the record reads its
-    /// socket as TLV elements, and the forwarder sends it no record (and installs no channel
-    /// route to it) unless it said so. The hello goes first on the socket, before anything this
-    /// client writes after the call, so it precedes every Interest and Data that follows. A
-    /// forwarder that predates the record closes the connection on reading it. No effect when
-    /// [`side_frame_max`](Self::side_frame_max) is 0.
+    /// Say to the forwarder that this client reads channel frames, which it must before it
+    /// carries a frame in either direction. On the Unix data plane a client built before the
+    /// record reads its socket as TLV elements, and the forwarder sends it no record (and
+    /// installs no channel route to it) unless it said so; the hello goes first on the socket,
+    /// before anything this client writes after the call, so it precedes every Interest and
+    /// Data that follows, and a forwarder that predates the record closes the connection on
+    /// reading it. On an external data plane the plane says it its own way (over shared memory,
+    /// one word of the face's region, written before anything the client sends after the
+    /// call). No effect when [`side_frame_max`](Self::side_frame_max) is 0.
     pub fn open_side(&self) {
-        if self.side_frame_max() != 0 {
-            self.control.open_side();
+        if self.side_frame_max() == 0 {
+            return;
+        }
+        match &self.transport {
+            DataTransport::Unix => self.control.open_side(),
+            DataTransport::External(dp) => dp.open_side(),
         }
     }
 
     /// Whether [`open_side`](Self::open_side) was called and the client carries frames.
     pub fn side_open(&self) -> bool {
-        self.side_frame_max() != 0 && self.control.side_open()
+        self.side_frame_max() != 0
+            && match &self.transport {
+                DataTransport::Unix => self.control.side_open(),
+                DataTransport::External(dp) => dp.side_open(),
+            }
     }
 
-    /// Send one side frame to the forwarder, waiting for room in the face's queue. Refused
-    /// [`NotCarried`](SideRefused::NotCarried) over an external data plane, and
-    /// [`Malformed`](SideRefused::Malformed) or [`TooLarge`](SideRefused::TooLarge) for a frame
-    /// that is none or over [`side_frame_max`](Self::side_frame_max).
+    /// Send one side frame to the forwarder, waiting for room: in the face's queue on the Unix
+    /// data plane, on the plane's lane of the frame's class on an external one (a stream frame
+    /// waits for as long as the forwarder's lane takes none). Refused
+    /// [`NotCarried`](SideRefused::NotCarried) over an external data plane that carries none,
+    /// and [`Malformed`](SideRefused::Malformed) or [`TooLarge`](SideRefused::TooLarge) for a
+    /// frame that is none or over its class's limit.
     pub async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
-        if self.side_frame_max() == 0 {
-            return Err(SideRefused::NotCarried);
+        match &self.transport {
+            DataTransport::External(dp) => dp.send_side(frame, class).await,
+            DataTransport::Unix if self.side_frame_max() == 0 => Err(SideRefused::NotCarried),
+            DataTransport::Unix => Transport::send_side(&*self.control, frame, class).await,
         }
-        Transport::send_side(&*self.control, frame, class).await
     }
 
     /// [`send_side`](Self::send_side) that never waits: [`Full`](SideRefused::Full) when the
-    /// face's queue has no room.
+    /// face's queue, or the plane's lane, has no room.
     pub fn try_send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
-        if self.side_frame_max() == 0 {
-            return Err(SideRefused::NotCarried);
+        match &self.transport {
+            DataTransport::External(dp) => dp.try_send_side(frame, class),
+            DataTransport::Unix if self.side_frame_max() == 0 => Err(SideRefused::NotCarried),
+            DataTransport::Unix => Transport::forward_side(&*self.control, frame, class),
         }
-        Transport::forward_side(&*self.control, frame, class)
     }
 
     /// Completes when [`try_send_side`](Self::try_send_side) may take a frame again.
     pub async fn side_ready(&self) {
-        self.control.side_ready().await;
+        match &self.transport {
+            DataTransport::External(dp) => dp.side_ready().await,
+            DataTransport::Unix => self.control.side_ready().await,
+        }
     }
 
     /// The next side frame the forwarder routed to this client, with the id of the face it
-    /// arrived over at the forwarder. `None` when the control face has closed.
+    /// arrived over at the forwarder. `None` when the control face (or the data plane) has
+    /// closed.
     pub async fn recv_side(&self) -> Option<(Bytes, FaceId)> {
-        self.mux.recv_side().await
+        match &self.transport {
+            DataTransport::External(dp) if dp.side_frame_max() != 0 => dp.recv_side().await,
+            _ => self.mux.recv_side().await,
+        }
     }
 
     /// How many side frames were dropped because this client did not read them fast enough.
     pub fn side_dropped(&self) -> u64 {
-        self.mux.side_dropped()
+        match &self.transport {
+            DataTransport::External(dp) => self.mux.side_dropped() + dp.side_dropped(),
+            DataTransport::Unix => self.mux.side_dropped(),
+        }
     }
 
     /// True when an external fast data plane (e.g. SHM) is attached, rather than

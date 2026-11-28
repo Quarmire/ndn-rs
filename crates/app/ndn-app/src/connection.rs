@@ -310,13 +310,14 @@ const NO_SIDE: &str = "this connection carries no channel frames: it does not re
      that routes them. Run the heap node over a connection to an embedded engine \
      (`EngineAppExt::app_face`), or over a forwarder face that carries marked frames";
 
-/// Why an IPC connection on a shared-memory data plane carries no side frames, and what to do.
+/// Why an IPC connection on a shared-memory data plane carries no side frames, and what to do:
+/// the daemon made the face without channel lanes.
 #[cfg(not(target_arch = "wasm32"))]
 const NO_SIDE_SHM: &str = "this connection to an ndn-fwd daemon uses a shared-memory data plane, \
-     which carries NDN packets only, and a channel frame must reach the daemon over the face its \
-     Data went out on. Connect over the unix socket alone (`ForwarderClient::connect_unix_only`, \
-     or do not install the shared-memory data plane in this process), or run the heap node over \
-     an embedded engine (`EngineAppExt::app_face`)";
+     and the daemon made its ring without channel lanes (a daemon that predates them), so the \
+     plane carries NDN packets only. Update the daemon, or connect over the unix socket alone \
+     (`ForwarderClient::connect_unix_only`, or do not install the shared-memory data plane in \
+     this process), or run the heap node over an embedded engine (`EngineAppExt::app_face`)";
 
 /// Why an IPC connection that has not said it reads side records carries none, and what to do.
 #[cfg(not(target_arch = "wasm32"))]
@@ -465,13 +466,17 @@ impl Connection for IpcConnection {
     }
 
     /// The longest channel frame this connection carries: what the daemon's unix-socket face
-    /// grants (`0` when the client's data plane is shared memory, which carries none).
+    /// grants, or what the lanes of the shared-memory data plane's ring carry (the stream
+    /// lane's slot: a datagram frame has a smaller limit of its own, refused `TooLarge` over
+    /// it); `0` when the daemon made no lanes for the shared-memory ring (a daemon that
+    /// predates them).
     fn side_frame_max(&self) -> usize {
         self.client.side_frame_max()
     }
 
-    /// A channel frame goes to the daemon on the connection's socket, as a side record beside
-    /// its NDN packets, and the daemon routes it by its channel id like any other face's.
+    /// A channel frame goes to the daemon on the connection's data plane: as a side record
+    /// beside its NDN packets on the unix socket, or on the ring's lane of the frame's class
+    /// (shared memory), and the daemon routes it by its channel id like any other face's.
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), AppError> {
         if self.side_frame_max() == 0 {
             return Err(AppError::Unsupported(NO_SIDE_SHM.into()));
