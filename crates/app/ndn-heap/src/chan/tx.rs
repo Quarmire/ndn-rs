@@ -423,6 +423,8 @@ struct State {
     /// `ASK_SINCE`, the welcome for an `ASK_NEW` claim. One limiter for both.
     since_replayed: Option<Instant>,
     ckpt: Ckpt,
+    /// This channel signs checkpoints ([`Self::cut_if_due`]).
+    cut_enabled: bool,
 }
 
 impl State {
@@ -438,6 +440,25 @@ impl State {
         if let Ok(body) = control.encode() {
             let seq = self.take_seq();
             self.fifo.push(Item::Control { seq, body });
+            self.cut_if_due();
+        }
+    }
+
+    /// Queue a checkpoint into the FIFO once [`CHECKPOINT_FRAMES`] frames were queued since the
+    /// last one, as the fragments of a message and a replay have theirs (channel.md §15.3): what
+    /// is queued is cut by what is queued, the frames a control record takes included (a `BIND`
+    /// and an `UNBIND` each, up to 4,096 of the latter for one new name, weigh nothing in the
+    /// FIFO's bytes). The written-frames trigger queues its checkpoint behind all of that, and a
+    /// receiver counts what it accepts with no checkpoint.
+    fn cut_if_due(&mut self) {
+        if self.cut_enabled
+            && self.fifo.frames_since_checkpoint() >= CHECKPOINT_FRAMES
+            && self.next_seq + SEQ_HEADROOM < SEQ_END
+        {
+            let seq = self.take_seq();
+            self.fifo.push(Item::Checkpoint { seq });
+            self.ckpt.queued += 1;
+            self.ckpt.last = Some(Instant::now());
         }
     }
 
@@ -703,6 +724,7 @@ impl TxChannel {
                     last: Some(Instant::now()),
                     ..Ckpt::default()
                 },
+                cut_enabled: checkpointing.is_some(),
             }),
             room: Notify::new(),
             drain_requested: AtomicU64::new(0),
@@ -1553,6 +1575,7 @@ impl TxChannel {
             }
         } else {
             st.fifo.push(Item::Data(message));
+            st.cut_if_due();
         }
         Ok(Step::Done(self.kicks(st)))
     }

@@ -16,6 +16,7 @@ use bytes::Bytes;
 
 use super::fifo::ENTRY_OVERHEAD;
 use super::frag::Charge;
+use super::limits;
 use super::message::{Origin, OutMessage};
 use crate::rt::Instant;
 
@@ -337,6 +338,10 @@ pub(crate) struct Fifo {
     inflight: usize,
     /// Items that are fragments (so a queue with none skips the scans below).
     frags: usize,
+    /// Frames the items pushed since the last checkpoint item will take (see
+    /// [`Self::frames_since_checkpoint`]), and the messages in the one still open to the next.
+    cut_frames: usize,
+    cut_run: usize,
 }
 
 impl Fifo {
@@ -397,13 +402,40 @@ impl Fifo {
 
     /// Append at the end.
     pub(crate) fn push(&mut self, item: Item) {
-        if let Item::Data(p) = &item {
-            self.data_bytes += weight(p.payload.len());
-            if p.frag.is_some() {
-                self.frags += 1;
+        match &item {
+            Item::Data(p) => {
+                self.data_bytes += weight(p.payload.len());
+                if p.frag.is_some() {
+                    self.frags += 1;
+                    // A fragment is a frame of its own.
+                    self.cut_frames += 1;
+                    self.cut_run = 0;
+                } else if self.cut_run > 0 && self.cut_run < limits::MESSAGES_PER_FRAME {
+                    // The frame the last message opened takes this one too.
+                    self.cut_run += 1;
+                } else {
+                    self.cut_frames += 1;
+                    self.cut_run = 1;
+                }
+            }
+            Item::Control { .. } => {
+                self.cut_frames += 1;
+                self.cut_run = 0;
+            }
+            Item::Checkpoint { .. } => {
+                self.cut_frames = 0;
+                self.cut_run = 0;
             }
         }
         self.items.push_back(item);
+    }
+
+    /// The frames the items pushed since the last checkpoint item will take, as far as their
+    /// number goes: a control frame, a fragment and a run of up to 255 consecutive messages are
+    /// a frame each. What a checkpoint queued now would have ahead of it (control frames weigh
+    /// nothing in [`Self::data_bytes`], so the bytes do not bound them).
+    pub(crate) fn frames_since_checkpoint(&self) -> usize {
+        self.cut_frames
     }
 
     /// The items in order.
@@ -516,6 +548,8 @@ impl Fifo {
         self.inflight = 0;
         self.data_bytes = 0;
         self.frags = 0;
+        self.cut_frames = 0;
+        self.cut_run = 0;
         self.items.drain(..).collect()
     }
 }

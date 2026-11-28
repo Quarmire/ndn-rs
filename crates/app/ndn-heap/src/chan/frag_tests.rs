@@ -1327,3 +1327,125 @@ async fn a_latest_datagram_emitted_during_a_run_that_takes_seconds_does_not_end_
         report()
     );
 }
+
+/// The frames a channel queues are cut by checkpoints by what is queued, control frames included
+/// (security review 3, M-2). Each fresh name queues a `BIND` and then its message, two frames, and
+/// a megabyte-weighted FIFO bound (64 octets a message) does not limit frames that weigh nothing:
+/// 3,000 names are 6,000 frames queued on a stalled stream, and the checkpoint the written-frames
+/// trigger queues sits at the tail behind about 5,000 of them, so a receiver finds more than the
+/// 4,096 frames it holds at uncovered. Opened, the stream is read by the receiver: nothing is
+/// forgotten, held or told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_thousand_names_queued_on_a_stalled_stream_are_cut_by_checkpoints() {
+    let ck = ck_with(
+        ChannelMode::Reliable,
+        latest(),
+        LinkConfig {
+            stream_window: 1,
+            ..LinkConfig::default()
+        },
+        super::config::CHECKPOINT_MAX,
+    )
+    .await;
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    for i in 0..3_000u32 {
+        let at = Name::root().append(format!("n{i}"));
+        bob.emit(&at, Bytes::from_static(b"x"), EmitOptions::reliable())
+            .now_or_never()
+            .expect("a Reliable emission with room does not wait")
+            .expect("bob emits");
+    }
+    let carol = Arc::clone(&ck.carol().inner);
+    let tx = ck
+        .bob()
+        .inner
+        .chan
+        .tx
+        .get(&space(), ChannelMode::Reliable)
+        .expect("bob's channel");
+    let _pump = Pump::start(&ck.link, ck.carol());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let report = || rx_report(&carol.chan.stats.rx);
+    while carol.chan.stats.rx.messages.get() < 3_000 || !tx.is_idle() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the receiver did not read the 3,000 messages in 30 s: {}",
+            report()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let rx = &carol.chan.stats.rx;
+    assert_eq!(
+        (rx.unchecked.get(), rx.held.get(), rx.held_dropped.get()),
+        (0, 0, 0),
+        "{}",
+        report()
+    );
+    assert!(rx.gaps.get() <= 1, "at most the setup's gap: {}", report());
+}
+
+/// A burst of `UNBIND`s (the idle ids a new name frees at 3,687 live, up to 4,096 frames) is cut
+/// too: queued in one emission behind the frames of the names before it on a stalled stream, it
+/// would be about 11,000 frames with no checkpoint, past the 8,192 at which a receiver ends the
+/// session (security review 3, M-2). The clock is tokio's, paused: the names idle for a minute in
+/// an instant.
+#[tokio::test(flavor = "current_thread")]
+async fn a_burst_of_unbinds_freeing_idle_ids_is_cut_by_checkpoints_and_ends_nothing() {
+    let ck = ck_with(
+        ChannelMode::Reliable,
+        latest(),
+        LinkConfig {
+            stream_window: 1,
+            ..LinkConfig::default()
+        },
+        super::config::CHECKPOINT_MAX,
+    )
+    .await;
+    ck.pause_tick();
+    tokio::time::pause();
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let carol = Arc::clone(&ck.carol().inner);
+    let emit = |name: Name| {
+        bob.emit(&name, Bytes::from_static(b"x"), EmitOptions::reliable())
+            .now_or_never()
+            .expect("a Reliable emission with room does not wait")
+            .expect("bob emits")
+    };
+    for i in 0..3_700u32 {
+        emit(Name::root().append(format!("n{i}")));
+    }
+    // Every id has idled for more than the minute after which a table this full frees them.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    emit(Name::root().append("fresh"));
+    let unbinds = ck.bob().inner.chan.tx.stats.unbinds.get();
+    assert!(unbinds >= 3_600, "the new name freed {unbinds} idle ids");
+    // The stream opens.
+    let _pump = Pump::start(&ck.link, ck.carol());
+    for _ in 0..30_000 {
+        let rx = &carol.chan.stats.rx;
+        if rx.messages.get() >= 3_701 || rx.unverifiable.get() > 0 {
+            break;
+        }
+        super::checkpoint_flow_tests::settle().await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    let rx = &carol.chan.stats.rx;
+    let report = || rx_report(rx);
+    assert_eq!(
+        (
+            rx.unverifiable.get(),
+            rx.unchecked.get(),
+            rx.held.get(),
+            rx.held_dropped.get()
+        ),
+        (0, 0, 0, 0),
+        "{}",
+        report()
+    );
+    assert!(
+        rx.messages.get() >= 3_700,
+        "the receiver read what was queued: {}",
+        report()
+    );
+}
