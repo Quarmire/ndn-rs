@@ -33,7 +33,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_security::Signer;
-use ndn_transport::{SideClass, SideKind};
+use ndn_transport::{FramePool, SideClass, SideKind};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -462,6 +462,7 @@ pub(crate) struct TxChannel {
     tasks: Arc<Tasks>,
     slot: Arc<CarrierSlot>,
     stats: Arc<TxStats>,
+    pool: FramePool,
     aead: Aead,
     state: Mutex<State>,
     /// Woken when the stream's queue made room.
@@ -594,6 +595,7 @@ impl TxChannel {
         tasks: Arc<Tasks>,
         slot: Arc<CarrierSlot>,
         stats: Arc<TxStats>,
+        pool: FramePool,
         fold_version: Arc<AtomicU64>,
     ) -> Arc<TxChannel> {
         let aead = Aead::preferred();
@@ -606,6 +608,7 @@ impl TxChannel {
             tasks,
             slot,
             stats,
+            pool,
             aead,
             state: Mutex::new(State {
                 cipher: Arc::new(FrameCipher::new(&key.frame_key, aead)),
@@ -1936,6 +1939,31 @@ impl TxChannel {
         self.room.notify_waiters();
     }
 
+    /// The octets the frame packed from the head of `fifo` will have, header and tag included,
+    /// for the buffer it is built in: what the packing loop of [`Self::pack_stream`] puts in
+    /// (data items of consecutive sequences, at most 255, until the next would pass `limit`). A
+    /// buffer sized for everything waiting would be most of a megabyte for a frame that a
+    /// checkpoint, the count of 255 or the limit ends at a fraction of it: a frame that
+    /// then moves to a buffer of its own size, which the allocator takes back when it is freed.
+    fn frame_octets(fifo: &Fifo, seq0: u64, limit: usize, message_limit: usize) -> usize {
+        let (mut total, mut expect) = (FRAME_OVERHEAD, seq0);
+        for (at, item) in fifo.iter().enumerate() {
+            let Item::Data(p) = item else { break };
+            if at == limits::MESSAGES_PER_FRAME || p.seq != expect {
+                break;
+            }
+            let Ok(need) = p.out().encoded_len(message_limit) else {
+                break;
+            };
+            if total + need > limit {
+                break;
+            }
+            total += need;
+            expect += 1;
+        }
+        total
+    }
+
     /// Pack the next frame of the stream lane, under the lock.
     fn pack_stream(self: &Arc<Self>, carrier: &Arc<dyn Carrier>) -> StreamPack {
         let limit = limits::STREAM_FRAME_DEFAULT.min(carrier.stream_frame_max());
@@ -1994,9 +2022,9 @@ impl TxChannel {
                 }
             }
             Head::Data(seq0) => {
-                let capacity =
-                    limit.min(FRAME_OVERHEAD + st.fifo.data_bytes() + 32 * st.fifo.len());
-                let Ok(mut writer) = MessageWriter::new(
+                let capacity = Self::frame_octets(&st.fifo, seq0, limit, self.message_limit);
+                let Ok(mut writer) = MessageWriter::new_in(
+                    &self.pool,
                     SideClass::Stream,
                     self.id,
                     epoch,
@@ -2062,7 +2090,8 @@ impl TxChannel {
                     return StreamPack::Idle;
                 };
                 let capacity = limit.min(FRAME_OVERHEAD + st.big.bytes() + 32 * st.big.len());
-                let Ok(mut writer) = MessageWriter::new(
+                let Ok(mut writer) = MessageWriter::new_in(
+                    &self.pool,
                     SideClass::Stream,
                     self.id,
                     epoch,

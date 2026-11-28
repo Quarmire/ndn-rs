@@ -21,7 +21,7 @@ use ndn_foundation_types::Name;
 use ndn_packet::Interest;
 use ndn_packet::encode::InterestBuilder;
 use ndn_security::ReplayGuard;
-use ndn_transport::FaceId;
+use ndn_transport::{FaceId, FramePool};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -31,6 +31,7 @@ use super::bar::BarSlot;
 use super::channels::Channels;
 use super::evidence::EvidenceLog;
 use super::gates::Gates;
+use super::limits::FRAME_POOL_BYTES;
 use super::pair::{ASK_IDLE, AskPairs, ServerPairs};
 use super::route::Routes;
 use super::rx::{Receivers, RxStats};
@@ -283,6 +284,10 @@ pub(crate) struct Chan {
     pub(crate) replay: ReplayGuard,
     /// What was counted.
     pub(crate) stats: Stats,
+    /// The pool of large buffers the node's frames are built and opened in: a sender's stream
+    /// frame, a receiver's copy to open in. Bounded by [`FRAME_POOL_BYTES`] and emptied by the
+    /// tick when idle.
+    pub(crate) pool: FramePool,
     /// The node's routes in the forwarder it runs on ([`super::route`]).
     pub(crate) route: Arc<Routes>,
     /// What bars a face from channel frames when a frame it carried was forged.
@@ -324,6 +329,7 @@ impl Chan {
             rx: Receivers::default(),
             replay: ReplayGuard::new(REPLAY_PER_KEY, false),
             stats: Stats::default(),
+            pool: FramePool::new(FRAME_POOL_BYTES),
             route: Arc::new(Routes::default()),
             bar: BarSlot::default(),
             evidence: EvidenceLog::default(),
@@ -741,6 +747,7 @@ impl NodeInner {
                 .is_some_and(|session| session.ended().is_none())
         });
         self.chan.ask_locks_sweep();
+        self.chan.pool.sweep();
         for session in self.chan.sessions.all() {
             if !session.is_current() {
                 let _ = session.recheck(self);

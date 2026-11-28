@@ -32,14 +32,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_transport::side_header::HeaderError;
-use ndn_transport::{FaceId, SideClass, SideKind};
+use ndn_transport::{FaceId, POOLED_MIN, SideClass, SideKind};
 use parking_lot::{Mutex, RwLock};
 
 use super::aead::{Aead, FrameCipher};
 use super::checkpoint::Record;
 use super::control::Control;
 use super::evidence::{ChannelEvidence, EvidenceKind};
-use super::frame::{FrameError, Header, Opened, open};
+use super::frame::{FrameError, Header, Opened, open_in};
 use super::hub::Counter;
 use super::items::{Out, Sink};
 use super::key::FrameKey;
@@ -1001,10 +1001,20 @@ impl ChannelRx {
         }
         let at = st.cipher_index(key, self.aead);
         stats.aead_attempts.bump();
-        // The octets as they came are kept for the checkpoint that judges them (the AEAD opens
-        // the frame in place, so a copy is made first: one allocation).
-        let kept = st.verify.is_some().then(|| Bytes::copy_from_slice(&frame));
-        let opened = match open(&st.ciphers[at].1, frame, limit) {
+        // The octets as they came are kept for the checkpoint that judges them. A large frame
+        // is kept as it is, a handle and no copy: it is a buffer of its own (a stream record
+        // read into one, a pool's), and opening it copies it once into a buffer from the
+        // node's pool, which a frame before it freed. A small one is copied: it may be a slice
+        // of a larger buffer its reader shares, which a kept frame must not pin. (Opened in
+        // place when no checkpoint keeps it.)
+        let kept = st.verify.is_some().then(|| {
+            if frame.len() >= POOLED_MIN {
+                frame.clone()
+            } else {
+                Bytes::copy_from_slice(&frame)
+            }
+        });
+        let opened = match open_in(&st.ciphers[at].1, frame, limit, &node.chan.pool) {
             Ok(opened) => opened,
             Err(FrameError::Authentication) => {
                 stats.unauthentic.bump();

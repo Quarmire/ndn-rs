@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_foundation_types::Name;
-use ndn_transport::{SideClass, SideKind};
+use ndn_transport::{FramePool, SideClass, SideKind};
 
 use super::aead::{Aead, FrameCipher};
 use super::alloc_probe::count_allocations;
@@ -151,6 +151,7 @@ fn rig(mode: ChannelMode, cfg: LinkConfig) -> Rig {
         Tasks::new(),
         slot,
         Arc::clone(&stats),
+        FramePool::new(1 << 20),
         Arc::new(AtomicU64::new(0)),
     );
     Rig {
@@ -1762,6 +1763,7 @@ async fn the_64_byte_latest_path_allocates_nothing_per_message_beyond_the_frame(
         Tasks::new(),
         slot,
         Arc::new(TxStats::default()),
+        FramePool::new(1 << 20),
         Arc::new(AtomicU64::new(0)),
     );
     let (path, payload, latest) = (name(1), Bytes::from(vec![7u8; 64]), EmitOptions::latest());
@@ -2290,6 +2292,7 @@ async fn the_carrier_the_node_attaches_in_place_of_another_gets_the_next_emissio
         Tasks::new(),
         Arc::clone(&slot),
         Arc::new(TxStats::default()),
+        FramePool::new(1 << 20),
         Arc::new(AtomicU64::new(0)),
     );
     let latest = EmitOptions::latest();

@@ -60,6 +60,13 @@ pub(crate) const STREAM_FRAME_MAX: usize = MESSAGE_MAX + MESSAGE_FRAME_SLACK;
 /// face grants by default, 1 MiB ([`STREAM_FRAME_GRANT`]).
 pub(crate) const STREAM_FRAME_DEFAULT: usize = STREAM_FRAME_GRANT;
 
+/// The octets of idle large buffers a node's frame pool keeps for the next frame to be built
+/// or opened in (`ndn_transport::FramePool`): 8 MiB, two rings of sent frames
+/// ([`super::ring::RING_BYTES`]) or eight default stream frames. It is the one bound of the
+/// pool, the node's whatever its peers do: a frame past it is freed, and an idle pool is
+/// emptied within two seconds by the node's tick.
+pub(crate) const FRAME_POOL_BYTES: usize = 8 << 20;
+
 /// The message payload limit that fits a frame limit: a message must fit one
 /// stream frame, so the payload is at most the frame's room less the longest
 /// message header. At most [`MESSAGE_MAX`].

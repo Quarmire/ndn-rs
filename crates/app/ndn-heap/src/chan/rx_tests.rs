@@ -10,7 +10,7 @@ use ndn_app::EngineAppExt;
 use ndn_engine::EngineBuilder;
 use ndn_foundation_types::Name;
 use ndn_transport::side_header;
-use ndn_transport::{SideClass, SideKind};
+use ndn_transport::{FramePool, SideClass, SideKind};
 use tokio_util::sync::CancellationToken;
 
 use super::aead::FrameCipher;
@@ -1346,6 +1346,77 @@ async fn a_message_costs_no_allocation_and_a_frame_a_fixed_few() {
     let (taken, allocations) = count_allocations(|| fx.items.next_batch(&mut buf));
     assert_eq!(taken, 14);
     assert_eq!(allocations, 0, "next_batch allocates nothing");
+}
+
+/// A large frame whose buffer is a pool's (a stream record read into one, or a sender's frame)
+/// is not the receiver's to decrypt in place: it is opened in a buffer of the node's pool, which
+/// the frame before it freed. Once warm, a receiver allocates no buffer of 32 KiB or more per
+/// frame (the allocator would take each back from the process and the next frame would fault its
+/// pages in again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_frame_is_opened_in_the_nodes_pool_and_allocates_no_large_buffer() {
+    use super::alloc_probe::count_large_allocations;
+    const FRAMES: u64 = 30;
+    const MESSAGES: u64 = 55;
+    let fx = latest().await;
+    let small = [0x5au8; 64];
+    fx.deliver(fx.data(SideClass::Datagram, 1, &[named(1, NAMES[0], &small)]))
+        .await;
+    let sender_pool = FramePool::new(8 << 20);
+    let payload = vec![0x5au8; 8 << 10];
+    let build = |seq0: u64| -> Bytes {
+        let mut w = MessageWriter::new_in(
+            &sender_pool,
+            SideClass::Stream,
+            fx.info.channel,
+            fx.epoch(),
+            seq0,
+            STREAM_FRAME_DEFAULT,
+            FRAME_OVERHEAD + MESSAGES as usize * (payload.len() + 16),
+            MESSAGE_DEFAULT,
+        )
+        .unwrap();
+        for _ in 0..MESSAGES {
+            w.push(&msg(1, &payload)).unwrap();
+        }
+        w.seal(&fx.cipher).unwrap()
+    };
+    let frames: Vec<Bytes> = (0..=FRAMES).map(|i| build(2 + i * MESSAGES)).collect();
+    let carol = handle(fx.carol());
+    let mut frames = frames.into_iter();
+    // Warm: the first frame has no buffer to be opened in.
+    let first = frames.next().unwrap();
+    assert_eq!(
+        deliver_polling(&carol, first),
+        Delivery::Delivered {
+            messages: MESSAGES as usize
+        }
+    );
+    let pool = &fx.carol().inner.chan.pool;
+    let before = pool.stats();
+    assert_eq!(before.taken, 1, "{before:?}");
+    let ((), large) = count_large_allocations(32 * 1024, || {
+        for frame in frames {
+            assert_eq!(
+                deliver_polling(&carol, frame),
+                Delivery::Delivered {
+                    messages: MESSAGES as usize
+                }
+            );
+        }
+    });
+    assert_eq!(
+        large, 0,
+        "{FRAMES} frames of ~450 KB allocated {large} buffers of 32 KiB or more on the \
+         receiving path: each must be opened in a buffer the frame before it freed"
+    );
+    let after = pool.stats();
+    assert_eq!(
+        (after.taken, after.reused),
+        (FRAMES + 1, FRAMES),
+        "{after:?}"
+    );
+    assert!(after.idle_bytes <= pool.budget(), "{after:?}");
 }
 
 // -- What a queued message pins ---------------------------------------------------------------

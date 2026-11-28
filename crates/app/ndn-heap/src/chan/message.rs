@@ -25,7 +25,7 @@ use super::frame::{FrameBuf, FrameError};
 use super::limits::{MESSAGE_MAX, MESSAGES_PER_FRAME, NAME_MAX, NAMES_PER_CHANNEL};
 use super::varint;
 use super::verbs::STAND_MAX;
-use ndn_transport::SideClass;
+use ndn_transport::{FramePool, SideClass};
 
 /// Flag: the message carries its name (a bind, or a datagram that may overtake
 /// its bind).
@@ -291,6 +291,33 @@ impl MessageWriter {
     ) -> Result<Self, FrameError> {
         Ok(Self {
             frame: FrameBuf::new(
+                class,
+                ndn_transport::SideKind::Data,
+                channel,
+                key_epoch,
+                seq0,
+                limit,
+                capacity,
+            )?,
+            count: 0,
+            max_message,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_in(
+        pool: &FramePool,
+        class: SideClass,
+        channel: u64,
+        key_epoch: u8,
+        seq0: u64,
+        limit: usize,
+        capacity: usize,
+        max_message: usize,
+    ) -> Result<Self, FrameError> {
+        Ok(Self {
+            frame: FrameBuf::in_pool(
+                pool,
                 class,
                 ndn_transport::SideKind::Data,
                 channel,

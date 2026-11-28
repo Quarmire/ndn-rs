@@ -91,6 +91,7 @@ impl NodeInner {
                 Arc::clone(&self.tasks),
                 Arc::clone(&tx.carrier),
                 Arc::clone(&tx.stats),
+                self.chan.pool.clone(),
                 fold_version,
             )
         })

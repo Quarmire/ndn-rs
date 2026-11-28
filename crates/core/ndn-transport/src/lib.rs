@@ -21,6 +21,7 @@ pub mod face_pair_table;
 pub mod face_sink;
 pub mod face_table;
 pub mod forwarding;
+pub mod frame_pool;
 pub mod link_profile;
 pub mod link_service;
 pub mod mac_addr;
@@ -65,6 +66,7 @@ pub use face_pair_table::FacePairTable;
 pub use face_sink::FaceSink;
 pub use face_table::{FaceInfo, FaceTable};
 pub use forwarding::{ForwardingAction, NackReason};
+pub use frame_pool::{FramePool, POOLED_MIN, PoolBuf, PoolStats, SWEEP_EVERY};
 pub use link_profile::LinkProfile;
 pub use link_service::{
     LinkService, LinkServiceFrame, LpLinkService, PassthroughLinkService, ReliabilityCounters,

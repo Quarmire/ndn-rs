@@ -35,9 +35,9 @@
 //! with [`PAD`](super::message::PAD) and zero octets, the shortest padding
 //! that reaches 46, so the tag stays at the end.
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use ndn_transport::side_header::{self, HeaderError, SideHeader};
-use ndn_transport::{SideClass, SideKind};
+use ndn_transport::{FramePool, PoolBuf, SideClass, SideKind};
 
 use super::aead::{FrameCipher, NONCE_LEN, OpenFailed};
 use super::limits::{
@@ -198,10 +198,12 @@ impl Header {
 }
 
 /// A frame being built: its 20 header octets reserved, then plaintext
-/// appended, then padded, tagged and sealed in place. One buffer.
+/// appended, then padded, tagged and sealed in place. One buffer, taken from the node's
+/// [`FramePool`] when it is large (a pooled buffer goes back to the pool when the frame is
+/// dropped everywhere: the ring, the carrier's queue, the checkpoint that listed it).
 #[derive(Debug)]
 pub(crate) struct FrameBuf {
-    buf: BytesMut,
+    buf: PoolBuf,
     class: SideClass,
     kind: SideKind,
     channel: u64,
@@ -223,6 +225,45 @@ impl FrameBuf {
         limit: usize,
         capacity: usize,
     ) -> Result<Self, FrameError> {
+        Self::start(None, class, kind, channel, key_epoch, seq0, limit, capacity)
+    }
+
+    /// [`new`](Self::new), the buffer taken from `pool`: a frame of the sizes a busy channel
+    /// makes every few microseconds is built in a buffer a frame before it was.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn in_pool(
+        pool: &FramePool,
+        class: SideClass,
+        kind: SideKind,
+        channel: u64,
+        key_epoch: u8,
+        seq0: u64,
+        limit: usize,
+        capacity: usize,
+    ) -> Result<Self, FrameError> {
+        Self::start(
+            Some(pool),
+            class,
+            kind,
+            channel,
+            key_epoch,
+            seq0,
+            limit,
+            capacity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        pool: Option<&FramePool>,
+        class: SideClass,
+        kind: SideKind,
+        channel: u64,
+        key_epoch: u8,
+        seq0: u64,
+        limit: usize,
+        capacity: usize,
+    ) -> Result<Self, FrameError> {
         if !(MIN_FRAME_LEN..=STREAM_FRAME_MAX).contains(&limit) {
             return Err(FrameError::Limit { limit });
         }
@@ -236,8 +277,12 @@ impl FrameBuf {
             seq0,
             u8::from(kind == SideKind::Data),
         )?;
-        let mut buf = BytesMut::with_capacity(capacity.clamp(MIN_FRAME_LEN, limit));
-        buf.put_bytes(0, HEADER_LEN);
+        let capacity = capacity.clamp(MIN_FRAME_LEN, limit);
+        let mut buf = match pool {
+            Some(pool) => pool.take(capacity),
+            None => PoolBuf::with_capacity(capacity),
+        };
+        buf.resize(HEADER_LEN, 0);
         Ok(Self {
             buf,
             class,
@@ -267,7 +312,7 @@ impl FrameBuf {
 
     /// The plaintext buffer, for appending. The caller keeps within
     /// [`room`](Self::room).
-    pub(super) fn plaintext_mut(&mut self) -> &mut BytesMut {
+    pub(super) fn plaintext_mut(&mut self) -> &mut Vec<u8> {
         &mut self.buf
     }
 
@@ -279,7 +324,7 @@ impl FrameBuf {
                 max: self.limit,
             });
         }
-        self.buf.put_slice(octets);
+        self.buf.extend_from_slice(octets);
         Ok(())
     }
 
@@ -298,11 +343,11 @@ impl FrameBuf {
         )?;
         let unpadded = self.buf.len() + TAG_LEN;
         if unpadded < MIN_FRAME_LEN {
-            self.buf.put_u8(PAD);
-            self.buf.put_bytes(0, MIN_FRAME_LEN - unpadded - 1);
+            self.buf.push(PAD);
+            self.buf.resize(MIN_FRAME_LEN - TAG_LEN, 0);
         }
         let body_end = self.buf.len();
-        self.buf.put_bytes(0, TAG_LEN);
+        self.buf.resize(body_end + TAG_LEN, 0);
         self.buf[..HEADER_LEN].copy_from_slice(&header.encode());
 
         let (head, rest) = self.buf.split_at_mut(HEADER_LEN);
@@ -310,9 +355,13 @@ impl FrameBuf {
         tag.copy_from_slice(&cipher.seal_detached(header.nonce(), head, body));
         // The buffer was sized for everything that was pending, and the run that fit may be a
         // fraction of it. The ring (and a carrier that queues the frame) keeps the whole
-        // allocation alive, so a frame that uses well under its buffer moves to an exact one.
-        let wasted = self.buf.capacity() - self.buf.len();
-        if wasted > self.buf.len() / 4 + 64 {
+        // allocation alive, so a frame that uses well under its buffer moves to an exact one:
+        // over a quarter (and 64 octets) of waste in an ordinary buffer, over the frame's own
+        // octets again in a pool's (which is up to twice what was asked for, and goes back to the
+        // pool when the frame is dropped; a copy would be a fresh allocation every frame).
+        let (len, capacity) = (self.buf.len(), self.buf.capacity());
+        let allowed = if self.buf.is_pooled() { len } else { len / 4 };
+        if capacity - len > allowed + 64 {
             return Ok(Bytes::copy_from_slice(&self.buf));
         }
         Ok(self.buf.freeze())
@@ -388,12 +437,19 @@ impl Opened {
 /// Opens `frame` under `cipher`: checks its length against `limit` (the
 /// carrier's room or the stream frame limit granted) and the 46-octet minimum,
 /// reads the header, verifies the tag over all of it and decrypts in place. The
-/// buffer is reused when `frame` is the only handle to it, and copied once when
-/// it is shared.
+/// buffer is reused when `frame` is the only handle to it and an ordinary allocation; when
+/// the frame is shared (the receiver keeps it for the checkpoint) or a pool's, it is copied
+/// once, into a buffer from `pool` (a large frame's plaintext goes back to it when the last
+/// message that shares it is gone).
 ///
 /// The key epoch in the header is its low octet only: the caller picks the
 /// [`FrameCipher`] for the full epoch before it opens.
-pub(crate) fn open(cipher: &FrameCipher, frame: Bytes, limit: usize) -> Result<Opened, FrameError> {
+pub(crate) fn open_in(
+    cipher: &FrameCipher,
+    frame: Bytes,
+    limit: usize,
+    pool: &FramePool,
+) -> Result<Opened, FrameError> {
     let len = frame.len();
     let header = Header::decode(&frame)?;
     if len < MIN_FRAME_LEN {
@@ -403,18 +459,40 @@ pub(crate) fn open(cipher: &FrameCipher, frame: Bytes, limit: usize) -> Result<O
     if len > max {
         return Err(FrameError::TooLarge { len, max });
     }
-    let mut buf = match frame.try_into_mut() {
-        Ok(buf) => buf,
-        Err(shared) => BytesMut::from(&shared[..]),
+    let mut plaintext = match frame.try_into_mut() {
+        Ok(mut buf) => {
+            open_buf(cipher, &header, &mut buf)?;
+            buf.truncate(len - TAG_LEN);
+            buf.freeze()
+        }
+        Err(shared) => {
+            let mut copy = pool.take(len);
+            copy.extend_from_slice(&shared);
+            drop(shared);
+            open_buf(cipher, &header, &mut copy)?;
+            copy.truncate(len - TAG_LEN);
+            copy.freeze()
+        }
     };
+    plaintext.advance(HEADER_LEN);
+    Ok(Opened { header, plaintext })
+}
+
+/// [`open_in`] with no pool (a test's frame): a copy is an ordinary allocation.
+#[cfg(test)]
+pub(crate) fn open(cipher: &FrameCipher, frame: Bytes, limit: usize) -> Result<Opened, FrameError> {
+    // One pool that keeps nothing, made once: a pool per call would be an allocation the
+    // allocation tests count.
+    static NO_POOL: std::sync::LazyLock<FramePool> = std::sync::LazyLock::new(|| FramePool::new(0));
+    open_in(cipher, frame, limit, &NO_POOL)
+}
+
+/// Verifies the tag of the sealed frame in `buf` and decrypts its body in place.
+fn open_buf(cipher: &FrameCipher, header: &Header, buf: &mut [u8]) -> Result<(), FrameError> {
     let (head, body) = buf.split_at_mut(HEADER_LEN);
     cipher
         .open_in_place(header.nonce(), head, body)
-        .map_err(|OpenFailed| FrameError::Authentication)?;
-    buf.truncate(len - TAG_LEN);
-    let mut plaintext = buf.freeze();
-    plaintext.advance(HEADER_LEN);
-    Ok(Opened { header, plaintext })
+        .map_err(|OpenFailed| FrameError::Authentication)
 }
 
 #[cfg(test)]
@@ -1070,6 +1148,121 @@ mod tests {
         assert_eq!(
             open(&cipher(Aead::Aes256Gcm), Bytes::copy_from_slice(&up), 1_200).unwrap_err(),
             FrameError::NotSealed { kind: SideKind::Up }
+        );
+    }
+
+    /// One frame of 55 messages of 8 KiB (about 450 KB, the frame a busy `Reliable` channel makes
+    /// at that size) built in `pool`, kept as a receiver keeps it for a checkpoint, and opened
+    /// into a buffer of `rx_pool`; every message read, then everything dropped. Returns the
+    /// octets of the frame.
+    fn one_large_frame(pool: &FramePool, rx_pool: &FramePool, seq0: u64) -> usize {
+        const MESSAGES: usize = 55;
+        let payload = vec![0x5Au8; 8 << 10];
+        let aead = Aead::Aes256Gcm;
+        let capacity = FRAME_OVERHEAD + MESSAGES * (payload.len() + 16);
+        let mut w = MessageWriter::new_in(
+            pool,
+            SideClass::Stream,
+            CHANNEL,
+            EPOCH as u8,
+            seq0,
+            1 << 20,
+            capacity,
+            MESSAGE_DEFAULT,
+        )
+        .unwrap();
+        for _ in 0..MESSAGES {
+            w.push(&OutMessage::new(1, &payload)).unwrap();
+        }
+        let frame = w.seal(&cipher(aead)).unwrap();
+        let kept = frame.clone();
+        let opened = open_in(&cipher(aead), frame, 1 << 20, rx_pool).unwrap();
+        assert_eq!(opened.messages(MESSAGE_DEFAULT).unwrap().count(), MESSAGES);
+        kept.len()
+    }
+
+    /// A busy channel builds a frame of hundreds of KiB every few microseconds and opens one as
+    /// often. The allocator takes such a block back from the process when it is freed (glibc
+    /// trims or unmaps it) and the next frame faults every page of its buffer in again: a
+    /// million page faults and six seconds of system time in a five second run at 8 KiB
+    /// messages. Once the pools hold a buffer of the size, building a frame, keeping it, and
+    /// opening it allocate no buffer of 32 KiB or more.
+    #[test]
+    fn steady_state_frames_are_built_and_opened_in_pooled_buffers_and_allocate_no_large_one() {
+        use crate::chan::alloc_probe::count_large_allocations;
+        const FRAMES: usize = 40;
+        let (pool, rx_pool) = (FramePool::new(8 << 20), FramePool::new(8 << 20));
+        // The first frame has no buffer to take: one for the sender, one for the receiver.
+        one_large_frame(&pool, &rx_pool, 1);
+        let (len, large) = count_large_allocations(ndn_transport::POOLED_MIN, || {
+            (0..FRAMES as u64)
+                .map(|i| one_large_frame(&pool, &rx_pool, 100 + i * 55))
+                .sum::<usize>()
+        });
+        assert!(
+            len > FRAMES * 400_000,
+            "the frames are the size of the case: {len}"
+        );
+        assert_eq!(
+            large, 0,
+            "{FRAMES} frames of ~450 KB allocated {large} buffers of 32 KiB or more: each frame \
+             must be built and opened in a buffer an earlier frame freed"
+        );
+        for stats in [pool.stats(), rx_pool.stats()] {
+            assert_eq!(stats.taken, FRAMES as u64 + 1, "{stats:?}");
+            assert_eq!(stats.reused, FRAMES as u64, "{stats:?}");
+        }
+    }
+
+    /// The same frames with a pool that keeps nothing (a budget of 0, as the allocator alone
+    /// does it): each allocates its two large buffers and frees them. This is the cost the pool
+    /// removes, so the test above cannot pass for want of looking.
+    #[test]
+    fn without_a_pool_every_large_frame_allocates_its_buffers_again() {
+        use crate::chan::alloc_probe::count_large_allocations;
+        const FRAMES: usize = 10;
+        let (pool, rx_pool) = (FramePool::new(0), FramePool::new(0));
+        one_large_frame(&pool, &rx_pool, 1);
+        let ((), large) = count_large_allocations(ndn_transport::POOLED_MIN, || {
+            for i in 0..FRAMES as u64 {
+                one_large_frame(&pool, &rx_pool, 100 + i * 55);
+            }
+        });
+        assert!(
+            large >= 2 * FRAMES,
+            "{FRAMES} frames allocated only {large} large buffers"
+        );
+    }
+
+    /// A frame that left a pool's buffer with room to spare is copied to an exact one only when
+    /// the buffer is over a quarter larger than the frame: a frame built to the size it was
+    /// sized for is not copied, whichever size class its buffer came from.
+    #[test]
+    fn a_pooled_frame_sized_for_its_messages_is_not_copied_out_of_its_buffer() {
+        let pool = FramePool::new(8 << 20);
+        let payload = vec![1u8; 8 << 10];
+        let capacity = FRAME_OVERHEAD + 20 * (payload.len() + 16);
+        let mut w = MessageWriter::new_in(
+            &pool,
+            SideClass::Stream,
+            CHANNEL,
+            EPOCH as u8,
+            1,
+            1 << 20,
+            capacity,
+            MESSAGE_DEFAULT,
+        )
+        .unwrap();
+        for _ in 0..20 {
+            w.push(&OutMessage::new(1, &payload)).unwrap();
+        }
+        let frame = w.seal(&cipher(Aead::Aes256Gcm)).unwrap();
+        drop(frame);
+        let stats = pool.stats();
+        assert_eq!(
+            (stats.taken, stats.returned, stats.idle),
+            (1, 1, 1),
+            "the frame's own buffer went back to the pool: {stats:?}"
         );
     }
 }
