@@ -14,9 +14,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::fifo::ENTRY_OVERHEAD;
 use super::frag::Charge;
 use super::message::{Origin, OutMessage};
 use crate::rt::Instant;
+
+/// What a data message of `payload` octets weighs in the sender's FIFO: the payload and
+/// [`ENTRY_OVERHEAD`], the receiver's FIFO's weight.
+pub(crate) fn weight(payload: usize) -> usize {
+    payload.saturating_add(ENTRY_OVERHEAD)
+}
 
 /// What a fragment of a message that fits no frame carries beside its payload (channel.md §19).
 #[derive(Clone, Debug)]
@@ -344,8 +351,11 @@ impl Fifo {
         self.items.is_empty()
     }
 
-    /// Payload octets of the data waiting, those in a frame being written included: what
-    /// `queue_bytes` bounds.
+    /// What the data waiting weighs, those in a frame being written included: what `queue_bytes`
+    /// bounds. Each message weighs its payload and [`ENTRY_OVERHEAD`] ([`weight`]), as a message of
+    /// the receiver's queue does, so a queue of empty or one-octet messages is bounded in number
+    /// (a message under two octets would otherwise be 255 to a frame and a megabyte of them
+    /// 4,096 frames ahead of the checkpoint queued behind them).
     pub(crate) fn data_bytes(&self) -> usize {
         self.data_bytes
     }
@@ -359,13 +369,13 @@ impl Fifo {
         for item in self.items.iter().skip(self.inflight) {
             let Item::Data(p) = item else { continue };
             match &p.frag {
-                None => sum += p.payload.len(),
+                None => sum += weight(p.payload.len()),
                 Some(f) => {
                     if f.offset == 0 {
                         run = Some(f.first_seq);
                     }
                     if run == Some(f.first_seq) {
-                        sum += p.payload.len();
+                        sum += weight(p.payload.len());
                     }
                 }
             }
@@ -379,7 +389,7 @@ impl Fifo {
     }
 
     fn forget(&mut self, p: &Pending) {
-        self.data_bytes -= p.payload.len();
+        self.data_bytes -= weight(p.payload.len());
         if p.frag.is_some() {
             self.frags -= 1;
         }
@@ -388,7 +398,7 @@ impl Fifo {
     /// Append at the end.
     pub(crate) fn push(&mut self, item: Item) {
         if let Item::Data(p) = &item {
-            self.data_bytes += p.payload.len();
+            self.data_bytes += weight(p.payload.len());
             if p.frag.is_some() {
                 self.frags += 1;
             }
@@ -466,7 +476,7 @@ impl Fifo {
         let (mut bytes, mut n) = (0usize, 0usize);
         self.items.retain(|item| match item {
             Item::Data(p) if p.frag.as_ref().is_some_and(|f| f.first_seq == first_seq) => {
-                bytes += p.payload.len();
+                bytes += weight(p.payload.len());
                 n += 1;
                 false
             }
@@ -617,18 +627,22 @@ mod tests {
         });
         fifo.push(Item::Data(msg(3, 1, b"bb")));
         fifo.push(Item::Data(msg(4, 1, b"cc")));
-        assert_eq!(fifo.data_bytes(), 6);
+        assert_eq!(
+            fifo.data_bytes(),
+            3 * weight(2),
+            "a payload and its overhead each"
+        );
         fifo.mark_inflight(1);
         assert_eq!(
             fifo.evict_oldest_data().unwrap().seq,
             3,
             "1 is in flight, 2 is control"
         );
-        assert_eq!(fifo.data_bytes(), 4);
+        assert_eq!(fifo.data_bytes(), 2 * weight(2));
         let mut done = Vec::new();
         fifo.finish(|item| done.push(item.seq()));
         assert_eq!(done, [1]);
-        assert_eq!(fifo.data_bytes(), 2);
+        assert_eq!(fifo.data_bytes(), weight(2));
         assert_eq!(fifo.evict_oldest_data().unwrap().seq, 4);
         assert!(
             fifo.evict_oldest_data().is_none(),

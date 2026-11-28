@@ -51,7 +51,7 @@ use super::history::{Held, History, StandFull, Standing};
 use super::hub::Counter;
 use super::limits::{self, FRAME_OVERHEAD, MESSAGE_DEFAULT, MIN_FRAME_LEN, NAME_MAX};
 use super::message::{MessageWriter, Origin, OutMessage, WriteError};
-use super::queues::{Fifo, FragPart, Item, LatestSet, Pending};
+use super::queues::{Fifo, FragPart, Item, LatestSet, Pending, weight};
 use super::ring::{SentFrames, frame_hash};
 use super::table::{self, Full, NameTooLong, Table, Use};
 use super::varint;
@@ -1387,7 +1387,7 @@ impl TxChannel {
             let allowed = if fragmenting {
                 0
             } else {
-                self.queue_bytes.saturating_sub(payload.len())
+                self.queue_bytes.saturating_sub(weight(payload.len()))
             };
             if st.fifo.data_bytes() > allowed {
                 match opts.congestion {
@@ -1441,7 +1441,7 @@ impl TxChannel {
                     .replaced
                     .add((replaced + usize::from(lost(a) | lost(b))) as u64);
                 while st.fifo.data_bytes() > 0
-                    && st.fifo.data_bytes() + payload.len() > self.queue_bytes
+                    && st.fifo.data_bytes() + weight(payload.len()) > self.queue_bytes
                 {
                     if st.fifo.evict_oldest_data().is_none() {
                         break;
@@ -2654,7 +2654,7 @@ impl TxChannel {
                 .sum();
             let wanted = held
                 .iter()
-                .map(|h| h.payload.len())
+                .map(|h| weight(h.payload.len()))
                 .sum::<usize>()
                 .saturating_add(standing);
             self.replay_allowed(&mut st, wanted, held.len() <= 1, now, "ASK_NEW")?;
@@ -2678,7 +2678,7 @@ impl TxChannel {
         if held.is_empty() {
             return true;
         }
-        let wanted: usize = held.iter().map(|h| h.payload.len()).sum();
+        let wanted: usize = held.iter().map(|h| weight(h.payload.len())).sum();
         self.replay_allowed(st, wanted, held.len() == 1, now, "ASK_SINCE")
             .is_ok()
     }

@@ -710,7 +710,7 @@ A carrier that meets this is all the sender needs: no timer, no task of its own,
 | Frames one emitter writes before it hands over | 4 (`COMBINE_MAX`) | the carrier's writer task, without bound |
 | Messages per frame | 255 | the next frame |
 | Datagram frame | `min(path size, 9,000)`, read per frame | re-packed once, then the stream (`resized`) |
-| Waiting payload per channel | 1 MiB, and **one message over it when no other data waits** (§19.4 item 4) | `Block` waits; `Drop` drops the oldest whole messages not begun; `Latest` drops the oldest slot, or the oldest run that has not begun; `Congested` when nothing can be dropped |
+| Waiting payload per channel | 1 MiB, each message counted with 64 octets of overhead (a queue of empty messages is at most 16,384), and **one message over it when no other data waits** (§19.4 item 4) | `Block` waits; `Drop` drops the oldest whole messages not begun; `Latest` drops the oldest slot, or the oldest run that has not begun; `Congested` when nothing can be dropped |
 | Large messages queued, node | 256 MiB (§19.4 item 5) | `Congested`, at `emit` |
 | Names per channel | 4,096; the table frees idle ids at 3,687 | `TooLarge` |
 | Standing names / octets / lifetime | 256 / 64 KiB / 1 h | `TooLarge` |

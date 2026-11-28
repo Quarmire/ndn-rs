@@ -1211,6 +1211,46 @@ async fn a_since_ask_of_an_empty_fifo_is_replayed_one_message_over_the_queue() {
     let _ = rig.link.take_stream();
 }
 
+/// The FIFO weighs a message with an overhead, as the receiver's does, so a queue of empty or
+/// one-octet messages is bounded in number: without it a megabyte of them is a million messages,
+/// 4,000 frames ahead of the checkpoint queued behind them (security review 2, L-b). The stream
+/// takes one frame and no more, and the emissions are polled once each so the writer does not run.
+#[tokio::test]
+async fn a_queue_of_empty_or_one_octet_messages_is_bounded_in_number() {
+    use super::fifo::ENTRY_OVERHEAD;
+    use futures::FutureExt;
+    for size in [0usize, 1] {
+        let rig = rig(
+            ChannelMode::Reliable,
+            LinkConfig {
+                stream_window: 1,
+                ..LinkConfig::default()
+            },
+        );
+        let payload = Bytes::from(vec![7u8; size]);
+        let mut queued = 0usize;
+        while queued < 40_000 {
+            let taken = rig
+                .tx
+                .emit(&name(1), &payload, &EmitOptions::reliable(), rig.t0)
+                .now_or_never();
+            match taken {
+                Some(done) => {
+                    done.expect("the emission is taken");
+                    queued += 1;
+                }
+                None => break,
+            }
+        }
+        assert!(
+            queued <= QUEUE_BYTES / ENTRY_OVERHEAD,
+            "{queued} messages of {size} octets were queued in a FIFO of {QUEUE_BYTES}: at most \
+             {} (each weighs {ENTRY_OVERHEAD} and its payload)",
+            QUEUE_BYTES / ENTRY_OVERHEAD
+        );
+    }
+}
+
 /// A claim after a real release, the first for a while, is welcomed like a new receiver: `HELLO`,
 /// the binds, the replay.
 #[tokio::test]
