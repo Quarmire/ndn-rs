@@ -787,10 +787,11 @@ impl Verify {
 
     /// What the age of the oldest frame accepted since the last verified checkpoint asks.
     pub(crate) fn silence(&self, now: Instant) -> Silence {
-        let Some(since) = self.pending_since else {
-            return Silence::Ok;
-        };
-        let waited = now.saturating_duration_since(since);
+        // With no frame waiting the clock is stopped, but frames forgotten or not kept still
+        // count: only a checkpoint that reaches them clears the tally.
+        let waited = self
+            .pending_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
         let (frames, octets) = self.uncovered();
         if waited > UNVERIFIED_MAX
             || frames > UNCOVERED_FRAMES * UNCOVERED_END
@@ -811,9 +812,6 @@ impl Verify {
     /// `(frames, octets)`: the frames held for a checkpoint and those forgotten for room or not
     /// kept (still unverified: a delivered frame is not made verified by not being remembered).
     pub(crate) fn uncovered(&self) -> (usize, usize) {
-        if self.pending_since.is_none() {
-            return (0, 0);
-        }
         (
             self.pending.len() + self.forgotten_frames,
             self.bytes + self.forgotten_octets,
@@ -941,10 +939,10 @@ impl Verify {
             .filter(|e| matches!(e.state, State::Pending(_)))
             .map(|e| e.at)
             .min();
-        // What was forgotten below this range is dealt with: nothing is left to judge it. A
-        // checkpoint that does not reach it (a genuine one sealed again by a holder) clears
-        // nothing.
-        if self.pending_since.is_none() || range_hi > self.forgotten_top {
+        // What was forgotten or not kept below this range is dealt with: nothing is left to judge
+        // it. A checkpoint that does not reach it (a genuine one sealed again by a holder) clears
+        // nothing, whether or not any frame is still kept.
+        if range_hi > self.forgotten_top {
             self.forgotten_frames = 0;
             self.forgotten_octets = 0;
             self.forgotten_top = 0;
@@ -1492,6 +1490,43 @@ mod tests {
         v.judge(&record(0, 100, &listed), &Bytes::new());
         assert_eq!(v.silence(at(0)), Silence::Ok);
         assert_eq!(v.uncovered(), (0, 0));
+    }
+
+    /// The same when **no** frame was kept (each over what a channel may hold, `TooBig`): there is
+    /// no slot, so the clock stops at the first verified checkpoint, and an old range, sealed again
+    /// by a holder, still clears nothing: the tally of frames nothing will judge stays, and with
+    /// it the hold, until a checkpoint reaches them (security review L-a).
+    #[test]
+    fn frames_not_kept_stay_uncovered_after_an_old_checkpoint_that_leaves_no_slot() {
+        let mib = 1 << 20;
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        for seq0 in 10..12u64 {
+            let f = frame(seq0, 3 * mib);
+            v.note_accepted(at(0));
+            assert_eq!(v.offer(seq0, accepted(&f, 1, 0)).1, Err(NotKept::TooBig));
+        }
+        assert_eq!(v.slots(), 0, "nothing was kept");
+        assert_eq!(v.silence(at(0)), Silence::Hold, "6 MiB with no checkpoint");
+        // An old checkpoint, sealed again: it covers none of them and leaves no slot pending.
+        v.judge(&record(0, 5, &[]), &Bytes::new());
+        assert_eq!(v.uncovered(), (2, 6 * mib), "an old range clears nothing");
+        assert_eq!(
+            v.silence(at(0)),
+            Silence::Hold,
+            "an old range does not lift the hold"
+        );
+        // The tally keeps counting what comes next.
+        let f = frame(12, 3 * mib);
+        v.note_accepted(at(0));
+        let _ = v.offer(12, accepted(&f, 1, 0));
+        v.judge(&record(0, 5, &[]), &Bytes::new());
+        assert_eq!(v.uncovered(), (3, 9 * mib));
+        assert_eq!(v.silence(at(0)), Silence::End, "past twice the bound");
+        // One that reaches them clears the tally.
+        v.judge(&record(0, 100, &[]), &Bytes::new());
+        assert_eq!(v.uncovered(), (0, 0));
+        assert_eq!(v.silence(at(0)), Silence::Ok);
     }
 
     /// A channel verifies a burst of checkpoints and then about two a period, whatever is sent
