@@ -16,7 +16,7 @@ use super::carrier_kit::{Link, LinkConfig};
 use super::checkpoint_flow_tests::{Ck, HONEST, ck, ck_with, latest, path, verified};
 use super::items::Items;
 use super::rx::RxStats;
-use super::verbs::{EmitError, EmitOptions, GetNotice, GetOptions, Got, Select, Window};
+use super::verbs::{EmitError, EmitOptions, GetNotice, GetOptions, Got, LiveEnd, Select, Window};
 use super::wire::ChannelMode;
 use crate::node::Node;
 use crate::node::tests::space;
@@ -1448,4 +1448,52 @@ async fn a_burst_of_unbinds_freeing_idle_ids_is_cut_by_checkpoints_and_ends_noth
         "the receiver read what was queued: {}",
         report()
     );
+}
+
+/// A `Latest` sender that closes with a message waiting for the carrier ends its receivers with
+/// `Closed`, and the message is written before the `END` (security review 3, L-1). The waiting
+/// message held the watermark at its sequence, below the `END`'s, so the checkpoint queued after
+/// the `END` listed nothing of it, the receiver held the `END` as a claim and ended the session
+/// `Unverifiable` after 3 s (and the message was counted lost though it was emitted before the
+/// close). The clock is tokio's, paused, at the default period.
+#[tokio::test(flavor = "current_thread")]
+async fn a_latest_sender_that_closes_with_a_message_waiting_ends_its_receivers_closed() {
+    let mut ck = ck(ChannelMode::Latest, latest(), LinkConfig::default()).await;
+    // The receiver's maintenance pass runs: it tells the reader how the live part ended.
+    tokio::time::pause();
+    let carol = Arc::clone(&ck.carol().inner);
+    let _pump = Pump::start(&ck.link, ck.carol());
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    // The carrier takes no datagram: the message waits in the datagram lane.
+    ck.link.set_full(true);
+    let sent = [(path(0), pattern(300, 9))];
+    bob.emit(&sent[0].0, sent[0].1.clone(), EmitOptions::latest())
+        .await
+        .expect("bob emits");
+    assert!(ck.bob().inner.chan_close(&space(), ChannelMode::Latest));
+    let rx = &carol.chan.stats.rx;
+    let report = || rx_report(rx);
+    // What the reader is told, in order: the message, then how the live part ended.
+    let mut told: Vec<String> = Vec::new();
+    'told: for _ in 0..200 {
+        ck.advance(50).await;
+        while let Some(Some(item)) = ck.items.next().now_or_never() {
+            match item {
+                Ok(got) => told.push(format!("{} octets", got.bytes.len())),
+                Err(GetNotice::LiveEnded(LiveEnd::Ended { reason, .. })) => {
+                    told.push(format!("ended {reason:?}"));
+                    break 'told;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    assert_eq!(
+        (told.len(), told.first().map(String::as_str)),
+        (2, Some("300 octets")),
+        "the message that waited, then the end: {told:?}: {}",
+        report()
+    );
+    assert_eq!(told[1], "ended Closed", "{}", report());
+    assert_eq!(rx.unverifiable.get(), 0, "{}", report());
 }

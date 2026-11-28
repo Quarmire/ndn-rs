@@ -863,6 +863,22 @@ impl TxChannel {
         st.cipher = Arc::new(FrameCipher::new(&key.frame_key, self.aead));
         st.key_epoch = key.key_epoch;
         st.ending = true;
+        // What waits for the datagram lane was emitted before the close, below the `END`'s
+        // sequence, and would hold the watermark under the `END` (the checkpoint after it could
+        // not list the `END`, and a receiver would end the session `Unverifiable` instead of
+        // `Closed`): it goes on the stream, in the order of the sequences, ahead of the `END`. A
+        // frame the datagram lane has in flight is written as it is.
+        let waiting: Vec<u64> = st
+            .latest
+            .iter()
+            .filter(|p| !p.inflight)
+            .map(|p| p.id)
+            .collect();
+        for id in waiting {
+            if let Some(message) = st.latest.take(id) {
+                let _ = st.big.put(message);
+            }
+        }
         st.control(&Control::End);
         // A checkpoint after the `END`: it lists the frames before it and the `END` itself, so a
         // receiver that holds the `END` until a checkpoint lists it can end the session.
@@ -2342,16 +2358,16 @@ impl TxChannel {
         // message that fits no datagram but one frame): a checkpoint only covers what is below
         // the lowest sequence still waiting, so a `big` message that waited behind a long run of
         // the FIFO's fragments would hold every checkpoint of the run at its own sequence and
-        // none would list a frame of the run. Not while the channel ends: the FIFO and the `END`
-        // are written and what only `big` held is lost.
+        // none would list a frame of the run. Also while the channel ends: what `big` holds was
+        // emitted before the close and is below the `END`'s sequence, and is written before it
+        // (the checkpoint after the `END` could not list the `END` otherwise).
         st.big.prune_front();
-        let big_first = !st.ending
-            && st.big.iter().next().is_some_and(|b| {
-                st.fifo
-                    .iter()
-                    .next()
-                    .is_some_and(|first| b.seq < first.seq())
-            });
+        let big_first = st.big.iter().next().is_some_and(|b| {
+            st.fifo
+                .iter()
+                .next()
+                .is_some_and(|first| b.seq < first.seq())
+        });
         let head = if big_first {
             Head::Nothing
         } else {
@@ -2464,8 +2480,10 @@ impl TxChannel {
                 }
             }
             Head::Nothing => {
-                if st.ending {
-                    // The FIFO and the `END` after it are written; what only `big` held is lost.
+                if st.ending && !big_first {
+                    // The FIFO and the `END` after it are written, and what `big` held below
+                    // them before them: nothing of `big` is left but what has no place (lost,
+                    // counted).
                     st.lose_big(&self.stats);
                     st.stream_writing = false;
                     drop(st);
