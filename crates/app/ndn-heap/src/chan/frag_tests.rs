@@ -13,7 +13,7 @@ use bytes::Bytes;
 use tokio::task::JoinHandle;
 
 use super::carrier_kit::{Link, LinkConfig};
-use super::checkpoint_flow_tests::{Ck, HONEST, ck, latest, path};
+use super::checkpoint_flow_tests::{Ck, HONEST, ck, latest, path, verified};
 use super::items::Items;
 use super::verbs::{EmitError, EmitOptions, GetNotice, GetOptions, Got, Select, Window};
 use super::wire::ChannelMode;
@@ -462,6 +462,76 @@ async fn a_forged_fragment_is_exposed_and_the_message_it_went_into_is_retracted(
         }
         other => panic!("a retraction was due: {other:?}"),
     }
+}
+
+/// A message in fragments, read with `Trust::Verified`, is delivered whole and only once a
+/// checkpoint has listed **every** fragment: not when the fragments are in, not when a checkpoint
+/// has listed all but the last. The fragments are of 40 KiB, a size a receiver keeps as the frame
+/// it arrived in (a handle) for the checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fragmented_message_is_delivered_by_a_verified_reader_once_every_fragment_is_listed() {
+    const PART: usize = 40 * 1024;
+    let mut ck = ck(ChannelMode::Reliable, verified(), LinkConfig::default()).await;
+    ck.pause_tick();
+    let s = ck.start();
+    let message = pattern(4 * PART, 6);
+    let frame = |seq, part: usize| {
+        fragment_frame(
+            &ck,
+            SideClass::Stream,
+            seq,
+            0,
+            (part * PART) as u64,
+            message.len() as u64,
+            &message[part * PART..(part + 1) * PART],
+        )
+    };
+    // The checkpoint takes the sequence after the third fragment, so the last has the one after.
+    let parts = [
+        frame(s, 0),
+        frame(s + 1, 1),
+        frame(s + 2, 2),
+        frame(s + 4, 3),
+    ];
+    for (at, part) in parts.iter().enumerate() {
+        let taken = ck.deliver(part, HONEST, ck.at(at as u64)).await;
+        assert!(
+            matches!(taken, Delivery::Deferred),
+            "fragment {at} is held for a checkpoint: {taken:?}"
+        );
+    }
+    assert_eq!(
+        ck.got(),
+        vec![],
+        "every fragment is in and no checkpoint lists one: the Verified reader has nothing"
+    );
+
+    let first = ck.checkpoint(s + 3, s, s + 3, &[&parts[0], &parts[1], &parts[2]]);
+    ck.checkpoint_in(&first, HONEST, 20).await;
+    assert_eq!(
+        ck.got(),
+        vec![],
+        "three of four fragments are listed: the message is not delivered"
+    );
+    assert!(
+        ck.notice().is_none(),
+        "nothing is lost, only not yet judged"
+    );
+
+    let second = ck.checkpoint(s + 5, s + 3, s + 5, &[&parts[3]]);
+    ck.checkpoint_in(&second, HONEST, 40).await;
+    assert_eq!(
+        ck.got(),
+        vec![(path(0), message.to_vec())],
+        "the last fragment is listed: the message is delivered, whole"
+    );
+    let stats = ck.stats();
+    assert_eq!(
+        stats.mismatches.get(),
+        0,
+        "an honest sender is never accused"
+    );
+    assert_eq!(stats.unchecked.get(), 0, "every fragment was judged");
 }
 
 /// The sender's fragments, as they are on the stream: one frame each, offsets in order, the name
