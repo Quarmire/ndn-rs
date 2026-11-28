@@ -25,7 +25,8 @@ use super::limits::{MESSAGE_DEFAULT, MESSAGE_MAX, STREAM_FRAME_MAX};
 use super::message::{Origin, ReadMessage};
 use super::table::name_octets;
 use super::tx::{
-    BURST_GAP, KeySource, QUEUE_BYTES, Refused, SEQ_END, SINCE_REPLAY_EVERY, TxChannel, TxStats,
+    BURST_GAP, KeySource, QUEUE_BYTES, Refused, SEQ_END, SEQ_HEADROOM, SINCE_REPLAY_EVERY,
+    TxChannel, TxStats,
 };
 use super::verbs::{Congestion, EmitError, EmitOptions, Window};
 use super::wire::ChannelMode;
@@ -1581,7 +1582,7 @@ async fn a_sender_with_no_receiver_sends_nothing_and_keeps_what_a_joiner_needs()
 #[tokio::test]
 async fn the_last_sequence_ends_the_channel_cleanly() {
     let mut rig = rig(ChannelMode::Latest, LinkConfig::default());
-    rig.tx.set_next_seq(SEQ_END - 8);
+    rig.tx.set_next_seq(SEQ_END - SEQ_HEADROOM - 8);
     let latest = EmitOptions::latest();
     let mut last = Ok(());
     let mut taken = 0;

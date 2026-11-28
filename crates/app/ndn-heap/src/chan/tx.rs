@@ -146,9 +146,15 @@ pub(crate) const SINCE_REPLAY_EVERY: Duration = Duration::from_secs(1);
 /// replayed message carry a sequence (and so below the frame's own limit of 2^63).
 pub(crate) const SEQ_END: u64 = varint::MAX;
 
-/// The room a channel's own bookkeeping needs in the sequences before it refuses (a bind, an unbind
-/// and the message).
-const SEQ_HEADROOM: u64 = 4;
+/// The room a channel's bookkeeping needs in the sequences before it refuses, after the check
+/// that found room has been passed: a new name frees up to `NAMES_PER_CHANNEL` idle ids (an
+/// `UNBIND` each) and binds one (a `BIND`), the checkpoints [`State::cut_if_due`] queues among
+/// those frames (one for each [`CHECKPOINT_FRAMES`]), the message itself, and the `END` and its
+/// checkpoint that the last sequences are kept for. The checks run before a bind, not after it,
+/// so this is what a bind may take beyond them (`SEQ_END` is 2^62: a channel gets there after
+/// 4.6e18 sequences, but a sequence past it is not a varint).
+pub(crate) const SEQ_HEADROOM: u64 =
+    limits::NAMES_PER_CHANNEL + limits::NAMES_PER_CHANNEL / CHECKPOINT_FRAMES as u64 + 8;
 
 /// What a sender signs its checkpoints with, and how often (docs/specs/channel.md, Checkpoints).
 #[derive(Clone)]
