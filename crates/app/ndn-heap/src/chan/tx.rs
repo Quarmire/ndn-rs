@@ -2627,18 +2627,15 @@ impl TxChannel {
         if hello && room(&st, 1) {
             let next = st.next_seq + 1;
             st.control(&Control::Hello { seq: next });
-            let total = rest.len();
-            for (i, bound) in rest.into_iter().enumerate() {
+            for bound in rest {
                 if room(&st, 2) {
+                    // A bind is a frame of its own: `State::control` cuts them every
+                    // `CHECKPOINT_FRAMES` with the rest of the queue (up to 4,096 binds follow a
+                    // full name table).
                     st.control(&Control::Bind {
                         id: bound.id,
                         name: bound.octets,
                     });
-                    // A bind is a frame of its own: a checkpoint every `CHECKPOINT_FRAMES` of
-                    // them, as in a replay (up to 4,096 binds follow a full name table).
-                    if (i + 1) % CHECKPOINT_FRAMES == 0 && i + 1 < total {
-                        let _ = self.push_checkpoint(&mut st, now, Why::Fragment);
-                    }
                 }
             }
         }

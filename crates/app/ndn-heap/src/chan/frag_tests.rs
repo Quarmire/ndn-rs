@@ -1609,3 +1609,94 @@ async fn a_run_at_300_ms_a_fragment_arrives_whole_at_a_prompt_and_a_verified_rea
         rx_report(ck.stats())
     );
 }
+
+/// The `BIND` frames of a fresh receiver's welcome are cut once every `CHECKPOINT_FRAMES`, by the
+/// FIFO's own count (`State::control`), not twice: an explicit cut in the welcome's loop queued a
+/// second checkpoint right after the first (security review 4, Info). 3,000 names, a fresh device
+/// joining: no two checkpoints are adjacent on the stream and there are no more than one for each
+/// 1,024 frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_binds_of_a_welcome_are_cut_once_not_twice() {
+    use super::checkpoint_flow_tests::is_checkpoint;
+    let ck = ck_with(
+        ChannelMode::Latest,
+        latest(),
+        LinkConfig {
+            stream_window: 64 * MIB,
+            ..LinkConfig::default()
+        },
+        super::config::CHECKPOINT_MAX,
+    )
+    .await;
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    // The datagrams are read and dropped as they come (the link's datagram side takes a few and
+    // asks to be read), so the lane is not what this case waits on.
+    let drain = tokio::spawn({
+        let link = Arc::clone(&ck.link);
+        async move {
+            loop {
+                while link.pop_datagram().is_some() {}
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+    for i in 0..3_000u32 {
+        let at = Name::root().append(format!("n{i}"));
+        bob.emit(&at, Bytes::from_static(b"x"), EmitOptions::latest())
+            .await
+            .expect("bob emits");
+    }
+    let tx = ck
+        .bob()
+        .inner
+        .chan
+        .tx
+        .get(&space(), ChannelMode::Latest)
+        .expect("bob's channel");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !tx.is_idle() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the emissions were not written in 20 s: pending {}, lane {:?}, queued {}",
+            tx.pending(),
+            tx.datagram_lane(),
+            tx.checkpoints_queued()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drain.abort();
+    ck.link.take_stream();
+    ck.link.take_datagrams();
+    // A device that was not a receiver before joins: HELLO, then a BIND for each name past the
+    // session's table.
+    tx.welcome(true, false, None, true, Instant::now())
+        .expect("a fresh device is welcomed");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !tx.is_idle() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the welcome was not written in 20 s: pending {}, lane {:?}, queued {}",
+            tx.pending(),
+            tx.datagram_lane(),
+            tx.checkpoints_queued()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let frames = ck.link.take_stream();
+    let wire: Vec<bool> = frames.iter().map(is_checkpoint).collect();
+    let checkpoints = wire.iter().filter(|c| **c).count();
+    let others = wire.len() - checkpoints;
+    assert!(
+        others > 2_500,
+        "the welcome queued the binds: {others} frames besides checkpoints"
+    );
+    assert!(
+        wire.windows(2).all(|w| !(w[0] && w[1])),
+        "two checkpoints were written one after the other: {checkpoints} of {} frames",
+        wire.len()
+    );
+    assert!(
+        checkpoints <= others / 1_024 + 1,
+        "{checkpoints} checkpoints for {others} frames: one for each 1,024 at most"
+    );
+}
