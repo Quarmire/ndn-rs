@@ -16,6 +16,7 @@ use super::limits::MESSAGE_FRAME_SLACK;
 use super::message::Origin;
 use super::verify::CHANNEL_BYTES;
 use crate::rt::Instant;
+use ndn_transport::POOLED_MIN;
 
 /// The most octets one message carries: the heap's value cap, 64 MiB.
 pub(crate) const VALUE_MAX: usize = crate::wire::PAYLOAD_MAX as usize;
@@ -41,6 +42,15 @@ const _: () = assert!(
     "a checkpoint group of fragments and two more frames must fit a channel's share"
 );
 
+/// The receiver charges a frame it keeps for a checkpoint and holds for a lane **once** only when
+/// the frame is kept as the handle it arrived in, that is from [`POOLED_MIN`] (32 KiB): below that
+/// the frame is copied for the slot and charged for each copy, which a group could not bear. So a
+/// fragment is never smaller than that ([`fragment_size`] refuses to fragment into less).
+const _: () = assert!(
+    FRAGMENT_SIZE >= POOLED_MIN,
+    "a fragment must be a frame the receiver keeps as a handle"
+);
+
 /// The octets of large messages a node queues to send, across its channels: 256 MiB.
 pub(crate) const SEND_NODE_MAX: usize = 256 << 20;
 
@@ -51,14 +61,17 @@ pub(crate) const ASSEMBLY_NODE_MAX: usize = 256 << 20;
 pub(crate) const ASSEMBLY_IDLE_MAX: Duration = Duration::from_secs(30);
 
 /// The octets of a fragment's payload when the stream takes frames of `stream_max` and a message
-/// at most `message_limit`: [`FRAGMENT_SIZE`], less when the stream takes less. 0 when no useful
-/// fragment fits.
+/// at most `message_limit`: [`FRAGMENT_SIZE`], less when the stream takes less. 0 when no fragment
+/// of at least [`POOLED_MIN`] fits: a smaller fragment is a frame the receiver copies for its
+/// slot, charged twice against the channel's share when it is held as well, so a checkpoint's
+/// group of them would overflow it (channel.md §15.7); the writer refuses such a stream
+/// (`TooLarge`: a message that fits no frame of the stream).
 pub(crate) fn fragment_size(stream_max: usize, message_limit: usize) -> usize {
     let room = stream_max
         .saturating_sub(MESSAGE_FRAME_SLACK)
         .min(message_limit);
     let size = FRAGMENT_SIZE.min(room);
-    if size < 4_096 { 0 } else { size }
+    if size < POOLED_MIN { 0 } else { size }
 }
 
 /// How many fragments of `size` octets a message of `total` octets takes.
@@ -665,6 +678,17 @@ mod tests {
             100 * 1024 - MESSAGE_FRAME_SLACK
         );
         assert_eq!(fragment_size(2_000, 1 << 20), 0);
+        // No fragment under 32 KiB (`POOLED_MIN`): the receiver copies a smaller frame for its
+        // slot and would charge a held one twice.
+        assert_eq!(
+            fragment_size(POOLED_MIN + MESSAGE_FRAME_SLACK, 1 << 20),
+            POOLED_MIN
+        );
+        assert_eq!(
+            fragment_size(POOLED_MIN + MESSAGE_FRAME_SLACK - 1, 1 << 20),
+            0
+        );
+        assert_eq!(fragment_size(1 << 20, POOLED_MIN - 1), 0);
         let k = fragments_of(VALUE_MAX, FRAGMENT_SIZE);
         assert_eq!(k, 256);
         assert_eq!(checkpoints_between(k, FRAGMENT_SIZE), 63);

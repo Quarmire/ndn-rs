@@ -1710,3 +1710,73 @@ async fn the_binds_of_a_welcome_are_cut_once_not_twice() {
         "{checkpoints} checkpoints for {others} frames: one for each 1,024 at most"
     );
 }
+
+// ---- the smallest fragment (security review 5, L-1) -------------------------------------------
+
+/// A receiver charges a frame it keeps for a checkpoint and holds for a lane once only from 32 KiB
+/// (below that the frame is copied for the slot): a group of small fragments held by a `Verified`
+/// reader would be charged twice and overflow the share. The writer therefore makes no fragment
+/// under 32 KiB: a stream that takes frames of 20 KiB is refused a message over a frame, and the
+/// refusal says what to do (send less).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_of_small_frames_is_refused_a_large_message_and_the_refusal_says_what_to_do() {
+    let ck = ck(
+        ChannelMode::Reliable,
+        verified(),
+        LinkConfig {
+            stream_frame_max: 20 * 1024,
+            ..LinkConfig::default()
+        },
+    )
+    .await;
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let err = bob
+        .emit(&path(0), pattern(3 * MIB, 2), EmitOptions::reliable())
+        .await
+        .expect_err("a message that fits no frame and no 32 KiB fragment is refused");
+    match &err {
+        EmitError::TooLarge { what, max, .. } => {
+            assert_eq!(*what, "message that fits no frame of the stream");
+            assert_eq!(*max, 20 * 1024);
+        }
+        other => panic!("a TooLarge was due: {other:?}"),
+    }
+    assert!(err.to_string().contains("send less"), "{err}");
+}
+
+/// A stream that takes frames just over 32 KiB carries the message in fragments of 31 KiB or more
+/// that the receiver keeps as handles: a `Verified` reader gets 3 MiB whole, nothing dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_of_33_kib_frames_carries_a_3_mib_message_to_a_verified_reader() {
+    let mut ck = ck(
+        ChannelMode::Reliable,
+        verified(),
+        LinkConfig {
+            stream_frame_max: 33 * 1024,
+            ..LinkConfig::default()
+        },
+    )
+    .await;
+    let _pump = Pump::start(&ck.link, ck.carol());
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let sent = pattern(3 * MIB, 6);
+    let want = sent.clone();
+    let emitter = tokio::spawn(async move {
+        bob.emit(&path(0), sent, EmitOptions::reliable())
+            .await
+            .expect("bob emits");
+    });
+    assert_whole(
+        first(&mut ck.items).await,
+        &path(0),
+        &want,
+        &format!("33 KiB frames: {}", rx_report(ck.stats())),
+    );
+    emitter.await.expect("the emitter ends");
+    assert_eq!(
+        ck.stats().held_dropped.get(),
+        0,
+        "{}",
+        rx_report(ck.stats())
+    );
+}
