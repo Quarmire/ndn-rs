@@ -1148,6 +1148,69 @@ async fn claims_do_not_grow_the_fifo_past_queue_bytes() {
     );
 }
 
+/// A `Window` channel of `messages` messages of `size` octets under one name, kept by a window of
+/// `window_bytes`, its stream taking `stream_window` octets before it stalls, and its FIFO empty:
+/// no receiver was welcomed, so the first welcome is an `ASK_SINCE` of a receiver that is not new.
+async fn window_with_an_empty_fifo(
+    messages: usize,
+    size: usize,
+    window_bytes: usize,
+    stream_window: usize,
+) -> Rig {
+    let rig = rig(
+        ChannelMode::Window,
+        LinkConfig {
+            stream_window,
+            ..LinkConfig::default()
+        },
+    );
+    let window = EmitOptions::window(Window {
+        messages,
+        bytes: window_bytes,
+        age: Duration::from_secs(3_600),
+    });
+    for i in 0..messages {
+        send(&rig, &name(1), &vec![i as u8; size], &window, rig.t0).await;
+        settle(&rig.tx).await;
+        let _ = rig.link.take_stream();
+    }
+    assert_eq!(rig.tx.queued_bytes(), 0, "the FIFO starts empty");
+    rig
+}
+
+/// An `ASK_SINCE` that finds the FIFO empty is replayed what fits under `queue_bytes`, not the
+/// whole window: a window of several MiB of small messages (up to 16 MiB may be configured) must
+/// not be queued at once (channel.md §13.7; L4 of the security review of the pool and
+/// fragmentation work).
+#[tokio::test]
+async fn a_since_ask_of_an_empty_fifo_is_not_replayed_a_window_larger_than_the_queue() {
+    let rig = window_with_an_empty_fifo(2_000, 4_000, 8 * 1024 * 1024, 16 * 1024).await;
+    rig.tx
+        .welcome(false, false, Some(0), true, at(&rig, 2))
+        .unwrap();
+    let queued = rig.tx.queued_bytes();
+    assert!(
+        queued <= QUEUE_BYTES,
+        "an ASK_SINCE for a window of {} octets (a stalled stream, an empty FIFO) queued {queued} \
+         octets in a queue of {QUEUE_BYTES}",
+        2_000 * 4_000
+    );
+    assert_eq!(rig.stats.replay_refused.get(), 1, "the refusal is counted");
+}
+
+/// A replay that is one message over `queue_bytes` is admitted when nothing else waits (the same
+/// rule as the queue's, §19.4 item 4): a window of one large message is replayable.
+#[tokio::test]
+async fn a_since_ask_of_an_empty_fifo_is_replayed_one_message_over_the_queue() {
+    let rig = window_with_an_empty_fifo(1, 3 * 1024 * 1024, 4 * 1024 * 1024, 64 << 20).await;
+    rig.tx
+        .welcome(false, false, Some(0), true, at(&rig, 2))
+        .unwrap();
+    assert_eq!(rig.stats.replay_refused.get(), 0, "one message is admitted");
+    assert_eq!(rig.stats.replayed.get(), 1, "and replayed");
+    let _ = rig.link.take_stream();
+}
+
 /// A claim after a real release, the first for a while, is welcomed like a new receiver: `HELLO`,
 /// the binds, the replay.
 #[tokio::test]

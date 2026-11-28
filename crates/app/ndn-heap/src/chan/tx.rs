@@ -2584,7 +2584,7 @@ impl TxChannel {
                 .map(|h| h.payload.len())
                 .sum::<usize>()
                 .saturating_add(standing);
-            self.replay_allowed(&mut st, wanted, now, "ASK_NEW")?;
+            self.replay_allowed(&mut st, wanted, held.len() <= 1, now, "ASK_NEW")?;
             return Ok(Plan {
                 hello,
                 replay: replay_wanted,
@@ -2606,12 +2606,15 @@ impl TxChannel {
             return true;
         }
         let wanted: usize = held.iter().map(|h| h.payload.len()).sum();
-        self.replay_allowed(st, wanted, now, "ASK_SINCE").is_ok()
+        self.replay_allowed(st, wanted, held.len() == 1, now, "ASK_SINCE")
+            .is_ok()
     }
 
     /// Whether `wanted` octets of replay may be queued for a receiver the sender was not asked
     /// to welcome as a new one: at most once per [`SINCE_REPLAY_EVERY`] per channel, and only
-    /// while the stream's FIFO has room for it under `queue_bytes`. A receiver asks as often as
+    /// while the stream's FIFO has room for it under `queue_bytes` (what already waits and the
+    /// replay fit it), or, when nothing waits, the replay is one message (`single`: the queue's
+    /// own rule, one message over it when no other data waits). A receiver asks as often as
     /// its signature allows, and each replay goes to every receiver on the route and waits in
     /// the FIFO behind a stream that may be stalled; what is refused is counted
     /// (`replay_refused`). An `ASK_SINCE` is then answered without the replay (the session's
@@ -2622,6 +2625,7 @@ impl TxChannel {
         &self,
         st: &mut State,
         wanted: usize,
+        single: bool,
         now: Instant,
         what: &'static str,
     ) -> Result<(), ClaimRefused> {
@@ -2629,8 +2633,12 @@ impl TxChannel {
             .since_replayed
             .map(|at| now.saturating_duration_since(at))
             .filter(|elapsed| *elapsed < SINCE_REPLAY_EVERY);
-        let fits = st.fifo.data_bytes() == 0
-            || st.fifo.data_bytes().saturating_add(wanted) <= self.queue_bytes;
+        // The queue's rule (§19.4 item 4): what waits plus the replay fits `queue_bytes`, or
+        // nothing waits and the replay is one message (a window of one large message must be
+        // replayable). An empty FIFO alone admits nothing: a window of up to 16 MiB of small
+        // messages is not queued whole for one `ASK_SINCE`.
+        let queued = st.fifo.data_bytes();
+        let fits = queued.saturating_add(wanted) <= self.queue_bytes || (queued == 0 && single);
         if since.is_some() || !fits {
             self.stats.replay_refused.bump();
             tracing::debug!(
