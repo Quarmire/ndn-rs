@@ -2250,6 +2250,11 @@ impl TxChannel {
                     if empty {
                         self.stats.empty_checkpoints.bump();
                     }
+                } else if std::mem::take(&mut st.ckpt.gated) {
+                    // The checkpoint could not be sealed (never expected): the lane goes on rather
+                    // than wait for a checkpoint nobody queued. The counters stand, so the next
+                    // frame it writes asks for another.
+                    resume = true;
                 }
             }
             Done::Fifo => {
