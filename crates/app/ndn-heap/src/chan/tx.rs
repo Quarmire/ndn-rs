@@ -149,10 +149,12 @@ pub(crate) const SEQ_END: u64 = varint::MAX;
 /// The room a channel's bookkeeping needs in the sequences before it refuses, after the check
 /// that found room has been passed: a new name frees up to `NAMES_PER_CHANNEL` idle ids (an
 /// `UNBIND` each) and binds one (a `BIND`), the checkpoints [`State::cut_if_due`] queues among
-/// those frames (one for each [`CHECKPOINT_FRAMES`]), the message itself, and the `END` and its
-/// checkpoint that the last sequences are kept for. The checks run before a bind, not after it,
-/// so this is what a bind may take beyond them (`SEQ_END` is 2^62: a channel gets there after
-/// 4.6e18 sequences, but a sequence past it is not a varint).
+/// those frames (one for each [`CHECKPOINT_FRAMES`]), the message itself, and the `END` the last
+/// sequences are kept for. The `END`'s own checkpoint is **not** kept for: `push_checkpoint`
+/// refuses `Why::End` under the same test as every other, so an `END` sent at the limit has no
+/// checkpoint after it and a receiver ends `Unverifiable` and not `Closed` (unreachable: `SEQ_END`
+/// is 2^62, a channel gets there after 4.6e18 sequences, and a sequence past it is not a varint).
+/// The checks run before a bind, not after it, so this is what a bind may take beyond them.
 pub(crate) const SEQ_HEADROOM: u64 =
     limits::NAMES_PER_CHANNEL + limits::NAMES_PER_CHANNEL / CHECKPOINT_FRAMES as u64 + 8;
 
