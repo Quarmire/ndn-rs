@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_foundation_types::Name;
-use ndn_transport::{FramePool, SideClass, SideKind};
+use ndn_transport::{FramePool, PoolStats, SideClass, SideKind};
 
 use super::aead::{Aead, FrameCipher};
 use super::alloc_probe::count_allocations;
@@ -53,6 +53,7 @@ struct Rig {
     live: Arc<Live>,
     keys: Arc<Keys>,
     stats: Arc<TxStats>,
+    pool: FramePool,
     dec: Decoder,
     t0: Instant,
 }
@@ -127,6 +128,11 @@ impl Decoder {
 }
 
 fn rig(mode: ChannelMode, cfg: LinkConfig) -> Rig {
+    rig_in(mode, cfg, FramePool::new(1 << 20))
+}
+
+/// A rig whose sender builds its frames in `pool` (which the rig keeps, to read its counters).
+fn rig_in(mode: ChannelMode, cfg: LinkConfig, pool: FramePool) -> Rig {
     let live = Arc::new(Live::default());
     live.receivers.store(1, Ordering::SeqCst);
     let key = ChannelKey::random().frame_key(CHANNEL, 0);
@@ -151,7 +157,7 @@ fn rig(mode: ChannelMode, cfg: LinkConfig) -> Rig {
         Tasks::new(),
         slot,
         Arc::clone(&stats),
-        FramePool::new(1 << 20),
+        pool.clone(),
         Arc::new(AtomicU64::new(0)),
         super::frag::LargeBudget::default().into(),
     );
@@ -161,6 +167,7 @@ fn rig(mode: ChannelMode, cfg: LinkConfig) -> Rig {
         live,
         keys,
         stats,
+        pool,
         dec: Decoder {
             cipher: FrameCipher::new(&key, Aead::preferred()),
             names: HashMap::new(),
@@ -1921,6 +1928,89 @@ async fn a_stream_frame_is_never_built_over_what_the_carrier_takes() {
         rig.stats.lost_closed.get(),
         0,
         "nothing was lost to a refusal"
+    );
+}
+
+/// Frames built from a flood of 8 KiB messages (the `big` lane): the pool's counters after 40
+/// passes in which every frame is read and dropped, and the messages read.
+async fn flood_the_big_lane(pool_budget: usize) -> (PoolStats, usize) {
+    const NAMES: usize = 256;
+    let mut rig = rig_in(
+        ChannelMode::Latest,
+        LinkConfig {
+            datagram_max: 1_414,
+            stream_window: 300_000,
+            stream_frame_max: 128 * 1024,
+            ..LinkConfig::default()
+        },
+        FramePool::new(pool_budget),
+    );
+    let latest = EmitOptions::latest();
+    prebind(&mut rig, 0..NAMES).await;
+    let big = Bytes::from(vec![0xA5u8; 8_192]);
+    let mut delivered = 0usize;
+    for _ in 0..200 {
+        for i in 0..NAMES {
+            rig.tx
+                .emit(&name(i), &big, &latest, at(&rig, 10))
+                .await
+                .expect("the emission is taken");
+        }
+        tokio::task::yield_now().await;
+        for frame in rig.link.take_stream() {
+            if let Seen::Data { messages, .. } = rig.dec.read(frame) {
+                delivered += messages.len();
+            }
+        }
+    }
+    // The receiver goes on reading until the sender has nothing left.
+    for _ in 0..500 {
+        for frame in rig.link.take_stream() {
+            if let Seen::Data { messages, .. } = rig.dec.read(frame) {
+                delivered += messages.len();
+            }
+        }
+        if rig.tx.is_idle() {
+            break;
+        }
+        rig.tx.call_back();
+        tokio::task::yield_now().await;
+    }
+    assert!(rig.tx.is_idle(), "{} waiting", rig.tx.pending());
+    (rig.pool.stats(), delivered)
+}
+
+/// A stream frame is built in a buffer of the node's pool and the buffer comes back when the
+/// frame is dropped: in steady state the sender takes few new large buffers, however many frames
+/// it builds. With a pool that keeps nothing, every frame is a new buffer (the control: the
+/// count below would not hold without the pool).
+#[tokio::test]
+async fn the_big_lane_builds_its_frames_in_buffers_the_pool_gives_back() {
+    let (pooled, delivered) = flood_the_big_lane(8 << 20).await;
+    assert!(
+        delivered >= 1_000,
+        "the stream wrote {delivered} messages: {pooled:?}"
+    );
+    assert!(
+        pooled.taken >= 200,
+        "frames were built in the pool: {pooled:?}"
+    );
+    // The ring of sent frames pins what it holds (4 MiB of frames) before it hands buffers back;
+    // past that, nearly every frame is built in a buffer a frame before it gave back.
+    let fresh = pooled.taken - pooled.reused;
+    assert!(
+        fresh * 4 <= pooled.taken,
+        "{fresh} of {} buffers were new: {pooled:?}",
+        pooled.taken
+    );
+    let (control, _) = flood_the_big_lane(0).await;
+    assert_eq!(
+        control.reused, 0,
+        "a pool that keeps nothing reuses nothing"
+    );
+    assert!(
+        control.taken - control.reused > 100,
+        "without the pool every frame is a new buffer: {control:?}"
     );
 }
 
