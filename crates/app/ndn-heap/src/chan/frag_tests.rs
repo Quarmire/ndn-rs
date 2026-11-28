@@ -1046,6 +1046,16 @@ async fn a_latest_message_behind_a_fragmented_one_in_the_queues_does_not_pin_the
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(carol.chan.stats.rx.held_dropped.get(), 0, "{}", report());
+        // All three arrived: the 100 KiB message, the 200-octet one and every fragment of the run
+        // were accepted and the run was assembled (what the receiver's `Items` of 1 MiB keeps of
+        // them is its reader's pace).
+        let fragments = ck.bob().inner.chan.tx.stats.fragments.get();
+        assert_eq!(
+            carol.chan.stats.rx.messages.get(),
+            2 + fragments,
+            "a, c and every fragment of b: {}",
+            report()
+        );
         let checkpoints = checkpoints_signed(&ck) - before;
         assert!(
             checkpoints <= (large / MIB) as u64 + 4,

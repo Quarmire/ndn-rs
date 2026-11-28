@@ -553,6 +553,7 @@ async fn reliable_with_drop_leaves_a_gap_and_says_congested_when_nothing_can_be_
 
 #[tokio::test]
 async fn an_oversize_latest_message_goes_on_the_stream_and_still_replaces_an_unsent_older_one() {
+    use futures::FutureExt;
     let mut rig = rig(ChannelMode::Latest, LinkConfig::default());
     let latest = EmitOptions::latest();
     let big = vec![9u8; 3_000];
@@ -580,21 +581,37 @@ async fn an_oversize_latest_message_goes_on_the_stream_and_still_replaces_an_uns
     ));
 
     // The other way: an oversize one that is not sent yet is replaced by a small one of its name;
-    // the oversize one is never sent. (The small one follows the oversize one on the stream, not
-    // ahead of it as a datagram: a message that waits on the stream is not overtaken, so a
-    // checkpoint can cover what follows it, channel.md §15.3.)
-    send(&rig, &a, &big, &latest, at(&rig, 1)).await;
-    send(&rig, &a, b"newer", &latest, at(&rig, 1)).await;
+    // the oversize one is never sent. The small one follows it on the stream, not ahead of it as a
+    // datagram: a message that waits on the stream is not overtaken, so a checkpoint can cover what
+    // follows it (channel.md §15.3). The emissions are polled once each so the writer has not run.
+    for payload in [&big[..], b"newer"] {
+        rig.tx
+            .emit(&a, &Bytes::copy_from_slice(payload), &latest, at(&rig, 1))
+            .now_or_never()
+            .expect("a Latest emission never waits")
+            .expect("the emission is taken");
+    }
     settle(&rig.tx).await;
     let dgrams = datagrams(&mut rig);
+    assert!(
+        messages(&dgrams).is_empty(),
+        "the carrier was given no datagram: the small message waits behind the oversize one's place"
+    );
     let streamed = stream(&mut rig);
-    let payloads: Vec<&[u8]> = messages(&dgrams)
-        .into_iter()
-        .chain(messages(&streamed))
-        .map(|m| &m.payload[..])
-        .collect();
-    assert_eq!(payloads, [&b"newer"[..]], "the oversize one was replaced");
+    let payloads: Vec<&[u8]> = messages(&streamed).iter().map(|m| &m.payload[..]).collect();
+    assert_eq!(
+        payloads,
+        [&b"newer"[..]],
+        "on the stream, and the oversize one was replaced"
+    );
     assert!(rig.stats.replaced.get() >= 2);
+    // With nothing waiting on the stream a small message is a datagram again.
+    send(&rig, &a, b"later", &latest, at(&rig, 2)).await;
+    settle(&rig.tx).await;
+    let dgrams = datagrams(&mut rig);
+    let payloads: Vec<&[u8]> = messages(&dgrams).iter().map(|m| &m.payload[..]).collect();
+    assert_eq!(payloads, [&b"later"[..]], "a datagram");
+    assert!(messages(&stream(&mut rig)).is_empty());
 }
 
 #[tokio::test]
