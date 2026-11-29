@@ -69,6 +69,8 @@ impl NodeHandle {
             audience_epoch: terms.audience,
             frame_max: terms.frame_max,
             seq: terms.seq,
+            slot: session.slot(),
+            slots: vec![session.slot()],
             certs: self.inner.signer_chain(),
         };
         session_data(
