@@ -426,8 +426,10 @@ pub(crate) struct Verify {
     /// the highest run, which [`Verify::forget_farthest`] forgets, is the highest of these, or the
     /// lowest slot when there is none: found without walking the slots.
     starts: BTreeSet<u64>,
-    /// The slots that hold a frame no checkpoint has judged. A checkpoint visits these, not the
-    /// settled slots that stay (up to 4,096) so that a repeat of a settled frame is known.
+    /// The slots that hold a frame no checkpoint has judged. A checkpoint judges these, not the
+    /// settled slots that stay (up to 4,096) so that a repeat of a settled frame is known: it
+    /// walks the slots from the first of these inside its range to the last, so it meets the
+    /// settled slots between them but never those outside that span.
     pending: BTreeSet<u64>,
     /// Octets of `Pending` frames held.
     bytes: usize,
@@ -449,7 +451,9 @@ pub(crate) struct Verify {
     /// The highest `hi` of a verified checkpoint, if any verified.
     #[cfg(test)]
     verified_hi: Option<u64>,
-    /// Slots a checkpoint looked at, all checkpoints (a test asks).
+    /// Slots all checkpoints visited (a test asks): each waiting slot below the range, and each
+    /// slot of the walk over the span of the waiting slots inside it, a settled one among them
+    /// included.
     #[cfg(test)]
     visited: usize,
 }
@@ -911,7 +915,7 @@ impl Verify {
         let below = std::mem::replace(&mut self.pending, above);
         #[cfg(test)]
         {
-            self.visited += below.len() + inside.len();
+            self.visited += below.len();
         }
         // Below the range: no later checkpoint covers it.
         for seq0 in below {
@@ -932,15 +936,28 @@ impl Verify {
             }
             judged.uncoverable += self.forget(pending);
         }
-        // Inside it, in order of sequence: one walk over the slots of the range, which meets the
-        // waiting ones in the same order as `inside` lists them. A slot left with no entry is
-        // removed after the walk (it holds the map).
+        // Inside it, in order of sequence: one walk over the slots from the first waiting one to
+        // the last (none when nothing inside waits), which meets the waiting ones in the same
+        // order as `inside` lists them; settled slots outside that span are never visited, those
+        // between are passed over. A slot left with no entry is removed after the walk (it holds
+        // the map).
         let mut released = 0usize;
         let mut emptied: Vec<u64> = Vec::new();
+        #[cfg(test)]
+        let mut walked = 0usize;
         {
             let Verify { slots, extra, .. } = self;
             let mut waiting = inside.iter().peekable();
-            for (&seq0, slot) in slots.range_mut(record.lo..record.hi) {
+            let span = inside.first().zip(inside.last());
+            let walk = span
+                .map(|(&first, &last)| slots.range_mut(first..=last))
+                .into_iter()
+                .flatten();
+            for (&seq0, slot) in walk {
+                #[cfg(test)]
+                {
+                    walked += 1;
+                }
                 while waiting.next_if(|&&s| s < seq0).is_some() {}
                 if waiting.next_if_eq(&&seq0).is_none() {
                     continue;
@@ -991,6 +1008,10 @@ impl Verify {
                     *extra += slot.entries.len() - 1;
                 }
             }
+        }
+        #[cfg(test)]
+        {
+            self.visited += walked;
         }
         for seq0 in emptied {
             self.remove_slot(seq0);
@@ -2066,40 +2087,53 @@ mod tests {
     }
 
     /// A checkpoint looks at the slots that hold frames it can judge, not at every settled slot
-    /// the channel keeps so that a repeat is known: with 4,000 settled slots, one checkpoint over
-    /// 20 new frames visits 20 (it visited all 4,020 before: 0.4 ms of a 20 ms period).
+    /// the channel keeps so that a repeat is known. In a full table of 4,095 settled slots and
+    /// one waiting slot, a checkpoint whose range covers all of them visits the waiting slot
+    /// (the counter counts every slot the walk meets, settled ones it passes over included): at
+    /// most the waiting slots of the range plus the settled slots strictly between the first and
+    /// the last waiting one, here 1 + 0, not 4,096.
     #[test]
     fn a_checkpoint_visits_only_the_slots_it_can_judge() {
         let budget = Arc::new(Budget::default());
         let mut v = verify(&budget);
         let proof = Bytes::from_static(b"cp");
         let mut frames = Vec::new();
-        for seq0 in 0..4_020u64 {
+        for seq0 in 0..SLOTS_MAX as u64 {
             let f = frame(seq0, 64);
             assert!(v.offer(seq0, accepted(&f, 1, 0)).1.is_ok());
             frames.push(f);
         }
-        // Settle the first 4,000 in checkpoints of 20.
-        for from in (0..4_000u64).step_by(20) {
-            let listed: Vec<(u64, &Bytes)> = (from..from + 20)
-                .map(|s| (s, &frames[s as usize]))
-                .collect();
-            let judged = v.judge(&record(from, from + 20, &listed), &proof);
-            assert_eq!(judged.settled.len(), 20);
+        // Settle all but the last, in checkpoints of 64.
+        let last = SLOTS_MAX as u64 - 1;
+        let mut from = 0u64;
+        while from < last {
+            let to = (from + 64).min(last);
+            let listed: Vec<(u64, &Bytes)> = (from..to).map(|s| (s, &frames[s as usize])).collect();
+            let judged = v.judge(&record(from, to, &listed), &proof);
+            assert_eq!(judged.settled.len(), (to - from) as usize);
+            from = to;
         }
         assert_eq!(
-            v.slots(),
-            4_020,
+            (v.slots(), v.pending.len()),
+            (SLOTS_MAX, 1),
             "the settled slots stay: a repeat is known"
         );
         assert_eq!(v.seen(7, &frames[7]), Dup::Same);
         v.visited = 0;
-        let listed: Vec<(u64, &Bytes)> = (4_000..4_020).map(|s| (s, &frames[s as usize])).collect();
-        let judged = v.judge(&record(4_000, 4_020, &listed), &proof);
-        assert_eq!(judged.settled.len(), 20);
+        let listed = [(last, &frames[last as usize])];
+        let judged = v.judge(&record(0, SLOTS_MAX as u64, &listed), &proof);
+        assert_eq!(judged.settled, [last]);
         assert!(judged.mismatches.is_empty());
-        assert_eq!(v.visited, 20, "only the slots with a pending frame");
-        assert_eq!(v.seen(4_005, &frames[4_005]), Dup::Same);
+        let (waiting, settled_between) = (1, 0);
+        assert!(
+            v.visited <= waiting + settled_between,
+            "{} slots visited: at most the {waiting} waiting slot plus the {settled_between} \
+             settled slots between the first and the last waiting one, not the {} settled slots \
+             of the range",
+            v.visited,
+            SLOTS_MAX - 1
+        );
+        assert_eq!(v.seen(last, &frames[last as usize]), Dup::Same);
     }
 
     /// A range may hold settled slots among the waiting ones (a lower range that ended past a
@@ -2151,9 +2185,14 @@ mod tests {
             "the two waiting frames it does not list"
         );
         assert_eq!(judged.uncoverable, 0);
-        assert_eq!(
-            v.visited, 27,
-            "the 27 waiting slots, not the 5 settled ones"
+        // The walk meets the 27 waiting slots of the range and no settled slot strictly between
+        // the first (10) and the last (45) of them; the settled 5 to 9 lie below the first.
+        let (waiting, settled_between) = (27, 0);
+        assert!(
+            v.visited <= waiting + settled_between,
+            "{} slots visited: at most the {waiting} waiting slots of the range plus the \
+             {settled_between} settled slots between the first and the last of them",
+            v.visited
         );
         assert_eq!((v.slots(), v.pending.len(), v.bytes()), (30, 0, 0));
         assert_eq!(v.seen(35, &frames[35]), Dup::Unknown, "it left the map");
