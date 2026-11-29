@@ -65,6 +65,7 @@ pub use crate::chan::verbs::{
     Heads, Kept, Kind, Live, LiveEnd, Mode, Modes, STAND_MAX, STANDING_BYTES_MAX,
     STANDING_NAMES_MAX, Select, Trust, Window,
 };
+pub use crate::chan::verify::UNVERIFIED_MAX;
 pub use crate::chan::wire::{ChannelMode, RefusalCode};
 pub use crate::error::{Cut, HeapError, NextStep, Refusal, Timestamp};
 pub use crate::fold::Readers;

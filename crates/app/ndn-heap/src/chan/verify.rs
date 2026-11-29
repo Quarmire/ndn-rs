@@ -77,8 +77,11 @@ pub(crate) const EXTRA_MAX: usize = 64;
 /// at a seen sequence costs this many attempts and then comparisons.
 pub(crate) const ATTEMPTS_PER_SEQ: u8 = 3;
 
-/// How long a frame may wait for a verified checkpoint before the session ends: 3 s.
-pub(crate) const UNVERIFIED_MAX: Duration = Duration::from_secs(3);
+/// How long a frame may wait for a verified checkpoint before the session ends: 3 s (the silence
+/// rule, channel.md §15.7). Public so that a carrier that can hold a sender's stream (a ring's
+/// writer waits for a reader and writes no checkpoint meanwhile, §14.9) can assert at compile
+/// time that its wait is shorter.
+pub const UNVERIFIED_MAX: Duration = Duration::from_secs(3);
 
 /// The frames a receiver accepts with no verified checkpoint behind them before it holds what
 /// follows, whatever the time: what an honest sender leaves uncovered at most, the ring's own
