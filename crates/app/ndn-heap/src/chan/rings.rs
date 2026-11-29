@@ -51,6 +51,10 @@ use crate::wire::ring_name;
 /// renewal) tries the ring once more. Liveness only: it decides nothing of who may attach.
 pub(crate) const ELSEWHERE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long the node keeps reading the second lane of a ring after the first one ended, before it
+/// gives the ring up without it.
+pub(crate) const LANE_END_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// A ring the host offered for a channel, as the sender keeps it: its secret (zeroed when the
 /// channel is dropped) and the carrier that writes to it.
 pub(crate) struct Offered {
@@ -414,6 +418,7 @@ impl NodeInner {
     /// Start the two tasks that read `attached`'s lanes for channel `id`; the guard stops them.
     fn start_ring_readers(&self, id: u64, attached: RingAttached) -> DropGuard {
         let stop = CancellationToken::new();
+        let ends = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let reader: Arc<dyn RingReader> = Arc::from(attached.reader);
         for stream in [false, true] {
             self.tasks.spawn(read_lane(
@@ -423,6 +428,7 @@ impl NodeInner {
                 id,
                 attached.ingress,
                 stop.clone(),
+                Arc::clone(&ends),
             ));
         }
         stop.drop_guard()
@@ -472,6 +478,7 @@ async fn read_lane(
     id: u64,
     ingress: u64,
     stop: CancellationToken,
+    ends: Arc<std::sync::atomic::AtomicU8>,
 ) {
     loop {
         let item = {
@@ -519,7 +526,21 @@ async fn read_lane(
                 inner.chan.rx.ring_gap(&inner, id, stream, missed);
             }
             RingItem::End { clean } => {
-                inner.chan_ring_ended(id, clean);
+                // The lanes end together, but one may be behind the other: frames the other still
+                // holds (the tail of a `Reliable` run, the `END`, the checkpoint that lists it)
+                // are read to its own end before the ring is given up. If it does not end within
+                // [`LANE_END_WAIT`] the node goes on without it.
+                if ends.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= 1 {
+                    inner.chan_ring_ended(id, clean);
+                } else {
+                    let node = Arc::downgrade(&inner);
+                    inner.tasks.spawn(async move {
+                        crate::rt::sleep(LANE_END_WAIT).await;
+                        if let Some(inner) = node.upgrade() {
+                            inner.chan_ring_ended(id, clean);
+                        }
+                    });
+                }
                 return;
             }
         }
