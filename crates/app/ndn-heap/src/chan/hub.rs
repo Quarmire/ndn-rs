@@ -33,6 +33,7 @@ use super::evidence::EvidenceLog;
 use super::gates::Gates;
 use super::limits::FRAME_POOL_BYTES;
 use super::pair::{ASK_IDLE, AskPairs, ServerPairs};
+use super::rings::Rings;
 use super::route::Routes;
 use super::rx::{Receivers, RxStats};
 use super::sessions::{EndReason, RecvSessions};
@@ -304,6 +305,8 @@ pub(crate) struct Chan {
     pub(crate) pool: FramePool,
     /// The node's routes in the forwarder it runs on ([`super::route`]).
     pub(crate) route: Arc<Routes>,
+    /// The host that runs this node's rings, and the rings it attached to ([`super::rings`]).
+    pub(crate) rings: Rings,
     /// What bars a face from channel frames when a frame it carried was forged.
     pub(crate) bar: BarSlot,
     /// The last [`super::evidence::EVIDENCE_KEPT`] frames shown not to be a sender's.
@@ -345,6 +348,7 @@ impl Chan {
             stats: Stats::default(),
             pool: FramePool::new(FRAME_POOL_BYTES),
             route: Arc::new(Routes::default()),
+            rings: Rings::default(),
             bar: BarSlot::default(),
             evidence: EvidenceLog::default(),
             pairs: ServerPairs::default(),
@@ -797,6 +801,8 @@ impl NodeInner {
         // The routes of the forwarder the node runs on, if it attached one: `Keep`s due, a
         // session nobody takes any more, `Unsub`s, `NoPath`.
         self.chan_route_tick(now);
+        // The rings this node attached to: those of sessions that are gone are left.
+        self.chan_ring_tick();
         // The channels whose session ended or was replaced tell their `Items`; held messages
         // past 50 ms are dropped.
         self.chan.rx.sweep(self, now);

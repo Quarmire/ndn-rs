@@ -61,7 +61,12 @@ impl NodeHandle {
             key_id: key.id(),
             wrap: Bytes::new(),
             aead: terms.aead,
-            carriers: terms.carriers,
+            // The forged answer wraps the key alone, so it offers no ring (kind 5).
+            carriers: terms
+                .carriers
+                .into_iter()
+                .filter(|c| c.kind != super::wire::carrier::RING)
+                .collect(),
             table: terms.table,
             ckpt_ms: terms.ckpt_ms,
             window: terms.window,
@@ -79,6 +84,7 @@ impl NodeHandle {
             record,
             &key,
             &ask.recipient,
+            None,
         )
         .ok()
     }

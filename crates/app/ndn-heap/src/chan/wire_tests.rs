@@ -726,3 +726,70 @@ fn the_refusal_no_such_slot_is_code_7_and_8_is_unknown() {
         Err(WireError::Malformed(_))
     ));
 }
+
+/// The octets of `S_CARRIER` for kind 5: type 0x0685, length 12, the kind, then the 11 octets of
+/// its parameters (`ver 1 | owner 1 | flags 0 | tag 0`).
+const GOLDEN_RING_ORIGIN: &str = "fd06850c05010100 0000000000000000";
+/// The same for a relay ring of a delegated author with the tag `a1a2…a8`.
+const GOLDEN_RING_RELAY: &str = "fd06850c05010201 a1a2a3a4a5a6a7a8";
+
+#[test]
+fn the_ring_carrier_is_kind_5_with_eleven_octets_of_parameters() {
+    let ring = |params: &[u8]| {
+        let mut value = vec![carrier::RING];
+        value.extend_from_slice(params);
+        with_extra(&session().encode().unwrap(), &[(S_CARRIER, &value)])
+    };
+    // The golden octets: version, owner, flags, tag.
+    let origin = ring(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(
+        hex(&origin).contains(&GOLDEN_RING_ORIGIN.replace(' ', "")),
+        "origin ring: {}",
+        hex(&origin)
+    );
+    let offer = |wire: Bytes| {
+        SessionRecord::decode(wire)
+            .unwrap()
+            .carriers
+            .into_iter()
+            .find(|c| c.kind == carrier::RING)
+            .expect("kind 5 is offered")
+    };
+    assert_eq!(offer(origin).params.len(), 11);
+    let relay = ring(&[1, 2, 1, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8]);
+    assert!(hex(&relay).contains(&GOLDEN_RING_RELAY.replace(' ', "")));
+    assert_eq!(offer(relay).params.len(), 11);
+    // Another length, another version, an owner that is neither, a reserved bit: malformed.
+    let bad: [(&str, Vec<u8>); 8] = [
+        ("no parameters", vec![]),
+        ("ten octets", vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("twelve octets", vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("version 2", vec![2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("version 0", vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("owner 0", vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("owner 3", vec![1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("a reserved flag bit", vec![1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ];
+    for (what, params) in bad {
+        assert!(
+            matches!(
+                SessionRecord::decode(ring(&params)),
+                Err(WireError::Malformed(_))
+            ),
+            "{what} is malformed"
+        );
+    }
+    // The top flag bits too, and one ring is offered once.
+    assert!(SessionRecord::decode(ring(&[1, 1, 0x80, 0, 0, 0, 0, 0, 0, 0, 0])).is_err());
+    let twice = with_extra(
+        &ring(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        &[(S_CARRIER, &[5, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+    );
+    assert!(SessionRecord::decode(twice).is_err());
+    // A kind that is not 5 keeps whatever parameters it has: they are not this layer's to judge.
+    let other = with_extra(
+        &session().encode().unwrap(),
+        &[(S_CARRIER, &[carrier::L2, 9, 9])],
+    );
+    assert!(SessionRecord::decode(other).is_ok());
+}

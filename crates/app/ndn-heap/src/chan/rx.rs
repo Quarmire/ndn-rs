@@ -442,6 +442,9 @@ struct Pipe {
     verified: bool,
     /// The message being gathered from fragments, if one is (channel.md §19.5).
     run: Run,
+    /// A ring told a gap of the stream lane that the next frame's jump in sequences would tell
+    /// again: that frame does not tell it.
+    gap_told: bool,
 }
 
 impl Pipe {
@@ -456,6 +459,7 @@ impl Pipe {
             reask_at: None,
             verified,
             run: Run::Idle,
+            gap_told: false,
         }
     }
 
@@ -671,6 +675,30 @@ impl ChannelRx {
         });
         *self.sinks.write() = (generation, Arc::clone(&lanes));
         lanes
+    }
+
+    /// A ring's reader says `missed` frames of one of its lanes were lost to it (it was lapped or
+    /// demoted): every sink of the channel is told, in its place in the stream. A gap in the
+    /// stream lane of `Reliable` and `Window` is told here and not again by the sequence rule
+    /// when the next frame shows the jump; a `Window` receiver asks again for what it lost.
+    pub(crate) fn ring_gap(&self, node: &NodeInner, stream: bool, missed: u64) {
+        let lanes = self.lanes(&node.chan.rx);
+        let mut st = self.state.lock();
+        if st.ended {
+            return;
+        }
+        let sequenced = stream && self.mode != ChannelMode::Latest;
+        st.prompt.gap_told |= sequenced;
+        for sink in lanes.prompt.iter() {
+            sink.gap(missed);
+        }
+        if let Some(verified) = st.verified.as_mut() {
+            verified.gap_told |= sequenced;
+            for sink in lanes.verified.iter() {
+                sink.gap(missed);
+            }
+        }
+        node.chan.stats.rx.gaps.bump();
     }
 
     /// The sequence the sender said its next message takes, if a `HELLO` came.
@@ -2055,8 +2083,12 @@ impl ChannelRx {
         pipe.expected = Some(start.max(next));
         if first > start {
             node.chan.stats.rx.gaps.bump();
-            for sink in sinks {
-                sink.gap(first - start);
+            // A gap the ring told already ([`ChannelRx::ring_gap`]) is not told twice: the sinks
+            // have it in its place in the stream, and this frame only moves the expectation.
+            if !std::mem::take(&mut pipe.gap_told) {
+                for sink in sinks {
+                    sink.gap(first - start);
+                }
             }
             if self.mode == ChannelMode::Window {
                 pipe.pending_since = Some(pipe.pending_since.map_or(start, |p| p.min(start)));
@@ -2514,8 +2546,14 @@ impl Receivers {
     }
 
     /// Tell every `Items` that takes `(space, mode)` that channel `id` has no path to its sender
-    /// ([`LiveEnd::NoPath`]), after what it has queued.
-    pub(crate) fn tell_no_path(&self, space: &Name, mode: ChannelMode, id: u64, why: String) {
+    /// ([`LiveEnd::NoPath`]), after what it has queued. Returns whether any `Items` took it.
+    pub(crate) fn tell_no_path(
+        &self,
+        space: &Name,
+        mode: ChannelMode,
+        id: u64,
+        why: String,
+    ) -> bool {
         let sinks: Vec<Arc<Sink>> = self
             .sinks
             .lock()
@@ -2523,9 +2561,20 @@ impl Receivers {
             .filter(|s| s.takes(space, mode))
             .cloned()
             .collect();
-        for sink in sinks {
+        for sink in &sinks {
             sink.end(id, LiveEnd::NoPath { why: why.clone() });
         }
+        !sinks.is_empty()
+    }
+
+    /// A ring's reader told a gap of `missed` frames on its stream (`stream`) or datagram lane for
+    /// channel `id`: the sinks of the channel are told ([`ChannelRx::ring_gap`]).
+    pub(crate) fn ring_gap(&self, node: &NodeInner, id: u64, stream: bool, missed: u64) {
+        let Some(session) = node.chan.sessions.get(id) else {
+            return;
+        };
+        self.channel_for(&session, node)
+            .ring_gap(node, stream, missed);
     }
 
     /// The channel `session` is received through, made at its first frame.

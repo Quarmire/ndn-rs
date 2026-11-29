@@ -45,7 +45,7 @@ use ndn_security::PairKeys;
 use ndn_security::ReplayCheck;
 use ndn_security::Signer;
 use ndn_security::cert_name::key_name_of;
-use ndn_security::confidentiality::{ContentKey, wrap_ck_to, wrap_ck_to_pair};
+use ndn_security::confidentiality::{ContentKey, wrap_ck_to_pair, wrap_secret_to};
 use ndn_transport::FaceId;
 use sha2::{Digest, Sha256};
 
@@ -54,6 +54,7 @@ use super::aead::Aead;
 use super::channels::{Admitted, Asker, Cap, receivers_cap};
 use super::key::ChannelKey;
 use super::pair::{PAIR_LIFETIME_MAX, PairOwner, ServerPair, pair_context};
+use super::rings::Offered;
 use super::standing::{Who, chain_lasts, gate, standing};
 use super::tx::{ClaimRefused, Terms};
 use super::wire::{
@@ -113,16 +114,22 @@ fn signed(signer: &dyn Signer, name: &Name, content: &[u8]) -> Result<Bytes, Hea
 
 /// The signed session Data `name` for the receiver whose recipient key is `recipient`: `record`
 /// with its key wrapped to that key, the Name TLV of the Data as the AAD, so the key opens only
-/// under that name and only with that recipient's secret.
+/// under that name and only with that recipient's secret. With `ring` (a session that offers
+/// kind 5) what is wrapped is `K || ring secret`, 64 octets, under the same KEK and AAD; the
+/// ring's secret is nowhere else in the session.
 pub(crate) fn session_data(
     signer: &dyn Signer,
     name: &Name,
     mut record: SessionRecord,
     key: &ChannelKey,
     recipient: &[u8; 32],
+    ring: Option<&[u8; 32]>,
 ) -> Result<Bytes, HeapError> {
-    let content = ContentKey::from_bytes(*key.expose());
-    let (ephemeral, sealed) = wrap_ck_to(recipient, &content, &name.encode_to_tlv())
+    let mut secret = zeroize::Zeroizing::new(key.expose().to_vec());
+    if let Some(ring) = ring {
+        secret.extend_from_slice(ring);
+    }
+    let (ephemeral, sealed) = wrap_secret_to(recipient, &secret, &name.encode_to_tlv())
         .map_err(|e| HeapError::local(format!("the key cannot be wrapped to the asker: {e}")))?;
     let mut wrap = ephemeral.to_vec();
     wrap.extend_from_slice(&sealed.to_bytes());
@@ -198,6 +205,8 @@ struct AskerFacts {
     /// How long the certificates of the asker's chain last, if any of them ends
     /// ([`chain_lasts`]): the pair ends with the first.
     lapse: Option<Duration>,
+    /// The ask was let through a first hop with no stream because it lists the ring.
+    ring_hop: bool,
 }
 
 fn refuse(code: RefusalCode, text: impl Into<String>, retry_ms: u64) -> Verdict {
@@ -235,6 +244,35 @@ impl NodeInner {
             Verdict::Nack(reason) => ChanAnswer::Nack(reason),
             Verdict::Refuse(refusal) => self.chan_refusal(&name, &refusal),
             Verdict::Admit(admitted, ask, who) => {
+                // The channel's ring, offered once by the host, before anything is queued: its
+                // carrier takes the channel's frames, and the welcome waits for the receiver's
+                // attach in it.
+                let ring = self.chan_ring(&ask, &admitted).await;
+                if ring.is_none() && who.ring_hop {
+                    // The ask was let through a hop with no stream for the ring's sake, and the
+                    // host offered none: the hop is judged after all, and the place the ask took
+                    // is given back.
+                    self.chan.channels.unadmit(
+                        &ask.space,
+                        ask.mode,
+                        admitted.slot,
+                        &who.device,
+                        who.at,
+                        admitted.fresh,
+                    );
+                    return self.chan_refusal(
+                        &name,
+                        &RefusalRecord {
+                            code: RefusalCode::NoStream,
+                            text: "the path from this sender to you has no ordered stream (a hop \
+                                   carries datagrams only, as an Ethernet segment does), and \
+                                   this sender's host offered no ring to carry the channel \
+                                   instead: ask with Latest, or put the value instead"
+                                .into(),
+                            retry_ms: 0,
+                        },
+                    );
+                }
                 // What the session says of this sender, and the frames queued on the stream
                 // after it. A claim the limiter refuses queues nothing and is told so. An `Ask`
                 // channel sends no frame of its own: nothing is welcomed, nothing queued.
@@ -247,7 +285,7 @@ impl NodeInner {
                         ckpt_ms: 0,
                     }
                 } else {
-                    match self.chan_tx_welcome(&ask, &admitted) {
+                    match self.chan_tx_welcome(&ask, &admitted, ring.as_ref()) {
                         Ok(terms) => terms,
                         Err(claim) => {
                             return self.chan_refusal(
@@ -261,7 +299,7 @@ impl NodeInner {
                         }
                     }
                 };
-                match self.chan_session(&name, &admitted, &ask, &who, terms) {
+                match self.chan_session(&name, &admitted, &ask, &who, terms, ring.as_deref()) {
                     Ok((wire, pair)) => {
                         // The pair is held before the session leaves: the asker may query the
                         // moment it has the Data.
@@ -358,8 +396,9 @@ impl NodeInner {
         ask: &ChanAsk,
         who: &AskerFacts,
         terms: Terms,
+        ring: Option<&Offered>,
     ) -> Result<(Bytes, Option<(PairKeys, Aead)>), HeapError> {
-        let carriers = [carrier::DATAGRAM, carrier::STREAM]
+        let mut carriers: Vec<CarrierOffer> = [carrier::DATAGRAM, carrier::STREAM]
             .into_iter()
             .filter(|kind| ask.carriers.contains(kind))
             .map(|kind| CarrierOffer {
@@ -367,6 +406,12 @@ impl NodeInner {
                 params: Bytes::new(),
             })
             .collect();
+        // Kind 5 is offered to an ask that lists it, on a channel that has a ring: the ring's
+        // secret then goes in the wrap, `K || secret`, and nowhere else.
+        let ring = ring.filter(|_| ask.carriers.contains(&carrier::RING));
+        if let Some(ring) = ring {
+            carriers.push(CarrierOffer::ring(&ring.params));
+        }
         let mut session = SessionRecord {
             id: admitted.id,
             sender: self.device.clone(),
@@ -392,7 +437,7 @@ impl NodeInner {
         // certificates first: the receiver then judges the sender from the certificates it
         // holds, and says so if it cannot.
         let sized = SessionRecord {
-            wrap: Bytes::from(vec![0; WRAP_LEN]),
+            wrap: Bytes::from(vec![0; WRAP_LEN + if ring.is_some() { 32 } else { 0 }]),
             ..session.clone()
         };
         if sized.encode().is_err() {
@@ -417,8 +462,15 @@ impl NodeInner {
             )?;
             return Ok((wire, Some((keys, aead))));
         }
-        session_data(&*self.signer, name, session, &admitted.key, &ask.recipient)
-            .map(|wire| (wire, None))
+        session_data(
+            &*self.signer,
+            name,
+            session,
+            &admitted.key,
+            &ask.recipient,
+            ring.map(Offered::secret),
+        )
+        .map(|wire| (wire, None))
     }
 
     async fn chan_judge(&self, interest: &Interest, ingress: Option<FaceId>) -> Verdict {
@@ -623,19 +675,31 @@ impl NodeInner {
         // datagram class only: the receiver is told so by a session that offers no stream, and
         // a mode that needs one is refused, instead of an answer whose stream frames the hop
         // would drop (and a `NoPath` two seconds on).
+        // A hop with no stream does not refuse an ask that lists the ring, on a node that has a
+        // host and a channel that has one: the ring has a stream, which reaches the receivers on
+        // the host whatever the first hop toward a forwarder carries (SHAPES-RING §4.2). If the
+        // host then offers no ring, the hop is judged as it would have been.
+        let ring_listed = ask.mode != ChannelMode::Ask
+            && ask.carriers.contains(&carrier::RING)
+            && self.chan.rings.host().is_some();
+        let mut ring_hop = false;
         if ask.carriers.contains(&carrier::STREAM)
             && ingress.is_some_and(|face| !self.chan.route.path_carries_stream(face))
         {
-            if ask.mode.needs_stream() {
-                return refuse(
-                    RefusalCode::NoStream,
-                    "the path from this sender to you has no ordered stream (a hop carries \
-                     datagrams only, as an Ethernet segment does), and a Reliable or Window \
-                     channel needs one: ask with Latest, or put the value instead",
-                    0,
-                );
+            if ring_listed {
+                ring_hop = true;
+            } else {
+                if ask.mode.needs_stream() {
+                    return refuse(
+                        RefusalCode::NoStream,
+                        "the path from this sender to you has no ordered stream (a hop carries \
+                         datagrams only, as an Ethernet segment does), and a Reliable or Window \
+                         channel needs one: ask with Latest, or put the value instead",
+                        0,
+                    );
+                }
+                ask.carriers.retain(|kind| *kind != carrier::STREAM);
             }
-            ask.carriers.retain(|kind| *kind != carrier::STREAM);
         }
         if ask.mode.needs_stream() && !ask.carriers.contains(&carrier::STREAM) {
             return refuse(
@@ -686,6 +750,7 @@ impl NodeInner {
                         fold,
                         at: now,
                         lapse,
+                        ring_hop,
                     }),
                 )
             }

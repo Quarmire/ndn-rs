@@ -648,6 +648,32 @@ impl Drop for LaneGuard<'_> {
     }
 }
 
+/// A pass of the datagram writer on a carrier (SHAPES-RING §3.2): up to [`COMBINE_MAX`] frames of an
+/// emission, or the whole drain of the carrier's writer task. [`Carrier::batch_begin`] is called
+/// before the first datagram of the pass is handed over and [`Carrier::batch_done`] when the pass
+/// ends, however it ends, so a ring carrier wakes its readers once for the frames of a pass.
+struct Pass<'a> {
+    carrier: &'a Arc<dyn Carrier>,
+    open: bool,
+}
+
+impl Pass<'_> {
+    fn begin(&mut self) {
+        if !self.open {
+            self.carrier.batch_begin();
+            self.open = true;
+        }
+    }
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.carrier.batch_done();
+        }
+    }
+}
+
 /// What a frame of the stream lane took out of the queues.
 enum Done {
     /// The control frame at the head of the FIFO.
@@ -756,6 +782,12 @@ impl TxChannel {
             gate_set: AtomicBool::new(false),
             checkpointing,
         })
+    }
+
+    /// The channel's frames go through the ring `carrier` from now, in place of the node's fixed
+    /// route: set once, before the channel's first welcome frame (a channel that has one keeps it).
+    pub(crate) fn use_ring(&self, carrier: Arc<dyn Carrier>) {
+        self.slot.set_if_empty(carrier);
     }
 
     /// Whether the writer gate was passed under the judges' state as it is now: the trust
@@ -1830,6 +1862,12 @@ impl TxChannel {
             tx: self,
             flight: None,
         };
+        // Opened before the first datagram of the pass and closed when the pass ends, however it
+        // ends: it is dropped first (declared after the lane's guard).
+        let mut pass = Pass {
+            carrier,
+            open: false,
+        };
         let mut frames = 0usize;
         let mut shrunk: Option<usize> = None;
         loop {
@@ -1889,6 +1927,7 @@ impl TxChannel {
                 seq0,
                 frame: Some(frame.clone()),
             });
+            pass.begin();
             let sent = carrier.try_send_datagram(frame.clone());
             // The carrier answered: the arms below say what became of the frame.
             lane.flight = None;

@@ -13,8 +13,10 @@ use bytes::Bytes;
 use ndn_foundation_types::Name;
 
 use super::answer::FRAME_MAX;
+use super::carrier::CarrierSlot;
 use super::channels::{Admitted, Cap, SendKey};
 use super::local::Local;
+use super::rings::Offered;
 use super::standing::{Who, gate};
 use super::tx::{Attempt, Checkpointing, ClaimRefused, KeySource, Refused, Terms, TxChannel};
 use super::verbs::{Author, EmitError, EmitOptions};
@@ -109,7 +111,7 @@ impl NodeInner {
                     ),
                 }),
                 Arc::clone(&self.tasks),
-                Arc::clone(&tx.carrier),
+                Arc::new(CarrierSlot::child_of(&tx.carrier)),
                 Arc::clone(&tx.stats),
                 self.chan.pool.clone(),
                 fold_version,
@@ -126,6 +128,7 @@ impl NodeInner {
         &self,
         ask: &ChanAsk,
         admitted: &Admitted,
+        ring: Option<&Arc<Offered>>,
     ) -> Result<Terms, ClaimRefused> {
         let fallback = || Terms {
             table: Vec::new(),
@@ -146,6 +149,11 @@ impl NodeInner {
         };
         let version = held.log.lock().fold.version();
         let tx = self.chan_tx_for(&ask.space, ask.mode, admitted.slot, &key, version);
+        // The channel's ring, offered before its first welcome frame: its carrier is the
+        // channel's from here on, in place of the node's fixed route.
+        if let Some(ring) = ring {
+            tx.use_ring(Arc::clone(&ring.carrier));
+        }
         let stream_path = ask.carriers.contains(&carrier::STREAM);
         let terms = tx.welcome(
             admitted.fresh,

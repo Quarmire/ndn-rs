@@ -38,7 +38,7 @@ use crate::test_kit::n;
 
 /// An engine clock that a test moves: real time plus an offset.
 #[derive(Default)]
-struct Offset(AtomicU64);
+pub(super) struct Offset(AtomicU64);
 
 impl Spawn for Offset {
     fn spawn(&self, fut: BoxFuture) {
@@ -66,12 +66,12 @@ impl Runtime for Offset {}
 /// forwarder between that predates the header), cuts every side frame (a receiver that cannot or
 /// will not send `Keep` or `Unsub`), carries no side frames at all, or says that its own face
 /// (`no_stream_here`) or the first hop toward each receiver (`no_stream_hop`) has no stream.
-struct Switch {
+pub(super) struct Switch {
     inner: Arc<dyn Connection>,
     strip: AtomicBool,
     cut: AtomicBool,
     no_side: AtomicBool,
-    no_stream_hop: AtomicBool,
+    pub(super) no_stream_hop: AtomicBool,
     no_stream_here: AtomicBool,
 }
 
@@ -183,11 +183,11 @@ fn fast() -> Config {
     c
 }
 
-struct Rig {
-    engine: ForwarderEngine,
-    offset: Arc<Offset>,
-    nodes: Vec<Node>,
-    links: Vec<Arc<Switch>>,
+pub(super) struct Rig {
+    pub(super) engine: ForwarderEngine,
+    pub(super) offset: Arc<Offset>,
+    pub(super) nodes: Vec<Node>,
+    pub(super) links: Vec<Arc<Switch>>,
     cancel: CancellationToken,
 }
 
@@ -198,32 +198,32 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    fn alice(&self) -> &Node {
+    pub(super) fn alice(&self) -> &Node {
         &self.nodes[0]
     }
-    fn bob(&self) -> &Node {
+    pub(super) fn bob(&self) -> &Node {
         &self.nodes[1]
     }
-    fn carol(&self) -> &Node {
+    pub(super) fn carol(&self) -> &Node {
         &self.nodes[2]
     }
-    fn dave(&self) -> &Node {
+    pub(super) fn dave(&self) -> &Node {
         &self.nodes[3]
     }
     /// Move the engine's clock on by `by`.
-    fn advance(&self, by: Duration) {
+    pub(super) fn advance(&self, by: Duration) {
         self.offset
             .0
             .fetch_add(by.as_nanos() as u64, Ordering::SeqCst);
     }
-    fn sinks(&self, channel: u64) -> usize {
+    pub(super) fn sinks(&self, channel: u64) -> usize {
         self.engine.side().sinks(SideId(channel))
     }
 }
 
 /// Alice (the owner), bob (the writer), carol and dave (readers) on one engine; every node's
 /// forwarder attached if `attach`.
-async fn rig(attach: bool) -> Rig {
+pub(super) async fn rig(attach: bool) -> Rig {
     let devs: Vec<Dev> = world(&[
         "/alice/laptop",
         "/bob/phone",
@@ -314,7 +314,7 @@ async fn shared(rig: &Rig) {
     .await;
 }
 
-fn live(node: &Node) -> Items {
+pub(super) fn live(node: &Node) -> Items {
     node.space(&space())
         .unwrap()
         .get(
@@ -327,14 +327,14 @@ fn live(node: &Node) -> Items {
         .expect("a member")
 }
 
-async fn next(items: &mut Items) -> Result<Got, GetNotice> {
+pub(super) async fn next(items: &mut Items) -> Result<Got, GetNotice> {
     tokio::time::timeout(Duration::from_secs(10), items.next())
         .await
         .expect("an item within 10 s")
         .expect("the stream is open")
 }
 
-async fn emit(node: &Node, path: &str, bytes: &'static [u8]) {
+pub(super) async fn emit(node: &Node, path: &str, bytes: &'static [u8]) {
     node.space(&space())
         .unwrap()
         .emit(&n(path), Bytes::from_static(bytes), EmitOptions::latest())

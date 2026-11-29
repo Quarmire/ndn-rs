@@ -89,7 +89,7 @@ pub(crate) use names::ASKER_CHAIN_OCTETS_MAX;
 pub use names::{
     GrantAsk, LogName, SpaceName, chan_ask_name, chan_prefix, grant_name, held_name, is_namespace,
     log_name, parse_chan_name, parse_grant_name, parse_held_name, parse_log_name, parse_query_name,
-    parse_seal_key_name, parse_space_name, query_ask_name, query_prefix, seal_key_name,
+    parse_seal_key_name, parse_space_name, query_ask_name, query_prefix, ring_name, seal_key_name,
     seal_prefix, sync_group_of,
 };
 pub use pieces::{PieceKind, PieceName, parse_piece_name, piece_name};

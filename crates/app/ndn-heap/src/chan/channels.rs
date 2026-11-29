@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 
 use super::key::{ChannelKey, FrameKey};
 use super::limits;
+use super::rings::RingCell;
 use super::wire::{ChannelMode, LIFETIME_MAX, LIFETIME_MIN, SLOTS_MAX};
 use crate::rt::Instant;
 use crate::wire::EpochId;
@@ -161,6 +162,8 @@ pub(crate) struct Channel {
     empty_since: Option<Instant>,
     /// What the frame layer reads on every emission.
     live: Arc<Live>,
+    /// The ring the host offered for this channel, if it has been asked yet and offered one.
+    ring: Arc<RingCell>,
 }
 
 /// What a receiver is given.
@@ -193,6 +196,9 @@ pub(crate) struct Admitted {
     /// replay limiter lets it through, like an `ASK_SINCE`, so no asker makes the stream replay
     /// at its own rate.
     pub(crate) claim: bool,
+    /// The channel's ring, offered by the host once, at the first ask admitted
+    /// ([`NodeInner::chan_ring`]).
+    pub(crate) ring: Arc<RingCell>,
 }
 
 /// Which cap a refused ask or a refused slot hit.
@@ -391,6 +397,7 @@ impl Channel {
             rekey_owed: false,
             empty_since: None,
             live: Arc::new(Live::default()),
+            ring: Arc::new(RingCell::new()),
         }
     }
 
@@ -450,6 +457,7 @@ impl Channel {
             rekeyed,
             fresh,
             claim,
+            ring: Arc::clone(&self.ring),
         }
     }
 }

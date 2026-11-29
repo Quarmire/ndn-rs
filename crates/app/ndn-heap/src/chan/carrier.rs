@@ -39,6 +39,7 @@
 //!   called from any thread, and a carrier calls it from its writer task, not from inside
 //!   `on_ready` (an emitter that called it there would leave no batch to form).
 
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,6 +47,7 @@ use bytes::Bytes;
 use ndn_foundation_types::Name;
 use parking_lot::RwLock;
 
+use crate::error::NextStep;
 use crate::host::NodeHandle;
 
 /// The future of a [`Carrier::send_stream`].
@@ -107,34 +109,86 @@ pub trait Carrier: Send + Sync {
     /// moments. A carrier whose path routes frames by a table that the answer itself fills (the
     /// forwarder's side table) holds them until the receiver's route is up; one with a fixed
     /// route does nothing (the default). Never blocks.
+    ///
+    /// **A ring's carrier is where the welcome's gate lives** (SHAPES-RING §4.3): the heap calls
+    /// this once per welcome it queues, before the first welcome frame is handed to
+    /// [`send_stream`](Self::send_stream) and before the session leaves, and the ring carrier
+    /// holds the stream frames until either a new audience reader attached to the ring (its
+    /// `attaches()` count moved) or the relay slot's `keeps` word advanced, for `ROUTE_WAIT`
+    /// (1 s) at most, and drops them as the link carrier does when neither came (no route, no
+    /// send). The reader starts at its registration point, so a welcome written before it
+    /// attached would be missed.
     fn receiver_added(&self, channel: u64) {
         let _ = channel;
     }
+
+    /// The combining writer is about to hand this carrier the first datagram of a **pass** (up to
+    /// [`COMBINE_MAX`](super::tx::COMBINE_MAX) frames from an emission, or the whole drain from
+    /// [`on_ready`](Self::on_ready)): a ring carrier publishes the frames of a pass without
+    /// waking its readers and wakes them once at [`batch_done`](Self::batch_done) (SHAPES-RING
+    /// §3.2). A publish made outside a pass (no `batch_begin` before it: the stream lane, or a
+    /// caller that does not batch) wakes at once, so nothing is left unannounced. Defaulted: a
+    /// carrier that does not batch ignores it.
+    fn batch_begin(&self) {}
+
+    /// The pass that [`batch_begin`](Self::batch_begin) opened wrote its last frame (the writer
+    /// calls it after the datagrams it handed over in the pass, and only if it handed some).
+    /// Defaulted.
+    fn batch_done(&self) {}
 }
 
-/// The node's fixed route: the carrier frames go to, if one was attached.
+/// Where a sender's frames go: the carrier set on the slot, or else the slot it falls back on.
+///
+/// The node has one slot, its fixed route ([`NodeHandle::attach_carrier`]). A channel has one of
+/// its own that falls back on the node's: empty, it is the node's carrier; given a ring
+/// ([`RingOffered::carrier`]), the channel's frames go through that instead.
 #[derive(Default)]
 pub(crate) struct CarrierSlot {
     carrier: RwLock<Option<Arc<dyn Carrier>>>,
-    /// Counts the carriers attached (0: none yet): a drain asked of an earlier carrier is not one
-    /// asked of this.
+    /// Counts the carriers set on this slot (0: none yet).
     generation: AtomicU64,
+    /// The slot this one falls back on.
+    parent: Option<Arc<CarrierSlot>>,
 }
 
 impl CarrierSlot {
-    /// The carrier, if one is attached.
-    pub(crate) fn get(&self) -> Option<Arc<dyn Carrier>> {
-        self.carrier.read().clone()
+    /// A slot that is `parent`'s carrier until it is given one of its own.
+    pub(crate) fn child_of(parent: &Arc<CarrierSlot>) -> CarrierSlot {
+        CarrierSlot {
+            carrier: RwLock::new(None),
+            generation: AtomicU64::new(0),
+            parent: Some(Arc::clone(parent)),
+        }
     }
 
-    /// Which carrier is attached: 0 for none, then 1, 2, … for each one attached.
+    /// The carrier, if one is attached.
+    pub(crate) fn get(&self) -> Option<Arc<dyn Carrier>> {
+        let own = self.carrier.read().clone();
+        own.or_else(|| self.parent.as_ref().and_then(|parent| parent.get()))
+    }
+
+    /// Which carrier is attached: 0 for none, then another number for each carrier set here or on
+    /// the slot it falls back on (the sum of the two counts: each only grows, so the sum is new
+    /// whenever either moves, and it only ever compares for equality).
     pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        let own = self.generation.load(Ordering::Acquire);
+        own.wrapping_add(self.parent.as_ref().map_or(0, |p| p.generation()))
     }
 
     pub(crate) fn set(&self, carrier: Arc<dyn Carrier>) {
         *self.carrier.write() = Some(carrier);
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Set `carrier` if the slot holds none of its own; `false` if it holds one already.
+    pub(crate) fn set_if_empty(&self, carrier: Arc<dyn Carrier>) -> bool {
+        let mut own = self.carrier.write();
+        if own.is_some() {
+            return false;
+        }
+        *own = Some(carrier);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        true
     }
 }
 
@@ -149,15 +203,65 @@ impl NodeHandle {
 /// The ring a sender offered, as the host reports it.
 pub struct RingOffered {
     /// The 32-octet secret that gates the ring's attach: it travels inside the channel's sealed
-    /// session record (`S_WRAP`), so only the session's audience can attach.
+    /// session record (`S_WRAP`, after the channel key), so only the session's audience can
+    /// attach, and nowhere else in the session.
     pub secret: [u8; 32],
-    /// The carrier that publishes frames into the ring: datagram class only (a lossy ring has no
-    /// ordered stream), `has_stream` false, never blocking.
+    /// The secret of the ring's relay slot: the forwarder that carries the ring's frames onward
+    /// attaches with it. The heap never sends it anywhere; the host's own engine binding uses it.
+    pub relay_secret: [u8; 32],
+    /// The complete carrier of the ring, both classes, which every frame of the channel goes
+    /// through (every receiver, local or behind a forwarder) in place of the node's fixed carrier.
     pub carrier: Arc<dyn Carrier>,
+}
+
+/// A ring a receiver attached to: the reader of both lanes and the ingress its frames are
+/// delivered under.
+pub struct RingAttached {
+    /// Reads both lanes; dropping it leaves the ring.
+    pub reader: Box<dyn RingReader>,
+    /// The synthetic ingress (one per ring) that [`NodeHandle::deliver_frame`] takes for the
+    /// frames read from it.
+    pub ingress: u64,
+}
+
+/// What a ring's reader yields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RingItem {
+    /// One whole frame.
+    Frame(Bytes),
+    /// `missed` frames of this lane were lost (a lap, or the reader was demoted); `why` says so.
+    /// The next `Frame` follows the gap in order. The node tells every `Items` of the channel
+    /// `Lagged`.
+    Gap {
+        /// The frames of the lane that were lost.
+        missed: u64,
+        /// The cause, for the log.
+        why: String,
+    },
+    /// The lane ended: the writer left (`clean`: with its end of stream; not clean: it died).
+    /// Both lanes end together, and the node asks the sender again.
+    End {
+        /// The writer wrote its end of stream.
+        clean: bool,
+    },
+}
+
+/// A reader of a ring's two lanes. It takes `&self` so that the node reads the lanes from two
+/// tasks at once; the host keeps its own per-lane state behind it.
+pub trait RingReader: Send + Sync {
+    /// The next frame of the lossy datagram lane; waits. After [`RingItem::End`] it answers `End`.
+    fn recv_datagram(&self) -> CarrierFuture<'_, RingItem>;
+
+    /// The next frame of the reliable stream lane; waits. **Taking the next one is the back
+    /// pressure**: the node calls it again only after the previous frame was accepted by its
+    /// pipeline (`deliver_frame` returned), so a reader that is slow holds the cursor and the
+    /// writer waits.
+    fn recv_stream(&self) -> CarrierFuture<'_, RingItem>;
 }
 
 /// Why a host did not offer or attach a ring.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RingRefused {
     /// No ring of that name is served on this host (the sender is on another host, or has ended):
     /// use the link carriers.
@@ -165,36 +269,93 @@ pub enum RingRefused {
     /// The ring's owner and the host do not share the ring's secret: the session record the secret
     /// came from is not this ring's.
     Refused,
+    /// The ring's owner declined this reader (another user, no free reader slot): the text is the
+    /// owner's reason, verbatim.
+    Declined(String),
     /// The host cannot run a ring now; the text says why and what to do.
     Unavailable(String),
+}
+
+impl RingRefused {
+    /// What the caller can do about it: `NotHere` is a sender on another host (use the link
+    /// carriers: [`FixRequest`](NextStep::FixRequest)); `Refused` a session that may be old (ask
+    /// again: [`RetryLater`](NextStep::RetryLater)); `Declined` is the owner's word
+    /// ([`AskOwner`](NextStep::AskOwner) when the text names the owner, the user or a permission,
+    /// else [`RetryLater`](NextStep::RetryLater)); `Unavailable` is the host's to fix
+    /// ([`FixLocal`](NextStep::FixLocal)).
+    pub fn next(&self) -> NextStep {
+        match self {
+            RingRefused::NotHere => NextStep::FixRequest,
+            RingRefused::Refused => NextStep::RetryLater,
+            RingRefused::Declined(text) => {
+                let text = text.to_ascii_lowercase();
+                if ["owner", "uid", "user", "permission", "denied"]
+                    .iter()
+                    .any(|word| text.contains(word))
+                {
+                    NextStep::AskOwner
+                } else {
+                    NextStep::RetryLater
+                }
+            }
+            RingRefused::Unavailable(_) => NextStep::FixLocal,
+        }
+    }
+}
+
+impl fmt::Display for RingRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RingRefused::NotHere => f.write_str(
+                "no such ring is served on this host: the sender is on another host, or has ended",
+            ),
+            RingRefused::Refused => f.write_str(
+                "the ring's owner does not share this secret: the session may be old, ask again",
+            ),
+            RingRefused::Declined(why) => write!(f, "the ring's owner declined this reader: {why}"),
+            RingRefused::Unavailable(why) => write!(f, "this host cannot run a ring now: {why}"),
+        }
+    }
 }
 
 /// What a host that can run same-host **rings** gives a node, beside its [`Carrier`]s
 /// (docs/specs/channel.md, the ring carrier). `ndn-heap` cannot depend on the faces that implement
 /// a ring (`ndn-face-shm`'s `RingFace`, in `ndn-ext`), so the host does: the sender asks it to
-/// **offer** a ring for a channel and lists it in the session's `S_CARRIER`; a receiver on the
-/// same host asks it to **attach**, with the secret from the sealed session, and the host adds the
-/// ring's face to its forwarder, whose side table routes the frames from it.
+/// **offer** a ring for a channel and lists it in the session's `S_CARRIER` (kind 5); a receiver on
+/// the same host asks it to **attach**, with the secret from the sealed session, and reads both of
+/// the ring's lanes itself.
 ///
-/// A ring name is `<sender>/32=chan/32=ring/<channel id hex>`, unique per channel.
+/// A ring name is `<sender>/32=chan/32=ring/<channel id, 8 octets>`, unique per channel
+/// ([`ring_name`](crate::wire::ring_name)).
 pub trait CarrierHost: Send + Sync {
-    /// Offer a ring named `ring` for frames of at most `frame_max` octets: create it, add its
-    /// writer face to the forwarder as a sink, and return the attach secret with the carrier that
-    /// publishes to it.
+    /// Create the ring pair `ring` (datagram frames up to `frame_max` octets; the host clamps to
+    /// its own limit), serve its control socket, bind it at the host's engine for the route `route`
+    /// (the channel id, which the session Data's route label carries) if the host has one, and
+    /// return the secrets and a complete carrier. Called once per channel, on the first admitted
+    /// ask, before the channel's first welcome frame.
     fn offer_ring(
         &self,
         ring: &Name,
+        route: u64,
         frame_max: usize,
     ) -> CarrierFuture<'_, Result<RingOffered, RingRefused>>;
 
-    /// Attach to the ring named `ring` with `secret` iff it is served on this host
-    /// ([`RingRefused::NotHere`] otherwise, at once): add a reader face to the forwarder, which
-    /// becomes the source of the route its frames take. Returns the forwarder's face id of the
-    /// reader, the `ingress` the node's
-    /// [`deliver_frame`](crate::host::NodeHandle::deliver_frame) takes for frames that came over it.
+    /// Attach to the ring `ring` with `secret` iff it is served on this host
+    /// ([`RingRefused::NotHere`] otherwise, at once): a receive-only reader of both lanes the node
+    /// reads itself. No face is added to the node's forwarder.
     fn attach_ring(
         &self,
         ring: &Name,
         secret: [u8; 32],
-    ) -> CarrierFuture<'_, Result<u64, RingRefused>>;
+    ) -> CarrierFuture<'_, Result<RingAttached, RingRefused>>;
+}
+
+impl NodeHandle {
+    /// Give the node a host that can run rings (SHAPES-RING §4): its asks list the ring carrier
+    /// (kind 5) and every channel it sends in a mode other than `Ask` is offered a ring through
+    /// `host`, whose carrier then carries every frame of the channel. A second call replaces the
+    /// first; channels already made keep the ring they have.
+    pub fn attach_ring_host(&self, host: Arc<dyn CarrierHost>) {
+        self.inner.chan.rings.attach_host(host);
+    }
 }

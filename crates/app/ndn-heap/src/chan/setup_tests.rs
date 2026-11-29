@@ -250,6 +250,7 @@ pub(super) fn crafted(from: &Node, to: &Node, name: &Name, record: SessionRecord
         record,
         &ChannelKey::random(),
         &to.recipient().public(),
+        None,
     )
     .unwrap();
     Data::decode(wire).unwrap()
@@ -522,7 +523,7 @@ async fn the_session_key_opens_only_with_the_askers_recipient_key_and_the_data_n
     };
     let open =
         |who: &Node, name: &Name, wrap: &[u8]| super::ask::open_wrap(who.recipient(), wrap, name);
-    let key = open(bob, &data.name, &record.wrap).expect("the asker opens it");
+    let (key, _) = open(bob, &data.name, &record.wrap).expect("the asker opens it");
     assert_eq!(
         ChannelKey::from_bytes(key).id(),
         record.key_id,

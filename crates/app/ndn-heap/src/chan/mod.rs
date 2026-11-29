@@ -40,6 +40,7 @@ pub(crate) mod qframe;
 pub(crate) mod queues;
 pub(crate) mod replay;
 pub(crate) mod ring;
+pub(crate) mod rings;
 pub(crate) mod route;
 pub(crate) mod rx;
 pub(crate) mod rx_hold;
@@ -108,3 +109,9 @@ mod slot_recv_tests;
 
 #[cfg(test)]
 mod slot_tests;
+
+#[cfg(test)]
+pub(crate) mod ring_kit;
+
+#[cfg(test)]
+mod ring_tests;

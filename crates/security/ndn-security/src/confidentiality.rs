@@ -247,6 +247,19 @@ impl RecipientKey {
         unwrap_ck(&kek, wrapped, aad)
     }
 
+    /// Open a secret [`wrap_secret_to`] wrapped to this key's public half, given the sender's
+    /// `ephemeral` public key and the same `aad`. The octets come back zeroized on drop.
+    pub fn unwrap_secret(
+        &self,
+        ephemeral: &[u8; X25519_LEN],
+        wrapped: &Sealed,
+        aad: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, ConfidentialityError> {
+        let shared = MontgomeryPoint(*ephemeral).mul_clamped(self.secret);
+        let kek = x25519_kek(&shared, ephemeral, &self.public())?;
+        kek.open(wrapped, aad).map(zeroize::Zeroizing::new)
+    }
+
     /// Open a content key [`wrap_ck_to_pair`] wrapped to this key's public half and the pair
     /// keys of the same agreement, given the sender's `ephemeral` public key, the same `aad` and
     /// the same `context`. One X25519 agreement gives both: the wrap key (label
@@ -279,11 +292,23 @@ pub fn wrap_ck_to(
     ck: &ContentKey,
     aad: &[u8],
 ) -> Result<([u8; X25519_LEN], Sealed), ConfidentialityError> {
+    wrap_secret_to(recipient, ck.expose(), aad)
+}
+
+/// [`wrap_ck_to`] for a secret of any length: the same agreement, the same KEK and the same
+/// `aad`, the plaintext sealed under the KEK is `secret` itself (a channel's session wraps its key
+/// and, beside it, the secret of the ring it offers). The recipient opens it with
+/// [`RecipientKey::unwrap_secret`], and the caller checks the length.
+pub fn wrap_secret_to(
+    recipient: &[u8; X25519_LEN],
+    secret: &[u8],
+    aad: &[u8],
+) -> Result<([u8; X25519_LEN], Sealed), ConfidentialityError> {
     let ephemeral = RecipientKey::generate();
     let public = ephemeral.public();
     let shared = MontgomeryPoint(*recipient).mul_clamped(ephemeral.secret);
     let kek = x25519_kek(&shared, &public, recipient)?;
-    Ok((public, wrap_ck(&kek, ck, aad)))
+    Ok((public, kek.seal(secret, aad)))
 }
 
 /// [`wrap_ck_to`], and from the **same** agreement the pair keys of the channel path
@@ -706,6 +731,35 @@ mod tests {
         assert_eq!(
             wrap_ck_to(&[0u8; X25519_LEN], &ck, b"").err(),
             Some(ConfidentialityError::BadPublicKey)
+        );
+    }
+
+    #[test]
+    fn a_secret_of_any_length_opens_only_for_its_recipient_and_aad() {
+        let bob = RecipientKey::generate();
+        let secret = [7u8; 64];
+        let (ephemeral, wrapped) = wrap_secret_to(&bob.public(), &secret, b"/grant/1").unwrap();
+        assert_eq!(
+            bob.unwrap_secret(&ephemeral, &wrapped, b"/grant/1")
+                .unwrap()
+                .as_slice(),
+            secret
+        );
+        assert!(
+            bob.unwrap_secret(&ephemeral, &wrapped, b"/grant/2")
+                .is_err()
+        );
+        assert!(
+            RecipientKey::generate()
+                .unwrap_secret(&ephemeral, &wrapped, b"/grant/1")
+                .is_err()
+        );
+        // The same agreement and KEK as `wrap_ck_to`: a content key's wrap opens as a secret.
+        let ck = ContentKey::generate();
+        let (e, w) = wrap_ck_to(&bob.public(), &ck, b"/a").unwrap();
+        assert_eq!(
+            bob.unwrap_secret(&e, &w, b"/a").unwrap().as_slice(),
+            ck.expose()
         );
     }
 }

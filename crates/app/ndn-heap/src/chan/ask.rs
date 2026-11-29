@@ -33,6 +33,7 @@ use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Data, Interest, NackReason};
 use ndn_security::PairKeys;
 use ndn_security::confidentiality::Sealed;
+use zeroize::Zeroize;
 
 use super::channels::LIFETIME_DEFAULT;
 use super::error::ChanError;
@@ -40,7 +41,7 @@ use super::key::ChannelKey;
 use super::pair::{AskPair, pair_context};
 use super::sessions::{Asking, EndReason, NotInstalled, RecvSession, Signing};
 use super::standing::{Who, gate, standing};
-use super::wire::{Answer, ChanAsk, ChannelMode, SLOTS_MAX, SessionRecord, carrier};
+use super::wire::{Answer, ChanAsk, ChannelMode, SLOTS_MAX, SessionRecord};
 use crate::error::HeapError;
 use crate::node::NodeInner;
 use crate::rt::Instant;
@@ -255,7 +256,7 @@ impl NodeInner {
             prefix: Name::root(),
             mode,
             recipient: self.recipient().public(),
-            carriers: vec![carrier::DATAGRAM, carrier::STREAM],
+            carriers: self.chan.rings.ask_carriers(),
             lifetime: LIFETIME_DEFAULT,
             epoch,
             since,
@@ -366,7 +367,7 @@ impl NodeInner {
             .space_of(space)
             .filter(|s| !s.follower)
             .ok_or_else(|| not_ready(space, "the space is no longer open here as a member"))?;
-        let (session, replay, ended) = {
+        let (session, replay, ended, ring_offer) = {
             let log = held.log.lock();
             // 3. The sender is a writer now.
             if let Err(why) = standing(&log, &self.judge, &key, Who::Writer) {
@@ -441,15 +442,22 @@ impl NodeInner {
                 }
             }
             // 6. The key (and, for an `Ask` channel, the pair of the same agreement).
-            let (channel_key, pair) = if mode == ChannelMode::Ask {
+            let (channel_key, pair, ring) = if mode == ChannelMode::Ask {
+                if record.ring().is_some() {
+                    return Err(bad_answer(
+                        sender,
+                        "an `Ask` channel carries no frame, so it offers no ring (kind 5)",
+                    ));
+                }
                 let (key, keys) = unwrap_session_pair(self, &record, name, sender)
                     .map_err(|why| bad_answer(sender, why))?;
-                (key, Some(keys))
+                (key, Some(keys), None)
             } else {
-                let key = unwrap_session_key(self, &record, name)
+                let (key, ring) = unwrap_session_key(self, &record, name)
                     .map_err(|why| bad_answer(sender, why))?;
-                (key, None)
+                (key, None, ring)
             };
+            let ring_offer = record.ring().zip(ring);
             let (record_id, record_epoch, record_aead) = (record.id, record.key_epoch, record.aead);
             // 7. Installed.
             let judged_at = (generation, log.fold.version().load(Ordering::SeqCst));
@@ -539,7 +547,7 @@ impl NodeInner {
                 );
             }
             self.chan.stats.installed.bump();
-            (session, replay, ended)
+            (session, replay, ended, ring_offer)
         };
         // The `Items` that took a session the answer ended are told, as for an `END`: the
         // author's slot is over while the sender's others go on.
@@ -550,7 +558,19 @@ impl NodeInner {
         }
         // The route this session came over is kept from now: the first `Keep` goes out at once,
         // and one for every ask made as new, which the sender welcomed and waits a `Keep` for.
-        self.chan_route_installed(&session, asking.was_new());
+        // A session that offers a ring this node can attach to is carried by it: the route is
+        // given up with one `Unsub` and no `Keep` follows. Any other is kept as before.
+        let carried = match ring_offer {
+            Some((params, mut secret)) => {
+                let carried = self.chan_ring_attach(&session, params, secret).await;
+                secret.zeroize();
+                carried
+            }
+            None => false,
+        };
+        if !carried {
+            self.chan_route_installed(&session, asking.was_new());
+        }
         if let Some(replay) = replay {
             self.chan_replay_held(session.id(), replay).await;
         }
@@ -600,18 +620,36 @@ impl NodeInner {
 }
 
 /// The key `record` wraps to this device, opened under its recipient secret with `name` as the AAD
-/// and checked against the key id the session names.
+/// and checked against the key id the session names; and the secret of the ring it offers. A
+/// session that offers a ring (kind 5) wraps 64 octets, `K || ring secret`, and one that offers
+/// none wraps 32: the other combinations are malformed, whoever signed them.
 pub(crate) fn unwrap_session_key(
     node: &NodeInner,
     record: &SessionRecord,
     name: &Name,
-) -> Result<ChannelKey, String> {
-    let opened = open_wrap(node.recipient(), &record.wrap, name)?;
+) -> Result<(ChannelKey, Option<[u8; 32]>), String> {
+    let (opened, ring) = open_wrap(node.recipient(), &record.wrap, name)?;
     let key = ChannelKey::from_bytes(opened);
     if key.id() != record.key_id {
         return Err("the key it wraps is not the key it names (S_KEY_ID)".into());
     }
-    Ok(key)
+    let offers = record
+        .carriers
+        .iter()
+        .any(|c| c.kind == super::wire::carrier::RING);
+    match (offers, ring) {
+        (true, None) => Err(
+            "the session offers a ring (kind 5) and its wrap holds the 32 octets of a key and \
+             no ring secret: a ring session wraps 64 octets, the key and the ring's secret"
+                .into(),
+        ),
+        (false, Some(_)) => Err(
+            "the session offers no ring (no kind 5) and its wrap holds 64 octets, a key and a \
+             ring's secret: only a ring session wraps a secret beside the key"
+                .into(),
+        ),
+        (_, ring) => Ok((key, ring)),
+    }
 }
 
 /// [`unwrap_session_key`] for an `Ask` channel, and the pair keys of the same agreement, bound to
@@ -651,25 +689,44 @@ pub(crate) fn unwrap_session_pair(
     Ok((key, keys))
 }
 
-/// The 32 octets `wrap` (the ephemeral key, then the sealed key) hides, opened with `recipient`
-/// and `name` as the AAD.
+/// The key `wrap` (the ephemeral key, then the sealed plaintext) hides, opened with `recipient`
+/// and `name` as the AAD, and the secret of the ring beside it: the plaintext is the 32 octets of
+/// the key, or `K || ring secret`, 64 octets, when the session offers a ring (SHAPES-RING §4.2).
+/// Any other length is refused here; whether the length is the one the session's carriers call
+/// for is [`unwrap_session_key`]'s to say.
 pub(crate) fn open_wrap(
     recipient: &ndn_security::confidentiality::RecipientKey,
     wrap: &[u8],
     name: &Name,
-) -> Result<[u8; 32], String> {
+) -> Result<([u8; 32], Option<[u8; 32]>), String> {
     if wrap.len() <= EPHEMERAL {
         return Err("the wrapped key is too short".into());
     }
     let ephemeral = <[u8; 32]>::try_from(&wrap[..EPHEMERAL]).expect("32 octets");
     let sealed = Sealed::from_bytes(&wrap[EPHEMERAL..])
         .map_err(|e| format!("the wrapped key is malformed ({e})"))?;
-    let key = recipient
-        .unwrap_ck(&ephemeral, &sealed, &name.encode_to_tlv())
+    let opened = recipient
+        .unwrap_secret(&ephemeral, &sealed, &name.encode_to_tlv())
         .map_err(|_| {
             "the key does not open under this device's recipient secret with the Data's name \
              as its AAD: it was wrapped to another device, or to another name"
                 .to_string()
         })?;
-    Ok(*key.expose())
+    let mut key = [0u8; 32];
+    match opened.len() {
+        32 => {
+            key.copy_from_slice(&opened);
+            Ok((key, None))
+        }
+        64 => {
+            let mut ring = [0u8; 32];
+            key.copy_from_slice(&opened[..32]);
+            ring.copy_from_slice(&opened[32..]);
+            Ok((key, Some(ring)))
+        }
+        other => Err(format!(
+            "the wrapped secret holds {other} octets: 32 (the key) or 64 (the key and a ring's \
+             secret) are the only wraps a session has"
+        )),
+    }
 }

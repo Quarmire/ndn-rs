@@ -501,6 +501,27 @@ pub fn chan_prefix(device: &Name) -> Name {
     device.clone().append_component(kw(CHAN))
 }
 
+/// The name of the ring of channel `id` of `sender`: `<sender>/32=chan/32=ring/<id, 8 octets>`,
+/// and for a relay ring one component more, its 8-octet `tag`. It derives from the session's
+/// `S_SENDER`, `S_ID` and the tag of its `S_CARRIER` kind 5 (0 for an origin ring, which names no
+/// tag) and is never sent.
+///
+/// Public: a host that serves rings names them as the layer does.
+pub fn ring_name(sender: &Name, id: u64, tag: &[u8; 8]) -> Name {
+    let name = sender
+        .clone()
+        .append_component(kw(CHAN))
+        .append_component(kw(b"ring"))
+        .append_component(NameComponent::generic(Bytes::copy_from_slice(
+            &id.to_be_bytes(),
+        )));
+    if *tag == [0; 8] {
+        name
+    } else {
+        name.append_component(NameComponent::generic(Bytes::copy_from_slice(tag)))
+    }
+}
+
 /// The device of `<device>/32=chan`, the name an ask is made under before its digest: `None` for
 /// any other name.
 pub(crate) fn parse_chan_prefix(name: &Name) -> Option<Name> {

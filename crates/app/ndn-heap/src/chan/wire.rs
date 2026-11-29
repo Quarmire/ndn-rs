@@ -155,8 +155,7 @@ pub(crate) mod carrier {
     /// A raw L2 face.
     #[allow(dead_code)] // wire vocabulary: stage 4's L2 face offers it
     pub(crate) const L2: u8 = 4;
-    /// A shared-memory ring.
-    #[allow(dead_code)] // wire vocabulary: a stage 4+ shared-memory face offers it
+    /// The ring carrier: both lanes of a ring on the host ([`RingParams`](super::RingParams)).
     pub(crate) const RING: u8 = 5;
 }
 
@@ -478,8 +477,104 @@ impl ChanAsk {
 pub(crate) struct CarrierOffer {
     /// The kind ([`carrier`]).
     pub kind: u8,
-    /// What the kind needs (the ring's name digest); empty for the others.
+    /// What the kind needs: for the ring ([`carrier::RING`]) the 11 octets of [`RingParams`];
+    /// empty for the others.
     pub params: Bytes,
+}
+
+impl CarrierOffer {
+    /// The ring carrier with `params`.
+    pub(crate) fn ring(params: &RingParams) -> CarrierOffer {
+        CarrierOffer {
+            kind: carrier::RING,
+            params: params.encode(),
+        }
+    }
+}
+
+/// The octets of the ring carrier's parameters.
+pub(crate) const RING_PARAMS_LEN: usize = 11;
+
+/// Whose ring a kind 5 names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingOwner {
+    /// The ring the sender's own node writes (1).
+    Origin,
+    /// A forwarder's relay ring, which carries what it read onward (2).
+    Relay,
+}
+
+/// The parameters of a session's kind 5, the ring carrier (SHAPES-RING §4.2): no TLV, 11 octets,
+/// `ver (1) = 1 | owner (1): 1 origin, 2 relay | flags (1): bit 0 delegated author, the others 0 |
+/// tag (8)`. Version 1 means both lanes. The tag is 0 for an origin ring and the relay ring's
+/// random tag otherwise. Another length or version, an owner that is neither, or a set reserved
+/// bit is malformed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RingParams {
+    /// Whose ring.
+    pub owner: RingOwner,
+    /// The channel's author is an attached app (R9): flag bit 0.
+    pub delegated: bool,
+    /// The relay ring's tag, 0 for an origin ring.
+    pub tag: [u8; 8],
+}
+
+impl RingParams {
+    /// The origin ring of a channel of the sender's own node.
+    pub(crate) fn origin() -> RingParams {
+        RingParams {
+            owner: RingOwner::Origin,
+            delegated: false,
+            tag: [0; 8],
+        }
+    }
+
+    /// The 11 octets.
+    pub(crate) fn encode(&self) -> Bytes {
+        let mut out = Vec::with_capacity(RING_PARAMS_LEN);
+        out.push(1);
+        out.push(match self.owner {
+            RingOwner::Origin => 1,
+            RingOwner::Relay => 2,
+        });
+        out.push(u8::from(self.delegated));
+        out.extend_from_slice(&self.tag);
+        Bytes::from(out)
+    }
+
+    /// The parameters `params` hold; anything but exactly the 11 octets of version 1 is malformed.
+    pub(crate) fn decode(params: &[u8]) -> Result<RingParams, WireError> {
+        let Ok(params) = <[u8; RING_PARAMS_LEN]>::try_from(params) else {
+            return Err(WireError::Malformed(
+                "a ring carrier's parameters are exactly 11 octets: version, owner, flags, tag",
+            ));
+        };
+        let [version, owner, flags, tag @ ..] = params;
+        if version != 1 {
+            return Err(WireError::Malformed(
+                "a ring carrier's version is 1 (both lanes)",
+            ));
+        }
+        let owner = match owner {
+            1 => RingOwner::Origin,
+            2 => RingOwner::Relay,
+            _ => {
+                return Err(WireError::Malformed(
+                    "a ring carrier's owner is 1 (origin) or 2 (relay)",
+                ));
+            }
+        };
+        if flags & !1 != 0 {
+            return Err(WireError::Malformed(
+                "a ring carrier sets no flag but bit 0 (delegated author)",
+            ));
+        }
+        Ok(RingParams {
+            owner,
+            delegated: flags & 1 != 0,
+            tag,
+        })
+    }
 }
 
 /// One name id a session binds.
@@ -548,6 +643,14 @@ pub(crate) struct SessionRecord {
 }
 
 impl SessionRecord {
+    /// The ring the session offers (kind 5), if it offers one: its parameters, valid.
+    pub(crate) fn ring(&self) -> Option<RingParams> {
+        self.carriers
+            .iter()
+            .find(|c| c.kind == carrier::RING)
+            .and_then(|c| RingParams::decode(&c.params).ok())
+    }
+
     /// The `CHAN_SESSION` TLV; refused if it is over [`SESSION_MAX`] octets.
     pub(crate) fn encode(&self) -> Result<Bytes, WireError> {
         let (mut chain, mut octets) = (Vec::new(), 0);
@@ -669,6 +772,12 @@ impl SessionRecord {
                 let Some((kind, params)) = v.split_first() else {
                     return Err(WireError::Malformed("a carrier names its kind in its first octet"));
                 };
+                if *kind == carrier::RING {
+                    RingParams::decode(params)?;
+                    if carriers.iter().any(|c: &CarrierOffer| c.kind == carrier::RING) {
+                        return Err(WireError::Duplicate("a session's ring carrier"));
+                    }
+                }
                 carriers.push(CarrierOffer { kind: *kind, params: Bytes::copy_from_slice(params) })
             },
             S_TABLE => {

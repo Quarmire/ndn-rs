@@ -136,6 +136,8 @@ pub(crate) struct Routes {
     /// Keeps sent / Unsubs sent.
     pub(crate) keeps: super::hub::Counter,
     pub(crate) unsubs: super::hub::Counter,
+    /// Channels whose `Unsub` the connection had no room for yet (a ring carries them).
+    unsub_owed: Mutex<HashSet<u64>>,
 }
 
 impl Routes {
@@ -174,6 +176,13 @@ impl Routes {
             up.chans.entry(id).or_default().seen += 1;
         }
         self.kept.notify_waiters();
+    }
+
+    /// How many `Keep`s came back for channel `id`: what a ring's relay slot reports as its
+    /// `keeps` word in the tests.
+    #[cfg(test)]
+    pub(crate) fn kept(&self, id: u64) -> u64 {
+        self.up.lock().chans.get(&id).map_or(0, |count| count.seen)
     }
 
     /// A receiver of channel `id` was judged in and is being answered: the stream frames that
@@ -537,6 +546,23 @@ impl NodeInner {
         }
     }
 
+    /// The route of channel `id` is no longer wanted by this node: a ring carries the session
+    /// (SHAPES-RING §4.3), so one `Unsub` goes upstream and no `Keep` follows. The forwarder's
+    /// fan-out hands this node no second copy of what the ring gives it. An `Unsub` the
+    /// connection had no room for is sent by the next pass. Does nothing on a node that attached
+    /// no forwarder: it has no route there.
+    pub(crate) fn chan_route_unsub(&self, id: u64) {
+        let routes = &self.chan.route;
+        let Some(conn) = routes.conn() else { return };
+        match conn.try_send_side(up_frame(id, UpOp::Unsub), SideClass::Datagram) {
+            Ok(()) => routes.unsubs.bump(),
+            Err(SideRefused::Full) => {
+                routes.unsub_owed.lock().insert(id);
+            }
+            Err(_) => {}
+        }
+    }
+
     /// `sink`, an `Items`, was dropped: each session it took that no other `Items` takes lapses
     /// (ended as [`EndReason::Left`] and dropped), its `Unsub` goes upstream at once, and no
     /// `Keep` follows. Does nothing on a node that attached no forwarder. A later `get` over
@@ -608,6 +634,7 @@ impl NodeInner {
         session.end(EndReason::Left);
         self.chan.sessions.remove(session.id());
         self.chan.rx.release_channel(session.id());
+        self.chan.rings.forget(session.id());
     }
 
     /// The route maintenance of one pass of the node's task at `now`: `Keep`s due, the `Unsub`
@@ -620,7 +647,9 @@ impl NodeInner {
         let mut told = Vec::new();
         for session in &sessions {
             let id = session.id();
-            if session.ended().is_some() {
+            // A session a ring carries is sent no `Keep`: the ring has every class, and the route
+            // was given up with one `Unsub` when it attached.
+            if session.ended().is_some() || self.chan.rings.carries(id) {
                 continue;
             }
             let entry = keeping.entry(id).or_insert(Keeping {
@@ -680,6 +709,17 @@ impl NodeInner {
             }
         });
         drop(keeping);
+        // The `Unsub` a ring-attached session owes, which the connection had no room for.
+        let owed: Vec<u64> = routes.unsub_owed.lock().drain().collect();
+        for id in owed {
+            match conn.try_send_side(up_frame(id, UpOp::Unsub), SideClass::Datagram) {
+                Err(SideRefused::Full) => {
+                    routes.unsub_owed.lock().insert(id);
+                }
+                Ok(()) => routes.unsubs.bump(),
+                Err(_) => {}
+            }
+        }
         for (space, mode, id, sender) in told {
             self.chan
                 .rx
