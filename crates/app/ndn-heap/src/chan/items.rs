@@ -276,6 +276,12 @@ impl Sink {
         !st.closed && self.overflow == Congestion::Block && st.fifo.is_full()
     }
 
+    /// Whether this sink takes `path` and [`Self::blocks`]: the emission of a `Reliable` or
+    /// `Window` message at `path` by this node waits for it (the local feed).
+    pub(crate) fn blocks_path(&self, path: &Name) -> bool {
+        self.select.matches(path) && self.blocks()
+    }
+
     /// Wait until the FIFO has room (or the sink is closed). Returns at once when it has.
     pub(crate) async fn wait_room(&self) {
         loop {

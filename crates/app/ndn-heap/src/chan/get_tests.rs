@@ -1249,3 +1249,46 @@ async fn an_items_poll_registers_its_waker_only_when_nothing_is_ready_and_is_wok
     }
     assert_eq!(second.0.load(Ordering::SeqCst), 0);
 }
+
+/// An emission that goes to a receiver is also given to the sender's own `get`, once, and the two
+/// copies are one emission: the same `(slot, seq)`. The sender's own is verified at once; the
+/// receiver's is as the checkpoint rule has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_emission_a_receiver_gets_reaches_the_senders_own_get_once_with_the_same_identity() {
+    let w = three(LinkConfig::default(), 4096).await;
+    let bob = w.bob();
+    let mut own = bob.get(everything(), emitted_only()).unwrap();
+    let mut watcher = carol_get(&w, emitted_only());
+    w.join(ChannelMode::Reliable).await;
+    for i in 0..5 {
+        bob.emit(
+            &n("/n"),
+            Bytes::from(i.to_string()),
+            EmitOptions::reliable(),
+        )
+        .await
+        .unwrap();
+    }
+    let came = pump_until(&w, &mut watcher, "4").await;
+    let mine: Vec<Got> = drain(&mut own).into_iter().map(|r| r.unwrap()).collect();
+    let ids = |items: &[Got]| -> Vec<(u16, u64, String)> {
+        items
+            .iter()
+            .map(|got| match &got.kind {
+                Kind::Emitted(e) => (e.slot, e.seq, String::from_utf8_lossy(&got.bytes).into()),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(ids(&mine).len(), 5, "once each: {:?}", ids(&mine));
+    assert_eq!(
+        ids(&mine),
+        ids(&came),
+        "the same emissions, in the same order, under the same (slot, seq)"
+    );
+    assert!(
+        mine.iter()
+            .all(|got| matches!(&got.kind, Kind::Emitted(e) if e.verified))
+    );
+    assert_eq!(mine[0].author, came[0].author, "the same device and person");
+}

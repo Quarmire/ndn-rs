@@ -2955,7 +2955,8 @@ when it returns the kept watcher and, with `Live::Emitted`, the emission sink
 are registered, so nothing after the call is lost. Each item says what it is
 (`Got.kind`): **`Kept`** is the register's head of a path (`Kept.id`, durable,
 signed, `removed: true` with empty `bytes` for a removal), **`Emitted`** is an
-ephemeral message of a channel and is never the current value of a path.
+ephemeral message of a channel, a remote sender's or this node's own (item 9), and is
+never the current value of a path.
 
 1. *Order.* The kept listing first, always: every path under `what` with a
    value, in path order, as `Put` of `watch` lists them (§10.4); `Items::caught_up`
@@ -3031,6 +3032,16 @@ ephemeral message of a channel and is never the current value of a path.
    head again, instead of every winner, and tells what it did not tell: it loses no head.
    `Kept` and `GetNotice` are `#[non_exhaustive]`: build a `Kept` with `Kept::new(id)`, match
    a `GetNotice` with a wildcard arm.
+9. *A node's `get` yields its own emissions.* A message this node `emit`s is given, in
+   process and before it is sealed, to the `Items` of this node whose selector and
+   modes take it (channel.md §17.11): with no receiver, no carrier and no forwarder,
+   the node asks no session of itself and needs none. It follows the mode as a
+   remote sender's does (`Latest` the newest per author slot and path, `Reliable` and
+   `Window` in order with `Block` holding the `emit` until the reader has room and `Drop`
+   discarding the oldest and telling `Lagged`), its `author` is this node's device and
+   person, `Emitted::slot` is the channel's author slot (0 for the node itself), and
+   `Emitted::verified` is `true` at once, for `Trust::Prompt` and `Trust::Verified`
+   alike: the node made it and it never left the process.
 
 `get` refuses with `BadRequest` for `kept: false` with `Live::Off` (it asks for
 nothing), `NotAllowed` for `Live::Emitted` on a space this device only follows

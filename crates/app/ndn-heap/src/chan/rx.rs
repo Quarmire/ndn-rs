@@ -26,7 +26,7 @@
 use super::FastMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -48,6 +48,7 @@ use super::latest::Pair;
 use super::limits::{
     FRAME_OVERHEAD, MIN_FRAME_LEN, STREAM_FRAME_DEFAULT, STREAM_FRAME_MAX, message_limit_for,
 };
+use super::local::SinkSet;
 use super::message::{Message, Origin};
 use super::replay::{Replay, ReplayWindow};
 use super::rx_hold::Hold;
@@ -644,7 +645,7 @@ impl ChannelRx {
 
     /// The sinks of this channel's space that take its mode, as of the registry's generation.
     fn lanes(&self, rx: &Receivers) -> Arc<Lanes> {
-        let generation = rx.generation.load(Ordering::Acquire);
+        let generation = rx.sinks.generation();
         {
             let cached = self.sinks.read();
             if cached.0 == generation {
@@ -2338,6 +2339,7 @@ impl ChannelRx {
                 bytes: message.payload,
                 author: Arc::clone(&self.author),
                 kind: Kind::Emitted(Emitted {
+                    slot: 0,
                     seq,
                     stands,
                     verified: pipe.verified,
@@ -2406,9 +2408,9 @@ const COOPERATE_OCTETS: usize = 64 * 1024;
 #[derive(Default)]
 pub(crate) struct Receivers {
     channels: Mutex<FastMap<u64, Arc<ChannelRx>>>,
-    sinks: Mutex<Vec<Arc<Sink>>>,
-    /// Moves whenever `sinks` does, so a channel knows its cached list is stale.
-    generation: AtomicU64,
+    /// The `Items` of the node, shared with the senders' local feed ([`super::local`]); its
+    /// generation moves whenever the list does, so a channel knows its cached selection is stale.
+    sinks: Arc<SinkSet>,
     /// Messages held for an unbound id across the channels: nothing to sweep while it is zero.
     held: AtomicUsize,
     /// Frames of channels with no session, held for one (see [`rx_hold`](super::rx_hold)).
@@ -2470,13 +2472,16 @@ impl Receivers {
     }
 
     pub(crate) fn add_sink(&self, sink: Arc<Sink>) {
-        self.sinks.lock().push(sink);
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.sinks.add(sink);
     }
 
     pub(crate) fn remove_sink(&self, sink: &Arc<Sink>) {
-        self.sinks.lock().retain(|s| !Arc::ptr_eq(s, sink));
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.sinks.remove(sink);
+    }
+
+    /// The node's `Items`, as the senders' local feed reads them.
+    pub(crate) fn sink_set(&self) -> Arc<SinkSet> {
+        Arc::clone(&self.sinks)
     }
 
     /// Whether any `Items` takes the channels of `space` in `mode`.

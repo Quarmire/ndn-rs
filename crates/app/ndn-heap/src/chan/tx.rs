@@ -49,7 +49,9 @@ use super::frag::{
 use super::frame::{self, Header};
 use super::history::{Held, History, StandFull, Standing};
 use super::hub::Counter;
+use super::items::Sink;
 use super::limits::{self, FRAME_OVERHEAD, MESSAGE_DEFAULT, MIN_FRAME_LEN, NAME_MAX};
+use super::local::Local;
 use super::message::{MessageWriter, Origin, OutMessage, WriteError};
 use super::queues::{Fifo, FragPart, Item, LatestSet, Pending, weight};
 use super::ring::{SentFrames, frame_hash};
@@ -176,6 +178,11 @@ pub(crate) trait KeySource: Send + Sync {
     /// How this sender signs checkpoints; `None`: it sends none (a signer that is not Ed25519, or a
     /// sender with no key store). Read once, when the channel is made.
     fn checkpointing(&self) -> Option<Checkpointing> {
+        None
+    }
+    /// The node's own readers of this channel's messages (the local feed, [`super::local`]); `None`
+    /// for a channel whose sender has no node to read it.
+    fn local(&self) -> Option<&Local> {
         None
     }
 }
@@ -381,6 +388,9 @@ pub(crate) enum Attempt<'a> {
     },
     /// The queue has no room: wait for it, then try again.
     Wait(tokio::sync::futures::Notified<'a>),
+    /// A reader of this node's own `get` has no room for the message (the local feed): wait for it
+    /// ([`Sink::wait_room`]), then try again.
+    WaitLocal(Arc<Sink>),
 }
 
 impl Kick {
@@ -1162,6 +1172,7 @@ impl TxChannel {
                     return Ok(());
                 }
                 Attempt::Wait(notified) => notified.await,
+                Attempt::WaitLocal(sink) => sink.wait_room().await,
             }
         }
     }
@@ -1208,6 +1219,7 @@ impl TxChannel {
                 carrier: writer,
             },
             Step::Wait => Attempt::Wait(waiting.unwrap_or_else(|| self.room.notified())),
+            Step::WaitLocal(sink) => Attempt::WaitLocal(sink),
         })
     }
 
@@ -1339,10 +1351,37 @@ impl TxChannel {
             }
             .into());
         }
+        // The node's own readers (the local feed): a message that goes to them waits for their
+        // room before anything changes, as it waits for the queue's. A `Drop` emitter does not
+        // wait for a reader that never loses: the emission is refused and reaches nobody.
+        let local = self
+            .keys
+            .local()
+            .map(|feed| (feed, feed.sinks()))
+            .filter(|(_, sinks)| !sinks.is_empty());
+        if self.mode != ChannelMode::Latest
+            && let Some((_, sinks)) = &local
+            && let Some(sink) = Local::blocked_by(sinks, path)
+        {
+            return match opts.congestion {
+                Congestion::Block => Ok(Step::WaitLocal(sink)),
+                Congestion::Drop => Err(EmitError::Congested {
+                    retry_after: CONGESTED_RETRY,
+                }
+                .into()),
+            };
+        }
         // A message over one frame is sent as a run of fragments on the stream (channel.md §19).
         let whole = payload.len() <= self.message_limit;
         let Some(carrier) = routed else {
-            return self.quiet(st, path, payload, opts, stand_secs, now);
+            return self.quiet(
+                st,
+                path,
+                payload,
+                opts,
+                now,
+                local.as_ref().map(|(feed, sinks)| (*feed, &sinks[..])),
+            );
         };
         let stream = carrier.has_stream();
         // A receiver behind a hop with no stream is given no `BIND`, so no message of the
@@ -1545,6 +1584,7 @@ impl TxChannel {
                 }
             }
             let whole = std::mem::take(payload);
+            let for_local = local.as_ref().map(|_| whole.clone());
             self.stats.emitted.bump();
             self.push_fragments(
                 st,
@@ -1556,9 +1596,18 @@ impl TxChannel {
                 charge,
                 now,
             );
+            // The message's sequence is its last fragment's, the last one taken.
+            if let Some((feed, sinks)) = &local
+                && let Some(whole) = for_local
+            {
+                feed.deliver(sinks, self.id, path, whole, st.next_seq - 1);
+            }
             return Ok(Step::Done(self.kicks(st)));
         }
         let seq = st.take_seq();
+        if let Some((feed, sinks)) = &local {
+            feed.deliver(sinks, self.id, path, payload.clone(), seq);
+        }
         if let Some(stand) = opts.stand {
             let _ = st
                 .standing
@@ -1697,19 +1746,24 @@ impl TxChannel {
     }
 
     /// An emission nobody receives: nothing is sent. A standing value is still held, and a
-    /// `Window` message goes into the window, for a receiver that joins later.
+    /// `Window` message goes into the window, for a receiver that joins later. The node's own
+    /// readers (`local`) are given it all the same, with a sequence of the channel's.
     fn quiet(
         &self,
         st: &mut State,
         path: &Name,
         payload: &Bytes,
         opts: &EmitOptions,
-        stand_secs: Option<u64>,
         now: Instant,
+        local: Option<(&Local, &[Arc<Sink>])>,
     ) -> Result<Step, Refused> {
         self.stats.unrouted.bump();
         let window = matches!(opts.mode, Mode::Window(_));
         if !window && opts.stand.is_none() {
+            if let Some((feed, sinks)) = local {
+                let seq = st.take_seq();
+                feed.deliver(sinks, self.id, path, payload.clone(), seq);
+            }
             return Ok(Step::Done(Kick::default()));
         }
         let octets = table::name_octets(path);
@@ -1748,7 +1802,9 @@ impl TxChannel {
             }
             st.history.record(held, &w, now);
         }
-        let _ = stand_secs;
+        if let Some((feed, sinks)) = local {
+            feed.deliver(sinks, self.id, path, payload.clone(), seq);
+        }
         Ok(Step::Done(Kick::default()))
     }
 
@@ -3023,6 +3079,8 @@ impl TxChannel {
 enum Step {
     Done(Kick),
     Wait,
+    /// A reader of the node's own `get` has no room (the local feed).
+    WaitLocal(Arc<Sink>),
 }
 
 fn stand_refused(full: StandFull) -> EmitError {

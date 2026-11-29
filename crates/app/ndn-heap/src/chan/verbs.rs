@@ -455,11 +455,16 @@ impl Kept {
     }
 }
 
-/// An emission as received.
+/// An emission as received, or as this node's own `get` is given it (the local feed).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Emitted {
-    /// The channel's sequence of the message (the original one for a replay).
+    /// The channel's sequence of the message (the original one for a replay). Sequences are per
+    /// author slot: `(slot, seq)` is the identity of an emission.
     pub seq: u64,
+    /// The author slot of the channel the message came on: 0 for the device's own node and for
+    /// every sender that predates slots, 1 and up for an app attached to the device that writes
+    /// channels of its own. It says which of the device's authors wrote an item, never which app.
+    pub slot: u16,
     /// What is left of a stated lifetime, for a standing value; `None` for a live emission.
     pub stands: Option<Duration>,
     /// Whether a signed checkpoint of the sender had listed this frame **before it was given**
@@ -468,7 +473,9 @@ pub struct Emitted {
     /// frame as soon as it opens under the channel's key, which every reader of the space holds,
     /// and the checkpoint that covers it comes later (a [`GetNotice::Retracted`] follows a frame
     /// it contradicts, and none follows a frame of a channel that sends no checkpoints). A
-    /// `Prompt` item is therefore never marked verified afterwards.
+    /// `Prompt` item is therefore never marked verified afterwards. An item of this node's own
+    /// emissions (the local feed, [`Heap::emit`](crate::Heap::emit) reaching this node's own `get`)
+    /// is `true` at once for either trust: the node signed it itself and it never left the process.
     pub verified: bool,
 }
 

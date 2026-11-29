@@ -14,9 +14,10 @@ use ndn_foundation_types::Name;
 
 use super::answer::FRAME_MAX;
 use super::channels::{Admitted, Cap, SendKey};
+use super::local::Local;
 use super::standing::{Who, gate};
 use super::tx::{Attempt, Checkpointing, ClaimRefused, KeySource, Refused, Terms, TxChannel};
-use super::verbs::{EmitError, EmitOptions};
+use super::verbs::{Author, EmitError, EmitOptions};
 use super::wire::{ChanAsk, ChannelMode, carrier};
 use crate::error::HeapError;
 use crate::node::NodeInner;
@@ -31,6 +32,8 @@ struct NodeKeys {
     node: Weak<NodeInner>,
     space: Name,
     mode: ChannelMode,
+    /// This channel's message to the node's own readers ([`super::local`]).
+    local: Local,
 }
 
 impl KeySource for NodeKeys {
@@ -67,6 +70,10 @@ impl KeySource for NodeKeys {
             }
         })
     }
+
+    fn local(&self) -> Option<&Local> {
+        Some(&self.local)
+    }
 }
 
 impl NodeInner {
@@ -87,6 +94,14 @@ impl NodeInner {
                     node: Arc::downgrade(&self.arc()),
                     space: space.clone(),
                     mode,
+                    // This device's own item: its device and its person, slot 0 (the node's own).
+                    local: Local::new(
+                        self.chan.rx.sink_set(),
+                        space.clone(),
+                        mode,
+                        Author::shared(self.person_of(&self.device), self.device.clone()),
+                        0,
+                    ),
                 }),
                 Arc::clone(&self.tasks),
                 Arc::clone(&tx.carrier),
@@ -257,7 +272,7 @@ impl Heap {
                     let runner = kick.any().then(|| Arc::clone(held));
                     Some(Ok((runner, kick, carrier)))
                 }
-                Ok(Attempt::Wait(_)) | Err(Refused::Gone) => None,
+                Ok(Attempt::Wait(_) | Attempt::WaitLocal(_)) | Err(Refused::Gone) => None,
                 Err(Refused::Error(e)) => Some(Err(e)),
             }
         })??;

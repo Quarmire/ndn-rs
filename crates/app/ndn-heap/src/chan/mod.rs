@@ -33,6 +33,7 @@ pub(crate) mod items;
 pub(crate) mod key;
 pub(crate) mod latest;
 pub(crate) mod limits;
+pub(crate) mod local;
 pub(crate) mod message;
 pub(crate) mod pair;
 pub(crate) mod qframe;
@@ -98,3 +99,6 @@ mod frag_tests;
 
 #[cfg(test)]
 mod heard_tests;
+
+#[cfg(test)]
+mod local_tests;
