@@ -668,6 +668,24 @@ async fn an_attach_from_another_host_is_not_here_and_costs_one_connect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_answer_to_a_ring_attached_session_gives_the_route_up_again() {
+    let (rig, host) = ringed(false).await;
+    let (bob, carol) = (rig.bob(), rig.carol());
+    let items = live(carol);
+    let info = carol.ask_channel(&space(), bob.name()).await.unwrap();
+    eventually("HELLO", || items.hello_seen()).await;
+    let route = &carol.inner.chan.route;
+    eventually("the first Unsub", || route.unsubs.get() == 1).await;
+    // The sender answers again (a renewal, an announce's ask): its session Data lays the route at
+    // the forwarder again, so the receiver gives it up again, and still sends no Keep.
+    carol.ask_channel(&space(), bob.name()).await.unwrap();
+    assert_eq!(route.unsubs.get(), 2, "a second Unsub");
+    assert_eq!(route.keeps.get(), 0, "and no Keep");
+    eventually("no route to copy from", || rig.sinks(info.channel) == 0).await;
+    assert_eq!(host.attach_calls.load(Ordering::SeqCst), 1, "attached once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ring_that_ends_makes_the_receiver_ask_again_and_use_the_route() {
     let (rig, host) = ringed(true).await;
     let (bob, carol) = (rig.bob(), rig.carol());

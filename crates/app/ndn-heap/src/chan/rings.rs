@@ -291,6 +291,11 @@ impl NodeInner {
         let id = session.id();
         let _one_at_a_time = rings.attaching.lock().await;
         if let Some(carried) = rings.state_is(id) {
+            // An answer again to a session a ring carries (a renewal, an announce-driven ask)
+            // laid the route again at every forwarder on its way here: it is given up again.
+            if carried {
+                self.chan_route_unsub(id);
+            }
             return carried;
         }
         let name = ring_name(session.sender(), id, &params.tag);
