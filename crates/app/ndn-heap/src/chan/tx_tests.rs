@@ -23,6 +23,7 @@ use super::frame;
 use super::key::ChannelKey;
 use super::limits::{MESSAGE_DEFAULT, MESSAGE_MAX, STREAM_FRAME_MAX};
 use super::message::{Origin, ReadMessage};
+use super::queues::MIN_WEIGHT;
 use super::table::name_octets;
 use super::tx::{
     BURST_GAP, KeySource, QUEUE_BYTES, Refused, SEQ_END, SEQ_HEADROOM, SINCE_REPLAY_EVERY,
@@ -1259,44 +1260,67 @@ async fn a_full_default_window_is_replayed_to_a_since_ask_of_an_empty_fifo() {
     let _ = rig.link.take_stream();
 }
 
-/// The FIFO weighs a message with an overhead, as the receiver's does, so a queue of empty or
-/// one-octet messages is bounded in number: without it a megabyte of them is a million messages,
-/// 4,000 frames ahead of the checkpoint queued behind them (security review 2, L-b). The stream
-/// takes one frame and no more, and the emissions are polled once each so the writer does not run.
+/// How many messages of `size` octets a `Reliable` sender queues before an emission would wait,
+/// asked up to `limit`. The stream takes one frame and no more, and the emissions are polled once
+/// each so the writer does not run.
+fn messages_queued(size: usize, limit: usize) -> usize {
+    use futures::FutureExt;
+    let rig = rig(
+        ChannelMode::Reliable,
+        LinkConfig {
+            stream_window: 1,
+            ..LinkConfig::default()
+        },
+    );
+    let payload = Bytes::from(vec![7u8; size]);
+    let mut queued = 0usize;
+    while queued < limit {
+        let taken = rig
+            .tx
+            .emit(&name(1), &payload, &EmitOptions::reliable(), rig.t0)
+            .now_or_never();
+        match taken {
+            Some(done) => {
+                done.expect("the emission is taken");
+                queued += 1;
+            }
+            None => break,
+        }
+    }
+    queued
+}
+
+/// The FIFO weighs a message at least `MIN_WEIGHT`, so a queue of empty or one-octet messages is
+/// bounded in number: without it a megabyte of them is a million messages, entries a queue of
+/// that size pins and thousands of frames ahead of the checkpoint queued behind them (security
+/// review 2, L-b).
 #[tokio::test]
 async fn a_queue_of_empty_or_one_octet_messages_is_bounded_in_number() {
-    use super::fifo::ENTRY_OVERHEAD;
-    use futures::FutureExt;
+    let most = QUEUE_BYTES / MIN_WEIGHT;
     for size in [0usize, 1] {
-        let rig = rig(
-            ChannelMode::Reliable,
-            LinkConfig {
-                stream_window: 1,
-                ..LinkConfig::default()
-            },
-        );
-        let payload = Bytes::from(vec![7u8; size]);
-        let mut queued = 0usize;
-        while queued < 40_000 {
-            let taken = rig
-                .tx
-                .emit(&name(1), &payload, &EmitOptions::reliable(), rig.t0)
-                .now_or_never();
-            match taken {
-                Some(done) => {
-                    done.expect("the emission is taken");
-                    queued += 1;
-                }
-                None => break,
-            }
-        }
+        let queued = messages_queued(size, 2 * most);
         assert!(
-            queued <= QUEUE_BYTES / ENTRY_OVERHEAD,
+            queued <= most,
             "{queued} messages of {size} octets were queued in a FIFO of {QUEUE_BYTES}: at most \
-             {} (each weighs {ENTRY_OVERHEAD} and its payload)",
-            QUEUE_BYTES / ENTRY_OVERHEAD
+             {most} (each weighs at least {MIN_WEIGHT})"
         );
     }
+}
+
+/// The bound on the number of messages does not touch an ordinary small one: a message of 8 octets
+/// weighs its 8 octets, so 131,072 of them (the megabyte) are queued before the producer waits,
+/// as before the weight was added. An overhead of 64 octets each left room for 14,563: a flood
+/// of them met the bound some thirty times as often (519 waits in a run of 8.2 million messages
+/// against 16) and ndf's `Reliable` row of 8-octet messages lost 17 % of its rate.
+#[tokio::test]
+async fn messages_of_eight_octets_fill_the_queue_to_its_byte_bound() {
+    let all = QUEUE_BYTES / 8;
+    assert_eq!(all, 131_072);
+    assert_eq!(
+        messages_queued(8, all + 1),
+        all,
+        "8-octet messages are queued until the byte bound of {QUEUE_BYTES} octets"
+    );
 }
 
 /// A claim after a real release, the first for a while, is welcomed like a new receiver: `HELLO`,

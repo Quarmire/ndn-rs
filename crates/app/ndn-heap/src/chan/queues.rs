@@ -14,16 +14,27 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::fifo::ENTRY_OVERHEAD;
 use super::frag::Charge;
 use super::limits;
 use super::message::{Origin, OutMessage};
 use crate::rt::Instant;
 
-/// What a data message of `payload` octets weighs in the sender's FIFO: the payload and
-/// [`ENTRY_OVERHEAD`], the receiver's FIFO's weight.
+/// The least a data message weighs in the sender's FIFO. A message of 8 octets or more weighs its
+/// payload, so the bytes bound the payload of ordinary messages as they always did; an empty or
+/// one-octet message weighs 8, so a queue of them is bounded in number: `QUEUE_BYTES / 8` =
+/// 131,072 messages, the number 8-octet messages already reach: about 515 frames of 255, and
+/// 27 MiB of entries (an `Item` is 208 octets). Without it a megabyte of empty messages is a
+/// million entries and thousands of frames (security review 2, L-b). The receiver's FIFO charges
+/// each entry 64 octets (`fifo::ENTRY_OVERHEAD`); the sender's does not: that left room for
+/// 14,563 messages of 8 octets instead of 131,072, and ndf's `Reliable` row of 8-octet messages
+/// lost 17 % of its rate. The frames ahead of a checkpoint are bounded by the cut
+/// (`State::cut_if_due`), so this bound is the number of entries, not of frames.
+pub(crate) const MIN_WEIGHT: usize = 8;
+
+/// What a data message of `payload` octets weighs in the sender's FIFO: its payload, and at least
+/// [`MIN_WEIGHT`].
 pub(crate) fn weight(payload: usize) -> usize {
-    payload.saturating_add(ENTRY_OVERHEAD)
+    payload.max(MIN_WEIGHT)
 }
 
 /// What a fragment of a message that fits no frame carries beside its payload (channel.md §19).
@@ -357,15 +368,13 @@ impl Fifo {
     }
 
     /// What the data waiting weighs, those in a frame being written included: what `queue_bytes`
-    /// bounds. Each message weighs its payload and [`ENTRY_OVERHEAD`] ([`weight`]), as a message of
-    /// the receiver's queue does, so a queue of empty or one-octet messages is bounded in number
-    /// (a message under two octets would otherwise be 255 to a frame and a megabyte of them
-    /// 4,096 frames ahead of the checkpoint queued behind them).
+    /// bounds. A message weighs its payload, or [`MIN_WEIGHT`] if that is less ([`weight`]), so
+    /// a queue of empty or one-octet messages is no longer than one of 8-octet messages.
     pub(crate) fn data_bytes(&self) -> usize {
         self.data_bytes
     }
 
-    /// Payload octets of the data that a full queue may drop: all but a frame being written, and
+    /// What the data that a full queue may drop weighs: all but a frame being written, and
     /// all but the rest of a message that has begun to be written (a message is dropped whole or
     /// kept whole, channel.md §19.4).
     pub(crate) fn evictable_bytes(&self) -> usize {
