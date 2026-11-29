@@ -165,13 +165,18 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
         }
         let outcome = side.on_frame(face_id, frame, &face_table);
         trace!(target: t::FACE_SYSTEM, face=%face_id, ?outcome, "stream lane: side frame");
-        if side.reads_rings()
-            && matches!(outcome, crate::side::SideOutcome::Routed { delivered, .. } if delivered > 0)
-        {
-            flush_due = true;
+        // Every frame taken counts toward the pass, delivered or not: a writer whose frames
+        // deliver nothing (another id, no route, no sink) must not keep this task on its thread.
+        if side.reads_rings() {
+            if matches!(outcome, crate::side::SideOutcome::Routed { delivered, .. } if delivered > 0)
+            {
+                flush_due = true;
+            }
             pass += 1;
             if pass >= RING_PASS_MAX {
-                side.flush_sinks(face_id, &face_table);
+                if flush_due {
+                    side.flush_sinks(face_id, &face_table);
+                }
                 (flush_due, pass) = (false, 0);
                 tokio::task::yield_now().await;
             }
@@ -315,13 +320,18 @@ pub(crate) async fn run_face_reader(
                     {
                         tokio::task::yield_now().await;
                     }
-                    if side.reads_rings()
-                        && matches!(outcome, crate::side::SideOutcome::Routed { delivered, .. } if delivered > 0)
-                    {
-                        flush_due = true;
+                    // Every frame taken counts toward the pass, delivered or not (see the
+                    // stream lane): the cap yields, and the next read observes `cancel`.
+                    if side.reads_rings() {
+                        if matches!(outcome, crate::side::SideOutcome::Routed { delivered, .. } if delivered > 0)
+                        {
+                            flush_due = true;
+                        }
                         pass += 1;
                         if pass >= RING_PASS_MAX {
-                            side.flush_sinks(face_id, &face_table);
+                            if flush_due {
+                                side.flush_sinks(face_id, &face_table);
+                            }
                             (flush_due, pass) = (false, 0);
                             tokio::task::yield_now().await;
                         }

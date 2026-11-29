@@ -1092,6 +1092,8 @@ pub struct SideTable {
     /// How many bindings there are: the data path looks at its face's binding only while this
     /// is not 0.
     ring_count: AtomicUsize,
+    /// Ring faces whose registrant left, for the engine to remove ([`take_orphan_rings`]).
+    orphans: Mutex<Vec<FaceId>>,
 }
 
 impl SideTable {
@@ -1122,6 +1124,7 @@ impl SideTable {
             counters: Counters::default(),
             rings: Mutex::new(Rings::default()),
             ring_count: AtomicUsize::new(0),
+            orphans: Mutex::new(Vec::new()),
         }
     }
 
@@ -2050,6 +2053,13 @@ impl SideTable {
             if let Some(id) = rings.by_face.get(&face).copied() {
                 self.forget_ring(&mut rings, id);
             }
+            let owned: Vec<u64> = rings
+                .by_id
+                .iter()
+                .filter(|(_, e)| e.binding.registrant == face)
+                .map(|(id, _)| *id)
+                .collect();
+            self.drop_orphaned(&mut q, &mut rings, &mut sourceless, owned);
         }
         // Its breadcrumbs go with it, and those of the routes it was the source of: no answer
         // can come down a route that has no source.
@@ -2123,6 +2133,13 @@ impl SideTable {
             for id in gone {
                 self.forget_ring(&mut rings, id);
             }
+            let lost: Vec<u64> = rings
+                .by_id
+                .iter()
+                .filter(|(_, e)| faces.get(e.binding.registrant).is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            self.drop_orphaned(&mut q, &mut rings, &mut sourceless, lost);
         }
         self.pit
             .lock()
@@ -2557,6 +2574,38 @@ impl SideTable {
             .collect();
         out.sort_by_key(|b| b.id);
         out
+    }
+
+    /// The bindings `ids` lost their registrant: forget them (the registrant's count is freed),
+    /// remove the routes their rings fed, and name each ring's face for the engine to remove
+    /// ([`take_orphan_rings`](Self::take_orphan_rings)). The caller holds `quota` and `rings`.
+    fn drop_orphaned(
+        &self,
+        q: &mut Quota,
+        rings: &mut Rings,
+        sourceless: &mut HashSet<u64>,
+        ids: Vec<u64>,
+    ) {
+        for id in ids {
+            let Some(binding) = self.forget_ring(rings, id) else {
+                continue;
+            };
+            let route = self.routes.get(&id).map(|r| Arc::clone(&r));
+            if let Some(route) = route
+                && route.source == binding.ring
+            {
+                sourceless.insert(id);
+                self.remove_route(q, id, &route);
+            }
+            self.orphans.lock().unwrap().push(binding.ring);
+        }
+    }
+
+    /// The ring faces whose registrant left (by [`remove_face`](Self::remove_face) or the
+    /// sweep) since the last call: a ring is a registrant's, and goes with it. The engine
+    /// removes each face (which frees the ring's relay slot).
+    pub fn take_orphan_rings(&self) -> Vec<FaceId> {
+        std::mem::take(&mut *self.orphans.lock().unwrap())
     }
 
     /// Whether any ring is bound: the engine's readers look for passes to end only then.

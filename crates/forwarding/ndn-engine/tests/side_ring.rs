@@ -998,3 +998,216 @@ async fn the_stream_lane_declares_its_wait_to_the_ring_refreshes_it_and_clears_i
     assert_eq!(waiting(&hring), 3, "no note while nothing waits");
     assert_eq!(hring.feedback().last().unwrap().sink_limit, 1_300);
 }
+
+// ---- review fixes ----
+
+/// A ring's reader face that is never empty and never waits: a hostile writer that out-produces
+/// the reader (a real ring's `recv_bytes` returns `Ready` while its lane has frames, with no
+/// tokio resource in between to spend the task's budget). Every frame is the same one.
+struct Flood {
+    id: FaceId,
+    lane: bool,
+    frame: Bytes,
+    armed: std::sync::atomic::AtomicBool,
+    start: tokio::sync::Notify,
+    remaining: Arc<AtomicU64>,
+}
+
+impl Flood {
+    async fn next(&self) -> Result<Bytes, ndn_transport::FaceError> {
+        while !self.armed.load(Ordering::Relaxed) {
+            self.start.notified().await;
+        }
+        let took = self
+            .remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        if took.is_ok() {
+            Ok(self.frame.clone())
+        } else {
+            std::future::pending().await
+        }
+    }
+}
+
+struct Shared(Arc<Flood>);
+
+impl ndn_transport::Transport for Shared {
+    fn id(&self) -> FaceId {
+        self.0.id
+    }
+    fn kind(&self) -> FaceKind {
+        FaceKind::Shm
+    }
+    fn side_frame_max(&self) -> usize {
+        46
+    }
+    fn side_carries(&self, class: SideClass) -> bool {
+        class == SideClass::Datagram
+    }
+    fn side_stream_lane(&self) -> bool {
+        self.0.lane
+    }
+    async fn send_bytes(&self, _w: Bytes) -> Result<(), ndn_transport::FaceError> {
+        Ok(())
+    }
+    async fn recv_bytes(&self) -> Result<Bytes, ndn_transport::FaceError> {
+        if self.0.lane {
+            std::future::pending().await
+        } else {
+            self.0.next().await
+        }
+    }
+    async fn recv_side_stream(&self) -> Result<Bytes, ndn_transport::FaceError> {
+        self.0.next().await
+    }
+}
+
+/// A flood of frames that deliver nothing (here: another channel's id, `wrong_source`) does not
+/// pin the runtime's thread: the reader yields after each batch it took, whether or not a
+/// frame was delivered, so another task runs while the flood is on; and removing the face (what
+/// `ring-detach` does) stops the reader under the flood.
+async fn a_flood_that_delivers_nothing_does_not_starve_the_runtime(lane: bool) {
+    let remaining = Arc::new(AtomicU64::new(5_000_000));
+    let wrong = if lane {
+        stream_frame(OTHER, 1)
+    } else {
+        datagram(OTHER, 1)
+    };
+    let flood = Arc::new(Flood {
+        id: FaceId(3),
+        lane,
+        frame: wrong,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        start: tokio::sync::Notify::new(),
+        remaining: Arc::clone(&remaining),
+    });
+    let (s, _hs) = face(1, FaceKind::App);
+    let (e, _sd) = EngineBuilder::new(EngineConfig::default())
+        .face(s)
+        .face(Shared(Arc::clone(&flood)))
+        .build()
+        .await
+        .expect("engine build");
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    // Another task of this (current-thread) runtime, which says how much of the flood was left
+    // the second time it ran.
+    let ticks = Arc::new(AtomicU64::new(0));
+    let left_at_second_tick = Arc::new(AtomicU64::new(u64::MAX));
+    let canary = {
+        let (ticks, left, remaining) = (
+            Arc::clone(&ticks),
+            Arc::clone(&left_at_second_tick),
+            Arc::clone(&remaining),
+        );
+        tokio::spawn(async move {
+            loop {
+                tokio::task::yield_now().await;
+                if ticks.fetch_add(1, Ordering::Relaxed) == 1 {
+                    left.store(remaining.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+        })
+    };
+    tokio::task::yield_now().await;
+    flood.armed.store(true, Ordering::Relaxed);
+    flood.start.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        ticks.load(Ordering::Relaxed) >= 2,
+        "another task never ran: the reader held the thread (lane: {lane})"
+    );
+    let left = left_at_second_tick.load(Ordering::Relaxed);
+    assert!(
+        left > 4_000_000,
+        "another task first ran when only {left} of 5,000,000 frames were left: the reader \
+         took the flood in one go (lane: {lane})"
+    );
+    // Removing the face stops the reader, flood or not.
+    e.remove_face(FaceId(3));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let a = remaining.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let b = remaining.load(Ordering::Relaxed);
+    assert_eq!(
+        a, b,
+        "the reader took frames after its face was removed (lane: {lane})"
+    );
+    assert!(e.side().stats().wrong_source > 0);
+    canary.abort();
+}
+
+#[tokio::test]
+async fn a_flood_of_wrong_id_datagrams_does_not_starve_the_runtime_and_a_removed_face_stops_it() {
+    a_flood_that_delivers_nothing_does_not_starve_the_runtime(false).await;
+}
+
+#[tokio::test]
+async fn a_flood_of_wrong_id_stream_frames_does_not_starve_the_runtime_and_a_removed_face_stops_it()
+{
+    a_flood_that_delivers_nothing_does_not_starve_the_runtime(true).await;
+}
+
+/// The registrant dying takes its rings with it: the bindings, the routes they feed, the count
+/// the registrant held, and (through `take_orphan_rings`, which the engine drains) their faces.
+#[test]
+fn a_registrant_leaving_unbinds_its_rings_and_names_their_faces() {
+    let fx = Fx::limits(SideLimits {
+        rings_per_registrant: 1,
+        ..SideLimits::default()
+    });
+    let _registrant = fx.app(1);
+    let _receiver = fx.app(2);
+    let _ring = fx.ring(3);
+    let _other = fx.app(4);
+    let _ring2 = fx.ring(5);
+    let _ring3 = fx.ring(6);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+    fx.install(ID, 1, 2).unwrap();
+    fx.bind(OTHER, 4, 5, b"ring-b").unwrap();
+    assert_eq!(
+        fx.bind(OTHER + 1, 1, 6, b"ring-c"),
+        Err(SideRefusal::RingFull)
+    );
+
+    fx.faces.remove(FaceId(1));
+    fx.table.remove_face(FaceId(1));
+    assert!(
+        fx.table.ring_binding(SideId(ID)).is_none(),
+        "the registrant's binding went"
+    );
+    assert!(fx.sources().is_empty(), "and the route the ring fed");
+    assert_eq!(
+        fx.table.take_orphan_rings(),
+        vec![FaceId(3)],
+        "its ring's face is named"
+    );
+    assert!(fx.table.take_orphan_rings().is_empty(), "once");
+    assert!(
+        fx.table.ring_binding(SideId(OTHER)).is_some(),
+        "another registrant's ring stays"
+    );
+    assert_eq!(fx.table.stats().rings, 1);
+}
+
+#[tokio::test]
+async fn an_engine_removing_a_registrant_removes_the_faces_of_its_rings() {
+    let (s, hs) = face(1, FaceKind::App);
+    let (r, hr) = face(2, FaceKind::App);
+    let (ring, _hring) = ring_face(3);
+    let (e, _sd) = engine(vec![s, r, ring]).await;
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    session(&hr, &hs, "one", ID).await;
+    eventually("the route", || source_of(&e, ID).is_some()).await;
+
+    e.remove_face(FaceId(1));
+    assert!(e.side().ring_binding(SideId(ID)).is_none());
+    assert!(
+        e.faces().get(FaceId(3)).is_none(),
+        "the ring's face left the engine with its registrant"
+    );
+    assert_eq!(e.side().stats().rings, 0);
+}

@@ -115,7 +115,7 @@ pub mod route_flags {
     pub const CAPTURE: u64 = 2;
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ControlParameters {
     pub name: Option<Name>,
     pub face_id: Option<u64>,
@@ -177,6 +177,57 @@ pub struct ControlParameters {
     /// `(option_name, reason)` reported by idempotent faces/create on
     /// partial apply; empty in every other response body.
     pub partial_failures: Vec<(String, String)>,
+}
+
+/// The octets of a secret field are never printed: only that there are some, and how many.
+fn redacted(secret: &Option<Bytes>) -> Option<alloc::string::String> {
+    secret
+        .as_ref()
+        .map(|b| alloc::format!("<{} octets, redacted>", b.len()))
+}
+
+impl core::fmt::Debug for ControlParameters {
+    /// Every field, but the capabilities (`ring_secret`, `ring_relay_secret`,
+    /// `shm_control_token`) are redacted: a `{params:?}` in a log must not leak one.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ControlParameters")
+            .field("name", &self.name)
+            .field("face_id", &self.face_id)
+            .field("uri", &self.uri)
+            .field("local_uri", &self.local_uri)
+            .field("origin", &self.origin)
+            .field("cost", &self.cost)
+            .field("flags", &self.flags)
+            .field("mask", &self.mask)
+            .field("expiration_period", &self.expiration_period)
+            .field("face_persistency", &self.face_persistency)
+            .field("strategy", &self.strategy)
+            .field("mtu", &self.mtu)
+            .field("shm_control_token", &redacted(&self.shm_control_token))
+            .field("context_data", &self.context_data)
+            .field("base_cong_interval", &self.base_cong_interval)
+            .field("def_cong_threshold", &self.def_cong_threshold)
+            .field("capacity", &self.capacity)
+            .field("count", &self.count)
+            .field("fec_k", &self.fec_k)
+            .field("fec_n", &self.fec_n)
+            .field("fec_field", &self.fec_field)
+            .field("fec_role", &self.fec_role)
+            .field("rl_direction", &self.rl_direction)
+            .field("rl_interest_pps", &self.rl_interest_pps)
+            .field("rl_interest_burst", &self.rl_interest_burst)
+            .field("rl_data_bps", &self.rl_data_bps)
+            .field("rl_data_burst_bytes", &self.rl_data_burst_bytes)
+            .field("rl_overflow", &self.rl_overflow)
+            .field("rl_queue_max", &self.rl_queue_max)
+            .field("ring_name", &self.ring_name)
+            .field("ring_secret", &redacted(&self.ring_secret))
+            .field("ring_relay_secret", &redacted(&self.ring_relay_secret))
+            .field("route_id", &self.route_id)
+            .field("max_bytes_per_sec", &self.max_bytes_per_sec)
+            .field("partial_failures", &self.partial_failures)
+            .finish()
+    }
 }
 
 impl ControlParameters {
@@ -863,5 +914,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ControlParameters::decode(short.encode()).unwrap(), short);
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    /// `{params:?}` never prints a capability: not the ring's secrets, nor the shm token.
+    #[test]
+    fn the_debug_output_holds_no_secret_octets() {
+        let params = ControlParameters {
+            ring_secret: Some(Bytes::from(vec![0xC7u8; 32])),
+            ring_relay_secret: Some(Bytes::from(vec![0xD9u8; 32])),
+            shm_control_token: Some(Bytes::from(vec![0xE3u8; 32])),
+            route_id: Some(Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 9])),
+            ..Default::default()
+        };
+        let shown = alloc::format!("{params:?}");
+        assert!(shown.contains("32 octets, redacted"), "{shown}");
+        for octet in ["199", "c7", "C7", "217", "d9", "D9", "227", "e3", "E3"] {
+            assert!(!shown.contains(octet), "{octet} in {shown}");
+        }
     }
 }

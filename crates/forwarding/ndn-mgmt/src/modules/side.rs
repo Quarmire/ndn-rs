@@ -84,15 +84,41 @@ use ndn_mgmt_wire::{
 use crate::MgmtResponse;
 use crate::module::{MgmtContext, MgmtModule};
 
+use zeroize::Zeroizing;
+
 /// What `ring-attach` hands the forwarder's [`RingAttacher`]: the ring and the two capabilities
 /// for it. Checked by the verb already (lengths); the secrets are the ring owner's to judge.
 pub struct RingAttach<'a> {
     /// The ring's name, opaque octets (1 to 255).
     pub ring: &'a [u8],
-    /// The ring's secret.
-    pub secret: [u8; 32],
-    /// The ring's relay secret: the proof that this is the one forwarder of the ring.
-    pub relay_secret: [u8; 32],
+    /// The ring's secret (zeroed when dropped).
+    pub secret: Zeroizing<[u8; 32]>,
+    /// The ring's relay secret: the proof that this is the one forwarder of the ring (zeroed
+    /// when dropped).
+    pub relay_secret: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for RingAttach<'_> {
+    /// Never the secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingAttach")
+            .field("ring", &self.ring)
+            .field("secret", &"<redacted>")
+            .field("relay_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The longest owner-supplied sentence logged or answered, in characters.
+const OWNER_TEXT_MAX: usize = 200;
+
+/// A sentence a ring's owner supplied, made safe to log and to answer: control characters (a
+/// newline forges a log line) are removed and the length is bounded.
+fn sanitise(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(OWNER_TEXT_MAX)
+        .collect()
 }
 
 /// Why a [`RingAttacher`] did not attach: each carries a sentence that says what to change, and
@@ -111,10 +137,14 @@ pub enum RingAttachRefused {
     Unsupported(String),
     /// Anything else: the sentence says what (`500`).
     Failed(String),
+    /// The forwarder cannot hold another ring (its descriptors are short): `429`.
+    Full(String),
 }
 
 impl RingAttachRefused {
-    fn answer(&self) -> ControlResponse {
+    /// The status and the sentence, the sentence made safe ([`sanitise`]): what an owner wrote
+    /// is never logged or answered as it came.
+    fn status_and_text(&self) -> (u64, String) {
         let (code, text) = match self {
             Self::NotHere(t) => (status::NOT_FOUND, t),
             Self::Declined(t) => (status::UNAUTHORIZED, t),
@@ -122,8 +152,14 @@ impl RingAttachRefused {
             Self::SlotTaken(t) => (status::CONFLICT, t),
             Self::Unsupported(t) => (status::NOT_IMPLEMENTED, t),
             Self::Failed(t) => (status::SERVER_ERROR, t),
+            Self::Full(t) => (status::TOO_MANY, t),
         };
-        ControlResponse::error(code, text.clone())
+        (code, sanitise(text))
+    }
+
+    fn answer(&self) -> ControlResponse {
+        let (code, text) = self.status_and_text();
+        ControlResponse::error(code, text)
     }
 }
 
@@ -323,18 +359,40 @@ fn no_rings() -> ControlResponse {
     )
 }
 
-/// `ring-attach`: see the module docs.
-async fn ring_attach(
-    attacher: &dyn RingAttacher,
+/// How long `ring-attach` waits for the ring's owner to hand the ring over: a bound on the
+/// handshake the verb runs for its asker, so that a stalled owner costs this one answer a
+/// second and never anything else.
+const RING_ATTACH_BOUND: Duration = Duration::from_secs(1);
+
+/// `attach` within [`RING_ATTACH_BOUND`] (`Err`: it did not answer). Where there is no timer
+/// (wasm32, which has no rings) it is not bounded.
+#[cfg(not(target_arch = "wasm32"))]
+async fn bounded<F: std::future::Future>(attach: F) -> Result<F::Output, ()> {
+    tokio::time::timeout(RING_ATTACH_BOUND, attach)
+        .await
+        .map_err(|_| ())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn bounded<F: std::future::Future>(attach: F) -> Result<F::Output, ()> {
+    Ok(attach.await)
+}
+
+/// `ring-attach`: see the module docs. The fields and the table's pre-check are answered at once;
+/// the attach and the bind run in the **deferred** answer (the management loop serves every
+/// command from one task and must not wait on another process's socket).
+fn ring_attach(
+    attacher: Arc<dyn RingAttacher>,
     params: ControlParameters,
     ctx: &MgmtContext<'_>,
-) -> ControlResponse {
+) -> MgmtResponse {
     let Some(registrant) = ctx.source_face else {
         return bad(
             "side/ring-attach needs the face the command arrives on (it is the registrant: the \
              only face whose Data labelled with the RouteId installs the route), and this command \
              arrived on no face: send it over a connection to the forwarder",
-        );
+        )
+        .into();
     };
     #[allow(clippy::result_large_err)] // the error is the answer, built once and sent
     let attach = (|| {
@@ -354,18 +412,18 @@ async fn ring_attach(
                 )));
             }
         };
-        let secret = exact::<32>(
+        let secret = Zeroizing::new(exact::<32>(
             "ring-attach",
             &params.ring_secret,
             "Secret",
             "the ring's secret, as its owner made it",
-        )?;
-        let relay_secret = exact::<32>(
+        )?);
+        let relay_secret = Zeroizing::new(exact::<32>(
             "ring-attach",
             &params.ring_relay_secret,
             "RelaySecret",
             "the ring's relay secret, which makes this forwarder the ring's one",
-        )?;
+        )?);
         let id = route_id("ring-attach", &params)?;
         if params.max_bytes_per_sec == Some(0) {
             return Err(bad(
@@ -377,52 +435,70 @@ async fn ring_attach(
     })();
     let (name, secret, relay_secret, id) = match attach {
         Ok(v) => v,
-        Err(answer) => return answer,
+        Err(answer) => return answer.into(),
     };
     let rate = params
         .max_bytes_per_sec
         .map(|bytes_per_sec| SideRate { bytes_per_sec });
-    let side = ctx.engine.side();
     // A binding the table would refuse is refused before the ring's one relay slot is taken.
-    if let Err(refusal) = side.can_bind_ring(id, registrant, &name) {
-        return table_refusal(refusal, id);
+    if let Err(refusal) = ctx.engine.side().can_bind_ring(id, registrant, &name) {
+        return table_refusal(refusal, id).into();
     }
-    let request = RingAttach {
-        ring: &name,
-        secret,
-        relay_secret,
-    };
-    let face = match attacher.attach(ctx.engine, &request).await {
-        Ok(face) => face,
-        Err(refusal) => {
-            tracing::warn!(
-                target: "mgmt.side", route = format_args!("{:016x}", id.0), registrant = registrant.0,
-                "ring-attach refused: {refusal:?}"
-            );
-            return refusal.answer();
+    let engine = ctx.engine.clone();
+    let route = params.route_id;
+    MgmtResponse::Deferred(Box::pin(async move {
+        let request = RingAttach {
+            ring: &name,
+            secret,
+            relay_secret,
+        };
+        let attached = bounded(attacher.attach(&engine, &request));
+        let face = match attached.await {
+            Ok(Ok(face)) => face,
+            Ok(Err(refusal)) => {
+                let (code, text) = refusal.status_and_text();
+                tracing::warn!(
+                    target: "mgmt.side", route = format_args!("{:016x}", id.0), registrant = registrant.0,
+                    code, "ring-attach refused: {text}"
+                );
+                return refusal.answer();
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "mgmt.side", route = format_args!("{:016x}", id.0), registrant = registrant.0,
+                    "ring-attach: the ring's owner did not answer in {RING_ATTACH_BOUND:?}"
+                );
+                return RingAttachRefused::Failed(format!(
+                    "the ring's owner did not answer within {} s: it is not serving the ring, or \
+                     it is stalled; try again, or leave the ring unbound (the channel then \
+                     travels over its route)",
+                    RING_ATTACH_BOUND.as_secs()
+                ))
+                .answer();
+            }
+        };
+        match engine.side().bind_ring(id, registrant, face, &name, rate) {
+            Ok(_) => {
+                tracing::info!(
+                    target: "mgmt.side", route = format_args!("{:016x}", id.0), registrant = registrant.0,
+                    face = face.0, "ring attached"
+                );
+                ControlResponse::ok(
+                    "ring attached",
+                    ControlParameters {
+                        face_id: Some(face.0),
+                        route_id: route,
+                        ..Default::default()
+                    },
+                )
+            }
+            Err(refusal) => {
+                // The table took the id or the ring meanwhile: the face made for it goes again.
+                engine.remove_face(face);
+                table_refusal(refusal, id)
+            }
         }
-    };
-    match side.bind_ring(id, registrant, face, &name, rate) {
-        Ok(_) => {
-            tracing::info!(
-                target: "mgmt.side", route = format_args!("{:016x}", id.0), registrant = registrant.0,
-                face = face.0, "ring attached"
-            );
-            ControlResponse::ok(
-                "ring attached",
-                ControlParameters {
-                    face_id: Some(face.0),
-                    route_id: params.route_id,
-                    ..Default::default()
-                },
-            )
-        }
-        Err(refusal) => {
-            // The table took the id or the ring meanwhile: the face made for it goes again.
-            ctx.engine.remove_face(face);
-            table_refusal(refusal, id)
-        }
-    }
+    }))
 }
 
 /// `ring-detach`: see the module docs.
@@ -559,13 +635,15 @@ impl MgmtModule for SideModule {
         ctx: &MgmtContext<'_>,
     ) -> MgmtResponse {
         let engine = ctx.engine;
+        if verb_name == verb::RING_ATTACH {
+            return match &self.ring_attacher {
+                Some(attacher) => ring_attach(Arc::clone(attacher), params, ctx),
+                None => no_rings().into(),
+            };
+        }
         let resp = match verb_name {
             v if v == verb::LIST => side_list(engine),
             v if v == verb::QUARANTINE => side_quarantine(params, engine),
-            v if v == verb::RING_ATTACH => match &self.ring_attacher {
-                Some(attacher) => ring_attach(attacher.as_ref(), params, ctx).await,
-                None => no_rings(),
-            },
             v if v == verb::RING_DETACH => match &self.ring_attacher {
                 Some(_) => ring_detach(params, ctx),
                 None => no_rings(),
@@ -659,6 +737,7 @@ mod tests {
             .await
         {
             MgmtResponse::Control(cr) => *cr,
+            MgmtResponse::Deferred(pending) => pending.await,
             _ => panic!("expected a control response"),
         }
     }
@@ -892,6 +971,8 @@ mod tests {
         /// Bind this id, for this registrant and with this ring face, from inside `attach`: the
         /// race the verb's own bind loses.
         steal: Mutex<Option<(SideId, FaceId, FaceId)>>,
+        /// `attach` accepts and never answers: a ring whose owner is stalled.
+        stall: std::sync::atomic::AtomicBool,
     }
 
     impl FakeRings {
@@ -902,6 +983,7 @@ mod tests {
                 refuse: Mutex::new(None),
                 seen: Mutex::new(Vec::new()),
                 steal: Mutex::new(None),
+                stall: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -918,10 +1000,13 @@ mod tests {
             request: &RingAttach<'_>,
         ) -> Result<FaceId, RingAttachRefused> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.stall.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             self.seen.lock().unwrap().push((
                 request.ring.to_vec(),
-                request.secret,
-                request.relay_secret,
+                *request.secret,
+                *request.relay_secret,
             ));
             if let Some(refusal) = self.refuse.lock().unwrap().clone() {
                 return Err(refusal);
@@ -1251,6 +1336,10 @@ mod tests {
                 RingAttachRefused::Failed("the control socket could not be opened".into()),
                 status::SERVER_ERROR,
             ),
+            (
+                RingAttachRefused::Full("this forwarder is short of descriptors".into()),
+                status::TOO_MANY,
+            ),
         ] {
             let text = match &refusal {
                 RingAttachRefused::Malformed(t)
@@ -1258,7 +1347,8 @@ mod tests {
                 | RingAttachRefused::Declined(t)
                 | RingAttachRefused::Unsupported(t)
                 | RingAttachRefused::Failed(t)
-                | RingAttachRefused::SlotTaken(t) => t.clone(),
+                | RingAttachRefused::SlotTaken(t)
+                | RingAttachRefused::Full(t) => t.clone(),
             };
             *rings.refuse.lock().unwrap() = Some(refusal);
             let resp = call_on(
@@ -1300,6 +1390,54 @@ mod tests {
             engine.faces().get(FaceId(100)).is_none(),
             "the face this attach made was removed"
         );
+        shutdown.shutdown().await;
+    }
+
+    /// A ring whose owner accepts the connection and never answers must not hold the forwarder's
+    /// management loop (one task serves every command): `ring-attach` is answered deferred, the
+    /// other commands go on, and the stalled attach is answered by the attach bound.
+    #[tokio::test]
+    async fn a_stalled_ring_owner_does_not_hold_the_management_loop() {
+        let (engine, shutdown) = ring_engine(EngineConfig::default()).await;
+        let rings = FakeRings::new();
+        rings.stall.store(true, Ordering::SeqCst);
+        let module = SideModule::with_ring_attacher(rings.clone());
+        let cancel = CancellationToken::new();
+        let config = crate::module::TestMgmtConfig::default();
+        let started = std::time::Instant::now();
+        let answer = tokio::time::timeout(
+            Duration::from_millis(500),
+            module.dispatch(
+                b"ring-attach",
+                attach_params(ROUTE, b"ring-a"),
+                &ctx(&engine, &cancel, &config, Some(FaceId(1))),
+            ),
+        )
+        .await
+        .expect("ring-attach held the management loop: dispatch did not return within 500 ms");
+        let MgmtResponse::Deferred(pending) = answer else {
+            panic!("ring-attach must be answered deferred");
+        };
+        // Another management command is answered meanwhile.
+        let list = call(&engine, b"list", ControlParameters::default()).await;
+        assert!(list.is_ok(), "{}", list.status_text);
+        assert!(started.elapsed() < Duration::from_millis(900));
+        // The stalled attach is answered when the attach bound ends, not never.
+        let resp = tokio::time::timeout(Duration::from_secs(4), pending)
+            .await
+            .expect("the attach was not answered within its bound");
+        assert_eq!(
+            resp.status_code,
+            status::SERVER_ERROR,
+            "{}",
+            resp.status_text
+        );
+        assert!(
+            resp.status_text.contains("did not answer"),
+            "{}",
+            resp.status_text
+        );
+        assert!(engine.side().rings().is_empty());
         shutdown.shutdown().await;
     }
 
@@ -1371,5 +1509,50 @@ mod tests {
         .await;
         assert!(reattached.is_ok(), "{}", reattached.status_text);
         shutdown.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod owner_text_tests {
+    use super::*;
+
+    /// What a ring's owner wrote is never logged or answered as it came: control characters
+    /// (an escape sequence, a newline that forges a log line, NUL) are removed, and the length
+    /// is bounded.
+    #[test]
+    fn the_sanitiser_strips_control_characters_and_bounds_the_length() {
+        assert_eq!(sanitise("a\u{1b}[31mb\nc\r\0d\te"), "a[31mbcde");
+        let long = "x".repeat(10_000);
+        assert_eq!(sanitise(&long).chars().count(), OWNER_TEXT_MAX);
+        assert_eq!(sanitise("naïve ring"), "naïve ring");
+    }
+
+    #[test]
+    fn an_owners_sentence_is_answered_sanitised_whatever_the_variant() {
+        let nasty = "no.\nWARN forged line\u{7}\u{1b}[2J".to_string();
+        for refusal in [
+            RingAttachRefused::Declined(nasty.clone()),
+            RingAttachRefused::NotHere(nasty.clone()),
+            RingAttachRefused::Failed(nasty.clone()),
+            RingAttachRefused::SlotTaken(nasty.clone()),
+        ] {
+            let (_, text) = refusal.status_and_text();
+            assert_eq!(text, "no.WARN forged line[2J");
+            assert_eq!(refusal.answer().status_text, text);
+        }
+    }
+
+    #[test]
+    fn the_secrets_of_a_request_are_not_in_its_debug_output() {
+        let request = RingAttach {
+            ring: b"ring",
+            secret: Zeroizing::new([0xC7; 32]),
+            relay_secret: Zeroizing::new([0xD9; 32]),
+        };
+        let shown = format!("{request:?}");
+        assert!(shown.contains("redacted"), "{shown}");
+        for secret in ["199", "c7", "C7", "217", "d9", "D9"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
     }
 }

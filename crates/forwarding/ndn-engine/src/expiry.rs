@@ -91,12 +91,14 @@ pub async fn run_expiry_task(
     skip_all,
     fields(kind = "rib")
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_rib_expiry_task(
     rib: Arc<Rib>,
     fib: Arc<Fib>,
     reflexive: Arc<crate::reflexive::ReflexiveTable>,
     side: Arc<crate::side::SideTable>,
     face_table: Arc<FaceTable>,
+    face_states: Arc<DashMap<FaceId, FaceState>>,
     cancel: CancellationToken,
     runtime: Arc<dyn Runtime>,
 ) {
@@ -127,6 +129,17 @@ pub async fn run_rib_expiry_task(
                     tracing::debug!(target: t::ENGINE, count = lapsed, "side-route sinks lapsed");
                 }
                 side.drop_gone_faces(&face_table);
+                // The rings of a registrant that left (by any path that did not go through the
+                // engine's `remove_face`) go with it: their faces are removed as it would.
+                for ring in side.take_orphan_rings() {
+                    if let Some((_, state)) = face_states.remove(&ring) {
+                        state.cancel.cancel();
+                    }
+                    rib.handle_face_down(ring, &fib);
+                    fib.remove_face(ring);
+                    face_table.remove(ring);
+                    side.remove_face(ring);
+                }
                 // A held ring author sends nothing, so nothing else would clear its hold.
                 side.release_holds(&face_table);
             }

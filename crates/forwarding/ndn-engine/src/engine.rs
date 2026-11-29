@@ -630,6 +630,10 @@ impl ForwarderEngine {
         // or has its sink removed by the call below.
         self.inner.face_table.remove(face_id);
         self.inner.side.remove_face(face_id);
+        // A ring is its registrant's: the faces of the rings it leaves go with it.
+        for ring in self.inner.side.take_orphan_rings() {
+            self.remove_face(ring);
+        }
     }
 
     /// Build and add a face from a **data record**: look up the registered
