@@ -668,6 +668,93 @@ async fn an_attach_from_another_host_is_not_here_and_costs_one_connect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_cannot_run_rings_leaves_the_session_on_the_route() {
+    // F4: `Unavailable` says nothing of where the sender is; the route works.
+    let (rig, host) = ringed(true).await;
+    let (bob, carol) = (rig.bob(), rig.carol());
+    let cannot = Host::new();
+    *cannot.refuse_attach.lock() =
+        Some(RingRefused::Unavailable("no usable XDG_RUNTIME_DIR".into()));
+    carol.attach_ring_host(on(&cannot));
+    let mut items = live(carol);
+    let info = carol.ask_channel(&space(), bob.name()).await.unwrap();
+    let route = &carol.inner.chan.route;
+    eventually("a Keep went out", || route.keeps.get() >= 1).await;
+    assert_eq!(route.unsubs.get(), 0, "the working route is not given up");
+    assert_eq!(ring_of(&host, bob, info.channel).attaches(), 0);
+    let received = async {
+        loop {
+            emit(bob, "/a", b"x").await;
+            match tokio::time::timeout(Duration::from_millis(300), items.next()).await {
+                Ok(Some(Ok(got))) => return got,
+                Ok(Some(Err(notice))) => panic!("told {notice:?}"),
+                _ => {}
+            }
+        }
+    };
+    let got = tokio::time::timeout(Duration::from_secs(15), received)
+        .await
+        .expect("a frame through the forwarder");
+    assert_eq!(&got.bytes[..], b"x");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_left_on_the_route_tries_the_ring_again_at_its_renewal() {
+    // F4: a stalled owner does not downgrade the receiver for the session's life.
+    let (rig, _host) = ringed(true).await;
+    let (bob, carol) = (rig.bob(), rig.carol());
+    let elsewhere = Host::new();
+    carol.attach_ring_host(on(&elsewhere));
+    let info = carol.ask_channel(&space(), bob.name()).await.unwrap();
+    carol.ask_channel(&space(), bob.name()).await.unwrap();
+    assert_eq!(elsewhere.attach_calls.load(Ordering::SeqCst), 1);
+    // A renewal, once the left-on-the-route state is old enough: the ring is tried again.
+    carol
+        .inner
+        .chan
+        .rings
+        .age_elsewhere(info.channel, super::rings::ELSEWHERE_FOR);
+    carol.ask_channel(&space(), bob.name()).await.unwrap();
+    assert_eq!(elsewhere.attach_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ring_offer_and_attach_redact_their_secrets_in_debug() {
+    let host = Host::new();
+    let name = n("/bob/phone/32=chan/32=ring/01");
+    let offered = on(&host).offer_ring(&name, 1, 1_200).await.unwrap();
+    let shown = format!("{offered:?}");
+    assert!(shown.contains("redacted"), "{shown}");
+    let ring = host.ring(&name).unwrap();
+    let hex: String = ring.secret.iter().map(|b| format!("{b}, ")).collect();
+    assert!(!shown.contains(&hex), "no secret octets: {shown}");
+    assert!(!shown.contains("7, 7, 7"), "nor the relay's: {shown}");
+    let attached = on(&host).attach_ring(&name, ring.secret).await.unwrap();
+    assert!(!format!("{attached:?}").contains("reader: "));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_receiver_judged_in_arms_the_carriers_gate_once_per_welcome() {
+    // F5: the heap calls `receiver_added` for each fresh receiver, so a gate that owes N attaches
+    // can know N.
+    let (rig, host) = ringed(false).await;
+    let (bob, carol, dave) = (rig.bob(), rig.carol(), rig.dave());
+    dave.attach_ring_host(on(&host));
+    let _a = live(carol);
+    let _b = live(dave);
+    let at = space();
+    let (first, second) = tokio::join!(
+        carol.ask_channel(&at, bob.name()),
+        dave.ask_channel(&at, bob.name())
+    );
+    let info = first.unwrap();
+    second.unwrap();
+    let ring = ring_of(&host, bob, info.channel);
+    assert_eq!(ring.receivers_added(), 2, "one for each welcome queued");
+    eventually("both attached", || ring.attaches() == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_answer_to_a_ring_attached_session_gives_the_route_up_again() {
     let (rig, host) = ringed(false).await;
     let (bob, carol) = (rig.bob(), rig.carol());

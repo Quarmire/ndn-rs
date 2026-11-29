@@ -102,6 +102,7 @@ pub(crate) struct Ring {
     wakes: AtomicU64,
     passes: AtomicU64,
     begins: AtomicU64,
+    added: AtomicU64,
     outside: AtomicU64,
     in_pass: AtomicBool,
     slots: AtomicUsize,
@@ -161,6 +162,11 @@ impl Ring {
     /// Datagrams the writer published outside a `batch_begin`/`batch_done` pass.
     pub(crate) fn outside_pass(&self) -> u64 {
         self.outside.load(Ordering::SeqCst)
+    }
+
+    /// How many times the heap called `receiver_added`: once for each welcome it queued.
+    pub(crate) fn receivers_added(&self) -> u64 {
+        self.added.load(Ordering::SeqCst)
     }
 
     /// Passes begun.
@@ -344,6 +350,7 @@ impl Carrier for RingCarrier {
     }
 
     fn receiver_added(&self, channel: u64) {
+        self.ring.added.fetch_add(1, Ordering::SeqCst);
         let routes = self.host.routes();
         let mut gate = self.ring.gate.lock();
         gate.owed = Some(Owed {
@@ -549,6 +556,7 @@ impl CarrierHost for Arc<Host> {
                 wakes: AtomicU64::new(0),
                 passes: AtomicU64::new(0),
                 begins: AtomicU64::new(0),
+                added: AtomicU64::new(0),
                 outside: AtomicU64::new(0),
                 in_pass: AtomicBool::new(false),
                 slots: AtomicUsize::new(STREAM_SLOTS),

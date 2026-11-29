@@ -224,6 +224,24 @@ pub struct RingAttached {
     pub ingress: u64,
 }
 
+impl fmt::Debug for RingOffered {
+    /// Never the secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RingOffered")
+            .field("secret", &"[redacted]")
+            .field("relay_secret", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for RingAttached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RingAttached")
+            .field("ingress", &self.ingress)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a ring's reader yields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RingItem {

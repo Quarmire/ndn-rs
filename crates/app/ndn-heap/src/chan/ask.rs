@@ -33,7 +33,7 @@ use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Data, Interest, NackReason};
 use ndn_security::PairKeys;
 use ndn_security::confidentiality::Sealed;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::channels::LIFETIME_DEFAULT;
 use super::error::ChanError;
@@ -457,7 +457,11 @@ impl NodeInner {
                     .map_err(|why| bad_answer(sender, why))?;
                 (key, None, ring)
             };
-            let ring_offer = record.ring().zip(ring);
+            // The ring's secret is held in a zeroing box from here, and the copy it came from is
+            // zeroed.
+            let mut ring = ring;
+            let ring_offer = record.ring().zip(ring.map(Zeroizing::new));
+            ring.zeroize();
             let (record_id, record_epoch, record_aead) = (record.id, record.key_epoch, record.aead);
             // 7. Installed.
             let judged_at = (generation, log.fold.version().load(Ordering::SeqCst));
@@ -561,11 +565,7 @@ impl NodeInner {
         // A session that offers a ring this node can attach to is carried by it: the route is
         // given up with one `Unsub` and no `Keep` follows. Any other is kept as before.
         let carried = match ring_offer {
-            Some((params, mut secret)) => {
-                let carried = self.chan_ring_attach(&session, params, secret).await;
-                secret.zeroize();
-                carried
-            }
+            Some((params, secret)) => self.chan_ring_attach(&session, params, secret).await,
             None => false,
         };
         if !carried {

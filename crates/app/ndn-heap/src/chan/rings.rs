@@ -34,7 +34,7 @@ use ndn_foundation_types::Name;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::OnceCell;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::carrier::{Carrier, CarrierHost, RingAttached, RingItem, RingReader, RingRefused};
 use super::channels::Admitted;
@@ -44,12 +44,17 @@ use super::tx::FRAME_CAP;
 use super::wire::{ChanAsk, ChannelMode, RingParams, carrier};
 use crate::host::NodeHandle;
 use crate::node::NodeInner;
+use crate::rt::Instant;
 use crate::wire::ring_name;
+
+/// How long a session that found no ring is left on the route before an answer again (a
+/// renewal) tries the ring once more. Liveness only: it decides nothing of who may attach.
+pub(crate) const ELSEWHERE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A ring the host offered for a channel, as the sender keeps it: its secret (zeroed when the
 /// channel is dropped) and the carrier that writes to it.
 pub(crate) struct Offered {
-    secret: [u8; 32],
+    secret: Zeroizing<[u8; 32]>,
     /// The ring's carrier: the channel's, in place of the node's fixed one.
     pub(crate) carrier: Arc<dyn Carrier>,
     /// What the session says of it (`S_CARRIER` kind 5).
@@ -60,12 +65,6 @@ impl Offered {
     /// The secret that gates the ring's attach: sealed into the wrap, never sent otherwise.
     pub(crate) fn secret(&self) -> &[u8; 32] {
         &self.secret
-    }
-}
-
-impl Drop for Offered {
-    fn drop(&mut self) {
-        self.secret.zeroize();
     }
 }
 
@@ -85,11 +84,21 @@ enum Held {
         /// The session it carries.
         who: SessionWho,
     },
-    /// No such ring here, or it ended: an ordinary route receiver for the session's life.
-    Elsewhere,
+    /// No such ring here, or it ended, or the host cannot run rings now: a route receiver, until
+    /// [`ELSEWHERE_FOR`] has passed and an answer comes again.
+    Elsewhere { since: Instant },
     /// The attach failed for a reason that is not "elsewhere": the cause, and whether the
     /// `Items` were told.
     Failed { why: String, told: bool },
+}
+
+impl Held {
+    /// A session left on the route as of now.
+    fn elsewhere() -> Held {
+        Held::Elsewhere {
+            since: Instant::now(),
+        }
+    }
 }
 
 /// What was counted of rings.
@@ -183,10 +192,19 @@ impl Rings {
     }
 
     fn state_is(&self, id: u64) -> Option<bool> {
-        self.rx.lock().get(&id).map(|held| match held {
-            Held::Attached { .. } | Held::Failed { .. } => true,
-            Held::Elsewhere => false,
-        })
+        let mut rx = self.rx.lock();
+        let held = rx.get(&id)?;
+        match held {
+            Held::Attached { .. } | Held::Failed { .. } => Some(true),
+            // An answer again after [`ELSEWHERE_FOR`] (a renewal) tries the ring again: a
+            // owner that was stalled for a moment does not leave the receiver on the route
+            // for the session's life.
+            Held::Elsewhere { since } if since.elapsed() >= ELSEWHERE_FOR => {
+                rx.remove(&id);
+                None
+            }
+            Held::Elsewhere { .. } => Some(false),
+        }
     }
 
     fn put(&self, id: u64, held: Held) {
@@ -198,9 +216,18 @@ impl Rings {
     /// end says so, and the second finds it done): it is asked again even when the session
     /// is gone (the sender's `END` comes before the ring's end of stream).
     fn ended(&self, id: u64) -> Option<SessionWho> {
-        match self.rx.lock().insert(id, Held::Elsewhere) {
+        match self.rx.lock().insert(id, Held::elsewhere()) {
             Some(Held::Attached { who, .. }) => Some(who),
             _ => None,
+        }
+    }
+
+    /// Make the `Elsewhere` of channel `id` as old as `by` more (a test stands for the passing of
+    /// [`ELSEWHERE_FOR`]).
+    #[cfg(test)]
+    pub(crate) fn age_elsewhere(&self, id: u64, by: std::time::Duration) {
+        if let Some(Held::Elsewhere { since }) = self.rx.lock().get_mut(&id) {
+            *since = since.checked_sub(by).unwrap_or(*since);
         }
     }
 
@@ -251,8 +278,10 @@ impl NodeInner {
                         // The relay slot's secret is the host's to use; nothing here sends it.
                         offered.relay_secret.zeroize();
                         rings.stats.offered.bump();
+                        let secret = Zeroizing::new(offered.secret);
+                        offered.secret.zeroize();
                         Some(Arc::new(Offered {
-                            secret: offered.secret,
+                            secret,
                             carrier: offered.carrier,
                             params: RingParams {
                                 delegated: admitted.slot != 0,
@@ -282,7 +311,7 @@ impl NodeInner {
         &self,
         session: &Arc<RecvSession>,
         params: RingParams,
-        secret: [u8; 32],
+        secret: Zeroizing<[u8; 32]>,
     ) -> bool {
         let rings = &self.chan.rings;
         let Some(host) = rings.host() else {
@@ -299,7 +328,7 @@ impl NodeInner {
             return carried;
         }
         let name = ring_name(session.sender(), id, &params.tag);
-        match host.attach_ring(&name, secret).await {
+        match host.attach_ring(&name, *secret).await {
             Ok(attached) => {
                 let guard = self.start_ring_readers(id, attached);
                 rings.put(
@@ -319,7 +348,20 @@ impl NodeInner {
                 true
             }
             Err(RingRefused::NotHere) => {
-                rings.put(id, Held::Elsewhere);
+                rings.put(id, Held::elsewhere());
+                rings.stats.elsewhere.bump();
+                false
+            }
+            // A host that cannot run a ring here (no usable ring directory, a platform with no
+            // rings) says nothing of where the sender is: it may well be remote, and the route
+            // works. The session is an ordinary route receiver, and the cause is logged once.
+            Err(RingRefused::Unavailable(why)) => {
+                tracing::warn!(
+                    channel = id,
+                    "this node's ring host cannot attach to rings now ({why}): the session is \
+                     received over the route"
+                );
+                rings.put(id, Held::elsewhere());
                 rings.stats.elsewhere.bump();
                 false
             }
