@@ -58,7 +58,7 @@ use super::ring::{SentFrames, frame_hash};
 use super::table::{self, Full, NameTooLong, Table, Use};
 use super::varint;
 use super::verbs::{Congestion, EmitError, EmitOptions, Mode, STAND_MAX, Window};
-use super::verify::{UNCOVERED_FRAMES, UNCOVERED_OCTETS};
+use super::verify::{CHANNEL_BYTES, HOLD_BYTES, UNCOVERED_FRAMES, UNCOVERED_OCTETS};
 use super::wire::{self, ChannelMode};
 use crate::rt::{Instant, Tasks, sleep};
 
@@ -76,15 +76,19 @@ pub(crate) const BURST_GAP: Duration = Duration::from_micros(50);
 pub(crate) const QUEUE_BYTES: usize = 1 << 20;
 
 /// Frame octets a sender writes after the last checkpoint before it queues the next behind what
-/// waits, whatever the clock says: a quarter of what a receiver accepts unverified
-/// ([`UNCOVERED_OCTETS`], 4 MiB), 1 MiB. A receiver holds, and at twice that ends the session,
+/// waits, whatever the clock says: an eighth of what a receiver accepts unverified
+/// ([`UNCOVERED_OCTETS`], 4 MiB), 512 KiB. A receiver holds, and at twice that ends the session,
 /// for the frames and octets accepted since its last verified checkpoint, not for time
 /// (channel.md §15.7), so an honest sender cuts its stream by what it wrote. What a receiver finds
 /// uncovered when a checkpoint arrives is what was written since the previous one was taken: the
 /// trigger, the frame that crossed it (at most [`limits::STREAM_FRAME_DEFAULT`]) and what the FIFO
-/// held ahead of the checkpoint (at most [`QUEUE_BYTES`]), under the receiver's bound by
-/// construction. One signature for each 1 MiB written at most: about 1,000 a second at 1 GB/s.
-pub(crate) const CHECKPOINT_OCTETS: usize = UNCOVERED_OCTETS / 4;
+/// held ahead of the checkpoint (at most [`QUEUE_BYTES`] of payload, up to [`QUEUE_WIRE_MAX`] on
+/// the wire), under the bound of the reader's slots and of its hold ([`CHANNEL_BYTES`],
+/// [`HOLD_BYTES`]) by construction: 0.5 + 1 + 1.75 = 3.25 MiB of 4 MiB. It was a quarter (1 MiB)
+/// while the reader's bound was 2 MiB for the sealed copy and the opened frame together, which
+/// an honest burst crossed (channel.md §13.12 item 82, closed). One signature for each 512 KiB
+/// written at most: about 2,000 a second at 1 GB/s.
+pub(crate) const CHECKPOINT_OCTETS: usize = UNCOVERED_OCTETS / 8;
 
 /// Frames written after the last checkpoint before the next is queued: a quarter of what a
 /// receiver accepts unverified ([`UNCOVERED_FRAMES`]), 1,024. A frame holds up to 255 messages;
@@ -93,7 +97,7 @@ pub(crate) const CHECKPOINT_OCTETS: usize = UNCOVERED_OCTETS / 4;
 pub(crate) const CHECKPOINT_FRAMES: usize = UNCOVERED_FRAMES / 4;
 
 /// Octets written with no checkpoint taken after which the datagram lane waits for one: half of
-/// what a receiver accepts unverified, twice the trigger ([`CHECKPOINT_OCTETS`]), which leaves the
+/// what a receiver accepts unverified, four times the trigger ([`CHECKPOINT_OCTETS`]), which leaves the
 /// stream's own frame in flight and its FIFO under the bound.
 pub(crate) const GATE_OCTETS: usize = UNCOVERED_OCTETS / 2;
 
@@ -127,9 +131,17 @@ impl ReplayCuts {
     }
 }
 
+/// The most a FIFO of [`QUEUE_BYTES`] of payload can be in frame octets: a message weighs its
+/// payload or 8 octets if that is more, and takes 11 to 14 octets on the wire (flags, the id, the
+/// length, the payload, a lifetime), so 131,072 messages of 8 octets are up to 14 each.
+pub(crate) const QUEUE_WIRE_MAX: usize = QUEUE_BYTES / 8 * 14;
+
 const _: () = assert!(
-    CHECKPOINT_OCTETS + QUEUE_BYTES + limits::STREAM_FRAME_DEFAULT <= UNCOVERED_OCTETS,
-    "a checkpoint queued at the trigger, behind a full FIFO and a frame, is under the receiver's bound"
+    CHECKPOINT_OCTETS + QUEUE_WIRE_MAX + limits::STREAM_FRAME_DEFAULT <= CHANNEL_BYTES
+        && CHECKPOINT_OCTETS + QUEUE_WIRE_MAX + limits::STREAM_FRAME_DEFAULT <= HOLD_BYTES
+        && CHECKPOINT_OCTETS + QUEUE_WIRE_MAX + limits::STREAM_FRAME_DEFAULT <= UNCOVERED_OCTETS,
+    "a checkpoint queued at the trigger, behind a full FIFO (in wire octets) and a frame, is under \
+     the receiver's bound: its slots, its hold and what it accepts unverified"
 );
 
 /// The largest datagram frame a session names (`S_FRAME_MAX`): what the default `path_mtu_max` of

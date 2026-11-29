@@ -896,7 +896,7 @@ async fn a_frame_that_waited_for_room_and_was_accepted_restarts_the_silence_cloc
 /// the channel's share; the hold does not charge a frame of 32 KiB or more again. When the slot
 /// is forgotten for room the hold must charge the frame for itself **at once**, or be dropped and
 /// told: until the next checkpoint or tick it was charged nothing, and with N channels the node
-/// held up to N × 2 MiB outside its 8 MiB. 64 checkpointing channels on one node (a share is
+/// held up to N × 4 MiB outside its 16 MiB. 128 checkpointing channels on one node (a share is
 /// 128 KiB), a `Prompt` sink on one, frames of 100 KiB and no checkpoint: after every frame the
 /// share is charged, and the held frames that nothing charges for, at most twice the share.
 #[tokio::test(flavor = "current_thread")]
@@ -905,9 +905,9 @@ async fn a_slot_forgotten_for_room_does_not_leave_its_held_frame_outside_the_nod
     let ck = ck(ChannelMode::Reliable, latest(), LinkConfig::default()).await;
     ck.pause_tick();
     let budget = Arc::clone(&ck.carol().inner.chan.rx.budget);
-    // The channel's own share is one; 63 more make 64.
-    let _others: Vec<_> = (0..63).map(|_| budget.share()).collect();
-    let share = NODE_BYTES / 64;
+    // The channel's own share is one; 127 more make 128.
+    let _others: Vec<_> = (0..127).map(|_| budget.share()).collect();
+    let share = NODE_BYTES / 128;
     let rx_of = |ck: &Ck| {
         ck.carol()
             .inner
@@ -1018,11 +1018,11 @@ async fn a_shrinking_share_drops_the_held_frames_whose_slots_it_forgot_and_tells
         .expect("carol holds the channel");
     assert_eq!(rx.deferred().0, 4, "four frames held past `unchecked_max`");
     let dropped = ck.stats().held_dropped.get();
-    // 63 channels more: a share is 128 KiB, and the five slots (500 KiB) are over it.
-    let _others: Vec<_> = (0..63).map(|_| budget.share()).collect();
+    // 127 channels more: a share is 128 KiB, and the five slots (500 KiB) are over it.
+    let _others: Vec<_> = (0..127).map(|_| budget.share()).collect();
     sweep(&ck, 300);
     assert!(
-        budget.used() <= NODE_BYTES / 64,
+        budget.used() <= NODE_BYTES / 128,
         "the share is back under its part: {}",
         budget.used()
     );

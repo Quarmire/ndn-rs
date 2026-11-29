@@ -193,8 +193,8 @@ pub(crate) struct RxStats {
     pub(crate) mismatches: Counter,
     /// Second authentic frames at an already accepted sequence (each is evidence; not delivered).
     pub(crate) conflicts: Counter,
-    /// Frames no checkpoint judged: forgotten for the ring's bounds (4,096 frames, 2 MiB a
-    /// channel, 8 MiB a node), or below a range that was verified without them.
+    /// Frames no checkpoint judged: forgotten for the ring's bounds (4,096 frames, 4 MiB a
+    /// channel, 16 MiB a node), or below a range that was verified without them.
     pub(crate) unchecked: Counter,
     /// Frames held for a lane that had to wait for a verified checkpoint.
     pub(crate) held: Counter,
@@ -236,7 +236,7 @@ pub(crate) struct RxStats {
     /// Frames of an unknown channel id that were held 2 s without a session coming: dropped.
     pub(crate) held_unknown_expired: Counter,
     /// Frames the node could not keep for checkpoints (`unchecked` too) or hold for a `Verified`
-    /// lane because the node's 8 MiB is taken by channels that hold more than their equal part,
+    /// lane because the node's 16 MiB is taken by channels that hold more than their equal part,
     /// while this channel was within its own: the other channels give the excess back at the
     /// next maintenance pass. A count that keeps rising says a peer holds the keys of many
     /// channels. Told once in 30 s as a warning.
@@ -405,7 +405,7 @@ struct Deferred {
     at: Instant,
     /// The lanes that have not been given it ([`PROMPT`], [`VERIFIED`]).
     lanes: u8,
-    /// Octets it is held for (the hold's own bound, [`CHANNEL_BYTES`](super::verify::CHANNEL_BYTES)).
+    /// Octets it is held for (the hold's own bound, [`HOLD_BYTES`](super::verify::HOLD_BYTES)).
     bytes: usize,
     /// Its octets are charged to the channel's share by the slot kept for the checkpoint (a frame
     /// of 32 KiB or more is kept as a handle: the same frame, counted once, security review 4
@@ -724,6 +724,12 @@ impl ChannelRx {
     pub(crate) fn deferred(&self) -> (usize, usize) {
         let st = self.state.lock();
         (st.held.len(), st.held_bytes)
+    }
+
+    /// The octets of sealed frames kept as slots for the checkpoints (a test asks).
+    #[cfg(test)]
+    pub(crate) fn slot_bytes(&self) -> usize {
+        self.state.lock().verify.as_ref().map_or(0, Verify::bytes)
     }
 
     /// The octets of frames held that no slot charges for any more (their slot was judged or
@@ -1449,8 +1455,8 @@ impl ChannelRx {
         }
     }
 
-    /// Put a frame the lanes wait for in the hold, within its bounds: at most 4,096 frames and 2
-    /// MiB of the channel's, and the channel's part of the node's 8 MiB (its share, equal to every
+    /// Put a frame the lanes wait for in the hold, within its bounds: at most 4,096 frames and 4
+    /// MiB of the channel's (counted apart from its slots), and the channel's part of the node's 16 MiB (its share, equal to every
     /// other channel's, [`Budget`]). Past a bound the oldest is dropped, counted and told as a
     /// `Lagged` to the lanes that had not been given it; when the node's bytes are taken by
     /// channels over their part the frame itself is dropped, and counted `budget_starved`.
@@ -1462,7 +1468,7 @@ impl ChannelRx {
             return;
         };
         loop {
-            if st.held.len() < HELD_MAX && st.held_bytes + d.bytes <= super::verify::CHANNEL_BYTES {
+            if st.held.len() < HELD_MAX && st.held_bytes + d.bytes <= super::verify::HOLD_BYTES {
                 if d.covered {
                     break;
                 }
@@ -2472,7 +2478,7 @@ pub(crate) struct Receivers {
     /// was found: the next frame of it needs no lookup while that generation stands.
     fast: RwLock<Option<(u64, Arc<ChannelRx>)>>,
     /// The octets of accepted frames and held messages all channels keep for checkpoints, against
-    /// the node's 8 MiB.
+    /// the node's 16 MiB.
     pub(crate) budget: Arc<Budget>,
     /// The octets of large messages (channel.md §19) this node reassembles or holds unread,
     /// across its channels: [`ASSEMBLY_NODE_MAX`](super::frag::ASSEMBLY_NODE_MAX).
@@ -2511,7 +2517,7 @@ impl Receivers {
         *noted = Some(now);
         tracing::warn!(
             writer = %ch.author.writer, channel = format_args!("{:016x}", ch.channel),
-            "the node's 8 MiB for frames kept for checkpoints and frames held is taken by channels \
+            "the node's 16 MiB for frames kept for checkpoints and frames held is taken by channels \
              that hold more than their equal part: frames of this channel go unchecked or are \
              dropped from the hold until they give it back (counted `budget_starved`). If it keeps \
              on, a peer holds the keys of many channels: look at which senders and links the \

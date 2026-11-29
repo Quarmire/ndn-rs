@@ -5,7 +5,8 @@
 //! (at most [`SLOTS_MAX`] = 4,096, the replay window's own size), each holding the frame octets as
 //! they came (`Bytes`, a copy: the AEAD opened the original in place) until a checkpoint judges
 //! it, then only the hash and the signed checkpoint frame that vouched for it. The octets kept
-//! are bounded per channel ([`CHANNEL_BYTES`], 2 MiB) and per node ([`NODE_BYTES`], 8 MiB, one
+//! are bounded per channel ([`CHANNEL_BYTES`], 4 MiB; the opened frames held for the lanes are
+//! counted apart, [`HOLD_BYTES`], 4 MiB) and per node ([`NODE_BYTES`], 16 MiB, one
 //! [`Budget`] shared by every channel); past either bound the frame with the lowest `seq0` is
 //! forgotten and **counted** (`unchecked`): a frame nobody judges is not a mismatch.
 //!
@@ -45,11 +46,29 @@ use crate::rt::Instant;
 /// The most sequences a channel holds a slot for: the replay window's size.
 pub(crate) const SLOTS_MAX: usize = RING_FRAMES;
 
-/// The octets of accepted frames one channel keeps for checkpoints: 2 MiB.
-pub(crate) const CHANNEL_BYTES: usize = 2 << 20;
+/// The octets of accepted frames (the sealed copies a checkpoint judges, the **slots**) one
+/// channel keeps: 4 MiB, what a receiver accepts unverified before it holds
+/// ([`UNCOVERED_OCTETS`]). An honest sender leaves at most `CHECKPOINT_OCTETS` + the frame that
+/// crossed it + what its FIFO held ahead of the checkpoint uncovered (about 3.25 MiB at most,
+/// asserted in `tx.rs`), so every frame it leaves uncovered has a slot.
+pub(crate) const CHANNEL_BYTES: usize = UNCOVERED_OCTETS;
 
-/// The octets of accepted frames a node keeps for checkpoints across its channels: 8 MiB.
-pub(crate) const NODE_BYTES: usize = 8 << 20;
+/// The octets of opened frames one channel **holds** for its lanes (a `Trust::Verified` lane
+/// holds every frame until a checkpoint lists it; a `Prompt` lane holds what follows a silence),
+/// counted **apart from the slots**: the sealed copy and the opened frame of one frame are two
+/// buffers, and charging both against one 2 MiB bound shed an honest sender's frames at about
+/// 1 MiB uncovered (channel.md §15.4, §15.7). 4 MiB, as the slots.
+pub(crate) const HOLD_BYTES: usize = UNCOVERED_OCTETS;
+
+/// The most one channel's [`Share`] charges: its slots and its hold, each at its own bound.
+pub(crate) const SHARE_MAX: usize = CHANNEL_BYTES + HOLD_BYTES;
+
+/// The octets of accepted frames and held frames a node keeps across its channels: 16 MiB, twice
+/// what a channel at both bounds charges ([`SHARE_MAX`], 8 MiB), so that two channels of a node
+/// can each hold what their honest senders leave uncovered (a node's 8 MiB, which this replaces,
+/// let exactly one such channel exist and shrank its part when a second was added). The parts
+/// stay equal ([`Budget`]): with more than two checkpointing channels each gets `16 MiB / n`.
+pub(crate) const NODE_BYTES: usize = 16 << 20;
 
 /// The most second frames (frames at an already-accepted sequence) one channel keeps.
 pub(crate) const EXTRA_MAX: usize = 64;
@@ -182,7 +201,7 @@ pub(crate) const SHARE_MIN: usize = 64 << 10;
 
 /// The octets of accepted frames and held messages all the channels of a node keep, against
 /// [`NODE_BYTES`], divided fairly: every channel that has a [`Share`] may hold up to an equal part
-/// of the node's bytes (at most [`CHANNEL_BYTES`], at least [`SHARE_MIN`]), so a peer that holds
+/// of the node's bytes (at most [`SHARE_MAX`], at least [`SHARE_MIN`]), so a peer that holds
 /// the key of many channels cannot take what the others need. A channel's part shrinks when a
 /// channel is added; a channel over its part gives the excess back ([`Share::over`]) the next
 /// time it runs (a frame, or the node's maintenance pass).
@@ -212,7 +231,7 @@ impl Budget {
 
     /// What each share may hold now.
     fn cap(state: &BudgetState) -> usize {
-        (NODE_BYTES / state.shares.max(1)).clamp(SHARE_MIN, CHANNEL_BYTES)
+        (NODE_BYTES / state.shares.max(1)).clamp(SHARE_MIN, SHARE_MAX)
     }
 
     /// Octets charged now.
@@ -1143,24 +1162,24 @@ mod tests {
         );
     }
 
-    /// A channel keeps at most 2 MiB of frame octets: the oldest sequences go, counted.
+    /// A channel keeps at most 4 MiB of frame octets: the oldest sequences go, counted.
     #[test]
-    fn a_channel_keeps_2_mib_of_frames_and_forgets_the_oldest_counted() {
+    fn a_channel_keeps_4_mib_of_frames_and_forgets_the_oldest_counted() {
         let budget = Arc::new(Budget::default());
         let mut v = verify(&budget);
         let each = 100 * 1024;
-        assert_eq!(CHANNEL_BYTES, 2 * 1024 * 1024);
-        let fits = 2 * 1024 * 1024 / each;
-        assert_eq!(fits, 20);
+        assert_eq!(CHANNEL_BYTES, 4 * 1024 * 1024);
+        let fits = 4 * 1024 * 1024 / each;
+        assert_eq!(fits, 40);
         let mut forgotten = 0;
-        for seq0 in 0..25u64 {
+        for seq0 in 0..45u64 {
             let (forgot, kept) = v.offer(seq0, accepted(&frame(seq0, each), 1, 0));
             assert!(kept.is_ok());
             forgotten += forgot;
         }
         assert_eq!(forgotten, 5);
         assert_eq!(v.slots(), fits);
-        assert!(v.bytes() <= 2 * 1024 * 1024);
+        assert!(v.bytes() <= 4 * 1024 * 1024);
         assert_eq!(v.bytes(), fits * each);
         assert_eq!(budget.used(), v.bytes());
         assert_eq!(
@@ -1170,57 +1189,64 @@ mod tests {
         );
         assert_eq!(v.seen(5, &frame(5, each)), Dup::Same);
         // A frame that alone is over the channel's bound cannot be kept at all.
-        let big = frame(99, 2 * 1024 * 1024 + 1);
+        let big = frame(99, 4 * 1024 * 1024 + 1);
         let (_, kept) = v.offer(99, accepted(&big, 1, 0));
-        assert_eq!(kept, Err(NotKept::TooBig), "over 2 MiB on its own");
+        assert_eq!(kept, Err(NotKept::TooBig), "over 4 MiB on its own");
     }
 
-    /// All the channels of a node keep at most 8 MiB of frame octets between them, one budget
+    /// All the channels of a node keep at most 16 MiB of frame octets between them, one budget
     /// divided fairly (security review M7): channels that hold more than an equal part give the
     /// excess back, so a channel that came late is not starved by those that came first, and
     /// what a channel gives back is another's room.
     #[test]
-    fn a_node_keeps_8_mib_across_its_channels_and_each_has_an_equal_part() {
+    fn a_node_keeps_16_mib_across_its_channels_and_each_has_an_equal_part() {
         let budget = Arc::new(Budget::default());
         let mib = 1024 * 1024;
         let mut early: Vec<Verify> = (0..4).map(|_| verify(&budget)).collect();
         for v in &mut early {
-            for seq0 in 0..2u64 {
+            for seq0 in 0..4u64 {
                 assert!(v.offer(seq0, accepted(&frame(seq0, mib), 1, 0)).1.is_ok());
             }
-            assert_eq!(v.bytes(), 2 * mib);
+            assert_eq!(v.bytes(), 4 * mib);
         }
-        assert_eq!(budget.used(), 8 * mib);
-        assert_eq!(NODE_BYTES, 8 * 1024 * 1024);
+        assert_eq!(budget.used(), 16 * mib);
+        assert_eq!(NODE_BYTES, 16 * 1024 * 1024);
 
         // A fifth channel finds the node's bytes taken, and says so: nothing of its own to give.
         let mut fifth = verify(&budget);
         let (forgot, kept) = fifth.offer(0, accepted(&frame(0, mib / 2), 1, 0));
         assert_eq!((forgot, kept), (0, Err(NotKept::Starved)));
         assert_eq!(fifth.slots(), 0);
-        assert_eq!(budget.used(), 8 * mib, "a refused frame is not charged");
+        assert_eq!(budget.used(), 16 * mib, "a refused frame is not charged");
 
-        // Each channel is now over its fifth of the node (1.6 MiB): it gives the excess back.
+        // Each channel is now over its fifth of the node (3.2 MiB): it gives the excess back.
         for v in &mut early {
-            assert_eq!(v.shed(), 1, "one frame of the two went");
-            assert_eq!(v.bytes(), mib);
+            assert_eq!(v.shed(), 1, "one frame of the four went");
+            assert_eq!(v.bytes(), 3 * mib);
         }
-        assert_eq!(budget.used(), 4 * mib);
+        assert_eq!(budget.used(), 12 * mib);
 
         // The late channel now keeps its part, and no more than that.
-        assert!(fifth.offer(0, accepted(&frame(0, mib), 1, 0)).1.is_ok());
-        let (forgot, kept) = fifth.offer(1, accepted(&frame(1, mib), 1, 0));
+        for seq0 in 0..3u64 {
+            assert!(
+                fifth
+                    .offer(seq0, accepted(&frame(seq0, mib), 1, 0))
+                    .1
+                    .is_ok()
+            );
+        }
+        let (forgot, kept) = fifth.offer(3, accepted(&frame(3, mib), 1, 0));
         assert!(kept.is_ok());
         assert_eq!(
             forgot, 1,
-            "its own oldest went: a fifth of 8 MiB is 1.6 MiB"
+            "its own oldest went: a fifth of 16 MiB is 3.2 MiB"
         );
-        assert_eq!(fifth.bytes(), mib);
+        assert_eq!(fifth.bytes(), 3 * mib);
         assert!(budget.used() <= NODE_BYTES);
 
         // A channel that ends gives its octets back for the others.
         drop(early.pop());
-        assert_eq!(budget.used(), 4 * mib);
+        assert_eq!(budget.used(), 12 * mib);
     }
 
     /// A frame far above everything a channel holds is no way to push the sender's frames out
@@ -1231,10 +1257,10 @@ mod tests {
         let budget = Arc::new(Budget::default());
         let each = 100 * 1024;
         let mut v = verify(&budget);
-        for seq0 in 0..20u64 {
+        for seq0 in 0..40u64 {
             assert!(v.offer(seq0, accepted(&frame(seq0, each), 1, 0)).1.is_ok());
         }
-        // Full at 20 frames: one a holder sealed far ahead is refused, and nothing was forgotten.
+        // Full at 40 frames: one a holder sealed far ahead is refused, and nothing was forgotten.
         let far = 1u64 << 20;
         let (forgot, kept) = v.offer(far, accepted(&frame(far, each), 9, 0));
         assert_eq!((forgot, kept), (0, Err(NotKept::Far)));
@@ -1246,12 +1272,12 @@ mod tests {
 
         // Held while there was room, it is the first forgotten when the sender's frames need it.
         let mut v = verify(&budget);
-        for seq0 in 0..10u64 {
+        for seq0 in 0..30u64 {
             assert!(v.offer(seq0, accepted(&frame(seq0, each), 1, 0)).1.is_ok());
         }
         assert!(v.offer(far, accepted(&frame(far, each), 9, 0)).1.is_ok());
         let mut forgotten = 0;
-        for seq0 in 10..21u64 {
+        for seq0 in 30..41u64 {
             let (forgot, kept) = v.offer(seq0, accepted(&frame(seq0, each), 1, 0));
             assert!(kept.is_ok(), "seq {seq0}");
             forgotten += forgot;
@@ -1480,10 +1506,10 @@ mod tests {
         let listed: Vec<(u64, &Bytes)> = small.iter().map(|(s, f)| (*s, f)).collect();
         v.judge(&record(0, 30, &listed), &frame(9_999, 64));
         let each = 100 * 1024;
-        for seq0 in 100..120u64 {
+        for seq0 in 100..140u64 {
             assert!(v.offer(seq0, accepted(&frame(seq0, each), 1, 0)).1.is_ok());
         }
-        let far = 119 + REPLAY_WINDOW + 5;
+        let far = 139 + REPLAY_WINDOW + 5;
         let (forgot, kept) = v.offer(far, accepted(&frame(far, each), 9, 0));
         assert_eq!((forgot, kept), (0, Err(NotKept::Far)));
         assert_eq!(
@@ -1742,7 +1768,7 @@ mod tests {
             states.push(v.silence(at(0)));
         }
         // 4 MiB are not past the bound; the fifth frame is; 8 MiB are not past twice it, the ninth
-        // is. Only 2 MiB of them are kept as slots: the rest were forgotten and still count.
+        // is. Only 4 MiB of them are kept as slots: the rest were forgotten and still count.
         assert_eq!(
             states,
             [
@@ -1817,29 +1843,32 @@ mod tests {
     #[test]
     fn frames_not_kept_stay_uncovered_after_an_old_checkpoint_that_leaves_no_slot() {
         let mib = 1 << 20;
+        let big = 4 * mib + 1;
         let budget = Arc::new(Budget::default());
         let mut v = verify(&budget);
-        for seq0 in 10..12u64 {
-            let f = frame(seq0, 3 * mib);
-            v.note_accepted(at(0));
-            assert_eq!(v.offer(seq0, accepted(&f, 1, 0)).1, Err(NotKept::TooBig));
-        }
+        let f = frame(10, big);
+        v.note_accepted(at(0));
+        assert_eq!(v.offer(10, accepted(&f, 1, 0)).1, Err(NotKept::TooBig));
         assert_eq!(v.slots(), 0, "nothing was kept");
-        assert_eq!(v.silence(at(0)), Silence::Hold, "6 MiB with no checkpoint");
+        assert_eq!(
+            v.silence(at(0)),
+            Silence::Hold,
+            "4 MiB and an octet with no checkpoint"
+        );
         // An old checkpoint, sealed again: it covers none of them and leaves no slot pending.
         v.judge(&record(0, 5, &[]), &Bytes::new());
-        assert_eq!(v.uncovered(), (2, 6 * mib), "an old range clears nothing");
+        assert_eq!(v.uncovered(), (1, big), "an old range clears nothing");
         assert_eq!(
             v.silence(at(0)),
             Silence::Hold,
             "an old range does not lift the hold"
         );
         // The tally keeps counting what comes next.
-        let f = frame(12, 3 * mib);
+        let f = frame(11, big);
         v.note_accepted(at(0));
-        let _ = v.offer(12, accepted(&f, 1, 0));
+        let _ = v.offer(11, accepted(&f, 1, 0));
         v.judge(&record(0, 5, &[]), &Bytes::new());
-        assert_eq!(v.uncovered(), (3, 9 * mib));
+        assert_eq!(v.uncovered(), (2, 2 * big));
         assert_eq!(v.silence(at(0)), Silence::End, "past twice the bound");
         // One that reaches them clears the tally.
         v.judge(&record(0, 100, &[]), &Bytes::new());

@@ -2238,7 +2238,7 @@ async fn a_genuine_checkpoint_sealed_again_at_fresh_sequences_is_bounded_before_
     );
 }
 
-/// Channels that came earlier hold more than an equal part of the node's 8 MiB (the part shrinks
+/// Channels that came earlier hold more than an equal part of the node's 16 MiB (the part shrinks
 /// when a channel is added): a channel within its own part that finds the node's bytes taken
 /// says so, with `budget_starved` (security review M7), and keeps what it can once they give
 /// the excess back. What it could not keep is `unchecked`; nothing is delivered or judged wrongly.
@@ -2248,16 +2248,17 @@ async fn a_channel_within_its_part_that_finds_the_node_taken_counts_budget_starv
     ck.pause_tick();
     let s = ck.start();
     let budget = Arc::clone(&ck.carol().inner.chan.rx.budget);
-    // Three channels with 2 MiB each and a fourth with what the node's fifth part allows, taken
+    // Three channels with 4 MiB each and a fourth with what the node's fifth part allows, taken
     // while there were fewer channels to divide among.
+    use super::verify::NODE_BYTES;
     let mut earlier = Vec::new();
-    for mine in [2 << 20, 2 << 20, 2 << 20, 8_388_608 / 5] {
+    for mine in [4 << 20, 4 << 20, 4 << 20, NODE_BYTES / 5] {
         let share = budget.share();
         assert_eq!(share.try_charge(mine), super::verify::Charge::Granted);
         earlier.push((share, mine));
     }
     assert_eq!(ck.stats().budget_starved.get(), 0);
-    let free = 8 * 1024 * 1024 - budget.used();
+    let free = NODE_BYTES - budget.used();
     let mut frames = 0u64;
     let mut seq0 = s;
     while ck.stats().budget_starved.get() == 0 {
@@ -2272,7 +2273,7 @@ async fn a_channel_within_its_part_that_finds_the_node_taken_counts_budget_starv
         ck.stats().unchecked.get() >= 1,
         "the frame the node had no room for is unchecked"
     );
-    assert!(budget.used() <= 8 * 1024 * 1024, "the node's bound holds");
+    assert!(budget.used() <= NODE_BYTES, "the node's bound holds");
     // The channels over their part give the excess back, and the channel keeps frames again.
     for (share, mine) in &earlier {
         share.release(*mine - 100_000);
@@ -2484,22 +2485,21 @@ async fn a_sender_key_revoked_mid_session_stops_its_next_frame_and_its_next_chec
     }
 }
 
-/// A `Reliable` channel read with `Trust::Verified`, whose sender wrote a little over 1 MiB (what
-/// its first checkpoint trigger allows) before the checkpoint that covers it: nothing is lost.
-/// KNOWN DEFECT, reproduced here (found by the ring e2e): a `Verified` reader holds each small
-/// frame twice, its sealed copy (the checkpoint's slot) and the opened frame it waits to deliver
-/// (`covered` is true only for pooled frames), both charged to the channel's 2 MiB share
-/// ([`super::verify::CHANNEL_BYTES`]), so about 1 MiB of honest uncovered data sheds the oldest
-/// frames, told `Lagged` (219 of 1,200 here). The sender's first checkpoint comes after 1 MiB
-/// plus its FIFO (`CHECKPOINT_OCTETS`), so a fast writer always crosses it. The cure is a spec
-/// decision (channel.md §15.4/§15.7: the share, or the sender's trigger, must count the second copy).
-#[ignore = "known defect: a Verified reader sheds the oldest frames past ~1 MiB uncovered (see the doc comment)"]
+/// A `Reliable` channel read with `Trust::Verified`, whose sender wrote a little over 3 MiB (what
+/// an honest sender leaves uncovered at most, about 3.25 MiB, channel.md §15.3) before the
+/// checkpoint that covers it: nothing is lost (§13.12 item 82, closed). A `Verified` reader holds
+/// each small frame twice, its sealed copy (the checkpoint's slot) and the opened frame it waits
+/// to deliver (`covered` is true only for pooled frames). Both were charged to one 2 MiB share,
+/// so about 1 MiB of honest uncovered data shed the oldest frames, told `Lagged` (219 of 1,200
+/// frames of 1 KiB); the slots ([`super::verify::CHANNEL_BYTES`]) and the hold
+/// ([`super::verify::HOLD_BYTES`]) are now 4 MiB each and counted apart, and the sender cuts a
+/// checkpoint every 512 KiB.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_verified_reliable_reader_loses_nothing_of_what_an_honest_sender_leaves_uncovered() {
     let mut ck = ck(ChannelMode::Reliable, verified(), LinkConfig::default()).await;
     ck.pause_tick();
     let s = ck.start();
-    let total: u64 = 1_200;
+    let total: u64 = 3_000;
     let frames: Vec<Bytes> = (0..total)
         .map(|i| ck.data(s + i, (i % 20) as u8, &[(i % 251) as u8; 1_024]))
         .collect();
@@ -2509,9 +2509,199 @@ async fn a_verified_reliable_reader_loses_nothing_of_what_an_honest_sender_leave
     }
     let refs: Vec<&Bytes> = frames.iter().collect();
     let cp = ck.checkpoint(s + total, s, s + total, &refs);
-    ck.checkpoint_in(&cp, HONEST, 25).await;
+    ck.checkpoint_in(&cp, HONEST, 40).await;
     let events = ck.events();
     let lost: Vec<_> = events.iter().filter(|e| e.is_err()).collect();
     assert!(lost.is_empty(), "told lost: {lost:?}");
     assert_eq!(events.len() as u64, total, "every frame delivered");
+}
+
+/// **Invariant (channel.md §15.3, §15.4, §15.7; §13.12 item 82, closed): what an honest sender
+/// leaves uncovered at a `Trust::Verified` reader never passes the reader's bound, under any
+/// burst.** A real sender writes bursts of every shape (frames of 8 octets to a message of 8 MiB
+/// in fragments, at the rate the link takes and with a link that takes one frame at a time, so
+/// that its FIFO is full ahead of every checkpoint) to a `Verified` `Reliable` reader. The octets
+/// of frames written since the last checkpoint that reached the reader never pass its slots'
+/// bound ([`super::verify::CHANNEL_BYTES`]) nor its hold's ([`super::verify::HOLD_BYTES`]),
+/// what it keeps in slots and holds never does either, and it loses nothing: no `Lagged`, no
+/// frame `unchecked` or dropped from the hold, every message delivered, in order, verified.
+/// The clock of the reader stands still, so no time rule helps it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_honest_sender_never_leaves_more_uncovered_at_a_verified_reader_than_its_bound_under_any_burst()
+ {
+    use super::verify::{CHANNEL_BYTES, HOLD_BYTES, UNCOVERED_FRAMES};
+
+    /// What the reader has seen of the burst.
+    #[derive(Default)]
+    struct Seen {
+        wire: usize,
+        frames: usize,
+        max_wire: usize,
+        max_frames: usize,
+        max_slots: usize,
+        max_hold: usize,
+        checkpoints: usize,
+        first: Option<u64>,
+    }
+
+    /// Hand the reader every frame the link holds, in order, and take what it delivers.
+    async fn feed(ck: &mut Ck, seen: &mut Seen, events: &mut Vec<Event>) {
+        for frame in ck.link.take_stream() {
+            if seen.first.is_none() && !is_checkpoint(&frame) {
+                seen.first = Some(Header::decode(&frame).expect("a frame").seq0);
+            }
+            if is_checkpoint(&frame) {
+                seen.checkpoints += 1;
+                seen.wire = 0;
+                seen.frames = 0;
+            } else {
+                seen.wire += frame.len();
+                seen.frames += 1;
+                seen.max_wire = seen.max_wire.max(seen.wire);
+                seen.max_frames = seen.max_frames.max(seen.frames);
+            }
+            let got = ck.deliver(&frame, HONEST, ck.at(1)).await;
+            assert!(
+                !matches!(got, Delivery::Ended(_)),
+                "the reader's session ended: {got:?}"
+            );
+            let rx = ck
+                .carol()
+                .inner
+                .chan
+                .rx
+                .channel(ck.info.channel)
+                .expect("carol holds the channel");
+            seen.max_slots = seen.max_slots.max(rx.slot_bytes());
+            seen.max_hold = seen.max_hold.max(rx.deferred().1);
+            events.extend(ck.events());
+        }
+    }
+
+    let mut paused = false;
+    for (size, count, one_frame_at_a_time) in [
+        (1_024usize, 4_000usize, false),
+        (1_024, 4_000, true),
+        (16, 6_000, false),
+        (8, 140_000, true),
+        (64 << 10, 100, true),
+        (400 << 10, 30, true),
+        (8 << 20, 2, true),
+    ] {
+        let link = LinkConfig {
+            stream_window: if one_frame_at_a_time {
+                1
+            } else {
+                LinkConfig::default().stream_window
+            },
+            ..LinkConfig::default()
+        };
+        let mut ck = ck(ChannelMode::Reliable, verified(), link).await;
+        ck.pause_tick();
+        if !std::mem::replace(&mut paused, true) {
+            tokio::time::pause();
+        }
+        // The records the setup sent armed the sender's timer: let that checkpoint go.
+        ck.advance(25).await;
+        ck.advance(15).await;
+        let (mut seen, mut events) = (Seen::default(), Vec::new());
+        feed(&mut ck, &mut seen, &mut events).await;
+        ck.link.take_datagrams();
+        let bob = ck.bob().space(&space()).expect("bob holds the space");
+        for i in 0..count {
+            let message = Bytes::from(vec![i as u8; size]);
+            let at = path(0);
+            let mut emission = Box::pin(bob.emit(&at, message, EmitOptions::reliable()));
+            loop {
+                match emission.as_mut().now_or_never() {
+                    Some(done) => {
+                        done.expect("bob emits");
+                        break;
+                    }
+                    None => {
+                        settle().await;
+                        feed(&mut ck, &mut seen, &mut events).await;
+                    }
+                }
+            }
+        }
+        // The periods run out: the checkpoint that covers the rest is written.
+        for _ in 0..4_000 {
+            if events.iter().filter(|e| e.is_ok()).count() >= count {
+                break;
+            }
+            ck.advance(25).await;
+            feed(&mut ck, &mut seen, &mut events).await;
+        }
+        let what = format!(
+            "{count} messages of {size} octets, one frame at a time: {one_frame_at_a_time} \
+             (events {}, held {}, checkpoints {}, uncovered now {} octets / {} frames, link {})",
+            events.len(),
+            ck.stats().held.get(),
+            seen.checkpoints,
+            seen.wire,
+            seen.frames,
+            ck.link.take_stream().len()
+        );
+        assert!(seen.checkpoints > 0, "{what}: no checkpoint was written");
+        assert!(
+            seen.max_wire <= CHANNEL_BYTES && seen.max_wire <= HOLD_BYTES,
+            "{what}: {} octets were uncovered at the reader, past its bound ({CHANNEL_BYTES} \
+             for slots, {HOLD_BYTES} for its hold)",
+            seen.max_wire
+        );
+        assert!(
+            seen.max_frames <= UNCOVERED_FRAMES,
+            "{what}: {} frames were uncovered, past {UNCOVERED_FRAMES}",
+            seen.max_frames
+        );
+        assert!(
+            seen.max_slots <= CHANNEL_BYTES && seen.max_hold <= HOLD_BYTES,
+            "{what}: the reader kept {} octets in slots and held {}",
+            seen.max_slots,
+            seen.max_hold
+        );
+        assert_eq!(
+            ck.stats().unchecked.get(),
+            0,
+            "{what}: frames went unchecked"
+        );
+        assert_eq!(
+            ck.stats().held_dropped.get(),
+            0,
+            "{what}: frames dropped from the hold"
+        );
+        assert!(ck.session_held(), "{what}: the session ended");
+        // The harness dropped the frames of the ask itself (`ck`): the first data frame the
+        // reader sees is `setup_gap` sequences past where its session begins, which it is told once.
+        let setup_gap = seen.first.map_or(0, |first| first - ck.start());
+        if matches!(events.first(), Some(Err(GetNotice::Lagged { missed })) if *missed == setup_gap)
+        {
+            let _ = events.remove(0);
+        }
+        let lost: Vec<_> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_err())
+            .take(3)
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "{what}: told lost: {lost:?} (setup gap {setup_gap}, first {:?}, start {})",
+            seen.first,
+            ck.start()
+        );
+        assert_eq!(events.len(), count, "{what}: every message delivered");
+        for (i, event) in events.iter().enumerate() {
+            let (_, payload) = event.as_ref().expect("checked above");
+            assert!(
+                payload.len() == size && payload.iter().all(|b| *b == i as u8),
+                "{what}: message {i} is not the one sent"
+            );
+        }
+        eprintln!(
+            "{what}: worst uncovered {} octets / {} frames, slots {}, hold {}, {} checkpoints",
+            seen.max_wire, seen.max_frames, seen.max_slots, seen.max_hold, seen.checkpoints
+        );
+    }
 }
