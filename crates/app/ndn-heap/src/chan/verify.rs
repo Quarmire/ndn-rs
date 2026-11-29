@@ -902,14 +902,19 @@ impl Verify {
         {
             self.verified_hi = Some(self.verified_hi.map_or(record.hi, |hi| hi.max(record.hi)));
         }
+        // The waiting slots are split into the three parts of this checkpoint once (a split of the
+        // set walks down the tree once; removing each slot from it, and looking each up in the map
+        // again, cost a walk each, the largest part of what a covered frame costs here). What
+        // stays waiting is what lies above the range.
+        let mut inside = self.pending.split_off(&record.lo);
+        let above = inside.split_off(&record.hi);
+        let below = std::mem::replace(&mut self.pending, above);
+        #[cfg(test)]
+        {
+            self.visited += below.len() + inside.len();
+        }
         // Below the range: no later checkpoint covers it.
-        let below: Vec<u64> = self.pending.range(..record.lo).copied().collect();
         for seq0 in below {
-            self.pending.remove(&seq0);
-            #[cfg(test)]
-            {
-                self.visited += 1;
-            }
             let Some(slot) = self.slots.get_mut(&seq0) else {
                 continue;
             };
@@ -927,64 +932,68 @@ impl Verify {
             }
             judged.uncoverable += self.forget(pending);
         }
-        let inside: Vec<u64> = self.pending.range(record.lo..record.hi).copied().collect();
+        // Inside it, in order of sequence: one walk over the slots of the range, which meets the
+        // waiting ones in the same order as `inside` lists them. A slot left with no entry is
+        // removed after the walk (it holds the map).
         let mut released = 0usize;
-        for seq0 in inside {
-            self.pending.remove(&seq0);
-            #[cfg(test)]
-            {
-                self.visited += 1;
-            }
-            let Some(slot) = self.slots.get_mut(&seq0) else {
-                continue;
-            };
-            self.extra = self
-                .extra
-                .saturating_sub(slot.entries.len().saturating_sub(1));
-            // `index` counts the entries as they were accepted: the first is the one delivered.
-            let (mut at, mut index) = (0, 0);
-            while at < slot.entries.len() {
-                let State::Pending(octets) = &slot.entries[at].state else {
-                    at += 1;
-                    index += 1;
+        let mut emptied: Vec<u64> = Vec::new();
+        {
+            let Verify { slots, extra, .. } = self;
+            let mut waiting = inside.iter().peekable();
+            for (&seq0, slot) in slots.range_mut(record.lo..record.hi) {
+                while waiting.next_if(|&&s| s < seq0).is_some() {}
+                if waiting.next_if_eq(&&seq0).is_none() {
                     continue;
-                };
-                released += octets.len();
-                let hash = frame_hash(octets);
-                if record.listed(seq0).any(|listed| *listed == hash) {
-                    if index == 0 {
-                        judged.settled.push(seq0);
-                    }
-                    slot.entries[at].state = State::Settled {
-                        hash,
-                        proof: frame.clone(),
-                    };
-                    at += 1;
-                } else {
-                    let entry = slot.entries.remove(at);
-                    if let State::Pending(octets) = entry.state {
-                        judged.mismatches.push(Mismatch {
-                            seq0,
-                            first: index == 0,
-                            accepted: Accepted {
-                                frame: octets,
-                                ingress: entry.ingress,
-                                at: entry.at,
-                                sequences: entry.sequences,
-                                kind: entry.kind,
-                                epoch: entry.epoch,
-                                rebinds: entry.rebinds,
-                            },
-                        });
-                    }
                 }
-                index += 1;
+                *extra = extra.saturating_sub(slot.entries.len().saturating_sub(1));
+                // `index` counts the entries as they were accepted: the first is the one delivered.
+                let (mut at, mut index) = (0, 0);
+                while at < slot.entries.len() {
+                    let State::Pending(octets) = &slot.entries[at].state else {
+                        at += 1;
+                        index += 1;
+                        continue;
+                    };
+                    released += octets.len();
+                    let hash = frame_hash(octets);
+                    if record.listed(seq0).any(|listed| *listed == hash) {
+                        if index == 0 {
+                            judged.settled.push(seq0);
+                        }
+                        slot.entries[at].state = State::Settled {
+                            hash,
+                            proof: frame.clone(),
+                        };
+                        at += 1;
+                    } else {
+                        let entry = slot.entries.remove(at);
+                        if let State::Pending(octets) = entry.state {
+                            judged.mismatches.push(Mismatch {
+                                seq0,
+                                first: index == 0,
+                                accepted: Accepted {
+                                    frame: octets,
+                                    ingress: entry.ingress,
+                                    at: entry.at,
+                                    sequences: entry.sequences,
+                                    kind: entry.kind,
+                                    epoch: entry.epoch,
+                                    rebinds: entry.rebinds,
+                                },
+                            });
+                        }
+                    }
+                    index += 1;
+                }
+                if slot.entries.is_empty() {
+                    emptied.push(seq0);
+                } else {
+                    *extra += slot.entries.len() - 1;
+                }
             }
-            if slot.entries.is_empty() {
-                self.remove_slot(seq0);
-            } else {
-                self.extra += slot.entries.len() - 1;
-            }
+        }
+        for seq0 in emptied {
+            self.remove_slot(seq0);
         }
         // Every frame judged left the slots: settled ones keep a hash, mismatches went to the
         // caller.
@@ -2091,5 +2100,64 @@ mod tests {
         assert!(judged.mismatches.is_empty());
         assert_eq!(v.visited, 20, "only the slots with a pending frame");
         assert_eq!(v.seen(4_005, &frames[4_005]), Dup::Same);
+    }
+
+    /// A range may hold settled slots among the waiting ones (a lower range that ended past a
+    /// settled slot, a frame the checkpoint does not list in the middle): the walk over the range
+    /// judges the waiting slots only, in order of sequence, and a slot that leaves the map (its
+    /// frame is not listed) does not make the walk lose its place.
+    #[test]
+    fn a_range_holding_settled_slots_is_judged_by_its_waiting_slots_in_order() {
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        let proof = Bytes::from_static(b"cp");
+        let frames: Vec<Bytes> = (0..60u64).map(|s| frame(s, 64)).collect();
+        for seq0 in 0..30u64 {
+            assert!(
+                v.offer(seq0, accepted(&frames[seq0 as usize], 1, 0))
+                    .1
+                    .is_ok()
+            );
+        }
+        let first: Vec<(u64, &Bytes)> = (5..10u64).map(|s| (s, &frames[s as usize])).collect();
+        let judged = v.judge(&record(5, 10, &first), &proof);
+        assert_eq!(judged.settled, (5..10).collect::<Vec<u64>>());
+        assert_eq!(judged.uncoverable, 5, "0 to 4 are below the range");
+        // 35 and 40 to 45 wait above the settled slots and the other waiting ones.
+        for seq0 in std::iter::once(35u64).chain(40..46) {
+            assert!(
+                v.offer(seq0, accepted(&frames[seq0 as usize], 1, 0))
+                    .1
+                    .is_ok()
+            );
+        }
+        // [5, 46): 5 to 9 settled already, 10 to 29 and 40 to 44 listed, 35 and 45 not.
+        let listed: Vec<(u64, &Bytes)> = (10..30u64)
+            .chain(40..45)
+            .map(|s| (s, &frames[s as usize]))
+            .collect();
+        v.visited = 0;
+        let judged = v.judge(&record(5, 46, &listed), &proof);
+        assert_eq!(
+            judged.settled,
+            (10..30).chain(40..45).collect::<Vec<u64>>(),
+            "the listed waiting slots, in order"
+        );
+        let mut mismatched: Vec<u64> = judged.mismatches.iter().map(|m| m.seq0).collect();
+        mismatched.sort_unstable();
+        assert_eq!(
+            mismatched,
+            [35, 45],
+            "the two waiting frames it does not list"
+        );
+        assert_eq!(judged.uncoverable, 0);
+        assert_eq!(
+            v.visited, 27,
+            "the 27 waiting slots, not the 5 settled ones"
+        );
+        assert_eq!((v.slots(), v.pending.len(), v.bytes()), (30, 0, 0));
+        assert_eq!(v.seen(35, &frames[35]), Dup::Unknown, "it left the map");
+        assert_eq!(v.seen(7, &frames[7]), Dup::Same, "a settled slot stays");
+        assert_eq!(v.seen(44, &frames[44]), Dup::Same);
     }
 }
