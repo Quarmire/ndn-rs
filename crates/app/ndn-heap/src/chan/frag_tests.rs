@@ -254,8 +254,16 @@ async fn a_window_replays_whole_messages_to_a_receiver_that_joins_later() {
     emitter.await.expect("the emitter ends");
     drop(carol_pump);
 
-    // Alice joins now.
+    // Alice joins now. Her ask goes first and her `get` after: listening, she would answer an
+    // announce of bob's channel with an ask of her own, concurrent with this one, and whichever
+    // reached bob second would be a claim, refused `Busy` while the first one's replay waits (see
+    // the 12 MiB case below).
     let alice = &ck.rig.nodes[0];
+    ck.link.take_stream();
+    alice
+        .ask_channel_in(&space(), ck.bob().name(), ChannelMode::Window)
+        .await
+        .expect("bob answers alice");
     let mut items = alice
         .space(&space())
         .expect("alice holds the space")
@@ -267,11 +275,6 @@ async fn a_window_replays_whole_messages_to_a_receiver_that_joins_later() {
             },
         )
         .expect("alice may read");
-    ck.link.take_stream();
-    alice
-        .ask_channel_in(&space(), ck.bob().name(), ChannelMode::Window)
-        .await
-        .expect("bob answers alice");
     let _alice_pump = Pump::start(&ck.link, alice);
     assert_whole(first(&mut items).await, &path(0), &one, "replayed one");
     assert_whole(next(&mut items).await, &path(1), &two, "replayed two");
@@ -1217,8 +1220,17 @@ async fn a_window_replay_of_twelve_mib_to_a_joiner_is_cut_by_checkpoints_and_end
     }
     ck.link.take_stream();
 
-    // Alice joins now.
+    // Alice joins now. Her ask goes first and her `get` after: a `get` makes her listen, and an
+    // announce of bob's channel that reaches her then is answered with an ask of her own, made as
+    // new while the test's is in flight. Whichever reaches bob second is a claim, which a window
+    // over the queue's bound (12 MiB over 1 MiB) is refused `Busy` by design (only a fresh
+    // receiver is replayed it). With the session held before she listens, an announce asks
+    // nothing.
     let alice = &ck.rig.nodes[0];
+    alice
+        .ask_channel_in(&space(), ck.bob().name(), ChannelMode::Window)
+        .await
+        .expect("bob answers alice");
     let mut items = alice
         .space(&space())
         .expect("alice holds the space")
@@ -1230,10 +1242,6 @@ async fn a_window_replay_of_twelve_mib_to_a_joiner_is_cut_by_checkpoints_and_end
             },
         )
         .expect("alice may read");
-    alice
-        .ask_channel_in(&space(), ck.bob().name(), ChannelMode::Window)
-        .await
-        .expect("bob answers alice");
     let _pump = Pump::start(&ck.link, alice);
     let report = || {
         let rx = &alice.inner.chan.stats.rx;
