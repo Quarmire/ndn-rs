@@ -82,12 +82,13 @@ pub(crate) const QUEUE_BYTES: usize = 1 << 20;
 /// (channel.md §15.7), so an honest sender cuts its stream by what it wrote. What a receiver finds
 /// uncovered when a checkpoint arrives is what was written since the previous one was taken: the
 /// trigger, the frame that crossed it (at most [`limits::STREAM_FRAME_DEFAULT`]) and what the FIFO
-/// held ahead of the checkpoint (at most [`QUEUE_BYTES`] of payload, up to [`QUEUE_WIRE_MAX`] on
-/// the wire), under the bound of the reader's slots and of its hold ([`CHANNEL_BYTES`],
-/// [`HOLD_BYTES`]) by construction: 0.5 + 1 + 1.75 = 3.25 MiB of 4 MiB. It was a quarter (1 MiB)
-/// while the reader's bound was 2 MiB for the sealed copy and the opened frame together, which
-/// an honest burst crossed (channel.md §13.12 item 82, closed). One signature for each 512 KiB
-/// written at most: about 2,000 a second at 1 GB/s.
+/// held ahead of the checkpoint (at most [`FIFO_CUT_MAX`]: the FIFO itself queues a checkpoint
+/// once [`CHECKPOINT_OCTETS`] of frame octets are queued since the last, [`State::cut_if_due`]),
+/// under the bound of the reader's slots and of its hold ([`CHANNEL_BYTES`], [`HOLD_BYTES`]) by
+/// construction: 0.5 + 1 + 1.5 = 3 MiB of 4 MiB. It was a quarter (1 MiB) while the reader's
+/// bound was 2 MiB for the sealed copy and the opened frame together, which an honest burst
+/// crossed (channel.md §13.12 item 82, closed). One signature for each 512 KiB written at most:
+/// about 2,000 a second at 1 GB/s.
 pub(crate) const CHECKPOINT_OCTETS: usize = UNCOVERED_OCTETS / 8;
 
 /// Frames written after the last checkpoint before the next is queued: a quarter of what a
@@ -97,15 +98,17 @@ pub(crate) const CHECKPOINT_OCTETS: usize = UNCOVERED_OCTETS / 8;
 pub(crate) const CHECKPOINT_FRAMES: usize = UNCOVERED_FRAMES / 4;
 
 /// Octets written with no checkpoint taken after which the datagram lane waits for one: half of
-/// what a receiver accepts unverified, four times the trigger ([`CHECKPOINT_OCTETS`]), which leaves the
-/// stream's own frame in flight and its FIFO under the bound.
+/// what a receiver accepts unverified, four times the trigger ([`CHECKPOINT_OCTETS`]). The frames
+/// the lane writes before it waits, the one in flight (at most [`FRAME_CAP`]) and what the stream's
+/// FIFO holds ahead of the checkpoint ([`FIFO_CUT_MAX`]) stay under the bound (asserted below).
 pub(crate) const GATE_OCTETS: usize = UNCOVERED_OCTETS / 2;
 
 /// Frames written with no checkpoint taken after which the datagram lane waits for one.
 pub(crate) const GATE_FRAMES: usize = UNCOVERED_FRAMES / 2;
 
 /// Where a checkpoint goes in a `Window` replay: after every [`CHECKPOINT_OCTETS`] of replayed
-/// payload or [`CHECKPOINT_FRAMES`] replayed messages (a message may be a frame of its own), none
+/// messages (their header and name counted, [`REPLAY_HEADER_MAX`], as the FIFO counts what it
+/// queues) or [`CHECKPOINT_FRAMES`] replayed messages (a message may be a frame of its own), none
 /// after the last, and none counted across a message that is fragmented (its fragments carry
 /// their own, §19.4 item 3).
 #[derive(Default)]
@@ -131,17 +134,32 @@ impl ReplayCuts {
     }
 }
 
-/// The most a FIFO of [`QUEUE_BYTES`] of payload can be in frame octets: a message weighs its
-/// payload or 8 octets if that is more, and takes 11 to 14 octets on the wire (flags, the id, the
-/// length, the payload, a lifetime), so 131,072 messages of 8 octets are up to 14 each.
-pub(crate) const QUEUE_WIRE_MAX: usize = QUEUE_BYTES / 8 * 14;
+/// What a replayed message takes inside a frame beside its payload and its name: the flags, the
+/// id, the original sequence, the name's header and the payload's length, at their longest.
+pub(crate) const REPLAY_HEADER_MAX: usize = 17;
+
+/// The most frame octets the FIFO holds ahead of a checkpoint it queued: it queues one once
+/// [`CHECKPOINT_OCTETS`] of frame octets are queued since the last
+/// ([`Fifo::octets_since_checkpoint`](super::queues::Fifo::octets_since_checkpoint): messages with
+/// their inline names, frame headers and tags, control frames), and the push that crossed the
+/// line is at most one frame. The weight of the FIFO's payload ([`QUEUE_BYTES`]) says nothing of
+/// this: a message of 8 octets under a 255-octet name is 267 octets of frame (channel.md §15.3).
+pub(crate) const FIFO_CUT_MAX: usize = CHECKPOINT_OCTETS + limits::STREAM_FRAME_DEFAULT;
 
 const _: () = assert!(
-    CHECKPOINT_OCTETS + QUEUE_WIRE_MAX + limits::STREAM_FRAME_DEFAULT <= CHANNEL_BYTES
-        && CHECKPOINT_OCTETS + QUEUE_WIRE_MAX + limits::STREAM_FRAME_DEFAULT <= HOLD_BYTES
-        && CHECKPOINT_OCTETS + QUEUE_WIRE_MAX + limits::STREAM_FRAME_DEFAULT <= UNCOVERED_OCTETS,
-    "a checkpoint queued at the trigger, behind a full FIFO (in wire octets) and a frame, is under \
-     the receiver's bound: its slots, its hold and what it accepts unverified"
+    CHECKPOINT_OCTETS + limits::STREAM_FRAME_DEFAULT + FIFO_CUT_MAX <= CHANNEL_BYTES
+        && CHECKPOINT_OCTETS + limits::STREAM_FRAME_DEFAULT + FIFO_CUT_MAX <= HOLD_BYTES
+        && CHECKPOINT_OCTETS + limits::STREAM_FRAME_DEFAULT + FIFO_CUT_MAX <= UNCOVERED_OCTETS,
+    "a checkpoint queued at the trigger, behind the FIFO's cut and a frame, is under the \
+     receiver's bound: its slots, its hold and what it accepts unverified"
+);
+
+const _: () = assert!(
+    GATE_OCTETS + FRAME_CAP + FIFO_CUT_MAX <= CHANNEL_BYTES
+        && GATE_OCTETS + FRAME_CAP + FIFO_CUT_MAX <= HOLD_BYTES
+        && GATE_OCTETS + FRAME_CAP + FIFO_CUT_MAX <= UNCOVERED_OCTETS,
+    "what the datagram lane writes before it waits for a checkpoint, a frame in flight and the \
+     FIFO ahead of that checkpoint are under the receiver's bound"
 );
 
 /// The largest datagram frame a session names (`S_FRAME_MAX`): what the default `path_mtu_max` of
@@ -474,15 +492,21 @@ impl State {
         }
     }
 
-    /// Queue a checkpoint into the FIFO once [`CHECKPOINT_FRAMES`] frames were queued since the
-    /// last one, as the fragments of a message and a replay have theirs (channel.md §15.3): what
-    /// is queued is cut by what is queued, the frames a control record takes included (a `BIND`
-    /// and an `UNBIND` each, up to 4,096 of the latter for one new name, weigh nothing in the
-    /// FIFO's bytes). The written-frames trigger queues its checkpoint behind all of that, and a
-    /// receiver counts what it accepts with no checkpoint.
+    /// Queue a checkpoint into the FIFO once [`CHECKPOINT_FRAMES`] frames or [`CHECKPOINT_OCTETS`]
+    /// of frame octets were queued since the last one, as the fragments of a message and a replay
+    /// have theirs (channel.md §15.3): what is queued is cut by what is queued, the frames a
+    /// control record takes included (a `BIND` and an `UNBIND` each, up to 4,096 of the latter for
+    /// one new name, weigh nothing in the FIFO's bytes) and the octets of the frames, which the
+    /// FIFO's weight does not say (a message weighs its payload, or 8, and its name travels inline
+    /// beside it: 131,072 messages of 8 octets under a 255-octet name queued behind a slow stream
+    /// were 34 MiB of frames ahead of the checkpoint the written-octets trigger queues at the
+    /// tail, past what a receiver accepts unverified, and ended an honest sender's session). The
+    /// written-frames trigger queues its checkpoint behind all of that, and a receiver counts what
+    /// it accepts with no checkpoint.
     fn cut_if_due(&mut self) {
         if self.cut_enabled
-            && self.fifo.frames_since_checkpoint() >= CHECKPOINT_FRAMES
+            && (self.fifo.frames_since_checkpoint() >= CHECKPOINT_FRAMES
+                || self.fifo.octets_since_checkpoint() >= CHECKPOINT_OCTETS)
             && self.next_seq + SEQ_HEADROOM < SEQ_END
         {
             let seq = self.take_seq();
@@ -2832,9 +2856,9 @@ impl TxChannel {
             replay
                 .iter()
                 .enumerate()
-                .filter(|(i, (held, _))| {
+                .filter(|(i, (held, used))| {
                     cut.after(
-                        held.payload.len(),
+                        held.payload.len() + used.octets.len() + REPLAY_HEADER_MAX,
                         held.payload.len() > self.message_limit,
                         i + 1 == total,
                     )
@@ -2875,7 +2899,7 @@ impl TxChannel {
                 }
                 let seq = st.take_seq();
                 self.stats.replayed.bump();
-                let len = held.payload.len();
+                let len = held.payload.len() + used.octets.len() + REPLAY_HEADER_MAX;
                 st.fifo.push(Item::Data(Pending {
                     seq,
                     id: used.id,

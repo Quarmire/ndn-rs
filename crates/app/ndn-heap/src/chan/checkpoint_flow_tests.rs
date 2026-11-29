@@ -2579,14 +2579,17 @@ async fn an_honest_sender_never_leaves_more_uncovered_at_a_verified_reader_than_
     }
 
     let mut paused = false;
-    for (size, count, one_frame_at_a_time) in [
-        (1_024usize, 4_000usize, false),
-        (1_024, 4_000, true),
-        (16, 6_000, false),
-        (8, 140_000, true),
-        (64 << 10, 100, true),
-        (400 << 10, 30, true),
-        (8 << 20, 2, true),
+    for (size, count, one_frame_at_a_time, name_len) in [
+        (1_024usize, 4_000usize, false, 0usize),
+        (1_024, 4_000, true, 0),
+        (16, 6_000, false, 0),
+        (8, 140_000, true, 0),
+        // 131,072 messages of 8 octets under a 240-octet name, every one inline (the clock is
+        // paused: all are within the 200 ms of the bind): 34 MiB of frames in a full FIFO.
+        (8, 140_000, true, 240),
+        (64 << 10, 100, true, 0),
+        (400 << 10, 30, true, 0),
+        (8 << 20, 2, true, 0),
     ] {
         let link = LinkConfig {
             stream_window: if one_frame_at_a_time {
@@ -2610,7 +2613,11 @@ async fn an_honest_sender_never_leaves_more_uncovered_at_a_verified_reader_than_
         let bob = ck.bob().space(&space()).expect("bob holds the space");
         for i in 0..count {
             let message = Bytes::from(vec![i as u8; size]);
-            let at = path(0);
+            let at = if name_len == 0 {
+                path(0)
+            } else {
+                n(&format!("/{}", "x".repeat(name_len)))
+            };
             let mut emission = Box::pin(bob.emit(&at, message, EmitOptions::reliable()));
             loop {
                 match emission.as_mut().now_or_never() {

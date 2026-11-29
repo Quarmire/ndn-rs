@@ -96,6 +96,15 @@ impl Pending {
         }
     }
 
+    /// The octets this message takes inside a frame: its header, its name when it is inline, its
+    /// payload (the codec's own count, [`OutMessage::encoded_len`]). A message the codec would
+    /// refuse is counted at the most a message header takes.
+    pub(crate) fn wire_len(&self) -> usize {
+        self.out()
+            .encoded_len(usize::MAX)
+            .unwrap_or(limits::MESSAGE_OVERHEAD_MAX + self.payload.len())
+    }
+
     /// Whether this is the first fragment of a message (or a message that is not fragmented).
     pub(crate) fn begins_message(&self) -> bool {
         self.frag.as_ref().is_none_or(|f| f.offset == 0)
@@ -355,6 +364,9 @@ pub(crate) struct Fifo {
     /// [`Self::frames_since_checkpoint`]), and the messages in the one still open to the next.
     cut_frames: usize,
     cut_run: usize,
+    /// The frame octets the items pushed since the last checkpoint item will take, as far as
+    /// they are known when they are queued (see [`Self::octets_since_checkpoint`]).
+    cut_octets: usize,
 }
 
 impl Fifo {
@@ -418,24 +430,31 @@ impl Fifo {
                 self.data_bytes += weight(p.payload.len());
                 if p.frag.is_some() {
                     self.frags += 1;
-                    // A fragment is a frame of its own.
+                    // A fragment is a frame of its own, cut by the checkpoints of its run
+                    // (channel.md §19.4 item 3), not by the octets counted here.
                     self.cut_frames += 1;
                     self.cut_run = 0;
-                } else if self.cut_run > 0 && self.cut_run < limits::MESSAGES_PER_FRAME {
-                    // The frame the last message opened takes this one too.
-                    self.cut_run += 1;
                 } else {
-                    self.cut_frames += 1;
-                    self.cut_run = 1;
+                    self.cut_octets += p.wire_len();
+                    if self.cut_run > 0 && self.cut_run < limits::MESSAGES_PER_FRAME {
+                        // The frame the last message opened takes this one too.
+                        self.cut_run += 1;
+                    } else {
+                        self.cut_frames += 1;
+                        self.cut_run = 1;
+                        self.cut_octets += limits::FRAME_OVERHEAD;
+                    }
                 }
             }
-            Item::Control { .. } => {
+            Item::Control { body, .. } => {
                 self.cut_frames += 1;
                 self.cut_run = 0;
+                self.cut_octets += limits::FRAME_OVERHEAD + body.len();
             }
             Item::Checkpoint { .. } => {
                 self.cut_frames = 0;
                 self.cut_run = 0;
+                self.cut_octets = 0;
             }
         }
         self.items.push_back(item);
@@ -447,6 +466,17 @@ impl Fifo {
     /// nothing in [`Self::data_bytes`], so the bytes do not bound them).
     pub(crate) fn frames_since_checkpoint(&self) -> usize {
         self.cut_frames
+    }
+
+    /// The frame octets the items pushed since the last checkpoint item will take: the messages'
+    /// own encoding (their name when it is inline, [`Pending::wire_len`]), a header and a tag
+    /// for each frame, a control frame whole. What a checkpoint queued now would have ahead of
+    /// it **on the wire**, which [`Self::data_bytes`] does not say (a message weighs its payload
+    /// or 8, and its name travels in the clear of that: 131,072 messages of 8 octets under a
+    /// 255-octet name are 34 MiB of frames), and what a receiver holds uncovered until it
+    /// arrives. The fragments of a message are cut by their own checkpoints and are not counted.
+    pub(crate) fn octets_since_checkpoint(&self) -> usize {
+        self.cut_octets
     }
 
     /// The items in order.
@@ -561,6 +591,7 @@ impl Fifo {
         self.frags = 0;
         self.cut_frames = 0;
         self.cut_run = 0;
+        self.cut_octets = 0;
         self.items.drain(..).collect()
     }
 }
