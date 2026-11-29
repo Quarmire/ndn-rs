@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::face::{FaceAddr, FaceError, FaceId, FaceKind, FacePersistency, FaceTrust, LinkType};
-use crate::side::{SideClass, SideRefused};
+use crate::side::{SideClass, SideFeedback, SideRefused};
 
 /// Why a `Transport::set_send_mtu` call failed.
 ///
@@ -186,6 +186,22 @@ pub trait Transport: Send + Sync + 'static {
     ) -> Result<(), SideRefused> {
         let _ = ingress;
         self.forward_side(frame, class)
+    }
+
+    /// End of a pass: the forwarder's ring reader has handed this transport every frame
+    /// of a pass with [`forward_side`](Transport::forward_side) and calls this once on each
+    /// transport it wrote, so a transport that batches (a relay ring publishes its tail
+    /// once, wakes its readers once) ends the batch here. A transport that sends each frame
+    /// at once has nothing to end: the default does nothing. Never blocks.
+    fn forward_side_flush(&self) {}
+
+    /// What the forwarder tells this transport **as the source of a channel route**
+    /// ([`SideFeedback`]): `hold` while no sink of the route has room for a datagram,
+    /// `sink_limit` the datagram size the sinks take. The ring's reader face writes it as
+    /// words in its page for the author. A transport that has nobody to tell does nothing
+    /// (the default). Never blocks.
+    fn side_feedback(&self, feedback: SideFeedback) {
+        let _ = feedback;
     }
 
     /// The longest side frame [`send_side`](Transport::send_side) accepts; 0
@@ -367,6 +383,8 @@ pub trait ErasedTransport: Send + Sync + 'static {
     fn side_carries(&self, class: SideClass) -> bool;
     fn side_room(&self, class: SideClass) -> bool;
     fn side_room_for(&self, frame: &[u8], class: SideClass) -> bool;
+    fn forward_side_flush(&self);
+    fn side_feedback(&self, feedback: SideFeedback);
     fn side_stream_lane(&self) -> bool;
     fn recv_side_stream(
         &self,
@@ -467,6 +485,12 @@ impl<T: Transport> ErasedTransport for T {
     }
     fn side_room_for(&self, frame: &[u8], class: SideClass) -> bool {
         Transport::side_room_for(self, frame, class)
+    }
+    fn forward_side_flush(&self) {
+        Transport::forward_side_flush(self)
+    }
+    fn side_feedback(&self, feedback: SideFeedback) {
+        Transport::side_feedback(self, feedback)
     }
     fn side_stream_lane(&self) -> bool {
         Transport::side_stream_lane(self)

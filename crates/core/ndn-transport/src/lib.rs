@@ -75,7 +75,7 @@ pub use link_service::{
 pub use mac_addr::MacAddr;
 pub use ndn_packet::ContentHashTarget;
 pub use raw_packet::RawPacket;
-pub use side::{SIDE_MARKER, SideClass, SideRefused};
+pub use side::{SIDE_MARKER, SideClass, SideFeedback, SideRefused};
 pub use side_header::{
     AnswerPrefix, HeaderError, QueryPrefix, SideHeader, SideKind, UpOp, UpRecord,
 };

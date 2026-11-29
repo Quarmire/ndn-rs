@@ -63,7 +63,7 @@ pub fn register_builtins(router: &mut MgmtRouter) {
     router.register(Arc::new(compute::ComputeModule));
     router.register(Arc::new(rate_limit::RateLimitModule));
     router.register(Arc::new(reflexive::ReflexiveModule));
-    router.register(Arc::new(side::SideModule));
+    router.register(Arc::new(side::SideModule::default()));
     router.register(Arc::new(ble::BleModule));
     router.register(Arc::new(ca::CaModule));
     router.register(Arc::new(webtransport::WebTransportModule));

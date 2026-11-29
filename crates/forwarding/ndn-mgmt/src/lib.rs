@@ -43,6 +43,7 @@ pub use listeners::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use modules::MgmtAccessPolicy;
+pub use modules::side::{RingAttach, RingAttachRefused, RingAttacher, SideModule};
 #[cfg(not(target_arch = "wasm32"))]
 pub use ndnsd_adapter::{
     NdnsdServiceInfo, encode_service_info, encode_service_list, mount_ndnsd_discovery,

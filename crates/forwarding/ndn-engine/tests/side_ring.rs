@@ -1,0 +1,1000 @@
+//! A forwarder as a ring reader (SHAPES-RING §5): a **binding** makes the ring's reader face
+//! the source of the route a session Data labelled with the bound id installs, when that Data
+//! comes from the registrant. Table-level tests (a logical clock) for the binding, its limits,
+//! the feedback the table gives the ring face, the pinned sink and the teardown; whole-engine
+//! tests for the two lanes of a ring (the datagram frames and the stream lane) reaching the
+//! rules a link's frames meet, unchanged.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_engine::side::{
+    RingBinding, SideConfig, SideDrop, SideId, SideLimits, SideOutcome, SideRate, SideRefusal,
+    SideTable,
+};
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
+use ndn_packet::Name;
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_packet::lp::{LpHeaders, SideRoute, encode_lp_with_headers, is_lp_packet};
+use ndn_transport::side_header::{SideKind, UpOp};
+use ndn_transport::{FaceId, FaceKind, FaceTable, SideClass, SideFeedback};
+
+use crate::side_support::{
+    Handle, TestFace, Warp, WarpRuntime, data_frame, face, frame, ring_face, up,
+};
+
+const ID: u64 = 0x5E55_10C0_FFEE;
+const OTHER: u64 = 0x0DD_BA11;
+const T0: u64 = 1_000_000_000_000;
+const SEC: u64 = 1_000_000_000;
+
+fn ttl() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn stream_frame(id: u64, tag: u8) -> Bytes {
+    let mut v = frame(SideClass::Stream, SideKind::Data, id, 64).to_vec();
+    *v.last_mut().unwrap() = tag;
+    Bytes::from(v)
+}
+
+fn datagram(id: u64, tag: u8) -> Bytes {
+    let mut v = data_frame(id, 64).to_vec();
+    *v.last_mut().unwrap() = tag;
+    Bytes::from(v)
+}
+
+// ---- table level ----
+
+struct Fx {
+    faces: Arc<FaceTable>,
+    table: SideTable,
+    clock: Arc<AtomicU64>,
+}
+
+impl Fx {
+    fn new() -> Self {
+        Self::with(SideConfig::default())
+    }
+
+    fn limits(limits: SideLimits) -> Self {
+        Self::with(SideConfig {
+            limits,
+            ..SideConfig::default()
+        })
+    }
+
+    fn with(config: SideConfig) -> Self {
+        let clock = Arc::new(AtomicU64::new(T0));
+        let c = Arc::clone(&clock);
+        Self {
+            faces: Arc::new(FaceTable::new()),
+            table: SideTable::with_clock(config, Arc::new(move || c.load(Ordering::Relaxed))),
+            clock,
+        }
+    }
+
+    fn app(&self, id: u64) -> Handle {
+        let (f, h) = face(id, FaceKind::App);
+        self.faces.insert(f);
+        self.table.configure_face(FaceId(id), FaceKind::App);
+        h
+    }
+
+    fn ring(&self, id: u64) -> Handle {
+        let (f, h) = ring_face(id);
+        self.faces.insert(f);
+        self.table.configure_face(FaceId(id), FaceKind::Shm);
+        h
+    }
+
+    fn advance(&self, secs: u64) {
+        self.clock.fetch_add(secs * SEC, Ordering::Relaxed);
+    }
+
+    fn bind(
+        &self,
+        id: u64,
+        registrant: u64,
+        ring: u64,
+        name: &[u8],
+    ) -> Result<RingBinding, SideRefusal> {
+        self.table
+            .bind_ring(SideId(id), FaceId(registrant), FaceId(ring), name, None)
+    }
+
+    /// The Data labelled `id` arrives from `from`, for a receiver at `sink`.
+    fn install(&self, id: u64, from: u64, sink: u64) -> Result<(), SideRefusal> {
+        self.table
+            .install_live(SideId(id), FaceId(from), FaceId(sink), ttl(), &self.faces)
+    }
+
+    fn on_frame(&self, from: u64, frame: Bytes) -> SideOutcome {
+        self.table.on_frame(FaceId(from), frame, &self.faces)
+    }
+
+    fn sources(&self) -> Vec<(u64, FaceId)> {
+        self.table
+            .list()
+            .into_iter()
+            .map(|r| (r.id, r.source))
+            .collect()
+    }
+}
+
+#[test]
+fn a_binding_makes_the_ring_the_source_of_the_route_the_registrants_data_installs() {
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let _receiver = fx.app(2);
+    let _ring = fx.ring(3);
+    let binding = fx.bind(ID, 1, 3, b"ring-a").expect("bound");
+    assert_eq!(
+        binding,
+        RingBinding {
+            id: SideId(ID),
+            registrant: FaceId(1),
+            ring: FaceId(3),
+            rate: None
+        }
+    );
+    assert_eq!(fx.table.ring_binding(SideId(ID)), Some(binding));
+    assert_eq!(fx.table.stats().rings, 1);
+
+    fx.install(ID, 1, 2)
+        .expect("the registrant's Data installs");
+    assert_eq!(
+        fx.sources(),
+        vec![(ID, FaceId(3))],
+        "the ring is the source, not the registrant"
+    );
+    assert_eq!(fx.table.sinks(SideId(ID)), 1);
+
+    // The ring's frame of the id is routed; the registrant's own frame of it is not.
+    assert!(matches!(
+        fx.on_frame(3, datagram(ID, 1)),
+        SideOutcome::Routed { delivered: 1, .. }
+    ));
+    assert_eq!(
+        fx.on_frame(1, datagram(ID, 2)),
+        SideOutcome::Dropped(SideDrop::WrongSource)
+    );
+}
+
+#[test]
+fn a_ring_frame_of_another_id_is_wrong_source() {
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let _receiver = fx.app(2);
+    let _ring = fx.ring(3);
+    let _other_source = fx.app(4);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+    fx.install(ID, 1, 2).unwrap();
+    // Another route, with another source, that the ring is not.
+    fx.install(OTHER, 4, 2).unwrap();
+
+    assert_eq!(
+        fx.on_frame(3, datagram(OTHER, 1)),
+        SideOutcome::Dropped(SideDrop::WrongSource),
+        "a route of another source"
+    );
+    assert_eq!(
+        fx.on_frame(3, datagram(OTHER + 1, 1)),
+        SideOutcome::Dropped(SideDrop::WrongSource),
+        "an id nobody holds, from a ring bound to another: not merely unrouted"
+    );
+    let stats = fx.table.stats();
+    assert_eq!(
+        (stats.wrong_source, stats.unrouted, stats.frames_out),
+        (2, 0, 0),
+        "{stats:?}"
+    );
+    assert!(matches!(
+        fx.on_frame(3, datagram(ID, 1)),
+        SideOutcome::Routed { delivered: 1, .. }
+    ));
+    // A stream frame of another id is the same.
+    assert_eq!(
+        fx.on_frame(3, stream_frame(OTHER, 1)),
+        SideOutcome::Dropped(SideDrop::WrongSource)
+    );
+}
+
+#[test]
+fn a_binding_by_a_face_that_does_not_serve_the_data_installs_nothing() {
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let _receiver = fx.app(2);
+    let _ring = fx.ring(3);
+    let _stranger = fx.app(4);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+
+    // A Data labelled with the bound id from any face but the registrant: no route.
+    assert_eq!(fx.install(ID, 4, 2), Err(SideRefusal::NotAsked));
+    assert!(fx.table.list().is_empty(), "nothing was installed");
+    let stats = fx.table.stats();
+    assert_eq!((stats.refused_not_asked, stats.routes), (1, 0), "{stats:?}");
+
+    // One ring face serves one binding, whoever asks.
+    let late = fx
+        .table
+        .bind_ring(SideId(ID + 1), FaceId(9), FaceId(3), b"ring-b", None);
+    assert_eq!(
+        late,
+        Err(SideRefusal::BindingRefused),
+        "one ring face serves one binding"
+    );
+    fx.install(ID, 1, 2).expect("the registrant's Data does");
+}
+
+#[test]
+fn the_ring_face_must_carry_an_up_record_and_the_datagram_class() {
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let _receiver = fx.app(2);
+    let narrow = fx.ring(3);
+    narrow.set_side_max(40);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+    assert_eq!(
+        fx.install(ID, 1, 2),
+        Err(SideRefusal::NotCarried),
+        "a ring face that cannot take the 46 octets of an UP record cannot be a source"
+    );
+    assert!(fx.table.list().is_empty());
+
+    // A ring face that is not on the forwarder, and a registrant that is not.
+    let _ok = fx.ring(4);
+    fx.table
+        .bind_ring(SideId(OTHER), FaceId(1), FaceId(5), b"ring-b", None)
+        .unwrap();
+    assert_eq!(fx.install(OTHER, 1, 2), Err(SideRefusal::FaceGone));
+    fx.table
+        .bind_ring(SideId(OTHER + 1), FaceId(8), FaceId(4), b"ring-c", None)
+        .unwrap();
+    assert_eq!(fx.install(OTHER + 1, 8, 2), Err(SideRefusal::FaceGone));
+}
+
+#[test]
+fn rings_are_bounded_in_all_and_for_each_registrant() {
+    let fx = Fx::limits(SideLimits {
+        rings: 3,
+        rings_per_registrant: 2,
+        ..SideLimits::default()
+    });
+    for id in 1..=6 {
+        let _ = fx.ring(10 + id);
+    }
+    fx.bind(1, 1, 11, b"a").unwrap();
+    fx.bind(2, 1, 12, b"b").unwrap();
+    assert_eq!(
+        fx.bind(3, 1, 13, b"c"),
+        Err(SideRefusal::RingFull),
+        "two for one registrant"
+    );
+    fx.bind(3, 2, 13, b"c").unwrap();
+    assert_eq!(
+        fx.bind(4, 3, 14, b"d"),
+        Err(SideRefusal::RingFull),
+        "three in all"
+    );
+    let stats = fx.table.stats();
+    assert_eq!((stats.rings, stats.refused_ring_full), (3, 2), "{stats:?}");
+
+    // Ending one makes room, for the same registrant too.
+    fx.table.unbind_ring(SideId(1)).unwrap();
+    fx.bind(4, 1, 14, b"d").unwrap();
+
+    // A name the verb could not have carried is refused as a binding.
+    let long = vec![7u8; 256];
+    assert_eq!(fx.bind(5, 5, 15, &long), Err(SideRefusal::BindingRefused));
+    assert_eq!(fx.bind(5, 5, 15, b""), Err(SideRefusal::BindingRefused));
+}
+
+#[test]
+fn a_binding_is_the_registrants_only_and_one_to_a_ring() {
+    let fx = Fx::new();
+    for id in 1..=4 {
+        let _ = fx.ring(id);
+    }
+    let _ = fx.app(10);
+    fx.bind(ID, 10, 1, b"ring-a").unwrap();
+
+    // The id is bound: to another registrant, or again by its own.
+    assert_eq!(
+        fx.bind(ID, 11, 2, b"ring-b"),
+        Err(SideRefusal::BindingRefused)
+    );
+    assert_eq!(
+        fx.bind(ID, 10, 2, b"ring-b"),
+        Err(SideRefusal::BindingRefused)
+    );
+    // The ring is bound: under another id, and its face too.
+    assert_eq!(
+        fx.bind(OTHER, 10, 2, b"ring-a"),
+        Err(SideRefusal::BindingRefused)
+    );
+    assert_eq!(
+        fx.bind(OTHER, 10, 1, b"ring-c"),
+        Err(SideRefusal::BindingRefused)
+    );
+    assert_eq!(fx.table.stats().refused_binding_refused, 4);
+    assert_eq!(fx.table.stats().rings, 1);
+
+    // Another registrant cannot end it; its own can; it is then no binding.
+    assert_eq!(
+        fx.table.unbind_ring_for(SideId(ID), FaceId(11)),
+        Err(SideRefusal::BindingRefused)
+    );
+    assert!(fx.table.ring_binding(SideId(ID)).is_some());
+    let gone = fx.table.unbind_ring_for(SideId(ID), FaceId(10)).unwrap();
+    assert_eq!((gone.ring, gone.registrant), (FaceId(1), FaceId(10)));
+    assert_eq!(fx.table.unbind_ring(SideId(ID)), Err(SideRefusal::Unbound));
+    assert_eq!(
+        fx.table.unbind_ring_for(SideId(ID), FaceId(10)),
+        Err(SideRefusal::Unbound)
+    );
+    assert_eq!(fx.table.stats().refused_unbound, 2);
+}
+
+#[test]
+fn unbinding_takes_the_route_with_it_and_the_id_behaves_as_before() {
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let _receiver = fx.app(2);
+    let _ring = fx.ring(3);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+    fx.install(ID, 1, 2).unwrap();
+    assert_eq!(fx.sources(), vec![(ID, FaceId(3))]);
+
+    fx.table.unbind_ring(SideId(ID)).unwrap();
+    assert!(
+        fx.table.list().is_empty(),
+        "the ring's route went with the binding"
+    );
+    assert_eq!(fx.table.stats().rings, 0);
+    // The ring face is a face again: its frames of the id find no route.
+    assert_eq!(
+        fx.on_frame(3, datagram(ID, 1)),
+        SideOutcome::Dropped(SideDrop::Unrouted)
+    );
+    // And the id is an ordinary one: the arrival face is the source.
+    fx.install(ID, 1, 2).unwrap();
+    assert_eq!(fx.sources(), vec![(ID, FaceId(1))]);
+}
+
+#[test]
+fn the_ring_face_leaving_removes_its_binding_route_and_up() {
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let _receiver = fx.app(2);
+    let ring = fx.ring(3);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+    fx.install(ID, 1, 2).unwrap();
+    // A Keep of the sink goes up to the ring face.
+    assert!(matches!(
+        fx.on_frame(2, up(ID, UpOp::Keep)),
+        SideOutcome::Kept { forwarded: true }
+    ));
+    let sent = ring.side();
+    assert_eq!(sent.len(), 1, "the UP record reaches the ring face");
+    assert_eq!(sent[0].class, SideClass::Datagram);
+    assert_eq!(sent[0].ingress, Some(FaceId(2)));
+    assert_eq!(sent[0].frame, up(ID, UpOp::Keep));
+
+    fx.faces.remove(FaceId(3));
+    fx.table.remove_face(FaceId(3));
+    assert!(fx.table.ring_binding(SideId(ID)).is_none());
+    assert!(fx.table.list().is_empty());
+    let stats = fx.table.stats();
+    assert_eq!(
+        (stats.rings, stats.routes, stats.sinks),
+        (0, 0, 0),
+        "{stats:?}"
+    );
+    // The id and the ring name can be bound again.
+    let _again = fx.ring(4);
+    fx.bind(ID, 1, 4, b"ring-a").unwrap();
+}
+
+#[test]
+fn the_ring_face_is_told_the_datagram_limit_after_an_install_and_each_keep() {
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let receiver = fx.app(2);
+    let ring = fx.ring(3);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+    assert!(ring.feedback().is_empty(), "nothing before a route");
+
+    receiver.set_side_max(1_400);
+    fx.install(ID, 1, 2).unwrap();
+    assert_eq!(
+        ring.feedback(),
+        vec![SideFeedback {
+            hold: false,
+            sink_limit: 1_400,
+            stream_wait: false
+        }],
+        "after the install"
+    );
+    // The sink's path shrinks; its next Keep tells the ring face.
+    receiver.set_side_max(1_200);
+    fx.on_frame(2, up(ID, UpOp::Keep));
+    assert_eq!(
+        ring.feedback().last(),
+        Some(&SideFeedback {
+            hold: false,
+            sink_limit: 1_200,
+            stream_wait: false
+        })
+    );
+    assert_eq!(ring.feedback().len(), 2);
+    // A Keep the table does not pass on (within its burst it does; from a face that is no sink
+    // it never does) tells nothing.
+    fx.on_frame(9, up(ID, UpOp::Keep));
+    assert_eq!(ring.feedback().len(), 2);
+}
+
+#[test]
+fn a_sink_without_room_sets_hold_and_the_senders_latest_queue_coalesces() {
+    // The engine's half: a datagram from the ring that no sink has room for is dropped
+    // `sink_full` and the ring face is told `hold`; room again clears it. (The sender's
+    // `Latest` queue coalescing while it is held is the heap and the host's tests.)
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let receiver = fx.app(2);
+    let ring = fx.ring(3);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+    fx.install(ID, 1, 2).unwrap();
+    let told = ring.feedback().len();
+
+    receiver.log.full.store(true, Ordering::Relaxed);
+    assert_eq!(
+        fx.on_frame(3, datagram(ID, 1)),
+        SideOutcome::Dropped(SideDrop::SinkFull)
+    );
+    assert_eq!(
+        fx.on_frame(3, datagram(ID, 2)),
+        SideOutcome::Dropped(SideDrop::SinkFull)
+    );
+    let stats = fx.table.stats();
+    assert_eq!((stats.sink_full, stats.frames_out), (2, 0), "{stats:?}");
+    let fb = ring.feedback();
+    assert!(
+        fb.len() > told && fb[told..].iter().all(|f| f.hold),
+        "{fb:?}"
+    );
+
+    // Room returns: the next frame is routed and the hold is cleared, once.
+    receiver.log.full.store(false, Ordering::Relaxed);
+    assert!(matches!(
+        fx.on_frame(3, datagram(ID, 3)),
+        SideOutcome::Routed { delivered: 1, .. }
+    ));
+    assert_eq!(ring.feedback().last().map(|f| f.hold), Some(false));
+    let cleared = ring.feedback().len();
+    fx.on_frame(3, datagram(ID, 4));
+    assert_eq!(
+        ring.feedback().len(),
+        cleared,
+        "no note while nothing changes"
+    );
+
+    // Held, and the sender stops (a held sender sends nothing): the sweep clears the hold
+    // when room is back, so the author is not left to the two-second staleness.
+    receiver.log.full.store(true, Ordering::Relaxed);
+    fx.on_frame(3, datagram(ID, 5));
+    assert_eq!(ring.feedback().last().map(|f| f.hold), Some(true));
+    fx.table.release_holds(&fx.faces);
+    assert_eq!(
+        ring.feedback().last().map(|f| f.hold),
+        Some(true),
+        "still no room: still held"
+    );
+    receiver.log.full.store(false, Ordering::Relaxed);
+    fx.table.release_holds(&fx.faces);
+    assert_eq!(ring.feedback().last().map(|f| f.hold), Some(false));
+}
+
+#[test]
+fn a_ring_over_its_source_rate_drops_a_datagram_and_makes_a_stream_frame_wait() {
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let _receiver = fx.app(2);
+    let _ring = fx.ring(3);
+    fx.table
+        .bind_ring(
+            SideId(ID),
+            FaceId(1),
+            FaceId(3),
+            b"ring-a",
+            Some(SideRate { bytes_per_sec: 100 }),
+        )
+        .unwrap();
+    fx.install(ID, 1, 2).unwrap();
+
+    assert!(matches!(
+        fx.on_frame(3, datagram(ID, 1)),
+        SideOutcome::Routed { delivered: 1, .. }
+    ));
+    assert!(matches!(
+        fx.on_frame(3, datagram(ID, 2)),
+        SideOutcome::Routed { delivered: 1, .. }
+    ));
+    // The bucket is spent: the datagram is dropped and counted against the source.
+    assert_eq!(
+        fx.on_frame(3, datagram(ID, 3)),
+        SideOutcome::Dropped(SideDrop::SrcQuota)
+    );
+    let stats = fx.table.stats();
+    assert_eq!(
+        (stats.src_quota, stats.quota, stats.sink_full),
+        (1, 0, 0),
+        "{stats:?}"
+    );
+
+    // A stream frame waits for the source's tokens as it waits for a sink's room.
+    let frame = stream_frame(ID, 1);
+    assert!(!fx.table.stream_room(FaceId(3), &frame, &fx.faces));
+    fx.advance(1);
+    assert!(fx.table.stream_room(FaceId(3), &frame, &fx.faces));
+}
+
+#[test]
+fn a_pinned_relay_writer_sink_lapses_with_its_face_and_never_by_ttl() {
+    let fx = Fx::new();
+    let _source = fx.app(1);
+    let writer = fx.app(4);
+    fx.table
+        .install_pinned(SideId(ID), FaceId(1), FaceId(4))
+        .unwrap();
+    assert_eq!(fx.table.sinks(SideId(ID)), 1);
+
+    // No TTL: an hour on, past every clamp, and the sweep takes nothing.
+    fx.advance(3_600);
+    assert_eq!(fx.table.sweep(fx.table.now()), 0);
+    assert_eq!(fx.table.sinks(SideId(ID)), 1);
+    assert_eq!(fx.table.stats().sinks_lapsed, 0);
+    assert!(matches!(
+        fx.on_frame(1, datagram(ID, 1)),
+        SideOutcome::Routed { delivered: 1, .. }
+    ));
+    assert_eq!(writer.side().len(), 1);
+
+    // Nobody sends it `Keep`s, and its own `UP` records are not a sink's management: a
+    // writer face that sent an `Unsub` cannot remove its pin.
+    assert_eq!(
+        fx.on_frame(4, up(ID, UpOp::Unsub)),
+        SideOutcome::Dropped(SideDrop::WrongSource)
+    );
+    assert_eq!(fx.table.sinks(SideId(ID)), 1);
+
+    // The stream lane waits for room on it as for a link.
+    let frame = stream_frame(ID, 1);
+    assert!(fx.table.stream_room(FaceId(1), &frame, &fx.faces));
+    writer.log.full.store(true, Ordering::Relaxed);
+    assert!(!fx.table.stream_room(FaceId(1), &frame, &fx.faces));
+    writer.log.full.store(false, Ordering::Relaxed);
+
+    // It goes with its face, and the route with its last sink.
+    fx.faces.remove(FaceId(4));
+    fx.table.remove_face(FaceId(4));
+    assert!(fx.table.list().is_empty());
+    assert_eq!(fx.table.stats().sinks, 0);
+}
+
+#[test]
+fn a_pinned_sink_counts_in_every_cap() {
+    let fx = Fx::limits(SideLimits {
+        routes: 3,
+        per_source_face: 2,
+        sinks_per_route: 1,
+        per_sink_face: 1,
+        ..SideLimits::default()
+    });
+    for id in 1..=5 {
+        let _ = fx.app(id);
+    }
+    fx.table
+        .install_pinned(SideId(1), FaceId(1), FaceId(2))
+        .unwrap();
+    assert_eq!(
+        fx.table.install_pinned(SideId(1), FaceId(1), FaceId(3)),
+        Err(SideRefusal::SinkCap)
+    );
+    assert_eq!(
+        fx.table.install_pinned(SideId(2), FaceId(1), FaceId(2)),
+        Err(SideRefusal::SinkFaceFull)
+    );
+    fx.table
+        .install_pinned(SideId(2), FaceId(1), FaceId(3))
+        .unwrap();
+    assert_eq!(
+        fx.table.install_pinned(SideId(3), FaceId(1), FaceId(4)),
+        Err(SideRefusal::SourceFull)
+    );
+    fx.table
+        .install_pinned(SideId(3), FaceId(5), FaceId(4))
+        .unwrap();
+    assert_eq!(
+        fx.table.install_pinned(SideId(4), FaceId(5), FaceId(4)),
+        Err(SideRefusal::TableFull)
+    );
+    // A face that is both source and sink of a route is a loop, pinned or not.
+    assert_eq!(
+        fx.table.install_pinned(SideId(9), FaceId(5), FaceId(5)),
+        Err(SideRefusal::SinkIsSource)
+    );
+}
+
+// ---- engine level ----
+
+fn name(tail: &str) -> Name {
+    format!("/chan/{tail}").parse().unwrap()
+}
+
+fn labelled_data(tail: &str, id: u64, ttl_secs: u16) -> Bytes {
+    encode_lp_with_headers(
+        &DataBuilder::new(name(tail), b"session").sign_digest_sha256(),
+        &LpHeaders {
+            side_route: Some(SideRoute { id, ttl_secs }),
+            ..LpHeaders::default()
+        },
+    )
+}
+
+async fn engine(faces: Vec<TestFace>) -> (ForwarderEngine, ShutdownHandle) {
+    let mut b = EngineBuilder::new(EngineConfig::default());
+    for f in faces {
+        b = b.face(f);
+    }
+    let (engine, shutdown) = b.build().await.expect("engine build");
+    engine
+        .fib()
+        .add_nexthop(&"/chan".parse().unwrap(), FaceId(1), 0);
+    (engine, shutdown)
+}
+
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..600 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// A receiver asks for `/chan/<tail>`, the registrant (the face the Interest goes out of)
+/// answers with the session Data labelled `id`; returns what the receiver was sent.
+async fn session(receiver: &Handle, registrant: &Handle, tail: &str, id: u64) -> Bytes {
+    let before = receiver.sent().len();
+    let asked = registrant.sent().len();
+    receiver.inject(
+        InterestBuilder::new(name(tail))
+            .lifetime(Duration::from_secs(4))
+            .build(),
+    );
+    for _ in 0..400 {
+        if registrant.sent().len() > asked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    registrant.inject(labelled_data(tail, id, 300));
+    receiver.wait_sent(before + 1).await.pop().unwrap()
+}
+
+fn source_of(engine: &ForwarderEngine, id: u64) -> Option<FaceId> {
+    engine
+        .side()
+        .list()
+        .into_iter()
+        .find(|r| r.id == id)
+        .map(|r| r.source)
+}
+
+#[tokio::test]
+async fn a_session_data_from_the_registrant_installs_a_route_sourced_by_the_ring() {
+    let (s, hs) = face(1, FaceKind::App);
+    let (r, hr) = face(2, FaceKind::App);
+    let (ring, hring) = ring_face(3);
+    let (e, _sd) = engine(vec![s, r, ring]).await;
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+
+    let data = session(&hr, &hs, "one", ID).await;
+    assert!(
+        is_lp_packet(&data),
+        "the receiver is told the route (the header goes on)"
+    );
+    eventually("the route is installed", || source_of(&e, ID).is_some()).await;
+    assert_eq!(
+        source_of(&e, ID),
+        Some(FaceId(3)),
+        "the ring, not the face the Data came on"
+    );
+
+    // A frame the ring carries reaches the receiver, the registrant's own is wrong_source.
+    hring.inject(datagram(ID, 1));
+    assert_eq!(hr.wait_side(1).await[0].frame, datagram(ID, 1));
+    hs.inject(datagram(ID, 2));
+    eventually("the registrant's frame was dropped", || {
+        e.side().stats().wrong_source == 1
+    })
+    .await;
+    assert_eq!(hr.side().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stream_frame_from_the_ring_is_held_at_a_full_sink_and_not_dropped() {
+    let (s, hs) = face(1, FaceKind::App);
+    let (r, hr) = face(2, FaceKind::App);
+    let (ring, hring) = ring_face(3);
+    let (e, _sd) = engine(vec![s, r, ring]).await;
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    session(&hr, &hs, "one", ID).await;
+    eventually("the sink is installed", || e.side().sinks(SideId(ID)) == 1).await;
+
+    hr.log.full.store(true, Ordering::Relaxed);
+    for i in 0..5 {
+        hring.inject_stream(stream_frame(ID, i));
+    }
+    eventually("the first stream frame is held", || {
+        e.side().stats().stream_held == 1
+    })
+    .await;
+    let held = e.side().stats();
+    assert_eq!(
+        (held.frames_in, held.sink_full, held.stream_stalled),
+        (0, 0, 0),
+        "the lane took no more while it held one, and nothing was lost: {held:?}"
+    );
+
+    hr.log.full.store(false, Ordering::Relaxed);
+    let got = hr.wait_side(5).await;
+    let order: Vec<u8> = got.iter().map(|r| *r.frame.last().unwrap()).collect();
+    assert_eq!(order, [0, 1, 2, 3, 4]);
+    let stats = e.side().stats();
+    assert_eq!((stats.sink_full, stats.stream_stalled), (0, 0), "{stats:?}");
+}
+
+/// The wait for a sink is bounded, and what is demoted is the sink, never the ring that
+/// feeds it: the ring's other sink goes on being given every frame, and the penalty of the
+/// sink doubles as a link's does.
+#[tokio::test]
+async fn the_sink_that_does_not_drain_is_demoted_after_the_hold_bound_and_the_ring_reader_is_not() {
+    let rt = WarpRuntime::new(1_000_000_000_000_000_000, Warp::All);
+    let (s, hs) = face(1, FaceKind::App);
+    let (r, hr) = face(2, FaceKind::App);
+    let (ok, hok) = face(5, FaceKind::App);
+    let (ring, hring) = ring_face(3);
+    let (e, _sd) = EngineBuilder::new(EngineConfig::default())
+        .runtime(rt.clone())
+        .face(s)
+        .face(r)
+        .face(ok)
+        .face(ring)
+        .build()
+        .await
+        .expect("engine build");
+    e.fib().add_nexthop(&"/chan".parse().unwrap(), FaceId(1), 0);
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    session(&hr, &hs, "one", ID).await;
+    eventually("the sink is installed", || e.side().sinks(SideId(ID)) == 1).await;
+    // A second receiver of the same route, which drains.
+    e.side()
+        .install(SideId(ID), FaceId(1), FaceId(5), Duration::from_secs(300))
+        .unwrap();
+
+    hr.log.full.store(true, Ordering::Relaxed);
+    for i in 0..5 {
+        hring.inject_stream(stream_frame(ID, i));
+    }
+    eventually("the five frames were routed", || {
+        e.side().stats().frames_in == 5
+    })
+    .await;
+    let stats = e.side().stats();
+    assert_eq!(
+        (
+            stats.stream_held,
+            stats.stream_stalled,
+            stats.stream_demoted,
+            stats.sink_full
+        ),
+        (1, 1, 1, 5),
+        "one wait of the bound, then the full sink loses frames without a wait: {stats:?}"
+    );
+    let order: Vec<u8> = hok
+        .wait_side(5)
+        .await
+        .iter()
+        .map(|r| *r.frame.last().unwrap())
+        .collect();
+    assert_eq!(order, [0, 1, 2, 3, 4], "the sink with room lost nothing");
+
+    // The ring is read as before: the next penalty is the sink's, twice as long.
+    rt.advance(Duration::from_secs(61));
+    hring.inject_stream(stream_frame(ID, 5));
+    eventually("the sixth frame was routed", || {
+        e.side().stats().frames_in == 6
+    })
+    .await;
+    let stats = e.side().stats();
+    assert_eq!(
+        (
+            stats.stream_held,
+            stats.stream_stalled,
+            stats.stream_demoted
+        ),
+        (2, 2, 2),
+        "{stats:?}"
+    );
+    rt.advance(Duration::from_secs(61));
+    hring.inject_stream(stream_frame(ID, 6));
+    eventually("the seventh frame was routed", || {
+        e.side().stats().frames_in == 7
+    })
+    .await;
+    let stats = e.side().stats();
+    assert_eq!(
+        (stats.stream_held, stats.stream_demoted),
+        (2, 2),
+        "{stats:?}"
+    );
+    assert_eq!(hok.wait_side(7).await.len(), 7);
+}
+
+#[tokio::test]
+async fn head_of_line_is_per_channel_not_per_link() {
+    let (s, hs) = face(1, FaceKind::App);
+    let (ra, hra) = face(2, FaceKind::App);
+    let (rb, hrb) = face(5, FaceKind::App);
+    let (ring_a, hring_a) = ring_face(3);
+    let (ring_b, hring_b) = ring_face(4);
+    let (e, _sd) = engine(vec![s, ra, rb, ring_a, ring_b]).await;
+    let (a, b) = (ID, OTHER);
+    e.side()
+        .bind_ring(SideId(a), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    e.side()
+        .bind_ring(SideId(b), FaceId(1), FaceId(4), b"ring-b", None)
+        .unwrap();
+    session(&hra, &hs, "a", a).await;
+    session(&hrb, &hs, "b", b).await;
+    eventually("both routes", || {
+        e.side().sinks(SideId(a)) == 1 && e.side().sinks(SideId(b)) == 1
+    })
+    .await;
+
+    // Channel A's sink does not drain: A's lane holds its frames. B's lane flows.
+    hra.log.full.store(true, Ordering::Relaxed);
+    for i in 0..3 {
+        hring_a.inject_stream(stream_frame(a, i));
+    }
+    eventually("channel A is held", || e.side().stats().stream_held == 1).await;
+    for i in 0..3 {
+        hring_b.inject_stream(stream_frame(b, i));
+    }
+    let got = hrb.wait_side(3).await;
+    let order: Vec<u8> = got.iter().map(|r| *r.frame.last().unwrap()).collect();
+    assert_eq!(order, [0, 1, 2], "the other channel's stream frames flowed");
+    assert!(hra.side().is_empty(), "A's are still held");
+    assert_eq!(e.side().stats().stream_held, 1, "B's never waited");
+
+    hra.log.full.store(false, Ordering::Relaxed);
+    assert_eq!(hra.wait_side(3).await.len(), 3);
+}
+
+/// What a pass hands a sink is ended with one `forward_side_flush`, after the frames and
+/// once the ring's reader has nothing more to take: both lanes.
+#[tokio::test]
+async fn a_pass_of_frames_from_the_ring_is_flushed_at_its_sinks_after_the_last_frame() {
+    let (s, hs) = face(1, FaceKind::App);
+    let (r, hr) = face(2, FaceKind::App);
+    let (ring, hring) = ring_face(3);
+    let (e, _sd) = engine(vec![s, r, ring]).await;
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    session(&hr, &hs, "one", ID).await;
+    eventually("the sink is installed", || e.side().sinks(SideId(ID)) == 1).await;
+
+    for i in 0..20 {
+        hring.inject(datagram(ID, i));
+    }
+    hr.wait_side(20).await;
+    eventually("the datagram pass was flushed", || {
+        hr.flushes().last() == Some(&20)
+    })
+    .await;
+    let flushes = hr.flushes();
+    assert!(
+        flushes.windows(2).all(|w| w[0] <= w[1]) && flushes.iter().all(|n| *n > 0),
+        "a flush follows frames it ends: {flushes:?}"
+    );
+
+    for i in 20..30 {
+        hring.inject_stream(stream_frame(ID, i));
+    }
+    hr.wait_side(30).await;
+    eventually("the stream pass was flushed", || {
+        hr.flushes().last() == Some(&30)
+    })
+    .await;
+    // A face that is no ring is never flushed: the app sender's frames went nowhere to flush.
+    assert!(hs.flushes().is_empty());
+}
+
+/// While the stream lane holds a frame for room at a sink, the ring face is told so (the
+/// relay's declared hold, SHAPES-RING §3.5: the forwarder's wait is not a stall of its reader),
+/// told again at least once a second, and told when the wait ends. Every note carries the
+/// route's whole state.
+#[tokio::test]
+async fn the_stream_lane_declares_its_wait_to_the_ring_refreshes_it_and_clears_it() {
+    let rt = WarpRuntime::new(1_000_000_000_000_000_000, Warp::Frozen);
+    let (s, hs) = face(1, FaceKind::App);
+    let (r, hr) = face(2, FaceKind::App);
+    let (ring, hring) = ring_face(3);
+    let (e, _sd) = EngineBuilder::new(EngineConfig::default())
+        .runtime(rt.clone())
+        .face(s)
+        .face(r)
+        .face(ring)
+        .build()
+        .await
+        .expect("engine build");
+    e.fib().add_nexthop(&"/chan".parse().unwrap(), FaceId(1), 0);
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    hr.set_side_max(1_300);
+    session(&hr, &hs, "one", ID).await;
+    eventually("the sink is installed", || e.side().sinks(SideId(ID)) == 1).await;
+    let waiting = |h: &Handle| h.feedback().iter().filter(|f| f.stream_wait).count();
+    assert_eq!(waiting(&hring), 0, "nothing is waited for yet");
+
+    hr.log.full.store(true, Ordering::Relaxed);
+    hring.inject_stream(stream_frame(ID, 1));
+    eventually("the wait is declared", || waiting(&hring) == 1).await;
+    let first = hring
+        .feedback()
+        .into_iter()
+        .rfind(|f| f.stream_wait)
+        .unwrap();
+    assert_eq!(
+        first,
+        SideFeedback {
+            hold: false,
+            sink_limit: 1_300,
+            stream_wait: true
+        },
+        "the note carries the route's state"
+    );
+
+    // Less than a second on: no refresh. A second on: one more, and again.
+    rt.advance(Duration::from_millis(500));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(waiting(&hring), 1, "no note before the second is up");
+    rt.advance(Duration::from_millis(600));
+    eventually("the wait is refreshed", || waiting(&hring) == 2).await;
+    rt.advance(Duration::from_millis(1_100));
+    eventually("and refreshed again", || waiting(&hring) == 3).await;
+
+    // Room: the frame goes and the wait is cleared.
+    hr.log.full.store(false, Ordering::Relaxed);
+    hr.wait_side(1).await;
+    eventually("the wait is cleared", || {
+        hring.feedback().last().is_some_and(|f| !f.stream_wait)
+    })
+    .await;
+    assert_eq!(waiting(&hring), 3, "no note while nothing waits");
+    assert_eq!(hring.feedback().last().unwrap().sink_limit, 1_300);
+}

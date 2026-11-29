@@ -195,3 +195,106 @@ async fn localhop_runs_route_registration_and_refuses_every_other_module() {
     cancel.cancel();
     shutdown.shutdown().await;
 }
+
+/// A ring attacher that counts the times it is asked.
+struct CountingRings(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl ndn_mgmt::RingAttacher for CountingRings {
+    async fn attach(
+        &self,
+        _engine: &ndn_engine::ForwarderEngine,
+        _request: &ndn_mgmt::RingAttach<'_>,
+    ) -> Result<FaceId, ndn_mgmt::RingAttachRefused> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(ndn_mgmt::RingAttachRefused::Failed(
+            "this attacher attaches nothing".into(),
+        ))
+    }
+}
+
+/// `side/ring-attach` and `side/ring-detach` are the local operator's: over `/localhop` they are
+/// refused `403` whoever signed them, with the module that reads rings registered and an attacher
+/// ready, and the attacher is never asked. (A neighbour's registration key must never make this
+/// forwarder read a ring.)
+#[tokio::test]
+async fn the_ring_attach_command_over_localhop_is_403() {
+    let key_name: Name = "/home/member/phone/KEY/k1".parse().unwrap();
+    let signer = Ed25519Signer::from_seed(&[12u8; 32], key_name.clone());
+    let (app_face, app_handle) = InProcFace::new(APP_FACE_ID, 64);
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(app_face)
+        .build()
+        .await
+        .expect("engine build");
+    let rings = Arc::new(CountingRings(std::sync::atomic::AtomicUsize::new(0)));
+    let cancel = CancellationToken::new();
+    let handles = MgmtHandles {
+        extra_modules: vec![Arc::new(ndn_mgmt::SideModule::with_ring_attacher(
+            rings.clone(),
+        ))],
+        face_provisioners: Vec::new(),
+        control_surfaces: Vec::new(),
+        events: Default::default(),
+        security_is_ephemeral: true,
+        command_validator: None,
+        localhop_command_validator: Some(accepting_validator(
+            &key_name,
+            &signer.public_key_bytes(),
+        )),
+        require_signed_commands: false,
+        command_replay_cache: None,
+        command_response_signer: None,
+        log_inspector: None,
+        coding_handler: None,
+        rate_limit_handler: None,
+        compute_handler: None,
+        webtransport_status_handler: None,
+        ble_handler: None,
+        approval_handler: None,
+        invite_handler: None,
+        trust_context_handler: None,
+        runtime_policy: None,
+    };
+    tokio::spawn(mount_management(
+        &engine,
+        cancel.clone(),
+        Arc::new(ndn_config::ForwarderConfig::default()),
+        None,
+        handles,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let attach = ControlParameters {
+        ring_name: Some(bytes::Bytes::from_static(b"ring")),
+        ring_secret: Some(bytes::Bytes::from(vec![1u8; 32])),
+        ring_relay_secret: Some(bytes::Bytes::from(vec![2u8; 32])),
+        route_id: Some(bytes::Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 9])),
+        ..Default::default()
+    };
+    for verb in [&b"ring-attach"[..], b"ring-detach"] {
+        let cr = send_localhop(&app_handle, &signer, &key_name, b"side", verb, &attach).await;
+        assert_eq!(
+            cr.status_code,
+            403,
+            "a signed /localhop/nfd/side/{} was not refused: {} {:?}",
+            String::from_utf8_lossy(verb),
+            cr.status_code,
+            cr.status_text
+        );
+        assert!(
+            cr.status_text.contains("/localhop"),
+            "the refusal does not say why: {:?}",
+            cr.status_text
+        );
+    }
+    assert_eq!(
+        rings.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the attacher was asked for a ring by a /localhop command"
+    );
+    assert!(engine.side().rings().is_empty());
+
+    cancel.cancel();
+    shutdown.shutdown().await;
+}

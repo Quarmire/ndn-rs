@@ -127,6 +127,8 @@ pub async fn run_rib_expiry_task(
                     tracing::debug!(target: t::ENGINE, count = lapsed, "side-route sinks lapsed");
                 }
                 side.drop_gone_faces(&face_table);
+                // A held ring author sends nothing, so nothing else would clear its hold.
+                side.release_holds(&face_table);
             }
         }
     }

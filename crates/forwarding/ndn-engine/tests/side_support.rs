@@ -14,7 +14,8 @@ use bytes::Bytes;
 use ndn_runtime::{BoxFuture, Now, Runtime, Sleep, Spawn};
 use ndn_transport::side_header::{AnswerPrefix, QueryPrefix, SideHeader, SideKind, UpOp, UpRecord};
 use ndn_transport::{
-    FaceError, FaceId, FaceKind, FaceTrust, SIDE_MARKER, SideClass, SideRefused, Transport,
+    FaceError, FaceId, FaceKind, FaceTrust, SIDE_MARKER, SideClass, SideFeedback, SideRefused,
+    Transport,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
@@ -48,6 +49,11 @@ pub struct Log {
     /// The face reads its channel stream apart, through `recv_side_stream` (a QUIC link's way):
     /// set by [`lane_face`].
     pub lane: AtomicBool,
+    /// The side frames the face held each time `forward_side_flush` was called on it: a
+    /// batching face (a relay ring) publishes them then.
+    pub flushes: Mutex<Vec<usize>>,
+    /// Every `side_feedback` the engine gave the face as the source of a route.
+    pub feedback: Mutex<Vec<SideFeedback>>,
 }
 
 /// The test's end of a face.
@@ -85,6 +91,16 @@ impl Handle {
 
     pub fn side(&self) -> Vec<SideRecord> {
         self.log.side.lock().unwrap().clone()
+    }
+
+    /// How many side frames the face held at each `forward_side_flush`.
+    pub fn flushes(&self) -> Vec<usize> {
+        self.log.flushes.lock().unwrap().clone()
+    }
+
+    /// Every `SideFeedback` the face was told as a route's source.
+    pub fn feedback(&self) -> Vec<SideFeedback> {
+        self.log.feedback.lock().unwrap().clone()
     }
 
     /// Wait until `n` NDN packets were sent on the face and return them.
@@ -160,6 +176,18 @@ fn make(id: FaceId, kind: FaceKind, program: bool) -> (TestFace, Handle) {
 pub fn lane_face(id: u64, kind: FaceKind) -> (TestFace, Handle) {
     let (face, handle) = make(FaceId(id), kind, true);
     handle.log.lane.store(true, Ordering::Relaxed);
+    (face, handle)
+}
+
+/// A face as the relay reader of a ring is to the engine: a program face of kind `Shm` that
+/// reads its channel stream apart ([`Handle::inject_stream`]), carries the datagram class
+/// only, and takes nothing longer than an `UP` record (46 octets). Its datagram frames arrive
+/// through [`Handle::inject`].
+pub fn ring_face(id: u64) -> (TestFace, Handle) {
+    let (face, handle) = make(FaceId(id), FaceKind::Shm, true);
+    handle.log.lane.store(true, Ordering::Relaxed);
+    handle.log.datagram_only.store(true, Ordering::Relaxed);
+    handle.log.side_max.store(46, Ordering::Relaxed);
     (face, handle)
 }
 
@@ -277,6 +305,13 @@ impl Transport for TestFace {
             .recv()
             .await
             .ok_or(FaceError::Closed)
+    }
+    fn forward_side_flush(&self) {
+        let held = self.log.side.lock().unwrap().len();
+        self.log.flushes.lock().unwrap().push(held);
+    }
+    fn side_feedback(&self, feedback: SideFeedback) {
+        self.log.feedback.lock().unwrap().push(feedback);
     }
     fn side_stream_lane(&self) -> bool {
         self.log.lane.load(Ordering::Relaxed)

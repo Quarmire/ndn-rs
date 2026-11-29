@@ -120,6 +120,13 @@ pub mod verb {
     /// `side/quarantine` (ndn-rs extension, signed-command gated): bar a face's
     /// side (channel) frames for a time, or lift the bar.
     pub const QUARANTINE: &[u8] = b"quarantine";
+    /// `side/ring-attach` (ndn-rs extension, signed-command gated): the forwarder reads a ring
+    /// pair as a face and binds it to a route id (`RingName`, `Secret`, `RelaySecret`,
+    /// `RouteId`, optional `MaxBytesPerSec`); answers the new face id.
+    pub const RING_ATTACH: &[u8] = b"ring-attach";
+    /// `side/ring-detach` (ndn-rs extension, signed-command gated): end the binding of a
+    /// `RouteId` and remove its ring face.
+    pub const RING_DETACH: &[u8] = b"ring-detach";
     pub const IDENTITY_LIST: &[u8] = b"identity-list";
     pub const IDENTITY_GENERATE: &[u8] = b"identity-generate";
     pub const IDENTITY_DID: &[u8] = b"identity-did";

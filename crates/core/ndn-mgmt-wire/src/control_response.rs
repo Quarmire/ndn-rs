@@ -26,6 +26,9 @@ pub mod status {
     /// distinct from `UNAUTHORIZED` ("never permitted" vs "not
     /// authenticated").
     pub const LOCKED: u64 = 423;
+    /// A limit of the forwarder is reached (HTTP 429), e.g. the most rings `side/ring-attach` may
+    /// bind.
+    pub const TOO_MANY: u64 = 429;
     pub const SERVER_ERROR: u64 = 500;
     /// Verb unavailable in this build (HTTP 501), e.g. native-only
     /// modules dispatched against a wasm-built `ndn-mgmt`.

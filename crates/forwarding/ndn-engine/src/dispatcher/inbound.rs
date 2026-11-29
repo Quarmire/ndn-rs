@@ -1,5 +1,8 @@
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -42,6 +45,13 @@ const LANE_YIELDS: u32 = 256;
 /// this.
 const LANE_RECHECK: Duration = Duration::from_millis(1);
 const LANE_BACKOFF_EVERY: u32 = 32;
+/// How often a stream lane that waits at a sink tells its ring (`SideFeedback::stream_wait`): at
+/// least once a second, inside the two seconds a ring's writer trusts a declared wait for.
+const LANE_NOTE_EVERY: Duration = Duration::from_secs(1);
+/// Frames a ring's reader takes in one pass before it ends the pass (flushes its sinks) and
+/// yields to the runtime, so a ring that is never empty cannot keep a worker thread: the
+/// ring's own batch of 128.
+const RING_PASS_MAX: u32 = 128;
 
 /// What a face's stream lane needs of the engine.
 struct SideLane {
@@ -74,14 +84,35 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
         runtime,
         side,
     } = lane;
+    // Frames of a ring were handed to sinks since the last flush, and how many in this pass.
+    let (mut flush_due, mut pass) = (false, 0u32);
     loop {
-        let frame = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            r = face.recv_side_stream() => match r {
-                Ok(frame) => frame,
-                Err(_) => return,
-            },
+        let recv = face.recv_side_stream();
+        tokio::pin!(recv);
+        // A pass over a ring's frames ends when the lane finds nothing more to take at once: the
+        // sinks it handed frames are then told ([`SideTable::flush_sinks`]). The read is polled,
+        // never dropped, so it keeps its place.
+        let early = if flush_due {
+            ready_now(&mut recv).await
+        } else {
+            None
+        };
+        let read = match early {
+            Some(r) => r,
+            None => {
+                if flush_due {
+                    side.flush_sinks(face_id, &face_table);
+                    (flush_due, pass) = (false, 0);
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    r = &mut recv => r,
+                }
+            }
+        };
+        let Ok(frame) = read else {
+            return;
         };
         if let Some(state) = face_states.get(&face_id) {
             state
@@ -95,6 +126,14 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
         }
         if !side.stream_room(face_id, &frame, &face_table) {
             side.count_stream_held();
+            // What this pass handed the sinks is theirs to publish before the lane waits on
+            // them, or a sink that batches would never make the room the lane waits for.
+            side.flush_sinks(face_id, &face_table);
+            (flush_due, pass) = (false, 0);
+            // A ring's writer must not take this wait for a stall of its reader: it is told, and
+            // told again within every second of it (SHAPES-RING §3.5).
+            side.ring_wait(face_id, &face_table, true);
+            let mut noted = runtime.now();
             let (mut yields, mut sleeps, mut waited) = (0u32, 0u32, Duration::ZERO);
             loop {
                 if yields < LANE_YIELDS {
@@ -117,11 +156,37 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
                     side.stream_stalled(face_id, &frame, &face_table);
                     break;
                 }
+                if runtime.now().saturating_duration_since(noted) >= LANE_NOTE_EVERY {
+                    side.ring_wait(face_id, &face_table, true);
+                    noted = runtime.now();
+                }
             }
+            side.ring_wait(face_id, &face_table, false);
         }
         let outcome = side.on_frame(face_id, frame, &face_table);
         trace!(target: t::FACE_SYSTEM, face=%face_id, ?outcome, "stream lane: side frame");
+        if side.reads_rings()
+            && matches!(outcome, crate::side::SideOutcome::Routed { delivered, .. } if delivered > 0)
+        {
+            flush_due = true;
+            pass += 1;
+            if pass >= RING_PASS_MAX {
+                side.flush_sinks(face_id, &face_table);
+                (flush_due, pass) = (false, 0);
+                tokio::task::yield_now().await;
+            }
+        }
     }
+}
+
+/// Poll `read` once: its output if it is ready now, `None` if it is not (it is polled again
+/// by the caller and keeps its place).
+async fn ready_now<F: Future>(read: &mut Pin<&mut F>) -> Option<F::Output> {
+    poll_fn(|cx| match read.as_mut().poll(cx) {
+        Poll::Ready(out) => Poll::Ready(Some(out)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
 }
 
 pub(crate) async fn run_face_reader(
@@ -184,10 +249,32 @@ pub(crate) async fn run_face_reader(
     // shutdown). A dropped Persistent face is dead and gets cleaned up so a
     // supervisor can re-dial it; a suspended one is retained for resume.
     let mut errored = false;
+    // A ring's frames were handed to sinks since the last flush, and how many in this pass.
+    let (mut flush_due, mut pass) = (false, 0u32);
     loop {
-        let result = tokio::select! {
-            biased;            _ = cancel.cancelled() => break,
-            r = face.recv_bytes_with_addr()  => r,
+        let recv = face.recv_bytes_with_addr();
+        tokio::pin!(recv);
+        // A pass over a ring's frames ends when the reader finds nothing more to take at once:
+        // the sinks it handed frames are then told ([`SideTable::flush_sinks`]). The read is
+        // polled, never dropped, so it keeps its place.
+        let early = if flush_due {
+            ready_now(&mut recv).await
+        } else {
+            None
+        };
+        let result = match early {
+            Some(r) => r,
+            None => {
+                if flush_due {
+                    side.flush_sinks(face_id, &face_table);
+                    (flush_due, pass) = (false, 0);
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    r = &mut recv => r,
+                }
+            }
         };
         match result {
             Ok((raw, src_addr)) => {
@@ -227,6 +314,17 @@ pub(crate) async fn run_face_reader(
                     if matches!(outcome, crate::side::SideOutcome::Routed { dropped, .. } if dropped > 0)
                     {
                         tokio::task::yield_now().await;
+                    }
+                    if side.reads_rings()
+                        && matches!(outcome, crate::side::SideOutcome::Routed { delivered, .. } if delivered > 0)
+                    {
+                        flush_due = true;
+                        pass += 1;
+                        if pass >= RING_PASS_MAX {
+                            side.flush_sinks(face_id, &face_table);
+                            (flush_due, pass) = (false, 0);
+                            tokio::task::yield_now().await;
+                        }
                     }
                     continue;
                 }

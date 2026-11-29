@@ -4,7 +4,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::link_service::{LinkService, default_link_service_for_kind};
-use crate::side::{SideClass, SideRefused};
+use crate::side::{SideClass, SideFeedback, SideRefused};
 use crate::transport::{ErasedTransport, PeerCredentials, Transport};
 
 /// Format an IP-based FaceUri with the spec-correct family suffix:
@@ -555,6 +555,18 @@ impl Face {
         self.transport.forward_side_from(frame, class, ingress)
     }
 
+    /// End of a pass of [`forward_side`](Face::forward_side) calls (see
+    /// [`Transport::forward_side_flush`]).
+    pub fn forward_side_flush(&self) {
+        self.transport.forward_side_flush()
+    }
+
+    /// Tell the transport, as the source of a route, what the route's sinks take (see
+    /// [`Transport::side_feedback`]).
+    pub fn side_feedback(&self, feedback: SideFeedback) {
+        self.transport.side_feedback(feedback)
+    }
+
     /// The longest side frame [`send_side`](Face::send_side) accepts.
     pub fn side_frame_max(&self) -> usize {
         self.transport.side_frame_max()
@@ -956,5 +968,88 @@ mod tests {
             .forward_side_from(frame, SideClass::Datagram, FaceId(10))
             .unwrap();
         assert_eq!(*aware.0.lock().unwrap(), vec![FaceId(9), FaceId(10)]);
+    }
+
+    /// The two ring notes reach a transport through `Face` and through the erased
+    /// transport alike: `forward_side_flush` ends a pass of frames handed with
+    /// `forward_side`, `side_feedback` tells the transport of a route's source what the
+    /// route's sinks can take. A transport that overrides neither takes them as no-ops.
+    #[test]
+    fn the_flush_and_the_feedback_reach_the_transport_and_default_to_nothing() {
+        use crate::SideFeedback;
+        use std::sync::Mutex;
+
+        struct Ring(Mutex<Vec<String>>);
+        impl Transport for Ring {
+            fn id(&self) -> FaceId {
+                FaceId(3)
+            }
+            fn kind(&self) -> FaceKind {
+                FaceKind::Internal
+            }
+            fn forward_side_flush(&self) {
+                self.0.lock().unwrap().push("flush".into());
+            }
+            fn side_feedback(&self, feedback: SideFeedback) {
+                self.0.lock().unwrap().push(format!(
+                    "hold={} limit={} wait={}",
+                    feedback.hold, feedback.sink_limit, feedback.stream_wait
+                ));
+            }
+            async fn send_bytes(&self, _w: Bytes) -> Result<(), FaceError> {
+                Ok(())
+            }
+            async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
+                Err(FaceError::Closed)
+            }
+        }
+        struct Plain;
+        impl Transport for Plain {
+            fn id(&self) -> FaceId {
+                FaceId(4)
+            }
+            fn kind(&self) -> FaceKind {
+                FaceKind::Internal
+            }
+            async fn send_bytes(&self, _w: Bytes) -> Result<(), FaceError> {
+                Ok(())
+            }
+            async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
+                Err(FaceError::Closed)
+            }
+        }
+
+        assert_eq!(
+            SideFeedback::default(),
+            SideFeedback {
+                hold: false,
+                sink_limit: 0,
+                stream_wait: false,
+            }
+        );
+        let ring = Arc::new(Ring(Mutex::new(Vec::new())));
+        let face = Face::new(ring.clone(), Arc::new(crate::LpLinkService::new()));
+        face.forward_side_flush();
+        face.side_feedback(SideFeedback {
+            hold: true,
+            sink_limit: 1_150,
+            stream_wait: true,
+        });
+        let erased: &dyn ErasedTransport = &*ring;
+        erased.forward_side_flush();
+        erased.side_feedback(SideFeedback::default());
+        assert_eq!(
+            *ring.0.lock().unwrap(),
+            vec![
+                "flush".to_string(),
+                "hold=true limit=1150 wait=true".to_string(),
+                "flush".to_string(),
+                "hold=false limit=0 wait=false".to_string()
+            ]
+        );
+
+        let plain = Face::new(Arc::new(Plain), Arc::new(crate::LpLinkService::new()));
+        plain.forward_side_flush();
+        plain.side_feedback(SideFeedback::default());
     }
 }

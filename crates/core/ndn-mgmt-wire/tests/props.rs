@@ -103,6 +103,11 @@ fn arb_control_parameters() -> impl Strategy<Value = ControlParameters> {
             rl_data_burst_bytes: rl_bytes,
             rl_overflow,
             rl_queue_max: rl_queue,
+            ring_name: None,
+            ring_secret: None,
+            ring_relay_secret: None,
+            route_id: None,
+            max_bytes_per_sec: None,
             partial_failures: pf,
         }
     })
