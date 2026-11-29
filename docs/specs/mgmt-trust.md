@@ -691,6 +691,8 @@ change the forwarder.
 |---|---|---|
 | `side/list` | none | status text, read-only: the counters (routes, sinks, frames and octets in and out), the drops by reason (`unrouted`, `wrong_source`, `malformed`, `class_unsupported`, `quota`, `quarantined`, `sink_full`, `sink_error`), a `held_back` line (the frames a local sender was told `Full` for and keeps: not drops), a `stream_held` / `stream_stalled` / `stream_demoted` line (stream frames a link's stream lane waited for room for: not drops; those that waited the bound and were then routed; and the sinks that held the stream for the bound and are lossy for a penalty), the `UP` counters (`keeps`, `keeps_forwarded`, `unsubs`, `sinks_lapsed`), the side PIT's `query:` line (`breadcrumbs`, `queries`, `answers`, `rate_refused`, `pit_dup`, `pit_full`, `pit_face_full`, `pit_route_full`, `unmatched`, `late`), the installs refused by reason (`table_full`, `source_full`, `sink_cap`, `sink_face_full`, `source_mismatch`, `sink_is_source`, `quarantined`, `face_gone`, `not_carried`, `not_asked`), one line for each route (id in hex, source face, each sink with the time left before it lapses, frames, octets, age) and one for each barred face (the time left) |
 | `side/quarantine` | `FaceId` (required); `ExpirationPeriod` in milliseconds (optional) | bars the face from sourcing channel frames; the answer is `face barred` or `bar lifted` with `FaceId` and `ExpirationPeriod` set to the length applied |
+| `side/ring-attach` | `RingName` 0xB6 (the ring's Name TLV, 1 to 255 octets); `Secret` 0xB8 (32 octets); `RelaySecret` 0xBA (32); `RouteId` 0xBC (8 octets, big-endian); `MaxBytesPerSec` 0xBE (optional, at least 1), all in the command's ApplicationParameters | the forwarder reads the ring pair as a face and binds it to `RouteId` with the face the command arrived on as registrant; the answer is `FaceId` (the new face) and `RouteId`; only on a Linux build with the ring attacher, else 501 |
+| `side/ring-detach` | `RouteId` (8 octets, big-endian) | ends the binding the registrant made, with its route, and removes the ring's face; the answer is `FaceId` and `RouteId`; the registrant's alone |
 
 `side/quarantine` without `ExpirationPeriod` applies the face's next bar by
 its history: 60 s, doubling for each repeat on the same face up to 1 h, and 60 s
@@ -705,12 +707,33 @@ with it as the upstream face; the `Keep` and `Unsub` it sends for the routes it
 is a sink of still count (its own sink management: the bar does not cut the
 routes to it), and the NDN traffic over it goes on.
 
+`side/ring-attach` and `side/ring-detach` are the operator's like the rest of
+the module (a local operator by peer credentials without a signature, any other
+face by a signature under a command trust anchor; never over `/localhop`), and
+two rules narrow them without replacing that: the **registrant** of a binding
+is the face the command arrived on (only a session Data labelled `RouteId` that
+arrives from it installs the route, and only it may detach), and the **ring's
+secret** (proved to the ring's owner, who proves the relay secret back) limits
+which rings a command reaches. `Secret` and `RelaySecret` are sent in
+ApplicationParameters and are in no name, log or `Debug` print. `ring-attach`
+answers the management loop at once for a field or a table refusal and runs the
+handshake with the ring's owner after, bounded to 1 s. [channel.md](channel.md)
+§14.11 has the whole text; §13.12 item 73 the residual (an operator can bind an
+id before its holder, and there is no operator detach).
+
 | status | when | sentence says |
 |---|---|---|
 | 400 | `side/quarantine` names no `FaceId` (or 0) | to name the face to bar and where to find it (`faces/list`, `side/list`) |
 | 400 | the `FaceId` is no face on this forwarder (a bar of length 0 is not refused) | the face is not on this forwarder; name one from `faces/list` |
 | 403 | any `side/*` command arriving over `/localhop` (whoever signed it) | that it is not accepted over `/localhop`, and to send it on the local management socket as the node's operator |
 | 404 | any other verb of the module | the verb is unknown |
+| 400 | `side/ring-attach` or `side/ring-detach` lacks a field, a field has the wrong length, or the command arrived on no face | the field and its length, and to send the parameters in ApplicationParameters |
+| 403 | `side/ring-attach`: the ring's owner declined (another uid, a wrong secret) | the owner's refusal as the forwarder maps it (by variant, never the owner's text), and who may attach |
+| 404 | `side/ring-attach`: no ring of that name on this host; `side/ring-detach`: nothing is bound to the `RouteId` | that no such ring is served here, or that nothing is bound |
+| 409 | the `RouteId`, the ring or the face is bound already; the ring's relay slot is taken by another forwarder; `side/ring-detach` of another face's binding | what is bound and by whom, and that only the registrant detaches |
+| 429 | `side/ring-attach`: the forwarder reads its most rings (256, 64 for a registrant) or its descriptors are short (three quarters of its soft `RLIMIT_NOFILE`) | what to detach, or to raise the limit |
+| 500 | `side/ring-attach`: another failure, an owner that did not answer in 1 s included | what failed and to try again or leave the ring unbound |
+| 501 | `side/ring-attach`, `side/ring-detach`: this forwarder has no ring attacher (not Linux, or built without `spsc-shm`) | that it cannot read rings and that the channel then travels over its route |
 
 ## Invites
 

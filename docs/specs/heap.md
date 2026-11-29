@@ -3468,6 +3468,44 @@ the join, and waits, bounded, for `Heap::members` to list the person
 returned to the inviter (the last entry that change signed: its Members entry,
 or the Epoch entry it owed a sealed space, which follows it in the same log).
 
+**The ring host.** `NodeHandle::attach_ring_host(host: Arc<dyn CarrierHost>)` is the one other seam of this section (it is in `chan::carrier`, not in `ndn_heap::host`): it lets an extension crate give the node the **ring carrier** of [channel.md](channel.md) §14.9, a pair of shared-memory lanes, without `ndn-heap` depending on any face. The implementation is `RingHost` in ndn-ext's `ndn-ring-host`, Linux only: elsewhere its `attach_ring` answers `NotHere` and its `offer_ring` `Unavailable`. A second call replaces the first host; a channel gets its ring at the first ask admitted after the call.
+
+```rust
+pub trait CarrierHost: Send + Sync {
+    /// Create the ring pair `ring`, serve its control socket, bind it at the host's engine for route id `route` (the channel id, the
+    /// id the session Data's `SideRoute` carries) if the host has one, and return the secrets and a complete carrier. Called once per
+    /// channel (never twice for one `ring` name), at the first admitted ask, before the channel's first welcome frame.
+    /// `frame_max` is 9,000 (the host clamps it).
+    fn offer_ring(&self, ring: &Name, route: u64, frame_max: usize) -> CarrierFuture<'_, Result<RingOffered, RingRefused>>;
+    /// Attach to `ring` with `secret` iff it is served on this host: `NotHere` at once otherwise.
+    fn attach_ring(&self, ring: &Name, secret: [u8; 32]) -> CarrierFuture<'_, Result<RingAttached, RingRefused>>;
+}
+pub struct RingOffered  { pub secret: [u8; 32], pub relay_secret: [u8; 32], pub carrier: Arc<dyn Carrier> }
+pub struct RingAttached { pub reader: Box<dyn RingReader>, pub ingress: u64 }   // dropping `reader` leaves the ring
+
+/// `&self`: the node reads the two lanes from two tasks at once, and polls each again only after the previous frame was accepted.
+pub trait RingReader: Send + Sync {
+    fn recv_datagram(&self) -> CarrierFuture<'_, RingItem>;   // the lossy lane; after End it keeps answering End
+    fn recv_stream(&self)   -> CarrierFuture<'_, RingItem>;   // the reliable lane; calling it again IS the back pressure
+}
+pub enum RingItem {
+    Frame(Bytes),
+    Gap { missed: u64, why: String },   // frames of this lane lost to this reader (a lap or a demotion); the next Frame follows in order; Items are told Lagged
+    End { clean: bool },                // the writer left: both lanes end, and the node asks the sender again
+}
+#[non_exhaustive]
+pub enum RingRefused { NotHere, Refused, Declined(String), Unavailable(String) }
+impl RingRefused { pub fn next(&self) -> NextStep }
+```
+
+`RingRefused::next()` is `NotHere` `FixRequest` (use the link carriers), `Refused` `RetryLater` (the session may be old: ask again), `Declined(why)` `AskOwner` when the owner's text names an owner, uid, user, permission or denial and `RetryLater` otherwise, and `Unavailable` `FixLocal`. `ndn_heap::wire::ring_name(sender, id, tag)` is the ring's name, `<sender>/32=chan/32=ring/<id, 8 octets>` with a last component of the 8 octets of `tag` when it is not 0; it is never sent. `Carrier` gains three defaulted methods, `batch_begin`, `batch_done` and `receiver_added(channel)`.
+
+- **The sender** lists kind 5 in `ASK_CARRIERS` iff a host is attached, and calls `offer_ring(ring_name(sender, channel id, &[0; 8]), channel id, 9000)` once per channel, at the first admitted ask, for every mode but `Ask`, whoever the first asker is and whether or not it lists 5. The returned carrier then carries **every frame of the channel** (local readers attach to the ring, the rest are reached through a forwarder that reads it) and the node's fixed carrier is not used for it. An `Err` leaves the channel on the fixed route with no kind 5. Kind 5 and the 64-octet wrap (`K` and `secret`: channel.md §3.2) go only to an ask that lists 5, which is not refused `NoStream` for a first hop with no stream. `relay_secret` is zeroed by the heap and never sent.
+- **The receiver** calls `attach_ring(name, secret)` once per session id. `Ok`: two tasks call `NodeHandle::deliver_frame(frame, ingress)` (`ingress` is the host's number, `>= 1 << 63`, one per attach, so it names no forwarder face and a bar of it finds none), taking the next stream frame only after `deliver_frame` returned, and the node sends **one `Unsub` for each answer that installs its route** and no `Keep`; a frame whose side-header id is not the session's is dropped `malformed`. `NotHere` and `Unavailable` (one `warn` with the reason) make the session an **ordinary route receiver**, remembered for the session and tried again when an answer comes again after 30 s; any other `Err` ends the session `NoPath { why }` with the host's words, gives its route up and sends no `Keep`. `Gap` is told once as `Lagged` and `End` makes the node ask the sender again (the same channel id: the route; a new channel: a new attach).
+- **Passes.** The combining writer brackets each pass of datagrams (up to `COMBINE_MAX` = 4 frames of an emission, or the whole `on_ready` drain) with `batch_begin` and `batch_done`, however the pass ends (a pass whose first frame the carrier refused ends with nothing published). A ring carrier publishes datagrams without waking readers between them and wakes once at `batch_done`; a publish with no pass open wakes at once; stream frames are never batched, and a datagram is never handed to the carrier outside a pass.
+- **The welcome gate** is the carrier's: the heap calls `receiver_added(channel)` once for each welcome it queues (a fresh receiver, a claim, a window replay), **before** the welcome's first frame is handed to `send_stream` and before the session Data leaves. The ring carrier owes one more attach or one more `Keep` for each and holds its stream frames until one comes, at most 1 s ([channel.md](channel.md) §14.10); the heap does nothing else.
+- **Secrets.** The ring secret is `Zeroizing` where the heap owns it (`Offered`, the receiver's copy); `RingOffered` and `RingAttached` print redacted. The by-value `[u8; 32]` that `attach_ring` takes, and the copy inside its future, are the host's to zero.
+
 Threat notes:
 
 - **A registered keyword cannot reach the core, nor the core an extension.** The
@@ -3484,6 +3522,7 @@ Threat notes:
 - **`fetch_entry` is no admission path.** An entry a caller names is judged
   by the rules of §3.8 and §9; a name of a space not open here is refused
   before anything is asked.
+- **A ring host is trusted with the ring and with nothing else.** It holds the two secrets and the ring's writer, never `K`, a key of the device or a name of a space; a ring's frames are sealed under `K` and the host cannot forge one that a receiver accepts. It can end a ring or refuse an attach, which costs a receiver the ring and never the session (`Unavailable` and `NotHere` leave it on its route). A host that refuses everything is a node with no ring.
 
 ## 11. Channels: the gate
 
