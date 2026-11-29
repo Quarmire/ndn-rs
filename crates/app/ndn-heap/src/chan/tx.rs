@@ -1274,11 +1274,18 @@ impl TxChannel {
             st.datagram_writing = true;
             kick.datagram = true;
         }
-        if (!st.fifo.is_empty() || !st.big.is_empty()) && !st.stream_writing {
-            st.stream_writing = true;
-            kick.stream = true;
-        }
+        kick.stream = self.stream_kick(st);
         kick
+    }
+
+    /// Whether the caller must spawn the stream's writer: something waits for it and none runs
+    /// (the flag is set here, under the lock the caller holds).
+    fn stream_kick(&self, st: &mut State) -> bool {
+        let start = (!st.fifo.is_empty() || !st.big.is_empty()) && !st.stream_writing;
+        if start {
+            st.stream_writing = true;
+        }
+        start
     }
 
     /// Put the emission in its queue, under the lock. Nothing changes when it is refused or must
@@ -2770,9 +2777,12 @@ impl TxChannel {
                 }
             }
         }
-        let kick = self.kicks(&mut st);
+        // Only the stream's writer is started here: this is not an emitter, so a datagram lane
+        // flag set now would have no writer behind it (the messages waiting there leave when an
+        // emitter or the carrier's call back takes the lane).
+        let spawn = self.stream_kick(&mut st);
         drop(st);
-        if kick.stream {
+        if spawn {
             self.spawn_stream();
         }
         Ok(terms)
@@ -2930,6 +2940,24 @@ impl TxChannel {
         (st.datagram_writing, st.datagram_in_flight)
     }
 
+    /// What the writers and the queues hold, in words (a test that waited in vain says it).
+    #[cfg(test)]
+    pub(crate) fn lane_report(&self) -> String {
+        let st = self.state.lock();
+        format!(
+            "datagram_writing {}, stream_writing {}, in flight {:?}, latest {}, big {}, fifo {}, \
+             drain requested {} (generation {})",
+            st.datagram_writing,
+            st.stream_writing,
+            st.datagram_in_flight,
+            st.latest.len(),
+            st.big.len(),
+            st.fifo.len(),
+            self.drain_requested.load(Ordering::Acquire),
+            self.slot.generation()
+        )
+    }
+
     /// The carrier calls back, as its writer task does (a test stands in for that task).
     #[cfg(test)]
     pub(crate) fn call_back(self: &Arc<Self>) {
@@ -2943,6 +2971,13 @@ impl TxChannel {
             );
             self.drain_from_carrier(&carrier);
         }
+    }
+
+    /// The carrier's call back has cleared the request for it and has not yet taken the lane:
+    /// the window a test cannot otherwise hold open.
+    #[cfg(test)]
+    pub(crate) fn clear_drain_request(&self) {
+        self.drain_requested.store(0, Ordering::Release);
     }
 
     /// Messages waiting in the queues (a test asks).

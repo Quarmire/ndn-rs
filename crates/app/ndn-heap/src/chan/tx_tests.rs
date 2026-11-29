@@ -2598,3 +2598,37 @@ async fn the_carrier_the_node_attaches_in_place_of_another_gets_the_next_emissio
         (2, 1)
     );
 }
+
+/// A receiver welcomed while `Latest` messages wait for the datagram lane and no writer holds it
+/// (the carrier's call back has cleared its request and has not taken the lane yet, or an
+/// emitter that wrote its share has let it go and not yet asked the carrier to call back) must
+/// not take the lane's flag: the welcome is no writer, so the flag would be set with nobody to
+/// clear it, the call back would find the lane held and leave, and the messages would wait for
+/// an emission that may never come. A flake of `get_tests`' `latest_emissions_coalesce_per_name…`
+/// under load: an announce-driven ask made as new and welcomed in the middle of a burst.
+#[tokio::test]
+async fn a_welcome_among_waiting_datagrams_leaves_the_lane_to_its_writers() {
+    let mut rig = rig(ChannelMode::Latest, LinkConfig::default());
+    let latest = EmitOptions::latest();
+    rig.link.set_full(true);
+    send(&rig, &name(1), b"waiting", &latest, rig.t0).await;
+    assert_eq!(
+        rig.link.queued_datagrams(),
+        0,
+        "the carrier is full: the message waits"
+    );
+    rig.tx.clear_drain_request();
+    rig.tx.welcome(true, false, None, true, rig.t0).unwrap();
+    assert!(
+        !rig.tx.datagram_lane().0,
+        "the welcome set the datagram lane's flag and runs no writer"
+    );
+    rig.link.set_full(false);
+    rig.tx.call_back();
+    let seen = datagrams(&mut rig);
+    assert_eq!(
+        data_counts(&seen),
+        [1],
+        "the carrier's call back took the lane and sent the waiting message"
+    );
+}

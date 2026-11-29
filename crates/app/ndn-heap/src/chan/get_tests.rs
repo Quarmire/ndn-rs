@@ -463,6 +463,48 @@ async fn holds(w: &Wire, path: &str, value: &str) {
     }
 }
 
+/// What bob sent, the link holds and carol received, for the message of a wait that ran out.
+fn pump_report(w: &Wire) -> String {
+    let (tx, rx) = (
+        &w.rig.nodes[1].inner.chan.tx.stats,
+        &w.carol().inner.chan.stats.rx,
+    );
+    let lanes = w.rig.nodes[1]
+        .inner
+        .chan
+        .tx
+        .get(&space(), ChannelMode::Latest)
+        .map_or_else(|| "no channel".to_owned(), |tx| tx.lane_report());
+    format!(
+        "bob: emitted {}, datagram frames {}, stream frames {}, messages {}, replaced {}, dropped {}, \
+         full {}, resized {}, lost_closed {}, unrouted {} ({lanes}); link: {} datagrams and {} octets of \
+         stream waiting, {} drains waiting, {:?}; carol: frames {}, accepted {}, held {}, \
+         held_dropped {}, gaps {}, unknown_channel {}, replayed {}, too_old {}",
+        tx.emitted.get(),
+        tx.datagram_frames.get(),
+        tx.stream_frames.get(),
+        tx.messages.get(),
+        tx.replaced.get(),
+        tx.dropped.get(),
+        tx.full.get(),
+        tx.resized.get(),
+        tx.lost_closed.get(),
+        tx.unrouted.get(),
+        w.link.queued_datagrams(),
+        w.link.queued_stream_bytes(),
+        w.link.waiting_drains(),
+        w.link.stats(),
+        rx.frames.get(),
+        rx.accepted.get(),
+        rx.held.get(),
+        rx.held_dropped.get(),
+        rx.gaps.get(),
+        rx.unknown_channel.get(),
+        rx.replayed.get(),
+        rx.too_old.get()
+    )
+}
+
 /// Hand Carol what the link holds until `watcher` (an emissions-only `Items` of hers, which takes
 /// the same messages as any other) has been given a message whose bytes begin with `last`: every
 /// `Items` of Carol's then holds what the watcher was given. Returns what the watcher was given.
@@ -477,7 +519,10 @@ async fn pump_until(w: &Wire, watcher: &mut Items, last: &str) -> Vec<Got> {
         }
         assert!(
             started.elapsed() < Duration::from_secs(20),
-            "{last} never reached carol: {got:?}"
+            "{last} never reached carol: {} messages came, the last {:?}; {}",
+            got.len(),
+            got.iter().rev().take(3).collect::<Vec<_>>(),
+            pump_report(w)
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
