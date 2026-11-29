@@ -107,6 +107,7 @@ async fn an_ask_is_stamped_by_the_nodes_clock_and_answered_where_that_is_not_the
         lifetime: 3600,
         epoch: None,
         since: None,
+        slot: None,
         new: false,
         chain: bob.inner.signer_chain(),
     };

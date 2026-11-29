@@ -50,7 +50,7 @@ fn cipher(rig: &Rig, mode: ChannelMode) -> FrameCipher {
         .inner
         .chan
         .channels
-        .current(&space(), mode)
+        .current(&space(), mode, 0)
         .expect("bob has a channel");
     FrameCipher::new(&key.frame_key, Aead::preferred())
 }
@@ -171,7 +171,7 @@ async fn only_a_writer_emits_and_a_space_not_yet_held_is_not_ready() {
     .unwrap();
     assert_eq!(
         rig.nodes[1].inner.chan.channels.modes(&space()),
-        [ChannelMode::Latest]
+        [(ChannelMode::Latest, vec![0])]
     );
     assert_eq!(link.queued_datagrams(), 0);
     assert_eq!(link.queued_stream_bytes(), 0);
@@ -371,6 +371,6 @@ fn eventually_idle(rig: &Rig) -> bool {
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Window)
+        .get(&space(), ChannelMode::Window, 0)
         .is_some_and(|tx| tx.is_idle())
 }

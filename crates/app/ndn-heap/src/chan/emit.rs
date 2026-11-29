@@ -18,7 +18,7 @@ use super::local::Local;
 use super::standing::{Who, gate};
 use super::tx::{Attempt, Checkpointing, ClaimRefused, KeySource, Refused, Terms, TxChannel};
 use super::verbs::{Author, EmitError, EmitOptions};
-use super::wire::{ChanAsk, ChannelMode, carrier};
+use super::wire::{ChanAsk, ChannelMode, SLOTS_MAX, carrier};
 use crate::error::HeapError;
 use crate::node::NodeInner;
 use crate::rt::{self, Instant};
@@ -32,6 +32,8 @@ struct NodeKeys {
     node: Weak<NodeInner>,
     space: Name,
     mode: ChannelMode,
+    /// The author slot of the channel (0: the node's own).
+    slot: u16,
     /// This channel's message to the node's own readers ([`super::local`]).
     local: Local,
 }
@@ -42,12 +44,12 @@ impl KeySource for NodeKeys {
             .upgrade()?
             .chan
             .channels
-            .current(&self.space, self.mode)
+            .current(&self.space, self.mode, self.slot)
     }
 
     fn exhausted(&self) {
         if let Some(node) = self.node.upgrade() {
-            node.chan.channels.close(&self.space, self.mode);
+            node.chan.channels.close(&self.space, self.mode, self.slot);
         }
     }
 
@@ -77,16 +79,18 @@ impl KeySource for NodeKeys {
 }
 
 impl NodeInner {
-    /// The sender of the channel `key` names, made if there is none yet.
+    /// The sender of the channel `key` names (the channel of `(space, mode)` in author slot
+    /// `slot`), made if there is none yet.
     pub(crate) fn chan_tx_for(
         &self,
         space: &Name,
         mode: ChannelMode,
+        slot: u16,
         key: &SendKey,
         fold_version: Arc<std::sync::atomic::AtomicU64>,
     ) -> Arc<TxChannel> {
         let tx = &self.chan.tx;
-        tx.get_or_make(space, mode, key.id, || {
+        tx.get_or_make(space, mode, slot, key.id, || {
             TxChannel::new(
                 mode,
                 key,
@@ -94,13 +98,14 @@ impl NodeInner {
                     node: Arc::downgrade(&self.arc()),
                     space: space.clone(),
                     mode,
-                    // This device's own item: its device and its person, slot 0 (the node's own).
+                    slot,
+                    // This device's own item: its device and its person, in the channel's slot.
                     local: Local::new(
                         self.chan.rx.sink_set(),
                         space.clone(),
                         mode,
                         Author::shared(self.person_of(&self.device), self.device.clone()),
-                        0,
+                        slot,
                     ),
                 }),
                 Arc::clone(&self.tasks),
@@ -129,14 +134,18 @@ impl NodeInner {
             seq: admitted.seq,
             ckpt_ms: 0,
         };
-        let Some(key) = self.chan.channels.current(&ask.space, ask.mode) else {
+        let Some(key) = self
+            .chan
+            .channels
+            .current(&ask.space, ask.mode, admitted.slot)
+        else {
             return Ok(fallback());
         };
         let Some(held) = self.space_of(&ask.space) else {
             return Ok(fallback());
         };
         let version = held.log.lock().fold.version();
-        let tx = self.chan_tx_for(&ask.space, ask.mode, &key, version);
+        let tx = self.chan_tx_for(&ask.space, ask.mode, admitted.slot, &key, version);
         let stream_path = ask.carriers.contains(&carrier::STREAM);
         let terms = tx.welcome(
             admitted.fresh,
@@ -146,34 +155,35 @@ impl NodeInner {
             Instant::now(),
         )?;
         // The table's own copy of the next sequence is what a re-key at the limit is decided on.
-        self.chan.channels.note_seq(&ask.space, ask.mode, terms.seq);
+        self.chan
+            .channels
+            .note_seq(&ask.space, ask.mode, admitted.slot, terms.seq);
         Ok(terms)
     }
 
-    /// End the channel of `(space, mode)`: its receivers are sent an `END` on the stream, sealed
-    /// under the key in force (best effort; it never waits), and it answers no ask again.
-    /// Returns whether there was a channel. The node ends channels by [`Self::chan_close_space`]
-    /// (its device is no writer of the space) and [`Self::chan_end_all`]; a channel ends by
-    /// itself at its sequence limit.
-    #[cfg(test)]
-    pub(crate) fn chan_close(&self, space: &Name, mode: ChannelMode) -> bool {
-        let Some(ended) = self.chan.channels.close(space, mode) else {
+    /// End the channel of `(space, mode)` in author slot `slot`: its receivers are sent an `END` on
+    /// the stream, sealed under the key in force (best effort; it never waits), and it answers no
+    /// ask again; the other slots of the sender go on. Returns whether there was a channel. The
+    /// node ends channels by [`Self::chan_close_space`] (its device is no writer of the space) and
+    /// [`Self::chan_end_all`]; a channel ends by itself at its sequence limit.
+    pub(crate) fn chan_close(&self, space: &Name, mode: ChannelMode, slot: u16) -> bool {
+        let Some(ended) = self.chan.channels.close(space, mode, slot) else {
             return false;
         };
-        if let Some(tx) = self.chan.tx.get(space, mode) {
+        if let Some(tx) = self.chan.tx.get(space, mode, slot) {
             tx.end(&ended.key());
         }
         true
     }
 
-    /// End every channel of `space` as [`Self::chan_close`] ends one; returns the senders that
-    /// were told to.
+    /// End every channel of `space`, in every slot, as [`Self::chan_close`] ends one; returns the
+    /// senders that were told to.
     pub(crate) fn chan_close_space(&self, space: &Name) -> Vec<Arc<TxChannel>> {
         // The pairs of its `Ask` channels go with it: no query of the space opens again.
         self.chan.pairs.drop_space(space);
         let mut told = Vec::new();
-        for (mode, ended) in self.chan.channels.close_space(space) {
-            if let Some(tx) = self.chan.tx.get(space, mode) {
+        for (mode, slot, ended) in self.chan.channels.close_space(space) {
+            if let Some(tx) = self.chan.tx.get(space, mode, slot) {
                 tx.end(&ended.key());
                 told.push(tx);
             }
@@ -230,7 +240,7 @@ impl Heap {
             return done;
         }
         for _ in 0..2 {
-            let channel = self.sender(mode, now)?;
+            let channel = self.sender(mode, 0, now)?;
             match channel.emit_taking(path, &mut bytes, &opts, now).await {
                 Ok(()) => return Ok(()),
                 Err(Refused::Error(e)) => return Err(e),
@@ -286,30 +296,85 @@ impl Heap {
         Some(Ok(()))
     }
 
-    /// The sender of the channel of `mode`, after the writer gate.
-    fn sender(&self, mode: ChannelMode, now: Instant) -> Result<Arc<TxChannel>, EmitError> {
+    /// The sender of the channel of `mode` in author slot `slot`, after the writer gate. The node's
+    /// own channel (slot 0) is made by the first emission; a slot of an app is made by
+    /// [`Self::open_slot`] and is never made here: a slot that is not open is `NotReady`.
+    fn sender(
+        &self,
+        mode: ChannelMode,
+        slot: u16,
+        now: Instant,
+    ) -> Result<Arc<TxChannel>, EmitError> {
         let space = &self.inner.name;
         let node = &self.node;
         let generation = node.judge.generation();
         // Read before the sender is looked up: a replacement that races leaves the entry stale.
         let senders_at = node.chan.tx.epoch();
-        if let Some(held) = node.chan.tx.get(space, mode)
+        if let Some(held) = node.chan.tx.get(space, mode, slot)
             && held.gate_valid(generation)
             && !held
                 .live()
                 .closed
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            self.inner.senders.keep(senders_at, mode, &held);
+            if slot == 0 {
+                self.inner.senders.keep(senders_at, mode, &held);
+            }
             return Ok(held);
         }
+        let (judged_at, audience, version) = self.writer_gate(generation)?;
+        let key = if slot == 0 {
+            node.chan
+                .channels
+                .open(space, mode, audience, judged_at, now)
+                .map_err(|_cap: Cap| EmitError::TooLarge {
+                    what: "channels of this device",
+                    size: super::channels::CHANNELS_PER_SENDER + 1,
+                    max: super::channels::CHANNELS_PER_SENDER,
+                })?
+        } else {
+            node.chan
+                .channels
+                .current(space, mode, slot)
+                .ok_or_else(|| EmitError::NotReady {
+                    space: space.clone(),
+                    why: format!(
+                        "author slot {slot} of this space's {mode:?} channel is not open: it was \
+                         closed, or this device never opened it"
+                    ),
+                })?
+        };
+        let channel = node.chan_tx_for(space, mode, slot, &key, version);
+        channel.set_gate(judged_at.0, judged_at.1);
+        if slot == 0 {
+            self.inner.senders.keep(senders_at, mode, &channel);
+        }
+        Ok(channel)
+    }
+
+    /// The writer gate of `emit` and of opening a slot, and what a channel made now is judged under:
+    /// `(trust generation, fold version)` as read, the audience epoch in force in a sealed space,
+    /// and the fold version to watch.
+    #[allow(clippy::type_complexity)]
+    fn writer_gate(
+        &self,
+        generation: u64,
+    ) -> Result<
+        (
+            (u64, u64),
+            Option<crate::wire::EpochId>,
+            Arc<std::sync::atomic::AtomicU64>,
+        ),
+        EmitError,
+    > {
+        let space = &self.inner.name;
         let log = self.inner.log.lock();
         let version = log.fold.version();
         let judged_at = (
             generation,
             version.load(std::sync::atomic::Ordering::SeqCst),
         );
-        gate(&log, &node.judge, Who::Writer, "live data").map_err(|e| match e {
+        gate(&log, &self.node.judge, Who::Writer, "live data").map_err(|e| match e {
             HeapError::NotReady { why, .. } => EmitError::NotReady {
                 space: space.clone(),
                 why,
@@ -335,19 +400,90 @@ impl Heap {
         } else {
             None
         };
-        let key = node
+        Ok((judged_at, audience, version))
+    }
+
+    /// Open a channel of `mode` in a new author slot of this space (SHAPES-RING §4.4): the number is
+    /// the holder's next, from 1, and is never given again. The slot has its own channel id, key,
+    /// sequence, name table and checkpoint stream; receivers learn it from the announce and from
+    /// the answers' `S_SLOTS`. The node's own channel is slot 0 and is made by `emit`. This is
+    /// the holder's call for an attached app (stage 7); the writer gate is `emit`'s.
+    ///
+    /// # Errors
+    ///
+    /// `NotWriter` and `NotReady` as `emit`; `TooLarge` when the space and mode have 8 live slots
+    /// already (`AuthorsFull`: close one or write another mode) or the device keeps 128 channels
+    /// in slots of apps; `Local` after 65,535 slot numbers (`TooMany`: restart the holder);
+    /// `FixRequest` for `Ask`, which is no mode of `emit`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_slot(&self, mode: ChannelMode) -> Result<u16, EmitError> {
+        if mode == ChannelMode::Ask {
+            return Err(EmitError::FixRequest {
+                why: "an author slot is for the modes `emit` sends in (Latest, Reliable, Window), \
+                      not Ask"
+                    .into(),
+            });
+        }
+        let generation = self.node.judge.generation();
+        let (judged_at, audience, _) = self.writer_gate(generation)?;
+        self.node
             .chan
             .channels
-            .open(space, mode, audience, judged_at, now)
-            .map_err(|_cap: Cap| EmitError::TooLarge {
-                what: "channels of this device",
-                size: super::channels::CHANNELS_PER_SENDER + 1,
-                max: super::channels::CHANNELS_PER_SENDER,
-            })?;
-        drop(log);
-        let channel = node.chan_tx_for(space, mode, &key, version);
-        channel.set_gate(judged_at.0, judged_at.1);
-        self.inner.senders.keep(senders_at, mode, &channel);
-        Ok(channel)
+            .open_slot(&self.inner.name, mode, audience, judged_at, Instant::now())
+            .map(|(slot, _)| slot)
+            .map_err(|cap| match cap {
+                Cap::Slots => EmitError::TooLarge {
+                    what: "live author slots of this space and mode (AuthorsFull: close one, or write another mode)",
+                    size: SLOTS_MAX + 1,
+                    max: SLOTS_MAX,
+                },
+                Cap::Delegated => EmitError::TooLarge {
+                    what: "channels of the apps of this device",
+                    size: super::channels::DELEGATED_PER_SENDER + 1,
+                    max: super::channels::DELEGATED_PER_SENDER,
+                },
+                _ => EmitError::Local {
+                    reason: "this space and mode gave all 65,535 author slot numbers in this \
+                             holder's life (TooMany)"
+                        .into(),
+                },
+            })
+    }
+
+    /// `emit` on the channel of author slot `slot` (0 is the node's own, which `emit` is). The same
+    /// gate, modes and refusals; a slot that is not open is `NotReady`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn emit_slot(
+        &self,
+        slot: u16,
+        path: &Name,
+        mut bytes: Bytes,
+        opts: EmitOptions,
+    ) -> Result<(), EmitError> {
+        if slot == 0 {
+            return self.emit(path, bytes, opts).await;
+        }
+        TxChannel::validate(&opts)?;
+        let mode = opts.mode.channel();
+        let now = Instant::now();
+        for _ in 0..2 {
+            let channel = self.sender(mode, slot, now)?;
+            match channel.emit_taking(path, &mut bytes, &opts, now).await {
+                Ok(()) => return Ok(()),
+                Err(Refused::Error(e)) => return Err(e),
+                Err(Refused::Gone) => {}
+            }
+        }
+        Err(EmitError::NotReady {
+            space: self.inner.name.clone(),
+            why: "the channel ended while this emission was made".into(),
+        })
+    }
+
+    /// End the channel of `mode` in author slot `slot`: its receivers are sent an `END`, and the
+    /// sender's other slots go on. Returns whether there was one. The number is not given again.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn close_slot(&self, mode: ChannelMode, slot: u16) -> bool {
+        self.node.chan_close(&self.inner.name, mode, slot)
     }
 }

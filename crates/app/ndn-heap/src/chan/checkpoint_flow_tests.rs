@@ -131,7 +131,7 @@ pub(super) async fn ck_with(
         .inner
         .chan
         .channels
-        .current(&space(), mode)
+        .current(&space(), mode, 0)
         .expect("bob opened the channel when he answered");
     let session = rig.nodes[2].inner.chan.sessions.get(info.channel).unwrap();
     let cipher = FrameCipher::new(&send.frame_key, session.terms().aead);
@@ -447,6 +447,7 @@ async fn a_forgery_by_a_key_holder_is_exposed_by_the_next_checkpoint_with_eviden
         vec![Alert::ChannelForgery {
             writer: ck.bob().name().clone(),
             channel: ck.info.channel,
+            slot: 0,
             key_epoch: ck.send.key_epoch,
             seq: s + 2,
             via: FaceId(HOLDER),
@@ -456,6 +457,7 @@ async fn a_forgery_by_a_key_holder_is_exposed_by_the_next_checkpoint_with_eviden
         ck.notice(),
         Some(GetNotice::Retracted {
             writer: ck.bob().name().clone(),
+            slot: 0,
             from: s + 2,
             to: s + 2,
         })
@@ -656,6 +658,7 @@ async fn a_member_relaying_another_senders_frames_alters_one_and_is_exposed_by_t
             vec![Alert::ChannelForgery {
                 writer: ck.bob().name().clone(),
                 channel: ck.info.channel,
+                slot: 0,
                 key_epoch: ck.send.key_epoch,
                 seq: s + 1,
                 via: FaceId(HOLDER),
@@ -667,6 +670,7 @@ async fn a_member_relaying_another_senders_frames_alters_one_and_is_exposed_by_t
                 notice,
                 Some(GetNotice::Retracted {
                     writer: ck.bob().name().clone(),
+                    slot: 0,
                     from: s + 1,
                     // The altered frame carries its own names, so it may have changed how what
                     // followed was read: the retraction runs to the highest sequence taken.
@@ -824,6 +828,7 @@ async fn two_accepted_frames_at_one_sequence_with_different_hashes_conflict_at_o
         ck.notice(),
         Some(GetNotice::Retracted {
             writer: ck.bob().name().clone(),
+            slot: 0,
             from: s,
             to: s,
         })
@@ -860,6 +865,7 @@ async fn a_second_frame_at_a_sequence_a_checkpoint_listed_is_a_mismatch_at_once(
         vec![Alert::ChannelForgery {
             writer: ck.bob().name().clone(),
             channel: ck.info.channel,
+            slot: 0,
             key_epoch: ck.send.key_epoch,
             seq: s,
             via: FaceId(HOLDER),
@@ -915,6 +921,7 @@ async fn withholding_and_replacing_a_frame_is_a_mismatch() {
         ck.notice(),
         Some(GetNotice::Retracted {
             writer: ck.bob().name().clone(),
+            slot: 0,
             from: s + 1,
             to: s + 2, // the replacement carries a name: see the retraction of a rebinding frame
         })
@@ -961,6 +968,7 @@ async fn a_checkpoint_the_sender_did_not_sign_is_refused_and_ends_the_session() 
         vec![Alert::ChannelCheckpoint {
             writer: ck.bob().name().clone(),
             channel: ck.info.channel,
+            slot: 0,
             key_epoch: ck.send.key_epoch,
             via: FaceId(HOLDER),
         }]
@@ -1217,6 +1225,7 @@ async fn a_reader_forging_a_data_frame_is_exposed_and_never_reaches_a_verified_r
         ck.notice(),
         Some(GetNotice::Retracted {
             writer: ck.bob().name().clone(),
+            slot: 0,
             from: s + 1,
             to: s + 1,
         })
@@ -1266,6 +1275,7 @@ async fn captured_content_sealed_again_at_a_new_sequence_is_exposed() {
         ck.notice(),
         Some(GetNotice::Retracted {
             writer: ck.bob().name().clone(),
+            slot: 0,
             from: s + 4,
             to: s + 4,
         })
@@ -1314,6 +1324,7 @@ async fn an_end_ends_the_session_only_once_a_checkpoint_lists_it() {
         ck.notice(),
         Some(GetNotice::Retracted {
             writer: ck.bob().name().clone(),
+            slot: 0,
             from: s + 1,
             to: s + 2,
         }),
@@ -1818,7 +1829,7 @@ async fn a_sustained_burst_never_has_three_checkpoints_in_one_period() {
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Reliable)
+        .get(&space(), ChannelMode::Reliable, 0)
         .expect("bob's channel");
     let period = tx.checkpoint_period().expect("bob checkpoints").as_millis() as u64;
     assert_eq!(period, 20);
@@ -1892,7 +1903,7 @@ async fn two_checkpoints_are_never_queued_at_once() {
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Reliable)
+        .get(&space(), ChannelMode::Reliable, 0)
         .expect("bob's channel");
     let bob = ck.bob().space(&space()).expect("bob holds the space");
     let message = Bytes::from(vec![7u8; 64 << 10]);
@@ -2070,7 +2081,7 @@ async fn a_datagram_lane_that_outruns_a_stalled_stream_waits_for_the_checkpoint_
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Latest)
+        .get(&space(), ChannelMode::Latest, 0)
         .expect("bob's channel");
     // The setup's checkpoint goes (the stream is empty: it takes the frame whole), and the link's
     // stream is left holding a frame nobody takes, so no other frame of it is written.

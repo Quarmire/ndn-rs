@@ -71,7 +71,7 @@ async fn a_frame_in_flight_whose_message_was_replaced_is_not_contradicted_by_a_c
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Latest)
+        .get(&space(), ChannelMode::Latest, 0)
         .expect("bob's channel");
     // One frame sent and recorded, so that a checkpoint has something to list.
     ck.emit(1, b"warm").await;
@@ -209,7 +209,7 @@ async fn run(seed: u64, cfg: LinkConfig, opts: super::verbs::GetOptions, rounds:
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Latest)
+        .get(&space(), ChannelMode::Latest, 0)
         .expect("bob's channel");
     let bob = ck.bob().space(&space()).expect("bob holds the space");
     let mut backlog: std::collections::VecDeque<Bytes> = Default::default();

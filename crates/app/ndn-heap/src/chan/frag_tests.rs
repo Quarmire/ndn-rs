@@ -1032,7 +1032,7 @@ async fn a_latest_message_behind_a_fragmented_one_in_the_queues_does_not_pin_the
             .inner
             .chan
             .tx
-            .get(&space(), ChannelMode::Latest)
+            .get(&space(), ChannelMode::Latest, 0)
             .expect("bob's channel");
         let report = || rx_report(&carol.chan.stats.rx);
         // The run is completed whole and the sender writes everything it queued. (What the
@@ -1118,7 +1118,7 @@ async fn latest_datagrams_mid_size_and_fragmented_messages_mixed_all_arrive_and_
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Latest)
+        .get(&space(), ChannelMode::Latest, 0)
         .expect("bob's channel");
     let report = || {
         format!(
@@ -1213,7 +1213,7 @@ async fn a_window_replay_of_twelve_mib_to_a_joiner_is_cut_by_checkpoints_and_end
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Window)
+        .get(&space(), ChannelMode::Window, 0)
         .expect("bob's channel");
     while !tx.is_idle() {
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1379,7 +1379,7 @@ async fn three_thousand_names_queued_on_a_stalled_stream_are_cut_by_checkpoints(
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Reliable)
+        .get(&space(), ChannelMode::Reliable, 0)
         .expect("bob's channel");
     let _pump = Pump::start(&ck.link, ck.carol());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -1488,7 +1488,7 @@ async fn a_latest_sender_that_closes_with_a_message_waiting_ends_its_receivers_c
     bob.emit(&sent[0].0, sent[0].1.clone(), EmitOptions::latest())
         .await
         .expect("bob emits");
-    assert!(ck.bob().inner.chan_close(&space(), ChannelMode::Latest));
+    assert!(ck.bob().inner.chan_close(&space(), ChannelMode::Latest, 0));
     let rx = &carol.chan.stats.rx;
     let report = || rx_report(rx);
     // What the reader is told, in order: the message, then how the live part ended.
@@ -1669,7 +1669,7 @@ async fn the_binds_of_a_welcome_are_cut_once_not_twice() {
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Latest)
+        .get(&space(), ChannelMode::Latest, 0)
         .expect("bob's channel");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while !tx.is_idle() {

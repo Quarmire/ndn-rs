@@ -102,3 +102,9 @@ mod heard_tests;
 
 #[cfg(test)]
 mod local_tests;
+
+#[cfg(test)]
+mod slot_recv_tests;
+
+#[cfg(test)]
+mod slot_tests;

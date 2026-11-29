@@ -3,7 +3,7 @@
 //! the receiver pushes emissions into.
 //!
 //! A [`Sink`] is one `Items`' queues. A `Latest` channel's messages go to a coalescing queue (the
-//! newest per sender and name, at most 4,096 pairs); a `Reliable` or `Window` channel's go to a
+//! newest per author slot of a sender and name, at most 4,096 pairs); a `Reliable` or `Window` channel's go to a
 //! FIFO of at most `queue_bytes` (1 MiB). A full FIFO either stalls the stream (the receiver waits
 //! before it takes the next stream frame: back pressure to the sender) or discards the oldest and
 //! says [`GetNotice::Lagged`], as [`Congestion`] says.
@@ -27,6 +27,7 @@ use tokio::sync::Notify;
 use super::fifo::{Entry, Fifo, QUEUE_BYTES};
 use super::hub::Listen;
 use super::latest::{Coalescing, LATEST_BYTES, PAIRS_MAX, Pair};
+use super::sessions::EndReason;
 use super::verbs::{Congestion, GetNotice, GetOptions, Got, Live, LiveEnd, Modes, Select, Trust};
 use super::wire::ChannelMode;
 use crate::error::HeapError;
@@ -50,8 +51,9 @@ pub(crate) struct Out {
 pub(crate) struct SinkState {
     latest: Coalescing<Got>,
     fifo: Fifo<Got>,
-    /// Sessions that ended, told after what is queued.
-    ends: VecDeque<LiveEnd>,
+    /// Sessions that ended, told after what is queued: [`GetNotice::LiveEnded`] for the last of a
+    /// sender's, [`GetNotice::AuthorEnded`] for a slot whose siblings go on.
+    ends: VecDeque<GetNotice>,
     /// Notices that say something about items already given (a retraction), told after what is
     /// queued and before a session's end.
     notices: VecDeque<GetNotice>,
@@ -76,9 +78,7 @@ impl SinkState {
         if let Some(notice) = self.notices.pop_front() {
             return Some(Err(notice));
         }
-        self.ends
-            .pop_front()
-            .map(|end| Err(GetNotice::LiveEnded(end)))
+        self.ends.pop_front().map(Err)
     }
 
     /// The next item if the next thing queued is an item, never a notice.
@@ -226,23 +226,41 @@ impl Sink {
         self.waker.wake();
     }
 
-    /// A session of this sink's space ended: told after what is queued.
+    /// A session of this sink's space ended and no other of its sender's slots is held: told after
+    /// what is queued.
     pub(crate) fn end(&self, channel: u64, end: LiveEnd) {
+        self.ended(channel, GetNotice::LiveEnded(end));
+    }
+
+    /// The session of author `slot` of `writer` ended while the sender's other slots are held: told
+    /// after what is queued, and the stream goes on.
+    pub(crate) fn author_end(&self, channel: u64, writer: &Name, slot: u16, reason: EndReason) {
+        self.ended(
+            channel,
+            GetNotice::AuthorEnded {
+                writer: writer.clone(),
+                slot,
+                reason,
+            },
+        );
+    }
+
+    fn ended(&self, channel: u64, notice: GetNotice) {
         {
             let mut st = self.state.lock();
             if st.closed {
                 return;
             }
             st.latest.forget_idle(channel);
-            st.ends.push_back(end);
+            st.ends.push_back(notice);
         }
         self.waker.wake();
     }
 
-    /// A signed checkpoint contradicted the frames of `writer`'s channel with sequences `from` to
-    /// `to`: told after what is queued, so a consumer that read the items reads the retraction
-    /// next.
-    pub(crate) fn retract(&self, writer: &Name, from: u64, to: u64) {
+    /// A signed checkpoint contradicted the frames of `writer`'s channel of author `slot` with
+    /// sequences `from` to `to`: told after what is queued, so a consumer that read the items
+    /// reads the retraction next.
+    pub(crate) fn retract(&self, writer: &Name, slot: u16, from: u64, to: u64) {
         {
             let mut st = self.state.lock();
             if st.closed {
@@ -250,6 +268,7 @@ impl Sink {
             }
             st.notices.push_back(GetNotice::Retracted {
                 writer: writer.clone(),
+                slot,
                 from,
                 to,
             });
@@ -336,9 +355,14 @@ impl Sink {
 ///   its `Lagged` says only that this consumer was too slow for the bound of 4,096 names.
 /// * **A full queue** of a `Reliable` or `Window` channel stalls the stream (the default,
 ///   [`Congestion::Block`]) or discards the oldest and says `Lagged` ([`Congestion::Drop`]).
+/// * **Author slots.** One `Items` takes every slot of a sender's channel of a mode (SHAPES-RING
+///   §4.5), with no order between slots: `Reliable` and `Window` are in order within a slot,
+///   `Latest` keeps the newest per (slot, path) so two apps writing one path both deliver, and
+///   `Lagged` is per slot. `Emitted::slot` tells them apart.
 /// * **The end of a session** is told once what was queued before it has been read:
-///   `LiveEnded`. A removed sender is told the first frame after this device holds the removing
-///   record.
+///   `LiveEnded` when no session of any slot of that sender is held any more, and
+///   [`GetNotice::AuthorEnded`] for a slot that ends while the sender's others go on. A removed
+///   sender is told the first frame after this device holds the removing record.
 /// * **Dropping it** cancels the sink: nothing more is queued for it, and a stalled stream is
 ///   freed.
 /// * **What a delivery is worth** (docs/specs/channel.md, Checkpoints). With

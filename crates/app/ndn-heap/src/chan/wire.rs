@@ -101,6 +101,21 @@ pub(crate) const W_MS: u64 = 0x06AB;
 /// Name, repeatable (at most [`SERVES_MAX`] and [`SERVES_OCTETS_MAX`] in all): a prefix, relative to
 /// the space, the sender serves queries under. Even, so a reader that predates it skips it.
 pub(crate) const ANN_SERVES: u64 = 0x06AC;
+/// NonNegativeInteger, at most 65,535: the author slot an ask is for (channel.md §3.8). Absent: any,
+/// answered with the lowest live slot of the sender. Even, so a sender that predates slots skips it
+/// and answers slot 0.
+pub(crate) const ASK_SLOT: u64 = 0x06B0;
+/// NonNegativeInteger, at most 65,535: the author slot of this session. Absent: 0 (a sender that
+/// predates slots, and the device's own node). Even, so a receiver that predates it reads slot 0.
+pub(crate) const S_SLOT: u64 = 0x06B2;
+/// The slots the sender has live now for this space and mode, `u16` big-endian each (at most
+/// [`SLOTS_MAX`], this session's among them): how a receiver learns the siblings of the slot it
+/// asked. Absent: this session's slot alone. Even.
+pub(crate) const S_SLOTS: u64 = 0x06B4;
+/// In a `CHAN_ANNOUNCE`: one octet of mode, then that mode's live slots, `u16` big-endian each (at
+/// most [`SLOTS_MAX`]); once per mode. A mode with no such field has slot 0 alone. A hint, like
+/// the rest of the announce. Even.
+pub(crate) const ANN_SLOTS: u64 = 0x06B6;
 
 /// The most octets of an ask's ApplicationParameters.
 pub(crate) const ASK_MAX: usize = 8 * 1024;
@@ -121,6 +136,8 @@ pub(crate) const TEXT_MAX: usize = 256;
 pub(crate) const SERVES_MAX: usize = 16;
 /// The most octets of name values an announce lists as served, in all.
 pub(crate) const SERVES_OCTETS_MAX: usize = 512;
+/// The most author slots live at once for one sender, space and mode (slot 0 and the apps').
+pub(crate) const SLOTS_MAX: usize = 8;
 /// The most carrier kinds an ask lists.
 const CARRIERS_MAX: usize = 16;
 /// The most octets of one certificate an ask or a session carries (the held-copy limit).
@@ -213,6 +230,9 @@ pub enum RefusalCode {
     TooMany,
     /// The sender has nothing to answer with yet.
     NotReady,
+    /// The ask names an author slot the sender has not live now: ask again after its announce, or
+    /// without a slot.
+    NoSuchSlot,
 }
 
 impl RefusalCode {
@@ -224,6 +244,7 @@ impl RefusalCode {
             RefusalCode::StaleEpoch => 4,
             RefusalCode::TooMany => 5,
             RefusalCode::NotReady => 6,
+            RefusalCode::NoSuchSlot => 7,
         }
     }
 
@@ -235,8 +256,9 @@ impl RefusalCode {
             4 => Ok(RefusalCode::StaleEpoch),
             5 => Ok(RefusalCode::TooMany),
             6 => Ok(RefusalCode::NotReady),
+            7 => Ok(RefusalCode::NoSuchSlot),
             _ => Err(WireError::Malformed(
-                "a refusal code is 1 to 6 (NotAudience, Busy, NoStream, StaleEpoch, TooMany, NotReady)",
+                "a refusal code is 1 to 7 (NotAudience, Busy, NoStream, StaleEpoch, TooMany, NotReady, NoSuchSlot)",
             )),
         }
     }
@@ -333,6 +355,8 @@ pub(crate) struct ChanAsk {
     /// new to the sender's `HELLO`, names and replay, whatever the sender remembers of its
     /// device. A receiver that holds its session asks without it (a renewal).
     pub new: bool,
+    /// The author slot asked for (`ASK_SLOT`); `None`: any, answered with the lowest live slot.
+    pub slot: Option<u16>,
     /// The certificates of the asker's signer chain, leaf first, each a whole Data.
     pub chain: Vec<Bytes>,
 }
@@ -367,6 +391,9 @@ impl ChanAsk {
             if self.new {
                 w.write_tlv(ASK_NEW, &[]);
             }
+            if let Some(slot) = self.slot {
+                write_nni(w, ASK_SLOT, u64::from(slot));
+            }
             for cert in &self.chain {
                 w.write_tlv(tlv::ASKER_CERT, cert);
             }
@@ -395,7 +422,7 @@ impl ChanAsk {
         let value = only(content, CHAN_ASK, "an ask is one CHAN_ASK TLV")?;
         let (mut space, mut prefix, mut mode, mut recipient) = (None, None, None, None);
         let (mut carriers, mut lifetime, mut epoch, mut since) = (None, None, None, None);
-        let mut new = None;
+        let (mut new, mut slot) = (None, None);
         let (mut chain, mut octets) = (Vec::new(), 0);
         fields!(value, |v| {
             ASK_SPACE => once(&mut space, read_name(v)?, "an ask's space")?,
@@ -425,6 +452,7 @@ impl ChanAsk {
                 }
                 once(&mut new, true, "an ask's no-session flag")?;
             },
+            ASK_SLOT => once(&mut slot, read_slot(&v, "an ask's slot is at most 65,535")?, "an ask's slot")?,
             tlv::ASKER_CERT => take_cert(&mut chain, &mut octets, v, "the certificates an ask carries")?,
         });
         Ok(ChanAsk {
@@ -437,6 +465,7 @@ impl ChanAsk {
             epoch,
             since,
             new: new.is_some(),
+            slot,
             chain,
         })
     }
@@ -508,6 +537,12 @@ pub(crate) struct SessionRecord {
     pub frame_max: u64,
     /// The next sequence the sender will use.
     pub seq: u64,
+    /// The author slot of this channel: 0 for the device's own node and every sender that predates
+    /// slots, 1 and up for an app's.
+    pub slot: u16,
+    /// The slots the sender has live for this space and mode, this one among them (at most
+    /// [`SLOTS_MAX`]): the siblings a receiver asks for in turn.
+    pub slots: Vec<u16>,
     /// The certificates of the sender's chain, leaf first, each a whole Data.
     pub certs: Vec<Bytes>,
 }
@@ -530,6 +565,11 @@ impl SessionRecord {
                 count: self.table.len(),
                 max: TABLE_BINDS_MAX,
             });
+        }
+        if self.slots.len() > SLOTS_MAX || !self.slots.contains(&self.slot) {
+            return Err(WireError::Malformed(
+                "a session lists at most 8 live slots and this session's own among them",
+            ));
         }
         let mut w = TlvWriter::new();
         w.write_nested(CHAN_SESSION, |w| {
@@ -570,6 +610,12 @@ impl SessionRecord {
             }
             write_nni(w, S_FRAME_MAX, self.frame_max);
             write_nni(w, S_SEQ, self.seq);
+            if self.slot != 0 {
+                write_nni(w, S_SLOT, u64::from(self.slot));
+            }
+            if self.slots != [self.slot] {
+                w.write_tlv(S_SLOTS, &slot_octets(&self.slots));
+            }
             for cert in &self.certs {
                 w.write_tlv(S_CERT, cert);
             }
@@ -600,6 +646,7 @@ impl SessionRecord {
         let (mut carriers, mut table, mut ckpt_ms, mut window) = (Vec::new(), None, None, None);
         let (mut lifetime, mut audience, mut frame_max, mut seq) = (None, None, None, None);
         let (mut certs, mut octets) = (Vec::new(), 0);
+        let (mut slot, mut slots) = (None, None);
         fields!(value, |v| {
             S_ID => once(&mut id, u64::from_be_bytes(read_array::<8>(&v, "a channel id is 8 octets")?), "a session's id")?,
             S_SENDER => once(&mut sender, read_name(v)?, "a session's sender")?,
@@ -640,8 +687,20 @@ impl SessionRecord {
             S_AUDIENCE_EPOCH => once(&mut audience, read_epoch_id(v)?, "a session's audience epoch")?,
             S_FRAME_MAX => once(&mut frame_max, read_nni(&v)?, "a session's frame limit")?,
             S_SEQ => once(&mut seq, read_nni(&v)?, "a session's sequence")?,
+            S_SLOT => once(&mut slot, read_slot(&v, "a session's slot is at most 65,535")?, "a session's slot")?,
+            S_SLOTS => once(&mut slots, read_slots(&v, "a session's slots")?, "a session's slots")?,
             S_CERT => take_cert(&mut certs, &mut octets, v, "the certificates a session carries")?,
         });
+        let slot = slot.unwrap_or(0);
+        let slots = match slots {
+            Some(list) if list.contains(&slot) => list,
+            Some(_) => {
+                return Err(WireError::Malformed(
+                    "a session's live slots list its own slot among them",
+                ));
+            }
+            None => vec![slot],
+        };
         Ok(SessionRecord {
             id: need(id, "a session's id")?,
             sender: need(sender, "a session's sender")?,
@@ -659,11 +718,47 @@ impl SessionRecord {
             audience_epoch: audience,
             frame_max: need(frame_max, "a session's frame limit")?,
             seq: need(seq, "a session's sequence")?,
+            slot,
+            slots,
             certs,
         })
     }
 }
 
+/// The author slot a field holds: a NonNegativeInteger of at most 65,535.
+fn read_slot(v: &[u8], what: &'static str) -> Result<u16, WireError> {
+    u16::try_from(read_nni(v)?).map_err(|_| WireError::Malformed(what))
+}
+
+/// A list of author slots: `u16` big-endian each, at least one and at most [`SLOTS_MAX`], none twice.
+fn read_slots(v: &[u8], what: &'static str) -> Result<Vec<u16>, WireError> {
+    if v.is_empty() || !v.len().is_multiple_of(2) {
+        return Err(WireError::Malformed(
+            "a list of slots is two octets for each slot, and at least one",
+        ));
+    }
+    if v.len() / 2 > SLOTS_MAX {
+        return Err(WireError::TooMany {
+            what,
+            count: v.len() / 2,
+            max: SLOTS_MAX,
+        });
+    }
+    let mut slots: Vec<u16> = Vec::with_capacity(v.len() / 2);
+    for pair in v.chunks_exact(2) {
+        let slot = u16::from_be_bytes([pair[0], pair[1]]);
+        if slots.contains(&slot) {
+            return Err(WireError::Duplicate(what));
+        }
+        slots.push(slot);
+    }
+    Ok(slots)
+}
+
+/// The octets of a list of slots, `u16` big-endian each.
+fn slot_octets(slots: &[u16]) -> Vec<u8> {
+    slots.iter().flat_map(|s| s.to_be_bytes()).collect()
+}
 fn read_table(value: Bytes) -> Result<Vec<Bind>, WireError> {
     let mut binds = Vec::new();
     each(value, |t, v| {
@@ -799,6 +894,9 @@ pub(crate) struct Announce {
     /// The modes, each once. Empty when the device holds no channel and only serves queries
     /// (`serves` is then not empty).
     pub modes: Vec<ChannelMode>,
+    /// The live slots of each mode whose slots are not slot 0 alone (`ANN_SLOTS`); a mode with no
+    /// entry has slot 0 alone ([`Announce::slots_of`]).
+    pub slots: Vec<(ChannelMode, Vec<u16>)>,
     /// The prefixes (relative paths) the device serves queries under: a hint to the askers
     /// (`ANN_SERVES`). At most [`SERVES_MAX`] names and [`SERVES_OCTETS_MAX`] octets of name
     /// values in all.
@@ -806,6 +904,14 @@ pub(crate) struct Announce {
 }
 
 impl Announce {
+    /// The live slots the announce lists for `mode`: slot 0 alone when it lists none.
+    pub(crate) fn slots_of(&self, mode: ChannelMode) -> Vec<u16> {
+        self.slots
+            .iter()
+            .find(|(m, _)| *m == mode)
+            .map_or_else(|| vec![0], |(_, slots)| slots.clone())
+    }
+
     /// The `CHAN_ANNOUNCE` TLV: the sender, each mode, then each served prefix.
     ///
     /// The encoder checks nothing: an announce that names neither a mode nor a served prefix, or
@@ -818,6 +924,11 @@ impl Announce {
             write_name_as(w, S_SENDER, &self.sender);
             for mode in &self.modes {
                 write_nni(w, ASK_MODE, mode.code());
+            }
+            for (mode, slots) in &self.slots {
+                let mut value = vec![mode.code() as u8];
+                value.extend_from_slice(&slot_octets(slots));
+                w.write_tlv(ANN_SLOTS, &value);
             }
             for prefix in &self.serves {
                 write_name_as(w, ANN_SERVES, prefix);
@@ -834,7 +945,8 @@ impl Announce {
             CHAN_ANNOUNCE,
             "an announce is one CHAN_ANNOUNCE TLV",
         )?;
-        let (mut sender, mut modes) = (None, Vec::new());
+        let (mut sender, mut modes, mut slots) =
+            (None, Vec::new(), Vec::<(ChannelMode, Vec<u16>)>::new());
         let (mut serves, mut serves_octets) = (Vec::new(), 0usize);
         fields!(value, |v| {
             S_SENDER => once(&mut sender, read_name(v)?, "an announce's sender")?,
@@ -849,6 +961,16 @@ impl Announce {
                     return Err(WireError::Duplicate("an announce's mode"));
                 }
                 modes.push(mode)
+            },
+            ANN_SLOTS => {
+                let Some((mode, list)) = v.split_first() else {
+                    return Err(WireError::Malformed("an announce's slots name a mode first"));
+                };
+                let mode = ChannelMode::from_code(u64::from(*mode))?;
+                if slots.iter().any(|(m, _)| *m == mode) {
+                    return Err(WireError::Duplicate("an announce's slots of a mode"));
+                }
+                slots.push((mode, read_slots(list, "an announce's slots")?));
             },
             ANN_SERVES => {
                 serves_octets += v.len();
@@ -869,6 +991,12 @@ impl Announce {
                 serves.push(read_name(v)?)
             },
         });
+        // Slots are listed for a mode the announce lists, and for no other.
+        if slots.iter().any(|(m, _)| !modes.contains(m)) {
+            return Err(WireError::Malformed(
+                "an announce lists slots only for a mode it lists",
+            ));
+        }
         if modes.is_empty() && serves.is_empty() {
             return Err(WireError::Missing(
                 "an announce's modes or served prefixes (it must name a channel mode or a prefix the sender serves)",
@@ -877,6 +1005,7 @@ impl Announce {
         Ok(Announce {
             sender: need(sender, "an announce's sender")?,
             modes,
+            slots,
             serves,
         })
     }

@@ -2449,7 +2449,7 @@ async fn a_kept_sender_is_given_only_while_the_node_still_holds_it() {
     assert!(given(&tx, latest).is_none(), "nothing kept yet");
 
     let before = tx.epoch();
-    let held = tx.get_or_make(&space, latest, CHANNEL, || first.clone());
+    let held = tx.get_or_make(&space, latest, 0, CHANNEL, || first.clone());
     assert!(Arc::ptr_eq(&held, &first));
     // The lookup raced no replacement of another sender: but `before` was read before this one
     // was made, so the entry is stale at birth (conservative, never wrong).
@@ -2458,14 +2458,14 @@ async fn a_kept_sender_is_given_only_while_the_node_still_holds_it() {
     cache.keep(tx.epoch(), latest, &held);
     assert!(Arc::ptr_eq(&given(&tx, latest).unwrap(), &first));
     // Asking for the same channel again replaces nothing.
-    let again = tx.get_or_make(&space, latest, CHANNEL, || unreachable!("held"));
+    let again = tx.get_or_make(&space, latest, 0, CHANNEL, || unreachable!("held"));
     assert!(Arc::ptr_eq(&again, &first));
     assert!(Arc::ptr_eq(&given(&tx, latest).unwrap(), &first));
     // Another mode is another slot.
     assert!(given(&tx, ChannelMode::Reliable).is_none());
 
     // The node makes another sender (a new channel id): the kept one is no longer given.
-    let replaced = tx.get_or_make(&space, latest, CHANNEL + 1, || second.clone());
+    let replaced = tx.get_or_make(&space, latest, 0, CHANNEL + 1, || second.clone());
     assert!(Arc::ptr_eq(&replaced, &second));
     assert!(
         given(&tx, latest).is_none(),

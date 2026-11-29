@@ -41,7 +41,7 @@ fn fast() -> Config {
 }
 
 /// Poll `f` until it holds, or fail with `what`.
-async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+pub(super) async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
     for _ in 0..300 {
         if f() {
             return;
@@ -52,8 +52,8 @@ async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 /// Devices of a world, started on one engine.
-struct Rig {
-    nodes: Vec<Node>,
+pub(super) struct Rig {
+    pub(super) nodes: Vec<Node>,
     syncs: Vec<Arc<dyn Connection>>,
     cancel: CancellationToken,
 }
@@ -109,7 +109,7 @@ async fn rig_with(devs: Vec<Dev>, tweak: impl Fn(usize, &mut Config)) -> Rig {
     }
 }
 
-async fn rig(devices: &[&str]) -> Rig {
+pub(super) async fn rig(devices: &[&str]) -> Rig {
     rig_of(world(devices).await).await
 }
 
@@ -124,7 +124,7 @@ fn ready(node: &Node) -> bool {
 
 /// The space `/alice/32=data/notes` owned by the first device, `share` and `change` applied, open
 /// at every other device, each ready.
-async fn shared(rig: &Rig, share: Share, change: Option<MembersChange>) -> Heap {
+pub(super) async fn shared(rig: &Rig, share: Share, change: Option<MembersChange>) -> Heap {
     let heap = rig.nodes[0].create(&space(), share).await.unwrap();
     if let Some(change) = change {
         heap.change(change).await.unwrap();
@@ -148,7 +148,7 @@ async fn shared(rig: &Rig, share: Share, change: Option<MembersChange>) -> Heap 
 /// A public space written by `writers`, or, when `readers` are named, a **sealed** one read by
 /// them and the writers: a public space lists no reader (everybody reads it), and channels need a
 /// listed person.
-fn public_with(writers: &[&str], readers: &[&str]) -> (Share, Option<MembersChange>) {
+pub(super) fn public_with(writers: &[&str], readers: &[&str]) -> (Share, Option<MembersChange>) {
     let list = |names: &[&str]| names.iter().map(|w| n(w)).collect::<Vec<Name>>();
     let readers = if readers.is_empty() {
         Readers::Anyone
@@ -168,7 +168,7 @@ fn public_with(writers: &[&str], readers: &[&str]) -> (Share, Option<MembersChan
     )
 }
 
-fn ask_of(node: &Node, mode: ChannelMode) -> ChanAsk {
+pub(super) fn ask_of(node: &Node, mode: ChannelMode) -> ChanAsk {
     ChanAsk {
         space: space(),
         prefix: Name::root(),
@@ -179,12 +179,13 @@ fn ask_of(node: &Node, mode: ChannelMode) -> ChanAsk {
         epoch: None,
         since: None,
         new: false,
+        slot: None,
         chain: node.inner.signer_chain(),
     }
 }
 
 /// `node`'s signed ask to `to` and the Interest it decodes to.
-fn signed_ask(node: &Node, to: &Node, ask: &ChanAsk) -> (Bytes, Interest) {
+pub(super) fn signed_ask(node: &Node, to: &Node, ask: &ChanAsk) -> (Bytes, Interest) {
     let wire = node
         .sign_interest(&chan_prefix(to.name()), &ask.encode().unwrap())
         .unwrap();
@@ -206,17 +207,17 @@ fn signed_as(signer: &Node, locator: &Name, to: &Node, params: &[u8]) -> Bytes {
         })
 }
 
-async fn fetch(node: &Node, wire: Bytes) -> Result<Data, AppError> {
+pub(super) async fn fetch(node: &Node, wire: Bytes) -> Result<Data, AppError> {
     node.consumer()
         .fetch_wire(wire, Duration::from_secs(5))
         .await
 }
 
-fn nacked(r: Result<Data, AppError>, reason: NackReason) -> bool {
+pub(super) fn nacked(r: Result<Data, AppError>, reason: NackReason) -> bool {
     matches!(r, Err(AppError::Nacked { reason: Some(r) }) if r == reason)
 }
 
-fn record_of(sender: &Name, audience: Option<crate::wire::EpochId>) -> SessionRecord {
+pub(super) fn record_of(sender: &Name, audience: Option<crate::wire::EpochId>) -> SessionRecord {
     SessionRecord {
         id: 5,
         sender: sender.clone(),
@@ -234,13 +235,15 @@ fn record_of(sender: &Name, audience: Option<crate::wire::EpochId>) -> SessionRe
         audience_epoch: audience,
         frame_max: 1200,
         seq: 1,
+        slot: 0,
+        slots: vec![0],
         certs: Vec::new(),
     }
 }
 
 /// A session Data of `from`'s key answering `to`'s ask `name`, wrapped to `to`, as a sender that
 /// ignored its own judgement would make it.
-fn crafted(from: &Node, to: &Node, name: &Name, record: SessionRecord) -> Data {
+pub(super) fn crafted(from: &Node, to: &Node, name: &Name, record: SessionRecord) -> Data {
     let wire = session_data(
         &*from.inner.signer,
         name,
@@ -252,18 +255,30 @@ fn crafted(from: &Node, to: &Node, name: &Name, record: SessionRecord) -> Data {
     Data::decode(wire).unwrap()
 }
 
-/// Judge `data` as `node`'s answer to the ask it would send to `sender`.
+/// Judge `data` as `node`'s answer to the ask it would send to `sender`, naming no slot.
 async fn judge(
     node: &Node,
     sender: &Node,
     name: &Name,
     data: Data,
 ) -> Result<Arc<super::sessions::RecvSession>, ChanError> {
+    judge_slot(node, sender, name, data, None).await
+}
+
+/// [`judge`] of the ask that names author `slot` (`None`: no slot).
+pub(super) async fn judge_slot(
+    node: &Node,
+    sender: &Node,
+    name: &Name,
+    data: Data,
+    slot: Option<u16>,
+) -> Result<Arc<super::sessions::RecvSession>, ChanError> {
     node.inner
         .chan_take_answer(
             &space(),
             sender.name(),
             ChannelMode::Latest,
+            slot,
             name,
             data,
             node.inner.judge.generation(),
@@ -319,7 +334,7 @@ async fn a_writers_ask_is_answered_with_a_session_for_a_writer_and_a_reader() {
             .inner
             .chan
             .channels
-            .receiver_count(&space(), ChannelMode::Latest),
+            .receiver_count(&space(), ChannelMode::Latest, 0),
         2
     );
     // Two asks, two signatures verified, two sessions signed; nothing else.
@@ -428,7 +443,7 @@ async fn an_ask_signed_by_another_key_than_the_one_it_names_is_nacked_and_makes_
             .inner
             .chan
             .channels
-            .receiver_count(&space(), ChannelMode::Latest),
+            .receiver_count(&space(), ChannelMode::Latest, 0),
         0
     );
     assert!(carol.inner.chan.sessions.all().is_empty(), "no session");
@@ -649,7 +664,7 @@ async fn a_removed_receiver_is_not_answered_and_the_channel_rekeys() {
     let first = carol.ask_channel(&space(), alice.name()).await.unwrap();
     assert_eq!(first.key_epoch, 0);
     let table = &alice.inner.chan.channels;
-    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest), 2);
+    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest, 0), 2);
 
     heap.change(MembersChange {
         remove: vec![n("/bob")],
@@ -661,15 +676,16 @@ async fn a_removed_receiver_is_not_answered_and_the_channel_rekeys() {
     // (a second cause, a second re-key), so the key epoch is at least 1, not exactly 1.
     eventually("the channel is re-keyed and bob dropped", || {
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .is_some_and(|k| k.key_epoch >= 1)
-            && table.receiver_count(&space(), ChannelMode::Latest) == 1
+            && table.receiver_count(&space(), ChannelMode::Latest, 0) == 1
     })
     .await;
     assert_eq!(
         table.receivers(&space()),
         vec![(
             ChannelMode::Latest,
+            0,
             carol.name().clone(),
             carol.writer().clone()
         )],
@@ -687,7 +703,7 @@ async fn a_removed_receiver_is_not_answered_and_the_channel_rekeys() {
     })
     .await;
     let again = carol.ask_channel(&space(), alice.name()).await.unwrap();
-    let key = table.current(&space(), ChannelMode::Latest).unwrap();
+    let key = table.current(&space(), ChannelMode::Latest, 0).unwrap();
     assert_eq!(
         (again.channel, again.key_epoch),
         (first.channel, key.key_epoch)
@@ -696,7 +712,7 @@ async fn a_removed_receiver_is_not_answered_and_the_channel_rekeys() {
     // removal was judged), and none without a cause: the key epoch stays where it is.
     assert!((1..=2).contains(&key.key_epoch), "{}", key.key_epoch);
     tokio::time::sleep(super::hub::TICK * 4).await;
-    let later = table.current(&space(), ChannelMode::Latest).unwrap();
+    let later = table.current(&space(), ChannelMode::Latest, 0).unwrap();
     assert_eq!(later.key_epoch, key.key_epoch, "nothing moved it again");
     // The removed receiver holds a session that opens nothing sealed after the re-key; carol's
     // opens the frames of the current key.
@@ -716,7 +732,7 @@ async fn a_removed_receiver_is_not_answered_and_the_channel_rekeys() {
     );
 }
 
-fn in_force_of(node: &Node) -> Option<crate::wire::EpochId> {
+pub(super) fn in_force_of(node: &Node) -> Option<crate::wire::EpochId> {
     node.inner
         .space_of(&space())
         .and_then(|held| held.log.lock().fold.in_force())
@@ -730,7 +746,7 @@ async fn a_removed_receiver_of_a_public_space_rekeys_the_channel_once_for_the_re
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     bob.ask_channel(&space(), alice.name()).await.unwrap();
     let table = &alice.inner.chan.channels;
-    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest), 1);
+    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest, 0), 1);
 
     heap.change(MembersChange {
         remove: vec![n("/bob")],
@@ -740,11 +756,11 @@ async fn a_removed_receiver_of_a_public_space_rekeys_the_channel_once_for_the_re
     .unwrap();
     // A public space writes no epoch: the removal is the only cause, so exactly one re-key.
     eventually("the channel is re-keyed and bob dropped", || {
-        table.receiver_count(&space(), ChannelMode::Latest) == 0
+        table.receiver_count(&space(), ChannelMode::Latest, 0) == 0
     })
     .await;
     tokio::time::sleep(super::hub::TICK * 4).await;
-    let key = table.current(&space(), ChannelMode::Latest).unwrap();
+    let key = table.current(&space(), ChannelMode::Latest, 0).unwrap();
     assert_eq!(
         key.key_epoch, 1,
         "one removal, one re-key, and nothing else"
@@ -928,7 +944,7 @@ async fn a_revoked_receivers_key_rekeys_the_channel_and_drops_it_with_no_change_
     let first = carol.ask_channel(&space(), alice.name()).await.unwrap();
     assert_eq!(first.key_epoch, 0);
     let table = &alice.inner.chan.channels;
-    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest), 2);
+    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest, 0), 2);
     let members = || {
         let held = alice.inner.space_of(&space()).unwrap();
         let log = held.log.lock();
@@ -946,15 +962,16 @@ async fn a_revoked_receivers_key_rekeys_the_channel_and_drops_it_with_no_change_
     assert_eq!(members(), record, "and the members did not");
     eventually("carol is dropped and the channel re-keyed", || {
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .is_some_and(|k| k.key_epoch >= 1)
-            && table.receiver_count(&space(), ChannelMode::Latest) == 1
+            && table.receiver_count(&space(), ChannelMode::Latest, 0) == 1
     })
     .await;
     assert_eq!(
         table.receivers(&space()),
         vec![(
             ChannelMode::Latest,
+            0,
             bob.name().clone(),
             bob.writer().clone()
         )],
@@ -1127,6 +1144,7 @@ async fn the_announce_of_a_stranger_costs_a_lookup_and_no_ask() {
         sender: dave.name().clone(),
         modes: vec![ChannelMode::Latest],
         serves: Vec::new(),
+        slots: Vec::new(),
     }
     .encode();
     let wire = InterestBuilder::new(chan_prefix(&group))
@@ -1258,6 +1276,7 @@ async fn a_sender_over_its_receiver_cap_gives_a_signed_refusal_that_says_to_retr
             wanted: 0,
             new: false,
             stream: true,
+            slot: None,
         };
         alice
             .inner
@@ -1640,6 +1659,7 @@ fn announce_wire(sender: &str, modes: &[ChannelMode]) -> Bytes {
         sender: n(sender),
         modes: modes.to_vec(),
         serves: Vec::new(),
+        slots: Vec::new(),
     }
     .encode();
     InterestBuilder::new(chan_prefix(&sync_group_of(&space()).unwrap()))

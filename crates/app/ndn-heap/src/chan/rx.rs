@@ -552,6 +552,9 @@ pub(crate) struct ChannelRx {
     channel: u64,
     space: Name,
     mode: ChannelMode,
+    /// The author slot of the channel (0 for the sender's own node): what `Emitted::slot`,
+    /// `GetNotice::Retracted` and the alerts name.
+    slot: u16,
     /// The writer's person and device, shared by every item the channel delivers.
     author: Arc<Author>,
     aead: Aead,
@@ -599,6 +602,7 @@ impl ChannelRx {
             channel: session.id(),
             space: session.space().clone(),
             mode: session.mode(),
+            slot: session.slot(),
             author: Author::shared(node.person_of(&writer), writer),
             aead: terms.aead,
             datagram_limit: frame_max.clamp(MIN_FRAME_LEN, STREAM_FRAME_MAX),
@@ -834,7 +838,9 @@ impl ChannelRx {
             && let Err(why) = self.session.recheck(node)
         {
             stats.not_member.bump();
-            node.chan.rx.end_channel(self.channel, &why);
+            node.chan
+                .rx
+                .end_channel(&node.chan.sessions, self.channel, &why);
             return Delivery::Ended(why);
         }
         let Some((key, epoch)) = self.session.frame_key_epoch(header.key_epoch, now) else {
@@ -903,7 +909,9 @@ impl ChannelRx {
         if let Some(why) = end {
             self.session.end(why.clone());
             node.chan.sessions.remove(self.channel);
-            node.chan.rx.end_channel(self.channel, &why);
+            node.chan
+                .rx
+                .end_channel(&node.chan.sessions, self.channel, &why);
             return Delivery::Ended(why);
         }
         if let Some(since) = reask {
@@ -967,13 +975,17 @@ impl ChannelRx {
                 space,
                 sender,
                 mode,
+                slot,
             } => {
                 stats.epoch_asks.bump();
                 let channel = self.channel;
                 let node = node.arc();
                 let task = Arc::clone(&node);
                 node.tasks.spawn(async move {
-                    match task.chan_ask(&space, &sender, mode).await {
+                    match task
+                        .chan_ask_slot(&space, &sender, mode, Some(slot))
+                        .await
+                    {
                         Err(error) => {
                             tracing::debug!(%space, %sender, ?mode, "asking again ({why}) failed: {error}");
                         }
@@ -1029,12 +1041,17 @@ impl ChannelRx {
             return;
         }
         node.chan.stats.rx.reasks.bump();
-        let (space, sender, mode) = (self.space.clone(), self.author.writer.clone(), self.mode);
+        let (space, sender, mode, slot) = (
+            self.space.clone(),
+            self.author.writer.clone(),
+            self.mode,
+            self.slot,
+        );
         let flag = Arc::clone(&self.reasking);
         let task = node.arc();
         node.tasks.spawn(async move {
             if let Err(why) = task
-                .chan_ask_since(&space, &sender, mode, Some(since))
+                .chan_ask_since(&space, &sender, mode, Some(slot), Some(since))
                 .await
             {
                 tracing::debug!(%space, %sender, "asking again for a gap failed: {why}");
@@ -1655,6 +1672,7 @@ impl ChannelRx {
                 post.alerts.push(Alert::ChannelForgery {
                     writer: self.author.writer.clone(),
                     channel: self.channel,
+                    slot: self.slot,
                     key_epoch: epoch,
                     seq: header.seq0,
                     via: FaceId(ingress),
@@ -1826,6 +1844,7 @@ impl ChannelRx {
         post.alerts.push(Alert::ChannelCheckpoint {
             writer: self.author.writer.clone(),
             channel: self.channel,
+            slot: self.slot,
             key_epoch: epoch,
             via: FaceId(ingress),
         });
@@ -1883,7 +1902,7 @@ impl ChannelRx {
                     st.highest.max(seq0)
                 };
                 for sink in lanes.prompt.iter() {
-                    sink.retract(&self.author.writer, seq0, to);
+                    sink.retract(&self.author.writer, self.slot, seq0, to);
                 }
                 if st.pending_end == Some(seq0) {
                     st.pending_end = None;
@@ -1894,6 +1913,7 @@ impl ChannelRx {
                 post.alerts.push(Alert::ChannelForgery {
                     writer: self.author.writer.clone(),
                     channel: self.channel,
+                    slot: self.slot,
                     key_epoch: accepted.epoch,
                     seq: seq0,
                     via: FaceId(accepted.ingress),
@@ -2339,7 +2359,7 @@ impl ChannelRx {
                 bytes: message.payload,
                 author: Arc::clone(&self.author),
                 kind: Kind::Emitted(Emitted {
-                    slot: 0,
+                    slot: self.slot,
                     seq,
                     stands,
                     verified: pipe.verified,
@@ -2559,9 +2579,12 @@ impl Receivers {
     }
 
     /// The channel of `id` ended with `why`: every sink of its space and mode is told, after what
-    /// it has queued. A channel replaced by a newer one of the same sender and mode is not told:
-    /// the sink goes on with the new one.
-    pub(crate) fn end_channel(&self, id: u64, why: &EndReason) {
+    /// it has queued. A channel replaced by a newer one of the same sender, mode and slot is not
+    /// told: the sink goes on with the new one. A slot that ends while `sessions` still holds
+    /// another usable session of the same sender and mode (another slot) is told
+    /// [`GetNotice::AuthorEnded`](super::verbs::GetNotice::AuthorEnded) and the others go on; the
+    /// last one is told [`LiveEnd::Ended`], as the only channel of a sender always is.
+    pub(crate) fn end_channel(&self, sessions: &RecvSessions, id: u64, why: &EndReason) {
         *self.fast.write() = None;
         let Some(ch) = self.channels.lock().remove(&id) else {
             return;
@@ -2577,14 +2600,19 @@ impl Receivers {
             .filter(|s| s.takes(&ch.space, ch.mode))
             .cloned()
             .collect();
+        let others_go_on = sessions.sibling_live(&ch.session, Instant::now());
         for sink in sinks {
-            sink.end(
-                id,
-                LiveEnd::Ended {
-                    writer: ch.author.writer.clone(),
-                    reason: why.clone(),
-                },
-            );
+            if others_go_on {
+                sink.author_end(id, &ch.author.writer, ch.slot, why.clone());
+            } else {
+                sink.end(
+                    id,
+                    LiveEnd::Ended {
+                        writer: ch.author.writer.clone(),
+                        reason: why.clone(),
+                    },
+                );
+            }
         }
     }
 
@@ -2599,18 +2627,18 @@ impl Receivers {
             match ch.session.ended() {
                 Some(why) => {
                     node.chan.stats.rx.ended.bump();
-                    self.end_channel(ch.channel, &why);
+                    self.end_channel(&node.chan.sessions, ch.channel, &why);
                 }
                 None => {
                     let held = node.chan.sessions.get(ch.channel);
                     if held.is_none_or(|s| !Arc::ptr_eq(&s, &ch.session)) {
-                        self.end_channel(ch.channel, &EndReason::Replaced);
+                        self.end_channel(&node.chan.sessions, ch.channel, &EndReason::Replaced);
                     } else if let Some(why) = ch.sweep_checks(self, &node.chan.stats.rx, now) {
                         // Frames waited 3 s for a checkpoint that verifies: no frame came to say so.
                         ch.session.end(why.clone());
                         node.chan.sessions.remove(ch.channel);
                         node.chan.stats.rx.ended.bump();
-                        self.end_channel(ch.channel, &why);
+                        self.end_channel(&node.chan.sessions, ch.channel, &why);
                     }
                 }
             }

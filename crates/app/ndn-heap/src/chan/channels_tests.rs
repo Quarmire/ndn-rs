@@ -29,6 +29,7 @@ fn ask<'a>(device: &'a Name, person: &'a Name, key: &'a Name, wanted: u64) -> As
         wanted,
         new: false,
         stream: true,
+        slot: None,
     }
 }
 
@@ -100,7 +101,7 @@ fn a_dropped_receiver_rekeys_the_channel_at_once_and_a_moved_audience_epoch_does
     let (carol, carol_key) = (n("/carol/tablet"), n("/carol/tablet/KEY/1"));
     let id = admit(&table, &bob, &bob_key, 3600, t0).unwrap().id;
     admit(&table, &carol, &carol_key, 3600, t0).unwrap();
-    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest), 2);
+    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest, 0), 2);
 
     // Everyone stands: nothing moves, and the judgement is what the table holds now.
     let done = table.rejudged(&space(), (2, 2), None, t0, |_, _| true);
@@ -112,9 +113,9 @@ fn a_dropped_receiver_rekeys_the_channel_at_once_and_a_moved_audience_epoch_does
 
     // Bob no longer stands: dropped, and a new key at once.
     let done = table.rejudged(&space(), (3, 3), None, t0, |device, _| *device != bob);
-    assert_eq!(done.dropped, vec![(ChannelMode::Latest, bob.clone())]);
-    assert_eq!(done.rekeyed, vec![ChannelMode::Latest]);
-    let now = table.current(&space(), ChannelMode::Latest).unwrap();
+    assert_eq!(done.dropped, vec![(ChannelMode::Latest, 0, bob.clone())]);
+    assert_eq!(done.rekeyed, vec![(ChannelMode::Latest, 0)]);
+    let now = table.current(&space(), ChannelMode::Latest, 0).unwrap();
     assert_eq!((now.id, now.key_epoch), (id, 1));
     assert_eq!(table.receivers(&space()).len(), 1);
 
@@ -125,10 +126,10 @@ fn a_dropped_receiver_rekeys_the_channel_at_once_and_a_moved_audience_epoch_does
     };
     let done = table.rejudged(&space(), (4, 4), Some(&epoch), t0, |_, _| true);
     assert_eq!(done.dropped, vec![]);
-    assert_eq!(done.rekeyed, vec![ChannelMode::Latest]);
+    assert_eq!(done.rekeyed, vec![(ChannelMode::Latest, 0)]);
     assert_eq!(
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .unwrap()
             .key_epoch,
         2
@@ -161,9 +162,9 @@ fn a_sealed_space_with_no_epoch_in_force_moves_no_audience_and_drops_only_who_no
     // Bob left the record and the owner's next epoch is not here yet: bob is dropped and the
     // key moves once; carol stands, so she stays, and the channel keeps the epoch it had.
     let done = table.rejudged(&space(), (2, 2), None, t0, |device, _| *device != bob);
-    assert_eq!(done.dropped, vec![(ChannelMode::Latest, bob.clone())]);
-    assert_eq!(done.rekeyed, vec![ChannelMode::Latest]);
-    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest), 1);
+    assert_eq!(done.dropped, vec![(ChannelMode::Latest, 0, bob.clone())]);
+    assert_eq!(done.rekeyed, vec![(ChannelMode::Latest, 0)]);
+    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest, 0), 1);
 
     // Judged again with the gap still open and nobody gone: nothing moves.
     let done = table.rejudged(&space(), (3, 3), None, t0, |_, _| true);
@@ -176,7 +177,7 @@ fn a_sealed_space_with_no_epoch_in_force_moves_no_audience_and_drops_only_who_no
     };
     let done = table.rejudged(&space(), (4, 4), Some(&new), t0, |_, _| true);
     assert_eq!((done.dropped.len(), done.rekeyed.len()), (0, 1));
-    let key = table.current(&space(), ChannelMode::Latest).unwrap();
+    let key = table.current(&space(), ChannelMode::Latest, 0).unwrap();
     assert_eq!(key.key_epoch, 2);
 }
 
@@ -192,11 +193,11 @@ fn a_receiver_that_does_not_renew_is_dropped_after_its_lifetime_and_grace_and_th
         "inside lifetime and grace"
     );
     let (lapsed, ended) = table.expire(t0 + Duration::from_secs(66));
-    assert_eq!(lapsed, vec![(space(), ChannelMode::Latest, bob)]);
+    assert_eq!(lapsed, vec![(space(), ChannelMode::Latest, 0, bob)]);
     assert!(ended.is_empty());
     let epoch = || {
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .unwrap()
             .key_epoch
     };
@@ -205,7 +206,7 @@ fn a_receiver_that_does_not_renew_is_dropped_after_its_lifetime_and_grace_and_th
     assert_eq!(epoch(), 1);
     // A channel nobody holds ends after a default lifetime.
     let (_, ended) = table.expire(t0 + Duration::from_secs(66 + 3600));
-    assert_eq!(ended, vec![(space(), ChannelMode::Latest)]);
+    assert_eq!(ended, vec![(space(), ChannelMode::Latest, 0)]);
     assert_eq!(table.count(), 0);
 }
 
@@ -239,7 +240,7 @@ fn a_receiver_asking_with_a_lifetime_of_one_second_cannot_rekey_twice_in_30_s() 
     );
     assert_eq!(
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .unwrap()
             .key_epoch,
         0,
@@ -255,7 +256,7 @@ fn renewals_and_lapses_rekey_at_most_once_per_rekey_min_and_a_removal_at_once() 
     let t0 = Instant::now();
     let epoch = || {
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .unwrap()
             .key_epoch
     };
@@ -292,7 +293,7 @@ fn renewals_and_lapses_rekey_at_most_once_per_rekey_min_and_a_removal_at_once() 
     let table = Channels::default();
     let epoch = || {
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .unwrap()
             .key_epoch
     };
@@ -325,7 +326,7 @@ fn renewals_and_lapses_rekey_at_most_once_per_rekey_min_and_a_removal_at_once() 
         at(REKEY_MIN.as_secs() + 12),
         |_, _| false,
     );
-    assert_eq!(done.rekeyed, vec![ChannelMode::Latest]);
+    assert_eq!(done.rekeyed, vec![(ChannelMode::Latest, 0)]);
     assert_eq!(epoch(), 2);
 }
 
@@ -425,7 +426,7 @@ fn one_person_cannot_fill_a_channels_receiver_places() {
         RECEIVERS_PER_PERSON + 1
     );
     assert_eq!(
-        table.receiver_count(&space(), ChannelMode::Latest),
+        table.receiver_count(&space(), ChannelMode::Latest, 0),
         RECEIVERS_PER_PERSON,
         "a refused ask took a place"
     );
@@ -508,23 +509,23 @@ fn a_channel_is_rekeyed_before_its_sequence_passes_two_to_the_63() {
     let table = Channels::default();
     let (bob, bob_key) = (n("/bob/phone"), n("/bob/phone/KEY/1"));
     admit(&table, &bob, &bob_key, 0, Instant::now()).unwrap();
-    assert!(!table.note_seq(&space(), ChannelMode::Latest, 1 << 40));
+    assert!(!table.note_seq(&space(), ChannelMode::Latest, 0, 1 << 40));
     assert_eq!(
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .unwrap()
             .key_epoch,
         0
     );
-    assert!(table.note_seq(&space(), ChannelMode::Latest, 1 << 63));
+    assert!(table.note_seq(&space(), ChannelMode::Latest, 0, 1 << 63));
     assert_eq!(
         table
-            .current(&space(), ChannelMode::Latest)
+            .current(&space(), ChannelMode::Latest, 0)
             .unwrap()
             .key_epoch,
         1
     );
-    assert!(!table.note_seq(&n("/alice/32=data/none"), ChannelMode::Latest, 1 << 63));
+    assert!(!table.note_seq(&n("/alice/32=data/none"), ChannelMode::Latest, 0, 1 << 63));
 }
 
 #[test]
@@ -546,7 +547,7 @@ fn a_session_names_the_next_sequence_and_the_audience_epoch_the_receiver_was_jud
             now,
         )
         .unwrap();
-    table.note_seq(&space(), ChannelMode::Latest, 77);
+    table.note_seq(&space(), ChannelMode::Latest, 0, 77);
     let (carol, carol_key) = (n("/carol/tablet"), n("/carol/tablet/KEY/1"));
     let given = admit(&table, &carol, &carol_key, 0, now).unwrap();
     assert_eq!(given.seq, 77);
@@ -574,6 +575,7 @@ fn a_receiver_that_says_it_holds_no_session_claims_to_be_new_and_is_not_fresh() 
         wanted: 3600,
         new: true,
         stream: true,
+        slot: None,
     };
     let again = table
         .admit(
@@ -599,6 +601,7 @@ fn a_receiver_that_says_it_holds_no_session_claims_to_be_new_and_is_not_fresh() 
         wanted: 3600,
         new: true,
         stream: true,
+        slot: None,
     };
     let joined = table
         .admit(
@@ -611,5 +614,5 @@ fn a_receiver_that_says_it_holds_no_session_claims_to_be_new_and_is_not_fresh() 
         )
         .unwrap();
     assert!(joined.fresh && !joined.claim);
-    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest), 2);
+    assert_eq!(table.receiver_count(&space(), ChannelMode::Latest, 0), 2);
 }

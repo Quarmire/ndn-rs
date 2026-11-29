@@ -43,6 +43,7 @@ fn ask() -> ChanAsk {
         epoch: Some(epoch()),
         since: Some(9),
         new: false,
+        slot: None,
         chain: vec![Bytes::from_static(&[0xC0, 0xDE, 0x01])],
     }
 }
@@ -81,6 +82,8 @@ fn session() -> SessionRecord {
         audience_epoch: Some(epoch()),
         frame_max: 1200,
         seq: 7,
+        slot: 0,
+        slots: vec![0],
         certs: vec![Bytes::from_static(&[0xC0, 0xDE, 0x02])],
     }
 }
@@ -97,6 +100,7 @@ fn announce() -> Announce {
     Announce {
         sender: n("/bob/phone"),
         modes: vec![ChannelMode::Latest, ChannelMode::Window],
+        slots: Vec::new(),
         serves: Vec::new(),
     }
 }
@@ -278,7 +282,7 @@ fn a_refusal_text_is_cut_to_256_octets_and_a_longer_one_is_refused() {
 #[test]
 fn a_record_missing_a_field_or_naming_an_unknown_code_is_refused() {
     let mut w = TlvWriter::new();
-    w.write_nested(CHAN_REFUSAL, |w| write_nni(w, R_CODE, 7));
+    w.write_nested(CHAN_REFUSAL, |w| write_nni(w, R_CODE, 8));
     assert!(matches!(
         RefusalRecord::decode(w.finish()),
         Err(WireError::Malformed(_))
@@ -423,6 +427,7 @@ fn announce_with_serves(modes: &[ChannelMode], serves: &[Vec<u8>]) -> Bytes {
     let base = Announce {
         sender: n("/bob/phone"),
         modes: modes.to_vec(),
+        slots: Vec::new(),
         serves: Vec::new(),
     }
     .encode();
@@ -533,4 +538,191 @@ fn an_announce_names_at_most_16_prefixes_and_512_octets_and_something_to_do() {
         Announce::decode(with_extra(&wire, &[(0x06BF, b"x")])),
         Err(WireError::UnknownCritical(0x06BF))
     );
+}
+
+// -- Author slots (channel.md §3.8) -------------------------------------------------------------
+
+/// `GOLDEN_ASK` for slot 2: `ASK_SLOT` 0x06B0 = 2, five octets longer, before the certificates.
+const GOLDEN_ASK_SLOT: &str = "fd066185fd0663140805616c69636520046461746108056e6f746573fd0665090807637572736f7273fd06670101fd0669201111111111111111111111111111111111111111111111111111111111111111fd066b020102fd066d020e10fd066f16070f0805616c69636508066c6170746f70fd060b0103fd06710109fd06b00102fd063d03c0de01";
+/// `GOLDEN_ANNOUNCE` with `ANN_SLOTS` 0x06B6 for `Latest`: slots 0, 1 and 2.
+const GOLDEN_ANNOUNCE_SLOTS: &str =
+    "fd06a125fd06770c0803626f62080570686f6e65fd06670101fd06670103fd06b607010000000100 02";
+
+#[test]
+fn the_slot_fields_have_these_octets_and_are_all_even_so_an_older_reader_skips_them() {
+    for typ in [ASK_SLOT, S_SLOT, S_SLOTS, ANN_SLOTS] {
+        assert_eq!(typ % 2, 0, "{typ:#x} is skippable");
+    }
+    assert_eq!(
+        (ASK_SLOT, S_SLOT, S_SLOTS, ANN_SLOTS),
+        (0x06B0, 0x06B2, 0x06B4, 0x06B6)
+    );
+    // The ask for slot 2.
+    let asked = ChanAsk {
+        slot: Some(2),
+        ..ask()
+    };
+    assert_eq!(
+        hex(&asked.encode().unwrap()),
+        GOLDEN_ASK_SLOT,
+        "CHAN_ASK, slot 2"
+    );
+    assert_eq!(ChanAsk::decode(unhex(GOLDEN_ASK_SLOT)).unwrap(), asked);
+    // An ask for slot 0 names it (it is not the ask of none): one octet of value 0.
+    let zero = ChanAsk {
+        slot: Some(0),
+        ..ask()
+    };
+    assert!(hex(&zero.encode().unwrap()).contains("fd06b00100"));
+    assert_eq!(
+        ChanAsk::decode(zero.encode().unwrap()).unwrap().slot,
+        Some(0)
+    );
+    // The announce.
+    let listed = Announce {
+        slots: vec![(ChannelMode::Latest, vec![0, 1, 2])],
+        ..announce()
+    };
+    let golden = GOLDEN_ANNOUNCE_SLOTS.replace(' ', "");
+    assert_eq!(hex(&listed.encode()), golden, "CHAN_ANNOUNCE, slots");
+    assert_eq!(Announce::decode(unhex(&golden)).unwrap(), listed);
+    assert_eq!(listed.slots_of(ChannelMode::Latest), vec![0, 1, 2]);
+    assert_eq!(
+        listed.slots_of(ChannelMode::Window),
+        vec![0],
+        "none listed is slot 0 alone"
+    );
+    // The session of slot 2 among 0, 1 and 2.
+    let sibling = SessionRecord {
+        slot: 2,
+        slots: vec![0, 1, 2],
+        ..session()
+    };
+    let wire = sibling.encode().unwrap();
+    let text = hex(&wire);
+    assert!(text.contains("fd06b20102"), "S_SLOT 2: {text}");
+    assert!(
+        text.contains("fd06b406000000010002"),
+        "S_SLOTS 0 1 2: {text}"
+    );
+    assert_eq!(SessionRecord::decode(wire).unwrap(), sibling);
+}
+
+#[test]
+fn a_sender_with_slot_zero_alone_and_an_ask_naming_no_slot_encode_as_they_always_did() {
+    // Not a byte more: the old vectors are the new encoding of the old cases.
+    assert_eq!(hex(&ask().encode().unwrap()), GOLDEN_ASK);
+    assert_eq!(hex(&session().encode().unwrap()), GOLDEN_SESSION);
+    assert_eq!(hex(&announce().encode()), GOLDEN_ANNOUNCE);
+    // And a record that predates the fields reads as slot 0 with itself the only slot.
+    let old = SessionRecord::decode(unhex(GOLDEN_SESSION)).unwrap();
+    assert_eq!((old.slot, old.slots), (0, vec![0]));
+    assert_eq!(ChanAsk::decode(unhex(GOLDEN_ASK)).unwrap().slot, None);
+    assert!(
+        Announce::decode(unhex(GOLDEN_ANNOUNCE))
+            .unwrap()
+            .slots
+            .is_empty()
+    );
+    // A session of slot 2 differs from slot 0's by the two fields alone: a reader that skips
+    // them reads the session of slot 0.
+    let sibling = SessionRecord {
+        slot: 2,
+        slots: vec![0, 1, 2],
+        ..session()
+    };
+    assert_ne!(sibling.encode().unwrap(), session().encode().unwrap());
+    let without = SessionRecord {
+        slot: 0,
+        slots: vec![0],
+        ..sibling
+    };
+    assert_eq!(without, session());
+}
+
+#[test]
+fn the_wire_refuses_a_slot_list_that_is_empty_odd_long_repeated_or_without_its_own_slot() {
+    let session_with = |extra: &[(u64, &[u8])]| with_extra(&session().encode().unwrap(), extra);
+    // A slot is at most 65,535.
+    assert!(matches!(
+        SessionRecord::decode(session_with(&[(S_SLOT, &[0, 1, 0, 0])])),
+        Err(WireError::Malformed(_))
+    ));
+    // The list holds the session's own slot.
+    assert!(matches!(
+        SessionRecord::decode(session_with(&[(S_SLOT, &[2]), (S_SLOTS, &[0, 0, 0, 1])])),
+        Err(WireError::Malformed(_))
+    ));
+    // Not a list of u16s, empty, a slot twice.
+    for bad in [&[0u8][..], &[][..], &[0, 0, 0, 0][..]] {
+        assert!(
+            SessionRecord::decode(session_with(&[(S_SLOTS, bad)])).is_err(),
+            "{bad:?}"
+        );
+    }
+    // Nine are too many, eight are not.
+    let nine: Vec<u8> = (0u16..9).flat_map(u16::to_be_bytes).collect();
+    assert!(matches!(
+        SessionRecord::decode(session_with(&[(S_SLOTS, &nine)])),
+        Err(WireError::TooMany { .. })
+    ));
+    let eight: Vec<u8> = (0u16..8).flat_map(u16::to_be_bytes).collect();
+    assert!(SessionRecord::decode(session_with(&[(S_SLOTS, &eight)])).is_ok());
+    // The encoder refuses what the decoder would.
+    for bad in [vec![1u16], (0..9).collect::<Vec<u16>>()] {
+        let record = SessionRecord {
+            slot: 0,
+            slots: bad,
+            ..session()
+        };
+        assert!(record.encode().is_err());
+    }
+    // An announce lists slots for a mode it lists, once, and never for Ask.
+    let base = announce().encode();
+    let unlisted = with_extra(&base, &[(ANN_SLOTS, &[2, 0, 1])]);
+    assert!(matches!(
+        Announce::decode(unlisted),
+        Err(WireError::Malformed(_))
+    ));
+    let twice = with_extra(&base, &[(ANN_SLOTS, &[1, 0, 1]), (ANN_SLOTS, &[1, 0, 2])]);
+    assert!(matches!(
+        Announce::decode(twice),
+        Err(WireError::Duplicate(_))
+    ));
+    let empty = with_extra(&base, &[(ANN_SLOTS, &[1])]);
+    assert!(Announce::decode(empty).is_err());
+    let ask_mode = with_extra(&base, &[(ANN_SLOTS, &[4, 0, 1])]);
+    assert!(Announce::decode(ask_mode).is_err());
+    // An ask names a slot once, and at most 65,535.
+    let once = with_extra(
+        &ask().encode().unwrap(),
+        &[(ASK_SLOT, &[1]), (ASK_SLOT, &[2])],
+    );
+    assert!(matches!(
+        ChanAsk::decode(once),
+        Err(WireError::Duplicate(_))
+    ));
+    let big = with_extra(&ask().encode().unwrap(), &[(ASK_SLOT, &[0, 1, 0, 0])]);
+    assert!(matches!(ChanAsk::decode(big), Err(WireError::Malformed(_))));
+}
+
+#[test]
+fn the_refusal_no_such_slot_is_code_7_and_8_is_unknown() {
+    let refusal = RefusalRecord {
+        code: RefusalCode::NoSuchSlot,
+        text: "ask again after the announce, or without a slot".into(),
+        retry_ms: 1000,
+    };
+    let wire = refusal.encode();
+    assert!(
+        hex(&wire).contains("fd069b0107"),
+        "R_CODE 7: {}",
+        hex(&wire)
+    );
+    assert_eq!(RefusalRecord::decode(wire).unwrap(), refusal);
+    let unknown = hex(&refusal.encode()).replace("fd069b0107", "fd069b0108");
+    assert!(matches!(
+        RefusalRecord::decode(unhex(&unknown)),
+        Err(WireError::Malformed(_))
+    ));
 }

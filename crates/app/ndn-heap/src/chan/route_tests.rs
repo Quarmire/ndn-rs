@@ -1033,6 +1033,7 @@ async fn ask_in_flight<'a>(
         lifetime: 3600,
         epoch: None,
         since: None,
+        slot: None,
         new: false,
         chain: asker.inner.signer_chain(),
     };
@@ -1083,6 +1084,7 @@ async fn an_answer_to_an_ask_made_before_the_channel_was_let_go_installs_no_sess
             &space(),
             bob.name(),
             ChannelMode::Latest,
+            None,
             &name,
             data,
             generation,
@@ -1142,6 +1144,7 @@ async fn a_stale_answer_beside_another_ask_in_flight_installs_no_session_and_sen
             &space(),
             bob.name(),
             ChannelMode::Latest,
+            None,
             &name,
             data,
             generation,
@@ -1318,6 +1321,7 @@ async fn a_burst_of_ask_new_from_a_listed_receiver_is_welcomed_once_and_the_rest
             lifetime: 3600,
             epoch: None,
             since: None,
+            slot: None,
             new: true,
             chain: carol.inner.signer_chain(),
         };

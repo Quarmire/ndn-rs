@@ -192,7 +192,7 @@ async fn fixture(mode: ChannelMode, opts: GetOptions, select: Select) -> Fx {
         .inner
         .chan
         .channels
-        .current(&space(), mode)
+        .current(&space(), mode, 0)
         .expect("bob opened the channel when it answered");
     let session = carol.inner.chan.sessions.get(info.channel).unwrap();
     let cipher = FrameCipher::new(&send.frame_key, session.terms().aead);
@@ -1607,7 +1607,7 @@ async fn a_receiver_cut_off_beyond_the_bound_takes_the_senders_sequence_from_its
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Latest)
+        .get(&space(), ChannelMode::Latest, 0)
         .expect("bob's sender exists once he answered");
     let gone = 3 * SEQ_JUMP_MAX;
     tx.skip_sequences(gone);
@@ -1671,7 +1671,7 @@ pub(super) struct Wire {
     pub(super) link: std::sync::Arc<Link>,
 }
 
-async fn wire(cfg: LinkConfig) -> Wire {
+pub(super) async fn wire(cfg: LinkConfig) -> Wire {
     let rig = rig_of(world(&["/alice/laptop", "/bob/phone", "/carol/tablet"]).await).await;
     shared(&rig).await;
     let link = Link::new(cfg);
@@ -1729,7 +1729,7 @@ impl Wire {
             .inner
             .chan
             .channels
-            .current(&space(), mode)
+            .current(&space(), mode, 0)
             .unwrap();
         let aead = self
             .carol()
@@ -2126,7 +2126,7 @@ async fn a_close_is_told_after_the_queued_messages(mode: ChannelMode, opts: Emit
             .await
             .unwrap();
     }
-    assert!(w.rig.nodes[1].inner.chan_close(&space(), mode));
+    assert!(w.rig.nodes[1].inner.chan_close(&space(), mode, 0));
     let told = until_ended(&w.link, w.carol(), &mut items).await;
     assert_eq!(
         told,
@@ -2238,6 +2238,7 @@ async fn stream_frames_that_overtake_the_session_are_not_lost_to_a_window_joiner
         lifetime: 3600,
         epoch: None,
         since: None,
+        slot: None,
         new: false,
         chain: carol.inner.signer_chain(),
     };
@@ -2260,7 +2261,7 @@ async fn stream_frames_that_overtake_the_session_are_not_lost_to_a_window_joiner
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Window)
+        .get(&space(), ChannelMode::Window, 0)
         .expect("bob's sender of the channel");
     let started = std::time::Instant::now();
     while !sender.is_idle() {
@@ -2288,6 +2289,7 @@ async fn stream_frames_that_overtake_the_session_are_not_lost_to_a_window_joiner
             &space(),
             bob_node.name(),
             ChannelMode::Window,
+            None,
             &name,
             data,
             generation,

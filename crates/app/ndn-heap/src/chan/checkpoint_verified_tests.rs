@@ -562,7 +562,7 @@ async fn the_session_announces_the_configured_period_held_to_one_millisecond_to_
             .inner
             .chan
             .tx
-            .get(&space(), ChannelMode::Reliable)
+            .get(&space(), ChannelMode::Reliable, 0)
             .expect("bob has the channel he answered on");
         assert_eq!(
             sender.checkpoint_period(),

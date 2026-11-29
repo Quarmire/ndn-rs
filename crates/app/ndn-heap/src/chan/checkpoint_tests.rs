@@ -168,6 +168,29 @@ fn a_record_reads_back_and_verifies_only_for_its_channel_epoch_and_range() {
     assert_eq!(read.listed(10).count(), 0);
 }
 
+/// Two author slots of one device sign with the one device key, count their sequences from the
+/// same start and may list the same frames over the same range: what keeps the checkpoint of one
+/// from standing for the other is the channel id the signed message binds (every slot has its own).
+#[test]
+fn a_checkpoint_of_slot_one_replayed_into_slot_two_fails_its_signature() {
+    const SLOT_ONE: u64 = 0x0a0a_0a0a_0a0a_0a01;
+    const SLOT_TWO: u64 = 0x0b0b_0b0b_0b0b_0b02;
+    let of_one = sign(&signer(), SLOT_ONE, EPOCH, LO, HI, &entries()).unwrap();
+    let of_two = sign(&signer(), SLOT_TWO, EPOCH, LO, HI, &entries()).unwrap();
+    assert_ne!(of_one, of_two, "the channel id is in what is signed");
+    let (one, two) = (
+        Record::decode(&of_one).unwrap(),
+        Record::decode(&of_two).unwrap(),
+    );
+    assert!(one.verify(SLOT_ONE, EPOCH, &public()));
+    assert!(two.verify(SLOT_TWO, EPOCH, &public()));
+    assert!(
+        !one.verify(SLOT_TWO, EPOCH, &public()),
+        "slot one's checkpoint replayed into slot two's channel does not verify"
+    );
+    assert!(!two.verify(SLOT_ONE, EPOCH, &public()), "and the other way");
+}
+
 #[test]
 fn a_padded_record_reads_and_junk_after_it_does_not() {
     let mut padded = record().to_vec();

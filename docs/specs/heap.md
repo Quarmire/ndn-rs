@@ -3042,6 +3042,16 @@ never the current value of a path.
    person, `Emitted::slot` is the channel's author slot (0 for the node itself), and
    `Emitted::verified` is `true` at once, for `Trust::Prompt` and `Trust::Verified`
    alike: the node made it and it never left the process.
+10. *Author slots.* One device may have several authors in one (space, mode), each its
+   own channel named by a slot (channel.md §3.8, §17.6): **one `Items` takes every slot
+   of a sender**, with no order between slots (`Reliable` and `Window` in order within a
+   slot, `Latest` coalesces per slot and path, `Lagged` is per slot). `Emitted::slot`
+   says which of the device's authors wrote an item (a number the device chose, never
+   an app: `author` is unchanged, the device and its person), `(slot, seq)` is the
+   identity of an emission, `GetNotice::Retracted { writer, slot, from, to }` names the
+   slot, and a slot that ends while another of the sender goes on is told
+   `GetNotice::AuthorEnded { writer, slot, reason }`; `LiveEnded` is told when the last
+   slot ends. A sender with one slot tells exactly what it told before slots.
 
 `get` refuses with `BadRequest` for `kept: false` with `Live::Off` (it asks for
 nothing), `NotAllowed` for `Live::Emitted` on a space this device only follows

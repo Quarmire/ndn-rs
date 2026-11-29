@@ -1,5 +1,7 @@
 //! The receiver's session store (docs/specs/channel.md, Receiver): one [`RecvSession`] per
-//! (space, sender, mode), what a sender's signed answer gave this device.
+//! (space, sender, mode, author slot), what a sender's signed answer gave this device. A sender
+//! with several authors (slot 0 its own node, 1 and up its apps) has one session each; a newer
+//! session replaces only the one of its own slot.
 //!
 //! A session is **usable** until its lifetime plus a 5 s grace has passed on the monotonic clock,
 //! counted from the receipt of the answer (no wall clock is read: a clock that steps changes
@@ -11,7 +13,7 @@
 //! drops the session with its reason if the sender no longer stands.
 //!
 //! A frame under a key epoch the session does not hold calls [`RecvSessions::unknown_epoch`], which
-//! says whether to ask the sender again: at most once a second per sender. Such a frame is not
+//! says whether to ask the sender again: at most once a second per sender and slot. Such a frame is not
 //! authenticated, so it changes nothing of the session.
 
 use super::FastMap;
@@ -55,8 +57,8 @@ pub enum EndReason {
         /// What the entries say, and what to do.
         why: String,
     },
-    /// A newer session of the same sender and mode took its place (the sender began a new
-    /// channel).
+    /// A newer session of the same sender, mode and author slot took its place (the sender began
+    /// a new channel for that author).
     Replaced,
     /// Its lifetime and grace ran out and it was not renewed.
     Lapsed,
@@ -129,6 +131,9 @@ pub(crate) struct Terms {
     /// The audience epoch the sender judged this device by.
     #[allow(dead_code)] // recorded from the signed session; later stages judge by it
     pub(crate) audience: Option<EpochId>,
+    /// The slots the sender had live for this (space, mode) when it answered, this session's among
+    /// them: the siblings a receiver asks for in turn.
+    pub(crate) slots: Vec<u16>,
 }
 
 impl Terms {
@@ -142,6 +147,7 @@ impl Terms {
             window: record.window,
             seq: record.seq,
             audience: record.audience_epoch.clone(),
+            slots: record.slots.clone(),
         }
     }
 }
@@ -230,6 +236,14 @@ pub struct ChannelInfo {
     /// [`crate::Trust::Verified`], and what it delivers is authenticated only as a holder of the
     /// channel key's. See [`ChannelInfo::detection_window`].
     pub checkpoint: Option<Duration>,
+    /// The author slot of this channel: 0 is the sender's own node (and every sender that predates
+    /// slots), 1 and up an app attached to it. The sender chose the number; it names which of its
+    /// authors wrote an item, never which app.
+    pub slot: u16,
+    /// The slots the sender had live for this space and mode when it last answered, this one among
+    /// them. A slot listed that this device holds no session of is asked for (see
+    /// [`crate::host::NodeHandle::ask_channel_in`]).
+    pub slots: Vec<u16>,
 }
 
 impl ChannelInfo {
@@ -250,6 +264,7 @@ pub(crate) struct RecvSession {
     sender: Name,
     space: Name,
     mode: ChannelMode,
+    slot: u16,
     state: Mutex<State>,
     /// What the judges said when the sender was last judged.
     generation: AtomicU64,
@@ -266,6 +281,7 @@ impl fmt::Debug for RecvSession {
             .field("sender", &self.sender)
             .field("space", &self.space)
             .field("mode", &self.mode)
+            .field("slot", &self.slot)
             .finish_non_exhaustive()
     }
 }
@@ -292,6 +308,7 @@ impl RecvSession {
             sender: record.sender.clone(),
             space: record.space.clone(),
             mode: record.mode,
+            slot: record.slot,
             state: Mutex::new(State {
                 current: Held {
                     epoch: record.key_epoch,
@@ -338,6 +355,11 @@ impl RecvSession {
     /// The mode.
     pub(crate) fn mode(&self) -> ChannelMode {
         self.mode
+    }
+
+    /// The author slot of the channel.
+    pub(crate) fn slot(&self) -> u16 {
+        self.slot
     }
 
     /// What the sender's last answer set.
@@ -411,10 +433,12 @@ impl RecvSession {
             sender: self.sender.clone(),
             space: self.space.clone(),
             mode: self.mode,
+            slot: self.slot,
             key_epoch: state.current.epoch,
             lifetime: state.lifetime,
             checkpoint: (state.terms.ckpt_ms > 0)
                 .then(|| Duration::from_millis(state.terms.ckpt_ms.clamp(1, 2_000))),
+            slots: state.terms.slots.clone(),
         }
     }
 
@@ -597,6 +621,8 @@ pub(crate) enum Unknown {
         sender: Name,
         /// The mode.
         mode: ChannelMode,
+        /// The author slot of the channel.
+        slot: u16,
     },
 }
 
@@ -610,6 +636,8 @@ pub(crate) struct IdHeld {
     pub(crate) sender: Name,
     /// Its mode.
     pub(crate) mode: ChannelMode,
+    /// Its author slot.
+    pub(crate) slot: u16,
 }
 
 /// Why an ask's session was not installed ([`RecvSessions::insert_asked`]).
@@ -686,7 +714,9 @@ impl Drop for Asking<'_> {
 #[derive(Default)]
 struct Store {
     by_id: FastMap<u64, Arc<RecvSession>>,
-    asked_for_epoch: FastMap<Name, Instant>,
+    /// When the sender was last asked again for a channel under an unknown key epoch, by
+    /// `(sender, slot)`: one limit for each author, not one that a sibling's burst could use up.
+    asked_for_epoch: FastMap<(Name, u16), Instant>,
     /// Releases so far (a counter, not a clock).
     releases: u64,
     /// The `(space, mode)` that have an ask in flight.
@@ -725,7 +755,8 @@ impl RecvSessions {
         self.lookups.load(Ordering::Relaxed)
     }
 
-    /// The session of `sender` in `mode` over `space`, if one is held.
+    /// The session of `sender` in `mode` over `space` of the lowest slot held, if any is: the slot
+    /// an ask that names none is answered with.
     pub(crate) fn find(
         &self,
         space: &Name,
@@ -736,8 +767,53 @@ impl RecvSessions {
         store
             .by_id
             .values()
-            .find(|s| s.space == *space && s.sender == *sender && s.mode == mode)
+            .filter(|s| s.space == *space && s.sender == *sender && s.mode == mode)
+            .min_by_key(|s| s.slot)
             .cloned()
+    }
+
+    /// The session of `sender` in `mode` over `space` at author `slot`, if one is held.
+    pub(crate) fn find_slot(
+        &self,
+        space: &Name,
+        sender: &Name,
+        mode: ChannelMode,
+        slot: u16,
+    ) -> Option<Arc<RecvSession>> {
+        let store = self.store.lock();
+        store
+            .by_id
+            .values()
+            .find(|s| s.space == *space && s.sender == *sender && s.mode == mode && s.slot == slot)
+            .cloned()
+    }
+
+    /// Whether this device holds another session of the same space, sender and mode as `of`, at
+    /// another slot, that is usable at `now` (not ended, not past its lifetime): the sender's other
+    /// authors go on when this one ends.
+    pub(crate) fn sibling_live(&self, of: &RecvSession, now: Instant) -> bool {
+        let store = self.store.lock();
+        store.by_id.values().any(|s| {
+            s.slot != of.slot
+                && s.space == of.space
+                && s.sender == of.sender
+                && s.mode == of.mode
+                && s.usable(now)
+        })
+    }
+
+    /// Whether this device holds a live (not ended) session of the slot a sender answers an ask
+    /// that names none with: the lowest slot the sessions held for `(space, sender, mode)` list as
+    /// live. False when it holds none, or none of that slot.
+    pub(crate) fn holds_lowest(&self, space: &Name, sender: &Name, mode: ChannelMode) -> bool {
+        let store = self.store.lock();
+        let live = || {
+            store.by_id.values().filter(|s| {
+                s.space == *space && s.sender == *sender && s.mode == mode && s.ended().is_none()
+            })
+        };
+        let lowest = live().flat_map(|s| s.terms().slots).min();
+        lowest.is_some_and(|lowest| live().any(|s| s.slot == lowest))
     }
 
     /// Every session held.
@@ -748,11 +824,12 @@ impl RecvSessions {
         all
     }
 
-    /// Hold `session`, ending (as replaced) any other of the same space, sender and mode: the
-    /// sender began a new channel.
+    /// Hold `session`, ending (as replaced) any other of the same space, sender, mode **and slot**:
+    /// the sender began a new channel for that author. The sessions of its other slots are left as
+    /// they are.
     ///
-    /// A channel id belongs to the (space, sender, mode) that holds it. It is in the clear in every
-    /// frame header, so a session that names an id another channel holds is refused with
+    /// A channel id belongs to the (space, sender, mode, slot) that holds it. It is in the clear in
+    /// every frame header, so a session that names an id another channel holds is refused with
     /// [`IdHeld`] and nothing changes: otherwise a second writer could take the frames of the
     /// first.
     #[cfg(test)]
@@ -812,12 +889,14 @@ impl RecvSessions {
         if let Some(holder) = store.by_id.get(&session.id)
             && (holder.space != session.space
                 || holder.sender != session.sender
-                || holder.mode != session.mode)
+                || holder.mode != session.mode
+                || holder.slot != session.slot)
         {
             return Err(IdHeld {
                 space: holder.space.clone(),
                 sender: holder.sender.clone(),
                 mode: holder.mode,
+                slot: holder.slot,
             });
         }
         let replaced: Vec<u64> = store
@@ -828,6 +907,7 @@ impl RecvSessions {
                     && s.space == session.space
                     && s.sender == session.sender
                     && s.mode == session.mode
+                    && s.slot == session.slot
             })
             .map(|s| s.id)
             .collect();
@@ -883,12 +963,14 @@ impl RecvSessions {
         };
         if store
             .asked_for_epoch
-            .get(&session.sender)
+            .get(&(session.sender.clone(), session.slot))
             .is_some_and(|at| now.saturating_duration_since(*at) < UNKNOWN_EPOCH_ASK_EVERY)
         {
             return Unknown::Limited;
         }
-        store.asked_for_epoch.insert(session.sender.clone(), now);
+        store
+            .asked_for_epoch
+            .insert((session.sender.clone(), session.slot), now);
         // What an old sender left is not kept for ever.
         if store.asked_for_epoch.len() > 1024 {
             store
@@ -899,6 +981,7 @@ impl RecvSessions {
             space: session.space.clone(),
             sender: session.sender.clone(),
             mode: session.mode,
+            slot: session.slot,
         }
     }
 }

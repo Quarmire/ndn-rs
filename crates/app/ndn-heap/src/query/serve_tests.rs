@@ -1140,6 +1140,7 @@ fn announce_wire(sender: &str, modes: &[ChannelMode], serves: &[&str]) -> Bytes 
         sender: n(sender),
         modes: modes.to_vec(),
         serves: serves.iter().map(|s| n(s)).collect(),
+        slots: Vec::new(),
     }
     .encode();
     InterestBuilder::new(chan_prefix(&sync_group_of(&space()).unwrap()))

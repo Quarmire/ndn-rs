@@ -296,6 +296,7 @@ impl NodeInner {
                                 self.chan.channels.unadmit(
                                     &ask.space,
                                     ask.mode,
+                                    admitted.slot,
                                     &who.device,
                                     who.at,
                                     admitted.fresh,
@@ -383,6 +384,8 @@ impl NodeInner {
             audience_epoch: admitted.audience.clone(),
             frame_max: terms.frame_max,
             seq: terms.seq,
+            slot: admitted.slot,
+            slots: admitted.slots.clone(),
             certs: self.judge.chain_of(self.signer.key_name()),
         };
         // A session over its limit (counted with the wrapped key it will carry) gives up the
@@ -660,6 +663,7 @@ impl NodeInner {
             },
             new: ask.new,
             stream: ask.carriers.contains(&carrier::STREAM),
+            slot: ask.slot,
         };
         match self
             .chan
@@ -705,6 +709,23 @@ impl NodeInner {
                 "this channel already has as many receivers of your person as it may (32 \
                  devices): ask from a device that already receives it, or ask again when the \
                  session of one of your other devices has lapsed (at most its lifetime)",
+                30_000,
+            ),
+            // Only an ask that names a slot reaches this, and only after it was judged in: a
+            // stranger learns nothing of the slots a sender has.
+            Err(Cap::NoSuchSlot) => refuse(
+                RefusalCode::NoSuchSlot,
+                format!(
+                    "this device has no author slot {} for this space in this mode now: ask \
+                     again after its announce, or ask without a slot",
+                    ask.slot.unwrap_or(0)
+                ),
+                1000,
+            ),
+            // A slot is opened by the device's own holder, never by an ask: no ask reaches these.
+            Err(Cap::Slots | Cap::Delegated | Cap::SlotsExhausted) => refuse(
+                RefusalCode::TooMany,
+                "this sender keeps as many author slots as it may: ask again later",
                 30_000,
             ),
         }

@@ -1068,6 +1068,7 @@ async fn sign_interest_signs_a_query_and_refuses_anything_else_under_query() {
         lifetime: 3600,
         epoch: None,
         since: None,
+        slot: None,
         new: true,
         chain: vec![],
     }

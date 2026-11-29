@@ -46,6 +46,13 @@ impl NodeHandle {
     /// query. The session is kept while queries use it, and let go (with an `Unsub`) after a minute
     /// with none, or after three queries in a row that the server never answered: asking again
     /// makes a new one. The errors are those of [`Self::ask_channel`].
+    ///
+    /// **Author slots.** The ask names no slot, so the sender answers with its lowest live one
+    /// (`ChannelInfo::slot`), and the answer lists the slots it has live
+    /// (`ChannelInfo::slots`). The node then asks, in the background and once each, every listed
+    /// slot it holds no session of, so one `Items` takes every author of the sender; the sessions
+    /// of the others appear as their asks are answered. To hold one slot, or to be told at once
+    /// why it is not there, ask for it with [`Self::ask_channel_slot_in`].
     pub async fn ask_channel_in(
         &self,
         space: &Name,
@@ -53,6 +60,34 @@ impl NodeHandle {
         mode: ChannelMode,
     ) -> Result<ChannelInfo, ChanError> {
         let session = self.inner.chan_ask(space, device, mode).await?;
+        let info = session.info();
+        self.inner
+            .chan_ask_siblings(space, device, mode, &info.slots);
+        Ok(info)
+    }
+
+    /// [`Self::ask_channel_in`] for the author `slot` of the sender's channel: the ask names the
+    /// slot (`ASK_SLOT`), so the answer is the session of that slot or an error, and no sibling is
+    /// asked for. Slot 0 is the sender's own node, and the slot every sender that predates author
+    /// slots has.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::ask_channel`], and: [`ChanError::Refused`] with the sender's words when it
+    /// has no such slot live (retry after its announce, or ask without a slot);
+    /// [`ChanError::BadAnswer`] when the session answered is for another slot, or the sender
+    /// predates author slots and answered slot 0 to a slot asked above 0 (ask without a slot).
+    pub async fn ask_channel_slot_in(
+        &self,
+        space: &Name,
+        device: &Name,
+        mode: ChannelMode,
+        slot: u16,
+    ) -> Result<ChannelInfo, ChanError> {
+        let session = self
+            .inner
+            .chan_ask_slot(space, device, mode, Some(slot))
+            .await?;
         Ok(session.info())
     }
 

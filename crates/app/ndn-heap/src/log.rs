@@ -343,6 +343,9 @@ pub enum Alert {
         writer: Name,
         /// The channel id.
         channel: u64,
+        /// The author slot of the channel (0 for the sender's own node): the channel id is
+        /// unique per slot, and this says which of the sender's authors it is.
+        slot: u16,
         /// The channel's key epoch.
         key_epoch: u32,
         /// The first sequence of the frame.
@@ -360,6 +363,8 @@ pub enum Alert {
         writer: Name,
         /// The channel id.
         channel: u64,
+        /// The author slot of the channel (0 for the sender's own node).
+        slot: u16,
         /// The channel's key epoch.
         key_epoch: u32,
         /// The face the checkpoint came over.

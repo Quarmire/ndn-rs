@@ -51,6 +51,8 @@ fn record(id: u64, key_epoch: u32, lifetime: u64) -> SessionRecord {
         audience_epoch: None,
         frame_max: 1200,
         seq: 1,
+        slot: 0,
+        slots: vec![0],
         certs: Vec::new(),
     }
 }
@@ -255,6 +257,7 @@ async fn a_frame_under_an_unknown_key_epoch_asks_the_sender_at_most_once_a_secon
         space: n("/alice/32=data/notes"),
         sender: n("/bob/phone"),
         mode: ChannelMode::Latest,
+        slot: 0,
     };
     assert_eq!(f.store.unknown_epoch(7, t0), ask);
     for ms in [1u64, 500, 999] {
@@ -293,6 +296,72 @@ async fn a_new_channel_of_the_same_sender_replaces_the_old_one() {
         Some(9)
     );
     assert!(new.ended().is_none());
+}
+
+/// A record of author slot `slot` (siblings not listed: the session is its own set).
+fn record_for_slot(id: u64, slot: u16) -> SessionRecord {
+    SessionRecord {
+        slot,
+        slots: vec![slot],
+        ..record(id, 0, 3600)
+    }
+}
+
+#[tokio::test]
+async fn a_slots_session_is_replaced_only_by_a_newer_session_of_the_same_slot() {
+    let f = fixture().await;
+    let t0 = Instant::now();
+    let (space, sender, mode) = (
+        n("/alice/32=data/notes"),
+        n("/bob/phone"),
+        ChannelMode::Latest,
+    );
+    let zero = f.session(&record(7, 0, 3600), [1; 32], t0);
+    let one = f.session(&record_for_slot(8, 1), [2; 32], t0);
+    let two = f.session(&record_for_slot(9, 2), [3; 32], t0);
+    for s in [&zero, &one, &two] {
+        assert!(
+            s.ended().is_none(),
+            "another slot's session replaces nobody"
+        );
+    }
+    assert_eq!(f.store.all().len(), 3, "one session for each slot");
+    assert_eq!(
+        f.store.find(&space, &sender, mode).map(|s| s.id()),
+        Some(7),
+        "an ask that names no slot is the lowest slot held"
+    );
+
+    // A newer channel of slot 1 replaces slot 1's, and only it.
+    let newer = f.session(&record_for_slot(10, 1), [4; 32], t0);
+    assert_eq!(one.ended(), Some(EndReason::Replaced));
+    assert!(f.store.get(8).is_none());
+    for s in [&zero, &two, &newer] {
+        assert!(s.ended().is_none());
+    }
+    for (slot, id) in [(0, 7), (1, 10), (2, 9)] {
+        assert_eq!(
+            f.store
+                .find_slot(&space, &sender, mode, slot)
+                .map(|s| s.id()),
+            Some(id),
+            "slot {slot}"
+        );
+    }
+
+    // An id belongs to the one slot that holds it: another slot may not take it.
+    let take = Arc::new(RecvSession::new(
+        &record_for_slot(9, 3),
+        ChannelKey::from_bytes([9; 32]),
+        signing("/bob/phone/KEY/1"),
+        Arc::clone(&f.judge),
+        Arc::clone(&f.fold),
+        (f.judge.generation(), f.fold.load(Ordering::SeqCst)),
+        t0,
+    ));
+    let held = f.store.insert(take).expect_err("the id is slot 2's");
+    assert_eq!(held.slot, 2);
+    assert!(two.ended().is_none());
 }
 
 #[tokio::test]

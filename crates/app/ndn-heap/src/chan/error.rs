@@ -139,7 +139,8 @@ impl ChanError {
                 RefusalCode::Busy
                 | RefusalCode::StaleEpoch
                 | RefusalCode::TooMany
-                | RefusalCode::NotReady => NextStep::RetryLater,
+                | RefusalCode::NotReady
+                | RefusalCode::NoSuchSlot => NextStep::RetryLater,
             },
             ChanError::SenderNotWriter { .. } => NextStep::FixRequest,
             ChanError::Local { .. } => NextStep::FixLocal,

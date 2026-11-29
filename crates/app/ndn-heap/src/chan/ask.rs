@@ -9,7 +9,9 @@
 //!    at most four the session carries, fetching nothing ([`Judge::validate_asker_packet`]);
 //! 3. the key that signed it is a **writer** of the space now, not revoked, not suspected
 //!    ([`standing`] with `Who::Writer`): a Data from a reader is [`ChanError::SenderNotWriter`];
-//! 4. a refusal is told as it is (it is signed, so it is the sender's word);
+//! 4. a refusal is told as it is (it is signed, so it is the sender's word); a session is for the
+//!    sender, space, mode **and author slot** that were asked: a slot asked and another answered
+//!    is a [`ChanError::BadAnswer`] (an ask that names none takes whatever slot is answered);
 //! 5. a sealed space's session names the epoch the sender judged this device by, and it equals the
 //!    epoch in force here: an older one is a sender that has not caught up (`StaleEpoch`, ask
 //!    again soon), a newer one waits for the record (`NotReady`);
@@ -124,18 +126,31 @@ impl NodeInner {
         Ok(wire)
     }
 
-    /// Ask the device `sender` for its channel of `mode` over `space`, and install the session it
-    /// answers with, or renew the one held (the same channel id, a new key and lifetime).
+    /// Ask the device `sender` for its channel of `mode` over `space` **without naming a slot**
+    /// (the sender answers with its lowest live slot), and install the session it answers with,
+    /// or renew the one held (the same channel id, a new key and lifetime).
     pub(crate) async fn chan_ask(
         &self,
         space: &Name,
         sender: &Name,
         mode: ChannelMode,
     ) -> Result<Arc<RecvSession>, ChanError> {
-        self.chan_ask_since(space, sender, mode, None).await
+        self.chan_ask_slot(space, sender, mode, None).await
     }
 
-    /// [`Self::chan_ask`] of a `Window` channel that names the first sequence still needed
+    /// [`Self::chan_ask`] for the author `slot` the ask names (`ASK_SLOT`, also when it is 0), or
+    /// for any with `None`.
+    pub(crate) async fn chan_ask_slot(
+        &self,
+        space: &Name,
+        sender: &Name,
+        mode: ChannelMode,
+        slot: Option<u16>,
+    ) -> Result<Arc<RecvSession>, ChanError> {
+        self.chan_ask_since(space, sender, mode, slot, None).await
+    }
+
+    /// [`Self::chan_ask_slot`] of a `Window` channel that names the first sequence still needed
     /// (`ASK_SINCE`): the sender replays what its window holds from there. `None` asks for no
     /// replay.
     pub(crate) async fn chan_ask_since(
@@ -143,6 +158,7 @@ impl NodeInner {
         space: &Name,
         sender: &Name,
         mode: ChannelMode,
+        slot: Option<u16>,
         since: Option<u64>,
     ) -> Result<Arc<RecvSession>, ChanError> {
         // The asks of one `Ask` channel to one server are made one at a time: each gives a new
@@ -153,7 +169,8 @@ impl NodeInner {
         } else {
             None
         };
-        self.chan_ask_unlocked(space, sender, mode, since).await
+        self.chan_ask_unlocked(space, sender, mode, slot, since)
+            .await
     }
 
     async fn chan_ask_unlocked(
@@ -161,6 +178,7 @@ impl NodeInner {
         space: &Name,
         sender: &Name,
         mode: ChannelMode,
+        slot: Option<u16>,
         since: Option<u64>,
     ) -> Result<Arc<RecvSession>, ChanError> {
         if parse_space_name(space).is_none() {
@@ -217,10 +235,17 @@ impl NodeInner {
         let asking = self.chan.sessions.asking(space, mode);
         // A session held is renewed; with none (a first ask, or the last `Items` let it go) the
         // sender must treat this device as new whatever it remembers of it: its `HELLO`, its
-        // names, its replay.
-        let new = !self.chan.sessions.all().iter().any(|s| {
-            s.ended().is_none() && s.sender() == sender && s.space() == space && s.mode() == mode
-        });
+        // names, its replay. That is judged per author slot: holding one slot of the sender says
+        // nothing of another's welcome. An ask that names no slot is answered with the sender's
+        // lowest live slot, which this device knows from the slots its held sessions list.
+        let new = match slot {
+            Some(slot) => self
+                .chan
+                .sessions
+                .find_slot(space, sender, mode, slot)
+                .is_none_or(|s| s.ended().is_some()),
+            None => !self.chan.sessions.holds_lowest(space, sender, mode),
+        };
         asking.made_new(new);
         let ask = ChanAsk {
             space: space.clone(),
@@ -231,6 +256,7 @@ impl NodeInner {
             lifetime: LIFETIME_DEFAULT,
             epoch,
             since,
+            slot,
             new,
             chain: self.signer_chain(),
         };
@@ -271,7 +297,7 @@ impl NodeInner {
                 }
                 other => bad_answer(sender, other.to_string()),
             })?;
-        self.chan_take_answer(space, sender, mode, &name, data, generation, &asking)
+        self.chan_take_answer(space, sender, mode, slot, &name, data, generation, &asking)
             .await
     }
 
@@ -285,6 +311,7 @@ impl NodeInner {
         space: &Name,
         sender: &Name,
         mode: ChannelMode,
+        slot: Option<u16>,
         name: &Name,
         data: Data,
         generation: u64,
@@ -364,6 +391,24 @@ impl NodeInner {
                     "the session is not for the sender, space and mode that were asked",
                 ));
             }
+            if let Some(asked) = slot
+                && record.slot != asked
+            {
+                return Err(bad_answer(
+                    sender,
+                    if asked != 0 && record.slot == 0 {
+                        "the sender predates author slots (its session names no slot): ask without \
+                         a slot"
+                            .to_string()
+                    } else {
+                        format!(
+                            "the session is for author slot {}, not the slot {asked} that was \
+                             asked: ask again for the slot, or without one",
+                            record.slot
+                        )
+                    },
+                ));
+            }
             // 5. The epoch.
             if log.sealed() {
                 let in_force = log.fold.in_force();
@@ -411,6 +456,7 @@ impl NodeInner {
                     && s.space() == space
                     && s.sender() == sender
                     && s.mode() == mode
+                    && s.slot() == record.slot
             });
             let signing = Signing {
                 key,
@@ -451,9 +497,9 @@ impl NodeInner {
                                 sender,
                                 format!(
                                     "its session names the channel id {:016x}, which this device \
-                                     holds for {}'s {:?} channel over {}: an id belongs to one \
-                                     channel, so nothing was installed",
-                                    record.id, held.sender, held.mode, held.space
+                                     holds for {}'s {:?} channel over {} at author slot {}: an id \
+                                     belongs to one channel, so nothing was installed",
+                                    record.id, held.sender, held.mode, held.space, held.slot
                                 ),
                             ));
                         }
@@ -477,6 +523,47 @@ impl NodeInner {
             self.chan_replay_held(session.id(), replay).await;
         }
         Ok(session)
+    }
+
+    /// Ask, in the background and once each, every slot of `slots` of `sender`'s channel of `mode`
+    /// over `space` that this device holds no usable session of: the siblings a session's answer
+    /// listed (`S_SLOTS`). One ask for each slot, one after the other, so a sender with eight
+    /// slots is asked eight times, within the burst of its per-asker bucket. An ask that fails is
+    /// logged and not repeated here: the next answer that lists the slot (a renewal) asks again.
+    pub(crate) fn chan_ask_siblings(
+        &self,
+        space: &Name,
+        sender: &Name,
+        mode: ChannelMode,
+        slots: &[u16],
+    ) {
+        let now = Instant::now();
+        let missing: Vec<u16> = slots
+            .iter()
+            .copied()
+            .filter(|slot| {
+                !self
+                    .chan
+                    .sessions
+                    .find_slot(space, sender, mode, *slot)
+                    .is_some_and(|s| s.usable(now))
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let (space, sender) = (space.clone(), sender.clone());
+        let node = self.arc();
+        self.tasks.spawn(async move {
+            for slot in missing {
+                if let Err(why) = node
+                    .chan_ask_slot(&space, &sender, mode, Some(slot))
+                    .await
+                {
+                    tracing::debug!(%space, %sender, ?mode, slot, "asking a sibling slot failed: {why}");
+                }
+            }
+        });
     }
 }
 

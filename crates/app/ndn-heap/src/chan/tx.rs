@@ -3098,6 +3098,9 @@ fn stand_refused(full: StandFull) -> EmitError {
     }
 }
 
+/// One space's senders by author slot, each slot's by mode (`index`).
+type SpaceSenders = std::collections::BTreeMap<u16, [Option<Arc<TxChannel>>; 3]>;
+
 /// The channels a node sends on and what they share: the fixed route, the counters.
 #[derive(Default)]
 pub(crate) struct Tx {
@@ -3108,14 +3111,16 @@ pub(crate) struct Tx {
     /// The octets of large messages (channel.md §19) queued to send, across the node's channels:
     /// [`frag::SEND_NODE_MAX`].
     pub(crate) big: Arc<LargeBudget>,
-    channels: parking_lot::RwLock<super::FastMap<Name, [Option<Arc<TxChannel>>; 3]>>,
+    /// The senders by space, then author slot, then mode.
+    channels: parking_lot::RwLock<super::FastMap<Name, SpaceSenders>>,
     /// Counts every time a slot of `channels` was given another sender: what [`SenderCache`]
     /// checks to know its sender is still the one held here.
     epoch: AtomicU64,
 }
 
-/// The senders one space handle emits on, by mode, so that an emission does not look the sender
-/// up by hashing the space's name: valid while [`Tx::epoch`] is what it was when it was kept.
+/// The senders one space handle emits on in author slot 0, the node's own, by mode, so that an
+/// emission does not look the sender up by hashing the space's name: valid while [`Tx::epoch`] is
+/// what it was when it was kept. The channels of other slots are looked up.
 #[derive(Default)]
 pub(crate) struct SenderCache(parking_lot::Mutex<[Option<Kept>; 3]>);
 
@@ -3162,9 +3167,9 @@ impl Tx {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// The sender of `(space, mode)`, if there is one.
-    pub(crate) fn get(&self, space: &Name, mode: ChannelMode) -> Option<Arc<TxChannel>> {
-        self.channels.read().get(space)?[index(mode)].clone()
+    /// The sender of `(space, mode)` in author slot `slot`, if there is one.
+    pub(crate) fn get(&self, space: &Name, mode: ChannelMode, slot: u16) -> Option<Arc<TxChannel>> {
+        self.channels.read().get(space)?.get(&slot)?[index(mode)].clone()
     }
 
     /// Every sender this node has: what the maintenance pass visits.
@@ -3172,30 +3177,37 @@ impl Tx {
         self.channels
             .read()
             .values()
+            .flat_map(|slots| slots.values())
             .flat_map(|modes| modes.iter().flatten().cloned())
             .collect()
     }
 
-    /// The sender of `(space, mode)` for the channel `id`: the one held if it is of that channel
-    /// and the channel did not end, else the one `make` builds (under the lock, so two callers
-    /// never make two senders of one channel: they would share a sequence counter's nonces).
+    /// The sender of `(space, mode)` in author slot `slot` for the channel `id`: the one held if
+    /// it is of that channel and the channel did not end, else the one `make` builds (under the
+    /// lock, so two callers never make two senders of one channel: they would share a sequence
+    /// counter's nonces).
     pub(crate) fn get_or_make(
         &self,
         space: &Name,
         mode: ChannelMode,
+        slot: u16,
         id: u64,
         make: impl FnOnce() -> Arc<TxChannel>,
     ) -> Arc<TxChannel> {
         let mut channels = self.channels.write();
-        let slot = &mut channels.entry(space.clone()).or_default()[index(mode)];
-        if let Some(held) = slot
+        let held = &mut channels
+            .entry(space.clone())
+            .or_default()
+            .entry(slot)
+            .or_default()[index(mode)];
+        if let Some(held) = held
             && held.id == id
             && !held.live.closed.load(Ordering::Acquire)
         {
             return Arc::clone(held);
         }
         let made = make();
-        *slot = Some(Arc::clone(&made));
+        *held = Some(Arc::clone(&made));
         self.epoch.fetch_add(1, Ordering::Release);
         made
     }

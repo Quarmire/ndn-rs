@@ -473,7 +473,7 @@ fn pump_report(w: &Wire) -> String {
         .inner
         .chan
         .tx
-        .get(&space(), ChannelMode::Latest)
+        .get(&space(), ChannelMode::Latest, 0)
         .map_or_else(|| "no channel".to_owned(), |tx| tx.lane_report());
     format!(
         "bob: emitted {}, datagram frames {}, stream frames {}, messages {}, replaced {}, dropped {}, \

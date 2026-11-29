@@ -570,8 +570,24 @@ pub enum GetNotice {
         /// Why.
         why: Refusal,
     },
-    /// The live part ended; kept data goes on.
+    /// The live part ended; kept data goes on. With author slots it keeps its meaning for the
+    /// whole `Items`: no session of any slot of that sender is held (and none can be asked) any
+    /// more. A slot that ends while the sender's others are held is told
+    /// [`GetNotice::AuthorEnded`] instead.
     LiveEnded(LiveEnd),
+    /// One author slot of a sender ended (`END`, a lapse, a demotion, the sender's death) and
+    /// this device still holds a session of another slot of the same sender and mode: the others
+    /// go on, and so does this `Items`. Told after what the slot had queued. When the last slot
+    /// ends, [`GetNotice::LiveEnded`] is told as for any single channel. A slot replaced by a
+    /// newer channel of the same slot is told to nobody.
+    AuthorEnded {
+        /// The sender's device.
+        writer: Name,
+        /// The author slot that ended: the `Emitted::slot` of its items.
+        slot: u16,
+        /// Why.
+        reason: EndReason,
+    },
     /// The kept part ended and gives nothing more, while the live part goes on: this device's
     /// person is no reader of the sealed space any more (a removal reached this node), or the
     /// feed had to read the heads again and could not trust the register (an entry of a sealed
@@ -583,14 +599,17 @@ pub enum GetNotice {
         why: String,
     },
     /// A signed checkpoint contradicted these emissions: a frame this `Items` was given for the
-    /// writer's channel is not one the writer's checkpoint lists. Discard what was delivered with
-    /// a `seq` from `from` to `to` (inclusive); delivered items stay delivered, nothing is taken
-    /// back by the stream itself. When a frame that is not data (a `BIND`, a `HELLO`, a standing
-    /// bracket) was contradicted, `to` is the highest sequence accepted at that time: what
-    /// followed was read under a table or a state a key holder wrote.
+    /// writer's channel of author `slot` is not one the writer's checkpoint lists. Discard what
+    /// was delivered with that slot and a `seq` from `from` to `to` (inclusive): sequences are
+    /// per slot, so a sequence alone would name several authors' items. Delivered items stay
+    /// delivered, nothing is taken back by the stream itself. When a frame that is not data (a
+    /// `BIND`, a `HELLO`, a standing bracket) was contradicted, `to` is the highest sequence
+    /// accepted at that time: what followed was read under a table or a state a key holder wrote.
     Retracted {
         /// The writer's device.
         writer: Name,
+        /// The author slot of the channel the sequences are of.
+        slot: u16,
         /// The first retracted sequence.
         from: u64,
         /// The last retracted sequence.

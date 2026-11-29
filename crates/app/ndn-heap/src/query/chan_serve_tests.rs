@@ -1129,7 +1129,7 @@ async fn no_state_survives_an_answer() {
             alice
                 .chan
                 .channels
-                .receiver_count(&space(), ChannelMode::Ask),
+                .receiver_count(&space(), ChannelMode::Ask, 0),
             alice.query.table.prefixes(&space()).len(),
         )
     };
@@ -1266,7 +1266,7 @@ async fn an_ask_channel_carries_no_emission_and_emit_refuses_it() {
     // The server made no sender of it: nothing to emit into, and nothing sent but the answer.
     let alice = &bed.alice().inner;
     assert!(alice.chan.tx.all().is_empty());
-    assert!(alice.chan.tx.get(&space(), ChannelMode::Ask).is_none());
+    assert!(alice.chan.tx.get(&space(), ChannelMode::Ask, 0).is_none());
     assert!(!ChannelMode::Ask.needs_stream());
 
     // A frame of a data layout that names the session id is dropped before any key is tried.
@@ -1561,6 +1561,7 @@ async fn an_asker_chosen_lifetime_is_capped_by_the_server_and_the_session_says_s
         lifetime: 86_400,
         epoch: None,
         since: None,
+        slot: None,
         new: false,
         chain: bob.inner.signer_chain(),
     };
@@ -1639,7 +1640,7 @@ async fn a_setup_refused_for_a_full_pair_table_takes_no_receiver_slot() {
             .inner
             .chan
             .channels
-            .receiver_count(&space(), ChannelMode::Ask),
+            .receiver_count(&space(), ChannelMode::Ask, 0),
         0,
         "the refused setup left a receiver behind: a slot of the channel (and of her person's 32) \
          taken by an asker that holds no pair"
