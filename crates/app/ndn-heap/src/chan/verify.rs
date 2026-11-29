@@ -633,6 +633,15 @@ impl Verify {
     }
 
     /// The lowest slot none of whose frames waits for a checkpoint.
+    ///
+    /// Cost: O(1) for an honest sender, whose settled slots lie below the last checkpoint's range
+    /// and whose waiting ones above it, so the lowest slot is settled. Otherwise it walks the
+    /// waiting slots below the lowest settled one: a key holder can seal frames at sequences it
+    /// is free to use below the settled slots (each waits until a checkpoint's `lo` passes it),
+    /// and each later offer at a full table then walks that prefix, at most 4,096 steps of the
+    /// slot map, to give up one settled slot. Bounded and modest (a rare regime, the settled slots
+    /// being the sender's, which the holder cannot make; once none is left this returns at the
+    /// first test), so no second index of the settled slots is kept (§13.12 item 66).
     fn lowest_settled(&self) -> Option<u64> {
         if self.slots.len() <= self.pending.len() {
             return None;
@@ -704,12 +713,17 @@ impl Verify {
         let octets = accepted.frame.len();
         if absent {
             // A slot that holds only settled frames (a checkpoint judged them: what is kept is
-            // a hash, to know a copy of the frame) has nothing left to protect, so it is the
-            // first to give way, whatever the sequence of the new frame. Only a table whose every
-            // slot waits for a checkpoint refuses a frame far above the rest, or forgets the
-            // sender's own frames: a sender that is flooded sends frames spaced by more than the
-            // replay window (the messages it replaced took sequences it never framed), and that
-            // must not read as a key holder sealing frames far ahead.
+            // a hash, to know a copy of the frame) has nothing left to protect, so at the **slot
+            // bound** it is the first to give way, whatever the sequence of the new frame. Only a
+            // table whose every slot waits for a checkpoint refuses a frame far above the rest,
+            // or forgets the sender's own frames: a sender that is flooded sends frames spaced by
+            // more than the replay window (the messages it replaced took sequences it never
+            // framed), and that must not read as a key holder sealing frames far ahead.
+            // The **octet bound** (`room`) is not relaxed: a settled slot holds no octets, so
+            // giving it up frees none, and the slots that free octets wait for a checkpoint,
+            // which a frame far above them must not push out (a key holder could so hide its own
+            // frames from the next checkpoint). A far frame at the octet bound is refused
+            // (§13.12 item 65).
             if let Some(settled) = self.lowest_settled() {
                 self.forget_slot(settled);
             } else if self.far_above(seq0) {
@@ -1266,6 +1280,190 @@ mod tests {
         assert_eq!(v.slots(), SLOTS_MAX);
     }
 
+    /// The lowest slot with no frame waiting for a checkpoint is what a scan of every slot finds,
+    /// on a table where settled and waiting slots are mixed: late frames (below, between and above
+    /// the settled ones) wait for a checkpoint that may never reach them. Each settled slot is
+    /// given up in turn, lowest first, and the waiting slots stay.
+    #[test]
+    fn the_lowest_settled_slot_is_what_a_scan_of_the_slots_finds() {
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        let scan = |v: &Verify| {
+            v.slots
+                .iter()
+                .find(|(_, slot)| {
+                    slot.entries
+                        .iter()
+                        .all(|e| matches!(e.state, State::Settled { .. }))
+                })
+                .map(|(seq0, _)| *seq0)
+        };
+        assert_eq!(v.lowest_settled(), None, "an empty table");
+        // Even sequences 100 to 198, settled by one checkpoint.
+        let settled: Vec<(u64, Bytes)> = (100..200u64)
+            .step_by(2)
+            .map(|s| (s, frame(s, 64)))
+            .collect();
+        for (seq0, f) in &settled {
+            assert!(v.offer(*seq0, accepted(f, 1, 0)).1.is_ok());
+        }
+        assert_eq!(v.lowest_settled(), None, "all of them wait");
+        let listed: Vec<(u64, &Bytes)> = settled.iter().map(|(s, f)| (*s, f)).collect();
+        v.judge(&record(100, 200, &listed), &frame(9_999, 64));
+        assert_eq!((v.lowest_settled(), scan(&v)), (Some(100), Some(100)));
+        // Late frames that wait: below the lowest, between settled ones, above the highest.
+        for seq0 in [10u64, 11, 50, 101, 111, 151, 197, 201, 205] {
+            assert!(
+                v.offer(seq0, accepted(&frame(seq0, 64), 1, 0)).1.is_ok(),
+                "{seq0}"
+            );
+        }
+        assert_eq!(v.pending.len(), 9);
+        let mut order = Vec::new();
+        while let Some(low) = v.lowest_settled() {
+            assert_eq!(Some(low), scan(&v), "after {} given up", order.len());
+            order.push(low);
+            v.forget_slot(low);
+        }
+        assert_eq!(scan(&v), None);
+        assert_eq!(
+            order,
+            (100..200u64).step_by(2).collect::<Vec<_>>(),
+            "the settled slots go lowest first"
+        );
+        assert_eq!(
+            v.pending.len(),
+            v.slots.len(),
+            "what is left all waits: nothing waiting was given up"
+        );
+        assert_eq!(v.pending.len(), 9);
+    }
+
+    /// A table of 4,096 slots that all wait for a checkpoint has nothing to give up but the
+    /// sender's own frames: a frame far above them (more than the replay window) is refused and
+    /// forgets nothing, as a frame a key holder sealed far ahead must be; one inside the window is
+    /// kept at the cost of the oldest.
+    #[test]
+    fn a_table_of_4096_waiting_slots_refuses_a_frame_far_above_and_forgets_nothing() {
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        for seq0 in 0..SLOTS_MAX as u64 {
+            assert!(v.offer(seq0, accepted(&frame(seq0, 64), 1, 0)).1.is_ok());
+        }
+        assert_eq!((v.slots(), v.pending.len()), (SLOTS_MAX, SLOTS_MAX));
+        let far = SLOTS_MAX as u64 + REPLAY_WINDOW + 10;
+        let (forgot, kept) = v.offer(far, accepted(&frame(far, 64), 9, 0));
+        assert_eq!((forgot, kept), (0, Err(NotKept::Far)));
+        assert_eq!((v.slots(), v.pending.len()), (SLOTS_MAX, SLOTS_MAX));
+        assert_eq!(
+            v.seen(0, &frame(0, 64)),
+            Dup::Same,
+            "the oldest is still held"
+        );
+        let near = SLOTS_MAX as u64 + 5;
+        let (forgot, kept) = v.offer(near, accepted(&frame(near, 64), 1, 0));
+        assert_eq!(
+            (forgot, kept),
+            (1, Ok(())),
+            "inside the window: the oldest goes"
+        );
+        assert_eq!(v.seen(0, &frame(0, 64)), Dup::Unknown);
+        assert_eq!(v.seen(1, &frame(1, 64)), Dup::Same);
+    }
+
+    /// Across the end of the settled slots: 4,096 settled slots, then 5,000 frames offered one
+    /// after the other (spaced by more than the window). The first 4,096 each take the lowest
+    /// settled slot (nothing waiting is forgotten, nothing is refused, everything offered waits);
+    /// after that the table is all waiting and each takes the oldest waiting slot, counted.
+    #[test]
+    fn offers_across_the_end_of_the_settled_slots_never_forget_a_waiting_frame_before_it() {
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        let first: Vec<Bytes> = (0..SLOTS_MAX as u64).map(|s| frame(s, 64)).collect();
+        for (seq0, f) in first.iter().enumerate() {
+            assert!(v.offer(seq0 as u64, accepted(f, 1, 0)).1.is_ok());
+        }
+        let listed: Vec<(u64, &Bytes)> = first
+            .iter()
+            .enumerate()
+            .map(|(s, f)| (s as u64, f))
+            .collect();
+        v.judge(&record(0, SLOTS_MAX as u64, &listed), &frame(9_999, 64));
+        assert_eq!((v.slots(), v.pending.len()), (SLOTS_MAX, 0));
+        // The first 4,096 are spaced by three windows (a flooded sender); the rest follow close,
+        // as a sender does once its queue empties.
+        let spacing = 3 * REPLAY_WINDOW;
+        let last_far = SLOTS_MAX as u64 + (SLOTS_MAX as u64 - 1) * spacing;
+        let mut waiting: Vec<(u64, Bytes)> = Vec::new();
+        for i in 0..5_000u64 {
+            let seq0 = if i < SLOTS_MAX as u64 {
+                SLOTS_MAX as u64 + i * spacing
+            } else {
+                last_far + 10 * (i - SLOTS_MAX as u64 + 1)
+            };
+            let f = frame(100_000 + i, 64);
+            let (forgot, kept) = v.offer(seq0, accepted(&f, 1, 1));
+            waiting.push((seq0, f));
+            if i < SLOTS_MAX as u64 {
+                assert_eq!((forgot, kept), (0, Ok(())), "frame {i}");
+                assert_eq!(
+                    v.pending.len(),
+                    (i + 1) as usize,
+                    "none waiting was given up"
+                );
+                assert_eq!(v.uncovered(), ((i + 1) as usize, (i + 1) as usize * 64));
+                assert_eq!(
+                    v.seen(i, &first[i as usize]),
+                    Dup::Unknown,
+                    "the lowest settled slot went"
+                );
+            } else {
+                assert_eq!(
+                    (forgot, kept),
+                    (1, Ok(())),
+                    "frame {i}: one waiting slot goes"
+                );
+                assert_eq!(v.pending.len(), SLOTS_MAX);
+            }
+        }
+        // The first frames of the far-spaced phase are runs of their own, below the run the
+        // later ones joined, and are still held.
+        for (seq0, f) in &waiting[..100] {
+            assert_eq!(v.seen(*seq0, f), Dup::Same);
+        }
+        assert_eq!(v.slots(), SLOTS_MAX);
+    }
+
+    /// The octet bound is not relaxed by settled slots: a settled slot holds no octets, so giving
+    /// it up frees none, and the slots that do free octets wait for a checkpoint, which a frame far
+    /// above them must not push out (a key holder could so hide its own frames from the next
+    /// checkpoint). A far frame at the octet bound is refused whatever else the table holds, and
+    /// the waiting frames stay (§13.12 item 65).
+    #[test]
+    fn at_the_octet_bound_a_far_frame_is_refused_even_when_the_table_holds_settled_slots() {
+        let budget = Arc::new(Budget::default());
+        let mut v = verify(&budget);
+        let small: Vec<(u64, Bytes)> = (0..30u64).map(|s| (s, frame(s, 64))).collect();
+        for (seq0, f) in &small {
+            assert!(v.offer(*seq0, accepted(f, 1, 0)).1.is_ok());
+        }
+        let listed: Vec<(u64, &Bytes)> = small.iter().map(|(s, f)| (*s, f)).collect();
+        v.judge(&record(0, 30, &listed), &frame(9_999, 64));
+        let each = 100 * 1024;
+        for seq0 in 100..120u64 {
+            assert!(v.offer(seq0, accepted(&frame(seq0, each), 1, 0)).1.is_ok());
+        }
+        let far = 119 + REPLAY_WINDOW + 5;
+        let (forgot, kept) = v.offer(far, accepted(&frame(far, each), 9, 0));
+        assert_eq!((forgot, kept), (0, Err(NotKept::Far)));
+        assert_eq!(
+            v.seen(100, &frame(100, each)),
+            Dup::Same,
+            "the oldest waiting stays"
+        );
+        assert_eq!(v.seen(5, &small[5].1), Dup::Same, "and the settled slots");
+    }
+
     /// A frame at a sequence already accepted costs a comparison; one that differs gets an AEAD
     /// attempt, at most 3 for each sequence, and then is a copy too: garbage at one sequence
     /// cannot cost more than three attempts.
@@ -1761,9 +1959,15 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let mut seq0 = 0u64;
+        // (the sender's counter starts above the table)
+        // A full table to begin with, so that the walks below run on 4,096 slots.
+        for at in 0..SLOTS_MAX as u64 {
+            let _ = v.offer(at, accepted(&frame(at, 64), 1, 0));
+        }
+        let mut seq0 = SLOTS_MAX as u64;
         for step in 0..6_000u32 {
-            match next() % 9 {
+            let op = next() % 9;
+            match op {
                 0..=3 => {
                     // The sender's next frame, sometimes after a long silence.
                     seq0 += 1
@@ -1777,10 +1981,14 @@ mod tests {
                     let _ = v.offer(seq0, accepted(&f, 1, 0));
                 }
                 4 => {
-                    // A frame at any sequence near or far.
+                    // A frame at any sequence near or far that holds no frame yet (`offer` is for
+                    // the first frame accepted at a sequence: the replay window and `seen` keep
+                    // a second one away, and `conflict` takes it).
                     let at = next() % (seq0 + 2 * REPLAY_WINDOW + 1);
                     let f = frame(at, 64);
-                    let _ = v.offer(at, accepted(&f, 9, 0));
+                    if !v.slots.contains_key(&at) {
+                        let _ = v.offer(at, accepted(&f, 9, 0));
+                    }
                 }
                 5 => {
                     v.forget_farthest();
@@ -1813,6 +2021,16 @@ mod tests {
                     let _ = v.judge(&record(lo, lo + 400, &listed), &Bytes::from_static(b"cp"));
                 }
             }
+            let scan = v
+                .slots
+                .iter()
+                .find(|(_, slot)| {
+                    slot.entries
+                        .iter()
+                        .all(|e| matches!(e.state, State::Settled { .. }))
+                })
+                .map(|(seq0, _)| *seq0);
+            assert_eq!(v.lowest_settled(), scan, "lowest settled after step {step}");
             let (low, starts) = scanned(&v);
             assert_eq!(v.starts, starts, "run starts after step {step}");
             assert_eq!(v.run_low(), low, "run low after step {step}");
@@ -1832,7 +2050,7 @@ mod tests {
                 .values()
                 .map(|s| s.entries.len().saturating_sub(1))
                 .sum();
-            assert_eq!(v.extra, extra, "second frames after step {step}");
+            assert_eq!(v.extra, extra, "second frames after step {step} (op {op})");
         }
         v.release_all();
         assert!(v.starts.is_empty());
