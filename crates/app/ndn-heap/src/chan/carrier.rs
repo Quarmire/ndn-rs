@@ -123,7 +123,7 @@ pub trait Carrier: Send + Sync {
     }
 
     /// The combining writer is about to hand this carrier the first datagram of a **pass** (up to
-    /// [`COMBINE_MAX`](super::tx::COMBINE_MAX) frames from an emission, or the whole drain from
+    /// `COMBINE_MAX` (4) frames from an emission, or the whole drain from
     /// [`on_ready`](Self::on_ready)): a ring carrier publishes the frames of a pass without
     /// waking its readers and wakes them once at [`batch_done`](Self::batch_done) (SHAPES-RING
     /// §3.2). A publish made outside a pass (no `batch_begin` before it: the stream lane, or a

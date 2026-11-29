@@ -962,12 +962,15 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+    /// One attach request as the fake saw it: the ring name, the secret and the relay secret.
+    type AttachSeen = (Vec<u8>, [u8; 32], [u8; 32]);
+
     /// A ring attacher that makes a quiet face for each ring and records what it was asked.
     struct FakeRings {
         calls: AtomicUsize,
         next: AtomicU64,
         refuse: Mutex<Option<RingAttachRefused>>,
-        seen: Mutex<Vec<(Vec<u8>, [u8; 32], [u8; 32])>>,
+        seen: Mutex<Vec<AttachSeen>>,
         /// Bind this id, for this registrant and with this ring face, from inside `attach`: the
         /// race the verb's own bind loses.
         steal: Mutex<Option<(SideId, FaceId, FaceId)>>,
@@ -1070,13 +1073,14 @@ mod tests {
         );
         assert_eq!(binding.rate.map(|r| r.bytes_per_sec), Some(5_000));
         assert!(engine.faces().get(FaceId(100)).is_some());
-        let seen = rings.seen.lock().unwrap();
-        assert_eq!(
-            *seen,
-            vec![(b"ring-a".to_vec(), [1u8; 32], [2u8; 32])],
-            "the attacher got the ring and both secrets"
-        );
-        drop(seen);
+        {
+            let seen = rings.seen.lock().unwrap();
+            assert_eq!(
+                *seen,
+                vec![(b"ring-a".to_vec(), [1u8; 32], [2u8; 32])],
+                "the attacher got the ring and both secrets"
+            );
+        }
 
         // The table shows it.
         let list = call(&engine, b"list", ControlParameters::default()).await;
