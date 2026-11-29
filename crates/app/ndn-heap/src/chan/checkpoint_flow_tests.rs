@@ -2483,3 +2483,35 @@ async fn a_sender_key_revoked_mid_session_stops_its_next_frame_and_its_next_chec
         );
     }
 }
+
+/// A `Reliable` channel read with `Trust::Verified`, whose sender wrote a little over 1 MiB (what
+/// its first checkpoint trigger allows) before the checkpoint that covers it: nothing is lost.
+/// KNOWN DEFECT, reproduced here (found by the ring e2e): a `Verified` reader holds each small
+/// frame twice, its sealed copy (the checkpoint's slot) and the opened frame it waits to deliver
+/// (`covered` is true only for pooled frames), both charged to the channel's 2 MiB share
+/// ([`super::verify::CHANNEL_BYTES`]), so about 1 MiB of honest uncovered data sheds the oldest
+/// frames, told `Lagged` (219 of 1,200 here). The sender's first checkpoint comes after 1 MiB
+/// plus its FIFO (`CHECKPOINT_OCTETS`), so a fast writer always crosses it. The cure is a spec
+/// decision (channel.md §15.4/§15.7: the share, or the sender's trigger, must count the second copy).
+#[ignore = "known defect: a Verified reader sheds the oldest frames past ~1 MiB uncovered (see the doc comment)"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verified_reliable_reader_loses_nothing_of_what_an_honest_sender_leaves_uncovered() {
+    let mut ck = ck(ChannelMode::Reliable, verified(), LinkConfig::default()).await;
+    ck.pause_tick();
+    let s = ck.start();
+    let total: u64 = 1_200;
+    let frames: Vec<Bytes> = (0..total)
+        .map(|i| ck.data(s + i, (i % 20) as u8, &[(i % 251) as u8; 1_024]))
+        .collect();
+    for (i, frame) in frames.iter().enumerate() {
+        let got = ck.deliver(frame, HONEST, ck.at(1 + i as u64 / 100)).await;
+        assert_eq!(got, Delivery::Deferred, "frame {i}");
+    }
+    let refs: Vec<&Bytes> = frames.iter().collect();
+    let cp = ck.checkpoint(s + total, s, s + total, &refs);
+    ck.checkpoint_in(&cp, HONEST, 25).await;
+    let events = ck.events();
+    let lost: Vec<_> = events.iter().filter(|e| e.is_err()).collect();
+    assert!(lost.is_empty(), "told lost: {lost:?}");
+    assert_eq!(events.len() as u64, total, "every frame delivered");
+}
