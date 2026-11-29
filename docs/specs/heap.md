@@ -3041,7 +3041,13 @@ never the current value of a path.
    discarding the oldest and telling `Lagged`), its `author` is this node's device and
    person, `Emitted::slot` is the channel's author slot (0 for the node itself), and
    `Emitted::verified` is `true` at once, for `Trust::Prompt` and `Trust::Verified`
-   alike: the node made it and it never left the process.
+   alike: the node made it and it never left the process. The reader's queue is bounded
+   as charged (1 MiB: payload and 64 an entry; a message that does not fit waits for
+   room, one over the bound is taken alone), a payload of at most 16 KiB is copied so a
+   slice never pins a larger buffer, and a `Block` reader that nothing reads holds every
+   emission of its space and mode: read the `Items` in another task or in the same
+   `select!`, or open the `get` with `Congestion::Drop` (channel.md §17.11 items 9 and 11,
+   §13.12.1).
 10. *Author slots.* One device may have several authors in one (space, mode), each its
    own channel named by a slot (channel.md §3.8, §17.6): **one `Items` takes every slot
    of a sender**, with no order between slots (`Reliable` and `Window` in order within a
@@ -3051,7 +3057,12 @@ never the current value of a path.
    identity of an emission, `GetNotice::Retracted { writer, slot, from, to }` names the
    slot, and a slot that ends while another of the sender goes on is told
    `GetNotice::AuthorEnded { writer, slot, reason }`; `LiveEnded` is told when the last
-   slot ends. A sender with one slot tells exactly what it told before slots.
+   slot ends. A device has at most 8 live slots per (space, mode), its own node's slot 0
+   counted whether it is live or not (so at most 7 of apps); a receiver holds at most 8
+   sessions per sender, always within the slots of the sender's newest signed answer: a slot
+   the answer no longer lists ends as if the sender had closed it (`AuthorEnded` with
+   `EndReason::Closed`). A slot of an app has no idle expiry: its holder closes it. A sender
+   with one slot tells exactly what it told before slots.
 
 `get` refuses with `BadRequest` for `kept: false` with `Live::Off` (it asks for
 nothing), `NotAllowed` for `Live::Emitted` on a space this device only follows

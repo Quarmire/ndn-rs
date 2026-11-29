@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use futures::Stream;
@@ -61,6 +61,17 @@ pub(crate) struct SinkState {
 }
 
 impl SinkState {
+    /// Nothing queued, open.
+    fn empty() -> SinkState {
+        SinkState {
+            latest: Coalescing::new(PAIRS_MAX, LATEST_BYTES),
+            fifo: Fifo::new(QUEUE_BYTES),
+            ends: VecDeque::new(),
+            notices: VecDeque::new(),
+            closed: false,
+        }
+    }
+
     #[inline(always)]
     fn take_notice_first(&mut self) -> Option<Result<Got, GetNotice>> {
         let missed = self.latest.take_missed();
@@ -114,6 +125,8 @@ pub(crate) struct Sink {
     waker: AtomicWaker,
     /// Woken when the FIFO has room again, or the sink is closed.
     room: Notify,
+    /// How many emitters wait on `room` ([`Self::wait_room_for`]): a pop wakes them only then.
+    waiting: AtomicUsize,
 }
 
 impl Sink {
@@ -131,15 +144,10 @@ impl Sink {
             overflow,
             trust,
             hello: AtomicBool::new(false),
-            state: Mutex::new(SinkState {
-                latest: Coalescing::new(PAIRS_MAX, LATEST_BYTES),
-                fifo: Fifo::new(QUEUE_BYTES),
-                ends: VecDeque::new(),
-                notices: VecDeque::new(),
-                closed: false,
-            }),
+            state: Mutex::new(SinkState::empty()),
             waker: AtomicWaker::new(),
             room: Notify::new(),
+            waiting: AtomicUsize::new(0),
         }
     }
 
@@ -288,6 +296,27 @@ impl Sink {
         self.room.notify_waiters();
     }
 
+    /// The reader is gone: stop taking messages **and let go of what is queued** (its octets are
+    /// freed now, not when the last holder of the `Sink` lets go: the senders' local feed names
+    /// the sink until its channel emits or ends).
+    pub(crate) fn cancel(&self) {
+        let queued = std::mem::replace(
+            &mut *self.state.lock(),
+            SinkState {
+                closed: true,
+                ..SinkState::empty()
+            },
+        );
+        drop(queued);
+        self.waker.wake();
+        self.room.notify_waiters();
+    }
+
+    /// Whether this sink's path filter keeps `path`.
+    pub(crate) fn wants(&self, path: &Name) -> bool {
+        self.select.matches(path)
+    }
+
     /// Whether a `Reliable` or `Window` message cannot be taken now without discarding or
     /// passing the bound: the receiver does not take the next stream frame while this holds.
     pub(crate) fn blocks(&self) -> bool {
@@ -295,26 +324,56 @@ impl Sink {
         !st.closed && self.overflow == Congestion::Block && st.fifo.is_full()
     }
 
-    /// Whether this sink takes `path` and [`Self::blocks`]: the emission of a `Reliable` or
-    /// `Window` message at `path` by this node waits for it (the local feed).
-    pub(crate) fn blocks_path(&self, path: &Name) -> bool {
-        self.select.matches(path) && self.blocks()
+    /// Whether a message of `payload` octets cannot be queued now without passing the bound
+    /// ([`Fifo::fits`]: it fits, or the queue is empty and takes it alone) and the reader is a
+    /// `Block` one: the emission of this node waits (the local feed). Unlike [`Self::blocks`] it
+    /// is about the message in hand, so a message far over what is left of the bound waits for
+    /// the room it needs and never rides on a queue that is merely not full.
+    fn blocks_for(&self, payload: usize) -> bool {
+        let st = self.state.lock();
+        !st.closed && self.overflow == Congestion::Block && !st.fifo.fits(payload)
+    }
+
+    /// Whether this sink takes `path` and [`Self::blocks_for`] a message of `payload` octets:
+    /// the emission of a `Reliable` or `Window` message at `path` by this node waits for it.
+    pub(crate) fn blocks_path(&self, path: &Name, payload: usize) -> bool {
+        self.select.matches(path) && self.blocks_for(payload)
     }
 
     /// Wait until the FIFO has room (or the sink is closed). Returns at once when it has.
     pub(crate) async fn wait_room(&self) {
+        self.wait_while(|| self.blocks()).await;
+    }
+
+    /// Wait until a message of `payload` octets can be queued (or the sink is closed).
+    pub(crate) async fn wait_room_for(&self, payload: usize) {
+        self.wait_while(|| self.blocks_for(payload)).await;
+    }
+
+    async fn wait_while(&self, blocked: impl Fn() -> bool) {
+        // Counted for as long as the wait lives, cancelled or not.
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.waiting);
         loop {
             let mut notified = pin!(self.room.notified());
             notified.as_mut().enable();
-            if !self.blocks() {
+            if !blocked() {
                 return;
             }
             notified.await;
         }
     }
 
-    fn freed(&self, was_full: bool, st: &SinkState) -> bool {
-        was_full && !st.fifo.is_full()
+    /// Whether the queue shrank from `was` octets to what it holds in `st` while an emitter
+    /// waits for room: the waiter looks again (what it needs is its own to say).
+    fn freed(&self, was: usize, st: &SinkState) -> bool {
+        st.fifo.bytes() < was && self.waiting.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -439,11 +498,11 @@ impl Items {
             let node = &self.node;
             node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
             let mut st = live.sink.state.lock();
-            let was_full = st.fifo.is_full();
+            let was = st.fifo.bytes();
             while let Some(got) = st.take_item() {
                 buf.push(got);
             }
-            let freed = live.sink.freed(was_full, &st);
+            let freed = live.sink.freed(was, &st);
             drop(st);
             if freed {
                 live.sink.room.notify_waiters();
@@ -503,10 +562,10 @@ impl Items {
     #[inline(always)]
     fn take_live(sink: &Sink) -> (Option<Result<Got, GetNotice>>, bool) {
         let mut st = sink.state.lock();
-        let was_full = st.fifo.is_full();
+        let was = st.fifo.bytes();
         let next = st.take_notice_first();
         let closed = st.closed;
-        let freed = sink.freed(was_full, &st);
+        let freed = sink.freed(was, &st);
         drop(st);
         if freed {
             sink.room.notify_waiters();
@@ -603,7 +662,7 @@ impl Drop for Items {
     fn drop(&mut self) {
         // The kept feed closes its watcher as it is dropped.
         if let Some(live) = &self.live {
-            live.sink.close();
+            live.sink.cancel();
             self.node.chan.rx.remove_sink(&live.sink);
             // A session no other `Items` takes lapses, and its route is given up.
             self.node.chan_route_release(&live.sink);

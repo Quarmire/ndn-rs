@@ -432,3 +432,78 @@ async fn the_announce_lists_the_live_slots_of_a_mode_and_none_when_slot_zero_is_
     );
     assert_eq!(listed.slots.len(), 1);
 }
+
+/// Slot 0 is counted live while it is absent: with every app slot the sender may open already
+/// open, the node's own first emission still makes slot 0, the session is still answerable and
+/// the announce decodes (a ninth slot would make the session unencodable and every hearer reject
+/// the announce, with the other modes in it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_slots_leave_the_node_its_own_so_its_first_emit_stays_answerable_and_announced() {
+    use super::wire::SLOTS_MAX;
+    let rig = new_rig(&["/alice/laptop", "/bob/phone"]).await;
+    let (share, change) = public_with(&["/bob"], &[]);
+    let heap = shared(&rig, share, change).await;
+    let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
+    let mode = ChannelMode::Latest;
+    let mut opened = 0;
+    for _ in 0..SLOTS_MAX {
+        if heap.open_slot(mode).is_ok() {
+            opened += 1;
+        }
+    }
+    assert_eq!(
+        opened,
+        SLOTS_MAX - 1,
+        "slot 0 is absent and is one of the eight"
+    );
+    heap.emit(&n("/p"), BYTES, EmitOptions::latest())
+        .await
+        .expect("the node's own channel is made");
+
+    let record = session(bob, alice, mode, None).await;
+    assert_eq!(record.slot, 0, "slot 0 is the lowest live slot");
+    assert_eq!(record.slots.len(), SLOTS_MAX, "{:?}", record.slots);
+    let (_, announced) = alice.inner.announce_record(&space()).expect("an announce");
+    let announced = Announce::decode(announced).expect("the announce decodes");
+    assert_eq!(announced.slots_of(mode), record.slots);
+}
+
+/// A closed channel leaves nothing behind in the sender's table: churning author slots (65,535
+/// numbers per space and mode) must not grow `Tx`, nor the work of every maintenance pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_slots_leaves_no_sender_entry_behind() {
+    let rig = new_rig(&["/alice/laptop"]).await;
+    let (share, change) = public_with(&[], &[]);
+    let heap = shared(&rig, share, change).await;
+    let alice = &rig.nodes[0];
+    let mode = ChannelMode::Latest;
+    heap.emit(&n("/p"), BYTES, EmitOptions::latest())
+        .await
+        .unwrap();
+    let tx = &alice.inner.chan.tx;
+    let own = tx.all().len();
+    assert_eq!(own, 1, "the node's own sender");
+    for _ in 0..3 {
+        let slots: Vec<u16> = (0..4).map(|_| heap.open_slot(mode).unwrap()).collect();
+        for slot in &slots {
+            heap.emit_slot(*slot, &n("/p"), BYTES, EmitOptions::latest())
+                .await
+                .unwrap();
+        }
+        assert_eq!(tx.all().len(), own + 4, "a sender for each open slot");
+        for slot in &slots {
+            assert!(heap.close_slot(mode, *slot));
+        }
+        alice.inner.chan_tick(crate::rt::Instant::now()).await;
+        assert_eq!(
+            tx.all().len(),
+            own,
+            "the senders of the slots closed were left in Tx"
+        );
+    }
+    // The node's own channel goes on: its sender is still the one held.
+    heap.emit(&n("/q"), BYTES, EmitOptions::latest())
+        .await
+        .unwrap();
+    assert_eq!(tx.all().len(), own);
+}

@@ -221,6 +221,12 @@ impl Heap {
     /// that lifetime. **A sender with no receiver sends nothing and returns at once** (a standing
     /// value and a window are still kept).
     ///
+    /// **Your own readers are given the message too** (channel.md §17.11), and a `Reliable` or
+    /// `Window` emission waits for every [`Congestion::Block`](crate::Congestion::Block) reader of
+    /// this node (the default of [`Heap::get`]) that has no room for it. A task that holds such an
+    /// [`Items`](super::items::Items) and awaits `emit` waits for itself: read the `Items` in
+    /// another task or in the same `select!`, or open the `get` with `Congestion::Drop`.
+    ///
     /// # Errors
     ///
     /// Each [`EmitError`] says why and, by [`EmitError::next`], what to do: `NotWriter` (ask the
@@ -327,10 +333,17 @@ impl Heap {
             node.chan
                 .channels
                 .open(space, mode, audience, judged_at, now)
-                .map_err(|_cap: Cap| EmitError::TooLarge {
-                    what: "channels of this device",
-                    size: super::channels::CHANNELS_PER_SENDER + 1,
-                    max: super::channels::CHANNELS_PER_SENDER,
+                .map_err(|cap: Cap| match cap {
+                    Cap::Slots => EmitError::TooLarge {
+                        what: "live author slots of this space and mode (AuthorsFull: close one, or write another mode)",
+                        size: SLOTS_MAX + 1,
+                        max: SLOTS_MAX,
+                    },
+                    _ => EmitError::TooLarge {
+                        what: "channels of this device",
+                        size: super::channels::CHANNELS_PER_SENDER + 1,
+                        max: super::channels::CHANNELS_PER_SENDER,
+                    },
                 })?
         } else {
             node.chan
@@ -412,8 +425,10 @@ impl Heap {
     /// # Errors
     ///
     /// `NotWriter` and `NotReady` as `emit`; `TooLarge` when the space and mode have 8 live slots
-    /// already (`AuthorsFull`: close one or write another mode) or the device keeps 128 channels
-    /// in slots of apps; `Local` after 65,535 slot numbers (`TooMany`: restart the holder);
+    /// already, **slot 0 counted whether it is live or not** (the node's own channel keeps its
+    /// place: at most seven slots of apps; `AuthorsFull`: close one or write another mode) or the
+    /// device keeps 128 channels in slots of apps; `Local` after 65,535 slot numbers (`TooMany`:
+    /// restart the holder);
     /// `FixRequest` for `Ask`, which is no mode of `emit`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_slot(&self, mode: ChannelMode) -> Result<u16, EmitError> {

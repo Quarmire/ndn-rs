@@ -17,7 +17,10 @@
 //!    again soon), a newer one waits for the record (`NotReady`);
 //! 6. the wrapped key opens under this device's recipient secret with the Data's name as the AAD
 //!    and is the key the session names (`S_KEY_ID`);
-//! 7. the session is installed: new, or the renewal of the channel already held.
+//! 7. the session is installed: new, or the renewal of the channel already held. The answer lists
+//!    the sender's live slots (at most [`SLOTS_MAX`], one session each here, channel.md §6): a
+//!    session held of a slot it no longer lists ends first, and a session for a slot not held is
+//!    refused when the sender already has [`SLOTS_MAX`] live ones.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -35,9 +38,9 @@ use super::channels::LIFETIME_DEFAULT;
 use super::error::ChanError;
 use super::key::ChannelKey;
 use super::pair::{AskPair, pair_context};
-use super::sessions::{Asking, NotInstalled, RecvSession, Signing};
+use super::sessions::{Asking, EndReason, NotInstalled, RecvSession, Signing};
 use super::standing::{Who, gate, standing};
-use super::wire::{Answer, ChanAsk, ChannelMode, SessionRecord, carrier};
+use super::wire::{Answer, ChanAsk, ChannelMode, SLOTS_MAX, SessionRecord, carrier};
 use crate::error::HeapError;
 use crate::node::NodeInner;
 use crate::rt::Instant;
@@ -363,7 +366,7 @@ impl NodeInner {
             .space_of(space)
             .filter(|s| !s.follower)
             .ok_or_else(|| not_ready(space, "the space is no longer open here as a member"))?;
-        let (session, replay) = {
+        let (session, replay, ended) = {
             let log = held.log.lock();
             // 3. The sender is a writer now.
             if let Err(why) = standing(&log, &self.judge, &key, Who::Writer) {
@@ -451,6 +454,15 @@ impl NodeInner {
             // 7. Installed.
             let judged_at = (generation, log.fold.version().load(Ordering::SeqCst));
             let now = Instant::now();
+            // The answer is the sender's signed word on the slots it has live (at most eight,
+            // this session's among them): a session of its slots this device holds that it does
+            // not list is over at the sender, so it ends here. What is held for a sender is
+            // always within its newest list, never more than eight sessions whatever the sender
+            // lists (a refusal below leaves the ended ones to the next maintenance pass to tell).
+            let ended = self
+                .chan
+                .sessions
+                .end_unlisted(space, sender, mode, &record.slots, asking);
             let existing = self.chan.sessions.get(record.id).filter(|s| {
                 s.ended().is_none()
                     && s.space() == space
@@ -503,6 +515,19 @@ impl NodeInner {
                                 ),
                             ));
                         }
+                        Err(NotInstalled::Full) => {
+                            return Err(bad_answer(
+                                sender,
+                                format!(
+                                    "this device already holds {SLOTS_MAX} sessions of its \
+                                     channels of this space and mode (the most a sender may \
+                                     have, one for each author slot), none of slot {}: nothing \
+                                     was installed; ask again for a slot it lists, or after one \
+                                     of these sessions has ended",
+                                    record.slot
+                                ),
+                            ));
+                        }
                     }
                     (session, Some(replay))
                 }
@@ -514,8 +539,15 @@ impl NodeInner {
                 );
             }
             self.chan.stats.installed.bump();
-            (session, replay)
+            (session, replay, ended)
         };
+        // The `Items` that took a session the answer ended are told, as for an `END`: the
+        // author's slot is over while the sender's others go on.
+        for old in &ended {
+            self.chan
+                .rx
+                .end_channel(&self.chan.sessions, old.id(), &EndReason::Closed);
+        }
         // The route this session came over is kept from now: the first `Keep` goes out at once,
         // and one for every ask made as new, which the sender welcomed and waits a `Keep` for.
         self.chan_route_installed(&session, asking.was_new());

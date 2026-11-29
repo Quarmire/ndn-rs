@@ -9,6 +9,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::FutureExt;
 use ndn_foundation_types::Name;
+use ndn_packet::Interest;
+use ndn_packet::encode::InterestBuilder;
 use ndn_transport::FaceId;
 
 use super::carrier_kit::LinkConfig;
@@ -22,10 +24,12 @@ use super::setup_tests::{
     ask_of, crafted, judge_slot, public_with, record_of, rig, shared as shared_space, signed_ask,
 };
 use super::verbs::{EmitOptions, GetNotice, GetOptions, Got, Kind, LiveEnd, Select};
+use super::wire::Announce;
 use super::wire::ChannelMode::Latest;
 use crate::log::{Alert, Frontier};
 use crate::node::tests::{space, world};
 use crate::test_kit::n;
+use crate::wire::{chan_prefix, sync_group_of};
 
 const X: Bytes = Bytes::from_static(b"x");
 
@@ -89,15 +93,18 @@ async fn a_receiver_asks_each_missing_slot_once_and_holds_all() {
     let (share, change) = public_with(&["/bob"], &[]);
     let heap = shared_space(&rig, share, change).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
-    // Eight live slots: the most a sender has.
-    let slots: Vec<u16> = (0..8).map(|_| heap.open_slot(Latest).unwrap()).collect();
-    assert_eq!(slots, (1..=8).collect::<Vec<u16>>());
+    // Eight live slots: the most a sender has, slot 0 (the node's own, made by its first
+    // emission) and seven of apps.
+    heap.emit(&n("/p"), X, EmitOptions::latest()).await.unwrap();
+    let apps: Vec<u16> = (0..7).map(|_| heap.open_slot(Latest).unwrap()).collect();
+    assert_eq!(apps, (1..=7).collect::<Vec<u16>>());
+    let slots: Vec<u16> = (0..=7).collect();
 
     let info = bob
         .ask_channel_in(&space(), alice.name(), Latest)
         .await
         .expect("a blind ask is answered with the lowest live slot");
-    assert_eq!((info.slot, info.slots.clone()), (1, slots.clone()));
+    assert_eq!((info.slot, info.slots.clone()), (0, slots.clone()));
     eventually("bob holds a session for each of the eight slots", || {
         bob.inner.chan.sessions.all().len() == 8
     })
@@ -122,7 +129,7 @@ async fn a_receiver_asks_each_missing_slot_once_and_holds_all() {
         .map(|s| s.id())
         .collect();
     assert_eq!(ids.len(), 8, "each slot is a channel of its own");
-    // One ask for each slot: the blind one answered slot 1, seven for the others. All eight fit
+    // One ask for each slot: the blind one answered slot 0, seven for the others. All eight fit
     // the sender's per-asker burst, so none was refused as congestion.
     assert_eq!(bob.inner.chan.stats.asked.get(), 8, "once each");
     assert_eq!(
@@ -494,4 +501,178 @@ async fn the_announce_lists_the_slots_and_a_hearer_asks_the_ones_it_lacks() {
     alice.inner.chan_announce(&space()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(s.asked.get(), 3, "a usable session makes no ask");
+}
+
+/// The answer of `sender` to `asker`'s ask for `slot`, crafted as a hostile sender makes it: the
+/// session is for `slot` and lists `listed` as its live slots. Taken as the asker's own ask
+/// would take it.
+async fn take(
+    sender: &crate::node::Node,
+    asker: &crate::node::Node,
+    slot: u16,
+    listed: &[u16],
+) -> Result<std::sync::Arc<super::sessions::RecvSession>, ChanError> {
+    let mut ask = ask_of(asker, Latest);
+    ask.slot = Some(slot);
+    let (_, interest) = signed_ask(asker, sender, &ask);
+    let name = (*interest.name).clone();
+    let mut record = record_of(sender.name(), None);
+    record.id = 1000 + u64::from(slot);
+    record.slot = slot;
+    record.slots = listed.to_vec();
+    let data = crafted(sender, asker, &name, record);
+    judge_slot(asker, sender, &name, data, Some(slot)).await
+}
+
+/// channel.md §6: a receiver holds at most 8 sessions for a (space, sender, mode), one per slot.
+/// A sender that lists seven fresh slot numbers in every answer must not make it hold more: the
+/// newest signed list is the sender's live set, and a session of a slot it no longer lists ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sender_that_lists_fresh_slots_in_every_answer_never_makes_a_receiver_hold_more_than_eight()
+ {
+    let rig = rig(&["/alice/laptop", "/bob/phone"]).await;
+    let (share, change) = public_with(&["/bob"], &[]);
+    shared_space(&rig, share, change).await;
+    let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
+    let mut listed: Vec<u16> = Vec::new();
+    for round in 0..5u16 {
+        listed = (0..8).map(|i| 10 + round * 10 + i).collect();
+        for slot in &listed {
+            take(alice, bob, *slot, &listed)
+                .await
+                .unwrap_or_else(|e| panic!("round {round} slot {slot}: {e:?}"));
+        }
+    }
+    let held = bob.inner.chan.sessions.all();
+    assert!(
+        held.len() <= 8,
+        "{} sessions held for one sender, space and mode after five renewals",
+        held.len()
+    );
+    let mut slots: Vec<u16> = held.iter().map(|s| s.slot()).collect();
+    slots.sort();
+    assert_eq!(
+        slots, listed,
+        "what is held is what the newest answer lists"
+    );
+}
+
+/// A renewal that no longer lists a slot ends its session: it is dropped from the store, and an
+/// `Items` that took it is told `AuthorEnded` (the others go on), as for an `END`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_that_does_not_list_a_slot_any_more_ends_it_and_the_items_are_told_author_ended()
+{
+    let w = wire(LinkConfig::default()).await;
+    w.rig.nodes[1]
+        .inner
+        .chan
+        .tick_paused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let bob = w.bob();
+    let bob_name = w.rig.nodes[1].name().clone();
+    let (one, two) = (
+        bob.open_slot(Latest).unwrap(),
+        bob.open_slot(Latest).unwrap(),
+    );
+    let mut items = items_of(&w);
+    w.join(Latest).await;
+    eventually("carol holds both slots", || {
+        w.carol().inner.chan.sessions.all().len() == 2
+    })
+    .await;
+    for slot in [one, two] {
+        bob.emit_slot(slot, &n("/p"), X, EmitOptions::latest())
+            .await
+            .unwrap();
+    }
+    pump_until(&w, &mut items, |read| items_only(read).len() == 2).await;
+
+    // Slot one is closed at the sender; its `END` stays on the link (nothing is pumped), so what
+    // tells carol is her renewal of slot two, whose answer lists slot two alone.
+    assert!(bob.close_slot(Latest, one));
+    let renewed = w
+        .carol()
+        .inner
+        .chan_ask_slot(&space(), &bob_name, Latest, Some(two))
+        .await
+        .expect("slot two is renewed");
+    assert_eq!(renewed.terms().slots, vec![two]);
+    let carol = &w.carol().inner.chan.sessions;
+    assert!(
+        carol
+            .find_slot(&space(), &bob_name, Latest, one)
+            .is_none_or(|s| s.ended().is_some()),
+        "the session of the slot the answer no longer lists is still held"
+    );
+    let mut told = Vec::new();
+    while let Some(Some(next)) = items.next().now_or_never() {
+        told.push(next);
+    }
+    assert_eq!(
+        told.iter()
+            .filter_map(|r| r.as_ref().err())
+            .collect::<Vec<_>>(),
+        vec![&GetNotice::AuthorEnded {
+            writer: bob_name,
+            slot: one,
+            reason: EndReason::Closed,
+        }],
+        "told at once, as the end of an author: {told:?}"
+    );
+}
+
+/// The announce of `sender` over the space's sync group listing `slots` of `Latest`, as anyone may
+/// forge it (it is unsigned).
+fn forged_announce(sender: &Name, slots: &[u16]) -> Interest {
+    let record = Announce {
+        sender: sender.clone(),
+        modes: vec![Latest],
+        slots: vec![(Latest, slots.to_vec())],
+        serves: Vec::new(),
+    }
+    .encode();
+    let wire = InterestBuilder::new(chan_prefix(&sync_group_of(&space()).unwrap()))
+        .lifetime(Duration::from_secs(1))
+        .hop_limit(8)
+        .app_parameters(record.to_vec())
+        .build();
+    Interest::decode(wire).expect("an announce is an Interest")
+}
+
+/// The announce is unsigned: what it lists is the stranger's. The asks it makes are throttled and
+/// charged per (space, device, mode), never per slot the stranger names: a hundred announces
+/// naming a vouched device with disjoint slot sets are one ask, and the slots the device really
+/// has are learned from the signed answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forged_announces_with_disjoint_slot_sets_cost_one_ask_per_device_and_mode() {
+    let rig = rig(&["/alice/laptop", "/bob/phone", "/carol/tablet"]).await;
+    let (share, change) = public_with(&["/bob"], &["/carol"]);
+    shared_space(&rig, share, change).await;
+    let (alice, carol) = (&rig.nodes[0], &rig.nodes[2]);
+    assert!(
+        carol
+            .inner
+            .space_of(&space())
+            .unwrap()
+            .log
+            .lock()
+            .vouches(alice.name()),
+        "the case needs a device the record vouches for"
+    );
+    let _listening = carol.inner.chan_listen(&space());
+    for i in 0..100u16 {
+        let slots: Vec<u16> = (0..8).map(|k| 1 + i * 8 + k).collect();
+        carol
+            .inner
+            .chan_heard(&forged_announce(alice.name(), &slots));
+    }
+    let s = &carol.inner.chan.stats;
+    assert_eq!(s.announces_heard.get(), 100);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        s.asked.get() <= 1,
+        "{} asks for 100 forged announces of one device and mode",
+        s.asked.get()
+    );
+    assert_eq!(s.announce_asks.get(), 1, "one announce made asks");
 }

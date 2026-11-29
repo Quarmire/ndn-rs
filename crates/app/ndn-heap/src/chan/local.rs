@@ -62,7 +62,8 @@ impl SinkSet {
 }
 
 /// The ids `Latest` coalesces by: one per path, and a count that moves when the ids start over, so
-/// an id never stands for two paths in one queue (the queue's key is `(channel, id, bound)`).
+/// an id never stands for two paths in one queue (the queue's key is `(local, channel, id, bound)`,
+/// and a session's pairs are never `local`: [`Pair`]).
 #[derive(Default)]
 struct Ids {
     ids: FastMap<Name, u32>,
@@ -84,6 +85,13 @@ impl Ids {
         (id, self.bound)
     }
 }
+
+/// A payload of at most this many octets is **copied** when it is queued for a reader (once, the
+/// copy shared by every reader). A queued item is charged its payload's length, and `Bytes` does
+/// not say how much of a buffer a slice keeps alive: a few octets cut from a large buffer would
+/// pin the whole buffer for as long as a reader leaves it queued. A larger payload is shared and
+/// charged its length, so at most 1 MiB / (this + 64) of them are queued at once.
+const COPY_MAX: usize = 16 * 1024;
 
 /// One channel's local feed: the sinks of its space and mode, and what an item of it carries.
 pub(crate) struct Local {
@@ -138,10 +146,20 @@ impl Local {
         mine
     }
 
-    /// The first of `sinks` that takes `path`, is a `Block` reader and has no room: an emission
-    /// of a `Reliable` or `Window` channel waits for it.
-    pub(crate) fn blocked_by(sinks: &[Arc<Sink>], path: &Name) -> Option<Arc<Sink>> {
-        sinks.iter().find(|s| s.blocks_path(path)).cloned()
+    /// Forget the readers this feed last saw: its channel ended, and a reader that is gone must
+    /// not stay alive because the feed names it.
+    pub(crate) fn release(&self) {
+        *self.cached.write() = (u64::MAX, Arc::from([]));
+    }
+
+    /// The first of `sinks` that takes `path`, is a `Block` reader and has no room for a message
+    /// of `payload` octets: an emission of a `Reliable` or `Window` channel waits for it.
+    pub(crate) fn blocked_by(
+        sinks: &[Arc<Sink>],
+        path: &Name,
+        payload: usize,
+    ) -> Option<Arc<Sink>> {
+        sinks.iter().find(|s| s.blocks_path(path, payload)).cloned()
     }
 
     /// Give `payload`, emitted at `path` as sequence `seq` of channel `channel`, to every sink
@@ -154,17 +172,24 @@ impl Local {
         payload: Bytes,
         seq: u64,
     ) {
-        let Some(last) = sinks.len().checked_sub(1) else {
+        // Nothing is made for a message no reader's selector keeps.
+        if !sinks.iter().any(|s| s.wants(path)) {
             return;
-        };
+        }
+        let last = sinks.len() - 1;
         let (id, bound) = if self.mode == ChannelMode::Latest {
             self.ids.lock().of(path)
         } else {
             (0, 0)
         };
+        let payload = if payload.len() <= COPY_MAX {
+            Bytes::copy_from_slice(&payload)
+        } else {
+            payload
+        };
         let weight = payload.len();
         let mut out = [Out {
-            pair: Pair { channel, id, bound },
+            pair: Pair::local(channel, id, bound),
             seq,
             weight,
             got: Some(Got {

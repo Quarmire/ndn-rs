@@ -204,7 +204,8 @@ pub(crate) enum Cap {
     Receivers,
     /// [`RECEIVERS_PER_PERSON`]: the asker's person already has that many devices as receivers.
     Person,
-    /// [`SLOTS_MAX`]: the (space, mode) has that many live author slots already.
+    /// [`SLOTS_MAX`]: the (space, mode) has that many live author slots (slot 0 counted whether it
+    /// is live or kept its place for the node's own channel) already.
     Slots,
     /// [`DELEGATED_PER_SENDER`]: the sender keeps that many channels in author slots 1 and up.
     Delegated,
@@ -338,6 +339,11 @@ impl Table {
             .range((space.clone(), mode, 0)..=(space.clone(), mode, u16::MAX))
             .map(|((_, _, slot), _)| *slot)
             .collect()
+    }
+
+    /// Whether the (space, mode) has [`SLOTS_MAX`] live slots: no further channel is made in it.
+    fn full(&self, space: &Name, mode: ChannelMode) -> bool {
+        self.slots(space, mode).len() >= SLOTS_MAX
     }
 
     /// The channels of the sender's own node (author slot 0).
@@ -520,6 +526,10 @@ impl Channels {
             if table.own() >= CHANNELS_PER_SENDER {
                 return Err(Cap::Channels);
             }
+            // Only slot 0 is made here, and only when nothing is live: the bound holds.
+            if table.full(space, mode) {
+                return Err(Cap::Slots);
+            }
             table
                 .channels
                 .insert(at.clone(), Channel::new(audience.clone(), judged_at, now));
@@ -638,6 +648,12 @@ impl Channels {
             if table.own() >= CHANNELS_PER_SENDER {
                 return Err(Cap::Channels);
             }
+            // Slot 0 is counted live while absent ([`Self::open_slot`] keeps it a place), so this
+            // holds; it is asserted, for a ninth slot would make every session of the sender
+            // unencodable and every hearer reject its announce.
+            if table.full(space, mode) {
+                return Err(Cap::Slots);
+            }
             let mut channel = Channel::new(audience, judged_at, now);
             channel.empty_since = Some(now);
             table.channels.insert(at.clone(), channel);
@@ -648,9 +664,11 @@ impl Channels {
     /// Open a channel of `(space, mode)` in a new author slot, for an app that writes of its own
     /// (SHAPES-RING §4.4): the holder's counter gives the next number, from 1, and never gives one
     /// twice, so a replacement author is not taken for the one before it. The channel has its own
-    /// id, key, sequence and name table. `Err`: [`Cap::Slots`] when [`SLOTS_MAX`] slots of the
-    /// (space, mode) are live, [`Cap::Delegated`] at [`DELEGATED_PER_SENDER`] channels in slots 1
-    /// and up, [`Cap::SlotsExhausted`] after 65,535 numbers.
+    /// id, key, sequence and name table. `Err`: [`Cap::Slots`] when the live slots of the
+    /// (space, mode), **counting slot 0 whether it is live or not** (it is the node's own, made by
+    /// its first emission, and keeps its place), are [`SLOTS_MAX`]: at most seven apps while slot 0
+    /// is absent as well as while it is live; [`Cap::Delegated`] at [`DELEGATED_PER_SENDER`]
+    /// channels in slots 1 and up, [`Cap::SlotsExhausted`] after 65,535 numbers.
     pub(crate) fn open_slot(
         &self,
         space: &Name,
@@ -660,7 +678,11 @@ impl Channels {
         now: Instant,
     ) -> Result<(u16, SendKey), Cap> {
         let mut table = self.table.lock();
-        if table.slots(space, mode).len() >= SLOTS_MAX {
+        // Slot 0, the node's own, is counted live while it is absent: it is made by the node's
+        // first emission, which must find its place, so the apps never take the eighth.
+        let live = table.slots(space, mode);
+        let reserved = usize::from(!live.contains(&0));
+        if live.len() + reserved >= SLOTS_MAX {
             return Err(Cap::Slots);
         }
         if table.delegated() >= DELEGATED_PER_SENDER {
@@ -824,9 +846,16 @@ impl Channels {
                 channel.rekey(now);
             }
             channel.sync_live();
+            // An idle channel ends after a default lifetime, but only slot 0: an ask makes it
+            // again. A slot of an app is made by its holder and by nothing else, so one that
+            // expired could never return (every ask for it is NoSuchSlot, and the sender goes
+            // on): it ends when its holder closes it. The holders' slots are bounded
+            // ([`DELEGATED_PER_SENDER`], [`SLOTS_MAX`]), so keeping them idle costs a fixed amount.
             if channel.receivers.is_empty() {
                 let since = *channel.empty_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= Duration::from_secs(LIFETIME_DEFAULT) {
+                if *slot == 0
+                    && now.saturating_duration_since(since) >= Duration::from_secs(LIFETIME_DEFAULT)
+                {
                     ended.push((space.clone(), *mode, *slot));
                 }
             }

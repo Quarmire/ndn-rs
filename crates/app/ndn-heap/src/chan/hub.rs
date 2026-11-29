@@ -57,17 +57,17 @@ pub(crate) const ANNOUNCE_ASK_EVERY: Duration = Duration::from_secs(10);
 /// The most announce-driven asks one space has in progress.
 pub(crate) const ANNOUNCE_PENDING_MAX: usize = 32;
 
-/// The announce-driven asks (one per mode and author slot) of devices **the record holds no
-/// admitted entry of** and that never answered one (a writer who has put nothing and was not
-/// heard from yet, or a name nobody holds) a space may begin in a burst, and then a second: the
-/// announce is unsigned, so any name under a writer's namespace passes for a device of hers, and
-/// the ask it makes costs this device one signature and an Interest. The pool is its own, so a
-/// stranger's names never take what the devices the record vouches for need. It is one pool for
-/// the space, not one per claimed person: the persons are the writers of the record, and a pool
-/// each would multiply what a stranger may make this device spend by their number. The burst is
-/// 8, the most live slots one sender has for a mode (`SLOTS_MAX`): first contact with a sender of
-/// eight authors in one mode fits it.
-pub(crate) const ANNOUNCE_UNVOUCHED_BURST: f64 = 8.0;
+/// The announce-driven asks (one per mode) of devices **the record holds no admitted entry of**
+/// and that never answered one (a writer who has put nothing and was not heard from yet, or a
+/// name nobody holds) a space may begin in a burst, and then a second: the announce is unsigned,
+/// so any name under a writer's namespace passes for a device of hers, and the ask it makes
+/// costs this device one signature and an Interest. The pool is its own, so a stranger's names
+/// never take what the devices the record vouches for need. It is one pool for the space, not
+/// one per claimed person: the persons are the writers of the record, and a pool each would
+/// multiply what a stranger may make this device spend by their number. An ask is charged per
+/// (space, device, mode), never per author slot: the slots an announce lists are the
+/// stranger's, so an ask names none and the siblings are learned from the signed answer.
+pub(crate) const ANNOUNCE_UNVOUCHED_BURST: f64 = 4.0;
 
 /// The rate, a second, at which [`ANNOUNCE_UNVOUCHED_BURST`] fills again.
 pub(crate) const ANNOUNCE_UNVOUCHED_RATE: f64 = 1.0;
@@ -156,8 +156,10 @@ pub(crate) struct Stats {
 /// What the announces heard are limited by.
 #[derive(Default)]
 pub(crate) struct Heard {
-    /// When each `(space, device, mode, slot)` was last let make an ask.
-    asked: HashMap<(Name, Name, ChannelMode, u16), Instant>,
+    /// When each `(space, device, mode)` was last let make an ask. Never keyed by what the
+    /// unsigned announce says of slots: those are the stranger's to vary, and the map would grow
+    /// with them.
+    asked: HashMap<(Name, Name, ChannelMode), Instant>,
     pending: HashMap<Name, usize>,
     /// Per space, what is left of the asks of devices the record holds no entry of and that
     /// never answered one.
@@ -169,29 +171,33 @@ pub(crate) struct Heard {
 }
 
 impl Heard {
-    /// The `(mode, slot)` asks of an announce of `device` over `space` that may be made at `now`,
-    /// and none when it may make none: an ask is left out when that `(mode, slot)` was asked of
-    /// that device sooner than [`ANNOUNCE_ASK_EVERY`] ago, all are when [`ANNOUNCE_PENDING_MAX`]
-    /// announces are in progress for the space, and, for a device the record holds no admitted
-    /// entry of (`vouched` false) that never answered, each ask takes a token of the space's own
-    /// bucket ([`ANNOUNCE_UNVOUCHED_BURST`]) and the asks beyond the tokens are left out. Nothing
-    /// is spent, stamped or counted for an ask that is left out, or when `asks` is empty. If any
+    /// The modes of an announce of `device` over `space` that may make an ask at `now`, and none
+    /// when it may make none: a mode is left out when it was asked of that device sooner than
+    /// [`ANNOUNCE_ASK_EVERY`] ago, all are when [`ANNOUNCE_PENDING_MAX`] announces are in
+    /// progress for the space, and, for a device the record holds no admitted entry of
+    /// (`vouched` false) that never answered, each mode takes a token of the space's own bucket
+    /// ([`ANNOUNCE_UNVOUCHED_BURST`]) and the modes beyond the tokens are left out. Nothing is
+    /// spent, stamped or counted for a mode that is left out, or when `modes` is empty. If any
     /// is let through, the announce is counted in progress ([`Self::done`]).
+    ///
+    /// The unit is the (device, mode), not the author slot: the slots an announce lists are
+    /// unauthenticated, so an ask for a mode names no slot and the answer's signed list gives the
+    /// others ([`NodeInner::chan_ask_siblings`]).
     pub(crate) fn admit(
         &mut self,
         space: &Name,
         device: &Name,
-        asks: &[(ChannelMode, u16)],
+        modes: &[ChannelMode],
         vouched: bool,
         now: Instant,
-    ) -> Vec<(ChannelMode, u16)> {
-        let key = |(mode, slot): (ChannelMode, u16)| (space.clone(), device.clone(), mode, slot);
-        let mut due: Vec<(ChannelMode, u16)> = asks
+    ) -> Vec<ChannelMode> {
+        let key = |mode: ChannelMode| (space.clone(), device.clone(), mode);
+        let mut due: Vec<ChannelMode> = modes
             .iter()
             .copied()
-            .filter(|ask| {
+            .filter(|mode| {
                 self.asked
-                    .get(&key(*ask))
+                    .get(&key(*mode))
                     .is_none_or(|at| now.saturating_duration_since(*at) >= ANNOUNCE_ASK_EVERY)
             })
             .collect();
@@ -213,8 +219,8 @@ impl Heard {
             self.asked
                 .retain(|_, at| now.saturating_duration_since(*at) < ANNOUNCE_ASK_EVERY);
         }
-        for ask in &due {
-            self.asked.insert(key(*ask), now);
+        for mode in &due {
+            self.asked.insert(key(*mode), now);
         }
         *self.pending.entry(space.clone()).or_default() += 1;
         due
@@ -239,6 +245,12 @@ impl Heard {
     #[cfg(test)]
     pub(crate) fn has_answered(&self, space: &Name, device: &Name) -> bool {
         self.answered.contains(&(space.clone(), device.clone()))
+    }
+
+    /// How many `(space, device, mode)` asks are remembered (a test asks).
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        self.asked.len()
     }
 }
 
@@ -517,14 +529,16 @@ impl NodeInner {
     /// first: a hash of at most 1 KiB (the length is checked before it), a lookup of the
     /// announcer's person in the record of the space (the person its name lies in, which is no
     /// entry's to say), a table lookup of whether this device wants live data of the space and
-    /// one of whether it holds a usable session of each announced `(mode, slot)` already; only an
-    /// announce of a writer's device with a `(mode, slot)` no usable session covers can make an
-    /// ask, each device for each `(mode, slot)` at most once in 10 s, at most 32 announces with
-    /// asks in progress for a space, and, for a device the record holds no admitted entry of that
-    /// never answered one (a writer who has put nothing is such a device), each ask within a
-    /// bucket of the space's own. Nothing is spent where no ask follows. The ask is the check: the
-    /// answer is judged by signature from the certificates it carries, so nothing is fetched and a
-    /// name no device answers costs one ask.
+    /// one of whether it holds a usable session of each slot an announced mode lists already;
+    /// only an announce of a writer's device with a mode some listed slot of which no usable
+    /// session covers can make an ask, each device for each **mode** (never each slot: the slots
+    /// are unsigned) at most once in 10 s, at most 32 announces with asks in progress for a
+    /// space, and, for a device the record holds no admitted entry of that never answered one (a
+    /// writer who has put nothing is such a device), each ask within a bucket of the space's own.
+    /// Nothing is spent where no ask follows. The ask names no slot; the slots the device has are
+    /// learned from its signed answer. The ask is the check: the answer is judged by signature
+    /// from the certificates it carries, so nothing is fetched and a name no device answers costs
+    /// one ask.
     pub(crate) fn chan_heard(&self, interest: &Interest) {
         let stats = &self.chan.stats;
         stats.announces_heard.bump();
@@ -537,16 +551,12 @@ impl NodeInner {
         let Ok(announce) = Announce::decode(params) else {
             return;
         };
-        // Every `(mode, slot)` the announce lists: a mode with no slots listed has slot 0.
-        let listed: Vec<(ChannelMode, u16)> = announce
+        // The modes the announce lists, each with the slots it says are live (a mode with no
+        // slots listed has slot 0).
+        let listed: Vec<(ChannelMode, Vec<u16>)> = announce
             .modes
             .iter()
-            .flat_map(|mode| {
-                announce
-                    .slots_of(*mode)
-                    .into_iter()
-                    .map(move |slot| (*mode, slot))
-            })
+            .map(|mode| (*mode, announce.slots_of(*mode)))
             .collect();
         let Announce { sender, serves, .. } = announce;
         if sender == self.device {
@@ -596,22 +606,27 @@ impl NodeInner {
             stats.announce_ignored.bump();
             return;
         }
-        // A slot a usable session covers needs no ask, so it takes no token and no slot.
-        let listed: Vec<(ChannelMode, u16)> = listed
+        // A mode whose every listed slot a usable session covers needs no ask, so it takes no
+        // token and no place. The slots are the stranger's word, so they decide only whether to
+        // ask at all: the ask is for the mode, and names no slot.
+        let modes: Vec<ChannelMode> = listed
             .into_iter()
-            .filter(|(mode, slot)| {
-                !self
-                    .chan
-                    .sessions
-                    .find_slot(&space, &sender, *mode, *slot)
-                    .is_some_and(|s| s.usable(now))
+            .filter(|(mode, slots)| {
+                slots.iter().any(|slot| {
+                    !self
+                        .chan
+                        .sessions
+                        .find_slot(&space, &sender, *mode, *slot)
+                        .is_some_and(|s| s.usable(now))
+                })
             })
+            .map(|(mode, _)| mode)
             .collect();
         let asks = self
             .chan
             .heard
             .lock()
-            .admit(&space, &sender, &listed, vouched, now);
+            .admit(&space, &sender, &modes, vouched, now);
         if asks.is_empty() {
             stats.announce_ignored.bump();
             return;
@@ -619,15 +634,22 @@ impl NodeInner {
         stats.announce_asks.bump();
         let node = self.arc();
         self.tasks.spawn(async move {
-            for (mode, slot) in asks {
-                match node.chan_ask_slot(&space, &sender, mode, Some(slot)).await {
+            for mode in asks {
+                match node.chan_ask(&space, &sender, mode).await {
                     Ok(session) => {
                         node.chan.heard.lock().answered(&space, &sender);
                         node.query.hints.proven(&space, &sender, Instant::now());
                         node.chan_release_unwanted(&session);
+                        // The other slots are learned from the answer, which is signed: the
+                        // device lists the slots it has live, however the announce put them. A
+                        // session no `Items` takes was let go above, and its siblings are not
+                        // asked for.
+                        if session.ended().is_none() {
+                            node.chan_ask_siblings(&space, &sender, mode, &session.terms().slots);
+                        }
                     }
                     Err(why) => {
-                        tracing::debug!(%space, %sender, ?mode, slot, "announce-driven ask failed: {why}");
+                        tracing::debug!(%space, %sender, ?mode, "announce-driven ask failed: {why}");
                     }
                 }
             }
@@ -727,7 +749,10 @@ impl NodeInner {
             }
         }
         self.chan.pairs.sweep(now);
-        // An idle channel says it is alive: an empty checkpoint every 5 s, nothing else.
+        // A sender of a channel that ended (closed, expired, at its limit) is let go, so the pass
+        // visits only the channels that live; then an idle channel says it is alive: an empty
+        // checkpoint every 5 s, nothing else.
+        self.chan.tx.sweep_closed();
         for tx in self.chan.tx.all() {
             tx.idle_checkpoint(now);
         }

@@ -36,14 +36,43 @@ const ENTRY_OVERHEAD: usize = 64;
 
 /// A (channel, name) pair. `bound` tells apart two names that held one id one after the other (an
 /// `UNBIND` and a new `BIND` of the id).
+///
+/// A channel number is **not unique across the two sources of a queue**: a session's is chosen by
+/// its sender (the receiver checks it against the other sessions only), and this node's own
+/// channels number themselves. `local` keeps the two apart, so a remote session that claims the
+/// number of one of this node's channels shares no pair, and no sequence, with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Pair {
+    /// Whether the message is this node's own (the local feed) and not a session's.
+    local: bool,
     /// The channel (one sender's emissions in one mode).
     pub(crate) channel: u64,
     /// The name id.
     pub(crate) id: u32,
     /// How many times the id was bound before this binding.
     pub(crate) bound: u32,
+}
+
+impl Pair {
+    /// The pair of a message of a session (a remote sender's channel).
+    pub(crate) fn remote(channel: u64, id: u32, bound: u32) -> Pair {
+        Pair {
+            local: false,
+            channel,
+            id,
+            bound,
+        }
+    }
+
+    /// The pair of a message this node emitted itself (the local feed).
+    pub(crate) fn local(channel: u64, id: u32, bound: u32) -> Pair {
+        Pair {
+            local: true,
+            channel,
+            id,
+            bound,
+        }
+    }
 }
 
 /// What [`Coalescing::offer`] did with a message.
@@ -211,11 +240,12 @@ impl<T> Coalescing<T> {
         Some((pair, queued.seq, queued.item))
     }
 
-    /// Forget the newest sequences a channel's pairs saw, for the pairs with nothing queued (the
-    /// session ended and its messages that were queued are still to be read).
+    /// Forget the newest sequences a session's pairs saw, for the pairs with nothing queued (the
+    /// session ended and its messages that were queued are still to be read). This node's own
+    /// pairs are never a session's: they are kept.
     pub(crate) fn forget_idle(&mut self, channel: u64) {
         self.slots
-            .retain(|pair, slot| pair.channel != channel || slot.item.is_some());
+            .retain(|pair, slot| pair.local || pair.channel != channel || slot.item.is_some());
     }
 
     /// The messages evicted for want of room since the last call.
@@ -241,11 +271,28 @@ mod tests {
     use proptest::prelude::*;
 
     fn pair(id: u32) -> Pair {
-        Pair {
-            channel: 1,
-            id,
-            bound: 0,
-        }
+        Pair::remote(1, id, 0)
+    }
+
+    /// A session numbers itself (its sender chooses the number) and this node numbers its own
+    /// channels: a session that claims the number of one of them shares neither a pair nor a
+    /// sequence with it, and a session's end forgets only the session's.
+    #[test]
+    fn a_local_pair_and_a_remote_pair_of_one_channel_number_are_two_pairs() {
+        let mut q = Coalescing::new(16, ROOMY);
+        let (theirs, mine) = (Pair::remote(1, 0, 0), Pair::local(1, 0, 0));
+        assert_eq!(q.offer(theirs, 1 << 62, 0, "theirs"), Offer::Queued);
+        assert_eq!(q.offer(mine, 1, 0, "mine"), Offer::Queued);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.take().map(|(_, _, item)| item), Some("theirs"));
+        assert_eq!(q.take().map(|(_, _, item)| item), Some("mine"));
+        q.forget_idle(1);
+        assert_eq!(
+            q.offer(mine, 1, 0, "again"),
+            Offer::Stale,
+            "the end of a session does not make this node forget its own sequences"
+        );
+        assert_eq!(q.offer(theirs, 1, 0, "again"), Offer::Queued);
     }
 
     /// A byte bound no test message reaches.

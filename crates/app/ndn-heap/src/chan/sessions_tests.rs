@@ -567,3 +567,70 @@ async fn a_renewal_installs_the_rotated_checkpoint_key_with_the_renewal_and_not_
         "a checkpoint signed by the rotated key verifies right after the renewal"
     );
 }
+
+/// The unknown-epoch frames carry a channel id in the clear and nothing authenticates them, so
+/// the limit is the sender's, not one per author slot: eight sessions of one sender make one ask a
+/// second between them, never eight (the sender's asker bucket is 4 a second).
+#[tokio::test]
+async fn frames_under_an_unknown_key_epoch_of_any_slot_of_a_sender_ask_it_once_a_second() {
+    let f = fixture().await;
+    let t0 = Instant::now();
+    let ids: Vec<u64> = (0..8u64).map(|slot| 20 + slot).collect();
+    for (slot, id) in ids.iter().enumerate() {
+        f.session(&record_for_slot(*id, slot as u16), [slot as u8; 32], t0);
+    }
+    let asks = |at: Instant| {
+        ids.iter()
+            .filter(|id| matches!(f.store.unknown_epoch(**id, at), Unknown::Ask { .. }))
+            .count()
+    };
+    assert_eq!(
+        asks(t0),
+        1,
+        "eight channels of one sender, one ask inside the second"
+    );
+    assert_eq!(asks(t0 + Duration::from_millis(999)), 0);
+    assert_eq!(asks(t0 + Duration::from_millis(1000)), 1);
+}
+
+/// A session of a sender that already has `SLOTS_MAX` live ones for the (space, mode) is refused
+/// when it is for a slot not held (an answer is installed by `insert_asked`); a renewal of a slot
+/// held is not a new place.
+#[tokio::test]
+async fn a_ninth_slot_of_one_sender_is_not_installed() {
+    let f = fixture().await;
+    let t0 = Instant::now();
+    for slot in 0..8u16 {
+        f.session(
+            &record_for_slot(30 + u64::from(slot), slot),
+            [slot as u8; 32],
+            t0,
+        );
+    }
+    assert_eq!(f.store.all().len(), 8);
+    let bare = |id: u64, slot: u16| {
+        Arc::new(RecvSession::new(
+            &record_for_slot(id, slot),
+            ChannelKey::from_bytes([9; 32]),
+            signing("/bob/phone/KEY/1"),
+            Arc::clone(&f.judge),
+            Arc::clone(&f.fold),
+            (f.judge.generation(), f.fold.load(Ordering::SeqCst)),
+            t0,
+        ))
+    };
+    let space = n("/alice/32=data/notes");
+    let asking = f.store.asking(&space, ChannelMode::Latest);
+    assert!(
+        f.store.insert_asked(bare(99, 9), &asking).is_err(),
+        "a ninth live slot of one sender was installed"
+    );
+    assert_eq!(f.store.all().len(), 8);
+    assert!(f.store.get(99).is_none());
+    // The new channel of a slot held replaces it: no new place.
+    assert!(
+        f.store.insert_asked(bare(98, 3), &asking).is_ok(),
+        "a replacement of slot 3 is not a ninth slot"
+    );
+    assert_eq!(f.store.all().len(), 8);
+}

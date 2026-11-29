@@ -13,8 +13,15 @@
 //! drops the session with its reason if the sender no longer stands.
 //!
 //! A frame under a key epoch the session does not hold calls [`RecvSessions::unknown_epoch`], which
-//! says whether to ask the sender again: at most once a second per sender and slot. Such a frame is not
-//! authenticated, so it changes nothing of the session.
+//! says whether to ask the sender again: at most once a second per **sender**, whatever slot,
+//! space or mode the frame's channel id names (the id is in the clear and nothing authenticates
+//! the frame, so it must not buy more asks than the sender's own bucket allows). Such a frame is
+//! not authenticated, so it changes nothing of the session.
+//!
+//! A sender has at most [`SLOTS_MAX`] live sessions for a (space, mode), one per slot
+//! (docs/specs/channel.md §6): an answer lists the slots the sender has live, and a session of a
+//! slot the newest answer does not list ends ([`RecvSessions::end_unlisted`]); a session for a
+//! ninth slot is refused ([`NotInstalled::Full`]).
 
 use super::FastMap;
 use std::fmt;
@@ -29,7 +36,7 @@ use parking_lot::Mutex;
 use super::aead::Aead;
 use super::key::{ChannelKey, FrameKey};
 use super::standing::{Who, gate, standing};
-use super::wire::{Bind, CarrierOffer, ChannelMode, SessionRecord, Window};
+use super::wire::{Bind, CarrierOffer, ChannelMode, SLOTS_MAX, SessionRecord, Window};
 use crate::node::NodeInner;
 use crate::rt::Instant;
 use crate::trust::Judge;
@@ -646,6 +653,9 @@ pub(crate) enum NotInstalled {
     Stale,
     /// The id belongs to another channel.
     IdHeld(IdHeld),
+    /// The sender already has [`SLOTS_MAX`] live sessions for this space and mode, none of this
+    /// slot.
+    Full,
 }
 
 /// What the asks of one `(space, mode)` in flight share.
@@ -672,6 +682,9 @@ pub(crate) struct Asking<'a> {
     sessions: &'a RecvSessions,
     key: (Name, ChannelMode),
     began: u64,
+    /// When the ask began: what its answer says of the sender's slots is as of then, so a session
+    /// installed after it is not judged by it.
+    at: Instant,
     new: AtomicBool,
 }
 
@@ -714,9 +727,9 @@ impl Drop for Asking<'_> {
 #[derive(Default)]
 struct Store {
     by_id: FastMap<u64, Arc<RecvSession>>,
-    /// When the sender was last asked again for a channel under an unknown key epoch, by
-    /// `(sender, slot)`: one limit for each author, not one that a sibling's burst could use up.
-    asked_for_epoch: FastMap<(Name, u16), Instant>,
+    /// When the sender was last asked again for a channel under an unknown key epoch, by sender:
+    /// one limit for the sender, not for each channel id a frame names.
+    asked_for_epoch: FastMap<Name, Instant>,
     /// Releases so far (a counter, not a clock).
     releases: u64,
     /// The `(space, mode)` that have an ask in flight.
@@ -855,8 +868,66 @@ impl RecvSessions {
         if stale {
             return Err(NotInstalled::Stale);
         }
+        // A sender has at most [`SLOTS_MAX`] live sessions for a (space, mode), one per slot: a
+        // session for a slot not held is refused when they are all held already (a replacement of
+        // the slot's own is no new place). Counted in the step that installs, so two answers
+        // arriving together cannot both take the last place.
+        let others = store
+            .by_id
+            .values()
+            .filter(|s| {
+                s.ended().is_none()
+                    && s.space == session.space
+                    && s.sender == session.sender
+                    && s.mode == session.mode
+                    && s.slot != session.slot
+            })
+            .count();
+        if others >= SLOTS_MAX {
+            return Err(NotInstalled::Full);
+        }
         self.insert_in(&mut store, session)
             .map_err(NotInstalled::IdHeld)
+    }
+
+    /// The sender's newest signed answer for `(space, sender, mode)`, taken from `asking`, lists
+    /// `listed` as the slots it has live: end and drop each session of the sender's other slots
+    /// that it does not list ([`EndReason::Closed`], as if it had sent `END`: the slot is over at
+    /// the sender). A session installed after the ask began is left (the answer is older than it),
+    /// and an ended session stays ended. Returns the sessions ended, for the caller to tell their
+    /// `Items`.
+    pub(crate) fn end_unlisted(
+        &self,
+        space: &Name,
+        sender: &Name,
+        mode: ChannelMode,
+        listed: &[u16],
+        asking: &Asking<'_>,
+    ) -> Vec<Arc<RecvSession>> {
+        let mut store = self.store.lock();
+        let unlisted: Vec<u64> = store
+            .by_id
+            .values()
+            .filter(|s| {
+                s.space == *space
+                    && s.sender == *sender
+                    && s.mode == mode
+                    && !listed.contains(&s.slot)
+                    && s.installed() <= asking.at
+            })
+            .map(|s| s.id)
+            .collect();
+        let ended: Vec<Arc<RecvSession>> = unlisted
+            .into_iter()
+            .filter_map(|id| store.by_id.remove(&id))
+            .collect();
+        for session in &ended {
+            session.end(EndReason::Closed);
+        }
+        if !ended.is_empty() {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        ended
     }
 
     /// The last `Items` taking `(space, mode)` was dropped: every ask of it that began before is
@@ -881,6 +952,7 @@ impl RecvSessions {
             sessions: self,
             key,
             began,
+            at: Instant::now(),
             new: AtomicBool::new(false),
         }
     }
@@ -963,14 +1035,12 @@ impl RecvSessions {
         };
         if store
             .asked_for_epoch
-            .get(&(session.sender.clone(), session.slot))
+            .get(&session.sender)
             .is_some_and(|at| now.saturating_duration_since(*at) < UNKNOWN_EPOCH_ASK_EVERY)
         {
             return Unknown::Limited;
         }
-        store
-            .asked_for_epoch
-            .insert((session.sender.clone(), session.slot), now);
+        store.asked_for_epoch.insert(session.sender.clone(), now);
         // What an old sender left is not kept for ever.
         if store.asked_for_epoch.len() > 1024 {
             store

@@ -55,7 +55,6 @@ impl<T> Fifo<T> {
     }
 
     /// Queued bytes.
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -71,6 +70,14 @@ impl<T> Fifo<T> {
     /// last check was made, never by more.
     pub(crate) fn is_full(&self) -> bool {
         self.bytes >= self.cap
+    }
+
+    /// Whether a message of `payload` octets stays within the bound when queued, or the queue
+    /// holds nothing (one message over the bound is taken alone, as the sender's own queue takes
+    /// one): a caller that waits for room before it queues (the local feed) queues no message
+    /// for which this is false.
+    pub(crate) fn fits(&self, payload: usize) -> bool {
+        self.bytes == 0 || self.bytes.saturating_add(Self::weight(payload)) <= self.cap
     }
 
     /// Queue a message of `payload` octets at the back, bound or not (the caller applies its

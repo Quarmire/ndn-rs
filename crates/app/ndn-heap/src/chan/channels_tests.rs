@@ -616,3 +616,105 @@ fn a_receiver_that_says_it_holds_no_session_claims_to_be_new_and_is_not_fresh() 
     assert!(joined.fresh && !joined.claim);
     assert_eq!(table.receiver_count(&space(), ChannelMode::Latest, 0), 2);
 }
+
+/// SLOTS_MAX is the most live slots of a (space, mode) *with* the node's own slot 0: while slot 0
+/// is absent it is counted live (reserved), so the apps can never fill every place and the node's
+/// first emission still finds its own.
+#[test]
+fn slot_zero_is_reserved_while_absent_so_the_apps_cannot_take_all_eight_places() {
+    let table = Channels::default();
+    let t0 = Instant::now();
+    let mode = ChannelMode::Latest;
+    let mut made = Vec::new();
+    for _ in 0..SLOTS_MAX {
+        match table.open_slot(&space(), mode, None, (1, 1), t0) {
+            Ok((slot, _)) => made.push(slot),
+            Err(cap) => {
+                assert_eq!(cap, Cap::Slots);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        made.len(),
+        SLOTS_MAX - 1,
+        "slot 0 is absent, so it is one of the eight: apps may hold {} of them",
+        SLOTS_MAX - 1
+    );
+    // The node's own first emission makes slot 0 and the set is exactly SLOTS_MAX.
+    table
+        .open(&space(), mode, None, (1, 1), t0)
+        .expect("slot 0 was kept a place");
+    let live = table.table.lock().slots(&space(), mode);
+    assert_eq!(live.len(), SLOTS_MAX);
+    assert_eq!(live[0], 0);
+    // With slot 0 live, one app less would have fitted: the next app slot is refused.
+    assert_eq!(
+        table.open_slot(&space(), mode, None, (1, 1), t0).err(),
+        Some(Cap::Slots)
+    );
+}
+
+/// Whatever got the table there, making slot 0 over the bound is refused (never a ninth session a
+/// receiver's `read_slots` would reject): `open` asserts the bound.
+#[test]
+fn making_slot_zero_over_the_bound_is_refused() {
+    let table = Channels::default();
+    let t0 = Instant::now();
+    let mode = ChannelMode::Latest;
+    {
+        let mut inner = table.table.lock();
+        for slot in 1..=SLOTS_MAX as u16 {
+            inner
+                .channels
+                .insert((space(), mode, slot), Channel::new(None, (1, 1), t0));
+        }
+    }
+    assert_eq!(
+        table.open(&space(), mode, None, (1, 1), t0).err(),
+        Some(Cap::Slots),
+        "a ninth live slot is not made"
+    );
+    assert_eq!(table.table.lock().slots(&space(), mode).len(), SLOTS_MAX);
+}
+
+/// A slot of an app is made by its holder and by nothing else, so an idle one cannot be made again
+/// by an ask: it must not expire with no receiver (a zombie whose sender goes on, and which every
+/// ask refuses as NoSuchSlot). Only the holder closes it.
+#[test]
+fn an_app_slot_with_no_receiver_does_not_expire_into_a_zombie() {
+    let table = Channels::default();
+    let t0 = Instant::now();
+    let mode = ChannelMode::Latest;
+    let (slot, key) = table.open_slot(&space(), mode, None, (1, 1), t0).unwrap();
+    let (_, ended) = table.expire(t0 + Duration::from_secs(3 * 3600));
+    assert!(
+        ended.is_empty(),
+        "the idle slot {slot} was ended by the sweep: {ended:?}"
+    );
+    let still = table
+        .current(&space(), mode, slot)
+        .expect("the slot is still live");
+    assert_eq!(still.id, key.id);
+    // And a device that asks for it is answered, long after the hour.
+    let (bob, bob_key) = (n("/bob/phone"), n("/bob/phone/KEY/1"));
+    let person = person_of(&bob);
+    let asker = Asker {
+        slot: Some(slot),
+        ..ask(&bob, &person, &bob_key, 3600)
+    };
+    let given = table
+        .admit(
+            &space(),
+            mode,
+            &asker,
+            None,
+            (1, 1),
+            t0 + Duration::from_secs(3 * 3600 + 1),
+        )
+        .expect("a live slot of a live holder answers");
+    assert_eq!((given.slot, given.id), (slot, key.id));
+    // The holder closes it: that ends it.
+    assert!(table.close(&space(), mode, slot).is_some());
+    assert!(table.current(&space(), mode, slot).is_none());
+}

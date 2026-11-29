@@ -2347,11 +2347,7 @@ impl ChannelRx {
         let weight = message.pinned();
         let stands = message.stand_secs().map(Duration::from_secs);
         pipe.out.push(Out {
-            pair: Pair {
-                channel: self.channel,
-                id: message.name_id() as u32,
-                bound,
-            },
+            pair: Pair::remote(self.channel, message.name_id() as u32, bound),
             seq,
             weight,
             got: Some(Got {

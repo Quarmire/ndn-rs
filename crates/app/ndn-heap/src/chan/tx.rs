@@ -785,6 +785,12 @@ impl TxChannel {
         self.state.lock().next_seq
     }
 
+    /// The channel's id (a test plays a remote session that claims it).
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Start the sequence at `seq` (a test seeds a channel near its limit).
     #[cfg(test)]
     pub(crate) fn set_next_seq(&self, seq: u64) {
@@ -808,12 +814,21 @@ impl TxChannel {
         Ok(())
     }
 
+    /// Mark the channel ended, and let go of the readers its local feed names: a reader that is
+    /// gone is not kept alive (with what it queued) by a channel that will never emit again.
+    fn finish(&self, st: &mut State) {
+        st.ended = true;
+        if let Some(feed) = self.keys.local() {
+            feed.release();
+        }
+    }
+
     fn refresh_key(&self, st: &mut State) {
         if st.ended {
             return;
         }
         if self.live.closed.load(Ordering::Acquire) {
-            st.ended = true;
+            self.finish(st);
             return;
         }
         let epoch = self.live.key_epoch.load(Ordering::Acquire);
@@ -823,7 +838,7 @@ impl TxChannel {
                     st.cipher = Arc::new(FrameCipher::new(&key.frame_key, self.aead));
                     st.key_epoch = key.key_epoch;
                 }
-                _ => st.ended = true,
+                _ => self.finish(st),
             }
         }
     }
@@ -872,7 +887,7 @@ impl TxChannel {
         if st.ending {
             return;
         }
-        st.ended = true;
+        self.finish(st);
         let heard = self.live.receivers.load(Ordering::Acquire) > 0;
         if !stream || !heard || key.id != self.id || st.next_seq >= SEQ_END {
             return;
@@ -1172,7 +1187,7 @@ impl TxChannel {
                     return Ok(());
                 }
                 Attempt::Wait(notified) => notified.await,
-                Attempt::WaitLocal(sink) => sink.wait_room().await,
+                Attempt::WaitLocal(sink) => sink.wait_room_for(payload.len()).await,
             }
         }
     }
@@ -1351,6 +1366,18 @@ impl TxChannel {
             }
             .into());
         }
+        // The bound on a name is the emission's, whoever it reaches: it is asked before the local
+        // feed (which keeps a name for each path it is given) and before the quiet path, so an
+        // emission nobody receives is refused as one somebody does.
+        let name_len = table::name_octets_len(path);
+        if name_len > NAME_MAX {
+            return Err(EmitError::TooLarge {
+                what: "name",
+                size: name_len,
+                max: NAME_MAX,
+            }
+            .into());
+        }
         // The node's own readers (the local feed): a message that goes to them waits for their
         // room before anything changes, as it waits for the queue's. A `Drop` emitter does not
         // wait for a reader that never loses: the emission is refused and reaches nobody.
@@ -1361,7 +1388,7 @@ impl TxChannel {
             .filter(|(_, sinks)| !sinks.is_empty());
         if self.mode != ChannelMode::Latest
             && let Some((_, sinks)) = &local
-            && let Some(sink) = Local::blocked_by(sinks, path)
+            && let Some(sink) = Local::blocked_by(sinks, path, payload.len())
         {
             return match opts.congestion {
                 Congestion::Block => Ok(Step::WaitLocal(sink)),
@@ -1394,19 +1421,10 @@ impl TxChannel {
             Some(_) => None,
             None => Some(table::name_octets(path)),
         };
-        let (name_len, named_wanted) = match (&peeked, &fresh_octets) {
-            (Some((_, named, len)), _) => (*len, *named),
-            (None, Some(octets)) => (octets.len(), true),
-            (None, None) => (0, true),
+        let named_wanted = match (&peeked, &fresh_octets) {
+            (Some((_, named, _)), _) => *named,
+            _ => true,
         };
-        if name_len > NAME_MAX {
-            return Err(EmitError::TooLarge {
-                what: "name",
-                size: name_len,
-                max: NAME_MAX,
-            }
-            .into());
-        }
         let named = named_wanted || !stream || degraded;
         let zeros = [0u8; NAME_MAX];
         let probe = OutMessage {
@@ -1667,7 +1685,7 @@ impl TxChannel {
         if let Some(key) = self.keys.current() {
             self.queue_end(st, &key, stream);
         }
-        st.ended = true;
+        self.finish(st);
         self.keys.exhausted();
         EmitError::SequenceExhausted.into()
     }
@@ -1767,14 +1785,6 @@ impl TxChannel {
             return Ok(Step::Done(Kick::default()));
         }
         let octets = table::name_octets(path);
-        if octets.len() > NAME_MAX {
-            return Err(EmitError::TooLarge {
-                what: "name",
-                size: octets.len(),
-                max: NAME_MAX,
-            }
-            .into());
-        }
         if opts.stand.is_some()
             && let Err(full) = st.standing.check(&octets, payload.len(), now)
         {
@@ -3180,6 +3190,38 @@ impl Tx {
             .flat_map(|slots| slots.values())
             .flat_map(|modes| modes.iter().flatten().cloned())
             .collect()
+    }
+
+    /// Drop the sender of every channel that ended (closed by its holder, expired, at its
+    /// sequence limit, or the space's): a closed channel's sender answers nothing and sends
+    /// nothing, so what is left is memory and a visit of every maintenance pass, and a holder
+    /// that opens and closes author slots (65,535 numbers a space and mode) would grow both. The
+    /// `END` of a channel is queued before its sender is dropped here: the sender's own tasks and
+    /// the callers that flush it hold it until it has been written. Returns how many were
+    /// dropped.
+    pub(crate) fn sweep_closed(&self) -> usize {
+        let mut channels = self.channels.write();
+        let mut dropped = 0;
+        for slots in channels.values_mut() {
+            for modes in slots.values_mut() {
+                for held in modes.iter_mut() {
+                    if held
+                        .as_ref()
+                        .is_some_and(|tx| tx.live.closed.load(Ordering::Acquire))
+                    {
+                        *held = None;
+                        dropped += 1;
+                    }
+                }
+            }
+            slots.retain(|_, modes| modes.iter().any(Option::is_some));
+        }
+        channels.retain(|_, slots| !slots.is_empty());
+        if dropped > 0 {
+            // A sender kept by a space handle (slot 0's) is no longer the one held here.
+            self.epoch.fetch_add(1, Ordering::Release);
+        }
+        dropped
     }
 
     /// The sender of `(space, mode)` in author slot `slot` for the channel `id`: the one held if

@@ -209,6 +209,16 @@ async fn the_selector_filters_the_local_feed() {
     assert_eq!(drain(&mut all).len(), 2);
 }
 
+/// A payload that weighs an eighth of a `Block` reader's 1 MiB queue (its octets and an entry's
+/// overhead): eight fit, a ninth waits.
+fn eighth() -> Bytes {
+    Bytes::from(vec![
+        7u8;
+        super::fifo::QUEUE_BYTES / 8
+            - super::fifo::ENTRY_OVERHEAD
+    ])
+}
+
 /// `Block`: a full queue of the reader holds the emission back until the reader reads (the
 /// queue is 1 MiB); nothing is lost, and the order stands. `Drop`: the oldest are discarded and
 /// the reader is told how many.
@@ -216,8 +226,8 @@ async fn the_selector_filters_the_local_feed() {
 async fn block_waits_for_room_and_drop_tells_lagged() {
     let (_dev, _node, heap) = solo_heap().await;
     let mut blocking = heap.get(everything(), emitted_only()).unwrap();
-    let chunk = Bytes::from(vec![7u8; 128 * 1024]);
-    // Eight of 128 KiB fill the 1 MiB queue (each weighs its payload and an entry's overhead).
+    let chunk = eighth();
+    // Eight of them fill the 1 MiB queue exactly (each weighs its payload and an entry's overhead).
     for i in 0..8 {
         let path = n(&format!("/m{i}"));
         tokio::time::timeout(
@@ -297,7 +307,7 @@ async fn block_waits_for_room_and_drop_tells_lagged() {
 async fn a_dropping_emitter_is_refused_by_a_full_blocking_reader() {
     let (_dev, _node, heap) = solo_heap().await;
     let mut items = heap.get(everything(), emitted_only()).unwrap();
-    let chunk = Bytes::from(vec![7u8; 128 * 1024]);
+    let chunk = eighth();
     for i in 0..8 {
         heap.emit(
             &n(&format!("/m{i}")),
@@ -330,7 +340,7 @@ async fn a_dropping_emitter_is_refused_by_a_full_blocking_reader() {
 async fn dropping_the_reader_frees_a_waiting_emission() {
     let (_dev, _node, heap) = solo_heap().await;
     let items = heap.get(everything(), emitted_only()).unwrap();
-    let chunk = Bytes::from(vec![7u8; 128 * 1024]);
+    let chunk = eighth();
     for i in 0..8 {
         heap.emit(
             &n(&format!("/m{i}")),
@@ -474,4 +484,223 @@ async fn the_local_item_carries_its_slot() {
         })
         .collect();
     assert_eq!(got, [(1, 7), (2, 7)], "per (slot, path): both deliver");
+}
+
+// ---- the review of the local feed ----------------------------------------------------------
+
+/// A buffer that says when it is freed.
+struct Pinned(Vec<u8>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl AsRef<[u8]> for Pinned {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn freed_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
+
+fn is_freed(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+    flag.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A remote sender picks its own session id (channel.md §3.3), and the receiver checks it against
+/// the other sessions, never against this node's own channels. One that claims the id of this
+/// node's own channel and a sequence far ahead must not make this node's own emissions `Stale` in
+/// its own `get`: the local feed and the sessions are different key domains of one queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_session_with_the_nodes_own_channel_id_cannot_make_its_items_stale() {
+    let (_dev, node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    heap.emit(&n("/warm"), Bytes::from_static(b"w"), EmitOptions::latest())
+        .await
+        .unwrap();
+    assert_eq!(drain(&mut items).len(), 1);
+    let own = node
+        .inner
+        .chan
+        .tx
+        .get(&space(), super::wire::ChannelMode::Latest, 0)
+        .expect("the node's own channel exists after its first emission")
+        .id();
+
+    // The remote session: the victim's own channel id, name ids 0 to 8, sequence 2^62.
+    let sinks: Vec<_> = node.inner.chan.rx.sink_set().lock().clone();
+    let hostile = super::verbs::Author::shared(n("/mallory"), n("/mallory/dev"));
+    for id in 0..=8u32 {
+        let mut out = [super::items::Out {
+            pair: super::latest::Pair::remote(own, id, 0),
+            seq: 1 << 62,
+            weight: 1,
+            got: Some(Got {
+                path: n(&format!("/theirs{id}")),
+                bytes: Bytes::from_static(b"m"),
+                author: hostile.clone(),
+                kind: Kind::Emitted(super::verbs::Emitted {
+                    seq: 1 << 62,
+                    slot: 0,
+                    stands: None,
+                    verified: false,
+                }),
+            }),
+        }];
+        for sink in &sinks {
+            sink.deliver(super::wire::ChannelMode::Latest, &mut out, true);
+        }
+    }
+    assert_eq!(drain(&mut items).len(), 9, "the hostile items are theirs");
+
+    heap.emit(&n("/a"), Bytes::from_static(b"1"), EmitOptions::latest())
+        .await
+        .unwrap();
+    heap.emit(&n("/b"), Bytes::from_static(b"2"), EmitOptions::latest())
+        .await
+        .unwrap();
+    let mine: Vec<_> = drain(&mut items)
+        .into_iter()
+        .map(|r| text(&r.expect("an item, not a notice")))
+        .collect();
+    assert_eq!(
+        mine,
+        [
+            ("/a".to_owned(), "1".to_owned()),
+            ("/b".to_owned(), "2".to_owned())
+        ],
+        "both of this node's own emissions reach its own get"
+    );
+}
+
+/// The 255-octet bound on a name is the emission's, not the wire's: an emission with no receiver
+/// is refused as one with a receiver is, and reaches no local reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_name_is_refused_with_no_receiver_and_reaches_no_local_reader() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let long = n(&format!("/{}", "a".repeat(300)));
+    for (mode, opts) in [
+        ("latest", EmitOptions::latest()),
+        ("reliable", EmitOptions::reliable()),
+        ("window", EmitOptions::window(Window::DEFAULT)),
+    ] {
+        let refused = heap.emit(&long, Bytes::from_static(b"x"), opts).await;
+        assert!(
+            matches!(
+                refused,
+                Err(EmitError::TooLarge {
+                    what: "name",
+                    max: 255,
+                    ..
+                })
+            ),
+            "{mode}: {refused:?}"
+        );
+    }
+    assert!(
+        drain(&mut items).is_empty(),
+        "a refused emission reached nobody"
+    );
+}
+
+/// A queued local item is charged what it pins: a small slice of a large buffer is copied, so the
+/// buffer is freed when the emitter lets go of it, and the queue's 1 MiB is not a fiction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_slice_of_a_large_buffer_does_not_pin_the_buffer_in_the_queue() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    for (at, opts) in [EmitOptions::latest(), EmitOptions::reliable()]
+        .into_iter()
+        .enumerate()
+    {
+        let flag = freed_flag();
+        let big = Bytes::from_owner(Pinned(vec![9u8; 4 << 20], flag.clone()));
+        let small = big.slice(100..116);
+        heap.emit(&n(&format!("/p{at}")), small, opts)
+            .await
+            .unwrap();
+        drop(big);
+        assert!(
+            is_freed(&flag),
+            "mode {at}: the queued item holds 4 MiB for 16 octets"
+        );
+        let got = items.next().await.unwrap().unwrap();
+        assert_eq!(&got.bytes[..], &[9u8; 16][..]);
+    }
+}
+
+/// A `Block` reader that is not full is not given a message that would take its queue far past
+/// the bound: the emission waits until the queue is empty and is then queued alone, so the queue
+/// holds at most one message over 1 MiB, and only when it holds nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_reader_is_not_given_an_oversized_message_on_top_of_a_queue() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    heap.emit(
+        &n("/first"),
+        Bytes::from(vec![1u8; 600 * 1024]),
+        EmitOptions::reliable(),
+    )
+    .await
+    .unwrap();
+    let big = Bytes::from(vec![2u8; 3 << 20]);
+    let big_path = n("/big");
+    let mut held = Box::pin(heap.emit(&big_path, big, EmitOptions::reliable()));
+    assert!(
+        held.as_mut().now_or_never().is_none(),
+        "the queue is not full, yet it has no room for 3 MiB: the emission waits"
+    );
+    let first = items.next().await.unwrap().unwrap();
+    assert_eq!(first.path, n("/first"));
+    tokio::time::timeout(Duration::from_secs(2), held)
+        .await
+        .expect("an empty queue takes one message over the bound")
+        .unwrap();
+    // The queue now holds that one message over its bound: nothing else joins it.
+    let after_path = n("/after");
+    let mut after = Box::pin(heap.emit(
+        &after_path,
+        Bytes::from_static(b"y"),
+        EmitOptions::reliable(),
+    ));
+    assert!(
+        after.as_mut().now_or_never().is_none(),
+        "a queue over its bound takes nothing more"
+    );
+    let big = items.next().await.unwrap().unwrap();
+    assert_eq!((big.path, big.bytes.len()), (n("/big"), 3 << 20));
+    tokio::time::timeout(Duration::from_secs(2), after)
+        .await
+        .expect("room again")
+        .unwrap();
+}
+
+/// What a reader queued is freed when the reader is dropped, though the sender's cache of readers
+/// still names it, and the cache is dropped when the channel closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_reader_and_a_closed_channel_hold_nothing_of_the_local_feed() {
+    let (_dev, node, heap) = solo_heap().await;
+    let items = heap.get(everything(), emitted_only()).unwrap();
+    let flag = freed_flag();
+    let big = Bytes::from_owner(Pinned(vec![3u8; 300 * 1024], flag.clone()));
+    heap.emit(&n("/q"), big, EmitOptions::reliable())
+        .await
+        .unwrap();
+    assert!(
+        !is_freed(&flag),
+        "the reader holds the message it was given"
+    );
+    let sink = std::sync::Arc::downgrade(&node.inner.chan.rx.sink_set().lock()[0]);
+    drop(items);
+    assert!(
+        is_freed(&flag),
+        "a reader that is gone holds none of what was queued for it"
+    );
+    node.inner.chan_close_space(&space());
+    assert!(sink.upgrade().is_none(), "a closed channel names no reader");
 }

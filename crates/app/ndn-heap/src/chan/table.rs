@@ -54,6 +54,17 @@ pub(crate) fn name_octets(name: &Name) -> Bytes {
     }
 }
 
+/// How many octets [`name_octets`] gives for `name`, counted without building them: what a
+/// message would carry, for the bound of [`NAME_MAX`] that every emission is held to.
+pub(crate) fn name_octets_len(name: &Name) -> usize {
+    name.components()
+        .iter()
+        .map(|c| {
+            ndn_tlv::varu64_size(c.typ) + ndn_tlv::varu64_size(c.value.len() as u64) + c.value.len()
+        })
+        .sum()
+}
+
 /// The name is over [`NAME_MAX`] octets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NameTooLong {
