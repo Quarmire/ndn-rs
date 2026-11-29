@@ -23,7 +23,7 @@ use crate::rt::Instant;
 /// payload, so the bytes bound the payload of ordinary messages as they always did; an empty or
 /// one-octet message weighs 8, so a queue of them is bounded in number: `QUEUE_BYTES / 8` =
 /// 131,072 messages, the number 8-octet messages already reach: about 515 frames of 255, and
-/// 27 MiB of entries (an `Item` is 208 octets). Without it a megabyte of empty messages is a
+/// 18 MiB of entries (an `Item` is 144 octets). Without it a megabyte of empty messages is a
 /// million entries and thousands of frames (security review 2, L-b). The receiver's FIFO charges
 /// each entry 64 octets (`fifo::ENTRY_OVERHEAD`); the sender's does not: that left room for
 /// 14,563 messages of 8 octets instead of 131,072, and ndf's `Reliable` row of 8-octet messages
@@ -77,8 +77,10 @@ pub(crate) struct Pending {
     pub(crate) at: Instant,
     /// Whether the message is in a frame being written (set by the writer, under the lock).
     pub(crate) inflight: bool,
-    /// Set for a fragment of a message that fits no frame (channel.md §19).
-    pub(crate) frag: Option<FragPart>,
+    /// Set for a fragment of a message that fits no frame (channel.md §19). Boxed: an ordinary
+    /// message does not carry the room of a fragment's fields in every queue entry (144 octets,
+    /// not 208).
+    pub(crate) frag: Option<Box<FragPart>>,
 }
 
 impl Pending {
@@ -692,5 +694,18 @@ mod tests {
             "only the control frame is left"
         );
         assert_eq!(fifo.len(), 1);
+    }
+
+    /// A queue entry is what the 131,072 messages the FIFO's bound allows pin (`MIN_WEIGHT`), and
+    /// what the producer copies in and out for each message: a fragment's fields are boxed, so an
+    /// ordinary message does not carry their room (an entry of 208 octets, 27 MiB at the bound,
+    /// cost the sender about 3 % of its time for each 8-octet message).
+    #[test]
+    fn a_queue_entry_stays_under_160_octets() {
+        assert!(
+            std::mem::size_of::<Item>() <= 160,
+            "a queue entry is {} octets",
+            std::mem::size_of::<Item>()
+        );
     }
 }

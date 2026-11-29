@@ -1653,13 +1653,13 @@ impl TxChannel {
                 repacked: false,
                 at: now,
                 inflight: false,
-                frag: Some(FragPart {
+                frag: Some(Box::new(FragPart {
                     offset: offset as u64,
                     total: total as u64,
                     first_seq,
                     whole: last.then(|| payload.clone()),
                     _charge: Some(Arc::clone(&charge)),
-                }),
+                })),
             }));
             offset += len;
             if !last && (i + 1) % per == 0 {
@@ -2285,15 +2285,17 @@ impl TxChannel {
                                 at: p.at,
                             }),
                             // The last fragment: the whole message, under its sequence.
-                            Some(FragPart {
-                                whole: Some(whole), ..
-                            }) => held.push(Held {
-                                seq: p.seq,
-                                name: p.name,
-                                payload: whole,
-                                at: p.at,
-                            }),
-                            Some(_) => {}
+                            Some(frag) => {
+                                let FragPart { whole, .. } = *frag;
+                                if let Some(whole) = whole {
+                                    held.push(Held {
+                                        seq: p.seq,
+                                        name: p.name,
+                                        payload: whole,
+                                        at: p.at,
+                                    });
+                                }
+                            }
                         }
                     }
                 });
