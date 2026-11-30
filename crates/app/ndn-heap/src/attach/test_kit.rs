@@ -328,6 +328,7 @@ impl Loopback {
 
     /// The receiving link's checks of a slot (§3.5 steps 1 to 3, less the size against
     /// `A_BLOB`, which is the codec's).
+    /// (see [`blob_of`])
     fn check(&self, slot: Slot) -> Result<Received, LinkLost> {
         let bad = match (slot.flagged, &slot.blob) {
             (true, None) => {
@@ -350,7 +351,7 @@ impl Loopback {
         }
         Ok(Received {
             record: slot.record,
-            blob: slot.blob.map(|blob| Blob::new(blob.bytes)),
+            blob: slot.blob.map(|blob| blob_of(blob.bytes)),
         })
     }
 
@@ -412,4 +413,14 @@ impl AttachLink for Loopback {
             }
         })
     }
+}
+
+/// A [`Blob`] over memory nobody writes: what the loopback and the tests make where a real link
+/// would map a sealed memfd. The one place this module meets the `unsafe` contract of
+/// [`Blob::new`].
+#[allow(unsafe_code)]
+pub fn blob_of(owner: impl AsRef<[u8]> + Send + 'static) -> Blob {
+    // SAFETY: the loopback's owners are heap memory (`Bytes`, `Vec`) that its senders gave away
+    // and nobody writes: the octets never change.
+    unsafe { Blob::new(owner) }
 }

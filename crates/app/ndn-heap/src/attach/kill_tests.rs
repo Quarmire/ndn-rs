@@ -35,8 +35,7 @@ use super::auth::Right;
 use super::holder_kit::{Rig, peer_of};
 use super::limits::{DispatcherLimits, Rate};
 use super::link::{
-    AttachLink, Blob, CloseWhy, ClosedFuture, LinkLost, LostWhy, Peer, Received, RecvFuture,
-    SendFuture,
+    AttachLink, CloseWhy, ClosedFuture, LinkLost, LostWhy, Peer, Received, RecvFuture, SendFuture,
 };
 use super::node::{AttachedConfig, AttachedNode};
 use crate::error::HeapError;
@@ -151,7 +150,7 @@ fn read_frame(stream: &mut UnixStream) -> std::io::Result<Received> {
         stream.read_exact(&mut size)?;
         let mut blob = vec![0u8; u32::from_be_bytes(size) as usize];
         stream.read_exact(&mut blob)?;
-        Some(Blob::new(blob))
+        Some(super::test_kit::blob_of(blob))
     } else {
         None
     };

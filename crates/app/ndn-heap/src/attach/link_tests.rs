@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 
 use super::link::{
-    AttachLink, BLOB_WINDOW, Blob, CloseWhy, LinkLost, LostWhy, PAYLOAD_MAX, Peer, RECORD_MAX,
+    AttachLink, BLOB_WINDOW, CloseWhy, LinkLost, LostWhy, PAYLOAD_MAX, Peer, RECORD_MAX,
     RING_SLOTS, Received,
 };
 use super::test_kit::{HostileBlob, Loopback, pair, pair_with};
@@ -382,7 +382,7 @@ fn a_silent_link_asks_for_a_restart_and_every_other_loss_for_a_retry() {
 fn a_blob_is_read_in_place_and_turns_into_bytes_without_a_copy() {
     let owner = vec![7u8; 100];
     let ptr = owner.as_ptr();
-    let blob = Blob::new(owner);
+    let blob = super::test_kit::blob_of(owner);
     assert_eq!(blob.len(), 100);
     assert_eq!(blob.as_slice().as_ptr(), ptr);
     let bytes = blob.into_bytes();

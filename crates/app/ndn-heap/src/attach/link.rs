@@ -90,6 +90,18 @@ pub trait AttachLink: Send + Sync + 'static {
 
     /// The next record, with its blob when the sender sent one. Cancel safe; one reader at a
     /// time.
+    ///
+    /// **What a real link MUST do before it returns a blob** (any failure is
+    /// [`LostWhy::Protocol`] and closes the link): take exactly one fd for a record flagged as
+    /// carrying a blob and none for one that is not (extra fds are closed, and `MSG_CTRUNC` or
+    /// more than `SCM_MAX_FD` fds is a fault); check the fd is a sealable memfd with all four
+    /// seals `F_SEAL_WRITE`, `F_SEAL_SHRINK`, `F_SEAL_GROW`, `F_SEAL_SEAL` (not only
+    /// `F_SEAL_FUTURE_WRITE`); check `fstat` size is at most [`PAYLOAD_MAX`] **before it maps**;
+    /// map it `PROT_READ` only; enforce [`BLOB_WINDOW`] on its own side (not only by the
+    /// sender's waiting); validate the slot header's blob flag (the link owns it); refuse a
+    /// record over [`RECORD_MAX`] before allocating for it. [`Peer::claimed`] is a label, never
+    /// proof. It builds the [`Blob`] with the `unsafe` [`Blob::new`], whose contract is exactly
+    /// the seals above.
     fn recv(&self) -> RecvFuture<'_>;
 
     /// End the link now. Idempotent and never blocks; the peer sees [`LostWhy::PeerClosed`].
@@ -120,8 +132,20 @@ pub struct Blob {
 
 impl Blob {
     /// A blob over `owner`'s octets: the owner stays alive while any `Bytes` made of the blob
-    /// does, and its octets must never change (a sealed mapping, or memory nobody writes).
-    pub fn new(owner: impl AsRef<[u8]> + Send + 'static) -> Blob {
+    /// does.
+    ///
+    /// # Safety
+    ///
+    /// The octets of `owner` **must never change while any clone of the blob lives**: the holder
+    /// reads a value in place, hashes it and writes its pieces, and relies on reading the same
+    /// octets each time. A real link satisfies it only with a mapping of a memfd that is
+    /// sealed `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` (see
+    /// [`AttachLink::recv`]), mapped `PROT_READ`; `F_SEAL_FUTURE_WRITE` alone leaves the
+    /// sender's writable mapping working and does **not** satisfy it, and neither does a
+    /// mapping of a file or a shared buffer the peer can write. A mapping that can shrink
+    /// under the reader is a `SIGBUS`: a sealed one cannot.
+    #[allow(unsafe_code)]
+    pub unsafe fn new(owner: impl AsRef<[u8]> + Send + 'static) -> Blob {
         Blob {
             bytes: Bytes::from_owner(owner),
         }
