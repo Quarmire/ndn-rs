@@ -108,6 +108,17 @@ impl fmt::Display for EndReason {
     }
 }
 
+/// Told what happens to one session by whoever holds it for **attached readers** (the holder's
+/// reading half, `attach/holder/read.rs`): its key moved, or it ended. Called after the session's
+/// lock is let go, from whatever task ended or renewed the session; it must not wait.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+pub(crate) trait SessionWatch: Send + Sync {
+    /// A renewal gave the session a newer key epoch.
+    fn rekeyed(&self, key: &ChannelKey, key_epoch: u32);
+    /// The session ended (once).
+    fn ended(&self, why: &EndReason);
+}
+
 /// A key and what is derived from it once.
 struct Held {
     epoch: u32,
@@ -288,6 +299,8 @@ pub(crate) struct RecvSession {
     fold_version: AtomicU64,
     judge: Arc<Judge>,
     live_fold: Arc<AtomicU64>,
+    /// The holder's reading half, when it holds this session for attached readers.
+    watch: Mutex<Option<Arc<dyn SessionWatch>>>,
 }
 
 impl fmt::Debug for RecvSession {
@@ -345,6 +358,7 @@ impl RecvSession {
             fold_version: AtomicU64::new(judged_at.1),
             judge,
             live_fold,
+            watch: Mutex::new(None),
         }
     }
 
@@ -413,9 +427,10 @@ impl RecvSession {
             .then(|| (state.current.frame.clone(), state.current.epoch))
     }
 
-    /// The channel key of the epoch this session holds now, and that epoch: what the
-    /// `adversary` feature's holder wraps to a receiver it answers as the sender.
-    #[cfg(feature = "adversary")]
+    /// The channel key of the epoch this session holds now, and that epoch: what the holder
+    /// gives an attached reader of the session (`READ_OPENED`), and what the `adversary`
+    /// feature's holder wraps to a receiver it answers as the sender.
+    #[cfg(any(feature = "adversary", feature = "attach"))]
     pub(crate) fn current_key(&self) -> Option<(ChannelKey, u32)> {
         let state = self.state.lock();
         state
@@ -431,7 +446,7 @@ impl RecvSession {
     }
 
     /// The 32 octets of the Ed25519 public key checkpoints of this channel are verified under.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "attach"))]
     pub(crate) fn signer_public(&self) -> Option<[u8; 32]> {
         self.state.lock().signer_public.as_ref().map(|k| k.octets)
     }
@@ -470,9 +485,37 @@ impl RecvSession {
         self.state.lock().installed
     }
 
+    /// Be told when this session is re-keyed and when it ends: the first watcher stays (a second
+    /// call changes nothing). A session that has ended already tells `watch` at once. Returns
+    /// whether `watch` was taken.
+    #[cfg(feature = "attach")]
+    pub(crate) fn watch(&self, watch: Arc<dyn SessionWatch>) -> bool {
+        {
+            let mut held = self.watch.lock();
+            if held.is_some() {
+                return false;
+            }
+            *held = Some(Arc::clone(&watch));
+        }
+        if let Some(why) = self.ended() {
+            watch.ended(&why);
+        }
+        true
+    }
+
+    /// End the session, once: the first reason stays, and the watcher is told it.
     pub(crate) fn end(&self, why: EndReason) {
-        let mut state = self.state.lock();
-        state.ended.get_or_insert(why);
+        {
+            let mut state = self.state.lock();
+            if state.ended.is_some() {
+                return;
+            }
+            state.ended = Some(why.clone());
+        }
+        let watch = self.watch.lock().clone();
+        if let Some(watch) = watch {
+            watch.ended(&why);
+        }
     }
 
     /// Whether the session may be used at `now`: it has not ended, and its lifetime plus
@@ -544,7 +587,10 @@ impl RecvSession {
         now: Instant,
     ) {
         let mut state = self.state.lock();
-        if newer(record.key_epoch, state.current.epoch) {
+        let moved = newer(record.key_epoch, state.current.epoch);
+        // What an attached reader is told, taken before the key moves into the session.
+        let told = (moved && cfg!(feature = "attach")).then(|| key.clone());
+        if moved {
             // Counted from this answer: a frame under a key this device does not hold is not
             // authenticated, so nothing it says is a time to count from.
             let frame = key.frame_key(record.id, record.key_epoch);
@@ -566,6 +612,13 @@ impl RecvSession {
         state.retry_at = None;
         self.generation.store(judged_at.0, Ordering::SeqCst);
         self.fold_version.store(judged_at.1, Ordering::SeqCst);
+        drop(state);
+        if let Some(key) = told {
+            let watch = self.watch.lock().clone();
+            if let Some(watch) = watch {
+                watch.rekeyed(&key, record.key_epoch);
+            }
+        }
     }
 
     /// Whether the verdict on the sender still stands as far as two counters say: neither the

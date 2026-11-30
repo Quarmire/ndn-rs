@@ -265,6 +265,36 @@ impl fmt::Debug for RelayBound {
     }
 }
 
+/// A **relay ring** the host made for a channel the holder's local readers read
+/// ([`CarrierHost::offer_relay_ring`]): the audience secret that gates the readers' attach, and a
+/// guard. **Dropping it closes the ring and removes the pinned route at the host's forwarder**:
+/// the holder keeps one for each channel with a local reader and drops it with the last reader.
+pub struct RelayRingOffered {
+    /// The 32-octet audience secret of the ring: it travels to the attached reader in `READ_OPENED`
+    /// (`H_RING`), and nowhere else.
+    pub secret: [u8; 32],
+    _ring: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl RelayRingOffered {
+    /// A relay ring with audience secret `secret`, closed when `guard` is dropped.
+    pub fn new(secret: [u8; 32], guard: impl std::any::Any + Send + Sync) -> RelayRingOffered {
+        RelayRingOffered {
+            secret,
+            _ring: Box::new(guard),
+        }
+    }
+}
+
+impl fmt::Debug for RelayRingOffered {
+    /// Never the secret.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayRingOffered")
+            .field("secret", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a ring's reader yields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RingItem {
@@ -423,6 +453,73 @@ pub trait CarrierHost: Send + Sync {
                  secret and route = the channel id, so the forwarder carries the frames onward); \
                  use a host that does (ndn-ring-host's RingHost with delegated rings), or have \
                  the app write with put and emit in its own process instead"
+                    .into(),
+            ))
+        })
+    }
+
+    /// Make a **relay ring** for the channel `route` of a remote sender, which the holder's local
+    /// readers (attached apps) read (SHAPES-RING §6.6, §5.4): a ring pair named `ring` whose
+    /// **writer is this host's forwarder**, not the sender, with the audience secret returned.
+    /// The host adds the ring's writer face and installs the **pinned route**
+    /// (`SideTable::install_pinned(route, source, writer face)`): the frames the forwarder
+    /// receives for the channel `route` are fanned into the ring's datagram lane and, through the
+    /// source lane's wait for room (`side_room_for`), into its stream lane. `source` is the face
+    /// the channel's session Data arrived over, which the host reads from its forwarder's route for
+    /// `route`: the holder calls this **after** the session is installed, so the Data has passed
+    /// the forwarder and the route is there.
+    ///
+    /// `frame_max` is the datagram frame the session names. The holder calls it once per channel,
+    /// when the first local reader reads it, and keeps the returned [`RelayRingOffered`] for as
+    /// long as any local reader does: **dropping it closes the ring and removes the pinned route**.
+    /// Readers attach to the ring with [`CarrierHost::attach_ring`]'s contract (the audience
+    /// secret, 31 audience slots: a 32nd reader is `Declined`).
+    ///
+    /// A host MUST refuse as `offer_ring` does: [`RingRefused::Unavailable`] when it has no
+    /// forwarder to install the route at, no route for `route` exists, or its ring budget is spent.
+    /// It never waits past 1 s.
+    ///
+    /// The default answers `Unavailable`: a host that does not implement it cannot carry a remote
+    /// sender's frames to an attached app, so a holder over it refuses `READ_OPEN` of a remote
+    /// sender and says so (`ndn-ring-host`'s `RingHost` implements it).
+    fn offer_relay_ring(
+        &self,
+        ring: &Name,
+        route: u64,
+        frame_max: usize,
+    ) -> CarrierFuture<'_, Result<RelayRingOffered, RingRefused>> {
+        let _ = (ring, route, frame_max);
+        Box::pin(async {
+            Err(RingRefused::Unavailable(
+                "this host cannot make a relay ring for an attached app's read of a remote \
+                 sender: its CarrierHost does not implement offer_relay_ring (make a ring whose \
+                 writer is the host's forwarder, with a random audience secret, and install the \
+                 pinned route for the channel id so the forwarder fans the channel's frames \
+                 into it; dropping the returned RelayRingOffered must close the ring and remove \
+                 the route); use a host that does (ndn-ring-host's RingHost with delegated \
+                 rings), or have the app read with get of the holder"
+                    .into(),
+            ))
+        })
+    }
+
+    /// Bar the face the frames of the channel `route` arrive over at this host's forwarder, because
+    /// an attached reader sent `EVIDENCE` that one of them was not the sender's (SHAPES-RING §6.6:
+    /// the holder raises the `Alert` and bars the nearest face; the node has no forwarder API, so
+    /// the host does what [`IngressBar::bar`](crate::IngressBar::bar) does for the frames the node
+    /// takes itself: `side/quarantine` of the route's source face). Returns once the bar is asked
+    /// for. Never waits past 1 s.
+    ///
+    /// The default answers `Unavailable`, which the holder logs once with these words: a host that
+    /// does not implement it leaves the face unbarred (the alert is raised either way).
+    fn bar_route(&self, route: u64) -> CarrierFuture<'_, Result<(), RingRefused>> {
+        let _ = route;
+        Box::pin(async {
+            Err(RingRefused::Unavailable(
+                "this host cannot bar the face a forged frame came over: its CarrierHost does \
+                 not implement bar_route (quarantine the source face of the route for the \
+                 channel id at the host's forwarder, as side/quarantine does); the alert was \
+                 raised and nothing is barred: bar that link at the forwarder if it should be"
                     .into(),
             ))
         })

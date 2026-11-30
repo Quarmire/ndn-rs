@@ -131,12 +131,12 @@ async fn an_ask_that_lists_five_is_answered_with_a_ring_and_a_64_octet_wrap() {
     let (rig, host) = ringed(false).await;
     let (bob, carol, dave) = (rig.bob(), rig.carol(), rig.dave());
     assert_eq!(
-        carol.inner.chan.rings.ask_carriers(),
+        carol.inner.chan.rings.ask_carriers(true),
         [carrier::DATAGRAM, carrier::STREAM, carrier::RING],
         "a node with a host lists the ring carrier in its asks"
     );
     assert_eq!(
-        dave.inner.chan.rings.ask_carriers(),
+        dave.inner.chan.rings.ask_carriers(true),
         [carrier::DATAGRAM, carrier::STREAM],
         "and a node without one does not"
     );

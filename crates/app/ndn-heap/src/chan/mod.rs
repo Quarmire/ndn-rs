@@ -39,6 +39,7 @@ pub(crate) mod message;
 pub(crate) mod pair;
 pub(crate) mod qframe;
 pub(crate) mod queues;
+pub(crate) mod readers;
 pub(crate) mod replay;
 pub(crate) mod ring;
 pub(crate) mod rings;

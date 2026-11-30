@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ndn_foundation_types::Name;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use super::delegate::{Remote, RemoteOpened, Sealer};
 use super::key::{ChannelKey, FrameKey};
@@ -168,6 +168,8 @@ pub(crate) struct Channel {
     /// The sealer is another process (an attached app): the channel keeps the holder's side of
     /// what is the app's (its sequence, names and window are fetched at each answer).
     remote: Option<Arc<dyn Remote>>,
+    /// The node's own channel (slot 0) is watched by the holder's reading half.
+    own: Option<OwnTap>,
 }
 
 /// What a receiver is given.
@@ -375,10 +377,92 @@ impl Table {
     }
 }
 
+/// What the holder's reading half hears of the node's own channels (author slot 0): one made,
+/// re-keyed, ended. Told **under the table's lock** (and from the channel's drop), so an
+/// implementation only queues.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+pub(crate) trait OwnEvents: Send + Sync {
+    /// A channel of `(space, mode)` in slot 0 was made.
+    fn opened(&self, space: &Name, mode: ChannelMode);
+    /// Channel `id` was re-keyed.
+    fn rekeyed(&self, id: u64, key: &ChannelKey, key_epoch: u32);
+    /// Channel `id` is over.
+    fn closed(&self, id: u64);
+}
+
+type OwnHook = Arc<RwLock<Option<Arc<dyn OwnEvents>>>>;
+
+/// A slot-0 channel's line to the watcher.
+struct OwnTap {
+    hook: OwnHook,
+}
+
+impl OwnTap {
+    fn watcher(&self) -> Option<Arc<dyn OwnEvents>> {
+        self.hook.read().clone()
+    }
+
+    fn rekeyed(&self, id: u64, key: &ChannelKey, key_epoch: u32) {
+        if let Some(w) = self.watcher() {
+            w.rekeyed(id, key, key_epoch);
+        }
+    }
+
+    fn closed(&self, id: u64) {
+        if let Some(w) = self.watcher() {
+            w.closed(id);
+        }
+    }
+}
+
+/// What a reader of the node's own channel is given: its id, key and epoch, and its ring cell.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+pub(crate) struct OwnView {
+    pub(crate) id: u64,
+    pub(crate) key: ChannelKey,
+    pub(crate) key_epoch: u32,
+    pub(crate) ring: Arc<RingCell>,
+}
+
 /// A sender's channels.
 #[derive(Default)]
 pub(crate) struct Channels {
     table: Mutex<Table>,
+    own: OwnHook,
+}
+
+impl Channels {
+    fn tap(&self, _space: &Name, _mode: ChannelMode) -> OwnTap {
+        OwnTap {
+            hook: Arc::clone(&self.own),
+        }
+    }
+
+    fn told_opened(&self, space: &Name, mode: ChannelMode) {
+        let watcher = self.own.read().clone();
+        if let Some(w) = watcher {
+            w.opened(space, mode);
+        }
+    }
+
+    /// Be told of the node's own channels (slot 0). A second call replaces the first.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn watch_own(&self, events: Arc<dyn OwnEvents>) {
+        *self.own.write() = Some(events);
+    }
+
+    /// The node's own channel of `(space, mode)`, if there is one: what a reader needs of it.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn own_view(&self, space: &Name, mode: ChannelMode) -> Option<OwnView> {
+        let table = self.table.lock();
+        let c = table.channels.get(&(space.clone(), mode, 0))?;
+        Some(OwnView {
+            id: c.id,
+            key: c.key.clone(),
+            key_epoch: c.key_epoch,
+            ring: Arc::clone(&c.ring),
+        })
+    }
 }
 
 /// A fresh random channel id.
@@ -405,6 +489,7 @@ impl Channel {
             live: Arc::new(Live::default()),
             ring: Arc::new(RingCell::new()),
             remote: None,
+            own: None,
         }
     }
 
@@ -415,9 +500,10 @@ impl Channel {
         self.key_epoch = self.key_epoch.wrapping_add(1);
         self.live.key_epoch.store(self.key_epoch, Ordering::Release);
         self.last_rekey = now;
-        self.rekey_owed = false;
         if let Some(remote) = &self.remote {
             remote.rekeyed(&self.key, self.key_epoch);
+        } else if let Some(tap) = &self.own {
+            tap.rekeyed(self.id, &self.key, self.key_epoch);
         }
     }
 
@@ -477,6 +563,9 @@ impl Channel {
 impl Drop for Channel {
     fn drop(&mut self) {
         self.live.closed.store(true, Ordering::Release);
+        if let Some(tap) = &self.own {
+            tap.closed(self.id);
+        }
     }
 }
 
@@ -559,6 +648,12 @@ impl Channels {
             table
                 .channels
                 .insert(at.clone(), Channel::new(audience.clone(), judged_at, now));
+            if slot == 0 {
+                if let Some(channel) = table.channels.get_mut(&at) {
+                    channel.own = Some(self.tap(space, mode));
+                }
+                self.told_opened(space, mode);
+            }
         }
         let slots = table.slots(space, mode);
         let channel = table
@@ -682,7 +777,10 @@ impl Channels {
             }
             let mut channel = Channel::new(audience, judged_at, now);
             channel.empty_since = Some(now);
+            let mut channel = channel;
+            channel.own = Some(self.tap(space, mode));
             table.channels.insert(at.clone(), channel);
+            self.told_opened(space, mode);
         }
         Ok(table.channels[&at].send_key())
     }

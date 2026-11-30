@@ -149,10 +149,11 @@ impl Rings {
     }
 
     /// The carrier kinds an ask lists: the datagram, the stream and, iff the node has a host that
-    /// can run rings, the ring.
-    pub(crate) fn ask_carriers(&self) -> Vec<u8> {
+    /// can run rings and `frames` (the node takes the frames of the session itself: it is not
+    /// held for attached readers alone, [`NodeInner::chan_reads_only`]), the ring.
+    pub(crate) fn ask_carriers(&self, frames: bool) -> Vec<u8> {
         let mut kinds = vec![carrier::DATAGRAM, carrier::STREAM];
-        if self.host.read().is_some() {
+        if frames && self.host.read().is_some() {
             kinds.push(carrier::RING);
         }
         kinds
@@ -271,41 +272,52 @@ impl NodeInner {
         if ask.mode == ChannelMode::Ask {
             return None;
         }
+        self.chan_ring_for(admitted.id, admitted.slot, &admitted.ring)
+            .await
+    }
+
+    /// [`Self::chan_ring`] of channel `id` in `slot` whose ring cell is `cell`: the holder's
+    /// reading half asks it for the node's own channel when a local reader needs the origin ring
+    /// before any receiver asked.
+    pub(crate) async fn chan_ring_for(
+        &self,
+        id: u64,
+        slot: u16,
+        cell: &RingCell,
+    ) -> Option<Arc<Offered>> {
         let host = self.chan.rings.host()?;
         let rings = &self.chan.rings;
-        admitted
-            .ring
-            .get_or_init(|| async {
-                let name = ring_name(&self.device, admitted.id, &[0; 8]);
-                match host.offer_ring(&name, admitted.id, FRAME_CAP).await {
-                    Ok(mut offered) => {
-                        // The relay slot's secret is the host's to use; nothing here sends it.
-                        offered.relay_secret.zeroize();
-                        rings.stats.offered.bump();
-                        let secret = Zeroizing::new(offered.secret);
-                        offered.secret.zeroize();
-                        Some(Arc::new(Offered {
-                            secret,
-                            carrier: offered.carrier,
-                            params: RingParams {
-                                delegated: admitted.slot != 0,
-                                ..RingParams::origin()
-                            },
-                        }))
-                    }
-                    Err(why) => {
-                        rings.stats.offer_refused.bump();
-                        tracing::warn!(
-                            channel = admitted.id,
-                            "the ring host offered no ring for a channel; it stays on the \
-                             node's fixed route: {why}"
-                        );
-                        None
-                    }
+        cell.get_or_init(|| async {
+            let name = ring_name(&self.device, id, &[0; 8]);
+            match host.offer_ring(&name, id, FRAME_CAP).await {
+                Ok(mut offered) => {
+                    // The relay slot's secret is the host's to use; nothing here sends it.
+                    offered.relay_secret.zeroize();
+                    rings.stats.offered.bump();
+                    let secret = Zeroizing::new(offered.secret);
+                    offered.secret.zeroize();
+                    Some(Arc::new(Offered {
+                        secret,
+                        carrier: offered.carrier,
+                        params: RingParams {
+                            delegated: slot != 0,
+                            ..RingParams::origin()
+                        },
+                    }))
                 }
-            })
-            .await
-            .clone()
+                Err(why) => {
+                    rings.stats.offer_refused.bump();
+                    tracing::warn!(
+                        channel = id,
+                        "the ring host offered no ring for a channel; it stays on the node's \
+                         fixed route: {why}"
+                    );
+                    None
+                }
+            }
+        })
+        .await
+        .clone()
     }
 
     /// `session` offers the ring `params` names, and its wrap held `secret`: attach to it if this

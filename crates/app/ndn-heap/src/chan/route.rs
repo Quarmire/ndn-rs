@@ -573,13 +573,13 @@ impl NodeInner {
         }
         // The channel is let go for every ask that began before: its answer installs nothing.
         for mode in ChannelMode::ALL {
-            if sink.takes(&sink.space, mode) && !self.chan.rx.wanted(&sink.space, mode) {
+            if sink.takes(&sink.space, mode) && !self.chan_kept(&sink.space, mode) {
                 self.chan.sessions.released(&sink.space, mode);
             }
         }
         for session in self.chan.sessions.all() {
             let (space, mode) = (session.space(), session.mode());
-            if sink.takes(space, mode) && !self.chan.rx.wanted(space, mode) {
+            if sink.takes(space, mode) && !self.chan_kept(space, mode) {
                 self.chan_let_go(&session);
             }
         }
@@ -620,8 +620,7 @@ impl NodeInner {
     /// ask of that sender would be made as a renewal (no `ASK_NEW`), so the sender would send no
     /// `HELLO`.
     pub(crate) fn chan_release_unwanted(&self, session: &RecvSession) {
-        if self.chan.route.conn().is_none() || self.chan.rx.wanted(session.space(), session.mode())
-        {
+        if self.chan.route.conn().is_none() || self.chan_kept(session.space(), session.mode()) {
             return;
         }
         self.chan_let_go(session);

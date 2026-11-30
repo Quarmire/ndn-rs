@@ -284,6 +284,9 @@ pub enum Dropped {
     Unauthentic,
     /// Authenticated, and a message or record in it does not parse.
     Malformed,
+    /// The session is held for the holder's attached readers alone, which read the frames
+    /// themselves from a ring: the node takes none of them (`NodeInner::chan_reads_only`).
+    ReadsOnly,
 }
 
 /// What [`NodeHandle::deliver_frame`] did with a frame.
@@ -2531,6 +2534,9 @@ impl Receivers {
 
     pub(crate) fn remove_sink(&self, sink: &Arc<Sink>) {
         self.sinks.remove(sink);
+        // The frame layer looks at a session again: one held for attached readers alone is no
+        // longer taken from the channel it was last found through.
+        *self.fast.write() = None;
     }
 
     /// The node's `Items`, as the senders' local feed reads them.
@@ -2895,6 +2901,12 @@ impl NodeInner {
                     stats.kind.bump();
                     return Delivery::Dropped(Dropped::Kind);
                 }
+                // A session the holder keeps for its attached readers alone (they read the
+                // frames themselves from a ring): no key, window or verification is spent.
+                if self.chan_reads_only(session.space(), session.mode()) {
+                    self.chan.readers.dropped.bump();
+                    return Delivery::Dropped(Dropped::ReadsOnly);
+                }
                 let channel = rx.channel_for(&session, self);
                 rx.remember(generation, &channel);
                 return channel.receive(self, header, frame, ingress, now).await;
@@ -2939,6 +2951,10 @@ impl NodeInner {
                 let Some(session) = self.chan.sessions.get(id) else {
                     break;
                 };
+                if self.chan_reads_only(session.space(), session.mode()) {
+                    self.chan.readers.dropped.bump();
+                    continue;
+                }
                 if held.frame.len() < MIN_FRAME_LEN {
                     continue;
                 }

@@ -34,6 +34,7 @@ use super::evidence::EvidenceLog;
 use super::gates::Gates;
 use super::limits::FRAME_POOL_BYTES;
 use super::pair::{ASK_IDLE, AskPairs, ServerPairs};
+use super::readers::Readers;
 use super::rings::Rings;
 use super::route::Routes;
 use super::rx::{Receivers, RxStats};
@@ -316,6 +317,9 @@ pub(crate) struct Chan {
     pub(crate) pairs: ServerPairs,
     /// The pairs it holds as an asker, by session.
     pub(crate) ask_pairs: AskPairs,
+    /// What the node keeps for the attached readers of the holder's apps: the sessions it holds
+    /// for them and takes no frame of ([`super::readers`]).
+    pub(crate) readers: Readers,
     /// One lock per (space, server) of the `Ask` asks being made, so they are made one at a
     /// time ([`NodeInner::chan_ask_since`]).
     ask_locks: Mutex<AskLocks>,
@@ -354,6 +358,7 @@ impl Chan {
             evidence: EvidenceLog::default(),
             pairs: ServerPairs::default(),
             ask_pairs: AskPairs::default(),
+            readers: Readers::default(),
             ask_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             checkpoints_off: std::sync::atomic::AtomicBool::new(true),
@@ -388,7 +393,7 @@ impl Chan {
             .retain(|_, lock| Arc::strong_count(lock) > 1);
     }
 
-    fn is_listening(&self, space: &Name) -> bool {
+    pub(crate) fn is_listening(&self, space: &Name) -> bool {
         self.listening.lock().get(space).is_some_and(|n| *n > 0)
     }
 }

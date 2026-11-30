@@ -256,7 +256,10 @@ impl NodeInner {
             prefix: Name::root(),
             mode,
             recipient: self.recipient().public(),
-            carriers: self.chan.rings.ask_carriers(),
+            carriers: self
+                .chan
+                .rings
+                .ask_carriers(!self.chan_reads_only(space, mode)),
             lifetime: LIFETIME_DEFAULT,
             epoch,
             since,
@@ -564,15 +567,23 @@ impl NodeInner {
         // and one for every ask made as new, which the sender welcomed and waits a `Keep` for.
         // A session that offers a ring this node can attach to is carried by it: the route is
         // given up with one `Unsub` and no `Keep` follows. Any other is kept as before.
+        // A session held for attached readers alone is carried by the route: the node reads no
+        // frame of it, so it attaches to no ring (its ask listed none).
         let carried = match ring_offer {
-            Some((params, secret)) => self.chan_ring_attach(&session, params, secret).await,
-            None => false,
+            Some((params, secret)) if !self.chan_reads_only(space, mode) => {
+                self.chan_ring_attach(&session, params, secret).await
+            }
+            _ => false,
         };
         if !carried {
             self.chan_route_installed(&session, asking.was_new());
         }
+        let is_new = replay.is_some();
         if let Some(replay) = replay {
             self.chan_replay_held(session.id(), replay).await;
+        }
+        if is_new {
+            self.chan_session_installed(&session);
         }
         Ok(session)
     }
