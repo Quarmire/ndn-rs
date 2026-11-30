@@ -2759,3 +2759,39 @@ async fn a_far_authentic_frame_does_not_mute_a_channel_without_checkpoints_for_g
     );
     assert!(fx.stats().too_old.get() >= 1);
 }
+
+/// A measurement, not a guard: what the held receive path costs a frame (the call of
+/// `deliver_frame` for an 8-octet message of a `Latest` channel, the `Items` drained between
+/// batches). Run with `cargo test --release -p ndn-heap --features attach --lib -- --ignored
+/// --nocapture held_receive_path_cost`; the best of five rounds is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: run it with --release and --nocapture"]
+async fn held_receive_path_cost() {
+    let mut fx = latest().await;
+    const N: u64 = 100_000;
+    let mut best = u128::MAX;
+    for round in 0..5u64 {
+        let frames: Vec<Bytes> = (0..N)
+            .map(|i| {
+                fx.data(
+                    SideClass::Datagram,
+                    1_000 + round * N + i,
+                    &[named(1, A, b"12345678")],
+                )
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let mut buf = Vec::new();
+        for (i, frame) in frames.into_iter().enumerate() {
+            fx.carol().deliver_frame(frame, 1).await;
+            if i % 256 == 255 {
+                buf.clear();
+                fx.items.next_batch(&mut buf);
+            }
+        }
+        let per = started.elapsed().as_nanos() / u128::from(N);
+        println!("round {round}: {per} ns a frame");
+        best = best.min(per);
+    }
+    println!("held receive path: best {best} ns a frame");
+}
