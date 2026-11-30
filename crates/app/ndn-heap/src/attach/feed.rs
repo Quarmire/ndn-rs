@@ -14,7 +14,8 @@
 //! `next_batch`. The listing comes first: nothing else is told before `NOTICE 1` has been read,
 //! so a listing still on its way holds the stream ([`KeptListing::Waiting`]).
 //!
-//! **A slow reader loses nothing and is told no lag.** The queue between the reader task and the
+//! **A slow reader loses no value and is told no lag** (it is told how many withdrawals it
+//! missed). The queue between the reader task and the
 //! feed is bounded by `AttachedConfig::watch_queue` changes (and by octets of values: a value is
 //! in memory here, where the held feed queues references). The listing of the first stream is
 //! bounded by octets only, as the held feed's listing is not bounded by its queue. When the queue
@@ -24,7 +25,10 @@
 //! gave that has no value now (with `Heads::All`: [`GetNotice::HeadsEnded`] for the heads it told
 //! that are no longer heads). The same reopening is what a holder that is reached again needs
 //! ([`RemoteQueue::restart`], with [`GetNotice::HolderChanged`] told before the first reopened
-//! item).
+//! item). The reopened listing does not say which entries were refused: the withdrawals the
+//! queue dropped (and those a restart dropped with what was queued) are counted and told as
+//! [`GetNotice::WithdrawalsMissed`], after what was queued. Notices weigh nothing in octets, so
+//! the count bounds them too, `NOTICE 1` or not.
 //!
 //! **The answers** of a `get` with an `ask` come on a `WATCH` of their own (`no_kept`), so a kept
 //! feed that reopens never asks the servers again: they go into the same [`AnswerSink`] a held
@@ -117,6 +121,16 @@ enum Entry {
     CaughtUp,
 }
 
+/// How many withdrawals `entry` tells: one for a `Withdrawn`, the number it says for a count of
+/// dropped ones, none for anything else.
+fn withdrawals(entry: &Entry) -> u64 {
+    match entry {
+        Entry::Notice(GetNotice::Withdrawn { .. }) => 1,
+        Entry::Notice(GetNotice::WithdrawalsMissed { missed }) => *missed,
+        _ => 0,
+    }
+}
+
 /// What a feed finds in its queue.
 enum Taken {
     /// The next entry, and the generation of the stream it came on.
@@ -141,6 +155,12 @@ struct QState {
     generation: u64,
     /// `NOTICE 1` of this generation was read: from then on the count bounds the queue.
     caught_up: bool,
+    /// Notices queued before `NOTICE 1`: they weigh nothing, so the count bounds them from the
+    /// start (an honest holder tells none before it).
+    early_notices: usize,
+    /// Withdrawals dropped (not queued, or queued and dropped by a restart) and not told yet:
+    /// the heads read again do not say which entries were refused.
+    withdrawn_missed: u64,
     /// The holder ended the kept part (`NOTICE 5`, or a refusal of the `WATCH`): told once, after
     /// what was queued.
     ended: Option<String>,
@@ -167,6 +187,8 @@ impl RemoteQueue {
                 behind: false,
                 generation: 0,
                 caught_up: false,
+                early_notices: 0,
+                withdrawn_missed: 0,
                 ended: None,
                 done: false,
                 req,
@@ -187,17 +209,26 @@ impl RemoteQueue {
             // `NOTICE 1` is never dropped for the count: a reopened listing is bounded by octets
             // only, and ending it is what lets the feed settle what it owes.
             let caught_up = matches!(entry, Entry::CaughtUp);
+            let early_notice = !st.caught_up && matches!(entry, Entry::Notice(_));
             if st.behind {
                 st.caught_up |= caught_up;
+                st.withdrawn_missed = st.withdrawn_missed.saturating_add(withdrawals(&entry));
                 return;
             }
-            let over_count = !caught_up && st.caught_up && st.entries.len() >= self.cap_items;
+            let over_count = !caught_up
+                && if st.caught_up {
+                    st.entries.len() >= self.cap_items
+                } else {
+                    early_notice && st.early_notices >= self.cap_items
+                };
             let over_bytes =
                 !caught_up && !st.entries.is_empty() && st.bytes + weight > self.cap_bytes;
             if over_count || over_bytes {
                 st.behind = true;
+                st.withdrawn_missed = st.withdrawn_missed.saturating_add(withdrawals(&entry));
             } else {
                 st.bytes += weight;
+                st.early_notices += usize::from(early_notice);
                 st.entries.push_back((entry, weight));
                 st.caught_up |= caught_up;
             }
@@ -231,6 +262,13 @@ impl RemoteQueue {
         if st.behind && !terminal {
             return Taken::Behind;
         }
+        // After what was queued and the reopening of a stream that fell behind: the number of
+        // withdrawals dropped, once.
+        if st.withdrawn_missed > 0 {
+            let missed = std::mem::take(&mut st.withdrawn_missed);
+            let notice = GetNotice::WithdrawalsMissed { missed };
+            return Taken::Entry(Entry::Notice(notice), st.generation);
+        }
         if let Some(why) = st.ended.take() {
             return Taken::Ended(GetNotice::KeptEnded { why });
         }
@@ -248,10 +286,15 @@ impl RemoteQueue {
         let (generation, old) = {
             let mut st = self.st.lock();
             st.generation += 1;
+            let dropped = (st.entries.iter()).fold(0u64, |sum, (entry, _)| {
+                sum.saturating_add(withdrawals(entry))
+            });
+            st.withdrawn_missed = st.withdrawn_missed.saturating_add(dropped);
             st.entries.clear();
             st.bytes = 0;
             st.behind = false;
             st.caught_up = false;
+            st.early_notices = 0;
             let old = std::mem::replace(&mut st.req, req);
             if holder_changed {
                 st.entries
@@ -277,10 +320,10 @@ impl RemoteQueue {
         self.st.lock().done = true;
     }
 
-    /// Whether nothing is queued and nothing ended the stream.
+    /// Whether nothing is queued, nothing owed and nothing ended the stream.
     fn is_quiet(&self) -> bool {
         let st = self.st.lock();
-        st.entries.is_empty() && st.ended.is_none() && !st.done
+        st.entries.is_empty() && st.withdrawn_missed == 0 && st.ended.is_none() && !st.done
     }
 }
 
@@ -918,3 +961,7 @@ pub(crate) fn get(
         },
     ))
 }
+
+#[cfg(test)]
+#[path = "feed_tests.rs"]
+mod tests;

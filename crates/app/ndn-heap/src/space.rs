@@ -188,6 +188,9 @@ struct QueueState {
     live: VecDeque<Slot>,
     /// Changes dropped since the feed last read.
     missed: u64,
+    /// How many of them were withdrawals: not recoverable from the register, so the feed is
+    /// told this many when it reads again.
+    withdrawn_missed: u64,
     closed: bool,
 }
 
@@ -197,8 +200,9 @@ pub(crate) struct Queue {
     waker: AtomicWaker,
     cap: usize,
     /// What the feed wants: only the values under this selector, and the withdrawals of
-    /// entries (which name no path). A change the feed does not want would only fill its queue
-    /// and make it read the heads again (a scan of every head under the log's lock) for nothing.
+    /// entries written at a path under it (or at a path not known, which no selector can
+    /// exclude). A change the feed does not want would only fill its queue and make it read the
+    /// heads again (a scan of every head under the log's lock) for nothing.
     only: Select,
     /// A kept feed that tells every head ([`Heads::All`]): it is told the changes of a path's
     /// heads ([`Slot::Heads`]) and not the changes of its winner, which the other feeds are told
@@ -225,8 +229,10 @@ impl Queue {
     pub(crate) fn push(&self, change: Change) {
         let wanted = match &change {
             Change::Put(item) | Change::Removed(item) => !self.heads && self.wants(&item.path),
-            // Names no path, and is told to every feed: each applied entry refused after the fact.
-            Change::Withdrawn { .. } => true,
+            // The entry's path decides, as for a value: a feed that selects another path could
+            // not have held it. Unknown (a members entry, a sealed write whose key is gone), it
+            // is told to every feed.
+            Change::Withdrawn { path, .. } => path.as_ref().is_none_or(|path| self.wants(path)),
             // Not a value of a path: told to the state feeds, never queued here.
             Change::Alert(_) => false,
         };
@@ -243,6 +249,9 @@ impl Queue {
             }
             if st.missed > 0 || st.live.len() >= self.cap {
                 st.missed += 1;
+                if matches!(slot, Slot::Change(Change::Withdrawn { .. })) {
+                    st.withdrawn_missed += 1;
+                }
             } else {
                 st.live.push_back(slot);
             }
@@ -282,11 +291,14 @@ impl Queue {
         Taken::Empty
     }
 
-    /// Forget what was dropped, and queue again from now on. Called with the log's lock held by a
-    /// feed that reads the state under it: changes are told under that lock, so none lies between
-    /// the forgetting and the read.
-    fn caught_up(&self) {
-        self.st.lock().missed = 0;
+    /// Forget what was dropped, and queue again from now on; the answer is how many withdrawals
+    /// were among it (the heads read again do not say them). Called with the log's lock held by
+    /// a feed that reads the state under it: changes are told under that lock, so none lies
+    /// between the forgetting and the read.
+    fn caught_up(&self) -> u64 {
+        let mut st = self.st.lock();
+        st.missed = 0;
+        std::mem::take(&mut st.withdrawn_missed)
     }
 
     /// The withdrawals still queued, taken out; the rest of the queue is dropped (a feed that
@@ -295,7 +307,7 @@ impl Queue {
         let live = std::mem::take(&mut self.st.lock().live);
         live.into_iter()
             .filter_map(|slot| match slot {
-                Slot::Change(Change::Withdrawn { id, why }) => Some((id, why)),
+                Slot::Change(Change::Withdrawn { id, why, .. }) => Some((id, why)),
                 _ => None,
             })
             .collect()
@@ -458,9 +470,10 @@ impl RegisterFeed {
                 }
                 Some(KeptStep::Got(kept_got(item, true)))
             }
-            // Every applied entry refused after the fact, whether or not this feed told it: it
-            // may have told it and told a later value over it since, and it names no path.
-            Change::Withdrawn { id, why } => {
+            // Every applied entry refused after the fact that the queue was given (the ones at a
+            // path under the selector, or at none that is known), whether or not this feed told
+            // it: it may have told it and told a later value over it since.
+            Change::Withdrawn { id, why, .. } => {
                 Some(KeptStep::Notice(GetNotice::Withdrawn { id, why }))
             }
             Change::Alert(_) => None,
@@ -723,14 +736,16 @@ impl RegisterFeed {
     /// under the selector that is not the entry already told at its path, and a removal for each
     /// path told that has no value now, in path order (for [`Heads::All`]: the heads of every
     /// path under the selector, which [`Self::tell_heads`] compares with what was told, and of
-    /// every path told that has none now). The feed ends instead (a notice says why)
-    /// when its reader was removed, or while an entry of a sealed space is held closed: its path
-    /// is unknown, so a head may be an older value of it, or a removal's target, and `kept` is
-    /// refused for the same reason.
+    /// every path told that has none now). The register does not say which entries were refused,
+    /// so the withdrawals the queue dropped are told as a number
+    /// ([`GetNotice::WithdrawalsMissed`]), before the heads. The feed ends instead (a notice
+    /// says why) when its reader was removed (and nothing is told of what was dropped), or while
+    /// an entry of a sealed space is held closed: its path is unknown, so a head may be an older
+    /// value of it, or a removal's target, and `kept` is refused for the same reason.
     fn catch_up(&mut self) {
         let space = Arc::clone(&self.space);
         let log = space.log.lock();
-        self.queue.caught_up();
+        let withdrawn = self.queue.caught_up();
         if space.check_reader(&log).is_err() {
             self.end(format!(
                 "this device's person is no reader of {} any more, so its kept values are no \
@@ -738,6 +753,10 @@ impl RegisterFeed {
                 space.name
             ));
             return;
+        }
+        if withdrawn > 0 {
+            self.held
+                .push_back(GetNotice::WithdrawalsMissed { missed: withdrawn });
         }
         if log.sealed() && log.has_closed() {
             self.end(format!(

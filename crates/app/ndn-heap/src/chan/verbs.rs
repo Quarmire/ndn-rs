@@ -627,23 +627,42 @@ pub enum GetNotice {
         missed: u64,
     },
     /// An applied entry was refused after the fact (a signed removal of its writer reached this
-    /// device, a cut left it out): drop what was derived from it. Told for **every** such entry,
-    /// whether or not this stream told it (a value it told and a later one superseded is refused
-    /// too; an entry it never held is ignored by dropping nothing), under any selector: it names
-    /// no path. When the entry was the value this stream had told at its path, the value that
-    /// stands is the one that follows, or none (a removal item) when the path has no head left
-    /// (with [`Heads::All`]: a head this stream had told and still holds; what its withdrawal
-    /// gives back, or [`GetNotice::HeadsEnded`] when it gives nothing back, follows). A kept
-    /// feed that ends because its reader was removed tells first the withdrawals still queued of
-    /// the entries it had told **and still holds as told** (the value it has at a path, or a
-    /// head it has; an entry a later value of the path superseded is no longer held, and its
-    /// withdrawal is not told then), then [`GetNotice::KeptEnded`]; a queue that overflowed does
-    /// not tell the withdrawals it dropped.
+    /// device, a cut left it out): drop what was derived from it. Told for **every** such entry
+    /// the stream's selector covers, whether or not this stream told it (a value it told and a
+    /// later one superseded is refused too; an entry it never held is ignored by dropping
+    /// nothing). An entry at a path the selector excludes is not told (the stream could not
+    /// hold it); one whose path this device cannot say is told under any selector: a members or
+    /// epoch entry, or a sealed write whose epoch key is no longer held. When the entry was the
+    /// value this stream had told at its path, the value that stands is the one that follows,
+    /// or none (a removal item) when the path has no head left (with [`Heads::All`]: a head
+    /// this stream had told and still holds; what its withdrawal gives back, or
+    /// [`GetNotice::HeadsEnded`] when it gives nothing back, follows). A kept feed that ends
+    /// because its reader was removed tells first the withdrawals still queued of the entries
+    /// it had told **and still holds as told** (the value it has at a path, or a head it has;
+    /// an entry a later value of the path superseded is no longer held, and its withdrawal is
+    /// not told then), then [`GetNotice::KeptEnded`]. A queue that overflowed does not tell the
+    /// withdrawals it dropped: it counts them and tells [`GetNotice::WithdrawalsMissed`].
     Withdrawn {
         /// The entry.
         id: EntryId,
         /// Why.
         why: Refusal,
+    },
+    /// A kept feed's queue overflowed and dropped this many [`GetNotice::Withdrawn`] (a mass
+    /// refusal: a revoked key's entries, a prolific writer's removal, while the reader was
+    /// slow): the values the stream holds are made right again from the store (the heads are
+    /// read again), but which entries were refused is not: it is not [`GetNotice::Lagged`],
+    /// which says that emissions or answers were lost and which a slow reader of kept values
+    /// is never told. A consumer that must see each refusal (an audit) knows it missed some; one
+    /// that drops what it derived from each refused entry reads its derived data again, or
+    /// takes the store's view (`Heap::kept`) as the truth. Told once the reader has read what
+    /// was queued, and counts only withdrawals the stream would have been told. Attached: the
+    /// holder's feed tells it as a held one does, and the app's own queue tells it for the
+    /// withdrawals it dropped itself (and for those a holder change dropped with it), counting
+    /// the `missed` of one it was told.
+    WithdrawalsMissed {
+        /// How many withdrawals were dropped.
+        missed: u64,
     },
     /// The live part ended; kept data goes on. With author slots it keeps its meaning for the
     /// whole `Items`: no session of any slot of that sender is held (and none can be asked) any

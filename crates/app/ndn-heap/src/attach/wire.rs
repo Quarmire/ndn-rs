@@ -159,7 +159,7 @@ pub const A_BY: u64 = 0x07E7;
 pub const A_WRITER: u64 = 0x07E9;
 /// Field `A_ANSWER`: a group, the answer of a query.
 pub const A_ANSWER: u64 = 0x07EB;
-/// Field `A_NOTICE`: which notice, 1 to 9 (6 is local only).
+/// Field `A_NOTICE`: which notice, 1 to 10 (6 is local only).
 pub const A_NOTICE: u64 = 0x07ED;
 /// Field `A_QUERY`: the holder's ticket of a question, a number.
 pub const A_QUERY: u64 = 0x07EF;
@@ -712,7 +712,7 @@ pub struct ItemRecord {
     pub item: ItemBody,
 }
 
-/// What a `NOTICE` says (`A_NOTICE` 1 to 9; 6, "the holder changed", is local only and has no
+/// What a `NOTICE` says (`A_NOTICE` 1 to 10; 6, "the holder changed", is local only and has no
 /// variant).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoticeBody {
@@ -764,6 +764,11 @@ pub enum NoticeBody {
     AnswersDone {
         /// Asked, answered, refused, failed, silent, not asked.
         counts: [u32; 6],
+    },
+    /// 10: the stream's queue dropped this many withdrawals (notice 2).
+    WithdrawalsMissed {
+        /// How many.
+        missed: u64,
     },
 }
 
@@ -2909,6 +2914,17 @@ fn put_notice(w: &mut W, notice: &NoticeBody) -> Result<(), WireError> {
                 None,
             )?;
         }
+        NoticeBody::WithdrawalsMissed { missed } => {
+            kind(w, 10);
+            put_detail(
+                w,
+                &Detail {
+                    missed: Some(*missed),
+                    ..Detail::default()
+                },
+                None,
+            )?;
+        }
     }
     Ok(())
 }
@@ -3548,7 +3564,14 @@ fn notice_of(f: &Found) -> Result<NoticeBody, WireError> {
                 counts: d.counts.ok_or(bad("notice 9 carries its counts"))?,
             }
         }
-        _ => return Err(bad("A_NOTICE is 1 to 9 (6 never travels)")),
+        10 => {
+            let (d, r, n) = need(has::MISSED)?;
+            no_error(r, n)?;
+            NoticeBody::WithdrawalsMissed {
+                missed: d.missed.ok_or(bad("notice 10 carries `missed`"))?,
+            }
+        }
+        _ => return Err(bad("A_NOTICE is 1 to 10 (6 never travels)")),
     })
 }
 

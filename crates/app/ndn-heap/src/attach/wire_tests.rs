@@ -745,6 +745,11 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
             format!("FD079B 28 {REQ1} FD07ED 01 09 FD07D7 1A {counts}"),
         ),
         (
+            "notice 10: withdrawals missed",
+            notice(NoticeBody::WithdrawalsMissed { missed: 3 }),
+            format!("FD079B 11 {REQ1} FD07ED 01 0A FD07D7 03 91 01 03"),
+        ),
+        (
             "unwatch",
             Record::Unwatch(Unwatch { req: 1 }),
             format!("FD079D 05 {REQ1}"),

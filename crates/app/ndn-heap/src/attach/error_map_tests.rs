@@ -973,6 +973,7 @@ fn notice_index(notice: &GetNotice) -> (usize, bool) {
         GetNotice::QueryFailed { .. } => (13, true),
         GetNotice::AnswersDone { .. } => (14, true),
         GetNotice::HolderChanged => (15, false),
+        GetNotice::WithdrawalsMissed { .. } => (16, true),
     }
 }
 
@@ -1029,6 +1030,7 @@ fn every_notice() -> Vec<GetNotice> {
             silent: 1,
             not_asked: 1,
         },
+        GetNotice::WithdrawalsMissed { missed: 7 },
         GetNotice::HolderChanged,
     ]
 }
@@ -1037,7 +1039,7 @@ fn every_notice() -> Vec<GetNotice> {
 fn holder_changed_and_every_local_notice_have_no_wire_form_and_the_rest_rebuild() {
     let all = every_notice();
     let indexes: BTreeSet<usize> = all.iter().map(|g| notice_index(g).0).collect();
-    assert_eq!(indexes.len(), 16, "every variant is sampled once");
+    assert_eq!(indexes.len(), 17, "every variant is sampled once");
     for notice in &all {
         let (_, crosses) = notice_index(notice);
         let body = NoticeBody::of(notice);
@@ -1072,6 +1074,7 @@ fn holder_changed_and_every_local_notice_have_no_wire_form_and_the_rest_rebuild(
             hidden: 1,
         },
         NoticeBody::AnswersDone { counts: [1; 6] },
+        NoticeBody::WithdrawalsMissed { missed: 1 },
     ]
     .into_iter()
     .filter_map(|b| b.into_notice().unwrap())

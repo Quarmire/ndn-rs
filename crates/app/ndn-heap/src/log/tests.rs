@@ -354,7 +354,7 @@ async fn withdrawing_a_head_restores_the_entry_it_superseded() {
     assert!(
         fx.changes
             .iter()
-            .any(|c| matches!(c, Change::Withdrawn { id, why: Refusal::NotMember } if id.seq == 2))
+            .any(|c| matches!(c, Change::Withdrawn { id, why: Refusal::NotMember, path: Some(p) } if id.seq == 2 && *p == n("/a")))
     );
     assert!(
         fx.changes
@@ -381,7 +381,7 @@ async fn a_late_cut_withdraws_what_it_does_not_keep() {
     assert_eq!(r.value("/p2").as_deref(), Some("2"));
     assert_eq!(r.value("/p3"), None, "the cut does not keep seq 3");
     assert!(a.effects.changes.iter().any(
-        |c| matches!(c, Change::Withdrawn { id, why: Refusal::OutsideCut(Cut { keeps_to: 2, .. }) } if id.seq == 3)
+        |c| matches!(c, Change::Withdrawn { id, why: Refusal::OutsideCut(Cut { keeps_to: 2, .. }), path: Some(p) } if id.seq == 3 && *p == n("/p3"))
     ));
 }
 
@@ -3081,7 +3081,7 @@ async fn a_tip_adopted_after_the_entries_withdraws_those_off_the_chain() {
     assert!(
         fx.changes.iter().any(|c| matches!(
             c,
-            Change::Withdrawn { id, why: Refusal::OutsideCut(Cut { keeps_to: 5, .. }) } if id.seq == 3
+            Change::Withdrawn { id, why: Refusal::OutsideCut(Cut { keeps_to: 5, .. }), .. } if id.seq == 3
         )),
         "{:?}",
         fx.changes

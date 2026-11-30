@@ -261,6 +261,11 @@ pub(crate) enum Change {
         id: EntryId,
         /// Why.
         why: Refusal,
+        /// The path the entry wrote, when this device can say: the entry is a write that is
+        /// open here. `None` for a members or epoch entry (it writes no path) and for a sealed
+        /// write whose epoch key is no longer held (its path is sealed with it): a feed that
+        /// cannot tell whether the path is one it selects is told the withdrawal.
+        path: Option<Name>,
     },
     /// Something the host should know: the space keeps it (the standing and refused ones) and
     /// tells the state feeds of `get`; no kept feed is told it.

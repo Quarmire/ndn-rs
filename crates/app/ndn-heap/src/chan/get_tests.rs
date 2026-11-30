@@ -389,22 +389,30 @@ async fn an_entry_refused_after_a_later_value_superseded_it_is_told_withdrawn_to
     );
 }
 
-/// What the stream selects does not limit what it is told refused: a withdrawal names no path.
+/// What the stream selects limits what it is told refused: the entry's path decides, as for a
+/// value (a stream that selects another path could not have held it, and its queue is not
+/// filled by refusals it has no use for).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_entry_refused_at_another_path_is_told_withdrawn_to_a_stream_that_never_told_it() {
+async fn an_entry_refused_at_a_path_the_selector_excludes_is_not_told_to_that_stream() {
     let (dev, node, heap) = solo_heap(4096).await;
     let elsewhere = keep(&heap, "/a", "v").await;
-    let mut items = heap
+    let mut over_b = heap
         .get(Select::Path(n("/b")), GetOptions::default())
         .unwrap();
-    assert!(drain(&mut items).is_empty(), "nothing at /b");
+    let mut over_a = heap
+        .get(Select::Path(n("/a")), GetOptions::default())
+        .unwrap();
+    assert!(drain(&mut over_b).is_empty(), "nothing at /b");
+    assert_eq!(views(&mut over_a), vec![item("/a", "v", "kept")]);
     refuse(&heap, &dev, &node, &elsewhere);
-    assert_eq!(
-        drain(&mut items),
-        vec![Err(GetNotice::Withdrawn {
-            id: elsewhere,
-            why: Refusal::NotMember
-        })]
+    assert!(
+        drain(&mut over_b).is_empty(),
+        "a refusal at /a was told to a stream over /b"
+    );
+    let got = drain(&mut over_a);
+    assert!(
+        matches!(got.first(), Some(Err(GetNotice::Withdrawn { id, .. })) if *id == elsewhere),
+        "the stream that selects the path is told: {got:?}"
     );
 }
 
@@ -898,6 +906,7 @@ async fn a_feed_ending_for_its_removed_reader_first_tells_the_withdrawals_of_wha
         carol.tell(Change::Withdrawn {
             id: id.clone(),
             why: Refusal::NotMember,
+            path: None,
         });
     }
     let owner = w.rig.nodes[0].space(&space()).unwrap();

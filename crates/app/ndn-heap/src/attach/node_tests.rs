@@ -856,11 +856,11 @@ async fn an_attached_state_get_tells_the_mirrors_changes_and_never_alerts() {
     assert!(matches!(err, HeapError::BadRequest { .. }), "{err:?}");
 }
 
-/// An attached `get` is told every withdrawal the holder's register makes, as a held one is
-/// (heap.md §10.3 `get` item 5): the entry a later value superseded in the stream (the app was
-/// given both) and one at a path the stream does not select.
+/// An attached `get` is told the withdrawals the holder's register makes under its selector, as a
+/// held one is (heap.md §10.3 `get` item 5): the entry a later value superseded in the stream
+/// (the app was given both), and not one at a path the stream does not select.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_attached_get_is_told_each_withdrawal_a_superseded_entry_and_one_beyond_its_selector() {
+async fn an_attached_get_is_told_each_withdrawal_under_its_selector_a_superseded_entry_included() {
     let bed = Bed::new().await;
     bed.rig.auth.set("app", &[(space(), Right::Read)]);
     let linked = link_node(&bed.rig, "app");
@@ -909,15 +909,19 @@ async fn an_attached_get_is_told_each_withdrawal_a_superseded_entry_and_one_beyo
         let fx = log.withdraw(&id.device, id.seq, crate::error::Refusal::NotMember);
         held.inner.route(&bed.node.inner, &log, fx, false);
     }
-    for want in [&first, &elsewhere] {
-        assert_eq!(
-            next(&mut items).await.expect_err("a notice"),
-            GetNotice::Withdrawn {
-                id: want.clone(),
-                why: crate::error::Refusal::NotMember
-            }
-        );
-    }
+    assert_eq!(
+        next(&mut items).await.expect_err("a notice"),
+        GetNotice::Withdrawn {
+            id: first.clone(),
+            why: crate::error::Refusal::NotMember
+        }
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), items.next())
+            .await
+            .is_err(),
+        "the refusal of an entry at /b is not told to a stream over /a"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

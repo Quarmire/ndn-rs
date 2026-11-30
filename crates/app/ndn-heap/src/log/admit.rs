@@ -866,9 +866,19 @@ impl Log {
     /// register (what it superseded returns), and told to the host.
     fn unapply(&mut self, l: &Loaded, why: &Status, fx: &mut Effects) {
         let why = self.withdrawn_why(why, &l.id.device, &l.key);
+        let view = View {
+            store: &self.store,
+            space: &self.space,
+            keys: &self.keys,
+            devices: &self.devices,
+        };
+        let path = view
+            .opened_put(&l.entry, &l.id.name(&self.space))
+            .map(|put| put.path);
         fx.changes.push(Change::Withdrawn {
             id: l.id.clone(),
             why,
+            path,
         });
         self.set_applied(&l.id, &l.person, &l.entry, false, fx);
     }

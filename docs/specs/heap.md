@@ -2825,6 +2825,7 @@ pub struct Kept { pub id: EntryId, pub as_of: Option<Duration>, pub removed: boo
                   pub winner: bool, pub supersedes: Vec<EntryId> }   // `Kept::new(id)`: winner, nothing superseded
 #[non_exhaustive]
 pub enum GetNotice { Lagged { missed: u64 }, Withdrawn { id: EntryId, why: Refusal },
+                     WithdrawalsMissed { missed: u64 },
                      LiveEnded(LiveEnd), KeptEnded { why: String },
                      Retracted { writer: Name, from: u64, to: u64 },
                      HeadsEnded { path: Name, ids: Vec<EntryId> },
@@ -2999,15 +3000,22 @@ never the current value of a path.
    says whether a signed checkpoint listed the frame before it was given (always
    `false` for `Trust::Prompt`; channel.md §17.6, §13.12 item 31).
 5. *Entries refused after the fact* are told `GetNotice::Withdrawn { id, why }` for **every**
-   applied entry refused (§3.8), whether or not this stream told it: a stream whose value of
+   applied entry refused (§3.8) at a path under the stream's selector, whether or not this
+   stream told it: a stream whose value of
    a path a later one superseded still hears that the older was refused (a thief's two notes,
    the second over the first, each withdrawn by the cut), and a stream that never held the
-   entry drops nothing and ignores it. The notice names no path, so it is told under any
-   selector, to every kept stream of the space (a reader of the space is told the id and the
-   reason, no content), and a consumer that must see each refused entry (an audit, or code
-   that drops what it derived from each) is told each. The entry the refused one superseded
-   returns as the next `Kept` when it was this stream's value. It is told best effort in
-   one case: a queue that overflowed drops it (§10.4, a slow reader). A feed that ends
+   entry drops nothing and ignores it. The notice names no path, but the entry it names wrote
+   one when this device can say it (`Change::Withdrawn` carries it): an entry at a path the
+   selector excludes is not queued to the stream (it could not have held it, and a flood of
+   them must not make it read again, §10.4), and one whose path is not known (a members or
+   epoch entry, a sealed write whose epoch key is no longer held) is told under any selector,
+   to every kept stream of the space (a reader of the space is told the id and the
+   reason, no content), so a consumer that must see each refused entry (an audit, or code
+   that drops what it derived from each) is told each of the paths it selects. The entry the refused one superseded
+   returns as the next `Kept` when it was this stream's value. A queue that overflowed
+   drops the withdrawals it cannot hold and tells how many: `GetNotice::WithdrawalsMissed
+   { missed }` (§10.4, a slow reader; not `Lagged`, which a reader of kept values is never
+   told). A feed that ends
    because its reader was removed tells, first, the withdrawals still queued of the entries it
    had told and still holds as told (§10.4). The members and the alerts are not data and
    are not given by a kept `get`: `StateNotices` asks for them (item 11, §10.4).
@@ -3212,7 +3220,8 @@ under one lock, so no change falls between them and none is told twice, and answ
 2. **The changes**, in the order the register applied them: a `Kept` item for a new value; a
    `Kept` item with `removed: true` and empty `bytes` for a removal; and
    `GetNotice::Withdrawn { id, why }` (an applied entry was refused after the fact, §3.8, told
-   for every such entry whether or not this stream told it, item 5 of §10.3: drop what was
+   for every such entry at a path under the selector (or at a path not known here) whether or
+   not this stream told it, item 5 of §10.3: drop what was
    derived from `id`; the paths whose deciding head moved follow as `Kept` items).
 
 Dropping the `Items` ends the registration; its kept side ends by itself once the node stopped
@@ -3223,10 +3232,22 @@ what a `Withdrawn`, a removal or `supersedes` names.
 not fit is dropped and counted, and so is every later one until the reader has read what was
 queued; the stream is then **not** told how many: it reads the heads again under the space's
 lock and gives each path's current value it did not give (§10.3 `get` item 3), so a host has
-nothing to repair (the one thing it is not told then is a `Withdrawn` among the changes
-dropped: the values it keeps by `Kept.id` are right, only the notice is missing). A slow reader never slows a put, a fetch or another reader. The changes of
-other paths are never queued for a stream over a selector (they would only fill it), so no
-flood of them makes it read again. `get` is **not resumable** and tells no history: it lists
+nothing to repair. The one thing the read of the heads does not give back is which entries
+were refused: the `Withdrawn` among the changes dropped. They are **counted** (the queue
+counts the withdrawals it drops, apart from the other changes) and the stream is told
+`GetNotice::WithdrawalsMissed { missed }` before the heads it reads again: the values it keeps
+by `Kept.id` are right, and it knows how many refusals it was not told (a consumer that must
+see each, an audit, knows it missed some and takes `kept` as the truth; one that drops what it
+derived from each refused entry derives it again). It is a notice of its own and not
+`Lagged`, which says that emissions or answers were lost and which a reader of kept values is
+never told. A slow reader never slows a put, a fetch or another reader. The changes of
+other paths are never queued for a stream over a selector (they would only fill it), nor are
+the withdrawals of entries written at another path (a `Withdrawn` carries the path the entry
+wrote when this device can say it), so no flood of them makes it read again; a withdrawal of
+an entry whose path is not known (a members or epoch entry, a sealed write whose epoch key is
+no longer held: its path is sealed with the key) is queued to every stream, and counted when
+dropped, so it is the one kind that can fill a queue it has no business with. `get` is **not
+resumable** and tells no history: it lists
 the current heads, and what it told is kept by `Kept.id`.
 
 **`get` is built on the register** and tells its changes in the register's order, filtered to
@@ -3293,10 +3314,10 @@ queued.
 |---|---|
 | `Change::Put` (every head held at the start, then each new winner) | a kept `get`: `Kept` items, the listing first, then the changes |
 | `Change::Removed` | a kept `get`: a `Kept` item with `removed: true` and empty bytes |
-| `Change::Withdrawn { id, why }` | `GetNotice::Withdrawn { id, why }` of a kept `get`, **for every applied entry refused after the fact**, whether or not that stream told it (§10.3 `get` item 5) |
+| `Change::Withdrawn { id, why, path }` | `GetNotice::Withdrawn { id, why }` of a kept `get`, **for every applied entry refused after the fact** at a path under the stream's selector (or at a path this device cannot say), whether or not that stream told it (§10.3 `get` item 5) |
 | `Change::Members(Members)` | `GetNotice::Members`, `Epoch`, `Ready` and `EpochKey` with `StateNotices::MEMBERS` (also: `members()`, `epoch()`, `ready()`, `holds_epoch_key()` as snapshot reads) |
 | `Change::Alert(Alert)`, the standing and refused alerts at the start | `GetNotice::Alert` with `StateNotices::ALERTS`, the same list at the start and the same bounds (§10.6) |
-| `Change::Lagged { missed }` | none for kept values (never lagged: §10.3 `get` item 3); `GetNotice::Lagged { missed }` for the alerts of a state feed past 64 unread; the state values coalesce |
+| `Change::Lagged { missed }` | none for kept values (never lagged: §10.3 `get` item 3), bar the count of dropped withdrawals, `GetNotice::WithdrawalsMissed { missed }`; `GetNotice::Lagged { missed }` for the alerts of a state feed past 64 unread; the state values coalesce |
 | `Frontier` (resume, skip what was seen) | none: a `get` lists the current heads and tells no history; keep what was told by `Kept.id` |
 | whether a rollback stands, how many were raised | `rolled_back()` and `rollbacks()`, snapshot reads, as they were |
 
@@ -3724,7 +3745,7 @@ force is `NotReady`.
 | Thief reuses an accepted seq in another space | Refused: the cut's runs are per `<D>/32=log/<S>` prefix. | §9.5 |
 | Thief signs other bytes at an accepted name | Refused: only the digests the manifest lists are accepted, and in-cut entries are fetched by their exact digest. | §9.5 |
 | Manifest packets withheld | The entries they list stay pending, never accepted with other bytes; they are fetched from another holder. | §9.5, §7.4 |
-| Revocation arrives after a thief's entry was accepted | On adopting the revoking context the node withdraws it and tells every `get` stream of the space (`GetNotice::Withdrawn`, for every entry withdrawn, a superseded one too); in-cut entries stay. | §3.8, §9.7 |
+| Revocation arrives after a thief's entry was accepted | On adopting the revoking context the node withdraws it and tells every `get` stream of the space whose selector covers its path (`GetNotice::Withdrawn`, for every entry withdrawn, a superseded one too); in-cut entries stay. A stream whose queue overflowed in the burst is told how many it missed (`WithdrawalsMissed`). | §3.8, §9.7 |
 | Issuer revoked after its keys' entries were held | On adopting the revoking context, and on restore, every held entry of the persons affected is judged again with the whole walk; those whose chain passes the revoked issuer are withdrawn. | §9.7 |
 | Honest work outside the cut | Refused and listed with its full name and digest; the owner re-admits it by exact name and digest, and every node holding it then applies it. | §9.5 |
 | Certificate renewed, or expired | The key's entries verify alike under the old and the new certificate; the log continues. A key whose certificate lapsed without renewal is the exception, for every role the context lists in DataRequiresCut: refused (`Lapsed`, not kept) until its renewal or its cut. | §9.3 |
@@ -4299,7 +4320,7 @@ The inner types are local to the record or group named; each is decoded against 
 | `A_DETAIL` | `0x81 name`, `0x83 space` (names), `0x85 limit`, `0x87 size`, `0x89 max` (numbers), `0x8B what` (text), `0x8D retry_after_ms`, `0x8F verdict` (a group, below), `0x91 missed`, `0x93 hidden`, `0x95 counts` (24 octets: six big-endian `u32`, in the order asked, answered, refused, failed, silent, not asked), and the globals `A_PATH`, `A_ENTRY`*, `A_WRITER`, `H_TEXT`, and, in a notice 8 only, `H_REASON` and `A_NEXT` |
 | the `verdict` group | `0x81 number` (1 `OutsideCut`, 2 `Lapsed`, 3 `NotMember`, 4 `NotOwnerDevice`, 5 `NotOwnerEpoch`, 6 `BadSignature`, 7 `Unsealed`, 8 `Sealed`, 9 `Suspected`, 10 `Untrusted`, 11 `Chain`, 12 `Fragmented`), `0x83 device`, `0x85 keeps_to`, `0x87 not_after`, `0x89 now`, `0x8B key`, `0x8D since`, `0x8F why`: a `Refusal` by number with the fields its number uses |
 
-**`A_NOTICE`** (the notice of a `WATCH`, with the `get` item it is): 1 the kept listing is read (no detail); 2 `Withdrawn { id, why }` (detail: `A_ENTRY` once and `verdict`); 3 `Lagged { missed }` (`missed`; answers only: the kept side is never told it lagged); 4 `HeadsEnded { path, ids }` (`A_PATH`, `A_ENTRY`*); 5 `KeptEnded { why }` (`H_TEXT`); **6 the holder changed: local, never on the wire**, a decoder refuses it, and the attached side makes it itself (`GetNotice::HolderChanged`, §16.11); 7 `HeadsCapped { path, hidden }` (`A_PATH`, `hidden`); 8 `QueryFailed { server, why }` (`A_WRITER`, the variant's typed fields, `H_REASON` and `A_NEXT` **inside the detail**, and for `NoSession` the setup's words as `H_TEXT`); 9 `AnswersDone` (`counts`). A notice carries only the detail fields its number uses; any other is malformed. A `REFUSED` carries its reason and next step itself, not in its detail.
+**`A_NOTICE`** (the notice of a `WATCH`, with the `get` item it is): 1 the kept listing is read (no detail); 2 `Withdrawn { id, why }` (detail: `A_ENTRY` once and `verdict`); 3 `Lagged { missed }` (`missed`; answers only: the kept side is never told it lagged); 4 `HeadsEnded { path, ids }` (`A_PATH`, `A_ENTRY`*); 5 `KeptEnded { why }` (`H_TEXT`); **6 the holder changed: local, never on the wire**, a decoder refuses it, and the attached side makes it itself (`GetNotice::HolderChanged`, §16.11); 7 `HeadsCapped { path, hidden }` (`A_PATH`, `hidden`); 8 `QueryFailed { server, why }` (`A_WRITER`, the variant's typed fields, `H_REASON` and `A_NEXT` **inside the detail**, and for `NoSession` the setup's words as `H_TEXT`); 9 `AnswersDone` (`counts`); 10 `WithdrawalsMissed { missed }` (`missed`: the withdrawals the holder's queue dropped, §10.4; the attached side adds the ones its own queue drops and tells them with the same notice). A notice carries only the detail fields its number uses; any other is malformed. A `REFUSED` carries its reason and next step itself, not in its detail.
 
 Tested by: `wire_tests`: `every_record_round_trips_with_golden_octets` (each record, each body and group), `h_req_zero_is_a_notice_and_a_request_with_it_is_malformed`, `notice_six_on_the_wire_is_malformed`; `error_map_tests`: `notices_carry_a_refusal_and_a_query_error_and_rebuild_them`, `holder_changed_and_every_local_notice_have_no_wire_form_and_the_rest_rebuild`, `a_notice_body_that_lacks_what_its_notice_needs_is_refused`.
 

@@ -2088,6 +2088,7 @@ async fn a_removal_between_the_reader_check_and_the_take_tells_no_stranger_withd
     feed.queue.push(Change::Withdrawn {
         id: stranger,
         why: crate::error::Refusal::NotMember,
+        path: None,
     });
     heap.change(changed(&[], &[], &["/bob"])).await.unwrap();
     deliver(&devs[0], &bob).await;
@@ -2151,6 +2152,108 @@ async fn changes_a_kept_feed_does_not_want_never_take_a_place_in_its_queue() {
         .expect("the stream goes on")
         .expect("an item");
     assert_eq!((got.path, got.bytes), (n("/a"), bytes("wanted")));
+}
+
+/// A withdrawal names the path the entry wrote, and a feed over another path is not queued it
+/// (a revocation of a thief's key that refuses thousands of entries would otherwise make every
+/// feed of the space read its heads again under the log's lock, and drop the withdrawals); one
+/// whose path this device cannot say (a members entry, a sealed write whose key is gone) is
+/// queued to every feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_is_queued_only_to_the_feeds_whose_selector_covers_its_path() {
+    let dev = solo().await;
+    let mut config = cfg();
+    config.watch_queue = 4;
+    let (node, _) = boot(&dev, config).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let mut items = heap
+        .get(
+            Select::Path(n("/a")),
+            GetOptions {
+                live: Live::Off,
+                ..GetOptions::default()
+            },
+        )
+        .unwrap();
+    let refused = |seq: u64, path: Option<Name>| Change::Withdrawn {
+        id: EntryId {
+            device: n("/solo/d"),
+            seq,
+            digest: [seq as u8; 32],
+        },
+        why: crate::error::Refusal::NotMember,
+        path,
+    };
+    let inner = &heap.held().inner;
+    for seq in 0..12 {
+        inner.tell(refused(seq, Some(n("/other"))));
+    }
+    assert_eq!(
+        inner.overflowed(),
+        0,
+        "12 withdrawals of entries at another path filled the queue of 4 of a feed over `/a`"
+    );
+    inner.tell(refused(100, Some(n("/a"))));
+    inner.tell(refused(101, None));
+    for want in [100, 101] {
+        let got =
+            tokio::time::timeout(Duration::from_secs(5), futures::StreamExt::next(&mut items))
+                .await
+                .expect("a withdrawal arrives")
+                .expect("the stream goes on");
+        assert!(
+            matches!(&got, Err(GetNotice::Withdrawn { id, .. }) if id.seq == want),
+            "the withdrawal of entry {want}: {got:?}"
+        );
+    }
+}
+
+/// A queue that overflowed drops the withdrawals it cannot hold, and the feed that reads the
+/// heads again says how many: the values are right again, the refusals are not told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_feed_that_dropped_withdrawals_says_how_many_after_it_reads_the_heads_again() {
+    let dev = solo().await;
+    let mut config = cfg();
+    config.watch_queue = 2;
+    let (node, _) = boot(&dev, config).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let mut feed = heap
+        .held()
+        .inner
+        .kept_feed(
+            &node.inner,
+            Select::Prefix(Name::root()),
+            crate::Heads::Winner,
+        )
+        .unwrap();
+    for seq in 0..5 {
+        feed.queue.push(Change::Withdrawn {
+            id: EntryId {
+                device: n("/solo/d"),
+                seq,
+                digest: [seq as u8; 32],
+            },
+            why: crate::error::Refusal::NotMember,
+            path: None,
+        });
+    }
+    for want in 0..2 {
+        match feed.step() {
+            KeptStep::Notice(GetNotice::Withdrawn { id, .. }) => assert_eq!(id.seq, want),
+            KeptStep::Notice(other) => panic!("expected the withdrawal of {want}, got {other:?}"),
+            _ => panic!("expected the withdrawal of {want}"),
+        }
+    }
+    match feed.step() {
+        KeptStep::Notice(GetNotice::WithdrawalsMissed { missed }) => {
+            assert_eq!(missed, 3, "the three that did not fit");
+        }
+        KeptStep::Notice(other) => panic!("the dropped withdrawals were told as {other:?}"),
+        KeptStep::Got(_) => panic!("an item where the count of dropped withdrawals was owed"),
+        KeptStep::Pending => panic!("three withdrawals were dropped and the feed said nothing"),
+        KeptStep::Ended => panic!("the feed ended"),
+    }
+    assert!(matches!(feed.step(), KeptStep::Pending), "told once");
 }
 
 #[test]

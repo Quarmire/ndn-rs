@@ -878,6 +878,9 @@ impl NoticeBody {
         Some(match notice {
             GetNotice::Withdrawn { id, why } => NoticeBody::withdrawn(id, why),
             GetNotice::Lagged { missed } => NoticeBody::Lagged { missed: *missed },
+            GetNotice::WithdrawalsMissed { missed } => {
+                NoticeBody::WithdrawalsMissed { missed: *missed }
+            }
             GetNotice::HeadsEnded { path, ids } => NoticeBody::HeadsEnded {
                 path: fit_name(path, PATH_MAX),
                 ids: ids.clone(),
@@ -923,6 +926,7 @@ impl NoticeBody {
                 why: refusal_from_verdict(&why)?,
             },
             NoticeBody::Lagged { missed } => GetNotice::Lagged { missed },
+            NoticeBody::WithdrawalsMissed { missed } => GetNotice::WithdrawalsMissed { missed },
             NoticeBody::HeadsEnded { path, ids } => GetNotice::HeadsEnded { path, ids },
             NoticeBody::KeptEnded { why } => GetNotice::KeptEnded { why },
             NoticeBody::HeadsCapped { path, hidden } => GetNotice::HeadsCapped { path, hidden },
