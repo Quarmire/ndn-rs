@@ -15,9 +15,11 @@ use ndn_sync::{DataStore, SyncUpdate};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::tests::{Dev, alert_until, bytes, cfg, durable, public, space, until, watch, world};
+use super::tests::{
+    Dev, alert_until, bytes, cfg, durable, public, space, state_feed, until, watch, world,
+};
 use super::*;
-use crate::chan::verbs::Kind;
+use crate::chan::verbs::{GetNotice, Kind, StateNotices};
 use crate::log::Alert;
 use crate::space::PutOptions;
 use crate::test_kit::{CrashStore, n};
@@ -294,6 +296,7 @@ async fn d9_a_crash_between_put_and_flush_never_re_signs_a_seq_a_peer_saw() {
     // it: nothing it was shown is contradicted.
     let phone = m.boot_on(1, Arc::clone(&m.devs[1].store), fast()).await;
     let theirs = phone.space(&space()).unwrap();
+    let mut alerts = state_feed(&theirs, StateNotices::ALERTS);
     eventually("the phone holds the new entry", || async {
         has(&theirs, "/b", "after").await
     })
@@ -301,14 +304,16 @@ async fn d9_a_crash_between_put_and_flush_never_re_signs_a_seq_a_peer_saw() {
     assert!(has(&theirs, "/a", "seen").await || theirs.kept(&n("/a")).await.unwrap().is_none());
     // Nothing the phone raised since it opened the space says a device signed two packets at
     // one name, whatever the new entry arrived beside.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut raised = Vec::new();
+    while let Ok(Some(told)) = tokio::time::timeout(Duration::from_millis(300), alerts.next()).await
+    {
+        raised.push(told);
+    }
     assert!(
-        !theirs
-            .alerts()
+        !raised
             .iter()
-            .any(|alert| matches!(alert, Alert::Equivocation { .. })),
-        "{:?}",
-        theirs.alerts()
+            .any(|told| matches!(told, Err(GetNotice::Alert(Alert::Equivocation { .. })))),
+        "{raised:?}"
     );
 }
 
@@ -373,7 +378,8 @@ async fn d12_a_restored_old_image_with_peers_online_raises_rolledback_and_reuses
         has(&heap, "/a", "v29").await
     })
     .await;
-    let (reserved, seen) = alert_until(&heap, |alert| match alert {
+    let mut alerts = state_feed(&heap, StateNotices::ALERTS);
+    let (reserved, seen) = alert_until(&mut alerts, |alert| match alert {
         Alert::RolledBack { reserved, seen } => Some((*reserved, *seen)),
         _ => None,
     })

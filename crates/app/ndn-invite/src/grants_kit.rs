@@ -1,7 +1,7 @@
 //! What the grants' tests add to the kit (`test_kit.rs`): an inviter whose laptop
 //! restarts over its store and keys, a joiner on a forwarder with it, a store whose flush
 //! can be frozen, notes changed in the store, and the wait a case makes for what a
-//! change of the members brings about (the grants follow the space's `state_changed`, never a
+//! change of the members brings about (the grants follow the space's state notices, never a
 //! poll: nothing here advances a clock).
 //!
 //! Owner: InviteGrants.

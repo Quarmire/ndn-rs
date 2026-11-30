@@ -20,7 +20,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::chan::items::Items;
-use crate::chan::verbs::{GetOptions, Got, Kind as GotKind, Live, Select};
+use crate::chan::verbs::{GetNotice, GetOptions, Got, Kind as GotKind, Live, Select, StateNotices};
 use crate::error::NextStep;
 use crate::log::Alert;
 use crate::register::EntryId;
@@ -434,23 +434,41 @@ pub(crate) async fn until<T>(items: &mut Items, pick: impl Fn(&Got) -> Option<T>
     }
 }
 
-/// What `pick` takes of the alerts the space lists, waiting for it for 10 s: the version is read
-/// before the alerts are, so the wait ([`Heap::state_changed`]) never misses one.
-pub(crate) async fn alert_until<T>(heap: &Heap, pick: impl Fn(&Alert) -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut seen = heap.state_version();
-        loop {
-            if let Some(found) = heap.alerts().iter().find_map(&pick) {
-                return found;
-            }
-            seen = heap
-                .state_changed(seen)
-                .await
-                .expect("the node runs while an alert is waited for");
+/// A feed of the state of the space, as `get` tells it: no kept values and no emissions, only
+/// the notices `state` asks for.
+pub(crate) fn state_feed(heap: &Heap, state: StateNotices) -> Items {
+    let asked = GetOptions {
+        kept: false,
+        live: Live::Off,
+        state,
+        ..GetOptions::default()
+    };
+    heap.get(Select::Prefix(Name::root()), asked)
+        .expect("a get of the state")
+}
+
+/// The next notice `items` tells, or the case fails: an item is no notice.
+pub(crate) async fn notice(items: &mut Items) -> GetNotice {
+    let next = tokio::time::timeout(Duration::from_secs(10), items.next())
+        .await
+        .expect("a notice within 10 s")
+        .expect("the feed is open");
+    match next {
+        Err(notice) => notice,
+        Ok(got) => panic!("an item where a notice was told: {got:?}"),
+    }
+}
+
+/// What `pick` takes of the alerts `feed` tells (it is a feed of [`StateNotices::ALERTS`]),
+/// waiting for it for 10 s.
+pub(crate) async fn alert_until<T>(feed: &mut Items, pick: impl Fn(&Alert) -> Option<T>) -> T {
+    loop {
+        if let GetNotice::Alert(alert) = notice(feed).await
+            && let Some(found) = pick(&alert)
+        {
+            return found;
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("no such alert within 10 s: {:?}", heap.alerts()))
+    }
 }
 
 /// The entry a device wrote, read back from its store.
@@ -578,6 +596,7 @@ async fn a_clean_close_leaves_no_hole_and_no_gap_statement() {
     let (node, _) = boot(&dev, cfg()).await;
     let heap = node.space(&space()).unwrap();
     let mut told = watch(&heap);
+    let mut alerts = state_feed(&heap, StateNotices::ALERTS);
     let next_id = heap
         .put(&n("/a"), bytes("two"), PutOptions::default())
         .await
@@ -590,7 +609,8 @@ async fn a_clean_close_leaves_no_hole_and_no_gap_statement() {
         matches!(&got.kind, GotKind::Kept(kept) if kept.id == next_id).then_some(())
     })
     .await;
-    assert_eq!(heap.alerts(), vec![], "a clean start raised no alert");
+    let raised = tokio::time::timeout(Duration::from_millis(200), alerts.next()).await;
+    assert!(raised.is_err(), "a clean start raised an alert: {raised:?}");
 }
 
 /// A `get` lists the heads held when it was made, once each, and then tells what follows.
@@ -658,6 +678,7 @@ async fn d11_with_no_peer_the_hole_is_signed_and_readers_do_not_wait() {
     let dev = after_cut(&dev, image);
     let (node, _) = boot(&dev, slow).await;
     let heap = node.space(&space()).unwrap();
+    let mut alerts = state_feed(&heap, StateNotices::ALERTS);
     assert_eq!(
         heap.kept(&n("/kept")).await.unwrap().unwrap().bytes,
         bytes("kept")
@@ -680,7 +701,7 @@ async fn d11_with_no_peer_the_hole_is_signed_and_readers_do_not_wait() {
         id.seq,
         lost.seq
     );
-    let (after, resumed) = alert_until(&heap, |alert| match alert {
+    let (after, resumed) = alert_until(&mut alerts, |alert| match alert {
         Alert::GapSigned { after, resumed } => Some((*after, *resumed)),
         _ => None,
     })
@@ -720,6 +741,7 @@ async fn d14_a_failed_reservation_flush_refuses_puts_past_r_with_the_disks_reaso
     small.reserve_block = 8;
     let (node, _) = boot(&dev, small).await;
     let heap = node.create(&space(), public()).await.unwrap();
+    let mut alerts = state_feed(&heap, StateNotices::ALERTS);
     heap.put(&n("/before"), bytes("before"), durable(true))
         .await
         .unwrap();
@@ -748,7 +770,7 @@ async fn d14_a_failed_reservation_flush_refuses_puts_past_r_with_the_disks_reaso
         bytes("before"),
         "reads continue"
     );
-    let why = alert_until(&heap, |alert| match alert {
+    let why = alert_until(&mut alerts, |alert| match alert {
         Alert::StoreFailed { why } => Some(why.clone()),
         _ => None,
     })
@@ -853,8 +875,9 @@ async fn an_unbacked_counter_does_not_raise_the_head() {
         .put(&n("/a"), bytes("one"), PutOptions::default())
         .await
         .unwrap();
+    let mut alerts = state_feed(&heap, StateNotices::ALERTS);
     node.inner.note_own_counter(&space(), first.seq + 40);
-    let seen = alert_until(&heap, |alert| match alert {
+    let seen = alert_until(&mut alerts, |alert| match alert {
         Alert::UnbackedCounter { device, seen } => Some((device.clone(), *seen)),
         _ => None,
     })

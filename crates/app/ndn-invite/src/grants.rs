@@ -19,8 +19,8 @@
 //! inviter must route.
 //!
 //! Every note is re-evaluated whenever the state of the space it names moves
-//! (`Heap::state_changed`: a members change, an alert, anything the space's synchronous
-//! reads answer), and at start (a restart installs every live grant and every
+//! (`Heap::get` with `GetOptions::state`: the notices of its members and alerts; a put tells
+//! none), and at start (a restart installs every live grant and every
 //! departure mark in force through the host again). As the plan's contingency has it,
 //! the notes are also judged every `svs.sync_interval / 2`, so a change a slow follower
 //! has not yet woken for is still judged.
@@ -31,10 +31,11 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use futures::FutureExt;
 use ndn_foundation_types::Name;
 use ndn_heap::host::NodeHandle;
 use ndn_heap::wire::{is_namespace, log_name, parse_log_name, parse_space_name};
-use ndn_heap::{Alert, Heap, HeapError, Members, Readers, Timestamp};
+use ndn_heap::{GetOptions, Heap, HeapError, Live, Readers, Select, StateNotices, Timestamp};
 use ndn_security::self_certifying::personal_namespace_of;
 use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
@@ -138,26 +139,6 @@ impl Grants {
     }
 }
 
-/// What judging reads of a followed space, as the follower last judged it.
-#[derive(PartialEq)]
-struct Snapshot {
-    members: Members,
-    known: bool,
-    alerts: Vec<Alert>,
-    rollbacks: u64,
-}
-
-impl Snapshot {
-    fn of(heap: &Heap) -> Snapshot {
-        Snapshot {
-            members: heap.members(),
-            known: heap.members_known(),
-            alerts: heap.alerts(),
-            rollbacks: heap.rollbacks(),
-        }
-    }
-}
-
 /// A take of a space's departure entry under way, let go as it is dropped.
 struct Departing<'a> {
     grants: &'a Grants,
@@ -199,7 +180,7 @@ impl Grants {
 
     /// Install what is in force through the host (every live grant and every departure
     /// mark: a restart brings them back), then follow the spaces of the notes: each
-    /// wake of the state of one (`Heap::state_changed`), and every half sync interval, judges them all.
+    /// state notice of one (`Heap::get` with `GetOptions::state`), and every half sync interval, judges them all.
     pub(crate) fn start(self: &Arc<Self>) {
         for grant in self.live_grants() {
             self.tell(&grant);
@@ -469,8 +450,8 @@ impl Grants {
         }
     }
 
-    /// Judge every note again whenever the state of `space` moves (`Heap::state_changed`)
-    /// until the node stops or the grants are gone.
+    /// Judge every note again whenever the state of `space` is told (`Heap::get` with
+    /// `GetOptions::state`: the members and the alerts) until the node stops or the grants are gone.
     fn follow(self: &Arc<Self>, space: &Name) {
         let Some(heap) = self.node.space(space) else {
             return;
@@ -480,38 +461,38 @@ impl Grants {
         }
         let (weak, space) = (Arc::downgrade(self), space.clone());
         self.node.spawn(async move {
-            Self::watch(&weak, &heap).await;
+            if let Err(why) = Self::watch(&weak, &heap).await {
+                tracing::debug!(%space, %why, "the members of a space with a grant could not be followed: they are judged again at the next half sync interval");
+            }
             if let Some(grants) = weak.upgrade() {
                 grants.following.lock().remove(&space);
             }
         });
     }
 
-    /// Judge at start and, on each wake of the space's state, when what judging reads of the
-    /// space differs from what the last judgement read, until the space ends (its node
-    /// stopped) or the grants are gone. The state version moves at every entry the space
-    /// takes, so a space with many puts wakes this at each; the snapshot (the members, whether
-    /// they are known, the alerts, the rollbacks) keeps those from costing a judgement. The
-    /// version is read **before** the snapshot, so a change that comes after either wakes the
-    /// next wait at once and is never missed; what changed before this follower began is
-    /// judged by the first judgement.
-    async fn watch(weak: &Weak<Grants>, heap: &Heap) {
-        let mut seen = heap.state_version();
-        let mut judged: Option<Snapshot> = None;
-        loop {
-            let now = Snapshot::of(heap);
-            if judged.as_ref() != Some(&now) {
-                match weak.upgrade() {
-                    Some(grants) => grants.judge().await,
-                    None => return,
-                }
-                judged = Some(now);
-            }
-            match heap.state_changed(seen).await {
-                Some(version) => seen = version,
-                None => return,
+    /// Follow the state of the space by a `get` that asks for the notices of its members and
+    /// its alerts and nothing else, and judge on them until the stream ends (the node
+    /// stopped) or the grants are gone. The stream is open before the first judgement, and it
+    /// tells the state as it is at its start, so the first notices are that judgement and
+    /// nothing between is missed; a put tells nothing. The notices that are queued when one is
+    /// read are one judgement, and a notice that comes while the notes are judged is the
+    /// next.
+    async fn watch(weak: &Weak<Grants>, heap: &Heap) -> Result<(), HeapError> {
+        let state = GetOptions {
+            kept: false,
+            live: Live::Off,
+            state: StateNotices::MEMBERS | StateNotices::ALERTS,
+            ..GetOptions::default()
+        };
+        let mut notices = heap.get(Select::Prefix(Name::root()), state)?;
+        while notices.next().await.is_some() {
+            while notices.next().now_or_never().flatten().is_some() {}
+            match weak.upgrade() {
+                Some(grants) => grants.judge().await,
+                None => break,
             }
         }
+        Ok(())
     }
 
     // ---- judging ---------------------------------------------------------------------------

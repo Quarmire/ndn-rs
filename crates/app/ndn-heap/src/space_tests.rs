@@ -8,17 +8,18 @@ use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_sync::DataStore;
 
-use super::alerts::{RECENT_MAX, REFUSED_MAX, STANDING_MAX};
+use super::alerts::{REFUSED_MAX, STANDING_MAX};
+use super::state::ALERTS_QUEUE_MAX;
 use super::*;
 use crate::error::NextStep;
 use crate::log::Alert;
 use crate::node::tests::{
-    alert_until, boot, bytes, cfg, deliver, durable, next, private, public, solo, space, watch,
-    world,
+    alert_until, boot, bytes, cfg, deliver, durable, next, notice, private, public, solo, space,
+    state_feed, watch, world,
 };
 use crate::test_kit::n;
 use crate::wire::{Body, Entry, log_name};
-use crate::{GetNotice, GetOptions, Kind, Live, Select};
+use crate::{GetNotice, GetOptions, Kind, Live, Select, StateNotices};
 
 fn changed(add_writers: &[&str], add_readers: &[&str], remove: &[&str]) -> MembersChange {
     let names = |v: &[&str]| v.iter().map(|s| n(s)).collect();
@@ -119,190 +120,36 @@ async fn members_lists_owner_first() {
     );
 }
 
-// -- What the space says of itself: `alerts`, `state_version`, `state_changed` -------
+// -- What a space says of itself: the state notices of `get` --------------------------
 
-/// The version once nothing has moved it for 150 ms: a space that was just made still routes its
-/// own first entries, and a case that waits for a change reads the version after them.
-async fn settled(heap: &Heap) -> u64 {
+/// Nothing is told for 300 ms.
+async fn quiet(feed: &mut crate::chan::items::Items) {
+    let told = tokio::time::timeout(Duration::from_millis(300), feed.next()).await;
+    assert!(told.is_err(), "told what nothing changed: {told:?}");
+}
+
+/// Notices until `done` holds of the one just read; all of them.
+async fn state_until(
+    feed: &mut crate::chan::items::Items,
+    mut done: impl FnMut(&GetNotice) -> bool,
+) -> Vec<GetNotice> {
+    let mut read = Vec::new();
     loop {
-        let version = heap.state_version();
-        if tokio::time::timeout(Duration::from_millis(150), heap.state_changed(version))
-            .await
-            .is_err()
-        {
-            return version;
+        let told = notice(feed).await;
+        let last = done(&told);
+        read.push(told);
+        if last {
+            return read;
         }
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn state_changed_wakes_on_a_members_change() {
-    let dev = solo().await;
-    let (node, _) = boot(&dev, cfg()).await;
-    let heap = node.create(&space(), public()).await.unwrap();
-    let seen = settled(&heap).await;
-    let waiting = {
-        let heap = heap.clone();
-        tokio::spawn(async move { heap.state_changed(seen).await })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!waiting.is_finished(), "nothing changed: no wake");
-
-    heap.change(changed(&["/bob"], &[], &[])).await.unwrap();
-    let version = tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .expect("a members change wakes the waiter")
-        .unwrap()
-        .expect("the node runs");
-    assert!(version > seen, "{version} after {seen}");
-    assert!(
-        heap.members().writers.contains(&n("/bob")),
-        "what the wake says changed is read after it"
-    );
+fn gap(resumed: u64) -> Alert {
+    Alert::GapSigned { after: 1, resumed }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn state_changed_wakes_on_an_alert() {
-    let dev = solo().await;
-    let (node, _) = boot(&dev, cfg()).await;
-    let heap = node.create(&space(), public()).await.unwrap();
-    let seen = settled(&heap).await;
-    let waiting = {
-        let heap = heap.clone();
-        tokio::spawn(async move { heap.state_changed(seen).await })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!waiting.is_finished(), "nothing changed: no wake");
-
-    let alert = Alert::UnbackedCounter {
-        device: n("/alice/phone"),
-        seen: 9,
-    };
-    heap.inner.tell(Change::Alert(alert.clone()));
-    let version = tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .expect("an alert wakes the waiter")
-        .unwrap()
-        .expect("the node runs");
-    assert!(version > seen);
-    assert_eq!(heap.alerts(), vec![alert], "the alert stands in the record");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn state_changed_is_none_after_the_node_stops() {
-    let dev = solo().await;
-    let (node, _) = boot(&dev, cfg()).await;
-    let heap = node.create(&space(), public()).await.unwrap();
-    let seen = settled(&heap).await;
-    let waiting = {
-        let heap = heap.clone();
-        tokio::spawn(async move { heap.state_changed(seen).await })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    node.close().await;
-    let ended = tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .expect("a stopped node ends the wait")
-        .unwrap();
-    assert_eq!(ended, None);
-    assert_eq!(
-        heap.state_changed(0).await,
-        None,
-        "and a version that is stale gets no answer from a stopped node either"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn state_changed_with_a_stale_version_returns_at_once() {
-    let dev = solo().await;
-    let (node, _) = boot(&dev, cfg()).await;
-    let heap = node.create(&space(), public()).await.unwrap();
-    let before = settled(&heap).await;
-    heap.change(changed(&["/bob"], &[], &[])).await.unwrap();
-    let now = heap.state_version();
-    assert!(now > before, "the change moved the version");
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), heap.state_changed(before))
-            .await
-            .expect("a version already left behind answers at once"),
-        Some(heap.state_version()),
-        "with the version now, not the one it was woken at"
-    );
-    let waiting = heap.state_changed(heap.state_version());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), waiting)
-            .await
-            .is_err(),
-        "the version now has nothing to tell"
-    );
-}
-
-/// The wake never leaves a waiter asleep below the version: after every bump of a storm made
-/// while waits are polled and dropped (the cancel-safety the counter of waiters depends on),
-/// each waiter has seen the last version, with no later bump to wake it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn state_changed_loses_no_bump_under_load_and_cancellation() {
-    let dev = solo().await;
-    let (node, _) = boot(&dev, cfg()).await;
-    let heap = node.create(&space(), public()).await.unwrap();
-    let start = settled(&heap).await;
-    let observed: Vec<Arc<AtomicU64>> = (0..4).map(|_| Arc::new(AtomicU64::new(start))).collect();
-    let waiters: Vec<_> = observed
-        .iter()
-        .map(|observed| {
-            let (heap, observed) = (heap.clone(), Arc::clone(observed));
-            tokio::spawn(async move {
-                let mut seen = start;
-                while let Some(version) = heap.state_changed(seen).await {
-                    seen = version;
-                    observed.store(version, Ordering::SeqCst);
-                }
-            })
-        })
-        .collect();
-    for round in 0..20_000u32 {
-        if round % 7 == 0 {
-            // A wait polled once and dropped.
-            let _ = tokio::time::timeout(Duration::ZERO, heap.state_changed(heap.state_version()))
-                .await;
-        }
-        heap.inner.bump();
-        if round % 64 == 0 {
-            tokio::task::yield_now().await;
-        }
-    }
-    let last = heap.state_version();
-    assert!(last >= start + 20_000, "{last} after {start}");
-    for observed in &observed {
-        let mut waited = 0;
-        while observed.load(Ordering::SeqCst) < last {
-            assert!(waited < 500, "a waiter slept below version {last}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            waited += 1;
-        }
-    }
-    node.close().await;
-    for waiter in waiters {
-        tokio::time::timeout(Duration::from_secs(5), waiter)
-            .await
-            .expect("a stopped node ends every wait")
-            .unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn alerts_lists_the_alerts_a_space_raised_oldest_first_and_bounded() {
-    let dev = solo().await;
-    let (node, _) = boot(&dev, cfg()).await;
-    let heap = node.create(&space(), public()).await.unwrap();
-    assert_eq!(heap.alerts(), vec![], "a clean space raised none");
-
-    let rolled = Alert::RolledBack {
-        reserved: 5,
-        seen: 9,
-    };
-    let gap = |resumed| Alert::GapSigned { after: 1, resumed };
-    let refused = |seq| Alert::Refused {
+fn refused_alert(seq: u64) -> Alert {
+    Alert::Refused {
         id: EntryId {
             device: n("/mallory/phone"),
             seq,
@@ -310,45 +157,266 @@ async fn alerts_lists_the_alerts_a_space_raised_oldest_first_and_bounded() {
         },
         why: Refusal::NotMember,
         next: Refusal::NotMember.next(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_feed_tells_the_state_first_and_each_change_after_and_a_put_is_no_change() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let mut feed = state_feed(&heap, StateNotices::MEMBERS);
+    assert_eq!(notice(&mut feed).await, GetNotice::Members(heap.members()));
+    assert_eq!(notice(&mut feed).await, GetNotice::Epoch(heap.epoch()));
+    assert_eq!(notice(&mut feed).await, GetNotice::Ready(heap.ready()));
+    assert_eq!(
+        notice(&mut feed).await,
+        GetNotice::EpochKey(heap.holds_epoch_key())
+    );
+    for i in 0..5 {
+        heap.put(&n(&format!("/p{i}")), bytes("v"), PutOptions::default())
+            .await
+            .unwrap();
+    }
+    quiet(&mut feed).await;
+
+    heap.change(changed(&["/bob"], &[], &[])).await.unwrap();
+    let Some(GetNotice::Members(members)) = state_until(
+        &mut feed,
+        |told| matches!(told, GetNotice::Members(m) if m.writers.contains(&n("/bob"))),
+    )
+    .await
+    .pop() else {
+        unreachable!()
+    };
+    assert_eq!(members, heap.members());
+    quiet(&mut feed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epoch_ready_and_key_notices_follow_what_the_node_comes_to_hold() {
+    let devs = world(&["/alice/laptop", "/bob/laptop"]).await;
+    let (alice, _) = boot(&devs[0], cfg()).await;
+    let heap = alice.create(&space(), private(&["/bob"])).await.unwrap();
+    let (epoch, key) = {
+        let log = heap.inner.log.lock();
+        let epoch = log.fold.in_force().expect("an epoch");
+        let key = log.keys.key(&space(), &epoch).expect("the creator's key");
+        (epoch, key.clone())
+    };
+    let (bob, _) = boot(&devs[1], cfg()).await;
+    let theirs = bob.open(&space()).await.unwrap();
+    let mut feed = state_feed(&theirs, StateNotices::MEMBERS);
+    assert_eq!(
+        state_until(&mut feed, |told| matches!(told, GetNotice::EpochKey(_))).await,
+        vec![
+            GetNotice::Members(theirs.members()),
+            GetNotice::Epoch(None),
+            GetNotice::Ready(false),
+            GetNotice::EpochKey(false),
+        ],
+        "before the creation is held: the owner alone, no epoch, not ready, no key"
+    );
+
+    // Everything alice signed arrives: the members, the epoch and the catch-up are told.
+    deliver(&devs[0], &bob).await;
+    let told = state_until(
+        &mut feed,
+        |told| matches!(told, GetNotice::Epoch(Some((e, _))) if *e == epoch),
+    )
+    .await;
+    assert!(
+        told.contains(&GetNotice::Ready(true)),
+        "the catch-up is told: {told:?}"
+    );
+    assert!(
+        told.iter().any(|t| matches!(t, GetNotice::Members(m)
+            if m.readers == theirs.members().readers && m.writers.contains(&n("/alice")))),
+        "the members are told: {told:?}"
+    );
+    assert!(
+        !told.contains(&GetNotice::EpochKey(true)),
+        "no key came: {told:?}"
+    );
+
+    // The key arrives, by the path a granted key takes.
+    {
+        let mut log = theirs.inner.log.lock();
+        let (taken, fx) = log.key_arrived(epoch.clone(), key);
+        assert!(taken, "the key opens the epoch's key check");
+        theirs.inner.route(&bob.inner, &log, fx, taken);
+    }
+    assert_eq!(notice(&mut feed).await, GetNotice::EpochKey(true));
+    assert!(theirs.holds_epoch_key());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alerts_are_told_standing_first_then_as_they_are_raised_and_only_to_a_feed_that_asked() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let rolled = Alert::RolledBack {
+        reserved: 5,
+        seen: 9,
     };
     let equivocation = Alert::Equivocation {
         device: n("/mallory/phone"),
         seq: 1,
     };
+    let refused = refused_alert(7);
     heap.inner.tell(Change::Alert(rolled.clone()));
+    heap.inner.tell(Change::Alert(refused.clone()));
+    heap.inner.tell(Change::Alert(equivocation.clone()));
+    heap.inner.tell(Change::Alert(gap(1)));
+    assert_eq!((heap.rolled_back(), heap.rollbacks()), (true, 1));
+
+    let mut feed = state_feed(&heap, StateNotices::ALERTS);
+    let mut members_only = state_feed(&heap, StateNotices::MEMBERS);
+    for _ in 0..4 {
+        notice(&mut members_only).await;
+    }
+    // The standing alerts, then the refusals; a transient one is not kept for a later feed.
+    for expected in [&rolled, &equivocation, &refused] {
+        assert_eq!(notice(&mut feed).await, GetNotice::Alert(expected.clone()));
+    }
+    quiet(&mut feed).await;
+
+    // Then each, as raised; also from the code that tells alerts without the log's lock.
+    heap.inner.tell(Change::Alert(gap(2)));
+    heap.inner.tell(Change::Alert(rolled.clone()));
+    assert_eq!(notice(&mut feed).await, GetNotice::Alert(gap(2)));
+    assert_eq!(notice(&mut feed).await, GetNotice::Alert(rolled));
+    quiet(&mut members_only).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_alerts_told_at_start_are_the_standing_and_refused_ones_within_their_bounds() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let equivocation = |seq| Alert::Equivocation {
+        device: n("/mallory/phone"),
+        seq,
+    };
+    for seq in 0..STANDING_MAX as u64 + 8 {
+        heap.inner.tell(Change::Alert(equivocation(seq)));
+    }
     for seq in 0..REFUSED_MAX as u64 + 40 {
-        heap.inner.tell(Change::Alert(refused(seq)));
+        heap.inner.tell(Change::Alert(refused_alert(seq)));
     }
     for resumed in 0..100 {
         heap.inner.tell(Change::Alert(gap(resumed)));
     }
-    heap.inner.tell(Change::Alert(gap(99)));
-    heap.inner.tell(Change::Alert(equivocation.clone()));
-
-    let told = heap.alerts();
-    let mut expect = vec![rolled.clone()];
-    expect.extend((40..REFUSED_MAX as u64 + 40).map(refused));
-    expect.extend((100 - RECENT_MAX as u64..100).map(gap));
-    expect.push(equivocation);
+    let mut feed = state_feed(&heap, StateNotices::ALERTS);
+    let mut told = Vec::new();
+    for _ in 0..STANDING_MAX + REFUSED_MAX {
+        match notice(&mut feed).await {
+            GetNotice::Alert(alert) => told.push(alert),
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut expect: Vec<Alert> = (0..STANDING_MAX as u64).map(equivocation).collect();
+    expect.extend((40..REFUSED_MAX as u64 + 40).map(refused_alert));
     assert_eq!(
         told, expect,
-        "oldest first; each kind within its own bound: the last {REFUSED_MAX} refusals, the last \
-         {RECENT_MAX} of the transient ones, a repeat of the newest not twice"
+        "the first {STANDING_MAX} standing alerts, then the last {REFUSED_MAX} refusals; no transient one"
     );
-    assert!(heap.rolled_back(), "a rollback alert stands");
-    assert_eq!(heap.rollbacks(), 1);
+    quiet(&mut feed).await;
+}
 
-    for _ in 0..STANDING_MAX + 3 {
-        heap.inner.tell(Change::Alert(Alert::RolledBack {
-            reserved: 5,
-            seen: 9,
-        }));
-    }
-    assert_eq!(
-        heap.alerts().iter().filter(|a| **a == rolled).count(),
-        1,
-        "an identical standing alert is listed once"
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_asked_is_nothing_told_and_a_space_with_no_state_feed_keeps_none() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let nothing = GetOptions {
+        kept: false,
+        live: Live::Off,
+        ..GetOptions::default()
+    };
+    let refused = heap
+        .get(Select::Prefix(Name::root()), nothing)
+        .expect_err("kept false, no live, no ask, no state asks for nothing");
+    assert!(
+        matches!(refused, HeapError::BadRequest { .. }),
+        "{refused:?}"
     );
+    assert!(
+        refused.to_string().contains("state"),
+        "it says what else could be asked: {refused}"
+    );
+
+    // A reader of kept values is told no notice of the state, and no feed of the state exists.
+    let mut kept = watch(&heap);
+    heap.change(changed(&["/bob"], &[], &[])).await.unwrap();
+    heap.inner.tell(Change::Alert(gap(1)));
+    quiet(&mut kept).await;
+    assert_eq!(heap.inner.state_feeds(), 0, "no state feed, no subscriber");
+
+    // A state feed is a subscriber for as long as it lives, and no longer.
+    let (one, two) = (
+        state_feed(&heap, StateNotices::MEMBERS),
+        state_feed(&heap, StateNotices::ALERTS),
+    );
+    assert_eq!(heap.inner.state_feeds(), 2);
+    drop(one);
+    assert_eq!(heap.inner.state_feeds(), 1);
+    drop(two);
+    assert_eq!(heap.inner.state_feeds(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_feed_that_leaves_alerts_unread_is_told_how_many_it_lost_and_goes_on() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let mut feed = state_feed(&heap, StateNotices::ALERTS);
+    for resumed in 0..ALERTS_QUEUE_MAX as u64 + 10 {
+        heap.inner.tell(Change::Alert(gap(resumed)));
+    }
+    for resumed in 0..ALERTS_QUEUE_MAX as u64 {
+        assert_eq!(notice(&mut feed).await, GetNotice::Alert(gap(resumed)));
+    }
+    assert_eq!(notice(&mut feed).await, GetNotice::Lagged { missed: 10 });
+    heap.inner.tell(Change::Alert(gap(1_000)));
+    assert_eq!(notice(&mut feed).await, GetNotice::Alert(gap(1_000)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_feed_ends_when_the_node_stops_and_not_before() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let mut feed = state_feed(&heap, StateNotices::ALL);
+    for _ in 0..4 {
+        notice(&mut feed).await;
+    }
+    quiet(&mut feed).await;
+    node.close().await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), feed.next())
+        .await
+        .expect("a stopped node ends the feed");
+    assert!(ended.is_none(), "{ended:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_feed_of_a_sealed_space_is_refused_to_a_person_outside_the_audience() {
+    let devs = world(&["/alice/laptop", "/bob/laptop"]).await;
+    let (alice, _) = boot(&devs[0], cfg()).await;
+    alice.create(&space(), private(&["/carol"])).await.unwrap();
+    let (bob, _) = boot(&devs[1], cfg()).await;
+    let theirs = bob.open(&space()).await.unwrap();
+    deliver(&devs[0], &bob).await;
+    let asked = GetOptions {
+        kept: false,
+        live: Live::Off,
+        state: StateNotices::ALL,
+        ..GetOptions::default()
+    };
+    let refused = theirs
+        .get(Select::Prefix(Name::root()), asked)
+        .expect_err("bob is not in the audience");
+    assert!(matches!(refused, HeapError::Sealed { .. }), "{refused:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1572,13 +1640,15 @@ async fn a_reader_that_lacks_the_epoch_entry_of_a_closed_entry_is_told_to_retry_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refusal_the_judge_or_the_mark_makes_is_alerted_once_and_stays_listed() {
+async fn a_refusal_the_judge_or_the_mark_makes_is_alerted_once_and_is_told_to_a_feed_that_begins_later()
+ {
     let devs = world(&["/alice/laptop", "/bob/laptop"]).await;
     let (alice, _) = boot(&devs[0], cfg()).await;
     let heap = alice.create(&space(), public()).await.unwrap();
     let (bob, _) = boot(&devs[1], cfg()).await;
     let theirs = bob.open(&space()).await.unwrap();
     deliver(&devs[0], &bob).await;
+    let mut alerts = state_feed(&theirs, StateNotices::ALERTS);
     // Bob marks alice's laptop key suspected: its new entries are not taken.
     let key = devs[0].name.clone().append("KEY").append("1");
     bob.suspect(&key, crate::error::Timestamp(1)).unwrap();
@@ -1593,7 +1663,7 @@ async fn a_refusal_the_judge_or_the_mark_makes_is_alerted_once_and_stays_listed(
     for _ in 0..2 {
         bob.inner.take(&space(), wire.clone(), false).await;
     }
-    let alert = alert_until(&theirs, |alert| match alert {
+    let alert = alert_until(&mut alerts, |alert| match alert {
         Alert::Refused { .. } => Some(alert.clone()),
         _ => None,
     })
@@ -1614,14 +1684,14 @@ async fn a_refusal_the_judge_or_the_mark_makes_is_alerted_once_and_stays_listed(
         other => panic!("{other:?}"),
     }
     // Once: the second take of the same entry says nothing more.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let refusals = |heap: &Heap| {
-        let told = heap.alerts();
-        told.iter()
-            .filter(|alert| matches!(alert, Alert::Refused { .. }))
-            .count()
-    };
-    assert_eq!(refusals(&theirs), 1, "told twice of one entry");
+    quiet(&mut alerts).await;
+    // A feed that begins later is told what is still true.
+    let mut late = state_feed(&theirs, StateNotices::ALERTS);
+    assert!(matches!(
+        notice(&mut late).await,
+        GetNotice::Alert(Alert::Refused { .. })
+    ));
+    quiet(&mut late).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -4,7 +4,7 @@
 //! The first group is the notes' codec; the rest runs Alice's laptop (alone, or on a
 //! forwarder with her other devices) with a host that records what it is told. The
 //! members change by Alice's own `Heap::change`, and the grants follow what the data
-//! layer's `state_changed` wakes them for.
+//! layer's state notices wake them for.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use hmac::Mac;
 use ndn_foundation_types::Name;
-use ndn_heap::Timestamp;
+use ndn_heap::{GetNotice, GetOptions, Live, Select, StateNotices, Timestamp};
 use ndn_sync::MemoryStore;
 
 use crate::grants_kit::{
@@ -414,7 +414,7 @@ async fn a_grant_lapses_with_its_time_and_is_not_announced_as_revoked() {
 // ---- the grants follow the members ------------------------------------------------------
 
 /// Spec §10 rule 6, 7 (the plan's 5.3): the grants follow the members' change through the
-/// space's `state_changed`, not a poll. The data layer syncs once an hour here, so a poll of
+/// space's state notices, not a poll. The data layer syncs once an hour here, so a poll of
 /// the members would come in half of it: what the host is told is what the wake delivered, and
 /// the departure's record is the removing entry's log name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -464,17 +464,27 @@ async fn a_grant_follows_a_members_change_not_a_poll() {
     assert_eq!(alice.laptop().invites.departures(), departed);
 }
 
-/// The wake the grants wait on is the space's `state_changed`: a members removal moves its
-/// version, the grant ends through it (the data layer syncs once an hour here, so nothing
-/// else would carry the removal to the judgement), and a version read before the removal is
-/// answered at once with the one now.
+/// What the grants follow is the space's state feed (`Heap::get` with `GetOptions::state`): a
+/// members removal is a `Members` notice, the grant ends through it (the data layer syncs once
+/// an hour here, so nothing else would carry the removal to the judgement), and the notice
+/// tells the members the grant was judged by.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_members_removal_ends_the_grant_through_the_spaces_state_wake() {
+async fn a_members_removal_ends_the_grant_through_the_spaces_state_notice() {
     let alice = Inviter::slow(Role::Writer).await;
     let bob_phone = phone_of("/bob").await;
     assert!(accepted(&alice.answers(&bob_phone).await));
     let notes = heap(alice.laptop(), &notebook());
-    let seen = notes.state_version();
+    let mut feed = notes
+        .get(
+            Select::Prefix(Name::root()),
+            GetOptions {
+                kept: false,
+                live: Live::Off,
+                state: StateNotices::MEMBERS,
+                ..GetOptions::default()
+            },
+        )
+        .expect("a get of the members");
     assert_eq!(alice.calls.revoked_in(), Vec::new());
 
     alice.changes(&notebook(), &[], &[], &["/bob"]).await;
@@ -482,30 +492,31 @@ async fn a_members_removal_ends_the_grant_through_the_spaces_state_wake() {
         alice.calls.revoked_in().len() == 1
     })
     .await;
-    let woken = tokio::time::timeout(Duration::from_secs(1), notes.state_changed(seen))
-        .await
-        .expect("a version read before the removal is stale")
-        .expect("the node runs");
-    assert!(woken > seen, "the removal moved the space's version");
+    let mut told = None;
+    while let Ok(Some(next)) = tokio::time::timeout(Duration::from_millis(500), feed.next()).await {
+        if let Err(GetNotice::Members(members)) = next {
+            told = Some(members);
+        }
+    }
+    let told = told.expect("the members were told");
     assert!(
-        !notes.members().writers.contains(&n("/bob")),
-        "what the wake is for: the members it says changed"
+        !told.writers.contains(&n("/bob")),
+        "the notice tells the members without the person: {told:?}"
     );
 }
 
-/// A followed space with heavy puts moves its state version at every entry, and the grants
-/// judge only when what judging reads (the members, whether they are known, the alerts, a
-/// rollback) differs from what the last judgement read: puts cost no judgement.
+/// A put tells no notice of the state, so a followed space with heavy puts costs the grants no
+/// judgement; a members change does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn puts_in_a_followed_space_cost_no_judgement() {
     let alice = Inviter::slow(Role::Writer).await;
     let bob_phone = phone_of("/bob").await;
     assert!(accepted(&alice.answers(&bob_phone).await));
     let notes = heap(alice.laptop(), &notebook());
-    // Let the follower judge what is held, then count.
+    // Let the follower judge what its stream told at its start, then count.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let grants = &alice.laptop().invites.inner().grants;
-    let (judged, version) = (grants.judgements(), notes.state_version());
+    let judged = grants.judgements();
     for i in 0..30 {
         notes
             .put(
@@ -517,10 +528,6 @@ async fn puts_in_a_followed_space_cost_no_judgement() {
             .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        notes.state_version() >= version + 30,
-        "the puts moved the space's version"
-    );
     assert_eq!(
         grants.judgements(),
         judged,

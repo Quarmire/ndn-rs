@@ -33,13 +33,14 @@ use super::ring::frame_hash;
 use super::rx::{Delivery, Dropped, RxStats};
 use super::rx_tests::{Rig, eventually, rig_with, shared};
 use super::sessions::{ChannelInfo, EndReason};
-use super::verbs::{EmitOptions, GetNotice, GetOptions, Got, LiveEnd, Select, Trust};
+use super::verbs::{
+    EmitOptions, GetNotice, GetOptions, Got, Live, LiveEnd, Select, StateNotices, Trust,
+};
 use super::wire::ChannelMode;
 use crate::log::Alert;
 use crate::node::Node;
 use crate::node::tests::{space, world};
 use crate::rt::Instant;
-use crate::space::Heap;
 use crate::test_kit::n;
 
 /// The faces of the cases: the link the sender's frames come over, and the one a key holder's do.
@@ -73,7 +74,8 @@ pub(super) struct Ck {
     pub(super) cipher: FrameCipher,
     pub(super) bars: Arc<Bars>,
     pub(super) items: Items,
-    pub(super) heap: Heap,
+    /// Carol's space as a feed of its alerts: what [`Ck::alerts`] drains.
+    pub(super) alerts_feed: Items,
     pub(super) mode: ChannelMode,
     pub(super) t0: Instant,
 }
@@ -112,6 +114,17 @@ pub(super) async fn ck_with(
     let bars = Arc::new(Bars::default());
     rig.nodes[2].attach_bar(bars.clone());
     let heap = rig.nodes[2].space(&space()).expect("carol is a member");
+    let alerts_feed = heap
+        .get(
+            Select::Prefix(Name::root()),
+            GetOptions {
+                kept: false,
+                live: Live::Off,
+                state: StateNotices::ALERTS,
+                ..GetOptions::default()
+            },
+        )
+        .expect("carol may read");
     let items = heap
         .get(
             Select::Prefix(Name::root()),
@@ -143,7 +156,7 @@ pub(super) async fn ck_with(
         cipher,
         bars,
         items,
-        heap,
+        alerts_feed,
         mode,
         t0: Instant::now(),
     }
@@ -307,9 +320,14 @@ impl Ck {
         }
     }
 
-    /// The alerts Carol's space raised so far.
-    pub(super) fn alerts(&self) -> Vec<Alert> {
-        self.heap.alerts()
+    /// The alerts Carol's space raised since the last call.
+    pub(super) fn alerts(&mut self) -> Vec<Alert> {
+        let mut out = Vec::new();
+        while let Some(Some(Err(GetNotice::Alert(alert)))) = self.alerts_feed.next().now_or_never()
+        {
+            out.push(alert);
+        }
+        out
     }
 
     pub(super) fn evidence(&self) -> Vec<ChannelEvidence> {
@@ -2188,7 +2206,7 @@ async fn a_frame_taken_for_a_verified_only_reader_is_deferred_until_a_checkpoint
 /// made, the session stands, and the sender's own next checkpoint is read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_genuine_checkpoint_sealed_again_at_fresh_sequences_is_bounded_before_it_is_verified() {
-    let ck = ck(ChannelMode::Latest, latest(), LinkConfig::default()).await;
+    let mut ck = ck(ChannelMode::Latest, latest(), LinkConfig::default()).await;
     ck.pause_tick();
     let s = ck.start();
     let g0 = ck.data(s, 0, b"one");

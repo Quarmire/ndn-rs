@@ -10,10 +10,10 @@
 //! taken (`Flusher::note_write`, after the log's batch reached the store);
 //! the own entry it made is submitted to the in-order publisher, held for the
 //! ticket when it is a Members or Epoch entry; changes go to the feeds of
-//! `get` in the order the log made them and alerts are recorded
-//! ([`Heap::alerts`]); a change of members is told to the judge so it adopts
-//! the persons the space lists; and the space's state version moves
-//! ([`Heap::state_version`]).
+//! `get` in the order the log made them, alerts are kept (the standing and refused ones, for
+//! a state feed that begins later) and told to the state feeds, and the state of the space
+//! (members, epoch, ready, key) is told to them when it changed, **only when one is open**;
+//! a change of members is told to the judge so it adopts the persons the space lists.
 //!
 //! **Feeds.** The kept part of `Heap::get` ([`KeptFeed`]) is a queue: first
 //! every head the space holds at the moment it registered (never lagged),
@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::task::AtomicWaker;
@@ -55,9 +55,10 @@ use crate::wire::{
 };
 
 mod alerts;
-mod wake;
+mod state;
 use self::alerts::Alerts;
-use self::wake::Wake;
+pub(crate) use self::state::StateFeed;
+use self::state::StateQueue;
 
 #[cfg(test)]
 #[path = "space_tests.rs"]
@@ -219,7 +220,7 @@ impl Queue {
             Change::Put(item) | Change::Removed(item) => !self.heads && self.wants(&item.path),
             // Names no path: a feed that told the entry says so, and one that did not, ignores it.
             Change::Withdrawn { .. } => true,
-            // Not a value of a path: the space records it ([`Heap::alerts`]).
+            // Not a value of a path: told to the state feeds, never queued here.
             Change::Alert(_) => false,
         };
         if wanted {
@@ -992,14 +993,15 @@ pub(crate) struct SpaceInner {
     /// [`Self::unassembled`] lists. The pieces' own marker (`assembled/`)
     /// says when one is whole; nothing is read to know it.
     owed: Mutex<HashMap<EntryId, Blob>>,
-    /// What the space raised since it was opened ([`Heap::alerts`]).
+    /// The alerts kept for a state feed that begins later: the standing and the refused ones.
     alerts: Mutex<Alerts>,
     /// The [`Alert::RolledBack`] raised since the space was opened, standing or not
     /// ([`Heap::rollbacks`]).
     rollbacks: AtomicU64,
-    /// The space's state version ([`Heap::state_version`]): moved by [`Self::bump`] wherever
-    /// what the synchronous reads answer may have changed, and closed with the space.
-    wake: Wake,
+    /// The open state feeds of `get` (`GetOptions::state`), and how many there are: a routed
+    /// call reads the count (relaxed) and does nothing more for a space with none.
+    state_feeds: Mutex<Vec<Arc<StateQueue>>>,
+    state_open: AtomicUsize,
     /// The keys of devices of readers this owner device granted epoch keys to whose
     /// certificates lapsed by this node's clock, as the last [`Self::sweep_lapsed`] found
     /// them: what owes the space a new epoch until one is signed (spec §6.5).
@@ -1100,7 +1102,8 @@ impl SpaceInner {
             owed: Mutex::new(HashMap::new()),
             alerts: Mutex::new(Alerts::default()),
             rollbacks: AtomicU64::new(0),
-            wake: Wake::default(),
+            state_feeds: Mutex::new(Vec::new()),
+            state_open: AtomicUsize::new(0),
             lapsed: Mutex::new(BTreeSet::new()),
             pending: Mutex::new(BTreeMap::new()),
             last_loss_epoch: Mutex::new(None),
@@ -1108,12 +1111,12 @@ impl SpaceInner {
         }
     }
 
-    /// Tell the feeds of `get` a change. An alert is no change of a path: it is recorded
-    /// ([`Heap::alerts`]) and the state version moves.
+    /// Tell the feeds of `get` a change. An alert is no change of a path: it is kept when it is
+    /// of a kind a later state feed is told, and told to the state feeds there are.
     pub(crate) fn tell(&self, change: Change) {
         if let Change::Alert(alert) = change {
-            self.raise(alert, None);
-            self.bump();
+            self.raise(&alert, None);
+            self.tell_alert(&alert);
             return;
         }
         let mut watchers = self.watchers.lock();
@@ -1124,29 +1127,22 @@ impl SpaceInner {
         }
     }
 
-    /// Record an alert the space raises: it is counted when it is a rollback, and listed by
-    /// [`Heap::alerts`] (`packet`: the packet a refusal is told for). The caller moves the
-    /// state version.
-    fn raise(&self, alert: Alert, packet: Option<Name>) -> bool {
+    /// Count an alert the space raises when it is a rollback and keep it when it is of a kind a
+    /// state feed that begins later is told (`packet`: the packet a refusal is told for).
+    /// `false` for a refusal already told.
+    fn raise(&self, alert: &Alert, packet: Option<Name>) -> bool {
         if matches!(alert, Alert::RolledBack { .. }) {
             self.rollbacks.fetch_add(1, Ordering::AcqRel);
         }
-        self.alerts.lock().record(alert, packet)
+        self.alerts.lock().record(alert.clone(), packet)
     }
 
-    /// What the space's synchronous reads answer may have changed: move the version and wake
-    /// those waiting in [`Heap::state_changed`]. With none waiting it is one atomic add and one
-    /// atomic load.
-    pub(crate) fn bump(&self) {
-        self.wake.bump();
-    }
-
-    /// The space is over: the feeds end and [`Heap::state_changed`] answers `None`.
+    /// The space is over: the feeds end.
     pub(crate) fn close_watchers(&self) {
         for q in self.watchers.lock().drain(..) {
             q.close();
         }
-        self.wake.close();
+        self.close_state_feeds();
     }
 
     /// How many feeds are open (the kept feed of each `Items`): what
@@ -1215,10 +1211,13 @@ impl SpaceInner {
         }
         for alert in fx.alerts {
             tracing::warn!(space = %self.name, ?alert, "alert");
-            self.raise(alert, None);
+            self.raise(&alert, None);
+            self.tell_alert(&alert);
         }
-        // What `members`, `ready`, `epoch`, `alerts` and the rest answer may have changed.
-        self.bump();
+        // A space with no state feed pays this one load, and nothing else.
+        if self.state_open.load(Ordering::Relaxed) != 0 {
+            self.tell_state(log);
+        }
         let mut repair = false;
         if fx.membership {
             node.judge.note(&self.name, &Self::listing(log));
@@ -1751,9 +1750,9 @@ impl SpaceInner {
             why: why.clone(),
             next: why.next(),
         };
-        if self.raise(alert, Some(name.clone())) {
+        if self.raise(&alert, Some(name.clone())) {
             tracing::warn!(space = %self.name, entry = %name, ?why, "an entry is refused");
-            self.bump();
+            self.tell_alert(&alert);
         }
     }
 
@@ -2228,80 +2227,19 @@ impl Heap {
     }
 
     /// How many times this node has raised [`Alert::RolledBack`] for the space since it was
-    /// opened. It only grows and counts every alert, also those [`Self::alerts`] no longer
-    /// lists (it keeps 32 distinct standing ones). A
+    /// opened. It only grows and counts every alert, also those the standing list behind
+    /// [`Self::rolled_back`] no longer holds (it keeps 32 distinct ones). A
     /// host that acted on a rollback compares it with the count it acted on: a later rollback
     /// is a new reason to distrust the notes it wrote since, which a standing flag cannot say.
     pub fn rollbacks(&self) -> u64 {
         self.inner.rollbacks.load(Ordering::Acquire)
     }
 
-    /// The alerts this space raised since it was opened, oldest first: what a host that does not
-    /// watch the space reads where it stands. Each is listed once. It is bounded by kind, so no
-    /// kind pushes out another: the standing ones ([`Alert::RolledBack`] and
-    /// [`Alert::Equivocation`], the first 32 distinct), the refusals of entries
-    /// ([`Alert::Refused`], the last 256, one per packet) and the transient ones
-    /// ([`Alert::OutsideCut`], [`Alert::GapSigned`], [`Alert::UnbackedCounter`],
-    /// [`Alert::StoreFailed`], [`Alert::ChannelForgery`], [`Alert::ChannelCheckpoint`]: the last
-    /// 64). A store that failed to make writes durable is listed when it is read, also for a
-    /// space opened after the failure. A new alert moves [`Self::state_version`].
-    pub fn alerts(&self) -> Vec<Alert> {
-        let mut told = self.inner.alerts.lock().list();
-        if let Some(why) = self.node.flusher.failure() {
-            let failed = Alert::StoreFailed {
-                why: why.to_string(),
-            };
-            if !told.contains(&failed) {
-                told.push(failed);
-            }
-        }
-        told
-    }
-
-    /// The version of what this handle's synchronous reads answer: [`Self::members`],
-    /// [`Self::members_known`], [`Self::ready`], [`Self::epoch`], [`Self::holds_epoch_key`],
-    /// [`Self::owner_device`], [`Self::rolled_back`], [`Self::rollbacks`] and [`Self::alerts`].
-    /// It starts at 0 when the node opens the space and only grows. It moves whenever any of
-    /// them may have changed, and also for a change that left them as they were (every entry the
-    /// space takes moves it): the number says nothing but that it is not the one seen. A reader
-    /// that judges those answers reads the version first and the answers after, so a change
-    /// between the two is a wake and never a miss.
-    pub fn state_version(&self) -> u64 {
-        self.inner.wake.version()
-    }
-
-    /// Wait until [`Self::state_version`] is not `seen`, and return the version it is then: at
-    /// once when it already is not. `None` once the node has stopped or the space was left,
-    /// whatever `seen` is: the answers will not change again, so a loop that judges on each wake
-    /// ends with the space. A change after `seen` was read is never missed; the wake may be for
-    /// a change that left the answers as they were. Cancel-safe: dropping the future loses
-    /// nothing.
-    ///
-    /// This is the wake for a host or a library that keeps a view of the space's state (who is
-    /// listed, whether it is ready, what alerts stand) and has no stream of them:
-    ///
-    /// ```ignore
-    /// let mut seen = heap.state_version();
-    /// loop {
-    ///     judge(heap.members(), heap.alerts());
-    ///     match heap.state_changed(seen).await {
-    ///         Some(version) => seen = version,
-    ///         None => break,
-    ///     }
-    /// }
-    /// ```
-    pub async fn state_changed(&self, seen: u64) -> Option<u64> {
-        self.inner.wake.changed(seen).await
-    }
-
     /// The epoch writers seal in, as this node's fold holds it: its id (the owner device that
     /// signed the Epoch entry, and its seq) and whether it is for exactly the readers. `None` for
     /// a public space, or while no epoch is in force.
     pub fn epoch(&self) -> Option<(crate::wire::EpochId, bool)> {
-        let log = self.inner.log.lock();
-        let epoch = log.fold.in_force()?;
-        let complete = log.fold.complete();
-        Some((epoch, complete))
+        SpaceInner::epoch_of(&self.inner.log.lock())
     }
 
     /// Whether a put of this node seals now instead of answering [`HeapError::NotReady`] while
@@ -2309,15 +2247,7 @@ impl Heap {
     /// public and needs none. `false` while the space's creation is not seen and, in a sealed
     /// space, while no epoch is in force.
     pub fn holds_epoch_key(&self) -> bool {
-        let log = self.inner.log.lock();
-        match log.fold.create() {
-            None => false,
-            Some(true) => true,
-            Some(false) => log
-                .fold
-                .in_force()
-                .is_some_and(|epoch| log.keys.key(&self.inner.name, &epoch).is_some()),
-        }
+        self.inner.key_held(&self.inner.log.lock())
     }
 
     /// Whether this node has applied the entry `id`: it holds exactly those
@@ -2338,8 +2268,7 @@ impl Heap {
     /// Whether the first catch-up is done: the space's creation is seen and
     /// everything heard of is held.
     pub fn ready(&self) -> bool {
-        let log = self.inner.log.lock();
-        log.fold.create().is_some() && log.missing().is_empty()
+        SpaceInner::ready_of(&self.inner.log.lock())
     }
 
     /// Change who the space lists. Only an owner device signs members

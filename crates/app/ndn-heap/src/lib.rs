@@ -64,7 +64,7 @@ pub use crate::chan::sessions::{ChannelInfo, EndReason};
 pub use crate::chan::verbs::{
     Author, Congestion, EmitError, EmitOptions, Emitted, GetNotice, GetOptions, Got, HEADS_MAX,
     Heads, Kept, Kind, Live, LiveEnd, Mode, Modes, STAND_MAX, STANDING_BYTES_MAX,
-    STANDING_NAMES_MAX, Select, Trust, Window,
+    STANDING_NAMES_MAX, Select, StateNotices, Trust, Window,
 };
 pub use crate::chan::verify::UNVERIFIED_MAX;
 pub use crate::chan::wire::{ChannelMode, RefusalCode};

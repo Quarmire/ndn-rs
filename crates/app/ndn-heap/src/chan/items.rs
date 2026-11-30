@@ -33,7 +33,7 @@ use super::wire::ChannelMode;
 use crate::error::HeapError;
 use crate::node::NodeInner;
 use crate::query::AnswerSink;
-use crate::space::{Heap, KeptFeed, KeptStep};
+use crate::space::{Heap, KeptFeed, KeptStep, StateFeed};
 
 /// A message on its way to the sinks: the key of its pair, its sequence, the octets it is
 /// charged for (what it pins, [`super::message::Message::pinned`]) and the item. The item is
@@ -458,10 +458,14 @@ pub struct Items {
     /// The answers of a query (`GetOptions::ask`), when asked for: a source of its own, with a
     /// queue of its own.
     answers: Option<Arc<AnswerSink>>,
+    /// The state of the space as notices (`GetOptions::state`), when asked for: a source of its
+    /// own. Without kept values, emissions or a query it keeps the stream open until it is
+    /// dropped or the node stops.
+    state: Option<StateFeed>,
     /// The kept listing that [`Items::caught_up`] read before it was asked for.
     ready: VecDeque<Got>,
-    /// The source taken last (0 kept, 1 emissions, 2 answers): the next poll starts after it,
-    /// so the sources take turns.
+    /// The source taken last (0 kept, 1 emissions, 2 answers, 3 state): the next poll starts
+    /// after it, so the sources take turns.
     last: u8,
 }
 
@@ -603,13 +607,14 @@ impl Stream for Items {
             return Poll::Ready(Some(Ok(got)));
         }
         // Then the sources in turn: the poll starts after the one that gave last.
-        let (mut kept_ended, mut live_ended, mut answers_ended) = (
+        let (mut kept_ended, mut live_ended, mut answers_ended, mut state_ended) = (
             this.kept.is_none(),
             this.live.is_none(),
             this.answers.is_none(),
+            this.state.is_none(),
         );
-        for step in 1..=3 {
-            match (this.last + step) % 3 {
+        for step in 1..=4 {
+            match (this.last + step) % 4 {
                 0 => {
                     if let Some(feed) = &mut this.kept {
                         match Self::poll_kept(feed, cx) {
@@ -634,7 +639,7 @@ impl Stream for Items {
                         }
                     }
                 }
-                _ => {
+                2 => {
                     if let Some(answers) = &this.answers {
                         match answers.poll_next(cx) {
                             Poll::Ready(Some(next)) => {
@@ -646,11 +651,23 @@ impl Stream for Items {
                         }
                     }
                 }
+                _ => {
+                    if let Some(state) = &mut this.state {
+                        match state.poll(cx) {
+                            Poll::Ready(Some(notice)) => {
+                                this.last = 3;
+                                return Poll::Ready(Some(Err(notice)));
+                            }
+                            Poll::Ready(None) => state_ended = true,
+                            Poll::Pending => {}
+                        }
+                    }
+                }
             }
         }
-        // A query alone (no kept values, no emissions) ends after its `AnswersDone`; with either
-        // of the others on, the stream goes on.
-        if kept_ended && live_ended && answers_ended {
+        // A query alone (no kept values, no emissions) ends after its `AnswersDone`, and a state
+        // feed alone when the node stops; with any of the others on, the stream goes on.
+        if kept_ended && live_ended && answers_ended && state_ended {
             Poll::Ready(None)
         } else {
             Poll::Pending
@@ -739,12 +756,14 @@ impl Heap {
         answers: Option<Arc<AnswerSink>>,
     ) -> Result<Items, HeapError> {
         let live = opts.live == Live::Emitted;
-        if !opts.kept && !live && answers.is_none() {
+        if !opts.kept && !live && answers.is_none() && opts.state.is_empty() {
             return Err(HeapError::BadRequest {
-                why: "`kept: false` with `Live::Off` and no `ask` asks for nothing: ask for kept \
-                      values (`kept: true`), for emissions (`live: Live::Emitted`), for a query \
-                      (`ask`), or a combination"
-                    .into(),
+                why:
+                    "`kept: false` with `Live::Off`, no `ask` and no `state` asks for nothing: ask \
+                      for kept values (`kept: true`), for emissions (`live: Live::Emitted`), for a \
+                      query (`ask`), for notices of the state of the space (`state`), or a \
+                      combination"
+                        .into(),
             });
         }
         if live && self.inner.follower {
@@ -759,6 +778,12 @@ impl Heap {
             Some(self.inner.kept_feed(&self.node, what.clone(), opts.heads)?)
         } else {
             None
+        };
+        // Before the emission sink is registered: a refusal leaves nothing behind.
+        let state = if opts.state.is_empty() {
+            None
+        } else {
+            Some(self.inner.state_feed(&self.node, opts.state)?)
         };
         let live = live.then(|| {
             let sink = Arc::new(Sink::new(
@@ -781,6 +806,7 @@ impl Heap {
             live,
             kept,
             answers,
+            state,
             ready: VecDeque::new(),
             last: 0,
         })

@@ -428,7 +428,7 @@ impl NodeHandle {
     }
 
     /// Run `task` as one of the node's own tasks, for a host or an extension that works
-    /// alongside it (a `state_changed` loop on a space, a loop that judges what it holds): the task
+    /// alongside it (a state feed it keeps on a space, a loop that judges what it holds): the task
     /// is dropped, with whatever it holds (a [`Heap`], this handle), when the node stops, and
     /// [`Node::close`](crate::Node::close) returns once it has been. A task spawned on
     /// another runtime handle is not waited for by `close`, and a [`Heap`] it holds keeps the

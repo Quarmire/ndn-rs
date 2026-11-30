@@ -13,8 +13,10 @@ use ndn_foundation_types::Name;
 use super::sessions::EndReason;
 use super::wire::ChannelMode;
 use crate::error::{NextStep, Refusal};
+use crate::log::{Alert, Members};
 use crate::query::{Answered, Ask, QueryError};
 use crate::register::EntryId;
+use crate::wire::EpochId;
 
 /// The longest stand lifetime: one hour.
 pub const STAND_MAX: Duration = Duration::from_secs(3600);
@@ -356,6 +358,60 @@ pub enum Trust {
     Verified,
 }
 
+/// Which notices of the state of a space a [`GetOptions::state`] asks for: a small set, as
+/// [`Modes`] is. Nothing asked is the default and costs the space nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateNotices {
+    /// [`GetNotice::Members`], [`GetNotice::Epoch`], [`GetNotice::Ready`] and
+    /// [`GetNotice::EpochKey`]: told first with their values now (a reader that has them
+    /// before anything changes), then each, **coalesced**, when it changes: a feed that is slow
+    /// is told the latest value of each kind, never a lag. A put changes none of them and is
+    /// told none.
+    pub members: bool,
+    /// [`GetNotice::Alert`]: the standing and refused alerts first, then the alerts as they are
+    /// raised, in a queue of 64 (the rest is counted and told as [`GetNotice::Lagged`]).
+    pub alerts: bool,
+}
+
+impl StateNotices {
+    /// Nothing of the state: the default.
+    pub const NONE: StateNotices = StateNotices {
+        members: false,
+        alerts: false,
+    };
+    /// The members, the epoch, whether the space is ready and whether the key is held.
+    pub const MEMBERS: StateNotices = StateNotices {
+        members: true,
+        alerts: false,
+    };
+    /// The alerts.
+    pub const ALERTS: StateNotices = StateNotices {
+        members: false,
+        alerts: true,
+    };
+    /// Everything of the state.
+    pub const ALL: StateNotices = StateNotices {
+        members: true,
+        alerts: true,
+    };
+
+    /// Whether nothing is asked.
+    pub fn is_empty(&self) -> bool {
+        !self.members && !self.alerts
+    }
+}
+
+impl std::ops::BitOr for StateNotices {
+    type Output = StateNotices;
+
+    fn bitor(self, other: StateNotices) -> StateNotices {
+        StateNotices {
+            members: self.members || other.members,
+            alerts: self.alerts || other.alerts,
+        }
+    }
+}
+
 /// Which heads of a path `get` tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Heads {
@@ -398,6 +454,14 @@ pub struct GetOptions {
     /// `live: Live::Off` the stream is a query alone: it ends after `AnswersDone`. See
     /// `docs/specs/query.md`.
     pub ask: Option<Ask>,
+    /// The state of the space, told as notices ([`GetNotice::Members`], [`GetNotice::Epoch`],
+    /// [`GetNotice::Ready`], [`GetNotice::EpochKey`], [`GetNotice::Alert`]): what a host that
+    /// keeps a view of the space (who is listed, whether it is ready, what alerts stand) asks
+    /// for, where it had a `watch`. Default [`StateNotices::NONE`]: nothing of it is told, and
+    /// the space does no work for the stream. With `kept: false`, `live: Live::Off` and
+    /// `ask: None` the stream is a **state feed**: it tells the notices and ends only when it is
+    /// dropped, when the node stops or when the space is left. See [`StateNotices`].
+    pub state: StateNotices,
 }
 
 impl Default for GetOptions {
@@ -410,6 +474,7 @@ impl Default for GetOptions {
             trust: Trust::Prompt,
             congestion: Congestion::Block,
             ask: None,
+            state: StateNotices::NONE,
         }
     }
 }
@@ -552,8 +617,11 @@ pub enum GetNotice {
     /// emissions (the mode dropped them: `Latest` past its bound, `Reliable` and `Window`
     /// with [`Congestion::Drop`], or a gap in the sequence) and for answers of a query (the
     /// answer queue holds 64 answers and 1 MiB: past it the oldest are dropped, in their place
-    /// in the stream, and the server is never made to wait). A slow reader of kept values is
-    /// never told this: it is given the current values again from the store.
+    /// in the stream, and the server is never made to wait) and for the alerts of a state feed
+    /// ([`StateNotices::ALERTS`]: 64 live alerts may wait unread, the later ones are dropped and
+    /// counted until it has read them; the standing ones are told again to a new feed). A slow
+    /// reader of kept values is never told this: it is given the current values again from the
+    /// store, and the values of a state feed coalesce (the latest of each kind is told).
     Lagged {
         /// How many.
         missed: u64,
@@ -627,6 +695,26 @@ pub enum GetNotice {
         /// The told heads that are no longer heads.
         ids: Vec<EntryId>,
     },
+    /// Who the space lists (`GetOptions::state` with [`StateNotices::MEMBERS`]): the members as
+    /// they are now, told first and at each change (the writers, the readers, a removal, the
+    /// creation held). What [`Heap::members`](crate::Heap::members) answers at that moment. Not
+    /// on the wire of the attach layer: the holder's `WATCH` never asks for it.
+    Members(Members),
+    /// The epoch writers seal in (`StateNotices::MEMBERS`), as [`Heap::epoch`](crate::Heap::epoch)
+    /// answers: told first and whenever the epoch in force or whether it is complete changes.
+    Epoch(Option<(EpochId, bool)>),
+    /// Whether the first catch-up is done (`StateNotices::MEMBERS`), as
+    /// [`Heap::ready`](crate::Heap::ready) answers: told first and at each change.
+    Ready(bool),
+    /// Whether a put of this node seals now (`StateNotices::MEMBERS`), as
+    /// [`Heap::holds_epoch_key`](crate::Heap::holds_epoch_key) answers: told first and at each
+    /// change (a key that arrives, an epoch that replaces the one it opens).
+    EpochKey(bool),
+    /// Something the host should know (`GetOptions::state` with [`StateNotices::ALERTS`]): first
+    /// the standing alerts of the space (`Equivocation` and `RolledBack`, at most 32) and the
+    /// `Refused` ones (the last 256), then each alert as it is raised. A feed that leaves more
+    /// than 64 live alerts unread is told [`GetNotice::Lagged`] for the ones dropped.
+    Alert(Alert),
     /// `path` has more than [`HEADS_MAX`] heads and this stream tells the [`HEADS_MAX`] of
     /// highest rank (`Heads::All` only): `hidden` heads of lower rank are not told. Told when
     /// the number changes, never silently: merge the heads told (`Heap::put_merged`) and the

@@ -23,7 +23,9 @@ use super::sessions::EndReason;
 use super::setup_tests::{
     ask_of, crafted, judge_slot, public_with, record_of, rig, shared as shared_space, signed_ask,
 };
-use super::verbs::{EmitOptions, GetNotice, GetOptions, Got, Kind, LiveEnd, Select};
+use super::verbs::{
+    EmitOptions, GetNotice, GetOptions, Got, Kind, Live, LiveEnd, Select, StateNotices,
+};
 use super::wire::Announce;
 use super::wire::ChannelMode::Latest;
 use crate::log::Alert;
@@ -379,6 +381,17 @@ async fn retracted_names_the_slot_and_only_its_sequences() {
     let bars = std::sync::Arc::new(Bars::default());
     rig.nodes[2].attach_bar(bars.clone());
     let heap = rig.nodes[2].space(&space()).expect("carol is a member");
+    let alerts_feed = heap
+        .get(
+            Select::Prefix(Name::root()),
+            GetOptions {
+                kept: false,
+                live: Live::Off,
+                state: StateNotices::ALERTS,
+                ..GetOptions::default()
+            },
+        )
+        .expect("carol may read");
     let items = heap
         .get(Select::Prefix(Name::root()), emitted_only())
         .expect("carol may read");
@@ -415,7 +428,7 @@ async fn retracted_names_the_slot_and_only_its_sequences() {
         cipher,
         bars,
         items,
-        heap,
+        alerts_feed,
         mode: Latest,
         t0: crate::rt::Instant::now(),
     };

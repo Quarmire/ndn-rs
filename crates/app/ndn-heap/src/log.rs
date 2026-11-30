@@ -262,8 +262,8 @@ pub(crate) enum Change {
         /// Why.
         why: Refusal,
     },
-    /// Something the host should know: the space records it ([`Heap::alerts`](crate::Heap::alerts))
-    /// and no feed of `get` is told it.
+    /// Something the host should know: the space keeps it (the standing and refused ones) and
+    /// tells the state feeds of `get`; no kept feed is told it.
     Alert(Alert),
 }
 
