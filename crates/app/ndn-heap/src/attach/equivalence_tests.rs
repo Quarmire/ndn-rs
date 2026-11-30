@@ -8,8 +8,9 @@
 //! The bodies restate the cases of `chan/get_tests.rs` (the kept part and `ask`'s refusal),
 //! `space_tests.rs` (put, kept, put_merged, kept_all, change, members) and `query/serve_tests.rs`
 //! (serve's registration and refusals) that a caller of `Heap` can see: the originals stay and
-//! keep running on held nodes. **Skipped, with the reason:** the emission cases (`Live::Emitted`
-//! delivers nothing on an attached heap until delegated channels exist, R9), the cases that read
+//! keep running on held nodes. **Skipped, with the reason:** the emission cases that need a
+//! receiver of another process (an attached heap delivers its own emissions only: R9's reading
+//! half is not built), the cases that read
 //! a node's internals (`heap.held().inner...`: overflow counters, withdrawal through the log,
 //! sealed epochs), and the cases that need a second device (the trust, grant and revocation
 //! cases): they are about the holder's node, which an attached heap does not have.
@@ -503,10 +504,9 @@ both!(
     4096
 );
 
-/// An emissions-only `get`: a held heap is caught up at once and waits for emissions. An attached
-/// heap cannot deliver any until delegated channels exist (R9, `SHAPES-ATTACH.md` §4.6): it
-/// refuses the request, naming that. The body is the held one; the attached run is ignored with
-/// that reason.
+/// An emissions-only `get`: a held heap is caught up at once and waits for emissions, and so is
+/// an attached one (its emissions are the app's own, at its channel-only node's local feed, and
+/// what the holder reads for it).
 async fn an_emissions_only_get_is_caught_up_at_once(fx: Fx) {
     let mut live = fx
         .heap
@@ -532,8 +532,6 @@ mod an_emissions_only_get_is_caught_up_at_once_cases {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "emissions on an attached heap arrive with delegated channels (R9, SHAPES-ATTACH \
-                section 4.6): an attached get refuses an emissions-only request"]
     async fn attached() {
         an_emissions_only_get_is_caught_up_at_once(super::attached(4096).await).await
     }

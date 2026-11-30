@@ -50,11 +50,12 @@ use crate::{
 /// `QueryError::TooLarge` carry as `what`, so that it crosses as text and comes out as itself.
 /// A test reads the crate's sources and fails when one is missing here: add it when you add the
 /// error.
-pub const WHATS: [&str; 18] = [
+pub const WHATS: [&str; 19] = [
     // EmitError::TooLarge
     "live author slots of this space and mode (AuthorsFull: close one, or write another mode)",
     "channels of this device",
     "channels of the apps of this device",
+    "channels of one app",
     "name",
     "names in one channel",
     "stand lifetime in seconds",

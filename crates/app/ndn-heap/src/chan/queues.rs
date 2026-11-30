@@ -371,7 +371,7 @@ pub(crate) struct Fifo {
 
 impl Fifo {
     /// Items waiting, written ones excluded once committed.
-    #[cfg(test)]
+    #[cfg_attr(not(any(test, feature = "attach")), allow(dead_code))]
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }

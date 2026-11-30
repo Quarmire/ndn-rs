@@ -257,6 +257,13 @@ pub struct AttachedConfig {
     /// The most octets of values a kept feed queues, beyond the count: a value is in memory here
     /// (the held feed queues references), so the count alone does not bound it.
     pub watch_queue_bytes: usize,
+    /// The person whose device the holder is, and the device (what the holder said in
+    /// `WELCOME`): an emission of this app names them as its author, and the ring of a channel
+    /// the app writes is named under the device. `None` until [`Self::welcomed`]: `emit` then
+    /// answers `Local` and says so.
+    pub person: Option<Name>,
+    /// See [`Self::person`].
+    pub device: Option<Name>,
 }
 
 impl AttachedConfig {
@@ -266,7 +273,17 @@ impl AttachedConfig {
             app: app.into(),
             watch_queue: 4096,
             watch_queue_bytes: 8 * 1024 * 1024,
+            person: None,
+            device: None,
         }
+    }
+
+    /// This config for the holder that said `person` and `device` in its `WELCOME`.
+    #[must_use]
+    pub fn welcomed(mut self, person: Name, device: Name) -> AttachedConfig {
+        self.person = Some(person);
+        self.device = Some(device);
+        self
     }
 }
 
@@ -295,6 +312,10 @@ pub(crate) enum Expect {
     Kept,
     Spaces,
     Verified,
+    /// A `CHAN_OPEN`'s `CHAN_OPENED`.
+    Opened,
+    /// A `CKPT_SIGN`'s `CKPT_SIGNED` or `CKPT_REFUSED`.
+    Signed,
 }
 
 /// What answered a call.
@@ -306,6 +327,9 @@ pub(crate) enum Answer {
     Kept(Vec<(WireItem, Option<Blob>)>),
     Spaces(Vec<Name>),
     Verified(Box<VerifiedAnswer>),
+    Opened(Box<wire::ChanOpened>),
+    Signed([u8; 64]),
+    CkptRefused(wire::CkptRefused),
 }
 
 impl Answer {
@@ -317,6 +341,8 @@ impl Answer {
             Answer::Kept(_) => Expect::Kept,
             Answer::Spaces(_) => Expect::Spaces,
             Answer::Verified(_) => Expect::Verified,
+            Answer::Opened(_) => Expect::Opened,
+            Answer::Signed(_) | Answer::CkptRefused(_) => Expect::Signed,
         }
     }
 }
@@ -625,6 +651,8 @@ pub(crate) struct Shared {
     /// What a demotion left to carry over: the held spaces whose feeds wait for a holder and the
     /// servings to register there. Taken by the rebind that commits, or by a promotion.
     pub(crate) handed: Mutex<Option<super::demote::Handover>>,
+    /// The app's channel-only node: its delegated channels and its local feed.
+    pub(crate) chan: Arc<super::channel::ChanNode>,
 }
 
 impl Drop for Shared {
@@ -948,6 +976,9 @@ impl Shared {
         for route in answers {
             route.lost();
         }
+        // What no holder can cover is worthless to a verified receiver: the app's channels stop
+        // sealing, and the next `emit` opens new ones (SHAPES-RING §6.8).
+        self.chan.end_all(super::channel::Ended::Lost);
         conn.outbox.close();
         conn.link.close(CloseWhy::Normal);
         self.lost.send_replace(Some(lost));
@@ -995,18 +1026,20 @@ impl Shared {
             Record::GrantChanged(_) => {}
             // No new call starts: the link is going, and a holder is looked for.
             Record::HolderLeaving => self.holder_leaving(),
-            // R9's records of the holder: this node never opens a delegated channel or a read
-            // (the attached node of stage 8 does), so none was asked for and none is acted on.
-            Record::ChanOpened(_)
-            | Record::ChanStateAsk(_)
-            | Record::CkptSigned(_)
-            | Record::CkptRefused(_)
-            | Record::ReceiverAdded(_)
-            | Record::Rekey(_)
-            | Record::ChanEnd(_)
-            | Record::ReadOpened(_)
-            | Record::ReadRekey(_)
-            | Record::ReadEnd(_) => {}
+            // R9's writing half: the answers of a `CHAN_OPEN` and of each `CKPT_SIGN` go to the
+            // call that waits; the rest is the holder's word about a channel of this node.
+            Record::ChanOpened(r) => {
+                let req = r.req;
+                self.answer(req, Answer::Opened(Box::new(r)));
+            }
+            Record::CkptSigned(r) => self.answer(r.req, Answer::Signed(r.signature)),
+            Record::CkptRefused(r) => self.answer(r.req, Answer::CkptRefused(r)),
+            Record::ChanStateAsk(r) => self.chan.state_ask(self, r),
+            Record::ReceiverAdded(r) => self.chan.receiver_added(self, r),
+            Record::Rekey(r) => self.chan.rekey(self, r),
+            Record::ChanEnd(r) => self.chan.ended_by_holder(self, r),
+            // R9's reading half is the reader's (SHAPES-ATTACH §4.4.1): no read was asked for.
+            Record::ReadOpened(_) | Record::ReadRekey(_) | Record::ReadEnd(_) => {}
             // What only an app sends, and the connection's own first records.
             Record::Hello(_)
             | Record::Welcome(_)
@@ -1428,6 +1461,7 @@ impl AttachedNode {
             questions: AtomicUsize::new(0),
             questions_dropped: AtomicU64::new(0),
             handed: Mutex::new(None),
+            chan: super::channel::ChanNode::new(),
         });
         AttachedNode { shared }
     }
@@ -1598,6 +1632,14 @@ impl AttachedNode {
     /// link; after [`Self::promote`] there is no link and it waits for ever.
     pub async fn lost(&self) -> LinkLost {
         self.shared.wait_lost().await
+    }
+
+    /// Give this node the host that makes the rings of the channels it writes
+    /// ([`CarrierHost::offer_delegated`](crate::CarrierHost::offer_delegated)): without one,
+    /// `Heap::emit` answers `Local` and says so. A second call replaces the first; channels
+    /// already open keep the ring they have.
+    pub fn attach_ring_host(&self, host: Arc<dyn crate::CarrierHost>) {
+        self.shared.chan.attach_host(host);
     }
 
     /// The handle for the space that the holder's answer to `CREATE` or `JOIN` names: the state it

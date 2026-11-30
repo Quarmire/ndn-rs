@@ -9,8 +9,8 @@
 //!   with. A write the mirror's right shows is refused (a read-only grant) is refused here, with
 //!   the holder's own words, and nothing is sent. A value over 64 MiB is `TooLarge` before any
 //!   octet is copied; one over 112 KiB goes by `send_with_blob`.
-//! * **`get`** and **`serve`** are `feed` and `serve`; **`emit`** is refused until delegated
-//!   channels exist.
+//! * **`get`** and **`serve`** are `feed` and `serve`; **`emit`** runs in the app, through the
+//!   delegated channels of `channel` (the holder signs the checkpoints, no frame crosses it).
 //! * **`RELEASE`** is sent when the last handle on the space's cell in this process is gone
 //!   (the `Heap`s, their `Items` and `Serving`s hold the cell).
 
@@ -23,11 +23,13 @@ use ndn_foundation_types::Name;
 use parking_lot::Mutex;
 
 use super::auth::{OfferRequest, Right, refusal_words};
+use super::channel::Emitters;
 use super::mirror::{Applied, Mirror};
 use super::node::{Answer, Bound, Expect, Failed, Lane, Shared};
 use super::serve;
 use super::wire::{self, INLINE_MAX, PROOF_MAX, Record, Value};
 use crate::chan::items::Items;
+use crate::chan::tx::{Refused, TxChannel};
 use crate::chan::verbs::{EmitError, EmitOptions, GetOptions, Live, Select, StateNotices};
 use crate::error::HeapError;
 use crate::log::Members;
@@ -51,6 +53,8 @@ pub(crate) struct SpaceShared {
     denied: Mutex<Option<HeapError>>,
     /// The space was carried over a demotion: its handles exist, no holder has opened it yet.
     carried: AtomicBool,
+    /// The channels of the app's emissions in this space, one for each mode.
+    emitters: Emitters,
 }
 
 impl Drop for SpaceShared {
@@ -58,6 +62,8 @@ impl Drop for SpaceShared {
         if self.open.load(Ordering::Acquire) {
             self.node.release(&self.name);
         }
+        // The channels this app writes in the space are closed at the holder.
+        self.emitters.close_all();
         self.node.forget_cell(&self.name);
     }
 }
@@ -81,6 +87,7 @@ impl AttachedSpace {
                 serving: Mutex::new(BTreeSet::new()),
                 denied: Mutex::new(None),
                 carried: AtomicBool::new(false),
+                emitters: Emitters::default(),
             }),
         }
     }
@@ -509,33 +516,54 @@ impl AttachedSpace {
         }
     }
 
-    /// An attached app cannot emit until delegated channels exist: the refusal says so and what
-    /// to do.
+    /// `emit` runs in the app (`SHAPES-ATTACH.md` §4.6): the channel of the emission's mode is
+    /// opened with the holder by the first emission (one open at a time, shared by concurrent
+    /// first emissions), and the existing frame layer seals under the key the holder issued and
+    /// writes the app's own ring. Between holders, and while the holder is being reattached, the
+    /// call is refused `NotReady` as every call is.
     pub(crate) async fn emit(
         &self,
-        _path: &Name,
-        _bytes: Bytes,
-        _opts: EmitOptions,
+        path: &Name,
+        mut bytes: Bytes,
+        opts: EmitOptions,
     ) -> Result<(), EmitError> {
-        // Between holders (a handover, a lost link) the call is refused as every call is.
+        let space = &self.shared.name;
         if self.shared.node.down() {
             let why = match self.shared.node.down_failure() {
                 Failed::Down(why) => why.to_owned(),
-                Failed::Hung(text) => text,
+                Failed::Hung(text) => return Err(EmitError::Local { reason: text }),
                 _ => super::node::REATTACHING.to_owned(),
             };
             return Err(EmitError::NotReady {
-                space: self.shared.name.clone(),
+                space: space.clone(),
                 why,
             });
         }
-        Err(EmitError::FixRequest {
-            why: format!(
-                "{} is attached: an attached app cannot emit until delegated channels exist, so \
-                 this message has no way to its receivers from here; put the value instead (it is \
-                 kept, signed, and reaches the space's devices) or hold the node in this process",
-                self.shared.name
-            ),
+        TxChannel::validate(&opts)?;
+        // What the mirror shows is refused here with the holder's own words, and nothing is sent.
+        if let Err(HeapError::NotAllowed { why, .. }) = self.need(Right::Write) {
+            return Err(EmitError::NotWriter {
+                space: space.clone(),
+                why,
+            });
+        }
+        let mode = opts.mode.channel();
+        for _ in 0..2 {
+            let channel = self
+                .shared
+                .emitters
+                .channel(&self.shared.node, space, mode)
+                .await?;
+            match channel.emit(path, &mut bytes, &opts).await {
+                Ok(()) => return Ok(()),
+                Err(Refused::Error(e)) => return Err(e),
+                // The channel ended (the holder ended it, its sequence ran out): the next opens.
+                Err(Refused::Gone) => self.shared.emitters.forget(&channel),
+            }
+        }
+        Err(EmitError::NotReady {
+            space: space.clone(),
+            why: "the channel ended while this emission was made".into(),
         })
     }
 
@@ -553,17 +581,14 @@ impl AttachedSpace {
             members: opts.state.members,
             alerts: false,
         };
-        if !opts.kept && opts.ask.is_none() && !state.members {
-            let why = if opts.live == Live::Emitted {
-                "this get asks for emissions only, and an attached heap delivers none until \
-                 delegated channels exist: ask for kept values (`kept: true`), for a query \
-                 (`ask`) or for notices of the state (`state`), or hold the node in this process"
-            } else {
-                "`kept: false` with `Live::Off`, no `ask` and no `state` asks for nothing (an \
-                 attached heap tells no alerts): ask for kept values (`kept: true`), for a query \
-                 (`ask`) or for notices of the state (`state`)"
-            };
-            return Err(HeapError::BadRequest { why: why.into() });
+        if !opts.kept && opts.ask.is_none() && !state.members && opts.live != Live::Emitted {
+            return Err(HeapError::BadRequest {
+                why: "`kept: false` with `Live::Off`, no `ask` and no `state` asks for nothing \
+                      (an attached heap tells no alerts): ask for kept values (`kept: true`), \
+                      for emissions (`live: Live::Emitted`), for a query (`ask`) or for notices \
+                      of the state (`state`)"
+                    .into(),
+            });
         }
         super::feed::get(self, cell, what, opts, state)
     }

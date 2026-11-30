@@ -597,12 +597,62 @@ pub struct Items {
     _hold: Option<crate::attach::feed::Hold>,
 }
 
+/// Where the emissions an `Items` reads are delivered: the receiver of the node that holds the
+/// space, or the channel-only node of an attached app.
+pub(crate) enum Source {
+    /// A held node: frames come from its forwarder or its rings, its own emissions from its local
+    /// feed.
+    Held(Arc<NodeInner>),
+    /// An attached app's node: its own emissions, and what its reading half delivers into the
+    /// sinks of its set.
+    #[cfg(feature = "attach")]
+    Attached(Arc<crate::attach::channel::ChanNode>),
+}
+
+impl Source {
+    /// Give a sink what a receiver held back for a clock that moved (a held node's frames
+    /// waiting for a checkpoint): one test of one flag on a held node, nothing on an attached one.
+    #[inline(always)]
+    #[cfg_attr(not(feature = "attach"), allow(irrefutable_let_patterns))]
+    fn sweep(&self) {
+        if let Source::Held(node) = self {
+            node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
+        }
+    }
+}
+
 /// The emission side of an `Items`.
-struct Emission {
+pub(crate) struct Emission {
     sink: Arc<Sink>,
-    node: Arc<NodeInner>,
+    node: Source,
     /// While held, announces of senders over the space make this device ask them.
-    _listen: Listen,
+    _listen: Option<Listen>,
+}
+
+impl Emission {
+    /// The emissions of an attached `get`: a sink in the channel-only node's set, which the local
+    /// feed of each channel the app writes delivers into, verified.
+    #[cfg(feature = "attach")]
+    pub(crate) fn attached(
+        node: &Arc<crate::attach::channel::ChanNode>,
+        space: Name,
+        what: Select,
+        opts: &GetOptions,
+    ) -> Emission {
+        let sink = Arc::new(Sink::new(
+            space,
+            what,
+            opts.modes,
+            opts.congestion,
+            opts.trust,
+        ));
+        node.add_sink(Arc::clone(&sink));
+        Emission {
+            sink,
+            node: Source::Attached(Arc::clone(node)),
+            _listen: None,
+        }
+    }
 }
 
 impl Items {
@@ -632,8 +682,7 @@ impl Items {
             }
         }
         if let Some(live) = &self.live {
-            let node = &live.node;
-            node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
+            live.node.sweep();
             let mut st = live.sink.lock();
             let was = st.fifo.bytes();
             while let Some(got) = st.take_item() {
@@ -718,11 +767,13 @@ impl Items {
         }
     }
 
-    /// The `Items` of an attached `get`: the sources it was given, no emissions (they arrive
-    /// with delegated channels), and what keeps its space's cell and its query alive.
+    /// The `Items` of an attached `get`: the sources it was given (its emissions are the app's
+    /// own, at the channel-only node's local feed), and what keeps its space's cell and its
+    /// query alive.
     #[cfg(feature = "attach")]
     pub(crate) fn attached(
         space: Name,
+        live: Option<Emission>,
         kept: Option<KeptFeed>,
         answers: Option<Arc<AnswerSink>>,
         state: Option<StateFeed>,
@@ -730,7 +781,7 @@ impl Items {
     ) -> Items {
         Items {
             space,
-            live: None,
+            live,
             kept,
             answers,
             state,
@@ -781,11 +832,11 @@ impl Items {
 
     /// The emissions side: the next item or notice, as the sink holds it.
     fn poll_live(
-        node: &NodeInner,
+        node: &Source,
         sink: &Sink,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Got, GetNotice>>> {
-        node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
+        node.sweep();
         // What is ready is taken without registering the waker: only a poll that finds nothing
         // registers it, and then looks again, so a message queued between the two is not missed.
         match Self::take_live(sink) {
@@ -818,8 +869,8 @@ impl Items {
 
     /// The next item or notice the sink holds, if it holds one now: [`Self::poll_live`]'s first
     /// take, with no waker registered. A closed sink with nothing queued is told by `poll_live`.
-    fn ready_live(node: &NodeInner, sink: &Sink) -> Option<Result<Got, GetNotice>> {
-        node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
+    fn ready_live(node: &Source, sink: &Sink) -> Option<Result<Got, GetNotice>> {
+        node.sweep();
         Self::take_live(sink).0
     }
 
@@ -1046,9 +1097,15 @@ impl Drop for Items {
         // The kept feed closes its watcher as it is dropped.
         if let Some(live) = &self.live {
             live.sink.cancel();
-            live.node.chan.rx.remove_sink(&live.sink);
-            // A session no other `Items` takes lapses, and its route is given up.
-            live.node.chan_route_release(&live.sink);
+            match &live.node {
+                Source::Held(node) => {
+                    node.chan.rx.remove_sink(&live.sink);
+                    // A session no other `Items` takes lapses, and its route is given up.
+                    node.chan_route_release(&live.sink);
+                }
+                #[cfg(feature = "attach")]
+                Source::Attached(node) => node.remove_sink(&live.sink),
+            }
         }
         // The query is cancelled: its Interests are dropped, its pending slots released, and a
         // late answer is discarded.
@@ -1174,8 +1231,8 @@ impl HeldHeap {
             self.node.chan.rx.add_sink(Arc::clone(&sink));
             Emission {
                 sink,
-                node: Arc::clone(&self.node),
-                _listen: listen,
+                node: Source::Held(Arc::clone(&self.node)),
+                _listen: Some(listen),
             }
         });
         Ok(Items {

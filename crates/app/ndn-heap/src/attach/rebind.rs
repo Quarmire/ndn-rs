@@ -231,6 +231,9 @@ impl Shared {
         // Armed again before the node is live, so a loss that follows is told after it.
         self.lost.send_replace(None);
         table.handover = false;
+        // A channel of the old holder (one it left with no `CHAN_END`) is over: the next `emit`
+        // opens a new one at this holder (SHAPES-ATTACH §6.2).
+        self.chan.end_all(super::channel::Ended::Lost);
         table.phase = Phase::Live;
         drop(table);
         // The feeds that waited for a holder poll again and find this one.

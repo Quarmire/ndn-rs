@@ -982,6 +982,14 @@ impl TxChannel {
         self.slot.set_if_empty(carrier);
     }
 
+    /// The channel is over and its ring is to close: let go of the carrier, which the slot and the
+    /// state's cache hold (a writer in flight holds its own handle until it is done).
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn release_ring(&self) {
+        self.slot.clear();
+        self.state.lock().carrier = None;
+    }
+
     /// Whether the writer gate was passed under the judges' state as it is now: the trust
     /// generation `generation` and the space's fold version, read without a lock.
     pub(crate) fn gate_valid(&self, generation: u64) -> bool {
@@ -2952,6 +2960,43 @@ impl TxChannel {
 
     // ---- a new receiver ---------------------------------------------------------------------
 
+    /// What a session says of this sender under the lock: the table's first binds (`inside`),
+    /// the window, the next sequence and the checkpoint period (0 when `stream` is false or the
+    /// channel sends none).
+    fn terms_in(&self, st: &State, inside: Vec<table::Bound>, stream: bool) -> Terms {
+        Terms {
+            table: inside
+                .into_iter()
+                .map(|b| wire::Bind {
+                    id: b.id,
+                    name: b.name,
+                })
+                .collect(),
+            window: (self.mode == ChannelMode::Window).then_some(wire::Window {
+                messages: st.window.messages as u64,
+                bytes: st.window.bytes as u64,
+                ms: st.window.age.as_millis() as u64,
+            }),
+            frame_max: FRAME_CAP as u64,
+            seq: st.next_seq,
+            ckpt_ms: match (&self.checkpointing, stream) {
+                (Some(cp), true) => cp.period.as_millis() as u64,
+                _ => 0,
+            },
+        }
+    }
+
+    /// The three inputs of a session that a delegated channel's holder fetches from the app
+    /// (`CHAN_STATE`): the next sequence, the first binds and the window, as a welcome would
+    /// say them, with nothing queued.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn session_state(&self) -> Terms {
+        let mut st = self.state.lock();
+        self.refresh_key(&mut st);
+        let (inside, _) = st.table.split_for_session();
+        self.terms_in(&st, inside, true)
+    }
+
     /// A receiver was judged in: what its session says of this sender, and, when the stream
     /// exists, the frames that follow the session on it, in this order: `HELLO` (the sequence the
     /// next message takes), the binds the session's table did not take, the standing values
@@ -2999,26 +3044,7 @@ impl TxChannel {
         let mut st = self.state.lock();
         self.refresh_key(&mut st);
         let (inside, rest) = st.table.split_for_session();
-        let terms = Terms {
-            table: inside
-                .into_iter()
-                .map(|b| wire::Bind {
-                    id: b.id,
-                    name: b.name,
-                })
-                .collect(),
-            window: (self.mode == ChannelMode::Window).then(|| wire::Window {
-                messages: st.window.messages as u64,
-                bytes: st.window.bytes as u64,
-                ms: st.window.age.as_millis() as u64,
-            }),
-            frame_max: FRAME_CAP as u64,
-            seq: st.next_seq,
-            ckpt_ms: match (&self.checkpointing, stream) {
-                (Some(cp), true) => cp.period.as_millis() as u64,
-                _ => 0,
-            },
-        };
+        let terms = self.terms_in(&st, inside, stream);
         let (hello, replay_window) = (plan.hello, plan.replay);
         if !stream || st.ended || !(hello || replay_window) {
             return Ok(terms);
@@ -3363,8 +3389,9 @@ impl TxChannel {
         self.drain_requested.store(0, Ordering::Release);
     }
 
-    /// Messages waiting in the queues (a test asks).
-    #[cfg(test)]
+    /// Messages waiting in the queues (a test asks; an attached app counts what a lost holder
+    /// takes from it).
+    #[cfg_attr(not(any(test, feature = "attach")), allow(dead_code))]
     pub(crate) fn pending(&self) -> usize {
         let st = self.state.lock();
         st.latest.len() + st.big.len() + st.fifo.len()

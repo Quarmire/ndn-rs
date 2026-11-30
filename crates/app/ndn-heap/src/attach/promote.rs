@@ -78,6 +78,9 @@ impl Shared {
             table.handover = false;
             std::mem::take(&mut table.map)
         };
+        // The channels the old holder issued end: the next `emit` is sealed by the node's own
+        // slot-0 channel (SHAPES-ATTACH §6.5).
+        self.chan.end_all(super::channel::Ended::Lost);
         // The mirrors, before the cells let them go.
         let mirrors: Vec<_> = opened
             .iter()

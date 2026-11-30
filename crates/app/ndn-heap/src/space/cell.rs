@@ -177,9 +177,9 @@ impl SpaceCell {
 ///   of its own `put`, an item its `get` gave, a head it read), at most the latest 8,192 per
 ///   space; it is `false` for an entry applied that this handle never heard of, and for one
 ///   older than the latest 8,192 it heard of.
-/// * [`Self::emit`] is refused until delegated channels exist (`SHAPES-ATTACH.md` §4.6);
-///   [`Self::get`] delivers no emissions for the same reason, and its kept part, its answers and
-///   its state notices work.
+/// * [`Self::emit`] opens a delegated channel with the holder at its first emission and seals in
+///   the app (`SHAPES-ATTACH.md` §4.6); [`Self::get`] delivers the app's own emissions, and its
+///   kept part, its answers and its state notices work.
 /// * A call that the holder does not answer in one second ends the link and answers
 ///   [`HeapError::Local`]; a call in flight when the link is lost answers
 ///   [`HeapError::NotReady`] (the write may or may not have been applied: read it with
@@ -425,8 +425,10 @@ impl Heap {
     }
 
     /// Send `bytes` to the receivers of this space's live channel of `opts.mode`, as the emission
-    /// of `path`: ephemeral, never an entry. See [`HeldHeap::emit`]. **Attached:** refused with
-    /// an [`EmitError`] until delegated channels exist.
+    /// of `path`: ephemeral, never an entry. See [`HeldHeap::emit`]. **Attached:** the emission is
+    /// sealed in the app under a key the holder issued, written to the app's own ring, and the
+    /// holder signs the checkpoints (`SHAPES-ATTACH.md` §4.6); a holder's refusal is an
+    /// [`EmitError`] and between holders the call is `NotReady`.
     pub async fn emit(
         &self,
         path: &Name,
@@ -461,9 +463,10 @@ impl Heap {
     /// [`Kind::Answered`](crate::Kind::Answered) items. [`GetOptions::state`] is told from the
     /// state the holder pushes: `Members`, `Epoch`, `Ready` and `EpochKey` at start and at each
     /// change, and **never** `Alert` (an attached heap has no alerts; the person's panel has
-    /// them). **Emissions arrive with delegated channels** (`SHAPES-ATTACH.md` §4.6): until
-    /// then `live: Live::Emitted` (the default) delivers none, and the stream is what `Live::Off`
-    /// gives. A refusal the holder makes of the stream (a grant that does not name the space)
+    /// them). **Emissions:** `live: Live::Emitted` (the default) delivers the emissions of this
+    /// app's own channels, in process and `verified` (`SHAPES-ATTACH.md` §4.6); what the holder
+    /// reads for the app from siblings and remote senders arrives with the reading half. A
+    /// refusal the holder makes of the stream (a grant that does not name the space)
     /// comes in the stream, as [`GetNotice::KeptEnded`](crate::GetNotice::KeptEnded) for the
     /// kept part and as a failed query for the answers: `get` itself is synchronous and learns
     /// nothing from the holder.

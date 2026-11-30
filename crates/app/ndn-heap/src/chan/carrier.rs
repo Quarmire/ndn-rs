@@ -180,6 +180,14 @@ impl CarrierSlot {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Forget the carrier set on this slot (the channel is over and its ring closes with the last
+    /// handle): the slot falls back on its parent, if it has one.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn clear(&self) {
+        *self.carrier.write() = None;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Set `carrier` if the slot holds none of its own; `false` if it holds one already.
     pub(crate) fn set_if_empty(&self, carrier: Arc<dyn Carrier>) -> bool {
         let mut own = self.carrier.write();

@@ -38,7 +38,7 @@ use crate::test_kit::n;
 
 /// An engine clock that a test moves: real time plus an offset.
 #[derive(Default)]
-pub(super) struct Offset(AtomicU64);
+pub(crate) struct Offset(AtomicU64);
 
 impl Spawn for Offset {
     fn spawn(&self, fut: BoxFuture) {
@@ -66,12 +66,12 @@ impl Runtime for Offset {}
 /// forwarder between that predates the header), cuts every side frame (a receiver that cannot or
 /// will not send `Keep` or `Unsub`), carries no side frames at all, or says that its own face
 /// (`no_stream_here`) or the first hop toward each receiver (`no_stream_hop`) has no stream.
-pub(super) struct Switch {
+pub(crate) struct Switch {
     inner: Arc<dyn Connection>,
     strip: AtomicBool,
     cut: AtomicBool,
     no_side: AtomicBool,
-    pub(super) no_stream_hop: AtomicBool,
+    pub(crate) no_stream_hop: AtomicBool,
     no_stream_here: AtomicBool,
 }
 
@@ -183,11 +183,11 @@ fn fast() -> Config {
     c
 }
 
-pub(super) struct Rig {
-    pub(super) engine: ForwarderEngine,
-    pub(super) offset: Arc<Offset>,
-    pub(super) nodes: Vec<Node>,
-    pub(super) links: Vec<Arc<Switch>>,
+pub(crate) struct Rig {
+    pub(crate) engine: ForwarderEngine,
+    pub(crate) offset: Arc<Offset>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) links: Vec<Arc<Switch>>,
     cancel: CancellationToken,
 }
 
@@ -198,16 +198,16 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    pub(super) fn alice(&self) -> &Node {
+    pub(crate) fn alice(&self) -> &Node {
         &self.nodes[0]
     }
-    pub(super) fn bob(&self) -> &Node {
+    pub(crate) fn bob(&self) -> &Node {
         &self.nodes[1]
     }
-    pub(super) fn carol(&self) -> &Node {
+    pub(crate) fn carol(&self) -> &Node {
         &self.nodes[2]
     }
-    pub(super) fn dave(&self) -> &Node {
+    pub(crate) fn dave(&self) -> &Node {
         &self.nodes[3]
     }
     /// Move the engine's clock on by `by`.
@@ -223,7 +223,7 @@ impl Rig {
 
 /// Alice (the owner), bob (the writer), carol and dave (readers) on one engine; every node's
 /// forwarder attached if `attach`.
-pub(super) async fn rig(attach: bool) -> Rig {
+pub(crate) async fn rig(attach: bool) -> Rig {
     let devs: Vec<Dev> = world(&[
         "/alice/laptop",
         "/bob/phone",
@@ -314,7 +314,7 @@ async fn shared(rig: &Rig) {
     .await;
 }
 
-pub(super) fn live(node: &Node) -> Items {
+pub(crate) fn live(node: &Node) -> Items {
     node.space(&space())
         .unwrap()
         .get(
@@ -327,7 +327,7 @@ pub(super) fn live(node: &Node) -> Items {
         .expect("a member")
 }
 
-pub(super) async fn next(items: &mut Items) -> Result<Got, GetNotice> {
+pub(crate) async fn next(items: &mut Items) -> Result<Got, GetNotice> {
     tokio::time::timeout(Duration::from_secs(10), items.next())
         .await
         .expect("an item within 10 s")

@@ -20,9 +20,7 @@ use super::reattach_tests::kept_only;
 use super::wire::{self, Record, Refused};
 use crate::Alert;
 use crate::chan::items::Items;
-use crate::chan::verbs::{
-    EmitError, EmitOptions, GetNotice, GetOptions, Got, Kind, Live, Select, StateNotices,
-};
+use crate::chan::verbs::{GetNotice, GetOptions, Got, Kind, Live, Select, StateNotices};
 use crate::error::{HeapError, NextStep};
 use crate::node::tests::space;
 use crate::query::{Ask, ProofError, Query, QueryPath, Reply, ServeError};
@@ -482,26 +480,6 @@ async fn an_error_of_every_variant_reaches_the_attached_caller_as_the_same_varia
         kinds.insert(proof_kind(&got));
     }
     assert_eq!(kinds.len(), 9, "every variant of ProofError was seen");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn emit_over_an_attached_heap_says_why_not_and_what_to_do() {
-    let (node, holder) = fake_holder("app");
-    let heap = open_by_hand(&node, &holder, &space(), state_body(Right::Write)).await;
-    let err = heap
-        .emit(&n("/a"), Bytes::from_static(b"x"), EmitOptions::default())
-        .await
-        .unwrap_err();
-    let EmitError::FixRequest { why } = &err else {
-        panic!("not FixRequest: {err:?}");
-    };
-    assert!(why.contains("delegated channels"), "{why}");
-    assert!(why.contains("put the value"), "{why}");
-    assert_eq!(err.next(), NextStep::FixRequest);
-    assert!(
-        holder.pending().await.is_empty(),
-        "nothing crossed the link for it"
-    );
 }
 
 // -- Blobs, bounds and unknown records ---------------------------------------------------------

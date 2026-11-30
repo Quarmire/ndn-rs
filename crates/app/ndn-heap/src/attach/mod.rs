@@ -40,6 +40,8 @@ pub mod link;
 pub mod wire;
 
 #[cfg(feature = "attach")]
+pub(crate) mod channel;
+#[cfg(feature = "attach")]
 pub(crate) mod demote;
 #[cfg(feature = "attach")]
 pub(crate) mod feed;
@@ -70,6 +72,8 @@ pub mod test_kit;
 
 #[cfg(all(test, feature = "attach"))]
 mod demote_tests;
+#[cfg(all(test, feature = "attach"))]
+mod emit_tests;
 #[cfg(all(test, feature = "attach"))]
 mod equivalence_tests;
 #[cfg(test)]

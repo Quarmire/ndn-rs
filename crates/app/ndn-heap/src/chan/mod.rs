@@ -77,7 +77,7 @@ pub(crate) mod carrier_kit;
 mod stage3_tests;
 
 #[cfg(test)]
-mod route_tests;
+pub(crate) mod route_tests;
 
 #[cfg(test)]
 mod checkpoint_flow_tests;

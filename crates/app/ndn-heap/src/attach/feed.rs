@@ -997,6 +997,7 @@ pub(crate) fn get(
 ) -> Result<Items, HeapError> {
     let node = space.node();
     let name = space.name();
+    let select = what.clone();
     let (path, below) = match what {
         Select::Path(path) => (path, false),
         Select::Prefix(path) => (path, true),
@@ -1069,8 +1070,13 @@ pub(crate) fn get(
         }
         None => (None, None),
     };
+    // The app's own emissions reach this `get` in process, before they are sealed, at the
+    // channel-only node's local feed (what the holder reads for it joins them with `READ_OPEN`).
+    let live = (opts.live == crate::chan::verbs::Live::Emitted)
+        .then(|| crate::chan::items::Emission::attached(&node.chan, name.clone(), select, &opts));
     Ok(Items::attached(
         name.clone(),
+        live,
         kept,
         answers,
         state_feed,
