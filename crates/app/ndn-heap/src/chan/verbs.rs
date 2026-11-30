@@ -634,9 +634,11 @@ pub enum GetNotice {
     /// stands is the one that follows, or none (a removal item) when the path has no head left
     /// (with [`Heads::All`]: a head this stream had told and still holds; what its withdrawal
     /// gives back, or [`GetNotice::HeadsEnded`] when it gives nothing back, follows). A kept
-    /// feed that ends because its reader was removed tells first the withdrawals of what it had
-    /// told that the removing record caused, then [`GetNotice::KeptEnded`]; a queue that
-    /// overflowed does not tell the withdrawals it dropped.
+    /// feed that ends because its reader was removed tells first the withdrawals still queued of
+    /// the entries it had told **and still holds as told** (the value it has at a path, or a
+    /// head it has; an entry a later value of the path superseded is no longer held, and its
+    /// withdrawal is not told then), then [`GetNotice::KeptEnded`]; a queue that overflowed does
+    /// not tell the withdrawals it dropped.
     Withdrawn {
         /// The entry.
         id: EntryId,

@@ -670,12 +670,14 @@ impl RegisterFeed {
         }
     }
 
-    /// The kept part is over: nothing more is told, and what was read ahead is forgotten. What
-    /// the record that ended it withdrew of what the feed told is the last thing told (its
-    /// effects are queued under the lock that moved the fold, so they are all here when the end
-    /// is found): the reader holds those entries, and a withdrawal names no more than the entry
-    /// and why. What was queued besides is not told, and no other entry's withdrawal either.
-    /// All of it is held for [`Self::step`], in order, ending with the notice of the end.
+    /// The kept part is over: nothing more is told, and what was read ahead is forgotten. The
+    /// withdrawals still queued of the entries the feed told **and still holds as told** are the
+    /// last thing told (the record that ended it queued its effects under the lock that moved
+    /// the fold, so they are all here when the end is found): the reader holds those entries,
+    /// and a withdrawal names no more than the entry and why. An entry the feed told and a later
+    /// value superseded ([`Told`] forgets it) is not held as told, so its withdrawal is not
+    /// told, nor is any other entry's, nor anything else that was queued. All of it is held for
+    /// [`Self::step`], in order, ending with the notice of the end.
     fn end(&mut self, why: String) {
         self.ended = true;
         self.listed.clear();

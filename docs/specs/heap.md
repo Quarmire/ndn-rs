@@ -3008,8 +3008,8 @@ never the current value of a path.
    that drops what it derived from each) is told each. The entry the refused one superseded
    returns as the next `Kept` when it was this stream's value. It is told best effort in
    one case: a queue that overflowed drops it (§10.4, a slow reader). A feed that ends
-   because its reader was removed tells, first, those it had told that the removing record
-   withdrew (§10.4). The members and the alerts are not data and
+   because its reader was removed tells, first, the withdrawals still queued of the entries it
+   had told and still holds as told (§10.4). The members and the alerts are not data and
    are not given by a kept `get`: `StateNotices` asks for them (item 11, §10.4).
 6. *`heads: Heads::All`* tells every head of a path, not the winner only: the first
    listing is, per path in path order, **every head in rank order** (§10.1: the winner
@@ -3234,10 +3234,14 @@ its selector: it is not a second source of truth for kept data. It refuses the l
 (`NotReady`, as `kept` does) while an entry of a sealed space is held closed, and an open kept
 feed ends with `GetNotice::KeptEnded { why }` when its reader is removed or when it must read
 the heads again while an entry is held closed (channel.md §17.5, §17.7). A feed that ends
-because its reader was removed first tells the `Withdrawn` of the entries it had told that the
-same record withdrew (a removed writer's offline entry, refused by her removal: her device holds it and is told
-it did not stand; the notice names the entry and why, nothing of the space), then `KeptEnded`;
-it tells no other entry's withdrawal and nothing after.
+because its reader was removed first tells the `Withdrawn` still queued of the entries it had
+told **and still holds as told** (a removed writer's offline entry, refused by her removal: her
+device holds it and is told it did not stand; the notice names the entry and why, nothing of
+the space), then `KeptEnded`; it tells no other entry's withdrawal and nothing after. An entry
+it told and a later value of the path superseded is not held as told (the feed forgets it), so
+its withdrawal is not told at the end: a removed writer's two offline notes at one path, the
+second written over the first and both refused by her removal, are told as the second's
+withdrawal only, and `KeptEnded` follows.
 
 **`get` with every head** is the same queue and the same order with one more kind of
 entry in it: for a stream that asked for `Heads::All` the register's changes are the
