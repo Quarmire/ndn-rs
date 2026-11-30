@@ -3119,6 +3119,45 @@ suite's "device D holds entry E") sees the entries below them. It reads the
 space's records under the space's lock, never waits for the network or the
 disk's flush, and is not a durability statement (§4.9).
 
+**An attached `Heap`** (feature `attach`: the process does not hold the node and its calls cross a
+link to the one that does) is the same type with the same methods; the differences are these.
+`members`, `members_known`, `ready`, `epoch`, `holds_epoch_key`, `owner_device`,
+`started_unclean`, `rolled_back` and `rollbacks` answer from a **state mirror** (the last
+`SPACE_STATE` the holder pushed, which it sends before the answer to a call that changed it, so
+`change(..).await` then `members()` shows the change). **`applied(id)`** answers for the entries
+the holder *told this handle were applied* (the answer of its own `put` or `change`, an item its
+`get` gave, a head `kept` or `kept_all` read), at most the latest 8,192 per space: it is `false`
+for an entry that is applied and that this handle never heard of, and for one older than the
+latest 8,192 it heard of. `kept` and `kept_all` are a round trip to the holder, not a local
+read. A write the grant forbids (a read-only grant) is refused in the app with the holder's own
+words and sends nothing; a value over 64 MiB is `TooLarge` before any octet is copied. A call
+the holder does not answer in one second closes the link and answers `Local`; a call in flight
+when the link is lost answers `Local` (the write may or may not have been applied: read it with
+`kept` before writing again), and later calls answer `NotReady` until the holder is reached
+again. **`get`** returns the same `Items`: the kept listing, the changes and their notices are
+the holder's held `get` streamed (§10.3 items 1 to 8 are the holder's own), a slow reader is
+never told it lagged (the app-side queue, bounded by `Config::watch_queue` changes and by
+octets, drops what it cannot hold and reads the kept values again from the holder, giving what
+it did not give and a removal for a path it gave that has no value now), an `ask` runs at the
+holder and its answers arrive as `Kind::Answered` items, and `GetOptions::state` is told from
+the mirror (`Members`, `Epoch`, `Ready`, `EpochKey` at start and at each change, **never**
+`Alert`: an attached heap has no alerts). **`GetNotice::HolderChanged`** is told, before the
+first reopened item, when the kept feed is reopened on a new holder. **Emissions on an attached
+heap arrive with delegated channels (R9):** until then `live: Live::Emitted` delivers none, a
+`get` that asks for emissions only is `BadRequest`, and `emit` answers `EmitError::FixRequest`
+saying so. A refusal the holder makes of the stream (a grant that does not name the space)
+comes in the stream, as `KeptEnded` for the kept part and as a failed query for the answers.
+**`serve`** waits for the holder's first answer and returns its refusal (`Overlap` with another
+app's prefix, `TooMany`, `NotWriter`); the handler runs, over the link, for each question the
+holder forwards (a query of at most 2,048 octets, an answer of at most 65,536: a longer one is
+not sent, and the asker counts the server silent).
+Measured over the in-memory loopback (release, median of 5 rounds; no socket, ring or memfd, so
+this is the codec, two tasks and two queues and not a real link's cost), held against attached:
+`put` of 16 octets 63 µs against 118 µs, `kept` 4 µs against 26 µs, a 64 KiB `put` 258 µs
+against 331 µs, a 64 KiB `kept` 94 µs against 129 µs, and a listing of 10,000 paths through
+`get` 59 ms against 108 ms (1.8 times: under the factor of three at which a batched `ITEMS`
+record would be considered, so none is defined).
+
 **`change(c)`** edits who the space lists and only an owner device signs it:
 `NotOwner` (`UseOwnerDevice`) from any other, including a device under the
 owner's name that is of another person (§9.9). The operations are the

@@ -177,19 +177,22 @@ impl RemoteQueue {
             if st.generation != generation || st.done {
                 return;
             }
-            if matches!(entry, Entry::CaughtUp) {
-                st.caught_up = true;
-            }
+            // `NOTICE 1` is never dropped for the count: a reopened listing is bounded by octets
+            // only, and ending it is what lets the feed settle what it owes.
+            let caught_up = matches!(entry, Entry::CaughtUp);
             if st.behind {
+                st.caught_up |= caught_up;
                 return;
             }
-            let over_count = st.caught_up && st.entries.len() >= self.cap_items;
-            let over_bytes = !st.entries.is_empty() && st.bytes + weight > self.cap_bytes;
+            let over_count = !caught_up && st.caught_up && st.entries.len() >= self.cap_items;
+            let over_bytes =
+                !caught_up && !st.entries.is_empty() && st.bytes + weight > self.cap_bytes;
             if over_count || over_bytes {
                 st.behind = true;
             } else {
                 st.bytes += weight;
                 st.entries.push_back((entry, weight));
+                st.caught_up |= caught_up;
             }
         }
         self.waker.wake();

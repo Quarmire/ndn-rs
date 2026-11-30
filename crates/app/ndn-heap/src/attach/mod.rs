@@ -17,6 +17,21 @@
 //! * `holder`: the holder's dispatcher, `Dispatcher`, which serves each attached app's link: the
 //!   kept and space verbs, a held `get` streamed as `WATCH`, the `SERVE` proxy.
 //! * `limits`: what one app may cost the holder, `DispatcherLimits`.
+//! * `state_hub`: the holder's one state `get` per open space, from which `SPACE_STATE` is pushed.
+//!
+//! The attached side, the same feature:
+//!
+//! * `node`: `AttachedNode`, what an app that does not hold the node uses
+//!   where a holder uses a `Node`: the reader and writer tasks, the request table, the one-second
+//!   rule, the registry of the live space cells.
+//! * `space`: `AttachedSpace`, the backend of an attached [`Heap`](crate::Heap): the calls that
+//!   cross, the local refusals, `RELEASE` when the last handle is dropped.
+//! * `mirror`: the state mirror that answers `members()` and the other synchronous reads, and
+//!   the set of entries a handle was told are applied.
+//! * `feed`: the remote kept feed (the `Remote` source of `Items`' kept part) and the answers of
+//!   an attached `get`.
+//! * `serve`: the attached `serve`: `SERVE`, `QUESTION`, `REPLY`, `UNSERVE`.
+//! * `outbox`: the app's two output queues and the writer's order.
 //! * `test_kit`: the in-memory loopback link, also compiled for tests, with fault injection.
 
 pub mod auth;
@@ -46,6 +61,8 @@ mod state_hub;
 #[cfg(any(test, feature = "attach"))]
 pub mod test_kit;
 
+#[cfg(all(test, feature = "attach"))]
+mod equivalence_tests;
 #[cfg(test)]
 mod error_map_tests;
 #[cfg(all(test, feature = "attach"))]
@@ -60,6 +77,8 @@ mod holder_teardown_tests;
 mod holder_tests;
 #[cfg(test)]
 mod link_tests;
+#[cfg(all(test, feature = "attach"))]
+mod measure_tests;
 #[cfg(all(test, feature = "attach"))]
 mod node_kit;
 #[cfg(all(test, feature = "attach"))]

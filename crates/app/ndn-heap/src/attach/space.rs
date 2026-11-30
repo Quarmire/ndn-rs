@@ -298,10 +298,10 @@ impl AttachedSpace {
     }
 
     async fn read(&self, path: &Name, all: bool) -> Result<Vec<Item>, HeapError> {
-        check_path(path).map_err(|e| HeapError::BadName {
-            name: path.clone(),
-            why: e.to_string(),
-        })?;
+        // A path the codec refuses holds no value: a held `kept` answers none for it too.
+        if check_path(path).is_err() {
+            return Ok(Vec::new());
+        }
         let space = self.shared.name.clone();
         let answer = self
             .shared
