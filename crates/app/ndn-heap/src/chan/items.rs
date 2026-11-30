@@ -872,6 +872,18 @@ impl std::fmt::Debug for Items {
     }
 }
 
+/// The refusal of live data (emissions, channels) of a space this device only follows: a
+/// follower takes no part in channels. `get` and the attached `READ_OPEN` refuse it in these
+/// words.
+pub(crate) fn follower_refusal(space: &Name) -> HeapError {
+    HeapError::NotAllowed {
+        space: space.clone(),
+        why: "this device only follows the space and takes no part in its channels: open it as a \
+              member, or read the kept values with `Live::Off`"
+            .into(),
+    }
+}
+
 impl HeldHeap {
     /// What this space holds and what its channels deliver, as one stream: the kept values of
     /// the paths under `what` (a path, or everything under a prefix) in path order, then the
@@ -939,12 +951,7 @@ impl HeldHeap {
             });
         }
         if live && self.inner.follower {
-            return Err(HeapError::NotAllowed {
-                space: self.inner.name.clone(),
-                why: "this device only follows the space and takes no part in its channels: \
-                      open it as a member, or read the kept values with `Live::Off`"
-                    .into(),
-            });
+            return Err(follower_refusal(&self.inner.name));
         }
         let kept = if opts.kept {
             Some(KeptFeed::Register(self.inner.kept_feed(

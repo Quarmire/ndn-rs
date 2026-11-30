@@ -262,17 +262,10 @@ pub(crate) fn misdirected(record: &Record, req: u64) -> Refused {
     )
 }
 
-/// The refusal of an R9 record the dispatcher does not serve: with `channels` the holder serves
-/// delegated channels (the app's writing: `CHAN_OPEN`, `CKPT_SIGN`, `CHAN_STATE`, `CHAN_CLOSE`) and
-/// the record is one of reading (`READ_OPEN`, `READ_CLOSE`, `EVIDENCE`), which it does not yet;
-/// without it, no R9 record is served. `needs` is the right a record judged by the channel's
-/// issue would need.
-pub(crate) fn r9_not_enabled(
-    record: &Record,
-    req: u64,
-    needs: Option<Right>,
-    channels: bool,
-) -> Refused {
+/// The refusal of an R9 record the dispatcher does not serve because R9 is not enabled on it
+/// (`DispatcherLimits::delegate` is `None`). `needs` is the right a record judged by the
+/// channel's issue would need.
+pub(crate) fn r9_not_enabled(record: &Record, req: u64, needs: Option<Right>) -> Refused {
     let judged = match needs {
         Some(right) => format!(
             "; once enabled it is judged against the {right:?} right on the space the channel \
@@ -280,24 +273,14 @@ pub(crate) fn r9_not_enabled(
         ),
         None => String::new(),
     };
-    let (what, instead) = if channels {
-        (
-            "R9's reading half (attached reads of a channel's frames)",
-            "read values with get until the holder enables attached reads; the app's own channels \
-             are served",
-        )
-    } else {
-        (
-            "R9 (delegated channels)",
-            "write values with put and read them with get until the holder enables channels",
-        )
-    };
     Refused::attach(
         req,
         AttachReason::NotAttached,
         NextStep::FixRequest,
         format!(
-            "{what} is not enabled on this dispatcher ({} {:#06x}{judged}): {instead}",
+            "R9 (delegated channels and their reads) is not enabled on this dispatcher ({} \
+             {:#06x}{judged}): write values with put and read them with get until the holder \
+             enables channels",
             record.name(),
             record.record_type()
         ),

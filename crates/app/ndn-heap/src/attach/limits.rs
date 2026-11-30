@@ -156,6 +156,13 @@ pub struct DelegateLimits {
     pub witness_frames: usize,
     /// How long the ring host may take to bind or attach a ring (its own bound is 1 s).
     pub ring_wait: Duration,
+    /// `READ_OPEN`s one connection holds live, listeners and named reads together (SHAPES-RING §9):
+    /// over it `TooMany`.
+    pub reads_per_connection: usize,
+    /// `EVIDENCE` records one connection may have raise an alert: a token bucket (a hostile app
+    /// cannot make the holder alert and bar without bound). What passes the bucket and does not
+    /// agree with the session the connection reads is dropped and counted as ignored.
+    pub evidence: Rate,
 }
 
 impl Default for DelegateLimits {
@@ -176,6 +183,11 @@ impl Default for DelegateLimits {
             witness_wait: Duration::from_millis(100),
             witness_frames: 16_384,
             ring_wait: Duration::from_secs(2),
+            reads_per_connection: 64,
+            evidence: Rate {
+                per_second: 1,
+                burst: 8,
+            },
         }
     }
 }

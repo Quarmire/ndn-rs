@@ -48,7 +48,7 @@ counters! {
     /// Requests refused `TooMany` (a count limit).
     refused_too_many,
     /// R9 records refused: the record is one this dispatcher does not serve (delegated channels
-    /// are not enabled, or it is an attached read, which is not yet).
+    /// are not enabled).
     delegated_refused,
     /// `attach_question_dropped`: queries the proxy passed because a question limit was reached.
     question_dropped,
@@ -107,6 +107,27 @@ counters! {
     ckpt_signed,
     /// Checkpoints refused (`CKPT_REFUSED`).
     ckpt_refused,
+    /// Gauge: `READ_OPEN`s live now (listeners and named reads), all connections.
+    reads,
+    /// `READ_OPEN`s accepted since the dispatcher was made.
+    reads_opened,
+    /// `READ_OPENED` records sent (answers and pushes).
+    read_opened_sent,
+    /// `READ_END` records sent.
+    read_end_sent,
+    /// `READ_REKEY` records sent.
+    read_rekeys_sent,
+    /// Sessions or slots a read could not be given (the author did not answer its state in time,
+    /// the host made no relay ring, no certificate gives the sender's key): each is told or
+    /// logged with its cause.
+    reads_unserved,
+    /// Gauge: relay rings the holder holds for its readers (one for each channel).
+    relay_rings,
+    /// `EVIDENCE` records that raised an alert.
+    evidence_raised,
+    /// `EVIDENCE` records for a channel this connection does not read, or that disagree with the
+    /// session it reads: counted and dropped.
+    evidence_ignored,
 }
 
 impl Counters {

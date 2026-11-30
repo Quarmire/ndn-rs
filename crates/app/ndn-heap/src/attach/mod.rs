@@ -79,6 +79,8 @@ mod holder_kit;
 #[cfg(all(test, feature = "attach"))]
 mod holder_limits_tests;
 #[cfg(all(test, feature = "attach"))]
+mod holder_read_tests;
+#[cfg(all(test, feature = "attach"))]
 mod holder_security_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_serve_tests;

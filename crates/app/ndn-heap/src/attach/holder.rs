@@ -19,17 +19,20 @@
 //! * **Never blocked by an app** (`queues`): one writer task per connection, two bounded
 //!   queues; no request task awaits `send`; a stream pulls only while the bulk queue has room;
 //!   an app that makes no progress for [`DispatcherLimits::app_stall`] is closed.
-//! * **R9** (delegated channels, `0x0701-0x0777`) is served when [`DispatcherLimits::delegate`]
-//!   enables it (`delegate`): `CHAN_OPEN`, `CKPT_SIGN`, `CHAN_STATE`, `CHAN_CLOSE`, and the
-//!   holder's `CHAN_OPENED`, `CHAN_STATE_ASK`, `CKPT_SIGNED`, `CKPT_REFUSED`, `RECEIVER_ADDED`,
-//!   `REKEY` and `CHAN_END`. The attached reads (`READ_OPEN`, `READ_CLOSE`, `EVIDENCE`) and every
-//!   R9 record while it is not enabled are refused with the words that say so, and counted.
+//! * **R9** (delegated channels and the reads of them, `0x0701-0x0777`) is served when
+//!   [`DispatcherLimits::delegate`] enables it: the app's writing (`delegate`: `CHAN_OPEN`,
+//!   `CKPT_SIGN`, `CHAN_STATE`, `CHAN_CLOSE`, and the holder's `CHAN_OPENED`, `CHAN_STATE_ASK`,
+//!   `CKPT_SIGNED`, `CKPT_REFUSED`, `RECEIVER_ADDED`, `REKEY` and `CHAN_END`) and its reading
+//!   (`read`: `READ_OPEN`, `READ_CLOSE`, `EVIDENCE`, and the holder's `READ_OPENED`, `READ_REKEY`
+//!   and `READ_END`). Every R9 record while it is not enabled is refused with the words that say
+//!   so, and counted.
 
 mod conn;
 mod delegate;
 mod gate;
 pub(crate) mod judge;
 mod queues;
+mod read;
 #[cfg(test)]
 mod reply_tests;
 mod serve;
@@ -77,6 +80,8 @@ pub(crate) struct Shared {
     pub(crate) delegate: Option<delegate::Delegate>,
     /// The serial the next connection takes: a delegated channel is issued to one connection.
     pub(crate) next_serial: AtomicU64,
+    /// R9's reading half: present with `delegate`.
+    pub(crate) reading: Option<Arc<read::Reading>>,
 }
 
 /// The dispatcher of a holder: it serves the connections of attached apps.
@@ -93,25 +98,29 @@ impl Dispatcher {
         limits: DispatcherLimits,
     ) -> Dispatcher {
         let counters = Arc::new(Counters::default());
-        Dispatcher {
-            shared: Arc::new(Shared {
-                delegate: limits.delegate.clone().map(delegate::Delegate::new),
-                next_serial: AtomicU64::new(1),
-                spaces,
-                auth,
-                hub: StateHub::new(Arc::clone(&counters)),
-                put_bucket: Mutex::new(Bucket::new(limits.put_rate_holder, Instant::now())),
-                put_bytes_bucket: Mutex::new(Bucket::octets(
-                    limits.put_bytes_holder,
-                    Instant::now(),
-                )),
-                create_bucket: Mutex::new(Bucket::new(limits.create_rate_holder, Instant::now())),
-                budget_freed: Notify::new(),
-                pull: gate::PullGate::new(limits.pull_permits_per_holder),
-                counters,
-                limits,
-            }),
+        let shared = Arc::new_cyclic(|me| Shared {
+            delegate: limits.delegate.clone().map(delegate::Delegate::new),
+            reading: limits
+                .delegate
+                .is_some()
+                .then(|| read::Reading::new(me.clone())),
+            next_serial: AtomicU64::new(1),
+            spaces,
+            auth,
+            hub: StateHub::new(Arc::clone(&counters)),
+            put_bucket: Mutex::new(Bucket::new(limits.put_rate_holder, Instant::now())),
+            put_bytes_bucket: Mutex::new(Bucket::octets(limits.put_bytes_holder, Instant::now())),
+            create_bucket: Mutex::new(Bucket::new(limits.create_rate_holder, Instant::now())),
+            budget_freed: Notify::new(),
+            pull: gate::PullGate::new(limits.pull_permits_per_holder),
+            counters,
+            limits,
+        });
+        // The reading half hears of every app's slot that opens and ends.
+        if let (Some(delegate), Some(reading)) = (&shared.delegate, &shared.reading) {
+            delegate.watch(Arc::clone(reading) as Arc<dyn delegate::ChannelEvents>);
         }
+        Dispatcher { shared }
     }
 
     /// Serve one connection, from the first record after `WELCOME` until the link is lost.

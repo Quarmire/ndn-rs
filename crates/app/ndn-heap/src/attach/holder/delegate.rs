@@ -141,6 +141,22 @@ pub(crate) struct ChannelFacts {
     pub(crate) ring: Name,
 }
 
+/// What the holder gives a local reader of an app's slot out of its own table (no Interest, no
+/// signature): the slot's identity and the origin ring's address. The ring secret is the one
+/// `CHAN_OPEN` named; it zeroes with this value.
+pub(super) struct Local {
+    pub(super) id: u64,
+    pub(super) slot: u16,
+    pub(super) space: Name,
+    pub(super) mode: ChannelMode,
+    /// The connection the channel was issued to: its own reads are never told it.
+    pub(super) serial: u64,
+    pub(super) ring: Name,
+    pub(super) ring_secret: Zeroizing<[u8; 32]>,
+    pub(super) frame_max: u64,
+    pub(super) ckpt_ms: u64,
+}
+
 /// How a delegated channel ended, as a watcher is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChannelEnd {
@@ -164,13 +180,30 @@ pub(crate) trait ChannelEvents: Send + Sync {
     fn ended(&self, channel: &ChannelFacts, how: ChannelEnd);
 }
 
+/// The watchers of a dispatcher, told one after the other.
+struct Events(Vec<Arc<dyn ChannelEvents>>);
+
+impl Events {
+    fn opened(&self, channel: &ChannelFacts) {
+        for watcher in &self.0 {
+            watcher.opened(channel);
+        }
+    }
+
+    fn ended(&self, channel: &ChannelFacts, how: ChannelEnd) {
+        for watcher in &self.0 {
+            watcher.ended(channel, how);
+        }
+    }
+}
+
 /// Everything the dispatcher keeps for R9, shared by its connections.
 pub(crate) struct Delegate {
     pub(super) limits: DelegateLimits,
     issuance: Mutex<VecDeque<(Instant, Issuance)>>,
     apps: Mutex<HashMap<AppKey, Arc<AppState>>>,
     live: Mutex<HashMap<u64, Arc<Issued>>>,
-    events: Mutex<Option<Arc<dyn ChannelEvents>>>,
+    events: Mutex<Vec<Arc<dyn ChannelEvents>>>,
 }
 
 impl Delegate {
@@ -180,18 +213,19 @@ impl Delegate {
             issuance: Mutex::new(VecDeque::new()),
             apps: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
-            events: Mutex::new(None),
+            events: Mutex::new(Vec::new()),
         }
     }
 
-    /// Be told when channels open and end (a second call replaces the first).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Be told when channels open and end. Every watcher is told, in the order they were added:
+    /// the dispatcher's reading half is the first, then whatever a host adds.
     pub(crate) fn watch(&self, events: Arc<dyn ChannelEvents>) {
-        *self.events.lock() = Some(events);
+        self.events.lock().push(events);
     }
 
-    fn events(&self) -> Option<Arc<dyn ChannelEvents>> {
-        self.events.lock().clone()
+    fn events(&self) -> Option<Events> {
+        let watchers = self.events.lock().clone();
+        (!watchers.is_empty()).then_some(Events(watchers))
     }
 
     fn app(&self, key: &AppKey) -> Arc<AppState> {
@@ -267,7 +301,7 @@ impl Delegate {
     }
 
     /// Every live channel, whichever connection holds it.
-    fn all(&self) -> Vec<Arc<Issued>> {
+    pub(super) fn all(&self) -> Vec<Arc<Issued>> {
         self.live.lock().values().cloned().collect()
     }
 }
@@ -288,6 +322,9 @@ pub(crate) struct Issued {
     author: [u8; 16],
     frame_max: u64,
     ckpt_ms: u64,
+    /// `K` and its key epoch as the node made them: what a local reader of the slot is given
+    /// (`READ_OPENED`), moved at every re-key and dropped when the channel retires.
+    key: Mutex<Option<(Zeroizing<[u8; 32]>, u32)>>,
     /// The ring bound at the host's forwarder: dropped, it is unbound.
     relay: Mutex<Option<RelayBound>>,
     /// The holder's reader of the ring, for a witnessed channel.
@@ -334,12 +371,37 @@ impl Issued {
         self.retired.load(Ordering::Acquire)
     }
 
-    /// The channel is over: the relay is unbound, the witness reader leaves the ring, and what
-    /// still asks it gets `Gone`. Idempotent.
+    /// The channel is over: the relay is unbound, the witness reader leaves the ring, `K` is
+    /// forgotten, and what still asks it gets `Gone`. Idempotent.
     fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         drop(self.relay.lock().take());
         drop(self.witness.lock().take());
+        drop(self.key.lock().take());
+    }
+
+    /// What a local reader of this slot is told, from the holder's own table: `None` for a
+    /// channel that is over.
+    pub(super) fn local(&self) -> Option<Local> {
+        if self.is_retired() {
+            return None;
+        }
+        Some(Local {
+            id: self.id,
+            slot: self.slot(),
+            space: self.space.clone(),
+            mode: self.mode,
+            serial: self.serial,
+            ring: self.ring.clone(),
+            ring_secret: Zeroizing::new(*self.ring_secret),
+            frame_max: self.frame_max,
+            ckpt_ms: self.ckpt_ms,
+        })
+    }
+
+    /// `K` and the key epoch in force now.
+    pub(super) fn key_now(&self) -> Option<(Zeroizing<[u8; 32]>, u32)> {
+        self.key.lock().clone()
     }
 
     fn reader(&self) -> Option<Arc<Reader>> {
@@ -390,6 +452,11 @@ impl Remote for Issued {
     }
 
     fn rekeyed(&self, key: &ChannelKey, key_epoch: u32) {
+        // The cache first: a reader opened from now on is given this key; one opened before is
+        // told below (the table calls this under its lock, so the two never interleave).
+        if !self.is_retired() {
+            *self.key.lock() = Some((Zeroizing::new(*key.expose()), key_epoch));
+        }
         let Some(conn) = self.conn.upgrade() else {
             return;
         };
@@ -398,6 +465,9 @@ impl Remote for Issued {
             key: Secret(*key.expose()),
             key_epoch,
         }));
+        if let Some(reading) = &conn.shared.reading {
+            reading.local_rekeyed(self.id, key, key_epoch);
+        }
     }
 
     fn ended(&self, why: EndWhy) {
@@ -589,8 +659,13 @@ impl Conn {
             let _flight = flight;
             let req = r.req;
             match self.open_delegated(r, &pass).await {
-                Ok(opened) => {
+                Ok((opened, facts)) => {
                     self.reply(Record::ChanOpened(opened));
+                    // The watchers hear of the channel after its app does: a sibling's first
+                    // question to the author (its state) must find a channel the author knows.
+                    if let Some(events) = self.delegate().events() {
+                        events.opened(&facts);
+                    }
                 }
                 Err(refused) => {
                     tracing::debug!(req, "a CHAN_OPEN refused: {:?}", refused.text);
@@ -605,7 +680,7 @@ impl Conn {
         self: &Arc<Conn>,
         r: ChanOpen,
         pass: &Pass,
-    ) -> Result<ChanOpened, Refused> {
+    ) -> Result<(ChanOpened, ChannelFacts), Refused> {
         let delegate = self.delegate();
         let limits = &delegate.limits;
         let req = r.req;
@@ -716,6 +791,7 @@ impl Conn {
             author: author_of(id, &key),
             frame_max,
             ckpt_ms,
+            key: Mutex::new(None),
             relay: Mutex::new(Some(relay)),
             witness: Mutex::new(witness),
             retired: AtomicBool::new(false),
@@ -764,6 +840,7 @@ impl Conn {
                 ),
             })?;
         issued.slot.store(opened.slot, Ordering::Release);
+        *issued.key.lock() = Some((Zeroizing::new(*opened.key.expose()), opened.key_epoch));
         // The connection may have ended while the ring was bound: then the channel goes with it.
         {
             let mut st = self.st.lock();
@@ -798,27 +875,27 @@ impl Conn {
         let c = self.counters();
         c.add(&c.channels);
         c.add(&c.channels_opened);
-        if let Some(events) = delegate.events() {
-            events.opened(&issued.facts());
-        }
-        Ok(ChanOpened {
-            req,
-            id,
-            slot: opened.slot,
-            key: Secret(*opened.key.expose()),
-            key_epoch: opened.key_epoch,
-            aead: Aead::preferred(),
-            ckpt_ms,
-            limits: ChanLimits {
-                frame_max: frame_max as u32,
-                outstanding: limits.sign_outstanding as u32,
-                sign_ms: ms32(limits.sign_deadline),
-                list_max: limits.list_max,
-                span_max: limits.span_max,
-                silent_ms: ms32(limits.silent),
+        Ok((
+            ChanOpened {
+                req,
+                id,
+                slot: opened.slot,
+                key: Secret(*opened.key.expose()),
+                key_epoch: opened.key_epoch,
+                aead: Aead::preferred(),
+                ckpt_ms,
+                limits: ChanLimits {
+                    frame_max: frame_max as u32,
+                    outstanding: limits.sign_outstanding as u32,
+                    sign_ms: ms32(limits.sign_deadline),
+                    list_max: limits.list_max,
+                    span_max: limits.span_max,
+                    silent_ms: ms32(limits.silent),
+                },
+                witness: grant.witness,
             },
-            witness: grant.witness,
-        })
+            issued.facts(),
+        ))
     }
 
     /// `CHAN_CLOSE`: the app closed its channel (after the `END` and the checkpoint that lists it,
@@ -1216,7 +1293,8 @@ async fn bounded<T>(
 impl super::Dispatcher {
     /// The holder says it is leaving (the program sends `HOLDER_LEAVING` on each link, SHAPES-
     /// ATTACH §6): every delegated channel ends with `CHAN_END { Closing }`, so that an app
-    /// opens it again at the holder that takes over. Returns how many ended.
+    /// opens it again at the holder that takes over, and every read ends with `READ_END
+    /// { Closing }`. Returns how many channels ended.
     pub fn holder_leaving(&self) -> usize {
         let Some(delegate) = self.shared.delegate.as_ref() else {
             return 0;
@@ -1234,6 +1312,9 @@ impl super::Dispatcher {
                     .into(),
             );
             ended += 1;
+        }
+        if let Some(reading) = self.shared.reading.as_ref() {
+            reading.leaving();
         }
         ended
     }

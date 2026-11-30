@@ -25,6 +25,7 @@ use super::Shared;
 use super::delegate::StateAsk;
 use super::judge::{self, Denial, Judgement, Pass};
 use super::queues::{Out, Outbox, Puts, StreamCtl, Tasks};
+use super::read::Read;
 use super::serve::{ServeEntry, Ticket};
 use super::stats::Counters;
 use super::watch::Stream;
@@ -67,6 +68,10 @@ pub(super) struct State {
     pub(super) channels: HashSet<u64>,
     /// The `CHAN_STATE_ASK`s the holder made and awaits the answer of, by the request id it drew.
     pub(super) state_asks: HashMap<u64, StateAsk>,
+    /// The `READ_OPEN`s of this connection that are live, by request id (R9, `read`).
+    pub(super) reads: HashMap<u64, Arc<Read>>,
+    /// What the connection may still have raise an alert with its `EVIDENCE`.
+    pub(super) evidence: Bucket,
 }
 
 /// The `SPACE_STATE` pushes that are due: coalesced to one per window per space.
@@ -211,8 +216,8 @@ impl Conn {
         let counters = Arc::clone(&shared.counters);
         let pull_permits = limits.pull_permits_per_connection;
         shared.counters.add(&shared.counters.connections);
-        shared.counters.add(&shared.counters.connections_total);
         let serial = shared.next_serial.fetch_add(1, Ordering::Relaxed);
+        let evidence = Conn::evidence_bucket(&shared, Instant::now());
         Arc::new(Conn {
             out: Outbox::new(
                 limits.urgent_queue,
@@ -241,6 +246,8 @@ impl Conn {
                 last_pushed: HashMap::new(),
                 channels: HashSet::new(),
                 state_asks: HashMap::new(),
+                reads: HashMap::new(),
+                evidence,
             }),
             pushes: Mutex::new(Pushes::default()),
             pushed: Notify::new(),
@@ -425,6 +432,7 @@ impl Conn {
         let mut st = self.st.lock();
         if st.requests.contains(&req)
             || st.streams.contains_key(&req)
+            || st.reads.contains_key(&req)
             || st.serves.contains_key(&req)
         {
             return Err(Flow::Close(CloseWhy::Protocol(format!(
@@ -906,6 +914,7 @@ impl Conn {
         }
         // The app's delegated channels it may no longer write end in this same step, before
         // `GRANT_CHANGED` (SHAPES-ATTACH §5.5).
+        self.reading_grant_moved(&new);
         self.delegate_grant_moved(&new);
         // A grant of more spaces than a record can name is told as its first 1,024 (the holder
         // still judges by the whole grant).
@@ -1082,19 +1091,13 @@ impl Conn {
         }
     }
 
-    /// An R9 record this dispatcher does not serve: with R9 off, all of them; with it on, the
-    /// reading half's. It is refused when it has a request to refuse and counted whether it has
-    /// or not.
+    /// An R9 record this dispatcher does not serve (R9 is not enabled): it is refused when it has a
+    /// request to refuse and counted whether it has or not.
     fn refuse_r9(&self, record: &Record, needs: Option<Right>) {
         let counters = self.counters();
         counters.add(&counters.delegated_refused);
         if let Some(req) = record.req() {
-            self.refuse(judge::r9_not_enabled(
-                record,
-                req,
-                needs,
-                self.shared.delegate.is_some(),
-            ));
+            self.refuse(judge::r9_not_enabled(record, req, needs));
         }
     }
 
@@ -1267,9 +1270,9 @@ impl Conn {
                 return Flow::Go;
             }
             Record::Bye => return Flow::Close(CloseWhy::Normal),
-            // R9's records an app sends, judged. With delegated channels enabled (the
-            // dispatcher's `DispatcherLimits::delegate`) the writing half is served here and
-            // `CKPT_SIGN` in `on_record` (it is judged by the channel's issue).
+            // R9's records an app sends, judged. With R9 enabled (the dispatcher's
+            // `DispatcherLimits::delegate`) the writing half is served here (`CKPT_SIGN` in
+            // `on_record`: it is judged by the channel's issue) and so is the reading half.
             Record::ChanOpen(r) if self.shared.delegate.is_some() => self
                 .admit(r.req)
                 .map(|f| (conn.chan_open(r, pass, f), false)),
@@ -1280,8 +1283,18 @@ impl Conn {
                 self.chan_close(r.id);
                 return Flow::Go;
             }
-            // The rest is not served here: all of R9 while it is not enabled, and the reading
-            // half (`READ_OPEN`, `READ_CLOSE`, `EVIDENCE`) until it is.
+            Record::ReadOpen(r) if self.shared.delegate.is_some() => {
+                return self.read_open(r, &pass);
+            }
+            Record::ReadClose(r) if self.shared.delegate.is_some() => {
+                self.read_close(r.req);
+                return Flow::Go;
+            }
+            Record::Evidence(e) if self.shared.delegate.is_some() => {
+                self.evidence(e);
+                return Flow::Go;
+            }
+            // The rest is not served here: R9 while it is not enabled.
             Record::ChanOpen(_)
             | Record::ChanState(_)
             | Record::CkptSign(_)
@@ -1363,6 +1376,7 @@ impl Conn {
         };
         // The app's delegated channels end with no `END` (SHAPES-RING §6.8): their slots are free
         // and `K` is zeroed before anything else is waited for.
+        self.reading_teardown();
         self.delegate_teardown();
         self.out.close();
         // The writer, the pusher, the request tasks and the streams end; the `Items` they hold
@@ -1406,6 +1420,7 @@ impl Conn {
         }
         // The run future was dropped: the app is not left to find out by its own time-out.
         self.link.close(CloseWhy::Normal);
+        self.reading_teardown();
         self.delegate_teardown();
         self.out.close();
         self.tasks.close();
