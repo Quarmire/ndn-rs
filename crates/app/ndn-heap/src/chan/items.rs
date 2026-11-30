@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use futures::Stream;
-use futures::task::AtomicWaker;
 use ndn_foundation_types::Name;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -27,6 +26,7 @@ use tokio::sync::Notify;
 use super::fifo::{Entry, Fifo, QUEUE_BYTES};
 use super::hub::Listen;
 use super::latest::{Coalescing, LATEST_BYTES, PAIRS_MAX, Pair};
+use super::local::ReaderWaker;
 use super::sessions::EndReason;
 use super::verbs::{Congestion, GetNotice, GetOptions, Got, Live, LiveEnd, Modes, Select, Trust};
 use super::wire::ChannelMode;
@@ -122,7 +122,7 @@ pub(crate) struct Sink {
     /// A `HELLO` came on a channel this sink takes: the path to a sender works.
     hello: AtomicBool,
     state: Mutex<SinkState>,
-    waker: AtomicWaker,
+    waker: Arc<ReaderWaker>,
     /// Woken when the FIFO has room again, or the sink is closed.
     room: Notify,
     /// How many emitters wait on `room` ([`Self::wait_room_for`]): a pop wakes them only then.
@@ -145,7 +145,7 @@ impl Sink {
             trust,
             hello: AtomicBool::new(false),
             state: Mutex::new(SinkState::empty()),
-            waker: AtomicWaker::new(),
+            waker: Arc::new(ReaderWaker::new()),
             room: Notify::new(),
             waiting: AtomicUsize::new(0),
         }
@@ -159,11 +159,28 @@ impl Sink {
     /// Push `outs` of a channel of `mode` that this sink's path filter keeps. `last` says no other
     /// sink follows, so the messages are moved instead of cloned. Wakes the consumer once.
     pub(crate) fn deliver(&self, mode: ChannelMode, outs: &mut [Out], last: bool) {
+        if self.push(mode, outs, last) {
+            self.waker.wake();
+        }
+    }
+
+    /// [`Self::deliver`] for the node's own emissions (the local feed): the consumer is woken by
+    /// [`ReaderWaker`]'s rule, not once per call, so a reader that keeps up with an emitter is not
+    /// woken for every few messages.
+    pub(crate) fn deliver_local(&self, mode: ChannelMode, outs: &mut [Out], last: bool) {
+        if self.push(mode, outs, last) {
+            self.waker.wake_coalesced();
+        }
+    }
+
+    /// Queue what this sink's filter keeps of `outs`; whether anything was queued.
+    #[inline(always)]
+    fn push(&self, mode: ChannelMode, outs: &mut [Out], last: bool) -> bool {
         let mut pushed = false;
         {
             let mut st = self.state.lock();
             if st.closed {
-                return;
+                return false;
             }
             let mut push = |st: &mut SinkState, pair: Pair, seq: u64, weight: usize, got: Got| {
                 pushed = true;
@@ -199,9 +216,7 @@ impl Sink {
                 }
             }
         }
-        if pushed {
-            self.waker.wake();
-        }
+        pushed
     }
 
     /// `missed` sequences of a `Reliable` or `Window` channel never came: a notice, in its place
@@ -345,8 +360,11 @@ impl Sink {
         self.wait_while(|| self.blocks()).await;
     }
 
-    /// Wait until a message of `payload` octets can be queued (or the sink is closed).
+    /// Wait until a message of `payload` octets can be queued (or the sink is closed). The reader
+    /// is woken first, whatever the local feed deferred: an emitter that waits for it is the case
+    /// where its latency is the emitter's.
     pub(crate) async fn wait_room_for(&self, payload: usize) {
+        self.waker.wake();
         self.wait_while(|| self.blocks_for(payload)).await;
     }
 

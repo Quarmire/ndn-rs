@@ -704,3 +704,191 @@ async fn a_dropped_reader_and_a_closed_channel_hold_nothing_of_the_local_feed() 
     node.inner.chan_close_space(&space());
     assert!(sink.upgrade().is_none(), "a closed channel names no reader");
 }
+
+// ---- the reader's wake (local.rs, `ReaderWaker`) -----------------------------------------------
+
+/// A waker that counts its wakes.
+#[derive(Default)]
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl futures::task::ArcWake for Wakes {
+    fn wake_by_ref(arc_self: &std::sync::Arc<Self>) {
+        arc_self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Wakes {
+    fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Poll `items` with the counting waker `wakes` until it is pending (which registers the waker),
+/// and return what it gave.
+fn read_all(items: &mut Items, wakes: &std::sync::Arc<Wakes>) -> Vec<Got> {
+    use futures::StreamExt;
+    let waker = futures::task::waker(std::sync::Arc::clone(wakes));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut got = Vec::new();
+    while let std::task::Poll::Ready(Some(next)) = items.poll_next_unpin(&mut cx) {
+        got.push(next.expect("items only"));
+    }
+    got
+}
+
+/// An emission that finds the reader parked, with no traffic before it and none after it, wakes
+/// the reader: a deferral never strands a message (only a message that follows another within the
+/// gap is deferred, and then a flush armed at the deferral wakes the reader). In every mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_isolated_emission_wakes_a_parked_reader_with_no_second_emission() {
+    let (_dev, _node, heap) = solo_heap().await;
+    for (at, opts) in [
+        EmitOptions::latest(),
+        EmitOptions::reliable(),
+        EmitOptions::window(Window::DEFAULT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut items = heap.get(everything(), emitted_only()).unwrap();
+        let reader = tokio::spawn(async move { items.next().await });
+        // The reader parks on an empty queue.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        heap.emit(&n("/solo"), Bytes::from_static(b"1"), opts)
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .unwrap_or_else(|_| panic!("mode {at}: the parked reader was not woken"))
+            .unwrap()
+            .expect("the stream is open")
+            .expect("an item");
+        assert_eq!(text(&got), ("/solo".to_owned(), "1".to_owned()));
+    }
+}
+
+/// A flood of emissions into a reader that parks after each drain wakes it far less than once per
+/// message, and the last of the flood reaches the parked reader with no emission after it: the
+/// flush armed when the wake was deferred delivers it. Virtual time: nothing but the flush moves
+/// the clock, so the wake count is exact, not a timing. `Reliable` and `Latest`.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_flood_wakes_the_reader_far_less_than_it_pushes_and_the_last_message_arrives() {
+    const N: usize = 3000;
+    let (_dev, _node, heap) = solo_heap().await;
+    for (name, opts) in [
+        ("reliable", EmitOptions::reliable()),
+        ("latest", EmitOptions::latest()),
+    ] {
+        let mut items = heap.get(everything(), emitted_only()).unwrap();
+        let wakes = std::sync::Arc::new(Wakes::default());
+        assert!(read_all(&mut items, &wakes).is_empty());
+        let mut seen = 0;
+        let mut woken = 0;
+        for i in 0..N {
+            heap.emit(
+                &n(&format!("/{name}/{i}")),
+                Bytes::from(i.to_string()),
+                opts,
+            )
+            .await
+            .unwrap();
+            if wakes.count() > woken {
+                woken = wakes.count();
+                seen += read_all(&mut items, &wakes).len();
+            }
+        }
+        assert!(
+            wakes.count() * 10 < N,
+            "{name}: {} wakes for {N} messages",
+            wakes.count()
+        );
+        // Nothing is emitted from here on: the reader, parked after its last drain, is woken by
+        // the flush armed when its wake was deferred, and finds the rest.
+        let before = wakes.count();
+        // More than the gap and the timer's millisecond: the flush's sleep ends before this one.
+        tokio::time::sleep(super::local::WAKE_GAP + Duration::from_millis(10)).await;
+        assert!(
+            wakes.count() > before,
+            "{name}: the deferred wake was never delivered"
+        );
+        seen += read_all(&mut items, &wakes).len();
+        assert_eq!(seen, N, "{name}: every message reached the reader");
+    }
+}
+
+/// An emission after a quiet gap longer than the wake gap wakes the reader at once, before `emit`
+/// returns (no flush, no added latency), exactly once.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_emission_after_a_quiet_gap_wakes_the_reader_before_emit_returns() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let wakes = std::sync::Arc::new(Wakes::default());
+    for round in 0..3 {
+        assert!(read_all(&mut items, &wakes).is_empty());
+        tokio::time::sleep(super::local::WAKE_GAP * 2).await;
+        let before = wakes.count();
+        heap.emit(&n("/q"), Bytes::from_static(b"1"), EmitOptions::reliable())
+            .await
+            .unwrap();
+        assert_eq!(
+            wakes.count(),
+            before + 1,
+            "round {round}: woken at once, exactly once"
+        );
+        assert_eq!(read_all(&mut items, &wakes).len(), 1);
+    }
+}
+
+/// A reader that is not parked (no waker registered: it is running) is not woken and nothing is
+/// armed for it: when it looks it finds what was queued.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_running_reader_is_not_woken_and_finds_what_was_queued() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let wakes = std::sync::Arc::new(Wakes::default());
+    for i in 0..10 {
+        heap.emit(
+            &n("/r"),
+            Bytes::from(i.to_string()),
+            EmitOptions::reliable(),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(super::local::WAKE_GAP * 3).await;
+    assert_eq!(wakes.count(), 0, "no waker was registered: nobody woken");
+    assert_eq!(read_all(&mut items, &wakes).len(), 10);
+}
+
+/// An emitter that waits for the reader's room wakes the reader at once: a reader parked behind a
+/// deferred wake does not hold a full queue, and the emitter with it, for the gap.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_emitter_that_waits_for_room_wakes_a_parked_reader_at_once() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let wakes = std::sync::Arc::new(Wakes::default());
+    assert!(read_all(&mut items, &wakes).is_empty());
+    let chunk = Bytes::from(vec![7u8; 300 * 1024]);
+    // The first emission wakes the reader at once; it reads and parks again.
+    heap.emit(&n("/f"), chunk.clone(), EmitOptions::reliable())
+        .await
+        .unwrap();
+    assert_eq!(read_all(&mut items, &wakes).len(), 1);
+    // Three more fit in the 1 MiB queue and their wakes are deferred (the clock is frozen).
+    for _ in 0..3 {
+        heap.emit(&n("/f"), chunk.clone(), EmitOptions::reliable())
+            .await
+            .unwrap();
+    }
+    assert_eq!(wakes.count(), 1, "the three pushes are deferred");
+    // The fifth has no room: it waits, and the reader is woken by it, not by the flush.
+    let path = n("/f");
+    let mut held = Box::pin(heap.emit(&path, chunk.clone(), EmitOptions::reliable()));
+    assert!(held.as_mut().now_or_never().is_none(), "the queue is full");
+    assert_eq!(wakes.count(), 2, "the waiting emitter woke the reader");
+    assert_eq!(read_all(&mut items, &wakes).len(), 3);
+    tokio::time::timeout(Duration::from_secs(1), held)
+        .await
+        .expect("room again")
+        .unwrap();
+}

@@ -20,11 +20,16 @@
 //! this node's device and its person; the slot is the channel's.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::Waker;
+use std::time::Duration;
 
 use bytes::Bytes;
+use futures::task::AtomicWaker;
 use ndn_foundation_types::Name;
 use parking_lot::{Mutex, MutexGuard, RwLock};
+
+use crate::rt::{Instant, sleep, spawn};
 
 use super::FastMap;
 use super::items::{Out, Sink};
@@ -58,6 +63,132 @@ impl SinkSet {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+}
+
+/// The least time between two wakes of a reader that the local feed gives (`T`, see
+/// [`ReaderWaker`]): a message that finds the reader parked wakes it at once when its last wake is
+/// at least this old, and otherwise leaves the wake to a flush armed for the end of the gap. So
+/// the added latency of a message is at most `WAKE_GAP` plus the timer's granularity (1 ms on
+/// tokio's wheel, which rounds a sleep up to its next millisecond; exact on a virtual-time
+/// runtime), and a reader that drains faster than the emitter emits is woken at most once per gap
+/// instead of once per few messages.
+///
+/// Measured (channel.md §18.11, N2R 8 B, node's own `get` drained): the publisher call fell from
+/// 1,544 to 848 ns and the sender's kernel time from 1.27 to 0.15 us a message. 20, 50 and 100 us
+/// gave the same (846, 836, 837 ns): under a flood the flush's sleep is rounded up to tokio's
+/// 1 ms tick whatever this is, so it decides only what is woken at once. The worst added latency
+/// is this gap plus that tick.
+pub(crate) const WAKE_GAP: Duration = Duration::from_micros(50);
+
+/// "No wake yet": the first wake of a sink is never deferred.
+const NEVER: u64 = u64::MAX;
+
+/// A sink's reader wake: the reader's waker, and the rule that spaces the local feed's wakes.
+///
+/// **The rule** ([`Self::wake_coalesced`], called after every push of the local feed): with no
+/// waker registered (the reader is running, or has not found the queue empty) nothing is done and
+/// the clock is not read. With one registered, the reader is woken at once when its last wake is
+/// at least [`WAKE_GAP`] old (an isolated emission has no added latency); otherwise a **flush is
+/// armed** for the rest of the gap (at most one at a time), which wakes the reader if a waker is
+/// then registered. The deferral is therefore never open-ended: liveness does not depend on a
+/// later emission. Every other wake ([`Self::wake`]: the receiver's, `close`, `cancel`, a notice,
+/// an emitter that must wait for room) is immediate.
+///
+/// **No wake is lost.** The reader's poll is `take; register; take` ([`Items::poll_live`]), and
+/// [`Self::register`] sets `parked` after it stored the waker, before the second take. A pusher
+/// pushes under the sink's lock and reads `parked` after releasing it. Either the push is before
+/// the reader's second take (the reader sees the item), or the second take is before the push:
+/// then `parked` was set before the second take's critical section, which happens before the
+/// push's, so the pusher sees `parked` set. A pusher that sees it, and that neither wakes nor
+/// arms a flush, saw `armed` set: a flush F is armed, and F clears `armed` and only then reads
+/// `parked` (all `SeqCst`), so its read follows the pusher's read of `armed` and, unless a wake
+/// since then took the waker (which schedules the reader's next poll, and that poll's takes see
+/// the push or its own register/second take repeats the argument), sees `parked` and wakes. A
+/// pusher that finds no flush armed arms one itself, or wakes at once.
+///
+/// `parked` can be left set with the waker already taken (a wake between the register and the
+/// flag, which has scheduled the reader to poll again) and a spurious wake is harmless, so the
+/// flag errs only toward one wake more.
+pub(crate) struct ReaderWaker {
+    slot: AtomicWaker,
+    /// A waker was registered and not taken since.
+    parked: AtomicBool,
+    /// A flush is armed (at most one).
+    armed: AtomicBool,
+    /// Nanoseconds since `epoch` of the last wake the local feed made, or [`NEVER`].
+    last: AtomicU64,
+    epoch: Instant,
+}
+
+impl ReaderWaker {
+    pub(crate) fn new() -> ReaderWaker {
+        ReaderWaker {
+            slot: AtomicWaker::new(),
+            parked: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            last: AtomicU64::new(NEVER),
+            epoch: Instant::now(),
+        }
+    }
+
+    /// Register the reader's waker: it is woken by the next [`Self::wake`] or the next local push
+    /// that is not deferred. The caller looks at the queue again afterwards.
+    #[inline]
+    pub(crate) fn register(&self, waker: &Waker) {
+        self.slot.register(waker);
+        self.parked.store(true, Ordering::Release);
+    }
+
+    /// Wake the reader now, if a waker is registered.
+    #[inline]
+    pub(crate) fn wake(&self) {
+        // Stored before the waker is taken (a release): a reader that this wake schedules and
+        // that registers again sets the flag after this store, never before it.
+        self.parked.store(false, Ordering::Release);
+        self.slot.wake();
+    }
+
+    /// A message of the local feed was pushed: wake the reader by the rule above.
+    #[inline]
+    pub(crate) fn wake_coalesced(self: &Arc<Self>) {
+        if !self.parked.load(Ordering::SeqCst) || self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.coalesce();
+    }
+
+    #[cold]
+    fn coalesce(self: &Arc<Self>) {
+        let now = self.now();
+        let last = self.last.load(Ordering::Relaxed);
+        let gap = WAKE_GAP.as_nanos() as u64;
+        if last == NEVER || now.saturating_sub(last) >= gap {
+            self.last.store(now, Ordering::Relaxed);
+            self.wake();
+            return;
+        }
+        if !self.armed.swap(true, Ordering::SeqCst) {
+            let this = Arc::clone(self);
+            let rest = Duration::from_nanos(gap - (now - last));
+            spawn(async move {
+                sleep(rest).await;
+                this.flush();
+            });
+        }
+    }
+
+    /// The armed flush: disarm, then wake if the reader is still parked.
+    fn flush(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) {
+            self.last.store(self.now(), Ordering::Relaxed);
+            self.wake();
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_nanos() as u64
     }
 }
 
@@ -163,7 +294,8 @@ impl Local {
     }
 
     /// Give `payload`, emitted at `path` as sequence `seq` of channel `channel`, to every sink
-    /// that takes it. Wakes each reader once.
+    /// that takes it. Each reader is woken by [`ReaderWaker`]'s rule (at once after a quiet gap,
+    /// else by a flush armed for the end of the gap).
     pub(crate) fn deliver(
         &self,
         sinks: &[Arc<Sink>],
@@ -205,7 +337,7 @@ impl Local {
             }),
         }];
         for (at, sink) in sinks.iter().enumerate() {
-            sink.deliver(self.mode, &mut out, at == last);
+            sink.deliver_local(self.mode, &mut out, at == last);
         }
     }
 }
