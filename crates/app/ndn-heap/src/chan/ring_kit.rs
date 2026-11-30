@@ -32,8 +32,8 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use super::carrier::{
-    Carrier, CarrierFuture, CarrierHost, CarrierRefused, RelayBound, RelayRingOffered,
-    RingAttached, RingItem, RingOffered, RingReader, RingRefused,
+    Carrier, CarrierFuture, CarrierHost, CarrierRefused, DelegatedOffered, RelayBound,
+    RelayRingOffered, RingAttached, RingItem, RingOffered, RingReader, RingRefused,
 };
 use super::route::{ROUTE_WAIT, Routes};
 use crate::rt;
@@ -71,6 +71,9 @@ struct Lanes {
 
 /// What the writer's gate waits for after `receiver_added`.
 struct Owed {
+    /// The channel the welcome is for: the route the relay's `keeps` word is read at (a ring an
+    /// app made knows its channel only from here).
+    route: u64,
     attaches: u64,
     keeps: u64,
 }
@@ -268,7 +271,7 @@ impl Ring {
             None => true,
             Some(owed) => {
                 self.attaches() >= owed.attaches
-                    || routes.is_some_and(|r| r.kept(self.route) >= owed.keeps)
+                    || routes.is_some_and(|r| r.kept(owed.route) >= owed.keeps)
             }
         }
     }
@@ -358,6 +361,7 @@ impl Carrier for RingCarrier {
         let routes = self.host.routes();
         let mut gate = self.ring.gate.lock();
         gate.owed = Some(Owed {
+            route: channel,
             attaches: self.ring.attaches() + 1,
             keeps: routes.as_deref().map_or(0, |r| r.kept(channel)) + 1,
         });
@@ -485,6 +489,12 @@ pub(crate) struct Host {
     pub(crate) relay_rings_closed: AtomicU64,
     /// What `offer_relay_ring` answers instead of a ring.
     pub(crate) refuse_relay_ring: Mutex<Option<RingRefused>>,
+    /// How many times `offer_delegated` was called, and how many delegated rings were closed (the
+    /// last handle on the carrier dropped).
+    pub(crate) delegated_calls: AtomicU64,
+    pub(crate) delegated_closed: AtomicU64,
+    /// What `offer_delegated` answers instead of a ring.
+    pub(crate) refuse_delegated: Mutex<Option<RingRefused>>,
     /// The routes `bar_route` was asked to bar, in order.
     pub(crate) barred: Mutex<Vec<u64>>,
     /// The carrier that stands for the forwarder reading every ring and carrying it onward.
@@ -511,6 +521,9 @@ impl Host {
             relay_ring_calls: AtomicU64::new(0),
             relay_rings_closed: AtomicU64::new(0),
             refuse_relay_ring: Mutex::new(None),
+            delegated_calls: AtomicU64::new(0),
+            delegated_closed: AtomicU64::new(0),
+            refuse_delegated: Mutex::new(None),
             barred: Mutex::new(Vec::new()),
             relay: Mutex::new(None),
             relay_stream: Mutex::new(None),
@@ -556,7 +569,13 @@ impl Host {
 
 impl Host {
     /// A ring of this host for `route`: lanes empty, nobody attached.
-    fn make_ring(&self, route: u64, secret: [u8; 32], frame_max: usize) -> Arc<Ring> {
+    fn make_ring(
+        &self,
+        route: u64,
+        secret: [u8; 32],
+        relay_secret: [u8; 32],
+        frame_max: usize,
+    ) -> Arc<Ring> {
         Arc::new(Ring {
             route,
             secret,
@@ -578,7 +597,7 @@ impl Host {
             log: Mutex::new(Vec::new()),
             ended: Mutex::new(None),
             unrouted: AtomicU64::new(0),
-            relay_secret: [7; 32],
+            relay_secret,
             relay_bound: Mutex::new(None),
         })
     }
@@ -613,6 +632,61 @@ impl Drop for CloseRelayRing {
     }
 }
 
+/// The carrier of a ring an attached app made ([`CarrierHost::offer_delegated`]): the writer's
+/// end, which ends both lanes and forgets the ring when the last handle is dropped.
+struct DelegatedCarrier {
+    inner: RingCarrier,
+    name: Name,
+}
+
+impl Drop for DelegatedCarrier {
+    fn drop(&mut self) {
+        self.inner.ring.end(true);
+        self.inner.host.rings.lock().remove(&self.name);
+        self.inner
+            .host
+            .delegated_closed
+            .fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Carrier for DelegatedCarrier {
+    fn datagram_max(&self) -> usize {
+        self.inner.datagram_max()
+    }
+
+    fn has_stream(&self) -> bool {
+        self.inner.has_stream()
+    }
+
+    fn stream_frame_max(&self) -> usize {
+        self.inner.stream_frame_max()
+    }
+
+    fn try_send_datagram(&self, frame: Bytes) -> Result<(), CarrierRefused> {
+        self.inner.try_send_datagram(frame)
+    }
+
+    fn send_stream(&self, frame: Bytes) -> CarrierFuture<'_, Result<(), CarrierRefused>> {
+        self.inner.send_stream(frame)
+    }
+
+    fn on_ready(&self, drain: Box<dyn FnOnce() + Send>) {
+        self.inner.on_ready(drain);
+    }
+
+    fn receiver_added(&self, channel: u64) {
+        self.inner.receiver_added(channel);
+    }
+
+    fn batch_begin(&self) {
+        self.inner.batch_begin();
+    }
+
+    fn batch_done(&self) {
+        self.inner.batch_done();
+    }
+}
 impl CarrierHost for Arc<Host> {
     fn offer_ring(
         &self,
@@ -628,7 +702,7 @@ impl CarrierHost for Arc<Host> {
             }
             let mut secret = [0u8; 32];
             getrandom::getrandom(&mut secret).expect("randomness");
-            let state = self.make_ring(route, secret, frame_max);
+            let state = self.make_ring(route, secret, [7; 32], frame_max);
             let replaced = self.rings.lock().insert(ring.clone(), Arc::clone(&state));
             assert!(replaced.is_none(), "a ring is offered once: {ring}");
             Ok(RingOffered {
@@ -637,6 +711,38 @@ impl CarrierHost for Arc<Host> {
                 carrier: Arc::new(RingCarrier {
                     ring: state,
                     host: Arc::clone(self),
+                }),
+            })
+        })
+    }
+
+    fn offer_delegated(
+        &self,
+        ring: &Name,
+        frame_max: usize,
+    ) -> CarrierFuture<'_, Result<DelegatedOffered, RingRefused>> {
+        let ring = ring.clone();
+        Box::pin(async move {
+            self.delegated_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(refused) = self.refuse_delegated.lock().clone() {
+                return Err(refused);
+            }
+            let (mut secret, mut relay_secret) = ([0u8; 32], [0u8; 32]);
+            getrandom::getrandom(&mut secret).expect("randomness");
+            getrandom::getrandom(&mut relay_secret).expect("randomness");
+            // No route: the app has no channel id yet, and binds no engine.
+            let state = self.make_ring(0, secret, relay_secret, frame_max);
+            let replaced = self.rings.lock().insert(ring.clone(), Arc::clone(&state));
+            assert!(replaced.is_none(), "a ring is offered once: {ring}");
+            Ok(DelegatedOffered {
+                secret,
+                relay_secret,
+                carrier: Arc::new(DelegatedCarrier {
+                    inner: RingCarrier {
+                        ring: state,
+                        host: Arc::clone(self),
+                    },
+                    name: ring,
                 }),
             })
         })
@@ -730,7 +836,7 @@ impl CarrierHost for Arc<Host> {
             }
             let mut secret = [0u8; 32];
             getrandom::getrandom(&mut secret).expect("randomness");
-            let state = self.make_ring(route, secret, frame_max);
+            let state = self.make_ring(route, secret, [7; 32], frame_max);
             let replaced = self.rings.lock().insert(ring.clone(), Arc::clone(&state));
             assert!(replaced.is_none(), "a relay ring is made once: {ring}");
             Ok(RelayRingOffered::new(

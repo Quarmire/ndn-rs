@@ -999,3 +999,129 @@ async fn a_host_that_cannot_run_a_ring_leaves_the_channel_on_the_fixed_route_and
     );
     assert!(host.all().is_empty());
 }
+
+/// A host that implements what a ring host must and nothing of R9: the defaults answer.
+struct Bare;
+
+impl CarrierHost for Bare {
+    fn offer_ring(
+        &self,
+        _: &ndn_foundation_types::Name,
+        _: u64,
+        _: usize,
+    ) -> super::carrier::CarrierFuture<'_, Result<super::carrier::RingOffered, RingRefused>> {
+        Box::pin(async { Err(RingRefused::NotHere) })
+    }
+
+    fn attach_ring(
+        &self,
+        _: &ndn_foundation_types::Name,
+        _: [u8; 32],
+    ) -> super::carrier::CarrierFuture<'_, Result<super::carrier::RingAttached, RingRefused>> {
+        Box::pin(async { Err(RingRefused::NotHere) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_implements_no_delegated_ring_says_what_to_implement() {
+    let refused = Bare
+        .offer_delegated(&n("/app/ring"), 1_200)
+        .await
+        .expect_err("the default makes no ring");
+    let RingRefused::Unavailable(words) = &refused else {
+        panic!("not Unavailable: {refused:?}");
+    };
+    assert!(words.contains("offer_delegated"), "{words}");
+    assert!(words.contains("relay slot free"), "{words}");
+    assert_eq!(
+        refused.next(),
+        NextStep::FixLocal,
+        "the host is the app's to fix"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegated_ring_has_two_secrets_no_engine_and_ends_when_its_carrier_is_dropped() {
+    let host = Host::new();
+    let name = n("/app/ring/1");
+    let offered = on(&host)
+        .offer_delegated(&name, 1_200)
+        .await
+        .expect("a ring");
+    assert_ne!(offered.secret, offered.relay_secret, "two secrets");
+    assert_ne!(offered.secret, [0; 32]);
+    assert_eq!(
+        host.ring(&name).unwrap().relay_bound.lock().clone(),
+        None,
+        "the relay slot is free: the app binds no engine"
+    );
+    // The holder's host binds the relay slot with the app's relay secret; the audience secret
+    // is not it, and the slot is bound once.
+    assert!(matches!(
+        on(&host)
+            .attach_relay(&name, offered.secret, 7)
+            .await
+            .unwrap_err(),
+        RingRefused::Refused
+    ));
+    let bound = on(&host)
+        .attach_relay(&name, offered.relay_secret, 7)
+        .await
+        .expect("the relay secret binds");
+    assert!(matches!(
+        on(&host)
+            .attach_relay(&name, offered.relay_secret, 8)
+            .await
+            .unwrap_err(),
+        RingRefused::Declined(_)
+    ));
+    // A reader attaches with the audience secret, and not with the relay's.
+    assert!(matches!(
+        on(&host)
+            .attach_ring(&name, offered.relay_secret)
+            .await
+            .unwrap_err(),
+        RingRefused::Refused
+    ));
+    let attached = on(&host)
+        .attach_ring(&name, offered.secret)
+        .await
+        .expect("the audience secret attaches");
+    // Both classes go through the one carrier.
+    assert!(offered.carrier.has_stream());
+    offered
+        .carrier
+        .try_send_datagram(Bytes::from_static(b"d"))
+        .unwrap();
+    offered
+        .carrier
+        .send_stream(Bytes::from_static(b"s"))
+        .await
+        .unwrap();
+    assert_eq!(
+        attached.reader.recv_datagram().await,
+        super::carrier::RingItem::Frame(Bytes::from_static(b"d"))
+    );
+    assert_eq!(
+        attached.reader.recv_stream().await,
+        super::carrier::RingItem::Frame(Bytes::from_static(b"s"))
+    );
+    // The last handle dropped: both lanes end and the ring is forgotten.
+    drop(bound);
+    drop(offered);
+    let end = Duration::from_secs(2);
+    assert_eq!(
+        tokio::time::timeout(end, attached.reader.recv_datagram())
+            .await
+            .expect("the datagram lane ends"),
+        super::carrier::RingItem::End { clean: true }
+    );
+    assert_eq!(
+        tokio::time::timeout(end, attached.reader.recv_stream())
+            .await
+            .expect("the stream lane ends"),
+        super::carrier::RingItem::End { clean: true }
+    );
+    assert!(host.ring(&name).is_none());
+    assert_eq!(host.delegated_closed.load(Ordering::SeqCst), 1);
+}

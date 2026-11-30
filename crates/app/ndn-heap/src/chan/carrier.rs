@@ -214,6 +214,33 @@ pub struct RingOffered {
     pub carrier: Arc<dyn Carrier>,
 }
 
+/// The ring an attached app made for a channel it writes itself
+/// ([`CarrierHost::offer_delegated`]): both secrets, which the app sends the holder in `CHAN_OPEN`
+/// and nowhere else, and the complete carrier every frame of the channel goes through. Dropping
+/// the last handle on the carrier ends both lanes and closes the ring.
+pub struct DelegatedOffered {
+    /// The 32-octet audience secret: what a reader attaches to the ring with. The holder
+    /// receives it in `CHAN_OPEN` (its local readers are given it in `READ_OPENED`, and a
+    /// witnessing holder attaches with it).
+    pub secret: [u8; 32],
+    /// The 32-octet secret of the ring's relay slot: what the holder's host attaches the ring's
+    /// relay slot with ([`CarrierHost::attach_relay`]) so the forwarder carries the frames
+    /// onward. Sent to the holder in `CHAN_OPEN`, and nowhere else.
+    pub relay_secret: [u8; 32],
+    /// The complete carrier of the ring, both classes.
+    pub carrier: Arc<dyn Carrier>,
+}
+
+impl fmt::Debug for DelegatedOffered {
+    /// Never the secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DelegatedOffered")
+            .field("secret", &"[redacted]")
+            .field("relay_secret", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
 /// A ring a receiver attached to: the reader of both lanes and the ingress its frames are
 /// delivered under.
 pub struct RingAttached {
@@ -453,6 +480,60 @@ pub trait CarrierHost: Send + Sync {
                  secret and route = the channel id, so the forwarder carries the frames onward); \
                  use a host that does (ndn-ring-host's RingHost with delegated rings), or have \
                  the app write with put and emit in its own process instead"
+                    .into(),
+            ))
+        })
+    }
+
+    /// Make the ring pair of a channel **an attached app writes itself** (R9, SHAPES-RING §6.2):
+    /// the APP's host runs this, in the app's process, before the app asks the holder for a
+    /// channel (`CHAN_OPEN`), so the ring is named, and its secrets are made, before the channel
+    /// has an id. What the host MUST do:
+    ///
+    /// * create the ring pair `ring` (datagram frames up to `frame_max` octets, which the host
+    ///   clamps to its own limit: [`DelegatedOffered::carrier`] says what it took), with two
+    ///   fresh random secrets of 32 octets, the **audience** secret (what a reader attaches
+    ///   with: [`CarrierHost::attach_ring`]) and the **relay** secret (what the forwarder that
+    ///   carries the ring onward attaches its relay slot with: [`CarrierHost::attach_relay`] on
+    ///   the holder's host), and serve the ring's control socket (or its equivalent) so that
+    ///   those two attaches find the ring;
+    /// * bind **no engine**: the app holds no connection to a forwarder. It does not route the
+    ///   ring by any channel id (it has none yet) and leaves the **relay slot free** for the
+    ///   holder's `attach_relay`, which binds it at the holder's forwarder with the channel id as
+    ///   its route. [`Carrier::receiver_added`] on the returned carrier says which channel
+    ///   (`channel`, the id the holder issued) a welcome is queued for: the host's welcome gate
+    ///   (SHAPES-RING §4.3) waits for an audience reader to attach or for the relay slot's `keeps`
+    ///   word to move, as [`CarrierHost::offer_ring`]'s carrier does;
+    /// * return the secrets and a **complete [`Carrier`]**: both classes, every frame of the
+    ///   channel goes through it (the datagram class to lane `D`, the stream class to lane `S`);
+    /// * end both lanes (`EOS`: a reader sees the ring's end, which the holder's local readers
+    ///   tell as `READ_END { SenderGone }`) and close the ring, its socket and its descriptors,
+    ///   when the **last handle on the carrier is dropped**: the app drops it when the holder
+    ///   ends the channel, when the app closes the channel, and when the holder is lost
+    ///   (SHAPES-RING §6.8). Until then the ring is the channel's;
+    /// * refuse as [`CarrierHost::offer_ring`] does: [`RingRefused::Unavailable`] when the host
+    ///   cannot run a ring (not Linux, no shared memory, its budget of descriptors or capacity
+    ///   spent), saying what to change; never wait past 1 s.
+    ///
+    /// The default answers `Unavailable` and says what to implement: an app over a host that does
+    /// not implement it cannot emit through the holder (`Heap::emit` answers `Local`,
+    /// `FixLocal`) and writes with `put`, or holds the node in its own process
+    /// (`ndn-ring-host`'s `RingHost` implements it).
+    fn offer_delegated(
+        &self,
+        ring: &Name,
+        frame_max: usize,
+    ) -> CarrierFuture<'_, Result<DelegatedOffered, RingRefused>> {
+        let _ = (ring, frame_max);
+        Box::pin(async {
+            Err(RingRefused::Unavailable(
+                "this host cannot make the ring of a channel an attached app writes: its \
+                 CarrierHost does not implement offer_delegated (create the ring pair the app \
+                 names with an audience secret and a relay secret of 32 random octets each, \
+                 serve its control socket, bind no engine and leave the relay slot free for \
+                 the holder, and return a carrier whose drop ends both lanes and closes the \
+                 ring); use a host that does (ndn-ring-host's RingHost with delegated rings), \
+                 or write with put, or hold the node in this process"
                     .into(),
             ))
         })
