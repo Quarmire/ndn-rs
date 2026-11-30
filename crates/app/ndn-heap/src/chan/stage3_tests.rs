@@ -142,7 +142,7 @@ async fn only_a_writer_emits_and_a_space_not_yet_held_is_not_ready() {
     );
     assert_eq!(refused.next(), NextStep::AskOwner);
     assert!(
-        reader.node.chan.channels.modes(&space()).is_empty(),
+        reader.held().node.chan.channels.modes(&space()).is_empty(),
         "a refusal opens no channel"
     );
 

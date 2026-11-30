@@ -15,9 +15,7 @@ use tokio::sync::watch;
 use super::link::Peer;
 use crate::error::NextStep;
 use crate::host::NodeHandle;
-// `HolderSpaces` names the held heap. Stage A3 renames `Heap` to `HeldHeap` and this import
-// with it.
-use crate::{Heap, HeapError};
+use crate::{HeapError, HeldHeap};
 
 /// What a grant lets an app do in a space, in the order of its power: a write right includes
 /// read, own includes both. A right is the whole space: a grant cannot name a path.
@@ -208,11 +206,11 @@ pub trait HolderSpaces: Send + Sync {
 
     /// Make a space with `sharing` (1 private, 2 shared, 3 public: ndf's `Sharing`, opaque here)
     /// and return it open.
-    async fn create(&self, sharing: u8) -> Result<Heap, HeapError>;
+    async fn create(&self, sharing: u8) -> Result<HeldHeap, HeapError>;
 
     /// An invitation code to `space`, from `offer`: the holder asked `owner_device()` first.
-    async fn invite(&self, space: &Heap, offer: OfferRequest) -> Result<String, HeapError>;
+    async fn invite(&self, space: &HeldHeap, offer: OfferRequest) -> Result<String, HeapError>;
 
     /// Join the space `code` invites to, and return it open.
-    async fn join(&self, code: &str) -> Result<Heap, HeapError>;
+    async fn join(&self, code: &str) -> Result<HeldHeap, HeapError>;
 }

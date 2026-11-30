@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_foundation_types::Name;
-use ndn_heap::{Heap, HeapError, MembersChange};
+use ndn_heap::{HeapError, HeldHeap, MembersChange};
 use ndn_packet::Data;
 use ndn_packet::encode::DataBuilder;
 use ndn_sync::StoreOp;
@@ -365,7 +365,8 @@ impl Inner {
                 Use::Not => return false,
             },
         };
-        let (Some(device), Some(heap)) = (device_of(&key), self.node.space(&body.space)) else {
+        let (Some(device), Some(heap)) = (device_of(&key), self.node.space_held(&body.space))
+        else {
             return false;
         };
         heap.removed_by(&self.node.person_of(&device)).is_some()
@@ -380,7 +381,7 @@ impl Inner {
     /// again, or give wrong tries back. The closing marks are in the store when this returns
     /// (every judgement reads them) and flushed in the background: a stop before the flush
     /// ends is an unclean start, which closes them again. Whether any was closed.
-    fn close_every_offer_if(&self, why: &str, distrusts: impl Fn(&Heap) -> bool) -> bool {
+    fn close_every_offer_if(&self, why: &str, distrusts: impl Fn(&HeldHeap) -> bool) -> bool {
         let held: Vec<(OfferId, Name)> = self
             .state
             .lock()
@@ -388,11 +389,11 @@ impl Inner {
             .iter()
             .map(|(id, held)| (*id, held.body.space.clone()))
             .collect();
-        let Some(space) = held
-            .iter()
-            .map(|(_, space)| space)
-            .find(|space| self.node.space(space).is_some_and(|heap| distrusts(&heap)))
-        else {
+        let Some(space) = held.iter().map(|(_, space)| space).find(|space| {
+            self.node
+                .space_held(space)
+                .is_some_and(|heap| distrusts(&heap))
+        }) else {
             return false;
         };
         let open: Vec<OfferId> = held
@@ -421,17 +422,17 @@ impl Inner {
     }
 
     /// At a start: close every offer read back when the node opened a space they name after
-    /// a stop it did not make ([`Heap::started_unclean`]): the store may be a copy older
+    /// a stop it did not make ([`HeldHeap::started_unclean`]): the store may be a copy older
     /// than what this device did and the peers hold.
     pub(crate) fn close_after_unclean_start(&self) {
         self.close_every_offer_if(
             "the space they name was opened after a stop the node did not make, so the notes of the offers may be older than what this device did",
-            Heap::started_unclean,
+            HeldHeap::started_unclean,
         );
     }
 
     /// Every time a space the offers name has raised `Alert::RolledBack` since the offers were
-    /// last closed for it ([`Heap::rollbacks`]: an entry signed under this device's name lies
+    /// last closed for it ([`HeldHeap::rollbacks`]: an entry signed under this device's name lies
     /// above what it kept, so the store is an old image or a copy of one, or a copy of this
     /// device's key signs): close every offer held then. An offer made after a rollback is
     /// not about it, but one made before the next rollback is: the count is kept per space,

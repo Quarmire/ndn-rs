@@ -433,7 +433,7 @@ An offer is **closed**, judged on every ask and every hint request from durable 
   let a code be used again (§18.1). An offer made after an alert is not about it, but the next alert of any space an offer names closes it
   too, and a stop of this device that was clean closes nothing. The cost: a crash closes the offers, a joiner whose use was under way meets `Closed`, and the owner makes a new offer;
 - the space's members no longer list the person the offer was used by — or, while a use is under way, the key being admitted
-  (`Heap::removed_by` names a removal of that device's person, heap.md §10.3): a removed member never comes back by its code
+  (`HeldHeap::removed_by` names a removal of that device's person, heap.md §10.3): a removed member never comes back by its code
   (§9.5). This is a derivation, **not** a mark: nothing is written, the offer is closed for as long as the removal stands in
   the fold.
 
@@ -1215,7 +1215,7 @@ asks that race (the device answers one ask at a time).
 The removal of the member an offer brought lasts: the offer's user asking again — a fresh ask, before or
 after a restart — is answered the acceptance kept for its use and never admitted again (§9.2 step 6),
 and no other key can use it, whichever owner device removed the member. While the fold shows a removal of the
-person the offer was used by (`Heap::removed_by`, §5.4) the offer counts as closed, with no mark written (§5.4): it
+person the offer was used by (`HeldHeap::removed_by`, §5.4) the offer counts as closed, with no mark written (§5.4): it
 admits no one new, and its user alone is still answered until the offer expires, with the acceptance kept for its use
 and nothing else. Nothing is adopted or signed, so asking does not make a removed member a member again, and what the
 answer shows is what the code's holder already had.
@@ -1413,7 +1413,7 @@ note can cite one number for one rule). Rule 16, the co-writers, is the surface'
 14. **A person let go is told: the departure mark.** When a held members entry ends a grant by leaving the person out (rule 7), and
     `IntroPolicy::departure_for` is not zero (default seven days), the note keeps a **departure mark**: the log name of the members entry
     that removed the person — `<signer device>/32=log/<space>/seq=<n>` — and the date after which the mark is no longer shown (`until`,
-    by this device's clock, the end's time plus `departure_for`). The entry is the one `Heap::removed_by(person)` names, a function of the
+    by this device's clock, the end's time plus `departure_for`). The entry is the one `HeldHeap::removed_by(person)` names, a function of the
     entries applied (heap.md §10.3): of the applied Members entries that remove an `ADD` of the person's, the one of lowest signed-region
     digest (heap.md §1.5), so every device that holds the same entries names the same one; it is `None` for a person the space still lists,
     one it never listed, and the owner. When it names none (the person was dropped by a cut that no members operation names), **no mark is made**
@@ -2222,7 +2222,7 @@ Everything not listed here is carried over as written (with `folder` read as `sp
 | §19.6 labels `ndn-data/intro/{commit,proof,ask,answer,hint,fp}/1`, asker-proof bindings `ndn-data intro ask\0`, `ndn-data intro answer\0`, grant-note and mirror-note labels `ndn-data/…` | §4.5 `ndn-invite/intro/…/1`, `ndn-invite intro ask\0`, `ndn-invite intro answer\0`, `ndn-invite/grant-note/…`, `ndn-invite/mirror-note/…`; `ndn-trust/intro-short/1` unchanged | a proof, tag or note of one crate never verifies as the other's |
 | §19.1, §19.8 rule 3 the notes live under `/localhost/ndn-data/intro/…` | §15 under `/localhost/ndn-invite/…`, each durable (`Node::flush`) before the reply | one prefix per crate; no `ndn-data` state is read |
 | §19.8 rules 6, 7 grants judged against the members record in force, checked on every record taken | §10 rules 6, 7 judged against the fold (`Heap::members()`), re-evaluated on every state notice of the space's `get` (heap.md §10.4) and at start | the fold replaces records and revisions |
-| §19.8 rule 14 the departure mark names the record chosen by reading revisions held from the highest down | §11 rule 14 the entry `Heap::removed_by(person)` names | one function of the entries held replaces the revision walk |
+| §19.8 rule 14 the departure mark names the record chosen by reading revisions held from the highest down | §11 rule 14 the entry `HeldHeap::removed_by(person)` names | one function of the entries held replaces the revision walk |
 | §19.8 rule 15 `take_departure` fetches the record by name | §11 rule 15 `Node::fetch_entry`, judged and applied as any entry | the host surface lends the fetch |
 | §19.8 rule 16 `writer_carries` adds summary roots, `writer_sync` adds `<W>/32=sync` | §13.3 `writer_carries` adds the seal keys, the grant asks and held copies; no summary roots, no `writer_sync` | the heap has no summaries, and a space's sync group is its owner's |
 | §19.7 "every device of the inviter sees the offer used" (the use mark is in its log) | §18.1 only the device that made the offer sees it used; another device gives no answer to an ask of it | an offer is answered only by the device that made it |

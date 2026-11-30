@@ -46,7 +46,9 @@ use crate::revocation::{self, CutBound, CutProposal, Suspicion};
 use crate::rt::{self, Tasks};
 use crate::seal::{self, GrantRefusal, Keys};
 use crate::serve;
-use crate::space::{Follower, GRANTEES_PER_PERSON, Heap, Share, SpaceInner, check_audience};
+use crate::space::{
+    Follower, GRANTEES_PER_PERSON, Heap, HeldHeap, Share, SpaceInner, check_audience,
+};
 use crate::store::{Kind, OWNER_RULE};
 use crate::sync::{HostRef, Net, NetEnd, Taken};
 use crate::trust::{Adopter, Adoption, Judge, Judged, TipCut, Verified};
@@ -420,9 +422,9 @@ impl Node {
             check_audience(listed.len())?;
         }
         let attached = inner.hold(space, false).await?;
-        let heap = Heap::new(Arc::clone(&attached), Arc::clone(inner));
+        let held = HeldHeap::new(Arc::clone(&attached), Arc::clone(inner));
         match attached.sign_creation(inner, &share).await {
-            Ok(()) => Ok(heap),
+            Ok(()) => Ok(Heap::of(held)),
             Err(e) => {
                 inner.leave_locked(space).await;
                 Err(e)
@@ -433,12 +435,12 @@ impl Node {
     /// Join a space made elsewhere. Idempotent; a node's start opens every
     /// space it held.
     pub async fn open(&self, space: &Name) -> Result<Heap, HeapError> {
-        self.inner.open_space(space).await
+        self.inner.open_space(space).await.map(Heap::of)
     }
 
     /// The space `space`, if this node has it open as a member.
     pub fn space(&self, space: &Name) -> Option<Heap> {
-        self.inner.member_space(space)
+        self.inner.member_space(space).map(Heap::of)
     }
 
     /// The spaces this node has open as a member, by name.
@@ -632,16 +634,19 @@ impl NodeInner {
         &self.recipient
     }
 
-    /// [`Node::open`].
-    pub(crate) async fn open_space(self: &Arc<Self>, space: &Name) -> Result<Heap, HeapError> {
+    /// [`NodeHandle::open_held`].
+    pub(crate) async fn open_space(self: &Arc<Self>, space: &Name) -> Result<HeldHeap, HeapError> {
         let _opening = self.opening.lock().await;
-        Ok(Heap::new(self.hold(space, false).await?, Arc::clone(self)))
+        Ok(HeldHeap::new(
+            self.hold(space, false).await?,
+            Arc::clone(self),
+        ))
     }
 
-    /// [`Node::space`].
-    pub(crate) fn member_space(self: &Arc<Self>, space: &Name) -> Option<Heap> {
+    /// [`NodeHandle::space_held`].
+    pub(crate) fn member_space(self: &Arc<Self>, space: &Name) -> Option<HeldHeap> {
         let held = self.spaces.read().get(space).cloned()?;
-        (!held.follower).then(|| Heap::new(held, Arc::clone(self)))
+        (!held.follower).then(|| HeldHeap::new(held, Arc::clone(self)))
     }
 
     /// [`Node::spaces`].

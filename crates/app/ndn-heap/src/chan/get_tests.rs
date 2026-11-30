@@ -254,7 +254,7 @@ async fn a_slow_reader_loses_no_path_and_is_given_the_latest_value_never_an_olde
     keep(&heap, "/x", "3").await;
 
     assert_eq!(
-        heap.inner.overflowed(),
+        heap.held().inner.overflowed(),
         1,
         "the queue of 4 overflowed: that is the premise of the case"
     );
@@ -329,9 +329,10 @@ async fn an_entry_refused_after_it_was_delivered_is_told_withdrawn_and_what_it_s
     assert_eq!(views(&mut items), vec![item("/a", "v2", "kept")]);
 
     {
-        let mut log = heap.inner.log.lock();
+        let held = heap.held();
+        let mut log = held.inner.log.lock();
         let fx = log.withdraw(&dev.name, second.seq, Refusal::NotMember);
-        heap.inner.route(&node.inner, &log, fx, false);
+        held.inner.route(&node.inner, &log, fx, false);
     }
     let got = drain(&mut items);
     assert_eq!(got.len(), 2, "{got:?}");
@@ -376,7 +377,10 @@ async fn a_follower_is_refused_live_and_may_read_kept_values_with_live_off() {
     let _follower = node.follow(&space()).await.unwrap();
     let held = node.inner.space_of(&space()).expect("the carrier holds it");
     assert!(held.follower);
-    let heap = Heap::new(held, std::sync::Arc::clone(&node.inner));
+    let heap = Heap::of(crate::space::HeldHeap::new(
+        held,
+        std::sync::Arc::clone(&node.inner),
+    ));
 
     let refused = heap
         .get(everything(), GetOptions::default())
@@ -401,22 +405,22 @@ async fn dropping_items_closes_both_feeds() {
         node.inner.chan.rx.wanted(&space(), ChannelMode::Latest),
         "the emission sink is installed at creation"
     );
-    assert_eq!(heap.inner.watching(), 1, "the kept watcher too");
+    assert_eq!(heap.held().inner.watching(), 1, "the kept watcher too");
     drop(items);
     assert!(
         !node.inner.chan.rx.wanted(&space(), ChannelMode::Latest),
         "the sink is gone"
     );
-    assert_eq!(heap.inner.watching(), 0, "and the watcher");
+    assert_eq!(heap.held().inner.watching(), 0, "and the watcher");
 
     // A stream of kept values alone installs no sink; of emissions alone, no watcher.
     let kept = heap.get(everything(), kept_only()).unwrap();
     assert!(!node.inner.chan.rx.wanted(&space(), ChannelMode::Latest));
-    assert_eq!(heap.inner.watching(), 1);
+    assert_eq!(heap.held().inner.watching(), 1);
     drop(kept);
     let live = heap.get(everything(), emitted_only()).unwrap();
     assert!(node.inner.chan.rx.wanted(&space(), ChannelMode::Latest));
-    assert_eq!(heap.inner.watching(), 0);
+    assert_eq!(heap.held().inner.watching(), 0);
     drop(live);
 }
 
@@ -644,7 +648,7 @@ async fn a_writer_who_never_put_is_heard_from_his_first_emission() {
     let w = three(LinkConfig::default(), 4096).await;
     let bob = w.bob();
     let device = n("/bob/phone");
-    let vouched = |w: &Wire| carol_heap(w).inner.log.lock().vouches(&device);
+    let vouched = |w: &Wire| carol_heap(w).held().inner.log.lock().vouches(&device);
     assert!(
         !vouched(&w),
         "the case needs a receiver that holds no entry of bob's device: he has put nothing"

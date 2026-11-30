@@ -184,7 +184,7 @@ async fn a_removed_reader_is_refused_every_later_grant() {
         has(&bobs, "/history", "sealed history").await
     })
     .await;
-    let first = heap.inner.log.lock().fold.epochs();
+    let first = heap.held().inner.log.lock().fold.epochs();
     heap.change(MembersChange {
         remove: vec![n("/bob")],
         ..MembersChange::default()
@@ -226,7 +226,14 @@ async fn a_reader_device_with_a_revoked_key_is_refused_every_grant() {
     let m = mesh(&["/alice/laptop", "/bob/phone"]).await;
     let alice = m.boot(0, fast()).await;
     let heap = alice.create(&space(), private(&["/bob"])).await.unwrap();
-    let epoch = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let epoch = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     let (phone, key) = (
         m.devs[1].name.clone(),
         m.devs[1].name.clone().append("KEY").append("1"),
@@ -256,7 +263,14 @@ async fn a_reader_device_whose_key_is_suspected_here_is_refused_every_grant() {
     let m = mesh(&["/alice/laptop", "/bob/phone"]).await;
     let alice = m.boot(0, fast()).await;
     let heap = alice.create(&space(), private(&["/bob"])).await.unwrap();
-    let epoch = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let epoch = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     let (phone, key) = (
         m.devs[1].name.clone(),
         m.devs[1].name.clone().append("KEY").append("1"),
@@ -302,7 +316,14 @@ async fn honest_devices_write_in_a_sealed_space_after_a_key_is_suspected() {
         tab.open(&space()).await.unwrap(),
         phone.open(&space()).await.unwrap(),
     );
-    let first = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let first = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     // The device that writes holds the key in force and writes before the report.
     for _ in 0..200 {
         if tabs.holds_epoch_key() && phones.holds_epoch_key() {
@@ -333,7 +354,7 @@ async fn honest_devices_write_in_a_sealed_space_after_a_key_is_suspected() {
     let second = {
         let mut found = None;
         for _ in 0..200 {
-            let now = heap.inner.log.lock().fold.in_force();
+            let now = heap.held().inner.log.lock().fold.in_force();
             if let Some(e) = now.filter(|e| *e != first) {
                 found = Some(e);
                 break;
@@ -405,7 +426,7 @@ async fn concurrent_removals_end_with_one_complete_epoch() {
         .unwrap();
     let theirs = phone.open(&space()).await.unwrap();
     eventually("the phone holds a complete fold", || async {
-        theirs.ready() && theirs.inner.log.lock().fold.complete()
+        theirs.ready() && theirs.held().inner.log.lock().fold.complete()
     })
     .await;
     let remove = |who: &str| MembersChange {
@@ -416,7 +437,8 @@ async fn concurrent_removals_end_with_one_complete_epoch() {
     a.unwrap();
     b.unwrap();
     let state = |heap: &Heap| {
-        let log = heap.inner.log.lock();
+        let inner = heap.held().inner;
+        let log = inner.log.lock();
         let fold = &log.fold;
         (fold.complete(), fold.in_force(), fold.readers())
     };
@@ -501,6 +523,7 @@ async fn a_reader_added_by_an_add_and_removed_reads_nothing_written_after() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(
             theirs
+                .held()
                 .inner
                 .log
                 .lock()

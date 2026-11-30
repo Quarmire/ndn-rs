@@ -3393,9 +3393,12 @@ impl NodeHandle {                                          // Clone; every metho
     pub fn name(&self) -> &Name;  pub fn namespace(&self) -> &Name;  pub fn writer(&self) -> &Name;
     pub async fn open(&self, space: &Name) -> Result<Heap, HeapError>;
     pub fn space(&self, space: &Name) -> Option<Heap>;
+    /// The same spaces as the holder works on them (`HeldHeap`, the space of a node this process holds).
+    pub async fn open_held(&self, space: &Name) -> Result<HeldHeap, HeapError>;
+    pub fn space_held(&self, space: &Name) -> Option<HeldHeap>;
     pub async fn flush(&self) -> Result<(), HeapError>;
 }
-impl Heap { pub fn removed_by(&self, person: &Name) -> Option<EntryId>; }
+impl HeldHeap { pub fn removed_by(&self, person: &Name) -> Option<EntryId>; }
 ```
 
 **Extensions.** `extend` registers an extension for **all** its keywords or for
@@ -3478,7 +3481,7 @@ a certificate is `NotReady`; none answered is `Unavailable`). It is the call a
 removed person's node makes for the entry that removed it, the name `removed_by`
 gave its inviter.
 
-**Who removed a person.** `Heap::removed_by(person)` is `None` for a person
+**Who removed a person.** `HeldHeap::removed_by(person)` (a `Heap` has no such method: it is the surface of the process that holds the node, reached by `open_held` or `space_held`) is `None` for a person
 the fold lists (as owner, writer or reader), one it never listed, and the
 owner. For a person it lists no more it is the id of the applied `Members`
 entry that carries a `Remove` naming an `Add` of hers, and of those the one of

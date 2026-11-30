@@ -1335,7 +1335,7 @@ impl NodeInner {
     }
 }
 
-impl crate::space::Heap {
+impl crate::space::HeldHeap {
     /// Verify the proof of a query's answer ([`Answered::proof`], kept when [`Ask::proof`] was
     /// set) from this space's record and nothing else: any member that holds the space can do it,
     /// whether or not it took part. Nothing is fetched and nothing is sent.

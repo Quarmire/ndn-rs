@@ -35,7 +35,9 @@ use futures::FutureExt;
 use ndn_foundation_types::Name;
 use ndn_heap::host::NodeHandle;
 use ndn_heap::wire::{is_namespace, log_name, parse_log_name, parse_space_name};
-use ndn_heap::{GetOptions, Heap, HeapError, Live, Readers, Select, StateNotices, Timestamp};
+use ndn_heap::{
+    GetOptions, Heap, HeapError, HeldHeap, Live, Readers, Select, StateNotices, Timestamp,
+};
 use ndn_security::self_certifying::personal_namespace_of;
 use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
@@ -314,8 +316,8 @@ impl Grants {
 
     // ---- what the members make of a person -------------------------------------------------
 
-    fn heap(&self, space: &Name) -> Option<Heap> {
-        self.node.space(space).filter(Heap::members_known)
+    fn heap(&self, space: &Name) -> Option<HeldHeap> {
+        self.node.space_held(space).filter(HeldHeap::members_known)
     }
 
     /// What the members of `space` make of `person`: a writer, or a reader, or out.
@@ -654,7 +656,7 @@ impl Grants {
     }
 
     /// The departure mark the end of `note` by the members makes: the entry that removed
-    /// the person (`Heap::removed_by`, the same on every device that holds the same
+    /// the person (`HeldHeap::removed_by`, the same on every device that holds the same
     /// entries) and the date by this device's clock; `None` when the policy keeps no mark
     /// (`departure_for` is zero) or no entry removed the person (a cut dropped them).
     fn departure_mark(&self, note: &GrantNote, now: Timestamp) -> Option<Mark> {
@@ -662,7 +664,10 @@ impl Grants {
         if keep.is_zero() {
             return None;
         }
-        let removed = self.node.space(&note.space)?.removed_by(&note.namespace)?;
+        let removed = self
+            .node
+            .space_held(&note.space)?
+            .removed_by(&note.namespace)?;
         let ms = u64::try_from(keep.as_millis()).unwrap_or(u64::MAX);
         Some(Mark {
             record: log_name(&removed.device, &note.space, removed.seq),

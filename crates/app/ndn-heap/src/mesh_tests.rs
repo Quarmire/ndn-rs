@@ -357,7 +357,7 @@ async fn d12_a_restored_old_image_with_peers_online_raises_rolledback_and_reuses
     eventually("the phone holds every entry the laptop signed", || async {
         has(&theirs, "/a", "v29").await
             && phone.inner.high(&space(), &m.devs[0].name) >= top
-            && theirs.inner.log.lock().missing().is_empty()
+            && theirs.held().inner.log.lock().missing().is_empty()
     })
     .await;
     drop(heap);
@@ -455,7 +455,7 @@ async fn a_reader_that_hears_only_the_top_counter_learns_a_declared_void_from_th
                     .store
                     .get(&log_name(&m.devs[1].name, &space(), first.seq))
                     .is_some()
-                && theirs.inner.log.lock().missing().is_empty()
+                && theirs.held().inner.log.lock().missing().is_empty()
         },
     )
     .await;
@@ -479,7 +479,7 @@ async fn a_forged_counter_for_a_vouched_device_leaves_the_heap_ready() {
         has(&heap, "/b", "phone").await
     })
     .await;
-    heap.inner.group.on_update(SyncUpdate {
+    heap.held().inner.group.on_update(SyncUpdate {
         publisher: m.devs[1].name.to_string(),
         name: m.devs[1].name.clone(),
         low_seq: 1,
@@ -489,7 +489,7 @@ async fn a_forged_counter_for_a_vouched_device_leaves_the_heap_ready() {
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
-        heap.ready() && heap.inner.log.lock().missing().is_empty(),
+        heap.ready() && heap.held().inner.log.lock().missing().is_empty(),
         "a counter nothing signed leaves nothing wanted"
     );
 }

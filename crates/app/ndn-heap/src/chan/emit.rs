@@ -24,7 +24,7 @@ use super::wire::{ChanAsk, ChannelMode, SLOTS_MAX, carrier};
 use crate::error::HeapError;
 use crate::node::NodeInner;
 use crate::rt::{self, Instant};
-use crate::space::Heap;
+use crate::space::HeldHeap;
 
 /// How long the close of a node waits for its channels' `END` frames to be written.
 const END_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -215,7 +215,7 @@ impl NodeInner {
     }
 }
 
-impl Heap {
+impl HeldHeap {
     /// Send `bytes` to the receivers of this space's live channel of `opts.mode`, as the emission
     /// of `path` (relative to the space): ephemeral, never an entry (docs/specs/channel.md).
     ///
@@ -231,7 +231,7 @@ impl Heap {
     ///
     /// **Your own readers are given the message too** (channel.md §17.11), and a `Reliable` or
     /// `Window` emission waits for every [`Congestion::Block`](crate::Congestion::Block) reader of
-    /// this node (the default of [`Heap::get`]) that has no room for it. A task that holds such an
+    /// this node (the default of [`HeldHeap::get`]) that has no room for it. A task that holds such an
     /// [`Items`](super::items::Items) and awaits `emit` waits for itself: read the `Items` in
     /// another task or in the same `select!`, or open the `get` with `Congestion::Drop`.
     ///

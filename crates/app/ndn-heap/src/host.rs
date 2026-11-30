@@ -26,7 +26,7 @@
 //! * [`note_joined`](NodeHandle::note_joined) and
 //!   [`fetch_entry`](NodeHandle::fetch_entry): what a join and a departure need
 //!   of the space that the space's own surface does not give.
-//! * [`Heap::removed_by`]: the Members entry that removed a person.
+//! * [`HeldHeap::removed_by`]: the Members entry that removed a person.
 //!
 //! [`Node`](crate::Node) dereferences to a [`NodeHandle`], so every method here
 //! is the node's own; the handle is what an [`Extension`] keeps, since a node
@@ -49,7 +49,7 @@ use crate::error::{HeapError, Timestamp};
 use crate::log::Log;
 use crate::node::{Config, NodeInner};
 use crate::register::EntryId;
-use crate::space::Heap;
+use crate::space::{Heap, HeldHeap};
 use crate::store::Kind;
 use crate::wire::{CORE_KEYWORDS, parse_log_name};
 
@@ -412,12 +412,23 @@ impl NodeHandle {
 
     /// Join a space made elsewhere ([`Node::open`](crate::Node::open)).
     pub async fn open(&self, space: &Name) -> Result<Heap, HeapError> {
+        self.inner.open_space(space).await.map(Heap::of)
+    }
+
+    /// As [`Self::open`], and the space as the holder works on it: a [`HeldHeap`], which has the
+    /// sibling surface of the node ([`HeldHeap::removed_by`]) that a [`Heap`] has not.
+    pub async fn open_held(&self, space: &Name) -> Result<HeldHeap, HeapError> {
         self.inner.open_space(space).await
     }
 
     /// The space `space`, if the node has it open as a member
     /// ([`Node::space`](crate::Node::space)).
     pub fn space(&self, space: &Name) -> Option<Heap> {
+        self.inner.member_space(space).map(Heap::of)
+    }
+
+    /// As [`Self::space`], and the space as the holder works on it ([`Self::open_held`]).
+    pub fn space_held(&self, space: &Name) -> Option<HeldHeap> {
         self.inner.member_space(space)
     }
 
@@ -569,7 +580,7 @@ impl NodeHandle {
     }
 }
 
-impl Heap {
+impl HeldHeap {
     /// The Members entry that removed `person`, who the space lists no more
     /// (neither as writer nor as reader): of the entries applied that remove an
     /// Add of hers, the one of the lowest signed digest, so that every node

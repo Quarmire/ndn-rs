@@ -33,7 +33,7 @@ use super::wire::ChannelMode;
 use crate::error::HeapError;
 use crate::node::NodeInner;
 use crate::query::AnswerSink;
-use crate::space::{Heap, KeptFeed, KeptStep, StateFeed};
+use crate::space::{HeldHeap, KeptFeed, KeptStep, StateFeed};
 
 /// A message on its way to the sinks: the key of its pair, its sequence, the octets it is
 /// charged for (what it pins, [`super::message::Message::pinned`]) and the item. The item is
@@ -700,7 +700,7 @@ impl std::fmt::Debug for Items {
     }
 }
 
-impl Heap {
+impl HeldHeap {
     /// What this space holds and what its channels deliver, as one stream: the kept values of
     /// the paths under `what` (a path, or everything under a prefix) in path order, then the
     /// changes of kept values as they arrive, and, with [`GetOptions::live`] of

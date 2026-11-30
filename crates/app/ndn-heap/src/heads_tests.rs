@@ -103,7 +103,7 @@ impl Fork {
     }
 
     fn own_seq(&self) -> u64 {
-        self.heap.inner.log.lock().next_seq()
+        self.heap.held().inner.log.lock().next_seq()
     }
 }
 
@@ -308,7 +308,7 @@ async fn a_non_winning_head_arriving_is_told_in_all_mode_and_not_in_winner_mode(
         f.apply(packet).await;
     }
     assert_eq!(
-        f.heap.inner.overflowed(),
+        f.heap.held().inner.overflowed(),
         1,
         "the `All` feed alone queued the heads"
     );
@@ -415,9 +415,10 @@ async fn a_withdrawn_head_with_nothing_to_restore_is_withdrawn_and_headsended() 
 }
 
 fn withdraw(f: &Fork, id: &EntryId) {
-    let mut log = f.heap.inner.log.lock();
+    let held = f.heap.held();
+    let mut log = held.inner.log.lock();
     let fx = log.withdraw(&id.device, id.seq, Refusal::NotMember);
-    f.heap.inner.route(&f.node.inner, &log, fx, false);
+    held.inner.route(&f.node.inner, &log, fx, false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -514,7 +515,10 @@ async fn a_slow_all_reader_catches_up_and_loses_no_head() {
         f.head(1, &path, "one", &[]).await;
         f.head(2, &path, "two", &[]).await;
     }
-    assert!(f.heap.inner.overflowed() > 0, "the queue of two overflowed");
+    assert!(
+        f.heap.held().inner.overflowed() > 0,
+        "the queue of two overflowed"
+    );
 
     let got = drain(&mut items);
     assert!(
@@ -543,7 +547,10 @@ async fn a_follower_may_read_heads_with_live_off() {
     let (node, _) = boot(&dev, cfg()).await;
     let _follower = node.follow(&space()).await.unwrap();
     let held = node.inner.space_of(&space()).expect("the carrier holds it");
-    let heap = Heap::new(held, std::sync::Arc::clone(&node.inner));
+    let heap = Heap::of(crate::space::HeldHeap::new(
+        held,
+        std::sync::Arc::clone(&node.inner),
+    ));
     let mut items = heap
         .get(everything(), all())
         .expect("a follower reads every head with no emissions");
@@ -931,7 +938,7 @@ async fn a_head_beyond_the_64_told_is_not_fetched() {
         f.apply(packet).await;
     }
     assert_eq!(
-        f.heap.inner.unassembled().len(),
+        f.heap.held().inner.unassembled().len(),
         crate::HEADS_MAX,
         "the 64 heads a feed tells are fetched"
     );
@@ -941,9 +948,17 @@ async fn a_head_beyond_the_64_told_is_not_fetched() {
         lowest = lowest.min(id.digest);
         f.apply(packet).await;
     }
-    let held = f.heap.inner.log.lock().register.heads_of(&n("/p")).len();
+    let held = f
+        .heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .register
+        .heads_of(&n("/p"))
+        .len();
     assert_eq!(held, crate::HEADS_MAX + 3);
-    let owed = f.heap.inner.unassembled().len();
+    let owed = f.heap.held().inner.unassembled().len();
     assert_eq!(
         owed,
         crate::HEADS_MAX,
@@ -958,7 +973,7 @@ async fn a_head_beyond_the_64_told_is_not_fetched() {
         "{refused:?}"
     );
     assert_eq!(refused.next(), NextStep::RetryLater);
-    let owed = f.heap.inner.unassembled().len();
+    let owed = f.heap.held().inner.unassembled().len();
     assert_eq!(
         owed,
         crate::HEADS_MAX + 3,
@@ -976,7 +991,7 @@ async fn an_all_feed_reads_ahead_no_more_than_its_byte_budget() {
             .await;
     }
     let order = f.heads_at("/p").await;
-    let heap = &f.heap;
+    let heap = f.heap.held();
     let mut feed = heap
         .inner
         .kept_feed(&heap.node, everything(), Heads::All)

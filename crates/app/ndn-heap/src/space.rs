@@ -55,8 +55,10 @@ use crate::wire::{
 };
 
 mod alerts;
+mod cell;
 mod state;
 use self::alerts::Alerts;
+pub use self::cell::Heap;
 pub(crate) use self::state::StateFeed;
 use self::state::StateQueue;
 
@@ -1900,26 +1902,30 @@ impl SpaceInner {
     }
 }
 
-// -- The handle --------------------------------------------------------------------
+// -- The held heap -----------------------------------------------------------------
 
-/// A space of a node: what a host reads, writes and watches.
+/// A space of a node this process holds: what a host reads, writes and serves, reaching the
+/// node's store, keyring and channels directly. [`Heap`] is the handle an application keeps
+/// (it reaches this through a cell that a takeover can rebind); this is what
+/// the holder side of the node works on, and the sibling surface of a host that is the holder
+/// itself ([`HeldHeap::removed_by`], which a [`Heap`] has not).
 #[derive(Clone)]
-pub struct Heap {
+pub struct HeldHeap {
     pub(crate) inner: Arc<SpaceInner>,
     pub(crate) node: Arc<NodeInner>,
 }
 
-impl std::fmt::Debug for Heap {
+impl std::fmt::Debug for HeldHeap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Heap")
+        f.debug_struct("HeldHeap")
             .field("name", &self.inner.name)
             .finish()
     }
 }
 
-impl Heap {
-    pub(crate) fn new(inner: Arc<SpaceInner>, node: Arc<NodeInner>) -> Heap {
-        Heap { inner, node }
+impl HeldHeap {
+    pub(crate) fn new(inner: Arc<SpaceInner>, node: Arc<NodeInner>) -> HeldHeap {
+        HeldHeap { inner, node }
     }
 
     /// The space's name, `<owner>/32=data/…`.

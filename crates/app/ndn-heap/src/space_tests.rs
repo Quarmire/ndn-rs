@@ -199,7 +199,8 @@ async fn epoch_ready_and_key_notices_follow_what_the_node_comes_to_hold() {
     let (alice, _) = boot(&devs[0], cfg()).await;
     let heap = alice.create(&space(), private(&["/bob"])).await.unwrap();
     let (epoch, key) = {
-        let log = heap.inner.log.lock();
+        let inner = heap.held().inner;
+        let log = inner.log.lock();
         let epoch = log.fold.in_force().expect("an epoch");
         let key = log.keys.key(&space(), &epoch).expect("the creator's key");
         (epoch, key.clone())
@@ -241,10 +242,11 @@ async fn epoch_ready_and_key_notices_follow_what_the_node_comes_to_hold() {
 
     // The key arrives, by the path a granted key takes.
     {
-        let mut log = theirs.inner.log.lock();
+        let inner = theirs.held().inner;
+        let mut log = inner.log.lock();
         let (taken, fx) = log.key_arrived(epoch.clone(), key);
         assert!(taken, "the key opens the epoch's key check");
-        theirs.inner.route(&bob.inner, &log, fx, taken);
+        theirs.held().inner.route(&bob.inner, &log, fx, taken);
     }
     assert_eq!(notice(&mut feed).await, GetNotice::EpochKey(true));
     assert!(theirs.holds_epoch_key());
@@ -264,10 +266,10 @@ async fn alerts_are_told_standing_first_then_as_they_are_raised_and_only_to_a_fe
         seq: 1,
     };
     let refused = refused_alert(7);
-    heap.inner.tell(Change::Alert(rolled.clone()));
-    heap.inner.tell(Change::Alert(refused.clone()));
-    heap.inner.tell(Change::Alert(equivocation.clone()));
-    heap.inner.tell(Change::Alert(gap(1)));
+    heap.held().inner.tell(Change::Alert(rolled.clone()));
+    heap.held().inner.tell(Change::Alert(refused.clone()));
+    heap.held().inner.tell(Change::Alert(equivocation.clone()));
+    heap.held().inner.tell(Change::Alert(gap(1)));
     assert_eq!((heap.rolled_back(), heap.rollbacks()), (true, 1));
 
     let mut feed = state_feed(&heap, StateNotices::ALERTS);
@@ -282,8 +284,8 @@ async fn alerts_are_told_standing_first_then_as_they_are_raised_and_only_to_a_fe
     quiet(&mut feed).await;
 
     // Then each, as raised; also from the code that tells alerts without the log's lock.
-    heap.inner.tell(Change::Alert(gap(2)));
-    heap.inner.tell(Change::Alert(rolled.clone()));
+    heap.held().inner.tell(Change::Alert(gap(2)));
+    heap.held().inner.tell(Change::Alert(rolled.clone()));
     assert_eq!(notice(&mut feed).await, GetNotice::Alert(gap(2)));
     assert_eq!(notice(&mut feed).await, GetNotice::Alert(rolled));
     quiet(&mut members_only).await;
@@ -299,13 +301,13 @@ async fn the_alerts_told_at_start_are_the_standing_and_refused_ones_within_their
         seq,
     };
     for seq in 0..STANDING_MAX as u64 + 8 {
-        heap.inner.tell(Change::Alert(equivocation(seq)));
+        heap.held().inner.tell(Change::Alert(equivocation(seq)));
     }
     for seq in 0..REFUSED_MAX as u64 + 40 {
-        heap.inner.tell(Change::Alert(refused_alert(seq)));
+        heap.held().inner.tell(Change::Alert(refused_alert(seq)));
     }
     for resumed in 0..100 {
-        heap.inner.tell(Change::Alert(gap(resumed)));
+        heap.held().inner.tell(Change::Alert(gap(resumed)));
     }
     let mut feed = state_feed(&heap, StateNotices::ALERTS);
     let mut told = Vec::new();
@@ -349,20 +351,24 @@ async fn nothing_asked_is_nothing_told_and_a_space_with_no_state_feed_keeps_none
     // A reader of kept values is told no notice of the state, and no feed of the state exists.
     let mut kept = watch(&heap);
     heap.change(changed(&["/bob"], &[], &[])).await.unwrap();
-    heap.inner.tell(Change::Alert(gap(1)));
+    heap.held().inner.tell(Change::Alert(gap(1)));
     quiet(&mut kept).await;
-    assert_eq!(heap.inner.state_feeds(), 0, "no state feed, no subscriber");
+    assert_eq!(
+        heap.held().inner.state_feeds(),
+        0,
+        "no state feed, no subscriber"
+    );
 
     // A state feed is a subscriber for as long as it lives, and no longer.
     let (one, two) = (
         state_feed(&heap, StateNotices::MEMBERS),
         state_feed(&heap, StateNotices::ALERTS),
     );
-    assert_eq!(heap.inner.state_feeds(), 2);
+    assert_eq!(heap.held().inner.state_feeds(), 2);
     drop(one);
-    assert_eq!(heap.inner.state_feeds(), 1);
+    assert_eq!(heap.held().inner.state_feeds(), 1);
     drop(two);
-    assert_eq!(heap.inner.state_feeds(), 0);
+    assert_eq!(heap.held().inner.state_feeds(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -372,13 +378,13 @@ async fn a_state_feed_that_leaves_alerts_unread_is_told_how_many_it_lost_and_goe
     let heap = node.create(&space(), public()).await.unwrap();
     let mut feed = state_feed(&heap, StateNotices::ALERTS);
     for resumed in 0..ALERTS_QUEUE_MAX as u64 + 10 {
-        heap.inner.tell(Change::Alert(gap(resumed)));
+        heap.held().inner.tell(Change::Alert(gap(resumed)));
     }
     for resumed in 0..ALERTS_QUEUE_MAX as u64 {
         assert_eq!(notice(&mut feed).await, GetNotice::Alert(gap(resumed)));
     }
     assert_eq!(notice(&mut feed).await, GetNotice::Lagged { missed: 10 });
-    heap.inner.tell(Change::Alert(gap(1_000)));
+    heap.held().inner.tell(Change::Alert(gap(1_000)));
     assert_eq!(notice(&mut feed).await, GetNotice::Alert(gap(1_000)));
 }
 
@@ -560,7 +566,8 @@ async fn a_writer_in_a_private_space_seals_and_a_reader_outside_the_audience_get
 /// another owner device's Members entry would be, but not routed: nothing is
 /// told to repair.
 fn outgrow_the_epoch(heap: &Heap) {
-    let mut log = heap.inner.log.lock();
+    let inner = heap.held().inner;
+    let mut log = inner.log.lock();
     let ops = log.remove_ops(&n("/bob"));
     assert!(!ops.is_empty());
     let step = log
@@ -611,8 +618,9 @@ async fn an_own_members_entry_spawns_no_task_to_sign_its_epoch() {
             .num_alive_tasks()
     };
     let before = alive();
-    heap.inner
-        .sign_with(&heap.node, |log| {
+    heap.held()
+        .inner
+        .sign_with(&heap.held().node, |log| {
             let ops = log.remove_ops(&n("/bob"));
             log.sign_members(crate::wire::MembersBody { create: None, ops }, 0)
         })
@@ -629,15 +637,29 @@ async fn a_reader_added_by_change_and_removed_again_cannot_open_the_next_put() {
     let dev = solo().await;
     let (node, _) = boot(&dev, cfg()).await;
     let heap = node.create(&space(), private(&[])).await.unwrap();
-    let first = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let first = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     heap.change(changed(&[], &["/bob"], &[])).await.unwrap();
     assert_eq!(
-        heap.inner.log.lock().fold.in_force(),
+        heap.held().inner.log.lock().fold.in_force(),
         Some(first.clone()),
         "an added reader needs no new epoch: it is granted the one in force"
     );
     heap.change(changed(&[], &[], &["/bob"])).await.unwrap();
-    let now = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let now = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     assert_ne!(now, first, "bob holds the old key: a new epoch is signed");
     let id = heap
         .put(&n("/after"), bytes("not for bob"), PutOptions::default())
@@ -657,7 +679,7 @@ async fn revoking_a_reader_devices_key_makes_an_owner_device_sign_a_new_epoch_on
     let devs = world(&["/alice/laptop", "/bob/phone"]).await;
     let (node, _) = boot(&devs[0], cfg()).await;
     let heap = node.create(&space(), private(&["/bob"])).await.unwrap();
-    let in_force = |heap: &Heap| heap.inner.log.lock().fold.in_force();
+    let in_force = |heap: &Heap| heap.held().inner.log.lock().fold.in_force();
     let first = in_force(&heap).expect("an epoch");
     let revoking = ndn_security::SignedTrustContext::hierarchical(n("/bob"))
         .with_version(2)
@@ -679,7 +701,8 @@ async fn revoking_a_reader_devices_key_makes_an_owner_device_sign_a_new_epoch_on
     }
     let second = second.expect("an owner device signs a new epoch for the revocation");
     {
-        let log = heap.inner.log.lock();
+        let inner = heap.held().inner;
+        let log = inner.log.lock();
         let fold = &log.fold;
         assert!(fold.complete());
         assert_eq!(
@@ -709,7 +732,7 @@ async fn revoking_a_reader_devices_key_makes_an_owner_device_sign_a_new_epoch_on
     let (node, _) = boot(&devs[0], cfg()).await;
     let heap = node.open(&space()).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(heap.inner.log.lock().fold.epochs().len(), 2);
+    assert_eq!(heap.held().inner.log.lock().fold.epochs().len(), 2);
 }
 
 /// Stage-7 L5: a reader's device whose key this node suspects holds the epoch key in force and
@@ -720,7 +743,7 @@ async fn suspecting_a_reader_devices_key_makes_an_owner_device_sign_a_new_epoch_
     let devs = world(&["/alice/laptop", "/bob/phone"]).await;
     let (node, _) = boot(&devs[0], cfg()).await;
     let heap = node.create(&space(), private(&["/bob"])).await.unwrap();
-    let in_force = |heap: &Heap| heap.inner.log.lock().fold.in_force();
+    let in_force = |heap: &Heap| heap.held().inner.log.lock().fold.in_force();
     let first = in_force(&heap).expect("an epoch");
     node.suspect(
         &devs[1].name.clone().append("KEY").append("1"),
@@ -740,7 +763,8 @@ async fn suspecting_a_reader_devices_key_makes_an_owner_device_sign_a_new_epoch_
     let second = second
         .expect("an owner device signs a new epoch for the suspicion of a reader device's key");
     {
-        let log = heap.inner.log.lock();
+        let inner = heap.held().inner;
+        let log = inner.log.lock();
         assert!(log.fold.complete());
         assert_eq!(
             log.fold.epoch_tips(),
@@ -769,7 +793,7 @@ async fn suspecting_a_reader_devices_key_makes_an_owner_device_sign_a_new_epoch_
     let (node, _) = boot(&devs[0], cfg()).await;
     let heap = node.open(&space()).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(heap.inner.log.lock().fold.epochs().len(), 2);
+    assert_eq!(heap.held().inner.log.lock().fold.epochs().len(), 2);
 }
 
 /// Stage-7 L6: lost keys of one person's devices (a burst of keys each marked suspected, as
@@ -791,7 +815,7 @@ async fn a_burst_of_lost_keys_owes_one_epoch_per_interval() {
     });
     let (node, _) = boot(&devs[0], config).await;
     let heap = node.create(&space(), private(&["/bob"])).await.unwrap();
-    let epochs = |heap: &Heap| heap.inner.log.lock().fold.epochs().len();
+    let epochs = |heap: &Heap| heap.held().inner.log.lock().fold.epochs().len();
     let key = |i: u32| n(&format!("/bob/d{i}")).append("KEY").append("1");
     let wait_for = |want: usize| {
         let heap = &heap;
@@ -815,7 +839,7 @@ async fn a_burst_of_lost_keys_owes_one_epoch_per_interval() {
     for i in 2..=5 {
         node.suspect(&key(i), crate::error::Timestamp(1)).unwrap();
     }
-    let owed = heap.inner.repair_epoch(&node.inner).await.unwrap();
+    let owed = heap.held().inner.repair_epoch(&node.inner).await.unwrap();
     assert!(
         owed.is_none(),
         "a second epoch for lost keys was signed inside the interval: lost keys may owe at most \
@@ -830,7 +854,8 @@ async fn a_burst_of_lost_keys_owes_one_epoch_per_interval() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(epochs(&heap), 3, "one epoch for the four keys");
     assert!(
-        heap.inner
+        heap.held()
+            .inner
             .repair_epoch(&node.inner)
             .await
             .unwrap()
@@ -841,7 +866,8 @@ async fn a_burst_of_lost_keys_owes_one_epoch_per_interval() {
     // A loss after it starts a new interval.
     node.suspect(&key(6), crate::error::Timestamp(1)).unwrap();
     assert!(
-        heap.inner
+        heap.held()
+            .inner
             .repair_epoch(&node.inner)
             .await
             .unwrap()
@@ -918,7 +944,7 @@ async fn a_reader_devices_lapse_makes_an_owner_device_sign_a_new_epoch_once() {
     config.lapse_sweep = Duration::from_millis(100);
     let (node, _) = boot(&devs[0].layered(), config.clone()).await;
     let heap = node.create(&space(), private(&["/bob"])).await.unwrap();
-    let in_force = |heap: &Heap| heap.inner.log.lock().fold.in_force();
+    let in_force = |heap: &Heap| heap.held().inner.log.lock().fold.in_force();
     let first = in_force(&heap).expect("an epoch");
     // The phone is granted the key: what the granter records once its seal key packet verifies.
     let (key, ask) = grant_ask_of(&node, &devs[1], &first, [9; 32]);
@@ -942,7 +968,8 @@ async fn a_reader_devices_lapse_makes_an_owner_device_sign_a_new_epoch_once() {
     let second =
         second.expect("an owner device signs a new epoch for the lapse of a reader's device");
     {
-        let log = heap.inner.log.lock();
+        let inner = heap.held().inner;
+        let log = inner.log.lock();
         assert!(log.fold.complete());
         assert_eq!(
             log.fold.epoch_tips(),
@@ -960,12 +987,12 @@ async fn a_reader_devices_lapse_makes_an_owner_device_sign_a_new_epoch_once() {
     );
     // Not again: the lapse is accounted for.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(heap.inner.log.lock().fold.epochs().len(), 2);
+    assert_eq!(heap.held().inner.log.lock().fold.epochs().len(), 2);
     node.close().await;
     let (node, _) = boot(&devs[0].layered(), config).await;
     let heap = node.open(&space()).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(heap.inner.log.lock().fold.epochs().len(), 2);
+    assert_eq!(heap.held().inner.log.lock().fold.epochs().len(), 2);
 }
 
 /// Stage-7 L6: the interval between epochs for lost keys covers the epochs a lapse owes too.
@@ -996,8 +1023,15 @@ async fn a_lapse_inside_the_interval_of_a_loss_epoch_waits_for_its_end() {
     });
     let (node, _) = boot(&devs[0].layered(), config).await;
     let heap = node.create(&space(), private(&["/bob"])).await.unwrap();
-    let epochs = |heap: &Heap| heap.inner.log.lock().fold.epochs().len();
-    let first = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let epochs = |heap: &Heap| heap.held().inner.log.lock().fold.epochs().len();
+    let first = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     let (key, ask) = grant_ask_of(&node, &devs[1], &first, [9; 32]);
     node.inner.note_grantee(&space(), &key, &ask).unwrap();
 
@@ -1017,7 +1051,7 @@ async fn a_lapse_inside_the_interval_of_a_loss_epoch_waits_for_its_end() {
     // The phone's certificate lapses and a sweep sees it.
     let mut seen = false;
     for _ in 0..150 {
-        if !heap.inner.lapsed.lock().is_empty() {
+        if !heap.held().inner.lapsed.lock().is_empty() {
             seen = true;
             break;
         }
@@ -1025,7 +1059,8 @@ async fn a_lapse_inside_the_interval_of_a_loss_epoch_waits_for_its_end() {
     }
     assert!(seen, "a sweep finds the lapsed certificate");
     assert!(
-        heap.inner
+        heap.held()
+            .inner
             .repair_epoch(&node.inner)
             .await
             .unwrap()
@@ -1089,7 +1124,14 @@ async fn a_reader_devices_lapse_owes_an_epoch_after_the_owner_device_restarted()
     config.lapse_sweep = Duration::from_millis(100);
     let (node, _) = boot(&devs[0].layered(), config.clone()).await;
     let heap = node.create(&space(), private(&["/bob"])).await.unwrap();
-    let first = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let first = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     let (key, ask) = grant_ask_of(&node, &devs[1], &first, [9; 32]);
     node.inner.note_grantee(&space(), &key, &ask).unwrap();
     node.close().await;
@@ -1100,7 +1142,7 @@ async fn a_reader_devices_lapse_owes_an_epoch_after_the_owner_device_restarted()
     let heap = node.open(&space()).await.unwrap();
     let mut second = None;
     for _ in 0..150 {
-        if let Some(e) = heap.inner.log.lock().fold.in_force()
+        if let Some(e) = heap.held().inner.log.lock().fold.in_force()
             && e != first
         {
             second = Some(e);
@@ -1123,24 +1165,32 @@ async fn a_grantee_that_stays_undecided_for_the_stated_sweeps_owes_the_epoch() {
     let owner = devs[0].layered();
     let (node, _) = boot(&owner, cfg()).await;
     let heap = node.create(&space(), private(&["/bob"])).await.unwrap();
-    let first = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let first = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     let (key, ask) = grant_ask_of(&node, &devs[1], &first, [9; 32]);
     // A record that carries no chain, on a node that holds no certificate of the phone.
     let ask = crate::wire::GrantAsk::new(space(), first.clone(), ask.seal_packet.clone()).unwrap();
     owner.validator.cert_cache().remove(&key);
     node.inner.note_grantee(&space(), &key, &ask).unwrap();
     let owed = |heap: &Heap| {
-        let log = heap.inner.log.lock();
-        heap.inner.loss_owed(&node.inner, &log)
+        let inner = heap.held().inner;
+        let log = inner.log.lock();
+        inner.loss_owed(&node.inner, &log)
     };
     for sweep in 1..PENDING_SWEEPS_MAX {
-        heap.inner.sweep_lapsed(&node.inner).await;
+        heap.held().inner.sweep_lapsed(&node.inner).await;
         assert!(
             !owed(&heap),
             "no epoch is owed after {sweep} undecided sweeps"
         );
     }
-    heap.inner.sweep_lapsed(&node.inner).await;
+    heap.held().inner.sweep_lapsed(&node.inner).await;
     assert!(
         owed(&heap),
         "a grantee undecided for {PENDING_SWEEPS_MAX} sweeps in a row owes no epoch"
@@ -1163,7 +1213,14 @@ async fn one_readers_devices_cannot_fill_the_grantee_table() {
         .create(&space(), private(&["/bob", "/carol"]))
         .await
         .unwrap();
-    let first = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let first = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     let ask = |device: &str| {
         let key = n(device).append("KEY").append("1");
         let (_, ask) = grant_ask_of(&node, &devs[1], &first, [9; 32]);
@@ -1208,7 +1265,14 @@ async fn the_records_of_a_removed_reader_and_of_a_revoked_key_end() {
         .create(&space(), private(&["/bob", "/carol"]))
         .await
         .unwrap();
-    let first = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let first = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     let records = || {
         node.inner
             .store
@@ -1235,7 +1299,7 @@ async fn the_records_of_a_removed_reader_and_of_a_revoked_key_end() {
     // A person the space does not list (a record kept for her) is ended by the sweep.
     note(&devs[3], "/dave/member/d0");
     assert_eq!(records(), 2);
-    heap.inner.sweep_lapsed(&node.inner).await;
+    heap.held().inner.sweep_lapsed(&node.inner).await;
     assert_eq!(
         records(),
         1,
@@ -1251,7 +1315,7 @@ async fn the_records_of_a_removed_reader_and_of_a_revoked_key_end() {
         .keyring()
         .adopt_update(Arc::new(revoking))
         .expect("adopted");
-    heap.inner.sweep_lapsed(&node.inner).await;
+    heap.held().inner.sweep_lapsed(&node.inner).await;
     assert_eq!(records(), 0, "the record of a revoked key stays");
 }
 
@@ -1275,7 +1339,14 @@ async fn grant_to_bobs(
     .await;
     let (node, _) = boot(&devs[0].layered(), cfg()).await;
     let heap = node.create(&space(), private(&["/bob"])).await.unwrap();
-    let epoch = heap.inner.log.lock().fold.in_force().expect("an epoch");
+    let epoch = heap
+        .held()
+        .inner
+        .log
+        .lock()
+        .fold
+        .in_force()
+        .expect("an epoch");
     let bob = devs
         .iter()
         .find(|d| d.name == n(asker))
@@ -1354,7 +1425,8 @@ async fn bobs_tablet_asks_bobs_phone(
     let (alice, _) = boot(pick(0), cfg()).await;
     let heap = alice.create(&space(), private(&["/bob"])).await.unwrap();
     let (epoch, key) = {
-        let log = heap.inner.log.lock();
+        let inner = heap.held().inner;
+        let log = inner.log.lock();
         let epoch = log.fold.in_force().expect("an epoch");
         let key = log
             .keys
@@ -1367,7 +1439,13 @@ async fn bobs_tablet_asks_bobs_phone(
     let theirs = phone.open(&space()).await.unwrap();
     deliver(&devs[0], &phone).await;
     assert!(
-        theirs.inner.log.lock().key_arrived(epoch.clone(), key).0,
+        theirs
+            .held()
+            .inner
+            .log
+            .lock()
+            .key_arrived(epoch.clone(), key)
+            .0,
         "the phone holds the epoch key"
     );
     let tablet = &devs[2];
@@ -1418,10 +1496,11 @@ async fn an_owner_device_signs_the_epoch_a_members_entry_of_another_leaves_incom
     let (phone, _) = boot(&devs[1], cfg()).await;
     let theirs = phone.open(&space()).await.unwrap();
     deliver(&devs[0], &phone).await;
-    assert!(theirs.inner.log.lock().fold.complete());
+    assert!(theirs.held().inner.log.lock().fold.complete());
     // The laptop removes bob and does not sign the epoch (it goes dark).
     {
-        let mut log = heap.inner.log.lock();
+        let inner = heap.held().inner;
+        let mut log = inner.log.lock();
         let ops = log.remove_ops(&n("/bob"));
         let _ = log
             .sign_members(crate::wire::MembersBody { create: None, ops }, 0)
@@ -1444,7 +1523,7 @@ async fn an_owner_device_signs_the_epoch_a_members_entry_of_another_leaves_incom
     );
     // On arrival the phone, an owner device, repairs the epoch.
     for _ in 0..100 {
-        if theirs.inner.log.lock().fold.complete() {
+        if theirs.held().inner.log.lock().fold.complete() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1954,6 +2033,7 @@ async fn a_kept_feed_that_reads_the_heads_again_ends_while_an_entry_is_held_clos
     let theirs = bob.open(&space()).await.unwrap();
     // Made before anything is held: nothing is closed yet.
     let mut feed = theirs
+        .held()
         .inner
         .kept_feed(
             &bob.inner,
@@ -2008,7 +2088,7 @@ async fn changes_a_kept_feed_does_not_want_never_take_a_place_in_its_queue() {
             .unwrap();
     }
     assert_eq!(
-        heap.inner.overflowed(),
+        heap.held().inner.overflowed(),
         0,
         "24 changes the feed over `/a` does not want filled its queue of 4"
     );

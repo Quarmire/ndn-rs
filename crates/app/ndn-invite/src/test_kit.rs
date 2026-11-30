@@ -16,7 +16,7 @@ use bytes::Bytes;
 use ndn_app::{AppError, Connection, EngineAppExt};
 use ndn_engine::{EngineBuilder, ForwarderEngine};
 use ndn_foundation_types::Name;
-use ndn_heap::{Clock, Config, Heap, Node, Readers, Share, Timestamp, Transport};
+use ndn_heap::{Clock, Config, HeldHeap, Node, Readers, Share, Timestamp, Transport};
 use ndn_packet::Data;
 use ndn_security::cert_name::{DEFAULT_ISSUER, new_cert_name};
 use ndn_security::{
@@ -765,9 +765,9 @@ pub(crate) async fn alice() -> Offered {
     alice_offers(laptop, alice, Role::Writer).await
 }
 
-/// The heap of `space` on `device`, which has it open.
-pub(crate) fn heap(device: &Rig, space: &Name) -> Heap {
-    device.node.space(space).expect("the space is open")
+/// The heap of `space` on `device`, which has it open, as the holder works on it.
+pub(crate) fn heap(device: &Rig, space: &Name) -> HeldHeap {
+    device.node.space_held(space).expect("the space is open")
 }
 
 /// The ask `joiner` sends `inviter` for `offer`, as `join` builds it, its credentials

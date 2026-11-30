@@ -90,11 +90,12 @@ async fn two_slots_of_one_sender_are_two_channels_with_their_own_ids_keys_and_se
     heap.emit(&n("/p0"), BYTES, EmitOptions::latest())
         .await
         .unwrap();
-    let one = heap.open_slot(ChannelMode::Latest).unwrap();
-    let two = heap.open_slot(ChannelMode::Latest).unwrap();
+    let one = heap.held().open_slot(ChannelMode::Latest).unwrap();
+    let two = heap.held().open_slot(ChannelMode::Latest).unwrap();
     assert_eq!((one, two), (1, 2), "the holder numbers from 1");
     for (slot, path) in [(1, "/p1a"), (2, "/p2"), (1, "/p1b")] {
-        heap.emit_slot(slot, &n(path), BYTES, EmitOptions::latest())
+        heap.held()
+            .emit_slot(slot, &n(path), BYTES, EmitOptions::latest())
             .await
             .unwrap();
     }
@@ -150,8 +151,8 @@ async fn an_ask_for_slot_two_is_answered_with_slot_two_and_lists_the_siblings() 
     heap.emit(&n("/p"), BYTES, EmitOptions::latest())
         .await
         .unwrap();
-    heap.open_slot(ChannelMode::Latest).unwrap();
-    heap.open_slot(ChannelMode::Latest).unwrap();
+    heap.held().open_slot(ChannelMode::Latest).unwrap();
+    heap.held().open_slot(ChannelMode::Latest).unwrap();
     let table = &alice.inner.chan.channels;
     let space = space();
 
@@ -193,7 +194,7 @@ async fn an_ask_without_a_slot_is_answered_with_the_lowest_live_slot_and_makes_s
             .is_some()
     );
     // A new slot is the next number, and the lowest live is still 0.
-    assert_eq!(heap.open_slot(ChannelMode::Latest).unwrap(), 1);
+    assert_eq!(heap.held().open_slot(ChannelMode::Latest).unwrap(), 1);
     let low = session(bob, alice, ChannelMode::Latest, None).await;
     assert_eq!((low.slot, low.slots), (0, vec![0, 1]));
 
@@ -203,8 +204,8 @@ async fn an_ask_without_a_slot_is_answered_with_the_lowest_live_slot_and_makes_s
     let (share, change) = public_with(&["/bob"], &[]);
     let heap = shared(&rig, share, change).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
-    assert_eq!(heap.open_slot(ChannelMode::Latest).unwrap(), 1);
-    assert_eq!(heap.open_slot(ChannelMode::Latest).unwrap(), 2);
+    assert_eq!(heap.held().open_slot(ChannelMode::Latest).unwrap(), 1);
+    assert_eq!(heap.held().open_slot(ChannelMode::Latest).unwrap(), 2);
     let low = session(bob, alice, ChannelMode::Latest, None).await;
     assert_eq!((low.slot, low.slots), (1, vec![1, 2]));
     let none = refusal(bob, alice, ChannelMode::Latest, Some(0)).await;
@@ -229,7 +230,7 @@ async fn an_ask_for_a_slot_that_is_not_live_is_a_signed_refusal_after_judging_an
     heap.emit(&n("/p"), BYTES, EmitOptions::latest())
         .await
         .unwrap();
-    heap.open_slot(ChannelMode::Latest).unwrap();
+    heap.held().open_slot(ChannelMode::Latest).unwrap();
 
     let why = refusal(bob, alice, ChannelMode::Latest, Some(5)).await;
     assert_eq!(why.code, RefusalCode::NoSuchSlot);
@@ -276,22 +277,22 @@ async fn the_ninth_slot_is_authors_full_a_closed_slot_is_not_numbered_again_and_
         .await
         .unwrap();
     for want in 1..=7 {
-        assert_eq!(heap.open_slot(mode).unwrap(), want);
+        assert_eq!(heap.held().open_slot(mode).unwrap(), want);
     }
     // Slot 0 and seven apps are eight live slots.
-    let full = heap.open_slot(mode).unwrap_err();
+    let full = heap.held().open_slot(mode).unwrap_err();
     assert!(
         matches!(&full, EmitError::TooLarge { what, max: 8, .. } if what.contains("AuthorsFull")),
         "{full:?}"
     );
     assert_eq!(full.next(), crate::error::NextStep::FixRequest);
     // Another mode has slots of its own.
-    assert_eq!(heap.open_slot(ChannelMode::Reliable).unwrap(), 1);
+    assert_eq!(heap.held().open_slot(ChannelMode::Reliable).unwrap(), 1);
 
     // Closing one frees a place but not its number.
-    assert!(heap.close_slot(mode, 1));
-    assert!(!heap.close_slot(mode, 1), "once");
-    assert_eq!(heap.open_slot(mode).unwrap(), 8, "never reused");
+    assert!(heap.held().close_slot(mode, 1));
+    assert!(!heap.held().close_slot(mode, 1), "once");
+    assert_eq!(heap.held().open_slot(mode).unwrap(), 8, "never reused");
     let table = &alice.inner.chan.channels;
     assert!(table.current(&space, mode, 1).is_none());
     assert!(table.current(&space, mode, 2).is_some(), "the others go on");
@@ -305,6 +306,7 @@ async fn the_ninth_slot_is_authors_full_a_closed_slot_is_not_numbered_again_and_
     // A closed slot, and one never opened, are not ready for an emission, and say so.
     for slot in [1u16, 40] {
         let why = heap
+            .held()
             .emit_slot(slot, &n("/p"), BYTES, EmitOptions::latest())
             .await
             .unwrap_err();
@@ -315,7 +317,7 @@ async fn the_ninth_slot_is_authors_full_a_closed_slot_is_not_numbered_again_and_
     }
     // `Ask` is no mode of `emit`, so it has no author slots.
     assert!(matches!(
-        heap.open_slot(ChannelMode::Ask),
+        heap.held().open_slot(ChannelMode::Ask),
         Err(EmitError::FixRequest { .. })
     ));
 }
@@ -331,7 +333,7 @@ async fn a_trust_removal_rekeys_every_slot_each_with_its_own_key() {
     heap.emit(&n("/p"), BYTES, EmitOptions::latest())
         .await
         .unwrap();
-    heap.open_slot(mode).unwrap();
+    heap.held().open_slot(mode).unwrap();
     for asker in [bob, carol] {
         for slot in [0, 1] {
             let got = session(asker, alice, mode, Some(slot)).await;
@@ -418,8 +420,8 @@ async fn the_announce_lists_the_live_slots_of_a_mode_and_none_when_slot_zero_is_
     );
     assert_eq!(alone.slots_of(ChannelMode::Latest), vec![0]);
 
-    heap.open_slot(ChannelMode::Latest).unwrap();
-    heap.open_slot(ChannelMode::Latest).unwrap();
+    heap.held().open_slot(ChannelMode::Latest).unwrap();
+    heap.held().open_slot(ChannelMode::Latest).unwrap();
     heap.emit(&n("/p"), BYTES, EmitOptions::reliable())
         .await
         .unwrap();
@@ -447,7 +449,7 @@ async fn app_slots_leave_the_node_its_own_so_its_first_emit_stays_answerable_and
     let mode = ChannelMode::Latest;
     let mut opened = 0;
     for _ in 0..SLOTS_MAX {
-        if heap.open_slot(mode).is_ok() {
+        if heap.held().open_slot(mode).is_ok() {
             opened += 1;
         }
     }
@@ -484,15 +486,18 @@ async fn closing_slots_leaves_no_sender_entry_behind() {
     let own = tx.all().len();
     assert_eq!(own, 1, "the node's own sender");
     for _ in 0..3 {
-        let slots: Vec<u16> = (0..4).map(|_| heap.open_slot(mode).unwrap()).collect();
+        let slots: Vec<u16> = (0..4)
+            .map(|_| heap.held().open_slot(mode).unwrap())
+            .collect();
         for slot in &slots {
-            heap.emit_slot(*slot, &n("/p"), BYTES, EmitOptions::latest())
+            heap.held()
+                .emit_slot(*slot, &n("/p"), BYTES, EmitOptions::latest())
                 .await
                 .unwrap();
         }
         assert_eq!(tx.all().len(), own + 4, "a sender for each open slot");
         for slot in &slots {
-            assert!(heap.close_slot(mode, *slot));
+            assert!(heap.held().close_slot(mode, *slot));
         }
         alice.inner.chan_tick(crate::rt::Instant::now()).await;
         assert_eq!(

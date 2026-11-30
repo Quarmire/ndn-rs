@@ -98,7 +98,9 @@ async fn a_receiver_asks_each_missing_slot_once_and_holds_all() {
     // Eight live slots: the most a sender has, slot 0 (the node's own, made by its first
     // emission) and seven of apps.
     heap.emit(&n("/p"), X, EmitOptions::latest()).await.unwrap();
-    let apps: Vec<u16> = (0..7).map(|_| heap.open_slot(Latest).unwrap()).collect();
+    let apps: Vec<u16> = (0..7)
+        .map(|_| heap.held().open_slot(Latest).unwrap())
+        .collect();
     assert_eq!(apps, (1..=7).collect::<Vec<u16>>());
     let slots: Vec<u16> = (0..=7).collect();
 
@@ -240,8 +242,8 @@ async fn one_slot_ending_is_told_author_ended_and_the_others_go_on_and_live_ende
     let bob = w.bob();
     let bob_name = w.rig.nodes[1].name().clone();
     let (one, two) = (
-        bob.open_slot(Latest).unwrap(),
-        bob.open_slot(Latest).unwrap(),
+        bob.held().open_slot(Latest).unwrap(),
+        bob.held().open_slot(Latest).unwrap(),
     );
     let mut items = items_of(&w);
     let info = w.join(Latest).await;
@@ -252,14 +254,15 @@ async fn one_slot_ending_is_told_author_ended_and_the_others_go_on_and_live_ende
     .await;
     // Both have delivered, so the receiver has a channel for each.
     for slot in [one, two] {
-        bob.emit_slot(slot, &n("/p"), X, EmitOptions::latest())
+        bob.held()
+            .emit_slot(slot, &n("/p"), X, EmitOptions::latest())
             .await
             .unwrap();
     }
     pump_until(&w, &mut items, |read| items_only(read).len() == 2).await;
 
     // Slot one ends: told once, as the end of an author, and nothing says the stream is over.
-    assert!(bob.close_slot(Latest, one));
+    assert!(bob.held().close_slot(Latest, one));
     let read = pump_until(&w, &mut items, |read| {
         read.iter()
             .any(|r| matches!(r, Err(GetNotice::AuthorEnded { .. })))
@@ -277,14 +280,15 @@ async fn one_slot_ending_is_told_author_ended_and_the_others_go_on_and_live_ende
         "one slot ended while the other is held: AuthorEnded, no LiveEnded"
     );
     // The other slot goes on.
-    bob.emit_slot(
-        two,
-        &n("/p"),
-        Bytes::from_static(b"y"),
-        EmitOptions::latest(),
-    )
-    .await
-    .unwrap();
+    bob.held()
+        .emit_slot(
+            two,
+            &n("/p"),
+            Bytes::from_static(b"y"),
+            EmitOptions::latest(),
+        )
+        .await
+        .unwrap();
     let read = pump_until(&w, &mut items, |read| !items_only(read).is_empty()).await;
     assert_eq!(items_only(&read), vec![(two, b"y".to_vec())]);
     assert!(
@@ -293,7 +297,7 @@ async fn one_slot_ending_is_told_author_ended_and_the_others_go_on_and_live_ende
     );
 
     // The last slot ends: now the stream's live part is over.
-    assert!(bob.close_slot(Latest, two));
+    assert!(bob.held().close_slot(Latest, two));
     let read = pump_until(&w, &mut items, |read| read.iter().any(|r| r.is_err())).await;
     assert_eq!(
         read.iter()
@@ -317,8 +321,8 @@ async fn latest_coalesces_per_slot_and_path_so_two_apps_writing_one_path_both_de
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let bob = w.bob();
     let (one, two) = (
-        bob.open_slot(Latest).unwrap(),
-        bob.open_slot(Latest).unwrap(),
+        bob.held().open_slot(Latest).unwrap(),
+        bob.held().open_slot(Latest).unwrap(),
     );
     let mut items = items_of(&w);
     w.join(Latest).await;
@@ -328,7 +332,8 @@ async fn latest_coalesces_per_slot_and_path_so_two_apps_writing_one_path_both_de
     .await;
     // Two apps write one path; the first writes it twice before anything is read.
     for (slot, bytes) in [(one, "a1"), (two, "b"), (one, "a2")] {
-        bob.emit_slot(slot, &n("/p"), Bytes::from(bytes), EmitOptions::latest())
+        bob.held()
+            .emit_slot(slot, &n("/p"), Bytes::from(bytes), EmitOptions::latest())
             .await
             .unwrap();
     }
@@ -398,8 +403,8 @@ async fn retracted_names_the_slot_and_only_its_sequences() {
     // Bob's two apps have a channel each; Carol holds both and the forgery is in slot 2's.
     let bob_heap = rig.nodes[1].space(&space()).unwrap();
     let (one, two) = (
-        bob_heap.open_slot(Latest).unwrap(),
-        bob_heap.open_slot(Latest).unwrap(),
+        bob_heap.held().open_slot(Latest).unwrap(),
+        bob_heap.held().open_slot(Latest).unwrap(),
     );
     let bob_name = rig.nodes[1].name().clone();
     rig.nodes[2]
@@ -478,7 +483,9 @@ async fn the_announce_lists_the_slots_and_a_hearer_asks_the_ones_it_lacks() {
     let (share, change) = public_with(&["/bob"], &[]);
     let heap = shared_space(&rig, share, change).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
-    let slots: Vec<u16> = (0..3).map(|_| heap.open_slot(Latest).unwrap()).collect();
+    let slots: Vec<u16> = (0..3)
+        .map(|_| heap.held().open_slot(Latest).unwrap())
+        .collect();
     assert_eq!(slots, vec![1, 2, 3]);
     let _listening = bob.inner.chan_listen(&space());
     alice.inner.chan_announce(&space()).await;
@@ -583,8 +590,8 @@ async fn a_renewal_that_does_not_list_a_slot_any_more_ends_it_and_the_items_are_
     let bob = w.bob();
     let bob_name = w.rig.nodes[1].name().clone();
     let (one, two) = (
-        bob.open_slot(Latest).unwrap(),
-        bob.open_slot(Latest).unwrap(),
+        bob.held().open_slot(Latest).unwrap(),
+        bob.held().open_slot(Latest).unwrap(),
     );
     let mut items = items_of(&w);
     w.join(Latest).await;
@@ -593,7 +600,8 @@ async fn a_renewal_that_does_not_list_a_slot_any_more_ends_it_and_the_items_are_
     })
     .await;
     for slot in [one, two] {
-        bob.emit_slot(slot, &n("/p"), X, EmitOptions::latest())
+        bob.held()
+            .emit_slot(slot, &n("/p"), X, EmitOptions::latest())
             .await
             .unwrap();
     }
@@ -601,7 +609,7 @@ async fn a_renewal_that_does_not_list_a_slot_any_more_ends_it_and_the_items_are_
 
     // Slot one is closed at the sender; its `END` stays on the link (nothing is pumped), so what
     // tells carol is her renewal of slot two, whose answer lists slot two alone.
-    assert!(bob.close_slot(Latest, one));
+    assert!(bob.held().close_slot(Latest, one));
     let renewed = w
         .carol()
         .inner

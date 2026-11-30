@@ -796,7 +796,7 @@ async fn a_replayed_ask_admits_one_key_never_two() {
         ),
         other => panic!("two keys presenting one code answered {other:?}"),
     };
-    let listed = |heap: &ndn_heap::Heap, who: &Name| heap.members().writers.contains(who);
+    let listed = |heap: &ndn_heap::HeldHeap, who: &Name| heap.members().writers.contains(who);
     let h = heap(&alice.laptop, &space);
     assert!(listed(&h, &winner), "the admitted key is not listed");
     assert!(!listed(&h, &loser), "the refused key is listed");

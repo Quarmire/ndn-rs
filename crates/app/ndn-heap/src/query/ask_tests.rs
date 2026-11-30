@@ -264,7 +264,10 @@ async fn a_follower_and_an_unlisted_device_may_not_ask() {
     let _follower = node.follow(&space()).await.unwrap();
     let held = node.inner.space_of(&space()).expect("the carrier holds it");
     assert!(held.follower);
-    let heap = Heap::new(held, std::sync::Arc::clone(&node.inner));
+    let heap = Heap::of(crate::space::HeldHeap::new(
+        held,
+        std::sync::Arc::clone(&node.inner),
+    ));
     let refused = heap
         .get(
             Select::Path(n("/q")),
@@ -579,6 +582,7 @@ async fn answers_during_the_listing_come_after_it() {
         ..GetOptions::default()
     };
     let mut items = heap
+        .held()
         .items(everything(), opts, Some(std::sync::Arc::clone(&sink)))
         .unwrap();
     // One item of the listing is read; more answers arrive meanwhile.
@@ -603,6 +607,7 @@ async fn answers_alternate_fairly_with_kept_after_the_listing() {
         ..GetOptions::default()
     };
     let mut items = heap
+        .held()
         .items(everything(), opts, Some(std::sync::Arc::clone(&sink)))
         .unwrap();
     items.caught_up().await;
@@ -642,6 +647,7 @@ async fn a_query_only_stream_ends_after_answersdone() {
         ..GetOptions::default()
     };
     let mut items = heap
+        .held()
         .items(everything(), opts, Some(std::sync::Arc::clone(&sink)))
         .unwrap();
     sink.push(answer_of("/bob/x", 1, "one"));
@@ -683,6 +689,7 @@ async fn a_stream_with_kept_goes_on_after_answersdone() {
         ..GetOptions::default()
     };
     let mut items = heap
+        .held()
         .items(everything(), opts, Some(std::sync::Arc::clone(&sink)))
         .unwrap();
     sink.notice(GetNotice::AnswersDone {

@@ -576,14 +576,14 @@ async fn removed_by_names_the_members_entry_that_removed_a_person() {
     let m = mesh(&["/alice/laptop", "/bob/laptop"]).await;
     let alice = m.boot(0, fast()).await;
     let heap = alice.create(&space(), public()).await.unwrap();
-    assert_eq!(heap.removed_by(&n("/bob")), None, "never listed");
+    assert_eq!(heap.held().removed_by(&n("/bob")), None, "never listed");
     heap.change(MembersChange {
         add_writers: vec![n("/bob")],
         ..MembersChange::default()
     })
     .await
     .unwrap();
-    assert_eq!(heap.removed_by(&n("/bob")), None, "listed");
+    assert_eq!(heap.held().removed_by(&n("/bob")), None, "listed");
     let removal = heap
         .change(MembersChange {
             remove: vec![n("/bob")],
@@ -591,10 +591,10 @@ async fn removed_by_names_the_members_entry_that_removed_a_person() {
         })
         .await
         .unwrap();
-    assert_eq!(heap.removed_by(&n("/bob")), Some(removal.clone()));
+    assert_eq!(heap.held().removed_by(&n("/bob")), Some(removal.clone()));
     assert_eq!(removal.device, m.devs[0].name);
     assert_eq!(
-        heap.removed_by(&n("/alice")),
+        heap.held().removed_by(&n("/alice")),
         None,
         "the owner is never removed"
     );
@@ -604,7 +604,7 @@ async fn removed_by_names_the_members_entry_that_removed_a_person() {
     })
     .await
     .unwrap();
-    assert_eq!(heap.removed_by(&n("/bob")), None, "admitted again");
+    assert_eq!(heap.held().removed_by(&n("/bob")), None, "admitted again");
 }
 
 /// A node tells its host what it was started with and what time it keeps:

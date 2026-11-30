@@ -8,7 +8,7 @@ use super::types::{Handler, ServeError};
 use crate::chan::standing::{Who, gate};
 use crate::error::HeapError;
 use crate::node::NodeInner;
-use crate::space::Heap;
+use crate::space::HeldHeap;
 
 /// A served prefix: the handler answers the queries under it until this is dropped.
 ///
@@ -47,7 +47,7 @@ impl Drop for Serving {
     }
 }
 
-impl Heap {
+impl HeldHeap {
     /// Serve `prefix` (relative to the space) with `handler`: a member that asks with
     /// `GetOptions::ask` is answered by it. The handler runs once per query that reaches it,
     /// with the asker's person and device **as the space judged them**, and its [`Reply`] goes
