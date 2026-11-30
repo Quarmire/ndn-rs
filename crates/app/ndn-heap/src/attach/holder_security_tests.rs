@@ -467,3 +467,136 @@ async fn a_put_flood_of_large_values_is_refused_busy_by_bytes() {
     assert!(text(&r).contains("octets a second"), "{}", text(&r));
     let _ = (grant_of, other_space, Arc::new(0));
 }
+
+// -- M-6, L-4 --------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_watches_of_a_large_space_stay_under_budget() {
+    // Scaled: a budget of 50 listed paths and a space of 30.
+    let bed = Bed::with(limited(|l| l.watch_listing_per_holder = 50)).await;
+    bed.rig.auth.set("viewer", &[(space(), Right::Read)]);
+    for i in 0..30 {
+        bed.heap
+            .put(
+                &n(&format!("/p{i:02}")),
+                Bytes::from_static(b"v"),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let attached = bed.rig.attach("viewer");
+    let app = &attached.app;
+    let first = app.req();
+    app.send(watch_all(first, &space())).await;
+    // Its listing is told, so it is open.
+    loop {
+        if matches!(app.answer_of(first).await.record, Record::Notice(_)) {
+            break;
+        }
+    }
+    let second = app.req();
+    let r = refused(app.call(watch_all(second, &space())).await);
+    assert_eq!(r.reason, AttachReason::TooMany.number());
+    assert!(
+        text(&r).contains("(50, listed paths in the holder)"),
+        "{}",
+        text(&r)
+    );
+    // Ending the first gives its listing back.
+    app.send(Record::Unwatch(Unwatch { req: first })).await;
+    eventually("the listing is given back", || {
+        bed.rig.dispatcher.stats().watch_listing == 0
+    })
+    .await;
+    let third = app.req();
+    app.send(watch_all(third, &space())).await;
+    assert!(matches!(
+        app.answer_of(third).await.record,
+        Record::Item(_) | Record::Notice(_)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_keeps_a_reserve_of_the_holder_put_bucket() {
+    let bed = Bed::with(limited(|l| {
+        l.put_rate_holder = Rate {
+            per_second: 1,
+            burst: 2,
+        };
+        l.put_reserve = Rate {
+            per_second: 1,
+            burst: 1,
+        };
+    }))
+    .await;
+    for app in ["one", "two"] {
+        bed.rig.auth.set(app, &[(space(), Right::Write)]);
+    }
+    let (one, two) = (bed.rig.attach("one"), bed.rig.attach("two"));
+    // `one` uses the holder bucket up and then its own reserve.
+    for i in 0..3 {
+        done(
+            one.app
+                .call(put(one.app.req(), &space(), &format!("/a{i}"), b"x"))
+                .await,
+        );
+    }
+    let r = refused(
+        one.app
+            .call(put(one.app.req(), &space(), "/a3", b"x"))
+            .await,
+    );
+    assert_eq!(r.reason, AttachReason::Busy.number());
+    // `two` is not starved: its own reserve carries its first put.
+    done(
+        two.app
+            .call(put(two.app.req(), &space(), "/b0", b"x"))
+            .await,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ten_thousand_serve_unserve_cycles_send_at_most_n_announces() {
+    let bed = Bed::new().await;
+    let node = bed.heap.held().node;
+    let runs = || {
+        node.query
+            .announce_gate
+            .lock()
+            .get(&space())
+            .map_or(0, |gate| gate.runs)
+    };
+    // One serve and its end announce at once.
+    let serving = bed
+        .heap
+        .serve(n("/p"), |_q: crate::query::Query| async {
+            crate::query::Reply::Pass
+        })
+        .await
+        .unwrap();
+    drop(serving);
+    eventually("the first announce", || runs() >= 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before = runs();
+    let started = std::time::Instant::now();
+    // Then a loop of them: the peers are told once a second, not at every turn.
+    for _ in 0..10_000 {
+        let serving = bed
+            .heap
+            .serve(n("/p"), |_q: crate::query::Query| async {
+                crate::query::Reply::Pass
+            })
+            .await
+            .unwrap();
+        drop(serving);
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let announced = runs() - before;
+    // At most one a second (the loop may take longer on a loaded machine), and a few at least.
+    let allowed = started.elapsed().as_secs() + 2;
+    assert!(
+        (1..=allowed).contains(&announced),
+        "ten thousand cycles sent {announced} announces in {allowed} seconds"
+    );
+}

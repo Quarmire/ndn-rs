@@ -134,6 +134,7 @@ struct Gate {
     unknown: VecDeque<Instant>,
     puts: Bucket,
     put_bytes: Bucket,
+    put_reserve: Bucket,
     creates: Bucket,
     serves: Bucket,
 }
@@ -159,6 +160,7 @@ impl Gate {
             unknown: VecDeque::new(),
             puts: Bucket::new(l.put_rate, now),
             put_bytes: Bucket::octets(l.put_bytes, now),
+            put_reserve: Bucket::new(l.put_reserve, now),
             creates: Bucket::new(l.create_rate, now),
             serves: Bucket::new(l.serve_rate, now),
         }
@@ -535,7 +537,15 @@ impl Conn {
                  the holder allows: ask again after the delay",
                 bytes.per_second, bytes.burst
             )
-        }) && self.bucket(req, self.shared.put_bucket.lock().take(now), || {
+        }) && self.bucket(
+            req,
+            // A connection within its own reserve is not starved by the others.
+            self.shared
+                .put_bucket
+                .lock()
+                .take(now)
+                .or_else(|wait| gate.put_reserve.take(now).map_err(|_| wait)),
+            || {
             format!(
                 "the holder as a whole is at its most of {} puts a second for all apps together \
                  (bucket of {}): ask again after the delay",
@@ -1311,6 +1321,8 @@ impl Conn {
             self.uncount();
             return;
         }
+        // The run future was dropped: the app is not left to find out by its own time-out.
+        self.link.close(CloseWhy::Normal);
         self.out.close();
         self.tasks.close();
         for stream in streams.values() {

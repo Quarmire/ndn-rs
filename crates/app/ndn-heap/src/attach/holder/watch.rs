@@ -37,6 +37,8 @@ pub(super) struct Stream {
     abort: Option<AbortHandle>,
     /// The stream holds an `ask`: it takes slots of the node's pool of outstanding queries.
     ask: bool,
+    /// Paths its listing holds, charged against the holder's listing budget.
+    listed: u64,
     counters: Arc<super::stats::Counters>,
 }
 
@@ -52,6 +54,7 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.counters.sub(&self.counters.watches, 1);
+        self.counters.sub(&self.counters.watch_listing, self.listed);
     }
 }
 
@@ -131,6 +134,7 @@ impl Conn {
             ctl: super::conn::ctl(),
             abort,
             ask: r.ask.is_some(),
+            listed: 0,
             counters: Arc::clone(&self.shared.counters),
         };
         let heap = match self.reach(&pass) {
@@ -147,6 +151,36 @@ impl Conn {
         } else {
             Select::Path(r.path.clone())
         };
+        // The listing the stream will pin is charged before it is made.
+        let listed = if r.no_kept {
+            0
+        } else {
+            heap.inner.log.lock().register.values().count() as u64
+        };
+        let listing_limit = limits.watch_listing_per_holder;
+        let charged = counters.watch_listing.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |held| (held + listed <= listing_limit).then_some(held + listed),
+        );
+        if charged.is_err() {
+            drop(slot(None));
+            self.refuse_limit(
+                r.req,
+                AttachReason::TooMany,
+                format!(
+                    "the listings of the open watches hold {} paths for all apps together and \
+                     this one would add {listed}, over the most the holder allows \
+                     ({listing_limit}, listed paths in the holder): watch a narrower prefix, or \
+                     UNWATCH one",
+                    counters
+                        .watch_listing
+                        .load(std::sync::atomic::Ordering::Acquire)
+                ),
+                Some(limits.request_retry * 100),
+            );
+            return Flow::Go;
+        }
         let opts = GetOptions {
             kept: !r.no_kept,
             heads: r.heads,
@@ -158,12 +192,14 @@ impl Conn {
         let items = match heap.get(select, opts) {
             Ok(items) => items,
             Err(e) => {
+                counters.sub(&counters.watch_listing, listed);
                 drop(slot(None));
                 self.refuse_heap(r.req, &e);
                 return Flow::Go;
             }
         };
-        let stream = slot(None);
+        let mut stream = slot(None);
+        stream.listed = listed;
         let ctl = Arc::clone(&stream.ctl);
         self.st.lock().streams.insert(r.req, stream);
         let task = Arc::clone(self).stream(r.req, ctl, items, !r.no_kept);

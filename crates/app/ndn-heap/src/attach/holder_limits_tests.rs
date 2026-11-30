@@ -182,6 +182,10 @@ async fn put_rate() {
             per_second: 1,
             burst: 2,
         };
+        l.put_reserve = Rate {
+            per_second: 0,
+            burst: 0,
+        };
     }))
     .await;
     for app in ["one", "two"] {

@@ -88,6 +88,8 @@ counters! {
     tasks,
     /// The most blob octets (puts in flight and values read for apps, reserved) held at once.
     blob_high_water,
+    /// Gauge: paths held by the listings of open `WATCH` streams.
+    watch_listing,
     /// The most octets the urgent queue held at once.
     urgent_high_water,
     /// The most octets the bulk queue held at once.

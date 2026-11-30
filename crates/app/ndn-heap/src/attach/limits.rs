@@ -84,6 +84,14 @@ pub struct DispatcherLimits {
     /// `WATCH` streams with an `ask` that one connection holds open: an ask takes slots of the
     /// node's small pool of outstanding queries, shared by every app.
     pub asks_in_flight: usize,
+    /// Paths that the listings of all open `WATCH`es hold at once: a stream pins one slot for
+    /// each path under it until it ends, so the sum is charged when a watch opens (the number of
+    /// heads of the space, an upper bound), and over it a watch is refused `TooMany`.
+    pub watch_listing_per_holder: u64,
+    /// What each connection keeps of the holder-wide put bucket: a `put` that the shared bucket
+    /// refuses still goes through while this connection is within its own reserve, so that
+    /// connections that use the bucket up cannot starve another.
+    pub put_reserve: Rate,
     /// The shortest an invitation lives, seconds: a shorter request is raised to it.
     pub invite_for_s_min: u32,
     /// The longest an invitation lives, seconds: a longer request is cut to it.
@@ -146,6 +154,11 @@ impl Default for DispatcherLimits {
                 burst: 32,
             },
             asks_in_flight: 8,
+            watch_listing_per_holder: 1_000_000,
+            put_reserve: Rate {
+                per_second: 50,
+                burst: 8,
+            },
             invite_for_s_min: 60,
             invite_for_s_max: 7 * 24 * 3600,
             invite_tries_max: 10,

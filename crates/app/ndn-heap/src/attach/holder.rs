@@ -25,6 +25,8 @@
 mod conn;
 pub(crate) mod judge;
 mod queues;
+#[cfg(test)]
+mod reply_tests;
 mod serve;
 mod stats;
 mod verbs;
