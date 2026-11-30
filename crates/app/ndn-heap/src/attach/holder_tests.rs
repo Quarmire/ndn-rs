@@ -1175,7 +1175,7 @@ async fn create_join_invite_and_spaces_go_through_the_holders_spaces_and_own() {
     let req = app.req();
     app.send(Record::Create(Create { req, sharing: 3 })).await;
     let mut first = app.recv().await;
-    if matches!(first, Record::GrantChanged(_)) {
+    while matches!(first, Record::GrantChanged(_)) {
         // `own` changed the app's grant: it is told before the state.
         first = app.recv().await;
     }
@@ -1208,7 +1208,7 @@ async fn create_join_invite_and_spaces_go_through_the_holders_spaces_and_own() {
         .await;
     // `own` moved the joiner's grant: it is told, and then the state.
     let mut first = joiner.app.recv().await;
-    if matches!(first, Record::GrantChanged(_)) {
+    while matches!(first, Record::GrantChanged(_)) {
         first = joiner.app.recv().await;
     }
     assert!(matches!(first, Record::SpaceState(_)), "{first:?}");

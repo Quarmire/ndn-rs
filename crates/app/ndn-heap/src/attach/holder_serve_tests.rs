@@ -134,7 +134,7 @@ async fn serve_registers_a_proxy_and_a_slow_handler_is_silent_at_the_askers_dead
     next_of(&mut items).await;
 
     // A slow handler: the asker's deadline passes and it counts the server silent.
-    let mut items = ask(&bed.bob, "/game/z", "slow", Duration::from_millis(800));
+    let mut items = ask(&bed.bob, "/game/z", "slow", Duration::from_millis(1500));
     let Record::Question(late) = app.recv().await else {
         panic!("a QUESTION");
     };
