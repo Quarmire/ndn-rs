@@ -9,6 +9,7 @@ use crate::error::NextStep;
 
 /// A failed channel setup.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ChanError {
     /// A name that is no space, or no device.
     #[error(
@@ -119,6 +120,16 @@ pub enum ChanError {
         /// What failed.
         reason: String,
     },
+    /// The holder of the node refused the setup, over an attach link: its words and its next step
+    /// cross as text, not as the variant (a query's `QueryError::NoSession` that came from a
+    /// holder carries this).
+    #[error("{text}")]
+    Holder {
+        /// The holder's words, the display of the error it had.
+        text: String,
+        /// What the holder said to do.
+        next: NextStep,
+    },
 }
 
 impl ChanError {
@@ -144,6 +155,7 @@ impl ChanError {
             },
             ChanError::SenderNotWriter { .. } => NextStep::FixRequest,
             ChanError::Local { .. } => NextStep::FixLocal,
+            ChanError::Holder { next, .. } => *next,
         }
     }
 
