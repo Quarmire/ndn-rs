@@ -1412,11 +1412,12 @@ async fn next_batch_hands_over_the_run_before_what_was_queued_after_it() {
     assert!(told(&mut items).is_empty());
 }
 
-/// A run is the reader's, outside the FIFO's charge and capped at `RUN_BYTES`: a `Block`
-/// emitter that waits for room goes on as soon as the run is taken, exactly as many messages as
-/// the reader took (the queue is the same 1 MiB), and nothing is lost or reordered.
+/// A run stays charged: with a run in hand the queue holds exactly what it held before there was
+/// a run (a `Block` emitter blocks at the same charged total), only the message handed out is
+/// uncharged, and the pop of a run message frees an emitter that waits, as a queue's pop does. A
+/// reader that reads one and emits one is never stuck. Nothing is lost or reordered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_block_emitter_goes_on_by_exactly_what_the_reader_took_into_a_run() {
+async fn a_run_in_hand_stays_charged_and_its_pops_free_a_waiting_emitter() {
     use super::fifo::{ENTRY_OVERHEAD, QUEUE_BYTES};
     use super::items::RUN_BYTES;
 
@@ -1426,15 +1427,11 @@ async fn a_block_emitter_goes_on_by_exactly_what_the_reader_took_into_a_run() {
     let weight = 16 * 1024;
     let chunk = Bytes::from(vec![1u8; weight - ENTRY_OVERHEAD]);
     let fit = QUEUE_BYTES / weight;
+    let path_of = |i: usize| format!("/m{i:03}");
     let goes = async |i: usize| {
         tokio::time::timeout(
             Duration::from_millis(200),
-            put(
-                &heap,
-                &format!("/m{i:03}"),
-                chunk.clone(),
-                EmitOptions::reliable(),
-            ),
+            put(&heap, &path_of(i), chunk.clone(), EmitOptions::reliable()),
         )
         .await
         .is_ok()
@@ -1444,26 +1441,89 @@ async fn a_block_emitter_goes_on_by_exactly_what_the_reader_took_into_a_run() {
     }
     assert_eq!(sink.charged(), QUEUE_BYTES);
     assert!(!goes(fit).await, "a full queue holds the emission back");
-    // The reader takes the first message and the run behind it.
+    // The reader takes the first message and, behind it, a run.
     let first = items.next().await.unwrap().unwrap();
-    let run = RUN_BYTES / weight;
+    assert!(RUN_BYTES / weight >= 2, "the run holds several messages");
     assert_eq!(
         sink.charged(),
-        QUEUE_BYTES - (1 + run) * weight,
-        "what the run holds is not charged to the queue"
+        QUEUE_BYTES - weight,
+        "only the message handed out is uncharged, the run is not"
     );
-    let mut made = 0;
-    while goes(fit + made).await {
-        made += 1;
+    assert!(goes(fit).await, "one message fits, as in a queue");
+    assert_eq!(sink.charged(), QUEUE_BYTES);
+    assert!(
+        !goes(fit + 1).await,
+        "blocked at the same charged total with a run in hand"
+    );
+    // An emitter that waits is woken by the pop of a message of the run.
+    let waits_at = path_of(fit + 1);
+    let mut waiting = Box::pin(put(
+        &heap,
+        &waits_at,
+        chunk.clone(),
+        EmitOptions::reliable(),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err(),
+        "waits for room"
+    );
+    let second = items.next().await.unwrap().unwrap();
+    assert_eq!(second.path, n(&path_of(1)), "from the run");
+    tokio::time::timeout(Duration::from_secs(2), &mut waiting)
+        .await
+        .expect("the pop of a run message woke the emitter");
+    assert_eq!(sink.charged(), QUEUE_BYTES);
+    // Read one, emit one: never stuck.
+    let mut all = vec![first, second];
+    for k in 0..8 {
+        all.push(items.next().await.unwrap().unwrap());
+        assert!(goes(fit + 2 + k).await, "read one, emit one ({k})");
         assert!(sink.charged() <= QUEUE_BYTES);
     }
-    assert_eq!(made, 1 + run, "as many as the reader took");
-    let mut all = vec![first];
     all.extend(drain(&mut items).into_iter().map(Result::unwrap));
-    assert_eq!(all.len(), fit + made, "nothing lost");
+    assert_eq!(all.len(), fit + 10, "nothing lost");
     for (i, got) in all.iter().enumerate() {
-        assert_eq!(got.path, n(&format!("/m{i:03}")), "in order");
+        assert_eq!(got.path, n(&path_of(i)), "in order");
     }
+    assert_eq!(sink.charged(), 0);
+}
+
+/// A reader dropped with a run in hand releases its charge: an emitter that waited for the room
+/// the run held goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_dropped_with_a_run_in_hand_frees_the_emitter_that_waits() {
+    use super::fifo::{ENTRY_OVERHEAD, QUEUE_BYTES};
+
+    let (_dev, node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let sink = std::sync::Arc::clone(&node.inner.chan.rx.sink_set().lock()[0]);
+    let weight = 16 * 1024;
+    let chunk = Bytes::from(vec![1u8; weight - ENTRY_OVERHEAD]);
+    for i in 0..QUEUE_BYTES / weight {
+        put(
+            &heap,
+            &format!("/m{i:03}"),
+            chunk.clone(),
+            EmitOptions::reliable(),
+        )
+        .await;
+    }
+    let _first = items.next().await.unwrap().unwrap();
+    put(&heap, "/last", chunk.clone(), EmitOptions::reliable()).await;
+    assert_eq!(sink.charged(), QUEUE_BYTES, "full, a run in hand");
+    let mut waiting = Box::pin(put(&heap, "/waits", chunk.clone(), EmitOptions::reliable()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err()
+    );
+    drop(items);
+    tokio::time::timeout(Duration::from_secs(2), &mut waiting)
+        .await
+        .expect("no reader: no wait");
+    assert_eq!(sink.charged(), 0, "the run's charge went with the reader");
 }
 
 /// A reader that is dropped with a run in hand lets go of it.
