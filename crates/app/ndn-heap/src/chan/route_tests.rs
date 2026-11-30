@@ -183,12 +183,49 @@ fn fast() -> Config {
     c
 }
 
+// `devs`, `stops` and `attach` serve `restart`, which the attach tests use.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
 pub(crate) struct Rig {
     pub(crate) engine: ForwarderEngine,
     pub(crate) offset: Arc<Offset>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) links: Vec<Arc<Switch>>,
     cancel: CancellationToken,
+    devs: Vec<Dev>,
+    /// Each node's own stop: cancelling it removes the node's faces from the engine.
+    stops: Vec<CancellationToken>,
+    attach: bool,
+}
+
+/// Start `dev`'s node on `engine`, its forwarder attached if `attach`; its faces end with the
+/// returned token.
+async fn start_node(
+    engine: &ForwarderEngine,
+    cancel: &CancellationToken,
+    dev: &Dev,
+    attach: bool,
+) -> (Node, Arc<Switch>, CancellationToken) {
+    let stop = cancel.child_token();
+    let sync = engine.app_face(stop.child_token());
+    let link = Switch::new(engine.app_face(stop.child_token()));
+    let node = Node::start(
+        Transport {
+            node: ndn_app::Node::from_connection(Arc::clone(&link) as Arc<dyn Connection>),
+            sync,
+        },
+        dev.name.clone(),
+        Arc::clone(&dev.keys),
+        Arc::clone(&dev.validator),
+        Arc::clone(&dev.store),
+        fast(),
+    )
+    .await
+    .expect("the node starts");
+    if attach {
+        node.attach_forwarder()
+            .expect("the engine's face carries channel frames");
+    }
+    (node, link, stop)
 }
 
 impl Drop for Rig {
@@ -198,6 +235,20 @@ impl Drop for Rig {
 }
 
 impl Rig {
+    /// Node `i` dies and a new process of the same device starts: the same keys and store, none
+    /// of the old node's channels, slots or sessions, and new faces.
+    #[cfg(feature = "attach")]
+    pub(crate) async fn restart(&mut self, i: usize) {
+        self.nodes[i].shutdown();
+        self.stops[i].cancel();
+        let (node, link, stop) =
+            start_node(&self.engine, &self.cancel, &self.devs[i], self.attach).await;
+        self.nodes[i] = node;
+        self.links[i] = link;
+        self.stops[i] = stop;
+        eventually("the new node holds the space", || ready(&self.nodes[i])).await;
+    }
+
     pub(crate) fn alice(&self) -> &Node {
         &self.nodes[0]
     }
@@ -243,29 +294,12 @@ pub(crate) async fn rig(attach: bool) -> Rig {
         ndn_namespace::sync_group::carry(&engine, &ns);
     }
     let cancel = CancellationToken::new();
-    let (mut nodes, mut links) = (Vec::new(), Vec::new());
+    let (mut nodes, mut links, mut stops) = (Vec::new(), Vec::new(), Vec::new());
     for dev in &devs {
-        let sync = engine.app_face(cancel.child_token());
-        let link = Switch::new(engine.app_face(cancel.child_token()));
-        links.push(Arc::clone(&link));
-        let node = Node::start(
-            Transport {
-                node: ndn_app::Node::from_connection(link as Arc<dyn Connection>),
-                sync,
-            },
-            dev.name.clone(),
-            Arc::clone(&dev.keys),
-            Arc::clone(&dev.validator),
-            Arc::clone(&dev.store),
-            fast(),
-        )
-        .await
-        .expect("the node starts");
-        if attach {
-            node.attach_forwarder()
-                .expect("the engine's face carries channel frames");
-        }
+        let (node, link, stop) = start_node(&engine, &cancel, dev, attach).await;
         nodes.push(node);
+        links.push(link);
+        stops.push(stop);
     }
     let rig = Rig {
         engine,
@@ -273,6 +307,9 @@ pub(crate) async fn rig(attach: bool) -> Rig {
         nodes,
         links,
         cancel,
+        devs,
+        stops,
+        attach,
     };
     shared(&rig).await;
     // Bob is a writer the record holds no entry of, and his announce makes a listening member ask

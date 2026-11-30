@@ -48,6 +48,8 @@ struct Flow {
     opened: ChanOpened,
     _offered: RingOffered,
     cipher: FrameCipher,
+    /// The grant says `witness`: the app sends its list.
+    witness: bool,
 }
 
 fn open_record(app: &App, ring: Name, offered: &RingOffered, mode: ChannelMode) -> Record {
@@ -63,12 +65,20 @@ fn open_record(app: &App, ring: Name, offered: &RingOffered, mode: ChannelMode) 
 }
 
 async fn flow(mode: ChannelMode, limits: DispatcherLimits) -> Flow {
+    flow_with(mode, limits, false).await
+}
+
+/// `flow` with the app's grant saying `witness` (SHAPES-RING §6.5) or not.
+async fn flow_with(mode: ChannelMode, limits: DispatcherLimits, witness: bool) -> Flow {
     let rig = rig_of(world(&["/alice/laptop", "/bob/phone", "/carol/tablet"]).await).await;
     let owner = shared(&rig).await;
     let host = Host::new();
     let bob = handle(&rig.nodes[1]);
     bob.attach_ring_host(Arc::new(Arc::clone(&host)));
     let holder = HolderRig::over(bob, None, limits);
+    if witness {
+        holder.auth.witnessed.lock().insert("app".into());
+    }
     holder.auth.set("app", &[(space(), Right::Write)]);
     let att = holder.attach("app");
     let ring = n("/ring/1");
@@ -93,6 +103,7 @@ async fn flow(mode: ChannelMode, limits: DispatcherLimits) -> Flow {
         opened,
         _offered: offered,
         cipher,
+        witness,
     }
 }
 
@@ -175,7 +186,7 @@ impl Flow {
             lo,
             hi,
             &entries,
-            false,
+            self.witness,
         );
         let Signed::Yes(signature) = sign(&self.att.app, r).await else {
             panic!("the holder signs an honest checkpoint");
@@ -274,6 +285,114 @@ async fn a_checkpoint_signed_for_other_frames_does_not_verify_them_at_the_receiv
         !matches!(&got, Ok(Some(Ok(g))) if &g.bytes[..] == b"FORGED"),
         "a frame the signed list does not hold is never delivered as the sender's: {got:?}"
     );
+}
+
+/// The faces the receiver is asked to bar.
+#[derive(Default)]
+struct Bars(parking_lot::Mutex<Vec<u64>>);
+
+impl crate::chan::bar::IngressBar for Bars {
+    fn bar(&self, ingress: u64) {
+        self.0.lock().push(ingress);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_framing_attack_in_default_mode_is_a_mismatch_and_a_bar_and_the_witness_mode_has_none()
+{
+    use crate::chan::evidence::EvidenceKind;
+    // Default mode: the app writes a frame to the ring and lists the hash of another at its
+    // sequence. The holder, which reads no ring, signs the list; a stock receiver holds a
+    // signature over a hash that is not the frame it took: a mismatch, with evidence, and the
+    // face the frames came over is barred. That face is the holder's link, so the holder is
+    // named for what its app did (the framing).
+    let f = flow(ChannelMode::Reliable, limits()).await;
+    let bars = Arc::new(Bars::default());
+    f.carol().attach_bar(bars.clone());
+    let mut items = f
+        .carol()
+        .space(&space())
+        .unwrap()
+        .get(Select::Prefix(Name::root()), verified())
+        .unwrap();
+    let (session, _) = tokio::join!(
+        f.ask(ChannelMode::Reliable, None, None),
+        f.answer_state(1, None)
+    );
+    session.unwrap();
+    let (listed, written) = (f.data(1, b'a', b"one"), f.data(1, b'a', b"another"));
+    f.carol().deliver_frame(written.clone(), 7).await;
+    let cp = f.checkpoint(2, 1, 2, &[(1, &listed)]).await;
+    f.carol().deliver_frame(cp, 7).await;
+    assert_eq!(
+        f.holder.dispatcher.stats().ckpt_signed,
+        1,
+        "the holder signed what the app listed"
+    );
+    eventually("the mismatch is evidence", || {
+        !f.carol().channel_evidence().is_empty()
+    })
+    .await;
+    let evidence = f.carol().channel_evidence();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].kind, EvidenceKind::Mismatch);
+    assert_eq!(evidence[0].ingress, ndn_transport::FaceId(7));
+    eventually("the face is barred", || bars.0.lock().as_slice() == [7]).await;
+    let got = tokio::time::timeout(Duration::from_millis(300), items.next()).await;
+    assert!(
+        !matches!(&got, Ok(Some(Ok(g))) if &g.bytes[..] == b"another"),
+        "the frame the signature does not list is not delivered as the sender's: {got:?}"
+    );
+
+    // Witness mode: the holder reads the ring itself, so the only list it signs is the frames
+    // it read. The framing list is refused, and the list of what the ring carried is signed
+    // and is no mismatch anywhere.
+    let f = flow_with(ChannelMode::Reliable, limits(), true).await;
+    let bars = Arc::new(Bars::default());
+    f.carol().attach_bar(bars.clone());
+    let mut items = f
+        .carol()
+        .space(&space())
+        .unwrap()
+        .get(Select::Prefix(Name::root()), verified())
+        .unwrap();
+    let (session, _) = tokio::join!(
+        f.ask(ChannelMode::Reliable, None, None),
+        f.answer_state(1, None)
+    );
+    session.unwrap();
+    let (listed, written) = (f.data(1, b'a', b"one"), f.data(1, b'a', b"another"));
+    f._offered
+        .carrier
+        .send_stream(written.clone())
+        .await
+        .expect("the app writes its frame to the ring");
+    let r = request(
+        &f.att.app,
+        f.opened.id,
+        f.opened.key_epoch,
+        1,
+        2,
+        &[(1, frame_hash(&listed))],
+        true,
+    );
+    assert_eq!(
+        crate::attach::holder_delegate_tests::reason(sign(&f.att.app, r).await),
+        super::error_map::CkptReason::ListDiffers,
+        "a list that is not what the ring carried is not signed"
+    );
+    assert_eq!(f.holder.dispatcher.stats().ckpt_signed, 0);
+    let cp = f.checkpoint(2, 1, 2, &[(1, &written)]).await;
+    f.carol().deliver_frame(written.clone(), 7).await;
+    f.carol().deliver_frame(cp, 7).await;
+    let got = tokio::time::timeout(Duration::from_secs(5), items.next())
+        .await
+        .expect("delivered once covered")
+        .expect("open")
+        .expect("an item");
+    assert_eq!(&got.bytes[..], b"another");
+    assert!(f.carol().channel_evidence().is_empty(), "no mismatch");
+    assert!(bars.0.lock().is_empty(), "no face is barred");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

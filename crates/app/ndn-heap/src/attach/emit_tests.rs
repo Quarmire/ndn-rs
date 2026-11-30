@@ -95,7 +95,11 @@ pub(super) struct Flow {
 }
 
 pub(super) async fn flow() -> Flow {
-    let rig = rig(true).await;
+    flow_over(rig(true).await).await
+}
+
+/// A holder (bob's node) with a ring host over `rig`, as `flow` makes it.
+pub(super) async fn flow_over(rig: Rig) -> Flow {
     let host = Host::new();
     let bob = handle(rig.bob());
     bob.attach_ring_host(Arc::new(Arc::clone(&host)));
@@ -115,7 +119,7 @@ pub(super) async fn flow() -> Flow {
 }
 
 impl Flow {
-    async fn app(&self, name: &str) -> (AttachedNode, Heap) {
+    pub(super) async fn app(&self, name: &str) -> (AttachedNode, Heap) {
         self.holder.auth.set(name, &[(space(), Right::Write)]);
         let linked = link_node_with(&self.holder, name, |c| *c = config(name));
         linked
@@ -440,7 +444,7 @@ struct Fake {
     reader: Option<crate::chan::carrier::RingAttached>,
 }
 
-fn opened(req: u64, id: u64, witness: bool, ckpt_ms: u64) -> Record {
+pub(super) fn opened(req: u64, id: u64, witness: bool, ckpt_ms: u64) -> Record {
     Record::ChanOpened(ChanOpened {
         req,
         id,
@@ -978,5 +982,98 @@ async fn emit_between_holders_is_not_ready_and_opens_no_channel() {
         host.delegated_calls.load(Ordering::SeqCst),
         0,
         "no ring was made"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_holder_reusing_slot_1_replaces_the_session_at_a_remote_stock_receiver() {
+    let f = flow().await;
+    let (_old_app, heap) = f.app("app").await;
+    let prompt = || GetOptions {
+        kept: false,
+        trust: Trust::Prompt,
+        ..GetOptions::default()
+    };
+    let mut items = f.carol(prompt());
+    heap.emit(
+        &n("/first"),
+        Bytes::from_static(b"zero"),
+        options(ChannelMode::Latest),
+    )
+    .await
+    .expect("the first emission opens the channel");
+    let first = f
+        .rig
+        .carol()
+        .ask_channel_in(&space(), f.rig.bob().name(), ChannelMode::Latest)
+        .await
+        .expect("the holder answers");
+    assert_eq!(first.slot, 1);
+    heap.emit(
+        &n("/x"),
+        Bytes::from_static(b"before"),
+        options(ChannelMode::Latest),
+    )
+    .await
+    .unwrap();
+    assert_eq!(item(&mut items).await.bytes, Bytes::from_static(b"before"));
+
+    // The holder's process dies and a new one of the same device starts: it has no channel
+    // and no slot of the old, so the app's next channel is slot 1 again, under a new id.
+    let Flow {
+        mut rig,
+        host,
+        holder,
+    } = f;
+    drop((host, holder));
+    rig.restart(1).await;
+    let g = flow_over(rig).await;
+    let (_new_app, heap) = g.app("app").await;
+    heap.emit(
+        &n("/first"),
+        Bytes::from_static(b"zero"),
+        options(ChannelMode::Latest),
+    )
+    .await
+    .expect("the new holder issues a channel");
+    let second = g
+        .rig
+        .carol()
+        .ask_channel_in(&space(), g.rig.bob().name(), ChannelMode::Latest)
+        .await
+        .expect("the new holder answers");
+    assert_eq!(second.slot, 1, "slot 1 again");
+    assert_ne!(
+        second.channel, first.channel,
+        "a channel of the new process"
+    );
+    heap.emit(
+        &n("/x"),
+        Bytes::from_static(b"after"),
+        options(ChannelMode::Latest),
+    )
+    .await
+    .unwrap();
+    // The receiver's one `get` is told what the new channel brings, and the old session is
+    // gone: the same (device, mode, slot) is one session.
+    loop {
+        let got = item(&mut items).await;
+        if got.bytes == Bytes::from_static(b"after") {
+            assert!(
+                matches!(&got.kind, Kind::Emitted(e) if e.slot == 1),
+                "{got:?}"
+            );
+            break;
+        }
+    }
+    assert!(
+        g.rig
+            .carol()
+            .inner
+            .chan
+            .sessions
+            .get(first.channel)
+            .is_none(),
+        "the dead process's session for slot 1 was replaced"
     );
 }
