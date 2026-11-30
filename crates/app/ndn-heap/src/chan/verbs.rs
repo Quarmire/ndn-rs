@@ -759,6 +759,15 @@ pub enum GetNotice {
         /// Servers known and not asked, past the limit of 16.
         not_asked: u32,
     },
+    /// The kept feed of this `Items` was reopened on a new holder (an attached `Heap` whose
+    /// holder was lost and replaced, or that became the holder itself): told **before the first
+    /// item of the reopened feed**. What the reopened listing gives is what this stream had not
+    /// given, and a removal for a path it had given that has no value now (with
+    /// [`Heads::All`]: [`GetNotice::HeadsEnded`] for the heads it had told that are no longer
+    /// heads), so a reader may see a value it saw before and never an older one after a newer.
+    /// The app's own notice: it is never on the wire of the attach layer, and a held `Heap`'s
+    /// `Items` never tells it.
+    HolderChanged,
 }
 
 #[cfg(test)]

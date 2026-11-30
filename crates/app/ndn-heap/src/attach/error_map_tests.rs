@@ -12,8 +12,8 @@ use super::error_map::{AttachFailure, AttachReason, Failure, WHATS};
 use super::wire::{self, NoticeBody, Record, Refused};
 use crate::chan::error::ChanError;
 use crate::{
-    Cut, EmitError, EntryId, HeapError, NextStep, ProofError, QueryError, Refusal, RefusalCode,
-    ServeError, Timestamp,
+    Alert, Cut, EmitError, EntryId, GetNotice, HeapError, Members, NextStep, ProofError,
+    QueryError, Refusal, RefusalCode, ServeError, Timestamp,
 };
 
 fn n(uri: &str) -> Name {
@@ -949,4 +949,147 @@ fn chan_error_holder_says_what_the_holder_said() {
         next: NextStep::RetryLater,
     };
     assert!(retry.retry());
+}
+
+// -- What of `get`'s notices crosses ---------------------------------------------------------------
+
+/// Every [`GetNotice`] under an exhaustive match: its index, and whether the wire carries it. A
+/// variant added to the enum fails to compile here, so a new notice is decided, not defaulted.
+fn notice_index(notice: &GetNotice) -> (usize, bool) {
+    match notice {
+        GetNotice::Lagged { .. } => (0, true),
+        GetNotice::Withdrawn { .. } => (1, true),
+        GetNotice::LiveEnded(_) => (2, false),
+        GetNotice::AuthorEnded { .. } => (3, false),
+        GetNotice::KeptEnded { .. } => (4, true),
+        GetNotice::Retracted { .. } => (5, false),
+        GetNotice::HeadsEnded { .. } => (6, true),
+        GetNotice::Members(_) => (7, false),
+        GetNotice::Epoch(_) => (8, false),
+        GetNotice::Ready(_) => (9, false),
+        GetNotice::EpochKey(_) => (10, false),
+        GetNotice::Alert(_) => (11, false),
+        GetNotice::HeadsCapped { .. } => (12, true),
+        GetNotice::QueryFailed { .. } => (13, true),
+        GetNotice::AnswersDone { .. } => (14, true),
+        GetNotice::HolderChanged => (15, false),
+    }
+}
+
+fn every_notice() -> Vec<GetNotice> {
+    let query = query_errors()
+        .into_iter()
+        .find(|e| !matches!(e, QueryError::NoSession { .. }))
+        .expect("a query error");
+    vec![
+        GetNotice::Lagged { missed: 3 },
+        GetNotice::Withdrawn {
+            id: id(),
+            why: Refusal::NotMember,
+        },
+        GetNotice::LiveEnded(crate::LiveEnd::NoPath { why: "none".into() }),
+        GetNotice::AuthorEnded {
+            writer: n("/d"),
+            slot: 1,
+            reason: crate::EndReason::Closed,
+        },
+        GetNotice::KeptEnded { why: "gone".into() },
+        GetNotice::Retracted {
+            writer: n("/d"),
+            slot: 0,
+            from: 1,
+            to: 2,
+        },
+        GetNotice::HeadsEnded {
+            path: n("/p"),
+            ids: vec![id()],
+        },
+        GetNotice::Members(Members {
+            owner: n("/o"),
+            writers: vec![n("/o")],
+            readers: crate::Readers::Anyone,
+        }),
+        GetNotice::Epoch(None),
+        GetNotice::Ready(true),
+        GetNotice::EpochKey(true),
+        GetNotice::Alert(Alert::StoreFailed { why: "disk".into() }),
+        GetNotice::HeadsCapped {
+            path: n("/p"),
+            hidden: 5,
+        },
+        GetNotice::QueryFailed {
+            server: n("/p/d"),
+            why: query,
+        },
+        GetNotice::AnswersDone {
+            asked: 6,
+            answered: 1,
+            refused: 2,
+            failed: 1,
+            silent: 1,
+            not_asked: 1,
+        },
+        GetNotice::HolderChanged,
+    ]
+}
+
+#[test]
+fn holder_changed_and_every_local_notice_have_no_wire_form_and_the_rest_rebuild() {
+    let all = every_notice();
+    let indexes: BTreeSet<usize> = all.iter().map(|g| notice_index(g).0).collect();
+    assert_eq!(indexes.len(), 16, "every variant is sampled once");
+    for notice in &all {
+        let (_, crosses) = notice_index(notice);
+        let body = NoticeBody::of(notice);
+        assert_eq!(body.is_some(), crosses, "{notice:?}");
+        let Some(body) = body else { continue };
+        let octets = Record::Notice(wire::NoticeRecord {
+            req: 4,
+            notice: body,
+        })
+        .encode()
+        .unwrap();
+        let Some(Record::Notice(back)) = wire::decode(octets).unwrap() else {
+            panic!("no notice")
+        };
+        assert_eq!(
+            back.notice.into_notice().unwrap().as_ref(),
+            Some(notice),
+            "a notice that crosses comes out as itself"
+        );
+    }
+    // The one that says "the holder changed" is the app's own: no body maps to it.
+    assert_eq!(NoticeBody::CaughtUp.into_notice().unwrap(), None);
+    let wire_made: Vec<GetNotice> = [
+        NoticeBody::Lagged { missed: 1 },
+        NoticeBody::KeptEnded { why: "x".into() },
+        NoticeBody::HeadsEnded {
+            path: n("/p"),
+            ids: vec![id()],
+        },
+        NoticeBody::HeadsCapped {
+            path: n("/p"),
+            hidden: 1,
+        },
+        NoticeBody::AnswersDone { counts: [1; 6] },
+    ]
+    .into_iter()
+    .filter_map(|b| b.into_notice().unwrap())
+    .collect();
+    assert!(
+        !wire_made.contains(&GetNotice::HolderChanged),
+        "no notice of the wire is HolderChanged"
+    );
+}
+
+#[test]
+fn a_notice_body_that_lacks_what_its_notice_needs_is_refused() {
+    let bad = NoticeBody::Withdrawn {
+        id: id(),
+        why: wire::Verdict {
+            number: 99,
+            ..wire::Verdict::default()
+        },
+    };
+    assert!(bad.into_notice().is_err());
 }

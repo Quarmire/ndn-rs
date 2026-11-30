@@ -352,28 +352,8 @@ fn wire_item(got: &Got) -> Option<(ItemBody, Option<Bytes>)> {
     }
 }
 
-/// The notice of a [`GetNotice`] for the wire (table of §4.4); `None` for what is never told on
-/// a `WATCH`: the live side's, the state's, and a notice this version does not know.
+/// The notice of a [`GetNotice`] for the wire; `None` for what is never told on a `WATCH`: the
+/// live side's, the state's and the app's own (`NoticeBody::of`).
 fn notice_of(notice: GetNotice) -> Option<NoticeBody> {
-    Some(match notice {
-        GetNotice::Withdrawn { id, why } => NoticeBody::withdrawn(&id, &why),
-        GetNotice::Lagged { missed } => NoticeBody::Lagged { missed },
-        GetNotice::HeadsEnded { path, ids } => NoticeBody::HeadsEnded { path, ids },
-        GetNotice::KeptEnded { why } => NoticeBody::KeptEnded {
-            why: cut(&why, TEXT_MAX),
-        },
-        GetNotice::HeadsCapped { path, hidden } => NoticeBody::HeadsCapped { path, hidden },
-        GetNotice::QueryFailed { server, why } => NoticeBody::query_failed(&server, &why),
-        GetNotice::AnswersDone {
-            asked,
-            answered,
-            refused,
-            failed,
-            silent,
-            not_asked,
-        } => NoticeBody::AnswersDone {
-            counts: [asked, answered, refused, failed, silent, not_asked],
-        },
-        _ => return None,
-    })
+    NoticeBody::of(&notice)
 }

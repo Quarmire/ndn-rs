@@ -38,7 +38,8 @@ use super::wire::{Detail, NAME_MAX, NoticeBody, PATH_MAX, Refused, TEXT_MAX, Ver
 use crate::chan::error::ChanError;
 use crate::error::NextStep;
 use crate::{
-    Cut, EmitError, EntryId, HeapError, ProofError, QueryError, Refusal, ServeError, Timestamp,
+    Cut, EmitError, EntryId, GetNotice, HeapError, ProofError, QueryError, Refusal, ServeError,
+    Timestamp,
 };
 
 // -- The interned strings ----------------------------------------------------------------------
@@ -869,6 +870,83 @@ impl Refused {
 // -- Notices -----------------------------------------------------------------------------------
 
 impl NoticeBody {
+    /// The notice of a [`GetNotice`] for the wire (the table of SHAPES-ATTACH §4.4), or `None`
+    /// for one that is never told on a `WATCH`: the live side's and the state's, which the app
+    /// makes itself, and [`GetNotice::HolderChanged`], which is the app's own and which no body
+    /// can say (the match has no wildcard: a variant added to `GetNotice` is decided here).
+    pub fn of(notice: &GetNotice) -> Option<NoticeBody> {
+        Some(match notice {
+            GetNotice::Withdrawn { id, why } => NoticeBody::withdrawn(id, why),
+            GetNotice::Lagged { missed } => NoticeBody::Lagged { missed: *missed },
+            GetNotice::HeadsEnded { path, ids } => NoticeBody::HeadsEnded {
+                path: fit_name(path, PATH_MAX),
+                ids: ids.clone(),
+            },
+            GetNotice::KeptEnded { why } => NoticeBody::KeptEnded { why: fit_text(why) },
+            GetNotice::HeadsCapped { path, hidden } => NoticeBody::HeadsCapped {
+                path: fit_name(path, PATH_MAX),
+                hidden: *hidden,
+            },
+            GetNotice::QueryFailed { server, why } => NoticeBody::query_failed(server, why),
+            GetNotice::AnswersDone {
+                asked,
+                answered,
+                refused,
+                failed,
+                silent,
+                not_asked,
+            } => NoticeBody::AnswersDone {
+                counts: [*asked, *answered, *refused, *failed, *silent, *not_asked],
+            },
+            GetNotice::LiveEnded(_)
+            | GetNotice::AuthorEnded { .. }
+            | GetNotice::Retracted { .. }
+            | GetNotice::Members(_)
+            | GetNotice::Epoch(_)
+            | GetNotice::Ready(_)
+            | GetNotice::EpochKey(_)
+            | GetNotice::Alert(_)
+            | GetNotice::HolderChanged => return None,
+        })
+    }
+
+    /// The [`GetNotice`] a notice says; `Ok(None)` for notice 1 (the listing is read), which is
+    /// a marker of the stream and not a notice of `get`. A body that lacks what its notice needs
+    /// (a verdict of an unknown number, a query failure whose detail is incomplete) is an error:
+    /// the holder sent what it should not have. No body is [`GetNotice::HolderChanged`].
+    pub fn into_notice(self) -> Result<Option<GetNotice>, WireError> {
+        let bad = |what| WireError::Malformed { what };
+        Ok(Some(match self {
+            NoticeBody::CaughtUp => return Ok(None),
+            NoticeBody::Withdrawn { id, why } => GetNotice::Withdrawn {
+                id,
+                why: refusal_from_verdict(&why)?,
+            },
+            NoticeBody::Lagged { missed } => GetNotice::Lagged { missed },
+            NoticeBody::HeadsEnded { path, ids } => GetNotice::HeadsEnded { path, ids },
+            NoticeBody::KeptEnded { why } => GetNotice::KeptEnded { why },
+            NoticeBody::HeadsCapped { path, hidden } => GetNotice::HeadsCapped { path, hidden },
+            NoticeBody::QueryFailed {
+                server,
+                reason,
+                next,
+                detail,
+            } => GetNotice::QueryFailed {
+                server,
+                why: query_from(reason, next, &detail)
+                    .ok_or(bad("a query failure's detail lacks what its reason needs"))?,
+            },
+            NoticeBody::AnswersDone { counts } => GetNotice::AnswersDone {
+                asked: counts[0],
+                answered: counts[1],
+                refused: counts[2],
+                failed: counts[3],
+                silent: counts[4],
+                not_asked: counts[5],
+            },
+        }))
+    }
+
     /// Notice 2: `id`, delivered by this stream, was refused after the fact for `why`.
     pub fn withdrawn(id: &EntryId, why: &Refusal) -> NoticeBody {
         NoticeBody::Withdrawn {
