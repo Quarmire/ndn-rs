@@ -76,6 +76,7 @@ impl NodeHandle {
             seq: terms.seq,
             slot: session.slot(),
             slots: vec![session.slot()],
+            author: terms.author,
             certs: self.inner.signer_chain(),
         };
         session_data(
