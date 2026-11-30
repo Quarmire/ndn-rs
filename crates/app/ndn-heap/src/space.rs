@@ -56,11 +56,16 @@ use crate::wire::{
 
 mod alerts;
 mod cell;
+mod kept;
 mod state;
 use self::alerts::Alerts;
 pub use self::cell::Heap;
-pub(crate) use self::state::StateFeed;
-use self::state::StateQueue;
+#[cfg(feature = "attach")]
+pub(crate) use self::cell::SpaceCell;
+pub(crate) use self::kept::{Delivered, KeptFeed, KeptListing, KeptStep, Told};
+#[cfg(feature = "attach")]
+pub(crate) use self::state::Snapshot;
+pub(crate) use self::state::{StateFeed, StateQueue};
 
 #[cfg(test)]
 #[path = "space_tests.rs"]
@@ -281,15 +286,7 @@ impl Queue {
 
 // -- The kept part of `get` --------------------------------------------------------------
 
-/// What a [`KeptFeed`] told at one path and still stands: the entry and the writer's person,
-/// which a removal told after a lag is built from when the register holds no head of the path
-/// any more.
-struct Delivered {
-    id: EntryId,
-    person: Name,
-}
-
-/// What a [`Queue`] holds for a [`KeptFeed`].
+/// What a [`Queue`] holds for a [`RegisterFeed`].
 enum Taken {
     Slot(Slot),
     /// Changes were dropped: nothing is queued, and nothing will be until
@@ -297,14 +294,6 @@ enum Taken {
     Behind,
     Empty,
     Closed,
-}
-
-/// What [`KeptFeed::step`] found.
-pub(crate) enum KeptStep {
-    Got(Got),
-    Notice(GetNotice),
-    Pending,
-    Ended,
 }
 
 /// What the store says of a head a feed is about to tell.
@@ -317,17 +306,18 @@ enum HeadRead {
     Absent,
 }
 
-/// The kept part of an `Items` (`Heap::get`): the heads under the selector as they were when it
-/// was made, in path order, then the register's changes, in a queue of
+/// The kept part of an `Items` (`Heap::get`) of a held space: the heads under the selector as
+/// they were when it was made, in path order, then the register's changes, in a queue of
 /// [`Config::watch_queue`](crate::node::Config) changes. It is never told it lagged: a
 /// feed whose queue overflowed reads the heads again under the log's lock, in the same step that
 /// forgets what was dropped, and goes on from there. It remembers the entries it told at each
-/// path, so what it told is not told twice and what changed while it was behind is.
+/// path, so what it told is not told twice and what changed while it was behind is
+/// ([`Told`], which an attached space's feed keeps in the same way).
 ///
 /// [`Heads::Winner`] tells the winner of each path (one entry per path is remembered);
 /// [`Heads::All`] tells every head, and what it told is a set per path that each change of the
 /// heads is compared with.
-pub(crate) struct KeptFeed {
+pub(crate) struct RegisterFeed {
     /// The heads of the selector when the feed was made, in path order.
     listed: VecDeque<Slot>,
     /// What the last catch-up read and has not told: before anything the queue holds.
@@ -342,17 +332,11 @@ pub(crate) struct KeptFeed {
     select: Select,
     /// Which heads are told.
     heads: Heads,
-    /// The entries told at each path that has one now, in the order told: the winner's alone
-    /// for [`Heads::Winner`], the heads told for [`Heads::All`].
-    told: BTreeMap<Name, Vec<Delivered>>,
-    /// The paths with more heads than [`HEADS_MAX`] and how many are not told: so that the gap
-    /// is said when it changes, not at every change of the path ([`Heads::All`]).
-    capped: BTreeMap<Name, u32>,
+    /// What this feed told, and what stands of it.
+    told: Told,
     /// The feed is over (its reader was removed, or it cannot trust the register): nothing more
     /// is told.
     ended: bool,
-    /// The entries behind `told`, so that a withdrawal is looked up and not searched for.
-    told_ids: BTreeSet<EntryId>,
     /// The space's fold version ([`crate::fold::Fold::version`]) and the one the reader was last
     /// checked at: the check takes the log's lock, so it is made when the fold moved.
     fold_version: Arc<AtomicU64>,
@@ -371,7 +355,7 @@ fn kept_got(item: Item, removed: bool) -> Got {
     }
 }
 
-impl KeptFeed {
+impl RegisterFeed {
     /// Have the queue wake `waker` when it holds something.
     pub(crate) fn watch(&self, waker: &std::task::Waker) {
         self.queue.waker.register(waker);
@@ -438,42 +422,27 @@ impl KeptFeed {
     fn admit(&mut self, change: Change) -> Option<KeptStep> {
         match change {
             Change::Put(item) => {
-                if !self.select.matches(&item.path)
-                    || self
-                        .told
-                        .get(&item.path)
-                        .is_some_and(|told| told.iter().any(|d| d.id == item.id))
-                {
+                if !self.select.matches(&item.path) || self.told.has(&item.path, &item.id) {
                     return None;
                 }
                 let told = Delivered {
                     id: item.id.clone(),
                     person: item.by.clone(),
                 };
-                if let Some(was) = self.told.insert(item.path.clone(), vec![told]) {
-                    for gone in was {
-                        self.told_ids.remove(&gone.id);
-                    }
-                }
-                self.told_ids.insert(item.id.clone());
+                self.told.give_winner(item.path.clone(), told);
                 Some(KeptStep::Got(kept_got(item, false)))
             }
             Change::Removed(item) => {
                 // Told only for a path this feed told a value of: it has nothing to take back
                 // otherwise.
-                let told = self
-                    .select
-                    .matches(&item.path)
-                    .then(|| self.told.remove(&item.path))
-                    .flatten()?;
-                for gone in told {
-                    self.told_ids.remove(&gone.id);
+                if !(self.select.matches(&item.path) && self.told.take_path(&item.path)) {
+                    return None;
                 }
                 Some(KeptStep::Got(kept_got(item, true)))
             }
             Change::Withdrawn { id, why } => self
-                .told_ids
-                .contains(&id)
+                .told
+                .knows(&id)
                 .then_some(KeptStep::Notice(GetNotice::Withdrawn { id, why })),
             Change::Alert(_) => None,
         }
@@ -518,7 +487,7 @@ impl KeptFeed {
             return None;
         }
         let hidden = (event.total - now.len()) as u32;
-        let told: &[Delivered] = self.told.get(path).map_or(&[], Vec::as_slice);
+        let told: &[Delivered] = self.told.at(path);
         let mut fresh: Vec<(&Head, Bytes)> = Vec::new();
         let mut pending = false;
         let (budget, mut spent, mut deferred) = (self.node.config.heads_read, 0u64, false);
@@ -546,17 +515,12 @@ impl KeptFeed {
             .collect();
         if !fresh.is_empty() {
             let winner = &now[0].entry;
-            let entries = self.told.entry(path.clone()).or_default();
-            entries.retain(|d| !retired.contains(&d.id));
-            for id in &retired {
-                self.told_ids.remove(id);
-            }
+            let mut delivered = Vec::with_capacity(fresh.len());
             for (i, (head, bytes)) in fresh.into_iter().enumerate() {
-                entries.push(Delivered {
+                delivered.push(Delivered {
                     id: head.entry.clone(),
                     person: head.person.clone(),
                 });
-                self.told_ids.insert(head.entry.clone());
                 let mut kept = Kept::new(head.entry.clone());
                 kept.removed = head.removal;
                 kept.winner = head.entry == *winner;
@@ -570,16 +534,9 @@ impl KeptFeed {
                     kind: GotKind::Kept(kept),
                 }));
             }
+            self.told.replace_heads(path, &retired, delivered);
         } else if !retired.is_empty() && !pending {
-            if let Some(entries) = self.told.get_mut(path) {
-                entries.retain(|d| !retired.contains(&d.id));
-                if entries.is_empty() {
-                    self.told.remove(path);
-                }
-            }
-            for id in &retired {
-                self.told_ids.remove(id);
-            }
+            self.told.retire_heads(path, &retired);
             self.ready.push_back(Err(GetNotice::HeadsEnded {
                 path: path.clone(),
                 ids: retired,
@@ -588,12 +545,10 @@ impl KeptFeed {
         if deferred {
             return Some(Arc::clone(event));
         }
-        match (hidden, self.capped.get(path).copied()) {
-            (0, Some(_)) => {
-                self.capped.remove(path);
-            }
+        match (hidden, self.told.capped(path)) {
+            (0, Some(_)) => self.told.clear_capped(path),
             (hidden, was) if hidden > 0 && was != Some(hidden) => {
-                self.capped.insert(path.clone(), hidden);
+                self.told.set_capped(path, hidden);
                 self.ready.push_back(Err(GetNotice::HeadsCapped {
                     path: path.clone(),
                     hidden,
@@ -760,7 +715,7 @@ impl KeptFeed {
                     }
                 }
             }
-            for path in self.told.keys() {
+            for (path, _) in self.told.paths() {
                 if log.register.heads_of(path).is_empty() {
                     owe(path, &[]);
                 }
@@ -778,7 +733,7 @@ impl KeptFeed {
                 .collect(),
         };
         for head in heads {
-            let told = self.told.get(&head.path).and_then(|told| told.first());
+            let told = self.told.first(&head.path);
             if told.is_some_and(|told| told.id == head.entry) {
                 continue;
             }
@@ -792,7 +747,7 @@ impl KeptFeed {
                 None => {}
             }
         }
-        for (path, told) in &self.told {
+        for (path, told) in self.told.paths() {
             if log.register.value(path).is_some() {
                 continue;
             }
@@ -817,7 +772,7 @@ impl KeptFeed {
     }
 }
 
-impl Drop for KeptFeed {
+impl Drop for RegisterFeed {
     fn drop(&mut self) {
         self.queue.close();
     }
@@ -836,7 +791,7 @@ impl SpaceInner {
         node: &Arc<NodeInner>,
         select: Select,
         heads: Heads,
-    ) -> Result<KeptFeed, HeapError> {
+    ) -> Result<RegisterFeed, HeapError> {
         let mut gather: Vec<Blob> = Vec::new();
         let (listed, queue, fold_version, checked) = {
             let log = self.log.lock();
@@ -906,7 +861,7 @@ impl SpaceInner {
             }
             node.nudge(&self.name);
         }
-        Ok(KeptFeed {
+        Ok(RegisterFeed {
             listed,
             again: VecDeque::new(),
             ready: VecDeque::new(),
@@ -916,10 +871,8 @@ impl SpaceInner {
             node: Arc::clone(node),
             select,
             heads,
-            told: BTreeMap::new(),
-            capped: BTreeMap::new(),
+            told: Told::default(),
             ended: false,
-            told_ids: BTreeSet::new(),
             checked,
             fold_version,
         })

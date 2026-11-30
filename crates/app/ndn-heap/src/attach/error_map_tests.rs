@@ -92,7 +92,7 @@ fn refusals() -> Vec<Refusal> {
     all
 }
 
-fn heap_errors() -> Vec<HeapError> {
+pub(super) fn heap_errors() -> Vec<HeapError> {
     fn index(e: &HeapError) -> usize {
         match e {
             HeapError::Unavailable { .. } => 0,
@@ -206,7 +206,7 @@ fn emit_errors() -> Vec<EmitError> {
     all
 }
 
-fn serve_errors() -> Vec<ServeError> {
+pub(super) fn serve_errors() -> Vec<ServeError> {
     fn index(e: &ServeError) -> usize {
         match e {
             ServeError::NotWriter { .. } => 0,
@@ -376,7 +376,7 @@ fn query_errors() -> Vec<QueryError> {
     all
 }
 
-fn proof_errors() -> Vec<ProofError> {
+pub(super) fn proof_errors() -> Vec<ProofError> {
     fn index(e: &ProofError) -> usize {
         match e {
             ProofError::Malformed { .. } => 0,

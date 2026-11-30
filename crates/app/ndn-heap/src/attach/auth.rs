@@ -53,6 +53,32 @@ impl Right {
     }
 }
 
+/// The words of a refusal for a space the grant gives `has` on (`None`: it does not name it) when
+/// `needs` is asked. The holder says them to an app that asks for more than its grant gives, and
+/// an attached heap says the same to its caller when its own mirror of the grant already shows
+/// the refusal: one text, built from the app's name, the space's name and the two rights, and
+/// from nothing the holder knows about the space.
+#[cfg(feature = "attach")]
+pub(crate) fn refusal_words(app: &str, space: &Name, has: Option<Right>, needs: Right) -> String {
+    match (has, needs) {
+        (None, _) => format!(
+            "the person has not allowed {app} in this space: ask the person to allow it in the \
+             panel"
+        ),
+        (Some(_), Right::Own) => format!(
+            "this app does not own {space}: only the app that made or joined it may change its \
+             members or invite to it; ask the person to let {app} do so in the panel"
+        ),
+        (Some(_), Right::Write) => format!(
+            "this app may only read {space}: ask the person to allow {app} to write it in the \
+             panel"
+        ),
+        (Some(_), Right::Read) => {
+            format!("this app may not read {space}: ask the person to allow {app} in the panel")
+        }
+    }
+}
+
 /// How the app's name is known: what the grant is keyed by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]

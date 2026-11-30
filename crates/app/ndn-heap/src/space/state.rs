@@ -36,11 +36,11 @@ pub(crate) const ALERTS_QUEUE_MAX: usize = 64;
 
 /// What a state feed tells of the space, as the space's synchronous reads answer it.
 #[derive(Clone, PartialEq)]
-struct Snapshot {
-    members: Members,
-    epoch: Option<(EpochId, bool)>,
-    ready: bool,
-    key: bool,
+pub(crate) struct Snapshot {
+    pub(crate) members: Members,
+    pub(crate) epoch: Option<(EpochId, bool)>,
+    pub(crate) ready: bool,
+    pub(crate) key: bool,
 }
 
 impl Snapshot {
@@ -85,7 +85,7 @@ pub(crate) struct StateQueue {
 }
 
 impl StateQueue {
-    fn new(ask: StateNotices, now: Snapshot) -> StateQueue {
+    pub(crate) fn new(ask: StateNotices, now: Snapshot) -> StateQueue {
         StateQueue {
             ask,
             st: Mutex::default(),
@@ -96,7 +96,7 @@ impl StateQueue {
 
     /// Tell what of `now` differs from what the feed last had, each kind replacing its own
     /// waiting notice.
-    fn offer(&self, now: &Snapshot) {
+    pub(crate) fn offer(&self, now: &Snapshot) {
         if !self.ask.members {
             return;
         }
@@ -169,12 +169,20 @@ impl StateQueue {
     }
 }
 
+/// Whose subscriber a state feed is: the space of a held node, which tells it from where effects
+/// are routed, or the state mirror of an attached space, which tells it when the holder pushes.
+enum StateOwner {
+    Space(Arc<SpaceInner>),
+    #[cfg(feature = "attach")]
+    Mirror(Arc<crate::attach::mirror::Mirror>),
+}
+
 /// The state side of an `Items`: what the feed tells at start, then its queue. Dropping it
-/// leaves the space with one subscriber fewer.
+/// leaves its owner with one subscriber fewer.
 pub(crate) struct StateFeed {
     listed: VecDeque<GetNotice>,
     queue: Arc<StateQueue>,
-    space: Arc<SpaceInner>,
+    owner: StateOwner,
 }
 
 impl StateFeed {
@@ -186,11 +194,36 @@ impl StateFeed {
         }
         self.queue.poll(cx)
     }
+
+    /// A feed of an attached space's mirror: the values `now` (told first, when `ask` has
+    /// members) and then each change the mirror is pushed. Alerts are never told here.
+    #[cfg(feature = "attach")]
+    pub(crate) fn mirrored(
+        ask: StateNotices,
+        now: Snapshot,
+        mirror: &Arc<crate::attach::mirror::Mirror>,
+    ) -> (StateFeed, Arc<StateQueue>) {
+        let mut listed = VecDeque::new();
+        if ask.members {
+            listed.extend(now.notices());
+        }
+        let queue = Arc::new(StateQueue::new(ask, now));
+        let feed = StateFeed {
+            listed,
+            queue: Arc::clone(&queue),
+            owner: StateOwner::Mirror(Arc::clone(mirror)),
+        };
+        (feed, queue)
+    }
 }
 
 impl Drop for StateFeed {
     fn drop(&mut self) {
-        self.space.unregister_state(&self.queue);
+        match &self.owner {
+            StateOwner::Space(space) => space.unregister_state(&self.queue),
+            #[cfg(feature = "attach")]
+            StateOwner::Mirror(mirror) => mirror.unregister(&self.queue),
+        }
     }
 }
 
@@ -248,7 +281,7 @@ impl SpaceInner {
         Ok(StateFeed {
             listed,
             queue,
-            space: Arc::clone(self),
+            owner: StateOwner::Space(Arc::clone(self)),
         })
     }
 

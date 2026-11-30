@@ -17,10 +17,20 @@ use crate::space::HeldHeap;
 /// asker's deadline passed). The announce that lists the prefix stops with the next one.
 #[must_use = "a Serving unregisters its prefix when dropped"]
 pub struct Serving {
-    node: Arc<NodeInner>,
     space: Name,
     prefix: Name,
-    token: u64,
+    inner: Inner,
+}
+
+/// Where a serving's prefix is registered.
+enum Inner {
+    /// In the table of a node this process holds.
+    Held { node: Arc<NodeInner>, token: u64 },
+    /// At the holder, through the link: `UNSERVE` is sent when the registration drops.
+    #[cfg(feature = "attach")]
+    Attached {
+        _registration: crate::attach::serve::Registration,
+    },
 }
 
 impl Serving {
@@ -40,10 +50,33 @@ impl std::fmt::Debug for Serving {
 }
 
 impl Drop for Serving {
+    #[cfg_attr(not(feature = "attach"), allow(irrefutable_let_patterns))]
     fn drop(&mut self) {
-        self.node.query.table.remove(&self.space, self.token);
-        // The announce that lists this prefix is sent again without it.
-        self.node.query_announce(&self.space);
+        // An attached serving sends `UNSERVE` as its registration drops.
+        if let Inner::Held { node, token } = &self.inner {
+            node.query.table.remove(&self.space, *token);
+            // The announce that lists this prefix is sent again without it.
+            node.query_announce(&self.space);
+        }
+    }
+}
+
+#[cfg(feature = "attach")]
+impl Serving {
+    /// The serving of an attached space: the prefix stays registered at the holder until the
+    /// registration drops.
+    pub(crate) fn attached(
+        space: Name,
+        prefix: Name,
+        registration: crate::attach::serve::Registration,
+    ) -> Serving {
+        Serving {
+            space,
+            prefix,
+            inner: Inner::Attached {
+                _registration: registration,
+            },
+        }
     }
 }
 
@@ -112,10 +145,12 @@ impl HeldHeap {
             .add(&space, prefix.clone(), Arc::new(handler))?;
         self.node.query_announce(&space);
         Ok(Serving {
-            node: Arc::clone(&self.node),
             space,
             prefix,
-            token,
+            inner: Inner::Held {
+                node: Arc::clone(&self.node),
+                token,
+            },
         })
     }
 }

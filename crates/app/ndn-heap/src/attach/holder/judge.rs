@@ -13,7 +13,7 @@
 
 use ndn_foundation_types::Name;
 
-use crate::attach::auth::{AppGrant, Right};
+use crate::attach::auth::{AppGrant, Right, refusal_words};
 use crate::attach::error_map::AttachReason;
 use crate::attach::wire::{Record, Refused};
 use crate::error::{HeapError, NextStep};
@@ -155,24 +155,7 @@ impl Denial {
     /// sent, and from nothing else: it is the answer for a space that does not exist too.
     pub(crate) fn refused(&self, req: u64) -> Refused {
         let space = &self.space;
-        let app = &self.app;
-        let why = match (self.has, self.needs) {
-            (None, _) => format!(
-                "the person has not allowed {app} in this space: ask the person to allow it in \
-                 the panel"
-            ),
-            (Some(_), Right::Own) => format!(
-                "this app does not own {space}: only the app that made or joined it may change \
-                 its members or invite to it; ask the person to let {app} do so in the panel"
-            ),
-            (Some(_), Right::Write) => format!(
-                "this app may only read {space}: ask the person to allow {app} to write it in \
-                 the panel"
-            ),
-            (Some(_), Right::Read) => {
-                format!("this app may not read {space}: ask the person to allow {app} in the panel")
-            }
-        };
+        let why = refusal_words(&self.app, space, self.has, self.needs);
         if self.serve {
             Refused::from_serve(
                 req,

@@ -33,7 +33,7 @@ use super::wire::ChannelMode;
 use crate::error::HeapError;
 use crate::node::NodeInner;
 use crate::query::AnswerSink;
-use crate::space::{HeldHeap, KeptFeed, KeptStep, StateFeed};
+use crate::space::{HeldHeap, KeptFeed, KeptListing, KeptStep, StateFeed};
 
 /// A message on its way to the sinks: the key of its pair, its sequence, the octets it is
 /// charged for (what it pins, [`super::message::Message::pinned`]) and the item. The item is
@@ -450,10 +450,10 @@ impl Sink {
 /// everything queued at once with [`Items::next_batch`].
 pub struct Items {
     space: Name,
-    node: Arc<NodeInner>,
     /// The emissions, when asked for.
     live: Option<Emission>,
-    /// The kept values, when asked for.
+    /// The kept values, when asked for, from the register of a held space or the `WATCH` of an
+    /// attached one.
     kept: Option<KeptFeed>,
     /// The answers of a query (`GetOptions::ask`), when asked for: a source of its own, with a
     /// queue of its own.
@@ -467,11 +467,16 @@ pub struct Items {
     /// The source taken last (0 kept, 1 emissions, 2 answers, 3 state): the next poll starts
     /// after it, so the sources take turns.
     last: u8,
+    /// What an attached `get` keeps alive while it is read: its space's cell (the last handle
+    /// on it sends `RELEASE`) and the guard of its query's `WATCH`.
+    #[cfg(feature = "attach")]
+    _hold: Option<crate::attach::feed::Hold>,
 }
 
 /// The emission side of an `Items`.
 struct Emission {
     sink: Arc<Sink>,
+    node: Arc<NodeInner>,
     /// While held, announces of senders over the space make this device ask them.
     _listen: Listen,
 }
@@ -491,15 +496,20 @@ impl Items {
         let before = buf.len();
         buf.extend(self.ready.drain(..));
         if let Some(feed) = &mut self.kept {
-            while let Some(got) = feed.listing_next() {
-                buf.push(got);
+            loop {
+                match feed.listing(None) {
+                    KeptListing::Got(got) => buf.push(got),
+                    // The rest of the listing is on its way: nothing after it is given before it.
+                    KeptListing::Waiting => return buf.len() - before,
+                    KeptListing::Done => break,
+                }
             }
             while let Some(got) = feed.next_item() {
                 buf.push(got);
             }
         }
         if let Some(live) = &self.live {
-            let node = &self.node;
+            let node = &live.node;
             node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
             let mut st = live.sink.state.lock();
             let was = st.fifo.bytes();
@@ -533,11 +543,20 @@ impl Items {
     /// first (the next call of `next` gives it, before anything else), so it does not wait for
     /// the caller to read it. At once for an `Items` with `kept: false`.
     pub async fn caught_up(&mut self) {
-        if let Some(feed) = &mut self.kept {
-            while let Some(got) = feed.listing_next() {
-                self.ready.push_back(got);
+        let Some(feed) = &mut self.kept else {
+            return;
+        };
+        let ready = &mut self.ready;
+        std::future::poll_fn(|cx| {
+            loop {
+                match feed.listing(Some(cx.waker())) {
+                    KeptListing::Got(got) => ready.push_back(got),
+                    KeptListing::Done => return Poll::Ready(()),
+                    KeptListing::Waiting => return Poll::Pending,
+                }
             }
-        }
+        })
+        .await;
     }
 
     /// The next item of the kept listing, `None` once the listing is told: the first two steps
@@ -549,7 +568,32 @@ impl Items {
         if let Some(got) = self.ready.pop_front() {
             return Some(got);
         }
-        self.kept.as_mut()?.listing_next()
+        match self.kept.as_mut()?.listing(None) {
+            KeptListing::Got(got) => Some(got),
+            KeptListing::Done | KeptListing::Waiting => None,
+        }
+    }
+
+    /// The `Items` of an attached `get`: the sources it was given, no emissions (they arrive
+    /// with delegated channels), and what keeps its space's cell and its query alive.
+    #[cfg(feature = "attach")]
+    pub(crate) fn attached(
+        space: Name,
+        kept: Option<KeptFeed>,
+        answers: Option<Arc<AnswerSink>>,
+        state: Option<StateFeed>,
+        hold: crate::attach::feed::Hold,
+    ) -> Items {
+        Items {
+            space,
+            live: None,
+            kept,
+            answers,
+            state,
+            ready: VecDeque::new(),
+            last: 0,
+            _hold: Some(hold),
+        }
     }
 
     /// The emissions side: the next item or notice, as the sink holds it.
@@ -613,10 +657,14 @@ impl Stream for Items {
         if let Some(got) = this.ready.pop_front() {
             return Poll::Ready(Some(Ok(got)));
         }
-        if let Some(feed) = &mut this.kept
-            && let Some(got) = feed.listing_next()
-        {
-            return Poll::Ready(Some(Ok(got)));
+        if let Some(feed) = &mut this.kept {
+            match feed.listing(Some(cx.waker())) {
+                KeptListing::Got(got) => return Poll::Ready(Some(Ok(got))),
+                // The listing is read before anything else, so a listing still on its way
+                // holds the stream (the feed has the waker).
+                KeptListing::Waiting => return Poll::Pending,
+                KeptListing::Done => {}
+            }
         }
         // Then the sources in turn: the poll starts after the one that gave last.
         let (mut kept_ended, mut live_ended, mut answers_ended, mut state_ended) = (
@@ -641,7 +689,7 @@ impl Stream for Items {
                 }
                 1 => {
                     if let Some(live) = &this.live {
-                        match Self::poll_live(&this.node, &live.sink, cx) {
+                        match Self::poll_live(&live.node, &live.sink, cx) {
                             Poll::Ready(Some(next)) => {
                                 this.last = 1;
                                 return Poll::Ready(Some(next));
@@ -692,9 +740,9 @@ impl Drop for Items {
         // The kept feed closes its watcher as it is dropped.
         if let Some(live) = &self.live {
             live.sink.cancel();
-            self.node.chan.rx.remove_sink(&live.sink);
+            live.node.chan.rx.remove_sink(&live.sink);
             // A session no other `Items` takes lapses, and its route is given up.
-            self.node.chan_route_release(&live.sink);
+            live.node.chan_route_release(&live.sink);
         }
         // The query is cancelled: its Interests are dropped, its pending slots released, and a
         // late answer is discarded.
@@ -787,7 +835,11 @@ impl HeldHeap {
             });
         }
         let kept = if opts.kept {
-            Some(self.inner.kept_feed(&self.node, what.clone(), opts.heads)?)
+            Some(KeptFeed::Register(self.inner.kept_feed(
+                &self.node,
+                what.clone(),
+                opts.heads,
+            )?))
         } else {
             None
         };
@@ -809,18 +861,20 @@ impl HeldHeap {
             self.node.chan.rx.add_sink(Arc::clone(&sink));
             Emission {
                 sink,
+                node: Arc::clone(&self.node),
                 _listen: listen,
             }
         });
         Ok(Items {
             space: self.inner.name.clone(),
-            node: Arc::clone(&self.node),
             live,
             kept,
             answers,
             state,
             ready: VecDeque::new(),
             last: 0,
+            #[cfg(feature = "attach")]
+            _hold: None,
         })
     }
 }

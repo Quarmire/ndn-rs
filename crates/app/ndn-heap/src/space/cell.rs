@@ -2,16 +2,18 @@
 //!
 //! ```text
 //! Heap ──► Arc<SpaceCell> ── backend: ArcSwap<Backend>
-//!                              └─ Held(HeldHeap)     the space of a node this process holds
+//!                              ├─ Held(HeldHeap)           the space of a node this process holds
+//!                              └─ Attached(AttachedSpace)  the space as the holder of another
+//!                                                          process has it (feature `attach`)
 //! ```
 //!
 //! A [`Heap`] does not hold its space; it holds a [`SpaceCell`], and the cell holds what answers
 //! for the space. The cell exists so that the backend can be **replaced under live handles**: the
 //! `Space`, `Items` and `Serving` an application made must keep working when the process that
-//! held the node goes and this one takes its place (`SHAPES-ATTACH.md` §4.1, §6.5). Today the
-//! only backend is a [`HeldHeap`]; a backend that reaches a holder in another process, and the
-//! swap that promotes it, are added as variants of [`Backend`] and a `store` on the cell, with no
-//! change to the handle or to its methods.
+//! held the node goes and this one takes its place (`SHAPES-ATTACH.md` §4.1, §6.5). A held
+//! backend is a [`HeldHeap`]; an attached one reaches the holder through a link
+//! (`attach::space`), and the swap that promotes it is a `store` on the cell, with no change to
+//! the handle or to its methods.
 //!
 //! **Why `arc-swap`.** The pointer is read on every call and written almost never (a takeover, once
 //! per space). `arc-swap` is already a dependency of the workspace (`ndn-engine`, `ndn-security`)
@@ -30,6 +32,8 @@ use bytes::Bytes;
 use ndn_foundation_types::Name;
 
 use super::{HeldHeap, MembersChange, Merged, PutOptions};
+#[cfg(feature = "attach")]
+use crate::attach::space::AttachedSpace;
 use crate::chan::items::Items;
 use crate::chan::verbs::{EmitError, EmitOptions, GetOptions, Select};
 use crate::error::HeapError;
@@ -46,6 +50,10 @@ mod tests;
 pub(crate) enum Backend {
     /// The space of a node this process holds.
     Held(HeldHeap),
+    /// The space as the holder of another process has it: the state it pushes, and the calls it
+    /// answers.
+    #[cfg(feature = "attach")]
+    Attached(AttachedSpace),
 }
 
 /// The cell a [`Heap`] holds: the space's name, which no backend changes, and the backend.
@@ -61,6 +69,24 @@ impl SpaceCell {
             backend: ArcSwap::from_pointee(Backend::Held(held)),
         }
     }
+
+    /// A cell around the attached space `space`.
+    #[cfg(feature = "attach")]
+    pub(crate) fn of_attached(space: AttachedSpace) -> Arc<SpaceCell> {
+        Arc::new(SpaceCell {
+            name: space.name().clone(),
+            backend: ArcSwap::from_pointee(Backend::Attached(space)),
+        })
+    }
+
+    /// The attached space this cell reaches now, if it is one.
+    #[cfg(feature = "attach")]
+    pub(crate) fn attached(&self) -> Option<AttachedSpace> {
+        match &**self.backend.load() {
+            Backend::Attached(space) => Some(space.clone()),
+            Backend::Held(_) => None,
+        }
+    }
 }
 
 /// A space of a node: what a host reads, writes and serves. Cloning is cheap (a pointer): every
@@ -69,6 +95,28 @@ impl SpaceCell {
 /// Each method is the held space's ([`HeldHeap`]'s, where the full text of its contract is); the
 /// surface of a node's holder that this handle has not ([`HeldHeap::removed_by`]) is reached with
 /// [`NodeHandle::open_held`](crate::host::NodeHandle::open_held).
+///
+/// **An attached `Heap`** (feature `attach`, made by `AttachedNode`) is the same type with the
+/// same methods, for a process that does not hold the node: its calls cross a link to the
+/// process that does. What differs, stated here and not hidden:
+///
+/// * Reads that need no round trip answer from a **state mirror** the holder pushes
+///   ([`Self::members`], [`Self::ready`], [`Self::epoch`] and the others); the holder pushes it
+///   before it answers a call that changed it, so `change(..).await` then `members()` shows the
+///   change.
+/// * [`Self::kept`] and [`Self::kept_all`] are a round trip to the holder, not a local read.
+/// * [`Self::applied`] answers for the entries **this handle was told were applied** (an answer
+///   of its own `put`, an item its `get` gave, a head it read), at most the latest 8,192 per
+///   space; it is `false` for an entry applied that this handle never heard of, and for one
+///   older than the latest 8,192 it heard of.
+/// * [`Self::emit`] is refused until delegated channels exist (`SHAPES-ATTACH.md` §4.6);
+///   [`Self::get`] delivers no emissions for the same reason, and its kept part, its answers and
+///   its state notices work.
+/// * A call that the holder does not answer in one second ends the link and answers
+///   [`HeapError::Local`]; a call in flight when the link is lost answers [`HeapError::Local`]
+///   too (the write may or may not have been applied: read it with [`Self::kept`] before writing
+///   again), and the calls after it answer [`HeapError::NotReady`] until the holder is reached
+///   again.
 #[derive(Clone)]
 pub struct Heap {
     cell: Arc<SpaceCell>,
@@ -90,11 +138,25 @@ impl Heap {
         }
     }
 
+    /// A handle on the space of `cell`.
+    #[cfg(feature = "attach")]
+    pub(crate) fn of_cell(cell: Arc<SpaceCell>) -> Heap {
+        Heap { cell }
+    }
+
+    /// The cell behind this handle.
+    #[cfg(feature = "attach")]
+    pub(crate) fn cell(&self) -> &Arc<SpaceCell> {
+        &self.cell
+    }
+
     /// The held space this handle reaches now: what a test of the holder's state looks at.
     #[cfg(test)]
     pub(crate) fn held(&self) -> HeldHeap {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.clone(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(_) => panic!("this Heap is attached: it holds no space of its own"),
         }
     }
 
@@ -115,6 +177,8 @@ impl Heap {
         let backend = self.cell.backend.load_full();
         match &*backend {
             Backend::Held(held) => held.put(path, bytes, opts).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.put(path, bytes, opts).await,
         }
     }
 
@@ -131,6 +195,8 @@ impl Heap {
         let backend = self.cell.backend.load_full();
         match &*backend {
             Backend::Held(held) => held.put_merged(path, bytes, merged, opts).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.put_merged(path, bytes, merged, opts).await,
         }
     }
 
@@ -140,6 +206,8 @@ impl Heap {
         let backend = self.cell.backend.load_full();
         match &*backend {
             Backend::Held(held) => held.kept(path).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.kept(path).await,
         }
     }
 
@@ -148,6 +216,8 @@ impl Heap {
         let backend = self.cell.backend.load_full();
         match &*backend {
             Backend::Held(held) => held.kept_all(path).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.kept_all(path).await,
         }
     }
 
@@ -155,6 +225,8 @@ impl Heap {
     pub fn members(&self) -> Members {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.members(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.members(),
         }
     }
 
@@ -163,6 +235,8 @@ impl Heap {
     pub fn members_known(&self) -> bool {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.members_known(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.members_known(),
         }
     }
 
@@ -171,6 +245,8 @@ impl Heap {
     pub fn owner_device(&self) -> Result<(), HeapError> {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.owner_device(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.owner_device(),
         }
     }
 
@@ -179,6 +255,8 @@ impl Heap {
     pub fn started_unclean(&self) -> bool {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.started_unclean(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.started_unclean(),
         }
     }
 
@@ -187,6 +265,8 @@ impl Heap {
     pub fn rolled_back(&self) -> bool {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.rolled_back(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.rolled_back(),
         }
     }
 
@@ -195,6 +275,8 @@ impl Heap {
     pub fn rollbacks(&self) -> u64 {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.rollbacks(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.rollbacks(),
         }
     }
 
@@ -203,6 +285,8 @@ impl Heap {
     pub fn epoch(&self) -> Option<(EpochId, bool)> {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.epoch(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.epoch(),
         }
     }
 
@@ -211,14 +295,21 @@ impl Heap {
     pub fn holds_epoch_key(&self) -> bool {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.holds_epoch_key(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.holds_epoch_key(),
         }
     }
 
     /// Whether this node has applied the entry `id`: this handle's knowledge, from what the
-    /// node holds. See [`HeldHeap::applied`].
+    /// node holds. See [`HeldHeap::applied`]. **Attached:** `true` for an entry this handle was
+    /// told is applied (the answer of a `put` or `change` it made, an item its `get` gave, a
+    /// head a `kept` read), among the latest 8,192 it was told of per space; `false` for any
+    /// other, including an entry that is applied and that this handle never heard of.
     pub fn applied(&self, id: &EntryId) -> bool {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.applied(id),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.applied(id),
         }
     }
 
@@ -227,6 +318,8 @@ impl Heap {
     pub fn ready(&self) -> bool {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.ready(),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.ready(),
         }
     }
 
@@ -235,11 +328,14 @@ impl Heap {
         let backend = self.cell.backend.load_full();
         match &*backend {
             Backend::Held(held) => held.change(c).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.change(c).await,
         }
     }
 
     /// Send `bytes` to the receivers of this space's live channel of `opts.mode`, as the emission
-    /// of `path`: ephemeral, never an entry. See [`HeldHeap::emit`].
+    /// of `path`: ephemeral, never an entry. See [`HeldHeap::emit`]. **Attached:** refused with
+    /// an [`EmitError`] until delegated channels exist.
     pub async fn emit(
         &self,
         path: &Name,
@@ -249,23 +345,48 @@ impl Heap {
         let backend = self.cell.backend.load_full();
         match &*backend {
             Backend::Held(held) => held.emit(path, bytes, opts).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.emit(path, bytes, opts).await,
         }
     }
 
     /// What this space holds and what its channels deliver, as one stream. See
     /// [`HeldHeap::get`].
+    ///
+    /// **Attached:** the same `Items`, fed by the holder. The kept listing, the changes and the
+    /// notices of the kept part are the held ones (the holder runs the held `get` and streams
+    /// it, the app keeps what it told and never tells it twice); a slow reader is never told it
+    /// lagged: the app-side queue overflows, drops what it cannot hold and reads the kept values
+    /// again from the holder, giving what it did not give and a removal for a path it gave that
+    /// has no value now. A [`GetOptions::ask`] runs at the holder, its answers arrive as
+    /// [`Kind::Answered`](crate::Kind::Answered) items. [`GetOptions::state`] is told from the
+    /// state the holder pushes: `Members`, `Epoch`, `Ready` and `EpochKey` at start and at each
+    /// change, and **never** `Alert` (an attached heap has no alerts; the person's panel has
+    /// them). **Emissions arrive with delegated channels** (`SHAPES-ATTACH.md` §4.6): until
+    /// then `live: Live::Emitted` (the default) delivers none, and the stream is what `Live::Off`
+    /// gives. A refusal the holder makes of the stream (a grant that does not name the space)
+    /// comes in the stream, as [`GetNotice::KeptEnded`](crate::GetNotice::KeptEnded) for the
+    /// kept part and as a failed query for the answers: `get` itself is synchronous and learns
+    /// nothing from the holder.
     pub fn get(&self, what: Select, opts: GetOptions) -> Result<Items, HeapError> {
         match &**self.cell.backend.load() {
             Backend::Held(held) => held.get(what, opts),
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.get(&self.cell, what, opts),
         }
     }
 
     /// Serve `prefix` (relative to the space) with `handler` until the [`Serving`] drops. A held
-    /// space answers at once; see [`HeldHeap::serve`].
+    /// space answers at once; see [`HeldHeap::serve`]. **Attached:** the call waits for the
+    /// holder's first answer (`Overlap` with another app's prefix, `TooMany`, `NotWriter` come
+    /// from the holder) and the handler is called, over the link, for each question the holder
+    /// forwards: a query of at most 2,048 octets, an answer of at most 65,536.
     pub async fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError> {
         let backend = self.cell.backend.load_full();
         match &*backend {
             Backend::Held(held) => held.serve(prefix, handler).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.serve(&self.cell, prefix, handler).await,
         }
     }
 
@@ -275,6 +396,8 @@ impl Heap {
         let backend = self.cell.backend.load_full();
         match &*backend {
             Backend::Held(held) => held.verify_answer_proof(proof).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.verify_answer_proof(proof).await,
         }
     }
 }

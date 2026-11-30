@@ -1,0 +1,1132 @@
+//! `AttachedNode`: what an app that does not hold the node uses where a holder uses a `Node`
+//! (`SHAPES-ATTACH.md` §4.1, §4.8).
+//!
+//! ```text
+//! AttachedNode ─ Shared ─┬─ reader task ── dispatch ─► request table (by H_REQ) ─► the caller, a feed, a serving
+//!                        │                          └─► state mirrors of the open spaces
+//!                        ├─ writer task ◄── outbox (urgent, bulk) ◄── calls, drops
+//!                        └─ registry of the live space cells (weak)
+//! ```
+//!
+//! **One reader task** demultiplexes the link's records: an answer goes to the call that waits
+//! for it, an `ITEM` or `NOTICE` to the feed of its `WATCH`, a `QUESTION` to its serving, a
+//! `SPACE_STATE` to the mirror of its space. A record for a request id the table does not hold is
+//! dropped and counted. The reader never awaits anything but the link: every hand-over it makes
+//! is a push into a queue or a oneshot.
+//!
+//! **One writer task** sends what calls and drops queued, urgent before bulk; no call awaits
+//! `send` (a ring that is full costs the writer a wait and the caller the one-second rule).
+//!
+//! **A call the holder does not answer in one second** closes the link (`CloseWhy::Silent`) and
+//! answers [`HeapError::Local`] with the words that name the holder; a `WATCH`, a `SERVE`, a `get`
+//! with an `ask` and a durable `put` are exempt (their answers wait on something that is not the
+//! holder's liveness). **When the link is lost** every call in flight answers
+//! [`HeapError::Local`]: the call may or may not have been applied, and nothing is sent again
+//! (read with `kept` before writing again); every later call answers [`HeapError::NotReady`]
+//! until the holder is reached again.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_foundation_types::Name;
+use parking_lot::Mutex;
+use tokio::sync::{oneshot, watch};
+
+use super::auth::OfferRequest;
+use super::error_map::Failure;
+use super::feed::{AnswersRoute, KeptRoute};
+use super::link::{AttachLink, Blob, CloseWhy, LinkLost};
+use super::outbox::{Out, Outbox};
+use super::serve::ServeRoute;
+use super::space::AttachedSpace;
+use super::wire::{self, Done, Open, Record, Refused, SpaceStateBody, Spaces, WireError, WireItem};
+use crate::error::HeapError;
+use crate::query::{ProofError, ServeError, VerifiedAnswer};
+use crate::space::{Heap, SpaceCell};
+
+/// How long an ordinary call waits for the holder before it closes the link.
+pub(crate) const CALL_BOUND: Duration = Duration::from_secs(1);
+
+/// The text of a call that was in flight when the link was lost: what is known, and what to do.
+pub(crate) const UNKNOWN_OUTCOME: &str = "the holder went away before answering; the write may or \
+    may not have been applied: read it with `kept` before writing again";
+
+/// The text of a call made while the holder is not reached.
+pub(crate) const REATTACHING: &str = "the holder is being reattached (retry)";
+
+/// How many `SPACE_STATE`s of spaces no cell holds yet the node keeps for the answer that names
+/// the space (`CREATE`, `JOIN`).
+const PENDING_STATES: usize = 8;
+
+/// What an `AttachedNode` is made with.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct AttachedConfig {
+    /// The name the app claims (what it said in `HELLO`): the words of a refusal made before the
+    /// holder is asked name it.
+    pub app: String,
+    /// The most changes a kept feed of `get` queues before it drops what it cannot hold and reads
+    /// the kept values again from the holder (the held `Config::watch_queue`).
+    pub watch_queue: usize,
+    /// The most octets of values a kept feed queues, beyond the count: a value is in memory here
+    /// (the held feed queues references), so the count alone does not bound it.
+    pub watch_queue_bytes: usize,
+}
+
+impl AttachedConfig {
+    /// The defaults for the app `app`: a queue of 4,096 changes and 8 MiB.
+    pub fn new(app: impl Into<String>) -> AttachedConfig {
+        AttachedConfig {
+            app: app.into(),
+            watch_queue: 4096,
+            watch_queue_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// How long a call waits for the holder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// One second: past it the link is closed as silent.
+    Ordinary,
+    /// As long as the answer takes.
+    Unbounded,
+}
+
+/// Which queue a request goes into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Urgent,
+    Bulk,
+}
+
+/// What a call waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Expect {
+    Done,
+    SpaceIs,
+    CodeIs,
+    Kept,
+    Spaces,
+    Verified,
+}
+
+/// What answered a call.
+pub(crate) enum Answer {
+    Done(Done),
+    SpaceIs(Name),
+    CodeIs(String),
+    /// The items of every record of the reply, each with the blob it names.
+    Kept(Vec<(WireItem, Option<Blob>)>),
+    Spaces(Vec<Name>),
+    Verified(Box<VerifiedAnswer>),
+}
+
+impl Answer {
+    fn expected(&self) -> Expect {
+        match self {
+            Answer::Done(_) => Expect::Done,
+            Answer::SpaceIs(_) => Expect::SpaceIs,
+            Answer::CodeIs(_) => Expect::CodeIs,
+            Answer::Kept(_) => Expect::Kept,
+            Answer::Spaces(_) => Expect::Spaces,
+            Answer::Verified(_) => Expect::Verified,
+        }
+    }
+}
+
+/// Why a call did not get an answer, or got a refusal.
+pub(crate) enum Failed {
+    /// The holder refused: what its `REFUSED` says, rebuilt.
+    Refused(Failure),
+    /// The link was lost with the call in flight.
+    Lost,
+    /// The holder did not answer in time; the link was closed.
+    Hung(String),
+    /// The link is down, or the holder is leaving: the call was not sent.
+    Down,
+    /// The request cannot be written: a name or a list over what the codec bounds.
+    Encode(WireError),
+}
+
+/// A refusal of a kind the call cannot return, by what it says to do.
+fn heap_by_next(next: crate::error::NextStep, text: String, space: &Name) -> HeapError {
+    use crate::error::NextStep;
+    match next {
+        NextStep::RetryLater => HeapError::NotReady {
+            name: space.clone(),
+            why: text,
+        },
+        NextStep::AskOwner => HeapError::NotAllowed {
+            space: space.clone(),
+            why: text,
+        },
+        NextStep::UseOwnerDevice => HeapError::NotOwner {
+            space: space.clone(),
+        },
+        NextStep::FixName | NextStep::FixRequest => HeapError::BadRequest { why: text },
+        NextStep::FixLocal | NextStep::None => HeapError::Local { reason: text },
+    }
+}
+
+impl Failed {
+    /// The call's failure as a [`HeapError`], for a call about `name`.
+    pub(crate) fn heap(self, name: &Name) -> HeapError {
+        match self {
+            Failed::Refused(failure) => match failure {
+                Failure::Heap(e) => e,
+                Failure::Attach(a) => heap_by_next(a.next, a.text, name),
+                Failure::Unknown(u) => heap_by_next(u.next, u.text, name),
+                other @ (Failure::Emit(_)
+                | Failure::Serve(_)
+                | Failure::Query(_)
+                | Failure::Proof(_)) => HeapError::Local {
+                    reason: format!(
+                        "the holder refused with an error of another kind than this call's \
+                         ({}): report it",
+                        other.text()
+                    ),
+                },
+            },
+            Failed::Lost => HeapError::Local {
+                reason: UNKNOWN_OUTCOME.into(),
+            },
+            Failed::Hung(text) => HeapError::Local { reason: text },
+            Failed::Down => HeapError::NotReady {
+                name: name.clone(),
+                why: REATTACHING.into(),
+            },
+            Failed::Encode(e) => HeapError::BadRequest { why: e.to_string() },
+        }
+    }
+
+    /// The failure of a `SERVE`, as a [`ServeError`] for `space`.
+    pub(crate) fn serve(self, space: &Name) -> ServeError {
+        let not_ready = |why: String| ServeError::NotReady {
+            space: space.clone(),
+            why,
+        };
+        match self {
+            Failed::Refused(failure) => match failure {
+                Failure::Serve(e) => e,
+                Failure::Heap(HeapError::NotAllowed { why, .. }) => ServeError::NotWriter {
+                    space: space.clone(),
+                    why,
+                },
+                Failure::Attach(a) => match a.next {
+                    crate::error::NextStep::AskOwner | crate::error::NextStep::UseOwnerDevice => {
+                        ServeError::NotWriter {
+                            space: space.clone(),
+                            why: a.text,
+                        }
+                    }
+                    _ => not_ready(a.text),
+                },
+                other => not_ready(other.text()),
+            },
+            Failed::Lost => not_ready(
+                "the holder went away before answering the serve: serve again when the holder is \
+                 reached (a prefix it registered is free again with the link)"
+                    .into(),
+            ),
+            Failed::Hung(text) => not_ready(text),
+            Failed::Down => not_ready(REATTACHING.into()),
+            Failed::Encode(e) => not_ready(e.to_string()),
+        }
+    }
+
+    /// The failure of a `VERIFY`, as a [`ProofError`].
+    pub(crate) fn proof(self) -> ProofError {
+        match self {
+            Failed::Refused(Failure::Proof(e)) => e,
+            Failed::Refused(other) => ProofError::NotJudged { why: other.text() },
+            Failed::Lost => ProofError::NotJudged {
+                why: "the holder went away before answering".into(),
+            },
+            Failed::Hung(text) => ProofError::NotJudged { why: text },
+            Failed::Down => ProofError::NotJudged {
+                why: REATTACHING.into(),
+            },
+            Failed::Encode(e) => ProofError::Malformed { why: e.to_string() },
+        }
+    }
+}
+
+/// What the table delivers to a call.
+enum Reply {
+    Answer(Answer),
+    Refused(Refused),
+}
+
+/// A call waiting for its answer.
+pub(crate) struct CallEntry {
+    tx: oneshot::Sender<Reply>,
+    expect: Expect,
+    /// The items of the records of a reply with `A_MORE`, until the last.
+    kept: Vec<(WireItem, Option<Blob>)>,
+    /// The spaces of the records of a `SPACES_ARE` with `A_MORE`.
+    spaces: Vec<Name>,
+}
+
+/// What the request table holds under an `H_REQ`.
+pub(crate) enum Pending {
+    Call(CallEntry),
+    Kept(KeptRoute),
+    Answers(AnswersRoute),
+    Serve(ServeRoute),
+}
+
+#[derive(Default)]
+struct Table {
+    map: HashMap<u64, Pending>,
+    /// The link is lost: nothing is registered any more that waits for an answer.
+    down: bool,
+}
+
+/// What the node and every space of it share: the link, the queues, the table.
+pub(crate) struct Shared {
+    pub(crate) config: AttachedConfig,
+    link: Arc<dyn AttachLink>,
+    outbox: Arc<Outbox>,
+    table: Mutex<Table>,
+    next_req: AtomicU64,
+    lost: watch::Sender<Option<LinkLost>>,
+    /// The holder said it is leaving: no new call is started.
+    leaving: AtomicBool,
+    /// The live cells of the spaces this node opened, by name (weak: a handle owns its cell).
+    registry: Mutex<HashMap<Name, Weak<SpaceCell>>>,
+    /// States pushed for a space no cell holds yet.
+    pending: Mutex<VecDeque<(Name, SpaceStateBody)>>,
+    /// Opens, creates and joins one at a time: a space has one cell.
+    gate: tokio::sync::Mutex<()>,
+    /// Records for a request id the table does not hold.
+    dropped: AtomicU64,
+    /// How many times a kept stream was reopened (a slow reader's queue overflowed, or the
+    /// holder changed).
+    reopened: AtomicU64,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.outbox.close();
+        self.link.close(CloseWhy::Normal);
+    }
+}
+
+impl Shared {
+    // -- Requests ------------------------------------------------------------------------------
+
+    /// A request id not used before on this link.
+    pub(crate) fn alloc_req(&self) -> u64 {
+        self.next_req.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Whether the link is down or the holder is leaving.
+    pub(crate) fn down(&self) -> bool {
+        self.table.lock().down || self.leaving.load(Ordering::Acquire)
+    }
+
+    /// Hold `pending` under `req`; `false` when the link is down.
+    pub(crate) fn register(&self, req: u64, pending: Pending) -> bool {
+        let mut table = self.table.lock();
+        if table.down {
+            return false;
+        }
+        table.map.insert(req, pending);
+        true
+    }
+
+    /// Forget what the table holds under `req`.
+    pub(crate) fn unregister(&self, req: u64) -> Option<Pending> {
+        self.table.lock().map.remove(&req)
+    }
+
+    /// Replace the route of a kept stream by one under a new request id, and send `UNWATCH` for
+    /// the old and `WATCH` for the new, in one step under the table's lock so no `ITEM` of the old
+    /// stream can find the new route. `false` when the link is down.
+    pub(crate) fn rewatch(
+        &self,
+        queue: &Arc<super::feed::RemoteQueue>,
+        watch: &Arc<super::feed::WatchSpec>,
+        holder_changed: bool,
+    ) -> bool {
+        let new = self.alloc_req();
+        {
+            let mut table = self.table.lock();
+            if table.down {
+                return false;
+            }
+            let (generation, old) = queue.restart(holder_changed, new);
+            table.map.remove(&old);
+            table
+                .map
+                .insert(new, Pending::Kept(KeptRoute::new(queue, generation, watch)));
+            drop(table);
+            self.reopened.fetch_add(1, Ordering::AcqRel);
+            self.send_control(Record::Unwatch(wire::Unwatch { req: old }));
+            self.send_control(watch.request(new));
+        }
+        true
+    }
+
+    /// How many times a kept stream was reopened.
+    #[cfg(test)]
+    pub(crate) fn rewatches(&self) -> u64 {
+        self.reopened.load(Ordering::Acquire)
+    }
+
+    /// Reopen every kept stream, as a node that reached a holder again does: with
+    /// `holder_changed` each tells [`GetNotice::HolderChanged`] before its first reopened item.
+    #[cfg(test)]
+    pub(crate) fn reopen_kept_feeds(&self, holder_changed: bool) {
+        let feeds: Vec<(Arc<super::feed::RemoteQueue>, Arc<super::feed::WatchSpec>)> = self
+            .table
+            .lock()
+            .map
+            .values()
+            .filter_map(|p| match p {
+                Pending::Kept(route) => Some(route.queue_and_spec()),
+                _ => None,
+            })
+            .collect();
+        for (queue, spec) in feeds {
+            self.rewatch(&queue, &spec, holder_changed);
+        }
+    }
+
+    /// Queue a record that needs no answer, urgent. Nothing when the link is over or the record
+    /// cannot be written (a drop has no one to tell).
+    pub(crate) fn send_control(&self, record: Record) -> bool {
+        match record.encode() {
+            Ok(record) => self.outbox.push_urgent(Out { record, blob: None }),
+            Err(e) => {
+                tracing::warn!("a record the attached node made could not be written: {e}");
+                false
+            }
+        }
+    }
+
+    /// Queue a request, urgent, whose answer is a stream's or a serving's (`WATCH`, `SERVE`).
+    pub(crate) fn send_request(&self, record: &Record) -> Result<(), Failed> {
+        let octets = record.encode().map_err(Failed::Encode)?;
+        if self.outbox.push_urgent(Out {
+            record: octets,
+            blob: None,
+        }) {
+            Ok(())
+        } else {
+            Err(Failed::Down)
+        }
+    }
+
+    /// The text of a holder that does not answer.
+    fn hung_text(&self) -> String {
+        let peer = self.link.peer();
+        format!(
+            "the holder ({}, pid {}) does not answer; close it, or restart the agent",
+            peer.claimed, peer.pid
+        )
+    }
+
+    /// Send the request `make` builds under a new id and wait for its answer.
+    pub(crate) async fn call(
+        &self,
+        make: impl FnOnce(u64) -> Record,
+        blob: Option<Bytes>,
+        expect: Expect,
+        lane: Lane,
+        bound: Bound,
+    ) -> Result<Answer, Failed> {
+        if self.leaving.load(Ordering::Acquire) {
+            return Err(Failed::Down);
+        }
+        let (tx, rx) = oneshot::channel();
+        let req = self.alloc_req();
+        let entry = Pending::Call(CallEntry {
+            tx,
+            expect,
+            kept: Vec::new(),
+            spaces: Vec::new(),
+        });
+        if !self.register(req, entry) {
+            return Err(Failed::Down);
+        }
+        let _forget = Forget { shared: self, req };
+        let record = make(req).encode().map_err(Failed::Encode)?;
+        let out = Out { record, blob };
+        let run = async {
+            let pushed = match lane {
+                Lane::Urgent => self.outbox.push_urgent(out),
+                Lane::Bulk => self.outbox.push_bulk(out).await,
+            };
+            if !pushed {
+                return Err(Failed::Lost);
+            }
+            rx.await.map_err(|_| Failed::Lost)
+        };
+        let reply = match bound {
+            Bound::Unbounded => run.await?,
+            Bound::Ordinary => match tokio::time::timeout(CALL_BOUND, run).await {
+                Ok(reply) => reply?,
+                Err(_) => {
+                    // The holder does not answer: say so to the link, and to the caller.
+                    let text = self.hung_text();
+                    self.link.close(CloseWhy::Silent);
+                    return Err(Failed::Hung(text));
+                }
+            },
+        };
+        match reply {
+            Reply::Answer(answer) => Ok(answer),
+            Reply::Refused(refused) => Err(Failed::Refused(refused.failure())),
+        }
+    }
+
+    // -- The loss of the link --------------------------------------------------------------------
+
+    /// The link is lost: calls in flight are over (their receivers end), what waits for a first
+    /// answer ends, the queues are closed, and `lost` resolves. Streams and servings stay in the
+    /// table: they are what a holder reached again takes up.
+    fn lose(&self, lost: LinkLost) {
+        let routes: Vec<ServeRoute> = {
+            let mut table = self.table.lock();
+            if table.down {
+                return;
+            }
+            table.down = true;
+            table
+                .map
+                .retain(|_, pending| !matches!(pending, Pending::Call(_)));
+            table
+                .map
+                .values()
+                .filter_map(|p| match p {
+                    Pending::Serve(route) => Some(route.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for route in routes {
+            route.lost();
+        }
+        self.outbox.close();
+        self.lost.send_replace(Some(lost));
+    }
+
+    /// The holder broke the protocol: the link is closed, and says why.
+    fn fault(&self, why: String) {
+        tracing::warn!("the holder broke the attach protocol: {why}");
+        self.link.close(CloseWhy::Protocol(why));
+    }
+
+    /// The holder broke the protocol (as [`Self::fault`], for a caller that holds a `&str`).
+    pub(crate) fn protocol_fault(&self, why: &str) {
+        self.fault(why.to_owned());
+    }
+
+    /// The loss, once there is one.
+    async fn wait_lost(&self) -> LinkLost {
+        let mut rx = self.lost.subscribe();
+        match rx.wait_for(Option::is_some).await {
+            Ok(lost) => lost.clone().expect("waited for a loss"),
+            // The sender is in `self`: this is not reached while `self` is.
+            Err(_) => LinkLost {
+                why: super::link::LostWhy::Closed,
+            },
+        }
+    }
+
+    // -- What the reader does with a record --------------------------------------------------
+
+    fn dispatch(self: &Arc<Self>, record: Record, blob: Option<Blob>) {
+        match record {
+            Record::Refused(r) => self.on_refused(r),
+            Record::Done(r) => self.on_done(r),
+            Record::SpaceIs(r) => self.answer(r.req, Answer::SpaceIs(r.space)),
+            Record::CodeIs(r) => self.answer(r.req, Answer::CodeIs(r.code)),
+            Record::Verified(r) => self.answer(r.req, Answer::Verified(Box::new(r.answer))),
+            Record::KeptIs(r) => self.on_kept_is(r, blob),
+            Record::SpacesAre(r) => self.on_spaces_are(r),
+            Record::Item(r) => self.on_item(r, blob),
+            Record::Notice(r) => self.on_notice(r),
+            Record::Question(q) => self.on_question(q),
+            Record::SpaceState(s) => self.on_state(s.space, s.state),
+            // The state that follows says what the grant changed.
+            Record::GrantChanged(_) => {}
+            // No new call starts: the link is going, and a holder is looked for.
+            Record::HolderLeaving => self.leaving.store(true, Ordering::Release),
+            // Delegated channels are not offered here: the app never asks for them.
+            Record::Delegated(_) => {}
+            // What only an app sends, and the connection's own first records.
+            Record::Hello(_)
+            | Record::Welcome(_)
+            | Record::Bye
+            | Record::Put(_)
+            | Record::Kept(_)
+            | Record::Watch(_)
+            | Record::Unwatch(_)
+            | Record::Serve(_)
+            | Record::Reply(_)
+            | Record::Create(_)
+            | Record::Invite(_)
+            | Record::Join(_)
+            | Record::Spaces(_)
+            | Record::Open(_)
+            | Record::Change(_)
+            | Record::Release(_)
+            | Record::Unserve(_)
+            | Record::Verify(_) => self.fault(format!(
+                "{} is a record an app sends, and the holder sent it: the holder and this \
+                 library do not speak the same protocol",
+                record.name()
+            )),
+        }
+    }
+
+    /// An answer for the call under `req`.
+    fn answer(&self, req: u64, answer: Answer) {
+        let entry = {
+            let mut table = self.table.lock();
+            match table.map.get(&req) {
+                Some(Pending::Call(c)) if c.expect == answer.expected() => table.map.remove(&req),
+                Some(Pending::Call(c)) => {
+                    let (want, got) = (c.expect, answer.expected());
+                    drop(table);
+                    return self.fault(format!(
+                        "the holder answered request {req}, which waits for {want:?}, with {got:?}"
+                    ));
+                }
+                _ => None,
+            }
+        };
+        match entry {
+            Some(Pending::Call(c)) => {
+                let _ = c.tx.send(Reply::Answer(answer));
+            }
+            _ => self.drop_reply(req),
+        }
+    }
+
+    fn drop_reply(&self, req: u64) {
+        self.dropped.fetch_add(1, Ordering::AcqRel);
+        tracing::debug!("a record for request {req} was dropped: the table holds no such request");
+    }
+
+    fn on_refused(&self, refused: Refused) {
+        let req = refused.req;
+        match self.unregister(req) {
+            Some(Pending::Call(c)) => {
+                let _ = c.tx.send(Reply::Refused(refused));
+            }
+            Some(Pending::Kept(route)) => route.refused(refused.failure()),
+            Some(Pending::Answers(route)) => route.refused(refused.failure()),
+            Some(Pending::Serve(route)) => route.refused(refused.failure()),
+            None => self.drop_reply(req),
+        }
+    }
+
+    fn on_done(&self, done: Done) {
+        let req = done.req;
+        let mut table = self.table.lock();
+        match table.map.get(&req) {
+            Some(Pending::Call(c)) if c.expect == Expect::Done => {
+                let Some(Pending::Call(c)) = table.map.remove(&req) else {
+                    return;
+                };
+                drop(table);
+                let _ = c.tx.send(Reply::Answer(Answer::Done(done)));
+            }
+            Some(Pending::Call(c)) => {
+                let want = c.expect;
+                drop(table);
+                self.fault(format!(
+                    "the holder answered request {req}, which waits for {want:?}, with DONE"
+                ));
+            }
+            // A stream the holder ends.
+            Some(Pending::Kept(_) | Pending::Answers(_)) => {
+                let route = table.map.remove(&req);
+                drop(table);
+                match route {
+                    Some(Pending::Kept(route)) => route.done(),
+                    Some(Pending::Answers(route)) => route.done(),
+                    _ => {}
+                }
+            }
+            // The first answer of a `SERVE`: registered.
+            Some(Pending::Serve(route)) => {
+                let route = route.clone();
+                drop(table);
+                route.registered();
+            }
+            None => {
+                drop(table);
+                self.drop_reply(req);
+            }
+        }
+    }
+
+    fn on_kept_is(&self, r: wire::KeptIs, blob: Option<Blob>) {
+        let req = r.req;
+        let mut table = self.table.lock();
+        let Some(Pending::Call(c)) = table.map.get_mut(&req) else {
+            drop(table);
+            return self.drop_reply(req);
+        };
+        if c.expect != Expect::Kept {
+            let want = c.expect;
+            drop(table);
+            return self.fault(format!(
+                "the holder answered request {req}, which waits for {want:?}, with KEPT_IS"
+            ));
+        }
+        // A record names at most one blob: the item whose value is one takes it.
+        let mut blob = blob;
+        for item in r.items {
+            let taken = match item.value {
+                wire::Value::Blob(_) => blob.take(),
+                wire::Value::Inline(_) => None,
+            };
+            c.kept.push((item, taken));
+        }
+        if r.more {
+            return;
+        }
+        let Some(Pending::Call(c)) = table.map.remove(&req) else {
+            return;
+        };
+        drop(table);
+        let _ = c.tx.send(Reply::Answer(Answer::Kept(c.kept)));
+    }
+
+    fn on_spaces_are(&self, r: wire::SpacesAre) {
+        let req = r.req;
+        let mut table = self.table.lock();
+        let Some(Pending::Call(c)) = table.map.get_mut(&req) else {
+            drop(table);
+            return self.drop_reply(req);
+        };
+        if c.expect != Expect::Spaces {
+            let want = c.expect;
+            drop(table);
+            return self.fault(format!(
+                "the holder answered request {req}, which waits for {want:?}, with SPACES_ARE"
+            ));
+        }
+        c.spaces.extend(r.spaces);
+        if r.more {
+            return;
+        }
+        let Some(Pending::Call(c)) = table.map.remove(&req) else {
+            return;
+        };
+        drop(table);
+        let _ = c.tx.send(Reply::Answer(Answer::Spaces(c.spaces)));
+    }
+
+    fn on_item(self: &Arc<Self>, r: wire::ItemRecord, blob: Option<Blob>) {
+        enum Route {
+            Kept(KeptRoute),
+            Answers(AnswersRoute),
+        }
+        let req = r.req;
+        let route = match self.table.lock().map.get(&req) {
+            Some(Pending::Kept(route)) => Some(Route::Kept(route.clone())),
+            Some(Pending::Answers(route)) => Some(Route::Answers(route.clone())),
+            _ => None,
+        };
+        match route {
+            Some(Route::Kept(route)) => route.item(self, r, blob),
+            Some(Route::Answers(route)) => route.item(self, r),
+            None => self.drop_reply(req),
+        }
+    }
+
+    fn on_notice(self: &Arc<Self>, r: wire::NoticeRecord) {
+        enum Route {
+            Kept(KeptRoute),
+            Answers(AnswersRoute),
+        }
+        let req = r.req;
+        let route = match self.table.lock().map.get(&req) {
+            Some(Pending::Kept(route)) => Some(Route::Kept(route.clone())),
+            Some(Pending::Answers(route)) => Some(Route::Answers(route.clone())),
+            _ => None,
+        };
+        match route {
+            Some(Route::Kept(route)) => route.notice(self, r.notice),
+            Some(Route::Answers(route)) => route.notice(self, r.notice),
+            None => self.drop_reply(req),
+        }
+    }
+
+    fn on_question(self: &Arc<Self>, q: wire::Question) {
+        let req = q.req;
+        let route = match self.table.lock().map.get(&req) {
+            Some(Pending::Serve(route)) => Some(route.clone()),
+            _ => None,
+        };
+        match route {
+            Some(route) => route.question(self, q),
+            None => self.drop_reply(req),
+        }
+    }
+
+    fn on_state(&self, space: Name, body: SpaceStateBody) {
+        let cell = self.registry.lock().get(&space).and_then(Weak::upgrade);
+        if let Some(attached) = cell.as_deref().and_then(SpaceCell::attached) {
+            attached.mirror().apply(body);
+            return;
+        }
+        // No cell yet: the answer that names the space (`CREATE`, `JOIN`) comes next.
+        let mut pending = self.pending.lock();
+        pending.retain(|(name, _)| name != &space);
+        pending.push_back((space, body));
+        while pending.len() > PENDING_STATES {
+            pending.pop_front();
+        }
+    }
+
+    // -- Spaces ----------------------------------------------------------------------------------
+
+    /// The live cell of `space`, when it is open (the holder answered its `OPEN`).
+    pub(crate) fn live(&self, space: &Name) -> Option<Arc<SpaceCell>> {
+        let cell = self.registry.lock().get(space).and_then(Weak::upgrade)?;
+        cell.attached().filter(AttachedSpace::is_open)?;
+        Some(cell)
+    }
+
+    fn insert_cell(&self, space: &Name, cell: &Arc<SpaceCell>) {
+        self.registry
+            .lock()
+            .insert(space.clone(), Arc::downgrade(cell));
+    }
+
+    /// A space's last handle is gone: its entry goes, unless a newer cell took its place.
+    pub(crate) fn forget_cell(&self, space: &Name) {
+        let mut registry = self.registry.lock();
+        if registry
+            .get(space)
+            .is_some_and(|cell| cell.strong_count() == 0)
+        {
+            registry.remove(space);
+        }
+    }
+
+    /// Tell the holder this app holds the space no longer.
+    pub(crate) fn release(&self, space: &Name) {
+        self.send_control(Record::Release(wire::Release {
+            space: space.clone(),
+        }));
+    }
+
+    /// Whether the node has seen the link lost: what the tests wait for.
+    #[cfg(test)]
+    pub(crate) fn dropped_records(&self) -> u64 {
+        self.dropped.load(Ordering::Acquire)
+    }
+
+    /// How many requests the table holds.
+    #[cfg(test)]
+    pub(crate) fn requests(&self) -> usize {
+        self.table.lock().map.len()
+    }
+}
+
+/// Takes a call's entry out of the table when the call ends, answered or not.
+struct Forget<'a> {
+    shared: &'a Shared,
+    req: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.shared.unregister(self.req);
+    }
+}
+
+/// An attached app's node: it opens, makes and joins spaces through the holder, and its
+/// [`Heap`]s call the holder.
+///
+/// It is the attached counterpart of `Node` for the calls an app makes. What belongs to the
+/// holder (following a space, flushing, closing the node, the trust calls) is not offered.
+#[derive(Clone)]
+pub struct AttachedNode {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for AttachedNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachedNode")
+            .field("app", &self.shared.config.app)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AttachedNode {
+    /// An attached node over `link`, which is welcomed already: its reader and writer tasks start
+    /// at once (call it inside a Tokio runtime). Dropping the last clone of the node, and every
+    /// handle, `Items` and `Serving` made through it, closes the link.
+    pub fn new(link: Arc<dyn AttachLink>, config: AttachedConfig) -> AttachedNode {
+        let outbox = Arc::new(Outbox::new());
+        let shared = Arc::new(Shared {
+            config,
+            link: Arc::clone(&link),
+            outbox: Arc::clone(&outbox),
+            table: Mutex::new(Table::default()),
+            next_req: AtomicU64::new(1),
+            lost: watch::Sender::new(None),
+            leaving: AtomicBool::new(false),
+            registry: Mutex::new(HashMap::new()),
+            pending: Mutex::new(VecDeque::new()),
+            gate: tokio::sync::Mutex::new(()),
+            dropped: AtomicU64::new(0),
+            reopened: AtomicU64::new(0),
+        });
+        tokio::spawn(read_loop(Arc::downgrade(&shared), Arc::clone(&link)));
+        tokio::spawn(write_loop(Arc::downgrade(&shared), link, outbox));
+        AttachedNode { shared }
+    }
+
+    /// The space `space` as a handle, opened at the holder: the holder pushes its state before it
+    /// answers, so the handle answers `members()` and the rest at once. Opening a space this node
+    /// holds a handle on gives that handle's cell again. The holder answers a space the grant
+    /// does not name as one that does not exist ([`HeapError::NotAllowed`]).
+    ///
+    /// # Errors
+    ///
+    /// What the holder refuses with, rebuilt as the variant it sent; [`HeapError::NotReady`]
+    /// while the holder is being reattached.
+    pub async fn open(&self, space: &Name) -> Result<Heap, HeapError> {
+        let shared = &self.shared;
+        let _gate = shared.gate.lock().await;
+        if let Some(cell) = shared.live(space) {
+            return Ok(Heap::of_cell(cell));
+        }
+        let attached = AttachedSpace::new(shared, space.clone());
+        let cell = SpaceCell::of_attached(attached.clone());
+        shared.insert_cell(space, &cell);
+        let answer = shared
+            .call(
+                |req| {
+                    Record::Open(Open {
+                        req,
+                        space: space.clone(),
+                    })
+                },
+                None,
+                Expect::SpaceIs,
+                Lane::Urgent,
+                Bound::Ordinary,
+            )
+            .await
+            .map_err(|f| f.heap(space))?;
+        let Answer::SpaceIs(named) = answer else {
+            return Err(self.confused("OPEN"));
+        };
+        if &named != space {
+            shared.fault(format!("the holder opened {named} for an OPEN of {space}"));
+            return Err(self.confused("OPEN"));
+        }
+        attached.opened().map_err(|e| {
+            shared.fault(e.clone());
+            HeapError::Local { reason: e }
+        })?;
+        Ok(Heap::of_cell(cell))
+    }
+
+    /// Make a space the holder way, with `share` (1 private, 2 shared, 3 public: the person's
+    /// program names the three and mints the name), and open it. The app owns it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`]; `TooMany` and `Local` when the space was made and the app's right on it
+    /// could not be recorded (the person can allow the app in the panel).
+    pub async fn create(&self, share: u8) -> Result<Heap, HeapError> {
+        let _gate = self.shared.gate.lock().await;
+        let answer = self
+            .shared
+            .call(
+                |req| {
+                    Record::Create(wire::Create {
+                        req,
+                        sharing: share,
+                    })
+                },
+                None,
+                Expect::SpaceIs,
+                Lane::Urgent,
+                Bound::Unbounded,
+            )
+            .await
+            .map_err(|f| f.heap(&Name::root()))?;
+        self.adopt(answer, "CREATE")
+    }
+
+    /// Join the space an invitation `code` leads to, and open it. The app owns it; the code is
+    /// used up.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`]; the holder's refusal of a code that is no invitation.
+    pub async fn join(&self, code: &str) -> Result<Heap, HeapError> {
+        let _gate = self.shared.gate.lock().await;
+        let answer = self
+            .shared
+            .call(
+                |req| {
+                    Record::Join(wire::Join {
+                        req,
+                        code: code.to_owned(),
+                    })
+                },
+                None,
+                Expect::SpaceIs,
+                Lane::Urgent,
+                Bound::Unbounded,
+            )
+            .await
+            .map_err(|f| f.heap(&Name::root()))?;
+        self.adopt(answer, "JOIN")
+    }
+
+    /// An invitation code to `space`, from `offer` (the holder defaults and clamps what it
+    /// leaves out). The app must own the space.
+    ///
+    /// # Errors
+    ///
+    /// [`HeapError::NotAllowed`] for a heap that is not attached through this node, and for a
+    /// grant below own; what the holder refuses with otherwise.
+    pub async fn invite(&self, space: &Heap, offer: OfferRequest) -> Result<String, HeapError> {
+        let attached = space
+            .cell()
+            .attached()
+            .filter(|a| a.on(&self.shared))
+            .ok_or_else(|| HeapError::BadRequest {
+                why: "this Heap is not attached through this node: invite from the node that \
+                      opened it"
+                    .into(),
+            })?;
+        attached.invite(offer).await
+    }
+
+    /// The spaces open at the holder that the app's grant names.
+    pub async fn spaces(&self) -> Result<Vec<Name>, HeapError> {
+        let answer = self
+            .shared
+            .call(
+                |req| Record::Spaces(Spaces { req }),
+                None,
+                Expect::Spaces,
+                Lane::Urgent,
+                Bound::Ordinary,
+            )
+            .await
+            .map_err(|f| f.heap(&Name::root()))?;
+        match answer {
+            Answer::Spaces(spaces) => Ok(spaces),
+            _ => Err(self.confused("SPACES")),
+        }
+    }
+
+    /// The handle this process holds on `space`, if it holds one (a handle made by [`Self::open`],
+    /// [`Self::create`] or [`Self::join`] that has not been dropped, with its clones and every
+    /// `Items` and `Serving` of it).
+    pub fn space(&self, space: &Name) -> Option<Heap> {
+        self.shared.live(space).map(Heap::of_cell)
+    }
+
+    /// Resolves with the loss when the link is lost, for any reason: the holder went away, did not
+    /// answer in time, or broke the protocol. Calls in flight have answered by then.
+    pub async fn lost(&self) -> LinkLost {
+        self.shared.wait_lost().await
+    }
+
+    /// The handle for the space that the holder's answer to `CREATE` or `JOIN` names: the state it
+    /// pushed first is held for it.
+    fn adopt(&self, answer: Answer, what: &str) -> Result<Heap, HeapError> {
+        let shared = &self.shared;
+        let Answer::SpaceIs(space) = answer else {
+            return Err(self.confused(what));
+        };
+        if let Some(cell) = shared.live(&space) {
+            return Ok(Heap::of_cell(cell));
+        }
+        let body = {
+            let mut pending = shared.pending.lock();
+            let at = pending.iter().position(|(name, _)| name == &space);
+            at.and_then(|at| pending.remove(at)).map(|(_, body)| body)
+        };
+        let Some(body) = body else {
+            shared.fault(format!(
+                "the holder answered {what} with {space} and no state of it"
+            ));
+            return Err(self.confused(what));
+        };
+        let attached = AttachedSpace::new(shared, space.clone());
+        attached.mirror().apply(body);
+        let cell = SpaceCell::of_attached(attached.clone());
+        shared.insert_cell(&space, &cell);
+        attached
+            .opened()
+            .map_err(|e| HeapError::Local { reason: e })?;
+        Ok(Heap::of_cell(cell))
+    }
+
+    fn confused(&self, what: &str) -> HeapError {
+        HeapError::Local {
+            reason: format!(
+                "the holder answered {what} with a record that does not answer it, and the link \
+                 was closed: report it"
+            ),
+        }
+    }
+
+    /// The shared state of the node: what the tests look at.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+}
+
+/// The reader task: every record of the link, until it is lost or the node is gone.
+async fn read_loop(shared: Weak<Shared>, link: Arc<dyn AttachLink>) {
+    loop {
+        let received = match link.recv().await {
+            Ok(received) => received,
+            Err(lost) => {
+                if let Some(shared) = shared.upgrade() {
+                    shared.lose(lost);
+                }
+                return;
+            }
+        };
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        match wire::open(received) {
+            Ok(None) => {}
+            Ok(Some(opened)) => shared.dispatch(opened.record, opened.blob),
+            Err(e) => shared.fault(format!("a record of the holder does not decode: {e}")),
+        }
+    }
+}
+
+/// The writer task: what calls and drops queued, urgent first, until the link is lost.
+async fn write_loop(shared: Weak<Shared>, link: Arc<dyn AttachLink>, outbox: Arc<Outbox>) {
+    while let Some(out) = outbox.next().await {
+        let sent = match out.blob {
+            Some(blob) => link.send_with_blob(out.record, blob).await,
+            None => link.send(out.record).await,
+        };
+        if let Err(lost) = sent {
+            if let Some(shared) = shared.upgrade() {
+                shared.lose(lost);
+            }
+            return;
+        }
+    }
+}

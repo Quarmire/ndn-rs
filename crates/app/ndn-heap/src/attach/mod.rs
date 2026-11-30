@@ -25,15 +25,29 @@ pub mod link;
 pub mod wire;
 
 #[cfg(feature = "attach")]
+pub(crate) mod feed;
+#[cfg(feature = "attach")]
 pub mod holder;
 #[cfg(feature = "attach")]
 pub mod limits;
+#[cfg(feature = "attach")]
+pub(crate) mod mirror;
+#[cfg(feature = "attach")]
+pub mod node;
+#[cfg(feature = "attach")]
+mod outbox;
+#[cfg(feature = "attach")]
+pub(crate) mod serve;
+#[cfg(feature = "attach")]
+pub(crate) mod space;
 #[cfg(feature = "attach")]
 mod state_hub;
 
 #[cfg(any(test, feature = "attach"))]
 pub mod test_kit;
 
+#[cfg(test)]
+mod error_map_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_kit;
 #[cfg(all(test, feature = "attach"))]
@@ -44,10 +58,11 @@ mod holder_serve_tests;
 mod holder_teardown_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_tests;
-
-#[cfg(test)]
-mod error_map_tests;
 #[cfg(test)]
 mod link_tests;
+#[cfg(all(test, feature = "attach"))]
+mod node_kit;
+#[cfg(all(test, feature = "attach"))]
+mod node_tests;
 #[cfg(test)]
 mod wire_tests;
