@@ -190,9 +190,10 @@ impl Drive {
     /// The holder tells the app of `sender`'s session under the read `req`, and the app
     /// attaches its ring.
     async fn tell(&self, req: u64, sender: &Sender) {
-        self.holder.send(sender.opened(req)).await;
         let ring = self.host.ring(&sender.ring_name).expect("the ring");
+        // Read before the record is sent: the app may attach before the next line runs.
         let before = ring.attaches();
+        self.holder.send(sender.opened(req)).await;
         eventually("the app attached the ring", || ring.attaches() > before).await;
         // Both lane tasks are reading from their registration point.
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1101,22 +1102,8 @@ async fn a_slot_given_again_with_a_new_channel_id_replaces_the_old_and_tells_not
     assert_eq!(d.node.shared().reader.sessions(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_ring_of_a_lost_holder_ends_and_the_listener_asks_the_new_holder_again_with_holder_changed_first()
- {
-    let d = drive().await;
-    let mut items = d.get(Trust::Prompt, latest());
-    let open = d.read_open().await;
-    let mut old = Sender::new(&d.host, "/ring/lh", 121, 1, ChannelMode::Latest).await;
-    d.tell(open.req, &old).await;
-    let (_, frame) = old.data("a", b"before");
-    old.write(frame).await;
-    // One item is queued and not read when the holder is lost.
-    let (_, frame) = old.data("b", b"queued");
-    old.write(frame).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // The old holder is gone (its link closes) and a new one is reached.
+/// The holder of `d` is lost and a new one (a script) is reached: the new holder's end.
+async fn reach_new_holder(d: &Drive) -> App {
     d.holder.link.close(CloseWhy::Normal);
     d.node.lost().await;
     let (new_holder, new_end) = pair_with(peer_of("reader"), peer_of("the-new-holder"));
@@ -1143,37 +1130,241 @@ async fn the_ring_of_a_lost_holder_ends_and_the_listener_asks_the_new_holder_aga
     rebinding.await.unwrap().expect("the new holder is reached");
     // Nothing is asked of the new holder until the `get` is polled.
     assert!(new_app.pending().await.is_empty());
+    new_app
+}
 
-    // The queued item is given first, then HolderChanged, then what the new holder brings.
-    assert_eq!(text(&item(&mut items).await), "before");
-    let reopened = tokio::time::timeout(WAIT, async {
+/// Poll `items` until `new_app` has been sent a `READ_OPEN`; what `items` told meanwhile is
+/// returned with it.
+async fn polled_until_reopened(
+    items: &mut Items,
+    new_app: &App,
+) -> (ReadOpen, Vec<Result<String, GetNotice>>) {
+    let mut told = Vec::new();
+    let open = tokio::time::timeout(WAIT, async {
         loop {
-            // Poll the `get` while waiting for the READ_OPEN (a poll is what reopens it).
+            // A poll is what reopens the listener.
             tokio::select! {
-                got = items.next() => {
-                    match got.expect("open") {
-                        Ok(got) => assert_eq!(text(&got), "queued"),
-                        Err(GetNotice::HolderChanged) => return None,
-                        Err(other) => panic!("{other:?}"),
-                    }
-                }
+                got = items.next() => told.push(match got.expect("open") {
+                    Ok(got) => Ok(text(&got)),
+                    Err(notice) => Err(notice),
+                }),
                 record = new_app.recv() => {
-                    if let Record::ReadOpen(r) = record { return Some(r) }
+                    if let Record::ReadOpen(r) = record { return r }
                 }
             }
         }
     })
     .await
     .expect("the listener asks again");
-    // HolderChanged and the READ_OPEN both come: whichever was first, the other follows.
-    let reopened = match reopened {
-        Some(r) => r,
-        None => match new_app.recv().await {
-            Record::ReadOpen(r) => r,
-            other => panic!("{other:?}"),
-        },
-    };
+    (open, told)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ring_of_a_lost_holder_ends_and_the_listener_asks_the_new_holder_again_with_holder_changed_first()
+ {
+    let d = drive().await;
+    let mut items = d.get(Trust::Prompt, latest());
+    let open = d.read_open().await;
+    let mut old = Sender::new(&d.host, "/ring/lh", 121, 1, ChannelMode::Latest).await;
+    d.tell(open.req, &old).await;
+    let (_, frame) = old.data("a", b"before");
+    old.write(frame).await;
+    // One item is queued and not read when the holder is lost.
+    let (_, frame) = old.data("b", b"queued");
+    old.write(frame).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let new_app = reach_new_holder(&d).await;
+
+    // The items queued are given first, then HolderChanged, and the new holder is asked.
+    let (reopened, mut told) = polled_until_reopened(&mut items, &new_app).await;
     assert_ne!(reopened.req, open.req, "a new request id");
     assert_eq!(reopened.modes, latest());
-    let _ = (RESYNC, AttachedNode::clone(&d.node));
+    while told.len() < 3 {
+        let next = tokio::time::timeout(WAIT, items.next())
+            .await
+            .expect("told")
+            .expect("open");
+        told.push(next.map(|got| text(&got)));
+    }
+    assert_eq!(
+        told,
+        [
+            Ok("before".to_owned()),
+            Ok("queued".to_owned()),
+            Err(GetNotice::HolderChanged)
+        ],
+        "what the old holder gave comes first, then the notice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_the_new_holder_does_not_give_again_lapses_after_the_resync_and_one_it_gives_does_not()
+ {
+    let d = drive().await;
+    let mut items = d.get(Trust::Prompt, latest());
+    let open = d.read_open().await;
+    let mut kept = Sender::new(&d.host, "/ring/k1", 131, 1, ChannelMode::Latest).await;
+    kept.device = n("/bob/kept");
+    let mut gone = Sender::new(&d.host, "/ring/k2", 132, 1, ChannelMode::Latest).await;
+    gone.device = n("/bob/gone");
+    d.tell(open.req, &kept).await;
+    d.tell(open.req, &gone).await;
+    let new_app = reach_new_holder(&d).await;
+    let (reopened, _) = polled_until_reopened(&mut items, &new_app).await;
+
+    // The new holder gives one of the two again, at a ring of its own.
+    let mut again = Sender::new(&d.host, "/ring/k1b", 131, 1, ChannelMode::Latest).await;
+    again.device = n("/bob/kept");
+    new_app.send(again.opened(reopened.req)).await;
+    let ring = d.host.ring(&again.ring_name).unwrap();
+    eventually("the new ring is read", || ring.attaches() >= 1).await;
+    let (_, frame) = again.data("a", b"from the new holder");
+    again.write(frame).await;
+    let began = std::time::Instant::now();
+    // The other is ended when the resync has passed, and only that one.
+    let mut ended = None;
+    let mut texts = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match items.next().await.expect("open") {
+                Ok(got) => texts.push(text(&got)),
+                Err(GetNotice::LiveEnded(LiveEnd::Ended { writer, reason })) => {
+                    ended = Some((writer, reason));
+                    return;
+                }
+                Err(GetNotice::AuthorEnded { writer, reason, .. }) => {
+                    ended = Some((writer, reason));
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("the session the new holder did not give ends");
+    assert!(
+        began.elapsed() >= RESYNC - Duration::from_millis(500),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(ended, Some((n("/bob/gone"), EndReason::Lapsed)));
+    assert!(
+        texts.contains(&"from the new holder".to_owned()),
+        "{texts:?}"
+    );
+    assert_eq!(d.stats().stale_ended.load(Ordering::SeqCst), 1);
+}
+
+// -- The silence rule, back pressure -----------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_no_checkpoint_covers_end_the_session_when_the_silence_rule_says_so_at_the_app() {
+    let d = drive().await;
+    let mut items = d.get(Trust::Prompt, reliable());
+    let open = d.read_open().await;
+    let mut s = Sender::new(&d.host, "/ring/q", 141, 1, ChannelMode::Reliable)
+        .await
+        .with_checkpoints(20);
+    d.tell(open.req, &s).await;
+    let (_, frame) = s.data("x", b"one");
+    s.write(frame).await;
+    assert_eq!(text(&item(&mut items).await), "one");
+    // The sender goes silent (no checkpoint ever comes): the app's own maintenance pass ends the
+    // session after 3 s, with no frame to say so.
+    let began = std::time::Instant::now();
+    match notice(&mut items).await {
+        GetNotice::LiveEnded(LiveEnd::Ended { reason, .. }) => {
+            assert!(
+                matches!(reason, EndReason::Unverifiable { .. }),
+                "{reason:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        began.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    eventually("the session is forgotten", || {
+        d.node.shared().reader.sessions() == 0
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_does_not_read_stalls_the_ring_writer_and_nothing_is_dropped() {
+    let d = drive().await;
+    let mut items = d.get(Trust::Prompt, reliable());
+    let open = d.read_open().await;
+    let mut s = Sender::new(&d.host, "/ring/bp", 151, 1, ChannelMode::Reliable).await;
+    d.tell(open.req, &s).await;
+    const FRAMES: u32 = 600;
+    let frames: Vec<Bytes> = (0..FRAMES)
+        .map(|i| {
+            let mut payload = vec![0u8; 4000];
+            payload[..4].copy_from_slice(&i.to_be_bytes());
+            s.data("x", &payload).1
+        })
+        .collect();
+    let carrier = Arc::clone(&s.ring.carrier);
+    let writing = tokio::spawn(async move {
+        for frame in frames {
+            carrier.send_stream(frame).await.expect("stream");
+        }
+    });
+    // Nobody reads the `Items`: its 1 MiB fills, the lane stops taking frames, the ring's 32
+    // slots fill, and the writer waits.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let ring = d.host.ring(&s.ring_name).unwrap();
+    let stalled = ring.published().1;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(ring.published().1, stalled, "the writer is not moving");
+    assert!(
+        !writing.is_finished() && stalled < u64::from(FRAMES),
+        "{stalled}"
+    );
+
+    // Reading frees room, the writer goes on, and every message arrives in order.
+    for i in 0..FRAMES {
+        let next = tokio::time::timeout(WAIT, items.next())
+            .await
+            .expect("a message within 10 s")
+            .expect("open");
+        let got = next.expect("no notice: nothing was dropped or lost");
+        assert_eq!(u32::from_be_bytes(got.bytes[..4].try_into().unwrap()), i);
+    }
+    tokio::time::timeout(WAIT, writing).await.unwrap().unwrap();
+}
+
+// -- The ring host's welcome gate -------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_welcome_queued_after_the_reader_attached_is_written_and_not_held_for_another_reader() {
+    // The holder tells the author (`RECEIVER_ADDED`) and the reader (`READ_OPENED`) over two
+    // links: the reader may attach before the author has queued the welcome. The gate is a state
+    // (SHAPES-RING §9: the frame goes if an audience reader is attached), not a count of attaches
+    // since the author was told.
+    let host = Host::new();
+    let s = Sender::new(&host, "/ring/g", 1, 1, ChannelMode::Reliable).await;
+    let attached = CarrierHost::attach_ring(&host, &s.ring_name, s.ring.secret)
+        .await
+        .expect("the reader attaches");
+    s.ring.carrier.receiver_added(s.id);
+    let started = std::time::Instant::now();
+    s.ring
+        .carrier
+        .send_stream(Bytes::from_static(b"welcome"))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the welcome waited {:?} for a reader that had attached",
+        started.elapsed()
+    );
+    assert_eq!(host.ring(&s.ring_name).unwrap().published().1, 1);
+    let crate::chan::carrier::RingItem::Frame(frame) = attached.reader.recv_stream().await else {
+        panic!("the welcome frame");
+    };
+    assert_eq!(&frame[..], b"welcome");
 }

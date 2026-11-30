@@ -362,7 +362,10 @@ impl Carrier for RingCarrier {
         let mut gate = self.ring.gate.lock();
         gate.owed = Some(Owed {
             route: channel,
-            attaches: self.ring.attaches() + 1,
+            // A state, as the real host's gate is (SHAPES-RING §9: the frame goes if an audience
+            // reader is attached): a reader that attached before the author queued the welcome
+            // (the holder tells the two over two links) is the one the welcome is for.
+            attaches: 1,
             keeps: routes.as_deref().map_or(0, |r| r.kept(channel)) + 1,
         });
         drop(gate);

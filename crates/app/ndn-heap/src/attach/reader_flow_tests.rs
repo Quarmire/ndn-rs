@@ -67,15 +67,17 @@ async fn item(items: &mut Items) -> Got {
     .expect("an item within 10 s")
 }
 
+/// The next notice, within `WAIT`: the items queued before it are given first and skipped.
 async fn notice(items: &mut Items) -> GetNotice {
-    match tokio::time::timeout(WAIT, items.next())
-        .await
-        .expect("a notice within 10 s")
-        .expect("the stream is open")
-    {
-        Err(notice) => notice,
-        Ok(got) => panic!("a notice was expected, an item came: {got:?}"),
-    }
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Err(notice) = items.next().await.expect("the stream is open") {
+                return notice;
+            }
+        }
+    })
+    .await
+    .expect("a notice within 10 s")
 }
 
 async fn quiet(items: &mut Items, within: Duration) -> bool {
@@ -379,9 +381,15 @@ async fn an_app_that_dies_ends_its_channel_without_an_end_and_local_readers_are_
         }
         other => panic!("{other:?}"),
     }
+    // The app writes some frames after `emit` returns (its own checkpoint pass), so what is
+    // compared is the log from the moment the death was told: nothing is written after it,
+    // an END least of all (nobody could cover it).
+    let after = ring.log().len();
+    assert!(after >= frames);
+    tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
         ring.log().len(),
-        frames,
+        after,
         "no frame was written after the app died"
     );
     assert_eq!(s.t.bed.rig.dispatcher.stats().read_end_sent, 1);
@@ -775,4 +783,252 @@ async fn the_attached_get_over_a_promoted_process_continues_on_the_nodes_own_cha
         "the node's own slot-0 channel sealed it"
     );
     assert_eq!(attached.shared().chan.open_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_frame_in_a_relay_ring_is_evidence_and_the_holder_bars_the_route() {
+    let t = super::emit_tests::flow().await;
+    let (alice, bob) = (t.rig.alice(), t.rig.bob());
+    alice
+        .inner
+        .chan
+        .checkpoints_off
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    open_own_channel(alice, ChannelMode::Latest);
+    t.holder
+        .auth
+        .set("r1", &[(space(), super::auth::Right::Read)]);
+    let held = bob
+        .ask_channel_in(&space(), alice.name(), ChannelMode::Latest)
+        .await
+        .expect("alice answers");
+    let device = bob.name().clone();
+    let linked = link_node_with(&t.holder, "r1", |c| {
+        *c = AttachedConfig::new("r1").welcomed(n("/bob"), device.clone());
+    });
+    linked.node.attach_ring_host(Arc::new(Arc::clone(&t.host)));
+    let heap = linked.node.open(&space()).await.unwrap();
+    let mut verified = heap
+        .get(everything(), reading(Trust::Verified, latest()))
+        .unwrap();
+    eventually("the relay ring is read", || {
+        t.host.all().iter().any(|r| r.attaches() >= 1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ring = t
+        .host
+        .all()
+        .into_iter()
+        .find(|r| r.attaches() >= 1)
+        .expect("the relay ring");
+    let session = bob.inner.chan.sessions.get(held.channel).expect("held");
+    let (key, epoch) = session.current_key().unwrap();
+    let cipher = FrameCipher::new(&key.frame_key(held.channel, epoch), session.terms().aead);
+    let seq = session.seq();
+    let name = [0x08, 0x01, b'f'];
+    let mut writer = MessageWriter::new(
+        SideClass::Datagram,
+        held.channel,
+        epoch as u8,
+        seq,
+        1200,
+        1200,
+        MESSAGE_DEFAULT,
+    )
+    .unwrap();
+    let mut message = OutMessage::new(1, b"FORGED");
+    message.name = Some(&name);
+    writer.push(&message).unwrap();
+    let frame = writer.seal(&cipher).unwrap();
+    let carrier = t.host.ring_writer(&ring);
+    carrier.try_send_datagram(frame.clone()).unwrap();
+    // A checkpoint a holder of the key sealed, signed by a key that is not alice's.
+    let eve = Ed25519Signer::from_seed(&[9; 32], n("/eve/phone/KEY/1"));
+    let plaintext = checkpoint::sign(
+        &eve,
+        held.channel,
+        epoch,
+        seq,
+        seq + 1,
+        &[(seq, frame_hash(&frame))],
+    )
+    .unwrap();
+    let header = Header::new(
+        SideClass::Stream,
+        SideKind::Checkpoint,
+        held.channel,
+        epoch as u8,
+        seq + 1,
+        0,
+    )
+    .unwrap();
+    carrier
+        .send_stream(seal(&cipher, &header, &plaintext).unwrap())
+        .await
+        .unwrap();
+
+    // The holder raises the alert and has the host bar the face the channel's frames come over.
+    eventually("the holder barred the route", || {
+        t.host.barred.lock().contains(&held.channel)
+    })
+    .await;
+    assert_eq!(t.holder.dispatcher.stats().evidence_raised, 1);
+    loop {
+        match tokio::time::timeout(WAIT, verified.next())
+            .await
+            .expect("told that the session ended")
+            .expect("open")
+        {
+            Ok(got) => panic!("nothing forged is delivered as the sender's: {got:?}"),
+            Err(GetNotice::LiveEnded(_)) => break,
+            Err(_) => {}
+        }
+    }
+    drop(linked);
+}
+
+// -- The holds of the emit side: promotion, demotion, a new holder ------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_emit_after_promote_is_sealed_by_the_nodes_own_slot_0() {
+    use super::node_kit::{open_by_hand, state_body};
+    use crate::node::tests::{boot, cfg, public, solo};
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let _held = node.create(&space(), public()).await.unwrap();
+    let (holder_end, app_end) = super::test_kit::pair_with(peer_of("app"), peer_of("the-holder"));
+    let attached = AttachedNode::new(
+        Arc::new(app_end),
+        AttachedConfig::new("app").welcomed(n("/bob"), n("/bob/phone")),
+    );
+    let holder = super::holder_kit::App::new(holder_end);
+    let host = crate::chan::ring_kit::Host::new();
+    attached.attach_ring_host(Arc::new(Arc::clone(&host)));
+    let heap = open_by_hand(
+        &attached,
+        &holder,
+        &space(),
+        state_body(super::auth::Right::Write),
+    )
+    .await;
+    // A channel the holder issued (slot 1): the first emit opens it.
+    let emitting = {
+        let heap = heap.clone();
+        tokio::spawn(async move {
+            heap.emit(&n("/a"), Bytes::from_static(b"1"), EmitOptions::reliable())
+                .await
+        })
+    };
+    let Record::ChanOpen(open) = holder.recv().await else {
+        panic!("the first emit sends CHAN_OPEN");
+    };
+    holder
+        .send(super::emit_tests::opened(open.req, 7, false, 3_600_000))
+        .await;
+    emitting.await.unwrap().expect("the open is answered");
+    assert_eq!(attached.shared().chan.open_count(), 1);
+    drop(holder);
+    attached.lost().await;
+    assert_eq!(
+        attached.shared().chan.open_count(),
+        0,
+        "the holder's channel ended with the link"
+    );
+    attached
+        .promote(&node)
+        .await
+        .expect("this process holds the node");
+
+    let mut own = heap
+        .get(everything(), reading(Trust::Verified, Modes::ALL))
+        .unwrap();
+    heap.emit(&n("/a"), Bytes::from_static(b"2"), EmitOptions::reliable())
+        .await
+        .expect("a held emission");
+    let got = item(&mut own).await;
+    assert_eq!((text(&got), emitted(&got)), ("2".to_owned(), (0, true)));
+    let slots = node.inner.chan.channels.modes(&space());
+    assert!(
+        slots
+            .iter()
+            .any(|(mode, slots)| *mode == ChannelMode::Reliable && slots == &vec![0]),
+        "the node's own channel is slot 0 only: {slots:?}"
+    );
+    assert_eq!(attached.shared().chan.open_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn demote_part_one_ends_the_nodes_delegated_channels_on_a_node_with_a_remote_sealer() {
+    let t = ringed(limits()).await;
+    grant_all(&t.bed.rig);
+    let s = Solo { t };
+    let (a_link, a) = s.app("a1").await;
+    a.emit(&n("/a"), Bytes::from_static(b"1"), EmitOptions::reliable())
+        .await
+        .unwrap();
+    let node = &s.t.bed.node;
+    assert!(
+        !node.inner.chan.channels.modes(&space()).is_empty(),
+        "the node holds a channel whose sealer is the app's"
+    );
+    assert_eq!(s.t.bed.rig.dispatcher.stats().channels, 1);
+    // The program tells the apps the holder is leaving, and lets the connection end.
+    assert_eq!(s.t.bed.rig.dispatcher.holder_leaving(), 1);
+    a_link.link.close(CloseWhy::Normal);
+    eventually("the dispatcher's run ended", || node.inner.links() == 0).await;
+    let attached = node
+        .demote(AttachedConfig::new("editor"))
+        .await
+        .expect("no connection is served and nothing is left that cannot move");
+    assert!(
+        node.inner.chan.channels.spaces().is_empty(),
+        "the delegated channel is gone from the node"
+    );
+    assert_eq!(s.t.bed.rig.dispatcher.stats().channels, 0);
+    let _ = attached;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_less_apps_channel_is_replaced_after_rebind() {
+    use super::node_kit::relink;
+    let s = Solo::new().await;
+    let (a_link, a) = s.app("a1").await;
+    a.emit(&n("/a"), Bytes::from_static(b"1"), EmitOptions::reliable())
+        .await
+        .unwrap();
+    assert_eq!(a_link.node.shared().chan.open_count(), 1);
+    // The holder is lost: the channel ends with no END; a new holder is reached.
+    a_link.link.close(CloseWhy::Normal);
+    a_link.node.lost().await;
+    assert_eq!(a_link.node.shared().chan.open_count(), 0);
+    eventually("the old ring is closed", || {
+        s.t.host.delegated_closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    a_link
+        .node
+        .rebind(relink(&s.t.bed.rig, "a1"))
+        .await
+        .expect("the holder is reached again");
+    a.emit(&n("/a"), Bytes::from_static(b"2"), EmitOptions::reliable())
+        .await
+        .expect("the next emit opens a new channel");
+    assert_eq!(a_link.node.shared().chan.open_count(), 1);
+    assert_eq!(
+        s.t.host.delegated_calls.load(Ordering::SeqCst),
+        2,
+        "a new ring"
+    );
+    assert_eq!(
+        a_link
+            .node
+            .shared()
+            .chan
+            .stats
+            .opened
+            .load(Ordering::SeqCst),
+        2,
+        "a new channel, a new id"
+    );
 }
