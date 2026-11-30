@@ -40,6 +40,8 @@ pub mod link;
 pub mod wire;
 
 #[cfg(feature = "attach")]
+pub(crate) mod demote;
+#[cfg(feature = "attach")]
 pub(crate) mod feed;
 #[cfg(feature = "attach")]
 pub mod holder;
@@ -66,6 +68,8 @@ mod state_hub;
 #[doc(hidden)]
 pub mod test_kit;
 
+#[cfg(all(test, feature = "attach"))]
+mod demote_tests;
 #[cfg(all(test, feature = "attach"))]
 mod equivalence_tests;
 #[cfg(test)]

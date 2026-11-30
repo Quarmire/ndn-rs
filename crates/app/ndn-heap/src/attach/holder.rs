@@ -52,6 +52,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use self::conn::Conn;
+pub(crate) use self::conn::state_body;
 pub(crate) use self::stats::Counters;
 pub use self::stats::DispatcherStats;
 use super::auth::{AttachAuth, HolderSpaces};

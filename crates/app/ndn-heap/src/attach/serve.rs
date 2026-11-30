@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use super::error_map::Failure;
-use super::node::{Failed, Pending, QUESTIONS_PER_SERVE, QuestionSlot, Shared};
+use super::node::{Failed, Pending, QUESTIONS_PER_SERVE, QuestionSlot, Shared, Table};
 use super::space::AttachedSpace;
 use super::wire::{self, ANSWER_MAX, Question, Record, Serve};
 use crate::node::NodeInner;
@@ -339,4 +339,189 @@ pub(crate) fn register(
     node.send_request(&record)
         .map_err(|failed| failed.serve(space.name()))?;
     Ok(registration)
+}
+
+/// One prefix a [`Heap`](crate::Heap) of a held space serves, and where it is registered now:
+/// what [`Node::demote`](crate::Node::demote) carries to the holder this process attaches to.
+///
+/// The serving's handle ([`Serving`](crate::Serving)) owns it. While this process holds the node
+/// the prefix is in the node's serve table; after a demotion and the `rebind` that follows it is
+/// registered at the holder by `SERVE`, under the same handler, and dropping the serving sends
+/// `UNSERVE`; a promotion that follows a demotion that did not finish registers it at the new
+/// node. A holder that refuses the prefix ends it with the exact [`ServeError`]
+/// ([`Serving::ended`](crate::Serving::ended)).
+pub(crate) struct Lease {
+    space: Name,
+    prefix: Name,
+    handler: Arc<dyn Handler>,
+    /// The cell of the handle the serving was made through: the attached space this serving is
+    /// carried through, and what keeps the space's handle alive while the serving lives.
+    cell: Arc<SpaceCell>,
+    state: Mutex<Placed>,
+}
+
+/// Where a [`Lease`]'s prefix is registered.
+enum Placed {
+    /// In the serve table of a node this process holds, under `token`.
+    Node { node: Arc<NodeInner>, token: u64 },
+    /// At a holder, through a link: the registration `UNSERVE`s when it drops.
+    Holder(Registration),
+    /// The serving was dropped: nothing is registered for it, and nothing may be.
+    Dropped,
+    /// The serving could not be registered again: it answers no question, and says why.
+    Ended(ServeError),
+}
+
+impl Lease {
+    /// The lease of a prefix registered at `node` under `token`.
+    pub(crate) fn at(
+        space: Name,
+        prefix: Name,
+        handler: Arc<dyn Handler>,
+        cell: Arc<SpaceCell>,
+        node: Arc<NodeInner>,
+        token: u64,
+    ) -> Arc<Lease> {
+        Arc::new(Lease {
+            space,
+            prefix,
+            handler,
+            cell,
+            state: Mutex::new(Placed::Node { node, token }),
+        })
+    }
+
+    /// The space and the prefix, for the words of a refusal.
+    pub(crate) fn names(&self) -> (&Name, &Name) {
+        (&self.space, &self.prefix)
+    }
+
+    /// Whether the prefix is registered at `node` now (and so belongs to what `node` serves).
+    pub(crate) fn is_at(&self, node: &Arc<NodeInner>) -> bool {
+        matches!(&*self.state.lock(), Placed::Node { node: at, .. } if Arc::ptr_eq(at, node))
+    }
+
+    /// The serving was dropped: nothing stays registered for it, at the node or at a holder.
+    pub(crate) fn release(&self) {
+        let placed = std::mem::replace(&mut *self.state.lock(), Placed::Dropped);
+        match placed {
+            Placed::Node { node, token } => {
+                node.query.table.remove(&self.space, token);
+                // The announce that lists this prefix is sent again without it.
+                node.query_announce(&self.space);
+            }
+            // Its drop sends `UNSERVE`.
+            Placed::Holder(registration) => drop(registration),
+            Placed::Dropped | Placed::Ended(_) => {}
+        }
+    }
+
+    /// Why the serving ended, if it did.
+    pub(crate) fn ended(&self) -> Option<ServeError> {
+        match &*self.state.lock() {
+            Placed::Holder(registration) => registration.ended(),
+            Placed::Ended(why) => Some(why.clone()),
+            Placed::Node { .. } | Placed::Dropped => None,
+        }
+    }
+
+    /// The holder `shared` is attached to is reached (a `rebind` commits): the prefix is left at
+    /// the node this process held and registered at the holder, by `SERVE` under the same
+    /// handler, in one step: `table` is the node's request table under its lock, and nothing is
+    /// awaited. A serving that was dropped meanwhile is left alone; one the holder refuses ends
+    /// when its refusal arrives.
+    pub(crate) fn carry(&self, shared: &Shared, table: &mut Table, space: &AttachedSpace) {
+        let mut state = self.state.lock();
+        let Placed::Node { node, token } = &*state else {
+            return;
+        };
+        node.query.table.remove(&self.space, *token);
+        *state = match carried(
+            shared,
+            table,
+            space,
+            &self.cell,
+            &self.prefix,
+            &self.handler,
+        ) {
+            Ok(registration) => Placed::Holder(registration),
+            Err(why) => Placed::Ended(why),
+        };
+    }
+
+    /// The serving ends with `why` (the new holder does not name the space for this app): it
+    /// answers no question.
+    pub(crate) fn end(&self, why: ServeError) {
+        let mut state = self.state.lock();
+        if let Placed::Node { node, token } = &*state {
+            node.query.table.remove(&self.space, *token);
+            *state = Placed::Ended(why);
+        }
+    }
+
+    /// This process holds a node again that is not the one it handed over (a promotion after a
+    /// demotion that did not finish): the prefix is registered at `held` under the same handler,
+    /// or the serving ends with the exact refusal a `serve` there would make.
+    pub(crate) fn adopt(self: &Arc<Self>, held: &HeldHeap) {
+        let mut state = self.state.lock();
+        let Placed::Node { node, token } = &*state else {
+            return;
+        };
+        node.query.table.remove(&self.space, *token);
+        *state = match held.register_serving(&self.prefix, Arc::clone(&self.handler)) {
+            Ok(token) => {
+                held.node.add_lease(self);
+                Placed::Node {
+                    node: Arc::clone(&held.node),
+                    token,
+                }
+            }
+            Err(why) => Placed::Ended(why),
+        };
+    }
+}
+
+/// The registration of a carried prefix at the holder of `shared`: reserved among the prefixes
+/// `space` serves through this app, put in the request table so its questions find the handler,
+/// and `SERVE` queued. One step, nothing awaited.
+fn carried(
+    shared: &Shared,
+    table: &mut Table,
+    space: &AttachedSpace,
+    cell: &Arc<SpaceCell>,
+    prefix: &Name,
+    handler: &Arc<dyn Handler>,
+) -> Result<Registration, ServeError> {
+    space.reserve(prefix)?;
+    let req = shared.alloc_req();
+    let state = Arc::new(ServeState {
+        handler: Arc::clone(handler),
+        req,
+        space: space.name().clone(),
+        prefix: prefix.clone(),
+        first: Mutex::new(None),
+        ended: AtomicBool::new(false),
+        why: Mutex::new(None),
+        armed: AtomicBool::new(true),
+        outstanding: AtomicUsize::new(0),
+        place: Mutex::new(Place::Holder),
+    });
+    table.map.insert(
+        req,
+        Pending::Serve(ServeRoute {
+            state: Arc::clone(&state),
+        }),
+    );
+    shared.send_control(Record::Serve(Serve {
+        req,
+        space: space.name().clone(),
+        prefix: prefix.clone(),
+    }));
+    Ok(Registration {
+        space: space.clone(),
+        prefix: prefix.clone(),
+        state,
+        first: None,
+        _cell: Arc::clone(cell),
+    })
 }

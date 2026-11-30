@@ -39,6 +39,7 @@ use crate::attach::wire::{
 };
 use crate::chan::standing::{Who, gate};
 use crate::error::{HeapError, NextStep};
+use crate::host::NodeHandle;
 use crate::space::HeldHeap;
 
 /// What a connection holds that the tasks of its requests share.
@@ -99,6 +100,8 @@ pub(super) struct Conn {
     pub(super) serial: u64,
     /// The connection's pull gate (see `gate`).
     pub(super) pull: Arc<super::gate::PullGate>,
+    /// Set once the connection has reached the node: a demotion of the node waits for it to end.
+    link_guard: std::sync::OnceLock<crate::attach::demote::LinkGuard>,
 }
 
 /// An admitted request: it is counted until it is answered.
@@ -231,6 +234,7 @@ impl Conn {
             tasks: Tasks::new(counters),
             uncounted: AtomicBool::new(false),
             pull: super::gate::PullGate::new(pull_permits),
+            link_guard: std::sync::OnceLock::new(),
             puts: Arc::new(Puts::default()),
             st: Mutex::new(State {
                 grant,
@@ -632,10 +636,9 @@ impl Conn {
     pub(super) fn reach(&self, pass: &Pass) -> Result<HeldHeap, HeapError> {
         let space = judged_space(pass)?;
         self.counters().add(&self.counters().heap_reached);
-        self.shared
-            .spaces
-            .node()
-            .space_held(space)
+        let node = self.shared.spaces.node();
+        self.note_node(&node);
+        node.space_held(space)
             .ok_or_else(|| HeapError::Unavailable {
                 name: space.clone(),
             })
@@ -646,7 +649,16 @@ impl Conn {
     pub(super) async fn reach_open(&self, pass: &Pass) -> Result<HeldHeap, HeapError> {
         let space = judged_space(pass)?;
         self.counters().add(&self.counters().heap_reached);
-        self.shared.spaces.node().open_held(space).await
+        let node = self.shared.spaces.node();
+        self.note_node(&node);
+        node.open_held(space).await
+    }
+
+    /// This connection has reached the node: while it lives, a demotion of the node is refused
+    /// ([`Node::demote`](crate::Node::demote)), since an attached app is still served. Runtime
+    /// input (the node's handle) decides it, once.
+    pub(super) fn note_node(&self, node: &NodeHandle) {
+        self.link_guard.get_or_init(|| node.link_guard());
     }
 
     // -- State of a space ----------------------------------------------------------------------
@@ -1467,7 +1479,7 @@ pub(super) fn peek_req_in(body: Bytes) -> Option<u64> {
 
 /// What a space's synchronous reads answer, as `SPACE_STATE` carries them, for an app whose
 /// right is `right`.
-pub(super) fn state_body(heap: &HeldHeap, right: Right) -> SpaceStateBody {
+pub(crate) fn state_body(heap: &HeldHeap, right: Right) -> SpaceStateBody {
     let writer = {
         let log = heap.inner.log.lock();
         gate(&log, &heap.node.judge, Who::Writer, "attach").is_ok()

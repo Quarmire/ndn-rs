@@ -23,7 +23,11 @@
 //! a signed gap statement.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "attach")]
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "attach")]
+use std::sync::atomic::{AtomicU8, AtomicUsize};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -229,6 +233,23 @@ pub(crate) struct NodeInner {
     /// What the node keeps of queries: the prefixes it serves and the state of both halves of
     /// the signed path ([`crate::query`]).
     pub(crate) query: crate::query::QueryNode,
+    /// The cell of each space a [`Heap`] handle was made on, by name (weak: a handle owns its
+    /// cell): what a demotion swaps to the holder it hands over to (feature `attach`).
+    #[cfg(feature = "attach")]
+    pub(crate) cells: Mutex<HashMap<Name, Weak<crate::space::SpaceCell>>>,
+    /// The prefixes handles of this node serve, each with where it is registered: what a
+    /// demotion registers at the holder it hands over to (feature `attach`).
+    #[cfg(feature = "attach")]
+    pub(crate) leases: Mutex<Vec<Weak<crate::attach::serve::Lease>>>,
+    /// The store's gate: released when the node hands over (feature `attach`).
+    #[cfg(feature = "attach")]
+    pub(crate) gate: Arc<crate::store_gate::StoreGate>,
+    /// Where a demotion stands: 0 none, 1 under way, 2 done (feature `attach`).
+    #[cfg(feature = "attach")]
+    pub(crate) demotion: AtomicU8,
+    /// Attached apps' connections a dispatcher is serving on this node now (feature `attach`).
+    #[cfg(feature = "attach")]
+    pub(crate) links: AtomicUsize,
 }
 
 /// What the store says of a space opened before: a member (1) or a carrier
@@ -302,6 +323,10 @@ impl Node {
         let recipient = seal::recipient_key(&keys, &device).map_err(HeapError::local)?;
         let seal_packet = seal::seal_key_packet(&device, &recipient.public(), &*identity.signer)
             .map_err(HeapError::local)?;
+        // The node reaches its store through a gate, so that a demotion can let the store go
+        // while the handles that outlive it keep the (stopped) node.
+        #[cfg(feature = "attach")]
+        let (store, gate) = crate::store_gate::StoreGate::wrap(store);
 
         let flusher = Flusher::spawn(Arc::clone(&store));
         let (judge, adoptions) = Judge::new(
@@ -336,6 +361,16 @@ impl Node {
             net_end: Mutex::new(None),
             chan: Chan::new(),
             query: Default::default(),
+            #[cfg(feature = "attach")]
+            gate,
+            #[cfg(feature = "attach")]
+            cells: Mutex::new(HashMap::new()),
+            #[cfg(feature = "attach")]
+            leases: Mutex::new(Vec::new()),
+            #[cfg(feature = "attach")]
+            demotion: AtomicU8::new(0),
+            #[cfg(feature = "attach")]
+            links: AtomicUsize::new(0),
         });
         let node = Node {
             inner: Arc::clone(&inner),
@@ -479,37 +514,7 @@ impl Node {
     /// [`Heap`], a [`Follower`], a [`NodeHandle`] it kept) keeps the node and so
     /// the store: drop them first.
     pub async fn close(self) {
-        let inner = Arc::clone(&self.inner);
-        let spaces: Vec<Arc<SpaceInner>> = inner.spaces.read().values().cloned().collect();
-        for space in &spaces {
-            space.closing.store(true, Ordering::Relaxed);
-        }
-        futures::future::join_all(spaces.iter().map(|s| s.publisher.drain())).await;
-        if let Err(e) = inner.flusher.flush().await {
-            tracing::warn!("the store did not make everything durable before close: {e}");
-        }
-        // A space that started unclean and has signed nothing since still has
-        // seqs above its head an earlier run may have shown: its reservation
-        // stays above them (the next start is unclean again), or a clean
-        // record would let the next entry reuse one.
-        let closing = spaces.iter().filter_map(|space| {
-            let log = space.log.lock();
-            let head = log.head();
-            (log.next_seq() == head + 1).then(|| {
-                let reservation = Arc::clone(&log.reservation);
-                async move { reservation.close_clean(head).await }
-            })
-        });
-        for result in futures::future::join_all(closing).await {
-            if let Err(e) = result {
-                tracing::warn!("a space was not closed cleanly: {e}");
-            }
-        }
-        // The channels this device sends on end with an `END` each, written before the tasks
-        // that write them are stopped (best effort, bounded: a stuck stream does not hold close).
-        inner.chan_end_all().await;
-        inner.shutdown();
-        inner.ended().await;
+        self.inner.close_clean().await;
     }
 
     /// Stop at once, without waiting: every task is told to end and does at
@@ -684,6 +689,49 @@ impl NodeInner {
         keyring
             .unheld_personal_namespace(device)
             .unwrap_or_else(|| keyring.context_for(device).namespace().clone())
+    }
+
+    /// [`Node::close`]'s body, for a caller that holds the node by its `Arc` (a demotion closes the
+    /// node and goes on): refuse new puts, drain the publishers, flush, write each space's clean
+    /// close, flush, end the channels the node sends on, stop, and wait for every task.
+    pub(crate) async fn close_clean(self: &Arc<Self>) {
+        let inner = self;
+        let spaces: Vec<Arc<SpaceInner>> = inner.spaces.read().values().cloned().collect();
+        for space in &spaces {
+            space.closing.store(true, Ordering::Relaxed);
+        }
+        futures::future::join_all(spaces.iter().map(|s| s.publisher.drain())).await;
+        if let Err(e) = inner.flusher.flush().await {
+            tracing::warn!("the store did not make everything durable before close: {e}");
+        }
+        // A space that started unclean and has signed nothing since still has
+        // seqs above its head an earlier run may have shown: its reservation
+        // stays above them (the next start is unclean again), or a clean
+        // record would let the next entry reuse one.
+        let closing = spaces.iter().filter_map(|space| {
+            let log = space.log.lock();
+            let head = log.head();
+            (log.next_seq() == head + 1).then(|| {
+                let reservation = Arc::clone(&log.reservation);
+                async move { reservation.close_clean(head).await }
+            })
+        });
+        for result in futures::future::join_all(closing).await {
+            if let Err(e) = result {
+                tracing::warn!("a space was not closed cleanly: {e}");
+            }
+        }
+        // The channels this device sends on end with an `END` each, written before the tasks
+        // that write them are stopped (best effort, bounded: a stuck stream does not hold close).
+        inner.chan_end_all().await;
+        inner.shutdown();
+        inner.ended().await;
+    }
+
+    /// Whether the node was stopped (`close`, `shutdown`, a drop, a demotion).
+    #[cfg(feature = "attach")]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     fn shutdown(&self) {

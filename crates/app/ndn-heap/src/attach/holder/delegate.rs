@@ -565,7 +565,9 @@ impl Conn {
     }
 
     fn node(&self) -> NodeHandle {
-        self.shared.spaces.node()
+        let node = self.shared.spaces.node();
+        self.note_node(&node);
+        node
     }
 
     /// A notice for the app (`RECEIVER_ADDED`, `REKEY`, `CHAN_END`): the urgent queue, dropped

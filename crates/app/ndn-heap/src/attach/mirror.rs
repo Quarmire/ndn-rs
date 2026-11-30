@@ -122,6 +122,19 @@ impl Mirror {
         Some(feed)
     }
 
+    /// A state feed whose cell moved to this mirror (a demotion, or a promotion over another
+    /// node): what the mirror says now is told to it as a change from what it last had, and each
+    /// change after. `false` before the holder has pushed a state (the feed waits).
+    pub(crate) fn follow_by(&self, queue: &Arc<StateQueue>) -> bool {
+        let mut inner = self.inner.lock();
+        let Some(state) = inner.state.as_ref() else {
+            return false;
+        };
+        queue.offer(&snapshot(state));
+        inner.feeds.push(Arc::downgrade(queue));
+        true
+    }
+
     /// A state feed was dropped.
     pub(crate) fn unregister(&self, queue: &Arc<StateQueue>) {
         self.inner

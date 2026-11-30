@@ -615,10 +615,12 @@ async fn the_node_lends_its_keys_validator_store_clock_and_persons() {
     let (node, _) = boot(&dev, cfg()).await;
     assert!(Arc::ptr_eq(node.keys(), &dev.keys));
     assert!(Arc::ptr_eq(node.validator(), &dev.validator));
-    assert!(std::ptr::addr_eq(
-        Arc::as_ptr(node.store()),
-        Arc::as_ptr(&dev.store)
-    ));
+    // With feature `attach` the node reaches its store through a gate (a demotion lets it go):
+    // the handle is the same store by what it holds, not by address.
+    let probe = n("/probe/lent");
+    node.store()
+        .insert(probe.clone(), bytes::Bytes::from_static(b"x"));
+    assert_eq!(dev.store.get(&probe).as_deref(), Some(&b"x"[..]));
     assert_eq!(node.person_of(&n("/alice/phone")), n("/alice"));
     assert_eq!(node.person_of(node.name()), *node.namespace());
     assert_eq!(node.config().lifetime, cfg().lifetime);

@@ -40,6 +40,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+use futures::FutureExt;
 use ndn_foundation_types::Name;
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
@@ -47,7 +48,9 @@ use tokio::sync::{oneshot, watch};
 use super::auth::OfferRequest;
 use super::error_map::Failure;
 use super::feed::{AnswersRoute, KeptRoute};
-use super::link::{AttachLink, Blob, CloseWhy, LinkLost};
+use super::link::{
+    AttachLink, Blob, CloseWhy, ClosedFuture, LinkLost, LostWhy, Peer, RecvFuture, SendFuture,
+};
 use super::outbox::{Out, Outbox};
 use super::serve::ServeRoute;
 use super::space::AttachedSpace;
@@ -72,6 +75,10 @@ pub(crate) const LOST_READ: &str = "the holder went away before answering; nothi
 
 /// The text of a call made while the holder is not reached.
 pub(crate) const REATTACHING: &str = "the holder is being reattached (retry)";
+
+/// The text of a call made while this process has handed its node over and no holder has taken
+/// it yet ([`Node::demote`](crate::Node::demote)).
+pub(crate) const HANDOVER: &str = "the holder is being handed over (retry)";
 
 /// The most characters of a peer's claimed name a text shows (the last is an ellipsis when the
 /// name is cut).
@@ -323,7 +330,7 @@ pub(crate) enum Failed {
     /// The holder did not answer in time; the link was closed.
     Hung(String),
     /// The link is down, or the holder is leaving: the call was not sent.
-    Down,
+    Down(&'static str),
     /// The request cannot be written: a name or a list over what the codec bounds.
     Encode(WireError),
 }
@@ -372,9 +379,9 @@ impl Failed {
                 why: UNKNOWN_OUTCOME.into(),
             },
             Failed::Hung(text) => HeapError::Local { reason: text },
-            Failed::Down => HeapError::NotReady {
+            Failed::Down(why) => HeapError::NotReady {
                 name: name.clone(),
-                why: REATTACHING.into(),
+                why: why.into(),
             },
             Failed::Encode(e) => HeapError::BadRequest { why: e.to_string() },
         }
@@ -422,7 +429,7 @@ impl Failed {
                     .into(),
             ),
             Failed::Hung(text) => not_ready(text),
-            Failed::Down => not_ready(REATTACHING.into()),
+            Failed::Down(why) => not_ready(why.into()),
             Failed::Encode(e) => not_ready(e.to_string()),
         }
     }
@@ -436,9 +443,7 @@ impl Failed {
                 why: "the holder went away before answering".into(),
             },
             Failed::Hung(text) => ProofError::NotJudged { why: text },
-            Failed::Down => ProofError::NotJudged {
-                why: REATTACHING.into(),
-            },
+            Failed::Down(why) => ProofError::NotJudged { why: why.into() },
             Failed::Encode(e) => ProofError::Malformed { why: e.to_string() },
         }
     }
@@ -504,6 +509,9 @@ pub(crate) struct Table {
     pub(crate) epoch: u64,
     /// Set when the one-second rule closed a link: what calls say until the node is rebound.
     pub(crate) hung: Option<Hung>,
+    /// This process handed its node over and has had no holder since: calls say the holder is
+    /// being handed over, and not reattached.
+    pub(crate) handover: bool,
 }
 
 /// A holder that did not answer in time: the connection the rule closed and the words naming the
@@ -539,6 +547,57 @@ impl Conn {
     }
 }
 
+/// The link of a node that has none yet: this process handed its node over
+/// ([`Node::demote`](crate::Node::demote)) and is between holders, so its attached node is lost
+/// from the start. Nothing is sent over it, nothing is read from it, and it is closed already.
+struct NoLink {
+    peer: Peer,
+}
+
+impl NoLink {
+    fn new() -> NoLink {
+        NoLink {
+            peer: Peer {
+                uid: 0,
+                pid: 0,
+                claimed: "no holder yet".into(),
+                flatpak: None,
+            },
+        }
+    }
+
+    /// What this link was lost with: this side closed it.
+    fn gone() -> LinkLost {
+        LinkLost {
+            why: LostWhy::Closed,
+        }
+    }
+}
+
+impl AttachLink for NoLink {
+    fn peer(&self) -> &Peer {
+        &self.peer
+    }
+
+    fn send(&self, _record: Bytes) -> SendFuture<'_> {
+        futures::future::ready(Err(NoLink::gone())).boxed()
+    }
+
+    fn send_with_blob(&self, _record: Bytes, _blob: Bytes) -> SendFuture<'_> {
+        futures::future::ready(Err(NoLink::gone())).boxed()
+    }
+
+    fn recv(&self) -> RecvFuture<'_> {
+        futures::future::ready(Err(NoLink::gone())).boxed()
+    }
+
+    fn close(&self, _why: CloseWhy) {}
+
+    fn closed(&self) -> ClosedFuture<'_> {
+        futures::future::ready(NoLink::gone()).boxed()
+    }
+}
+
 /// What the node and every space of it share: the link, the queues, the table.
 pub(crate) struct Shared {
     pub(crate) config: AttachedConfig,
@@ -563,6 +622,9 @@ pub(crate) struct Shared {
     questions: AtomicUsize,
     /// `QUESTION`s dropped over the bounds: the asker counts this server silent.
     questions_dropped: AtomicU64,
+    /// What a demotion left to carry over: the held spaces whose feeds wait for a holder and the
+    /// servings to register there. Taken by the rebind that commits, or by a promotion.
+    pub(crate) handed: Mutex<Option<super::demote::Handover>>,
 }
 
 impl Drop for Shared {
@@ -738,7 +800,11 @@ impl Shared {
         let table = self.table.lock();
         match (&table.phase, &table.hung) {
             (Phase::Lost, Some(hung)) => Failed::Hung(hung.text.clone()),
-            _ => Failed::Down,
+            _ => Failed::Down(if table.handover {
+                HANDOVER
+            } else {
+                REATTACHING
+            }),
         }
     }
 
@@ -1222,7 +1288,7 @@ impl Shared {
     pub(crate) fn live(&self, space: &Name) -> Option<Arc<SpaceCell>> {
         let cell = self.registry.lock().get(space).and_then(Weak::upgrade)?;
         match cell.attached() {
-            Some(attached) if !attached.is_open() => None,
+            Some(attached) if !attached.is_live() => None,
             _ => Some(cell),
         }
     }
@@ -1243,7 +1309,7 @@ impl Shared {
         })
     }
 
-    fn insert_cell(&self, space: &Name, cell: &Arc<SpaceCell>) {
+    pub(crate) fn insert_cell(&self, space: &Name, cell: &Arc<SpaceCell>) {
         self.registry
             .lock()
             .insert(space.clone(), Arc::downgrade(cell));
@@ -1315,6 +1381,29 @@ impl AttachedNode {
     /// at once (call it inside a Tokio runtime). Dropping the last clone of the node, and every
     /// handle, `Items` and `Serving` made through it, closes the link.
     pub fn new(link: Arc<dyn AttachLink>, config: AttachedConfig) -> AttachedNode {
+        let node = AttachedNode::assemble(link, config, Phase::Live, None);
+        let conn = node.shared.conn.load_full();
+        conn.start(&node.shared);
+        node
+    }
+
+    /// The node of a process that handed its own node over ([`Node::demote`](crate::Node::demote)):
+    /// `Lost` from the start, with no link and no tasks, and the calls it refuses say the holder is
+    /// being handed over. [`Self::rebind`] gives it its link.
+    pub(crate) fn handed_over(config: AttachedConfig) -> AttachedNode {
+        let link: Arc<dyn AttachLink> = Arc::new(NoLink::new());
+        let node = AttachedNode::assemble(link, config, Phase::Lost, Some(NoLink::gone()));
+        node.shared.table.lock().handover = true;
+        node.shared.conn.load().outbox.close();
+        node
+    }
+
+    fn assemble(
+        link: Arc<dyn AttachLink>,
+        config: AttachedConfig,
+        phase: Phase,
+        lost: Option<LinkLost>,
+    ) -> AttachedNode {
         let conn = Arc::new(Conn {
             epoch: 1,
             link,
@@ -1322,14 +1411,15 @@ impl AttachedNode {
         });
         let shared = Arc::new(Shared {
             config,
-            conn: ArcSwap::from(Arc::clone(&conn)),
+            conn: ArcSwap::from(conn),
             table: Mutex::new(Table {
                 epoch: 1,
+                phase,
                 ..Table::default()
             }),
             transition: tokio::sync::Mutex::new(()),
             next_req: AtomicU64::new(1),
-            lost: watch::Sender::new(None),
+            lost: watch::Sender::new(lost),
             registry: Mutex::new(HashMap::new()),
             pending: Mutex::new(VecDeque::new()),
             gate: tokio::sync::Mutex::new(()),
@@ -1337,8 +1427,8 @@ impl AttachedNode {
             reopened: AtomicU64::new(0),
             questions: AtomicUsize::new(0),
             questions_dropped: AtomicU64::new(0),
+            handed: Mutex::new(None),
         });
-        conn.start(&shared);
         AttachedNode { shared }
     }
 

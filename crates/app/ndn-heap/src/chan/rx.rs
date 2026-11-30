@@ -2727,6 +2727,17 @@ impl Receivers {
         }
     }
 
+    /// The live part of every sink ends with `end`, told after what each has queued (the node is
+    /// handing over to another holder: [`Node::demote`](crate::Node::demote)). Told before
+    /// [`Self::close_all`], which a closed sink would refuse it after.
+    #[cfg(feature = "attach")]
+    pub(crate) fn tell_live_ended(&self, end: &super::verbs::LiveEnd) {
+        for sink in self.sinks.lock().iter() {
+            // No channel of the sink is meant: the end is the node's.
+            sink.end(u64::MAX, end.clone());
+        }
+    }
+
     /// A session of channel `id` is about to be installed: frames of the id queue behind the
     /// held ones until the returned guard is dropped (the replay is over).
     pub(crate) fn begin_replay(&self, id: u64) -> Draining<'_> {

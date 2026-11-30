@@ -49,6 +49,8 @@ pub(crate) struct SpaceShared {
     serving: Mutex<BTreeSet<Name>>,
     /// The new holder's grant no longer names the space: every call says so.
     denied: Mutex<Option<HeapError>>,
+    /// The space was carried over a demotion: its handles exist, no holder has opened it yet.
+    carried: AtomicBool,
 }
 
 impl Drop for SpaceShared {
@@ -78,6 +80,7 @@ impl AttachedSpace {
                 open: AtomicBool::new(false),
                 serving: Mutex::new(BTreeSet::new()),
                 denied: Mutex::new(None),
+                carried: AtomicBool::new(false),
             }),
         }
     }
@@ -118,6 +121,34 @@ impl AttachedSpace {
         }
         self.shared.open.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// The space of a process that handed its node over ([`Node::demote`](crate::Node::demote)):
+    /// the handles on `name` exist already and the holder is yet to be reached, so the space is
+    /// carried (live, not open at a holder) and its mirror shows `body`, the state the held space
+    /// had. The next `rebind` opens it on the new link.
+    pub(crate) fn carried(
+        node: &Arc<Shared>,
+        name: Name,
+        body: wire::SpaceStateBody,
+    ) -> AttachedSpace {
+        let space = AttachedSpace::new(node, name);
+        space.shared.mirror.apply(body);
+        space.shared.carried.store(true, Ordering::Release);
+        space
+    }
+
+    /// Whether the space has handles that a `rebind` opens again: it is open at a holder, or it
+    /// was carried over a demotion and is waiting for one.
+    pub(crate) fn is_live(&self) -> bool {
+        self.is_open() || self.shared.carried.load(Ordering::Acquire)
+    }
+
+    /// The new holder answered the `OPEN` of a carried space: it is open there now.
+    pub(crate) fn settle_carried(&self) {
+        if self.shared.carried.swap(false, Ordering::AcqRel) {
+            self.shared.open.store(true, Ordering::Release);
+        }
     }
 
     // -- What the mirror answers -----------------------------------------------------------------
@@ -486,6 +517,18 @@ impl AttachedSpace {
         _bytes: Bytes,
         _opts: EmitOptions,
     ) -> Result<(), EmitError> {
+        // Between holders (a handover, a lost link) the call is refused as every call is.
+        if self.shared.node.down() {
+            let why = match self.shared.node.down_failure() {
+                Failed::Down(why) => why.to_owned(),
+                Failed::Hung(text) => text,
+                _ => super::node::REATTACHING.to_owned(),
+            };
+            return Err(EmitError::NotReady {
+                space: self.shared.name.clone(),
+                why,
+            });
+        }
         Err(EmitError::FixRequest {
             why: format!(
                 "{} is attached: an attached app cannot emit until delegated channels exist, so \

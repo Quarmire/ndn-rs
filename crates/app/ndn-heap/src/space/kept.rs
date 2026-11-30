@@ -19,13 +19,19 @@ use std::task::Waker;
 use ndn_foundation_types::Name;
 
 #[cfg(feature = "attach")]
-use super::HeldHeap;
+use std::collections::VecDeque;
+
 use super::RegisterFeed;
 use crate::chan::verbs::{GetNotice, Got};
+#[cfg(feature = "attach")]
+use crate::chan::verbs::{Heads, Select};
 use crate::register::EntryId;
+#[cfg(feature = "attach")]
+use crate::space::cell::Backend;
 
 /// What a feed told at one path and still stands: the entry and the writer's person, which a
 /// removal told after a lag is built from when the source holds no head of the path any more.
+#[derive(Clone)]
 pub(crate) struct Delivered {
     pub(crate) id: EntryId,
     pub(crate) person: Name,
@@ -54,7 +60,7 @@ pub(crate) enum KeptListing {
 /// [`Heads::Winner`](crate::Heads) tells the winner of each path (one entry per path is
 /// remembered); [`Heads::All`](crate::Heads) tells every head, and what it told is a set per path
 /// that each change of the heads is compared with.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Told {
     /// The entries told at each path that has one now, in the order told: the winner's alone for
     /// `Winner`, the heads told for `All`.
@@ -165,6 +171,32 @@ impl Told {
     }
 }
 
+/// What a feed that goes on from another source takes with it: what it told, what it selects,
+/// whether its first listing was told, and the notices it still held (with
+/// [`GetNotice::WithdrawalsMissed`] last for the withdrawals its queue dropped or still holds and
+/// had not told: the new source cannot say which entries were refused).
+#[cfg(feature = "attach")]
+pub(crate) struct Parts {
+    pub(crate) told: Told,
+    pub(crate) select: Select,
+    pub(crate) heads: Heads,
+    pub(crate) listing_done: bool,
+    pub(crate) notices: VecDeque<GetNotice>,
+}
+
+/// What [`KeptFeed::follow_cell`] did.
+#[cfg(feature = "attach")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Follow {
+    /// The feed is on the source the cell has: nothing more to do.
+    Settled,
+    /// The source changed: the caller reads the feed again.
+    Moved,
+    /// The feed cannot go on yet (it has something to give of the old source, or the new one is
+    /// not reachable yet): look again at the next poll.
+    Waiting,
+}
+
 /// The kept part of an `Items`, from one of its two sources.
 pub(crate) enum KeptFeed {
     /// The register of a held space.
@@ -192,6 +224,14 @@ impl KeptFeed {
         match self {
             KeptFeed::Register(feed) => match feed.listing_next() {
                 Some(got) => KeptListing::Got(got),
+                // A parked feed (its cell moved to another holder) has the rest of its listing
+                // from that holder: it waits, and is woken when the holder is reached.
+                None if feed.listing_blocked() => {
+                    if let Some(waker) = waker {
+                        feed.watch(waker);
+                    }
+                    KeptListing::Waiting
+                }
                 None => KeptListing::Done,
             },
             #[cfg(feature = "attach")]
@@ -219,31 +259,103 @@ impl KeptFeed {
         }
     }
 
-    /// The space is held by this process now (`AttachedNode::promote`): a remote feed that has
-    /// given everything it read from the old holder goes on from the register of `held`, with the
-    /// same memory of what it told (so no entry is told again), a removal for each path it told
-    /// that has nothing now, and [`GetNotice::HolderChanged`] before the first thing it gives.
-    /// Returns whether the source changed (the caller reads the feed again). A remote feed that
-    /// still has something to give, or that ended, is left as it is; one the register may not
-    /// feed (this device's person is no reader of the space) ends with the reason.
+    /// The cell behind this `Items` moved to the other kind of backend (a promotion, a demotion),
+    /// or to another node's: this feed goes on from `backend` with the same memory of what it
+    /// told, so no entry is told again, a removal comes for each path it told that has nothing
+    /// now (and with `Heads::All` `HeadsEnded` for the heads that are no longer heads), and
+    /// [`GetNotice::HolderChanged`] is told before the first thing the new source gives.
+    ///
+    /// * a remote feed that has given everything it read from the old holder goes on from the
+    ///   register of a held space (`AttachedNode::promote`);
+    /// * a register feed whose space is no longer the cell's held one goes on from the register
+    ///   of the new node's space (a promotion after a demotion that did not finish);
+    /// * a register feed whose cell is attached now (`Node::demote`) is **parked**: it gives
+    ///   what it had read and queues no more, and goes on as a remote feed once the attached
+    ///   node is live ([`Follow::Waiting`] until then). What its queue still held is not
+    ///   given: the new holder's listing says it (the latest value of each path), and the
+    ///   withdrawals it held are told as [`GetNotice::WithdrawalsMissed`];
+    /// * a remote feed of another attached node goes on at the cell's node.
+    ///
+    /// A feed that still has something to give of the old source, or that ended, is left as it
+    /// is; one the register may not feed (this device's person is no reader of the space) ends
+    /// with the reason.
     #[cfg(feature = "attach")]
-    pub(crate) fn follow(&mut self, held: &HeldHeap) -> bool {
-        let KeptFeed::Remote(remote) = self else {
-            return false;
-        };
-        if !remote.idle() {
-            return false;
+    pub(crate) fn follow_cell(&mut self, backend: &Backend) -> Follow {
+        match (backend, &mut *self) {
+            (Backend::Held(held), KeptFeed::Remote(remote)) => {
+                if !remote.idle() {
+                    return Follow::Waiting;
+                }
+                let parts = remote.take_over();
+                match held.inner.kept_feed_resumed(
+                    &held.node,
+                    parts.select,
+                    parts.heads,
+                    parts.told,
+                    parts.listing_done,
+                    parts.notices,
+                ) {
+                    Ok(feed) => *self = KeptFeed::Register(feed),
+                    Err(e) => remote.end_with(format!(
+                        "this process holds the space now and its kept values are no longer \
+                         given: {e}"
+                    )),
+                }
+                Follow::Moved
+            }
+            (Backend::Held(held), KeptFeed::Register(feed)) => {
+                if feed.is_of(&held.inner) {
+                    return Follow::Settled;
+                }
+                feed.park();
+                if !feed.idle() {
+                    return Follow::Waiting;
+                }
+                let parts = feed.take_over();
+                match held.inner.kept_feed_resumed(
+                    &held.node,
+                    parts.select,
+                    parts.heads,
+                    parts.told,
+                    parts.listing_done,
+                    parts.notices,
+                ) {
+                    Ok(resumed) => *self = KeptFeed::Register(resumed),
+                    Err(e) => feed.end_with(format!(
+                        "this process holds the space now and its kept values are no longer \
+                         given: {e}"
+                    )),
+                }
+                Follow::Moved
+            }
+            (Backend::Attached(space), KeptFeed::Register(feed)) => {
+                feed.park();
+                if !feed.idle() {
+                    return Follow::Waiting;
+                }
+                match crate::attach::feed::RemoteFeed::resume(space, feed.take_over()) {
+                    Some(remote) => {
+                        *self = KeptFeed::Remote(remote);
+                        Follow::Moved
+                    }
+                    None => Follow::Waiting,
+                }
+            }
+            (Backend::Attached(space), KeptFeed::Remote(remote)) => {
+                if remote.on(space.node()) {
+                    return Follow::Settled;
+                }
+                if !remote.idle() {
+                    return Follow::Waiting;
+                }
+                match crate::attach::feed::RemoteFeed::resume(space, remote.take_over()) {
+                    Some(next) => {
+                        *self = KeptFeed::Remote(next);
+                        Follow::Moved
+                    }
+                    None => Follow::Waiting,
+                }
+            }
         }
-        let (told, select, heads, listing_done, notices) = remote.take_over();
-        match held
-            .inner
-            .kept_feed_resumed(&held.node, select, heads, told, listing_done, notices)
-        {
-            Ok(feed) => *self = KeptFeed::Register(feed),
-            Err(e) => remote.end_with(format!(
-                "this process holds the space now and its kept values are no longer given: {e}"
-            )),
-        }
-        true
     }
 }

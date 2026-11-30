@@ -34,7 +34,7 @@ fn opts() -> PutOptions {
 
 /// What an `Items` tells, as `(path, value, removed)` for an item and the notice for a notice,
 /// until it is quiet for `ms`.
-async fn told_until_quiet(
+pub(super) async fn told_until_quiet(
     items: &mut Items,
     ms: u64,
 ) -> Vec<Result<(String, String, bool), GetNotice>> {

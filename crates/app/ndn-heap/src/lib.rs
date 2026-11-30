@@ -37,6 +37,8 @@ mod seal;
 mod serve;
 mod space;
 mod store;
+#[cfg(feature = "attach")]
+mod store_gate;
 #[cfg(test)]
 mod surface_tests;
 mod sync;

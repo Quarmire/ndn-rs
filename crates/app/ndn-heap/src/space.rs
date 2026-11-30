@@ -61,8 +61,10 @@ mod state;
 use self::alerts::Alerts;
 pub use self::cell::Heap;
 #[cfg(feature = "attach")]
-pub(crate) use self::cell::SpaceCell;
+pub(crate) use self::cell::{Backend, SpaceCell};
 pub(crate) use self::kept::{Delivered, KeptFeed, KeptListing, KeptStep, Told};
+#[cfg(feature = "attach")]
+pub(crate) use self::kept::{Follow, Parts};
 #[cfg(feature = "attach")]
 pub(crate) use self::state::Snapshot;
 pub(crate) use self::state::{StateFeed, StateQueue};
@@ -221,6 +223,19 @@ impl Queue {
         })
     }
 
+    /// The withdrawals the queue holds or dropped and has not told: the changes of a path are
+    /// read again from the new source, a refusal is not among them.
+    #[cfg(feature = "attach")]
+    fn withdrawals_pending(&self) -> u64 {
+        let st = self.st.lock();
+        let queued = st
+            .live
+            .iter()
+            .filter(|slot| matches!(slot, Slot::Change(Change::Withdrawn { .. })))
+            .count() as u64;
+        st.withdrawn_missed + queued
+    }
+
     /// Whether this feed is told of a change at `path`.
     fn wants(&self, path: &Name) -> bool {
         self.only.matches(path)
@@ -371,6 +386,9 @@ pub(crate) struct RegisterFeed {
     /// checked at: the check takes the log's lock, so it is made when the fold moved.
     fold_version: Arc<AtomicU64>,
     checked: u64,
+    /// The cell behind the `Items` left this space (a demotion): the feed gives what it had read
+    /// and reads nothing more ([`Self::park`]).
+    parked: bool,
 }
 
 fn kept_got(item: Item, removed: bool) -> Got {
@@ -389,6 +407,61 @@ impl RegisterFeed {
     /// Have the queue wake `waker` when it holds something.
     pub(crate) fn watch(&self, waker: &std::task::Waker) {
         self.queue.waker.register(waker);
+    }
+
+    /// Whether this feed reads `space`'s register.
+    #[cfg(feature = "attach")]
+    pub(crate) fn is_of(&self, space: &Arc<SpaceInner>) -> bool {
+        Arc::ptr_eq(&self.space, space)
+    }
+
+    /// The cell behind this feed's `Items` left the space this feed reads (a demotion: the node
+    /// stopped): from now on the feed gives what it had read and reads nothing more, neither
+    /// the register nor the store; its `Items` goes on from the holder the cell went to
+    /// ([`KeptFeed::follow_cell`]).
+    #[cfg(feature = "attach")]
+    pub(crate) fn park(&mut self) {
+        self.parked = true;
+    }
+
+    /// Whether a parked feed's first listing is not all told, and the rest is to come from
+    /// another source.
+    pub(crate) fn listing_blocked(&self) -> bool {
+        self.parked && !self.ended && !self.listed.is_empty()
+    }
+
+    /// Whether nothing is read and not given yet: only then does the feed go on from another
+    /// source, so what it had read is all given first, in order.
+    #[cfg(feature = "attach")]
+    pub(crate) fn idle(&self) -> bool {
+        self.ready.is_empty()
+    }
+
+    /// What a feed that goes on from another source needs (the feed is left as it was: if the
+    /// other source cannot be reached yet, it is asked again). What the queue still holds of
+    /// changes is not taken: the other source's listing says the latest value of each path; the
+    /// withdrawals it holds or dropped are told as a count, since the other source cannot say
+    /// which entries were refused.
+    #[cfg(feature = "attach")]
+    pub(crate) fn take_over(&self) -> kept::Parts {
+        let mut notices = self.held.clone();
+        let missed = self.queue.withdrawals_pending();
+        if missed > 0 {
+            notices.push_back(GetNotice::WithdrawalsMissed { missed });
+        }
+        kept::Parts {
+            told: self.told.clone(),
+            select: self.select.clone(),
+            heads: self.heads,
+            listing_done: self.listed.is_empty(),
+            notices,
+        }
+    }
+
+    /// The kept part ends here with `why` as its last word.
+    #[cfg(feature = "attach")]
+    pub(crate) fn end_with(&mut self, why: String) {
+        self.end(why);
     }
 
     /// Bytes of values this feed holds read and has not given yet: what
@@ -418,6 +491,10 @@ impl RegisterFeed {
                     continue;
                 }
                 None => {}
+            }
+            // A parked feed lists nothing more: the holder its cell went to says the rest.
+            if self.parked {
+                return None;
             }
             match self.listed.pop_front()? {
                 Slot::Heads(event) => {
@@ -614,6 +691,10 @@ impl RegisterFeed {
                 Some(Ok(got)) => return KeptStep::Got(got),
                 Some(Err(notice)) => return KeptStep::Notice(notice),
                 None => {}
+            }
+            // A parked feed reads nothing more: the holder its cell went to says the rest.
+            if self.parked {
+                return KeptStep::Pending;
             }
             let slot = match self.again.pop_front() {
                 Some(slot) => slot,
@@ -1000,6 +1081,7 @@ impl SpaceInner {
             heads,
             told: Told::default(),
             ended: false,
+            parked: false,
             checked,
             fold_version,
         };
@@ -1227,6 +1309,19 @@ impl SpaceInner {
             self.rollbacks.fetch_add(1, Ordering::AcqRel);
         }
         self.alerts.lock().record(alert.clone(), packet)
+    }
+
+    /// Wake the readers of the kept feeds and the state feeds: after a demotion, a promotion or a
+    /// rebind a parked feed finds its cell's backend changed when it is polled, and only a wake
+    /// makes its reader poll.
+    #[cfg(feature = "attach")]
+    pub(crate) fn wake_feeds(&self) {
+        for q in self.watchers.lock().iter() {
+            q.waker.wake();
+        }
+        for q in self.state_feeds.lock().iter() {
+            q.wake();
+        }
     }
 
     /// The space is over: the feeds end.

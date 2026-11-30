@@ -75,6 +75,7 @@ impl Shared {
                 }));
             }
             table.phase = Phase::Promoted(Arc::downgrade(node));
+            table.handover = false;
             std::mem::take(&mut table.map)
         };
         // The mirrors, before the cells let them go.
@@ -104,8 +105,26 @@ impl Shared {
                 Pending::Call(_) | Pending::Answers(_) => {}
             }
         }
+        // The servings a demotion left, registered at the node under the same handler.
+        let handover = self.handed.lock().take();
+        if let Some(handover) = &handover {
+            for lease in handover.leases.iter().filter_map(std::sync::Weak::upgrade) {
+                let (space, _) = lease.names();
+                match opened.iter().find(|(name, ..)| name == space) {
+                    Some((_, _, held)) => lease.adopt(held),
+                    None => lease.end(ServeError::NotReady {
+                        space: space.clone(),
+                        why: "this process has no handle on the space any more".into(),
+                    }),
+                }
+            }
+        }
         for mirror in mirrors {
             mirror.wake_feeds();
+        }
+        // The feeds of the node that was handed over find their cell's backend changed.
+        if let Some(handover) = handover {
+            handover.wake();
         }
         // The link and its tasks end.
         let conn = self.conn.load_full();
@@ -166,6 +185,19 @@ impl AttachedNode {
     pub async fn promote(&self, node: &Node) -> Result<(), HeapError> {
         let shared = &self.shared;
         let _one = shared.transition.lock().await;
+        if node
+            .inner
+            .demotion
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            return Err(HeapError::BadRequest {
+                why: "that node was demoted (this process, or another handle, handed it over): it \
+                      is stopped and holds nothing; promote over a node started after the \
+                      handover"
+                    .into(),
+            });
+        }
         shared.check_promotable()?;
         let handle = node.handle();
         let mut opened = Vec::new();

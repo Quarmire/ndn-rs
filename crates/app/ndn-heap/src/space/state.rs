@@ -23,9 +23,9 @@ use std::task::{Context, Poll};
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 
-#[cfg(feature = "attach")]
-use super::HeldHeap;
 use super::SpaceInner;
+#[cfg(feature = "attach")]
+use super::{Backend, Follow};
 use crate::chan::verbs::{GetNotice, StateNotices};
 use crate::error::HeapError;
 use crate::log::{Alert, Log, Members};
@@ -156,6 +156,13 @@ impl StateQueue {
         self.waker.wake();
     }
 
+    /// The owner that closed the queue (a node that stopped) has been left: the queue takes
+    /// notices again, and keeps what it held.
+    #[cfg(feature = "attach")]
+    pub(crate) fn reopen(&self) {
+        self.st.lock().closed = false;
+    }
+
     fn poll(&self, cx: &mut Context<'_>) -> Poll<Option<GetNotice>> {
         self.waker.register(cx.waker());
         let mut st = self.st.lock();
@@ -227,30 +234,67 @@ impl StateFeed {
 
 #[cfg(feature = "attach")]
 impl StateFeed {
-    /// The space is held by this process now (`AttachedNode::promote`): this feed is told by the
-    /// space from where effects are routed, and no longer by the mirror. What the mirror last
-    /// said is what the feed last had, so what differs now is told as a change; what was queued
-    /// stays queued. Returns whether the owner changed. A person who is no reader of the space
-    /// is told nothing more: the feed ends.
-    pub(crate) fn follow(&mut self, held: &HeldHeap) -> bool {
-        let StateOwner::Mirror(mirror) = &self.owner else {
-            return false;
-        };
-        let mirror = Arc::clone(mirror);
-        let space = &held.inner;
+    /// The cell behind this `Items` moved to the other kind of backend, or to another node's (a
+    /// promotion, a demotion): this feed is told by the new owner from now on, the space where
+    /// effects are routed or the mirror of the attached space the holder pushes into. What the
+    /// feed last had is what it compares the new owner's state with, so what differs is told as a
+    /// change; what was queued stays queued (a queue the old owner closed when it stopped is
+    /// opened again). A person who is no reader of a held space is told nothing more: the feed
+    /// ends. [`Follow::Waiting`] while the mirror has been told no state.
+    pub(crate) fn follow_cell(&mut self, backend: &Backend) -> Follow {
+        match (backend, &self.owner) {
+            (Backend::Held(held), StateOwner::Mirror(old)) => {
+                let old = Arc::clone(old);
+                self.adopt_space(&held.inner);
+                old.unregister(&self.queue);
+                Follow::Moved
+            }
+            (Backend::Held(held), StateOwner::Space(old)) if !Arc::ptr_eq(old, &held.inner) => {
+                let old = Arc::clone(old);
+                self.queue.reopen();
+                self.adopt_space(&held.inner);
+                old.unregister_state(&self.queue);
+                Follow::Moved
+            }
+            (Backend::Attached(space), StateOwner::Space(old)) => {
+                let old = Arc::clone(old);
+                self.queue.reopen();
+                if !space.mirror().follow_by(&self.queue) {
+                    return Follow::Waiting;
+                }
+                old.unregister_state(&self.queue);
+                self.owner = StateOwner::Mirror(Arc::clone(space.mirror()));
+                Follow::Moved
+            }
+            (Backend::Attached(space), StateOwner::Mirror(old))
+                if !Arc::ptr_eq(old, space.mirror()) =>
+            {
+                let old = Arc::clone(old);
+                if !space.mirror().follow_by(&self.queue) {
+                    return Follow::Waiting;
+                }
+                old.unregister(&self.queue);
+                self.owner = StateOwner::Mirror(Arc::clone(space.mirror()));
+                Follow::Moved
+            }
+            _ => Follow::Settled,
+        }
+    }
+
+    /// Be told by `space` from where effects are routed: what it says now is compared with what
+    /// the feed last had.
+    fn adopt_space(&mut self, space: &Arc<SpaceInner>) {
         {
             let log = space.log.lock();
             if space.check_reader(&log).is_err() {
                 self.queue.close();
-                return true;
+            } else {
+                self.queue.offer(&Snapshot::of(space, &log));
+                space.state_feeds.lock().push(Arc::clone(&self.queue));
+                space.state_open.fetch_add(1, Ordering::Release);
             }
-            self.queue.offer(&Snapshot::of(space, &log));
-            space.state_feeds.lock().push(Arc::clone(&self.queue));
-            space.state_open.fetch_add(1, Ordering::Release);
         }
-        mirror.unregister(&self.queue);
         self.owner = StateOwner::Space(Arc::clone(space));
-        true
     }
 }
 

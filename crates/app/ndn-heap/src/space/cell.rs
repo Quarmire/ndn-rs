@@ -60,6 +60,11 @@ pub(crate) enum Backend {
 pub(crate) struct SpaceCell {
     name: Name,
     backend: ArcSwap<Backend>,
+    /// How many times the backend was replaced by the other kind (a promotion, a demotion):
+    /// what an `Items` that follows the cell compares with the one it last followed, so a poll
+    /// of a cell that never moved costs one atomic load.
+    #[cfg(feature = "attach")]
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 impl SpaceCell {
@@ -67,7 +72,29 @@ impl SpaceCell {
         SpaceCell {
             name: held.name().clone(),
             backend: ArcSwap::from_pointee(Backend::Held(held)),
+            #[cfg(feature = "attach")]
+            epoch: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The cell of `held`'s space on its node: the one a handle made on it earlier if it is
+    /// alive and still reaches this very space, else a new one that the node remembers (weakly:
+    /// a handle owns its cell), so that a demotion finds every cell the process made.
+    #[cfg(feature = "attach")]
+    pub(crate) fn for_held(held: HeldHeap) -> Arc<SpaceCell> {
+        let node = Arc::clone(&held.node);
+        let mut cells = node.cells.lock();
+        if let Some(cell) = cells.get(held.name()).and_then(std::sync::Weak::upgrade)
+            && matches!(&**cell.backend.load(), Backend::Held(h) if Arc::ptr_eq(&h.inner, &held.inner))
+        {
+            return cell;
+        }
+        if cells.len() >= 32 {
+            cells.retain(|_, cell| cell.strong_count() > 0);
+        }
+        let cell = Arc::new(SpaceCell::new(held));
+        cells.insert(cell.name.clone(), Arc::downgrade(&cell));
+        cell
     }
 
     /// A cell around the attached space `space`.
@@ -76,6 +103,7 @@ impl SpaceCell {
         Arc::new(SpaceCell {
             name: space.name().clone(),
             backend: ArcSwap::from_pointee(Backend::Attached(space)),
+            epoch: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -97,11 +125,35 @@ impl SpaceCell {
         }
     }
 
+    /// What answers for the space now.
+    #[cfg(feature = "attach")]
+    pub(crate) fn backend_now(&self) -> Arc<Backend> {
+        self.backend.load_full()
+    }
+
+    /// How many times the backend was replaced by the other kind.
+    #[cfg(feature = "attach")]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Replace the backend by the held space `held`, in one step: a call that began on the
     /// attached backend finishes on it, every call after this one runs on `held`.
     #[cfg(feature = "attach")]
     pub(crate) fn promote(&self, held: HeldHeap) {
         self.backend.store(Arc::new(Backend::Held(held)));
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Replace the backend by the attached space `space`, in one step (a demotion: this process
+    /// hands its node over): a call that began on the held backend finishes on it, every call
+    /// after this one runs on `space`. Returns the backend that was replaced: the calls in
+    /// flight on it each hold a reference, so it is alone when they have all ended.
+    #[cfg(feature = "attach")]
+    pub(crate) fn demote(&self, space: AttachedSpace) -> Arc<Backend> {
+        let was = self.backend.swap(Arc::new(Backend::Attached(space)));
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        was
     }
 }
 
@@ -163,8 +215,17 @@ impl std::fmt::Debug for Heap {
 impl Heap {
     /// A handle on the space `held`, in a cell of its own.
     pub(crate) fn of(held: HeldHeap) -> Heap {
-        Heap {
-            cell: Arc::new(SpaceCell::new(held)),
+        #[cfg(feature = "attach")]
+        {
+            Heap {
+                cell: SpaceCell::for_held(held),
+            }
+        }
+        #[cfg(not(feature = "attach"))]
+        {
+            Heap {
+                cell: Arc::new(SpaceCell::new(held)),
+            }
         }
     }
 
@@ -408,7 +469,14 @@ impl Heap {
     /// nothing from the holder.
     pub fn get(&self, what: Select, opts: GetOptions) -> Result<Items, HeapError> {
         match &**self.cell.backend.load() {
-            Backend::Held(held) => held.get(what, opts),
+            Backend::Held(held) => {
+                let items = held.get(what, opts)?;
+                // The `Items` follows its cell: when the backend is replaced (a demotion) its
+                // feeds go on from the new one.
+                #[cfg(feature = "attach")]
+                let items = items.bound_to(&self.cell);
+                Ok(items)
+            }
             #[cfg(feature = "attach")]
             Backend::Attached(space) => space.get(&self.cell, what, opts),
         }
@@ -422,7 +490,19 @@ impl Heap {
     pub async fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError> {
         let backend = self.cell.backend.load_full();
         match &*backend {
-            Backend::Held(held) => held.serve(prefix, handler).await,
+            Backend::Held(held) => {
+                // A serving made through a handle can be carried to another holder (a
+                // demotion): its lease is what finds it, and the handle's cell what it is
+                // carried through.
+                #[cfg(feature = "attach")]
+                {
+                    held.serve_carried(&self.cell, prefix, handler)
+                }
+                #[cfg(not(feature = "attach"))]
+                {
+                    held.serve(prefix, handler).await
+                }
+            }
             #[cfg(feature = "attach")]
             Backend::Attached(space) => space.serve(&self.cell, prefix, handler).await,
         }

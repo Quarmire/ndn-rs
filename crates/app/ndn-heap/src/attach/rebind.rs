@@ -131,7 +131,7 @@ impl Shared {
             .lock()
             .iter()
             .filter_map(|(name, cell)| Some((name.clone(), cell.upgrade()?)))
-            .filter(|(_, cell)| cell.attached().is_some_and(|space| space.is_open()))
+            .filter(|(_, cell)| cell.attached().is_some_and(|space| space.is_live()))
             .collect();
         cells.sort_by(|a, b| a.0.cmp(&b.0));
         cells
@@ -172,6 +172,8 @@ impl Shared {
                     space.applied_set().clear();
                 }
             }
+            // A space carried over a demotion is open at this holder now.
+            space.settle_carried();
         }
         let mut kept = Vec::new();
         let mut serves = Vec::new();
@@ -201,10 +203,40 @@ impl Shared {
                 None => route.rebind(self),
             }
         }
+        // A demotion left servings to register at this holder (each under the handler its
+        // serving was made with) and feeds that wait for it. The holder does not name a space
+        // for this app: its servings end like those a rebind found refused.
+        let handover = self.handed.lock().take();
+        if let Some(handover) = &handover {
+            for lease in handover.leases.iter().filter_map(std::sync::Weak::upgrade) {
+                let (space, _) = lease.names();
+                let attached = cells
+                    .iter()
+                    .find(|(name, _)| name == space)
+                    .and_then(|(_, cell)| cell.attached());
+                match (denial(space), attached) {
+                    (Some(e), _) => lease.end(ServeError::NotWriter {
+                        space: space.clone(),
+                        why: denied_words(e),
+                    }),
+                    (None, Some(attached)) => lease.carry(self, &mut table, &attached),
+                    (None, None) => lease.end(ServeError::NotReady {
+                        space: space.clone(),
+                        why: "this process has no handle on the space any more".into(),
+                    }),
+                }
+            }
+        }
         self.pending.lock().clear();
         // Armed again before the node is live, so a loss that follows is told after it.
         self.lost.send_replace(None);
+        table.handover = false;
         table.phase = Phase::Live;
+        drop(table);
+        // The feeds that waited for a holder poll again and find this one.
+        if let Some(handover) = handover {
+            handover.wake();
+        }
         Ok(())
     }
 }
@@ -287,7 +319,7 @@ impl AttachedNode {
                     shared.fault(format!("the new holder answered OPEN of {space} wrongly"));
                     return Err(self.confused("OPEN"));
                 }
-                Err(Failed::Lost | Failed::Down) => {
+                Err(Failed::Lost | Failed::Down(_)) => {
                     return Err(HeapError::NotReady {
                         name: space.clone(),
                         why: REBIND_LOST.into(),

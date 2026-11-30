@@ -35,6 +35,13 @@ enum Inner {
     Attached {
         registration: crate::attach::serve::Registration,
     },
+    /// In the table of a node this process holds, made through a handle: the lease says where
+    /// the prefix is registered, here or (after a demotion) at the holder this process attached
+    /// to.
+    #[cfg(feature = "attach")]
+    Leased {
+        lease: Arc<crate::attach::serve::Lease>,
+    },
 }
 
 impl Serving {
@@ -53,6 +60,7 @@ impl Serving {
     pub fn ended(&self) -> Option<ServeError> {
         match &self.inner {
             Inner::Held { .. } => None,
+            Inner::Leased { lease } => lease.ended(),
             Inner::Attached { registration } => registration.ended(),
         }
     }
@@ -68,13 +76,18 @@ impl std::fmt::Debug for Serving {
 }
 
 impl Drop for Serving {
-    #[cfg_attr(not(feature = "attach"), allow(irrefutable_let_patterns))]
     fn drop(&mut self) {
         // An attached serving sends `UNSERVE` as its registration drops.
-        if let Inner::Held { node, token } = &self.inner {
-            node.query.table.remove(&self.space, *token);
-            // The announce that lists this prefix is sent again without it.
-            node.query_announce(&self.space);
+        match &self.inner {
+            Inner::Held { node, token } => {
+                node.query.table.remove(&self.space, *token);
+                // The announce that lists this prefix is sent again without it.
+                node.query_announce(&self.space);
+            }
+            #[cfg(feature = "attach")]
+            Inner::Leased { lease } => lease.release(),
+            #[cfg(feature = "attach")]
+            Inner::Attached { .. } => {}
         }
     }
 }
@@ -93,6 +106,37 @@ impl Serving {
             prefix,
             inner: Inner::Attached { registration },
         }
+    }
+}
+
+#[cfg(feature = "attach")]
+impl HeldHeap {
+    /// [`Self::serve`] for a serving made through a handle: its prefix is registered at this
+    /// node and leased ([`Lease`](crate::attach::serve::Lease)), so that `Node::demote` can
+    /// carry the serving, handler and all, to the holder this process attaches to. `cell` is the
+    /// handle's cell.
+    pub(crate) fn serve_carried(
+        &self,
+        cell: &Arc<crate::space::SpaceCell>,
+        prefix: Name,
+        handler: impl Handler,
+    ) -> Result<Serving, ServeError> {
+        let handler: Arc<dyn Handler> = Arc::new(handler);
+        let token = self.register_serving(&prefix, Arc::clone(&handler))?;
+        let lease = crate::attach::serve::Lease::at(
+            self.inner.name.clone(),
+            prefix.clone(),
+            handler,
+            Arc::clone(cell),
+            Arc::clone(&self.node),
+            token,
+        );
+        self.node.add_lease(&lease);
+        Ok(Serving {
+            space: self.inner.name.clone(),
+            prefix,
+            inner: Inner::Leased { lease },
+        })
     }
 }
 
