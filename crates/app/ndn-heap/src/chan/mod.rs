@@ -10,7 +10,7 @@
 mod adversary;
 pub(crate) mod aead;
 #[cfg(test)]
-mod alloc_probe;
+pub(crate) mod alloc_probe;
 pub(crate) mod answer;
 mod api;
 pub(crate) mod ask;

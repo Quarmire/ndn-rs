@@ -8,6 +8,7 @@
 //!   that owns the socket implements it.
 //! * [`auth`]: what the holder asks of that program: [`AttachAuth`](auth::AttachAuth) (who may
 //!   do what) and [`HolderSpaces`](auth::HolderSpaces) (how spaces are made and joined).
+//! * [`wire`]: the codec of every record that crosses the link, with its limits.
 //!
 //! The in-memory loopback link [`test_kit`] is compiled for tests and behind the cargo feature
 //! `attach`, which is also where the holder's dispatcher and the attached node live (they need
@@ -15,9 +16,12 @@
 
 pub mod auth;
 pub mod link;
+pub mod wire;
 
 #[cfg(any(test, feature = "attach"))]
 pub mod test_kit;
 
 #[cfg(test)]
 mod link_tests;
+#[cfg(test)]
+mod wire_tests;

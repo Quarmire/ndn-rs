@@ -1,0 +1,3712 @@
+//! The codec of the attach records (`SHAPES-ATTACH.md` §7, with §11 applied): every record that
+//! crosses an [`AttachLink`](super::link::AttachLink), as a Rust type, with the limits that bound
+//! it before anything is allocated.
+//!
+//! **Numbers.** The block `0x0700-0x07FF` is heap.md's. R6's (the attached `Heap`) records are
+//! `0x0781-0x07C5` and its fields `0x07C7-0x07FF`; R9's (delegated channels) records are
+//! `0x0701-0x071F` and `READ_CLOSE` `0x0755`, its fields `0x0721-0x0753`. The person's verbs are
+//! ndn-agent's, `0x0800-0x083F`. Odd is critical, even skippable. Of the numbers the design left
+//! unused, `0x0791`, `0x07AF`, `0x07B1`, `0x07B3` (the dropped `REMOVE`, `MEMBERS`,
+//! `MEMBERS_ARE`, `LET_GO`) and `0x07D1` (`A_INSTANCE`, gone with the idempotence record of §11
+//! item 4) stay free: they decode as unknown critical and are never to be reused.
+//!
+//! **Shapes.** A record is one TLV of a record type whose fields are TLVs. A parameter that
+//! belongs to one record lives in its `A_BODY`, whose inner types are one octet (`0x81-0xFC`,
+//! odd critical, even skippable) and local to that record; a group (`A_GRANT`, `A_HOLDER`,
+//! `A_ITEM`, `A_ANSWER`, `A_DETAIL`) has local inner types too, except where it names a global
+//! one. A name-valued field holds the *components* of the name (as heap.md's `PATH`); an
+//! `A_ENTRY` holds an `ENTRY_REF`'s value (`Name`, `SEQ`, `DIGEST`, heap.md §3.3); a number is a
+//! NonNegativeInteger of 1, 2, 4 or 8 octets (the shortest when written); a **flag** is a field
+//! with no value, true when present; text is UTF-8.
+//!
+//! **Canonical form.** A field the writer leaves out means its default: a flag false, a list
+//! empty, `heads` the winner, `rollbacks` 0. A reader accepts a default written out.
+//!
+//! **Rules** (each tested):
+//! * A record is at most [`RECORD_MAX`](super::link::RECORD_MAX) octets, `A_VALUE` at most
+//!   [`INLINE_MAX`] (a larger value is a blob, named by `A_BLOB`), `A_PATH` at most [`PATH_MAX`]
+//!   octets; every length is checked **before** the octets are copied, allocated or mapped.
+//! * Groups nest at most [`NESTING_MAX`] deep.
+//! * A field the record's schema does not list is malformed if it is odd, even when its number is
+//!   registered (a field of another record); an unregistered odd number is
+//!   [`WireError::UnknownCritical`]. An even one is skipped.
+//! * `H_REQ` 0 means a notice: only a notice record may carry it (`SPACE_STATE`); a request or
+//!   an answer with it is malformed.
+//! * `A_NOTICE` 6, "the holder changed", never travels: the attached side makes it.
+//! * A record names at most one blob; [`open`] pairs a record with the blob the link returned.
+//!
+//! **The delegated block.** A record type in `0x0701-0x0777` (R9's, stage A5) is not decoded
+//! here: it passes through as [`Record::Delegated`] with its body checked to be well-formed TLV
+//! and nothing more, so the demultiplexer of the dispatcher hands it to the module that owns it.
+//! An even type is skipped.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_foundation_types::Name;
+use ndn_tlv::TlvReader;
+use ndn_tlv::TlvWriter;
+use ndn_tlv::writer::tlv_size;
+
+use super::auth::{AppGrant, InviteRole, KnownBy, OfferRequest, Right};
+use super::link::{Blob, PAYLOAD_MAX, RECORD_MAX, Received};
+use crate::error::NextStep;
+use crate::wire::EpochId;
+use crate::{
+    ANSWER_MAX_CHANNEL, AppRefusal, Ask, DEADLINE_MAX, EntryId, Heads, Members, MembersChange,
+    ProvenAnswer, QUERY_MAX, QueryId, QueryPath, REFUSAL_TEXT_MAX, Readers, Reply as AppReply,
+    TARGETS_MAX, Targets, Timestamp, VerifiedAnswer, Via,
+};
+
+// -- The registry ------------------------------------------------------------------------------
+
+/// Record `HELLO` (A to H): the app's first record.
+pub const HELLO: u64 = 0x0781;
+/// Record `WELCOME` (H to A).
+pub const WELCOME: u64 = 0x0783;
+/// Record `REFUSED` (H to A): answers any request that fails.
+pub const REFUSED: u64 = 0x0785;
+/// Record `DONE` (H to A): success, and the end of a stream the holder ends.
+pub const DONE: u64 = 0x0787;
+/// Record `GRANT_CHANGED` (H to A, notice).
+pub const GRANT_CHANGED: u64 = 0x0789;
+/// Record `HOLDER_LEAVING` (H to A, notice): reattach at once.
+pub const HOLDER_LEAVING: u64 = 0x078B;
+/// Record `BYE` (A to H).
+pub const BYE: u64 = 0x078D;
+/// Record `PUT` (A to H).
+pub const PUT: u64 = 0x078F;
+/// Record `KEPT` (A to H).
+pub const KEPT: u64 = 0x0793;
+/// Record `KEPT_IS` (H to A).
+pub const KEPT_IS: u64 = 0x0795;
+/// Record `WATCH` (A to H): opens a stream.
+pub const WATCH: u64 = 0x0797;
+/// Record `ITEM` (H to A, stream).
+pub const ITEM: u64 = 0x0799;
+/// Record `NOTICE` (H to A, stream).
+pub const NOTICE: u64 = 0x079B;
+/// Record `UNWATCH` (A to H).
+pub const UNWATCH: u64 = 0x079D;
+/// Record `SERVE` (A to H).
+pub const SERVE: u64 = 0x079F;
+/// Record `QUESTION` (H to A, stream).
+pub const QUESTION: u64 = 0x07A1;
+/// Record `REPLY` (A to H).
+pub const REPLY: u64 = 0x07A3;
+/// Record `CREATE` (A to H).
+pub const CREATE: u64 = 0x07A5;
+/// Record `SPACE_IS` (H to A).
+pub const SPACE_IS: u64 = 0x07A7;
+/// Record `INVITE` (A to H).
+pub const INVITE: u64 = 0x07A9;
+/// Record `CODE_IS` (H to A).
+pub const CODE_IS: u64 = 0x07AB;
+/// Record `JOIN` (A to H).
+pub const JOIN: u64 = 0x07AD;
+/// Record `SPACES` (A to H).
+pub const SPACES: u64 = 0x07B5;
+/// Record `SPACES_ARE` (H to A).
+pub const SPACES_ARE: u64 = 0x07B7;
+/// Record `OPEN` (A to H).
+pub const OPEN: u64 = 0x07B9;
+/// Record `SPACE_STATE` (H to A, notice).
+pub const SPACE_STATE: u64 = 0x07BB;
+/// Record `CHANGE` (A to H).
+pub const CHANGE: u64 = 0x07BD;
+/// Record `RELEASE` (A to H).
+pub const RELEASE: u64 = 0x07BF;
+/// Record `UNSERVE` (A to H).
+pub const UNSERVE: u64 = 0x07C1;
+/// Record `VERIFY` (A to H).
+pub const VERIFY: u64 = 0x07C3;
+/// Record `VERIFIED` (H to A).
+pub const VERIFIED: u64 = 0x07C5;
+
+/// Field `A_APP`: the name the app claims, 1 to 64 octets of UTF-8.
+pub const A_APP: u64 = 0x07C7;
+/// Field `A_VERSION`: the version of this protocol, 1.
+pub const A_VERSION: u64 = 0x07C9;
+/// Field `A_PERSON`: a name.
+pub const A_PERSON: u64 = 0x07CB;
+/// Field `A_DEVICE`: a name.
+pub const A_DEVICE: u64 = 0x07CD;
+/// Field `A_HOLDER`: a group (kind, pid, grace).
+pub const A_HOLDER: u64 = 0x07CF;
+/// Field `A_GRANT`: a group, the app's grant.
+pub const A_GRANT: u64 = 0x07D3;
+/// Field `A_BODY`: the record's own parameters, local inner types.
+pub const A_BODY: u64 = 0x07D5;
+/// Field `A_DETAIL`: a group of the typed fields of an error or a notice.
+pub const A_DETAIL: u64 = 0x07D7;
+/// Field `A_MORE`: a flag, more records of this reply follow under the same `H_REQ`.
+pub const A_MORE: u64 = 0x07D9;
+/// Field `A_NEXT`: a `NextStep` by position, 0 to 6.
+pub const A_NEXT: u64 = 0x07DB;
+/// Field `A_ENTRY`: an `EntryId`, as heap.md §3.3 encodes an `ENTRY_REF`.
+pub const A_ENTRY: u64 = 0x07DD;
+/// Field `A_PATH`: a name relative to the space, at most [`PATH_MAX`] octets.
+pub const A_PATH: u64 = 0x07DF;
+/// Field `A_VALUE`: octets, at most [`INLINE_MAX`] (at most the field's own bound where lower).
+pub const A_VALUE: u64 = 0x07E1;
+/// Field `A_BLOB`: the length of the blob that came with the record, a number.
+pub const A_BLOB: u64 = 0x07E3;
+/// Field `A_ITEM`: a group, a kept value.
+pub const A_ITEM: u64 = 0x07E5;
+/// Field `A_BY`: a name, the writer's person.
+pub const A_BY: u64 = 0x07E7;
+/// Field `A_WRITER`: a name, a device.
+pub const A_WRITER: u64 = 0x07E9;
+/// Field `A_ANSWER`: a group, the answer of a query.
+pub const A_ANSWER: u64 = 0x07EB;
+/// Field `A_NOTICE`: which notice, 1 to 9 (6 is local only).
+pub const A_NOTICE: u64 = 0x07ED;
+/// Field `A_QUERY`: the holder's ticket of a question, a number.
+pub const A_QUERY: u64 = 0x07EF;
+/// Field `A_SHARING`: 1 private, 2 shared, 3 public.
+pub const A_SHARING: u64 = 0x07F1;
+/// Field `A_INVITE_CODE`: an invitation code, at most 1,024 octets of UTF-8.
+pub const A_INVITE_CODE: u64 = 0x07F3;
+
+/// Shared field `H_REQ` (R9's number): the requester's id of a request, a number; 0 is a notice.
+pub const H_REQ: u64 = 0x0721;
+/// Shared field `H_ID` (R9's number): R9's channel or session id. Reserved for stage A5.
+pub const H_ID: u64 = 0x0723;
+/// Shared field `H_SPACE` (R9's number): a space name.
+pub const H_SPACE: u64 = 0x0727;
+/// Shared field `H_SENDER` (R9's number): a sender's device name. Reserved for stage A5.
+pub const H_SENDER: u64 = 0x0729;
+/// Shared field `H_PREFIX` (R9's number): a name prefix. Reserved for stage A5.
+pub const H_PREFIX: u64 = 0x072B;
+/// Shared field `H_MODE` (R9's number): a channel mode. Reserved for stage A5.
+pub const H_MODE: u64 = 0x072D;
+/// Shared field `H_REASON` (R9's number): the refusal registry of `error_map`, a number up to
+/// 65,535. In a `REPLY` it is the app's own refusal code.
+pub const H_REASON: u64 = 0x0749;
+/// Shared field `H_TEXT` (R9's number, even): words for a person.
+pub const H_TEXT: u64 = 0x0728;
+/// Shared field `H_RETRY` (R9's number, even): milliseconds before asking again is of use.
+pub const H_RETRY: u64 = 0x072A;
+/// Shared field `H_TRUST` (R9's number, even): R9's trust mode. Reserved for stage A5.
+pub const H_TRUST: u64 = 0x072E;
+
+/// The records of R6, in number order: the attach block `0x0781-0x07C5`.
+pub const R6_RECORDS: [u64; 31] = [
+    HELLO,
+    WELCOME,
+    REFUSED,
+    DONE,
+    GRANT_CHANGED,
+    HOLDER_LEAVING,
+    BYE,
+    PUT,
+    KEPT,
+    KEPT_IS,
+    WATCH,
+    ITEM,
+    NOTICE,
+    UNWATCH,
+    SERVE,
+    QUESTION,
+    REPLY,
+    CREATE,
+    SPACE_IS,
+    INVITE,
+    CODE_IS,
+    JOIN,
+    SPACES,
+    SPACES_ARE,
+    OPEN,
+    SPACE_STATE,
+    CHANGE,
+    RELEASE,
+    UNSERVE,
+    VERIFY,
+    VERIFIED,
+];
+
+/// The fields R6 owns, in number order: `0x07C7-0x07FF`.
+pub const R6_FIELDS: [u64; 22] = [
+    A_APP,
+    A_VERSION,
+    A_PERSON,
+    A_DEVICE,
+    A_HOLDER,
+    A_GRANT,
+    A_BODY,
+    A_DETAIL,
+    A_MORE,
+    A_NEXT,
+    A_ENTRY,
+    A_PATH,
+    A_VALUE,
+    A_BLOB,
+    A_ITEM,
+    A_BY,
+    A_WRITER,
+    A_ANSWER,
+    A_NOTICE,
+    A_QUERY,
+    A_SHARING,
+    A_INVITE_CODE,
+];
+
+/// The fields R6 shares with R9, with R9's numbers.
+pub const SHARED_FIELDS: [u64; 10] = [
+    H_REQ, H_ID, H_SPACE, H_SENDER, H_PREFIX, H_MODE, H_REASON, H_TEXT, H_RETRY, H_TRUST,
+];
+
+/// The records of R9, whose numbers are reserved here and whose codec is stage A5's: the sixteen
+/// of `0x0701-0x071F` and `READ_CLOSE` at `0x0755`.
+pub const R9_RECORDS: [(u64, &str); 17] = [
+    (0x0701, "CHAN_OPEN"),
+    (0x0703, "CHAN_OPENED"),
+    (0x0705, "CHAN_STATE_ASK"),
+    (0x0707, "CHAN_STATE"),
+    (0x0709, "CKPT_SIGN"),
+    (0x070B, "CKPT_SIGNED"),
+    (0x070D, "CKPT_REFUSED"),
+    (0x070F, "RECEIVER_ADDED"),
+    (0x0711, "REKEY"),
+    (0x0713, "CHAN_CLOSE"),
+    (0x0715, "CHAN_END"),
+    (0x0717, "READ_OPEN"),
+    (0x0719, "READ_OPENED"),
+    (0x071B, "READ_REKEY"),
+    (0x071D, "READ_END"),
+    (0x071F, "EVIDENCE"),
+    (0x0755, "READ_CLOSE"),
+];
+
+/// Record numbers the design dropped and left unused: `REMOVE`, `MEMBERS`, `MEMBERS_ARE`,
+/// `LET_GO`. They decode as unknown critical and are never reused.
+pub const RETIRED_RECORDS: [u64; 4] = [0x0791, 0x07AF, 0x07B1, 0x07B3];
+
+/// Field numbers left unused: `A_INSTANCE` (§11 item 4). Decodes as unknown critical; never
+/// reused.
+pub const RETIRED_FIELDS: [u64; 1] = [0x07D1];
+
+/// The first record type the demultiplexer passes to the delegated-channel module.
+pub const DELEGATED_FIRST: u64 = 0x0701;
+/// The last record type the demultiplexer passes to the delegated-channel module.
+pub const DELEGATED_LAST: u64 = 0x0777;
+
+/// Where the demultiplexer sends a record type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// An R6 record: decoded here.
+    Attach,
+    /// A type of the delegated-channel block `0x0701-0x0777`: passed through undecoded.
+    Delegated,
+    /// Nothing this version knows: an odd type is malformed, an even one is skipped.
+    Unknown,
+}
+
+/// The module a record type belongs to.
+pub fn class(ty: u64) -> Class {
+    if R6_RECORDS.contains(&ty) {
+        Class::Attach
+    } else if (DELEGATED_FIRST..=DELEGATED_LAST).contains(&ty) {
+        Class::Delegated
+    } else {
+        Class::Unknown
+    }
+}
+
+/// Whether `ty` is a number this version has assigned to a field of an R6 record.
+fn is_assigned(ty: u64) -> bool {
+    R6_FIELDS.contains(&ty) || SHARED_FIELDS.contains(&ty) || R6_RECORDS.contains(&ty)
+}
+
+// -- Limits ------------------------------------------------------------------------------------
+
+/// The most octets of an inline `A_VALUE`: 112 KiB. A larger value crosses as a blob.
+pub const INLINE_MAX: usize = 114_688;
+/// The most octets of an `A_PATH` (the value of its name).
+pub const PATH_MAX: usize = 255;
+/// The most octets of any other name (the value of its name).
+pub const NAME_MAX: usize = 1024;
+/// The deepest nesting of groups.
+pub const NESTING_MAX: usize = 4;
+/// The most octets of the app's name.
+pub const APP_MAX: usize = 64;
+/// The most octets of an invitation code.
+pub const INVITE_CODE_MAX: usize = 1024;
+/// The most octets of a text (`H_TEXT`, and the strings of a detail).
+pub const TEXT_MAX: usize = 4096;
+/// The most octets of the query a `QUESTION` or an ask carries.
+pub const QUERY_BYTES_MAX: usize = QUERY_MAX;
+/// The most octets of an answer (the channel path's limit).
+pub const ANSWER_MAX: usize = ANSWER_MAX_CHANNEL;
+/// The most octets of a proof.
+pub const PROOF_MAX: usize = 32 * 1024;
+/// The most items of any repeated field.
+pub const LIST_MAX: usize = 1024;
+/// The most heads one entry supersedes, and one merge names.
+const SUPERSEDES_MAX: usize = crate::HEADS_MAX;
+
+// -- Errors ------------------------------------------------------------------------------------
+
+/// Why octets are not a record of this layer, or a record cannot be written. Every refusal says
+/// what is wrong and what to do about it; the holder answers a malformed record with `REFUSED`
+/// (reason 135), eight in a row close the link, a [`WireError::Protocol`] closes it at once.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WireError {
+    /// Something is over its size.
+    #[error(
+        "{what} is {size} octets, over the limit of {max}; send less (a value over 112 KiB \
+         crosses as a blob, a long list is split across records with A_MORE)"
+    )]
+    TooLarge {
+        /// What is too large.
+        what: &'static str,
+        /// Its size.
+        size: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// A list is over the number of items allowed.
+    #[error("{what} lists {count} items, over the limit of {max}; split it across records")]
+    TooMany {
+        /// What lists too many.
+        what: &'static str,
+        /// How many it lists.
+        count: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// The octets are not well-formed TLV.
+    #[error(
+        "the octets are not well-formed TLV ({0}); the record is truncated or damaged: discard it"
+    )]
+    NotTlv(&'static str),
+    /// An odd (critical) number this version does not know.
+    #[error(
+        "TLV-TYPE {0:#x} is critical (odd) and this version does not know it: the writer is \
+         newer than this reader, or the number was retired; upgrade ndn-heap, or stop sending it"
+    )]
+    UnknownCritical(u64),
+    /// A registered, critical field in a record that does not list it.
+    #[error(
+        "{record} has no field {field:#06x}: it belongs to another record; the writer breaks \
+         the schema (a field a record does not list is refused, never skipped)"
+    )]
+    NotInSchema {
+        /// The record or group.
+        record: &'static str,
+        /// The field's number.
+        field: u64,
+    },
+    /// A required field is absent.
+    #[error("{record} is missing its {field}; the record is incomplete: discard it")]
+    Missing {
+        /// The record or group.
+        record: &'static str,
+        /// The field.
+        field: &'static str,
+    },
+    /// A field that appears once appears again.
+    #[error("{record} has {field} twice; the record is ambiguous: discard it")]
+    Duplicate {
+        /// The record or group.
+        record: &'static str,
+        /// The field.
+        field: &'static str,
+    },
+    /// Groups nested deeper than allowed.
+    #[error("groups are nested deeper than {max}; no record of this layer is: discard it")]
+    TooDeep {
+        /// The deepest nesting.
+        max: usize,
+    },
+    /// A value that breaks the format.
+    #[error("{what}")]
+    Malformed {
+        /// What is wrong, and what to do.
+        what: &'static str,
+    },
+    /// The link and the record disagree about a blob: the link is out of step and must close.
+    #[error("{0}; the link is out of step with its peer and is closed")]
+    Protocol(&'static str),
+}
+
+impl WireError {
+    /// Whether the fault is the link's, not one record's: the holder closes the link.
+    pub fn is_protocol(&self) -> bool {
+        matches!(self, WireError::Protocol(_))
+    }
+}
+
+const fn bad(what: &'static str) -> WireError {
+    WireError::Malformed { what }
+}
+
+// -- Types -------------------------------------------------------------------------------------
+
+/// A value as a record carries it: inline, or a blob that came with the record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// The octets, at most [`INLINE_MAX`]; empty is a removal.
+    Inline(Bytes),
+    /// A blob of this many octets (`A_BLOB`), at most 64 MiB, came with the record.
+    Blob(u64),
+}
+
+/// What kind of program holds the node: `A_HOLDER`'s `kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HolderKind {
+    /// The agent program.
+    Agent = 1,
+    /// An app that took the node.
+    App = 2,
+}
+
+/// The holder, as `WELCOME` describes it (`A_HOLDER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Holder {
+    /// What the holder is.
+    pub kind: HolderKind,
+    /// Its process id, 0 when it does not say.
+    pub pid: u32,
+    /// How long a holder that is leaving waits before an attached process may take over, in
+    /// milliseconds; 0 when it says nothing.
+    pub grace_ms: u32,
+}
+
+/// `HELLO`: the app's first record. `agent` is the body's `holder_kind` 1: the sender is the
+/// agent program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hello {
+    /// The request id.
+    pub req: u64,
+    /// The name the app claims.
+    pub app: String,
+    /// The protocol version (1).
+    pub version: u64,
+    /// Whether the sender is the agent program.
+    pub agent: bool,
+}
+
+/// `WELCOME`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Welcome {
+    /// The `HELLO`'s request id.
+    pub req: u64,
+    /// The person whose device this is.
+    pub person: Name,
+    /// The device.
+    pub device: Name,
+    /// The holder.
+    pub holder: Holder,
+    /// The app's grant now.
+    pub grant: AppGrant,
+}
+
+/// The typed fields of an error or a notice (`A_DETAIL`): what the variant carries, so the other
+/// side can rebuild it. Every field is optional on the wire.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Detail {
+    /// `name`.
+    pub name: Option<Name>,
+    /// `space`.
+    pub space: Option<Name>,
+    /// `limit`.
+    pub limit: Option<u64>,
+    /// `size`.
+    pub size: Option<u64>,
+    /// `max`.
+    pub max: Option<u64>,
+    /// `what`: an interned `&'static str` of the error enums, as text.
+    pub what: Option<String>,
+    /// `retry_after_ms`.
+    pub retry_after_ms: Option<u64>,
+    /// `verdict`: a `Refusal`'s number and its fields.
+    pub verdict: Option<Verdict>,
+    /// `missed`.
+    pub missed: Option<u64>,
+    /// `hidden`.
+    pub hidden: Option<u64>,
+    /// `counts`: asked, answered, refused, failed, silent, not asked.
+    pub counts: Option<[u32; 6]>,
+    /// `A_PATH`.
+    pub path: Option<Name>,
+    /// `A_ENTRY*`.
+    pub entries: Vec<EntryId>,
+    /// `A_WRITER`.
+    pub writer: Option<Name>,
+    /// `H_TEXT`: the free text of the variant (`why`, `reason`).
+    pub text: Option<String>,
+}
+
+/// A `Refusal` as the wire carries it: its number and the fields that number uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Verdict {
+    /// Which refusal (1 to 12, `error_map`).
+    pub number: u8,
+    /// `device` (`Cut`).
+    pub device: Option<Name>,
+    /// `keeps_to` (`Cut`).
+    pub keeps_to: Option<u64>,
+    /// `not_after` (`Lapsed`), milliseconds since the Unix epoch.
+    pub not_after: Option<u64>,
+    /// `now` (`Lapsed`), milliseconds since the Unix epoch.
+    pub now: Option<u64>,
+    /// `key` (`Suspected`).
+    pub key: Option<Name>,
+    /// `since` (`Suspected`), milliseconds since the Unix epoch.
+    pub since: Option<u64>,
+    /// `why` (`Untrusted`).
+    pub why: Option<String>,
+}
+
+/// `REFUSED`: any request that fails is answered with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// The request it answers.
+    pub req: u64,
+    /// The `H_REASON` registry's number (`error_map`).
+    pub reason: u16,
+    /// What to do about it.
+    pub next: NextStep,
+    /// Words for a person: the error's own text.
+    pub text: Option<String>,
+    /// Milliseconds before asking again is of use.
+    pub retry_ms: Option<u64>,
+    /// The typed fields of the variant.
+    pub detail: Option<Box<Detail>>,
+}
+
+/// `DONE`: success, and the end of a stream the holder ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Done {
+    /// The request it answers.
+    pub req: u64,
+    /// The entry a write made.
+    pub entry: Option<EntryId>,
+    /// `Merged::open` of a `put_merged`: present, possibly empty, for a merge.
+    pub open: Option<Vec<EntryId>>,
+}
+
+/// `GRANT_CHANGED`: the app's grant is now this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantChanged {
+    /// The grant.
+    pub grant: AppGrant,
+}
+
+/// `PUT`: a write; empty inline bytes remove the path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Put {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The path, relative to the space.
+    pub path: Name,
+    /// The value.
+    pub value: Value,
+    /// `PutOptions::durable`: `None` is resolved at the holder.
+    pub durable: Option<bool>,
+    /// The heads a `put_merged` names: present, possibly empty, for a merge.
+    pub merged: Option<Vec<EntryId>>,
+}
+
+/// `KEPT`: read one path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The path.
+    pub path: Name,
+    /// Every head, not only the winner (`kept_all`).
+    pub all: bool,
+}
+
+/// One kept value (`A_ITEM`): a `Got` of kind `Kept`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireItem {
+    /// The path, relative to the space.
+    pub path: Name,
+    /// The value; empty inline is a removal.
+    pub value: Value,
+    /// The writer's person.
+    pub by: Name,
+    /// The device that signed the entry.
+    pub writer: Name,
+    /// The entry.
+    pub id: EntryId,
+    /// Whether this head is the winner (`Heads::All`).
+    pub winner: bool,
+    /// The heads it supersedes (`Heads::All`).
+    pub supersedes: Vec<EntryId>,
+}
+
+/// `KEPT_IS`: the answer to `KEPT`, the winner first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptIs {
+    /// The request it answers.
+    pub req: u64,
+    /// The items.
+    pub items: Vec<WireItem>,
+    /// More records of this reply follow.
+    pub more: bool,
+}
+
+/// `WATCH`: a holder-run `get`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watch {
+    /// The request id of the stream.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The path or prefix.
+    pub path: Name,
+    /// `Select::Prefix`: the path and everything below it.
+    pub below: bool,
+    /// Which heads the kept values are.
+    pub heads: Heads,
+    /// The question to ask the servers of the space.
+    pub ask: Option<Ask>,
+    /// `GetOptions::kept == false`.
+    pub no_kept: bool,
+}
+
+/// One answer of a query (`A_ANSWER`): a `Got` of kind `Answered`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireAnswer {
+    /// The asked path.
+    pub path: Name,
+    /// The answer octets; empty when the server refused.
+    pub value: Bytes,
+    /// The server's person.
+    pub by: Name,
+    /// The server's device.
+    pub writer: Name,
+    /// The query.
+    pub query: QueryId,
+    /// Which path it came by.
+    pub via: Via,
+    /// The handler's own refusal.
+    pub refusal: Option<AppRefusal>,
+    /// The proof, when asked for.
+    pub proof: Option<Bytes>,
+}
+
+/// What an `ITEM` carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemBody {
+    /// A kept value.
+    Kept(WireItem),
+    /// A query's answer.
+    Answered(WireAnswer),
+}
+
+/// `ITEM`: one item of a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemRecord {
+    /// The stream's request id.
+    pub req: u64,
+    /// The item.
+    pub item: ItemBody,
+}
+
+/// What a `NOTICE` says (`A_NOTICE` 1 to 9; 6, "the holder changed", is local only and has no
+/// variant).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoticeBody {
+    /// 1: the listing is read.
+    CaughtUp,
+    /// 2: an entry this stream delivered was refused after the fact.
+    Withdrawn {
+        /// The entry.
+        id: EntryId,
+        /// Why: a `Refusal` by number and fields.
+        why: Verdict,
+    },
+    /// 3: this many answers were missed.
+    Lagged {
+        /// How many.
+        missed: u64,
+    },
+    /// 4: heads this stream told left the head set of `path`.
+    HeadsEnded {
+        /// The path.
+        path: Name,
+        /// The heads.
+        ids: Vec<EntryId>,
+    },
+    /// 5: the kept part ended.
+    KeptEnded {
+        /// Why, and what to do.
+        why: String,
+    },
+    /// 7: `path` has more heads than are told.
+    HeadsCapped {
+        /// The path.
+        path: Name,
+        /// How many are not told.
+        hidden: u32,
+    },
+    /// 8: a query to one server failed (a `QueryError`, class 48 to 63).
+    QueryFailed {
+        /// The server's device, or the space's name when no server is known.
+        server: Name,
+        /// The `H_REASON` of the `QueryError`.
+        reason: u16,
+        /// What to do.
+        next: NextStep,
+        /// The typed fields of the variant.
+        detail: Box<Detail>,
+    },
+    /// 9: every server asked has resolved.
+    AnswersDone {
+        /// Asked, answered, refused, failed, silent, not asked.
+        counts: [u32; 6],
+    },
+}
+
+/// `NOTICE`: something about a stream that is not an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeRecord {
+    /// The stream's request id.
+    pub req: u64,
+    /// What it says.
+    pub notice: NoticeBody,
+}
+
+/// `UNWATCH`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unwatch {
+    /// The stream's request id.
+    pub req: u64,
+}
+
+/// `SERVE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Serve {
+    /// The request id; the stream of `QUESTION`s carries it.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The prefix served.
+    pub prefix: Name,
+}
+
+/// `QUESTION`: a query for a served prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// The `SERVE`'s request id.
+    pub req: u64,
+    /// The holder's ticket.
+    pub ticket: u64,
+    /// The asked path.
+    pub path: Name,
+    /// The query octets, at most 2,048.
+    pub query: Bytes,
+    /// The asker's person.
+    pub by: Name,
+    /// The asker's device.
+    pub writer: Name,
+    /// The asker's id of the query.
+    pub id: QueryId,
+    /// Which path it came by.
+    pub via: Via,
+    /// Milliseconds the asker still waits.
+    pub deadline_ms: u32,
+}
+
+/// `REPLY`: the app's answer to a `QUESTION`; `H_REASON` here is the app's own code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// The `SERVE`'s request id.
+    pub req: u64,
+    /// The ticket.
+    pub ticket: u64,
+    /// The answer, the refusal or nothing.
+    pub answer: AppReply,
+}
+
+/// `CREATE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Create {
+    /// The request id.
+    pub req: u64,
+    /// 1 private, 2 shared, 3 public.
+    pub sharing: u8,
+}
+
+/// `SPACE_IS`: the answer to `OPEN`, `CREATE` and `JOIN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceIs {
+    /// The request it answers.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+}
+
+/// `INVITE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// What the invitation asks.
+    pub offer: OfferRequest,
+}
+
+/// `CODE_IS`: the answer to `INVITE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeIs {
+    /// The request it answers.
+    pub req: u64,
+    /// The invitation code.
+    pub code: String,
+}
+
+/// `JOIN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Join {
+    /// The request id.
+    pub req: u64,
+    /// The invitation code.
+    pub code: String,
+}
+
+/// `SPACES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spaces {
+    /// The request id.
+    pub req: u64,
+}
+
+/// `SPACES_ARE`: the spaces open at the holder that the grant names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpacesAre {
+    /// The request it answers.
+    pub req: u64,
+    /// The spaces.
+    pub spaces: Vec<Name>,
+    /// More records of this reply follow.
+    pub more: bool,
+}
+
+/// `OPEN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Open {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+}
+
+/// What a space's synchronous reads answer from (`SPACE_STATE`'s body).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceStateBody {
+    /// Owner, writers and readers: `Heap::members`.
+    pub members: Members,
+    /// `Heap::members_known`.
+    pub members_known: bool,
+    /// `Heap::ready`.
+    pub ready: bool,
+    /// `Heap::holds_epoch_key`.
+    pub holds_epoch_key: bool,
+    /// `Heap::epoch`.
+    pub epoch: Option<(EpochId, bool)>,
+    /// `Heap::owner_device`: ok, or the words of the refusal.
+    pub owner_device: Result<(), String>,
+    /// `Heap::started_unclean`.
+    pub started_unclean: bool,
+    /// `Heap::rolled_back`.
+    pub rolled_back: bool,
+    /// `Heap::rollbacks`.
+    pub rollbacks: u64,
+    /// Whether this device is a writer of the space.
+    pub writer: bool,
+    /// The app's own right on the space.
+    pub right: Right,
+}
+
+/// `SPACE_STATE`: the holder's push of a space's state (a notice: no request id).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceState {
+    /// The space.
+    pub space: Name,
+    /// Its state.
+    pub state: SpaceStateBody,
+}
+
+/// `CHANGE`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The change.
+    pub change: MembersChange,
+}
+
+/// `RELEASE`: the last handle on the space in the app is gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    /// The space.
+    pub space: Name,
+}
+
+/// `UNSERVE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unserve {
+    /// The `SERVE`'s request id.
+    pub req: u64,
+}
+
+/// `VERIFY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verify {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The proof, at most 32 KiB.
+    pub proof: Bytes,
+}
+
+/// `VERIFIED`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    /// The request it answers.
+    pub req: u64,
+    /// What the proof shows.
+    pub answer: VerifiedAnswer,
+}
+
+/// A record of the delegated-channel block, passed through undecoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delegated {
+    /// The record type, in `0x0701-0x0777`, odd.
+    pub ty: u64,
+    /// The octets of its fields: well-formed TLV, nothing more is known here.
+    pub body: Bytes,
+}
+
+/// A record of an attach link.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Record {
+    /// `HELLO`.
+    Hello(Hello),
+    /// `WELCOME`.
+    Welcome(Welcome),
+    /// `REFUSED`.
+    Refused(Refused),
+    /// `DONE`.
+    Done(Done),
+    /// `GRANT_CHANGED`.
+    GrantChanged(GrantChanged),
+    /// `HOLDER_LEAVING`.
+    HolderLeaving,
+    /// `BYE`.
+    Bye,
+    /// `PUT`.
+    Put(Put),
+    /// `KEPT`.
+    Kept(Kept),
+    /// `KEPT_IS`.
+    KeptIs(KeptIs),
+    /// `WATCH`.
+    Watch(Watch),
+    /// `ITEM`.
+    Item(ItemRecord),
+    /// `NOTICE`.
+    Notice(NoticeRecord),
+    /// `UNWATCH`.
+    Unwatch(Unwatch),
+    /// `SERVE`.
+    Serve(Serve),
+    /// `QUESTION`.
+    Question(Question),
+    /// `REPLY`.
+    Reply(Reply),
+    /// `CREATE`.
+    Create(Create),
+    /// `SPACE_IS`.
+    SpaceIs(SpaceIs),
+    /// `INVITE`.
+    Invite(Invite),
+    /// `CODE_IS`.
+    CodeIs(CodeIs),
+    /// `JOIN`.
+    Join(Join),
+    /// `SPACES`.
+    Spaces(Spaces),
+    /// `SPACES_ARE`.
+    SpacesAre(SpacesAre),
+    /// `OPEN`.
+    Open(Open),
+    /// `SPACE_STATE`.
+    SpaceState(SpaceState),
+    /// `CHANGE`.
+    Change(Change),
+    /// `RELEASE`.
+    Release(Release),
+    /// `UNSERVE`.
+    Unserve(Unserve),
+    /// `VERIFY`.
+    Verify(Verify),
+    /// `VERIFIED`.
+    Verified(Verified),
+    /// A record of R9's block, not decoded here.
+    Delegated(Delegated),
+}
+
+impl Record {
+    /// The record's type number.
+    pub fn record_type(&self) -> u64 {
+        match self {
+            Record::Hello(_) => HELLO,
+            Record::Welcome(_) => WELCOME,
+            Record::Refused(_) => REFUSED,
+            Record::Done(_) => DONE,
+            Record::GrantChanged(_) => GRANT_CHANGED,
+            Record::HolderLeaving => HOLDER_LEAVING,
+            Record::Bye => BYE,
+            Record::Put(_) => PUT,
+            Record::Kept(_) => KEPT,
+            Record::KeptIs(_) => KEPT_IS,
+            Record::Watch(_) => WATCH,
+            Record::Item(_) => ITEM,
+            Record::Notice(_) => NOTICE,
+            Record::Unwatch(_) => UNWATCH,
+            Record::Serve(_) => SERVE,
+            Record::Question(_) => QUESTION,
+            Record::Reply(_) => REPLY,
+            Record::Create(_) => CREATE,
+            Record::SpaceIs(_) => SPACE_IS,
+            Record::Invite(_) => INVITE,
+            Record::CodeIs(_) => CODE_IS,
+            Record::Join(_) => JOIN,
+            Record::Spaces(_) => SPACES,
+            Record::SpacesAre(_) => SPACES_ARE,
+            Record::Open(_) => OPEN,
+            Record::SpaceState(_) => SPACE_STATE,
+            Record::Change(_) => CHANGE,
+            Record::Release(_) => RELEASE,
+            Record::Unserve(_) => UNSERVE,
+            Record::Verify(_) => VERIFY,
+            Record::Verified(_) => VERIFIED,
+            Record::Delegated(d) => d.ty,
+        }
+    }
+
+    /// The request id the record carries; `None` for a notice and a record with none.
+    pub fn req(&self) -> Option<u64> {
+        match self {
+            Record::Hello(r) => Some(r.req),
+            Record::Welcome(r) => Some(r.req),
+            Record::Refused(r) => Some(r.req),
+            Record::Done(r) => Some(r.req),
+            Record::Put(r) => Some(r.req),
+            Record::Kept(r) => Some(r.req),
+            Record::KeptIs(r) => Some(r.req),
+            Record::Watch(r) => Some(r.req),
+            Record::Item(r) => Some(r.req),
+            Record::Notice(r) => Some(r.req),
+            Record::Unwatch(r) => Some(r.req),
+            Record::Serve(r) => Some(r.req),
+            Record::Question(r) => Some(r.req),
+            Record::Reply(r) => Some(r.req),
+            Record::Create(r) => Some(r.req),
+            Record::SpaceIs(r) => Some(r.req),
+            Record::Invite(r) => Some(r.req),
+            Record::CodeIs(r) => Some(r.req),
+            Record::Join(r) => Some(r.req),
+            Record::Spaces(r) => Some(r.req),
+            Record::SpacesAre(r) => Some(r.req),
+            Record::Open(r) => Some(r.req),
+            Record::Change(r) => Some(r.req),
+            Record::Unserve(r) => Some(r.req),
+            Record::Verify(r) => Some(r.req),
+            Record::Verified(r) => Some(r.req),
+            Record::GrantChanged(_)
+            | Record::HolderLeaving
+            | Record::Bye
+            | Record::SpaceState(_)
+            | Record::Release(_)
+            | Record::Delegated(_) => None,
+        }
+    }
+
+    /// The length of the blob the record names (`A_BLOB`), when it names one. A record names at
+    /// most one.
+    pub fn blob_len(&self) -> Option<u64> {
+        let of = |value: &Value| match value {
+            Value::Blob(n) => Some(*n),
+            Value::Inline(_) => None,
+        };
+        match self {
+            Record::Put(p) => of(&p.value),
+            Record::KeptIs(k) => k.items.iter().find_map(|i| of(&i.value)),
+            Record::Item(ItemRecord {
+                item: ItemBody::Kept(i),
+                ..
+            }) => of(&i.value),
+            _ => None,
+        }
+    }
+
+    /// The record's name for diagnostics (the schema's `what`).
+    pub fn name(&self) -> &'static str {
+        schema_of(self.record_type()).map_or("a delegated record", |s| s.what)
+    }
+}
+
+// -- Schemas -----------------------------------------------------------------------------------
+
+/// How many times a field may appear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Card {
+    /// Exactly once.
+    One,
+    /// Once or not at all.
+    Opt,
+    /// Any number of times, at most [`LIST_MAX`].
+    Many,
+}
+
+/// One field a schema lists.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Field {
+    pub(super) ty: u64,
+    pub(super) name: &'static str,
+    pub(super) card: Card,
+}
+
+/// The fields of a record or a group.
+#[derive(Debug)]
+pub(super) struct Schema {
+    pub(super) what: &'static str,
+    pub(super) fields: &'static [Field],
+}
+
+const fn one(ty: u64, name: &'static str) -> Field {
+    Field {
+        ty,
+        name,
+        card: Card::One,
+    }
+}
+const fn opt(ty: u64, name: &'static str) -> Field {
+    Field {
+        ty,
+        name,
+        card: Card::Opt,
+    }
+}
+const fn many(ty: u64, name: &'static str) -> Field {
+    Field {
+        ty,
+        name,
+        card: Card::Many,
+    }
+}
+
+const F_REQ: Field = one(H_REQ, "H_REQ");
+const F_SPACE: Field = one(H_SPACE, "H_SPACE");
+const F_PATH: Field = one(A_PATH, "A_PATH");
+const F_BODY: Field = opt(A_BODY, "A_BODY");
+const F_BODY1: Field = one(A_BODY, "A_BODY");
+
+static S_HELLO: Schema = Schema {
+    what: "HELLO",
+    fields: &[
+        F_REQ,
+        one(A_APP, "A_APP"),
+        one(A_VERSION, "A_VERSION"),
+        F_BODY,
+    ],
+};
+static S_HELLO_BODY: Schema = Schema {
+    what: "HELLO's body",
+    fields: &[opt(0x81, "holder_kind")],
+};
+static S_WELCOME: Schema = Schema {
+    what: "WELCOME",
+    fields: &[
+        F_REQ,
+        one(A_PERSON, "A_PERSON"),
+        one(A_DEVICE, "A_DEVICE"),
+        one(A_HOLDER, "A_HOLDER"),
+        one(A_GRANT, "A_GRANT"),
+    ],
+};
+static S_HOLDER: Schema = Schema {
+    what: "A_HOLDER",
+    fields: &[one(0x81, "kind"), opt(0x82, "pid"), opt(0x84, "grace_ms")],
+};
+static S_GRANT: Schema = Schema {
+    what: "A_GRANT",
+    fields: &[
+        one(0x81, "app"),
+        one(0x83, "known_by"),
+        many(0x85, "space_right"),
+        opt(0x87, "witness"),
+        one(0x89, "generation"),
+    ],
+};
+static S_SPACE_RIGHT: Schema = Schema {
+    what: "a space right",
+    fields: &[F_SPACE, one(0x81, "right")],
+};
+static S_REFUSED: Schema = Schema {
+    what: "REFUSED",
+    fields: &[
+        F_REQ,
+        one(H_REASON, "H_REASON"),
+        one(A_NEXT, "A_NEXT"),
+        opt(H_TEXT, "H_TEXT"),
+        opt(H_RETRY, "H_RETRY"),
+        opt(A_DETAIL, "A_DETAIL"),
+    ],
+};
+static S_DONE: Schema = Schema {
+    what: "DONE",
+    fields: &[F_REQ, opt(A_ENTRY, "A_ENTRY"), F_BODY],
+};
+static S_DONE_BODY: Schema = Schema {
+    what: "DONE's body",
+    fields: &[opt(0x81, "open")],
+};
+static S_ENTRIES: Schema = Schema {
+    what: "a list of entries",
+    fields: &[many(A_ENTRY, "A_ENTRY")],
+};
+static S_PERSONS: Schema = Schema {
+    what: "a list of persons",
+    fields: &[many(A_PERSON, "A_PERSON")],
+};
+static S_ENTRY: Schema = Schema {
+    what: "A_ENTRY",
+    fields: &[
+        one(ndn_foundation_types::tlv_type::NAME, "the device"),
+        one(crate::wire::tlv::SEQ, "SEQ"),
+        one(crate::wire::tlv::DIGEST, "DIGEST"),
+    ],
+};
+static S_GRANT_CHANGED: Schema = Schema {
+    what: "GRANT_CHANGED",
+    fields: &[one(A_GRANT, "A_GRANT")],
+};
+static S_NONE: Schema = Schema {
+    what: "a record with no field",
+    fields: &[],
+};
+static S_PUT: Schema = Schema {
+    what: "PUT",
+    fields: &[
+        F_REQ,
+        F_SPACE,
+        F_PATH,
+        opt(A_VALUE, "A_VALUE"),
+        opt(A_BLOB, "A_BLOB"),
+        F_BODY,
+    ],
+};
+static S_PUT_BODY: Schema = Schema {
+    what: "PUT's body",
+    fields: &[opt(0x81, "durable"), opt(0x83, "merged")],
+};
+static S_KEPT: Schema = Schema {
+    what: "KEPT",
+    fields: &[F_REQ, F_SPACE, F_PATH, F_BODY],
+};
+static S_KEPT_BODY: Schema = Schema {
+    what: "KEPT's body",
+    fields: &[opt(0x81, "all")],
+};
+static S_KEPT_IS: Schema = Schema {
+    what: "KEPT_IS",
+    fields: &[F_REQ, many(A_ITEM, "A_ITEM"), opt(A_MORE, "A_MORE")],
+};
+static S_ITEM_GROUP: Schema = Schema {
+    what: "A_ITEM",
+    fields: &[
+        F_PATH,
+        opt(A_VALUE, "A_VALUE"),
+        opt(A_BLOB, "A_BLOB"),
+        one(A_BY, "A_BY"),
+        one(A_WRITER, "A_WRITER"),
+        one(A_ENTRY, "A_ENTRY"),
+        opt(0x81, "removed"),
+        opt(0x83, "winner"),
+        opt(0x85, "supersedes"),
+    ],
+};
+static S_WATCH: Schema = Schema {
+    what: "WATCH",
+    fields: &[F_REQ, F_SPACE, F_PATH, F_BODY],
+};
+static S_WATCH_BODY: Schema = Schema {
+    what: "WATCH's body",
+    fields: &[
+        opt(0x81, "below"),
+        opt(0x83, "heads"),
+        opt(0x85, "ask"),
+        opt(0x87, "no_kept"),
+    ],
+};
+static S_ASK: Schema = Schema {
+    what: "WATCH's ask",
+    fields: &[
+        one(0x81, "targets"),
+        many(0x83, "target"),
+        one(0x85, "via"),
+        one(0x87, "deadline_ms"),
+        one(0x89, "answer_max"),
+        opt(0x8B, "proof"),
+        one(A_VALUE, "the query"),
+    ],
+};
+static S_ITEM: Schema = Schema {
+    what: "ITEM",
+    fields: &[F_REQ, opt(A_ITEM, "A_ITEM"), opt(A_ANSWER, "A_ANSWER")],
+};
+static S_ANSWER: Schema = Schema {
+    what: "A_ANSWER",
+    fields: &[
+        F_PATH,
+        one(A_VALUE, "A_VALUE"),
+        one(A_BY, "A_BY"),
+        one(A_WRITER, "A_WRITER"),
+        one(0x81, "query_id"),
+        one(0x83, "via"),
+        opt(0x85, "refusal"),
+        opt(0x87, "proof"),
+    ],
+};
+static S_REFUSAL: Schema = Schema {
+    what: "an answer's refusal",
+    fields: &[one(0x81, "code"), opt(0x83, "text")],
+};
+static S_NOTICE: Schema = Schema {
+    what: "NOTICE",
+    fields: &[F_REQ, one(A_NOTICE, "A_NOTICE"), opt(A_DETAIL, "A_DETAIL")],
+};
+static S_DETAIL: Schema = Schema {
+    what: "A_DETAIL",
+    fields: &[
+        opt(0x81, "name"),
+        opt(0x83, "space"),
+        opt(0x85, "limit"),
+        opt(0x87, "size"),
+        opt(0x89, "max"),
+        opt(0x8B, "what"),
+        opt(0x8D, "retry_after_ms"),
+        opt(0x8F, "verdict"),
+        opt(0x91, "missed"),
+        opt(0x93, "hidden"),
+        opt(0x95, "counts"),
+        opt(A_PATH, "A_PATH"),
+        many(A_ENTRY, "A_ENTRY"),
+        opt(A_WRITER, "A_WRITER"),
+        opt(H_TEXT, "H_TEXT"),
+        opt(H_REASON, "H_REASON"),
+        opt(A_NEXT, "A_NEXT"),
+    ],
+};
+static S_VERDICT: Schema = Schema {
+    what: "a verdict",
+    fields: &[
+        one(0x81, "number"),
+        opt(0x83, "device"),
+        opt(0x85, "keeps_to"),
+        opt(0x87, "not_after"),
+        opt(0x89, "now"),
+        opt(0x8B, "key"),
+        opt(0x8D, "since"),
+        opt(0x8F, "why"),
+    ],
+};
+static S_UNWATCH: Schema = Schema {
+    what: "UNWATCH",
+    fields: &[F_REQ],
+};
+static S_SERVE: Schema = Schema {
+    what: "SERVE",
+    fields: &[F_REQ, F_SPACE, F_PATH],
+};
+static S_QUESTION: Schema = Schema {
+    what: "QUESTION",
+    fields: &[
+        F_REQ,
+        one(A_QUERY, "A_QUERY"),
+        F_PATH,
+        one(A_VALUE, "A_VALUE"),
+        one(A_BY, "A_BY"),
+        one(A_WRITER, "A_WRITER"),
+        F_BODY1,
+    ],
+};
+static S_QUESTION_BODY: Schema = Schema {
+    what: "QUESTION's body",
+    fields: &[one(0x81, "id"), one(0x83, "via"), one(0x85, "deadline_ms")],
+};
+static S_REPLY: Schema = Schema {
+    what: "REPLY",
+    fields: &[
+        F_REQ,
+        one(A_QUERY, "A_QUERY"),
+        opt(A_VALUE, "A_VALUE"),
+        opt(H_REASON, "H_REASON"),
+        opt(H_TEXT, "H_TEXT"),
+    ],
+};
+static S_CREATE: Schema = Schema {
+    what: "CREATE",
+    fields: &[F_REQ, one(A_SHARING, "A_SHARING")],
+};
+static S_REQ_SPACE: Schema = Schema {
+    what: "a request for a space",
+    fields: &[F_REQ, F_SPACE],
+};
+static S_INVITE: Schema = Schema {
+    what: "INVITE",
+    fields: &[F_REQ, F_SPACE, F_BODY],
+};
+static S_INVITE_BODY: Schema = Schema {
+    what: "INVITE's body",
+    fields: &[opt(0x81, "role"), opt(0x83, "for_s"), opt(0x85, "tries")],
+};
+static S_CODE: Schema = Schema {
+    what: "an invitation code",
+    fields: &[F_REQ, one(A_INVITE_CODE, "A_INVITE_CODE")],
+};
+static S_SPACES_ARE: Schema = Schema {
+    what: "SPACES_ARE",
+    fields: &[F_REQ, many(H_SPACE, "H_SPACE"), opt(A_MORE, "A_MORE")],
+};
+static S_SPACE_STATE: Schema = Schema {
+    what: "SPACE_STATE",
+    fields: &[opt(H_REQ, "H_REQ"), F_SPACE, F_BODY1],
+};
+static S_STATE_BODY: Schema = Schema {
+    what: "SPACE_STATE's body",
+    fields: &[
+        one(0x81, "owner"),
+        opt(0x83, "writers"),
+        opt(0x85, "readers"),
+        opt(0x87, "anyone"),
+        opt(0x89, "known"),
+        opt(0x8B, "ready"),
+        opt(0x8D, "holds_key"),
+        opt(0x8F, "epoch"),
+        opt(0x91, "owner_device_ok"),
+        opt(0x92, "owner_device_why"),
+        opt(0x95, "unclean"),
+        opt(0x97, "rolled_back"),
+        opt(0x99, "rollbacks"),
+        opt(0x9B, "writer"),
+        one(0x9D, "right"),
+    ],
+};
+static S_EPOCH: Schema = Schema {
+    what: "an epoch",
+    fields: &[one(0x81, "device"), one(0x83, "seq"), opt(0x85, "complete")],
+};
+static S_CHANGE: Schema = Schema {
+    what: "CHANGE",
+    fields: &[F_REQ, F_SPACE, F_BODY],
+};
+static S_CHANGE_BODY: Schema = Schema {
+    what: "CHANGE's body",
+    fields: &[
+        opt(0x81, "add_writers"),
+        opt(0x83, "add_readers"),
+        opt(0x85, "remove"),
+    ],
+};
+static S_RELEASE: Schema = Schema {
+    what: "RELEASE",
+    fields: &[F_SPACE],
+};
+static S_VERIFY: Schema = Schema {
+    what: "VERIFY",
+    fields: &[F_REQ, F_SPACE, one(A_VALUE, "A_VALUE")],
+};
+static S_VERIFIED: Schema = Schema {
+    what: "VERIFIED",
+    fields: &[F_REQ, F_BODY1],
+};
+static S_VERIFIED_BODY: Schema = Schema {
+    what: "VERIFIED's body",
+    fields: &[
+        one(0x81, "space"),
+        one(0x83, "query_id"),
+        one(0x85, "asker"),
+        one(0x87, "asker_device"),
+        one(0x89, "server_person"),
+        one(0x8B, "server"),
+        opt(0x8D, "path"),
+        opt(0x8F, "query"),
+        one(0x91, "signed_at"),
+        one(0x93, "answer"),
+    ],
+};
+static S_PROVEN: Schema = Schema {
+    what: "a proven answer",
+    fields: &[
+        one(0x81, "kind"),
+        opt(0x83, "bytes"),
+        opt(0x85, "code"),
+        opt(0x87, "text"),
+        opt(0x89, "max"),
+    ],
+};
+
+/// The schema of an R6 record type.
+fn schema_of(ty: u64) -> Option<&'static Schema> {
+    Some(match ty {
+        HELLO => &S_HELLO,
+        WELCOME => &S_WELCOME,
+        REFUSED => &S_REFUSED,
+        DONE => &S_DONE,
+        GRANT_CHANGED => &S_GRANT_CHANGED,
+        HOLDER_LEAVING | BYE => &S_NONE,
+        PUT => &S_PUT,
+        KEPT => &S_KEPT,
+        KEPT_IS => &S_KEPT_IS,
+        WATCH => &S_WATCH,
+        ITEM => &S_ITEM,
+        NOTICE => &S_NOTICE,
+        UNWATCH | UNSERVE | SPACES => &S_UNWATCH,
+        SERVE => &S_SERVE,
+        QUESTION => &S_QUESTION,
+        REPLY => &S_REPLY,
+        CREATE => &S_CREATE,
+        SPACE_IS | OPEN => &S_REQ_SPACE,
+        INVITE => &S_INVITE,
+        CODE_IS | JOIN => &S_CODE,
+        SPACES_ARE => &S_SPACES_ARE,
+        SPACE_STATE => &S_SPACE_STATE,
+        CHANGE => &S_CHANGE,
+        RELEASE => &S_RELEASE,
+        VERIFY => &S_VERIFY,
+        VERIFIED => &S_VERIFIED,
+        _ => return None,
+    })
+}
+
+/// The fields of one level, checked against its schema.
+pub(super) struct Found {
+    items: Vec<(u64, Bytes)>,
+}
+
+impl Found {
+    /// The first field of type `ty`.
+    pub(super) fn one(&self, ty: u64) -> Option<&Bytes> {
+        self.items.iter().find(|(t, _)| *t == ty).map(|(_, v)| v)
+    }
+
+    /// Every field of type `ty`, in order.
+    fn all(&self, ty: u64) -> impl Iterator<Item = &Bytes> {
+        self.items
+            .iter()
+            .filter(move |(t, _)| *t == ty)
+            .map(|(_, v)| v)
+    }
+
+    /// The field of type `ty`, which the schema made `One`.
+    fn must(&self, ty: u64) -> Result<&Bytes, WireError> {
+        self.one(ty).ok_or(bad("a required field is missing"))
+    }
+}
+
+/// Read the fields of `value` against `schema`: a field it lists is kept (once, or up to
+/// [`LIST_MAX`] times), an even one it does not list is skipped, an odd one is refused. `depth`
+/// is the nesting of the group: 1 for the fields of a record.
+pub(super) fn scan(
+    value: Bytes,
+    schema: &'static Schema,
+    depth: usize,
+) -> Result<Found, WireError> {
+    if depth > NESTING_MAX {
+        return Err(WireError::TooDeep { max: NESTING_MAX });
+    }
+    let mut seen = [0usize; 32];
+    debug_assert!(schema.fields.len() <= seen.len());
+    let mut items = Vec::new();
+    let mut r = TlvReader::new(value);
+    while !r.is_empty() {
+        let (ty, v) = r.read_tlv().map_err(|_| {
+            WireError::NotTlv("a field is cut short, or its type or length is not minimal")
+        })?;
+        match schema.fields.iter().position(|f| f.ty == ty) {
+            Some(i) => {
+                let field = &schema.fields[i];
+                seen[i] += 1;
+                match field.card {
+                    Card::One | Card::Opt if seen[i] > 1 => {
+                        return Err(WireError::Duplicate {
+                            record: schema.what,
+                            field: field.name,
+                        });
+                    }
+                    Card::Many if seen[i] > LIST_MAX => {
+                        return Err(WireError::TooMany {
+                            what: field.name,
+                            count: seen[i],
+                            max: LIST_MAX,
+                        });
+                    }
+                    _ => {}
+                }
+                items.push((ty, v));
+            }
+            None if ty % 2 == 0 => {}
+            None if is_assigned(ty) => {
+                return Err(WireError::NotInSchema {
+                    record: schema.what,
+                    field: ty,
+                });
+            }
+            None => return Err(WireError::UnknownCritical(ty)),
+        }
+    }
+    for (i, field) in schema.fields.iter().enumerate() {
+        if field.card == Card::One && seen[i] == 0 {
+            return Err(WireError::Missing {
+                record: schema.what,
+                field: field.name,
+            });
+        }
+    }
+    Ok(Found { items })
+}
+
+// -- Reading values ----------------------------------------------------------------------------
+
+fn nni(v: &Bytes) -> Result<u64, WireError> {
+    if !matches!(v.len(), 1 | 2 | 4 | 8) {
+        return Err(bad("a number is 1, 2, 4 or 8 octets"));
+    }
+    Ok(v.iter().fold(0u64, |n, &b| n << 8 | u64::from(b)))
+}
+
+fn nni_max(v: &Bytes, max: u64, what: &'static str) -> Result<u64, WireError> {
+    let n = nni(v)?;
+    if n > max {
+        return Err(bad(what));
+    }
+    Ok(n)
+}
+
+fn nni_u32(v: &Bytes) -> Result<u32, WireError> {
+    nni_max(
+        v,
+        u64::from(u32::MAX),
+        "a number over 4,294,967,295 where 32 bits are the limit",
+    )
+    .map(|n| n as u32)
+}
+
+fn flag(v: &Bytes) -> Result<(), WireError> {
+    if v.is_empty() {
+        Ok(())
+    } else {
+        Err(bad("a flag has no value"))
+    }
+}
+
+fn text(v: &Bytes, min: usize, max: usize, what: &'static str) -> Result<String, WireError> {
+    if v.len() > max {
+        return Err(WireError::TooLarge {
+            what,
+            size: v.len(),
+            max,
+        });
+    }
+    if v.len() < min {
+        return Err(bad("a text is shorter than its field allows"));
+    }
+    String::from_utf8(v.to_vec()).map_err(|_| bad("a text is not UTF-8"))
+}
+
+fn name_of(v: &Bytes, max: usize, what: &'static str) -> Result<Name, WireError> {
+    if v.len() > max {
+        return Err(WireError::TooLarge {
+            what,
+            size: v.len(),
+            max,
+        });
+    }
+    Name::decode(v.clone()).map_err(|_| bad("a name is a run of well-formed components"))
+}
+
+fn req_of(f: &Found) -> Result<u64, WireError> {
+    let req = nni(f.must(H_REQ)?)?;
+    if req == 0 {
+        return Err(bad(
+            "H_REQ 0 means a notice: a request or an answer names a request id other than 0",
+        ));
+    }
+    Ok(req)
+}
+
+fn space_of(f: &Found) -> Result<Name, WireError> {
+    name_of(f.must(H_SPACE)?, NAME_MAX, "a space name")
+}
+
+fn path_of(f: &Found) -> Result<Name, WireError> {
+    name_of(f.must(A_PATH)?, PATH_MAX, "A_PATH")
+}
+
+fn bytes_of(v: &Bytes, max: usize, what: &'static str) -> Result<Bytes, WireError> {
+    if v.len() > max {
+        return Err(WireError::TooLarge {
+            what,
+            size: v.len(),
+            max,
+        });
+    }
+    Ok(v.clone())
+}
+
+fn entry_of(v: &Bytes, depth: usize) -> Result<EntryId, WireError> {
+    let f = scan(v.clone(), &S_ENTRY, depth)?;
+    let seq = nni(f.must(crate::wire::tlv::SEQ)?)?;
+    let digest: [u8; 32] = f
+        .must(crate::wire::tlv::DIGEST)?
+        .as_ref()
+        .try_into()
+        .map_err(|_| bad("a digest is 32 octets"))?;
+    let device = name_of(
+        f.must(ndn_foundation_types::tlv_type::NAME)?,
+        NAME_MAX,
+        "an entry's device name",
+    )?;
+    Ok(EntryId {
+        device,
+        seq,
+        digest,
+    })
+}
+
+/// A list of `A_ENTRY`: the value of a group made of nothing else. `depth` is the group's.
+fn entries_of(
+    v: &Bytes,
+    depth: usize,
+    max: usize,
+    what: &'static str,
+) -> Result<Vec<EntryId>, WireError> {
+    let f = scan(v.clone(), &S_ENTRIES, depth)?;
+    list_of(&f, A_ENTRY, depth, max, what, entry_of)
+}
+
+fn list_of<T>(
+    f: &Found,
+    ty: u64,
+    depth: usize,
+    max: usize,
+    what: &'static str,
+    read: impl Fn(&Bytes, usize) -> Result<T, WireError>,
+) -> Result<Vec<T>, WireError> {
+    let count = f.all(ty).count();
+    if count > max {
+        return Err(WireError::TooMany { what, count, max });
+    }
+    f.all(ty).map(|v| read(v, depth + 1)).collect()
+}
+
+fn persons_of(v: &Bytes, depth: usize, what: &'static str) -> Result<Vec<Name>, WireError> {
+    let f = scan(v.clone(), &S_PERSONS, depth)?;
+    list_of(&f, A_PERSON, depth, LIST_MAX, what, |v, _| {
+        name_of(v, NAME_MAX, "a person's name")
+    })
+}
+
+fn blob_len_of(v: &Bytes) -> Result<u64, WireError> {
+    let n = nni(v)?;
+    if n == 0 || n > PAYLOAD_MAX {
+        return Err(bad(
+            "A_BLOB is the length of a blob: more than 0 and at most 64 MiB (a removal is an \
+             empty A_VALUE)",
+        ));
+    }
+    Ok(n)
+}
+
+fn value_of(f: &Found, inline_max: usize) -> Result<Value, WireError> {
+    match (f.one(A_VALUE), f.one(A_BLOB)) {
+        (Some(v), None) => Ok(Value::Inline(bytes_of(v, inline_max, "A_VALUE")?)),
+        (None, Some(b)) => Ok(Value::Blob(blob_len_of(b)?)),
+        (None, None) => Err(bad("a value is A_VALUE or A_BLOB, and this has neither")),
+        (Some(_), Some(_)) => Err(bad("a value is A_VALUE or A_BLOB, not both")),
+    }
+}
+
+fn one_blob(count: usize) -> Result<(), WireError> {
+    if count > 1 {
+        return Err(WireError::TooMany {
+            what: "blobs in one record",
+            count,
+            max: 1,
+        });
+    }
+    Ok(())
+}
+
+fn next_of(v: &Bytes) -> Result<NextStep, WireError> {
+    Ok(match nni(v)? {
+        0 => NextStep::None,
+        1 => NextStep::RetryLater,
+        2 => NextStep::AskOwner,
+        3 => NextStep::UseOwnerDevice,
+        4 => NextStep::FixLocal,
+        5 => NextStep::FixName,
+        6 => NextStep::FixRequest,
+        _ => return Err(bad("A_NEXT is a NextStep by position, 0 to 6")),
+    })
+}
+
+fn next_number(next: NextStep) -> u64 {
+    match next {
+        NextStep::None => 0,
+        NextStep::RetryLater => 1,
+        NextStep::AskOwner => 2,
+        NextStep::UseOwnerDevice => 3,
+        NextStep::FixLocal => 4,
+        NextStep::FixName => 5,
+        NextStep::FixRequest => 6,
+    }
+}
+
+fn grant_of(v: &Bytes, depth: usize) -> Result<AppGrant, WireError> {
+    let f = scan(v.clone(), &S_GRANT, depth)?;
+    let known_by = KnownBy::from_number(nni(f.must(0x83)?)?)
+        .ok_or(bad("known_by is 1 (the claimed name) or 2 (a Flatpak id)"))?;
+    let spaces = list_of(
+        &f,
+        0x85,
+        depth,
+        LIST_MAX,
+        "the spaces of a grant",
+        |v, depth| {
+            let g = scan(v.clone(), &S_SPACE_RIGHT, depth)?;
+            let right = Right::from_number(nni(g.must(0x81)?)?)
+                .ok_or(bad("a right is 1 (read), 2 (write) or 3 (own)"))?;
+            Ok((space_of(&g)?, right))
+        },
+    )?;
+    Ok(AppGrant {
+        app: text(f.must(0x81)?, 1, APP_MAX, "the app's name")?,
+        known_by,
+        spaces,
+        witness: match f.one(0x87) {
+            Some(v) => flag(v).map(|()| true)?,
+            None => false,
+        },
+        generation: nni(f.must(0x89)?)?,
+    })
+}
+
+fn item_of(v: &Bytes, depth: usize) -> Result<WireItem, WireError> {
+    let f = scan(v.clone(), &S_ITEM_GROUP, depth)?;
+    let value = value_of(&f, INLINE_MAX)?;
+    let removed = f.one(0x81).map(flag).transpose()?.is_some();
+    if removed != matches!(&value, Value::Inline(b) if b.is_empty()) {
+        return Err(bad(
+            "an item is `removed` exactly when its value is empty inline",
+        ));
+    }
+    Ok(WireItem {
+        path: path_of(&f)?,
+        value,
+        by: name_of(f.must(A_BY)?, NAME_MAX, "A_BY")?,
+        writer: name_of(f.must(A_WRITER)?, NAME_MAX, "A_WRITER")?,
+        id: entry_of(f.must(A_ENTRY)?, depth + 1)?,
+        winner: f.one(0x83).map(flag).transpose()?.is_some(),
+        supersedes: match f.one(0x85) {
+            Some(v) => entries_of(v, depth + 1, SUPERSEDES_MAX, "the heads an item supersedes")?,
+            None => Vec::new(),
+        },
+    })
+}
+
+fn via_of(v: &Bytes) -> Result<Via, WireError> {
+    match nni(v)? {
+        1 => Ok(Via::Signed),
+        2 => Ok(Via::Sealed),
+        _ => Err(bad("via is 1 (signed) or 2 (sealed)")),
+    }
+}
+
+fn via_number(via: Via) -> u64 {
+    match via {
+        Via::Signed => 1,
+        Via::Sealed => 2,
+    }
+}
+
+fn refusal_of(v: &Bytes, depth: usize) -> Result<AppRefusal, WireError> {
+    let f = scan(v.clone(), &S_REFUSAL, depth)?;
+    Ok(AppRefusal {
+        code: nni_max(
+            f.must(0x81)?,
+            u64::from(u16::MAX),
+            "an app's refusal code is at most 65,535",
+        )? as u16,
+        text: match f.one(0x83) {
+            Some(v) => text(v, 0, REFUSAL_TEXT_MAX, "an app's refusal text")?,
+            None => String::new(),
+        },
+    })
+}
+
+fn answer_of(v: &Bytes, depth: usize) -> Result<WireAnswer, WireError> {
+    let f = scan(v.clone(), &S_ANSWER, depth)?;
+    Ok(WireAnswer {
+        path: path_of(&f)?,
+        value: bytes_of(f.must(A_VALUE)?, ANSWER_MAX, "an answer")?,
+        by: name_of(f.must(A_BY)?, NAME_MAX, "A_BY")?,
+        writer: name_of(f.must(A_WRITER)?, NAME_MAX, "A_WRITER")?,
+        query: QueryId(nni(f.must(0x81)?)?),
+        via: via_of(f.must(0x83)?)?,
+        refusal: f.one(0x85).map(|v| refusal_of(v, depth + 1)).transpose()?,
+        proof: f
+            .one(0x87)
+            .map(|v| bytes_of(v, PROOF_MAX, "a proof"))
+            .transpose()?,
+    })
+}
+
+fn verdict_of(v: &Bytes, depth: usize) -> Result<Verdict, WireError> {
+    let f = scan(v.clone(), &S_VERDICT, depth)?;
+    let name = |ty| {
+        f.one(ty)
+            .map(|v| name_of(v, NAME_MAX, "a verdict's name"))
+            .transpose()
+    };
+    let number = |ty| f.one(ty).map(nni).transpose();
+    Ok(Verdict {
+        number: nni_max(f.must(0x81)?, 255, "a verdict's number is at most 255")? as u8,
+        device: name(0x83)?,
+        keeps_to: number(0x85)?,
+        not_after: number(0x87)?,
+        now: number(0x89)?,
+        key: name(0x8B)?,
+        since: number(0x8D)?,
+        why: f
+            .one(0x8F)
+            .map(|v| text(v, 0, TEXT_MAX, "a verdict's why"))
+            .transpose()?,
+    })
+}
+
+/// Which fields a [`Detail`] has, as bits.
+mod has {
+    pub(super) const NAME: u32 = 1;
+    pub(super) const SPACE: u32 = 2;
+    pub(super) const LIMIT: u32 = 4;
+    pub(super) const SIZE: u32 = 8;
+    pub(super) const MAX: u32 = 16;
+    pub(super) const WHAT: u32 = 32;
+    pub(super) const RETRY: u32 = 64;
+    pub(super) const VERDICT: u32 = 128;
+    pub(super) const MISSED: u32 = 256;
+    pub(super) const HIDDEN: u32 = 512;
+    pub(super) const COUNTS: u32 = 1024;
+    pub(super) const PATH: u32 = 2048;
+    pub(super) const ENTRIES: u32 = 4096;
+    pub(super) const WRITER: u32 = 8192;
+    pub(super) const TEXT: u32 = 16384;
+}
+
+impl Detail {
+    /// The fields present, as bits of [`has`].
+    fn present(&self) -> u32 {
+        let bit = |present: bool, b: u32| if present { b } else { 0 };
+        bit(self.name.is_some(), has::NAME)
+            | bit(self.space.is_some(), has::SPACE)
+            | bit(self.limit.is_some(), has::LIMIT)
+            | bit(self.size.is_some(), has::SIZE)
+            | bit(self.max.is_some(), has::MAX)
+            | bit(self.what.is_some(), has::WHAT)
+            | bit(self.retry_after_ms.is_some(), has::RETRY)
+            | bit(self.verdict.is_some(), has::VERDICT)
+            | bit(self.missed.is_some(), has::MISSED)
+            | bit(self.hidden.is_some(), has::HIDDEN)
+            | bit(self.counts.is_some(), has::COUNTS)
+            | bit(self.path.is_some(), has::PATH)
+            | bit(!self.entries.is_empty(), has::ENTRIES)
+            | bit(self.writer.is_some(), has::WRITER)
+            | bit(self.text.is_some(), has::TEXT)
+    }
+
+    /// Refuse a field the notice does not use.
+    fn only(&self, allowed: u32) -> Result<(), WireError> {
+        if self.present() & !allowed != 0 {
+            return Err(bad("a notice carries a detail field it does not use"));
+        }
+        Ok(())
+    }
+}
+
+/// An `A_DETAIL` and, for a notice 8, the `H_REASON` and `A_NEXT` inside it.
+fn detail_of(
+    v: &Bytes,
+    depth: usize,
+) -> Result<(Detail, Option<u64>, Option<NextStep>), WireError> {
+    let f = scan(v.clone(), &S_DETAIL, depth)?;
+    let name = |ty, what| f.one(ty).map(|v| name_of(v, NAME_MAX, what)).transpose();
+    let number = |ty| f.one(ty).map(nni).transpose();
+    let counts = match f.one(0x95) {
+        None => None,
+        Some(v) if v.len() == 24 => {
+            let mut c = [0u32; 6];
+            for (slot, chunk) in c.iter_mut().zip(v.chunks_exact(4)) {
+                *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            Some(c)
+        }
+        Some(_) => return Err(bad("counts are six numbers of 4 octets")),
+    };
+    let detail = Detail {
+        name: name(0x81, "a detail's name")?,
+        space: name(0x83, "a detail's space")?,
+        limit: number(0x85)?,
+        size: number(0x87)?,
+        max: number(0x89)?,
+        what: f
+            .one(0x8B)
+            .map(|v| text(v, 0, TEXT_MAX, "a detail's what"))
+            .transpose()?,
+        retry_after_ms: number(0x8D)?,
+        verdict: f.one(0x8F).map(|v| verdict_of(v, depth + 1)).transpose()?,
+        missed: number(0x91)?,
+        hidden: number(0x93)?,
+        counts,
+        path: f
+            .one(A_PATH)
+            .map(|v| name_of(v, PATH_MAX, "A_PATH"))
+            .transpose()?,
+        entries: list_of(
+            &f,
+            A_ENTRY,
+            depth,
+            LIST_MAX,
+            "the entries of a detail",
+            entry_of,
+        )?,
+        writer: name(A_WRITER, "A_WRITER")?,
+        text: f
+            .one(H_TEXT)
+            .map(|v| text(v, 0, TEXT_MAX, "H_TEXT"))
+            .transpose()?,
+    };
+    let reason = number(H_REASON)?;
+    let next = f.one(A_NEXT).map(next_of).transpose()?;
+    Ok((detail, reason, next))
+}
+
+fn counts_u32(c: &[u32; 6]) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    for (chunk, n) in out.chunks_exact_mut(4).zip(c) {
+        chunk.copy_from_slice(&n.to_be_bytes());
+    }
+    out
+}
+
+// -- Writing values ----------------------------------------------------------------------------
+
+type W = TlvWriter;
+
+fn put_nni(w: &mut W, ty: u64, v: u64) {
+    crate::wire::write_nni(w, ty, v);
+}
+
+fn put_flag(w: &mut W, ty: u64) {
+    w.write_tlv(ty, &[]);
+}
+
+fn name_octets(name: &Name) -> usize {
+    name.components()
+        .iter()
+        .map(|c| tlv_size(c.typ, c.value.len()))
+        .sum()
+}
+
+fn check_len(size: usize, max: usize, what: &'static str) -> Result<(), WireError> {
+    if size > max {
+        return Err(WireError::TooLarge { what, size, max });
+    }
+    Ok(())
+}
+
+fn put_name(
+    w: &mut W,
+    ty: u64,
+    name: &Name,
+    max: usize,
+    what: &'static str,
+) -> Result<(), WireError> {
+    check_len(name_octets(name), max, what)?;
+    w.write_nested(ty, |w| {
+        for c in name.components() {
+            w.write_tlv(c.typ, &c.value);
+        }
+    });
+    Ok(())
+}
+
+fn put_text(
+    w: &mut W,
+    ty: u64,
+    s: &str,
+    min: usize,
+    max: usize,
+    what: &'static str,
+) -> Result<(), WireError> {
+    check_len(s.len(), max, what)?;
+    if s.len() < min {
+        return Err(bad("a text is shorter than its field allows"));
+    }
+    w.write_tlv(ty, s.as_bytes());
+    Ok(())
+}
+
+fn put_bytes(
+    w: &mut W,
+    ty: u64,
+    b: &[u8],
+    max: usize,
+    what: &'static str,
+) -> Result<(), WireError> {
+    check_len(b.len(), max, what)?;
+    w.write_tlv(ty, b);
+    Ok(())
+}
+
+fn put_req(w: &mut W, req: u64) -> Result<(), WireError> {
+    if req == 0 {
+        return Err(bad(
+            "H_REQ 0 means a notice: a request or an answer names a request id other than 0",
+        ));
+    }
+    put_nni(w, H_REQ, req);
+    Ok(())
+}
+
+/// Write a group, keeping the error of its body.
+fn group(
+    w: &mut W,
+    ty: u64,
+    body: impl FnOnce(&mut W) -> Result<(), WireError>,
+) -> Result<(), WireError> {
+    let mut result = Ok(());
+    w.write_nested(ty, |w| result = body(w));
+    result
+}
+
+fn put_entry(w: &mut W, ty: u64, id: &EntryId) -> Result<(), WireError> {
+    group(w, ty, |w| {
+        put_name(
+            w,
+            ndn_foundation_types::tlv_type::NAME,
+            &id.device,
+            NAME_MAX,
+            "an entry's device name",
+        )?;
+        put_nni(w, crate::wire::tlv::SEQ, id.seq);
+        w.write_tlv(crate::wire::tlv::DIGEST, &id.digest);
+        Ok(())
+    })
+}
+
+fn put_entries(
+    w: &mut W,
+    ty: u64,
+    ids: &[EntryId],
+    max: usize,
+    what: &'static str,
+) -> Result<(), WireError> {
+    if ids.len() > max {
+        return Err(WireError::TooMany {
+            what,
+            count: ids.len(),
+            max,
+        });
+    }
+    group(w, ty, |w| {
+        ids.iter().try_for_each(|id| put_entry(w, A_ENTRY, id))
+    })
+}
+
+fn put_persons(w: &mut W, ty: u64, persons: &[Name], what: &'static str) -> Result<(), WireError> {
+    if persons.len() > LIST_MAX {
+        return Err(WireError::TooMany {
+            what,
+            count: persons.len(),
+            max: LIST_MAX,
+        });
+    }
+    group(w, ty, |w| {
+        persons
+            .iter()
+            .try_for_each(|p| put_name(w, A_PERSON, p, NAME_MAX, "a person's name"))
+    })
+}
+
+fn put_value(w: &mut W, value: &Value, inline_max: usize) -> Result<(), WireError> {
+    match value {
+        Value::Inline(b) => put_bytes(w, A_VALUE, b, inline_max, "A_VALUE"),
+        Value::Blob(n) => {
+            if *n == 0 || *n > PAYLOAD_MAX {
+                return Err(bad(
+                    "A_BLOB is the length of a blob: more than 0 and at most 64 MiB (a removal \
+                     is an empty A_VALUE)",
+                ));
+            }
+            put_nni(w, A_BLOB, *n);
+            Ok(())
+        }
+    }
+}
+
+fn put_grant(w: &mut W, grant: &AppGrant) -> Result<(), WireError> {
+    if grant.spaces.len() > LIST_MAX {
+        return Err(WireError::TooMany {
+            what: "the spaces of a grant",
+            count: grant.spaces.len(),
+            max: LIST_MAX,
+        });
+    }
+    group(w, A_GRANT, |w| {
+        put_text(w, 0x81, &grant.app, 1, APP_MAX, "the app's name")?;
+        put_nni(w, 0x83, u64::from(grant.known_by.number()));
+        for (space, right) in &grant.spaces {
+            group(w, 0x85, |w| {
+                put_name(w, H_SPACE, space, NAME_MAX, "a space name")?;
+                put_nni(w, 0x81, u64::from(right.number()));
+                Ok(())
+            })?;
+        }
+        if grant.witness {
+            put_flag(w, 0x87);
+        }
+        put_nni(w, 0x89, grant.generation);
+        Ok(())
+    })
+}
+
+fn put_item(w: &mut W, item: &WireItem) -> Result<(), WireError> {
+    group(w, A_ITEM, |w| {
+        put_name(w, A_PATH, &item.path, PATH_MAX, "A_PATH")?;
+        put_value(w, &item.value, INLINE_MAX)?;
+        put_name(w, A_BY, &item.by, NAME_MAX, "A_BY")?;
+        put_name(w, A_WRITER, &item.writer, NAME_MAX, "A_WRITER")?;
+        put_entry(w, A_ENTRY, &item.id)?;
+        if matches!(&item.value, Value::Inline(b) if b.is_empty()) {
+            put_flag(w, 0x81);
+        }
+        if item.winner {
+            put_flag(w, 0x83);
+        }
+        if !item.supersedes.is_empty() {
+            put_entries(
+                w,
+                0x85,
+                &item.supersedes,
+                SUPERSEDES_MAX,
+                "the heads an item supersedes",
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn put_answer(w: &mut W, a: &WireAnswer) -> Result<(), WireError> {
+    group(w, A_ANSWER, |w| {
+        put_name(w, A_PATH, &a.path, PATH_MAX, "A_PATH")?;
+        put_bytes(w, A_VALUE, &a.value, ANSWER_MAX, "an answer")?;
+        put_name(w, A_BY, &a.by, NAME_MAX, "A_BY")?;
+        put_name(w, A_WRITER, &a.writer, NAME_MAX, "A_WRITER")?;
+        put_nni(w, 0x81, a.query.0);
+        put_nni(w, 0x83, via_number(a.via));
+        if let Some(r) = &a.refusal {
+            group(w, 0x85, |w| {
+                put_nni(w, 0x81, u64::from(r.code));
+                if !r.text.is_empty() {
+                    put_text(
+                        w,
+                        0x83,
+                        &r.text,
+                        0,
+                        REFUSAL_TEXT_MAX,
+                        "an app's refusal text",
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(p) = &a.proof {
+            put_bytes(w, 0x87, p, PROOF_MAX, "a proof")?;
+        }
+        Ok(())
+    })
+}
+
+fn put_verdict(w: &mut W, v: &Verdict) -> Result<(), WireError> {
+    group(w, 0x8F, |w| {
+        put_nni(w, 0x81, u64::from(v.number));
+        if let Some(d) = &v.device {
+            put_name(w, 0x83, d, NAME_MAX, "a verdict's name")?;
+        }
+        for (ty, n) in [(0x85, v.keeps_to), (0x87, v.not_after), (0x89, v.now)] {
+            if let Some(n) = n {
+                put_nni(w, ty, n);
+            }
+        }
+        if let Some(k) = &v.key {
+            put_name(w, 0x8B, k, NAME_MAX, "a verdict's name")?;
+        }
+        if let Some(n) = v.since {
+            put_nni(w, 0x8D, n);
+        }
+        if let Some(why) = &v.why {
+            put_text(w, 0x8F, why, 0, TEXT_MAX, "a verdict's why")?;
+        }
+        Ok(())
+    })
+}
+
+/// An `A_DETAIL`, with the `H_REASON` and `A_NEXT` of a notice 8 at its end when given.
+fn put_detail(w: &mut W, d: &Detail, error: Option<(u16, NextStep)>) -> Result<(), WireError> {
+    group(w, A_DETAIL, |w| {
+        if let Some(n) = &d.name {
+            put_name(w, 0x81, n, NAME_MAX, "a detail's name")?;
+        }
+        if let Some(n) = &d.space {
+            put_name(w, 0x83, n, NAME_MAX, "a detail's space")?;
+        }
+        for (ty, n) in [(0x85, d.limit), (0x87, d.size), (0x89, d.max)] {
+            if let Some(n) = n {
+                put_nni(w, ty, n);
+            }
+        }
+        if let Some(s) = &d.what {
+            put_text(w, 0x8B, s, 0, TEXT_MAX, "a detail's what")?;
+        }
+        if let Some(n) = d.retry_after_ms {
+            put_nni(w, 0x8D, n);
+        }
+        if let Some(v) = &d.verdict {
+            put_verdict(w, v)?;
+        }
+        for (ty, n) in [(0x91, d.missed), (0x93, d.hidden)] {
+            if let Some(n) = n {
+                put_nni(w, ty, n);
+            }
+        }
+        if let Some(c) = &d.counts {
+            w.write_tlv(0x95, &counts_u32(c));
+        }
+        if let Some(p) = &d.path {
+            put_name(w, A_PATH, p, PATH_MAX, "A_PATH")?;
+        }
+        if d.entries.len() > LIST_MAX {
+            return Err(WireError::TooMany {
+                what: "the entries of a detail",
+                count: d.entries.len(),
+                max: LIST_MAX,
+            });
+        }
+        for id in &d.entries {
+            put_entry(w, A_ENTRY, id)?;
+        }
+        if let Some(n) = &d.writer {
+            put_name(w, A_WRITER, n, NAME_MAX, "A_WRITER")?;
+        }
+        if let Some(t) = &d.text {
+            put_text(w, H_TEXT, t, 0, TEXT_MAX, "H_TEXT")?;
+        }
+        if let Some((reason, next)) = error {
+            put_nni(w, H_REASON, u64::from(reason));
+            put_nni(w, A_NEXT, next_number(next));
+        }
+        Ok(())
+    })
+}
+
+// -- Encoding a record -------------------------------------------------------------------------
+
+impl Record {
+    /// The record's octets: one TLV, at most [`RECORD_MAX`]. Every limit is checked, so what
+    /// this returns decodes to the same record.
+    pub fn encode(&self) -> Result<Bytes, WireError> {
+        if let Record::KeptIs(k) = self {
+            one_blob(
+                k.items
+                    .iter()
+                    .filter(|i| matches!(i.value, Value::Blob(_)))
+                    .count(),
+            )?;
+            // The sum of the values is checked before any is copied: 1,024 items of 112 KiB
+            // would otherwise be built before the record's own limit refuses them.
+            let inline: usize = k
+                .items
+                .iter()
+                .map(|i| match &i.value {
+                    Value::Inline(b) => b.len(),
+                    Value::Blob(_) => 0,
+                })
+                .sum();
+            check_len(inline, RECORD_MAX, "a record")?;
+        }
+        let ty = self.record_type();
+        let mut w = TlvWriter::new();
+        let mut result = Ok(());
+        w.write_nested(ty, |w| result = self.write_fields(w));
+        result?;
+        let out = w.finish();
+        check_len(out.len(), RECORD_MAX, "a record")?;
+        Ok(out)
+    }
+
+    fn write_fields(&self, w: &mut W) -> Result<(), WireError> {
+        match self {
+            Record::Hello(r) => {
+                put_req(w, r.req)?;
+                put_text(w, A_APP, &r.app, 1, APP_MAX, "the app's name")?;
+                put_nni(w, A_VERSION, r.version);
+                if r.agent {
+                    group(w, A_BODY, |w| {
+                        put_nni(w, 0x81, 1);
+                        Ok(())
+                    })?;
+                }
+            }
+            Record::Welcome(r) => {
+                put_req(w, r.req)?;
+                put_name(w, A_PERSON, &r.person, NAME_MAX, "A_PERSON")?;
+                put_name(w, A_DEVICE, &r.device, NAME_MAX, "A_DEVICE")?;
+                group(w, A_HOLDER, |w| {
+                    put_nni(w, 0x81, r.holder.kind as u64);
+                    if r.holder.pid != 0 {
+                        put_nni(w, 0x82, u64::from(r.holder.pid));
+                    }
+                    if r.holder.grace_ms != 0 {
+                        put_nni(w, 0x84, u64::from(r.holder.grace_ms));
+                    }
+                    Ok(())
+                })?;
+                put_grant(w, &r.grant)?;
+            }
+            Record::Refused(r) => {
+                put_req(w, r.req)?;
+                put_nni(w, H_REASON, u64::from(r.reason));
+                put_nni(w, A_NEXT, next_number(r.next));
+                if let Some(t) = &r.text {
+                    put_text(w, H_TEXT, t, 0, TEXT_MAX, "H_TEXT")?;
+                }
+                if let Some(ms) = r.retry_ms {
+                    put_nni(w, H_RETRY, ms);
+                }
+                if let Some(d) = &r.detail {
+                    put_detail(w, d, None)?;
+                }
+            }
+            Record::Done(r) => {
+                put_req(w, r.req)?;
+                if let Some(id) = &r.entry {
+                    put_entry(w, A_ENTRY, id)?;
+                }
+                if let Some(open) = &r.open {
+                    group(w, A_BODY, |w| {
+                        put_entries(w, 0x81, open, SUPERSEDES_MAX, "the open heads")
+                    })?;
+                }
+            }
+            Record::GrantChanged(r) => put_grant(w, &r.grant)?,
+            Record::HolderLeaving | Record::Bye => {}
+            Record::Put(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                put_name(w, A_PATH, &r.path, PATH_MAX, "A_PATH")?;
+                put_value(w, &r.value, INLINE_MAX)?;
+                if r.durable.is_some() || r.merged.is_some() {
+                    group(w, A_BODY, |w| {
+                        if let Some(durable) = r.durable {
+                            put_nni(w, 0x81, if durable { 1 } else { 2 });
+                        }
+                        if let Some(merged) = &r.merged {
+                            put_entries(
+                                w,
+                                0x83,
+                                merged,
+                                crate::MERGED_MAX,
+                                "the heads a merge names",
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Record::Kept(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                put_name(w, A_PATH, &r.path, PATH_MAX, "A_PATH")?;
+                if r.all {
+                    group(w, A_BODY, |w| {
+                        put_flag(w, 0x81);
+                        Ok(())
+                    })?;
+                }
+            }
+            Record::KeptIs(r) => {
+                put_req(w, r.req)?;
+                if r.items.len() > LIST_MAX {
+                    return Err(WireError::TooMany {
+                        what: "the items of a KEPT_IS",
+                        count: r.items.len(),
+                        max: LIST_MAX,
+                    });
+                }
+                for item in &r.items {
+                    put_item(w, item)?;
+                }
+                if r.more {
+                    put_flag(w, A_MORE);
+                }
+            }
+            Record::Watch(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                put_name(w, A_PATH, &r.path, PATH_MAX, "A_PATH")?;
+                if r.below || r.heads != Heads::Winner || r.ask.is_some() || r.no_kept {
+                    group(w, A_BODY, |w| {
+                        if r.below {
+                            put_flag(w, 0x81);
+                        }
+                        if r.heads == Heads::All {
+                            put_nni(w, 0x83, 2);
+                        }
+                        if let Some(ask) = &r.ask {
+                            put_ask(w, ask)?;
+                        }
+                        if r.no_kept {
+                            put_flag(w, 0x87);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Record::Item(r) => {
+                put_req(w, r.req)?;
+                match &r.item {
+                    ItemBody::Kept(item) => put_item(w, item)?,
+                    ItemBody::Answered(answer) => put_answer(w, answer)?,
+                }
+            }
+            Record::Notice(r) => {
+                put_req(w, r.req)?;
+                put_notice(w, &r.notice)?;
+            }
+            Record::Unwatch(r) => put_req(w, r.req)?,
+            Record::Serve(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                put_name(w, A_PATH, &r.prefix, PATH_MAX, "A_PATH")?;
+            }
+            Record::Question(r) => {
+                put_req(w, r.req)?;
+                put_nni(w, A_QUERY, r.ticket);
+                put_name(w, A_PATH, &r.path, PATH_MAX, "A_PATH")?;
+                put_bytes(w, A_VALUE, &r.query, QUERY_BYTES_MAX, "a query")?;
+                put_name(w, A_BY, &r.by, NAME_MAX, "A_BY")?;
+                put_name(w, A_WRITER, &r.writer, NAME_MAX, "A_WRITER")?;
+                group(w, A_BODY, |w| {
+                    put_nni(w, 0x81, r.id.0);
+                    put_nni(w, 0x83, via_number(r.via));
+                    put_nni(w, 0x85, u64::from(r.deadline_ms));
+                    Ok(())
+                })?;
+            }
+            Record::Reply(r) => {
+                put_req(w, r.req)?;
+                put_nni(w, A_QUERY, r.ticket);
+                match &r.answer {
+                    AppReply::Answer(b) => put_bytes(w, A_VALUE, b, ANSWER_MAX, "an answer")?,
+                    AppReply::Refuse(refusal) => {
+                        put_nni(w, H_REASON, u64::from(refusal.code));
+                        if !refusal.text.is_empty() {
+                            put_text(
+                                w,
+                                H_TEXT,
+                                &refusal.text,
+                                0,
+                                REFUSAL_TEXT_MAX,
+                                "an app's refusal text",
+                            )?;
+                        }
+                    }
+                    AppReply::Pass => {}
+                }
+            }
+            Record::Create(r) => {
+                put_req(w, r.req)?;
+                if !(1..=3).contains(&r.sharing) {
+                    return Err(bad("A_SHARING is 1 (private), 2 (shared) or 3 (public)"));
+                }
+                put_nni(w, A_SHARING, u64::from(r.sharing));
+            }
+            Record::SpaceIs(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+            }
+            Record::Invite(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                let o = &r.offer;
+                if o.role.is_some() || o.for_s.is_some() || o.tries.is_some() {
+                    group(w, A_BODY, |w| {
+                        if let Some(role) = o.role {
+                            put_nni(w, 0x81, u64::from(role.number()));
+                        }
+                        if let Some(n) = o.for_s {
+                            put_nni(w, 0x83, u64::from(n));
+                        }
+                        if let Some(n) = o.tries {
+                            put_nni(w, 0x85, u64::from(n));
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Record::CodeIs(r) => {
+                put_req(w, r.req)?;
+                put_text(
+                    w,
+                    A_INVITE_CODE,
+                    &r.code,
+                    0,
+                    INVITE_CODE_MAX,
+                    "an invitation code",
+                )?;
+            }
+            Record::Join(r) => {
+                put_req(w, r.req)?;
+                put_text(
+                    w,
+                    A_INVITE_CODE,
+                    &r.code,
+                    0,
+                    INVITE_CODE_MAX,
+                    "an invitation code",
+                )?;
+            }
+            Record::Spaces(r) => put_req(w, r.req)?,
+            Record::SpacesAre(r) => {
+                put_req(w, r.req)?;
+                if r.spaces.len() > LIST_MAX {
+                    return Err(WireError::TooMany {
+                        what: "the spaces of a SPACES_ARE",
+                        count: r.spaces.len(),
+                        max: LIST_MAX,
+                    });
+                }
+                for space in &r.spaces {
+                    put_name(w, H_SPACE, space, NAME_MAX, "a space name")?;
+                }
+                if r.more {
+                    put_flag(w, A_MORE);
+                }
+            }
+            Record::Open(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+            }
+            Record::SpaceState(r) => {
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                put_state(w, &r.state)?;
+            }
+            Record::Change(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                let c = &r.change;
+                if !(c.add_writers.is_empty() && c.add_readers.is_empty() && c.remove.is_empty()) {
+                    group(w, A_BODY, |w| {
+                        for (ty, list) in [
+                            (0x81, &c.add_writers),
+                            (0x83, &c.add_readers),
+                            (0x85, &c.remove),
+                        ] {
+                            if !list.is_empty() {
+                                put_persons(w, ty, list, "the persons of a change")?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Record::Release(r) => put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?,
+            Record::Unserve(r) => put_req(w, r.req)?,
+            Record::Verify(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                put_bytes(w, A_VALUE, &r.proof, PROOF_MAX, "a proof")?;
+            }
+            Record::Verified(r) => {
+                put_req(w, r.req)?;
+                put_verified(w, &r.answer)?;
+            }
+            Record::Delegated(d) => {
+                if class(d.ty) != Class::Delegated || d.ty % 2 == 0 {
+                    return Err(bad("a delegated record has an odd type in 0x0701-0x0777"));
+                }
+                check_tlvs(&d.body)?;
+                w.write_raw(&d.body);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn put_ask(w: &mut W, ask: &Ask) -> Result<(), WireError> {
+    let deadline_ms = ask.deadline.as_millis();
+    if deadline_ms == 0 || deadline_ms > DEADLINE_MAX.as_millis() {
+        return Err(bad("an ask's deadline is 1 ms to 10 s"));
+    }
+    if ask.answer_max > ANSWER_MAX {
+        return Err(WireError::TooLarge {
+            what: "an ask's answer_max",
+            size: ask.answer_max,
+            max: ANSWER_MAX,
+        });
+    }
+    group(w, 0x85, |w| {
+        match &ask.targets {
+            Targets::Serving => put_nni(w, 0x81, 1),
+            Targets::Devices(devices) => {
+                if devices.is_empty() || devices.len() > TARGETS_MAX {
+                    return Err(WireError::TooMany {
+                        what: "the devices of an ask",
+                        count: devices.len(),
+                        max: TARGETS_MAX,
+                    });
+                }
+                put_nni(w, 0x81, 2);
+                for d in devices {
+                    put_name(w, 0x83, d, NAME_MAX, "a target's name")?;
+                }
+            }
+            Targets::Person(p) => {
+                put_nni(w, 0x81, 3);
+                put_name(w, 0x83, p, NAME_MAX, "a target's name")?;
+            }
+        }
+        put_nni(
+            w,
+            0x85,
+            match ask.via {
+                QueryPath::Auto => 1,
+                QueryPath::Signed => 2,
+                QueryPath::Channel => 3,
+            },
+        );
+        put_nni(w, 0x87, deadline_ms as u64);
+        put_nni(w, 0x89, ask.answer_max as u64);
+        if ask.proof {
+            put_flag(w, 0x8B);
+        }
+        put_bytes(w, A_VALUE, &ask.query, QUERY_BYTES_MAX, "a query")
+    })
+}
+
+fn put_notice(w: &mut W, notice: &NoticeBody) -> Result<(), WireError> {
+    let kind = |w: &mut W, n: u64| put_nni(w, A_NOTICE, n);
+    match notice {
+        NoticeBody::CaughtUp => kind(w, 1),
+        NoticeBody::Withdrawn { id, why } => {
+            kind(w, 2);
+            put_detail(
+                w,
+                &Detail {
+                    verdict: Some(why.clone()),
+                    entries: vec![id.clone()],
+                    ..Detail::default()
+                },
+                None,
+            )?;
+        }
+        NoticeBody::Lagged { missed } => {
+            kind(w, 3);
+            put_detail(
+                w,
+                &Detail {
+                    missed: Some(*missed),
+                    ..Detail::default()
+                },
+                None,
+            )?;
+        }
+        NoticeBody::HeadsEnded { path, ids } => {
+            kind(w, 4);
+            put_detail(
+                w,
+                &Detail {
+                    path: Some(path.clone()),
+                    entries: ids.clone(),
+                    ..Detail::default()
+                },
+                None,
+            )?;
+        }
+        NoticeBody::KeptEnded { why } => {
+            kind(w, 5);
+            put_detail(
+                w,
+                &Detail {
+                    text: Some(why.clone()),
+                    ..Detail::default()
+                },
+                None,
+            )?;
+        }
+        NoticeBody::HeadsCapped { path, hidden } => {
+            kind(w, 7);
+            put_detail(
+                w,
+                &Detail {
+                    path: Some(path.clone()),
+                    hidden: Some(u64::from(*hidden)),
+                    ..Detail::default()
+                },
+                None,
+            )?;
+        }
+        NoticeBody::QueryFailed {
+            server,
+            reason,
+            next,
+            detail,
+        } => {
+            kind(w, 8);
+            let detail = Detail {
+                writer: Some(server.clone()),
+                ..(**detail).clone()
+            };
+            put_detail(w, &detail, Some((*reason, *next)))?;
+        }
+        NoticeBody::AnswersDone { counts } => {
+            kind(w, 9);
+            put_detail(
+                w,
+                &Detail {
+                    counts: Some(*counts),
+                    ..Detail::default()
+                },
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn put_state(w: &mut W, s: &SpaceStateBody) -> Result<(), WireError> {
+    group(w, A_BODY, |w| {
+        put_name(w, 0x81, &s.members.owner, NAME_MAX, "the owner")?;
+        if !s.members.writers.is_empty() {
+            put_persons(w, 0x83, &s.members.writers, "the writers")?;
+        }
+        match &s.members.readers {
+            Readers::Anyone => put_flag(w, 0x87),
+            Readers::Persons(readers) if !readers.is_empty() => {
+                put_persons(w, 0x85, readers, "the readers")?;
+            }
+            Readers::Persons(_) => {}
+        }
+        for (ty, on) in [
+            (0x89, s.members_known),
+            (0x8B, s.ready),
+            (0x8D, s.holds_epoch_key),
+        ] {
+            if on {
+                put_flag(w, ty);
+            }
+        }
+        if let Some((id, complete)) = &s.epoch {
+            group(w, 0x8F, |w| {
+                put_name(w, 0x81, &id.creator, NAME_MAX, "an epoch's device")?;
+                put_nni(w, 0x83, id.seq);
+                if *complete {
+                    put_flag(w, 0x85);
+                }
+                Ok(())
+            })?;
+        }
+        match &s.owner_device {
+            Ok(()) => put_flag(w, 0x91),
+            Err(why) => put_text(w, 0x92, why, 0, TEXT_MAX, "the owner_device text")?,
+        }
+        for (ty, on) in [(0x95, s.started_unclean), (0x97, s.rolled_back)] {
+            if on {
+                put_flag(w, ty);
+            }
+        }
+        if s.rollbacks != 0 {
+            put_nni(w, 0x99, s.rollbacks);
+        }
+        if s.writer {
+            put_flag(w, 0x9B);
+        }
+        put_nni(w, 0x9D, u64::from(s.right.number()));
+        Ok(())
+    })
+}
+
+fn put_verified(w: &mut W, v: &VerifiedAnswer) -> Result<(), WireError> {
+    group(w, A_BODY, |w| {
+        put_name(w, 0x81, &v.space, NAME_MAX, "a verified answer's space")?;
+        put_nni(w, 0x83, v.query.0);
+        put_name(w, 0x85, &v.asker, NAME_MAX, "the asker")?;
+        put_name(w, 0x87, &v.asker_device, NAME_MAX, "the asker's device")?;
+        put_name(w, 0x89, &v.server_person, NAME_MAX, "the server's person")?;
+        put_name(w, 0x8B, &v.server, NAME_MAX, "the server")?;
+        if let Some(p) = &v.path {
+            put_name(w, 0x8D, p, PATH_MAX, "A_PATH")?;
+        }
+        if let Some(q) = &v.query_bytes {
+            put_bytes(w, 0x8F, q, QUERY_BYTES_MAX, "a query")?;
+        }
+        put_nni(w, 0x91, v.signed_at.0);
+        group(w, 0x93, |w| {
+            match &v.answer {
+                ProvenAnswer::Answered(b) => {
+                    put_nni(w, 0x81, 1);
+                    put_bytes(w, 0x83, b, ANSWER_MAX, "an answer")?;
+                }
+                ProvenAnswer::Refused(r) => {
+                    put_nni(w, 0x81, 2);
+                    put_nni(w, 0x85, u64::from(r.code));
+                    put_text(
+                        w,
+                        0x87,
+                        &r.text,
+                        0,
+                        REFUSAL_TEXT_MAX,
+                        "an app's refusal text",
+                    )?;
+                }
+                ProvenAnswer::NotServed => put_nni(w, 0x81, 3),
+                ProvenAnswer::TooLarge { max } => {
+                    put_nni(w, 0x81, 4);
+                    put_nni(w, 0x89, *max);
+                }
+                ProvenAnswer::Sealed { ciphertext } => {
+                    put_nni(w, 0x81, 5);
+                    put_bytes(w, 0x83, ciphertext, ANSWER_MAX, "a sealed answer")?;
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+// -- Decoding a record -------------------------------------------------------------------------
+
+/// Whether `body` is a run of well-formed TLVs: all this layer checks of a delegated record.
+fn check_tlvs(body: &Bytes) -> Result<(), WireError> {
+    let mut r = TlvReader::new(body.clone());
+    while !r.is_empty() {
+        r.read_tlv().map_err(|_| {
+            WireError::NotTlv("a field is cut short, or its type or length is not minimal")
+        })?;
+    }
+    Ok(())
+}
+
+/// Decode one record. `Ok(None)` is a record of an even type this version does not know: skipped.
+///
+/// The size is checked before anything is read, so a hostile length costs nothing; the record
+/// must fill `octets` exactly.
+pub fn decode(octets: Bytes) -> Result<Option<Record>, WireError> {
+    check_len(octets.len(), RECORD_MAX, "a record")?;
+    let mut r = TlvReader::new(octets);
+    let (ty, value) = r.read_tlv().map_err(|_| {
+        WireError::NotTlv("the record is cut short, or its type or length is not minimal")
+    })?;
+    if !r.is_empty() {
+        return Err(bad("octets follow the record: one record is one TLV"));
+    }
+    match class(ty) {
+        Class::Attach => decode_attach(ty, value).map(Some),
+        Class::Delegated if ty % 2 == 1 => {
+            check_tlvs(&value)?;
+            Ok(Some(Record::Delegated(Delegated { ty, body: value })))
+        }
+        Class::Delegated => Ok(None),
+        Class::Unknown if ty % 2 == 0 => Ok(None),
+        Class::Unknown => Err(WireError::UnknownCritical(ty)),
+    }
+}
+
+fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
+    let schema = schema_of(ty).ok_or(WireError::UnknownCritical(ty))?;
+    let f = scan(value, schema, 1)?;
+    let body = |schema: &'static Schema| -> Result<Option<Found>, WireError> {
+        f.one(A_BODY)
+            .map(|b| scan(b.clone(), schema, 2))
+            .transpose()
+    };
+    Ok(match ty {
+        HELLO => {
+            let agent = match body(&S_HELLO_BODY)?.as_ref().and_then(|b| b.one(0x81)) {
+                Some(kind) if nni(kind)? == 1 => true,
+                Some(_) => return Err(bad("holder_kind is 1: the sender is the agent program")),
+                None => false,
+            };
+            Record::Hello(Hello {
+                req: req_of(&f)?,
+                app: text(f.must(A_APP)?, 1, APP_MAX, "the app's name")?,
+                version: nni(f.must(A_VERSION)?)?,
+                agent,
+            })
+        }
+        WELCOME => {
+            let h = scan(f.must(A_HOLDER)?.clone(), &S_HOLDER, 2)?;
+            let kind = match nni(h.must(0x81)?)? {
+                1 => HolderKind::Agent,
+                2 => HolderKind::App,
+                _ => return Err(bad("a holder's kind is 1 (the agent) or 2 (an app)")),
+            };
+            Record::Welcome(Welcome {
+                req: req_of(&f)?,
+                person: name_of(f.must(A_PERSON)?, NAME_MAX, "A_PERSON")?,
+                device: name_of(f.must(A_DEVICE)?, NAME_MAX, "A_DEVICE")?,
+                holder: Holder {
+                    kind,
+                    pid: h.one(0x82).map(nni_u32).transpose()?.unwrap_or(0),
+                    grace_ms: h.one(0x84).map(nni_u32).transpose()?.unwrap_or(0),
+                },
+                grant: grant_of(f.must(A_GRANT)?, 2)?,
+            })
+        }
+        REFUSED => {
+            let detail = match f.one(A_DETAIL) {
+                None => None,
+                Some(v) => {
+                    let (detail, reason, next) = detail_of(v, 2)?;
+                    if reason.is_some() || next.is_some() {
+                        return Err(bad(
+                            "a REFUSED carries its reason and next step itself, not in its detail",
+                        ));
+                    }
+                    Some(Box::new(detail))
+                }
+            };
+            Record::Refused(Refused {
+                req: req_of(&f)?,
+                reason: nni_max(
+                    f.must(H_REASON)?,
+                    u64::from(u16::MAX),
+                    "H_REASON is at most 65,535",
+                )? as u16,
+                next: next_of(f.must(A_NEXT)?)?,
+                text: f
+                    .one(H_TEXT)
+                    .map(|v| text(v, 0, TEXT_MAX, "H_TEXT"))
+                    .transpose()?,
+                retry_ms: f.one(H_RETRY).map(nni).transpose()?,
+                detail,
+            })
+        }
+        DONE => {
+            let open = match body(&S_DONE_BODY)?.as_ref().and_then(|b| b.one(0x81)) {
+                Some(v) => Some(entries_of(v, 3, SUPERSEDES_MAX, "the open heads")?),
+                None => None,
+            };
+            Record::Done(Done {
+                req: req_of(&f)?,
+                entry: f.one(A_ENTRY).map(|v| entry_of(v, 2)).transpose()?,
+                open,
+            })
+        }
+        GRANT_CHANGED => Record::GrantChanged(GrantChanged {
+            grant: grant_of(f.must(A_GRANT)?, 2)?,
+        }),
+        HOLDER_LEAVING => Record::HolderLeaving,
+        BYE => Record::Bye,
+        PUT => {
+            let b = body(&S_PUT_BODY)?;
+            let durable = match b.as_ref().and_then(|b| b.one(0x81)) {
+                None => None,
+                Some(v) => match nni(v)? {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => return Err(bad("durable is 1 (true) or 2 (false)")),
+                },
+            };
+            let merged = match b.as_ref().and_then(|b| b.one(0x83)) {
+                Some(v) => Some(entries_of(
+                    v,
+                    3,
+                    crate::MERGED_MAX,
+                    "the heads a merge names",
+                )?),
+                None => None,
+            };
+            Record::Put(Put {
+                req: req_of(&f)?,
+                space: space_of(&f)?,
+                path: path_of(&f)?,
+                value: value_of(&f, INLINE_MAX)?,
+                durable,
+                merged,
+            })
+        }
+        KEPT => Record::Kept(Kept {
+            req: req_of(&f)?,
+            space: space_of(&f)?,
+            path: path_of(&f)?,
+            all: match body(&S_KEPT_BODY)?.as_ref().and_then(|b| b.one(0x81)) {
+                Some(v) => flag(v).map(|()| true)?,
+                None => false,
+            },
+        }),
+        KEPT_IS => {
+            let items = list_of(&f, A_ITEM, 1, LIST_MAX, "the items of a KEPT_IS", item_of)?;
+            one_blob(
+                items
+                    .iter()
+                    .filter(|i| matches!(i.value, Value::Blob(_)))
+                    .count(),
+            )?;
+            Record::KeptIs(KeptIs {
+                req: req_of(&f)?,
+                items,
+                more: f.one(A_MORE).map(flag).transpose()?.is_some(),
+            })
+        }
+        WATCH => {
+            let b = body(&S_WATCH_BODY)?;
+            let at = |ty| b.as_ref().and_then(|b| b.one(ty));
+            let heads = match at(0x83) {
+                None => Heads::Winner,
+                Some(v) => match nni(v)? {
+                    1 => Heads::Winner,
+                    2 => Heads::All,
+                    _ => return Err(bad("heads is 1 (the winner) or 2 (all)")),
+                },
+            };
+            Record::Watch(Watch {
+                req: req_of(&f)?,
+                space: space_of(&f)?,
+                path: path_of(&f)?,
+                below: at(0x81).map(flag).transpose()?.is_some(),
+                heads,
+                ask: at(0x85).map(|v| ask_of(v, 3)).transpose()?,
+                no_kept: at(0x87).map(flag).transpose()?.is_some(),
+            })
+        }
+        ITEM => {
+            let item = match (f.one(A_ITEM), f.one(A_ANSWER)) {
+                (Some(v), None) => ItemBody::Kept(item_of(v, 2)?),
+                (None, Some(v)) => ItemBody::Answered(answer_of(v, 2)?),
+                _ => return Err(bad("an ITEM carries A_ITEM or A_ANSWER, one of them")),
+            };
+            Record::Item(ItemRecord {
+                req: req_of(&f)?,
+                item,
+            })
+        }
+        NOTICE => Record::Notice(NoticeRecord {
+            req: req_of(&f)?,
+            notice: notice_of(&f)?,
+        }),
+        UNWATCH => Record::Unwatch(Unwatch { req: req_of(&f)? }),
+        SERVE => Record::Serve(Serve {
+            req: req_of(&f)?,
+            space: space_of(&f)?,
+            prefix: path_of(&f)?,
+        }),
+        QUESTION => {
+            let b = scan(f.must(A_BODY)?.clone(), &S_QUESTION_BODY, 2)?;
+            Record::Question(Question {
+                req: req_of(&f)?,
+                ticket: nni(f.must(A_QUERY)?)?,
+                path: path_of(&f)?,
+                query: bytes_of(f.must(A_VALUE)?, QUERY_BYTES_MAX, "a query")?,
+                by: name_of(f.must(A_BY)?, NAME_MAX, "A_BY")?,
+                writer: name_of(f.must(A_WRITER)?, NAME_MAX, "A_WRITER")?,
+                id: QueryId(nni(b.must(0x81)?)?),
+                via: via_of(b.must(0x83)?)?,
+                deadline_ms: nni_u32(b.must(0x85)?)?,
+            })
+        }
+        REPLY => {
+            let answer = match (f.one(A_VALUE), f.one(H_REASON), f.one(H_TEXT)) {
+                (Some(v), None, None) => AppReply::Answer(bytes_of(v, ANSWER_MAX, "an answer")?),
+                (None, Some(code), text_field) => AppReply::Refuse(AppRefusal {
+                    code: nni_max(
+                        code,
+                        u64::from(u16::MAX),
+                        "an app's refusal code is at most 65,535",
+                    )? as u16,
+                    text: match text_field {
+                        Some(v) => text(v, 0, REFUSAL_TEXT_MAX, "an app's refusal text")?,
+                        None => String::new(),
+                    },
+                }),
+                (None, None, None) => AppReply::Pass,
+                _ => {
+                    return Err(bad(
+                        "a REPLY is A_VALUE, or H_REASON with its H_TEXT, or neither: not a mixture",
+                    ));
+                }
+            };
+            Record::Reply(Reply {
+                req: req_of(&f)?,
+                ticket: nni(f.must(A_QUERY)?)?,
+                answer,
+            })
+        }
+        CREATE => Record::Create(Create {
+            req: req_of(&f)?,
+            sharing: nni_max(f.must(A_SHARING)?, 3, "A_SHARING is 1, 2 or 3").and_then(|n| {
+                if n == 0 {
+                    Err(bad("A_SHARING is 1, 2 or 3"))
+                } else {
+                    Ok(n as u8)
+                }
+            })?,
+        }),
+        SPACE_IS => Record::SpaceIs(SpaceIs {
+            req: req_of(&f)?,
+            space: space_of(&f)?,
+        }),
+        INVITE => {
+            let b = body(&S_INVITE_BODY)?;
+            let at = |ty| b.as_ref().and_then(|b| b.one(ty));
+            let role = at(0x81)
+                .map(|v| {
+                    InviteRole::from_number(nni(v)?).ok_or(bad("role is 0 (reader) or 1 (writer)"))
+                })
+                .transpose()?;
+            Record::Invite(Invite {
+                req: req_of(&f)?,
+                space: space_of(&f)?,
+                offer: OfferRequest {
+                    role,
+                    for_s: at(0x83).map(nni_u32).transpose()?,
+                    tries: at(0x85).map(nni_u32).transpose()?,
+                },
+            })
+        }
+        CODE_IS => Record::CodeIs(CodeIs {
+            req: req_of(&f)?,
+            code: text(
+                f.must(A_INVITE_CODE)?,
+                0,
+                INVITE_CODE_MAX,
+                "an invitation code",
+            )?,
+        }),
+        JOIN => Record::Join(Join {
+            req: req_of(&f)?,
+            code: text(
+                f.must(A_INVITE_CODE)?,
+                0,
+                INVITE_CODE_MAX,
+                "an invitation code",
+            )?,
+        }),
+        SPACES => Record::Spaces(Spaces { req: req_of(&f)? }),
+        SPACES_ARE => Record::SpacesAre(SpacesAre {
+            req: req_of(&f)?,
+            spaces: list_of(
+                &f,
+                H_SPACE,
+                1,
+                LIST_MAX,
+                "the spaces of a SPACES_ARE",
+                |v, _| name_of(v, NAME_MAX, "a space name"),
+            )?,
+            more: f.one(A_MORE).map(flag).transpose()?.is_some(),
+        }),
+        OPEN => Record::Open(Open {
+            req: req_of(&f)?,
+            space: space_of(&f)?,
+        }),
+        SPACE_STATE => {
+            if let Some(req) = f.one(H_REQ)
+                && nni(req)? != 0
+            {
+                return Err(bad(
+                    "SPACE_STATE is a notice: it names no request, H_REQ is 0 or absent",
+                ));
+            }
+            Record::SpaceState(SpaceState {
+                space: space_of(&f)?,
+                state: state_of(f.must(A_BODY)?, 2)?,
+            })
+        }
+        CHANGE => {
+            let b = body(&S_CHANGE_BODY)?;
+            let persons = |ty, what| match b.as_ref().and_then(|b| b.one(ty)) {
+                Some(v) => persons_of(v, 3, what),
+                None => Ok(Vec::new()),
+            };
+            Record::Change(Change {
+                req: req_of(&f)?,
+                space: space_of(&f)?,
+                change: MembersChange {
+                    add_writers: persons(0x81, "the writers a change adds")?,
+                    add_readers: persons(0x83, "the readers a change adds")?,
+                    remove: persons(0x85, "the persons a change removes")?,
+                },
+            })
+        }
+        RELEASE => Record::Release(Release {
+            space: space_of(&f)?,
+        }),
+        UNSERVE => Record::Unserve(Unserve { req: req_of(&f)? }),
+        VERIFY => Record::Verify(Verify {
+            req: req_of(&f)?,
+            space: space_of(&f)?,
+            proof: bytes_of(f.must(A_VALUE)?, PROOF_MAX, "a proof")?,
+        }),
+        VERIFIED => Record::Verified(Verified {
+            req: req_of(&f)?,
+            answer: verified_of(f.must(A_BODY)?, 2)?,
+        }),
+        _ => return Err(WireError::UnknownCritical(ty)),
+    })
+}
+
+fn ask_of(v: &Bytes, depth: usize) -> Result<Ask, WireError> {
+    let f = scan(v.clone(), &S_ASK, depth)?;
+    let targets = {
+        let names = list_of(
+            &f,
+            0x83,
+            depth,
+            TARGETS_MAX,
+            "the devices of an ask",
+            |v, _| name_of(v, NAME_MAX, "a target's name"),
+        )?;
+        match (nni(f.must(0x81)?)?, names) {
+            (1, names) if names.is_empty() => Targets::Serving,
+            (2, names) if !names.is_empty() => Targets::Devices(names),
+            (3, mut names) if names.len() == 1 => Targets::Person(names.remove(0)),
+            _ => {
+                return Err(bad(
+                    "an ask names no target for 1 (serving), devices for 2, one person for 3",
+                ));
+            }
+        }
+    };
+    let via = match nni(f.must(0x85)?)? {
+        1 => QueryPath::Auto,
+        2 => QueryPath::Signed,
+        3 => QueryPath::Channel,
+        _ => return Err(bad("via is 1 (auto), 2 (signed) or 3 (channel)")),
+    };
+    let deadline_ms = nni_max(
+        f.must(0x87)?,
+        DEADLINE_MAX.as_millis() as u64,
+        "an ask's deadline is 1 ms to 10 s",
+    )?;
+    if deadline_ms == 0 {
+        return Err(bad("an ask's deadline is 1 ms to 10 s"));
+    }
+    let answer_max = nni_max(
+        f.must(0x89)?,
+        ANSWER_MAX as u64,
+        "an ask's answer_max is at most 65,536",
+    )?;
+    Ok(Ask {
+        query: bytes_of(f.must(A_VALUE)?, QUERY_BYTES_MAX, "a query")?,
+        targets,
+        via,
+        deadline: Duration::from_millis(deadline_ms),
+        answer_max: answer_max as usize,
+        proof: f.one(0x8B).map(flag).transpose()?.is_some(),
+    })
+}
+
+type ReadDetail = (Detail, Option<u64>, Option<NextStep>);
+
+/// The detail a notice needs, refused if it carries a field the notice does not use.
+fn need_detail(
+    detail: &Option<ReadDetail>,
+    allowed: u32,
+) -> Result<(&Detail, Option<u64>, Option<NextStep>), WireError> {
+    let (d, reason, next) = detail.as_ref().ok_or(bad("this notice needs its detail"))?;
+    d.only(allowed)?;
+    Ok((d, *reason, *next))
+}
+
+fn notice_of(f: &Found) -> Result<NoticeBody, WireError> {
+    let kind = nni(f.must(A_NOTICE)?)?;
+    let detail = match f.one(A_DETAIL) {
+        Some(v) => Some(detail_of(v, 2)?),
+        None => None,
+    };
+    let need = |allowed: u32| need_detail(&detail, allowed);
+    let no_error = |reason: Option<u64>, next: Option<NextStep>| {
+        if reason.is_some() || next.is_some() {
+            return Err(bad("only a notice 8 carries a reason and a next step"));
+        }
+        Ok(())
+    };
+    Ok(match kind {
+        1 => {
+            if detail.is_some() {
+                return Err(bad("notice 1 has no detail"));
+            }
+            NoticeBody::CaughtUp
+        }
+        2 => {
+            let (d, r, n) = need(has::VERDICT | has::ENTRIES)?;
+            no_error(r, n)?;
+            let [id] = d.entries.as_slice() else {
+                return Err(bad("notice 2 names exactly one entry"));
+            };
+            NoticeBody::Withdrawn {
+                id: id.clone(),
+                why: d.verdict.clone().ok_or(bad("notice 2 carries a verdict"))?,
+            }
+        }
+        3 => {
+            let (d, r, n) = need(has::MISSED)?;
+            no_error(r, n)?;
+            NoticeBody::Lagged {
+                missed: d.missed.ok_or(bad("notice 3 carries `missed`"))?,
+            }
+        }
+        4 => {
+            let (d, r, n) = need(has::PATH | has::ENTRIES)?;
+            no_error(r, n)?;
+            NoticeBody::HeadsEnded {
+                path: d.path.clone().ok_or(bad("notice 4 carries a path"))?,
+                ids: d.entries.clone(),
+            }
+        }
+        5 => {
+            let (d, r, n) = need(has::TEXT)?;
+            no_error(r, n)?;
+            NoticeBody::KeptEnded {
+                why: d.text.clone().ok_or(bad("notice 5 carries its text"))?,
+            }
+        }
+        6 => {
+            return Err(bad(
+                "A_NOTICE 6 (the holder changed) is local only: the attached side makes it, a \
+                 holder never writes it",
+            ));
+        }
+        7 => {
+            let (d, r, n) = need(has::PATH | has::HIDDEN)?;
+            no_error(r, n)?;
+            NoticeBody::HeadsCapped {
+                path: d.path.clone().ok_or(bad("notice 7 carries a path"))?,
+                hidden: u32::try_from(d.hidden.ok_or(bad("notice 7 carries `hidden`"))?)
+                    .map_err(|_| bad("hidden is at most 4,294,967,295"))?,
+            }
+        }
+        8 => {
+            let allowed = has::NAME
+                | has::SPACE
+                | has::LIMIT
+                | has::SIZE
+                | has::MAX
+                | has::WHAT
+                | has::RETRY
+                | has::VERDICT
+                | has::PATH
+                | has::TEXT
+                | has::WRITER;
+            let (d, reason, next) = need(allowed)?;
+            let mut error = d.clone();
+            let server = error
+                .writer
+                .take()
+                .ok_or(bad("notice 8 names the server in A_WRITER"))?;
+            NoticeBody::QueryFailed {
+                server,
+                reason: u16::try_from(reason.ok_or(bad("notice 8 carries H_REASON"))?)
+                    .map_err(|_| bad("H_REASON is at most 65,535"))?,
+                next: next.ok_or(bad("notice 8 carries A_NEXT"))?,
+                detail: Box::new(error),
+            }
+        }
+        9 => {
+            let (d, r, n) = need(has::COUNTS)?;
+            no_error(r, n)?;
+            NoticeBody::AnswersDone {
+                counts: d.counts.ok_or(bad("notice 9 carries its counts"))?,
+            }
+        }
+        _ => return Err(bad("A_NOTICE is 1 to 9 (6 never travels)")),
+    })
+}
+
+fn state_of(v: &Bytes, depth: usize) -> Result<SpaceStateBody, WireError> {
+    let f = scan(v.clone(), &S_STATE_BODY, depth)?;
+    let flag_at = |ty| f.one(ty).map(flag).transpose().map(|o| o.is_some());
+    let persons = |ty, what| match f.one(ty) {
+        Some(v) => persons_of(v, depth + 1, what),
+        None => Ok(Vec::new()),
+    };
+    let readers = match (flag_at(0x87)?, f.one(0x85)) {
+        (true, None) => Readers::Anyone,
+        (false, _) => Readers::Persons(persons(0x85, "the readers")?),
+        (true, Some(_)) => return Err(bad("a space is read by anyone or by a list, not both")),
+    };
+    let epoch = match f.one(0x8F) {
+        None => None,
+        Some(v) => {
+            let e = scan(v.clone(), &S_EPOCH, depth + 1)?;
+            Some((
+                EpochId {
+                    creator: name_of(e.must(0x81)?, NAME_MAX, "an epoch's device")?,
+                    seq: nni(e.must(0x83)?)?,
+                },
+                e.one(0x85).map(flag).transpose()?.is_some(),
+            ))
+        }
+    };
+    let owner_device = match (flag_at(0x91)?, f.one(0x92)) {
+        (true, None) => Ok(()),
+        (false, Some(why)) => Err(text(why, 0, TEXT_MAX, "the owner_device text")?),
+        _ => {
+            return Err(bad(
+                "owner_device is ok (a flag) or refused (its text): one of them",
+            ));
+        }
+    };
+    Ok(SpaceStateBody {
+        members: Members {
+            owner: name_of(f.must(0x81)?, NAME_MAX, "the owner")?,
+            writers: persons(0x83, "the writers")?,
+            readers,
+        },
+        members_known: flag_at(0x89)?,
+        ready: flag_at(0x8B)?,
+        holds_epoch_key: flag_at(0x8D)?,
+        epoch,
+        owner_device,
+        started_unclean: flag_at(0x95)?,
+        rolled_back: flag_at(0x97)?,
+        rollbacks: f.one(0x99).map(nni).transpose()?.unwrap_or(0),
+        writer: flag_at(0x9B)?,
+        right: Right::from_number(nni(f.must(0x9D)?)?)
+            .ok_or(bad("a right is 1 (read), 2 (write) or 3 (own)"))?,
+    })
+}
+
+fn verified_of(v: &Bytes, depth: usize) -> Result<VerifiedAnswer, WireError> {
+    let f = scan(v.clone(), &S_VERIFIED_BODY, depth)?;
+    let name = |ty, what| name_of(f.must(ty)?, NAME_MAX, what);
+    let a = scan(f.must(0x93)?.clone(), &S_PROVEN, depth + 1)?;
+    let answer = match nni(a.must(0x81)?)? {
+        1 => ProvenAnswer::Answered(bytes_of(
+            a.one(0x83)
+                .ok_or(bad("an answered proof carries the answer's bytes"))?,
+            ANSWER_MAX,
+            "an answer",
+        )?),
+        2 => ProvenAnswer::Refused(AppRefusal {
+            code: nni_max(
+                a.one(0x85).ok_or(bad("a refused proof carries the code"))?,
+                u64::from(u16::MAX),
+                "an app's refusal code is at most 65,535",
+            )? as u16,
+            text: text(
+                a.one(0x87).ok_or(bad("a refused proof carries the text"))?,
+                0,
+                REFUSAL_TEXT_MAX,
+                "an app's refusal text",
+            )?,
+        }),
+        3 => ProvenAnswer::NotServed,
+        4 => ProvenAnswer::TooLarge {
+            max: nni(a
+                .one(0x89)
+                .ok_or(bad("a too-large proof carries the limit"))?)?,
+        },
+        5 => ProvenAnswer::Sealed {
+            ciphertext: bytes_of(
+                a.one(0x83)
+                    .ok_or(bad("a sealed proof carries the ciphertext"))?,
+                ANSWER_MAX,
+                "a sealed answer",
+            )?,
+        },
+        _ => return Err(bad("a proven answer's kind is 1 to 5")),
+    };
+    Ok(VerifiedAnswer {
+        space: name(0x81, "a verified answer's space")?,
+        query: QueryId(nni(f.must(0x83)?)?),
+        asker: name(0x85, "the asker")?,
+        asker_device: name(0x87, "the asker's device")?,
+        server_person: name(0x89, "the server's person")?,
+        server: name(0x8B, "the server")?,
+        path: f
+            .one(0x8D)
+            .map(|v| name_of(v, PATH_MAX, "A_PATH"))
+            .transpose()?,
+        query_bytes: f
+            .one(0x8F)
+            .map(|v| bytes_of(v, QUERY_BYTES_MAX, "a query"))
+            .transpose()?,
+        signed_at: Timestamp(nni(f.must(0x91)?)?),
+        answer,
+    })
+}
+
+// -- Pairing a record with its blob ------------------------------------------------------------
+
+/// A record the link returned, decoded, with the blob it names.
+#[derive(Debug)]
+pub struct Opened {
+    /// The record.
+    pub record: Record,
+    /// The blob, present iff the record names one (`A_BLOB`); its length is `A_BLOB`'s.
+    pub blob: Option<Blob>,
+}
+
+/// Decode what [`AttachLink::recv`](super::link::AttachLink::recv) returned and pair the record
+/// with its blob.
+///
+/// * `Ok(None)`: a record of an even type this version does not know, skipped (its blob, if any,
+///   is dropped).
+/// * [`WireError::Protocol`]: the record names a blob and none came, or a blob came with a
+///   record that names none. The link is out of step with its peer; close it.
+/// * [`WireError::Malformed`]: the blob is not as long as `A_BLOB` says.
+pub fn open(received: Received) -> Result<Option<Opened>, WireError> {
+    let Some(record) = decode(received.record)? else {
+        return Ok(None);
+    };
+    match (record.blob_len(), received.blob) {
+        (Some(len), Some(blob)) => {
+            if blob.len() as u64 != len {
+                return Err(bad(
+                    "the blob is not as long as A_BLOB says: the sender is broken",
+                ));
+            }
+            Ok(Some(Opened {
+                record,
+                blob: Some(blob),
+            }))
+        }
+        (Some(_), None) => Err(WireError::Protocol(
+            "the record names a blob (A_BLOB) and none came with it",
+        )),
+        (None, Some(_)) => Err(WireError::Protocol(
+            "a blob came with a record that names none",
+        )),
+        (None, None) => Ok(Some(Opened { record, blob: None })),
+    }
+}
