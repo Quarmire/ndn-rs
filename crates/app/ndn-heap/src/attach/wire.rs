@@ -718,7 +718,7 @@ pub struct ItemRecord {
 pub enum NoticeBody {
     /// 1: the listing is read.
     CaughtUp,
-    /// 2: an entry this stream delivered was refused after the fact.
+    /// 2: an applied entry was refused after the fact (told whether or not this stream gave it).
     Withdrawn {
         /// The entry.
         id: EntryId,

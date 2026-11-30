@@ -947,7 +947,8 @@ impl NoticeBody {
         }))
     }
 
-    /// Notice 2: `id`, delivered by this stream, was refused after the fact for `why`.
+    /// Notice 2: the applied entry `id` was refused after the fact for `why` (told whether or not
+    /// this stream gave it).
     pub fn withdrawn(id: &EntryId, why: &Refusal) -> NoticeBody {
         NoticeBody::Withdrawn {
             id: id.clone(),
