@@ -747,10 +747,6 @@ impl RemoteFeed {
                 }
                 _ => None,
             },
-            GetNotice::Withdrawn { id, why } => self
-                .told
-                .knows(&id)
-                .then_some(GetNotice::Withdrawn { id, why }),
             other => Some(other),
         }
     }

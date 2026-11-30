@@ -626,12 +626,17 @@ pub enum GetNotice {
         /// How many.
         missed: u64,
     },
-    /// An entry this stream delivered was refused after the fact (a signed removal of its writer
-    /// reached this device, a cut left it out): the value that stands is the one that follows,
-    /// or none (a removal item) when the path has no head left. Told for an entry that was the
-    /// current value this stream had delivered at its path (with [`Heads::All`]: a head this
-    /// stream had told and still holds; what its withdrawal gives back, or [`GetNotice::HeadsEnded`]
-    /// when it gives nothing back, follows).
+    /// An applied entry was refused after the fact (a signed removal of its writer reached this
+    /// device, a cut left it out): drop what was derived from it. Told for **every** such entry,
+    /// whether or not this stream told it (a value it told and a later one superseded is refused
+    /// too; an entry it never held is ignored by dropping nothing), under any selector: it names
+    /// no path. When the entry was the value this stream had told at its path, the value that
+    /// stands is the one that follows, or none (a removal item) when the path has no head left
+    /// (with [`Heads::All`]: a head this stream had told and still holds; what its withdrawal
+    /// gives back, or [`GetNotice::HeadsEnded`] when it gives nothing back, follows). A kept
+    /// feed that ends because its reader was removed tells first the withdrawals of what it had
+    /// told that the removing record caused, then [`GetNotice::KeptEnded`]; a queue that
+    /// overflowed does not tell the withdrawals it dropped.
     Withdrawn {
         /// The entry.
         id: EntryId,

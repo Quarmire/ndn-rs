@@ -21,6 +21,7 @@ use super::verbs::{
 };
 use super::wire::ChannelMode;
 use crate::error::{HeapError, Refusal};
+use crate::log::Change;
 use crate::node::Node;
 use crate::node::tests::{Dev, boot, cfg, public, solo, space, world};
 use crate::register::EntryId;
@@ -346,6 +347,65 @@ async fn an_entry_refused_after_it_was_delivered_is_told_withdrawn_and_what_it_s
     let back = got[1].as_ref().unwrap();
     assert_eq!(seen(back), ("/a".to_owned(), "v1".to_owned(), "kept"));
     assert!(matches!(&back.kind, Kind::Kept(k) if k.id == first));
+}
+
+/// Refuse the entry `id` after the fact, as a removal or a cut does, and tell the feeds.
+fn refuse(heap: &Heap, dev: &Dev, node: &Node, id: &EntryId) {
+    let held = heap.held();
+    let mut log = held.inner.log.lock();
+    let fx = log.withdraw(&dev.name, id.seq, Refusal::NotMember);
+    held.inner.route(&node.inner, &log, fx, false);
+}
+
+/// Every applied entry refused after the fact is told, whether or not the stream told it: a
+/// value this stream gave and a later one superseded is refused too (a thief's two notes, the
+/// second one over the first), and a consumer that must see each refused entry (it audits them,
+/// or drops what it derived from each) is told both (heap.md §10.3 item 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_refused_after_a_later_value_superseded_it_is_told_withdrawn_too() {
+    let (dev, node, heap) = solo_heap(4096).await;
+    let mut items = heap.get(everything(), GetOptions::default()).unwrap();
+    let first = keep(&heap, "/a", "v1").await;
+    let second = keep(&heap, "/a", "v2").await;
+    assert_eq!(
+        views(&mut items),
+        vec![item("/a", "v1", "kept"), item("/a", "v2", "kept")]
+    );
+
+    refuse(&heap, &dev, &node, &first);
+    assert_eq!(
+        drain(&mut items),
+        vec![Err(GetNotice::Withdrawn {
+            id: first,
+            why: Refusal::NotMember
+        })],
+        "the superseded value is told withdrawn; the value that stands does not change"
+    );
+    refuse(&heap, &dev, &node, &second);
+    let got = drain(&mut items);
+    assert!(
+        matches!(got.first(), Some(Err(GetNotice::Withdrawn { id, .. })) if *id == second),
+        "{got:?}"
+    );
+}
+
+/// What the stream selects does not limit what it is told refused: a withdrawal names no path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_refused_at_another_path_is_told_withdrawn_to_a_stream_that_never_told_it() {
+    let (dev, node, heap) = solo_heap(4096).await;
+    let elsewhere = keep(&heap, "/a", "v").await;
+    let mut items = heap
+        .get(Select::Path(n("/b")), GetOptions::default())
+        .unwrap();
+    assert!(drain(&mut items).is_empty(), "nothing at /b");
+    refuse(&heap, &dev, &node, &elsewhere);
+    assert_eq!(
+        drain(&mut items),
+        vec![Err(GetNotice::Withdrawn {
+            id: elsewhere,
+            why: Refusal::NotMember
+        })]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -807,6 +867,64 @@ async fn an_open_kept_feed_ends_when_its_reader_is_removed_though_its_queue_neve
     assert!(
         why.contains("reader") && why.contains("owner"),
         "it says why and what to do: {why}"
+    );
+}
+
+/// A reader the space stops listing is still told, before the feed ends, what the same record
+/// withdrew of what it had been given (a removed writer's own offline entry is refused by her
+/// removal: she holds it, and is told it did not stand), and no other entry's withdrawal: she
+/// has no business with what she was never given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_ending_for_its_removed_reader_first_tells_the_withdrawals_of_what_it_gave() {
+    let w = three(LinkConfig::default(), 4096).await;
+    let mut items = carol_get(&w, kept_only());
+    assert_eq!(drain(&mut items), vec![], "an empty space has no listing");
+    let given = keep(&w.bob(), "/given", "v").await;
+    holds(&w, "/given", "v").await;
+    let got = drain(&mut items);
+    assert!(
+        matches!(&got[..], [Ok(g)] if matches!(&g.kind, Kind::Kept(k) if k.id == given)),
+        "carol was given the entry: {got:?}"
+    );
+
+    // The refusals of the record that removes her, as the log tells them when it adopts it.
+    let stranger = EntryId {
+        device: n("/bob/phone"),
+        seq: 99,
+        digest: [7; 32],
+    };
+    let carol = w.carol().inner.space_of(&space()).unwrap();
+    for id in [&stranger, &given] {
+        carol.tell(Change::Withdrawn {
+            id: id.clone(),
+            why: Refusal::NotMember,
+        });
+    }
+    let owner = w.rig.nodes[0].space(&space()).unwrap();
+    owner
+        .change(MembersChange {
+            remove: vec![n("/carol")],
+            ..MembersChange::default()
+        })
+        .await
+        .unwrap();
+    eventually("carol holds the removal", || {
+        !carol.log.lock().fold.is_reader(&n("/carol"))
+    })
+    .await;
+
+    let got = drain(&mut items);
+    let [
+        Err(GetNotice::Withdrawn { id, why }),
+        Err(GetNotice::KeptEnded { .. }),
+    ] = &got[..]
+    else {
+        panic!("the withdrawal of what she was given, then the end, nothing else: {got:?}")
+    };
+    assert_eq!((id, why), (&given, &Refusal::NotMember));
+    assert!(
+        matches!(items.next().now_or_never(), Some(None)),
+        "and the kept side is over"
     );
 }
 

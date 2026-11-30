@@ -2998,9 +2998,18 @@ never the current value of a path.
    belongs to, not proof that this frame came from that device. `Emitted::verified`
    says whether a signed checkpoint listed the frame before it was given (always
    `false` for `Trust::Prompt`; channel.md §17.6, §13.12 item 31).
-5. *Entries refused after the fact* are told `GetNotice::Withdrawn { id, why }` if
-   this stream gave `id` as the value of its path; the entry it superseded
-   returns as the next `Kept`. The members and the alerts are not data and
+5. *Entries refused after the fact* are told `GetNotice::Withdrawn { id, why }` for **every**
+   applied entry refused (§3.8), whether or not this stream told it: a stream whose value of
+   a path a later one superseded still hears that the older was refused (a thief's two notes,
+   the second over the first, each withdrawn by the cut), and a stream that never held the
+   entry drops nothing and ignores it. The notice names no path, so it is told under any
+   selector, to every kept stream of the space (a reader of the space is told the id and the
+   reason, no content), and a consumer that must see each refused entry (an audit, or code
+   that drops what it derived from each) is told each. The entry the refused one superseded
+   returns as the next `Kept` when it was this stream's value. It is told best effort in
+   one case: a queue that overflowed drops it (§10.4, a slow reader). A feed that ends
+   because its reader was removed tells, first, those it had told that the removing record
+   withdrew (§10.4). The members and the alerts are not data and
    are not given by a kept `get`: `StateNotices` asks for them (item 11, §10.4).
 6. *`heads: Heads::All`* tells every head of a path, not the winner only: the first
    listing is, per path in path order, **every head in rank order** (§10.1: the winner
@@ -3032,8 +3041,8 @@ never the current value of a path.
    `id → value`, deletes `supersedes`, inserts the item, and is never left holding a head
    the register no longer has. A head that leaves with no new head to carry it (a withdrawn
    entry with nothing to restore; an entry that arrives already superseded and supersedes
-   a told head) is told as `GetNotice::HeadsEnded { path, ids }`; a withdrawn entry this
-   stream told is also told `Withdrawn`, and a superseded entry that **returns** (its
+   a told head) is told as `GetNotice::HeadsEnded { path, ids }`, after the `Withdrawn` of
+   the entry (item 5); a superseded entry that **returns** (its
    superseder withdrawn) is told again, as an item that supersedes the withdrawn head,
    because the stream no longer holds it. A value in pieces that is not whole here is told
    when its last piece is held, and what it supersedes with it.
@@ -3202,8 +3211,9 @@ under one lock, so no change falls between them and none is told twice, and answ
    listing is never lagged and does not count against `watch_queue`.
 2. **The changes**, in the order the register applied them: a `Kept` item for a new value; a
    `Kept` item with `removed: true` and empty `bytes` for a removal; and
-   `GetNotice::Withdrawn { id, why }` (an applied entry was refused after the fact, §3.8: drop
-   what was derived from `id`; the paths whose deciding head moved follow as `Kept` items).
+   `GetNotice::Withdrawn { id, why }` (an applied entry was refused after the fact, §3.8, told
+   for every such entry whether or not this stream told it, item 5 of §10.3: drop what was
+   derived from `id`; the paths whose deciding head moved follow as `Kept` items).
 
 Dropping the `Items` ends the registration; its kept side ends by itself once the node stopped
 or the space was left. A reader that keeps what it was told keeps it by `Kept.id`, and drops
@@ -3213,7 +3223,8 @@ what a `Withdrawn`, a removal or `supersedes` names.
 not fit is dropped and counted, and so is every later one until the reader has read what was
 queued; the stream is then **not** told how many: it reads the heads again under the space's
 lock and gives each path's current value it did not give (§10.3 `get` item 3), so a host has
-nothing to repair. A slow reader never slows a put, a fetch or another reader. The changes of
+nothing to repair (the one thing it is not told then is a `Withdrawn` among the changes
+dropped: the values it keeps by `Kept.id` are right, only the notice is missing). A slow reader never slows a put, a fetch or another reader. The changes of
 other paths are never queued for a stream over a selector (they would only fill it), so no
 flood of them makes it read again. `get` is **not resumable** and tells no history: it lists
 the current heads, and what it told is kept by `Kept.id`.
@@ -3222,7 +3233,11 @@ the current heads, and what it told is kept by `Kept.id`.
 its selector: it is not a second source of truth for kept data. It refuses the listing
 (`NotReady`, as `kept` does) while an entry of a sealed space is held closed, and an open kept
 feed ends with `GetNotice::KeptEnded { why }` when its reader is removed or when it must read
-the heads again while an entry is held closed (channel.md §17.5, §17.7).
+the heads again while an entry is held closed (channel.md §17.5, §17.7). A feed that ends
+because its reader was removed first tells the `Withdrawn` of the entries it had told that the
+same record withdrew (a removed writer's offline entry, refused by her removal: her device holds it and is told
+it did not stand; the notice names the entry and why, nothing of the space), then `KeptEnded`;
+it tells no other entry's withdrawal and nothing after.
 
 **`get` with every head** is the same queue and the same order with one more kind of
 entry in it: for a stream that asked for `Heads::All` the register's changes are the
@@ -3274,7 +3289,7 @@ queued.
 |---|---|
 | `Change::Put` (every head held at the start, then each new winner) | a kept `get`: `Kept` items, the listing first, then the changes |
 | `Change::Removed` | a kept `get`: a `Kept` item with `removed: true` and empty bytes |
-| `Change::Withdrawn { id, why }` | `GetNotice::Withdrawn { id, why }` of a kept `get` (for an entry that stream told) |
+| `Change::Withdrawn { id, why }` | `GetNotice::Withdrawn { id, why }` of a kept `get`, **for every applied entry refused after the fact**, whether or not that stream told it (§10.3 `get` item 5) |
 | `Change::Members(Members)` | `GetNotice::Members`, `Epoch`, `Ready` and `EpochKey` with `StateNotices::MEMBERS` (also: `members()`, `epoch()`, `ready()`, `holds_epoch_key()` as snapshot reads) |
 | `Change::Alert(Alert)`, the standing and refused alerts at the start | `GetNotice::Alert` with `StateNotices::ALERTS`, the same list at the start and the same bounds (§10.6) |
 | `Change::Lagged { missed }` | none for kept values (never lagged: §10.3 `get` item 3); `GetNotice::Lagged { missed }` for the alerts of a state feed past 64 unread; the state values coalesce |
@@ -3705,7 +3720,7 @@ force is `NotReady`.
 | Thief reuses an accepted seq in another space | Refused: the cut's runs are per `<D>/32=log/<S>` prefix. | §9.5 |
 | Thief signs other bytes at an accepted name | Refused: only the digests the manifest lists are accepted, and in-cut entries are fetched by their exact digest. | §9.5 |
 | Manifest packets withheld | The entries they list stay pending, never accepted with other bytes; they are fetched from another holder. | §9.5, §7.4 |
-| Revocation arrives after a thief's entry was accepted | On adopting the revoking context the node withdraws it and tells every `get` stream that gave it (`GetNotice::Withdrawn`); in-cut entries stay. | §3.8, §9.7 |
+| Revocation arrives after a thief's entry was accepted | On adopting the revoking context the node withdraws it and tells every `get` stream of the space (`GetNotice::Withdrawn`, for every entry withdrawn, a superseded one too); in-cut entries stay. | §3.8, §9.7 |
 | Issuer revoked after its keys' entries were held | On adopting the revoking context, and on restore, every held entry of the persons affected is judged again with the whole walk; those whose chain passes the revoked issuer are withdrawn. | §9.7 |
 | Honest work outside the cut | Refused and listed with its full name and digest; the owner re-admits it by exact name and digest, and every node holding it then applies it. | §9.5 |
 | Certificate renewed, or expired | The key's entries verify alike under the old and the new certificate; the log continues. A key whose certificate lapsed without renewal is the exception, for every role the context lists in DataRequiresCut: refused (`Lapsed`, not kept) until its renewal or its cut. | §9.3 |

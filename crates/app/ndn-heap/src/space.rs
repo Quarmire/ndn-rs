@@ -225,7 +225,7 @@ impl Queue {
     pub(crate) fn push(&self, change: Change) {
         let wanted = match &change {
             Change::Put(item) | Change::Removed(item) => !self.heads && self.wants(&item.path),
-            // Names no path: a feed that told the entry says so, and one that did not, ignores it.
+            // Names no path, and is told to every feed: each applied entry refused after the fact.
             Change::Withdrawn { .. } => true,
             // Not a value of a path: told to the state feeds, never queued here.
             Change::Alert(_) => false,
@@ -281,6 +281,18 @@ impl Queue {
     /// the forgetting and the read.
     fn caught_up(&self) {
         self.st.lock().missed = 0;
+    }
+
+    /// The withdrawals still queued, taken out; the rest of the queue is dropped (a feed that
+    /// ends tells nothing else of it).
+    fn withdrawn(&self) -> Vec<(EntryId, Refusal)> {
+        let live = std::mem::take(&mut self.st.lock().live);
+        live.into_iter()
+            .filter_map(|slot| match slot {
+                Slot::Change(Change::Withdrawn { id, why }) => Some((id, why)),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -376,8 +388,8 @@ impl RegisterFeed {
     /// told only while it is the head of its path and whole (it is told as a change when its
     /// last piece is held). A notice the listing makes is held for [`Self::step`].
     pub(crate) fn listing_next(&mut self) -> Option<Got> {
-        if let Some(notice) = self.reader_gone() {
-            self.held.push_back(notice);
+        self.reader_gone();
+        if self.ended {
             return None;
         }
         loop {
@@ -440,10 +452,11 @@ impl RegisterFeed {
                 }
                 Some(KeptStep::Got(kept_got(item, true)))
             }
-            Change::Withdrawn { id, why } => self
-                .told
-                .knows(&id)
-                .then_some(KeptStep::Notice(GetNotice::Withdrawn { id, why })),
+            // Every applied entry refused after the fact, whether or not this feed told it: it
+            // may have told it and told a later value over it since, and it names no path.
+            Change::Withdrawn { id, why } => {
+                Some(KeptStep::Notice(GetNotice::Withdrawn { id, why }))
+            }
             Change::Alert(_) => None,
         }
     }
@@ -565,7 +578,8 @@ impl RegisterFeed {
         if let Some(notice) = self.held.pop_front() {
             return KeptStep::Notice(notice);
         }
-        if let Some(notice) = self.reader_gone() {
+        self.reader_gone();
+        if let Some(notice) = self.held.pop_front() {
             return KeptStep::Notice(notice);
         }
         loop {
@@ -582,7 +596,8 @@ impl RegisterFeed {
                 None => match self.queue.take() {
                     Taken::Slot(slot) => slot,
                     Taken::Behind => {
-                        if let Some(notice) = self.catch_up() {
+                        self.catch_up();
+                        if let Some(notice) = self.held.pop_front() {
                             return KeptStep::Notice(notice);
                         }
                         continue;
@@ -630,39 +645,49 @@ impl RegisterFeed {
         }
     }
 
-    /// The kept part is over: nothing more is told, and what was read ahead is forgotten.
-    fn end(&mut self, why: String) -> GetNotice {
+    /// The kept part is over: nothing more is told, and what was read ahead is forgotten. What
+    /// the record that ended it withdrew of what the feed told is the last thing told (its
+    /// effects are queued under the lock that moved the fold, so they are all here when the end
+    /// is found): the reader holds those entries, and a withdrawal names no more than the entry
+    /// and why. What was queued besides is not told, and no other entry's withdrawal either.
+    /// All of it is held for [`Self::step`], in order, ending with the notice of the end.
+    fn end(&mut self, why: String) {
         self.ended = true;
         self.listed.clear();
         self.again.clear();
         self.ready.clear();
-        GetNotice::KeptEnded { why }
+        for (id, why) in self.queue.withdrawn() {
+            if self.told.knows(&id) {
+                self.held.push_back(GetNotice::Withdrawn { id, why });
+            }
+        }
+        self.held.push_back(GetNotice::KeptEnded { why });
     }
 
-    /// The notice that ends the feed when this device's person is no reader of the space any
-    /// more, looked for when the fold moved since the last look (a removal is an entry, and an
-    /// entry that changes the fold moves it). What was queued before the removal reached this
-    /// node is not told: a removed member gets no kept value.
-    fn reader_gone(&mut self) -> Option<GetNotice> {
+    /// End the feed, saying so, when this device's person is no reader of the space any more,
+    /// looked for when the fold moved since the last look (a removal is an entry, and an entry
+    /// that changes the fold moves it). What was queued before the removal reached this node is
+    /// not told, bar what [`Self::end`] tells: a removed member gets no kept value.
+    fn reader_gone(&mut self) {
         if self.ended {
-            return None;
+            return;
         }
         let version = self.fold_version.load(Ordering::SeqCst);
         if version == self.checked {
-            return None;
+            return;
         }
         let space = Arc::clone(&self.space);
         let log = space.log.lock();
         // Read before the lock: a move meanwhile is looked at on the next call.
         self.checked = version;
-        space.check_reader(&log).err().map(|_| {
+        if space.check_reader(&log).is_err() {
             self.end(format!(
                 "this device's person is no reader of {} any more (a removal reached this node), \
                  so its kept values are no longer given: ask the owner to add this person as a \
                  reader",
                 space.name
-            ))
-        })
+            ));
+        }
     }
 
     /// The queue overflowed: the changes it dropped are not told as a number, the heads are read
@@ -675,25 +700,27 @@ impl RegisterFeed {
     /// when its reader was removed, or while an entry of a sealed space is held closed: its path
     /// is unknown, so a head may be an older value of it, or a removal's target, and `kept` is
     /// refused for the same reason.
-    fn catch_up(&mut self) -> Option<GetNotice> {
+    fn catch_up(&mut self) {
         let space = Arc::clone(&self.space);
         let log = space.log.lock();
         self.queue.caught_up();
         if space.check_reader(&log).is_err() {
-            return Some(self.end(format!(
+            self.end(format!(
                 "this device's person is no reader of {} any more, so its kept values are no \
                  longer given: ask the owner to add this person as a reader",
                 space.name
-            )));
+            ));
+            return;
         }
         if log.sealed() && log.has_closed() {
-            return Some(self.end(format!(
+            self.end(format!(
                 "the kept values cannot be read again while an entry of {} is held closed \
                  (sealed in an epoch whose key this device does not hold yet, its path unknown): \
                  {}",
                 space.name,
                 space.sealed_error(&log)
-            )));
+            ));
+            return;
         }
         if self.heads == Heads::All {
             let mut owed: BTreeMap<Name, Slot> = BTreeMap::new();
@@ -717,7 +744,7 @@ impl RegisterFeed {
             }
             owed.extend(gone_slots(&log, &self.told, Heads::All));
             self.again.extend(owed.into_values());
-            return None;
+            return;
         }
         let mut owed: BTreeMap<Name, Slot> = BTreeMap::new();
         let heads: Vec<&Head> = match &self.select {
@@ -745,7 +772,6 @@ impl RegisterFeed {
         }
         owed.extend(gone_slots(&log, &self.told, Heads::Winner));
         self.again.extend(owed.into_values());
-        None
     }
 }
 

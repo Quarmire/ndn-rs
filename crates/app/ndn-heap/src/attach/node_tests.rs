@@ -856,6 +856,70 @@ async fn an_attached_state_get_tells_the_mirrors_changes_and_never_alerts() {
     assert!(matches!(err, HeapError::BadRequest { .. }), "{err:?}");
 }
 
+/// An attached `get` is told every withdrawal the holder's register makes, as a held one is
+/// (heap.md §10.3 `get` item 5): the entry a later value superseded in the stream (the app was
+/// given both) and one at a path the stream does not select.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attached_get_is_told_each_withdrawal_a_superseded_entry_and_one_beyond_its_selector() {
+    let bed = Bed::new().await;
+    bed.rig.auth.set("app", &[(space(), Right::Read)]);
+    let linked = link_node(&bed.rig, "app");
+    let heap = linked.node.open(&space()).await.unwrap();
+    let mut items = heap
+        .get(
+            Select::Prefix(n("/a")),
+            GetOptions {
+                live: Live::Off,
+                ..GetOptions::default()
+            },
+        )
+        .unwrap();
+    async fn next(items: &mut Items) -> Result<Got, GetNotice> {
+        tokio::time::timeout(Duration::from_secs(20), items.next())
+            .await
+            .expect("the stream tells in time")
+            .expect("it does not end")
+    }
+    let first = bed
+        .heap
+        .put(&n("/a"), Bytes::from("v1"), put_options())
+        .await
+        .unwrap();
+    let second = bed
+        .heap
+        .put(&n("/a"), Bytes::from("v2"), put_options())
+        .await
+        .unwrap();
+    let elsewhere = bed
+        .heap
+        .put(&n("/b"), Bytes::from("w"), put_options())
+        .await
+        .unwrap();
+    for want in [&first, &second] {
+        let got = next(&mut items).await.expect("a value");
+        assert!(
+            matches!(&got.kind, Kind::Kept(k) if k.id == *want),
+            "{got:?}"
+        );
+    }
+
+    for id in [&first, &elsewhere] {
+        let held = bed.heap.held();
+        let mut log = held.inner.log.lock();
+        let fx = log.withdraw(&id.device, id.seq, crate::error::Refusal::NotMember);
+        held.inner.route(&bed.node.inner, &log, fx, false);
+    }
+    for want in [&first, &elsewhere] {
+        assert_eq!(
+            next(&mut items).await.expect_err("a notice"),
+            GetNotice::Withdrawn {
+                id: want.clone(),
+                why: crate::error::Refusal::NotMember
+            }
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_consumer_overflows_reads_again_and_loses_no_kept_value() {
     let bed = Bed::new().await;
