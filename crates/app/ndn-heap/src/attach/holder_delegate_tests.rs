@@ -615,17 +615,37 @@ async fn a_witnessed_channel_refuses_a_list_that_differs_and_one_it_could_not_re
     // The frames as read: signed.
     let r = request(&w.app, o.id, 0, 0, 4, &both, true);
     assert!(matches!(sign(&w.app, r).await, Signed::Yes(_)));
-    // A reader that was lapped could not witness the range after it: nothing is signed.
-    for seq0 in 10..(10 + 300) {
-        ring.carrier
-            .try_send_datagram(frame(o.id, seq0, SideKind::Data, 5))
-            .unwrap();
+    // A reader that was lapped could not witness what it lost. The frames are written inside a
+    // pass (the reader is woken at its end), 300 of them over the lane's 256: it loses the
+    // first 44, told as a gap, and reads the last 256.
+    ring.carrier.batch_begin();
+    let all: Vec<Bytes> = (10..310)
+        .map(|s| frame(o.id, s, SideKind::Data, 5))
+        .collect();
+    for f in &all {
+        ring.carrier.try_send_datagram(f.clone()).unwrap();
     }
-    let r = request(&w.app, o.id, 0, 4, 400, &[], true);
+    ring.carrier.batch_done();
+    let kept: Vec<(u64, [u8; HASH_LEN])> = (54..310u64)
+        .map(|s| (s, frame_hash(&all[(s - 10) as usize])))
+        .collect();
+    // The list is exactly what the holder read, and still it is not signed: frames of the range
+    // were lost to it, and the refusal says which.
+    let r = request(&w.app, o.id, 0, 4, 310, &kept, true);
     let Signed::No(refusal) = sign(&w.app, r).await else {
-        panic!("not signed");
+        panic!("a range the holder was lapped on is not signed");
     };
     assert_eq!(refusal.reason, CkptReason::ListDiffers);
+    assert!(
+        refusal
+            .text
+            .unwrap()
+            .contains("could not witness frames 3..53"),
+        "it names the frames it lost"
+    );
+    // The next range starts past what was lost, and is signed.
+    let r = request(&w.app, o.id, 0, 54, 310, &kept, true);
+    assert!(matches!(sign(&w.app, r).await, Signed::Yes(_)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

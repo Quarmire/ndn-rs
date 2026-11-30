@@ -565,13 +565,13 @@ async fn at_most_four_requests_are_outstanding_on_a_channel_and_the_rest_are_rat
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ckpt_sign_is_not_delayed_behind_a_bulk_watch() {
     let t = ringed(DispatcherLimits {
-        bulk_queue: 256 * 1024,
+        bulk_queue: 4 * 1024 * 1024,
         ..limits()
     })
     .await;
     t.grant("a", Right::Write);
     let item = 200 * 1024;
-    let total = 40;
+    let total = 60;
     for i in 0..total {
         t.bed
             .heap
@@ -590,19 +590,35 @@ async fn a_ckpt_sign_is_not_delayed_behind_a_bulk_watch() {
     a.app.send(watch_all(a.app.req(), &space())).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let r = request(&a.app, o.id, 0, 0, 10, &[], false);
-    let req = r.req;
     a.app.send(Record::CkptSign(r)).await;
-    a.app.link.stall_recv(false);
-    let started = StdInstant::now();
-    let answer = a.app.answer_of(req).await.record;
-    assert!(matches!(answer, Record::CkptSigned(_)));
+    // The holder reads the request and queues its answer while the stream waits behind the
+    // app's stalled read.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pulled = t.bed.rig.dispatcher.stats().items_sent;
     assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "the signature came in {:?}, ahead of the bulk stream",
-        started.elapsed()
+        pulled < total as u64,
+        "the stream is paused: {pulled} of {total} pulled"
+    );
+    a.app.link.stall_recv(false);
+    // Read what the holder sends: the signature comes after at most the records already on their
+    // way (the one in the writer's hand and the link's buffer), not after the stream.
+    let started = StdInstant::now();
+    let mut before = 0;
+    loop {
+        match a.app.recv().await {
+            Record::CkptSigned(_) => break,
+            _ => before += 1,
+        }
+    }
+    // What the link already held when the app stalled (about nine records) is ahead of the
+    // signature, as it is for anything; the 4 MiB (twenty items) of the bulk queue are not.
+    assert!(
+        before <= 15,
+        "{before} records of the stream went before the signature"
     );
     assert!(
-        t.bed.rig.dispatcher.stats().items_sent < total as u64,
-        "the stream was still pending when the answer came"
+        started.elapsed() < Duration::from_millis(250),
+        "the signature came in {:?}",
+        started.elapsed()
     );
 }
