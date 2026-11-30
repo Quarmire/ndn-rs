@@ -2056,6 +2056,56 @@ async fn a_kept_feed_that_reads_the_heads_again_ends_while_an_entry_is_held_clos
     assert!(matches!(feed.step(), KeptStep::Ended), "and it is over");
 }
 
+/// A reader's removal moves the fold and queues its withdrawals in one locked step, so a feed
+/// that checked its reader just before and takes a slot just after finds a withdrawal in its
+/// queue with the check stale: it must look again before it tells it, and a removed reader is
+/// told nothing of an entry it was never given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_between_the_reader_check_and_the_take_tells_no_stranger_withdrawal() {
+    let devs = world(&["/alice/laptop", "/bob/laptop"]).await;
+    let (alice, _) = boot(&devs[0], cfg()).await;
+    let heap = alice.create(&space(), private(&["/bob"])).await.unwrap();
+    let (bob, _) = boot(&devs[1], cfg()).await;
+    let theirs = bob.open(&space()).await.unwrap();
+    deliver(&devs[0], &bob).await;
+    let mut feed = theirs
+        .held()
+        .inner
+        .kept_feed(
+            &bob.inner,
+            Select::Prefix(Name::root()),
+            crate::Heads::Winner,
+        )
+        .unwrap();
+    // The check of this step passes: the reader is still listed.
+    assert!(matches!(feed.step(), KeptStep::Pending));
+    // What the removing record queues, and then moves the fold.
+    let stranger = crate::wire::EntryRef {
+        device: n("/alice/laptop"),
+        seq: 99,
+        digest: [7; 32],
+    };
+    feed.queue.push(Change::Withdrawn {
+        id: stranger,
+        why: crate::error::Refusal::NotMember,
+    });
+    heap.change(changed(&[], &[], &["/bob"])).await.unwrap();
+    deliver(&devs[0], &bob).await;
+    assert!(
+        !theirs.held().inner.log.lock().fold.is_reader(&n("/bob")),
+        "bob holds the removal"
+    );
+    // The take that follows the stale check.
+    match feed.advance() {
+        KeptStep::Notice(GetNotice::KeptEnded { .. }) => {}
+        KeptStep::Notice(other) => panic!("a removed reader was told {other:?} before its end"),
+        KeptStep::Got(_) => panic!("a removed reader was given a value"),
+        KeptStep::Pending => panic!("the feed did not see its reader removed"),
+        KeptStep::Ended => panic!("the feed ended without saying why"),
+    }
+    assert!(matches!(feed.step(), KeptStep::Ended), "and it is over");
+}
+
 /// What a kept feed does not want never takes a place in its queue: a flood of changes of other
 /// paths and of members does not overflow a feed over one path, so it never has to read the
 /// heads again (which costs the log's lock and a scan of every head).

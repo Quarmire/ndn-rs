@@ -259,6 +259,12 @@ impl Queue {
         self.st.lock().closed
     }
 
+    /// A slot taken and not used: back at the front. The queue may hold one more than its
+    /// capacity for the moment, if a change was queued meanwhile.
+    fn put_back(&self, slot: Slot) {
+        self.st.lock().live.push_front(slot);
+    }
+
     /// The next thing for a feed: a queued slot, that changes were dropped (told only once what
     /// was queued has been read, so the feed reads the heads again and is never told a number),
     /// that the queue is closed, or nothing yet. The caller registers its waker.
@@ -579,6 +585,11 @@ impl RegisterFeed {
             return KeptStep::Notice(notice);
         }
         self.reader_gone();
+        self.advance()
+    }
+
+    /// [`Self::step`] past the check of the reader.
+    fn advance(&mut self) -> KeptStep {
         if let Some(notice) = self.held.pop_front() {
             return KeptStep::Notice(notice);
         }
@@ -594,7 +605,21 @@ impl RegisterFeed {
             let slot = match self.again.pop_front() {
                 Some(slot) => slot,
                 None => match self.queue.take() {
-                    Taken::Slot(slot) => slot,
+                    Taken::Slot(slot) => {
+                        // A removal moves the fold and queues its withdrawals in one locked
+                        // step: if that was after the check, this slot may be one of them (or
+                        // a value queued before it), so the reader is looked at again with the
+                        // slot back in the queue, where `end` filters it as it does the rest.
+                        if self.fold_version.load(Ordering::SeqCst) != self.checked {
+                            self.queue.put_back(slot);
+                            self.reader_gone();
+                            if let Some(notice) = self.held.pop_front() {
+                                return KeptStep::Notice(notice);
+                            }
+                            continue;
+                        }
+                        slot
+                    }
                     Taken::Behind => {
                         self.catch_up();
                         if let Some(notice) = self.held.pop_front() {
