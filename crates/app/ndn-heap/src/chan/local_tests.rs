@@ -472,7 +472,7 @@ async fn the_local_item_carries_its_slot() {
             &feed.sinks(),
             channel,
             &n("/same"),
-            Bytes::from_static(b"y"),
+            &Bytes::from_static(b"y"),
             7,
         );
     }
@@ -891,4 +891,102 @@ async fn an_emitter_that_waits_for_room_wakes_a_parked_reader_at_once() {
         .await
         .expect("room again")
         .unwrap();
+}
+
+// ---- what the feed does with the sender's payload -----------------------------------------------
+
+/// The feed borrows the sender's payload: a payload it copies (at most 16 KiB, item 9) costs one
+/// allocation, the copy, and no clone of the sender's `Bytes` (a clone of one that is a vector's
+/// allocates the shared header, and the sender's buffer stays shared until the message is
+/// written); a larger payload is shared with the reader (the same octets, a clone).
+#[test]
+fn the_feed_borrows_a_payload_it_copies_and_shares_one_it_does_not() {
+    use std::sync::Arc;
+
+    use super::alloc_probe::count_allocations;
+    use super::items::Sink;
+    use super::local::{Local, SinkSet};
+    use super::verbs::{Author, Modes};
+    use super::wire::ChannelMode;
+
+    let set = Arc::new(SinkSet::default());
+    let sink = Arc::new(Sink::new(
+        space(),
+        everything(),
+        Modes::only(ChannelMode::Reliable),
+        Congestion::Block,
+        Trust::Prompt,
+    ));
+    set.add(Arc::clone(&sink));
+    let feed = Local::new(
+        set,
+        space(),
+        ChannelMode::Reliable,
+        Author::shared(n("/person"), n("/device")),
+        0,
+    );
+    let sinks = feed.sinks();
+    let path = n("/a");
+    // The queue's own growth, once.
+    feed.deliver(&sinks, 1, &path, &Bytes::from(vec![0u8; 8]), 0);
+    sink.queued();
+    for (len, shared) in [
+        (1usize, false),
+        (8, false),
+        (100, false),
+        (16 * 1024, false),
+        (16 * 1024 + 1, true),
+        (64 * 1024, true),
+    ] {
+        let payload = Bytes::from(vec![5u8; len]);
+        let ((), allocations) = count_allocations(|| feed.deliver(&sinks, 1, &path, &payload, 1));
+        let got = sink.queued();
+        assert_eq!(got.len(), 1, "{len} octets: one item");
+        assert_eq!(&got[0].bytes[..], &payload[..], "{len} octets: the octets");
+        assert_eq!(
+            got[0].bytes.as_ptr() == payload.as_ptr(),
+            shared,
+            "{len} octets: shared exactly when it is over the copy limit"
+        );
+        // A copy is one allocation. A shared payload is a clone, which allocates at most the
+        // shared header a vector's `Bytes` gets when it is first cloned.
+        assert!(allocations <= 1, "{len} octets: {allocations} allocations");
+        assert!(
+            shared || allocations == 1,
+            "{len} octets: a copy allocates once"
+        );
+    }
+}
+
+/// The channel keeps the readers it selected between emissions and selects again when the set of
+/// readers changed: a reader opened between two emissions is given the second and not the first,
+/// and a reader that was dropped is not given the third and is not kept alive by the channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_channels_kept_readers_follow_the_nodes_readers() {
+    let (_dev, node, heap) = solo_heap().await;
+    let mut first = heap.get(everything(), emitted_only()).unwrap();
+    let path = n("/k");
+    let emit =
+        |value: &'static [u8]| heap.emit(&path, Bytes::from_static(value), EmitOptions::reliable());
+    emit(b"1").await.unwrap();
+    let mut second = heap.get(everything(), emitted_only()).unwrap();
+    emit(b"2").await.unwrap();
+    let sink = std::sync::Arc::downgrade(&node.inner.chan.rx.sink_set().lock()[0]);
+    drop(first.next().now_or_never());
+    let seen = |items: &mut Items| -> Vec<String> {
+        drain(items)
+            .into_iter()
+            .map(|r| text(&r.expect("items only")).1)
+            .collect()
+    };
+    // `first` read "1" above; what it holds now is "2".
+    assert_eq!(seen(&mut first), ["2"], "the first reader had 1, then 2");
+    assert_eq!(seen(&mut second), ["2"], "the second was opened after 1");
+    drop(first);
+    emit(b"3").await.unwrap();
+    assert!(
+        sink.upgrade().is_none(),
+        "the channel selected again and let go of the reader that was dropped"
+    );
+    assert_eq!(seen(&mut second), ["3"]);
 }

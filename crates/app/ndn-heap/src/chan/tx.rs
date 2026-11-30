@@ -1686,13 +1686,13 @@ impl TxChannel {
             if let Some((feed, sinks)) = &local
                 && let Some(whole) = for_local
             {
-                feed.deliver(sinks, self.id, path, whole, st.next_seq - 1);
+                feed.deliver(sinks, self.id, path, &whole, st.next_seq - 1);
             }
             return Ok(Step::Done(self.kicks(st)));
         }
         let seq = st.take_seq();
         if let Some((feed, sinks)) = &local {
-            feed.deliver(sinks, self.id, path, payload.clone(), seq);
+            feed.deliver(sinks, self.id, path, payload, seq);
         }
         if let Some(stand) = opts.stand {
             let _ = st
@@ -1848,7 +1848,7 @@ impl TxChannel {
         if !window && opts.stand.is_none() {
             if let Some((feed, sinks)) = local {
                 let seq = st.take_seq();
-                feed.deliver(sinks, self.id, path, payload.clone(), seq);
+                feed.deliver(sinks, self.id, path, payload, seq);
             }
             return Ok(Step::Done(Kick::default()));
         }
@@ -1881,7 +1881,7 @@ impl TxChannel {
             st.history.record(held, &w, now);
         }
         if let Some((feed, sinks)) = local {
-            feed.deliver(sinks, self.id, path, payload.clone(), seq);
+            feed.deliver(sinks, self.id, path, payload, seq);
         }
         Ok(Step::Done(Kick::default()))
     }

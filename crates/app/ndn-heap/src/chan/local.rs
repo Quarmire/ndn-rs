@@ -295,13 +295,16 @@ impl Local {
 
     /// Give `payload`, emitted at `path` as sequence `seq` of channel `channel`, to every sink
     /// that takes it. Each reader is woken by [`ReaderWaker`]'s rule (at once after a quiet gap,
-    /// else by a flush armed for the end of the gap).
+    /// else by a flush armed for the end of the gap). The payload is borrowed: a copy is made for
+    /// the readers (item 9), and only a payload too large to copy is cloned, so the sender's own
+    /// buffer is not made shared for a message that is copied (a clone of a `Bytes` that is one
+    /// vector's allocates a shared header, and later frees it).
     pub(crate) fn deliver(
         &self,
         sinks: &[Arc<Sink>],
         channel: u64,
         path: &Name,
-        payload: Bytes,
+        payload: &Bytes,
         seq: u64,
     ) {
         // Nothing is made for a message no reader's selector keeps.
@@ -315,9 +318,9 @@ impl Local {
             (0, 0)
         };
         let payload = if payload.len() <= COPY_MAX {
-            Bytes::copy_from_slice(&payload)
+            Bytes::copy_from_slice(payload)
         } else {
-            payload
+            payload.clone()
         };
         let weight = payload.len();
         let mut out = [Out {

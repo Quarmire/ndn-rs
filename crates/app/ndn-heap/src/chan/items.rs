@@ -332,6 +332,13 @@ impl Sink {
         self.select.matches(path)
     }
 
+    /// Every item queued, taken in order (tests of what the feed hands a sink).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> Vec<Got> {
+        let mut st = self.state.lock();
+        std::iter::from_fn(|| st.take_item()).collect()
+    }
+
     /// Whether a `Reliable` or `Window` message cannot be taken now without discarding or
     /// passing the bound: the receiver does not take the next stream frame while this holds.
     pub(crate) fn blocks(&self) -> bool {
