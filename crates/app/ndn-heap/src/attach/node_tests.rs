@@ -14,8 +14,9 @@ use super::auth::Right;
 use super::error_map_tests::{heap_errors, proof_errors, serve_errors};
 use super::holder_kit::{App, Bed, eventually};
 use super::holder_tests::refused;
-use super::link::LostWhy;
-use super::node_kit::{duo, fake_holder, link_node, open_by_hand, state_body};
+use super::link::{LostWhy, Peer};
+use super::node_kit::{duo, fake_holder, fake_holder_as, link_node, open_by_hand, state_body};
+use super::reattach_tests::kept_only;
 use super::wire::{self, Record, Refused};
 use crate::Alert;
 use crate::chan::items::Items;
@@ -191,15 +192,28 @@ async fn a_call_in_flight_at_link_loss_is_answered_with_the_unknown_outcome_text
     assert_eq!(later.next(), NextStep::RetryLater);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_hung_holder_fails_calls_in_one_second_with_the_hung_text() {
-    let (node, holder) = fake_holder("app");
-    let heap = open_by_hand(&node, &holder, &space(), state_body(Right::Write)).await;
+/// The holder as the link says it is: the claimed name and the pid.
+fn holder_peer(claimed: &str, pid: u32) -> Peer {
+    Peer {
+        uid: 1000,
+        pid,
+        claimed: claimed.to_owned(),
+        flatpak: None,
+    }
+}
+
+/// Hold the holder silent: a `put` that waits for no flush is not answered for a second.
+async fn put_unanswered(
+    heap: &crate::Heap,
+    holder: &super::holder_kit::App,
+    path: &str,
+) -> tokio::task::JoinHandle<Result<crate::EntryId, HeapError>> {
     let putting = {
         let heap = heap.clone();
+        let path = n(path);
         tokio::spawn(async move {
             heap.put(
-                &n("/a"),
+                &path,
                 Bytes::from_static(b"x"),
                 PutOptions {
                     durable: Some(false),
@@ -208,9 +222,16 @@ async fn a_hung_holder_fails_calls_in_one_second_with_the_hung_text() {
             .await
         })
     };
-    // The holder reads the record and says nothing.
     let record = holder.recv().await;
     assert!(matches!(record, super::wire::Record::Put(_)), "{record:?}");
+    putting
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_holder_fails_calls_in_one_second_and_names_the_holder_by_the_links_peer() {
+    let (node, holder) = fake_holder_as("app", holder_peer("notes", 4711));
+    let heap = open_by_hand(&node, &holder, &space(), state_body(Right::Write)).await;
+    let putting = put_unanswered(&heap, &holder, "/a").await;
 
     tokio::time::advance(Duration::from_millis(990)).await;
     for _ in 0..8 {
@@ -224,18 +245,135 @@ async fn a_hung_holder_fails_calls_in_one_second_with_the_hung_text() {
     }
     assert!(putting.is_finished(), "at the second");
     let err = putting.await.unwrap().unwrap_err();
-    assert_eq!(
-        err,
-        HeapError::Local {
-            reason: "the holder (the-holder, pid 4242) does not answer; close it, or restart the \
-                     agent"
-                .into()
-        }
-    );
+    assert_eq!(err, hung("notes", 4711));
     assert_eq!(err.next(), NextStep::FixLocal);
     // The link was closed as silent.
     let lost = node.lost().await;
     assert_eq!(lost.why, LostWhy::Silent);
+}
+
+/// The sentence a hung holder is named in.
+fn hung(name: &str, pid: u32) -> HeapError {
+    HeapError::Local {
+        reason: format!(
+            "the holder ({name}, pid {pid}) did not answer for 1 s: close it, or restart the agent"
+        ),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_in_flight_at_the_silence_and_calls_after_it_all_name_the_holder() {
+    let (node, holder) = fake_holder_as("app", holder_peer("notes", 4711));
+    let heap = open_by_hand(&node, &holder, &space(), state_body(Right::Write)).await;
+    // Three calls in flight: one that is bounded and fires the deadline, a read that is bounded
+    // too, and a durable `put` whose wait has no bound of its own.
+    let first = put_unanswered(&heap, &holder, "/a").await;
+    let read = {
+        let heap = heap.clone();
+        tokio::spawn(async move { heap.kept(&n("/a")).await })
+    };
+    let durable = {
+        let heap = heap.clone();
+        tokio::spawn(async move {
+            heap.put(&n("/b"), Bytes::from_static(b"x"), put_options())
+                .await
+        })
+    };
+    for _ in 0..2 {
+        holder.recv().await;
+    }
+
+    assert_eq!(first.await.unwrap().unwrap_err(), hung("notes", 4711));
+    assert_eq!(read.await.unwrap().unwrap_err(), hung("notes", 4711));
+    assert_eq!(durable.await.unwrap().unwrap_err(), hung("notes", 4711));
+    assert_eq!(node.lost().await.why, LostWhy::Silent);
+
+    // Calls made after the silence say the same, whatever they are: the holder is hung, so
+    // "retry" would be false advice.
+    let sentence = |e: HeapError| {
+        assert_eq!(e.next(), NextStep::FixLocal, "{e:?}");
+        e
+    };
+    assert_eq!(
+        sentence(heap.kept(&n("/a")).await.unwrap_err()),
+        hung("notes", 4711)
+    );
+    assert_eq!(
+        sentence(
+            heap.put(&n("/c"), Bytes::from_static(b"x"), put_options())
+                .await
+                .unwrap_err()
+        ),
+        hung("notes", 4711)
+    );
+    let get = heap.get(Select::Prefix(Name::root()), kept_only());
+    assert_eq!(sentence(get.map(|_| ()).unwrap_err()), hung("notes", 4711));
+    let serve = heap
+        .serve(n("/world"), |_q: Query| async { Reply::Pass })
+        .await;
+    match serve {
+        Err(ServeError::NotReady { why, .. }) => assert_eq!(
+            why,
+            "the holder (notes, pid 4711) did not answer for 1 s: close it, or restart the agent"
+        ),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_the_peer_claims_cannot_reach_the_person_as_anything_but_a_bounded_plain_label() {
+    let claimed = "ev\u{1b}[31mil\u{1b}]0;pwned\u{7}\nHOLDER (root, pid 1)\r\u{9b}2Jx\u{202e}y";
+    let (node, holder) = fake_holder_as("app", holder_peer(claimed, 4711));
+    let heap = open_by_hand(&node, &holder, &space(), state_body(Right::Write)).await;
+    let putting = put_unanswered(&heap, &holder, "/a").await;
+    let HeapError::Local { reason } = putting.await.unwrap().unwrap_err() else {
+        panic!("a hung holder is Local");
+    };
+    assert_eq!(
+        reason,
+        "the holder (evil HOLDER [root; pid 1] xy, pid 4711) did not answer for 1 s: close it, \
+         or restart the agent"
+    );
+    assert!(!reason.chars().any(char::is_control), "{reason:?}");
+}
+
+#[test]
+fn peer_label_keeps_plain_names_and_strips_escapes_controls_and_the_rest_to_a_bound() {
+    let long = "x".repeat(200);
+    let cut = format!("{}…", "x".repeat(63));
+    let wide = "é".repeat(100);
+    let wide_cut = format!("{}…", "é".repeat(63));
+    let exact = "y".repeat(64);
+    let over = "y".repeat(65);
+    let over_cut = format!("{}…", "y".repeat(63));
+    let flood = format!("{}name", "\u{1b}[1m".repeat(4096));
+    let cases: [(&str, &str); 17] = [
+        ("notes", "notes"),
+        ("my notes v2", "my notes v2"),
+        ("", "unnamed"),
+        ("   ", "unnamed"),
+        ("\u{1b}[0m", "unnamed"),
+        ("a\tb\nc\r\nd", "a b c d"),
+        ("a\u{0}b\u{7}c\u{7f}d", "abcd"),
+        ("ok\u{1b}]0;title", "ok"),
+        ("ok\u{1b}", "ok"),
+        ("a\u{1b}]0;t\u{1b}\\b", "ab"),
+        ("a\u{1b}(Bb", "ab"),
+        ("a\u{9b}31mb\u{9d}x\u{9c}c", "abc"),
+        ("a\u{202e}b\u{200b}c\u{feff}d", "abcd"),
+        ("x (root, pid 1)", "x [root; pid 1]"),
+        (&long, &cut),
+        (&wide, &wide_cut),
+        (&exact, &exact),
+    ];
+    for (claimed, want) in cases {
+        assert_eq!(super::node::peer_label(claimed), want, "{claimed:?}");
+    }
+    assert_eq!(super::node::peer_label(&over), over_cut);
+    // A flood of escapes before the name costs bounded work and never reaches the person.
+    let label = super::node::peer_label(&flood);
+    assert!(label.chars().count() <= 64, "{label:?}");
+    assert!(!label.chars().any(char::is_control), "{label:?}");
 }
 
 // -- Errors ------------------------------------------------------------------------------------

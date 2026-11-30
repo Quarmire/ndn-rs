@@ -59,7 +59,13 @@ pub(crate) fn link_node(rig: &Rig, app: &str) -> Linked {
 /// An attached node whose holder is a driver: the test reads what the node sends and says what
 /// the holder would.
 pub(crate) fn fake_holder(app: &str) -> (AttachedNode, App) {
-    let (holder_end, app_end) = pair_with(peer_of(app), peer_of("the-holder"));
+    fake_holder_as(app, peer_of("the-holder"))
+}
+
+/// [`fake_holder`] where the link tells the node the holder is `holder` (what the hung-holder
+/// text names).
+pub(crate) fn fake_holder_as(app: &str, holder: super::link::Peer) -> (AttachedNode, App) {
+    let (holder_end, app_end) = pair_with(peer_of(app), holder);
     let node = AttachedNode::new(Arc::new(app_end), AttachedConfig::new(app));
     (node, App::new(holder_end))
 }

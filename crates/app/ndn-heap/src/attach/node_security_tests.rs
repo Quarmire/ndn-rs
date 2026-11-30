@@ -267,7 +267,7 @@ async fn a_put_whose_flush_takes_seconds_does_not_close_the_link_but_a_non_durab
     };
     let err = putting.await.unwrap().unwrap_err();
     assert!(
-        matches!(&err, HeapError::Local { reason } if reason.contains("does not answer")),
+        matches!(&err, HeapError::Local { reason } if reason.contains("did not answer for 1 s")),
         "{err:?}"
     );
 }

@@ -328,7 +328,7 @@ pub(crate) fn register(
             state: Arc::clone(&state),
         }),
     ) {
-        return Err(Failed::Down.serve(space.name()));
+        return Err(node.down_failure().serve(space.name()));
     }
     state.armed.store(true, Ordering::Release);
     let record = Record::Serve(Serve {

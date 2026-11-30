@@ -44,7 +44,7 @@ use parking_lot::Mutex;
 
 use super::error_map::Failure;
 use super::mirror::Applied;
-use super::node::{Pending, REATTACHING, Shared};
+use super::node::{Pending, Shared};
 use super::space::AttachedSpace;
 use super::wire::{ItemBody, ItemRecord, NoticeBody, Record, Unwatch, Value, Watch};
 use crate::chan::error::ChanError;
@@ -537,10 +537,7 @@ impl RemoteFeed {
     /// Register the stream and send `WATCH`. [`HeapError::NotReady`] while the link is down.
     fn open(node: &Arc<Shared>, spec: Arc<WatchSpec>) -> Result<RemoteFeed, HeapError> {
         let space = spec.space.clone();
-        let down = move || HeapError::NotReady {
-            name: space.clone(),
-            why: REATTACHING.into(),
-        };
+        let down = move || node.down_failure().heap(&space);
         let req = node.alloc_req();
         let queue = Arc::new(RemoteQueue::new(
             node.config.watch_queue,
@@ -924,10 +921,7 @@ pub(crate) fn get(
     if opts.ask.is_some() {
         query(1).encode().map_err(bad)?;
     }
-    let down = || HeapError::NotReady {
-        name: name.clone(),
-        why: REATTACHING.into(),
-    };
+    let down = || node.down_failure().heap(name);
     if node.down() {
         return Err(down());
     }

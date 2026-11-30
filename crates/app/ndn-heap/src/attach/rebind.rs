@@ -112,6 +112,7 @@ impl Shared {
         });
         table.epoch = epoch;
         table.phase = Phase::Staging;
+        table.hung = None;
         self.conn.store(Arc::clone(&conn));
         drop(table);
         conn.start(self);

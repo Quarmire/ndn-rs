@@ -18,9 +18,14 @@
 //! `send` (a ring that is full costs the writer a wait and the caller the one-second rule).
 //!
 //! **A call the holder does not answer in one second** closes the link (`CloseWhy::Silent`) and
-//! answers [`HeapError::Local`] with the words that name the holder; a `WATCH`, a `SERVE`, a `get`
-//! with an `ask` and a durable `put` are exempt (their answers wait on something that is not the
-//! holder's liveness). **When the link is lost** every call in flight answers
+//! answers [`HeapError::Local`] (`next()` is `FixLocal`) with the words "the holder (notes, pid
+//! 4711) did not answer for 1 s: close it, or restart the agent", the name and pid being the
+//! link's `Peer` claims (a hint for the person, not proof: identification is the link's program's;
+//! the name is sanitised, see `peer_label`). A call in flight at that moment, and every call made
+//! after it until a `rebind`, answers with the same words: the holder keeps the node, so
+//! "retry" would be false advice. A `WATCH`, a `SERVE`, a `get` with an `ask` and a durable `put`
+//! are exempt from the bound (their answers wait on something that is not the holder's
+//! liveness). **When the link is lost for any other reason** every call in flight answers
 //! [`HeapError::NotReady`] (`next()` is `RetryLater`): a write, `change`, `create`, `join`,
 //! `invite` may or may not have been applied and nothing is sent again (the words say to read
 //! with `kept` before writing again); a read (`kept`) in flight says it changed nothing and is
@@ -67,6 +72,115 @@ pub(crate) const LOST_READ: &str = "the holder went away before answering; nothi
 
 /// The text of a call made while the holder is not reached.
 pub(crate) const REATTACHING: &str = "the holder is being reattached (retry)";
+
+/// The most characters of a peer's claimed name a text shows (the last is an ellipsis when the
+/// name is cut).
+const LABEL_MAX: usize = 64;
+
+/// The most characters of a claimed name that are looked at: a hostile name costs bounded work.
+const LABEL_SCAN: usize = 512;
+
+/// What a name a peer claims for itself becomes before it is put in words for a person: only
+/// what a terminal or a panel shows as plain text.
+///
+/// Removed: every escape sequence (`ESC [` … final byte, `ESC ]` and the other string commands
+/// up to `BEL` or `ST`, two-character escapes and their 8-bit forms), the other control
+/// characters, and the invisible format characters (bidirectional overrides, zero-width marks,
+/// tag characters). Every run of white space (newlines and tabs included) becomes one space.
+/// Parentheses and commas, which the sentence uses to set the name and the pid apart, become
+/// brackets and semicolons, so a name cannot close the parenthesis and write a pid of its own.
+/// Of a claim longer than [`LABEL_SCAN`] characters the rest is ignored; a result longer than
+/// [`LABEL_MAX`] is cut with an ellipsis; nothing left is `unnamed`.
+pub(crate) fn peer_label(claimed: &str) -> String {
+    let mut chars = claimed.chars().take(LABEL_SCAN).peekable();
+    let mut plain = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                if let Some(kind) = chars.next() {
+                    skip_escape(kind, &mut chars);
+                }
+            }
+            // The 8-bit forms: `CSI` is U+009B, the escape `ESC [`.
+            '\u{80}'..='\u{9f}' => {
+                skip_escape(
+                    char::from_u32(u32::from(c) - 0x40).unwrap_or('@'),
+                    &mut chars,
+                );
+            }
+            c if c.is_whitespace() => plain.push(' '),
+            c if c.is_control() || is_format(c) => {}
+            '(' => plain.push('['),
+            ')' => plain.push(']'),
+            ',' => plain.push(';'),
+            c => plain.push(c),
+        }
+    }
+    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.is_empty() {
+        return "unnamed".into();
+    }
+    if words.chars().count() <= LABEL_MAX {
+        return words;
+    }
+    let mut cut: String = words.chars().take(LABEL_MAX - 1).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
+}
+
+/// Characters that show as nothing, or that move the text around it.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// Skip the rest of the escape sequence whose second character is `kind`.
+fn skip_escape(kind: char, chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) {
+    match kind {
+        // `CSI`: parameters and intermediates, then one final byte.
+        '[' => {
+            while chars
+                .next_if(|c| ('\u{20}'..='\u{3f}').contains(c))
+                .is_some()
+            {}
+            chars.next_if(|c| ('\u{40}'..='\u{7e}').contains(c));
+        }
+        // `OSC`, `DCS`, `SOS`, `PM`, `APC`: a string up to `BEL` or `ST`, or the end.
+        ']' | 'P' | 'X' | '^' | '_' => {
+            while let Some(c) = chars.next() {
+                match c {
+                    '\u{7}' | '\u{9c}' => break,
+                    '\u{1b}' => {
+                        chars.next_if_eq(&'\\');
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // `ESC ( B` and the like: intermediates, then one final. Any other second character
+        // is the whole sequence.
+        '\u{20}'..='\u{2f}' => {
+            while chars
+                .next_if(|c| ('\u{20}'..='\u{2f}').contains(c))
+                .is_some()
+            {}
+            chars.next_if(|c| ('\u{30}'..='\u{7e}').contains(c));
+        }
+        _ => {}
+    }
+}
 
 /// How many `SPACE_STATE`s of spaces no cell holds yet the node keeps for the answer that names
 /// the space (`CREATE`, `JOIN`).
@@ -388,6 +502,15 @@ pub(crate) struct Table {
     pub(crate) phase: Phase,
     /// The number of the connection now: what a loss names must be this one.
     pub(crate) epoch: u64,
+    /// Set when the one-second rule closed a link: what calls say until the node is rebound.
+    pub(crate) hung: Option<Hung>,
+}
+
+/// A holder that did not answer in time: the connection the rule closed and the words naming the
+/// holder (built from the link's peer at that moment).
+pub(crate) struct Hung {
+    epoch: u64,
+    text: String,
 }
 
 impl Table {
@@ -584,17 +707,48 @@ impl Shared {
         }) {
             Ok(())
         } else {
-            Err(Failed::Down)
+            Err(self.down_failure())
         }
     }
 
-    /// The text of a holder that does not answer.
+    /// The words of a holder that did not answer in time, for the person who must close it:
+    /// "the holder (notes, pid 4711) did not answer for 1 s: close it, or restart the agent".
+    ///
+    /// The name and the pid are **the peer's own claims** as the link reports them
+    /// ([`Peer::claimed`](super::link::Peer::claimed), [`Peer::pid`](super::link::Peer::pid)):
+    /// identification is the program's that made the link (`SO_PEERCRED`), not this library's, so
+    /// the text is a hint for the person, never proof of which process hangs. The name is
+    /// sanitised ([`peer_label`]) because a hostile holder can claim any name and the words reach
+    /// a person's terminal or panel. No secret is in the text: nothing but those two claims and
+    /// the bound.
     fn hung_text(conn: &Conn) -> String {
         let peer = conn.link.peer();
         format!(
-            "the holder ({}, pid {}) does not answer; close it, or restart the agent",
-            peer.claimed, peer.pid
+            "the holder ({}, pid {}) did not answer for {} s: close it, or restart the agent",
+            peer_label(&peer.claimed),
+            peer.pid,
+            CALL_BOUND.as_secs()
         )
+    }
+
+    /// How a call that cannot be made answers: [`Failed::Hung`] while the node is `Lost` because
+    /// the one-second rule closed its link (the holder still holds the node, so "retry" is not
+    /// advice and the person is told which process to close), otherwise [`Failed::Down`].
+    pub(crate) fn down_failure(&self) -> Failed {
+        let table = self.table.lock();
+        match (&table.phase, &table.hung) {
+            (Phase::Lost, Some(hung)) => Failed::Hung(hung.text.clone()),
+            _ => Failed::Down,
+        }
+    }
+
+    /// How a call ends that was in flight when `conn` was lost: as the hung holder when the loss
+    /// is the one-second rule's (another call fired it), otherwise [`Failed::Lost`].
+    fn lost_failure(&self, conn: &Conn) -> Failed {
+        match &self.table.lock().hung {
+            Some(hung) if hung.epoch == conn.epoch => Failed::Hung(hung.text.clone()),
+            _ => Failed::Lost,
+        }
     }
 
     /// Send the request `make` builds under a new id and wait for its answer.
@@ -634,7 +788,7 @@ impl Shared {
             records: 0,
         });
         if !self.register_as(access, req, entry) {
-            return Err(Failed::Down);
+            return Err(self.down_failure());
         }
         let _forget = Forget { shared: self, req };
         let record = make(req).encode().map_err(Failed::Encode)?;
@@ -645,9 +799,9 @@ impl Shared {
                 Lane::Bulk => conn.outbox.push_bulk(out).await,
             };
             if !pushed {
-                return Err(Failed::Lost);
+                return Err(self.lost_failure(&conn));
             }
-            rx.await.map_err(|_| Failed::Lost)
+            rx.await.map_err(|_| self.lost_failure(&conn))
         };
         let reply = match bound {
             Bound::Unbounded => run.await?,
@@ -656,6 +810,17 @@ impl Shared {
                 Err(_) => {
                     // The holder does not answer: say so to the link, and to the caller.
                     let text = Self::hung_text(&conn);
+                    // Before the close, so that every call the loss ends and every call made
+                    // after it finds the holder named.
+                    {
+                        let mut table = self.table.lock();
+                        if table.epoch == conn.epoch {
+                            table.hung = Some(Hung {
+                                epoch: conn.epoch,
+                                text: text.clone(),
+                            });
+                        }
+                    }
                     conn.link.close(CloseWhy::Silent);
                     return Err(Failed::Hung(text));
                 }
