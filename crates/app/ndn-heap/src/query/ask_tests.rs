@@ -1200,6 +1200,7 @@ async fn a_listed_asker_gets_the_handlers_answer_signed_by_the_servers_device() 
                     Reply::Answer(Bytes::from(format!("pong:{}", q.bytes.len())))
                 }
             })
+            .await
             .unwrap()
     };
     let mut ask = to(Ask::new(Bytes::from_static(b"ping")), &["/alice/laptop"]);
@@ -1237,7 +1238,10 @@ async fn a_reader_may_ask() {
     let alice_heap = rig::sealed(&rig, &["/alice"], &["/carol"]).await;
     let carol_heap = heap_of(&rig.nodes[1]);
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = alice_heap.serve(n("/world"), echo("echo:", &runs)).unwrap();
+    let _serving = alice_heap
+        .serve(n("/world"), echo("echo:", &runs))
+        .await
+        .unwrap();
     let mut ask = to(Ask::new(Bytes::from_static(b"hi")), &["/alice/laptop"]);
     ask.deadline = Duration::from_secs(5);
     let told = asked(&carol_heap, "/world/x", ask).await;
@@ -1249,7 +1253,10 @@ async fn a_reader_may_ask() {
     assert_eq!(*finished, done(1, 1, 0, 0, 0));
     // A reader's device never serves.
     assert!(
-        carol_heap.serve(n("/world"), echo("x", &runs)).is_err(),
+        carol_heap
+            .serve(n("/world"), echo("x", &runs))
+            .await
+            .is_err(),
         "a reader asks, a writer's device serves"
     );
 }
@@ -1264,14 +1271,19 @@ async fn several_servers_answer_and_done_counts_add_up() {
         heap_of(&rig.nodes[3]),
     );
     let runs = Arc::new(AtomicUsize::new(0));
-    let _a = alice_heap.serve(n("/w"), echo("alice:", &runs)).unwrap();
+    let _a = alice_heap
+        .serve(n("/w"), echo("alice:", &runs))
+        .await
+        .unwrap();
     let _p = bob_phone
         .serve(n("/w"), |_q: Query| async {
             Reply::refuse(7, "closed today")
         })
+        .await
         .unwrap();
     let _t = bob_tablet
         .serve(n("/w"), |_q: Query| async { Reply::Pass })
+        .await
         .unwrap();
     let mut ask = to(
         Ask::new(Bytes::from_static(b"?")),
@@ -1309,11 +1321,13 @@ async fn pass_is_counted_silent_and_a_refusal_is_refused_not_failed() {
     let bob = heap_of(&rig.nodes[1]);
     let _pass = alice_heap
         .serve(n("/pass"), |_q: Query| async { Reply::Pass })
+        .await
         .unwrap();
     let _no = alice_heap
         .serve(n("/no"), |_q: Query| async {
             Reply::refuse(403, "not for you")
         })
+        .await
         .unwrap();
     let mut ask = to(Ask::new(Bytes::new()), &["/alice/laptop"]);
     ask.deadline = Duration::from_millis(600);
@@ -1352,6 +1366,7 @@ async fn a_late_answer_is_dropped_and_the_deadline_ends_the_query() {
             tokio::time::sleep(Duration::from_secs(2)).await;
             Reply::Answer(Bytes::from_static(b"late"))
         })
+        .await
         .unwrap();
     let mut ask = to(Ask::new(Bytes::new()), &["/alice/laptop"]);
     ask.deadline = Duration::from_millis(500);
@@ -1394,6 +1409,7 @@ async fn an_answer_over_answer_max_fails_answertoolarge() {
         .serve(n("/big"), |_q: Query| async {
             Reply::Answer(Bytes::from(vec![9u8; 3000]))
         })
+        .await
         .unwrap();
     let mut ask = to(Ask::new(Bytes::new()), &["/alice/laptop"]);
     ask.deadline = Duration::from_secs(5);
@@ -1495,7 +1511,7 @@ async fn a_third_party_verifies_the_proof_from_the_record_alone_and_learns_what_
     let alice_heap = rig::public(&rig, &["/bob", "/carol"]).await;
     let (bob, carol) = (heap_of(&rig.nodes[1]), heap_of(&rig.nodes[2]));
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = alice_heap.serve(n("/w"), echo("a:", &runs)).unwrap();
+    let _serving = alice_heap.serve(n("/w"), echo("a:", &runs)).await.unwrap();
     let mut plain = to(Ask::new(Bytes::from_static(b"x")), &["/alice/laptop"]);
     plain.deadline = Duration::from_secs(5);
     let without = asked(&bob, "/w/1", plain).await;
@@ -1544,7 +1560,7 @@ async fn a_proof_with_a_changed_answer_or_a_changed_question_is_refused() {
     let alice_heap = rig::public(&rig, &["/bob", "/carol"]).await;
     let (bob, carol) = (heap_of(&rig.nodes[1]), heap_of(&rig.nodes[2]));
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = alice_heap.serve(n("/w"), echo("a:", &runs)).unwrap();
+    let _serving = alice_heap.serve(n("/w"), echo("a:", &runs)).await.unwrap();
     let (proof, ..) = proof_of(&bob, "/alice/laptop", "/w/2", b"where is it").await;
     assert!(carol.verify_answer_proof(&proof).await.is_ok(), "control");
     let held = parts(&proof);
@@ -1589,7 +1605,7 @@ async fn a_proof_whose_question_was_swapped_for_another_is_refused() {
     let alice_heap = rig::public(&rig, &["/bob", "/carol"]).await;
     let (bob, carol) = (heap_of(&rig.nodes[1]), heap_of(&rig.nodes[2]));
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = alice_heap.serve(n("/w"), echo("a:", &runs)).unwrap();
+    let _serving = alice_heap.serve(n("/w"), echo("a:", &runs)).await.unwrap();
     let (first, ..) = proof_of(&bob, "/alice/laptop", "/w/1", b"first").await;
     let (second, ..) = proof_of(&bob, "/alice/laptop", "/w/2", b"second").await;
     for proof in [&first, &second] {
@@ -1665,7 +1681,7 @@ async fn the_proof_of_a_sealed_answer_is_signed_ciphertext_and_the_verifier_says
     let alice_heap = rig::sealed(&rig, &["/alice"], &["/bob", "/carol"]).await;
     let (bob, carol) = (heap_of(&rig.nodes[1]), heap_of(&rig.nodes[2]));
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = alice_heap.serve(n("/w"), echo("s:", &runs)).unwrap();
+    let _serving = alice_heap.serve(n("/w"), echo("s:", &runs)).await.unwrap();
     let before = rig.nodes[1].inner.now();
     let (proof, query, answer) =
         proof_of(&bob, "/alice/laptop", "/w/hidden-path", b"secret query").await;
@@ -1711,7 +1727,7 @@ async fn no_answer_is_ever_an_entry() {
     let alice_heap = rig::public(&rig, &["/bob"]).await;
     let bob = heap_of(&rig.nodes[1]);
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = alice_heap.serve(n("/w"), echo("a:", &runs)).unwrap();
+    let _serving = alice_heap.serve(n("/w"), echo("a:", &runs)).await.unwrap();
     let mut ask = to(Ask::new(Bytes::from_static(b"x")), &["/alice/laptop"]);
     ask.deadline = Duration::from_secs(5);
     let first = asked(&bob, "/w/1", ask.clone()).await;
@@ -1767,7 +1783,7 @@ async fn a_sealed_space_query_end_to_end_one_agreement_for_two_queries() {
     let bob_node = &rig.nodes[1];
     let bob = heap_of(bob_node);
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = alice_heap.serve(n("/w"), echo("s:", &runs)).unwrap();
+    let _serving = alice_heap.serve(n("/w"), echo("s:", &runs)).await.unwrap();
     let mut ask = to(Ask::new(Bytes::from_static(b"secret")), &["/alice/laptop"]);
     ask.deadline = Duration::from_secs(5);
     for round in 0..2 {

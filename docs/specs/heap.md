@@ -2784,7 +2784,8 @@ impl Heap {
     pub fn get(&self, what: Select, opts: GetOptions) -> Result<Items, HeapError>;
     pub async fn emit(&self, path: &Name, bytes: Bytes, opts: EmitOptions)
                       -> Result<(), EmitError>;
-    pub fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError>;   // query.md §3.1
+    pub async fn serve(&self, prefix: Name, handler: impl Handler)
+                       -> Result<Serving, ServeError>;   // query.md §3.1; a held heap answers at once
     pub async fn verify_answer_proof(&self, proof: &[u8]) -> Result<VerifiedAnswer, ProofError>;   // query.md §10.1
     pub fn members(&self) -> Members;
     pub fn ready(&self) -> bool;
@@ -2827,7 +2828,9 @@ pub enum GetNotice { Lagged { missed: u64 }, Withdrawn { id: EntryId, why: Refus
                      QueryFailed { server: Name, why: QueryError },
                      AnswersDone { asked: u32, answered: u32, refused: u32, failed: u32, silent: u32, not_asked: u32 },
                      Members(Members), Epoch(Option<(EpochId, bool)>), Ready(bool), EpochKey(bool),
-                     Alert(Alert) }   // the last five: `GetOptions::state` (§10.4), never on the attach wire
+                     Alert(Alert),   // the last five: `GetOptions::state` (§10.4), never on the attach wire
+                     HolderChanged }   // an attached `Heap`'s kept feed was reopened on a new holder: told before the
+                                       // first reopened item; the app's own notice, never on the attach wire
 ```
 
 **`serve` and `GetOptions::ask`** are not part of the log: a handler on a writer's device

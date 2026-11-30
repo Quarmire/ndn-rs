@@ -106,7 +106,7 @@ impl Conn {
                 conn: Arc::downgrade(&self),
                 req: r.req,
             };
-            let serving = match heap.serve(r.prefix.clone(), proxy) {
+            let serving = match heap.serve(r.prefix.clone(), proxy).await {
                 Ok(serving) => serving,
                 Err(e) => return self.refuse(Refused::from_serve(r.req, &e)),
             };

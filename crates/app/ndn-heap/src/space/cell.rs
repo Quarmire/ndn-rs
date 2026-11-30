@@ -260,11 +260,12 @@ impl Heap {
         }
     }
 
-    /// Serve `prefix` (relative to the space) with `handler` until the [`Serving`] drops. See
-    /// [`HeldHeap::serve`].
-    pub fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError> {
-        match &**self.cell.backend.load() {
-            Backend::Held(held) => held.serve(prefix, handler),
+    /// Serve `prefix` (relative to the space) with `handler` until the [`Serving`] drops. A held
+    /// space answers at once; see [`HeldHeap::serve`].
+    pub async fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError> {
+        let backend = self.cell.backend.load_full();
+        match &*backend {
+            Backend::Held(held) => held.serve(prefix, handler).await,
         }
     }
 

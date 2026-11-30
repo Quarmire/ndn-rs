@@ -96,7 +96,7 @@ async fn a_listed_asker_gets_the_handlers_answer_signed_by_the_servers_device() 
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
 
     let ask = plain_ask(bob, "/game/pickup", b"hello");
     let wire = signed_query(bob, alice, &ask);
@@ -150,7 +150,7 @@ async fn a_strangers_query_is_nacked_and_costs_no_signature_verification() {
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob, dave) = (&rig.nodes[0], &rig.nodes[1], &rig.nodes[2]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let judge = &alice.inner.judge;
     let signed_before = signed(alice);
 
@@ -201,7 +201,7 @@ async fn a_readers_device_cannot_serve_and_a_reader_may_ask() {
 
     // A reader's device never serves: ask the owner.
     let carols = carol.space(&space()).unwrap();
-    let refused = carols.serve(n("/game"), echo(&ran)).unwrap_err();
+    let refused = carols.serve(n("/game"), echo(&ran)).await.unwrap_err();
     assert!(
         matches!(refused, ServeError::NotWriter { .. }),
         "{refused:?}"
@@ -214,6 +214,7 @@ async fn a_readers_device_cannot_serve_and_a_reader_may_ask() {
         .space(&space())
         .unwrap()
         .serve(n("/game"), echo(&ran))
+        .await
         .unwrap();
     eventually("carol and bob hold the same epoch", || {
         in_force_of(carol).is_some() && in_force_of(carol) == in_force_of(bob)
@@ -257,6 +258,7 @@ async fn the_handler_sees_the_askers_person_and_device_as_judged() {
             log.lock().unwrap().push(q);
             async { Reply::Answer(Bytes::from_static(b"ok")) }
         })
+        .await
         .unwrap();
 
     let ask = plain_ask(tablet, "/game/a/b", b"octets");
@@ -283,8 +285,8 @@ async fn the_longest_prefix_handler_runs_and_a_path_no_prefix_serves_is_a_signed
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let (outer, inner) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let _a = heap.serve(n("/a"), echo(&outer)).unwrap();
-    let _b = heap.serve(n("/a/b"), echo(&inner)).unwrap();
+    let _a = heap.serve(n("/a"), echo(&outer)).await.unwrap();
+    let _b = heap.serve(n("/a/b"), echo(&inner)).await.unwrap();
     let ask = |path: &str| plain_ask(bob, path, b"q");
 
     send(bob, signed_query(bob, alice, &ask("/a/b/c")))
@@ -324,7 +326,7 @@ async fn dropping_the_serving_stops_it() {
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let data = send(
         bob,
         signed_query(bob, alice, &plain_ask(bob, "/game/x", b"1")),
@@ -365,6 +367,7 @@ async fn an_application_refusal_is_answered_with_its_code_and_text_and_cut_at_25
                 }),
             }
         })
+        .await
         .unwrap();
 
     let short = send(
@@ -409,6 +412,7 @@ async fn pass_is_silent() {
             counted.fetch_add(1, Ordering::SeqCst);
             async { Reply::Pass }
         })
+        .await
         .unwrap();
 
     let wire = signed_query(bob, alice, &plain_ask(bob, "/game/x", b"q"));
@@ -433,7 +437,7 @@ async fn a_replayed_signed_query_is_a_duplicate_and_the_handler_ran_once() {
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
 
     let wire = signed_query(bob, alice, &plain_ask(bob, "/game/x", b"once"));
     assert!(matches!(
@@ -485,7 +489,7 @@ async fn a_query_signed_up_to_the_floor_is_refused_and_one_after_it_is_answered(
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let floor = *alice.inner.query.replay_floor.get().unwrap();
 
     // In the quiet period a query made now, however fresh by the clock window, may be a copy a
@@ -527,7 +531,7 @@ async fn the_clock_window_holds() {
     let ran = Arc::new(AtomicUsize::new(0));
     // `/game` is served, `/x/..` is not: a query inside the window is a signed NotServed. The
     // quiet period and the window behind it are over: every offset shown is after the floor.
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     advance(&moved, 2 * ASK_CLOCK_WINDOW_MS + 2_000);
     let at = |offset: i64| {
         let wire = signed_query_at(
@@ -580,7 +584,7 @@ async fn per_person_inflight_and_rate_hold_across_her_devices() {
 
     // In flight: bob's two devices together may have 8 handlers running, not 5 each.
     let (started, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(0)));
-    let serving = heap.serve(n("/game"), held(&started, &gate)).unwrap();
+    let serving = heap.serve(n("/game"), held(&started, &gate)).await.unwrap();
     let mut tasks = Vec::new();
     for i in 0..10 {
         let wire = bare_query_at(
@@ -634,7 +638,7 @@ async fn per_person_inflight_and_rate_hold_across_her_devices() {
     // bucket every judged query of her person passes), so no refill of the time a hundred
     // signatures take is counted.
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let server = &alice.inner.query.server;
     let stamp = Instant::now() + Duration::from_secs(3600);
     let drain = || {
@@ -673,7 +677,7 @@ async fn concurrency_cap_is_busy_with_no_queue() {
     let heap = public(&rig, &who.iter().map(String::as_str).collect::<Vec<_>>()).await;
     let alice = &rig.nodes[0];
     let (started, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(0)));
-    let _serving = heap.serve(n("/game"), held(&started, &gate)).unwrap();
+    let _serving = heap.serve(n("/game"), held(&started, &gate)).await.unwrap();
 
     let mut tasks = Vec::new();
     for person in 1..=9 {
@@ -739,6 +743,7 @@ async fn a_handler_past_the_deadline_is_dropped_and_its_answer_not_sent() {
                 Reply::Answer(Bytes::from_static(b"too late"))
             }
         })
+        .await
         .unwrap();
 
     let mut ask = plain_ask(bob, "/game/x", b"q");
@@ -773,6 +778,7 @@ async fn an_answer_over_4096_is_a_signed_toolarge_status() {
             };
             Reply::Answer(Bytes::from(vec![5u8; size]))
         })
+        .await
         .unwrap();
 
     let fits = send(
@@ -800,7 +806,7 @@ async fn the_lookup_and_verification_budgets_are_shared_with_channel_asks() {
     // Only a node that serves judges signed queries at all (and the rig's clocks have moved past
     // the quiet period that follows).
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let gates = &alice.inner.chan.gates;
     // Drained at a stamp an hour ahead, so that no refill of the milliseconds that follow is
     // counted (a bucket measures its refill from the last stamp it was given).
@@ -836,7 +842,7 @@ async fn a_query_whose_chain_the_server_does_not_hold_is_nacked_notyet_and_carry
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
 
     // Alice holds none of bob's certificates and fetches nothing.
     let bare = bare_ask("/game/x", b"q");
@@ -858,7 +864,7 @@ async fn no_answer_is_stored_or_cached() {
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let held = |node: &Node| {
         node.inner
             .store
@@ -926,7 +932,10 @@ async fn a_sealed_space_query_and_answer_are_ciphertext_on_the_wire() {
     let seen = Seen {
         asked: Arc::new(Mutex::new(Vec::new())),
     };
-    let _serving = heap.serve(n("/secret"), secret_handler(&seen)).unwrap();
+    let _serving = heap
+        .serve(n("/secret"), secret_handler(&seen))
+        .await
+        .unwrap();
     let server = &alice.inner.query.server;
 
     let epoch = in_force_of(alice).unwrap();
@@ -1023,7 +1032,10 @@ async fn a_query_with_a_stale_epoch_is_nacked_notyet() {
     let seen = Seen {
         asked: Arc::new(Mutex::new(Vec::new())),
     };
-    let _serving = heap.serve(n("/secret"), secret_handler(&seen)).unwrap();
+    let _serving = heap
+        .serve(n("/secret"), secret_handler(&seen))
+        .await
+        .unwrap();
     let old = in_force_of(alice).unwrap();
     heap.change(MembersChange {
         remove: vec![n("/carol")],
@@ -1076,7 +1088,10 @@ async fn a_sealed_asker_not_in_the_audience_is_nacked() {
     let seen = Seen {
         asked: Arc::new(Mutex::new(Vec::new())),
     };
-    let _serving = heap.serve(n("/secret"), secret_handler(&seen)).unwrap();
+    let _serving = heap
+        .serve(n("/secret"), secret_handler(&seen))
+        .await
+        .unwrap();
     let epoch = in_force_of(alice).unwrap();
 
     let outside = pair(bob, alice, &epoch);
@@ -1108,7 +1123,7 @@ async fn a_plain_query_in_a_sealed_space_and_a_sealed_one_in_a_public_space_are_
     let rig_s = rig(&["/alice/laptop", "/bob/phone", "/carol/tablet"]).await;
     let heap = super::rig::sealed(&rig_s, &["/bob"], &["/carol"]).await;
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let (alice, bob) = (&rig_s.nodes[0], &rig_s.nodes[1]);
     let plain = signed_query(bob, alice, &plain_ask(bob, "/game/x", b"q"));
     assert!(nacked(&send(bob, plain).await, NackReason::NoRoute));
@@ -1116,7 +1131,7 @@ async fn a_plain_query_in_a_sealed_space_and_a_sealed_one_in_a_public_space_are_
     // Public: nothing is sealed there, and a sealed query has no meaning.
     let rig_p = rig(&["/alice/laptop", "/bob/phone"]).await;
     let heap = public(&rig_p, &["/bob"]).await;
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let (alice, bob) = (&rig_p.nodes[0], &rig_p.nodes[1]);
     let fake = crate::wire::EpochId {
         creator: alice.name().clone(),
@@ -1170,8 +1185,8 @@ async fn the_announce_lists_what_is_served_and_a_hearer_records_a_hint() {
 
     // `serve` makes the node announce: the hearer, not listening for any channel, records the
     // hint all the same (a hint is not an ask).
-    let _a = heap.serve(n("/game"), echo(&ran)).unwrap();
-    let _b = heap.serve(n("/game/deep/er"), echo(&ran)).unwrap();
+    let _a = heap.serve(n("/game"), echo(&ran)).await.unwrap();
+    let _b = heap.serve(n("/game/deep/er"), echo(&ran)).await.unwrap();
     eventually("bob heard what alice serves", || {
         !hinted(bob, "/game/x").is_empty()
     })
@@ -1295,7 +1310,7 @@ async fn a_sealed_space_announce_names_no_served_prefix() {
     let heap = super::rig::sealed(&rig, &["/bob"], &["/carol"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/secret"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/secret"), echo(&ran)).await.unwrap();
     assert!(
         !alice.inner.query_serves(&space()).is_empty(),
         "alice serves /secret"
@@ -1324,10 +1339,10 @@ async fn the_announce_is_sent_again_when_the_set_served_changes() {
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
 
-    let first = heap.serve(n("/a"), echo(&ran)).unwrap();
+    let first = heap.serve(n("/a"), echo(&ran)).await.unwrap();
     eventually("bob hears /a", || !hinted(bob, "/a/x").is_empty()).await;
     assert!(hinted(bob, "/b/x").is_empty());
-    let second = heap.serve(n("/b"), echo(&ran)).unwrap();
+    let second = heap.serve(n("/b"), echo(&ran)).await.unwrap();
     eventually("bob hears /b", || !hinted(bob, "/b/x").is_empty()).await;
     assert_eq!(hinted(bob, "/a/x"), vec![alice.name().clone()]);
     // Dropping the first lists the rest in the next announce, which the drop sends. A hearer does
@@ -1489,7 +1504,7 @@ async fn a_hostile_query_with_a_forged_time_is_judged_by_the_window_before_a_sig
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     // Signed an hour ago, by bob's real key: refused by the clock, so no verification is spent.
     let hour = now() - 3_600_000;
     let wire = hostile_query_at(
@@ -1519,13 +1534,13 @@ fn advance(moved: &Arc<AtomicU64>, ms: u64) {
 /// Serve `/game` at `heap` as soon as the record is held for writing (a restarted node reads it
 /// from its store).
 async fn serve_when_ready(heap: &Heap, ran: &Arc<AtomicUsize>) -> Serving {
-    let mut serving = None;
-    eventually("the restarted device may serve", || {
-        serving = heap.serve(n("/game"), echo(ran)).ok();
-        serving.is_some()
-    })
-    .await;
-    serving.unwrap()
+    for _ in 0..300 {
+        if let Ok(serving) = heap.serve(n("/game"), echo(ran)).await {
+            return serving;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not within 15 s: the restarted device may serve");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1541,7 +1556,7 @@ async fn a_captured_query_cannot_run_again_after_a_restart_whatever_the_askers_c
     .await;
     let heap = public(&rig, &["/bob"]).await;
     let ran = Arc::new(AtomicUsize::new(0));
-    let serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
 
     // The quiet period over (alice's replay floor passed, by bob's clock too), bob asks and the
     // handler runs: an eavesdropper keeps the wire.
@@ -1603,7 +1618,7 @@ async fn a_sealed_query_before_the_first_serve_is_a_plain_nack_so_no_nonce_is_us
     let mut rig = rig(&["/alice/laptop", "/bob/phone"]).await;
     let heap = sealed(&rig, &["/bob"], &[]).await;
     let ran = Arc::new(AtomicUsize::new(0));
-    let serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let keys = pair(bob, alice, &in_force_of(alice).unwrap());
     let (ask, sent) = keys.ask(bob, alice, "/game/x", b"secret");
@@ -1667,7 +1682,7 @@ async fn the_floor_is_set_before_the_prefix_is_reachable() {
     let alice = &rig.nodes[0];
     let before = alice.inner.now();
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let after = alice.inner.now();
     let floor = *alice
         .inner
@@ -1772,7 +1787,7 @@ async fn a_replayed_query_costs_no_signature_verification() {
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let judge = &alice.inner.judge;
 
     let wire = signed_query(bob, alice, &plain_ask(bob, "/game/x", b"once"));
@@ -1806,7 +1821,7 @@ async fn one_verification_token_pays_for_one_signature_walk() {
     let heap = public(&rig, &["/bob"]).await;
     let (alice, bob) = (&rig.nodes[0], &rig.nodes[1]);
     let ran = Arc::new(AtomicUsize::new(0));
-    let _serving = heap.serve(n("/game"), echo(&ran)).unwrap();
+    let _serving = heap.serve(n("/game"), echo(&ran)).await.unwrap();
     let judge = &alice.inner.judge;
 
     // The ingress face has one token left (drained at a stamp an hour ahead: no refill counted).

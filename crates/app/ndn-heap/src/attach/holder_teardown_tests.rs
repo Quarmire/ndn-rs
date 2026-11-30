@@ -126,6 +126,7 @@ async fn a_grant_withdrawn_ends_the_watch_and_the_serve_with_the_reason_before_g
     assert!(
         bed.heap
             .serve(n("/p"), |_q: crate::query::Query| async { AppReply::Pass })
+            .await
             .is_ok()
     );
     // The app asks for it again: refused, as for any space the grant does not name.
@@ -175,6 +176,7 @@ async fn teardown_on_link_lost_frees_every_prefix_interest_and_blob_budget() {
     assert!(
         bed.heap
             .serve(n("/p"), |_q: crate::query::Query| async { AppReply::Pass })
+            .await
             .is_err(),
         "the prefix is the app's while it is there"
     );
@@ -206,6 +208,7 @@ async fn teardown_on_link_lost_frees_every_prefix_interest_and_blob_budget() {
     assert!(
         bed.heap
             .serve(n("/p"), |_q: crate::query::Query| async { AppReply::Pass })
+            .await
             .is_ok(),
         "the prefix is free at once"
     );

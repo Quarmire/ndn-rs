@@ -41,7 +41,7 @@ Both paths are complete. The following are **reserved** and MUST NOT be relied o
 
 ```rust
 impl Heap {
-    pub fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError>;
+    pub async fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError>;
 }
 
 #[must_use] pub struct Serving;                 // prefix() -> &Name; Drop unregisters
@@ -64,7 +64,7 @@ pub enum Reply { Answer(Bytes), Refuse(AppRefusal), Pass }
 pub struct AppRefusal { pub code: u16, pub text: String }   // AppRefusal::new cuts text to 256 octets
 ```
 
-- `serve` registers `prefix` (a name relative to the space, empty allowed) with `handler` and returns a `Serving`; **dropping it unregisters the prefix at once**. A query that arrives after is answered `NotServed`. A handler already running is not told and its answer is still sent unless the asker's deadline has passed.
+- `serve` is `async` because an attached `Heap` (heap.md §10.3: a heap of a process that does not hold the node) returns the holder's first answer, a refusal included (`Overlap` with another app's prefix, `TooMany`, `NotWriter`); **a held heap answers at once**: its future completes at the first poll with no I/O. `serve` registers `prefix` (a name relative to the space, empty allowed) with `handler` and returns a `Serving`; **dropping it unregisters the prefix at once**. A query that arrives after is answered `NotServed`. A handler already running is not told and its answer is still sent unless the asker's deadline has passed.
 - A query is addressed to a path. A server answers when **one of its served prefixes of the space is a prefix of the path** (a name-component prefix: `/world` serves `/world/x` and not `/worldwide`); the handler of the **longest** such prefix runs, so one query runs one handler. Nested prefixes are allowed; the same prefix twice is `Overlap`.
 - The handler runs **once per query that reaches it** (§8 step 9 on the signed path, §15.7 step 11 on the channel path) and its `Reply` goes to that asker once:
   - `Answer(bytes)`: at most **4,096** octets on the signed path. A longer answer is sent as the signed status `TooLarge` carrying 4,096 (§6). On the **channel path** at most **65,536**: a longer one is a sealed `TooLarge` carrying 65,536, and one that does not fit the frame the path carries is a sealed `TooLarge` carrying what does (§15.9). A larger result is the handler's `put` and an answer that names the path.

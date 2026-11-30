@@ -57,6 +57,11 @@ impl HeldHeap {
     /// Serving is **not** storing: nothing a handler answers is kept, cached or made an entry,
     /// and a second `get` runs the handler again (docs/specs/query.md).
     ///
+    /// **It is `async` because an attached heap's answer comes from the holder**
+    /// ([`Heap::serve`](crate::Heap::serve) waits for the holder's first answer, a refusal
+    /// included); a held heap answers at once: the future completes at its first poll, with no
+    /// I/O.
+    ///
     /// **Quiet period.** The first `serve` of a node starts a quiet period of 120 s (plus how far
     /// an asker's clock is behind this node's): a signed query made before it ends is refused
     /// with a plain Nack, and before the first `serve` every signed query is. A restart empties
@@ -70,7 +75,7 @@ impl HeldHeap {
     /// not held yet: retry), `Overlap`, `TooMany`, `BadPrefix` (fix the request).
     ///
     /// [`Reply`]: super::Reply
-    pub fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError> {
+    pub async fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError> {
         let space = self.inner.name.clone();
         if self.inner.follower {
             return Err(ServeError::NotWriter {

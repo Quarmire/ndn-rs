@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::auth::Right;
-use super::holder_kit::{Attached, Rig, eventually};
+use super::holder_kit::{Attached, Rig, eventually, prefix_frees_up};
 use super::holder_tests::{done, refused, serve};
 use super::limits::DispatcherLimits;
 use super::wire::{self, Record, Reply, Unserve};
@@ -162,13 +162,7 @@ async fn serve_registers_a_proxy_and_a_slow_handler_is_silent_at_the_askers_dead
     // UNSERVE frees the prefix at once.
     app.send(Record::Unserve(Unserve { req: serve_req })).await;
     let held = bed.nodes.nodes[0].space(&space()).unwrap();
-    eventually("the prefix is free", || {
-        held.serve(n("/game"), |_q: crate::query::Query| async {
-            AppReply::Pass
-        })
-        .is_ok()
-    })
-    .await;
+    prefix_frees_up(&held, "/game").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -316,13 +310,10 @@ async fn two_connections_never_see_each_others_tickets_or_requests() {
     // A's UNSERVE of id 1 frees /a and leaves b's /b served.
     a.app.send(Record::Unserve(Unserve { req: req_a })).await;
     let held = bed.nodes.nodes[0].space(&space()).unwrap();
-    eventually("/a is free", || {
-        held.serve(n("/a"), |_q: crate::query::Query| async { AppReply::Pass })
-            .is_ok()
-    })
-    .await;
+    prefix_frees_up(&held, "/a").await;
     assert!(
         held.serve(n("/b"), |_q: crate::query::Query| async { AppReply::Pass })
+            .await
             .is_err(),
         "/b is still served by the other connection"
     );

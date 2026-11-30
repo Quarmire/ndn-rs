@@ -133,7 +133,7 @@ impl Bed {
         };
         let link = Link::new(link);
         rig.nodes[0].attach_carrier(link.clone());
-        let serving = heap.serve(n("/game"), handler).unwrap();
+        let serving = heap.serve(n("/game"), handler).await.unwrap();
         Bed {
             rig,
             heap,
@@ -759,11 +759,12 @@ async fn two_servers_and_a_rekey_never_reuse_a_nonce() {
     let heap = public(&rig, &["/bob", "/carol"]).await;
     let (alice, bob, carol) = (&rig.nodes[0], &rig.nodes[1], &rig.nodes[2]);
     let (seen_a, seen_b) = (Arc::new(Seen::default()), Arc::new(Seen::default()));
-    let _a = heap.serve(n("/game"), echo(&seen_a)).unwrap();
+    let _a = heap.serve(n("/game"), echo(&seen_a)).await.unwrap();
     let _b = bob
         .space(&space())
         .unwrap()
         .serve(n("/game"), echo(&seen_b))
+        .await
         .unwrap();
     let (link_a, link_b) = (
         Link::new(LinkConfig::default()),

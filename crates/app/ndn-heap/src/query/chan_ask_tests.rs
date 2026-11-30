@@ -258,7 +258,11 @@ fn answered(text: &str) -> ChanStatus {
 async fn auto_uses_a_warm_session_and_else_signed_and_via_says_which() {
     let duo = duo(false).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("sig:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("sig:", &runs))
+        .await
+        .unwrap();
     // No session held: signed.
     let told = asked(
         &duo.bob,
@@ -319,7 +323,11 @@ async fn auto_uses_a_warm_session_and_else_signed_and_via_says_which() {
 async fn auto_never_creates_a_session() {
     let duo = duo(false).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("sig:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("sig:", &runs))
+        .await
+        .unwrap();
     for i in 0..3 {
         let told = asked(
             &duo.bob,
@@ -589,7 +597,11 @@ async fn a_public_space_channel_query_is_sealed_to_the_pair() {
 async fn a_sealed_space_channel_query_round_trips() {
     let duo = duo(true).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("echo:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("echo:", &runs))
+        .await
+        .unwrap();
     // By hand first: the asker alone.
     let told = by_hand(
         &duo,
@@ -852,7 +864,7 @@ async fn a_node_with_no_forwarder_says_so_and_auto_goes_signed() {
     let owner = rig::public(&rig, &["/bob"]).await;
     let bob = heap_of(&rig.nodes[1]);
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = owner.serve(n("/world"), echo("sig:", &runs)).unwrap();
+    let _serving = owner.serve(n("/world"), echo("sig:", &runs)).await.unwrap();
     let told = asked(
         &bob,
         "/world/x",
@@ -886,7 +898,11 @@ async fn a_node_with_no_forwarder_says_so_and_auto_goes_signed() {
 async fn a_query_over_1024_octets_is_refused_on_channel_and_goes_signed_on_auto() {
     let duo = duo(false).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("sig:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("sig:", &runs))
+        .await
+        .unwrap();
     let big = vec![7u8; CHANNEL_QUERY_MAX + 1];
     let why = bad_request(&duo.bob, ask(QueryPath::Channel, &["/alice/laptop"], &big));
     assert!(
@@ -938,7 +954,11 @@ async fn a_query_over_1024_octets_is_refused_on_channel_and_goes_signed_on_auto(
 async fn channel_with_proof_is_refused_and_auto_with_proof_goes_signed() {
     let duo = duo(false).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("sig:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("sig:", &runs))
+        .await
+        .unwrap();
     let mut with_proof = ask(QueryPath::Channel, &["/alice/laptop"], b"q");
     with_proof.proof = true;
     let why = bad_request(&duo.bob, with_proof.clone());
@@ -1192,7 +1212,11 @@ async fn two_servers_answer_with_different_pairs_and_tokens() {
 async fn a_warm_session_carries_many_queries_to_a_real_server_with_no_signature() {
     let duo = duo(false).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("echo:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("echo:", &runs))
+        .await
+        .unwrap();
     let told = asked(
         &duo.bob,
         "/world/a",
@@ -1253,7 +1277,11 @@ async fn a_warm_session_carries_many_queries_to_a_real_server_with_no_signature(
 async fn a_restarted_server_is_found_out_by_silence_and_the_fourth_query_works() {
     let duo = duo(false).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("echo:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("echo:", &runs))
+        .await
+        .unwrap();
     let told = asked(
         &duo.bob,
         "/world/a",
@@ -1307,8 +1335,12 @@ async fn two_real_servers_answer_one_query_each_over_their_own_pairs() {
     let runs = Arc::new(AtomicUsize::new(0));
     let _a = alice_heap
         .serve(n("/world"), echo("alice:", &runs))
+        .await
         .unwrap();
-    let _c = carol.serve(n("/world"), echo("carol:", &runs)).unwrap();
+    let _c = carol
+        .serve(n("/world"), echo("carol:", &runs))
+        .await
+        .unwrap();
     let told = asked(
         &bob,
         "/world/x",
@@ -1350,6 +1382,7 @@ async fn a_refusal_a_not_served_path_and_a_pass_on_a_real_server() {
                 _ => Reply::Answer(Bytes::from_static(b"ok")),
             }
         })
+        .await
         .unwrap();
     let mut quick = ask(QueryPath::Channel, &["/alice/laptop"], b"refuse");
     quick.deadline = Duration::from_secs(2);
@@ -1395,8 +1428,11 @@ async fn the_handler_is_given_the_query_id_of_the_get_on_the_channel_path() {
             }
         }
     };
-    let _a = alice_heap.serve(n("/world"), recorder(&seen)).unwrap();
-    let _c = carol.serve(n("/world"), recorder(&seen)).unwrap();
+    let _a = alice_heap
+        .serve(n("/world"), recorder(&seen))
+        .await
+        .unwrap();
+    let _c = carol.serve(n("/world"), recorder(&seen)).await.unwrap();
     let told = asked(
         &bob,
         "/world/x",
@@ -1437,7 +1473,11 @@ async fn the_handler_is_given_the_query_id_of_the_get_on_the_channel_path() {
 async fn three_dropped_frames_do_not_silently_move_auto_to_the_signed_path() {
     let duo = duo(false).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("echo:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("echo:", &runs))
+        .await
+        .unwrap();
     warm(&duo, &alice()).await;
     let first = held(duo.bob_node(), &alice()).expect("held");
     let first_pair = duo.bob_node().inner.chan.ask_pairs.get(first).unwrap().id();
@@ -1546,7 +1586,11 @@ async fn queries_sent_before_an_answer_are_no_evidence_that_the_server_forgot_th
 async fn a_suspected_server_is_no_server_at_the_askers_next_channel_query() {
     let duo = duo(false).await;
     let runs = Arc::new(AtomicUsize::new(0));
-    let _serving = duo.alice.serve(n("/world"), echo("echo:", &runs)).unwrap();
+    let _serving = duo
+        .alice
+        .serve(n("/world"), echo("echo:", &runs))
+        .await
+        .unwrap();
     let told = asked(
         &duo.bob,
         "/world/a",

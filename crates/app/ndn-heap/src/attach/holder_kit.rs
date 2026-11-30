@@ -437,3 +437,21 @@ pub(crate) async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
     }
     panic!("not within 10 s: {what}");
 }
+
+/// Wait until `prefix` can be served at `heap`: a prefix freed by the app's `UNSERVE` is free as
+/// soon as the holder has read the record.
+pub(crate) async fn prefix_frees_up(heap: &Heap, prefix: &str) {
+    for _ in 0..400 {
+        if heap
+            .serve(n(prefix), |_q: crate::query::Query| async {
+                crate::query::Reply::Pass
+            })
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("not within 10 s: {prefix} is free");
+}
