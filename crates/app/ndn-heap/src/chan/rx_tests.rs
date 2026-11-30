@@ -61,7 +61,7 @@ const NAMES: [&[u8]; 14] = [
     b"\x08\x01m",
 ];
 
-pub(super) fn handle(node: &Node) -> crate::host::NodeHandle {
+pub(crate) fn handle(node: &Node) -> crate::host::NodeHandle {
     crate::host::NodeHandle::of(std::sync::Arc::clone(&node.inner))
 }
 
@@ -74,7 +74,7 @@ fn fast() -> Config {
     c
 }
 
-pub(super) async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+pub(crate) async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
     for _ in 0..300 {
         if f() {
             return;
@@ -84,8 +84,8 @@ pub(super) async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
     panic!("not within 15 s: {what}");
 }
 
-pub(super) struct Rig {
-    pub(super) nodes: Vec<Node>,
+pub(crate) struct Rig {
+    pub(crate) nodes: Vec<Node>,
     cancel: CancellationToken,
 }
 
@@ -95,7 +95,7 @@ impl Drop for Rig {
     }
 }
 
-pub(super) async fn rig_of(devs: Vec<Dev>) -> Rig {
+pub(crate) async fn rig_of(devs: Vec<Dev>) -> Rig {
     rig_with(devs, super::config::ChannelConfig::default()).await
 }
 
@@ -150,7 +150,7 @@ fn ready(node: &Node) -> bool {
 
 /// A space owned by the first device, written by `/bob`, read by `/carol` (a sealed space: a
 /// public one lists no reader and channels need a listed person).
-pub(super) async fn shared(rig: &Rig) -> Heap {
+pub(crate) async fn shared(rig: &Rig) -> Heap {
     let share = Share {
         readers: Readers::Persons(vec![n("/bob"), n("/carol")]),
         writers: vec![n("/bob")],

@@ -373,5 +373,10 @@ mod tests {
             CkptReason::SpanTooBig
         );
         assert_eq!(s.log().count(), 1);
+        assert_eq!(
+            s.range(&message(10, 10 + 5_000, 4_097)).unwrap_err().reason,
+            CkptReason::TooMany,
+            "more than 4,096 frames"
+        );
     }
 }

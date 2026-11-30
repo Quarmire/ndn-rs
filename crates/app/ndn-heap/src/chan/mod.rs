@@ -64,7 +64,7 @@ pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::
 mod setup_tests;
 
 #[cfg(test)]
-mod rx_tests;
+pub(crate) mod rx_tests;
 
 #[cfg(test)]
 mod tx_tests;

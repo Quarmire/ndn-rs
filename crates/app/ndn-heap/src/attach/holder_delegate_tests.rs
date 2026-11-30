@@ -32,7 +32,7 @@ use crate::test_kit::n;
 use ndn_foundation_types::Name;
 use ndn_transport::{SideClass, SideKind};
 
-fn limits() -> DispatcherLimits {
+pub(super) fn limits() -> DispatcherLimits {
     DispatcherLimits {
         delegate: Some(DelegateLimits::default()),
         record_rate: super::limits::Rate {
@@ -44,12 +44,12 @@ fn limits() -> DispatcherLimits {
 }
 
 /// A holder with a ring host, and the host.
-struct Ringed {
-    bed: Bed,
-    host: Arc<Host>,
+pub(super) struct Ringed {
+    pub(super) bed: Bed,
+    pub(super) host: Arc<Host>,
 }
 
-async fn ringed(limits: DispatcherLimits) -> Ringed {
+pub(super) async fn ringed(limits: DispatcherLimits) -> Ringed {
     let bed = Bed::with(limits).await;
     let host = Host::new();
     bed.node
@@ -60,7 +60,7 @@ async fn ringed(limits: DispatcherLimits) -> Ringed {
 
 impl Ringed {
     /// An app's ring, made as the app makes it (the host serves it).
-    async fn ring(&self, name: &str) -> (Name, RingOffered) {
+    pub(super) async fn ring(&self, name: &str) -> (Name, RingOffered) {
         let ring = n(name);
         let offered = CarrierHost::offer_ring(&self.host, &ring, 0, 1200)
             .await
@@ -68,12 +68,12 @@ impl Ringed {
         (ring, offered)
     }
 
-    fn grant(&self, app: &str, right: Right) {
+    pub(super) fn grant(&self, app: &str, right: Right) {
         self.bed.rig.auth.set(app, &[(space(), right)]);
     }
 
     /// `CHAN_OPEN` by `app` for a fresh ring named `name`: the answer and the ring.
-    async fn open(
+    pub(super) async fn open(
         &self,
         app: &super::holder_kit::App,
         name: &str,
@@ -94,7 +94,11 @@ impl Ringed {
         (answer, offered)
     }
 
-    async fn opened(&self, app: &super::holder_kit::App, name: &str) -> (ChanOpened, RingOffered) {
+    pub(super) async fn opened(
+        &self,
+        app: &super::holder_kit::App,
+        name: &str,
+    ) -> (ChanOpened, RingOffered) {
         let (answer, ring) = self.open(app, name, ChannelMode::Latest).await;
         match answer {
             Record::ChanOpened(o) => (o, ring),
@@ -103,7 +107,7 @@ impl Ringed {
     }
 }
 
-fn request(
+pub(super) fn request(
     app: &super::holder_kit::App,
     id: u64,
     epoch: u32,
@@ -128,12 +132,12 @@ fn request(
     }
 }
 
-enum Signed {
+pub(super) enum Signed {
     Yes([u8; 64]),
     No(CkptRefused),
 }
 
-async fn sign(app: &super::holder_kit::App, r: CkptSign) -> Signed {
+pub(super) async fn sign(app: &super::holder_kit::App, r: CkptSign) -> Signed {
     match app.call(Record::CkptSign(r)).await {
         Record::CkptSigned(s) => Signed::Yes(s.signature),
         Record::CkptRefused(r) => Signed::No(r),
@@ -141,7 +145,7 @@ async fn sign(app: &super::holder_kit::App, r: CkptSign) -> Signed {
     }
 }
 
-fn reason(s: Signed) -> CkptReason {
+pub(super) fn reason(s: Signed) -> CkptReason {
     match s {
         Signed::No(r) => r.reason,
         Signed::Yes(_) => panic!("nothing should have been signed"),
@@ -567,7 +571,7 @@ async fn the_issuance_log_keeps_the_last_records_only() {
 
 /// A frame of channel `id` at `seq0` as the app writes it: a header and a body (the holder hashes,
 /// it does not open).
-fn frame(id: u64, seq0: u64, kind: SideKind, tag: u8) -> Bytes {
+pub(super) fn frame(id: u64, seq0: u64, kind: SideKind, tag: u8) -> Bytes {
     let count = u8::from(kind == SideKind::Data);
     let class = if kind == SideKind::Checkpoint {
         SideClass::Stream
@@ -694,9 +698,28 @@ async fn a_grant_withdrawn_ends_the_channel_in_the_same_step_and_before_grant_ch
     assert_eq!(reason(sign(&a.app, r).await), CkptReason::NotYours);
 }
 
+#[derive(Default)]
+struct Log(parking_lot::Mutex<Vec<String>>);
+
+impl super::holder::ChannelEvents for Log {
+    fn opened(&self, c: &super::holder::ChannelFacts) {
+        self.0.lock().push(format!("opened {}", c.slot));
+    }
+    fn ended(&self, c: &super::holder::ChannelFacts, how: super::holder::ChannelEnd) {
+        self.0.lock().push(format!("ended {} {how:?}", c.slot));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_and_a_teardown_free_the_slots_and_a_teardown_sends_no_end() {
     let t = ringed(limits()).await;
+    let log = Arc::new(Log::default());
+    assert!(
+        t.bed
+            .rig
+            .dispatcher
+            .watch_channels(Arc::clone(&log) as Arc<dyn super::holder::ChannelEvents>)
+    );
     t.grant("a", Right::Write);
     let mut a = t.bed.rig.attach("a");
     let (o1, _r1) = t.opened(&a.app, "/ring/1").await;
@@ -712,6 +735,16 @@ async fn a_close_and_a_teardown_free_the_slots_and_a_teardown_sends_no_end() {
     assert_eq!(t.bed.node.inner.chan.channels.count(), 0);
     assert_eq!(t.host.relay_unbinds.load(Ordering::SeqCst), 2);
     assert_eq!(t.bed.rig.dispatcher.delegate().unwrap().live_count(), 0);
+    assert_eq!(
+        *log.0.lock(),
+        vec![
+            "opened 1".to_string(),
+            "opened 2".to_string(),
+            "ended 1 Closed".to_string(),
+            "ended 2 LinkLost".to_string()
+        ],
+        "the close is the app's, the loss is the link's: neither is a holder's end"
+    );
     // Nothing is sent after the loss: the connection's queues are closed before its channels end
     // (the link is gone, so what the app could read is what came before).
     assert!(a.app.link.recv().await.is_err());
@@ -719,24 +752,13 @@ async fn a_close_and_a_teardown_free_the_slots_and_a_teardown_sends_no_end() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_holder_leaving_ends_channels_with_closing_and_the_hook_sees_opens_and_ends() {
-    use super::holder::{ChannelEnd, ChannelEvents, ChannelFacts};
-    #[derive(Default)]
-    struct Log(parking_lot::Mutex<Vec<String>>);
-    impl ChannelEvents for Log {
-        fn opened(&self, c: &ChannelFacts) {
-            self.0.lock().push(format!("opened {}", c.slot));
-        }
-        fn ended(&self, c: &ChannelFacts, how: ChannelEnd) {
-            self.0.lock().push(format!("ended {} {how:?}", c.slot));
-        }
-    }
     let t = ringed(limits()).await;
     let log = Arc::new(Log::default());
     assert!(
         t.bed
             .rig
             .dispatcher
-            .watch_channels(Arc::clone(&log) as Arc<dyn ChannelEvents>)
+            .watch_channels(Arc::clone(&log) as Arc<dyn super::holder::ChannelEvents>)
     );
     t.grant("a", Right::Write);
     let a = t.bed.rig.attach("a");

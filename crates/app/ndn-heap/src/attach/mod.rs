@@ -71,6 +71,8 @@ mod equivalence_tests;
 #[cfg(test)]
 mod error_map_tests;
 #[cfg(all(test, feature = "attach"))]
+mod holder_delegate_flow_tests;
+#[cfg(all(test, feature = "attach"))]
 mod holder_delegate_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_kit;
