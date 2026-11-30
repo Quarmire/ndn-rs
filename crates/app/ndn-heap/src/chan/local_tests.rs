@@ -893,6 +893,105 @@ async fn an_emitter_that_waits_for_room_wakes_a_parked_reader_at_once() {
         .unwrap();
 }
 
+/// A clock reading older than the last wake (another thread woke the reader after this one read
+/// the clock) is an age of nothing: the wake is deferred for the whole gap, and no subtraction
+/// goes below zero (a panic here, with the flush armed and never spawned, would strand the reader).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_clock_reading_older_than_the_last_wake_defers_for_the_gap_and_wakes_the_reader() {
+    use super::local::ReaderWaker;
+    let waker = std::sync::Arc::new(ReaderWaker::new());
+    let wakes = std::sync::Arc::new(Wakes::default());
+    let w = futures::task::waker(std::sync::Arc::clone(&wakes));
+    waker.register(&w);
+    waker.coalesce_at(2_000_000);
+    assert_eq!(wakes.count(), 1, "the first wake is at once");
+    waker.register(&w);
+    // Read before the wake just made: older than `last`.
+    waker.coalesce_at(1_990_000);
+    assert_eq!(wakes.count(), 1, "deferred");
+    tokio::time::sleep(super::local::WAKE_GAP + Duration::from_millis(10)).await;
+    assert_eq!(wakes.count(), 2, "the flush woke the reader");
+}
+
+/// A flush that cannot run to its end (its runtime is dropped with the sleep pending) disarms
+/// itself and wakes the reader it was armed for, and a later push arms again: `armed` is never
+/// left set with no flush behind it.
+#[test]
+fn a_flush_whose_runtime_is_dropped_wakes_the_reader_and_disarms() {
+    use super::local::ReaderWaker;
+    let build = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let waker = std::sync::Arc::new(ReaderWaker::new());
+    let wakes = std::sync::Arc::new(Wakes::default());
+    let w = futures::task::waker(std::sync::Arc::clone(&wakes));
+    let first = build();
+    first.block_on(async {
+        waker.register(&w);
+        waker.coalesce_at(1_000);
+        waker.register(&w);
+        waker.coalesce_at(1_010);
+    });
+    assert_eq!(wakes.count(), 1, "the second wake is deferred to a flush");
+    drop(first);
+    assert_eq!(
+        wakes.count(),
+        2,
+        "the dropped flush woke the reader it held"
+    );
+    // A later push arms a new flush, which runs.
+    let second = build();
+    second.block_on(async {
+        waker.register(&w);
+        waker.coalesce_at(0);
+        tokio::time::sleep(super::local::WAKE_GAP + Duration::from_millis(10)).await;
+    });
+    assert_eq!(
+        wakes.count(),
+        3,
+        "a push after the drop armed a flush again"
+    );
+}
+
+/// A push where no flush can be spawned (no runtime) leaves nothing armed: the next push, with a
+/// runtime, arms and delivers.
+#[test]
+fn a_push_that_cannot_spawn_its_flush_leaves_nothing_armed() {
+    use super::local::ReaderWaker;
+    let waker = std::sync::Arc::new(ReaderWaker::new());
+    let wakes = std::sync::Arc::new(Wakes::default());
+    let w = futures::task::waker(std::sync::Arc::clone(&wakes));
+    waker.register(&w);
+    waker.coalesce_at(1_000);
+    waker.register(&w);
+    let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        waker.coalesce_at(1_010);
+    }));
+    assert!(
+        spawned.is_err(),
+        "there is no runtime to spawn the flush on"
+    );
+    let before = wakes.count();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        waker.register(&w);
+        waker.coalesce_at(0);
+        tokio::time::sleep(super::local::WAKE_GAP + Duration::from_millis(10)).await;
+    });
+    assert!(
+        wakes.count() > before,
+        "a push after the failed spawn armed a flush that woke the reader"
+    );
+}
+
 // ---- what the feed does with the sender's payload -----------------------------------------------
 
 /// The feed borrows the sender's payload: a payload it copies (at most 16 KiB, item 9) costs one

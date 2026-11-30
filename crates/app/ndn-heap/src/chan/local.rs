@@ -160,20 +160,31 @@ impl ReaderWaker {
 
     #[cold]
     fn coalesce(self: &Arc<Self>) {
-        let now = self.now();
+        self.coalesce_at(self.now());
+    }
+
+    /// [`Self::coalesce`] at the clock reading `now` (the tests give a reading that another
+    /// thread's later wake has already passed).
+    pub(crate) fn coalesce_at(self: &Arc<Self>, now: u64) {
         let last = self.last.load(Ordering::Relaxed);
         let gap = WAKE_GAP.as_nanos() as u64;
-        if last == NEVER || now.saturating_sub(last) >= gap {
+        // A reading older than `last` (a later wake, by another thread, since this thread read
+        // the clock) is an age of nothing.
+        let age = now.saturating_sub(last);
+        if last == NEVER || age >= gap {
             self.last.store(now, Ordering::Relaxed);
             self.wake();
             return;
         }
         if !self.armed.swap(true, Ordering::SeqCst) {
-            let this = Arc::clone(self);
-            let rest = Duration::from_nanos(gap - (now - last));
+            // The guard is made before the spawn: a spawn that panics (no runtime) or a task
+            // that is dropped with its sleep pending (its runtime ended) drops it, and the drop
+            // is the flush, so `armed` is never left set with nothing behind it.
+            let flush = Flush(Arc::clone(self));
+            let rest = Duration::from_nanos(gap - age);
             spawn(async move {
                 sleep(rest).await;
-                this.flush();
+                drop(flush);
             });
         }
     }
@@ -189,6 +200,16 @@ impl ReaderWaker {
 
     fn now(&self) -> u64 {
         self.epoch.elapsed().as_nanos() as u64
+    }
+}
+
+/// The armed flush of a [`ReaderWaker`]: dropping it is the flush (the task's end, or the task
+/// dropped unrun, or the spawn that panicked).
+struct Flush(Arc<ReaderWaker>);
+
+impl Drop for Flush {
+    fn drop(&mut self) {
+        self.0.flush();
     }
 }
 
