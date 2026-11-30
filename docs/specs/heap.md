@@ -708,8 +708,8 @@ key that arrives, an entry that completes a cut's chain) judges again the held
 entries it may affect, read from the store, not from memory. An entry applied
 and now refused is taken out of the register or the fold — its place in the
 register is taken by the entries in its `after` that nothing else applied
-names, loaded by name — and the host is told (`Change::Withdrawn { id, why }`,
-§10). An entry the trust layer refused after the fact stays refused until it is
+names, loaded by name — and the host's `get` streams are told
+(`GetNotice::Withdrawn { id, why }`, §10.3). An entry the trust layer refused after the fact stays refused until it is
 offered again and verifies.
 
 ### 3.9 Threat notes
@@ -1978,11 +1978,12 @@ and cost the bounded handful and no more.
 ### 7.11 Timeline events
 
 For measurement, a node emits `tracing` events at level `trace` under the target
-`ndn_heap::timeline`, one per seam a put crosses to another device's watch:
+`ndn_heap::timeline`, one per seam a put crosses to another device's `get`:
 `put_returns`, `flush_begin`, `flush_end`, `announce`, `sync_update`,
 `fetch_out`, `fetch_in`, `fetch_miss`, `verify_begin`, `verify_end`, `judged`
 (the judge decided a fetched entry), `admitted` (the log took it), `routed`
-(its changes were told and its effects routed) and `watch_send`. They change
+(its changes were told and its effects routed) and `watch_send` (the feeds of `get` told; the
+name is the one the event had). They change
 nothing a node does; the `put_watch` example records them (§13.8).
 
 ### 7.12 Threat notes
@@ -2132,8 +2133,8 @@ value that is not recorded whole is not read: nothing is allocated for it. If
 the store lost or damaged a piece it recorded whole, the record is dropped and
 the value is gathered again. A value that is sealed and does not open under the
 epoch key it names is a local failure, not an empty value. A change to a
-watcher (`Change::Put`) for a blob is emitted when it is whole; the watcher's
-queue holds a reference and the value is read when the watcher reaches it, and
+get stream (a `Kept` item) for a blob is emitted when it is whole; the stream's
+queue holds a reference and the value is read when the stream reaches it, and
 skipped if its entry is no longer the head of its path. Pieces are served with
 their entry (§7.6).
 
@@ -2149,7 +2150,7 @@ their entry (§7.6).
   per chunk, so under 1 MiB for a 64 MiB value), never a piece; at most
   `ASSEMBLIES_MAX` (4) values gather at once on the node and the others wait
   for a turn with nothing in memory; a value is allocated, once, when it is
-  read, and only after every piece is known to be held; a watcher's queue holds
+  read, and only after every piece is known to be held; a `get` stream's queue holds
   a reference to a value, never the value (§10.4). An entry that claims more
   than `PAYLOAD_MAX` is refused. A device with many large values of its own
   starts reading no entry and no piece (§4.5).
@@ -2603,7 +2604,8 @@ it is taken while its person is a writer (`Suspected`); what is held stays.
 
 What a space shows is its **register** (§10.1). The host holds two objects: a
 `Node`, one device's layer over one store and one transport (§10.2), and a
-`Heap`, one space of a node (§10.3). A watcher is told what changed (§10.4);
+`Heap`, one space of a node (§10.3). A reader of a space follows it with `get` and with the
+space's own reads and wake (§10.4);
 every call that cannot be done says why and what to do (§10.5); the alerts are
 what the host decides about (§10.6); a sealed space has rules of its own
 (§10.7). The Rust API is the one `crates/app/ndn-heap` exports at its root; a
@@ -2641,9 +2643,9 @@ only make the order total (§1.5).
   needs it. It is kept as the `heads/` and `supers/` records of every apply
   (§4.3, §4.4), read back at open.
 - **What the host is told.** Whenever the head that decides a path changes, a
-  watcher is told it: `Change::Put` with the new item, or `Change::Removed` with
-  an item of empty value when the deciding head is a removal or the path has
-  none left (§10.4).
+  `get` stream over it is told it: a `Kept` item with the new value, or a `Kept`
+  item with `removed: true` and empty bytes when the deciding head is a removal or
+  the path has none left (§10.4).
 
 ### 10.2 The node
 
@@ -2676,7 +2678,7 @@ impl Node {
 
 The crate exports exactly these, the types they use (`Transport`, `Config`,
 `Clock`, `Share`, `Readers`, `MembersChange`, `Members`, `PutOptions`,
-`Frontier`, `Item`, `EntryId`, `Change`, `Changes`, `Alert`, `Follower`,
+`Item`, `EntryId`, `Alert`, `Follower`,
 `HeapError`, `NextStep`, `Refusal`, `Cut`, `Timestamp`, `CutBound`,
 `CutProposal`) and the host's trust seam (`Adopter`, `Scoping`, §9.4), and,
 for `ndn-invite` alone, the sibling surface of §10.9: the node's `NodeHandle`,
@@ -2700,7 +2702,7 @@ registered and never under one of the core keywords above.
 | `in_flight` | 256 (at least `window`) | asks of the whole node in flight, by kind: walks at most three quarters, probes an eighth (§7.3) |
 | `settle` | 1 s | the wait for the first group vector at an unclean start (§4.8) |
 | `reserve_block` | 1,024 | seqs one durable reservation covers (§4.5) |
-| `watch_queue` | 4,096 (at least 1) | changes a watcher may leave unread before it lags (§10.4) |
+| `watch_queue` | 4,096 (at least 1) | changes a `get` stream's kept queue may leave unread before it reads the heads again (§10.4) |
 | `heads_read` | 64 MiB (`PAYLOAD_MAX`) | octets of values a stream of every head holds read ahead when the heads of a path change: it reads them in rank order until the next would pass this (the first is always read) and reads on as its reader takes them (§10.3 `get` item 6) |
 | `adopter` | none | adopts persons for the spaces that list them (§9.4); with none, their entries wait |
 | `holders` | empty | devices the host names as places that keep copies (a repo follower, a NAS): asked for held copies (`<H>/32=held/…`) of the entries and pieces a reader wants, and of the certificates a judgement waits for (§9.1), after the vouched heard members and within the same `RELAYS_ASKED` (8) in all; never granters; never this device (§7.4) |
@@ -2756,7 +2758,7 @@ the head of each space that has signed since its start (or started clean) as a
 clean close, flushes, and stops; the next start has no hole. It returns when
 every task of the node has ended (§4.5 rule 5), so the store is released when it
 returns, unless the caller still holds a `Heap`, a `Follower` or a `NodeHandle`.
-**`shutdown`**, and `Drop`, stop at once: every watch ends, whatever the
+**`shutdown`**, and `Drop`, stop at once: every `get` stream ends and every `state_changed` answers `None`, whatever the
 flusher had not made durable is not, and the next start is unclean (§4.9); the
 tasks are told to end, and `shutdown` does not wait for them.
 
@@ -2784,8 +2786,9 @@ impl Heap {
                       -> Result<(), EmitError>;
     pub fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError>;   // query.md §3.1
     pub async fn verify_answer_proof(&self, proof: &[u8]) -> Result<VerifiedAnswer, ProofError>;   // query.md §10.1
-    pub async fn watch(&self, since: &Frontier) -> Result<Changes, HeapError>;
-    // `Frontier::everything()`: everything held now is seen, so no head is replayed and no value read; only what follows is told.
+    pub fn alerts(&self) -> Vec<Alert>;
+    pub fn state_version(&self) -> u64;
+    pub async fn state_changed(&self, seen: u64) -> Option<u64>;
     pub fn members(&self) -> Members;
     pub fn ready(&self) -> bool;
     pub fn holds_epoch_key(&self) -> bool;
@@ -2849,8 +2852,8 @@ the owner first and the rest in NDN canonical order.
 1. *What `Ok` says.* The entry is signed by this device's key, chained to the
    one before (§3.6), stored in **one** batch with its records and, for a value
    in pieces, its pieces (§4.4), applied to the register, and handed to the
-   in-order publisher: `kept` on this node answers the value and every watcher
-   of this node has been told (a value in pieces: once its pieces are whole
+   in-order publisher: `kept` on this node answers the value and every `get`
+   stream of this node has been told (a value in pieces: once its pieces are whole
    here), before `put` returns, and the entry is served and announced as
    soon as the publisher releases it (§4.6, §7.6). The `EntryId` names the
    entry.
@@ -2951,7 +2954,7 @@ library that merges large values opens one.
 **`get(what, opts)`** is the one stream of the space: its kept values and their
 changes merged with the emissions of its channels ([channel.md](channel.md)
 §17 states every rule exactly). It is synchronous and does no network I/O;
-when it returns the kept watcher and, with `Live::Emitted`, the emission sink
+when it returns the kept feed and, with `Live::Emitted`, the emission sink
 are registered, so nothing after the call is lost. Each item says what it is
 (`Got.kind`): **`Kept`** is the register's head of a path (`Kept.id`, durable,
 signed, `removed: true` with empty `bytes` for a removal), **`Emitted`** is an
@@ -2959,7 +2962,7 @@ ephemeral message of a channel, a remote sender's or this node's own (item 9), a
 never the current value of a path.
 
 1. *Order.* The kept listing first, always: every path under `what` with a
-   value, in path order, as `Put` of `watch` lists them (§10.4); `Items::caught_up`
+   value, in path order (§10.4); `Items::caught_up`
    resolves once it was yielded. Emissions that arrive during the listing come
    after it. Then the kept changes and the emissions alternate fairly, neither
    starving the other, with no order promised between the two. Kept items are in
@@ -2970,13 +2973,14 @@ never the current value of a path.
    kept entry is given once per `Items`, also after a lag. A `stand` replay is
    `Emitted` with `stands`. An application takes `kind` as the authority: `Kept`
    is durable and signed, `Emitted` is not.
-3. *A slow reader never loses a kept value.* The kept queue is `watch`'s
-   (`Config.watch_queue`), but it is not told `Lagged`: when it overflowed, the
+3. *A slow reader never loses a kept value.* The kept queue holds
+   `Config.watch_queue` changes and the stream is never told it lagged: when it
+   overflowed, the
    stream reads the heads again under the space's lock, in the step that
    forgets what was dropped, and gives every path's current value it did not
    give (and a removal for a path it gave that has none now). A path that changed
    several times meanwhile is given its latest value; the intermediate ones are
-   skipped by state, and the log and `watch` have the history. An emitted queue
+   skipped by state: `get` gives the current value of each path, not the history. An emitted queue
    follows the mode (channel.md §17.5): `Latest` keeps the newest per name and tells
    `Lagged` past its bound, `Reliable` and `Window` stall the sender (`Block`) or
    drop the oldest and tell `Lagged` (`Drop`).
@@ -2988,8 +2992,8 @@ never the current value of a path.
    `false` for `Trust::Prompt`; channel.md §17.6, §13.12 item 31).
 5. *Entries refused after the fact* are told `GetNotice::Withdrawn { id, why }` if
    this stream gave `id` as the value of its path; the entry it superseded
-   returns as the next `Kept`. `Members` and `Alert` changes are not data and
-   are not given (`watch` has them).
+   returns as the next `Kept`. The members and the alerts are not data and
+   are not given: `members()` and `alerts()` read them, and `state_changed` says when to (§10.4).
 6. *`heads: Heads::All`* tells every head of a path, not the winner only: the first
    listing is, per path in path order, **every head in rank order** (§10.1: the winner
    first), each its own `Kind::Kept` with `winner` (whether it was the winner when told: a
@@ -3070,11 +3074,12 @@ nothing), `NotAllowed` for `Live::Emitted` on a space this device only follows
 sealed space whose audience does not list this device's person (also a member
 removed since). `put` and `emit` need a writer, `get` a reader or a writer.
 
-**`watch(since)`** is §10.4. **`members()`** answers who the space lists now,
+**`members()`** answers who the space lists now,
 from the fold (§5.4), the owner first; it never waits. **`ready()`** says the
 first catch-up is done: the space's creation is held and everything heard of
 is held (§7.4). A host that opens a space made elsewhere waits for it before it
 reads `members()`, and before any call that answers `NotReady` for the creation.
+**`alerts()`**, **`state_version()`** and **`state_changed(seen)`** are §10.4.
 
 **`holds_epoch_key()`** says whether a `put` seals now instead of answering
 `NotReady` while the key of the epoch in force is asked for (§6.4, §6.5): the
@@ -3119,79 +3124,95 @@ granted its key and
 reads its history, and the space stays complete with no new epoch; a writer's
 addition names none. The call has no way to name an earlier epoch.
 
-### 10.4 Watching
+### 10.4 Following a space
 
-```rust
-pub enum Change {
-    Put(Item), Removed(Item),
-    Withdrawn { id: EntryId, why: Refusal },
-    Members(Members), Alert(Alert), Lagged { missed: u64 },
-}
-pub struct Frontier(/* device → seq */);   // new(), everything(), get(&Name) -> u64, set(Name, u64): `set` is what `get` answers, also after `everything()` (the devices not set stay seen to the end)
-pub struct Changes;  // async fn next(&mut self) -> Option<Result<Change, HeapError>>; a Stream
-```
+A space is followed with `get` for what it holds, and with the space's own reads for what it
+says of itself, woken by one counter. There is no other stream: the verb that told changes,
+members and alerts in one (`watch`, with `Change`, `Changes` and `Frontier`) does not exist,
+and `get` is the single read verb.
 
-`watch(since)` answers `Sealed` as `kept` does for a person outside the
-audience, then registers a queue **and** takes its first listing under one lock,
-so no change falls between them and none is told twice. A watcher is told, in
-this order:
+**Values: `get`** (§10.3). Its kept side registers its queue **and** takes its first listing
+under one lock, so no change falls between them and none is told twice, and answers `Sealed` as
+`kept` does for a person outside the audience. It tells, in this order:
 
-1. **What is held.** Every head that has a value and whose entry is above
-   `since` (`id.seq > since.get(id.device)`), as `Change::Put`, in path order.
-   A removed path is not listed. A value in pieces is queued by reference after
-   the inline heads and read from the store when the watcher reaches it: it is
-   told only if it is still the head of its path and whole here (it may
-   therefore come after later changes; a watcher that reads slowly holds a few
-   hundred octets per value, never the value). The first listing is never
-   lagged and does not count against `watch_queue`.
-2. **The standing alerts.** `Equivocation` and `RolledBack` that were raised in
-   this space (at most 32), then the `Refused` alerts told of the last 256
-   refused entries (§10.6), then `StoreFailed` if the store has failed.
-3. **The changes**, in the order the log made them: `Put`, `Removed` (an
-   item with empty `bytes`), `Withdrawn { id, why }` (an applied entry was
-   refused after the fact, §3.8: drop what was derived from `id`; the
-   paths whose deciding head moved follow as `Put` or `Removed`), `Members`
-   (what the fold decides changed: the writers, the readers, a removal, the
-   creation, the epoch in force or whether it is complete; the payload is the
-   members after, so a host reads `members()` again for the rest), and `Alert`.
+1. **What is held.** Every head that has a value under the selector, as a `Kept` item, in path
+   order. A removed path is not listed. A value in pieces is queued by reference after the
+   inline heads and read from the store when the stream reaches it: it is told only if it is
+   still the head of its path and whole here (it may therefore come after later changes; a
+   reader that reads slowly holds a few hundred octets per value, never the value). The first
+   listing is never lagged and does not count against `watch_queue`.
+2. **The changes**, in the order the register applied them: a `Kept` item for a new value; a
+   `Kept` item with `removed: true` and empty `bytes` for a removal; and
+   `GetNotice::Withdrawn { id, why }` (an applied entry was refused after the fact, §3.8: drop
+   what was derived from `id`; the paths whose deciding head moved follow as `Kept` items).
 
-A host starts from `Frontier::new()` to be told everything held; a host that
-kept what an earlier watch told it passes the frontier it keeps, built with
-`set(device, seq)` from the `Item.id`s it saw. Dropping the `Changes` ends the
-registration; it ends by itself (`next` answers `None`) once the queue is read
-and the node stopped or the space left.
+Dropping the `Items` ends the registration; its kept side ends by itself once the node stopped
+or the space was left. A reader that keeps what it was told keeps it by `Kept.id`, and drops
+what a `Withdrawn`, a removal or `supersedes` names.
 
-**`Lagged`.** A watcher may leave `Config.watch_queue` live changes unread. A
-change that does not fit is dropped and counted, and so is every later one until
-the watcher has read what was queued; it is then told `Lagged { missed }`, and
-the changes after that arrive again. A host that is told `Lagged` MUST discard
-what it derived from the stream and `watch(&Frontier::new())` again (or `kept`
-what it shows): the dropped changes are not recoverable one by one, and alerts
-may be among them (a new watch is told the standing ones again, §10.6). A slow
-watcher never slows a put, a fetch or another watcher.
+**A slow reader.** The kept queue holds `Config.watch_queue` live changes. A change that does
+not fit is dropped and counted, and so is every later one until the reader has read what was
+queued; the stream is then **not** told how many: it reads the heads again under the space's
+lock and gives each path's current value it did not give (§10.3 `get` item 3), so a host has
+nothing to repair. A slow reader never slows a put, a fetch or another reader. The changes of
+other paths are never queued for a stream over a selector (they would only fill it), so no
+flood of them makes it read again. `get` is **not resumable** and tells no history: it lists
+the current heads, and what it told is kept by `Kept.id`.
 
-The item of `Changes::next` is a `Result` so that the stream and the calls share
-one error type; the stream defines no failure of its own and yields only `Ok`.
-
-**`get` is built on the same register** and the same first-listing-then-live
-order, filtered to its selector: it is not a second source of truth for kept
-data. Unlike `watch` it is never told `Lagged` (the host is told nothing it has
-to repair: §10.3 `get`), it lists in path order only the heads with a value (no
-alerts, no standing alerts, no `Members`), and it is not resumable (`watch` with
-a `Frontier` is). It refuses the listing (`NotReady`, as `kept` does) while an
-entry of a sealed space is held closed, and an open kept feed ends with
-`GetNotice::KeptEnded { why }` when its reader is removed or when it must read the
-heads again while an entry is held closed (channel.md §17.5, §17.7).
+**`get` is built on the register** and tells its changes in the register's order, filtered to
+its selector: it is not a second source of truth for kept data. It refuses the listing
+(`NotReady`, as `kept` does) while an entry of a sealed space is held closed, and an open kept
+feed ends with `GetNotice::KeptEnded { why }` when its reader is removed or when it must read
+the heads again while an entry is held closed (channel.md §17.5, §17.7).
 
 **`get` with every head** is the same queue and the same order with one more kind of
 entry in it: for a stream that asked for `Heads::All` the register's changes are the
 changes of a path's **set of heads** (a path whose heads differ before and after a call,
 winner or not), not of its winner, and the stream tells them by comparing the set with what
 it told (§10.3 `get` items 6 and 7). The register reports them with each applied or
-withdrawn entry; a queue that did not ask for them is never given them, and `watch` is told
-exactly what it was. The event a queue holds is the 64 heads of highest rank of the path and
+withdrawn entry; a queue that did not ask for them is never given them. The event a queue
+holds is the 64 heads of highest rank of the path and
 their number (§10.3 `get` item 6): the register's change holds no more, so a path with
 thousands of heads costs a queue what a path with 64 does.
+
+**What the space says of itself.** The members, the alerts and the rest of the space's state
+are read, not streamed. Three calls, all synchronous or cancel-safe, none waiting for the
+network:
+
+- **`alerts()`** lists the alerts the space raised since it was opened (§10.6), oldest
+  first. It is bounded by kind, so that no kind pushes out another: the standing alerts
+  (`Equivocation` and `RolledBack`, the first 32 distinct), the `Refused` alerts of entries
+  the judge refused (the last 256, one per packet) and the transient ones (`OutsideCut`,
+  `GapSigned`, `UnbackedCounter`, `StoreFailed`, `ChannelForgery`, `ChannelCheckpoint`: the last
+  64). An alert that is already listed is not listed again. `StoreFailed` is listed also for a
+  space opened after the store failed.
+- **`state_version()`** is a counter of what these answer: `members()`, `members_known()`,
+  `ready()`, `epoch()`, `holds_epoch_key()`, `owner_device()`, `rolled_back()`, `rollbacks()`
+  and `alerts()`. It starts at 0 when the node opens the space and only grows. It moves
+  whenever any of them **may** have changed, and also for a change that left them as they
+  were: every call that routes the log's effects moves it (every entry the space takes), as does
+  an alert the space raises, a refusal of a received packet and a failed store. The number
+  means nothing but "not the one seen".
+- **`state_changed(seen)`** waits until the version is not `seen` and returns the version it
+  is then, at once when it already is not. It answers `None` once the node has stopped or the
+  space was left, whatever `seen` is: nothing will change again. It is cancel-safe, and a
+  version moved between a read and the wait is never missed. This is **the wake rule**:
+  a reader reads `state_version()` **before** it reads the answers it judges, judges, and then
+  waits with the version it read, so a change that comes while it judges wakes the next wait
+  at once and none is lost; it judges again on every wake, and ends when the wait answers `None`.
+  A bump with no one waiting is one atomic add and one atomic load (a few ns); the wake is touched only
+  while a reader waits.
+
+  ```text
+  let mut seen = heap.state_version();
+  loop {
+      judge(heap.members(), heap.alerts());        // what it keeps of the space
+      match heap.state_changed(seen).await {
+          Some(version) => seen = version,
+          None => break,                           // the node stopped or the space was left
+      }
+  }
+  ```
 
 ### 10.5 Errors
 
@@ -3217,18 +3238,18 @@ Every error says why in its message and what to do in `HeapError::next()`, and
 `Sealed` and `Chain` say `None` (final, and its writer writes again).
 An entry **received** and refused is not a call the host made:
 it reaches the host as `Alert::Refused`, `Alert::OutsideCut` or
-`Change::Withdrawn` (§10.6), never as a failed call.
+`GetNotice::Withdrawn` (§10.6), never as a failed call.
 
 ### 10.6 Alerts and what the host does
 
-An alert is a `Change::Alert` on a watch, and a `warn` event of the node's log.
-Two kinds are **standing** and told to every watcher that begins later, after
-the heads: `Equivocation` and `RolledBack` (a space keeps up to 32), and the
-`Refused` alerts of entries the judge refused (below), of which a space
-remembers the names of the last 256. Every other alert is told to the
-watchers there are when it is raised (`StoreFailed` also to one that begins
-after the store failed). A host that wants to see alerts therefore holds a
-watch for as long as it runs.
+An alert is listed by `Heap::alerts()` (§10.4) and is a `warn` event of the node's log; a
+host that wants to see alerts reads the list when `state_changed` wakes it, and holds no stream
+for as long as it runs. The list is bounded by kind: two kinds are **standing**,
+`Equivocation` and `RolledBack` (a space lists up to 32 distinct ones; `rollbacks()` counts
+every `RolledBack`), the `Refused` alerts of entries the judge refused (below) are the last 256,
+one per packet, and every other alert is **transient**: the last 64 are listed. An alert that
+is already listed is not listed again. `StoreFailed` is listed for a space opened after the
+store failed as well.
 
 | Alert | Raised when | The host |
 |---|---|---|
@@ -3240,13 +3261,13 @@ watch for as long as it runs.
 | `UnbackedCounter { device, seen }` | a peer's counter for this device's own name lies above its head with no entry behind it (§4.8) | informs, and watches for `RolledBack`: nothing was applied or signed because of it |
 | `StoreFailed { why }` | the store could not make writes durable (§4.6) | stops offering writes, shows the disk's reason, repairs the disk and restarts the node; reads continue and nothing signed is retracted |
 
-A `Withdrawn` change is not an alert but is what a late removal or revocation
+A `GetNotice::Withdrawn` is not an alert but is what a late removal or revocation
 does to the host's picture: what was derived from `id` is dropped, the paths it
 decided show what they decided before.
 
 ### 10.7 Sealed spaces
 
-- **A reader is an audience member.** `kept`, `get` and `watch` of a sealed space answer
+- **A reader is an audience member.** `kept` and `get` of a sealed space answer
   `Sealed` to a node whose person is neither the owner nor a standing reader.
   Opening what the audience may read needs the key of the epoch an entry
   names, which arrives by grant (§6.5); until it has, `kept` answers `NotReady`
@@ -3266,8 +3287,8 @@ decided show what they decided before.
   epoch.
 - **A reader added later** names the epoch in force and reads its history; an
   epoch that ended before it was added stays closed to it (§6.6).
-- **A public space** seals nothing: `Readers::Anyone`, no epochs, `kept`, `get` and
-  `watch` answer everybody.
+- **A public space** seals nothing: `Readers::Anyone`, no epochs, `kept` and
+  `get` answer everybody.
 - **Channels.** A reader of a sealed space that is in the audience of the epoch in
   force may receive a channel of it (§11.3); sending stays with writers.
 
@@ -3288,7 +3309,7 @@ decided show what they decided before.
   itself, and withdrawing the forged entry did not repair it. A host still
   MUST NOT rely on a path's value being untouched by what the other writers of
   the space write at that path (§1.7, no per-path access control).
-- **A slow or hostile watcher** is bounded by `watch_queue`: it lags, it does not
+- **A slow or hostile reader** is bounded by `watch_queue`: it reads the heads again, it does not
   grow without bound and does not slow any other (§10.4).
 - **Many heads of one path.** A writer can make as many heads of one path as it
   signs entries (an entry's `after` need not name the others, and `put_merged` with no ids
@@ -3463,7 +3484,7 @@ keyring holds and not those still being adopted.
 
 **Waiting for a join** needs no other call: a sibling opens the space, notes
 the join, and waits, bounded, for `Heap::members` to list the person
-(`watch` yields `Change::Members`; re-check on a bounded tick as well), for
+(`state_changed` wakes it, §10.4; re-check on a bounded tick as well), for
 `Heap::holds_epoch_key`, and for `Heap::applied` of the id `Heap::change`
 returned to the inviter (the last entry that change signed: its Members entry,
 or the Epoch entry it owed a sealed space, which follows it in the same log).
@@ -3610,7 +3631,7 @@ force is `NotReady`.
 | Thief reuses an accepted seq in another space | Refused: the cut's runs are per `<D>/32=log/<S>` prefix. | §9.5 |
 | Thief signs other bytes at an accepted name | Refused: only the digests the manifest lists are accepted, and in-cut entries are fetched by their exact digest. | §9.5 |
 | Manifest packets withheld | The entries they list stay pending, never accepted with other bytes; they are fetched from another holder. | §9.5, §7.4 |
-| Revocation arrives after a thief's entry was accepted | On adopting the revoking context the node withdraws it and tells every watcher (`Change::Withdrawn`); in-cut entries stay. | §3.8, §9.7 |
+| Revocation arrives after a thief's entry was accepted | On adopting the revoking context the node withdraws it and tells every `get` stream that gave it (`GetNotice::Withdrawn`); in-cut entries stay. | §3.8, §9.7 |
 | Issuer revoked after its keys' entries were held | On adopting the revoking context, and on restore, every held entry of the persons affected is judged again with the whole walk; those whose chain passes the revoked issuer are withdrawn. | §9.7 |
 | Honest work outside the cut | Refused and listed with its full name and digest; the owner re-admits it by exact name and digest, and every node holding it then applies it. | §9.5 |
 | Certificate renewed, or expired | The key's entries verify alike under the old and the new certificate; the log continues. A key whose certificate lapsed without renewal is the exception, for every role the context lists in DataRequiresCut: refused (`Lapsed`, not kept) until its renewal or its cut. | §9.3 |
@@ -3649,7 +3670,7 @@ without `durable`, a restored image, a failing disk — are the matrix of §4.9.
 
 The conformance suite is `ndn-data-conformance` in ndn-sim (the crate keeps its name). Each case has an id,
 a title, the **property it guards** and a body written once over a neutral
-trait (`Spaces`: `create`, `change`, `members`, `put`, `get`, `watch`, `open`,
+trait (`Spaces`: `create`, `change`, `members`, `put`, `get`, `open`,
 with plain data types, and hooks for crashes, images, keys and the
 network); the suite has one provider, over `ndn-heap` (it had two while the former `ndn-data` ran beside it, and the ids are those of that time). A case MUST NOT be weakened to
 pass: a failure is a defect of the implementation, or a mistaken re-expression
@@ -3677,7 +3698,7 @@ has is said so.
 | k1 | No validity depends on a reader's clock: a key whose certificate lapsed is refused until the owner ends it, and after the cut a reader a year ahead still accepts what was signed before the lapse | `a_key_lapsed_by_this_clock_is_lapsed` (the cut half: suite only) |
 | k2 | A revoked key's entry outside its cut is refused at every honest device, one that joins after the revocation included, while the entries inside stay readable | `a_revoked_key_is_outside_its_cut`, `what_a_revocation_refused_is_listed_and_not_kept` |
 | k3 | Re-admitting an entry outside a cut brings back that entry only: not the key's next entry, nor the same seq in another space | `a_withdrawn_entry_is_taken_back_only_when_offered_again_and_verified`, `the_cut_names_satisfy_check_cut_names` (the re-admission itself is a trust-context operation: suite only) |
-| k4 | A revocation that reaches a device is re-checked against what it accepted: an entry outside the cut is withdrawn and told to watchers, the entries inside stay | `a_late_cut_withdraws_what_it_does_not_keep`, `a_context_the_keyring_adopts_is_announced`, `a_key_revoked_while_the_node_was_off_is_withdrawn_at_start` |
+| k4 | A revocation that reaches a device is re-checked against what it accepted: an entry outside the cut is withdrawn and told to the `get` streams that gave it, the entries inside stay | `a_late_cut_withdraws_what_it_does_not_keep`, `a_context_the_keyring_adopts_is_announced`, `a_key_revoked_while_the_node_was_off_is_withdrawn_at_start` |
 | k5 | A renewed certificate continues the key's log: entries signed before and after stay valid at every reader, also once the old certificate expired | suite only (the judge's mapping, §9.2, is in `a_signer_of_a_held_namespace_is_valid_and_named`) |
 | k6 | After the namespace recovers from a compromised root a revoked key's cut still holds everywhere, a device joining later included, and honest data verifies under renewed certificates | `the_authority_is_the_context_the_node_holds_for_the_key` (the recovery flow: suite only) |
 | k7 | A thief's entries between the theft and the owner's report stay out of the cut though the owner's node held them: the cut keeps only what was first verified before the stated loss, the node takes nothing new of a suspected key, and the honest entries left out come back one by one | `a_thiefs_entry_first_verified_after_the_loss_is_left_out`, `a_suspected_keys_new_entries_are_not_taken_until_its_revocation`, `an_unreadable_entry_is_left_out_and_listed`, `unsuspect_lifts_every_space_and_a_non_key_is_refused` |
@@ -3688,7 +3709,7 @@ has is said so.
 | o2 | Entries outside a revocation cut are refused until the owner re-admits specific ones by name and digest; exactly those return, the thief's stay out, even one at the same name, also at a node that heard the thief first and kept the honest entry as evidence | `what_a_revocation_refused_is_listed_and_not_kept`, `a_withdrawn_entry_is_taken_back_only_when_offered_again_and_verified`, `the_second_packet_kept_as_evidence_takes_the_name_when_the_first_is_refused`, `the_honest_copy_kept_as_evidence_is_applied_when_the_owner_readmits_it` |
 | o3 | Completeness is per writer: a reader holds exactly each other member's chain up to its tip, and an offline member is a tip that has not moved, not a gap the reader cannot see | `a_gap_in_the_notice_is_backfilled_in_a_window`, `one_new_entry_is_one_fetch`, `a_restart_finds_the_fold_the_register_and_the_held_ranges` |
 | o4 | A reader keeps up with a writer that never pauses: it comes to hold everything written before it looked, then every entry up to any later moment | `a_replayed_stale_notice_never_stops_the_fetch_of_a_newer_entry`, `a_gap_in_the_notice_is_backfilled_in_a_window`, `one_new_entry_is_one_fetch` |
-| o5 | With one packet in five lost on its way to each device, the first entry a writer seals reaches a reader's watch opened within seconds, not minutes: a grant, an epoch key, an entry that missed is asked again with a capped back-off until held | `a_forged_entry_is_asked_again_with_growing_pauses`, `the_grant_pull_walks_creator_then_relays_with_backoff` (the loss profile: suite only) |
+| o5 | With one packet in five lost on its way to each device, the first entry a writer seals reaches a reader's `get` opened within seconds, not minutes: a grant, an epoch key, an entry that missed is asked again with a capped back-off until held | `a_forged_entry_is_asked_again_with_growing_pauses`, `the_grant_pull_walks_creator_then_relays_with_backoff` (the loss profile: suite only) |
 | p1 | A put never waits on another device | `a_put_never_waits_on_the_network`, `put_visible_at_once_is_served_before_the_flush_returns` |
 | r1 | Two owner devices remove readers at once: the facts merge, removal wins, each repairs, writers seal in one complete epoch, and a removed reader reads nothing written after both are known | `concurrent_removals_leave_a_complete_epoch_after_each_owner_device_repairs`, `concurrent_removals_end_with_one_complete_epoch`, `a_removed_reader_leaves_no_epoch_in_force_until_the_owner_repairs`, `an_owner_device_signs_the_epoch_a_members_entry_of_another_leaves_incomplete`, `a_writer_never_seals_in_an_outgrown_epoch` |
 | r3 | A device under the owner's name reads only while its **person** is in the audience: the premise of the old case, a device of the owner locked out of a space its person still reads, does not exist here (the audience is persons), so the case is re-expressed over a device of another person under the owner's name | `a_writer_device_under_the_owners_name_but_of_another_person_cannot_carry_members_or_epoch_entries`, `a_device_of_another_person_under_the_owners_name_does_not_sign_members_or_epoch_entries`, `a_writer_in_a_private_space_seals_and_a_reader_outside_the_audience_gets_sealed` |
@@ -3698,7 +3719,7 @@ has is said so.
 | h1 | A payload larger than an entry travels in pieces under its entry's name, each verified by the digest its parent lists: a reader reads exactly the bytes written, and it stays sealed to its audience all the way (a relay sees only its size) | `a_1_mib_payload_round_trips_through_pieces`, `a_1_mib_payload_reaches_the_peer_in_pieces`, `a_payload_over_the_inline_limit_round_trips_in_pieces_in_one_entry_batch`, `a_tampered_piece_is_refused_alone`, `a_sealed_payload_shows_only_its_size`, `a_blob_head_is_unavailable_until_assembled` |
 | h10 | An entry reaches a reader from another member that holds it, the writer offline and no cache holding it: the holder answers with the writer's own signed entry (sealed, as ciphertext) and the reader verifies it against the writer's key | `a_held_copy_is_served_only_if_admitted`, `a_notice_naming_this_device_is_fetched_from_relays_never_from_itself`, `a_bad_piece_is_never_taken_and_another_holder_is_asked` |
 | f1 | One `Members` entry and one grant per reader per epoch let a reader read every path of a space, however many there are (the per-path way of the old layer does not exist here) | `a_new_device_of_an_admitted_person_gets_the_key_by_a_grant` |
-| w1 | One watch of a space reports every path under it, those created after it began included, whoever writes them, each tagged with its path, and never hands one watch the same entry twice | `create_put_get_watch_remove_round_trip`, `watch_lists_held_then_live_and_lags_past_the_queue` |
+| w1 | One `get` of a space reports every path under it, those created after it began included, whoever writes them, each tagged with its path, and never hands one `get` the same entry twice | `create_put_get_remove_round_trip`, `get_lists_held_then_live_and_loses_nothing_past_the_queue` |
 | n1 | A person named by her genesis key is adopted by name alone, version 1 fetched and checked as signed by the key the name hashes, and another key's version 1 for that name is refused and left held nowhere; once adopted, a space shared with her is read and written both ways | `a_person_listed_by_a_members_entry_is_adopted_for_that_space_only`, `an_unheld_person_is_judged_pending_until_adopted`, `adoption_survives_a_restart` |
 | n2 | Members of one space named by their keys read each other with no gesture beyond the owner's listing: a device adopts, for that space's data alone, every self-certifying writer an owner-signed entry lists, and drops her when the listing does, her old entries kept by the cut | `a_person_listed_by_a_members_entry_is_adopted_for_that_space_only`, `a_person_no_fold_lists_is_released`, `a_listed_writers_own_device_packets_verify_and_nothing_else_of_hers_does`, `a_listing_past_the_caps_adopts_the_first_and_reports_the_rest` |
 | d8 | The writes of a put reach the store as one batch without changing what a peer sees: sixty back-to-back puts take consecutive seqs and all arrive in order; after `close` and a start on the store the next put signs the next seq | `batches_reach_the_store_as_one_apply`, `an_own_put_is_signed_chained_stored_in_one_batch_and_applied`, `a_clean_close_leaves_no_hole_and_no_gap_statement`, `start_restores_held_spaces`, `each_structural_entry_holds_everything_after_it_until_its_own_flush` |
@@ -3750,7 +3771,7 @@ owns the gate (§11), and its crate tests are these:
 ### 13.5 Invitations (with `ndn-invite`)
 
 The protocol of an invitation (offers, secrets, proofs, short codes) is
-`ndn-invite`'s and uses this layer through `change`, `Change::Members`, `open`
+`ndn-invite`'s and uses this layer through `change`, `state_changed`, `open`
 and `ready`, and the grant pull. The cases keep their ids; this layer's own
 tests of the part they use are named, and the rest
 is suite only.
@@ -3772,7 +3793,7 @@ is suite only.
 | i13 | A closed offer admits no one new yet answers the writer it admitted until it expires | suite only |
 | i14 | A join returns once the joiner may write and says what it waits for | `a_non_writer_put_is_refused_not_allowed`, `a_sealed_entry_without_the_key_is_held_closed_and_opens_when_the_key_arrives` (`ready`, `NotReady`: §10.3) |
 | i15 | An offer's admission makes one grant to link, for the admitted key only | suite only |
-| i16 | A held entry that leaves the person out ends the grant, and a restart keeps the rest | `a_members_entry_that_only_removes_a_reader_is_a_membership_change` (the `Change::Members` the grant follows) |
+| i16 | A held entry that leaves the person out ends the grant, and a restart keeps the rest | `a_members_entry_that_only_removes_a_reader_is_a_membership_change` (the membership change the grant follows), `a_members_removal_ends_the_grant_through_the_spaces_state_wake` |
 | i17 | A held entry that demotes the person changes the grant's role, and a restart keeps it | `a_members_entry_that_only_removes_a_reader_is_a_membership_change` |
 | i18 | Two offers to one person are two grants, and an entry ends one space's alone | suite only |
 | i19 | A person let go takes the entry that lets them go and says so | suite only (needs the host surface of `ndn-invite` to fetch an entry) |
@@ -3791,7 +3812,7 @@ is suite only.
 | p2 | its premise, narrowing a folder by a collection's own record, does not exist; its sealing half is `a_writer_never_seals_in_an_outgrown_epoch` |
 | r2 | an audience of people-groups has no counterpart here |
 | r6 | the upgrade of an old-form (unbound) cut has no counterpart: a removal cut is tips from the start (§9.6) |
-| f3, f4 | a collection's first own record and a host's list of a folder's members have no counterpart; what a host reads of members is `members()` and `Change::Members` (§10.3, §10.4) |
+| f3, f4 | a collection's first own record and a host's list of a folder's members have no counterpart; what a host reads of members is `members()`, woken by `state_changed` (§10.3, §10.4) |
 
 ### 13.7 What a conforming implementation shows
 
@@ -3802,7 +3823,7 @@ differs from this one's). Every property of §1.6 is held
 by named crate tests (§14.2) and shown again by cases of this section; a case
 that fails where its crate tests pass is a missing crate test, added first.
 
-### 13.8 Measured: put to watch
+### 13.8 Measured: put to get
 
 What the reference implementation measured, **on one shared machine** (load
 average 12 to 13 on 64 CPUs, four cores with idle SMT siblings picked per run, a
@@ -3814,7 +3835,7 @@ The setup is the `put_watch` example of the crate: two `Node`s, one device each 
 `/alice`, on two app faces of **one** forwarder, a fjall store each on disk;
 every validator holds every certificate, so each entry the second node takes
 goes through the whole durable judgement (one signature verification). A's `put`
-starts the clock and B's `watch` yielding that `Put` stops it; 10 warm-ups, then
+starts the clock and B's `get` of the kept values yielding that value stops it (the figures below were taken when B read through `watch`, since removed); 10 warm-ups, then
 200 runs of each size back to back, in each of 16 process runs. The flush is
 off the path: it runs while the notice travels.
 
@@ -3829,6 +3850,15 @@ watch yielding, 1 KiB 0.428 / 0.811, 16 KiB 1.156 / 1.572, 1 MiB 22.849 / 33.622
 A's `put` returning, p50, 0.137, 0.234 and 5.571. No run took over 150 ms. At 1
 MiB, 100 traced runs made 260 fetches each: none answered after a
 re-expression, none missed.
+
+**After `watch` was removed** the example reads through `get`, over the same register and
+queue, and the space moves a counter at every routed entry (§10.4, `state_version`). One run
+of 300 runs a size on the same shared machine (load 13, four pinned cores): 1 KiB 0.343 / 0.458,
+16 KiB 0.818 / 0.916 (p50 / p95, ms), A's `put` returning 0.070 and 0.149; the last `watch`
+build, run beside it, measured 0.335 / 0.650 and 0.786 / 0.884 in one run and 0.47 to 0.50 and
+0.84 to 1.16 in two later ones, as loaded as the machine moves a run. No figure above changes.
+The bump is 5 ns with no reader waiting (a `tokio::sync::watch` here would cost 170 ns: eight
+locks per send).
 
 **Where a 1 KiB put's time goes** (hot, p50 ms after the put began): `put_returns`
 0.077, `announce` 0.080, `sync_update` 0.121 (the notice, +0.041), `fetch_out`
@@ -3848,8 +3878,8 @@ measured 0.64, 1.17 and 28.9 ms, two worker threads 0.43, 0.81 and 19.3.
 **Cold open of 100,000 entries** (fjall, 120 MiB on disk, 100,000 paths, 15,300
 puts a second to build): the store opens in 0.83 to 0.91 s, `Node::start` takes
 2.1 to 2.4 s after a clean close and 2.5 to 3.1 s after `shutdown` (an unclean
-start), the first `kept` answers in 0.04 to 1.2 ms, and a watcher's first
-listing takes 0.63 to 0.69 s. Start plus first `kept` (0.9 s of store open
+start), the first `kept` answers in 0.04 to 1.2 ms, and a first listing
+(of a `watch` then, now of a `get`) takes 0.63 to 0.69 s. Start plus first `kept` (0.9 s of store open
 included) is under 5 s; the layer has no checkpoint, and a start over 5 s is to
 be reported to the owner of the layer, checkpoints being a later work. With
 1,000 paths of 100 versions each: store open 57 ms, `Node::start` 0.28
