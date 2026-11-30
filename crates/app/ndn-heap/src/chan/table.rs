@@ -422,6 +422,21 @@ mod tests {
         );
     }
 
+    /// A name is chosen by the sender's own application (and a peer's path may be chosen by a
+    /// remote writer), so the table's hash must be keyed: an attacker who cannot read the key
+    /// cannot build names that collide. The table uses `foldhash::fast::RandomState` (a seed per
+    /// process and one per map, the fastest keyed hash there is: SipHash was a fifth of the
+    /// sender's CPU, channel.md §18), so two tables hash one name to two values.
+    #[test]
+    fn the_name_table_is_hashed_with_a_keyed_hasher() {
+        use std::hash::BuildHasher;
+        let n = name(1);
+        let (a, b) = (Table::default(), Table::default());
+        let (ha, hb) = (a.by_name.hasher().hash_one(&n), b.by_name.hasher().hash_one(&n));
+        assert_ne!(ha, hb, "two tables share one hash of a name: the hash is not keyed");
+        assert_eq!(ha, a.by_name.hasher().hash_one(&n), "a table's hash is stable");
+    }
+
     #[test]
     fn a_name_over_255_octets_is_refused() {
         let mut t = Table::default();
