@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use super::aead::{Aead, FrameCipher};
-use super::carrier::{Carrier, CarrierRefused, CarrierSlot};
+use super::carrier::{Carrier, CarrierFuture, CarrierRefused, CarrierSlot};
 use super::channels::{Live, SendKey};
 use super::checkpoint;
 use super::control::Control;
@@ -190,11 +190,61 @@ pub(crate) const SEQ_END: u64 = varint::MAX;
 pub(crate) const SEQ_HEADROOM: u64 =
     limits::NAMES_PER_CHANNEL + limits::NAMES_PER_CHANNEL / CHECKPOINT_FRAMES as u64 + 8;
 
+/// Who makes the signature of a checkpoint: the key of this node, or the holder for a channel an
+/// attached app seals (SHAPES-RING §6.3, "The seam").
+#[derive(Clone)]
+pub(crate) enum CheckpointSigner {
+    /// The device key the session Data is signed with, here and now. It signs Ed25519
+    /// synchronously.
+    Local(Arc<dyn Signer>),
+    /// The holder signs the 92-octet message on request; the writer waits for the answer.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    Holder(Arc<dyn HolderSigner>),
+}
+
+/// What a checkpoint asks of the holder that signs for an attached app's channel.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+pub(crate) struct SignRequest<'a> {
+    /// The channel.
+    pub(crate) channel: u64,
+    /// The key epoch the checkpoint's frame is sealed under (the message names it too).
+    pub(crate) key_epoch: u32,
+    /// The 92 octets the signature covers ([`checkpoint::signed_message`]).
+    pub(crate) message: [u8; checkpoint::MESSAGE_LEN],
+    /// The octets of the frames the checkpoint lists: what the holder's rate counts.
+    pub(crate) octets: u64,
+    /// The frames listed, `(seq0, hash)`: the list a witnessed channel sends along.
+    pub(crate) entries: &'a [(u64, [u8; 16])],
+}
+
+/// What a holder's answer came to.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignOutcome {
+    /// The signature.
+    Signed([u8; checkpoint::SIG_LEN]),
+    /// None now (no answer in time, a stale key, a rate to wait out): the frames stay in the ring
+    /// for the next checkpoint.
+    Retry,
+    /// None, ever, for this range (the holder will not sign it again, or lost the frames it
+    /// read): the range is given up, the next begins past it, and what it would have listed is
+    /// unchecked.
+    Skip,
+}
+
+/// The holder, as a checkpoint's signer: the attach layer's implementation over the app's link.
+/// It never blocks the writer's thread; the writer awaits it where the synchronous call was.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+pub(crate) trait HolderSigner: Send + Sync {
+    /// Ask for the signature `request` names.
+    fn sign<'a>(&'a self, request: &'a SignRequest<'a>) -> CarrierFuture<'a, SignOutcome>;
+}
+
 /// What a sender signs its checkpoints with, and how often (docs/specs/channel.md, Checkpoints).
 #[derive(Clone)]
 pub(crate) struct Checkpointing {
-    /// The device key the session Data is signed with. It signs Ed25519 synchronously.
-    pub(crate) signer: Arc<dyn Signer>,
+    /// Who signs.
+    pub(crate) signer: CheckpointSigner,
     /// The checkpoint period (1 ms to 2 s).
     pub(crate) period: Duration,
 }
@@ -791,6 +841,9 @@ enum Done {
     /// The checkpoint at the head of the FIFO, covering the sequences below `hi`; `empty`: it
     /// lists no frame.
     Checkpoint { hi: u64, empty: bool },
+    /// The checkpoint at the head of the FIFO, covering the sequences below `hi`, which its
+    /// signer gave up: it is not written and its frames are not listed.
+    Skipped { hi: u64 },
     /// The first items of the FIFO.
     Fifo,
     /// Messages of `big`, as `(id, sequence)`.
@@ -815,7 +868,7 @@ enum StreamPack {
         lo: u64,
         hi: u64,
         frames: Vec<(u64, Bytes)>,
-        signer: Arc<dyn Signer>,
+        signer: CheckpointSigner,
     },
     Data {
         packed: Packed,
@@ -827,7 +880,7 @@ enum StreamPack {
 }
 
 impl TxChannel {
-    /// The sender of the channel `key` names.
+    /// The sender of the channel `key` names, sealing under this machine's preferred AEAD.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mode: ChannelMode,
@@ -840,7 +893,36 @@ impl TxChannel {
         fold_version: Arc<AtomicU64>,
         big: Arc<LargeBudget>,
     ) -> Arc<TxChannel> {
-        let aead = Aead::preferred();
+        Self::with_aead(
+            Aead::preferred(),
+            mode,
+            key,
+            keys,
+            tasks,
+            slot,
+            stats,
+            pool,
+            fold_version,
+            big,
+        )
+    }
+
+    /// The sender of the channel `key` names, sealing under `aead`: the one its sessions say. An
+    /// attached app seals the frames of a channel whose sessions the holder makes, so it seals
+    /// under the AEAD the holder named in `CHAN_OPENED` and not the one it would have chosen.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_aead(
+        aead: Aead,
+        mode: ChannelMode,
+        key: &SendKey,
+        keys: Arc<dyn KeySource>,
+        tasks: Arc<Tasks>,
+        slot: Arc<CarrierSlot>,
+        stats: Arc<TxStats>,
+        pool: FramePool,
+        fold_version: Arc<AtomicU64>,
+        big: Arc<LargeBudget>,
+    ) -> Arc<TxChannel> {
         let checkpointing = keys.checkpointing();
         Arc::new(TxChannel {
             id: key.id,
@@ -2397,20 +2479,56 @@ impl TxChannel {
                         .iter()
                         .map(|(seq0, frame)| (*seq0, frame_hash(frame)))
                         .collect();
-                    let sealed = checkpoint::sign(&*signer, self.id, key_epoch, lo, hi, &entries)
-                        .ok()
-                        .and_then(|record| {
-                            Header::new(
-                                SideClass::Stream,
-                                SideKind::Checkpoint,
+                    // The local key signs here and now; a holder is asked, and the lane waits
+                    // for the answer (one checkpoint at a time: what follows it in the sequences
+                    // is written after it).
+                    let mut skip = false;
+                    let signed = match &signer {
+                        CheckpointSigner::Local(signer) => {
+                            checkpoint::sign(&**signer, self.id, key_epoch, lo, hi, &entries)
+                        }
+                        CheckpointSigner::Holder(holder) => {
+                            let octets: u64 = frames.iter().map(|(_, f)| f.len() as u64).sum();
+                            let (id, list, skipped) = (self.id, &entries[..], &mut skip);
+                            checkpoint::sign_with_async(
+                                move |message| async move {
+                                    let request = SignRequest {
+                                        channel: id,
+                                        key_epoch,
+                                        message,
+                                        octets,
+                                        entries: list,
+                                    };
+                                    match holder.sign(&request).await {
+                                        SignOutcome::Signed(signature) => Some(signature),
+                                        SignOutcome::Retry => None,
+                                        SignOutcome::Skip => {
+                                            *skipped = true;
+                                            None
+                                        }
+                                    }
+                                },
                                 self.id,
-                                epoch,
-                                seq,
-                                0,
+                                key_epoch,
+                                lo,
+                                hi,
+                                &entries,
                             )
-                            .and_then(|h| frame::seal(&cipher, &h, &record))
-                            .ok()
-                        });
+                            .await
+                        }
+                    };
+                    let sealed = signed.ok().and_then(|record| {
+                        Header::new(
+                            SideClass::Stream,
+                            SideKind::Checkpoint,
+                            self.id,
+                            epoch,
+                            seq,
+                            0,
+                        )
+                        .and_then(|h| frame::seal(&cipher, &h, &record))
+                        .ok()
+                    });
                     match sealed {
                         Some(frame) => (
                             frame,
@@ -2421,6 +2539,14 @@ impl TxChannel {
                             seq,
                             0,
                         ),
+                        None if skip => {
+                            // The signer gave the range up: it is never listed, and the frames
+                            // it would have listed are unchecked from now on.
+                            self.stats.checkpoint_failed.bump();
+                            self.stats.unchecked.add(frames.len() as u64);
+                            self.finish_stream(Done::Skipped { hi }, None);
+                            continue;
+                        }
                         None => {
                             // What it would have listed is listed by the next one.
                             self.stats.checkpoint_failed.bump();
@@ -2475,7 +2601,7 @@ impl TxChannel {
         let window_mode = self.mode == ChannelMode::Window && sent.is_some();
         // A checkpoint frame is not recorded: it needs no hash (a forged one fails its signature
         // the moment a receiver reads it).
-        let record = !matches!(done, Done::Checkpoint { .. });
+        let record = !matches!(done, Done::Checkpoint { .. } | Done::Skipped { .. });
         match done {
             Done::Control => st.fifo.finish(|_| {}),
             Done::Checkpoint { hi, empty } => {
@@ -2511,15 +2637,28 @@ impl TxChannel {
                         self.stats.empty_checkpoints.bump();
                     }
                 } else {
-                    // The checkpoint could not be sealed (never expected). The counters restart
-                    // from nothing, so the next checkpoint is asked for by new traffic: with
-                    // them standing, the lane that resumes would gate again at once, queue
+                    // The checkpoint could not be sealed or signed (a holder that did not answer
+                    // in time, an app's channel; the local key does not fail). The counters
+                    // restart from nothing, so the next checkpoint is asked for by new traffic:
+                    // with them standing, the lane that resumes would gate again at once, queue
                     // another checkpoint and fail the same way in a loop with no await in it. A
-                    // lane that waited for this one goes on.
+                    // lane that waited for this one goes on. What it would have listed stays in
+                    // the ring, and the period's timer asks again if no traffic does.
                     st.ckpt.octets = 0;
                     st.ckpt.frames = 0;
                     resume |= std::mem::take(&mut st.ckpt.gated);
+                    self.arm_checkpoint(&mut st);
                 }
+            }
+            Done::Skipped { hi } => {
+                // The signer gave the range up and will not sign it again: the next checkpoint
+                // begins at its end, and what the ring holds now was sent after it.
+                st.fifo.finish(|_| {});
+                st.ckpt.queued = st.ckpt.queued.saturating_sub(1);
+                st.ckpt.hi = st.ckpt.hi.max(hi);
+                st.ckpt.octets = st.sent.bytes();
+                st.ckpt.frames = st.sent.len();
+                resume |= std::mem::take(&mut st.ckpt.gated);
             }
             Done::Fifo => {
                 let window = st.window;
@@ -2661,8 +2800,7 @@ impl TxChannel {
             }
             Head::Checkpoint(seq) => {
                 st.fifo.mark_inflight(1);
-                let Some(signer) = self.checkpointing.as_ref().map(|c| Arc::clone(&c.signer))
-                else {
+                let Some(signer) = self.checkpointing.as_ref().map(|c| c.signer.clone()) else {
                     // Queued only by a channel that signs: nothing to write.
                     st.fifo.finish(|_| {});
                     st.ckpt.queued = st.ckpt.queued.saturating_sub(1);

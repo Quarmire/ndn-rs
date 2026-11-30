@@ -243,6 +243,70 @@ pub(crate) fn list_digest(
     Ok(Sha256::digest(&entries_octets(lo, entries)?).into())
 }
 
+/// A checkpoint written up to its signature: the range, the list's octets and the 92-octet message
+/// the signature is over.
+struct Draft {
+    lo: u64,
+    hi: u64,
+    n: u64,
+    list: BytesMut,
+    message: [u8; MESSAGE_LEN],
+}
+
+impl Draft {
+    /// The checks every checkpoint passes before anything is signed, the list and the message.
+    fn new(
+        channel: u64,
+        epoch: u32,
+        lo: u64,
+        hi: u64,
+        entries: &[(u64, [u8; HASH_LEN])],
+    ) -> Result<Draft, CheckpointError> {
+        if hi < lo {
+            return Err(CheckpointError::Range { lo, hi });
+        }
+        if entries.len() > MAX_ENTRIES {
+            return Err(CheckpointError::TooMany {
+                n: entries.len() as u64,
+            });
+        }
+        if let Some((seq0, _)) = entries.iter().find(|(s, _)| *s < lo || *s >= hi) {
+            return Err(CheckpointError::Outside {
+                seq0: *seq0,
+                lo,
+                hi,
+            });
+        }
+        let list = entries_octets(lo, entries)?;
+        let digest: [u8; 32] = Sha256::digest(&list).into();
+        let n = entries.len() as u64;
+        Ok(Draft {
+            lo,
+            hi,
+            n,
+            list,
+            message: signed_message(channel, epoch, lo, hi, n, &digest),
+        })
+    }
+
+    /// The record's plaintext with `signature` (`None`: the key did not sign).
+    fn finish(self, signature: Option<[u8; SIG_LEN]>) -> Result<Bytes, CheckpointError> {
+        let signature = signature.ok_or(CheckpointError::Unwritable {
+            why: "the device key did not sign",
+        })?;
+        let mut out = BytesMut::with_capacity(self.list.len() + SIG_LEN + 24);
+        let overflow = |_| CheckpointError::Unwritable {
+            why: "a sequence no varint holds",
+        };
+        varint::write(&mut out, self.lo).map_err(overflow)?;
+        varint::write(&mut out, self.hi).map_err(overflow)?;
+        varint::write(&mut out, self.n).map_err(overflow)?;
+        out.put_slice(&self.list);
+        out.put_slice(&signature);
+        Ok(out.freeze())
+    }
+}
+
 /// [`sign`] with the signature made by `sign_message` (`None`: it did not sign).
 pub(crate) fn sign_with(
     sign_message: impl FnOnce(&[u8]) -> Option<[u8; SIG_LEN]>,
@@ -252,37 +316,31 @@ pub(crate) fn sign_with(
     hi: u64,
     entries: &[(u64, [u8; HASH_LEN])],
 ) -> Result<Bytes, CheckpointError> {
-    if hi < lo {
-        return Err(CheckpointError::Range { lo, hi });
-    }
-    if entries.len() > MAX_ENTRIES {
-        return Err(CheckpointError::TooMany {
-            n: entries.len() as u64,
-        });
-    }
-    if let Some((seq0, _)) = entries.iter().find(|(s, _)| *s < lo || *s >= hi) {
-        return Err(CheckpointError::Outside {
-            seq0: *seq0,
-            lo,
-            hi,
-        });
-    }
-    let list = entries_octets(lo, entries)?;
-    let digest: [u8; 32] = Sha256::digest(&list).into();
-    let message = signed_message(channel, epoch, lo, hi, entries.len() as u64, &digest);
-    let signature = sign_message(&message).ok_or(CheckpointError::Unwritable {
-        why: "the device key did not sign",
-    })?;
-    let mut out = BytesMut::with_capacity(list.len() + SIG_LEN + 24);
-    let overflow = |_| CheckpointError::Unwritable {
-        why: "a sequence no varint holds",
-    };
-    varint::write(&mut out, lo).map_err(overflow)?;
-    varint::write(&mut out, hi).map_err(overflow)?;
-    varint::write(&mut out, entries.len() as u64).map_err(overflow)?;
-    out.put_slice(&list);
-    out.put_slice(&signature);
-    Ok(out.freeze())
+    let draft = Draft::new(channel, epoch, lo, hi, entries)?;
+    let signature = sign_message(&draft.message);
+    draft.finish(signature)
+}
+
+/// [`sign_with`] where the signature is **awaited**: the signer is another process's (the holder
+/// signs for an attached app's channel, SHAPES-RING §6.3) and answers later. Everything but the
+/// wait is `sign_with`'s: the same checks first (a range that is refused is never asked
+/// about), the same octets for the same signature. `sign_message` is given the 92 octets of the
+/// message and answers `None` when no signature came.
+pub(crate) async fn sign_with_async<F, Fut>(
+    sign_message: F,
+    channel: u64,
+    epoch: u32,
+    lo: u64,
+    hi: u64,
+    entries: &[(u64, [u8; HASH_LEN])],
+) -> Result<Bytes, CheckpointError>
+where
+    F: FnOnce([u8; MESSAGE_LEN]) -> Fut,
+    Fut: Future<Output = Option<[u8; SIG_LEN]>>,
+{
+    let draft = Draft::new(channel, epoch, lo, hi, entries)?;
+    let signature = sign_message(draft.message).await;
+    draft.finish(signature)
 }
 
 impl Record {

@@ -26,8 +26,9 @@ use super::message::{Origin, ReadMessage};
 use super::queues::MIN_WEIGHT;
 use super::table::name_octets;
 use super::tx::{
-    Attempt, BURST_GAP, KeySource, QUEUE_BYTES, Refused, SEQ_END, SEQ_HEADROOM, SINCE_REPLAY_EVERY,
-    SenderCache, Stamp, Tx, TxChannel, TxStats,
+    Attempt, BURST_GAP, CheckpointSigner, Checkpointing, HolderSigner, KeySource, QUEUE_BYTES,
+    Refused, SEQ_END, SEQ_HEADROOM, SINCE_REPLAY_EVERY, SenderCache, SignOutcome, SignRequest,
+    Stamp, Tx, TxChannel, TxStats,
 };
 use super::verbs::{Congestion, EmitError, EmitOptions, Window};
 use super::wire::ChannelMode;
@@ -38,6 +39,7 @@ const CHANNEL: u64 = 0x1122_3344_5566_7788;
 struct Keys {
     key: SendKey,
     exhausted: AtomicBool,
+    checkpointing: Option<Checkpointing>,
 }
 
 impl KeySource for Keys {
@@ -46,6 +48,9 @@ impl KeySource for Keys {
     }
     fn exhausted(&self) {
         self.exhausted.store(true, Ordering::SeqCst);
+    }
+    fn checkpointing(&self) -> Option<Checkpointing> {
+        self.checkpointing.clone()
     }
 }
 
@@ -135,6 +140,16 @@ fn rig(mode: ChannelMode, cfg: LinkConfig) -> Rig {
 
 /// A rig whose sender builds its frames in `pool` (which the rig keeps, to read its counters).
 fn rig_in(mode: ChannelMode, cfg: LinkConfig, pool: FramePool) -> Rig {
+    rig_signing(mode, cfg, pool, None)
+}
+
+/// [`rig_in`] for a sender that checkpoints as `checkpointing` says (`None`: it sends none).
+fn rig_signing(
+    mode: ChannelMode,
+    cfg: LinkConfig,
+    pool: FramePool,
+    checkpointing: Option<Checkpointing>,
+) -> Rig {
     let live = Arc::new(Live::default());
     live.receivers.store(1, Ordering::SeqCst);
     let key = ChannelKey::random().frame_key(CHANNEL, 0);
@@ -150,6 +165,7 @@ fn rig_in(mode: ChannelMode, cfg: LinkConfig, pool: FramePool) -> Rig {
     let keys = Arc::new(Keys {
         key: send.clone(),
         exhausted: AtomicBool::new(false),
+        checkpointing,
     });
     let stats = Arc::new(TxStats::default());
     let tx = TxChannel::new(
@@ -2762,4 +2778,337 @@ async fn a_welcome_among_waiting_datagrams_leaves_the_lane_to_its_writers() {
         [1],
         "the carrier's call back took the lane and sent the waiting message"
     );
+}
+
+// ---- the signature a holder makes (R9: the checkpoint signer seam) ------------------------------
+
+/// What a test holder answers one request with.
+#[derive(Clone)]
+enum Say {
+    /// A signature of the message.
+    Sign,
+    /// No signature now, and the frames stay for the next checkpoint.
+    Retry,
+    /// The range is given up.
+    Skip,
+    /// The signature of the message, after the notice.
+    After(Arc<tokio::sync::Notify>),
+}
+
+/// A request as the sender made it.
+struct Asked {
+    message: super::checkpoint::Message,
+    octets: u64,
+    entries: Vec<(u64, [u8; 16])>,
+}
+
+/// A holder that signs for the channel, as a test plays it: it keeps each request and answers from
+/// a script (then it signs).
+struct Holder {
+    signer: ndn_security::Ed25519Signer,
+    asked: parking_lot::Mutex<Vec<Asked>>,
+    script: parking_lot::Mutex<std::collections::VecDeque<Say>>,
+}
+
+impl Holder {
+    fn new(script: Vec<Say>) -> Arc<Holder> {
+        Arc::new(Holder {
+            signer: ndn_security::Ed25519Signer::from_seed(
+                &[0x42; 32],
+                "/bob/phone/KEY/1".parse::<Name>().unwrap(),
+            ),
+            asked: parking_lot::Mutex::new(Vec::new()),
+            script: parking_lot::Mutex::new(script.into()),
+        })
+    }
+
+    fn public(&self) -> ndn_security::Ed25519PublicKey {
+        use ndn_security::Signer;
+        ndn_security::Ed25519PublicKey::from_bytes(
+            &<[u8; 32]>::try_from(&self.signer.public_key().unwrap()[..]).unwrap(),
+        )
+        .unwrap()
+    }
+}
+
+impl HolderSigner for Holder {
+    fn sign<'a>(&'a self, request: &'a SignRequest<'a>) -> CarrierFuture<'a, SignOutcome> {
+        Box::pin(async move {
+            self.asked.lock().push(Asked {
+                message: super::checkpoint::Message::parse(&request.message).unwrap(),
+                octets: request.octets,
+                entries: request.entries.to_vec(),
+            });
+            let say = self.script.lock().pop_front().unwrap_or(Say::Sign);
+            let signed = || {
+                SignOutcome::Signed(
+                    super::checkpoint::sign_message(&self.signer, &request.message)
+                        .expect("the key signs"),
+                )
+            };
+            match say {
+                Say::Sign => signed(),
+                Say::Retry => SignOutcome::Retry,
+                Say::Skip => SignOutcome::Skip,
+                Say::After(notify) => {
+                    notify.notified().await;
+                    signed()
+                }
+            }
+        })
+    }
+}
+
+/// A rig whose checkpoints are signed by `holder` and never by the clock: a period of an hour, so
+/// a test asks for each one itself ([`ask_checkpoint`]).
+fn holder_rig(mode: ChannelMode, holder: &Arc<Holder>) -> Rig {
+    rig_signing(
+        mode,
+        LinkConfig::default(),
+        FramePool::new(1 << 20),
+        Some(Checkpointing {
+            signer: CheckpointSigner::Holder(holder.clone()),
+            period: Duration::from_secs(3600),
+        }),
+    )
+}
+
+/// The sender's period is over, `hours` hours on.
+fn ask_checkpoint(rig: &Rig, hours: u64) {
+    rig.tx
+        .checkpoint_due(Instant::now() + Duration::from_secs(hours * 3600));
+}
+
+/// The checkpoints among `frames`, decoded, and the frames that are not checkpoints.
+fn split_checkpoints(
+    rig: &Rig,
+    frames: Vec<Bytes>,
+) -> (Vec<super::checkpoint::Record>, Vec<Bytes>) {
+    let (mut records, mut rest) = (Vec::new(), Vec::new());
+    for frame in frames {
+        let opened = frame::open(&rig.dec.cipher, frame.clone(), STREAM_FRAME_MAX).unwrap();
+        if opened.header().kind == SideKind::Checkpoint {
+            records.push(super::checkpoint::Record::decode(opened.plaintext()).unwrap());
+        } else {
+            rest.push(frame);
+        }
+    }
+    (records, rest)
+}
+
+/// Three reliable messages, written to the stream.
+async fn three(rig: &Rig) -> Vec<Bytes> {
+    for i in 1..=3 {
+        send(
+            rig,
+            &name(i),
+            b"payload",
+            &EmitOptions::reliable(),
+            at(rig, 0),
+        )
+        .await;
+    }
+    settle(&rig.tx).await;
+    rig.link.take_stream()
+}
+
+#[tokio::test]
+async fn a_checkpoint_a_holder_signs_is_the_record_a_local_key_would_write_and_the_holder_is_asked_for_its_message()
+ {
+    let holder = Holder::new(vec![]);
+    let rig = holder_rig(ChannelMode::Reliable, &holder);
+    let data = three(&rig).await;
+    assert!(!data.is_empty());
+    ask_checkpoint(&rig, 1);
+    settle(&rig.tx).await;
+    let (records, _) = split_checkpoints(&rig, rig.link.take_stream());
+    assert_eq!(records.len(), 1, "one checkpoint was written");
+    let record = &records[0];
+    assert!(
+        record.verify(CHANNEL, 0, &holder.public()),
+        "the holder's signature verifies as the sender's own would"
+    );
+    // The holder was asked once, for the message of the range the record covers, with the frames'
+    // octets and the list the record carries.
+    let asked = holder.asked.lock();
+    assert_eq!(asked.len(), 1);
+    let want: Vec<(u64, [u8; 16])> = data
+        .iter()
+        .map(|f| {
+            (
+                frame::Header::decode(f).unwrap().seq0,
+                super::ring::frame_hash(f),
+            )
+        })
+        .collect();
+    assert_eq!(asked[0].entries, want, "the list is the frames' hashes");
+    assert_eq!(record.entries, want);
+    assert_eq!(
+        asked[0].octets,
+        data.iter().map(|f| f.len() as u64).sum::<u64>(),
+        "the octets are the frames' octets"
+    );
+    let message = &asked[0].message;
+    assert_eq!(
+        (message.channel, message.epoch, message.lo, message.hi),
+        (CHANNEL, 0, record.lo, record.hi)
+    );
+    assert_eq!(message.n, want.len() as u64);
+    assert_eq!(rig.stats.checkpoints.get(), 1);
+    assert_eq!(rig.stats.checkpoint_failed.get(), 0);
+}
+
+#[tokio::test]
+async fn a_holder_that_gives_no_signature_leaves_the_frames_in_the_ring_for_the_next_checkpoint() {
+    let holder = Holder::new(vec![Say::Retry]);
+    let rig = holder_rig(ChannelMode::Reliable, &holder);
+    let data = three(&rig).await;
+    ask_checkpoint(&rig, 1);
+    settle(&rig.tx).await;
+    let (records, _) = split_checkpoints(&rig, rig.link.take_stream());
+    assert!(records.is_empty(), "no signature, no checkpoint frame");
+    assert_eq!(rig.stats.checkpoint_failed.get(), 1);
+    assert_eq!(rig.stats.checkpoints.get(), 0);
+    // The next one lists them, from where the failed one began.
+    ask_checkpoint(&rig, 2);
+    settle(&rig.tx).await;
+    let (records, _) = split_checkpoints(&rig, rig.link.take_stream());
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].entries.len(),
+        data.len(),
+        "the frames are listed"
+    );
+    let asked = holder.asked.lock();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1].message.lo, asked[0].message.lo,
+        "the range begins where the failed one did"
+    );
+}
+
+#[tokio::test]
+async fn a_range_the_holder_gives_up_is_never_listed_and_the_next_begins_past_it() {
+    let holder = Holder::new(vec![Say::Skip]);
+    let rig = holder_rig(ChannelMode::Reliable, &holder);
+    let skipped = three(&rig).await;
+    ask_checkpoint(&rig, 1);
+    settle(&rig.tx).await;
+    let (records, _) = split_checkpoints(&rig, rig.link.take_stream());
+    assert!(records.is_empty());
+    assert_eq!(
+        rig.stats.unchecked.get(),
+        skipped.len() as u64,
+        "the frames of a given-up range are unchecked, and counted"
+    );
+    send(
+        &rig,
+        &name(9),
+        b"later",
+        &EmitOptions::reliable(),
+        at(&rig, 0),
+    )
+    .await;
+    settle(&rig.tx).await;
+    let later = rig.link.take_stream();
+    ask_checkpoint(&rig, 2);
+    settle(&rig.tx).await;
+    let (records, _) = split_checkpoints(&rig, rig.link.take_stream());
+    assert_eq!(records.len(), 1);
+    let asked = holder.asked.lock();
+    assert_eq!(
+        asked[1].message.lo, asked[0].message.hi,
+        "the next range begins at the end of the one that was given up"
+    );
+    assert_eq!(
+        records[0].entries.len(),
+        later.len(),
+        "and lists only the frames after it"
+    );
+}
+
+#[tokio::test]
+async fn the_stream_waits_for_the_signature_and_writes_in_the_order_of_the_sequences() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let holder = Holder::new(vec![Say::After(Arc::clone(&release))]);
+    let rig = holder_rig(ChannelMode::Reliable, &holder);
+    let data = three(&rig).await;
+    ask_checkpoint(&rig, 1);
+    // The checkpoint is waiting for its signature: what is emitted now is behind it.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(holder.asked.lock().len(), 1, "the holder was asked");
+    send(
+        &rig,
+        &name(7),
+        b"behind",
+        &EmitOptions::reliable(),
+        at(&rig, 0),
+    )
+    .await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        rig.link.take_stream().is_empty(),
+        "neither the checkpoint nor the frame after it is written before the signature"
+    );
+    release.notify_one();
+    settle(&rig.tx).await;
+    let frames = rig.link.take_stream();
+    let headers: Vec<frame::Header> = frames
+        .iter()
+        .map(|f| frame::Header::decode(f).unwrap())
+        .collect();
+    assert_eq!(
+        headers.first().map(|h| h.kind),
+        Some(SideKind::Checkpoint),
+        "the checkpoint is written first"
+    );
+    assert_eq!(
+        headers.last().map(|h| h.kind),
+        Some(SideKind::Data),
+        "and the message that took the next sequence follows it"
+    );
+    assert!(
+        headers.windows(2).all(|w| w[0].seq0 < w[1].seq0),
+        "in the order of the sequences"
+    );
+    assert!(
+        data.iter()
+            .all(|f| { frame::Header::decode(f).unwrap().seq0 < headers[0].seq0 })
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_that_failed_is_asked_for_again_by_the_period_when_nothing_else_is_emitted() {
+    let holder = Holder::new(vec![Say::Retry]);
+    let rig = rig_signing(
+        ChannelMode::Reliable,
+        LinkConfig::default(),
+        FramePool::new(1 << 20),
+        Some(Checkpointing {
+            signer: CheckpointSigner::Holder(holder.clone()),
+            period: Duration::from_millis(40),
+        }),
+    );
+    let data = three(&rig).await;
+    // No further emission: the period alone asks again, and the second request is signed.
+    for _ in 0..200 {
+        if rig.stats.checkpoints.get() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rig.stats.checkpoint_failed.get(), 1);
+    assert_eq!(
+        rig.stats.checkpoints.get(),
+        1,
+        "the period asked again and the holder signed"
+    );
+    settle(&rig.tx).await;
+    let (records, _) = split_checkpoints(&rig, rig.link.take_stream());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].entries.len(), data.len());
 }

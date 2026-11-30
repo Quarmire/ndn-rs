@@ -19,7 +19,9 @@ use super::delegate::EndWhy;
 use super::local::Local;
 use super::rings::Offered;
 use super::standing::{Who, gate};
-use super::tx::{Attempt, Checkpointing, ClaimRefused, KeySource, Refused, Terms, TxChannel};
+use super::tx::{
+    Attempt, CheckpointSigner, Checkpointing, ClaimRefused, KeySource, Refused, Terms, TxChannel,
+};
 use super::verbs::{Author, EmitError, EmitOptions};
 use super::wire::{ChanAsk, ChannelMode, SLOTS_MAX, carrier};
 use crate::error::HeapError;
@@ -70,7 +72,7 @@ impl KeySource for NodeKeys {
         // a key of another algorithm sends none, and its sessions say so (`S_CKPT_MS` 0).
         (node.signer.sig_type() == ndn_packet::SignatureType::SignatureEd25519).then(|| {
             Checkpointing {
-                signer: Arc::clone(&node.signer),
+                signer: CheckpointSigner::Local(Arc::clone(&node.signer)),
                 period: node.config.channel.period(),
             }
         })

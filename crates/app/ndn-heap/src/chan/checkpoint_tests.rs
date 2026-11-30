@@ -267,6 +267,66 @@ fn a_reader_refuses_what_no_sender_writes() {
     ));
 }
 
+/// The asynchronous writer is the synchronous one with the signature awaited: the same octets for
+/// the same signature, the same refusals before anything is asked for, and the signer is asked
+/// for exactly the message the signature covers (and not at all for a range it refuses).
+#[tokio::test]
+async fn sign_with_async_writes_the_octets_sign_with_writes() {
+    let asked = std::sync::Mutex::new(Vec::new());
+    let sync = record();
+    let awaited = sign_with_async(
+        |message| {
+            asked.lock().unwrap().push(message);
+            let signature = sign_message(&signer(), &message);
+            async move { signature }
+        },
+        CHANNEL,
+        EPOCH,
+        LO,
+        HI,
+        &entries(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(awaited, sync, "the same octets as the synchronous writer");
+    let asked = asked.into_inner().unwrap();
+    assert_eq!(asked.len(), 1);
+    let message = Message::parse(&asked[0]).expect("the 92 octets of a checkpoint");
+    assert_eq!(
+        (
+            message.channel,
+            message.epoch,
+            message.lo,
+            message.hi,
+            message.n
+        ),
+        (CHANNEL, EPOCH, LO, HI, 3)
+    );
+    assert_eq!(
+        message.digest,
+        list_digest(LO, &entries()).unwrap(),
+        "the digest of the list the record carries"
+    );
+
+    // A signer that does not sign is the synchronous writer's refusal; a range the writer
+    // refuses never reaches the signer.
+    assert!(matches!(
+        sign_with_async(|_| async { None }, CHANNEL, EPOCH, LO, HI, &entries()).await,
+        Err(CheckpointError::Unwritable { .. })
+    ));
+    let never = |_: [u8; MESSAGE_LEN]| -> std::future::Ready<Option<[u8; SIG_LEN]>> {
+        panic!("the signer is asked about a range the writer refuses")
+    };
+    assert!(matches!(
+        sign_with_async(never, CHANNEL, EPOCH, HI, LO, &[]).await,
+        Err(CheckpointError::Range { .. })
+    ));
+    assert!(matches!(
+        sign_with_async(never, CHANNEL, EPOCH, LO, 8, &entries()).await,
+        Err(CheckpointError::Outside { .. })
+    ));
+}
+
 fn varint_bytes(v: u64) -> Vec<u8> {
     let mut out = BytesMut::new();
     varint::write(&mut out, v).unwrap();
