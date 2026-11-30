@@ -25,8 +25,8 @@
 //!    as text and are interned through [`WHATS`]. A `what` this version does not hold becomes
 //!    `EmitError::FixRequest { why: <the words> }`; a `QueryError::TooLarge` has no variant for
 //!    words and keeps its limit with [`WHAT_UNKNOWN`].
-//! 3. A text over [`TEXT_MAX`](super::wire::TEXT_MAX) octets is cut at a character boundary, a
-//!    name over [`NAME_MAX`](super::wire::NAME_MAX) at a whole component, and a
+//! 3. A text over [`TEXT_MAX`] octets is cut at a character boundary, a
+//!    name over [`NAME_MAX`] at a whole component, and a
 //!    `Congested` delay is carried in whole milliseconds (rounded up).
 
 use std::time::Duration;

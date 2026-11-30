@@ -1323,85 +1323,83 @@ fn notice_six_on_the_wire_is_malformed() {
 
 #[tokio::test]
 async fn a_blob_record_without_a_blob_and_a_blob_without_a_record_are_protocol_errors() {
-    {
-        let (holder, app) = pair();
-        let put = |value: Value| {
-            Record::Put(Put {
-                req: 1,
-                space: n("/s"),
-                path: n("/k"),
-                value,
-                durable: None,
-                merged: None,
-            })
-            .encode()
-            .unwrap()
-        };
-        // The record names a blob (A_BLOB) and was sent with no blob.
-        app.send(put(Value::Blob(200_000))).await.unwrap();
-        let err = wire::open(holder.recv().await.unwrap()).unwrap_err();
-        assert!(err.is_protocol(), "{err}");
-        // A blob came with a record that names none.
-        app.send_with_blob(
-            put(Value::Inline(Bytes::from_static(b"hi"))),
-            Bytes::from_static(b"stray"),
-        )
+    let (holder, app) = pair();
+    let put = |value: Value| {
+        Record::Put(Put {
+            req: 1,
+            space: n("/s"),
+            path: n("/k"),
+            value,
+            durable: None,
+            merged: None,
+        })
+        .encode()
+        .unwrap()
+    };
+    // The record names a blob (A_BLOB) and was sent with no blob.
+    app.send(put(Value::Blob(200_000))).await.unwrap();
+    let err = wire::open(holder.recv().await.unwrap()).unwrap_err();
+    assert!(err.is_protocol(), "{err}");
+    // A blob came with a record that names none.
+    app.send_with_blob(
+        put(Value::Inline(Bytes::from_static(b"hi"))),
+        Bytes::from_static(b"stray"),
+    )
+    .await
+    .unwrap();
+    let err = wire::open(holder.recv().await.unwrap()).unwrap_err();
+    assert!(err.is_protocol(), "{err}");
+    // A blob of another size than A_BLOB says is malformed, not a protocol error.
+    app.send_with_blob(put(Value::Blob(10)), Bytes::from(vec![1u8; 11]))
         .await
         .unwrap();
-        let err = wire::open(holder.recv().await.unwrap()).unwrap_err();
-        assert!(err.is_protocol(), "{err}");
-        // A blob of another size than A_BLOB says is malformed, not a protocol error.
-        app.send_with_blob(put(Value::Blob(10)), Bytes::from(vec![1u8; 11]))
-            .await
-            .unwrap();
-        let err = wire::open(holder.recv().await.unwrap()).unwrap_err();
-        assert!(!err.is_protocol(), "{err}");
-        assert!(matches!(err, WireError::Malformed { .. }), "{err}");
-        // The honest pair opens, and the blob is the record's value in place.
-        app.send_with_blob(put(Value::Blob(10)), Bytes::from(vec![1u8; 10]))
-            .await
-            .unwrap();
-        let opened = wire::open(holder.recv().await.unwrap()).unwrap().unwrap();
-        assert!(matches!(
-            opened.record,
-            Record::Put(Put {
-                value: Value::Blob(10),
-                ..
-            })
-        ));
-        assert_eq!(opened.blob.unwrap().as_slice(), &[1u8; 10]);
-        // A plain record opens without a blob; a skipped (even) record is dropped with its blob.
-        app.send(put(Value::Inline(Bytes::from_static(b"hi"))))
-            .await
-            .unwrap();
-        assert!(
-            wire::open(holder.recv().await.unwrap())
-                .unwrap()
-                .unwrap()
-                .blob
-                .is_none()
-        );
-        app.send_with_blob(Bytes::from(tlv(0x07C8, b"")), Bytes::from_static(b"zz"))
-            .await
-            .unwrap();
-        assert!(wire::open(holder.recv().await.unwrap()).unwrap().is_none());
-        // One blob a record: a record with two is malformed.
-        let two = Record::KeptIs(KeptIs {
-            req: 1,
-            items: vec![
-                WireItem {
-                    value: Value::Blob(200_000),
-                    ..item()
-                },
-                WireItem {
-                    value: Value::Blob(200_000),
-                    ..item()
-                },
-            ],
-            more: false,
-        });
-        assert!(matches!(two.encode(), Err(WireError::TooMany { .. })));
-    }
+    let err = wire::open(holder.recv().await.unwrap()).unwrap_err();
+    assert!(!err.is_protocol(), "{err}");
+    assert!(matches!(err, WireError::Malformed { .. }), "{err}");
+    // The honest pair opens, and the blob is the record's value in place.
+    app.send_with_blob(put(Value::Blob(10)), Bytes::from(vec![1u8; 10]))
+        .await
+        .unwrap();
+    let opened = wire::open(holder.recv().await.unwrap()).unwrap().unwrap();
+    assert!(matches!(
+        opened.record,
+        Record::Put(Put {
+            value: Value::Blob(10),
+            ..
+        })
+    ));
+    assert_eq!(opened.blob.unwrap().as_slice(), &[1u8; 10]);
+    // A plain record opens without a blob; a skipped (even) record is dropped with its blob.
+    app.send(put(Value::Inline(Bytes::from_static(b"hi"))))
+        .await
+        .unwrap();
+    assert!(
+        wire::open(holder.recv().await.unwrap())
+            .unwrap()
+            .unwrap()
+            .blob
+            .is_none()
+    );
+    app.send_with_blob(Bytes::from(tlv(0x07C8, b"")), Bytes::from_static(b"zz"))
+        .await
+        .unwrap();
+    assert!(wire::open(holder.recv().await.unwrap()).unwrap().is_none());
+    // One blob a record: a record with two is malformed.
+    let two = Record::KeptIs(KeptIs {
+        req: 1,
+        items: vec![
+            WireItem {
+                value: Value::Blob(200_000),
+                ..item()
+            },
+            WireItem {
+                value: Value::Blob(200_000),
+                ..item()
+            },
+        ],
+        more: false,
+    });
+    assert!(matches!(two.encode(), Err(WireError::TooMany { .. })));
 }
 
 #[test]
@@ -1786,6 +1784,7 @@ fn the_decoder_never_panics_and_never_allocates_over_its_bounds_on_hostile_octet
         proptest::collection::vec((any::<usize>(), any::<u8>(), 0..4u8), 0..6),
         any::<bool>(),
     );
+    let accepted = std::cell::Cell::new(0usize);
     let mut runner = TestRunner::new(Config {
         cases: 4096,
         failure_persistence: None,
@@ -1822,6 +1821,7 @@ fn the_decoder_never_panics_and_never_allocates_over_its_bounds_on_hostile_octet
                 bytes.len()
             );
             if let Ok(Some(record)) = decoded {
+                accepted.set(accepted.get() + 1);
                 // What the decoder accepts, the encoder writes and the decoder reads back the same.
                 let again = record.encode();
                 prop_assert!(
@@ -1836,6 +1836,11 @@ fn the_decoder_never_panics_and_never_allocates_over_its_bounds_on_hostile_octet
             Ok(())
         })
         .unwrap();
+    assert!(
+        accepted.get() > 200,
+        "only {} of 4096 cases were records: the strategy no longer reaches the encoder",
+        accepted.get()
+    );
 }
 
 #[test]

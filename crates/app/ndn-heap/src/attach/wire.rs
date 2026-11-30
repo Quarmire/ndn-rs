@@ -23,7 +23,7 @@
 //! empty, `heads` the winner, `rollbacks` 0. A reader accepts a default written out.
 //!
 //! **Rules** (each tested):
-//! * A record is at most [`RECORD_MAX`](super::link::RECORD_MAX) octets, `A_VALUE` at most
+//! * A record is at most [`RECORD_MAX`] octets, `A_VALUE` at most
 //!   [`INLINE_MAX`] (a larger value is a blob, named by `A_BLOB`), `A_PATH` at most [`PATH_MAX`]
 //!   octets; every length is checked **before** the octets are copied, allocated or mapped.
 //! * Groups nest at most [`NESTING_MAX`] deep.
