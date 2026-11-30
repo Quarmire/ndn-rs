@@ -10,11 +10,7 @@
 //!
 //! The consumer is the limit worth watching (one `poll_next` per message costs about 100 ns), so
 //! [`Items::next_batch`] hands over everything queued in one call under one lock, with no wake per
-//! item. [`Items::poll_next`](futures::Stream::poll_next) does the same for a run of messages: the
-//! poll that finds one takes it with the next few (a *run*, at most [`RUN_ITEMS`] messages and
-//! [`RUN_BYTES`] octets of charge) under one lock of a `Block` sink, and the polls that follow
-//! hand the run out with no lock. The run stays charged to the sink's bound until each message is
-//! handed out, so the queue holds exactly what it held before there was a run.
+//! item.
 
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
@@ -51,16 +47,6 @@ pub(crate) struct Out {
     pub(crate) weight: usize,
     pub(crate) got: Option<Got>,
 }
-
-/// The most messages the reader of an `Items` takes out of its sink's FIFO in one lock, besides
-/// the one it hands out at once: the *run* (see [`Items`]).
-pub(crate) const RUN_ITEMS: usize = 64;
-
-/// The most octets, as the FIFO charges them (a message's weight and an entry's overhead), that a
-/// run holds. A run takes a message only if it fits in what is left of this. The run **stays
-/// charged** to the sink's bound ([`Sink::run_charge`]) until each message is handed out, so this
-/// caps only the work of the reader's bookkeeping, never the bound.
-pub(crate) const RUN_BYTES: usize = 64 * 1024;
 
 /// The queues of one `Items`.
 pub(crate) struct SinkState {
@@ -125,32 +111,6 @@ impl SinkState {
         self.latest.take().map(|(_, _, got)| got)
     }
 
-    /// After the reader took an item from the front of the FIFO: take the messages that follow
-    /// it into `run`, each with its weight, while the next thing queued is a message (never past
-    /// a `Lagged` entry or a pending notice of `Latest`, as [`Self::take_item`]), at most
-    /// [`RUN_ITEMS`] of them and [`RUN_BYTES`] octets of charge. They are the reader's, taken in
-    /// the order they were queued, ahead of whatever is queued after, but their weight is still
-    /// charged ([`Sink::run_charge`]: the caller adds what this returns before it lets go of the
-    /// lock). Returns the octets taken into the run.
-    #[inline(always)]
-    fn take_run(&mut self, run: &mut VecDeque<(Got, usize)>) -> usize {
-        let mut octets = 0usize;
-        while run.len() < RUN_ITEMS && self.latest.pending_missed() == 0 {
-            let Some(weight) = self.fifo.front_item_weight() else {
-                break;
-            };
-            if weight > RUN_BYTES - octets {
-                break;
-            }
-            octets += weight;
-            match self.fifo.pop() {
-                Some(Entry::Item(got)) => run.push_back((got, weight)),
-                _ => unreachable!("the front was a message"),
-            }
-        }
-        octets
-    }
-
     /// Queue one message of `mode` that this sink keeps: the one place the receiver's frames and
     /// the local feed put a message into the queues, whatever the reader's congestion says (a
     /// `Block` reader's room is the caller's to have asked first, a `Drop` reader's is made here).
@@ -181,9 +141,7 @@ impl SinkState {
 }
 
 /// Whether a message of `payload` octets stays within the FIFO's bound when `charged` octets are
-/// queued (its messages and the reader's run), or nothing is: the queue takes one message over
-/// the bound alone. The test every room question of a sink makes, on a number that may have been
-/// read without the lock.
+/// queued, or nothing is ([`Fifo::fits`], on a number that was read without the lock).
 const fn room_for(charged: usize, payload: usize) -> bool {
     charged == 0 || charged.saturating_add(Fifo::<Got>::weight(payload)) <= QUEUE_BYTES
 }
@@ -243,12 +201,6 @@ pub(crate) struct Sink {
     /// `0` for any other (a closed or dropping reader never makes an emitter wait). Read with no
     /// lock by [`Self::blocks_path`], so an emission that finds room takes none.
     blocking: AtomicUsize,
-    /// The octets of the messages in the reader's run ([`Items`]) that it has not handed out
-    /// yet: they left the FIFO but are still charged, so every room test counts
-    /// `fifo bytes + run_charge` and the queue holds exactly what it held before there was a
-    /// run. Added under the lock when a run is taken, taken off (`SeqCst`, with a wake for an
-    /// emitter that waits) as each message is handed out ([`Self::run_pop`]).
-    run_charge: AtomicUsize,
     waker: Arc<ReaderWaker>,
     /// Woken when the FIFO has room again, or the sink is closed.
     room: Notify,
@@ -273,7 +225,6 @@ impl Sink {
             hello: AtomicBool::new(false),
             state: Mutex::new(SinkState::empty()),
             blocking: AtomicUsize::new(0),
-            run_charge: AtomicUsize::new(0),
             waker: Arc::new(ReaderWaker::new()),
             room: Notify::new(),
             waiting: AtomicUsize::new(0),
@@ -459,26 +410,8 @@ impl Sink {
             },
         );
         drop(queued);
-        // Whatever the reader's run held is let go with the reader.
-        self.run_charge.store(0, Ordering::SeqCst);
         self.waker.wake();
         self.room.notify_waiters();
-    }
-
-    /// The octets charged to this sink's FIFO bound: what it holds and what the reader's run has
-    /// yet to hand out.
-    fn charged_in(&self, st: &SinkState) -> usize {
-        st.fifo.bytes() + self.run_charge.load(Ordering::SeqCst)
-    }
-
-    /// The reader hands out run messages that weighed `weight` in all: their charge ends now, as
-    /// a FIFO pop's does, and an emitter that waits for room looks again.
-    #[inline(always)]
-    fn run_pop(&self, weight: usize) {
-        self.run_charge.fetch_sub(weight, Ordering::SeqCst);
-        if self.waiting.load(Ordering::SeqCst) > 0 {
-            self.room.notify_waiters();
-        }
     }
 
     /// Whether this sink's path filter keeps `path`.
@@ -493,28 +426,27 @@ impl Sink {
         std::iter::from_fn(|| st.take_item()).collect()
     }
 
-    /// The octets the sink is charged for: its FIFO and the reader's run (tests of the bound).
+    /// The octets the FIFO is charged for (tests of the bound).
     #[cfg(test)]
     pub(crate) fn charged(&self) -> usize {
-        let st = self.lock();
-        self.charged_in(&st)
+        self.lock().fifo.bytes()
     }
 
     /// Whether a `Reliable` or `Window` message cannot be taken now without discarding or
     /// passing the bound: the receiver does not take the next stream frame while this holds.
     pub(crate) fn blocks(&self) -> bool {
         let st = self.lock();
-        !st.closed && self.overflow == Congestion::Block && self.charged_in(&st) >= QUEUE_BYTES
+        !st.closed && self.overflow == Congestion::Block && st.fifo.is_full()
     }
 
     /// Whether a message of `payload` octets cannot be queued now without passing the bound
-    /// ([`room_for`] on the charged octets: it fits, or the queue is empty and takes it alone) and the reader is a
+    /// ([`Fifo::fits`]: it fits, or the queue is empty and takes it alone) and the reader is a
     /// `Block` one: the emission of this node waits (the local feed). Unlike [`Self::blocks`] it
     /// is about the message in hand, so a message far over what is left of the bound waits for
     /// the room it needs and never rides on a queue that is merely not full.
     fn blocks_for(&self, payload: usize) -> bool {
         let st = self.lock();
-        !st.closed && self.overflow == Congestion::Block && !room_for(self.charged_in(&st), payload)
+        !st.closed && self.overflow == Congestion::Block && !st.fifo.fits(payload)
     }
 
     /// Whether this sink takes `path` and [`Self::blocks_for`] a message of `payload` octets:
@@ -525,12 +457,7 @@ impl Sink {
     pub(crate) fn blocks_path(&self, path: &Name, payload: usize) -> bool {
         self.select.matches(path)
             && self.overflow == Congestion::Block
-            && !room_for(
-                self.blocking
-                    .load(Ordering::Acquire)
-                    .saturating_add(self.run_charge.load(Ordering::SeqCst)),
-                payload,
-            )
+            && !room_for(self.blocking.load(Ordering::Acquire), payload)
             && self.blocks_for(payload)
     }
 
@@ -570,7 +497,7 @@ impl Sink {
     /// Whether the queue shrank from `was` octets to what it holds in `st` while an emitter
     /// waits for room: the waiter looks again (what it needs is its own to say).
     fn freed(&self, was: usize, st: &SinkState) -> bool {
-        self.charged_in(st) < was && self.waiting.load(Ordering::SeqCst) > 0
+        st.fifo.bytes() < was && self.waiting.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -605,16 +532,6 @@ impl Sink {
 /// * **Order of the emissions.** Within one channel: `Reliable` and `Window` in sequence order,
 ///   with a [`GetNotice::Lagged`] where messages are missing; `Latest`: the newest message per
 ///   sender and name, never an older after a newer. Across channels: arrival order.
-/// * **A run is read ahead.** The poll that finds a `Reliable` or `Window` message at the front of
-///   the emissions' queue of a `Block` reader takes it and the messages that directly follow it
-///   (none past a [`GetNotice::Lagged`], and never a `Latest` message, which stays in its
-///   coalescing queue until it is handed out) into the `Items`' own buffer, at most 64 messages
-///   and 64 KiB of charge, and hands them out one by one. The order is unchanged (a notice that
-///   is queued after them is told after them, as it always was), and **the bound is unchanged**:
-///   a message of the run stays charged to the queue's 1 MiB until it is handed out (an emitter
-///   that waits for room (`Congestion::Block`) goes on at the pop of a run message as at a
-///   queue's), so a reader that stops reading holds exactly what the queue would have held;
-///   dropping the `Items` frees the run and its charge.
 /// * **A gap is never silent** in `Reliable` and `Window`: a frame that does not continue the
 ///   last one is a `Lagged { missed }` in its place in the stream (`missed` counts sequences,
 ///   and a control record takes one like a message does). `Latest` expects gaps and notices none;
@@ -684,9 +601,6 @@ pub struct Items {
 struct Emission {
     sink: Arc<Sink>,
     node: Arc<NodeInner>,
-    /// Messages the last poll took out of the sink with the one it handed out, in order, not yet
-    /// handed out: read with no lock ([`Items::poll_live`]).
-    run: VecDeque<(Got, usize)>,
     /// While held, announces of senders over the space make this device ask them.
     _listen: Listen,
 }
@@ -717,18 +631,11 @@ impl Items {
                 return buf.len() - before;
             }
         }
-        if let Some(live) = &mut self.live {
-            // What the last poll took, which was queued before whatever the sink holds now: its
-            // charge ends here.
-            let released: usize = live.run.iter().map(|(_, weight)| weight).sum();
-            buf.extend(live.run.drain(..).map(|(got, _)| got));
-            if released > 0 {
-                live.sink.run_pop(released);
-            }
+        if let Some(live) = &self.live {
             let node = &live.node;
             node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
             let mut st = live.sink.lock();
-            let was = live.sink.charged_in(&st);
+            let was = st.fifo.bytes();
             while let Some(got) = st.take_item() {
                 buf.push(got);
             }
@@ -872,57 +779,34 @@ impl Items {
         )
     }
 
-    /// The emissions side: the next item or notice, as the sink holds it. A poll that finds a
-    /// message at the front of the FIFO takes it **and the messages that follow it** (a run,
-    /// [`SinkState::take_run`]) under one lock of a `Block` sink, and the next polls hand the
-    /// run out with no lock and no sweep: one lock and one wake-up per run and not per message.
-    /// The run stays charged to the sink's bound; each message's charge ends as it is handed
-    /// out ([`Sink::run_pop`]), as a FIFO pop's does.
+    /// The emissions side: the next item or notice, as the sink holds it.
     fn poll_live(
-        live: &mut Emission,
+        node: &NodeInner,
+        sink: &Sink,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Got, GetNotice>>> {
-        let Emission {
-            sink, node, run, ..
-        } = live;
-        if let Some((got, weight)) = run.pop_front() {
-            sink.run_pop(weight);
-            return Poll::Ready(Some(Ok(got)));
-        }
         node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
         // What is ready is taken without registering the waker: only a poll that finds nothing
         // registers it, and then looks again, so a message queued between the two is not missed.
-        match Self::take_live(sink, run) {
+        match Self::take_live(sink) {
             (Some(item), _) => return Poll::Ready(Some(item)),
             (None, true) => return Poll::Ready(None),
             (None, false) => {}
         }
         sink.waker.register(cx.waker());
-        match Self::take_live(sink, run) {
+        match Self::take_live(sink) {
             (Some(item), _) => Poll::Ready(Some(item)),
             (None, true) => Poll::Ready(None),
             (None, false) => Poll::Pending,
         }
     }
 
-    /// The next item or notice the sink holds (with the run behind an item, in `run`), and whether
-    /// the sink is closed. Only a `Block` sink gives a run: a `Drop` sink's bound is kept by
-    /// discarding from its FIFO, which a run would take messages out of.
+    /// The next item or notice the sink holds, and whether the sink is closed.
     #[inline(always)]
-    fn take_live(
-        sink: &Sink,
-        run: &mut VecDeque<(Got, usize)>,
-    ) -> (Option<Result<Got, GetNotice>>, bool) {
+    fn take_live(sink: &Sink) -> (Option<Result<Got, GetNotice>>, bool) {
         let mut st = sink.lock();
-        let was = sink.charged_in(&st);
+        let was = st.fifo.bytes();
         let next = st.take_notice_first();
-        if matches!(next, Some(Ok(_))) && sink.overflow == Congestion::Block {
-            let octets = st.take_run(run);
-            if octets > 0 {
-                // Before the lock is let go: the FIFO's bytes fall as the run's rise.
-                sink.run_charge.fetch_add(octets, Ordering::SeqCst);
-            }
-        }
         let closed = st.closed;
         let freed = sink.freed(was, &st);
         drop(st);
@@ -930,6 +814,13 @@ impl Items {
             sink.room.notify_waiters();
         }
         (next, closed)
+    }
+
+    /// The next item or notice the sink holds, if it holds one now: [`Self::poll_live`]'s first
+    /// take, with no waker registered. A closed sink with nothing queued is told by `poll_live`.
+    fn ready_live(node: &NodeInner, sink: &Sink) -> Option<Result<Got, GetNotice>> {
+        node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
+        Self::take_live(sink).0
     }
 
     /// The kept side: the next change as an item or a notice.
@@ -989,6 +880,40 @@ impl Items {
                 KeptListing::Done => {}
             }
         }
+        // With a kept feed and no query and no state feed (which register their wakers as they
+        // are polled, and would be starved if skipped) the kept changes and the emissions are the
+        // sources. A first pass takes what is ready, in the order and with the turns the pass
+        // below has, and registers no waker: a poll that finds something does not pay for a
+        // registration it does not need (with no kept feed there is nothing to save). Only a poll
+        // that finds nothing runs the pass below, which registers and looks again, so no wake is
+        // lost (the argument of [`Self::poll_live`] stands: every `Pending` is returned by that
+        // pass, after every waker was registered and every source looked at once more).
+        if this.kept.is_some() && this.answers.is_none() && this.state.is_none() {
+            let live_first = this.last == 0;
+            for live_turn in [live_first, !live_first] {
+                if live_turn {
+                    if let Some(live) = &this.live
+                        && let Some(next) = Self::ready_live(&live.node, &live.sink)
+                    {
+                        this.last = 1;
+                        return Poll::Ready(Some(next));
+                    }
+                } else if let Some(feed) = &mut this.kept {
+                    match feed.step() {
+                        KeptStep::Got(got) => {
+                            this.last = 0;
+                            return Poll::Ready(Some(Ok(got)));
+                        }
+                        KeptStep::Notice(notice) => {
+                            this.last = 0;
+                            return Poll::Ready(Some(Err(notice)));
+                        }
+                        // Told by the pass below, which has the waker to register.
+                        KeptStep::Pending | KeptStep::Ended => {}
+                    }
+                }
+            }
+        }
         // Then the sources in turn: the poll starts after the one that gave last.
         let (mut kept_ended, mut live_ended, mut answers_ended, mut state_ended) = (
             this.kept.is_none(),
@@ -1011,8 +936,8 @@ impl Items {
                     }
                 }
                 1 => {
-                    if let Some(live) = &mut this.live {
-                        match Self::poll_live(live, cx) {
+                    if let Some(live) = &this.live {
+                        match Self::poll_live(&live.node, &live.sink, cx) {
                             Poll::Ready(Some(next)) => {
                                 this.last = 1;
                                 return Poll::Ready(Some(next));
@@ -1251,7 +1176,6 @@ impl HeldHeap {
                 sink,
                 node: Arc::clone(&self.node),
                 _listen: listen,
-                run: VecDeque::new(),
             }
         });
         Ok(Items {

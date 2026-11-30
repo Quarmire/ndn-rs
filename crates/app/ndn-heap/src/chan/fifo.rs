@@ -68,7 +68,6 @@ impl<T> Fifo<T> {
     /// Whether the queue is at or over its bound: a caller that applies back pressure takes no
     /// further frame while this holds. The bound can be passed by the one frame in hand when the
     /// last check was made, never by more.
-    #[cfg(test)]
     pub(crate) fn is_full(&self) -> bool {
         self.bytes >= self.cap
     }
@@ -77,7 +76,6 @@ impl<T> Fifo<T> {
     /// holds nothing (one message over the bound is taken alone, as the sender's own queue takes
     /// one): a caller that waits for room before it queues (the local feed) queues no message
     /// for which this is false.
-    #[cfg(test)]
     pub(crate) fn fits(&self, payload: usize) -> bool {
         self.bytes == 0 || self.bytes.saturating_add(Self::weight(payload)) <= self.cap
     }
@@ -169,14 +167,6 @@ impl<T> Fifo<T> {
     /// The oldest entry, without taking it.
     pub(crate) fn front(&self) -> Option<&Entry<T>> {
         self.queue.front().map(|w| &w.entry)
-    }
-
-    /// What the oldest entry is charged, when it is a message (not a `Lagged` entry).
-    pub(crate) fn front_item_weight(&self) -> Option<usize> {
-        self.queue
-            .front()
-            .filter(|w| matches!(w.entry, Entry::Item(_)))
-            .map(|w| w.weight)
     }
 }
 

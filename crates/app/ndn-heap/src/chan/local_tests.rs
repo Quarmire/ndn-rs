@@ -1315,7 +1315,7 @@ fn a_reader_that_pops_between_the_check_and_the_push_loses_and_repeats_nothing()
     assert_eq!(seqs, (0..N).collect::<Vec<_>>(), "all, once, in order");
 }
 
-// ---- the reader's run (items.rs, `SinkState::take_run`) ---------------------------------------
+// ---- the order of what `Items` hands out across notices and sources --------------------------
 
 /// A short payload.
 fn word(text: &str) -> Bytes {
@@ -1340,11 +1340,10 @@ fn told(items: &mut Items) -> Vec<String> {
         .collect()
 }
 
-/// Messages are handed out in the order they were queued, notices in their place: a run is cut
-/// before a `Lagged` entry and never carries a message past a notice that was queued before it,
-/// and a notice that came after the run's messages is told after them.
+/// Messages are handed out in the order they were queued, notices in their place: a `Lagged`
+/// entry is told where it stands, and a notice that came after messages is told after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_keeps_the_order_across_notices() {
+async fn items_keep_the_order_across_notices() {
     let (_dev, node, heap) = solo_heap().await;
     let mut items = heap.get(everything(), emitted_only()).unwrap();
     let sink = std::sync::Arc::clone(&node.inner.chan.rx.sink_set().lock()[0]);
@@ -1390,10 +1389,9 @@ async fn a_run_keeps_the_order_across_notices() {
     assert!(told(&mut items).is_empty());
 }
 
-/// `next_batch` after a poll that left a run: the run first, then what the sink holds, in order,
-/// and nothing twice.
+/// `next_batch` after a poll that took one message: what is left, in order, and nothing twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn next_batch_hands_over_the_run_before_what_was_queued_after_it() {
+async fn next_batch_hands_over_what_a_poll_left_in_order() {
     let (_dev, _node, heap) = solo_heap().await;
     let mut items = heap.get(everything(), emitted_only()).unwrap();
     for i in 0..10 {
@@ -1412,149 +1410,8 @@ async fn next_batch_hands_over_the_run_before_what_was_queued_after_it() {
     assert!(told(&mut items).is_empty());
 }
 
-/// A run stays charged: with a run in hand the queue holds exactly what it held before there was
-/// a run (a `Block` emitter blocks at the same charged total), only the message handed out is
-/// uncharged, and the pop of a run message frees an emitter that waits, as a queue's pop does. A
-/// reader that reads one and emits one is never stuck. Nothing is lost or reordered.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_in_hand_stays_charged_and_its_pops_free_a_waiting_emitter() {
-    use super::fifo::{ENTRY_OVERHEAD, QUEUE_BYTES};
-    use super::items::RUN_BYTES;
-
-    let (_dev, node, heap) = solo_heap().await;
-    let mut items = heap.get(everything(), emitted_only()).unwrap();
-    let sink = std::sync::Arc::clone(&node.inner.chan.rx.sink_set().lock()[0]);
-    let weight = 16 * 1024;
-    let chunk = Bytes::from(vec![1u8; weight - ENTRY_OVERHEAD]);
-    let fit = QUEUE_BYTES / weight;
-    let path_of = |i: usize| format!("/m{i:03}");
-    let goes = async |i: usize| {
-        tokio::time::timeout(
-            Duration::from_millis(200),
-            put(&heap, &path_of(i), chunk.clone(), EmitOptions::reliable()),
-        )
-        .await
-        .is_ok()
-    };
-    for i in 0..fit {
-        assert!(goes(i).await, "room for {i}");
-    }
-    assert_eq!(sink.charged(), QUEUE_BYTES);
-    assert!(!goes(fit).await, "a full queue holds the emission back");
-    // The reader takes the first message and, behind it, a run.
-    let first = items.next().await.unwrap().unwrap();
-    assert!(RUN_BYTES / weight >= 2, "the run holds several messages");
-    assert_eq!(
-        sink.charged(),
-        QUEUE_BYTES - weight,
-        "only the message handed out is uncharged, the run is not"
-    );
-    assert!(goes(fit).await, "one message fits, as in a queue");
-    assert_eq!(sink.charged(), QUEUE_BYTES);
-    assert!(
-        !goes(fit + 1).await,
-        "blocked at the same charged total with a run in hand"
-    );
-    // An emitter that waits is woken by the pop of a message of the run.
-    let waits_at = path_of(fit + 1);
-    let mut waiting = Box::pin(put(
-        &heap,
-        &waits_at,
-        chunk.clone(),
-        EmitOptions::reliable(),
-    ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
-            .await
-            .is_err(),
-        "waits for room"
-    );
-    let second = items.next().await.unwrap().unwrap();
-    assert_eq!(second.path, n(&path_of(1)), "from the run");
-    tokio::time::timeout(Duration::from_secs(2), &mut waiting)
-        .await
-        .expect("the pop of a run message woke the emitter");
-    assert_eq!(sink.charged(), QUEUE_BYTES);
-    // Read one, emit one: never stuck.
-    let mut all = vec![first, second];
-    for k in 0..8 {
-        all.push(items.next().await.unwrap().unwrap());
-        assert!(goes(fit + 2 + k).await, "read one, emit one ({k})");
-        assert!(sink.charged() <= QUEUE_BYTES);
-    }
-    all.extend(drain(&mut items).into_iter().map(Result::unwrap));
-    assert_eq!(all.len(), fit + 10, "nothing lost");
-    for (i, got) in all.iter().enumerate() {
-        assert_eq!(got.path, n(&path_of(i)), "in order");
-    }
-    assert_eq!(sink.charged(), 0);
-}
-
-/// A reader dropped with a run in hand releases its charge: an emitter that waited for the room
-/// the run held goes on.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reader_dropped_with_a_run_in_hand_frees_the_emitter_that_waits() {
-    use super::fifo::{ENTRY_OVERHEAD, QUEUE_BYTES};
-
-    let (_dev, node, heap) = solo_heap().await;
-    let mut items = heap.get(everything(), emitted_only()).unwrap();
-    let sink = std::sync::Arc::clone(&node.inner.chan.rx.sink_set().lock()[0]);
-    let weight = 16 * 1024;
-    let chunk = Bytes::from(vec![1u8; weight - ENTRY_OVERHEAD]);
-    for i in 0..QUEUE_BYTES / weight {
-        put(
-            &heap,
-            &format!("/m{i:03}"),
-            chunk.clone(),
-            EmitOptions::reliable(),
-        )
-        .await;
-    }
-    let _first = items.next().await.unwrap().unwrap();
-    put(&heap, "/last", chunk.clone(), EmitOptions::reliable()).await;
-    assert_eq!(sink.charged(), QUEUE_BYTES, "full, a run in hand");
-    let mut waiting = Box::pin(put(&heap, "/waits", chunk.clone(), EmitOptions::reliable()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
-            .await
-            .is_err()
-    );
-    drop(items);
-    tokio::time::timeout(Duration::from_secs(2), &mut waiting)
-        .await
-        .expect("no reader: no wait");
-    assert_eq!(sink.charged(), 0, "the run's charge went with the reader");
-}
-
-/// A reader that is dropped with a run in hand lets go of it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reader_dropped_with_a_run_in_hand_releases_it() {
-    let (_dev, _node, heap) = solo_heap().await;
-    let mut items = heap.get(everything(), emitted_only()).unwrap();
-    let flags: Vec<_> = (0..4).map(|_| freed_flag()).collect();
-    for (i, flag) in flags.iter().enumerate() {
-        // Over 16 KiB: shared with the reader, not copied.
-        let payload = Bytes::from_owner(Pinned(vec![i as u8; 20 * 1024], flag.clone()));
-        heap.emit(&n(&format!("/p{i}")), payload, EmitOptions::reliable())
-            .await
-            .unwrap();
-    }
-    let first = items.next().await.unwrap().unwrap();
-    drop(first);
-    assert!(is_freed(&flags[0]), "what was handed out is the reader's");
-    assert!(
-        !is_freed(&flags[1]) && !is_freed(&flags[3]),
-        "the run holds the rest"
-    );
-    drop(items);
-    assert!(
-        flags.iter().all(is_freed),
-        "a dropped reader holds nothing of its run"
-    );
-}
-
-/// `Latest` is never run ahead: a message the reader has not been handed is still replaced by a
-/// newer one of its name.
+/// `Latest` keeps coalescing what the reader has not been handed: a message not yet handed out
+/// is replaced by a newer one of its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn latest_still_coalesces_what_the_reader_has_not_been_handed() {
     let (_dev, _node, heap) = solo_heap().await;
@@ -1576,10 +1433,9 @@ async fn latest_still_coalesces_what_the_reader_has_not_been_handed() {
     assert_eq!(told(&mut items), ["y"]);
 }
 
-/// A reader that took a run and parked is woken by the next message, and what it was given by
-/// the run needs no wake.
+/// A reader that drained what was queued and parked is woken by the next message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reader_that_drained_a_run_and_parked_is_woken_by_the_next_message() {
+async fn a_reader_that_drained_the_queue_and_parked_is_woken_by_the_next_message() {
     let (_dev, _node, heap) = solo_heap().await;
     let mut items = heap.get(everything(), emitted_only()).unwrap();
     let wakes = std::sync::Arc::new(Wakes::default());

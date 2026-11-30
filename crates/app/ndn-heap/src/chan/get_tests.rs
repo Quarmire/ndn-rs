@@ -1420,3 +1420,179 @@ async fn an_emission_a_receiver_gets_reaches_the_senders_own_get_once_with_the_s
     );
     assert_eq!(mine[0].author, came[0].author, "the same device and person");
 }
+
+// -- The kept feed and the emissions, polled in turn -----------------------------------------------
+
+/// A waker that counts its wakes.
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl futures::task::ArcWake for Wakes {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Wakes {
+    fn new() -> Arc<Wakes> {
+        Arc::new(Wakes(std::sync::atomic::AtomicUsize::new(0)))
+    }
+
+    fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// One poll of `items` with `wakes`' waker.
+fn poll_with(
+    items: &mut Items,
+    wakes: &Arc<Wakes>,
+) -> std::task::Poll<Option<Result<Got, GetNotice>>> {
+    use futures::StreamExt;
+    let waker = futures::task::waker(Arc::clone(wakes));
+    items.poll_next_unpin(&mut std::task::Context::from_waker(&waker))
+}
+
+/// With kept changes and emissions both queued, the stream takes them in turn as it always did:
+/// one of each, alternating, whatever the first pass that takes what is ready skips.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_changes_and_emissions_both_ready_alternate() {
+    let (_dev, _node, heap) = solo_heap(4096).await;
+    let mut items = heap.get(everything(), GetOptions::default()).unwrap();
+    items.caught_up().await;
+    for i in 0..6 {
+        keep(&heap, &format!("/k/{i}"), "v").await;
+        heap.emit(
+            &n(&format!("/e/{i}")),
+            Bytes::from_static(b"live"),
+            EmitOptions::reliable(),
+        )
+        .await
+        .unwrap();
+    }
+    let got: Vec<Seen> = drain(&mut items)
+        .into_iter()
+        .map(|next| seen(&next.expect("no notice")))
+        .collect();
+    assert_eq!(got.len(), 12, "{got:?}");
+    for pair in got.windows(2) {
+        assert_ne!(pair[0].2, pair[1].2, "taken in turn: {got:?}");
+    }
+    let emitted: Vec<&str> = got
+        .iter()
+        .filter(|g| g.2 == "emitted")
+        .map(|g| g.0.as_str())
+        .collect();
+    assert_eq!(emitted, ["/e/0", "/e/1", "/e/2", "/e/3", "/e/4", "/e/5"]);
+}
+
+/// A waker a `Pending` poll registered is still registered after a poll that returned an
+/// emission without registering anything: a kept change that comes later wakes it. And a poll
+/// that then finds nothing registers again, so the next change of either source wakes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waker_registered_by_a_pending_poll_survives_a_poll_that_took_an_emission() {
+    use std::task::Poll;
+
+    let (_dev, _node, heap) = solo_heap(4096).await;
+    let mut items = heap.get(everything(), GetOptions::default()).unwrap();
+    items.caught_up().await;
+    let parked = Wakes::new();
+    assert!(matches!(poll_with(&mut items, &parked), Poll::Pending));
+
+    // An emission arrives and is taken by a poll with another waker: the first pass takes it.
+    heap.emit(&n("/e"), Bytes::from_static(b"1"), EmitOptions::reliable())
+        .await
+        .unwrap();
+    let other = Wakes::new();
+    match poll_with(&mut items, &other) {
+        Poll::Ready(Some(Ok(got))) => assert_eq!(seen(&got).2, "emitted"),
+        what => panic!("the emission is ready: {what:?}"),
+    }
+    assert_eq!(other.count(), 0, "a poll that found an item woke nobody");
+
+    // The kept feed still holds the waker of the poll that parked: a change wakes it.
+    let before = parked.count();
+    keep(&heap, "/k", "v").await;
+    assert!(
+        parked.count() > before,
+        "the kept change woke the waker the pending poll registered"
+    );
+    match poll_with(&mut items, &other) {
+        Poll::Ready(Some(Ok(got))) => assert_eq!(seen(&got).2, "kept"),
+        what => panic!("the change is ready: {what:?}"),
+    }
+
+    // Nothing is ready: this poll registers `other`, and each source wakes it.
+    assert!(matches!(poll_with(&mut items, &other), Poll::Pending));
+    let before = other.count();
+    keep(&heap, "/k2", "v").await;
+    assert!(
+        other.count() > before,
+        "a kept change wakes the last pending poll"
+    );
+    assert!(matches!(
+        poll_with(&mut items, &other),
+        Poll::Ready(Some(Ok(_)))
+    ));
+    assert!(matches!(poll_with(&mut items, &other), Poll::Pending));
+    let before = other.count();
+    heap.emit(&n("/e"), Bytes::from_static(b"2"), EmitOptions::reliable())
+        .await
+        .unwrap();
+    assert!(
+        other.count() > before,
+        "an emission wakes the last pending poll"
+    );
+}
+
+/// Kept changes and emissions made at the same time, by two tasks, while a reader polls: each
+/// kept path is told once, every emission once and in order, and the reader is never left
+/// waiting for what was already queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_lost_when_kept_changes_and_emissions_arrive_together() {
+    const N: usize = 150;
+    let (_dev, _node, heap) = solo_heap(4096).await;
+    let mut items = heap.get(everything(), GetOptions::default()).unwrap();
+    items.caught_up().await;
+    let reader = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        let mut emitted = Vec::new();
+        while kept.len() < N || emitted.len() < N {
+            let next = tokio::time::timeout(Duration::from_secs(10), items.next())
+                .await
+                .expect("the reader is woken for what was queued")
+                .expect("open");
+            let got = next.expect("no notice");
+            match seen(&got) {
+                (path, _, "kept") => kept.push(path),
+                (path, _, "emitted") => emitted.push(path),
+                other => panic!("{other:?}"),
+            }
+        }
+        (kept, emitted)
+    });
+    let keeper = async {
+        for i in 0..N {
+            keep(&heap, &format!("/k/{i:03}"), "v").await;
+            tokio::task::yield_now().await;
+        }
+    };
+    let emitter = async {
+        for i in 0..N {
+            heap.emit(
+                &n(&format!("/e/{i:03}")),
+                Bytes::from_static(b"live"),
+                EmitOptions::reliable(),
+            )
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::join!(keeper, emitter);
+    let (mut kept, emitted) = reader.await.unwrap();
+    let want: Vec<String> = (0..N).map(|i| format!("/e/{i:03}")).collect();
+    assert_eq!(emitted, want, "every emission once, in order");
+    kept.sort();
+    kept.dedup();
+    assert_eq!(kept.len(), N, "every kept path once");
+}
