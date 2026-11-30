@@ -80,6 +80,7 @@ mod tests {
         StrategyContext {
             name,
             in_face: FaceId(0),
+            in_face_link_type: ndn_transport::LinkType::MultiAccess,
             fib_entry: None,
             pit_token: None,
             tried_faces: &[],

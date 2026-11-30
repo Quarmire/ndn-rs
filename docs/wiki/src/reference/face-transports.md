@@ -82,10 +82,17 @@ peer-mac = "aa:bb:cc:dd:ee:ff"
 [[face]]                       # multicast group face (Linux)
 kind = "ether-multicast"
 interface = "eth0"
+ad_hoc = false                 # true on a shared wireless medium (NFD mcast_ad_hoc)
 
 [face_system.ether]            # auto-create a multicast face per matching NIC
 auto_multicast = true          # + add/remove on hotplug with watch_interfaces
+ad_hoc = false                 # advertise the auto-created faces as ad-hoc
 ```
+
+`ad_hoc = true` makes the face `LinkType::AdHoc`, as NFD's `mcast_ad_hoc yes`
+does: the `multicast` strategy then also sends an Interest back out the face it
+arrived on (a node relaying on a shared radio medium), and Data is re-radiated
+on it. The default, `MultiAccess`, keeps split-horizon.
 
 A unicast Ethernet face can also be created at runtime:
 `nfdc face create ether://[aa:bb:cc:dd:ee:ff]/eth0`. The peer MAC is explicit —

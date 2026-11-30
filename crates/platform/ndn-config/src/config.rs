@@ -1162,8 +1162,17 @@ pub enum FaceConfig {
         #[serde(default = "default_baud")]
         baud: u32,
     },
+    /// Multicast group face on `interface` (Linux). `ad_hoc = true` marks it
+    /// `LinkType::AdHoc` (NFD `mcast_ad_hoc yes`): the face is a shared
+    /// wireless medium (Wi-Fi IBSS / MANET / a radio behind a TAP), so
+    /// strategies may send an Interest back out the face it arrived on and
+    /// Data is re-radiated on it. Default `false` = `MultiAccess`.
     #[serde(rename = "ether-multicast")]
-    EtherMulticast { interface: String },
+    EtherMulticast {
+        interface: String,
+        #[serde(default)]
+        ad_hoc: bool,
+    },
     /// Unicast NDN-over-Ethernet link to a known peer MAC on `interface`
     /// (EtherType 0x8624). Linux/macOS/Windows; requires `CAP_NET_RAW`/root.
     /// Peer MAC must be supplied — neighbor discovery is not yet wired.
@@ -1261,6 +1270,10 @@ pub struct EtherFaceSystemConfig {
     /// whitelist/blacklist filters.
     #[serde(default)]
     pub auto_multicast: bool,
+    /// Advertise the auto-created multicast faces as `AdHoc` instead of
+    /// `MultiAccess` (NFD `mcast_ad_hoc`); see [`FaceConfig::EtherMulticast`].
+    #[serde(default)]
+    pub ad_hoc: bool,
     /// Glob patterns to include (`*` / `?`); default `["*"]`.
     #[serde(default = "default_iface_whitelist")]
     pub whitelist: Vec<String>,
@@ -1273,6 +1286,7 @@ impl Default for EtherFaceSystemConfig {
     fn default() -> Self {
         Self {
             auto_multicast: false,
+            ad_hoc: false,
             whitelist: default_iface_whitelist(),
             blacklist: default_ether_iface_blacklist(),
         }

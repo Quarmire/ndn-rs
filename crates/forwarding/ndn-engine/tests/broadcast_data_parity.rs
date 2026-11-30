@@ -46,6 +46,11 @@ mod adhoc {
         fn link_type(&self) -> LinkType {
             LinkType::AdHoc
         }
+        /// The URI a real `ether-multicast` face reports: one fixed group
+        /// address, so ingress and egress resolve to the same "host".
+        fn remote_uri(&self) -> Option<String> {
+            Some("ether://[01:00:5e:00:17:aa]/tap0".to_string())
+        }
         async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
             self.0.recv_bytes().await
         }
@@ -472,6 +477,189 @@ async fn data_echoed_back_out_adhoc_ingress() {
     assert!(
         got.as_ref().is_some_and(is_data),
         "on an ad-hoc link, Data must be re-radiated back out the ingress face"
+    );
+
+    shutdown.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Interest path on a shared medium (NFD `onIncomingInterest` + the multicast
+// strategy's `LINK_TYPE_AD_HOC` carve-out).
+// ---------------------------------------------------------------------------
+
+const FACE_MA: u64 = 3;
+
+/// A fresh-nonce Interest from a NEW downstream must reach the strategy when
+/// the PIT entry exists but nothing was ever forwarded upstream (NFD: the
+/// strategy runs for every non-loop Interest; its retransmission suppression
+/// answers NEW for an upstream with no out-record).
+///
+/// Face M is an ad-hoc radio. A neighbour's Interest heard on M creates the
+/// entry; best-route never sends back out the arrival face, so no out-record
+/// exists. The local application's Interest (fresh nonce, face APP) for the
+/// same name must then be forwarded out M, not aggregated onto the entry.
+#[tokio::test]
+async fn local_interest_after_neighbour_interest_on_adhoc_face_is_forwarded() {
+    let (inner_m, handle_m) = InProcFace::new(FaceId(FACE_A), 128);
+    let (face_app, handle_app) = InProcFace::new(FaceId(FACE_B), 128);
+    let face_m = adhoc::AdHocFace(inner_m);
+
+    // Default strategy: best-route.
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(face_m)
+        .face(face_app)
+        .build()
+        .await
+        .expect("engine build");
+    engine
+        .fib()
+        .add_nexthop(&"/ndr".parse().unwrap(), FaceId(FACE_A), 0);
+
+    // Neighbour's Interest heard on M: entry created, nothing forwarded.
+    let neighbour = InterestBuilder::new("/ndr/x")
+        .lifetime(Duration::from_secs(2))
+        .build();
+    handle_m
+        .send(neighbour)
+        .await
+        .expect("inject neighbour interest");
+    assert!(
+        recv_timeout(&handle_m).await.is_none(),
+        "best-route must not send an Interest back out its arrival face"
+    );
+
+    // Local Interest, same name, fresh nonce, from the application face.
+    let local = InterestBuilder::new("/ndr/x")
+        .lifetime(Duration::from_secs(2))
+        .build();
+    handle_app.send(local).await.expect("inject local interest");
+    assert!(
+        recv_timeout(&handle_m).await.is_some(),
+        "a fresh-nonce Interest from a new downstream must be forwarded out M, \
+         not aggregated onto an entry that was never forwarded"
+    );
+
+    shutdown.shutdown().await;
+}
+
+/// Multicast strategy split-horizon follows the arrival face's link type
+/// (NFD `multicast-strategy.cpp`: skip out-face == in-face unless AD_HOC).
+/// An Interest from an ad-hoc face is forwarded back out it, and from a
+/// multi-access or point-to-point face it is not.
+#[tokio::test]
+async fn multicast_strategy_returns_interest_out_adhoc_ingress_only() {
+    let (inner_ad, handle_ad) = InProcFace::new(FaceId(FACE_A), 128);
+    let (face_p2p, handle_p2p) = InProcFace::new(FaceId(FACE_B), 128);
+    let (inner_ma, handle_ma) = InProcFace::new(FaceId(FACE_MA), 128);
+    let face_ad = adhoc::AdHocFace(inner_ad);
+    let face_ma = multiaccess::MultiAccessFace(inner_ma);
+
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .strategy(ndn_strategy::MulticastStrategy::new())
+        .face(face_ad)
+        .face(face_p2p)
+        .face(face_ma)
+        .build()
+        .await
+        .expect("engine build");
+    let prefix: Name = "/m".parse().unwrap();
+    for f in [FACE_A, FACE_B, FACE_MA] {
+        engine.fib().add_nexthop(&prefix, FaceId(f), 0);
+    }
+
+    // Arrives on the ad-hoc face: out the other two AND back out the ad-hoc face.
+    let i = InterestBuilder::new("/m/adhoc")
+        .lifetime(Duration::from_secs(2))
+        .build();
+    handle_ad.send(i).await.expect("inject");
+    assert!(
+        recv_timeout(&handle_ad).await.is_some(),
+        "ad-hoc ingress: sent back out"
+    );
+    assert!(
+        recv_timeout(&handle_p2p).await.is_some(),
+        "ad-hoc ingress: sent to p2p"
+    );
+    assert!(
+        recv_timeout(&handle_ma).await.is_some(),
+        "ad-hoc ingress: sent to multi-access"
+    );
+
+    // Arrives on the multi-access face: not back out it.
+    let i = InterestBuilder::new("/m/multiaccess")
+        .lifetime(Duration::from_secs(2))
+        .build();
+    handle_ma.send(i).await.expect("inject");
+    assert!(
+        recv_timeout(&handle_ad).await.is_some(),
+        "multi-access ingress: sent to ad-hoc"
+    );
+    assert!(
+        recv_timeout(&handle_p2p).await.is_some(),
+        "multi-access ingress: sent to p2p"
+    );
+    assert!(
+        recv_timeout(&handle_ma).await.is_none(),
+        "multi-access ingress: must NOT be sent back out the arrival face"
+    );
+
+    // Arrives on the point-to-point face: not back out it.
+    let i = InterestBuilder::new("/m/p2p")
+        .lifetime(Duration::from_secs(2))
+        .build();
+    handle_p2p.send(i).await.expect("inject");
+    assert!(
+        recv_timeout(&handle_ad).await.is_some(),
+        "p2p ingress: sent to ad-hoc"
+    );
+    assert!(
+        recv_timeout(&handle_ma).await.is_some(),
+        "p2p ingress: sent to multi-access"
+    );
+    assert!(
+        recv_timeout(&handle_p2p).await.is_none(),
+        "p2p ingress: must NOT be sent back out the arrival face"
+    );
+
+    shutdown.shutdown().await;
+}
+
+/// A true duplicate inside the suppression window still aggregates. The first
+/// Interest from a neighbour is re-radiated on the ad-hoc face (an out-record
+/// now exists); a second, fresh-nonce Interest for the same name arriving
+/// immediately after is a retransmission inside NFD's 10 ms window and must
+/// not be re-radiated.
+#[tokio::test]
+async fn duplicate_interest_inside_suppression_window_aggregates() {
+    let (inner_m, handle_m) = InProcFace::new(FaceId(FACE_A), 128);
+    let face_m = adhoc::AdHocFace(inner_m);
+
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .strategy(ndn_strategy::MulticastStrategy::new())
+        .face(face_m)
+        .build()
+        .await
+        .expect("engine build");
+    engine
+        .fib()
+        .add_nexthop(&"/ndr".parse().unwrap(), FaceId(FACE_A), 0);
+
+    let first = InterestBuilder::new("/ndr/d")
+        .lifetime(Duration::from_secs(2))
+        .build();
+    let second = InterestBuilder::new("/ndr/d")
+        .lifetime(Duration::from_secs(2))
+        .build();
+    handle_m.send(first).await.expect("inject first");
+    handle_m.send(second).await.expect("inject second");
+
+    assert!(
+        recv_timeout(&handle_m).await.is_some(),
+        "first Interest is re-radiated on the ad-hoc face"
+    );
+    assert!(
+        recv_timeout(&handle_m).await.is_none(),
+        "a second Interest inside the suppression window must aggregate, not be re-radiated"
     );
 
     shutdown.shutdown().await;

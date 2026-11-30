@@ -252,7 +252,8 @@ impl PitCheckStage {
                     // aggregates (true duplicate); once that window since our
                     // last upstream send elapses, let it re-forward so the
                     // strategy can move to an untried upstream — driving failover
-                    // past a silently-lost upstream that never Nacks.
+                    // past a silently-lost upstream that never Nacks. An entry
+                    // with no upstream send yet always continues to the strategy.
                     CheckResult::ReForward
                 } else {
                     CheckResult::Aggregated
@@ -739,15 +740,46 @@ fn now_ns() -> u64 {
 /// so a genuine retransmission always clears this and a packet burst does not.
 const RETX_SUPPRESS_NS: u64 = 10_000_000;
 
-/// Whether a fresh-nonce Interest aggregating onto an existing entry should
-/// be re-forwarded: only if the entry was already forwarded upstream
-/// (`out_records` non-empty) and the suppression window since the most recent
-/// upstream send has elapsed.
+/// Whether a fresh-nonce Interest arriving at an existing entry should go on
+/// to the strategy. NFD runs the strategy for every Interest that is not a
+/// loop and leaves aggregation to its retransmission suppression, which
+/// answers NEW for an upstream with no out-record. So an entry never forwarded
+/// upstream (`out_records` empty) always continues: an Interest heard from a
+/// neighbour on a shared medium can create the entry without anything having
+/// left, and a fresh-nonce Interest from a new downstream (the local
+/// application) must not be aggregated onto it. Otherwise the suppression
+/// window since the most recent upstream send must have elapsed.
 fn should_retx_reforward(entry: &PitEntry, now_ns: u64) -> bool {
     let last_out = entry.out_records.iter().map(|r| r.sent_at).max();
     match last_out {
         Some(sent_at) => now_ns >= sent_at.saturating_add(RETX_SUPPRESS_NS),
-        None => false,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod retx_reforward_tests {
+    use super::*;
+    use ndn_store::PitEntry;
+
+    fn entry() -> PitEntry {
+        PitEntry::new(Arc::new("/r/x".parse().unwrap()), 0, 4000)
+    }
+
+    /// An entry nothing was forwarded for (e.g. created by a neighbour's
+    /// Interest on a shared medium) always continues to the strategy.
+    #[test]
+    fn entry_without_out_records_reforwards() {
+        assert!(should_retx_reforward(&entry(), 0));
+    }
+
+    /// With an upstream send on record the suppression window applies.
+    #[test]
+    fn entry_with_out_record_honours_suppression_window() {
+        let mut e = entry();
+        e.add_out_record(1, 7, 1_000);
+        assert!(!should_retx_reforward(&e, 1_000 + RETX_SUPPRESS_NS - 1));
+        assert!(should_retx_reforward(&e, 1_000 + RETX_SUPPRESS_NS));
     }
 }
 
@@ -1930,11 +1962,14 @@ mod d09_retx_tests {
         );
     }
 
-    /// A fresh entry with no upstream out-record (never forwarded) must
-    /// aggregate a second arrival, not re-forward — the original is still in
-    /// flight through the strategy.
+    /// A fresh-nonce arrival at an entry with no upstream out-record (nothing
+    /// was ever forwarded) continues to the strategy — NFD runs the strategy
+    /// for every non-loop Interest and its retransmission suppression answers
+    /// NEW for an upstream with no out-record. Aggregating here would strand a
+    /// new downstream behind an entry that never left this node (e.g. one
+    /// created by a neighbour's Interest heard on a shared medium).
     #[tokio::test]
-    async fn second_arrival_before_any_forward_aggregates() {
+    async fn second_arrival_before_any_forward_reaches_the_strategy() {
         let pit = Arc::new(Pit::new());
         let check = check_stage(Arc::clone(&pit));
         let name: Name = "/d09/retx/inflight".parse().unwrap();
@@ -1948,8 +1983,8 @@ mod d09_retx_tests {
         let wire = InterestBuilder::new(name.clone()).build();
         let action = check.process(interest_ctx(wire, FaceId(2))).await;
         assert!(
-            matches!(action, Action::Drop(DropReason::Suppressed)),
-            "with no upstream out-record yet, a second arrival must aggregate"
+            matches!(action, Action::Continue(_)),
+            "with no upstream out-record, a fresh-nonce arrival must reach the strategy"
         );
     }
 }

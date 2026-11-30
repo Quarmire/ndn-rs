@@ -426,6 +426,7 @@ impl PacketDispatcher {
         let sctx = ndn_strategy::StrategyContext {
             name: &name,
             in_face: ctx.face_id,
+            in_face_link_type: self.face_link_type(ctx.face_id),
             fib_entry: strategy_fib.as_ref(),
             pit_token: Some(token),
             tried_faces: &tried_faces,

@@ -29,6 +29,7 @@ pub struct MulticastEtherFace {
     socket: AsyncFd<std::os::unix::io::OwnedFd>,
     ring: PacketRing,
     mtu: AtomicUsize,
+    link_type: LinkType,
 }
 
 impl MulticastEtherFace {
@@ -82,7 +83,16 @@ impl MulticastEtherFace {
             socket,
             ring,
             mtu: AtomicUsize::new(ETHER_PAYLOAD_MTU),
+            link_type: LinkType::MultiAccess,
         })
+    }
+
+    /// Mark as `AdHoc` (a shared wireless medium: Wi-Fi IBSS / MANET / a radio
+    /// behind a TAP), NFD `mcast_ad_hoc yes`. Strategies then send an Interest
+    /// back out the face it arrived on, and Data is re-radiated on it.
+    pub fn ad_hoc(mut self) -> Self {
+        self.link_type = LinkType::AdHoc;
+        self
     }
 
     pub fn iface(&self) -> &str {
@@ -109,7 +119,7 @@ impl Transport for MulticastEtherFace {
     }
 
     fn link_type(&self) -> LinkType {
-        LinkType::MultiAccess
+        self.link_type
     }
 
     fn remote_uri(&self) -> Option<String> {

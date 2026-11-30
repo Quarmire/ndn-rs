@@ -4,7 +4,7 @@ use ndn_packet::Name;
 use ndn_runtime::Runtime;
 use ndn_signals_core::{GeoPos, SignalView};
 use ndn_store::PitToken;
-use ndn_transport::{AnyMap, FaceId};
+use ndn_transport::{AnyMap, FaceId, LinkType};
 
 use crate::MeasurementsTable;
 
@@ -58,6 +58,10 @@ impl FibEntry {
 pub struct StrategyContext<'a> {
     pub name: &'a Arc<Name>,
     pub in_face: FaceId,
+    /// Link type of `in_face`. A strategy applying split-horizon sends back
+    /// out `in_face` only when this is [`LinkType::AdHoc`] (NFD
+    /// `outFace.getLinkType() != LINK_TYPE_AD_HOC`).
+    pub in_face_link_type: LinkType,
     pub fib_entry: Option<&'a FibEntry>,
     pub pit_token: Option<PitToken>,
     /// Upstreams this PIT entry already forwarded to (its out-record faces).

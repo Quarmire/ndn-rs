@@ -286,9 +286,15 @@ impl StrategyStage {
             })
             .unwrap_or_default();
 
+        let in_face_link_type = self
+            .face_table
+            .get(ctx.face_id)
+            .map(|f| f.link_type())
+            .unwrap_or(ndn_transport::LinkType::PointToPoint);
         let sctx = StrategyContext {
             name: &name,
             in_face: ctx.face_id,
+            in_face_link_type,
             fib_entry: strategy_fib.as_ref(),
             pit_token: ctx.pit_token,
             tried_faces: &tried_faces,
@@ -413,13 +419,20 @@ impl StrategyStage {
                     // (ephemeral local port) delivers its packets on a separate
                     // on-demand face, so the same node appears twice in the
                     // face table and the FIB nexthop survives that exclusion.
+                    //
+                    // An ad-hoc ingress face is exempt for itself: a strategy
+                    // that keeps it as an out-face (NFD multicast on a shared
+                    // wireless medium) re-radiates for the neighbours who did
+                    // not hear the sender, not "back to the originator".
                     let surviving_faces: SmallVec<[ndn_transport::FaceId; 4]> =
                         match peer_host(&self.face_table, ctx.face_id) {
                             Some(ingress_host) => surviving_faces
                                 .into_iter()
                                 .filter(|fid| {
-                                    peer_host(&self.face_table, *fid)
-                                        .is_none_or(|h| h != ingress_host)
+                                    (*fid == ctx.face_id
+                                        && in_face_link_type == ndn_transport::LinkType::AdHoc)
+                                        || peer_host(&self.face_table, *fid)
+                                            .is_none_or(|h| h != ingress_host)
                                 })
                                 .collect(),
                             None => surviving_faces,

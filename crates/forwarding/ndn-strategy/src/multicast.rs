@@ -5,7 +5,7 @@ use smallvec::{SmallVec, smallvec};
 
 use ndn_packet::{Name, NameComponent};
 use ndn_transport::FaceId;
-use ndn_transport::{ForwardingAction, NackReason};
+use ndn_transport::{ForwardingAction, LinkType, NackReason};
 
 use crate::{ErasedStrategy, Strategy, StrategyContext, register_strategy};
 
@@ -16,7 +16,11 @@ register_strategy!(
     || Arc::new(MulticastStrategy::new()) as Arc<dyn ErasedStrategy>,
 );
 
-/// Multicast strategy: forward on all FIB nexthops except the incoming face.
+/// Multicast strategy: forward on all FIB nexthops except the incoming face,
+/// which is kept when it is an ad-hoc link (NFD `multicast-strategy.cpp`: an
+/// out-face equal to the in-face is skipped only if its link type is not
+/// `LINK_TYPE_AD_HOC`; on a shared wireless medium re-broadcasting on the
+/// arrival face is how the next hop hears the Interest).
 pub struct MulticastStrategy {
     name: Name,
 }
@@ -58,8 +62,9 @@ impl Strategy for MulticastStrategy {
             return Some(smallvec![ForwardingAction::Nack(NackReason::NoRoute)]);
         };
         let candidates: SmallVec<[FaceId; 4]> = fib
-            .nexthops_excluding(ctx.in_face)
-            .into_iter()
+            .nexthops
+            .iter()
+            .filter(|n| n.face_id != ctx.in_face || ctx.in_face_link_type == LinkType::AdHoc)
             .map(|n| n.face_id)
             .collect();
         // Genuinely nowhere to send: that is NoRoute.
@@ -117,6 +122,7 @@ mod tests {
         StrategyContext {
             name,
             in_face,
+            in_face_link_type: ndn_transport::LinkType::MultiAccess,
             fib_entry,
             pit_token: None,
             tried_faces: &[],
@@ -228,6 +234,44 @@ mod tests {
             assert!(faces.contains(&FaceId(2)));
             assert!(faces.contains(&FaceId(3)));
             assert!(!faces.contains(&FaceId(1)));
+        } else {
+            panic!("expected Forward");
+        }
+    }
+
+    /// NFD `multicast-strategy.cpp`: the in-face is an out-face when it is an
+    /// ad-hoc link (the only nexthop here is the arrival face).
+    #[tokio::test]
+    async fn adhoc_in_face_is_sent_back_out() {
+        let s = MulticastStrategy::new();
+        let name = Arc::new(Name::root());
+        let m = MeasurementsTable::new();
+        let fib = FibEntry {
+            nexthops: vec![
+                FibNexthop {
+                    face_id: FaceId(1),
+                    cost: 0,
+                },
+                FibNexthop {
+                    face_id: FaceId(2),
+                    cost: 0,
+                },
+            ],
+        };
+        let mut ctx = make_ctx(&name, FaceId(1), Some(&fib), &m);
+        ctx.in_face_link_type = LinkType::AdHoc;
+        let actions = s.after_receive_interest(&ctx);
+        if let [ForwardingAction::Forward(faces)] = actions.as_slice() {
+            assert_eq!(faces.as_slice(), &[FaceId(1), FaceId(2)]);
+        } else {
+            panic!("expected Forward");
+        }
+
+        // A multi-access in-face stays excluded.
+        ctx.in_face_link_type = LinkType::MultiAccess;
+        let actions = s.after_receive_interest(&ctx);
+        if let [ForwardingAction::Forward(faces)] = actions.as_slice() {
+            assert_eq!(faces.as_slice(), &[FaceId(2)]);
         } else {
             panic!("expected Forward");
         }

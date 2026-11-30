@@ -147,6 +147,7 @@ mod tests {
         StrategyContext {
             name,
             in_face,
+            in_face_link_type: ndn_transport::LinkType::MultiAccess,
             fib_entry,
             pit_token: None,
             tried_faces,
