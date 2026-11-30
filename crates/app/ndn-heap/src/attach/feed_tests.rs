@@ -106,6 +106,7 @@ fn a_queue_owing_the_count_of_dropped_withdrawals_is_quiet_and_hands_it_on_once(
     queue.push(0, withdrawn(2), 0);
     assert!(is_entry(queue.take()));
     assert!(queue.is_quiet(), "nothing is queued");
-    assert_eq!(queue.take_owed(), 1, "the dropped withdrawal is owed");
+    // The cap of 1 is held by `CaughtUp` until it is taken, so both withdrawals were dropped.
+    assert_eq!(queue.take_owed(), 2, "both dropped withdrawals are owed");
     assert_eq!(queue.take_owed(), 0, "and handed on once");
 }
