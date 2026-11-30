@@ -1349,13 +1349,12 @@ async fn a_blob_record_without_a_blob_and_a_blob_without_a_record_are_protocol_e
     .unwrap();
     let err = wire::open(holder.recv().await.unwrap()).unwrap_err();
     assert!(err.is_protocol(), "{err}");
-    // A blob of another size than A_BLOB says is malformed, not a protocol error.
+    // A blob of another size than A_BLOB says fails the receiver's check too (§3.5 step 3).
     app.send_with_blob(put(Value::Blob(10)), Bytes::from(vec![1u8; 11]))
         .await
         .unwrap();
     let err = wire::open(holder.recv().await.unwrap()).unwrap_err();
-    assert!(!err.is_protocol(), "{err}");
-    assert!(matches!(err, WireError::Malformed { .. }), "{err}");
+    assert!(err.is_protocol(), "{err}");
     // The honest pair opens, and the blob is the record's value in place.
     app.send_with_blob(put(Value::Blob(10)), Bytes::from(vec![1u8; 10]))
         .await

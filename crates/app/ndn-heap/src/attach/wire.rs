@@ -3682,9 +3682,10 @@ pub struct Opened {
 ///
 /// * `Ok(None)`: a record of an even type this version does not know, skipped (its blob, if any,
 ///   is dropped).
-/// * [`WireError::Protocol`]: the record names a blob and none came, or a blob came with a
-///   record that names none. The link is out of step with its peer; close it.
-/// * [`WireError::Malformed`]: the blob is not as long as `A_BLOB` says.
+/// * [`WireError::Protocol`]: the record names a blob and none came, a blob came with a record
+///   that names none, or the blob is not as long as `A_BLOB` says (`SHAPES-ATTACH.md` §3.5:
+///   every failed check of a blob closes the link). The link is out of step with its peer;
+///   close it.
 pub fn open(received: Received) -> Result<Option<Opened>, WireError> {
     let Some(record) = decode(received.record)? else {
         return Ok(None);
@@ -3692,7 +3693,7 @@ pub fn open(received: Received) -> Result<Option<Opened>, WireError> {
     match (record.blob_len(), received.blob) {
         (Some(len), Some(blob)) => {
             if blob.len() as u64 != len {
-                return Err(bad(
+                return Err(WireError::Protocol(
                     "the blob is not as long as A_BLOB says: the sender is broken",
                 ));
             }
