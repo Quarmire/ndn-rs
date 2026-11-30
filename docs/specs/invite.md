@@ -1324,8 +1324,9 @@ of a members **entry** (§11). The host's side of every call is §12.
    by the device's clock, and whose space's fold lists the namespace as a writer or as a reader
    (`Heap::members()`, heap.md §5.4; in a public space every person is a reader unless a held entry removed it).
    Its `role` is **derived from the fold at every call**: a writer if the fold lists the namespace as a writer, else a
-   reader — never the role the offer had. **The grants are re-evaluated on every wake of a followed space's state
-   (`Heap::state_changed`, heap.md §10.4: a members change, an alert, anything its synchronous reads answer), every half of the
+   reader — never the role the offer had. **The grants are re-evaluated on every state notice of a followed space
+   (`Heap::get` with `GetOptions::state` of `StateNotices::MEMBERS | StateNotices::ALERTS`, heap.md §10.4: the members, the epoch,
+   readiness and key, and the alerts, as they are at the start and as they change; a put tells none), every half of the
    node's `svs.sync_interval` (never
    faster than every 10 ms: the poll the plan keeps for a follower that is slow), and once at start**: a restart installs every live
    grant and every departure mark in force again through `Host::grant` and `Host::departure`. When a change alters the role of a
@@ -1339,15 +1340,15 @@ of a members **entry** (§11). The host's side of every call is §12.
    known and the fold listing the person **installs the grant through `Host::grant`** again (it is not among what the host was told in
    this run, whether its space was not restored when the invitations started or was closed since), once; one that finds the fold leaving
    the person out ends it as rule 7 says, with its departure mark.
-   The follower of a space reads `Heap::state_version` **before** each judgement and waits with it (`Heap::state_changed`, heap.md
-   §10.4), so a change that comes while the notes are judged is judged next and none is missed; the first judgement covers what changed
-   before it began, and it ends with the space (`state_changed` answers `None`). Nothing of the space's values is read. One
+   The follower of a space opens its `get` (`kept: false`, `live: Live::Off`) before it judges, and the stream tells the state as it is at its
+   start, so the first notices are the first judgement and a change that comes while the notes are judged is told next: none is missed. The
+   notices queued when one is read are one judgement, and the follower ends with its stream (the node stopped). Nothing of the space's values is read. One
    `Grant` is listed for each live note (rule 13).
 7. **It ends** at its date, if it has one (the link layer judges it by its own clock; the device does not
    announce a lapse), when the host ends it (rule 9), or when the fold of **the grant's own space** lists the
    namespace neither as a writer nor as a reader (each note is judged against the fold of its own space, so a
    person left out of one space keeps the grants of their other spaces: rule 13). The device checks this on
-   every wake of the space's state (`Heap::state_changed`) and at start, whoever of the space's owner namespace signed the entry
+   every state notice of the space's `get` and at start, whoever of the space's owner namespace signed the entry
    that removed the person, not only the offering device. It MUST then call, **in memory and first**,
    `Host::departure` (rule 14, when a mark is made) and then `Host::revoke_grant` once with the key and the
    space — the safe direction, so that a slow or failing flush never delays the link layer's end — and only
@@ -2152,7 +2153,7 @@ first, and the ones that changed say so.
   membership, whoever uses it first; the grant adds the link of that key, and ends with the membership (a removal), by the host's end, or by its date if
   one is set (by default none). A grant names one key: a person's other keys, including a stolen second device, have none, and the same key presenting
   another namespace is not granted it (the grant lists the asker's namespace alone). A grant that outlives a removal is closed three ways: the check on
-  every wake of the space's state and at start, whoever signed the entry (the removal need not come from the offering device); its date; `Host::revoke_grant`,
+  every state notice of the space and at start, whoever signed the entry (the removal need not come from the offering device); its date; `Host::revoke_grant`,
   called before the end is durable. A removal whose entry this device has not yet taken leaves the person linked until it is taken (and, with a
   `grant_for` set, at most until the date). The grant's role is re-derived from the fold, so a demotion narrows it at once. The grant note is MAC'd
   under a key from the device's recipient secret: a writer of the data store alone cannot clear its `ended` flag or extend it; rollback to an older
@@ -2220,7 +2221,7 @@ Everything not listed here is carried over as written (with `folder` read as `sp
 | §19.3 step 6 the joiner waits for the members record, the epoch key and a walk of every device toward the folder, with a joined note holding the offer's expiry and the revision | §8.5 the joiner opens the space, notes `Node::note_joined`, and waits until the fold lists it, the epoch key is held and `ADMITTED` is applied; there is no walk | a space replicates exactly its members' logs: there are no summaries to walk |
 | §19.6 labels `ndn-data/intro/{commit,proof,ask,answer,hint,fp}/1`, asker-proof bindings `ndn-data intro ask\0`, `ndn-data intro answer\0`, grant-note and mirror-note labels `ndn-data/…` | §4.5 `ndn-invite/intro/…/1`, `ndn-invite intro ask\0`, `ndn-invite intro answer\0`, `ndn-invite/grant-note/…`, `ndn-invite/mirror-note/…`; `ndn-trust/intro-short/1` unchanged | a proof, tag or note of one crate never verifies as the other's |
 | §19.1, §19.8 rule 3 the notes live under `/localhost/ndn-data/intro/…` | §15 under `/localhost/ndn-invite/…`, each durable (`Node::flush`) before the reply | one prefix per crate; no `ndn-data` state is read |
-| §19.8 rules 6, 7 grants judged against the members record in force, checked on every record taken | §10 rules 6, 7 judged against the fold (`Heap::members()`), re-evaluated on every wake of the space's state (`Heap::state_changed`) and at start | the fold replaces records and revisions |
+| §19.8 rules 6, 7 grants judged against the members record in force, checked on every record taken | §10 rules 6, 7 judged against the fold (`Heap::members()`), re-evaluated on every state notice of the space's `get` (heap.md §10.4) and at start | the fold replaces records and revisions |
 | §19.8 rule 14 the departure mark names the record chosen by reading revisions held from the highest down | §11 rule 14 the entry `Heap::removed_by(person)` names | one function of the entries held replaces the revision walk |
 | §19.8 rule 15 `take_departure` fetches the record by name | §11 rule 15 `Node::fetch_entry`, judged and applied as any entry | the host surface lends the fetch |
 | §19.8 rule 16 `writer_carries` adds summary roots, `writer_sync` adds `<W>/32=sync` | §13.3 `writer_carries` adds the seal keys, the grant asks and held copies; no summary roots, no `writer_sync` | the heap has no summaries, and a space's sync group is its owner's |

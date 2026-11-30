@@ -2604,8 +2604,8 @@ it is taken while its person is a writer (`Suspected`); what is held stays.
 
 What a space shows is its **register** (§10.1). The host holds two objects: a
 `Node`, one device's layer over one store and one transport (§10.2), and a
-`Heap`, one space of a node (§10.3). A reader of a space follows it with `get` and with the
-space's own reads and wake (§10.4);
+`Heap`, one space of a node (§10.3). A reader of a space follows it with `get`, which tells its
+values and, when asked, its state (§10.4);
 every call that cannot be done says why and what to do (§10.5); the alerts are
 what the host decides about (§10.6); a sealed space has rules of its own
 (§10.7). The Rust API is the one `crates/app/ndn-heap` exports at its root; a
@@ -2758,7 +2758,7 @@ the head of each space that has signed since its start (or started clean) as a
 clean close, flushes, and stops; the next start has no hole. It returns when
 every task of the node has ended (§4.5 rule 5), so the store is released when it
 returns, unless the caller still holds a `Heap`, a `Follower` or a `NodeHandle`.
-**`shutdown`**, and `Drop`, stop at once: every `get` stream ends and every `state_changed` answers `None`, whatever the
+**`shutdown`**, and `Drop`, stop at once: every `get` stream ends (a state feed too), whatever the
 flusher had not made durable is not, and the next start is unclean (§4.9); the
 tasks are told to end, and `shutdown` does not wait for them.
 
@@ -2786,9 +2786,6 @@ impl Heap {
                       -> Result<(), EmitError>;
     pub fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError>;   // query.md §3.1
     pub async fn verify_answer_proof(&self, proof: &[u8]) -> Result<VerifiedAnswer, ProofError>;   // query.md §10.1
-    pub fn alerts(&self) -> Vec<Alert>;
-    pub fn state_version(&self) -> u64;
-    pub async fn state_changed(&self, seen: u64) -> Option<u64>;
     pub fn members(&self) -> Members;
     pub fn ready(&self) -> bool;
     pub fn holds_epoch_key(&self) -> bool;
@@ -2808,8 +2805,10 @@ pub struct MembersChange { pub add_writers: Vec<Name>, pub add_readers: Vec<Name
 pub struct Members { pub owner: Name, pub writers: Vec<Name>, pub readers: Readers }
 pub enum Select { Path(Name), Prefix(Name) }
 pub struct GetOptions { pub kept: bool, pub heads: Heads, pub live: Live, pub modes: Modes,
-                        pub trust: Trust, pub congestion: Congestion, pub ask: Option<Ask> }
-                        // kept: true, Heads::Winner, Live::Emitted, ask: None by default; `Clone`, not `Copy`
+                        pub trust: Trust, pub congestion: Congestion, pub ask: Option<Ask>,
+                        pub state: StateNotices }
+                        // kept: true, Heads::Winner, Live::Emitted, ask: None, state: NONE by default; `Clone`, not `Copy`
+pub struct StateNotices { pub members: bool, pub alerts: bool }   // Copy; consts NONE (default), MEMBERS, ALERTS, ALL; `|`
 pub enum Heads { Winner, All }      // `Winner` (the default) is what `get` always told; `All`: every head of a path
 pub const HEADS_MAX: usize = 64;    // the most heads of one path an `All` stream tells
 pub struct Items;   // Stream<Item = Result<Got, GetNotice>>; next, next_batch, caught_up, hello_seen
@@ -2826,7 +2825,9 @@ pub enum GetNotice { Lagged { missed: u64 }, Withdrawn { id: EntryId, why: Refus
                      HeadsEnded { path: Name, ids: Vec<EntryId> },
                      HeadsCapped { path: Name, hidden: u32 },
                      QueryFailed { server: Name, why: QueryError },
-                     AnswersDone { asked: u32, answered: u32, refused: u32, failed: u32, silent: u32, not_asked: u32 } }
+                     AnswersDone { asked: u32, answered: u32, refused: u32, failed: u32, silent: u32, not_asked: u32 },
+                     Members(Members), Epoch(Option<(EpochId, bool)>), Ready(bool), EpochKey(bool),
+                     Alert(Alert) }   // the last five: `GetOptions::state` (§10.4), never on the attach wire
 ```
 
 **`serve` and `GetOptions::ask`** are not part of the log: a handler on a writer's device
@@ -2993,7 +2994,7 @@ never the current value of a path.
 5. *Entries refused after the fact* are told `GetNotice::Withdrawn { id, why }` if
    this stream gave `id` as the value of its path; the entry it superseded
    returns as the next `Kept`. The members and the alerts are not data and
-   are not given: `members()` and `alerts()` read them, and `state_changed` says when to (§10.4).
+   are not given by a kept `get`: `StateNotices` asks for them (item 11, §10.4).
 6. *`heads: Heads::All`* tells every head of a path, not the winner only: the first
    listing is, per path in path order, **every head in rank order** (§10.1: the winner
    first), each its own `Kind::Kept` with `winner` (whether it was the winner when told: a
@@ -3067,19 +3068,28 @@ never the current value of a path.
    the answer no longer lists ends as if the sender had closed it (`AuthorEnded` with
    `EndReason::Closed`). A slot of an app has no idle expiry: its holder closes it. A sender
    with one slot tells exactly what it told before slots.
+11. *State notices* (`GetOptions::state`, §10.4). With `StateNotices::MEMBERS` the stream tells
+   `Members`, `Epoch`, `Ready` and `EpochKey`, the values `members()`, `epoch()`, `ready()` and
+   `holds_epoch_key()` answer, **first** (after the kept listing, `caught_up` unaffected) and
+   then each as it changes, coalesced to the latest of its kind; with `StateNotices::ALERTS` it
+   tells the standing and refused alerts first, then each alert as it is raised, and
+   `Lagged { missed }` for the alerts it dropped when it left 64 unread. A put tells none of
+   them. A `get` that asks for nothing else (`kept: false`, `live: Live::Off`, no `ask`) is a
+   **state feed**: it ends only when it is dropped, when the node stops or when the space is
+   left. A space with no such stream does no work for it.
 
-`get` refuses with `BadRequest` for `kept: false` with `Live::Off` (it asks for
-nothing), `NotAllowed` for `Live::Emitted` on a space this device only follows
-(it may read kept values with `Live::Off`), and `Sealed` for kept values of a
+`get` refuses with `BadRequest` for `kept: false` with `Live::Off`, no `ask` and no `state` (it
+asks for nothing), `NotAllowed` for `Live::Emitted` on a space this device only follows
+(it may read kept values with `Live::Off`), and `Sealed` for kept values or state notices of a
 sealed space whose audience does not list this device's person (also a member
-removed since). `put` and `emit` need a writer, `get` a reader or a writer.
+removed since, for kept values). `put` and `emit` need a writer, `get` a reader or a writer.
 
 **`members()`** answers who the space lists now,
 from the fold (§5.4), the owner first; it never waits. **`ready()`** says the
 first catch-up is done: the space's creation is held and everything heard of
 is held (§7.4). A host that opens a space made elsewhere waits for it before it
-reads `members()`, and before any call that answers `NotReady` for the creation.
-**`alerts()`**, **`state_version()`** and **`state_changed(seen)`** are §10.4.
+reads `members()`, and before any call that answers `NotReady` for the creation. A host that
+keeps a view of them asks `get` for their notices (§10.4) instead of reading them again.
 
 **`holds_epoch_key()`** says whether a `put` seals now instead of answering
 `NotReady` while the key of the epoch in force is asked for (§6.4, §6.5): the
@@ -3126,10 +3136,11 @@ addition names none. The call has no way to name an earlier epoch.
 
 ### 10.4 Following a space
 
-A space is followed with `get` for what it holds, and with the space's own reads for what it
-says of itself, woken by one counter. There is no other stream: the verb that told changes,
-members and alerts in one (`watch`, with `Change`, `Changes` and `Frontier`) does not exist,
-and `get` is the single read verb.
+A space is followed with `get`, which tells what it holds (its kept values) and, when asked,
+what it says of itself (its members, epoch, readiness, key and alerts, as **state notices**). There
+is no other stream and no separate wake: the verb that told changes, members and alerts in one
+(`watch`, with `Change`, `Changes` and `Frontier`) does not exist, and `get` is the single read
+verb.
 
 **Values: `get`** (§10.3). Its kept side registers its queue **and** takes its first listing
 under one lock, so no change falls between them and none is told twice, and answers `Sealed` as
@@ -3175,44 +3186,52 @@ holds is the 64 heads of highest rank of the path and
 their number (§10.3 `get` item 6): the register's change holds no more, so a path with
 thousands of heads costs a queue what a path with 64 does.
 
-**What the space says of itself.** The members, the alerts and the rest of the space's state
-are read, not streamed. Three calls, all synchronous or cancel-safe, none waiting for the
-network:
+**What the space says of itself: state notices.** `GetOptions::state` (a [`StateNotices`] set, none
+by default) asks the stream for them, as [`GetNotice`]s, in the same stream as the values:
 
-- **`alerts()`** lists the alerts the space raised since it was opened (§10.6), oldest
-  first. It is bounded by kind, so that no kind pushes out another: the standing alerts
-  (`Equivocation` and `RolledBack`, the first 32 distinct), the `Refused` alerts of entries
-  the judge refused (the last 256, one per packet) and the transient ones (`OutsideCut`,
-  `GapSigned`, `UnbackedCounter`, `StoreFailed`, `ChannelForgery`, `ChannelCheckpoint`: the last
-  64). An alert that is already listed is not listed again. `StoreFailed` is listed also for a
-  space opened after the store failed.
-- **`state_version()`** is a counter of what these answer: `members()`, `members_known()`,
-  `ready()`, `epoch()`, `holds_epoch_key()`, `owner_device()`, `rolled_back()`, `rollbacks()`
-  and `alerts()`. It starts at 0 when the node opens the space and only grows. It moves
-  whenever any of them **may** have changed, and also for a change that left them as they
-  were: every call that routes the log's effects moves it (every entry the space takes), as does
-  an alert the space raises, a refusal of a received packet and a failed store. The number
-  means nothing but "not the one seen".
-- **`state_changed(seen)`** waits until the version is not `seen` and returns the version it
-  is then, at once when it already is not. It answers `None` once the node has stopped or the
-  space was left, whatever `seen` is: nothing will change again. It is cancel-safe, and a
-  version moved between a read and the wait is never missed. This is **the wake rule**:
-  a reader reads `state_version()` **before** it reads the answers it judges, judges, and then
-  waits with the version it read, so a change that comes while it judges wakes the next wait
-  at once and none is lost; it judges again on every wake, and ends when the wait answers `None`.
-  A bump with no one waiting is one atomic add and one atomic load (a few ns); the wake is touched only
-  while a reader waits.
+- **`StateNotices::MEMBERS`** tells `Members(Members)`, `Epoch(Option<(EpochId, bool)>)`,
+  `Ready(bool)` and `EpochKey(bool)`: the values `members()`, `epoch()`, `ready()` and
+  `holds_epoch_key()` answer. They are told **first**, as the kept listing is (the kept listing
+  still comes first and `Items::caught_up` is about it alone), and then each **when it changes**,
+  in the order the register applied what changed it. They **coalesce**: a notice not read yet
+  is replaced by a later one of its kind, so a slow stream is told the latest value of each
+  kind and is never lagged for them. Every entry the space takes, every key that arrives and
+  every change of what it holds is compared with what the stream last had; a put changes none
+  of them and is told none.
+- **`StateNotices::ALERTS`** tells `Alert(Alert)`: first the standing alerts the space kept
+  (`Equivocation` and `RolledBack`, the first 32 distinct) and the `Refused` alerts of entries
+  the judge refused (the last 256, one per packet), then `StoreFailed` if the store has already
+  failed, all as the stream's own list (never lagged), then each alert **as it is raised**
+  (§10.6), whichever code of the node raises it. At most 64 live alerts wait unread: past that
+  they are dropped and counted, and `Lagged { missed }` is told once the ones queued are read
+  (the next alerts then flow again; a stream opened later is told the standing ones again).
+- **`StateNotices::ALL`** is both; they are a small copyable set (`NONE`, `MEMBERS`, `ALERTS`,
+  `ALL`, and `|`).
 
-  ```text
-  let mut seen = heap.state_version();
-  loop {
-      judge(heap.members(), heap.alerts());        // what it keeps of the space
-      match heap.state_changed(seen).await {
-          Some(version) => seen = version,
-          None => break,                           // the node stopped or the space was left
-      }
-  }
-  ```
+A `get` with `kept: false`, `live: Live::Off`, no `ask` and a `state` is a **state feed**, and
+it **never ends** until it is dropped, the node stops or the space is left (it then ends once
+what it holds is read): a host that keeps a view of the space (who is listed, whether it is
+ready, which alerts stand) judges when a notice arrives, and the notices that are queued are one
+judgement. The reader check is made once, when the stream begins: a sealed space answers `Sealed`
+to a person outside its audience. The values are the same ones the synchronous reads
+(`members()`, `members_known()`, `ready()`, `epoch()`, `holds_epoch_key()`, `owner_device()`,
+`rolled_back()`, `rollbacks()`, `started_unclean()`) answer, which stay as they were. **A space
+with no stream that asked for state notices does no work for them**: a routed call reads one
+counter of such streams (a relaxed atomic load) and goes on; nothing is compared, built or
+queued.
+
+**Where each thing a `watch` carried now stands:**
+
+| `watch` told | Now |
+|---|---|
+| `Change::Put` (every head held at the start, then each new winner) | a kept `get`: `Kept` items, the listing first, then the changes |
+| `Change::Removed` | a kept `get`: a `Kept` item with `removed: true` and empty bytes |
+| `Change::Withdrawn { id, why }` | `GetNotice::Withdrawn { id, why }` of a kept `get` (for an entry that stream told) |
+| `Change::Members(Members)` | `GetNotice::Members`, `Epoch`, `Ready` and `EpochKey` with `StateNotices::MEMBERS` (also: `members()`, `epoch()`, `ready()`, `holds_epoch_key()` as snapshot reads) |
+| `Change::Alert(Alert)`, the standing and refused alerts at the start | `GetNotice::Alert` with `StateNotices::ALERTS`, the same list at the start and the same bounds (§10.6) |
+| `Change::Lagged { missed }` | none for kept values (never lagged: §10.3 `get` item 3); `GetNotice::Lagged { missed }` for the alerts of a state feed past 64 unread; the state values coalesce |
+| `Frontier` (resume, skip what was seen) | none: a `get` lists the current heads and tells no history; keep what was told by `Kept.id` |
+| whether a rollback stands, how many were raised | `rolled_back()` and `rollbacks()`, snapshot reads, as they were |
 
 ### 10.5 Errors
 
@@ -3242,14 +3261,14 @@ it reaches the host as `Alert::Refused`, `Alert::OutsideCut` or
 
 ### 10.6 Alerts and what the host does
 
-An alert is listed by `Heap::alerts()` (§10.4) and is a `warn` event of the node's log; a
-host that wants to see alerts reads the list when `state_changed` wakes it, and holds no stream
-for as long as it runs. The list is bounded by kind: two kinds are **standing**,
-`Equivocation` and `RolledBack` (a space lists up to 32 distinct ones; `rollbacks()` counts
-every `RolledBack`), the `Refused` alerts of entries the judge refused (below) are the last 256,
-one per packet, and every other alert is **transient**: the last 64 are listed. An alert that
-is already listed is not listed again. `StoreFailed` is listed for a space opened after the
-store failed as well.
+An alert is a `GetNotice::Alert` of a `get` that asked for `StateNotices::ALERTS` (§10.4) and a
+`warn` event of the node's log. Two kinds are **standing** and told to every stream that begins
+later, after the heads: `Equivocation` and `RolledBack` (a space keeps up to 32 distinct ones;
+`rollbacks()` counts every `RolledBack`, and `rolled_back()` says whether one stands), and the
+`Refused` alerts of entries the judge refused (below), of which a space remembers the last 256,
+one per packet. Every other alert is told to the streams there are when it is raised
+(`StoreFailed` also to one that begins after the store failed) and kept for none. A host that
+wants to see alerts therefore holds a state feed for as long as it runs.
 
 | Alert | Raised when | The host |
 |---|---|---|
@@ -3484,7 +3503,7 @@ keyring holds and not those still being adopted.
 
 **Waiting for a join** needs no other call: a sibling opens the space, notes
 the join, and waits, bounded, for `Heap::members` to list the person
-(`state_changed` wakes it, §10.4; re-check on a bounded tick as well), for
+(a `get` with `StateNotices::MEMBERS` tells it, §10.4; re-check on a bounded tick as well), for
 `Heap::holds_epoch_key`, and for `Heap::applied` of the id `Heap::change`
 returned to the inviter (the last entry that change signed: its Members entry,
 or the Epoch entry it owed a sealed space, which follows it in the same log).
@@ -3771,7 +3790,7 @@ owns the gate (§11), and its crate tests are these:
 ### 13.5 Invitations (with `ndn-invite`)
 
 The protocol of an invitation (offers, secrets, proofs, short codes) is
-`ndn-invite`'s and uses this layer through `change`, `state_changed`, `open`
+`ndn-invite`'s and uses this layer through `change`, `get` with state notices, `open`
 and `ready`, and the grant pull. The cases keep their ids; this layer's own
 tests of the part they use are named, and the rest
 is suite only.
@@ -3793,7 +3812,7 @@ is suite only.
 | i13 | A closed offer admits no one new yet answers the writer it admitted until it expires | suite only |
 | i14 | A join returns once the joiner may write and says what it waits for | `a_non_writer_put_is_refused_not_allowed`, `a_sealed_entry_without_the_key_is_held_closed_and_opens_when_the_key_arrives` (`ready`, `NotReady`: §10.3) |
 | i15 | An offer's admission makes one grant to link, for the admitted key only | suite only |
-| i16 | A held entry that leaves the person out ends the grant, and a restart keeps the rest | `a_members_entry_that_only_removes_a_reader_is_a_membership_change` (the membership change the grant follows), `a_members_removal_ends_the_grant_through_the_spaces_state_wake` |
+| i16 | A held entry that leaves the person out ends the grant, and a restart keeps the rest | `a_members_entry_that_only_removes_a_reader_is_a_membership_change` (the membership change the grant follows), `a_members_removal_ends_the_grant_through_the_spaces_state_notice`, `puts_in_a_followed_space_cost_no_judgement` |
 | i17 | A held entry that demotes the person changes the grant's role, and a restart keeps it | `a_members_entry_that_only_removes_a_reader_is_a_membership_change` |
 | i18 | Two offers to one person are two grants, and an entry ends one space's alone | suite only |
 | i19 | A person let go takes the entry that lets them go and says so | suite only (needs the host surface of `ndn-invite` to fetch an entry) |
@@ -3812,7 +3831,7 @@ is suite only.
 | p2 | its premise, narrowing a folder by a collection's own record, does not exist; its sealing half is `a_writer_never_seals_in_an_outgrown_epoch` |
 | r2 | an audience of people-groups has no counterpart here |
 | r6 | the upgrade of an old-form (unbound) cut has no counterpart: a removal cut is tips from the start (§9.6) |
-| f3, f4 | a collection's first own record and a host's list of a folder's members have no counterpart; what a host reads of members is `members()`, woken by `state_changed` (§10.3, §10.4) |
+| f3, f4 | a collection's first own record and a host's list of a folder's members have no counterpart; what a host reads of members is `members()`, with `GetNotice::Members` to tell it changed (§10.3, §10.4) |
 
 ### 13.7 What a conforming implementation shows
 
@@ -3852,13 +3871,14 @@ MiB, 100 traced runs made 260 fetches each: none answered after a
 re-expression, none missed.
 
 **After `watch` was removed** the example reads through `get`, over the same register and
-queue, and the space moves a counter at every routed entry (§10.4, `state_version`). One run
-of 300 runs a size on the same shared machine (load 13, four pinned cores): 1 KiB 0.343 / 0.458,
-16 KiB 0.818 / 0.916 (p50 / p95, ms), A's `put` returning 0.070 and 0.149; the last `watch`
-build, run beside it, measured 0.335 / 0.650 and 0.786 / 0.884 in one run and 0.47 to 0.50 and
-0.84 to 1.16 in two later ones, as loaded as the machine moves a run. No figure above changes.
-The bump is 5 ns with no reader waiting (a `tokio::sync::watch` here would cost 170 ns: eight
-locks per send).
+queue, and a space with no state feed pays one relaxed load of a counter per routed call
+(§10.4). Runs of 300 a size on the same shared machine (load 12 to 13, four pinned cores),
+interleaved with the last `watch` build (the figures above): the machine alternates between a fast
+and a slow mode from run to run, and each build was seen in both. 1 KiB p50 / p95 ms: `get`
+0.347 / 0.680 (fast), 0.758 / 0.845 to 0.791 / 0.879 (slow); `watch` 0.335 / 0.650 (fast, earlier),
+0.682 / 0.807 to 0.754 / 0.856 (slow). 16 KiB p50: `get` 0.850 to 0.935, `watch` 0.890 to 0.905. A's
+`put` returning, p50: 0.072 and 0.142 to 0.148 for `get`, 0.103 to 0.147 for `watch`. No figure
+above changes.
 
 **Where a 1 KiB put's time goes** (hot, p50 ms after the put began): `put_returns`
 0.077, `announce` 0.080, `sync_update` 0.121 (the notice, +0.041), `fetch_out`
