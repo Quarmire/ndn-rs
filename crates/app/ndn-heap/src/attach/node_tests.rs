@@ -198,8 +198,14 @@ async fn a_hung_holder_fails_calls_in_one_second_with_the_hung_text() {
     let putting = {
         let heap = heap.clone();
         tokio::spawn(async move {
-            heap.put(&n("/a"), Bytes::from_static(b"x"), put_options())
-                .await
+            heap.put(
+                &n("/a"),
+                Bytes::from_static(b"x"),
+                PutOptions {
+                    durable: Some(false),
+                },
+            )
+            .await
         })
     };
     // The holder reads the record and says nothing.

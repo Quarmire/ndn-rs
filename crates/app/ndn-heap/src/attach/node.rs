@@ -29,7 +29,7 @@
 //! again.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -71,6 +71,57 @@ pub(crate) const REATTACHING: &str = "the holder is being reattached (retry)";
 /// How many `SPACE_STATE`s of spaces no cell holds yet the node keeps for the answer that names
 /// the space (`CREATE`, `JOIN`).
 const PENDING_STATES: usize = 8;
+
+/// The most octets a reply may accumulate across records with `A_MORE`, and the most records: a
+/// holder that never says "no more" is cut off here (the link is closed as a protocol fault),
+/// not when the app's memory ends.
+pub(crate) const REPLY_OCTETS_MAX: usize = 8 * 1024 * 1024;
+pub(crate) const REPLY_RECORDS_MAX: usize = 256;
+/// What an item of a reply is charged besides its value: its names and ids.
+const REPLY_ITEM_OVERHEAD: usize = 256;
+
+/// The most `QUESTION`s the handlers of one node answer at once, and of one serving: over it a
+/// question is dropped and counted, and the asker counts this server silent.
+pub(crate) const QUESTIONS_PER_NODE: usize = 32;
+pub(crate) const QUESTIONS_PER_SERVE: usize = 8;
+
+/// A place among the node's `QUESTION`s being answered, given back when it drops.
+pub(crate) struct QuestionSlot(Arc<Shared>);
+
+impl Drop for QuestionSlot {
+    fn drop(&mut self) {
+        self.0.questions.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Shared {
+    /// A place for one more question, or `None` at [`QUESTIONS_PER_NODE`] (counted as dropped).
+    pub(crate) fn take_question(self: &Arc<Self>) -> Option<QuestionSlot> {
+        let taken = self
+            .questions
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < QUESTIONS_PER_NODE).then_some(n + 1)
+            });
+        match taken {
+            Ok(_) => Some(QuestionSlot(Arc::clone(self))),
+            Err(_) => {
+                self.questions_dropped.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+        }
+    }
+
+    /// A question was dropped over a bound of its serving.
+    pub(crate) fn count_question_dropped(&self) {
+        self.questions_dropped.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// How many questions were dropped over the bounds.
+    #[cfg(test)]
+    pub(crate) fn questions_dropped(&self) -> u64 {
+        self.questions_dropped.load(Ordering::Acquire)
+    }
+}
 
 /// What an `AttachedNode` is made with.
 #[derive(Clone, Debug)]
@@ -293,6 +344,10 @@ pub(crate) struct CallEntry {
     kept: Vec<(WireItem, Option<Blob>)>,
     /// The spaces of the records of a `SPACES_ARE` with `A_MORE`.
     spaces: Vec<Name>,
+    /// Octets and records the reply has accumulated across `A_MORE`: a holder that never says
+    /// "no more" is cut off at a bound, not at the app's memory.
+    octets: usize,
+    records: usize,
 }
 
 /// What the request table holds under an `H_REQ`.
@@ -381,6 +436,10 @@ pub(crate) struct Shared {
     /// How many times a kept stream was reopened (a slow reader's queue overflowed, or the
     /// holder changed).
     pub(crate) reopened: AtomicU64,
+    /// `QUESTION`s being answered by handlers, all servings of the node.
+    questions: AtomicUsize,
+    /// `QUESTION`s dropped over the bounds: the asker counts this server silent.
+    questions_dropped: AtomicU64,
 }
 
 impl Drop for Shared {
@@ -571,6 +630,8 @@ impl Shared {
             expect,
             kept: Vec::new(),
             spaces: Vec::new(),
+            octets: 0,
+            records: 0,
         });
         if !self.register_as(access, req, entry) {
             return Err(Failed::Down);
@@ -831,11 +892,27 @@ impl Shared {
         // A record names at most one blob: the item whose value is one takes it.
         let mut blob = blob;
         for item in r.items {
+            let size = match &item.value {
+                wire::Value::Inline(bytes) => bytes.len(),
+                wire::Value::Blob(n) => usize::try_from(*n).unwrap_or(usize::MAX),
+            };
+            c.octets = c
+                .octets
+                .saturating_add(size.saturating_add(REPLY_ITEM_OVERHEAD));
             let taken = match item.value {
                 wire::Value::Blob(_) => blob.take(),
                 wire::Value::Inline(_) => None,
             };
             c.kept.push((item, taken));
+        }
+        c.records += 1;
+        if c.octets > REPLY_OCTETS_MAX || c.records > REPLY_RECORDS_MAX {
+            table.map.remove(&req);
+            drop(table);
+            return self.fault(format!(
+                "the holder's reply to request {req} (KEPT_IS with A_MORE) passed the app's bound \
+                 of {REPLY_OCTETS_MAX} octets or {REPLY_RECORDS_MAX} records"
+            ));
         }
         if r.more {
             return;
@@ -861,7 +938,28 @@ impl Shared {
                 "the holder answered request {req}, which waits for {want:?}, with SPACES_ARE"
             ));
         }
+        let octets: usize = r
+            .spaces
+            .iter()
+            .map(|s| {
+                16 + s
+                    .components()
+                    .iter()
+                    .map(|c| 4 + c.value.len())
+                    .sum::<usize>()
+            })
+            .sum();
+        c.octets = c.octets.saturating_add(octets);
+        c.records += 1;
         c.spaces.extend(r.spaces);
+        if c.octets > REPLY_OCTETS_MAX || c.records > REPLY_RECORDS_MAX {
+            table.map.remove(&req);
+            drop(table);
+            return self.fault(format!(
+                "the holder's reply to request {req} (SPACES_ARE with A_MORE) passed the app's \
+                 bound of {REPLY_OCTETS_MAX} octets or {REPLY_RECORDS_MAX} records"
+            ));
+        }
         if r.more {
             return;
         }
@@ -1055,6 +1153,8 @@ impl AttachedNode {
             gate: tokio::sync::Mutex::new(()),
             dropped: AtomicU64::new(0),
             reopened: AtomicU64::new(0),
+            questions: AtomicUsize::new(0),
+            questions_dropped: AtomicU64::new(0),
         });
         conn.start(&shared);
         AttachedNode { shared }
@@ -1095,7 +1195,7 @@ impl AttachedNode {
                 Bound::Ordinary,
             )
             .await
-            .map_err(|f| f.heap(space))?;
+            .map_err(|f| f.heap_read(space))?;
         let Answer::SpaceIs(named) = answer else {
             return Err(self.confused("OPEN"));
         };
@@ -1203,7 +1303,7 @@ impl AttachedNode {
                 Bound::Ordinary,
             )
             .await
-            .map_err(|f| f.heap(&Name::root()))?;
+            .map_err(|f| f.heap_read(&Name::root()))?;
         match answer {
             Answer::Spaces(spaces) => Ok(spaces),
             _ => Err(self.confused("SPACES")),

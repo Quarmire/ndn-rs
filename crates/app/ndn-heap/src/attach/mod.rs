@@ -91,6 +91,8 @@ mod measure_tests;
 #[cfg(all(test, feature = "attach"))]
 mod node_kit;
 #[cfg(all(test, feature = "attach"))]
+mod node_security_tests;
+#[cfg(all(test, feature = "attach"))]
 mod node_tests;
 #[cfg(all(test, feature = "attach"))]
 mod promote_tests;

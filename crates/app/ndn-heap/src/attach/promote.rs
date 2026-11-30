@@ -151,6 +151,15 @@ impl AttachedNode {
     /// one: `Node::close` returns once the program drops its own handles); after `node` stops,
     /// `open` answers [`HeapError::Local`]. [`Self::lost`] keeps answering the loss that led here.
     ///
+    /// **Security: the caller must gate this on actually holding the node.** The `Lost` phase
+    /// this call waits for is **app-induced** (an app can close its own link, or let a call
+    /// hit the one-second rule), and it does not prove that the old holder is dead: a process
+    /// that promotes on it alone holds a node it does not hold. ndn-agent promotes only after it
+    /// has taken the node's lock. **A promoted handle's rights are the held heap's**: the grant
+    /// the handle was made under (a read-only grant, an app's space list) is gone, and the
+    /// process now has every right of the node it holds, on every space it opens; nothing here
+    /// carries the old ceiling over.
+    ///
     /// # Errors
     ///
     /// As above; what `Node::open` refuses a live space with.

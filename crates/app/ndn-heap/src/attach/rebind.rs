@@ -241,6 +241,13 @@ impl AttachedNode {
     /// with a new `get`). What `applied` was told by the old holder is forgotten: it answers
     /// `false` until the new holder tells the handle again.
     ///
+    /// **Security: `rebind` binds no holder identity.** Whatever answers on `link` becomes the
+    /// holder: every mirror is replaced by what it pushes, and writes go to it. A different
+    /// person's holder, reached by the same rendezvous, is accepted as readily as the old one.
+    /// The check belongs to the program that makes the link (ndn-agent): it compares the
+    /// `A_PERSON` and `A_DEVICE` of the new `WELCOME` with those of the previous one and does
+    /// not call `rebind` on a mismatch. This library has not seen `WELCOME` and cannot.
+    ///
     /// # Errors
     ///
     /// [`HeapError::BadRequest`] while the node's link is live, and after a

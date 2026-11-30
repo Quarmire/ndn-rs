@@ -11,7 +11,7 @@
 //! no question is answered after.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ndn_foundation_types::Name;
@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use super::error_map::Failure;
-use super::node::{Failed, Pending, Shared};
+use super::node::{Failed, Pending, QUESTIONS_PER_SERVE, QuestionSlot, Shared};
 use super::space::AttachedSpace;
 use super::wire::{self, ANSWER_MAX, Question, Record, Serve};
 use crate::node::NodeInner;
@@ -43,8 +43,25 @@ pub(crate) struct ServeState {
     why: Mutex<Option<ServeError>>,
     /// `UNSERVE` is owed: a holder may hold the prefix.
     armed: AtomicBool,
+    /// Questions this serving's handler is answering now.
+    outstanding: AtomicUsize,
     /// Where the prefix is registered once this process holds the node.
     place: Mutex<Place>,
+}
+
+/// The longest a question's handler is given, whatever deadline the holder says.
+const QUESTION_DEADLINE_MAX_MS: u32 = 10_000;
+
+/// A question's places among its serving's and its node's, given back when it is answered.
+struct Slots {
+    state: Arc<ServeState>,
+    _node: QuestionSlot,
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        self.state.outstanding.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Where the prefix of a serving is registered.
@@ -147,12 +164,35 @@ impl ServeRoute {
         if self.state.ended.load(Ordering::Acquire) {
             return;
         }
+        // The app's own bounds, whatever the holder sends: a serving answers 8 questions at once
+        // and the node 32; one over them is dropped and counted, and its asker counts this server
+        // silent. A deadline over 10 s is 10 s: no handler is kept for days on a holder's word.
+        let taken = self
+            .state
+            .outstanding
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < QUESTIONS_PER_SERVE).then_some(n + 1)
+            });
+        if taken.is_err() {
+            shared.count_question_dropped();
+            return;
+        }
+        let Some(node_slot) = shared.take_question() else {
+            self.state.outstanding.fetch_sub(1, Ordering::AcqRel);
+            return;
+        };
+        let slots = Slots {
+            state: Arc::clone(&self.state),
+            _node: node_slot,
+        };
         let state = Arc::clone(&self.state);
         let shared = Arc::clone(shared);
         // The link this question came on: its answer is for that holder alone.
         let epoch = shared.conn.load().epoch;
         tokio::spawn(async move {
-            let budget = Duration::from_millis(u64::from(q.deadline_ms));
+            let _slots = slots;
+            let asked = q.deadline_ms.min(QUESTION_DEADLINE_MAX_MS);
+            let budget = Duration::from_millis(u64::from(asked));
             let query = Query {
                 id: q.id,
                 path: q.path,
@@ -272,6 +312,7 @@ pub(crate) fn register(
         ended: AtomicBool::new(false),
         why: Mutex::new(None),
         armed: AtomicBool::new(false),
+        outstanding: AtomicUsize::new(0),
         place: Mutex::new(Place::Holder),
     });
     let registration = Registration {

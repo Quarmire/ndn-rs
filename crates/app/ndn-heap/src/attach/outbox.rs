@@ -1,12 +1,15 @@
 //! The app's output (`SHAPES-ATTACH.md` §3.3): two queues and one writer task.
 //!
 //! * **Urgent**: requests and the small records of control (`OPEN`, `KEPT`, `WATCH`, `UNWATCH`,
-//!   `RELEASE`, `UNSERVE`, ...). A push is synchronous and never waits, so a handle that is
-//!   dropped can send its `RELEASE` from `Drop`. What it holds is bounded by what the app has in
-//!   flight (a call holds one record until it is answered).
-//! * **Bulk**: what can be large (`PUT`, `REPLY`, `VERIFY`). A push waits for room, up to
-//!   [`BULK_MAX`] octets (a record, and its blob, counts whole; one record is always taken when
-//!   the queue is empty, so a value of 64 MiB is not refused by the bound).
+//!   `RELEASE`, `UNSERVE`, ...) and the app's `REPLY` to a `QUESTION` (sent with
+//!   `Shared::send_control`: at most 65,536 octets, and the number of questions in flight is
+//!   bounded at 8 a serving and 32 a node). A push is synchronous and never waits, so a handle
+//!   that is dropped can send its `RELEASE` from `Drop`. What it holds is bounded by what the app
+//!   has in flight (a call holds one record until it is answered).
+//! * **Bulk**: what can be large and is sent by a call that can wait for room (`PUT`, `VERIFY`).
+//!   A push waits for room, up to [`BULK_MAX`] octets (a record, and its blob, counts whole; one
+//!   record is always taken when the queue is empty, so a value of 64 MiB is not refused by the
+//!   bound).
 //!
 //! The writer sends the urgent queue first. **No call awaits `send`**: only the writer task does,
 //! so a ring that is full costs the writer a wait and the callers the one-second rule, never a

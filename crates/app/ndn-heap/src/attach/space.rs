@@ -185,7 +185,12 @@ impl AttachedSpace {
         self.denied().map_or(Ok(()), Err)
     }
 
-    /// The right the app has on the space, as the holder last pushed it.
+    /// The right the app has on the space, as the holder last pushed it. It **only ever narrows
+    /// what the app does locally** (a refusal made here, with the holder's words, before anything
+    /// is sent): the holder judges every record against the grant it holds, so a holder that
+    /// pushes a wider right than the grant gives (a bug, or a hostile holder) gains the app
+    /// nothing it could not already ask the holder for, and one that pushes a narrower right
+    /// only makes the app refuse more than it must.
     fn right(&self) -> Right {
         self.shared.mirror.now().right
     }
@@ -271,11 +276,13 @@ impl AttachedSpace {
         } else {
             (Value::Inline(bytes), None)
         };
-        // A durable put waits for a flush: that is the disk's, not the holder's liveness.
-        let bound = if opts.durable == Some(true) {
-            Bound::Unbounded
-        } else {
+        // Only a put that asks for no flush is bounded by the one-second rule. `None` is resolved
+        // at the holder (it alone sees whether a peer is known, and a space with none flushes)
+        // and `Some(true)` flushes: a slow disk is the disk's, never a reason to close the link.
+        let bound = if opts.durable == Some(false) {
             Bound::Ordinary
+        } else {
+            Bound::Unbounded
         };
         let space = self.shared.name.clone();
         let answer = self
