@@ -173,10 +173,12 @@ async fn a_call_in_flight_at_link_loss_is_answered_with_the_unknown_outcome_text
     let err = putting.await.unwrap().unwrap_err();
     assert_eq!(
         err,
-        HeapError::Local {
-            reason: UNKNOWN_OUTCOME.into()
+        HeapError::NotReady {
+            name: space(),
+            why: UNKNOWN_OUTCOME.into()
         }
     );
+    assert_eq!(err.next(), NextStep::RetryLater);
     let lost = node.lost().await;
     assert_eq!(lost.why, LostWhy::PeerClosed);
 

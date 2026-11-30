@@ -321,7 +321,7 @@ impl AttachedSpace {
                 Bound::Ordinary,
             )
             .await
-            .map_err(|f| f.heap(&space))?;
+            .map_err(|f| f.heap_read(&space))?;
         let Answer::Kept(items) = answer else {
             return Err(self.confused("KEPT"));
         };

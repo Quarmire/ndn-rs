@@ -3132,8 +3132,10 @@ latest 8,192 it heard of. `kept` and `kept_all` are a round trip to the holder, 
 read. A write the grant forbids (a read-only grant) is refused in the app with the holder's own
 words and sends nothing; a value over 64 MiB is `TooLarge` before any octet is copied. A call
 the holder does not answer in one second closes the link and answers `Local`; a call in flight
-when the link is lost answers `Local` (the write may or may not have been applied: read it with
-`kept` before writing again), and later calls answer `NotReady` until the holder is reached
+when the link is lost answers `NotReady` (next step `RetryLater`; a write, `change`, `create`,
+`join` or `invite` may or may not have been applied, and the words say to read it with `kept`
+before writing again; a read in flight says it changed nothing and is not resent), and later calls
+answer `NotReady` ("the holder is being reattached (retry)") until the holder is reached
 again. **`get`** returns the same `Items`: the kept listing, the changes and their notices are
 the holder's held `get` streamed (§10.3 items 1 to 8 are the holder's own), a slow reader is
 never told it lagged (the app-side queue, bounded by `Config::watch_queue` changes and by

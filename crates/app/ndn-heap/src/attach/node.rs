@@ -21,9 +21,12 @@
 //! answers [`HeapError::Local`] with the words that name the holder; a `WATCH`, a `SERVE`, a `get`
 //! with an `ask` and a durable `put` are exempt (their answers wait on something that is not the
 //! holder's liveness). **When the link is lost** every call in flight answers
-//! [`HeapError::Local`]: the call may or may not have been applied, and nothing is sent again
-//! (read with `kept` before writing again); every later call answers [`HeapError::NotReady`]
-//! until the holder is reached again.
+//! [`HeapError::NotReady`] (`next()` is `RetryLater`): a write, `change`, `create`, `join`,
+//! `invite` may or may not have been applied and nothing is sent again (the words say to read
+//! with `kept` before writing again); a read (`kept`) in flight says it changed nothing and is
+//! not resent either, so that no call waits for a holder with no bound. Every later call answers
+//! [`HeapError::NotReady`] with other words ("being reattached") until the holder is reached
+//! again.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,6 +56,11 @@ pub(crate) const CALL_BOUND: Duration = Duration::from_secs(1);
 /// The text of a call that was in flight when the link was lost: what is known, and what to do.
 pub(crate) const UNKNOWN_OUTCOME: &str = "the holder went away before answering; the write may or \
     may not have been applied: read it with `kept` before writing again";
+
+/// The text of a read that was in flight when the link was lost. A read changed nothing, so it
+/// is not resent behind the caller's back (that would be a wait with no bound): ask again.
+pub(crate) const LOST_READ: &str = "the holder went away before answering; nothing was changed: \
+    read again once the holder is reached (retry)";
 
 /// The text of a call made while the holder is not reached.
 pub(crate) const REATTACHING: &str = "the holder is being reattached (retry)";
@@ -191,8 +199,9 @@ impl Failed {
                     ),
                 },
             },
-            Failed::Lost => HeapError::Local {
-                reason: UNKNOWN_OUTCOME.into(),
+            Failed::Lost => HeapError::NotReady {
+                name: name.clone(),
+                why: UNKNOWN_OUTCOME.into(),
             },
             Failed::Hung(text) => HeapError::Local { reason: text },
             Failed::Down => HeapError::NotReady {
@@ -200,6 +209,18 @@ impl Failed {
                 why: REATTACHING.into(),
             },
             Failed::Encode(e) => HeapError::BadRequest { why: e.to_string() },
+        }
+    }
+
+    /// The failure of a read (`KEPT`): as [`Self::heap`], but a read in flight at the loss changed
+    /// nothing, so its words say that and not "the write".
+    pub(crate) fn heap_read(self, name: &Name) -> HeapError {
+        match self {
+            Failed::Lost => HeapError::NotReady {
+                name: name.clone(),
+                why: LOST_READ.into(),
+            },
+            other => other.heap(name),
         }
     }
 
