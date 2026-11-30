@@ -493,6 +493,45 @@ async fn a_members_removal_ends_the_grant_through_the_spaces_state_wake() {
     );
 }
 
+/// A followed space with heavy puts moves its state version at every entry, and the grants
+/// judge only when what judging reads (the members, whether they are known, the alerts, a
+/// rollback) differs from what the last judgement read: puts cost no judgement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn puts_in_a_followed_space_cost_no_judgement() {
+    let alice = Inviter::slow(Role::Writer).await;
+    let bob_phone = phone_of("/bob").await;
+    assert!(accepted(&alice.answers(&bob_phone).await));
+    let notes = heap(alice.laptop(), &notebook());
+    // Let the follower judge what is held, then count.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let grants = &alice.laptop().invites.inner().grants;
+    let (judged, version) = (grants.judgements(), notes.state_version());
+    for i in 0..30 {
+        notes
+            .put(
+                &n(&format!("/note/{i}")),
+                Bytes::from_static(b"x"),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        notes.state_version() >= version + 30,
+        "the puts moved the space's version"
+    );
+    assert_eq!(
+        grants.judgements(),
+        judged,
+        "30 puts made the grants judge again"
+    );
+
+    // A members change still does.
+    alice.changes(&notebook(), &[], &[], &["/bob"]).await;
+    eventually("the removal is judged", || grants.judgements() > judged).await;
+}
+
 /// Spec §10 rule 6 (the plan's 5.3): a restart installs every live grant and every
 /// departure mark in force through the host again, and nothing that ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

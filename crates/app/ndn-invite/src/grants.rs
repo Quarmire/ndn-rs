@@ -34,7 +34,7 @@ use std::time::Duration;
 use ndn_foundation_types::Name;
 use ndn_heap::host::NodeHandle;
 use ndn_heap::wire::{is_namespace, log_name, parse_log_name, parse_space_name};
-use ndn_heap::{Heap, HeapError, Readers, Timestamp};
+use ndn_heap::{Alert, Heap, HeapError, Members, Readers, Timestamp};
 use ndn_security::self_certifying::personal_namespace_of;
 use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
@@ -125,6 +125,37 @@ pub(crate) struct Grants {
     /// cannot say the person is still in, so the grant is not left standing. Told once; the
     /// entry goes when the space can be read again.
     withheld: Mutex<BTreeSet<([u8; 32], Name)>>,
+    /// How many times the notes were judged (the tests count what a wake costs).
+    #[cfg(test)]
+    judged: std::sync::atomic::AtomicU64,
+}
+
+impl Grants {
+    /// How many times the notes were judged.
+    #[cfg(test)]
+    pub(crate) fn judgements(&self) -> u64 {
+        self.judged.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// What judging reads of a followed space, as the follower last judged it.
+#[derive(PartialEq)]
+struct Snapshot {
+    members: Members,
+    known: bool,
+    alerts: Vec<Alert>,
+    rollbacks: u64,
+}
+
+impl Snapshot {
+    fn of(heap: &Heap) -> Snapshot {
+        Snapshot {
+            members: heap.members(),
+            known: heap.members_known(),
+            alerts: heap.alerts(),
+            rollbacks: heap.rollbacks(),
+        }
+    }
 }
 
 /// A take of a space's departure entry under way, let go as it is dropped.
@@ -161,6 +192,8 @@ impl Grants {
             departures_begun: Mutex::new(VecDeque::new()),
             told: Mutex::new(BTreeSet::new()),
             withheld: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            judged: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -454,16 +487,25 @@ impl Grants {
         });
     }
 
-    /// Judge at start and on each wake of the space's state, until the space ends (its node
-    /// stopped) or the grants are gone. The version is read **before** each judgement, so a
-    /// change that comes while the notes are judged wakes the next wait at once and is never
-    /// missed; what changed before this follower began is judged by the first judgement.
+    /// Judge at start and, on each wake of the space's state, when what judging reads of the
+    /// space differs from what the last judgement read, until the space ends (its node
+    /// stopped) or the grants are gone. The state version moves at every entry the space
+    /// takes, so a space with many puts wakes this at each; the snapshot (the members, whether
+    /// they are known, the alerts, the rollbacks) keeps those from costing a judgement. The
+    /// version is read **before** the snapshot, so a change that comes after either wakes the
+    /// next wait at once and is never missed; what changed before this follower began is
+    /// judged by the first judgement.
     async fn watch(weak: &Weak<Grants>, heap: &Heap) {
         let mut seen = heap.state_version();
+        let mut judged: Option<Snapshot> = None;
         loop {
-            match weak.upgrade() {
-                Some(grants) => grants.judge().await,
-                None => return,
+            let now = Snapshot::of(heap);
+            if judged.as_ref() != Some(&now) {
+                match weak.upgrade() {
+                    Some(grants) => grants.judge().await,
+                    None => return,
+                }
+                judged = Some(now);
             }
             match heap.state_changed(seen).await {
                 Some(version) => seen = version,
@@ -479,6 +521,9 @@ impl Grants {
     /// Run after every change of a followed space's members, and at a start. A failure
     /// to make a note durable leaves the next run to judge again.
     pub(crate) async fn judge(&self) {
+        #[cfg(test)]
+        self.judged
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _one = self.notes.lock().await;
         self.judge_inviter_notes().await;
         self.judge_mirrors().await;
