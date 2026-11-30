@@ -1314,3 +1314,231 @@ fn a_reader_that_pops_between_the_check_and_the_push_loses_and_repeats_nothing()
     let seqs = popper.join().unwrap();
     assert_eq!(seqs, (0..N).collect::<Vec<_>>(), "all, once, in order");
 }
+
+// ---- the reader's run (items.rs, `SinkState::take_run`) ---------------------------------------
+
+/// A short payload.
+fn word(text: &str) -> Bytes {
+    Bytes::from(text.to_owned())
+}
+
+/// Emit `payload` at `path`, which must succeed.
+async fn put(heap: &Heap, path: &str, payload: Bytes, opts: EmitOptions) {
+    heap.emit(&n(path), payload, opts).await.unwrap();
+}
+
+/// The words of what `items` hands out, notices as `"<...>"`.
+fn told(items: &mut Items) -> Vec<String> {
+    drain(items)
+        .into_iter()
+        .map(|next| match next {
+            Ok(got) => text(&got).1,
+            Err(GetNotice::Lagged { missed }) => format!("<lagged {missed}>"),
+            Err(GetNotice::Retracted { from, to, .. }) => format!("<retracted {from}-{to}>"),
+            Err(other) => format!("<{other:?}>"),
+        })
+        .collect()
+}
+
+/// Messages are handed out in the order they were queued, notices in their place: a run is cut
+/// before a `Lagged` entry and never carries a message past a notice that was queued before it,
+/// and a notice that came after the run's messages is told after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_keeps_the_order_across_notices() {
+    let (_dev, node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let sink = std::sync::Arc::clone(&node.inner.chan.rx.sink_set().lock()[0]);
+    let emit = async |w: &str| put(&heap, "/w", word(w), EmitOptions::reliable()).await;
+    for w in ["a0", "a1", "a2", "a3", "a4"] {
+        emit(w).await;
+    }
+    sink.gap(3);
+    for w in ["b0", "b1", "b2"] {
+        emit(w).await;
+    }
+    sink.retract(&n("/dev"), 0, 1, 2);
+    for w in ["c0", "c1"] {
+        emit(w).await;
+    }
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        let next = items.next().await.expect("open");
+        seen.push(match next {
+            Ok(got) => text(&got).1,
+            Err(GetNotice::Lagged { missed }) => format!("<lagged {missed}>"),
+            Err(GetNotice::Retracted { from, to, .. }) => format!("<retracted {from}-{to}>"),
+            Err(other) => format!("<{other:?}>"),
+        });
+    }
+    assert_eq!(
+        seen,
+        [
+            "a0",
+            "a1",
+            "a2",
+            "a3",
+            "a4",
+            "<lagged 3>",
+            "b0",
+            "b1",
+            "b2",
+            "c0",
+            "c1",
+            "<retracted 1-2>"
+        ]
+    );
+    assert!(told(&mut items).is_empty());
+}
+
+/// `next_batch` after a poll that left a run: the run first, then what the sink holds, in order,
+/// and nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_batch_hands_over_the_run_before_what_was_queued_after_it() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    for i in 0..10 {
+        put(&heap, "/w", word(&i.to_string()), EmitOptions::reliable()).await;
+    }
+    let first = items.next().await.unwrap().unwrap();
+    assert_eq!(text(&first).1, "0");
+    for i in 10..15 {
+        put(&heap, "/w", word(&i.to_string()), EmitOptions::reliable()).await;
+    }
+    let mut buf = Vec::new();
+    assert_eq!(items.next_batch(&mut buf), 14);
+    let words: Vec<String> = buf.iter().map(|g| text(g).1).collect();
+    let want: Vec<String> = (1..15).map(|i| i.to_string()).collect();
+    assert_eq!(words, want);
+    assert!(told(&mut items).is_empty());
+}
+
+/// A run is the reader's, outside the FIFO's charge and capped at `RUN_BYTES`: a `Block`
+/// emitter that waits for room goes on as soon as the run is taken, exactly as many messages as
+/// the reader took (the queue is the same 1 MiB), and nothing is lost or reordered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_emitter_goes_on_by_exactly_what_the_reader_took_into_a_run() {
+    use super::fifo::{ENTRY_OVERHEAD, QUEUE_BYTES};
+    use super::items::RUN_BYTES;
+
+    let (_dev, node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let sink = std::sync::Arc::clone(&node.inner.chan.rx.sink_set().lock()[0]);
+    let weight = 16 * 1024;
+    let chunk = Bytes::from(vec![1u8; weight - ENTRY_OVERHEAD]);
+    let fit = QUEUE_BYTES / weight;
+    let goes = async |i: usize| {
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            put(
+                &heap,
+                &format!("/m{i:03}"),
+                chunk.clone(),
+                EmitOptions::reliable(),
+            ),
+        )
+        .await
+        .is_ok()
+    };
+    for i in 0..fit {
+        assert!(goes(i).await, "room for {i}");
+    }
+    assert_eq!(sink.charged(), QUEUE_BYTES);
+    assert!(!goes(fit).await, "a full queue holds the emission back");
+    // The reader takes the first message and the run behind it.
+    let first = items.next().await.unwrap().unwrap();
+    let run = RUN_BYTES / weight;
+    assert_eq!(
+        sink.charged(),
+        QUEUE_BYTES - (1 + run) * weight,
+        "what the run holds is not charged to the queue"
+    );
+    let mut made = 0;
+    while goes(fit + made).await {
+        made += 1;
+        assert!(sink.charged() <= QUEUE_BYTES);
+    }
+    assert_eq!(made, 1 + run, "as many as the reader took");
+    let mut all = vec![first];
+    all.extend(drain(&mut items).into_iter().map(Result::unwrap));
+    assert_eq!(all.len(), fit + made, "nothing lost");
+    for (i, got) in all.iter().enumerate() {
+        assert_eq!(got.path, n(&format!("/m{i:03}")), "in order");
+    }
+}
+
+/// A reader that is dropped with a run in hand lets go of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_dropped_with_a_run_in_hand_releases_it() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let flags: Vec<_> = (0..4).map(|_| freed_flag()).collect();
+    for (i, flag) in flags.iter().enumerate() {
+        // Over 16 KiB: shared with the reader, not copied.
+        let payload = Bytes::from_owner(Pinned(vec![i as u8; 20 * 1024], flag.clone()));
+        heap.emit(&n(&format!("/p{i}")), payload, EmitOptions::reliable())
+            .await
+            .unwrap();
+    }
+    let first = items.next().await.unwrap().unwrap();
+    drop(first);
+    assert!(is_freed(&flags[0]), "what was handed out is the reader's");
+    assert!(
+        !is_freed(&flags[1]) && !is_freed(&flags[3]),
+        "the run holds the rest"
+    );
+    drop(items);
+    assert!(
+        flags.iter().all(is_freed),
+        "a dropped reader holds nothing of its run"
+    );
+}
+
+/// `Latest` is never run ahead: a message the reader has not been handed is still replaced by a
+/// newer one of its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn latest_still_coalesces_what_the_reader_has_not_been_handed() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    for w in ["1", "2", "3"] {
+        put(&heap, "/p", word(w), EmitOptions::latest()).await;
+    }
+    put(&heap, "/q", word("x"), EmitOptions::latest()).await;
+    let first = items.next().await.unwrap().unwrap();
+    // Whichever of the two names came first, the other is still the queue's: a newer message of
+    // it replaces it, and the reader was handed nothing ahead.
+    let (handed, rest) = if first.path == n("/p") {
+        ("3", "/q")
+    } else {
+        ("x", "/p")
+    };
+    assert_eq!(text(&first).1, handed);
+    put(&heap, rest, word("y"), EmitOptions::latest()).await;
+    assert_eq!(told(&mut items), ["y"]);
+}
+
+/// A reader that took a run and parked is woken by the next message, and what it was given by
+/// the run needs no wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_drained_a_run_and_parked_is_woken_by_the_next_message() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut items = heap.get(everything(), emitted_only()).unwrap();
+    let wakes = std::sync::Arc::new(Wakes::default());
+    for i in 0..10 {
+        heap.emit(&n("/w"), word(&i.to_string()), EmitOptions::reliable())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        read_all(&mut items, &wakes).len(),
+        10,
+        "the run and the rest"
+    );
+    let before = wakes.count();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    heap.emit(&n("/w"), word("late"), EmitOptions::reliable())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(wakes.count() > before, "the parked reader was woken");
+    assert_eq!(read_all(&mut items, &wakes).len(), 1);
+}

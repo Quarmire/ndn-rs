@@ -168,6 +168,14 @@ impl<T> Fifo<T> {
     pub(crate) fn front(&self) -> Option<&Entry<T>> {
         self.queue.front().map(|w| &w.entry)
     }
+
+    /// What the oldest entry is charged, when it is a message (not a `Lagged` entry).
+    pub(crate) fn front_item_weight(&self) -> Option<usize> {
+        self.queue
+            .front()
+            .filter(|w| matches!(w.entry, Entry::Item(_)))
+            .map(|w| w.weight)
+    }
 }
 
 #[cfg(test)]

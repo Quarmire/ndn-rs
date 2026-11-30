@@ -10,7 +10,10 @@
 //!
 //! The consumer is the limit worth watching (one `poll_next` per message costs about 100 ns), so
 //! [`Items::next_batch`] hands over everything queued in one call under one lock, with no wake per
-//! item.
+//! item. [`Items::poll_next`](futures::Stream::poll_next) does the same for a run of messages: the
+//! poll that finds one takes it with the next few (a *run*, at most [`RUN_ITEMS`] messages and
+//! [`RUN_BYTES`] octets of charge) under one lock, and the polls that follow hand the run out
+//! with no lock.
 
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
@@ -47,6 +50,16 @@ pub(crate) struct Out {
     pub(crate) weight: usize,
     pub(crate) got: Option<Got>,
 }
+
+/// The most messages the reader of an `Items` takes out of its sink's FIFO in one lock, besides
+/// the one it hands out at once: the *run* (see [`Items`]).
+pub(crate) const RUN_ITEMS: usize = 64;
+
+/// The most octets, as the FIFO charges them (a message's weight and an entry's overhead), that a
+/// run holds. A run takes a message only if it fits in what is left of this, so a reader that
+/// does not read holds at most this much outside the FIFO's own bound of 1 MiB, besides the one
+/// message it was handed.
+pub(crate) const RUN_BYTES: usize = 64 * 1024;
 
 /// The queues of one `Items`.
 pub(crate) struct SinkState {
@@ -109,6 +122,29 @@ impl SinkState {
             None => {}
         }
         self.latest.take().map(|(_, _, got)| got)
+    }
+
+    /// After the reader took an item from the front of the FIFO: take the messages that follow
+    /// it into `run` while the next thing queued is a message (never past a `Lagged` entry or a
+    /// pending notice of `Latest`, as [`Self::take_item`]), at most [`RUN_ITEMS`] of them and
+    /// [`RUN_BYTES`] octets of charge. What goes to the run stops being charged to the FIFO, and
+    /// is the reader's: taken in the order it was queued, ahead of whatever is queued after.
+    #[inline(always)]
+    fn take_run(&mut self, run: &mut VecDeque<Got>) {
+        let mut octets = 0usize;
+        while run.len() < RUN_ITEMS && self.latest.pending_missed() == 0 {
+            let Some(weight) = self.fifo.front_item_weight() else {
+                return;
+            };
+            if weight > RUN_BYTES - octets {
+                return;
+            }
+            octets += weight;
+            match self.fifo.pop() {
+                Some(Entry::Item(got)) => run.push_back(got),
+                _ => unreachable!("the front was a message"),
+            }
+        }
     }
 
     /// Queue one message of `mode` that this sink keeps: the one place the receiver's frames and
@@ -532,6 +568,15 @@ impl Sink {
 /// * **Order of the emissions.** Within one channel: `Reliable` and `Window` in sequence order,
 ///   with a [`GetNotice::Lagged`] where messages are missing; `Latest`: the newest message per
 ///   sender and name, never an older after a newer. Across channels: arrival order.
+/// * **A run is read ahead.** The poll that finds a `Reliable` or `Window` message at the front of
+///   the emissions' queue takes it and the messages that directly follow it (none past a
+///   [`GetNotice::Lagged`], and never a `Latest` message, which stays in its coalescing queue
+///   until it is handed out) into the `Items`' own buffer, at most 64 messages and 64 KiB of
+///   charge, and hands them out one by one. The order is unchanged (a notice that
+///   is queued after them is told after them, as it always was), and **the bound is the queue's
+///   1 MiB plus what the run holds**: a run is outside the FIFO's charge, so an emitter that
+///   waits for room (`Congestion::Block`) goes on as soon as the run is taken, and a reader that
+///   stops reading holds the run and nothing more; dropping the `Items` frees it.
 /// * **A gap is never silent** in `Reliable` and `Window`: a frame that does not continue the
 ///   last one is a `Lagged { missed }` in its place in the stream (`missed` counts sequences,
 ///   and a control record takes one like a message does). `Latest` expects gaps and notices none;
@@ -601,6 +646,9 @@ pub struct Items {
 struct Emission {
     sink: Arc<Sink>,
     node: Arc<NodeInner>,
+    /// Messages the last poll took out of the sink with the one it handed out, in order, not yet
+    /// handed out: read with no lock ([`Items::poll_live`]).
+    run: VecDeque<Got>,
     /// While held, announces of senders over the space make this device ask them.
     _listen: Listen,
 }
@@ -631,7 +679,9 @@ impl Items {
                 return buf.len() - before;
             }
         }
-        if let Some(live) = &self.live {
+        if let Some(live) = &mut self.live {
+            // What the last poll took, which was queued before whatever the sink holds now.
+            buf.extend(live.run.drain(..));
             let node = &live.node;
             node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
             let mut st = live.sink.lock();
@@ -759,34 +809,47 @@ impl Items {
         follow_promotion(&mut self.kept, &mut self.state, &mut self._hold)
     }
 
-    /// The emissions side: the next item or notice, as the sink holds it.
+    /// The emissions side: the next item or notice, as the sink holds it. A poll that finds a
+    /// message at the front of the FIFO takes it **and the messages that follow it** (a run,
+    /// [`SinkState::take_run`]) under one lock, and the next polls hand the run out with no lock,
+    /// no sweep and no accounting: one lock, one room check and one wake-up per run and not per
+    /// message.
     fn poll_live(
-        node: &NodeInner,
-        sink: &Sink,
+        live: &mut Emission,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Got, GetNotice>>> {
+        if let Some(got) = live.run.pop_front() {
+            return Poll::Ready(Some(Ok(got)));
+        }
+        let Emission {
+            sink, node, run, ..
+        } = live;
         node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
         // What is ready is taken without registering the waker: only a poll that finds nothing
         // registers it, and then looks again, so a message queued between the two is not missed.
-        match Self::take_live(sink) {
+        match Self::take_live(sink, run) {
             (Some(item), _) => return Poll::Ready(Some(item)),
             (None, true) => return Poll::Ready(None),
             (None, false) => {}
         }
         sink.waker.register(cx.waker());
-        match Self::take_live(sink) {
+        match Self::take_live(sink, run) {
             (Some(item), _) => Poll::Ready(Some(item)),
             (None, true) => Poll::Ready(None),
             (None, false) => Poll::Pending,
         }
     }
 
-    /// The next item or notice the sink holds, and whether the sink is closed.
+    /// The next item or notice the sink holds (with the run behind an item, in `run`), and whether
+    /// the sink is closed.
     #[inline(always)]
-    fn take_live(sink: &Sink) -> (Option<Result<Got, GetNotice>>, bool) {
+    fn take_live(sink: &Sink, run: &mut VecDeque<Got>) -> (Option<Result<Got, GetNotice>>, bool) {
         let mut st = sink.lock();
         let was = st.fifo.bytes();
         let next = st.take_notice_first();
+        if matches!(next, Some(Ok(_))) {
+            st.take_run(run);
+        }
         let closed = st.closed;
         let freed = sink.freed(was, &st);
         drop(st);
@@ -875,8 +938,8 @@ impl Items {
                     }
                 }
                 1 => {
-                    if let Some(live) = &this.live {
-                        match Self::poll_live(&live.node, &live.sink, cx) {
+                    if let Some(live) = &mut this.live {
+                        match Self::poll_live(live, cx) {
                             Poll::Ready(Some(next)) => {
                                 this.last = 1;
                                 return Poll::Ready(Some(next));
@@ -1081,6 +1144,7 @@ impl HeldHeap {
                 sink,
                 node: Arc::clone(&self.node),
                 _listen: listen,
+                run: VecDeque::new(),
             }
         });
         Ok(Items {
