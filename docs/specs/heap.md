@@ -14,12 +14,16 @@
   from making an honest device contradict itself. The Rust contract and its
   reference implementation are the `ndn-heap` crate
   (`crates/app/ndn-heap`: `Node`, `Heap`); conformance cases are
-  `ndn-data-conformance` in ndn-sim (§13).
+  `ndn-data-conformance` in ndn-sim (§13). A process that does not hold the
+  node uses the same `Heap` through an **attach link** to the process that
+  does; the records and the rules of that link are §16.
 - **Out of scope:** views and lenses above the layer; trust-context encoding
   ([trust-context.md](trust-context.md)); link admission
   ([ndn-link.md](ndn-link.md)); State Vector Sync itself (ndn-svs v2, as
   `ndn-sync` implements it); invitations (`ndn-invite`); the setup, frames and
-  carriers of live data ([channel.md](channel.md)).
+  carriers of live data ([channel.md](channel.md)); the program that owns an
+  attach link (its sockets, rings and memfds, the connection, the person's
+  grants and the person's verbs: ndn-agent).
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT",
 "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this
@@ -2604,7 +2608,7 @@ it is taken while its person is a writer (`Suspected`); what is held stays.
 
 What a space shows is its **register** (§10.1). The host holds two objects: a
 `Node`, one device's layer over one store and one transport (§10.2), and a
-`Heap`, one space of a node (§10.3). A reader of a space follows it with `get`, which tells its
+`Heap`, one space of a node (§10.3; in a process that does not hold the node, an `AttachedNode` and the same `Heap` over an attach link, §16). A reader of a space follows it with `get`, which tells its
 values and, when asked, its state (§10.4);
 every call that cannot be done says why and what to do (§10.5); the alerts are
 what the host decides about (§10.6); a sealed space has rules of its own
@@ -2844,7 +2848,7 @@ the signed path above, or the **channel path** (query.md §15), in which one sig
 channel session ([channel.md](channel.md) §3.7) and each query after it is a sealed `QUERY` frame up and a
 sealed `ANSWER` frame down, with no signature and no TLV of this layer; `Answered::via` says which (`Signed` or `Sealed`).
 
-A `Heap` is a cheap handle, `Clone`, on one space of one node. `Item.by` is the
+A `Heap` is a cheap handle, `Clone`, on one space of one node: a **space cell** whose backend is the space this process holds (`HeldHeap`, which the rest of this section describes) or, in a process that does not hold the node, an attached space (§16.10); the cell is what lets a promotion swap the backend under live handles (§16.12). `Item.by` is the
 person of the writer (the namespace of the held context that governs its device's name, §9.1),
 `Item.writer` its device, `Item.id` the entry (its digest is the signed-region
 digest, §1.5). `Item.as_of` is `None` in every item this layer hands out; a read
@@ -3131,12 +3135,12 @@ for an entry that is applied and that this handle never heard of, and for one ol
 latest 8,192 it heard of. `kept` and `kept_all` are a round trip to the holder, not a local
 read. A write the grant forbids (a read-only grant) is refused in the app with the holder's own
 words and sends nothing; a value over 64 MiB is `TooLarge` before any octet is copied. A call
-the holder does not answer in one second closes the link and answers `Local`; a call in flight
+the holder does not answer in one second closes the link and answers `Local` (a durable `put`, `create` and `join` are not held to one second: §16.10); a call in flight
 when the link is lost answers `NotReady` (next step `RetryLater`; a write, `change`, `create`,
 `join` or `invite` may or may not have been applied, and the words say to read it with `kept`
 before writing again; a read in flight says it changed nothing and is not resent), and later calls
 answer `NotReady` ("the holder is being reattached (retry)") until the holder is reached
-again. **`get`** returns the same `Items`: the kept listing, the changes and their notices are
+again (`AttachedNode::rebind`, §16.11; when this process becomes the holder instead, `promote`, §16.12). **`get`** returns the same `Items`: the kept listing, the changes and their notices are
 the holder's held `get` streamed (§10.3 items 1 to 8 are the holder's own), a slow reader is
 never told it lagged (the app-side queue, bounded by `Config::watch_queue` changes and by
 octets, drops what it cannot hold and reads the kept values again from the holder, giving what
@@ -3145,14 +3149,14 @@ holder and its answers arrive as `Kind::Answered` items, and `GetOptions::state`
 the mirror (`Members`, `Epoch`, `Ready`, `EpochKey` at start and at each change, **never**
 `Alert`: an attached heap has no alerts). **`GetNotice::HolderChanged`** is told, before the
 first reopened item, when the kept feed is reopened on a new holder. **Emissions on an attached
-heap arrive with delegated channels (R9):** until then `live: Live::Emitted` delivers none, a
+heap are not built** (they need delegated channels, R9: §16.13): `live: Live::Emitted` delivers none, a
 `get` that asks for emissions only is `BadRequest`, and `emit` answers `EmitError::FixRequest`
 saying so. A refusal the holder makes of the stream (a grant that does not name the space)
 comes in the stream, as `KeptEnded` for the kept part and as a failed query for the answers.
 **`serve`** waits for the holder's first answer and returns its refusal (`Overlap` with another
 app's prefix, `TooMany`, `NotWriter`); the handler runs, over the link, for each question the
 holder forwards (a query of at most 2,048 octets, an answer of at most 65,536: a longer one is
-not sent, and the asker counts the server silent).
+not sent, and the asker counts the server silent). What crosses for each call, what each answers and the rules of the link are §16.
 Measured over the in-memory loopback (release, median of 5 rounds; no socket, ring or memfd, so
 this is the codec, two tasks and two queues and not a real link's cost), held against attached:
 `put` of 16 octets 63 µs against 118 µs, `kept` 4 µs against 26 µs, a 64 KiB `put` 258 µs
@@ -3302,6 +3306,8 @@ Every error says why in its message and what to do in `HeapError::next()`, and
 An entry **received** and refused is not a call the host made:
 it reaches the host as `Alert::Refused`, `Alert::OutsideCut` or
 `GetNotice::Withdrawn` (§10.6), never as a failed call.
+
+**Across an attach link** (§16.6) every error of the API crosses as a `REFUSED` and an attached `Heap` rebuilds the variant, so a caller that matches `HeapError`, `EmitError`, `ServeError`, `QueryError` and `ProofError` exhaustively sees what a held `Heap` gives, with two stated exceptions: `QueryError::NoSession` rebuilds its `ChanError` from the setup's words and next step as the new variant **`ChanError::Holder { text, next }`** ([channel.md](channel.md) §6; `ChanError` is `#[non_exhaustive]` since then), and the `&'static str` of `EmitError` and `QueryError` cross through a table of the strings in use. **`GetNotice::HolderChanged`** (§10.3) is what an attached `get` tells when its kept feed was reopened on another holder; it has no wire form. What an attached `Heap` itself says (the holder is being reattached, the holder does not answer, the outcome of a call in flight is not known) is `HeapError::NotReady` or `Local` with the words of §16.10 and §16.11.
 
 ### 10.6 Alerts and what the host does
 
@@ -3555,7 +3561,9 @@ the join, and waits, bounded, for `Heap::members` to list the person
 returned to the inviter (the last entry that change signed: its Members entry,
 or the Epoch entry it owed a sealed space, which follows it in the same log).
 
-**The ring host.** `NodeHandle::attach_ring_host(host: Arc<dyn CarrierHost>)` is the one other seam of this section (it is in `chan::carrier`, not in `ndn_heap::host`): it lets an extension crate give the node the **ring carrier** of [channel.md](channel.md) §14.9, a pair of shared-memory lanes, without `ndn-heap` depending on any face. The implementation is `RingHost` in ndn-ext's `ndn-ring-host`, Linux only: elsewhere its `attach_ring` answers `NotHere` and its `offer_ring` `Unavailable`. A second call replaces the first host; a channel gets its ring at the first ask admitted after the call.
+**The attach seams.** `ndn_heap::attach` (not `host`) is the other interface of this section, for the program that owns an attach link (ndn-agent) and for no other: `AttachLink` (the one seam a link implements), `AttachAuth` (who may do what, asked for every record), `HolderSpaces` (how the holder makes, joins and invites to spaces; it names `HeldHeap`), `Dispatcher` (the holder's half of the link) and `AttachedNode` (the attached counterpart of `Node` for the calls an app makes), with the types they use. Their obligations and every record that crosses the link are §16.
+
+**The ring host.** `NodeHandle::attach_ring_host(host: Arc<dyn CarrierHost>)` is the last seam of this section (it is in `chan::carrier`, not in `ndn_heap::host`): it lets an extension crate give the node the **ring carrier** of [channel.md](channel.md) §14.9, a pair of shared-memory lanes, without `ndn-heap` depending on any face. The implementation is `RingHost` in ndn-ext's `ndn-ring-host`, Linux only: elsewhere its `attach_ring` answers `NotHere` and its `offer_ring` `Unavailable`. A second call replaces the first host; a channel gets its ring at the first ask admitted after the call.
 
 ```rust
 pub trait CarrierHost: Send + Sync {
@@ -4076,3 +4084,517 @@ that the deletions of the former data layer freed (inside 0x0520–0x057F, excep
 `invite.md` lists, and 0x05C0–0x05FE) stay quarantined, so no stale `ndn-data` packet ever decodes as
 new content; the block 0x0640–0x0653 belongs to the custodian remote signer of
 `ndn-security`, not to this specification.
+
+## 16. The attach records
+
+**Status.** Built in `ndn-heap` (module `attach`) and exercised by the tests this section names: the seams (§16.2), the codec and its registry (§16.3 to §16.5), the error mapping (§16.6), the blob rule (§16.7), the holder's dispatcher (§16.8), the attached `Heap` with its state mirror (§16.9, §16.10), reattach (§16.11) and promotion in place (§16.12). The seams, the codec and the error mapping build on every target (`wasm32` included); the dispatcher and the attached node are behind the cargo feature **`attach`** (off by default in the crate), because the link they need is Linux's. **Not built, and nothing in this section says it is:** delegated channels (R9, the records of `0x0701`–`0x077F`: an attached `Heap` cannot `emit` and delivers no emission), the person's verbs (`0x0800`–`0x083F`: ndn-agent's own specification) and the program that owns the link (§16.1). §16.13 lists them and what stands in their place.
+
+### 16.1 Model
+
+A **holder** (H) is the process that holds the node (§10.2): a person's agent, or the first app to start. An **app** (A) is another process of the same device that **attaches**: it uses the holder's spaces through one **link** and has no device key, no store and no sync of its own. Both use the one `Heap` type (§10.3). A `Heap` is a handle on a space cell, and the cell's backend is the held space or an attached one: an app's handles are attached, a holder's are held, and a promotion swaps the backend of every live cell of a process in place (§16.12).
+
+| Piece | Where |
+|---|---|
+| the seams: `AttachLink`, `Blob`, `Peer`, `LinkLost`, `AttachAuth`, `AppGrant`, `Right`, `HolderSpaces` | `attach/{link,auth}.rs`; no socket, process id, user id or descriptor is named in the crate |
+| the codec of every record, the registry, the error mapping | `attach/{wire,error_map}.rs` |
+| the holder's half: `Dispatcher`, `DispatcherLimits`, the state hub | `attach/{holder,limits,state_hub}.rs` and `attach/holder/`; feature `attach` |
+| the app's half: `AttachedNode`, `AttachedConfig`, the state mirror, the remote kept feed, the attached `serve`, reattach, promotion | `attach/{node,space,mirror,feed,serve,outbox,rebind,promote}.rs`; feature `attach` |
+| an in-memory link with fault injection, for tests | `attach/test_kit.rs`; tests and feature `attach` |
+| the link itself (rendezvous, identification, sockets, rings, memfds), the connection's `HELLO` and `WELCOME`, the grants with their file and panel, `HolderSpaces` (the names of spaces, invitations), the person's verbs | the program that owns the link (ndn-agent): **not in this crate** |
+
+The program calls `Dispatcher::run(link)` once it has welcomed an app, and `run` serves that link from its next record until the link is lost; an app's `AttachedNode::new(link, config)` takes a link that is welcomed already. The crate encodes and decodes `HELLO` and `WELCOME` (§16.4) and does nothing else with them: it checks no `A_VERSION`, a `HELLO` that reaches `run` is a misdirected record (§16.8), and `BadVersion` and `Closing` (§16.6) are sent by no code of this crate.
+
+### 16.2 The link seam: `AttachLink`
+
+```rust
+pub trait AttachLink: Send + Sync + 'static {            // dyn-compatible: both sides hold an Arc<dyn AttachLink>
+    fn peer(&self) -> &Peer;
+    fn send(&self, record: Bytes) -> SendFuture<'_>;                          // Result<(), LinkLost>
+    fn send_with_blob(&self, record: Bytes, blob: Bytes) -> SendFuture<'_>;   // Result<(), LinkLost>
+    fn recv(&self) -> RecvFuture<'_>;                                         // Result<Received, LinkLost>
+    fn close(&self, why: CloseWhy);
+    fn closed(&self) -> ClosedFuture<'_>;                                     // LinkLost
+}
+pub struct Received { pub record: Bytes, pub blob: Option<Blob> }
+pub struct Peer { pub uid: u32, pub pid: u32, pub claimed: String, pub flatpak: Option<String> }
+pub struct LinkLost { pub why: LostWhy }          // LostWhy: PeerClosed | Silent | Protocol(String) | Closed
+pub enum CloseWhy { Normal, Silent, Protocol(String) }
+impl LinkLost { pub fn next(&self) -> NextStep }
+pub struct Blob;   // Blob::new(owner: impl AsRef<[u8]> + Send + 'static), len, is_empty, as_slice, into_bytes (no copy)
+pub const RECORD_MAX: usize = 131_072;     // octets of one record
+pub const RING_SLOTS: usize = 32;          // records the ring of one direction holds
+pub const BLOB_WINDOW: usize = 8;          // blobs in flight in one direction
+pub const PAYLOAD_MAX: u64 = 67_108_864;   // 64 MiB: the largest blob, as the largest value of an entry (§10.3)
+```
+
+`Blob` is defined here because `ndn-heap` depends on no face and cannot name a descriptor or a mapping: the link builds it from what it received, and `into_bytes` turns it into `Bytes` without a copy (the blob lives while any clone of it does). A link MUST keep these promises (the loopback of `attach::test_kit` keeps them; **this crate tests only the loopback**, and the program's link is the program's to test against the same list):
+
+| Call | Obligation |
+|---|---|
+| `send` | **Back pressure:** it awaits room in the ring (`RING_SLOTS` slots, one record to a slot whatever its size). **Cancel safe:** a dropped future wrote nothing, and once there is room the write has no await, so a record is never half written. A record over `RECORD_MAX` is a protocol violation: the link closes with `Protocol`. |
+| `send_with_blob` | **One atomic step:** the record that names the blob and the blob go together, after both have room, in one critical section, so two senders never exchange their blobs and a dropped future leaves no blob without its record (the receiver pairs by order: the *n*th flagged record takes the *n*th blob). At most `BLOB_WINDOW` blobs in flight in each direction: the call waits until the receiver has taken one. Cancel safe, as `send`. The link makes the blob from `blob` (§16.7): one copy at the sender, none at the receiver. |
+| `recv` | **Cancel safe:** a dropped future loses no record. Returns `blob: Some` **iff** the sender used `send_with_blob`; the link, not the codec, knows. Before it returns a blob the link has checked it (§16.7), and a failed check closes the link with `Protocol`. One reader at a time: the dispatcher and the attached node each run one reader task per link. |
+| `close` | Idempotent and never blocks. The other side sees `LostWhy::PeerClosed`; the closer sees the loss its `CloseWhy` names (`Normal` is `Closed`, `Silent` is `Silent`, `Protocol(why)` is `Protocol(why)`). |
+| `closed` | Resolves when the link is lost, for any reason (the peer's end of file, a silent peer, a protocol fault, a local close), with the **first** cause; every call resolves with the same loss. A peer still reads what was sent before the loss. |
+| `peer` | Fixed for the link's life. A `Peer` is what `AttachAuth` judges: `claimed` (what the app said in `HELLO`) is a **label**, not a proof, on plain Linux; `flatpak` comes from the app's sandbox and not from the app. |
+
+`LinkLost` is the only error of the link, and every caller treats it as "reattach" (§16.8 teardown, §16.11). `LinkLost::next()` is `FixLocal` for `Silent` (the other side did not answer in time: close the program that hangs, or restart the agent) and `RetryLater` for every other loss. **Deadlines belong to the callers, never to the link:** the attached node closes a link whose holder does not answer an ordinary call in one second (§16.10), and the dispatcher one whose app makes no progress on a send for `app_stall` (§16.8), each with `close(Silent)`. **No request task awaits `send`:** each side has one writer task, fed by two queues (§16.8, §16.10), so the ring is awaited by that task alone.
+
+Tested by (`link_tests`): `the_ring_holds_32_records_and_the_33rd_send_waits_for_a_recv`, `a_dropped_send_wrote_nothing`, `a_dropped_recv_loses_no_record`, `at_most_eight_blobs_are_in_flight_and_the_ninth_waits_for_the_receiver_to_take_one`, `recv_returns_a_blob_iff_the_sender_used_send_with_blob`, `a_send_with_blob_pair_never_mispairs_under_concurrent_senders`, `closing_ends_both_sides_and_closed_resolves_with_the_first_cause`, `a_close_with_a_reason_tells_the_closer_the_reason_and_the_peer_only_that_it_closed`, `closed_waits_while_the_link_lives_and_a_pending_send_ends_with_the_loss`, `dropping_an_end_is_a_loss_and_the_peer_still_reads_what_was_sent_first`, `a_record_over_the_slot_is_protocol_and_closes_the_link`, `a_blob_over_the_payload_limit_is_protocol_before_anything_is_sent`, `a_hostile_blob_closes_the_link_on_the_receiving_side`, `a_stalled_receiver_reads_nothing_until_it_is_released_and_back_pressure_reaches_the_sender`, `the_peer_is_fixed_for_the_links_life_and_the_link_is_dyn_compatible`, `a_silent_link_asks_for_a_restart_and_every_other_loss_for_a_retry`, `a_blob_is_read_in_place_and_turns_into_bytes_without_a_copy`.
+
+### 16.3 The registry: blocks, parity, shapes, limits
+
+The block **0x0700–0x07FF** is this section's, registered to heap.md in the [specification registry](README.md#tlv-type-numbers). Every number below is the one `attach/wire.rs` defines (the names are its constants).
+
+| Numbers | What | State |
+|---|---|---|
+| 0x0701–0x071F | R9, the records of delegated channels: `CHAN_OPEN` 0x0701, `CHAN_OPENED` 0x0703, `CHAN_STATE_ASK` 0x0705, `CHAN_STATE` 0x0707, `CKPT_SIGN` 0x0709, `CKPT_SIGNED` 0x070B, `CKPT_REFUSED` 0x070D, `RECEIVER_ADDED` 0x070F, `REKEY` 0x0711, `CHAN_CLOSE` 0x0713, `CHAN_END` 0x0715, `READ_OPEN` 0x0717, `READ_OPENED` 0x0719, `READ_REKEY` 0x071B, `READ_END` 0x071D, `EVIDENCE` 0x071F | **reserved**; the numbers are `wire::R9_RECORDS`; not decoded (§16.13) |
+| 0x0721–0x0753 | R9's fields. Ten of them are shared with R6 and defined here (§16.5.1): `H_REQ` 0x0721, `H_ID` 0x0723, `H_SPACE` 0x0727, `H_SENDER` 0x0729, `H_PREFIX` 0x072B, `H_MODE` 0x072D, `H_REASON` 0x0749, `H_TEXT` 0x0728, `H_RETRY` 0x072A, `H_TRUST` 0x072E | the other numbers are **reserved** for R9 |
+| 0x0755 | R9's `READ_CLOSE` | **reserved** |
+| 0x0701–0x0777 | the numbers the holder's demultiplexer hands to the module of delegated channels: an odd record type in this range is not decoded, its body is checked to be well-formed TLV and it passes through as `Record::Delegated { ty, body }`; an even one is skipped (`wire::DELEGATED_FIRST`, `DELEGATED_LAST`) | **passed through, never interpreted here** |
+| 0x0757–0x077F | the rest of R9's block | **reserved**; 0x0779–0x077F are outside the pass-through: an odd one is `UnknownCritical`, an even one is skipped |
+| 0x0781–0x07C5 | **R6's records**: 31 numbers in use, all odd (§16.4) | built |
+| 0x0791, 0x07AF, 0x07B1, 0x07B3 | retired records (the dropped `REMOVE`, `MEMBERS`, `MEMBERS_ARE`, `LET_GO`) | **never reused**; they decode as unknown critical (`wire::RETIRED_RECORDS`) |
+| 0x07C7–0x07FF | **R6's fields**: 22 numbers in use (§16.5.1) | built |
+| 0x07D1 | a retired field (the dropped `A_INSTANCE`) | **never reused**; unknown critical (`wire::RETIRED_FIELDS`) |
+| 0x07F5, 0x07F7, 0x07F9, 0x07FB, 0x07FD, 0x07FF | free odd field numbers | free |
+| 0x0800–0x083F | **not this section's**: the person's verbs, owned by ndn-agent and specified there. It reuses `H_REQ` 0x0721 and `REFUSED` 0x0785 from this block | no number of it is defined or decoded by this crate |
+
+**Parity.** Odd is critical and even is skippable, as in every block of the registry. Every record and every field in use is odd except the informational even fields (below). A reader that meets an **even** type it does not list skips it (an even record type is skipped whole, and its blob, if one came, is dropped: `wire::open` answers `Ok(None)`). A reader that meets an **odd** type it does not list refuses the record: a registered number in a record whose schema lacks it is `NotInSchema` (a field of another record is no field of this one, whatever its number), an unregistered one is `UnknownCritical`. **No field that changes what a call means is skippable:** `durable`, `merged`, `below`, `heads`, `ask`, `no_kept`, `all`, `role` and the rest are odd fields of a body that is decoded against a schema, so a peer that does not know one refuses the record and never reads a durable `put` as a plain one. The even fields in use only inform: `H_TEXT` 0x0728, `H_RETRY` 0x072A and `H_TRUST` 0x072E (R9's, in no R6 record), `A_HOLDER`'s `pid` 0x82 and `grace_ms` 0x84, and `owner_device_why` 0x92 of `SPACE_STATE`'s body (which, when the owner-device check failed, is required: exactly one of `0x91` and `0x92`).
+
+**Shapes.** A record is one TLV of a record type, filling the octets it is read from exactly, and its fields are TLVs. A parameter that belongs to one record lives in that record's **`A_BODY`**, whose inner types are **one octet** (`0x81`–`0xFC`, odd critical, even skippable) and **local** to the record type; the inner types of a group (`A_HOLDER`, `A_GRANT`, `A_ITEM`, `A_ANSWER`, `A_DETAIL`) are local to it too, except where a table names a global one. A TLV that the record holding it does not define is unknown there, whatever number it has (§3.3). A field that appears once appears once (`Duplicate`), and a required one is there (`Missing`). The values: a **flag** is a field with no value, true when present; a **name** (`H_SPACE`, `A_PATH`, `A_BY`, …) holds the *components* of the name, as `PATH` does (§3.3); an `A_ENTRY` holds the value of an `ENTRY_REF` (`Name` 0x07, `SEQ` 0x060B, `DIGEST` 0x060D); a **number** is a NonNegativeInteger of 1, 2, 4 or 8 octets, the shortest when written; text is UTF-8. **Canonical form:** a field left out means its default (a flag false, a list empty, `heads` the winner, `rollbacks` 0), and an empty body is not written; a reader accepts a default written out. The numbers of the names `A_*` here are this section's: query.md §6 has fields of the same prefix at 0x06C0–0x06FF (`A_STATUS`, `A_BYTES`, `A_CODE`, `A_TEXT`, `A_SEALED`), no name coincides (the invitation code is `A_INVITE_CODE` so that `A_CODE` means one thing), and the numbers differ.
+
+**Limits.** Every length is checked by the codec **before** the octets are copied, allocated or mapped, on the way in and on the way out (an encoder refuses what a decoder would):
+
+| What | Limit | Over it |
+|---|---|---|
+| a record | 131,072 octets (`RECORD_MAX`) | `TooLarge`; a link given more closes with `Protocol` (§16.2) |
+| `A_VALUE` of a `PUT` or an `A_ITEM` | 114,688 octets (`INLINE_MAX`, 112 KiB) | the value crosses as a blob (§16.7); a decoder refuses a longer `A_VALUE` |
+| `A_BLOB` | 1 to 67,108,864 octets (`PAYLOAD_MAX`); a removal is an empty `A_VALUE`, never an empty blob | malformed |
+| `A_PATH`, a served prefix | 255 octets (`PATH_MAX`: the components with their TLV headers) | `TooLarge` |
+| any other name (a space, a person, a device) | 1,024 octets (`NAME_MAX`) | `TooLarge` |
+| nesting of groups | 4 (`NESTING_MAX`) | `TooDeep`, malformed |
+| a text (`H_TEXT`, a detail's strings) / `A_APP` / `A_INVITE_CODE` | 4,096 / 1 to 64 / 1,024 octets | `TooLarge` |
+| a query (`QUESTION`, an ask's `A_VALUE`) | 2,048 octets | `TooLarge` |
+| an answer (`A_ANSWER`, `REPLY`, `VERIFIED`) / a proof (`VERIFY`, `A_ANSWER`) / an `AppRefusal` text | 65,536 / 32,768 / 256 octets | `TooLarge` |
+| items of a repeated field | 1,024 (`LIST_MAX`); `supersedes` and `open` at most 64 (`HEADS_MAX`), `merged` at most 8 (`MERGED_MAX`) | `TooMany` |
+| blobs named by one record | 1 | `TooMany`; a `KEPT_IS` with more is split with `A_MORE` |
+| the inline values of one `KEPT_IS` | together at most `RECORD_MAX`, checked before any is copied | `TooLarge` |
+
+The holder's own bounds on what an app costs it are §16.8.
+
+Tested by: `wire_tests`: `every_record_round_trips_with_golden_octets`, `the_golden_table_names_each_record_variant_once_at_least`, `the_registry_has_no_collision_and_the_right_parity`, `no_number_of_the_attach_block_collides_with_another_or_with_a_readme_block` (it reads the registry table of the README), `the_retired_numbers_decode_as_unknown_critical`, `the_delegated_block_passes_through_and_the_rest_is_classified`, `an_unknown_odd_field_is_malformed_and_an_unknown_even_one_is_skipped`, `a_field_not_in_the_records_schema_is_malformed_even_with_a_known_number`, `a_record_over_131072_octets_is_refused_by_encode_and_decode`, `every_length_is_bounded_before_anything_is_allocated_or_mapped`, `a_value_over_the_limits_of_its_field_is_refused_by_the_encoder`, `nesting_deeper_than_four_is_malformed`, `hostile_lengths_cost_nothing_to_refuse`, `the_decoder_never_panics_and_never_allocates_over_its_bounds_on_hostile_octets`.
+
+### 16.4 The records
+
+All odd, all critical. `?` is optional and `*` repeated; **A→H** is sent by an app, **H→A** by the holder; a *notice* answers no request. A request and an answer carry the request's `H_REQ`, which is never 0 (§16.5.1); `GRANT_CHANGED`, `HOLDER_LEAVING`, `BYE` and `RELEASE` carry none, and `SPACE_STATE` carries none or 0.
+
+| Type | Record | Direction | Fields | Answer |
+|---|---|---|---|---|
+| 0x0781 | `HELLO` | A→H | `H_REQ`, `A_APP`, `A_VERSION`, `A_BODY{holder_kind?}` | `WELCOME` or `REFUSED`, from the program's connection code |
+| 0x0783 | `WELCOME` | H→A | `H_REQ`, `A_PERSON`, `A_DEVICE`, `A_HOLDER`, `A_GRANT` | |
+| 0x0785 | `REFUSED` | H→A | `H_REQ`, `H_REASON`, `A_NEXT`, `H_TEXT?`, `H_RETRY?`, `A_DETAIL?` | answers any request that fails (§16.6); a `REFUSED` of a `WATCH` or a `SERVE` ends it |
+| 0x0787 | `DONE` | H→A | `H_REQ`, `A_ENTRY?`, `A_BODY{open?}` | success of `PUT`, `CHANGE` and `SERVE`; also ends a stream the holder ends |
+| 0x0789 | `GRANT_CHANGED` | H→A, notice | `A_GRANT` | |
+| 0x078B | `HOLDER_LEAVING` | H→A, notice | none | the app starts no new call and reattaches (§16.11) |
+| 0x078D | `BYE` | A→H | none | none; `run` closes the link with `Normal` |
+| 0x078F | `PUT` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_VALUE` or `A_BLOB`, `A_BODY{durable?, merged?}` | `DONE` with `A_ENTRY` (with `merged`, also `A_BODY{open}`). Empty bytes is the removal |
+| 0x0793 | `KEPT` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{all?}` | `KEPT_IS` |
+| 0x0795 | `KEPT_IS` | H→A | `H_REQ`, `A_ITEM*`, `A_MORE?` | |
+| 0x0797 | `WATCH` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{below?, heads?, ask?, no_kept?}` | a stream of `ITEM` and `NOTICE`, ended by `DONE` (the holder), `REFUSED` (the holder) or `UNWATCH` (the app) |
+| 0x0799 | `ITEM` | H→A, stream | `H_REQ`, `A_ITEM` or `A_ANSWER` (one of them) | |
+| 0x079B | `NOTICE` | H→A, stream | `H_REQ`, `A_NOTICE`, `A_DETAIL?` | |
+| 0x079D | `UNWATCH` | A→H | `H_REQ` | none |
+| 0x079F | `SERVE` | A→H | `H_REQ`, `H_SPACE`, `A_PATH` (the prefix) | `DONE` (registered) or `REFUSED`; then a stream of `QUESTION` |
+| 0x07A1 | `QUESTION` | H→A, stream | `H_REQ` (the `SERVE`'s), `A_QUERY` (the holder's ticket), `A_PATH`, `A_VALUE` (the query), `A_BY`, `A_WRITER`, `A_BODY{id, via, deadline_ms}` | `REPLY` |
+| 0x07A3 | `REPLY` | A→H | `H_REQ` (the `SERVE`'s), `A_QUERY`, and one of `A_VALUE` (an answer, possibly empty), `H_REASON` with `H_TEXT?` (the app's refusal), or neither (a pass) | none |
+| 0x07A5 | `CREATE` | A→H | `H_REQ`, `A_SHARING` | `SPACE_IS` |
+| 0x07A7 | `SPACE_IS` | H→A | `H_REQ`, `H_SPACE` | |
+| 0x07A9 | `INVITE` | A→H | `H_REQ`, `H_SPACE`, `A_BODY{role?, for_s?, tries?}` | `CODE_IS` |
+| 0x07AB | `CODE_IS` | H→A | `H_REQ`, `A_INVITE_CODE` | |
+| 0x07AD | `JOIN` | A→H | `H_REQ`, `A_INVITE_CODE` | `SPACE_IS` |
+| 0x07B5 | `SPACES` | A→H | `H_REQ` | `SPACES_ARE` |
+| 0x07B7 | `SPACES_ARE` | H→A | `H_REQ`, `H_SPACE*`, `A_MORE?` | |
+| 0x07B9 | `OPEN` | A→H | `H_REQ`, `H_SPACE` | `SPACE_IS` |
+| 0x07BB | `SPACE_STATE` | H→A, notice | `H_SPACE`, `A_BODY` | |
+| 0x07BD | `CHANGE` | A→H | `H_REQ`, `H_SPACE`, `A_BODY{add_writers?, add_readers?, remove?}` | `DONE` with `A_ENTRY` |
+| 0x07BF | `RELEASE` | A→H | `H_SPACE` | none |
+| 0x07C1 | `UNSERVE` | A→H | `H_REQ` (the `SERVE`'s) | none |
+| 0x07C3 | `VERIFY` | A→H | `H_REQ`, `H_SPACE`, `A_VALUE` (the proof) | `VERIFIED` |
+| 0x07C5 | `VERIFIED` | H→A | `H_REQ`, `A_BODY` | |
+
+An app picks a new `H_REQ` for every request; the number identifies the request, the stream (`WATCH`) or the serving (`SERVE`) for as long as it is open, and one in use by a request, a watch or a serve still open on the connection closes the link with `Protocol` (§16.8). The holder's `A_QUERY` is a ticket of the connection. A `KEPT_IS` or a `SPACES_ARE` that does not fit one record is split across records with `A_MORE` on every record but the last, under the same `H_REQ`. A `REPLY` is never a blob: `A_BLOB` is in no schema of `REPLY`, `QUESTION` or `A_ANSWER` (it is malformed there).
+
+### 16.5 Fields, bodies and groups
+
+#### 16.5.1 The fields
+
+R6's fields, **0x07C7–0x07FF**:
+
+| Type | Field | Value |
+|---|---|---|
+| 0x07C7 | `A_APP` | text, 1 to 64 octets: the name the app claims |
+| 0x07C9 | `A_VERSION` | number: the protocol version the sender speaks |
+| 0x07CB | `A_PERSON` | name: a person |
+| 0x07CD | `A_DEVICE` | name: a device |
+| 0x07CF | `A_HOLDER` | group: `0x81 kind` (1 the agent, 2 an app), `0x82 pid` (a number below 2³², absent 0), `0x84 grace_ms` (the same) |
+| 0x07D3 | `A_GRANT` | group: `0x81 app` (text, 1 to 64 octets), `0x83 known_by` (1 the claimed name, 2 a Flatpak id), `0x85 space_right`* (group: `H_SPACE`, `0x81 right` 1 read, 2 write, 3 own), `0x87 witness` (flag), `0x89 generation` (number) |
+| 0x07D5 | `A_BODY` | the record's own parameters (§16.5.2) |
+| 0x07D7 | `A_DETAIL` | the typed fields of an error or a notice (§16.5.2) |
+| 0x07D9 | `A_MORE` | flag: more records of this reply follow under the same `H_REQ` |
+| 0x07DB | `A_NEXT` | a `NextStep` by its declared position: 0 `None`, 1 `RetryLater`, 2 `AskOwner`, 3 `UseOwnerDevice`, 4 `FixLocal`, 5 `FixName`, 6 `FixRequest` |
+| 0x07DD | `A_ENTRY` | an `EntryId`: the value of an `ENTRY_REF` |
+| 0x07DF | `A_PATH` | name relative to the space, at most 255 octets |
+| 0x07E1 | `A_VALUE` | octets; the limit depends on the record (§16.3) |
+| 0x07E3 | `A_BLOB` | number: the length of the blob the record names (§16.7) |
+| 0x07E5 | `A_ITEM` | group: a kept value (§16.5.2) |
+| 0x07E7 | `A_BY` | name: a person |
+| 0x07E9 | `A_WRITER` | name: a device |
+| 0x07EB | `A_ANSWER` | group: a query's answer (§16.5.2) |
+| 0x07ED | `A_NOTICE` | number 1 to 9 except 6 (§16.5.2) |
+| 0x07EF | `A_QUERY` | number: the holder's ticket of a `QUESTION` |
+| 0x07F1 | `A_SHARING` | 1 private, 2 shared, 3 public (ndf's `Sharing`, opaque here, passed to `HolderSpaces::create`) |
+| 0x07F3 | `A_INVITE_CODE` | text, at most 1,024 octets |
+
+The fields R6 shares with R9, **with R9's numbers**: `H_REQ` 0x0721 (number, at least 1), `H_SPACE` 0x0727 (a space name), `H_REASON` 0x0749 (number, at most 65,535: §16.6; in a `REPLY` it is the **app's** own refusal code, `AppRefusal.code`, and not the registry's), `H_TEXT` 0x0728 (text; at most 256 octets in a `REPLY`; even), `H_RETRY` 0x072A (number: milliseconds before asking again is of use; even). Five more are R9's alone and in no R6 record (`H_ID` 0x0723, `H_SENDER` 0x0729, `H_PREFIX` 0x072B, `H_MODE` 0x072D, `H_TRUST` 0x072E): an R6 record that holds one is `NotInSchema`.
+
+#### 16.5.2 Bodies and groups
+
+The inner types are local to the record or group named; each is decoded against that schema.
+
+| Scope | Local fields |
+|---|---|
+| `HELLO` body | `0x81 holder_kind` (1: the sender is the agent program; any other value is malformed) |
+| `DONE` body | `0x81 open` (a list of `A_ENTRY`, at most 64: `Merged.open`) |
+| `PUT` body | `0x81 durable` (1 true, 2 false; absent `None`), `0x83 merged` (a list of `A_ENTRY`, at most 8; **present, even when empty, means `put_merged`**) |
+| `KEPT` body | `0x81 all` (flag) |
+| `WATCH` body | `0x81 below` (flag: `Select::Prefix`), `0x83 heads` (1 winner, 2 all; absent winner), `0x85 ask` (a group, below), `0x87 no_kept` (flag) |
+| the `ask` group | `0x81 targets` (1 serving, 2 devices, 3 person), `0x83 target`* (names: none for serving, 1 to 16 for devices, exactly one for person), `0x85 via` (1 auto, 2 signed, 3 channel), `0x87 deadline_ms` (1 to 10,000), `0x89 answer_max` (at most 65,536), `0x8B proof` (flag), and the query octets as `A_VALUE` (at most 2,048). `targets`, `via`, `deadline_ms` and `answer_max` are always written: no default is hidden |
+| `QUESTION` body | `0x81 id` (number: the asker's `QueryId`), `0x83 via` (1 signed, 2 sealed), `0x85 deadline_ms` (a number below 2³²: what the asker still waits) |
+| `CHANGE` body | `0x81 add_writers`, `0x83 add_readers`, `0x85 remove` (each a list of `A_PERSON`, at most 1,024; an empty list is not written) |
+| `INVITE` body | `0x81 role` (0 reader, 1 writer), `0x83 for_s` (seconds, below 2³²), `0x85 tries` (below 2³²) |
+| `SPACE_STATE` body | `0x81 owner` (name), `0x83 writers` (list of `A_PERSON`), `0x85 readers` (list of `A_PERSON`), `0x87 anyone` (flag: `Readers::Anyone`, instead of `readers`), `0x89 known` (flag), `0x8B ready` (flag), `0x8D holds_key` (flag), `0x8F epoch` (group: `0x81 device`, `0x83 seq`, `0x85 complete` flag; absent when no epoch is in force), `0x91 owner_device_ok` (flag) or `0x92 owner_device_why` (text; exactly one of the two), `0x95 unclean` (flag), `0x97 rolled_back` (flag), `0x99 rollbacks` (number; absent 0), `0x9B writer` (flag), `0x9D right` (1 read, 2 write, 3 own; required). §16.9 says what each answers |
+| `VERIFIED` body | `0x81 space`, `0x83 query_id`, `0x85 asker`, `0x87 asker_device`, `0x89 server_person`, `0x8B server`, `0x8D path`?, `0x8F query`?, `0x91 signed_at` (number), `0x93 answer` (group: `0x81 kind` 1 answered with `0x83 bytes`, 2 refused with `0x85 code` and `0x87 text`, 3 not served, 4 too large with `0x89 max`, 5 sealed with `0x83 bytes`, the ciphertext) |
+| `A_ITEM` (a kept value) | `A_PATH`, `A_VALUE` or `A_BLOB`, `A_BY`, `A_WRITER`, `A_ENTRY`, `0x81 removed` (flag: written **exactly** when the value is empty inline, refused otherwise), `0x83 winner` (flag), `0x85 supersedes` (a list of `A_ENTRY`, at most 64) |
+| `A_ANSWER` (a query's answer) | `A_PATH`, `A_VALUE` (at most 65,536), `A_BY`, `A_WRITER`, `0x81 query_id`, `0x83 via` (1 signed, 2 sealed), `0x85 refusal` (group: `0x81 code`, `0x83 text`), `0x87 proof` (octets, at most 32,768) |
+| `A_DETAIL` | `0x81 name`, `0x83 space` (names), `0x85 limit`, `0x87 size`, `0x89 max` (numbers), `0x8B what` (text), `0x8D retry_after_ms`, `0x8F verdict` (a group, below), `0x91 missed`, `0x93 hidden`, `0x95 counts` (24 octets: six big-endian `u32`, in the order asked, answered, refused, failed, silent, not asked), and the globals `A_PATH`, `A_ENTRY`*, `A_WRITER`, `H_TEXT`, and, in a notice 8 only, `H_REASON` and `A_NEXT` |
+| the `verdict` group | `0x81 number` (1 `OutsideCut`, 2 `Lapsed`, 3 `NotMember`, 4 `NotOwnerDevice`, 5 `NotOwnerEpoch`, 6 `BadSignature`, 7 `Unsealed`, 8 `Sealed`, 9 `Suspected`, 10 `Untrusted`, 11 `Chain`, 12 `Fragmented`), `0x83 device`, `0x85 keeps_to`, `0x87 not_after`, `0x89 now`, `0x8B key`, `0x8D since`, `0x8F why`: a `Refusal` by number with the fields its number uses |
+
+**`A_NOTICE`** (the notice of a `WATCH`, with the `get` item it is): 1 the kept listing is read (no detail); 2 `Withdrawn { id, why }` (detail: `A_ENTRY` once and `verdict`); 3 `Lagged { missed }` (`missed`; answers only: the kept side is never told it lagged); 4 `HeadsEnded { path, ids }` (`A_PATH`, `A_ENTRY`*); 5 `KeptEnded { why }` (`H_TEXT`); **6 the holder changed: local, never on the wire**, a decoder refuses it, and the attached side makes it itself (`GetNotice::HolderChanged`, §16.11); 7 `HeadsCapped { path, hidden }` (`A_PATH`, `hidden`); 8 `QueryFailed { server, why }` (`A_WRITER`, the variant's typed fields, `H_REASON` and `A_NEXT` **inside the detail**, and for `NoSession` the setup's words as `H_TEXT`); 9 `AnswersDone` (`counts`). A notice carries only the detail fields its number uses; any other is malformed. A `REFUSED` carries its reason and next step itself, not in its detail.
+
+Tested by: `wire_tests`: `every_record_round_trips_with_golden_octets` (each record, each body and group), `h_req_zero_is_a_notice_and_a_request_with_it_is_malformed`, `notice_six_on_the_wire_is_malformed`; `error_map_tests`: `notices_carry_a_refusal_and_a_query_error_and_rebuild_them`, `holder_changed_and_every_local_notice_have_no_wire_form_and_the_rest_rebuild`, `a_notice_body_that_lacks_what_its_notice_needs_is_refused`.
+
+### 16.6 Errors across the link: `REFUSED` and `H_REASON`
+
+Every call that fails is answered by `REFUSED { H_REQ, H_REASON, A_NEXT, H_TEXT?, H_RETRY?, A_DETAIL? }`. `H_REASON` is one `u16` registry whose classes are the error types of the API; `A_NEXT` is the variant's `NextStep` by position; `H_TEXT` is the error's whole display, so that a log of the wire reads in words; `A_DETAIL` carries the typed fields the variant needs to be rebuilt (the free text of a variant, its `why` or `reason`, is `H_TEXT` inside the detail).
+
+| Reasons | Class | Meaning |
+|---|---|---|
+| 1 to 15 | `HeapError` | 1 `Unavailable`, 2 `NotReady`, 3 `BadName`, 4 `TooLarge`, 5 `NotAllowed`, 6 `Sealed`, 7 `NotOwner`, 8 `Refused`, 9 `BadRequest`, 10 `Local`; 11 to 15 free |
+| 16 to 31 | `EmitError` | 16 `NotWriter`, 17 `NotReady`, 18 `TooLarge`, 19 `Congested`, 20 `NoStream`, 21 `FixRequest`, 22 `SequenceExhausted`, 23 `Local`; 24 to 31 free |
+| 32 to 47 | `ServeError` | 32 `NotWriter`, 33 `NotReady`, 34 `Overlap`, 35 `TooMany`, 36 `BadPrefix`; 37 to 47 free |
+| 48 to 63 | `QueryError`, in declared order | 48 `NoServer`, 49 `NotListed`, 50 `NotServed`, 51 `Busy`, 52 `NotYet`, 53 `Unreachable`, 54 `TooLarge`, 55 `AnswerTooLarge`, 56 `BadAnswer`, 57 `TooManyOutstanding`, 58 `NotWriter`, 59 `NotReady`, 60 `NoSession`, 61 `Congested`; 62 and 63 free |
+| 64 to 79 | `ProofError`, in declared order | 64 `Malformed`, 65 `OtherSpace`, 66 `NoRecord`, 67 `Question`, 68 `AskerNotListed`, 69 `Unrelated`, 70 `Answer`, 71 `ServerNotWriter`, 72 `NotJudged`; 73 to 79 free |
+| 128 and up | the attach layer's own (`error_map::AttachReason`) | the next table |
+
+| Reason | Name | Meaning | Sent by this crate |
+|---|---|---|---|
+| 128 | `NotAttached` | no `HELLO` was accepted on the link, or the record is of a block this holder does not serve | a record of R9's block (`0x0701`–`0x0777`) refused by the dispatcher, with `FixRequest` |
+| 129 | `NotGranted` | the grant does not allow it, in the form R9 uses | **no**: the kept verbs say `NotAllowed` (5, §16.8) |
+| 130 | `AuthorsFull` | the eight author slots of (space, mode) are taken | no (R9) |
+| 131 | `OpenRefused` | a channel open was refused (mode `Ask`) | no (R9) |
+| 132 | `TooMany` | an attach limit was reached | yes (§16.8): open spaces, watches, a failed `own` after the space exists |
+| 133 | `Busy` | the holder is over a rate or a bound: retry after `H_RETRY` | yes (§16.8): requests in flight, the record rate, the put rates, blob octets |
+| 134 | `NotYours` | a checkpoint for a channel not issued to this connection | no (R9) |
+| 135 | `Malformed` | the record is malformed, or is one an app does not send | yes (§16.8), when its `H_REQ` can be read |
+| 136 to 141 | `EpochStale`, `Rewind`, `SpanTooBig`, `ListRequired`, `ListDiffers`, `Rate` | R9's checkpoint refusals | no (R9) |
+| 142 | `BadVersion` | the protocol version is not one the holder speaks | no: the connection's, not the dispatcher's |
+| 143 | `Closing` | the holder is leaving | no: the connection's |
+| 144 | `GrantWithdrawn` | the person withdrew the app's access | yes: a `SERVE` ended by a withdrawn grant (§16.8) |
+
+**The attached side rebuilds the variant**, so a caller that matches the errors exhaustively sees what a held `Heap` gives. The acceptance rule, tested for every variant of the five enums: `decode(encode(e)).to_string() == e.to_string()`, `.next() == e.next()` and the typed fields are equal, **with two exceptions**:
+
+1. `QueryError::NoSession { why: ChanError }` rebuilds its `ChanError` from the setup's words and `A_NEXT` as **`ChanError::Holder { text, next }`** ([channel.md](channel.md) §6): its display is the words the holder said, and its `next()` the holder's.
+2. The `&'static str` of `EmitError::{TooLarge, NoStream}` and `QueryError::TooLarge` cross as text and come out as themselves through an interned table, `error_map::WHATS` (18 strings; a test reads the crate's sources and fails when one is missing or stale). A `what` this version does not hold becomes `EmitError::FixRequest { why: <the words> }`, and a `QueryError::TooLarge` keeps its limit with the text "something this version has no name for (the holder runs a newer ndn-heap)".
+
+The wire also bounds: a text over 4,096 octets is cut at a character boundary, a name over its bound at a whole component, and a `Congested` delay crosses in whole milliseconds, rounded up (in `retry_after_ms` and `H_RETRY`). **A reason this version does not know, and a detail that lacks what its variant needs, are never guessed at:** the refusal keeps its number, its next step and its words (`Failure::Unknown`; when it has no words, "the holder refused (reason N) and gave no words; see its log"). **What a call makes of a refusal that is not of its own class:** a call that returns a `HeapError` makes an attach-layer or unknown refusal by its next step (`RetryLater` is `NotReady`, `AskOwner` is `NotAllowed`, `UseOwnerDevice` is `NotOwner`, `FixName` and `FixRequest` are `BadRequest`, `FixLocal` and `None` are `Local`) and an error of another class `Local` ("the holder refused with an error of another kind than this call's (…): report it"); a `serve` keeps a `ServeError`, makes a `NotAllowed` or an attach refusal with `AskOwner` or `UseOwnerDevice` a `ServeError::NotWriter` and anything else a `ServeError::NotReady`; a `verify_answer_proof` keeps a `ProofError` and makes anything else a `ProofError::NotJudged`.
+
+Tested by: `error_map_tests`: `every_heap_emit_serve_query_proof_error_round_trips_with_text_and_next`, `the_reason_numbers_are_the_registry_of_7_5`, `an_attach_reason_crosses_with_its_words_next_step_and_retry`, `a_reason_this_version_does_not_know_keeps_its_words_and_next_step`, `a_detail_that_lacks_what_its_variant_needs_degrades_to_the_words_not_a_guess`, `an_unknown_what_becomes_a_fix_request_with_the_words`, `the_whats_table_covers_every_static_str_of_emit_and_query_errors`, `a_long_text_is_cut_at_a_character_boundary_and_still_crosses`, `chan_error_holder_says_what_the_holder_said`; `node_tests::an_error_of_every_variant_reaches_the_attached_caller_as_the_same_variant`.
+
+### 16.7 Blobs
+
+**The rule.** A value over `INLINE_MAX` (114,688 octets, 112 KiB) crosses as a **blob**: the record carries `A_BLOB` (the length, 1 to 64 MiB) in place of `A_VALUE`, and the value is a memfd handed over with the record by `send_with_blob` (§16.2). `RECORD_MAX` (131,072) leaves 16,384 octets for the fields around an inline value; an item whose fields do not fit (64 `supersedes` ids with long names) is refused by the encoder (`TooLarge`), and the holder ends that stream with `KeptEnded` rather than drop the item (§16.8). The rule is by the value's length: an app sends a `PUT` as a blob iff its bytes are over `INLINE_MAX`, and the holder does the same for an `ITEM` or a `KEPT_IS` item. A blob is only in a `PUT`, an `A_ITEM` of an `ITEM` or of a `KEPT_IS` (never in a `REPLY`, a `QUESTION` or an `A_ANSWER`: answers are at most 65,536 octets, inline), and **a record names at most one blob** (a `KEPT_IS` with two large values is split across records).
+
+**The maker's seals.** The memfd is made, filled, **unmapped by its maker** and then sealed `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`. `F_SEAL_WRITE` is refused by the kernel while a writable shared mapping of the object exists (`fcntl(2)`: `EBUSY` `[INFERENCE]`, from the manual, not run in this tree), so a sealed blob has no writer alive and the receiver reads it in place and cannot be raced; `F_SEAL_SHRINK` means the object cannot be cut short under a reader `[INFERENCE]`.
+
+**The receiver's checks**, made by its `recv` in this order. Each failure is `Protocol` and closes the link:
+
+1. **exactly one descriptor for a flagged record and none for an unflagged one** (an extra descriptor is closed and is a `Protocol` fault);
+2. `fcntl(F_GET_SEALS)` includes **all four** seals;
+3. `fstat` size is at most `PAYLOAD_MAX` (64 MiB), **before any mapping**; and the same size equals the record's `A_BLOB` (the codec checks that after decoding: `wire::open` answers `Protocol` for a blob of another length, for a record that names a blob and none came, and for a blob that came with a record that names none);
+4. it is a memfd (the `/proc/self/fd` link target starts `memfd:`) and is mapped `PROT_READ`, `MAP_SHARED` or `MAP_PRIVATE`.
+
+**What is built.** This crate checks 3 (`wire::open`) and the pairing of 1, and the loopback models checks 1 to 3 (a flagged record without a blob, a blob without a flagged record, a blob that is not sealed, a blob over 64 MiB: each closes the link with `Protocol`). The descriptor, the memfd, the seals and check 4 are the real link's and **are not built or run here**.
+
+**Why not `SharedBuffer::create_ro`.** It seals `F_SEAL_FUTURE_WRITE`, which, as `ndn-face-shm`'s own documentation says, leaves the creating process's existing writable mapping working. A hostile app that kept its mapping could change a value while the holder hashes it and again while it writes its pieces, and the stored piece would then fail its own digest (§8). With `F_SEAL_WRITE` no copy and no second read are needed. The program's link therefore makes blobs with its own `memfd_create` helper; the rings keep `create_ro`.
+
+**Direction holder to app:** the holder makes the memfd the same way, so the app's `Item.bytes` is `Bytes::from_owner(blob)` with no writer anywhere. **Memory** is the receiver's mapping for as long as a `Bytes` made from it lives. **Accounting:** an app checks a value against `PAYLOAD_MAX` before it copies an octet (`TooLarge`), and the dispatcher counts the blob octets of a connection's `PUT`s in flight, until the `put` returns (§16.8). On the holder a blob goes to `put` as `Bytes::from_owner` of the mapping: the cutter reads it once and writes the pieces (§8.4); nothing copies 64 MiB.
+
+Tested by: `holder_tests`: `a_put_over_112_kib_crosses_as_a_blob_and_is_stored_in_pieces_with_one_read`, `a_blob_that_is_not_sealed_or_the_wrong_size_closes_the_link`; `node_tests`: `a_value_over_112_kib_goes_as_a_blob_and_one_over_64_mib_is_refused_before_anything_is_sent`; `link_tests`: `a_hostile_blob_closes_the_link_on_the_receiving_side`, `a_blob_over_the_payload_limit_is_protocol_before_anything_is_sent`; `wire_tests`: `a_blob_record_without_a_blob_and_a_blob_without_a_record_are_protocol_errors`.
+
+### 16.8 The holder: grants, judgement, the dispatcher
+
+```rust
+pub trait AttachAuth: Send + Sync {
+    fn grant(&self, peer: &Peer) -> Arc<AppGrant>;                     // a lock-free snapshot, asked for every record
+    fn own(&self, peer: &Peer, space: &Name) -> Result<(), AuthError>; // the app made or joined this space
+    fn asked(&self, peer: &Peer, space: &Name, right: Right);          // a request the person's panel lists
+    fn changes(&self) -> watch::Receiver<u64>;                         // the generation of the whole table
+}
+pub struct AppGrant { pub app: String, pub known_by: KnownBy, pub spaces: Vec<(Name, Right)>, pub witness: bool, pub generation: u64 }
+pub enum Right { Read = 1, Write = 2, Own = 3 }            // ordered: write includes read, own includes both
+pub enum KnownBy { Claimed = 1, Flatpak = 2 }
+pub enum AuthError { TooMany { limit: usize }, Local { reason: String } }   // next(): AskOwner, FixLocal
+#[async_trait] pub trait HolderSpaces: Send + Sync {
+    fn node(&self) -> NodeHandle;
+    async fn create(&self, sharing: u8) -> Result<HeldHeap, HeapError>;     // 1 private, 2 shared, 3 public: ndf's Sharing, opaque here
+    async fn invite(&self, space: &HeldHeap, offer: OfferRequest) -> Result<String, HeapError>;
+    async fn join(&self, code: &str) -> Result<HeldHeap, HeapError>;
+}
+pub struct OfferRequest { pub role: Option<InviteRole>, pub for_s: Option<u32>, pub tries: Option<u32> }   // InviteRole: Reader = 0, Writer = 1
+pub struct Dispatcher;     // new(spaces, auth, limits), async run(link) -> LinkLost, stats(), limits()
+```
+
+A **right is the whole space**: a grant cannot name a path (§1.7: there is no access control inside a space). A grant is a snapshot, replaced whole, and its `generation` moves when any grant of the table does. `HolderSpaces` makes, joins and invites for the program, which owns the names of spaces and the invitations; `invite` receives the offer as the app sent it, with an absent field absent. The `Flatpak` form of `KnownBy` changes nothing in the dispatcher.
+
+#### 16.8.1 The judgement of a record
+
+For **every record** the dispatcher reads `auth.grant(peer)` and compares its `generation` with the one it last acted on (a change is §16.8.6, done first), and then judges the record **before any heap method is called and before a handler exists**. `judge::row` is an exhaustive `match` over the codec's `Record` with no wildcard, so a record type added to the codec does not compile until it has a row; `judge` returns a `Pass`, the only way to reach a space, and `DispatcherStats::heap_reached` counts every reach and needs one.
+
+| Records | Needs | If the grant does not give it | Also |
+|---|---|---|---|
+| `OPEN`, `KEPT`, `WATCH` (the kept part and an `ask`), `VERIFY` | read | refused; `asked(.., Read)` | `OPEN` opens the space at the holder (`open_held`: idempotent, never waits for the network); the others need it open there (`Unavailable` otherwise) |
+| `PUT`, `SERVE` | write | refused (a `SERVE` as `ServeError::NotWriter`); `asked(.., Write)` | the held call's own refusals: this device is no writer (`NotAllowed`, `NotWriter`), `Overlap`, `TooMany`, `NotReady` |
+| `CHANGE`, `INVITE` | own | refused; `asked` is **not** called: the person grants own by making or joining a space with the app, never in the panel | `owner_device()` first: `NotOwner` from a device that is none |
+| `CREATE`, `JOIN` | none | — | `HolderSpaces::create` or `join`, then `AttachAuth::own` (§16.8.3); the caps are `AttachAuth`'s |
+| `SPACES` | none | the answer lists only the grant's spaces that are open at the holder | |
+| `RELEASE`, `UNWATCH`, `UNSERVE`, `REPLY` | none | — | the id or ticket must be one of this connection's |
+| `BYE` | none | — | `run` closes the link with `Normal` |
+| the ones only the holder sends, and `HELLO` | — | not a record an app sends: `REFUSED` 135 with `FixRequest` (when its `H_REQ` can be read), counted with the malformed records | |
+| a record of `0x0701`–`0x0777` (R9) | — | `REFUSED` 128 `NotAttached` with `FixRequest` ("this holder does not offer delegated channels yet …: write values with put and read them with get"), counted; the link stays | |
+
+**A space the grant does not name is answered as one that does not exist.** The refusal is `HeapError::NotAllowed` (reason 5, `AskOwner`) whose words are built from the app's name and the space name the app sent **alone**: "the person has not allowed `<app>` in this space: ask the person to allow it in the panel"; a `SERVE` is refused as `ServeError::NotWriter` (reason 32) with the same words, so that an attached `serve` rebuilds a `ServeError`. Nothing about the space has been read when it is made, so the same octets answer for a space that exists and one that does not, whether or not the person is in it (a test compares them). A space the grant names with too low a right says so ("this app may only read `<space>`: ask the person to allow `<app>` to write it in the panel"; "this app does not own `<space>`: only the app that made or joined it may change its members or invite to it …"), which tells the app nothing it does not know. `NotGranted` (129) is not used by the kept verbs. **`asked`** is called for a read or write refusal once per (connection, space, right), for at most `asks_per_connection` pairs of a connection (a refusal is still sent for the rest); the bound of the panel's own list is the implementor's.
+
+#### 16.8.2 The verbs
+
+| Verb | What the holder does | Answer |
+|---|---|---|
+| `OPEN` | opens the space, holds this connection's interest in its state (at most `open_interests`), pushes `SPACE_STATE` (forced) | `SPACE_IS` |
+| `CREATE`, `JOIN` | `HolderSpaces::create(sharing)` or `join(code)`, then `AttachAuth::own(peer, space)`, then reads the grant again, then pushes `SPACE_STATE`. **`own` moves the app's grant, so `GRANT_CHANGED` comes before `SPACE_STATE`**, then `SPACE_IS`. If `own` fails the space exists (and a consumed offer is not undone): `AuthError::TooMany` is `REFUSED` 132 (`AskOwner`), `AuthError::Local` is `HeapError::Local`, both with "the space `<name>` was made (joined), but the app's right on it could not be recorded (…); the space exists: the person can allow the app in it in the panel" | `SPACE_IS` |
+| `INVITE` | `owner_device()`, then `HolderSpaces::invite`; `SPACE_STATE` is pushed (if it changed) before the answer | `CODE_IS` |
+| `CHANGE` | `owner_device()`, then `HeldHeap::change`; `SPACE_STATE` is pushed (forced) **before** the answer | `DONE` with `A_ENTRY` |
+| `SPACES` | the grant's spaces open at the holder (`NodeHandle::space_held`), split across records with `A_MORE` | `SPACES_ARE` |
+| `RELEASE` | ends the connection's interest in the space; the streams it counted are ended already | none |
+| `PUT` | `put` or `put_merged`; a blob goes to `put` as the mapping's `Bytes` with no copy; the entry is stored and applied before `DONE`; a `PUT` already read **runs to completion** after the link is lost (§16.8.7) | `DONE` with `A_ENTRY` (`open` for a merge) |
+| `KEPT` | `kept` or `kept_all`, winner first, split across records with `A_MORE` (at most one blob to a record) | `KEPT_IS` |
+| `WATCH` | below | a stream |
+| `UNWATCH`, `UNSERVE` | ends the stream or the serving at once; one for an id that is gone (it crossed the holder's `DONE`) is ignored | none |
+| `SERVE`, `REPLY` | below | `DONE`, `REFUSED`; `QUESTION` |
+| `VERIFY` | `verify_answer_proof` | `VERIFIED`, or `REFUSED` with a `ProofError` |
+
+**`WATCH`** calls the held `get` with `GetOptions { kept: !no_kept, heads, live: Off, ask, state: NONE }` and the selector `Select::Prefix(path)` when `below`, else `Select::Path(path)`, and tells in order: each kept item as `ITEM { A_ITEM }`, **`NOTICE 1` after the last item of the listing (sent on every `WATCH`, at once for `no_kept`)**, then each `GetNotice` as its notice (§16.5.2; the live side's, the state's and `HolderChanged` are never told on a `WATCH`) and each answer as `ITEM { A_ANSWER }`; `DONE` ends a stream the holder ends (a query-only stream after `AnswersDone`, or the space left). **Every rule of §10.3 `get` items 1 to 8 is the held `Items`' own; the attached side adds none and removes none.** The listing is read one item at a time (the crate-private `Items::listing_next`, not `caught_up`, which reads the whole listing ahead), so a `WATCH` the app does not read costs the holder a bounded `Items`. A `get` the held heap refuses (`Sealed`, `BadRequest`) gives its slot back and is answered `REFUSED`. An item the codec cannot write (a name over its bound) ends the stream with `NOTICE 5` ("the holder could not send an item …; the watch ended: open it again") and `DONE`: nothing is dropped silently.
+
+**`SERVE`** needs write. The holder refuses at `serves_per_connection` with `ServeError::TooMany { max }`, then calls `serve` with a **proxy handler**, whose refusal (`Overlap` with another app's prefix, the space's 64 prefixes shared by all apps, `NotWriter`, `NotReady`) is the `REFUSED`, and answers `DONE` when the prefix is registered. When a query reaches the proxy it allocates a ticket, queues a `QUESTION` and awaits the `REPLY` until the asker's deadline less 20 ms: `Reply::Answer` is a `REPLY` with `A_VALUE` (possibly empty), `Reply::Refuse` one with `H_REASON` (the **app's** code) and `H_TEXT`, `Reply::Pass` one with neither. The proxy **passes** (the asker counts the server silent; counted `question_dropped`) when no time is left, the query is over 2,048 octets, or the connection has 32 questions outstanding or the `SERVE` 8. **The proxy makes no statement the app did not choose:** the answer's octets are the app's, and the held `serve` path signs or seals them under the device key as it does for any handler, which is why the right needed is write. A `REPLY` is accepted once, for a ticket of this connection and this `SERVE`; a late, unknown, repeated or another serve's ticket is dropped and counted (`reply_dropped`) and closes nothing, since a slow handler's late reply is legitimate. Dropping the serving, `UNSERVE`, a withdrawn grant and the loss of the link free the prefix at once; a handler already running is not told, and its late `REPLY` has no ticket. An answer is at most 65,536 octets and never a blob; the held `serve` applies its own limit to it (query.md §3.1).
+
+#### 16.8.3 What the holder does for the app, in order
+
+Records of one connection are **started** in ring order (each handler is polled once, in order, before the next record is read) and then run concurrently, so answers may complete out of order, **except** where this says so: `SPACE_STATE` is queued before the answer of `OPEN`, `CREATE`, `JOIN` and `CHANGE` (and of `INVITE` when it changed), by the same task, in the same queue; the `ITEM`s of one `WATCH` are in the held `get`'s order and `NOTICE 1` is after the last item of the listing; the end of a stream follows what it queued. Two concurrent calls of one app promise what two concurrent calls of a held `Heap` do (§10.3 says nothing of their order): **a caller that needs an order awaits the first answer before it sends the second**, and the holder has then applied the first.
+
+Which queue: the **urgent** queue (1 MiB, sent first) holds the answers that are small (`DONE`, `SPACE_IS`, `CODE_IS`, `VERIFIED`, `REFUSED`), `SPACE_STATE`, `GRANT_CHANGED` and the ending of a stream by a withdrawn grant; the **bulk** queue (8 MiB) holds `ITEM`, `QUESTION`, `NOTICE` and the two answers that can be large, `KEPT_IS` and `SPACES_ARE`, whose request task waits for room in it (it is one of at most 64 requests in flight and never awaits `send`).
+
+#### 16.8.4 The bounds of one connection
+
+The values are `DispatcherLimits::default()` (the design's first values, to be tuned by the owner after measurement; a program that embeds the dispatcher passes its own). Each over-limit answer says which limit it is and what to do.
+
+| What (field) | Default | Over it |
+|---|---|---|
+| requests awaiting an answer (`requests_in_flight`) | 64 | `REFUSED` `Busy` (133, `RetryLater`), `H_RETRY` `request_retry` 10 ms |
+| spaces held open (`open_interests`) | 256 | `TooMany` (132, `FixRequest`): `RELEASE` one first |
+| `WATCH` streams (`watches_per_connection`, `watches_per_holder`) | 256 a connection, 1,024 in the holder | `TooMany` (`RetryLater`); for the holder's bound `H_RETRY` 1 s |
+| serving prefixes (`serves_per_connection`) | 16 (of the space's 64, shared by all apps) | `ServeError::TooMany { max: 16 }` |
+| `QUESTION`s outstanding (`questions_per_connection`, `questions_per_serve`) | 32 a connection, 8 a `SERVE` | the proxy passes, counted |
+| `PUT` rate (`put_rate`, `put_rate_holder`) | 2,000 a second, burst 256, a connection; 4,000 a second, burst 512, all connections | `Busy`, `H_RETRY` the bucket's wait |
+| record rate (`record_rate`) | 20,000 a second, burst 2,000 | `Busy` with the wait (when the `H_REQ` can be read); at `flood_factor` 10 times the rate for `flood_for` 5 s the link is closed with `Protocol` |
+| blob octets of `PUT`s in flight (`blob_octets_per_connection`, `blob_octets_per_holder`) | 128 MiB, 512 MiB | `Busy`, `H_RETRY` 100 ms |
+| urgent queue (`urgent_queue`) | 1 MiB | the link is closed with `Protocol`: an app that sends requests and reads no answer is hostile |
+| bulk queue (`bulk_queue`) | 8 MiB | a stream pulls its next item only while the queue has room; no record is dropped |
+| a send that makes no progress (`app_stall`) | 10 s | the link is closed with `Silent` |
+| malformed records in a row (`malformed_in_a_row`) | 8 | the link is closed with `Protocol` |
+| replies for a `SERVE` the connection never made (`unknown_replies` in `unknown_replies_window`) | 64 in 10 s | the link is closed with `Protocol` |
+| a request id in use by a request, watch or serve still open | — | the link is closed with `Protocol` |
+| `SPACE_STATE` pushes of one space (`state_push_window`) | one per 20 ms | coalesced (§16.9) |
+| (space, right) pairs `asked` of (`asks_per_connection`) | 256 | no further `asked`; the refusal is still sent |
+| teardown's wait for `PUT`s it had read (`drain`) | 2 s | `run` returns; the `PUT` goes on |
+
+A record the codec refuses is answered with `REFUSED` 135 when its `H_REQ` can be read from the octets (the codec's errors carry none), and counts toward the eight in a row either way; a blob that is not sealed, the wrong size or unpaired closes the link at once (§16.7). The limit on live listeners (`READ_OPEN`) is R9's and is not in `DispatcherLimits` (§16.13).
+
+#### 16.8.5 A slow or stopped app
+
+**The holder never waits for an app except in that app's own writer task.** A request task puts its answer in the urgent queue, which never waits (over its bound the link is closed); a stream task takes the next item from its held `Items` only while the bulk queue has room, so a `WATCH` the app does not read costs a bounded `Items` and no growth, and resumes where the app resumes. The kept side is never told it lagged (the held rule); `NOTICE 3` is for the answer queue of a query. An app whose single `send` makes no progress for `app_stall` (10 s: a stopped process, a debugger, a hung runtime) has its link closed with `Silent`: the holder frees it, and the teardown below runs. What an app that never reads can hold: its own ring and the 1 MiB and 8 MiB of its queues. A hung holder is the app's one-second rule (§16.10).
+
+#### 16.8.6 A changed grant
+
+`AttachAuth::changes()` is awaited as well as the grant read for every record, so an idle app's streams end at once. When the generation moved the dispatcher, for each space whose right fell below what a stream or serving needed: ends each `WATCH` of it (queued items not yet sent are dropped, not "delivered") with `NOTICE 5` ("the person withdrew `<app>`'s access to `<space>`: ask the person to allow it again in the panel") and `DONE`, in the urgent queue; ends each `SERVE` of it with `REFUSED` **144 `GrantWithdrawn`** (`AskOwner`: "the person withdrew `<app>`'s right to write `<space>`, so its serve ended …") and frees its prefix and tickets. Then it sends `GRANT_CHANGED`, so the app sees the endings first. It pushes `SPACE_STATE` again (forced) for a space whose right changed and that the app can still read; for a space the grant no longer names the push stops and the last body is forgotten, so a restored right pushes in full. A widened grant sends the notice and the state only: an app opens again what it wants.
+
+#### 16.8.7 Teardown on the loss of the link
+
+Each step is idempotent, and `run` returns the loss when they are done. In order: the connection is marked closing, so no new request starts and answers that finish are discarded and counted (`answers_discarded`); the output queues are closed and the connection's tasks (writer, pusher, request tasks) are ended; every `WATCH` task is ended, so its `Items` drop, with its kept feed and its query (the pending asks end as a dropped `get`'s do); every serving is dropped, so its prefix is free at once (a running handler is not told); the tickets are dropped; the interests are dropped (the state hub's `get` of a space ends with its last interest) and the blob budgets of `PUT`s that ended are given back. **A `PUT` the dispatcher had already read is not cancelled:** it runs on a detached task to completion, its answer is discarded, it keeps its blob octets counted until it returns, and `run` waits for such puts for at most `drain` (2 s).
+
+Tested by: `holder_tests`: `every_record_type_has_a_row_in_the_judgment_table`, `a_read_grant_cannot_put_serve_or_change`, `a_space_the_grant_does_not_name_is_refused_exactly_like_one_that_does_not_exist`, `asked_is_called_once_per_app_space_and_right`, `no_record_of_an_unjudged_connection_reaches_a_heap_method`, `an_attached_put_is_applied_before_done_and_kept_sees_it`, `done_for_a_change_comes_after_the_space_state_that_shows_it`, `create_join_invite_and_spaces_go_through_the_holders_spaces_and_own`, `a_watch_lists_then_says_caught_up_then_alternates_as_a_held_get_does`, `a_watch_the_app_does_not_read_never_grows_the_holder_and_resumes`, `a_watch_the_held_get_refuses_starts_nothing_and_gives_its_slot_back`, `a_stopped_app_with_output_pending_is_closed_in_10_seconds`, `bye_ends_the_connection_as_a_normal_close`; `holder_limits_tests`: `the_limits_of_5_2_each_refuse_and_say_which`, `a_record_flood_is_refused_busy_and_at_ten_times_the_rate_for_five_seconds_closes_the_link`; `holder_serve_tests`: `serve_registers_a_proxy_and_a_slow_handler_is_silent_at_the_askers_deadline`, `questions_over_the_limit_are_passed_and_counted`, `a_hostile_reply_for_an_unknown_ticket_is_dropped_and_counted`, `two_connections_never_see_each_others_tickets_or_requests`; `holder_teardown_tests`: `a_grant_withdrawn_ends_the_watch_and_the_serve_with_the_reason_before_grant_changed`, `teardown_on_link_lost_frees_every_prefix_interest_and_blob_budget`, `a_put_already_read_runs_to_completion_after_the_link_is_lost`, `a_delegated_record_is_refused_and_counted`, `the_state_hub_pushes_once_per_window_and_ends_with_the_last_release`.
+
+### 16.9 The state mirror
+
+Several reads of a `Heap` are synchronous and cannot cross a link. An attached `Heap` answers them from a **mirror**: the last `SPACE_STATE` the holder pushed for the space (body: §16.5.2).
+
+| `SPACE_STATE` says | The attached `Heap` answers |
+|---|---|
+| `owner`, `writers`, `readers` or `anyone` | `members()` |
+| `known`, `ready`, `holds_key` | `members_known()`, `ready()`, `holds_epoch_key()` |
+| `epoch` | `epoch()` |
+| `owner_device_ok` or `owner_device_why` | `owner_device()`: `Ok`, or `NotOwner { space }` |
+| `unclean`, `rolled_back`, `rollbacks` | `started_unclean()`, `rolled_back()`, `rollbacks()` |
+| `writer` | whether this device is a writer of the space by the entries held; an attached `serve` refuses locally with it (§16.10) |
+| `right` | the app's right on the space (1 read, 2 write, 3 own): what `put`, `change`, `invite` and `serve` are refused for in the app, with the holder's own words (§16.10) |
+
+**When it is pushed.** The holder pushes: after `OPEN`, `CREATE` and `JOIN`, forced, before `SPACE_IS`; before the `DONE` of a `CHANGE` (forced) and before the `CODE_IS` of an `INVITE` (when it changed); when the holder's **state hub** says the state may have changed; and after `GRANT_CHANGED` for a space whose right changed and that the app can still read (forced). The hub holds **one** held `get` per open space (`state: StateNotices::ALL`, `kept: false`, `live: Off`), shared by every connection that holds the space, and carries no state itself: its notices only say "read again", and the connection reads the same snapshot reads the held `Heap` answers and pushes at most one `SPACE_STATE` per space per `state_push_window` (20 ms), at the leading edge and once more at the end of the window; **a push that says what the last push said is not sent** unless forced. The hub's `get` ends with the last interest (`RELEASE`, or the loss of the link).
+
+**Read your write.** The holder queues the push that shows a change before the answer that reports it, in one queue by one task, so `change(..).await` then `members()` shows the change. A `put` is applied at the holder before its `DONE`, so `kept` after `put(..).await` reads it.
+
+**`applied(id)`** is the one synchronous read a mirror cannot fully answer. It answers **true for an id the holder told this handle's space was applied**: the `A_ENTRY` of the `DONE` of its own `put` or `change`, an item its `get` gave and the ids that item supersedes, a head `kept` or `kept_all` read; at most the latest **8,192** per space (`APPLIED_MAX`), the oldest dropped. It answers **false otherwise**, including for an entry that is applied and that this handle never heard of, and for one older than the latest 8,192; and after a reattach it answers false for what only the old holder had told it (§16.11). It is **this handle's knowledge, not the holder's**; the one caller outside the holder in the tree is ndn-invite, which runs at the holder, held.
+
+**State notices of `get`.** `StateNotices::MEMBERS` on an attached `get` tells `Members`, `Epoch`, `Ready` and `EpochKey` from the mirror at the start and at each change, coalesced as held. **There are no alerts on an attached `Heap`:** `SPACE_STATE` has no field for them, `StateNotices::ALERTS` is dropped from an attached `get`, and a `get` that asks for nothing else asks for nothing (`BadRequest`, §16.10). The alerts of §10.6 are the holder's, and the person's panel is where they are shown (ndn-agent's, not built here).
+
+**After `RELEASE` or a withdrawal.** When the app lets a space go, or the grant no longer gives read, the holder pushes nothing and the mirror keeps the last state. A withdrawal sends no push, so the `right` the mirror shows can be stale: a write it still shows allowed is sent, and the holder refuses it with the uniform words of §16.8.1. A restored right pushes the state in full.
+
+A handle is made only after the holder pushed a state of the space (an `OPEN` answered with no state before it closes the link: "the holder opened `<space>` and pushed no state of it before it answered"); before the first push the mirror says nothing is known and nothing is allowed.
+
+Tested by: `node_tests`: `put_then_kept_then_members_after_change_is_read_your_write`, `members_ready_epoch_and_the_rest_answer_from_the_mirror_and_follow_the_holder`, `applied_is_true_for_a_put_returned_and_false_for_an_unknown_id`, `applied_keeps_the_latest_ids_and_forgets_the_oldest`, `an_attached_state_get_tells_the_mirrors_changes_and_never_alerts`, `dropping_the_last_handle_sends_release_and_the_state_push_stops`; `holder_tests::done_for_a_change_comes_after_the_space_state_that_shows_it`; `holder_teardown_tests::the_state_hub_pushes_once_per_window_and_ends_with_the_last_release`.
+
+### 16.10 The attached `Heap`
+
+```rust
+impl AttachedNode {
+    pub fn new(link: Arc<dyn AttachLink>, config: AttachedConfig) -> AttachedNode;   // the link is welcomed already; inside a Tokio runtime
+    pub async fn open(&self, space: &Name) -> Result<Heap, HeapError>;
+    pub async fn create(&self, share: u8) -> Result<Heap, HeapError>;                 // 1 private, 2 shared, 3 public
+    pub async fn join(&self, code: &str) -> Result<Heap, HeapError>;
+    pub async fn invite(&self, space: &Heap, offer: OfferRequest) -> Result<String, HeapError>;
+    pub async fn spaces(&self) -> Result<Vec<Name>, HeapError>;
+    pub fn space(&self, space: &Name) -> Option<Heap>;
+    pub async fn lost(&self) -> LinkLost;
+    pub async fn rebind(&self, link: Arc<dyn AttachLink>) -> Result<(), HeapError>;  // §16.11
+    pub async fn promote(&self, node: &Node) -> Result<(), HeapError>;               // §16.12
+}
+#[non_exhaustive] pub struct AttachedConfig { pub app: String, pub watch_queue: usize, pub watch_queue_bytes: usize }   // AttachedConfig::new(app): 4,096 and 8 MiB
+```
+
+`AttachedNode` is the attached counterpart of `Node` for exactly the calls an app makes. **Not offered:** `Node::follow`, `flush`, `close`, `start`, the trust calls (`revocation_cut`, `suspect`, …) and `removed_by` (which is `HeldHeap`'s): they are the holder's. **What crosses for each call**, and what the app does locally first:
+
+| Call | Crosses | Locally, before anything is sent |
+|---|---|---|
+| `open(space)` | `OPEN`, answered `SPACE_IS` after the state | idempotent: a space this node holds a handle on gives that cell again; a space the grant does not name is the uniform `NotAllowed` |
+| `create(share)`, `join(code)` | `CREATE`, `JOIN`, answered `SPACE_IS` | none; the app owns the space it made or joined |
+| `invite(space, offer)` | `INVITE`, answered `CODE_IS` | needs own (mirror); a `Heap` not attached through this node is `BadRequest` |
+| `spaces()`, `space(name)` | `SPACES` (the grant's spaces open at the holder) / none | `space` answers for the handles this process holds |
+| `put`, `put_merged` | `PUT` (a blob over 112 KiB), answered `DONE` with `A_ENTRY` (`open` for a merge); an empty value is the removal | needs write (mirror); `BadName` for a path the codec refuses; **`TooLarge` for a value over 64 MiB before any octet is copied**; `BadRequest` for a merge naming over 8 distinct ids (the ids are sent distinct and sorted) |
+| `kept`, `kept_all` | `KEPT`, answered `KEPT_IS`: **a round trip, not a local read** | a path the codec refuses has no value (`None`, an empty list), as held |
+| `change(c)` | `CHANGE`, answered `DONE` with `A_ENTRY` | needs own (mirror) |
+| `verify_answer_proof(proof)` | `VERIFY`, answered `VERIFIED` | a proof over 32 KiB is `ProofError::Malformed` |
+| `members`, `members_known`, `ready`, `holds_epoch_key`, `epoch`, `owner_device`, `started_unclean`, `rolled_back`, `rollbacks` | nothing | the mirror (§16.9) |
+| `applied(id)` | nothing | the told set (§16.9) |
+| `get(what, opts)` | `WATCH` (and a second one for an `ask`) | below |
+| `serve(prefix, handler)` | `SERVE`, answered `DONE`; `QUESTION` / `REPLY` | below |
+| `emit(..)` | nothing | **not built**: `EmitError::FixRequest` ("`<space>` is attached: an attached app cannot emit until delegated channels exist, so this message has no way to its receivers from here; put the value instead … or hold the node in this process") |
+
+**What a grant does locally.** A call the mirror's `right` shows is refused is refused **in the app with the holder's own words** (`HeapError::NotAllowed`, and `ServeError::NotWriter` for `serve`: "this app may only read `<space>`: …", "this app does not own `<space>`: …") and **sends nothing**. A space a rebind found the new holder's grant no longer names refuses every call the same way (§16.11).
+
+**Deadlines.** An ordinary call the holder does not answer in **one second** closes the link with `Silent` and answers `HeapError::Local` ("the holder (`<app>`, pid `<n>`) does not answer; close it, or restart the agent"). Exempt, because their answers wait on something that is not the holder's liveness: a `put` with `durable: Some(true)` (its flush), `create` and `join`, and the streams and registrations that are not calls (a `WATCH`, the query of a `get`, a `serve`'s first answer). A `put` with `durable: None` or `Some(false)` is held to one second, and `None` is resolved at the holder (§10.3).
+
+**Output.** One writer task sends what calls and drops queued, urgent before bulk; no call awaits `send`. The urgent queue holds the small control records (`OPEN`, `KEPT`, `CHANGE`, `INVITE`, `SPACES`, `CREATE`, `JOIN`, `WATCH`, `UNWATCH`, `RELEASE`, `SERVE`, `UNSERVE` and the `REPLY` of a question) and is never waited for, so that a handle dropped can send its `RELEASE` from `Drop`; the bulk queue holds `PUT` and `VERIFY`, and a push waits for room up to 8 MiB (a record with its blob counts whole, and one record is always taken when the queue is empty, so a value of 64 MiB is not refused by the bound). One reader task dispatches the holder's records to the call, stream, serving or mirror that waits for them. **A record for a request id the table does not hold is dropped and counted** and closes nothing; **a record that is not the answer its request waits for, or one only an app sends, is a protocol fault**: the link is closed with `Protocol`. `GRANT_CHANGED` and R9's records are ignored (the state that follows says what the grant changed).
+
+**`get`** is synchronous and registers its feeds before it returns, as a held `get` does; it answers `NotReady` ("the holder is being reattached (retry)") while the node is not live, and `BadRequest` for a `get` that asks for nothing (`kept: false` with no `ask` and no member state; one that asks for emissions only says that an attached heap delivers none). **The kept part** is a remote kept feed: the `Remote` source of the same `Items` code a held `get` runs, with the same memory of what it told (an entry told at a path is never told again, a removal is built from it, the heads told under `Heads::All` are a set per path), `caught_up` and `next_batch`; nothing is told before `NOTICE 1` has been read. **A slow reader loses nothing and is told no lag:** the queue between the reader task and the feed holds at most `AttachedConfig::watch_queue` changes and `watch_queue_bytes` octets of values (a value is in memory here, where the held feed queues references); when it cannot hold an item it drops it and what follows until the feed has read what was queued, then **reopens the `WATCH`** (an `UNWATCH` of the old request id and a `WATCH` under a new one), reads the listing again and gives what it had not given and a removal for each path it gave that has no value now (with `Heads::All`, `HeadsEnded` for the heads it told that are no longer heads). **An `ask`** runs at the holder on a `WATCH` of its own (`no_kept`), so a kept feed that reopens never asks the servers again; answers arrive as `Kind::Answered` and `QueryFailed` and `AnswersDone` as notices. **A refusal the holder makes of the stream** ends the kept part with `KeptEnded { why }` in the holder's words, and of the query fails the one server asked, the holder (`QueryFailed { server: <space>, why: NoSession { Holder { text, next } } }`, then `AnswersDone` with one asked and one failed). **`Live::Emitted`** (the default) registers no sink: an attached `get` delivers no emission (§16.13). Dropping the `Items` ends its streams (`UNWATCH`); the last handle on a space in the process (the `Heap`s, their `Items` and `Serving`s) sends `RELEASE`.
+
+**`serve`** refuses locally what the app can already see, with the held errors: `BadPrefix` (over 255 octets), `Overlap` with a prefix this app already serves in the space, `TooMany` (the space's 64), `NotWriter` (the mirror's right below write, or `writer` false), `NotReady` (the creation record is not held). It then registers the handler in its own table, sends `SERVE` and **awaits the holder's first answer**: `DONE` is "registered" and `serve` returns the `Serving`; a `REFUSED` is the holder's exact `ServeError` (`Overlap` with another app's prefix, `TooMany`, `NotWriter`) and the registration is removed. A `REFUSED` of a serve that was registered (the grant was withdrawn: 144) ends it, and `Serving::ended()` says why. Each `QUESTION` runs the handler on a task of its own within the asker's deadline and goes back as a `REPLY`; an answer over 65,536 octets is not sent (the asker counts the server silent), a deadline that passes sends nothing, and dropping the `Serving` sends `UNSERVE`.
+
+Tested by: `node_tests`: `a_hung_holder_fails_calls_in_one_second_with_the_hung_text`, `a_value_over_112_kib_goes_as_a_blob_and_one_over_64_mib_is_refused_before_anything_is_sent`, `an_attached_get_over_a_read_only_grant_reads_and_a_put_is_refused_with_the_holders_words`, `emit_over_an_attached_heap_says_why_not_and_what_to_do`, `an_answer_for_an_id_the_table_does_not_hold_is_dropped_and_calls_go_on`, `serve_awaits_the_holders_answer_and_returns_its_refusal`, `a_question_runs_the_attached_handler_and_its_reply_reaches_the_asker`, `get_ask_runs_at_the_holder_and_answers_arrive_as_answered_items`, `a_slow_consumer_overflows_reads_again_and_loses_no_kept_value`, `an_error_of_every_variant_reaches_the_attached_caller_as_the_same_variant`; `equivalence_tests` (each body runs on a held heap and on an attached one, over the loopback, and asserts the same results and the same errors: put, kept, remove, `kept_all` and `put_merged`, members and `change`, a value over the inline limit and a bad path, the kept listing and `caught_up`, a path and a prefix selector, the order of changes and a removal, a slow reader, another writer's changes and a `get` that asks for nothing, an emissions-only `get`, `serve`'s registration, overlap and prefix limit); `measure_tests::attached_calls_against_held_calls_over_the_loopback` (a measurement, with the figures of §10.3).
+
+### 16.11 Reattach
+
+An attached node is in one of five states:
+
+```text
+         HOLDER_LEAVING              link lost
+   Live ───────────────► Leaving ───────────► Lost ── rebind(link) ──► Staging ──► Live
+     │                                          ▲  │     (a dead link or a refusal: back to Lost)
+     └──────────── link lost ───────────────────┘  └── promote(node) ──► Promoted
+```
+
+1. **`HOLDER_LEAVING`** takes `Live` to `Leaving` at once, with no grace (`A_HOLDER`'s `pid` and `grace_ms` are carried and this crate uses neither). A call in flight goes on; no new call starts.
+2. **A lost link** ends the calls in flight, closes the queues, resolves `lost()` and leaves the streams and servings in the request table: they are what a reached holder takes up.
+3. **While `Leaving`, `Lost` or `Staging`, every call and every `get` answers `HeapError::NotReady` (`RetryLater`) at once** with "the holder is being reattached (retry)". **There is no hidden wait.**
+4. **A call in flight at the loss answers `HeapError::NotReady`, next step `RetryLater`, and not `Local`** (whose `FixLocal` would say that something on the app's own side is broken, which is false here): "the holder went away before answering; the write may or may not have been applied: read it with `kept` before writing again". It is the answer of `put`, `put_merged`, `change`, `create`, `join`, `invite` and, as built, `spaces`; a `kept` or `kept_all` in flight says "the holder went away before answering; nothing was changed: read again once the holder is reached (retry)"; a `serve` in flight, `ServeError::NotReady` ("… serve again when the holder is reached"); a `verify_answer_proof`, `ProofError::NotJudged`.
+5. **Nothing is sent again, and the holder keeps no record of what it did for a request: no idempotence record, no store key, no `attach/` key class (§4.3 has none).** A `put` whose answer was lost may or may not have been applied, the words say to read it with `kept` before writing again, and **a caller that writes again without reading can write two entries** (the first is not retracted, §10.3 `put` item 4). A `create` that was applied leaves an empty space, and a `join` whose offer was consumed is refused as used on a retry; each is said, not hidden.
+6. **`rebind(link)`** reaches a new holder (`link` is welcomed already). Call it after `lost()` resolved, or when the holder said it is leaving (the leaving holder's link is let go first). It is **all or nothing**. It first **stages**: it opens each live space again on the new link, in name order (`OPEN`: the holder pushes the state, then answers `SPACE_IS`; the first push replaces the mirror), with the node's own calls only, while every handle's call still answers `NotReady`. Only when every space has answered does it **commit**, in one step with nothing awaited: each kept stream is reopened (`WATCH` again under a new request id; the new link has never heard of the old one), each serving is registered again (`SERVE` under its own request id), what `applied` was told by the old holder is forgotten, the node is `Live`, and `lost()` waits for the new link.
+7. **`GetNotice::HolderChanged`** is told, before the first reopened item, by every kept feed that was reopened; it is made by the attached side and **never travels** (a decoder refuses `A_NOTICE` 6). The reopened listing is filtered by the `Items`' own memory: an entry it told is not told again, a path it told that has no value now gets a removal, and with `Heads::All` a head it told that the new listing does not tell is **retired with `HeadsEnded`** (the new holder's `supersedes` is relative to its own, empty, told set). That no older value follows a newer one is the order of §10.3 `get` item 1, kept by the new holder's register `[INFERENCE: no test asserts it across two holders with different stores]`.
+8. **A `Serving` is registered again** under the same handler: a question that the old link brought and the handler was still answering is lost (its answer is for a holder that is gone) and its asker saw the server silent. **A query of a `get` with an `ask` is not asked again**: it ends with `QueryFailed { server: <space>, why: NoSession { Holder { … } } }` ("the holder went away while this query ran: its answers are over, and the query is not asked again when the holder is reached (ask again with a new `get`)", `RetryLater`) and `AnswersDone` with one asked and one failed.
+9. **A space the new holder's grant no longer names** (its `OPEN` is refused `NotAllowed`) ends the kept feeds of that space with the holder's words, ends its servings (`ServeError::NotWriter`) and refuses its calls as `NotAllowed`; the other spaces go on. Any other refusal of an `OPEN`, and a new link lost before the commit, fail `rebind` with the error (`NotReady`: "the new holder went away while the node was being reattached, so nothing was changed: rebind to a link that holds"), **close the new link and leave the node as it was** (`Lost`, its streams, servings and mirrors untouched) so that the next link can be tried; a `rebind` whose future is dropped does the same. `rebind` on a live node, and on a promoted one, is `BadRequest`. `rebind` and `promote` are one at a time.
+
+Tested by: `reattach_tests`: `holder_leaving_reattaches_at_once`, `calls_while_reattaching_answer_not_ready_and_succeed_after_rebind`, `rebind_to_a_dead_link_leaves_nothing_half_applied`, `rebind_refuses_while_the_holder_is_alive_and_says_what_to_do`, `rebind_after_holder_leaving_closes_the_old_link_and_takes_the_new`, `change_create_join_invite_and_put_are_not_resent_and_fail_with_the_unknown_outcome_text`, `a_read_in_flight_at_the_loss_is_not_resent_and_says_it_changed_nothing`, `an_ask_get_ends_with_the_holder_lost_reason`, `a_reopened_watch_repeats_no_entry_it_gave_and_removes_a_path_that_is_gone_and_says_holder_changed_first`, `a_reopened_heads_all_watch_retires_the_heads_the_new_listing_does_not_tell`, `serve_reregisters_and_an_inflight_query_is_silent`, `a_space_the_new_holders_grant_no_longer_names_ends_its_feeds_and_refuses_its_calls`, `a_rebind_that_fails_or_is_dropped_on_a_live_link_closes_it_and_the_next_rebind_works`; `node_tests`: `a_call_in_flight_at_link_loss_is_answered_with_the_unknown_outcome_text`, `a_reopened_feed_says_holder_changed_first_repeats_nothing_and_removes_what_is_gone`; `error_map_tests::holder_changed_and_every_local_notice_have_no_wire_form_and_the_rest_rebuild`.
+
+### 16.12 Promotion in place
+
+A process that attached while another held the node becomes the holder when that one goes away (an editor closes and the preview that was attached takes over): its `Heap`s, `Items` and `Serving`s are live and keep working. `AttachedNode::promote(node: &Node)` (the program calls it after it has started `node` and bound its socket):
+
+1. **It is exclusive and happens once, and one caller wins.** Two calls at once: one is promoted and the other is `BadRequest` ("this node was promoted already: this process holds the node, and a promotion happens once"); so is a call on a promoted node.
+2. **It is refused while the holder lives.** The node must be `Lost`. While its link is live, or the holder said it is leaving and the link is not lost yet, or a rebind is staging, `promote` answers `HeapError::NotReady` ("the holder is still there: … promote after `lost()` resolves, or rebind to the holder"): the process becomes a holder only after the link is lost.
+3. **It is all or nothing.** Every live space is opened at `node` (`NodeHandle::open_held`); a space it cannot open fails the call with that refusal and nothing has changed (the node stays `Lost`, and a later `promote` or `rebind` may be tried). Then, in one step, the node becomes `Promoted`, **each cell's backend is swapped to the held space** (one atomic store per cell: a call begun on one backend finishes on it, every call after the store runs on the other, none sees a mixture), each serving is registered at `node` under the same handler, the readers of the kept and state feeds are woken, and the link and the node's tasks end. No call is blocked across a promotion: while the node is not live every call answers `NotReady` at once, and a call made after the swap is a held call.
+
+**What the handles keep.** A `put` through an old `Heap` lands in `node`'s store. An `Items` gives what the old holder had told it, then `GetNotice::HolderChanged`, then what `node`'s register says it did not tell: no entry told twice, a removal for a path it told that has no value now, with `Heads::All` `HeadsEnded` for heads that are not heads, and never an older entry after a newer; a state feed is told by the space. A `Serving` is registered at `node` under the same handler, and when `node` already serves an overlapping prefix it ends with the exact `ServeError` (`Serving::ended`). Handles opened through the node after the promotion (`open`, `space`, `spaces`) are held-backed.
+
+**What does not carry over:** a call in flight at the loss (it answered `NotReady`), a query of a `get` with an `ask` (it ended with the holder-lost reason), and what `applied` was told by the old holder (the held space answers from its own log). `create`, `join` and `invite` are the holder's policy (`HolderSpaces`), which an attached node has not: after a promotion they answer `BadRequest` ("this process holds the node now (it was promoted), so `<call>` is the holder's: make, join and invite through the program that holds the node … and open the space here with `open`"). The attached node keeps a **weak** hold on `node`: after `node` stops, `open` answers `HeapError::Local` ("the node this process was promoted to hold has stopped: start the node again, or restart the app"). `lost()` keeps answering the loss that led here, and `rebind` on a promoted node is `BadRequest`.
+
+Tested by: `promote_tests`: `promote_keeps_handles_items_and_servings_alive`, `promote_is_exclusive_and_exactly_once`, `promote_refuses_while_the_holder_is_alive`, `a_promotion_that_cannot_open_a_space_changes_nothing`, `the_install_step_refuses_a_second_promotion_on_its_own`, `a_serving_that_overlaps_a_prefix_the_node_holds_ends_with_the_exact_serve_error`, `promoted_items_remove_what_the_node_does_not_hold_and_give_what_it_holds`, `promoted_items_give_what_the_old_holder_had_told_first_then_holder_changed_then_the_register`, `the_node_after_a_promotion_opens_held_handles_and_leaves_policy_to_the_holder`. **The holder's death:** `kill_tests::no_acknowledged_put_is_lost_across_a_holder_kill` runs a real holder process over a Unix-socket link (a test-only link with no memfd), puts 2,200 entries one at a time, SIGKILLs the holder after a random number of them, starts a `Node` on the same store directory, promotes the attached node with it, and asserts that every `put` that was answered is there, read through the old `Heap`. That is **process durability** (§4.1): see §16.13 for what is not claimed.
+
+### 16.13 What is not built, and the residuals
+
+- **R9, delegated channels (stages A5 and A6): not built.** An attached `emit` answers `EmitError::FixRequest` (§16.10), `Live::Emitted` delivers no emission, a `get` that asks for emissions only is `BadRequest`, and a record of `0x0701`–`0x0777` that an app sends is refused with `NotAttached` (128) and counted. **Not built with it:** the codec of R9's records and of R9's fields beyond the ten shared; the `H_REASON` values 129 to 131, 134 and 136 to 141 (nothing of this crate sends them); `READ_CLOSE` (0x0755); the app's chan-only node; the **listener** by which an attached `get` would hold the holder's announce-driven ask for it and be pushed the sessions of senders (a `READ_OPEN` with no sender), and the bound of 64 live reads a connection that goes with it. The listener is a design for those stages, written down in [channel.md](channel.md) §17.12 as a design and not as behaviour. The pass-through range of the demultiplexer (`0x0701`–`0x0777`) is wider than R9's records (it includes R9's field numbers and 0x0757–0x0777): until the module exists such a record is refused, and what it accepts and refuses is that module's to say.
+- **The person's block `0x0800`–`0x083F`** is ndn-agent's own specification. This crate defines and decodes none of its numbers.
+- **The program that owns the link is not in this crate:** the sockets, the rings, the memfds and their kernel properties (§16.7 check 4), `HELLO` and `WELCOME` as an exchange (this crate carries their records, checks no `A_VERSION`, uses no `pid` or `grace_ms`), `BadVersion` and `Closing`, identification and `Peer`, the grants file and the panel behind `AttachAuth`, and the names of spaces and the invitations behind `HolderSpaces`. This crate tests the seam against the in-memory loopback, and `kill_tests` against a Unix-socket link of its own that has no memfd; **no real link has been run against it.**
+- **Durability is process durability.** A `put` the holder answered is in the holder's store before the answer (§4.4) and survives the death of the holder process, as `kill_tests` shows for SIGKILL. **Power-loss durability is not claimed:** the answer does not say that the entry survived a power cut or a kernel crash, which only a `put` with `durable: Some(true)` and a flush that covered it says (§4.9, §10.3). A caller that cannot lose an entry to a power cut asks for `durable`.
+- **No resend, no idempotence record** (§16.11): a call whose answer was lost has an unknown outcome and the app decides; writing again without reading can write two entries.
+- **`put` with `durable: None` is held to one second**, although the holder may resolve it to a flush (§10.3): a flush that takes longer closes the link with `Silent` and the call answers `Local`. Only `Some(true)` is exempt.
+- **No alerts on an attached `Heap`** (§16.9): they are the holder's and the person's panel's.
+- **`applied` is this handle's knowledge** (§16.9), and a `right` the mirror shows can be stale after a withdrawal (§16.9): the holder's refusal is then the answer.
+- **Queries are not asked again after a loss** and the questions of a lost link are lost (§16.11).
+- **The figures of §10.3 are over the in-memory loopback:** the cost of a real socket, ring and memfd is not measured.
+- **`A_NOTICE` 6, "the holder changed",** has no wire form by design (§16.5.2).
+
+### 16.14 Security notes
+
+The trust domain is the same user: **against another user nothing here is needed and the link's maker is responsible** (the program's: peer credentials, directory and socket modes); **against another program of the same user on plain Linux nothing in this section is a boundary**: an app *claims* its name and gets the grant of that name, a label (`Peer::claimed`), and the same program can read the program's own files `[INFERENCE: stated by the design, not exercised here]`. A Flatpak id comes from the sandbox and not from the peer (`Peer::flatpak`); what keychain-held device keys would add is not built. The attach layer's correctness does not depend on either; only its honesty does.
+
+| An app can | What bounds it, as built | Effect on others |
+|---|---|---|
+| **Exhaust the holder:** requests, watches, serves, blobs, records, puts | every axis of §16.8.4, each over-limit a refusal that says which limit; a flood past 10 times the record rate for 5 s closes the link; the holder-wide bounds (1,024 watches, 512 MiB of blob octets in flight, 4,000 puts a second) hold across connections | its own connection; the others are served |
+| **Read a space its grant does not name** | the grant is read for every record (§16.8.1); a space it does not name is answered as one that does not exist; `SPACES_ARE` lists only the grant's spaces, `SPACE_STATE` is pushed only for a space the app can read, and `ITEM` and `KEPT_IS` come only after a judged `WATCH` or `KEPT`; a probe cannot tell a missing space from a refused one | none |
+| **Read after the grant is withdrawn** | §16.8.6 ends every `WATCH` and `SERVE` in the step that sees the change (the next record, or `AttachAuth::changes()`); only what was already delivered stays | what it already read |
+| **Impersonate another app** | the name is a label (above); **the connection**, not an id the app sends, owns every request id, ticket and serving: a `REPLY` is accepted only for a question this holder asked on this connection, once | none |
+| **Forge a reply** (`A_QUERY`, `H_REQ`) | a ticket that is unknown, late, repeated or another serve's is dropped and counted; a reply for a `SERVE` the connection never made counts toward 64 in 10 s, which closes the link; the first reply wins | none: no app can answer another app's question |
+| **Make the holder sign what its grant does not allow** | the holder signs for an app only: an entry in a space it may write (`PUT`: the app names the path and the bytes, never the entry's name, which is the device's own log name, §4.3), the `Members` (and, for a sealed space, `Epoch`) entries of a space it owns (`CHANGE`), a query answer in a space it may write (`SERVE`: the answer's octets are the app's), and the invitation `HolderSpaces::invite` makes, which is the program's policy. **Never** a name or octets the app composes (§10.2: the node offers no raw signing, and the sibling surface of §10.9 is not offered over the link), never in a space the grant does not name, never above the right (read cannot write, write cannot `CHANGE`). A write right is the whole space (§1.7). The check is made in one place, the judgement of §16.8.1, before any heap method; `no_record_of_an_unjudged_connection_reaches_a_heap_method` counts the reaches | the person's other devices see only entries the person's device signed |
+| **Hand a hostile blob** | §16.7: one descriptor for a flagged record, the four seals, the size against `A_BLOB` and `PAYLOAD_MAX` before any mapping, a memfd mapped read-only and read in place; `BLOB_WINDOW` bounds the descriptors in flight and the blob octets in flight are counted | none |
+| **Hold the holder with a stream it does not read, or a stopped process** | §16.8.5: a stream pulls only while the bulk queue has room, a send with no progress for 10 s closes the link | its own connection |
+| **Flood the panel with requests** | `asked` is called once per (connection, space, right) and for at most 256 pairs; the panel's own bound is the implementor's | the panel's list |
+| **Resend to duplicate a write** | there is no resend and no key to look up (§16.11); each `PUT` is a new write | none |
+| **Use `JOIN` as a confused deputy** | a code is the person's consent when it is pasted into that app; the dispatcher passes the code the app sent to `HolderSpaces::join` and to nothing else | none |
+
+**Confidentiality.** Records cross in clear: values, members and invitation codes are visible to whatever reads the link, which is the program's, same-user socket and ring. **What a hostile holder can do:** it is the person's own node and the app trusts it as it trusts the library today: it can serve wrong values and answer `VERIFY` as it likes, and it cannot make the app sign, because an `AttachedNode` holds no device key. A blob from the holder is immutable (§16.7).
