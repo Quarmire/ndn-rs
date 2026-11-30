@@ -81,6 +81,10 @@ impl Shared {
         // The channels the old holder issued end: the next `emit` is sealed by the node's own
         // slot-0 channel (SHAPES-ATTACH §6.5).
         self.chan.end_all(super::channel::Ended::Lost);
+        // What the old holder named for the app's `get`s is not read any more, and their sinks
+        // join the node's receiver now (an `Items` finishes the move as it is next polled).
+        self.reader.clear(self);
+        self.chan.rx().move_carried_to(&node.chan.rx);
         // The mirrors, before the cells let them go.
         let mirrors: Vec<_> = opened
             .iter()
@@ -105,7 +109,7 @@ impl Shared {
                 // The reader finds the cell held when it is polled, gives what it had, and goes
                 // on from the register.
                 Pending::Kept(route) => route.queue_and_spec().0.wake(),
-                Pending::Call(_) | Pending::Answers(_) => {}
+                Pending::Call(_) | Pending::Answers(_) | Pending::Read(_) => {}
             }
         }
         // The servings a demotion left, registered at the node under the same handler.

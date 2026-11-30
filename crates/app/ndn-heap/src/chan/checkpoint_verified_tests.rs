@@ -75,7 +75,8 @@ fn prompt_reader(ck: &Ck) -> Items {
 
 /// The pass the node's maintenance runs, at the test's clock `ms`.
 fn sweep(ck: &Ck, ms: u64) {
-    ck.carol().inner.chan.rx.sweep(&ck.carol().inner, ck.at(ms));
+    let inner = &ck.carol().inner;
+    inner.chan.rx.sweep(&inner.rx_node(), ck.at(ms));
 }
 
 fn holding(ck: &Ck) -> bool {

@@ -535,7 +535,7 @@ async fn read_lane(
                     missed,
                     "a ring lane lost frames to this reader: {why}"
                 );
-                inner.chan.rx.ring_gap(&inner, id, stream, missed);
+                inner.chan.rx.ring_gap(&inner.rx_node(), id, stream, missed);
             }
             RingItem::End { clean } => {
                 // The lanes end together, but one may be behind the other: frames the other still

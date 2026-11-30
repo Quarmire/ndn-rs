@@ -82,6 +82,7 @@ impl SinkState {
         match self.fifo.pop() {
             Some(Entry::Item(got)) => return Some(Ok(got)),
             Some(Entry::Lagged(missed)) => return Some(Err(GetNotice::Lagged { missed })),
+            Some(Entry::Fence) => return Some(Err(GetNotice::HolderChanged)),
             None => {}
         }
         if let Some((_, _, got)) = self.latest.take() {
@@ -99,7 +100,7 @@ impl SinkState {
             return None;
         }
         match self.fifo.front() {
-            Some(Entry::Lagged(_)) => return None,
+            Some(Entry::Lagged(_) | Entry::Fence) => return None,
             Some(Entry::Item(_)) => {
                 return match self.fifo.pop() {
                     Some(Entry::Item(got)) => Some(got),
@@ -109,6 +110,21 @@ impl SinkState {
             None => {}
         }
         self.latest.take().map(|(_, _, got)| got)
+    }
+
+    /// What is queued came from one source and what follows comes from another (the holder
+    /// changed): the queued items are kept and given first (a `Latest` queue's newest-per-name
+    /// items join the FIFO, whose order they had never promised among themselves), then
+    /// [`GetNotice::HolderChanged`], then whatever the new source brings. Nothing offered after
+    /// this call can be given before the notice: the notice is in its place in the FIFO, which
+    /// every take drains before the newest-per-name queue.
+    #[cfg(feature = "attach")]
+    fn fence(&mut self) {
+        while let Some((_, _, got)) = self.latest.take() {
+            let payload = got.bytes.len();
+            self.fifo.push(got, payload);
+        }
+        self.fifo.fence();
     }
 
     /// Queue one message of `mode` that this sink keeps: the one place the receiver's frames and
@@ -206,6 +222,10 @@ pub(crate) struct Sink {
     room: Notify,
     /// How many emitters wait on `room` ([`Self::wait_room_for`]): a pop wakes them only then.
     waiting: AtomicUsize,
+    /// The `Items` of this sink follows its cell: a demotion leaves it in place when the node
+    /// stops, and its `Items` moves it to the new holder's node as it is next polled.
+    #[cfg(feature = "attach")]
+    carried: AtomicBool,
 }
 
 impl Sink {
@@ -228,12 +248,47 @@ impl Sink {
             waker: Arc::new(ReaderWaker::new()),
             room: Notify::new(),
             waiting: AtomicUsize::new(0),
+            #[cfg(feature = "attach")]
+            carried: AtomicBool::new(false),
         }
     }
 
     /// Whether this sink takes the channels of `space` in `mode`.
     pub(crate) fn takes(&self, space: &Name, mode: ChannelMode) -> bool {
         self.space == *space && self.modes.contains(mode)
+    }
+
+    /// The modes this sink takes.
+    #[cfg(feature = "attach")]
+    pub(crate) fn modes(&self) -> Modes {
+        self.modes
+    }
+
+    /// This sink's `Items` follows its cell ([`crate::space::SpaceCell`]): a demotion does not end
+    /// it.
+    #[cfg(feature = "attach")]
+    pub(crate) fn carry(&self) {
+        self.carried.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Self::carry`] was called.
+    #[cfg(feature = "attach")]
+    pub(crate) fn is_carried(&self) -> bool {
+        self.carried.load(Ordering::Acquire)
+    }
+
+    /// The source of this sink's frames is another holder's from here on: see
+    /// [`SinkState::fence`].
+    #[cfg(feature = "attach")]
+    pub(crate) fn holder_changed(&self) {
+        {
+            let mut st = self.lock();
+            if st.closed {
+                return;
+            }
+            st.fence();
+        }
+        self.waker.wake();
     }
 
     /// Push `outs` of a channel of `mode` that this sink's path filter keeps. `last` says no other
@@ -603,20 +658,25 @@ pub(crate) enum Source {
     /// A held node: frames come from its forwarder or its rings, its own emissions from its local
     /// feed.
     Held(Arc<NodeInner>),
-    /// An attached app's node: its own emissions, and what its reading half delivers into the
-    /// sinks of its set.
+    /// An attached app's node: its own emissions from its local feed, and what its reading half
+    /// delivers into the sinks of its set (the rings the holder names).
     #[cfg(feature = "attach")]
-    Attached(Arc<crate::attach::channel::ChanNode>),
+    Attached(Arc<crate::attach::node::Shared>),
 }
 
 impl Source {
     /// Give a sink what a receiver held back for a clock that moved (a held node's frames
-    /// waiting for a checkpoint): one test of one flag on a held node, nothing on an attached one.
+    /// waiting for a checkpoint): one test of one flag on a held node, the same on an attached
+    /// one.
     #[inline(always)]
     #[cfg_attr(not(feature = "attach"), allow(irrefutable_let_patterns))]
     fn sweep(&self) {
         if let Source::Held(node) = self {
             node.chan.rx.sweep_held_if_any(&node.chan.stats.rx);
+        }
+        #[cfg(feature = "attach")]
+        if let Source::Attached(shared) = self {
+            shared.chan.sweep_held();
         }
     }
 }
@@ -627,30 +687,110 @@ pub(crate) struct Emission {
     node: Source,
     /// While held, announces of senders over the space make this device ask them.
     _listen: Option<Listen>,
+    /// While attached, the listener at the holder that has it push the sessions of siblings and
+    /// remote senders (`READ_OPEN` with no sender): shared by every `get` of the app over the
+    /// same space and modes, closed with the last of them.
+    #[cfg(feature = "attach")]
+    reading: Option<Arc<crate::attach::reader::Listener>>,
 }
 
 impl Emission {
     /// The emissions of an attached `get`: a sink in the channel-only node's set, which the local
-    /// feed of each channel the app writes delivers into, verified.
+    /// feed of each channel the app writes delivers into (verified), and which the app's reader
+    /// delivers into from the rings the holder names; and the listener at the holder.
+    /// Registered before `get` returns, as a held `get`'s are.
     #[cfg(feature = "attach")]
     pub(crate) fn attached(
-        node: &Arc<crate::attach::channel::ChanNode>,
+        shared: &Arc<crate::attach::node::Shared>,
         space: Name,
         what: Select,
         opts: &GetOptions,
     ) -> Emission {
         let sink = Arc::new(Sink::new(
-            space,
+            space.clone(),
             what,
             opts.modes,
             opts.congestion,
             opts.trust,
         ));
-        node.add_sink(Arc::clone(&sink));
+        // An attached `get` follows its cell (a promotion moves it to the node's receiver).
+        sink.carry();
+        shared.chan.add_sink(Arc::clone(&sink));
+        let reading = shared.reader.listen(shared, &space, opts.modes);
         Emission {
             sink,
-            node: Source::Attached(Arc::clone(node)),
+            node: Source::Attached(Arc::clone(shared)),
             _listen: None,
+            reading,
+        }
+    }
+
+    /// Keep the listener open on the link the node has now: a rebind opened a new one, and the
+    /// listener asks the new holder again as this `Items` is next polled (one atomic load while
+    /// the link has not changed).
+    #[inline(always)]
+    fn refresh(&self) {
+        #[cfg(feature = "attach")]
+        if let (Source::Attached(shared), Some(listener)) = (&self.node, &self.reading) {
+            listener.keep_open(shared);
+        }
+    }
+
+    /// Take the sink out of the source that feeds it.
+    fn detach(&self) {
+        match &self.node {
+            Source::Held(node) => {
+                node.chan.rx.remove_sink(&self.sink);
+                // A session no other `Items` takes lapses, and its route is given up.
+                node.chan_route_release(&self.sink);
+            }
+            #[cfg(feature = "attach")]
+            Source::Attached(shared) => shared.chan.remove_sink(&self.sink),
+        }
+    }
+
+    /// The cell this `Items` follows moved (a promotion, a demotion): the live part goes on from
+    /// the source the cell's backend is now. What the sink queued stays and is given first; then
+    /// [`GetNotice::HolderChanged`]; then what the new source brings (the notice is told before
+    /// the sink can be given anything of the new source, whenever the new source starts). A
+    /// source the sink is in already is left alone.
+    #[cfg(feature = "attach")]
+    fn follow_cell(&mut self, backend: &crate::space::Backend) {
+        if let (crate::space::Backend::Held(held), Source::Attached(_)) = (backend, &self.node)
+            && held.node.chan.rx.holds(&self.sink)
+        {
+            // A promotion moved the sink at once: the `Items` takes the node as its source.
+            self.detach();
+            self._listen = Some(held.node.chan_listen(&self.sink.space));
+            self.node = Source::Held(Arc::clone(&held.node));
+            self.reading = None;
+            return;
+        }
+        use crate::space::Backend;
+        match (backend, &self.node) {
+            (Backend::Held(held), Source::Held(node)) if Arc::ptr_eq(&held.node, node) => {}
+            (Backend::Attached(space), Source::Attached(shared))
+                if Arc::ptr_eq(space.node(), shared) => {}
+            (Backend::Held(held), _) => {
+                self.detach();
+                self.sink.holder_changed();
+                held.node.chan.rx.add_sink(Arc::clone(&self.sink));
+                self._listen = Some(held.node.chan_listen(&self.sink.space));
+                self.node = Source::Held(Arc::clone(&held.node));
+                // The listener at the old holder is let go with it: its sessions go silently.
+                self.reading = None;
+            }
+            (Backend::Attached(space), _) => {
+                self.detach();
+                self.sink.holder_changed();
+                let shared = space.node();
+                shared.chan.add_sink(Arc::clone(&self.sink));
+                self.reading = shared
+                    .reader
+                    .listen(shared, &self.sink.space, self.sink.modes());
+                self._listen = None;
+                self.node = Source::Attached(Arc::clone(shared));
+            }
         }
     }
 }
@@ -669,9 +809,9 @@ impl Items {
     pub fn next_batch(&mut self, buf: &mut Vec<Got>) -> usize {
         let before = buf.len();
         buf.extend(self.ready.drain(..));
+        #[cfg(feature = "attach")]
+        self.follow_promotion();
         if self.kept.is_some() {
-            #[cfg(feature = "attach")]
-            self.follow_promotion();
             if !self.drain_kept(buf) {
                 return buf.len() - before;
             }
@@ -682,6 +822,7 @@ impl Items {
             }
         }
         if let Some(live) = &self.live {
+            live.refresh();
             live.node.sweep();
             let mut st = live.sink.lock();
             let was = st.fifo.bytes();
@@ -720,8 +861,9 @@ impl Items {
         }
         let ready = &mut self.ready;
         #[cfg(feature = "attach")]
-        let (space, kept, state, answers, hold) = (
+        let (space, live, kept, state, answers, hold) = (
             &self.space,
+            &mut self.live,
             &mut self.kept,
             &mut self.state,
             &self.answers,
@@ -741,7 +883,7 @@ impl Items {
                         // The old holder's last word is given and the listing is not all here:
                         // a process that holds the space now has the rest.
                         #[cfg(feature = "attach")]
-                        if follow_promotion(space, kept, state, answers, hold) {
+                        if follow_promotion(space, live, kept, state, answers, hold) {
                             continue;
                         }
                         return Poll::Pending;
@@ -796,6 +938,9 @@ impl Items {
     #[cfg(feature = "attach")]
     pub(crate) fn bound_to(mut self, cell: &Arc<crate::space::SpaceCell>) -> Items {
         self._hold = Some(crate::attach::feed::Hold::of(cell));
+        if let Some(live) = &self.live {
+            live.sink.carry();
+        }
         self
     }
 
@@ -823,6 +968,7 @@ impl Items {
     fn follow_promotion(&mut self) -> bool {
         follow_promotion(
             &self.space,
+            &mut self.live,
             &mut self.kept,
             &mut self.state,
             &self.answers,
@@ -918,6 +1064,9 @@ impl Items {
         this: &mut Items,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Got, GetNotice>>> {
+        if let Some(live) = &this.live {
+            live.refresh();
+        }
         // The kept listing first, whatever the emissions hold.
         if let Some(got) = this.ready.pop_front() {
             return Poll::Ready(Some(Ok(got)));
@@ -1047,6 +1196,7 @@ impl Items {
 #[cfg(feature = "attach")]
 pub(crate) fn follow_promotion(
     space: &Name,
+    live: &mut Option<Emission>,
     kept: &mut Option<KeptFeed>,
     state: &mut Option<StateFeed>,
     answers: &Option<Arc<AnswerSink>>,
@@ -1062,6 +1212,9 @@ pub(crate) fn follow_promotion(
     // The epoch before the backend: a move in between is followed at the next poll.
     let epoch = h.epoch();
     let backend = h.backend();
+    if let Some(live) = live {
+        live.follow_cell(&backend);
+    }
     if let Some(answers) = answers {
         crate::attach::feed::end_query(
             answers,
@@ -1097,15 +1250,7 @@ impl Drop for Items {
         // The kept feed closes its watcher as it is dropped.
         if let Some(live) = &self.live {
             live.sink.cancel();
-            match &live.node {
-                Source::Held(node) => {
-                    node.chan.rx.remove_sink(&live.sink);
-                    // A session no other `Items` takes lapses, and its route is given up.
-                    node.chan_route_release(&live.sink);
-                }
-                #[cfg(feature = "attach")]
-                Source::Attached(node) => node.remove_sink(&live.sink),
-            }
+            live.detach();
         }
         // The query is cancelled: its Interests are dropped, its pending slots released, and a
         // late answer is discarded.
@@ -1233,6 +1378,8 @@ impl HeldHeap {
                 sink,
                 node: Source::Held(Arc::clone(&self.node)),
                 _listen: Some(listen),
+                #[cfg(feature = "attach")]
+                reading: None,
             }
         });
         Ok(Items {

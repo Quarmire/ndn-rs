@@ -88,13 +88,13 @@ async fn item(items: &mut crate::chan::items::Items) -> Got {
 
 // -- The real rig --------------------------------------------------------------------------------
 
-struct Flow {
-    rig: Rig,
-    host: Arc<Host>,
-    holder: HolderRig,
+pub(super) struct Flow {
+    pub(super) rig: Rig,
+    pub(super) host: Arc<Host>,
+    pub(super) holder: HolderRig,
 }
 
-async fn flow() -> Flow {
+pub(super) async fn flow() -> Flow {
     let rig = rig(true).await;
     let host = Host::new();
     let bob = handle(rig.bob());

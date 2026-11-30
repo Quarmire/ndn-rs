@@ -1073,7 +1073,7 @@ pub(crate) fn get(
     // The app's own emissions reach this `get` in process, before they are sealed, at the
     // channel-only node's local feed (what the holder reads for it joins them with `READ_OPEN`).
     let live = (opts.live == crate::chan::verbs::Live::Emitted)
-        .then(|| crate::chan::items::Emission::attached(&node.chan, name.clone(), select, &opts));
+        .then(|| crate::chan::items::Emission::attached(node, name.clone(), select, &opts));
     Ok(Items::attached(
         name.clone(),
         live,

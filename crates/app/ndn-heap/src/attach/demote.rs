@@ -184,11 +184,11 @@ impl NodeHandle {
     }
 }
 
-/// The words a live get is told when its emissions end with the demotion.
-const LIVE_ENDED: &str = "this process handed the node over to another holder, and an attached \
-    process is not delivered emissions yet: the live part of this get is over, and its kept \
-    values go on; read emissions again when the attached side delivers them, or hold the node in \
-    this process";
+/// The words a live get is told when it was made on the held space itself and cannot follow it.
+const LIVE_ENDED: &str = "this process handed the node over to another holder, and this get was \
+    made on the node's space itself (`NodeHandle::open_held`), not through a `Heap` handle, so it \
+    cannot go on at the new holder: the live part of this get is over, and its kept values go \
+    on; read emissions again with a new `get` of the handle";
 
 impl Node {
     /// **Demote, part 1:** this process holds the node and will become an attached process of
@@ -346,7 +346,11 @@ impl Node {
         }
         drop(retired);
 
-        // The live part of every `get` is told it ended, before the node closes the sinks.
+        // The live part of every `get` made through a handle goes on: its sink leaves this node
+        // before the node closes the sinks, and its `Items` moves it to the new holder's node
+        // as it is next polled (a listener there asks the holder again once `rebind` has
+        // reached it). The live part of any other `get` is told it ended.
+        inner.chan.rx.take_carried();
         inner.chan.rx.tell_live_ended(&LiveEnd::NoPath {
             why: LIVE_ENDED.into(),
         });

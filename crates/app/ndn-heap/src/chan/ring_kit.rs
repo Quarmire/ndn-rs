@@ -565,6 +565,18 @@ impl Host {
     pub(crate) fn all(&self) -> Vec<Arc<Ring>> {
         self.rings.lock().values().cloned().collect()
     }
+
+    /// The writer's end of `ring`: a relay ring made by [`CarrierHost::offer_relay_ring`] has no
+    /// carrier (its writer is the host's forwarder, which carries a remote sender's frames into
+    /// it: datagram frames into the datagram lane, stream frames into the stream lane), and a
+    /// test stands for the forwarder with this.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn ring_writer(self: &Arc<Self>, ring: &Arc<Ring>) -> Arc<dyn Carrier> {
+        Arc::new(RingCarrier {
+            ring: Arc::clone(ring),
+            host: Arc::clone(self),
+        })
+    }
 }
 
 impl Host {

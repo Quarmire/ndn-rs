@@ -58,6 +58,8 @@ mod outbox;
 #[cfg(feature = "attach")]
 mod promote;
 #[cfg(feature = "attach")]
+pub(crate) mod reader;
+#[cfg(feature = "attach")]
 mod rebind;
 #[cfg(feature = "attach")]
 pub(crate) mod serve;
@@ -112,6 +114,10 @@ mod node_tests;
 mod promote_tests;
 #[cfg(test)]
 mod r9_wire_tests;
+#[cfg(all(test, feature = "attach"))]
+mod reader_flow_tests;
+#[cfg(all(test, feature = "attach"))]
+mod reader_tests;
 #[cfg(all(test, feature = "attach"))]
 mod reattach_tests;
 #[cfg(test)]

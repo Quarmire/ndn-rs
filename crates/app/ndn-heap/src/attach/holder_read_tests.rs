@@ -49,18 +49,18 @@ use crate::wire::ring_name;
 
 /// What the tests hold of a holder: its rig (the dispatcher, the grants) and its ring host.
 #[derive(Clone, Copy)]
-struct Site<'a> {
-    rig: &'a HolderRig,
-    host: &'a Arc<Host>,
+pub(super) struct Site<'a> {
+    pub(super) rig: &'a HolderRig,
+    pub(super) host: &'a Arc<Host>,
 }
 
 /// An app that wrote a channel (`CHAN_OPEN`) and answers the holder's `CHAN_STATE_ASK` with a
 /// state of its own; what else the holder says to it waits in `inbox`.
-struct Author {
-    app: Arc<App>,
-    opened: ChanOpened,
-    offered: RingOffered,
-    ring: Name,
+pub(super) struct Author {
+    pub(super) app: Arc<App>,
+    pub(super) opened: ChanOpened,
+    pub(super) offered: RingOffered,
+    pub(super) ring: Name,
     inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Record>>,
     states: Arc<AtomicU64>,
     pump: JoinHandle<()>,
@@ -90,7 +90,7 @@ fn author_state(mode: ChannelMode) -> (u64, Vec<Bind>, Option<Window>) {
 }
 
 impl Site<'_> {
-    async fn author(&self, name: &str, ring: &str, mode: ChannelMode) -> Author {
+    pub(super) async fn author(&self, name: &str, ring: &str, mode: ChannelMode) -> Author {
         // (the grants of every app are set up front, `grant_all`: a later change of the table
         // moves every connection to a new generation and tells it)
         let Attached { app, run } = self.rig.attach(name);
@@ -236,14 +236,14 @@ fn this_device(node: &Node) -> Name {
 
 /// Bob is the holder (a writer of the space, with the in-memory ring host), alice the remote
 /// sender and owner of the space; the apps are bob's.
-struct Remote {
-    rig: RxRig,
+pub(super) struct Remote {
+    pub(super) rig: RxRig,
     _owner: crate::space::Heap,
-    holder: HolderRig,
-    host: Arc<Host>,
+    pub(super) holder: HolderRig,
+    pub(super) host: Arc<Host>,
 }
 
-async fn remote(devices: &[&str]) -> Remote {
+pub(super) async fn remote(devices: &[&str]) -> Remote {
     let rig = rig_of(world(devices).await).await;
     let owner = shared(&rig).await;
     let host = Host::new();
@@ -259,20 +259,20 @@ async fn remote(devices: &[&str]) -> Remote {
     }
 }
 
-async fn remote2() -> Remote {
+pub(super) async fn remote2() -> Remote {
     remote(&["/alice/laptop", "/bob/phone"]).await
 }
 
 impl Remote {
-    fn alice(&self) -> &Node {
+    pub(super) fn alice(&self) -> &Node {
         &self.rig.nodes[0]
     }
 
-    fn bob(&self) -> &Node {
+    pub(super) fn bob(&self) -> &Node {
         &self.rig.nodes[1]
     }
 
-    fn site(&self) -> Site<'_> {
+    pub(super) fn site(&self) -> Site<'_> {
         Site {
             rig: &self.holder,
             host: &self.host,
@@ -280,13 +280,13 @@ impl Remote {
     }
 
     /// Alice has a channel of `mode` (her own node's, slot 0), as her first emission makes it.
-    fn alice_sends(&self, mode: ChannelMode) {
+    pub(super) fn alice_sends(&self, mode: ChannelMode) {
         open_own_channel(self.alice(), mode);
     }
 }
 
 /// `node` has a channel of `mode` in author slot 0, as its first emission makes it.
-fn open_own_channel(node: &Node, mode: ChannelMode) {
+pub(super) fn open_own_channel(node: &Node, mode: ChannelMode) {
     let held = node.inner.space_of(&space()).unwrap();
     let (audience, version) = {
         let log = held.log.lock();
@@ -310,7 +310,7 @@ fn open_own_channel(node: &Node, mode: ChannelMode) {
 
 /// The grants of the apps the tests name: set before any app attaches, so that no later change of
 /// the table tells a connection `GRANT_CHANGED` in the middle of a case.
-fn grant_all(rig: &HolderRig) {
+pub(super) fn grant_all(rig: &HolderRig) {
     for app in ["a1", "a2"] {
         rig.auth.set(app, &[(space(), Right::Write)]);
     }

@@ -25,6 +25,12 @@ pub(crate) enum Entry<T> {
     Item(T),
     /// That many messages are missing here.
     Lagged(u64),
+    /// The source of what follows is another holder's (told as [`GetNotice::HolderChanged`]):
+    /// everything before this place came from the one before.
+    ///
+    /// [`GetNotice::HolderChanged`]: super::verbs::GetNotice::HolderChanged
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    Fence,
 }
 
 struct Weighed<T> {
@@ -155,6 +161,25 @@ impl<T> Fifo<T> {
                 weight: 0,
             });
         }
+    }
+
+    /// What follows comes from another source than what is queued: a fence in its place (one
+    /// fence alone stands for several in a row).
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn fence(&mut self) {
+        if matches!(
+            self.queue.back(),
+            Some(Weighed {
+                entry: Entry::Fence,
+                ..
+            })
+        ) {
+            return;
+        }
+        self.queue.push_back(Weighed {
+            entry: Entry::Fence,
+            weight: 0,
+        });
     }
 
     /// The oldest entry.

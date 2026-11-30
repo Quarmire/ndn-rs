@@ -55,6 +55,12 @@ pub(crate) const UNKNOWN_EPOCH_ASK_EVERY: Duration = Duration::from_secs(1);
 /// The time between two attempts to renew a session whose renewal failed.
 pub(crate) const RENEW_RETRY: Duration = Duration::from_secs(10);
 
+/// How long a session an attached app reads is good for: as good as for ever, since the holder
+/// renews it and says (`READ_END`) when it ends, and a reader that went by a clock of its own
+/// would end sessions the holder holds (`READ_OPENED` names a lifetime, informational).
+#[cfg(feature = "attach")]
+pub(crate) const READ_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
 /// Why a session ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EndReason {
@@ -297,7 +303,10 @@ pub(crate) struct RecvSession {
     /// What the judges said when the sender was last judged.
     generation: AtomicU64,
     fold_version: AtomicU64,
-    judge: Arc<Judge>,
+    /// The judge of this device, which the sender was judged by. `None` for a session an attached
+    /// app reads: its holder judged the sender and keeps judging it (a `READ_END` says when it no
+    /// longer stands), so there is nothing to ask again here.
+    judge: Option<Arc<Judge>>,
     live_fold: Arc<AtomicU64>,
     /// The holder's reading half, when it holds this session for attached readers.
     watch: Mutex<Option<Arc<dyn SessionWatch>>>,
@@ -356,8 +365,56 @@ impl RecvSession {
             }),
             generation: AtomicU64::new(judged_at.0),
             fold_version: AtomicU64::new(judged_at.1),
-            judge,
+            judge: Some(judge),
             live_fold,
+            watch: Mutex::new(None),
+        }
+    }
+
+    /// A session an attached app reads, installed from the holder's `READ_OPENED`: the key `K`,
+    /// the terms the holder holds and the sender's Ed25519 key (`signer`) are the holder's
+    /// verdict, so no certificate is walked here and no judge is asked. It lasts until the holder
+    /// says it ended ([`READ_LIFETIME`] is as good as for ever: the holder renews it).
+    #[cfg(feature = "attach")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read(
+        id: u64,
+        sender: Name,
+        space: Name,
+        mode: ChannelMode,
+        slot: u16,
+        key: ChannelKey,
+        key_epoch: u32,
+        terms: Terms,
+        signer: [u8; 32],
+        now: Instant,
+    ) -> RecvSession {
+        let frame = key.frame_key(id, key_epoch);
+        RecvSession {
+            id,
+            space,
+            mode,
+            slot,
+            state: Mutex::new(State {
+                current: Held {
+                    epoch: key_epoch,
+                    _key: key,
+                    frame,
+                },
+                previous: None,
+                installed: now,
+                lifetime: READ_LIFETIME,
+                terms,
+                sender_key: sender.clone(),
+                signer_public: signer_key_of(None, Some(signer)),
+                retry_at: None,
+                ended: None,
+            }),
+            sender,
+            generation: AtomicU64::new(0),
+            fold_version: AtomicU64::new(0),
+            judge: None,
+            live_fold: Arc::new(AtomicU64::new(0)),
             watch: Mutex::new(None),
         }
     }
@@ -621,13 +678,38 @@ impl RecvSession {
         }
     }
 
+    /// The holder gave a session an attached app reads a new key (`READ_REKEY`): the key before
+    /// stays acceptable for [`REKEY_GRACE`], as after a renewal. A key epoch not newer than the
+    /// one held changes nothing (`false`).
+    #[cfg(feature = "attach")]
+    pub(crate) fn rekey_read(&self, key: ChannelKey, key_epoch: u32, now: Instant) -> bool {
+        let mut state = self.state.lock();
+        if state.ended.is_some() || !newer(key_epoch, state.current.epoch) {
+            return false;
+        }
+        let frame = key.frame_key(self.id, key_epoch);
+        let old = std::mem::replace(
+            &mut state.current,
+            Held {
+                epoch: key_epoch,
+                _key: key,
+                frame,
+            },
+        );
+        state.previous = Some((old, now + REKEY_GRACE));
+        state.installed = now;
+        true
+    }
+
     /// Whether the verdict on the sender still stands as far as two counters say: neither the
     /// trust generation ([`Judge::generation`]) nor the space's fold version has moved since the
     /// sender was judged. The frame layer asks it per frame; when it is false, it calls
     /// [`Self::recheck`] before delivering that frame.
     pub(crate) fn is_current(&self) -> bool {
-        self.generation.load(Ordering::SeqCst) == self.judge.generation()
-            && self.fold_version.load(Ordering::SeqCst) == self.live_fold.load(Ordering::SeqCst)
+        self.judge.as_ref().is_none_or(|judge| {
+            self.generation.load(Ordering::SeqCst) == judge.generation()
+                && self.fold_version.load(Ordering::SeqCst) == self.live_fold.load(Ordering::SeqCst)
+        })
     }
 
     /// Judge the sender again from what this node holds now (offline, synchronous), and take the
@@ -638,11 +720,11 @@ impl RecvSession {
         if let Some(why) = self.ended() {
             return Err(why);
         }
+        let Some(judge) = &self.judge else {
+            return Ok(());
+        };
         // Read before judging, so a move during the judgement is judged on the next call.
-        let judged_at = (
-            self.judge.generation(),
-            self.live_fold.load(Ordering::SeqCst),
-        );
+        let judged_at = (judge.generation(), self.live_fold.load(Ordering::SeqCst));
         let verdict = match node.space_of(&self.space).filter(|s| !s.follower) {
             None => Err(EndReason::Left),
             Some(held) => {
@@ -909,7 +991,7 @@ impl RecvSessions {
     /// every frame header, so a session that names an id another channel holds is refused with
     /// [`IdHeld`] and nothing changes: otherwise a second writer could take the frames of the
     /// first.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "attach"))]
     pub(crate) fn insert(&self, session: Arc<RecvSession>) -> Result<(), IdHeld> {
         let mut store = self.store.lock();
         self.insert_in(&mut store, session)

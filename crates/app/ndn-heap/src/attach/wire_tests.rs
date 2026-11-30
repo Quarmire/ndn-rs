@@ -1662,7 +1662,7 @@ fn the_registry_has_no_collision_and_the_right_parity() {
     }
     for ty in R9_FIELDS {
         assert!(
-            (0x0721..=0x0757).contains(&ty),
+            (0x0721..=0x0759).contains(&ty),
             "{ty:#06x}: R9's field block"
         );
     }

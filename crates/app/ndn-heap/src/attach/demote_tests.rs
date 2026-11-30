@@ -23,7 +23,7 @@ use super::reattach_tests::{
 use super::wire::{Record, Refused, SpaceIs};
 use crate::Heap;
 use crate::chan::items::Items;
-use crate::chan::verbs::{EmitOptions, GetNotice, GetOptions, Live, LiveEnd, Select};
+use crate::chan::verbs::{EmitOptions, GetNotice, GetOptions, Live, Select};
 use crate::chan::verbs::{Heads, StateNotices};
 use crate::error::{HeapError, NextStep};
 use crate::node::Node;
@@ -940,30 +940,71 @@ async fn a_kept_feed_with_every_head_diffs_what_it_told_against_the_new_holders_
 // -- Live emissions -----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_get_with_live_emissions_is_told_its_live_part_ended_and_its_kept_part_goes_on() {
-    let d = duo().await;
+async fn a_get_with_live_emitted_over_a_demoted_process_keeps_reading() {
+    use crate::chan::ring_kit::Host;
+    let mut d = duo().await;
     let heap = d.alice.clone();
-    heap.put(&n("/a"), Bytes::from("one"), opts())
-        .await
-        .unwrap();
     let mut items = heap
-        .get(Select::Prefix(Name::root()), GetOptions::default())
+        .get(
+            Select::Prefix(Name::root()),
+            GetOptions {
+                kept: false,
+                ..GetOptions::default()
+            },
+        )
         .unwrap();
-    items.caught_up().await;
-    assert_eq!(items.next().await.unwrap().unwrap().path, n("/a"));
-    let _attached = d._nodes.nodes[0].demote(config()).await.unwrap();
-
-    let next = tokio::time::timeout(Duration::from_secs(5), items.next())
+    let attached = d._nodes.nodes[0].demote(config()).await.unwrap();
+    // The live part is not ended: it goes on at the new holder, and says the holder changed.
+    let told = tokio::time::timeout(Duration::from_secs(5), items.next())
         .await
-        .expect("the live part is told it ended, not left silent")
-        .expect("the stream goes on: its kept part is not over");
-    match next {
-        Err(GetNotice::LiveEnded(LiveEnd::NoPath { why })) => {
-            assert!(why.contains("handed"), "{why}");
-            assert!(why.contains("emissions"), "{why}");
+        .expect("told that the source changed")
+        .expect("the stream goes on");
+    assert_eq!(told, Err(GetNotice::HolderChanged));
+
+    // The agent starts with channels and a ring host; the editor is attached to it, and a
+    // sibling app of the agent emits.
+    let host = Host::new();
+    attached.attach_ring_host(Arc::new(Arc::clone(&host)));
+    d._nodes.kill_and_replace(0).await;
+    d._nodes.nodes[0]
+        .handle()
+        .attach_ring_host(Arc::new(Arc::clone(&host)));
+    let agent = Rig::over(
+        d._nodes.nodes[0].handle(),
+        None,
+        super::holder_delegate_tests::limits(),
+    );
+    agent.auth.set("editor", &[(space(), Right::Own)]);
+    agent.auth.set("author", &[(space(), Right::Write)]);
+    attached.rebind(relink(&agent, "editor")).await.unwrap();
+    let author = super::node_kit::link_node_with(&agent, "author", |c| {
+        *c = AttachedConfig::new("author").welcomed(n("/alice"), d._nodes.nodes[0].name().clone());
+    });
+    author.node.attach_ring_host(Arc::new(Arc::clone(&host)));
+    let author_heap = author.node.open(&space()).await.unwrap();
+    let emitting = tokio::spawn(async move {
+        for i in 0..200u32 {
+            let _ = author_heap
+                .emit(
+                    &n("/e"),
+                    Bytes::from(format!("m{i}")),
+                    EmitOptions::latest(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        other => panic!("{other:?}"),
-    }
+    });
+    let got = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(got) = items.next().await.unwrap() {
+                return got;
+            }
+        }
+    })
+    .await
+    .expect("the demoted process's get reads the author's emission at the new holder");
+    assert_eq!(got.path, n("/e"));
+    emitting.abort();
 }
 
 // -- Own channels, the query of a `get`, a refused serving, a stranger ---------------------------

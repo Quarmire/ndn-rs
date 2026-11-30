@@ -93,6 +93,7 @@ fn read_opened(slot: u16, slots: Vec<u16>, mode: ChannelMode) -> ReadOpened {
         slot,
         slots,
         sender: n("/d"),
+        person: n("/p"),
         mode,
         key: secret(0x55),
         key_epoch: 3,
@@ -300,7 +301,8 @@ pub(super) fn r9_goldens() -> Vec<(&'static str, Record, String)> {
             "read opened, with the siblings",
             Record::ReadOpened(read_opened(1, vec![1, 2], ChannelMode::Reliable)),
             format!(
-                "FD0719 CE {REQ4} {ID} FD0725 01 01 FD0730 04 00 01 00 02 FD0729 03 08 01 64 \
+                "FD0719 D5 {REQ4} {ID} FD0725 01 01 FD0730 04 00 01 00 02 FD0729 03 08 01 64 \
+                 FD0759 03 08 01 70 \
                  FD072D 01 02 FD0737 20 {} FD0739 01 03 FD073B 01 02 FD073D 01 FA \
                  FD074B 20 {} FD074D 38 FD072F 03 08 01 72 FD0731 20 {} 81 01 02 \
                  83 08 01 02 03 04 05 06 07 08 FD0745 01 09 FD0735 02 04 B0 FD074F 02 0E 10",
@@ -322,7 +324,7 @@ pub(super) fn r9_goldens() -> Vec<(&'static str, Record, String)> {
                 ..read_opened(0, vec![0], ChannelMode::Latest)
             }),
             format!(
-                "FD0719 F2 {REQ4} {ID} FD0725 01 00 FD0729 03 08 01 64 \
+                "FD0719 F9 {REQ4} {ID} FD0725 01 00 FD0729 03 08 01 64 FD0759 03 08 01 70 \
                  FD072D 01 01 FD0737 20 {} FD0739 01 03 FD073B 01 02 FD073D 01 FA \
                  FD074B 20 {} FD074D 38 FD072F 03 08 01 72 FD0731 20 {} 81 01 01 \
                  83 08 00 00 00 00 00 00 00 00 FD0745 01 09 {TABLE_HEX} {WINDOW_HEX} \
@@ -538,6 +540,7 @@ fn the_numbers_are_the_documents() {
         (H_LIMITS, 0x0751),
         (H_WELCOME, 0x0753),
         (H_EVIDENCE, 0x0757),
+        (H_PERSON, 0x0759),
     ];
     for (got, want) in odd {
         assert_eq!(got, want);
@@ -569,13 +572,13 @@ fn the_numbers_are_the_documents() {
     listed.sort_unstable();
     assert_eq!(owned, listed);
     for ty in R9_FIELDS {
-        assert!((0x0721..=0x0757).contains(&ty), "{ty:#06x}");
+        assert!((0x0721..=0x0759).contains(&ty), "{ty:#06x}");
     }
 }
 
 #[test]
 fn the_free_numbers_of_r9s_block_are_unknown() {
-    // 0x0757 is a field (H_EVIDENCE), 0x0759-0x0777 are free: odd is critical, even skipped.
+    // 0x0759 is a field (H_PERSON), 0x075B-0x0777 are free: odd is critical, even skipped.
     for ty in [0x0757, 0x0759, 0x0777] {
         assert_eq!(
             wire::decode(Bytes::from(tlv(ty, &hx(REQ1)))),
@@ -657,8 +660,8 @@ fn an_unknown_odd_field_is_malformed_and_an_unknown_even_one_is_skipped_in_every
             .unwrap_or_else(|e| panic!("{name}: an unknown even field is skipped: {e}"));
         assert_eq!(skipped, record, "{name}");
         assert_eq!(
-            decoded(plus(&octets, 0x0759, b"")),
-            Err(WireError::UnknownCritical(0x0759)),
+            decoded(plus(&octets, 0x075B, b"")),
+            Err(WireError::UnknownCritical(0x075B)),
             "{name}: an odd number nobody defines"
         );
         // A field of R6, and a field of R9 that the record does not list.

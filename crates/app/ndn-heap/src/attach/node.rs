@@ -501,6 +501,8 @@ pub(crate) enum Pending {
     Kept(KeptRoute),
     Answers(AnswersRoute),
     Serve(ServeRoute),
+    /// A listener's `READ_OPEN` (the app's reading half, [`super::reader`]).
+    Read(super::reader::ReadRoute),
 }
 
 /// Where the node stands with its holder (`SHAPES-ATTACH.md` §6.1).
@@ -653,6 +655,8 @@ pub(crate) struct Shared {
     pub(crate) handed: Mutex<Option<super::demote::Handover>>,
     /// The app's channel-only node: its delegated channels and its local feed.
     pub(crate) chan: Arc<super::channel::ChanNode>,
+    /// The app's reading half: its listeners, the sessions the holder named and their rings.
+    pub(crate) reader: super::reader::Reader,
 }
 
 impl Drop for Shared {
@@ -704,6 +708,14 @@ impl Shared {
     /// Forget what the table holds under `req`.
     pub(crate) fn unregister(&self, req: u64) -> Option<Pending> {
         self.table.lock().map.remove(&req)
+    }
+
+    /// The listener whose `READ_OPEN` is `req`, if the table holds it.
+    pub(crate) fn read_listener(&self, req: u64) -> Option<Arc<super::reader::Listener>> {
+        match self.table.lock().map.get(&req) {
+            Some(Pending::Read(route)) => route.listener(),
+            _ => None,
+        }
     }
 
     /// Replace the route of a kept stream by one under a new request id, and send `UNWATCH` for
@@ -958,7 +970,7 @@ impl Shared {
                 match pending {
                     Pending::Serve(route) => serves.push(route.clone()),
                     Pending::Answers(_) => gone.push(*req),
-                    Pending::Call(_) | Pending::Kept(_) => {}
+                    Pending::Call(_) | Pending::Kept(_) | Pending::Read(_) => {}
                 }
             }
             let answers: Vec<AnswersRoute> = gone
@@ -1038,8 +1050,10 @@ impl Shared {
             Record::ReceiverAdded(r) => self.chan.receiver_added(self, r),
             Record::Rekey(r) => self.chan.rekey(self, r),
             Record::ChanEnd(r) => self.chan.ended_by_holder(self, r),
-            // R9's reading half is the reader's (SHAPES-ATTACH §4.4.1): no read was asked for.
-            Record::ReadOpened(_) | Record::ReadRekey(_) | Record::ReadEnd(_) => {}
+            // R9's reading half: a session the holder names for a listener, its key, its end.
+            Record::ReadOpened(r) => self.reader.opened(self, r),
+            Record::ReadRekey(r) => self.reader.rekeyed(r),
+            Record::ReadEnd(r) => self.reader.ended(self, r),
             // What only an app sends, and the connection's own first records.
             Record::Hello(_)
             | Record::Welcome(_)
@@ -1111,6 +1125,7 @@ impl Shared {
             Some(Pending::Kept(route)) => route.refused(refused.failure()),
             Some(Pending::Answers(route)) => route.refused(refused.failure()),
             Some(Pending::Serve(route)) => route.refused(refused.failure()),
+            Some(Pending::Read(route)) => route.refused(self, req, &refused.failure()),
             None => self.drop_reply(req),
         }
     }
@@ -1149,7 +1164,8 @@ impl Shared {
                 drop(table);
                 route.registered();
             }
-            None => {
+            // The holder answers a `READ_OPEN` with `READ_OPENED`s and a refusal, never `DONE`.
+            Some(Pending::Read(_)) | None => {
                 drop(table);
                 self.drop_reply(req);
             }
@@ -1462,6 +1478,7 @@ impl AttachedNode {
             questions_dropped: AtomicU64::new(0),
             handed: Mutex::new(None),
             chan: super::channel::ChanNode::new(),
+            reader: super::reader::Reader::new(),
         });
         AttachedNode { shared }
     }

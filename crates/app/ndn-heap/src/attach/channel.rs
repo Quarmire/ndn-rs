@@ -64,7 +64,9 @@ use crate::chan::frag::LargeBudget;
 use crate::chan::items::Sink;
 use crate::chan::key::ChannelKey;
 use crate::chan::limits::{FRAME_POOL_BYTES, MIN_FRAME_LEN};
-use crate::chan::local::{Local, SinkSet};
+use crate::chan::local::Local;
+use crate::chan::rx::{Receivers, RxHost, RxNode, RxStats};
+use crate::chan::sessions::RecvSessions;
 use crate::chan::tx::{
     CheckpointSigner, Checkpointing, FRAME_CAP, HolderSigner, KeySource, Refused, SignOutcome,
     SignRequest, TxChannel, TxStats,
@@ -157,9 +159,15 @@ enum Early {
 
 /// The app's channel-only node (`SHAPES-ATTACH.md` §4.4.1): no store, no sync, no forwarder.
 pub(crate) struct ChanNode {
-    /// The sinks of the app's own `get`s: what the local feed delivers into, and where the reading
-    /// half registers the sinks it fills.
-    sinks: Arc<SinkSet>,
+    /// The receiver of the app's reading half: the sinks of the app's own `get`s (which the local
+    /// feed of each channel the app writes delivers into, and which the rings the holder names
+    /// are delivered into), the channels read and their budgets.
+    rx: Receivers,
+    /// The sessions the holder named for the app (`READ_OPENED`), as a held node holds the ones
+    /// it asked for.
+    sessions: RecvSessions,
+    /// What the receiver counted.
+    rx_stats: RxStats,
     tasks: Arc<Tasks>,
     pool: FramePool,
     tx_stats: Arc<TxStats>,
@@ -181,7 +189,9 @@ impl Drop for ChanNode {
 impl ChanNode {
     pub(crate) fn new() -> Arc<ChanNode> {
         Arc::new(ChanNode {
-            sinks: Arc::new(SinkSet::default()),
+            rx: Receivers::default(),
+            sessions: RecvSessions::default(),
+            rx_stats: RxStats::default(),
             tasks: Tasks::new(),
             pool: FramePool::new(FRAME_POOL_BYTES),
             tx_stats: Arc::new(TxStats::default()),
@@ -201,11 +211,49 @@ impl ChanNode {
     /// Register the sink of an `Items` of this node: the local feed delivers the app's own
     /// emissions into it, and the reading half delivers what the holder reads for it.
     pub(crate) fn add_sink(&self, sink: Arc<Sink>) {
-        self.sinks.add(sink);
+        self.rx.add_sink(sink);
     }
 
     pub(crate) fn remove_sink(&self, sink: &Arc<Sink>) {
-        self.sinks.remove(sink);
+        self.rx.remove_sink(sink);
+    }
+
+    /// The receiver's side of this node, with `host` for what only the app can do.
+    pub(crate) fn rx_node<'a>(&'a self, host: &'a dyn RxHost) -> RxNode<'a> {
+        RxNode {
+            rx: &self.rx,
+            stats: &self.rx_stats,
+            sessions: &self.sessions,
+            pool: &self.pool,
+            host,
+        }
+    }
+
+    /// The receiver.
+    pub(crate) fn rx(&self) -> &Receivers {
+        &self.rx
+    }
+
+    /// The sessions the holder named.
+    pub(crate) fn sessions(&self) -> &RecvSessions {
+        &self.sessions
+    }
+
+    /// The node's own tasks.
+    pub(crate) fn tasks(&self) -> &Arc<Tasks> {
+        &self.tasks
+    }
+
+    /// The ring host, if the app gave one.
+    pub(crate) fn host(&self) -> Option<Arc<dyn CarrierHost>> {
+        self.host.read().clone()
+    }
+
+    /// An `Items` poll gives its sink what the receiver held back for a clock that moved: one
+    /// test of one flag when nothing is held.
+    #[inline(always)]
+    pub(crate) fn sweep_held(&self) {
+        self.rx.sweep_held_if_any(&self.rx_stats);
     }
 
     /// The counters of the frame layer (what the channels wrote).
@@ -329,7 +377,7 @@ impl ChanNode {
             ))),
             live: Arc::clone(&live),
             local: Local::new(
-                Arc::clone(&self.sinks),
+                self.rx.sink_set(),
                 space.clone(),
                 mode,
                 Author::shared(person, device),

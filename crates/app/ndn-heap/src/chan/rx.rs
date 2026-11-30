@@ -32,7 +32,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_transport::side_header::HeaderError;
-use ndn_transport::{FaceId, POOLED_MIN, SideClass, SideKind};
+use ndn_transport::{FaceId, FramePool, POOLED_MIN, SideClass, SideKind};
 use parking_lot::{Mutex, RwLock};
 
 use super::aead::{Aead, FrameCipher};
@@ -54,6 +54,8 @@ use super::replay::{Replay, ReplayWindow};
 use super::rx_hold::Hold;
 use super::rx_names::{Held, Names, Seen};
 use super::sessions::{EndReason, RecvSession, RecvSessions, Unknown};
+#[cfg(feature = "attach")]
+use super::verbs::Modes;
 use super::verbs::{Author, Emitted, Got, Kind, LiveEnd, Trust};
 use super::verify::{
     Accepted, Bucket, Budget, Ceiling, Charge, Dup, Judged, Mismatch, NotKept, Share, Silence,
@@ -96,6 +98,70 @@ pub(crate) fn bar_said(attached: bool, face: u64) -> String {
              `side/quarantine` management verb)"
         )
     }
+}
+
+/// The parts of a node the receiver works with, borrowed for the length of one frame. The receiver
+/// is one piece of code in two places: the node that holds a space (its sessions come from signed
+/// answers) and an attached app's channel-only node (its sessions come from the holder's
+/// `READ_OPENED`, and it has no forwarder, no judge and no record of the space). What differs is
+/// behind [`RxHost`]; the tables are the same types.
+#[derive(Clone, Copy)]
+pub(crate) struct RxNode<'a> {
+    pub(crate) rx: &'a Receivers,
+    pub(crate) stats: &'a RxStats,
+    pub(crate) sessions: &'a RecvSessions,
+    pub(crate) pool: &'a FramePool,
+    pub(crate) host: &'a dyn RxHost,
+}
+
+/// A receiver asks the sender of a channel for its session again (a frame came under a key epoch
+/// not held, far ahead of the sequences held, or at sequences refused as too old, or a key holder
+/// wrote the names it reads by).
+pub(crate) struct AskAgain {
+    pub(crate) space: Name,
+    pub(crate) sender: Name,
+    pub(crate) mode: ChannelMode,
+    pub(crate) slot: u16,
+    pub(crate) channel: u64,
+    pub(crate) why: &'static str,
+    /// The replay window's highest when frames were refused as too old: what the sender's
+    /// answer is checked against ([`ChannelRx::window_checked`]).
+    pub(crate) probed: Option<u64>,
+}
+
+/// A `Window` receiver asks its sender again for the sequences from `since`.
+pub(crate) struct AskSince {
+    pub(crate) space: Name,
+    pub(crate) sender: Name,
+    pub(crate) mode: ChannelMode,
+    pub(crate) slot: u16,
+    pub(crate) since: u64,
+}
+
+/// What the receiver needs of the node it runs in, beyond its tables (see [`RxNode`]). Every
+/// method is for an event that costs more than a frame (an ask, an alert, an end): none is called
+/// per frame in the steady state.
+pub(crate) trait RxHost: Send + Sync {
+    /// The person of the device `device` as this node judges it: `Author::by` of its items.
+    fn author_person(&self, device: &Name) -> Name;
+    /// The clock, in milliseconds, evidence is stamped with.
+    fn clock_ms(&self) -> u64;
+    /// Judge the sender of `session` again after the trust generation or the record moved. An
+    /// attached app's sessions are the holder's verdict: it is never asked.
+    fn recheck(&self, session: &RecvSession) -> Result<(), EndReason>;
+    /// What is said of the bar of the face a forged frame came over ([`bar_said`]).
+    fn bar_said(&self, face: u64) -> String;
+    /// Bar the face `ingress` from channel frames, if this node can.
+    fn bar(&self, ingress: u64);
+    /// Keep evidence that a frame is not the sender's (and, for an attached app, send it to the
+    /// holder: `EVIDENCE`).
+    fn evidence(&self, evidence: ChannelEvidence);
+    /// Raise `alert` for `space`.
+    fn alert(&self, space: &Name, alert: Alert);
+    /// Ask the sender again (see [`AskAgain`]); returns at once.
+    fn ask_again(&self, ask: AskAgain);
+    /// Ask a `Window` sender again for a gap; `done` is cleared when the ask is over.
+    fn ask_since(&self, ask: AskSince, done: Arc<AtomicBool>);
 }
 
 /// What the receiver counted: the proof of what a frame cost and why it was not delivered.
@@ -598,19 +664,19 @@ impl Drop for Waiting<'_> {
 }
 
 impl ChannelRx {
-    fn new(session: &Arc<RecvSession>, node: &NodeInner) -> ChannelRx {
+    fn new(session: &Arc<RecvSession>, node: &RxNode<'_>) -> ChannelRx {
         let terms = session.terms();
         let writer = session.sender().clone();
         let frame_max = usize::try_from(terms.frame_max).unwrap_or(usize::MAX);
         let period =
             (terms.ckpt_ms > 0).then(|| Duration::from_millis(terms.ckpt_ms.clamp(1, 2_000)));
-        let share = period.map(|_| node.chan.rx.budget.share());
+        let share = period.map(|_| node.rx.budget.share());
         ChannelRx {
             channel: session.id(),
             space: session.space().clone(),
             mode: session.mode(),
             slot: session.slot(),
-            author: Author::shared(node.person_of(&writer), writer),
+            author: Author::shared(node.host.author_person(&writer), writer),
             aead: terms.aead,
             datagram_limit: frame_max.clamp(MIN_FRAME_LEN, STREAM_FRAME_MAX),
             stream_limit: frame_max.clamp(STREAM_FRAME_DEFAULT, STREAM_FRAME_MAX),
@@ -684,8 +750,8 @@ impl ChannelRx {
     /// demoted): every sink of the channel is told, in its place in the stream. A gap in the
     /// stream lane of `Reliable` and `Window` is told here and not again by the sequence rule
     /// when the next frame shows the jump; a `Window` receiver asks again for what it lost.
-    pub(crate) fn ring_gap(&self, node: &NodeInner, stream: bool, missed: u64) {
-        let lanes = self.lanes(&node.chan.rx);
+    pub(crate) fn ring_gap(&self, node: &RxNode<'_>, stream: bool, missed: u64) {
+        let lanes = self.lanes(node.rx);
         let mut st = self.state.lock();
         if st.ended {
             return;
@@ -701,7 +767,7 @@ impl ChannelRx {
                 sink.gap(missed);
             }
         }
-        node.chan.stats.rx.gaps.bump();
+        node.stats.gaps.bump();
     }
 
     /// The sequence the sender said its next message takes, if a `HELLO` came.
@@ -825,13 +891,13 @@ impl ChannelRx {
 
     async fn receive(
         &self,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         header: Header,
         frame: Bytes,
         ingress: u64,
         now: Instant,
     ) -> Delivery {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         let limit = match header.class {
             SideClass::Datagram => self.datagram_limit,
             SideClass::Stream => self.stream_limit,
@@ -845,7 +911,7 @@ impl ChannelRx {
             stats.wrong_class.bump();
             return Delivery::Dropped(Dropped::WrongClass);
         }
-        let lanes = self.lanes(&node.chan.rx);
+        let lanes = self.lanes(node.rx);
         // Back pressure: a stream frame is not taken while an `Items` that blocks has no room.
         let mut now = now;
         let mut waited = false;
@@ -872,12 +938,10 @@ impl ChannelRx {
         // The generation check: the sender is judged again when the trust generation or the
         // space's record moved since, before this frame is taken.
         if !self.session.is_current()
-            && let Err(why) = self.session.recheck(node)
+            && let Err(why) = node.host.recheck(&self.session)
         {
             stats.not_member.bump();
-            node.chan
-                .rx
-                .end_channel(&node.chan.sessions, self.channel, &why);
+            node.rx.end_channel(node.sessions, self.channel, &why);
             return Delivery::Ended(why);
         }
         let Some((key, epoch)) = self.session.frame_key_epoch(header.key_epoch, now) else {
@@ -896,7 +960,7 @@ impl ChannelRx {
 
     /// What a frame left to do once its lock was let go: tell the host, bar faces, end the
     /// session, ask again.
-    fn finish(&self, node: &NodeInner, post: Post, now: Instant, delivery: Delivery) -> Delivery {
+    fn finish(&self, node: &RxNode<'_>, post: Post, now: Instant, delivery: Delivery) -> Delivery {
         let Post {
             reask,
             end,
@@ -906,7 +970,7 @@ impl ChannelRx {
             resync,
             wedge,
         } = post;
-        let bar_attached = node.chan.bar.get().is_some();
+        let host = node.host;
         for alert in alerts {
             match &alert {
                 Alert::ChannelForgery {
@@ -918,7 +982,7 @@ impl ChannelRx {
                 } => tracing::warn!(
                     %writer, channel = format_args!("{channel:016x}"), seq, via = via.0,
                     "a frame of this channel is not the sender's: a key holder made it; {}",
-                    bar_said(bar_attached, via.0)
+                    host.bar_said(via.0)
                 ),
                 Alert::ChannelCheckpoint {
                     writer,
@@ -928,27 +992,19 @@ impl ChannelRx {
                 } => tracing::warn!(
                     %writer, channel = format_args!("{channel:016x}"), via = via.0,
                     "a checkpoint of this channel is not the sender's: the session was dropped; {}",
-                    bar_said(bar_attached, via.0)
+                    host.bar_said(via.0)
                 ),
                 _ => {}
             }
-            if let Some(space) = node.space_of(&self.space) {
-                space.tell(Change::Alert(alert));
-            }
+            host.alert(&self.space, alert);
         }
-        if !bars.is_empty()
-            && let Some(bar) = node.chan.bar.get()
-        {
-            for ingress in bars {
-                bar.bar(ingress);
-            }
+        for ingress in bars {
+            host.bar(ingress);
         }
         if let Some(why) = end {
             self.session.end(why.clone());
-            node.chan.sessions.remove(self.channel);
-            node.chan
-                .rx
-                .end_channel(&node.chan.sessions, self.channel, &why);
+            node.sessions.remove(self.channel);
+            node.rx.end_channel(node.sessions, self.channel, &why);
             return Delivery::Ended(why);
         }
         if let Some(since) = reask {
@@ -983,8 +1039,8 @@ impl ChannelRx {
 
     /// A frame under a key epoch the session does not hold: no AEAD attempt. The sender is asked
     /// again, at most once a second per sender.
-    fn unknown_epoch(&self, node: &NodeInner, now: Instant) -> Delivery {
-        let stats = &node.chan.stats.rx;
+    fn unknown_epoch(&self, node: &RxNode<'_>, now: Instant) -> Delivery {
+        let stats = node.stats;
         stats.unknown_epoch.bump();
         if !self.ask_again(node, now, "a frame came under a new key epoch", None) {
             stats.unknown_channel.bump();
@@ -1001,13 +1057,13 @@ impl ChannelRx {
     /// False when this node holds no session of the channel any more.
     fn ask_again(
         &self,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         now: Instant,
         why: &'static str,
         probed: Option<u64>,
     ) -> bool {
-        let stats = &node.chan.stats.rx;
-        match node.chan.sessions.unknown_epoch(self.channel, now) {
+        let stats = node.stats;
+        match node.sessions.unknown_epoch(self.channel, now) {
             Unknown::Ask {
                 space,
                 sender,
@@ -1015,25 +1071,14 @@ impl ChannelRx {
                 slot,
             } => {
                 stats.epoch_asks.bump();
-                let channel = self.channel;
-                let node = node.arc();
-                let task = Arc::clone(&node);
-                node.tasks.spawn(async move {
-                    match task
-                        .chan_ask_slot(&space, &sender, mode, Some(slot))
-                        .await
-                    {
-                        Err(error) => {
-                            tracing::debug!(%space, %sender, ?mode, "asking again ({why}) failed: {error}");
-                        }
-                        Ok(_) => {
-                            if let Some(probed) = probed
-                                && let Some(ch) = task.chan.rx.channel(channel)
-                            {
-                                ch.window_checked(&task, probed);
-                            }
-                        }
-                    }
+                node.host.ask_again(AskAgain {
+                    space,
+                    sender,
+                    mode,
+                    slot,
+                    channel: self.channel,
+                    why,
+                    probed,
                 });
                 true
             }
@@ -1053,7 +1098,7 @@ impl ChannelRx {
     /// far ahead, within the jump bound): it is put back at the sender's sequence, and the
     /// frames the sender sends from there are taken again. Otherwise the refusals were of
     /// genuinely old frames, and nobody asks again for a while.
-    fn window_checked(&self, node: &NodeInner, probed: u64) {
+    fn window_checked(&self, node: &RxNode<'_>, probed: u64) {
         let signed = self.session.seq();
         let mut st = self.state.lock();
         if st.ended {
@@ -1061,7 +1106,7 @@ impl ChannelRx {
         }
         if probed >= signed && st.replay.ahead_of(signed) {
             st.replay.rebase(signed);
-            node.chan.stats.rx.window_rebased.bump();
+            node.stats.window_rebased.bump();
             tracing::warn!(
                 writer = %self.author.writer, channel = format_args!("{:016x}", self.channel),
                 window = probed, sender = signed,
@@ -1073,35 +1118,28 @@ impl ChannelRx {
     }
 
     /// Ask the `Window` sender again for the sequences from `since`.
-    fn reask(&self, node: &NodeInner, since: u64) {
+    fn reask(&self, node: &RxNode<'_>, since: u64) {
         if self.reasking.swap(true, Ordering::AcqRel) {
             return;
         }
-        node.chan.stats.rx.reasks.bump();
-        let (space, sender, mode, slot) = (
-            self.space.clone(),
-            self.author.writer.clone(),
-            self.mode,
-            self.slot,
+        node.stats.reasks.bump();
+        node.host.ask_since(
+            AskSince {
+                space: self.space.clone(),
+                sender: self.author.writer.clone(),
+                mode: self.mode,
+                slot: self.slot,
+                since,
+            },
+            Arc::clone(&self.reasking),
         );
-        let flag = Arc::clone(&self.reasking);
-        let task = node.arc();
-        node.tasks.spawn(async move {
-            if let Err(why) = task
-                .chan_ask_since(&space, &sender, mode, Some(slot), Some(since))
-                .await
-            {
-                tracing::debug!(%space, %sender, "asking again for a gap failed: {why}");
-            }
-            flag.store(false, Ordering::Release);
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
     fn process(
         &self,
         st: &mut RxState,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         lanes: &Lanes,
         header: Header,
         frame: Bytes,
@@ -1113,7 +1151,7 @@ impl ChannelRx {
         resumed: bool,
         post: &mut Post,
     ) -> Delivery {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         if st.ended {
             stats.unknown_channel.bump();
             return Delivery::Dropped(Dropped::UnknownChannel);
@@ -1124,7 +1162,7 @@ impl ChannelRx {
             swept += verified.names.sweep(now);
         }
         if swept > 0 {
-            node.chan.rx.held.fetch_sub(swept, Ordering::AcqRel);
+            node.rx.held.fetch_sub(swept, Ordering::AcqRel);
             for _ in 0..swept {
                 stats.unknown_name.bump();
             }
@@ -1175,7 +1213,7 @@ impl ChannelRx {
                 Bytes::copy_from_slice(&frame)
             }
         });
-        let opened = match open_in(&st.ciphers[at].1, frame, limit, &node.chan.pool) {
+        let opened = match open_in(&st.ciphers[at].1, frame, limit, node.pool) {
             Ok(opened) => opened,
             Err(FrameError::Authentication) => {
                 stats.unauthentic.bump();
@@ -1312,7 +1350,7 @@ impl ChannelRx {
     fn dispatch(
         &self,
         st: &mut RxState,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         lanes: &Lanes,
         header: Header,
         mut body: Body,
@@ -1324,7 +1362,7 @@ impl ChannelRx {
         resumed: bool,
         post: &mut Post,
     ) -> Delivery {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         // `Verified` sinks of a channel whose sender sends no checkpoints are told, once each,
         // that nothing will be delivered to them.
         if st.verify.is_none() && !lanes.verified.is_empty() {
@@ -1363,7 +1401,7 @@ impl ChannelRx {
             stats.unchecked.add(forgot + u64::from(kept.is_err()));
             covered = handle && kept.is_ok();
             if kept == Err(NotKept::Starved) {
-                node.chan.rx.starved(self, stats, now);
+                node.rx.starved(self, stats, now);
             }
             gone = v.take_forgotten();
             let silence = v.silence(now);
@@ -1463,8 +1501,8 @@ impl ChannelRx {
     /// other channel's, [`Budget`]). Past a bound the oldest is dropped, counted and told as a
     /// `Lagged` to the lanes that had not been given it; when the node's bytes are taken by
     /// channels over their part the frame itself is dropped, and counted `budget_starved`.
-    fn defer(&self, st: &mut RxState, node: &NodeInner, now: Instant, lanes: &Lanes, d: Deferred) {
-        let stats = &node.chan.stats.rx;
+    fn defer(&self, st: &mut RxState, node: &RxNode<'_>, now: Instant, lanes: &Lanes, d: Deferred) {
+        let stats = node.stats;
         let Some(share) = st.share.clone() else {
             // Nothing is held for a channel without checkpoints.
             self.lose(st, stats, lanes, &d);
@@ -1478,7 +1516,7 @@ impl ChannelRx {
                 match share.try_charge(d.bytes) {
                     Charge::Granted => break,
                     Charge::Starved => {
-                        node.chan.rx.starved(self, stats, now);
+                        node.rx.starved(self, stats, now);
                         self.lose(st, stats, lanes, &d);
                         return;
                     }
@@ -1651,7 +1689,7 @@ impl ChannelRx {
     fn second(
         &self,
         st: &mut RxState,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         lanes: &Lanes,
         header: &Header,
         opened: &Opened,
@@ -1661,7 +1699,7 @@ impl ChannelRx {
         now: Instant,
         post: &mut Post,
     ) -> Delivery {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         if header.kind == SideKind::Checkpoint {
             let delivery = self.on_checkpoint(
                 st,
@@ -1726,7 +1764,7 @@ impl ChannelRx {
     #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         kind: EvidenceKind,
         frame: Bytes,
         proof: Bytes,
@@ -1734,7 +1772,7 @@ impl ChannelRx {
         ingress: u64,
         epoch: u32,
     ) {
-        node.chan.evidence.push(ChannelEvidence::new(
+        node.host.evidence(ChannelEvidence::new(
             kind,
             self.channel,
             self.author.writer.clone(),
@@ -1743,7 +1781,7 @@ impl ChannelRx {
             frame,
             FaceId(ingress),
             proof,
-            Timestamp(node.now()),
+            Timestamp(node.host.clock_ms()),
         ));
     }
 
@@ -1755,7 +1793,7 @@ impl ChannelRx {
     fn on_checkpoint(
         &self,
         st: &mut RxState,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         lanes: &Lanes,
         header: &Header,
         plaintext: &Bytes,
@@ -1786,7 +1824,7 @@ impl ChannelRx {
     fn judge_checkpoint(
         &self,
         st: &mut RxState,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         lanes: &Lanes,
         header: &Header,
         plaintext: &Bytes,
@@ -1796,7 +1834,7 @@ impl ChannelRx {
         now: Instant,
         post: &mut Post,
     ) -> Delivery {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         stats.checkpoints.bump();
         let (Some(_), Some(frame)) = (st.verify.as_ref(), kept) else {
             // The sender announced none: there is nothing to judge by, and nothing to refuse.
@@ -1805,7 +1843,7 @@ impl ChannelRx {
         // The cost is bounded before it is paid: a channel and the node verify so many a second,
         // and the rest are dropped here, read by nobody. The checkpoint took its sequence and
         // opened under the key; nothing is concluded about it.
-        if !st.checkpoint_bucket.take(now) || !node.chan.rx.ceiling.take(now) {
+        if !st.checkpoint_bucket.take(now) || !node.rx.ceiling.take(now) {
             stats.checkpoints_over_rate.bump();
             return Delivery::Checkpoint;
         }
@@ -1860,14 +1898,14 @@ impl ChannelRx {
     /// key made it. The session is dropped, the face is barred, the host is alerted.
     fn bad_checkpoint(
         &self,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         header: &Header,
         frame: Bytes,
         ingress: u64,
         epoch: u32,
         post: &mut Post,
     ) -> Delivery {
-        node.chan.stats.rx.bad_checkpoints.bump();
+        node.stats.bad_checkpoints.bump();
         self.record(
             node,
             EvidenceKind::BadCheckpoint,
@@ -1890,7 +1928,7 @@ impl ChannelRx {
                 "a checkpoint of {w}'s channel opened under the channel key and its signature does \
                  not verify under {w}'s key, so a holder of the channel key made it; {}: ask {w} \
                  again once that link is dealt with",
-                bar_said(node.chan.bar.get().is_some(), ingress),
+                node.host.bar_said(ingress),
                 w = self.author.writer
             ),
         };
@@ -1905,13 +1943,13 @@ impl ChannelRx {
     fn expose(
         &self,
         st: &mut RxState,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         lanes: &Lanes,
         mismatches: Vec<Mismatch>,
         proof: &Bytes,
         post: &mut Post,
     ) {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         let mut poisoned = false;
         for m in mismatches {
             stats.mismatches.bump();
@@ -1960,7 +1998,7 @@ impl ChannelRx {
         if poisoned {
             stats.resets.bump();
             let dropped = st.prompt.reset(&self.session.terms().table);
-            node.chan.rx.held.fetch_sub(dropped, Ordering::AcqRel);
+            node.rx.held.fetch_sub(dropped, Ordering::AcqRel);
             post.resync = true;
         }
     }
@@ -1977,14 +2015,14 @@ impl ChannelRx {
     fn release(
         &self,
         st: &mut RxState,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         lanes: &Lanes,
         record: &Record,
         settled: &[u64],
         now: Instant,
         post: &mut Post,
     ) {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         // The hold is over when nothing accepted waits past `unchecked_max` any more: a checkpoint
         // that covers none of what waits (an old one, sealed again by a holder of the key) lifts
         // nothing.
@@ -2074,7 +2112,7 @@ impl ChannelRx {
     fn sequence(
         &self,
         pipe: &mut Pipe,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         sinks: &[Arc<Sink>],
         header: &Header,
         hello: bool,
@@ -2091,7 +2129,7 @@ impl ChannelRx {
             .unwrap_or(if hello { first } else { self.start.min(first) });
         pipe.expected = Some(start.max(next));
         if first > start {
-            node.chan.stats.rx.gaps.bump();
+            node.stats.gaps.bump();
             // A gap the ring told already ([`ChannelRx::ring_gap`]) is not told twice: the sinks
             // have it in its place in the stream, and this frame only moves the expectation.
             if !std::mem::take(&mut pipe.gap_told) {
@@ -2111,14 +2149,14 @@ impl ChannelRx {
         &self,
         st: &mut RxState,
         lane: Lane,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         sinks: &[Arc<Sink>],
         header: &Header,
         body: &mut Body,
         now: Instant,
         post: &mut Post,
     ) -> Delivery {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         let RxState {
             prompt,
             verified,
@@ -2137,7 +2175,7 @@ impl ChannelRx {
             Body::Data(parsed) => {
                 self.sequence(pipe, node, sinks, header, false);
                 let count = parsed.messages.len();
-                node.chan.stats.rx.messages.add(count as u64);
+                node.stats.messages.add(count as u64);
                 for message in parsed.messages.drain(..) {
                     self.accept(pipe, node, sinks, &parsed.names, message, now);
                 }
@@ -2194,13 +2232,13 @@ impl ChannelRx {
     fn accept(
         &self,
         pipe: &mut Pipe,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         sinks: &[Arc<Sink>],
         names: &[Bytes],
         message: Message,
         now: Instant,
     ) {
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         let named = message.name_index();
         let id = message.name_id();
         let resolved = match named {
@@ -2238,7 +2276,7 @@ impl ChannelRx {
             None => match pipe.names.hold(id, message, now) {
                 Held::Kept => {
                     stats.name_held.bump();
-                    node.chan.rx.held.fetch_add(1, Ordering::AcqRel);
+                    node.rx.held.fetch_add(1, Ordering::AcqRel);
                 }
                 Held::Full => {
                     stats.hold_full.bump();
@@ -2255,7 +2293,7 @@ impl ChannelRx {
     fn fragment(
         &self,
         pipe: &mut Pipe,
-        node: &NodeInner,
+        node: &RxNode<'_>,
         sinks: &[Arc<Sink>],
         message: Message,
         name: Name,
@@ -2265,7 +2303,7 @@ impl ChannelRx {
         let Some((offset, total)) = message.fragment() else {
             return;
         };
-        let stats = &node.chan.stats.rx;
+        let stats = node.stats;
         let fragment = Fragment {
             seq: message.seq,
             id: message.name_id(),
@@ -2280,7 +2318,7 @@ impl ChannelRx {
             &fragment,
             self.mode == ChannelMode::Latest,
             |original| seen.contains(original),
-            &node.chan.rx.large,
+            &node.rx.large,
             now,
         );
         stats.frag_started.add(t.started);
@@ -2294,8 +2332,8 @@ impl ChannelRx {
         if t.refused > 0 {
             tracing::warn!(
                 channel = self.channel,
-                held = node.chan.rx.large.used(),
-                limit = node.chan.rx.large.limit(),
+                held = node.rx.large.used(),
+                limit = node.rx.large.limit(),
                 "a message of {total} octets was refused: this node already holds as many octets \
                  of large messages as it may; read the Items that hold them, or ask the sender \
                  for less"
@@ -2334,16 +2372,13 @@ impl ChannelRx {
 
     /// `id` was bound just now: the messages held for it that are within 50 ms are queued, the
     /// older ones are dropped and counted.
-    fn release_id(&self, pipe: &mut Pipe, node: &NodeInner, id: u64, now: Instant) {
-        let stats = &node.chan.stats.rx;
+    fn release_id(&self, pipe: &mut Pipe, node: &RxNode<'_>, id: u64, now: Instant) {
+        let stats = node.stats;
         let (ready, late) = pipe.names.release(id, now);
         if ready.is_empty() && late == 0 {
             return;
         }
-        node.chan
-            .rx
-            .held
-            .fetch_sub(ready.len() + late, Ordering::AcqRel);
+        node.rx.held.fetch_sub(ready.len() + late, Ordering::AcqRel);
         for _ in 0..late {
             stats.unknown_name.bump();
         }
@@ -2360,8 +2395,15 @@ impl ChannelRx {
     }
 
     /// A message with its name: apply its origin and queue it.
-    fn resolve(&self, pipe: &mut Pipe, node: &NodeInner, message: Message, name: Name, bound: u32) {
-        let stats = &node.chan.stats.rx;
+    fn resolve(
+        &self,
+        pipe: &mut Pipe,
+        node: &RxNode<'_>,
+        message: Message,
+        name: Name,
+        bound: u32,
+    ) {
+        let stats = node.stats;
         let seq = match message.origin() {
             Some(Origin::Standing(original)) => {
                 if !pipe.standing_open {
@@ -2406,12 +2448,12 @@ impl ChannelRx {
     }
 
     /// Push what the frame queued to the sinks.
-    fn flush(&self, pipe: &mut Pipe, node: &NodeInner, sinks: &[Arc<Sink>]) {
+    fn flush(&self, pipe: &mut Pipe, node: &RxNode<'_>, sinks: &[Arc<Sink>]) {
         if pipe.out.is_empty() {
             return;
         }
         if sinks.is_empty() {
-            node.chan.stats.rx.no_sink.bump();
+            node.stats.no_sink.bump();
             pipe.out.clear();
             return;
         }
@@ -2581,8 +2623,8 @@ impl Receivers {
 
     /// A ring's reader told a gap of `missed` frames on its stream (`stream`) or datagram lane for
     /// channel `id`: the sinks of the channel are told ([`ChannelRx::ring_gap`]).
-    pub(crate) fn ring_gap(&self, node: &NodeInner, id: u64, stream: bool, missed: u64) {
-        let Some(session) = node.chan.sessions.get(id) else {
+    pub(crate) fn ring_gap(&self, node: &RxNode<'_>, id: u64, stream: bool, missed: u64) {
+        let Some(session) = node.sessions.get(id) else {
             return;
         };
         self.channel_for(&session, node)
@@ -2590,7 +2632,11 @@ impl Receivers {
     }
 
     /// The channel `session` is received through, made at its first frame.
-    fn channel_for(&self, session: &Arc<RecvSession>, node: &NodeInner) -> Arc<ChannelRx> {
+    pub(crate) fn channel_for(
+        &self,
+        session: &Arc<RecvSession>,
+        node: &RxNode<'_>,
+    ) -> Arc<ChannelRx> {
         let mut channels = self.channels.lock();
         if let Some(ch) = channels.get(&session.id())
             && Arc::ptr_eq(&ch.session, session)
@@ -2676,26 +2722,26 @@ impl Receivers {
     /// The maintenance pass: held messages past 50 ms are dropped, and a channel whose session
     /// ended or was replaced is ended here too (the receiver is told the moment a frame comes;
     /// this is for a session that ends without one).
-    pub(crate) fn sweep(&self, node: &NodeInner, now: Instant) {
-        self.sweep_unknown(&node.chan.stats.rx, now);
+    pub(crate) fn sweep(&self, node: &RxNode<'_>, now: Instant) {
+        self.sweep_unknown(node.stats, now);
         let all: Vec<Arc<ChannelRx>> = self.channels.lock().values().cloned().collect();
         for ch in all {
-            ch.sweep(self, &node.chan.stats.rx, now);
+            ch.sweep(self, node.stats, now);
             match ch.session.ended() {
                 Some(why) => {
-                    node.chan.stats.rx.ended.bump();
-                    self.end_channel(&node.chan.sessions, ch.channel, &why);
+                    node.stats.ended.bump();
+                    self.end_channel(node.sessions, ch.channel, &why);
                 }
                 None => {
-                    let held = node.chan.sessions.get(ch.channel);
+                    let held = node.sessions.get(ch.channel);
                     if held.is_none_or(|s| !Arc::ptr_eq(&s, &ch.session)) {
-                        self.end_channel(&node.chan.sessions, ch.channel, &EndReason::Replaced);
-                    } else if let Some(why) = ch.sweep_checks(self, &node.chan.stats.rx, now) {
+                        self.end_channel(node.sessions, ch.channel, &EndReason::Replaced);
+                    } else if let Some(why) = ch.sweep_checks(self, node.stats, now) {
                         // Frames waited 3 s for a checkpoint that verifies: no frame came to say so.
                         ch.session.end(why.clone());
-                        node.chan.sessions.remove(ch.channel);
-                        node.chan.stats.rx.ended.bump();
-                        self.end_channel(&node.chan.sessions, ch.channel, &why);
+                        node.sessions.remove(ch.channel);
+                        node.stats.ended.bump();
+                        self.end_channel(node.sessions, ch.channel, &why);
                     }
                 }
             }
@@ -2746,6 +2792,92 @@ impl Receivers {
         self.replaying
             .store(unknown.replaying.len(), Ordering::Release);
         Draining { rx: self, id }
+    }
+
+    /// The sinks of `space` that take any of `modes`.
+    #[cfg(feature = "attach")]
+    fn sinks_taking(&self, space: &Name, modes: Modes) -> Vec<Arc<Sink>> {
+        self.sinks
+            .lock()
+            .iter()
+            .filter(|s| {
+                [
+                    ChannelMode::Latest,
+                    ChannelMode::Reliable,
+                    ChannelMode::Window,
+                ]
+                .into_iter()
+                .any(|mode| modes.contains(mode) && s.takes(space, mode))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// What these sinks were given came from one holder, and what follows comes from another:
+    /// each sink of `space` that takes any of `modes` is fenced ([`Sink::holder_changed`]).
+    #[cfg(feature = "attach")]
+    pub(crate) fn fence_holder_changed(&self, space: &Name, modes: Modes) {
+        for sink in self.sinks_taking(space, modes) {
+            sink.holder_changed();
+        }
+    }
+
+    /// The live part of each sink of `space` that takes any of `modes` ends with `end`, once
+    /// each, told after what it has queued (a read the holder refused or ended whole).
+    #[cfg(feature = "attach")]
+    pub(crate) fn tell_ended(&self, space: &Name, modes: Modes, end: &LiveEnd) {
+        for sink in self.sinks_taking(space, modes) {
+            // No channel of the sink is meant: the end is the read's.
+            sink.end(u64::MAX, end.clone());
+        }
+    }
+
+    /// This process hands its node over: the sinks whose `Items` follow their cell are taken out
+    /// of this receiver, so the node's stop does not close them and they are not told the live
+    /// part ended; each goes on at the node its `Items` finds the cell at ([`Emission`'s]
+    /// `follow_cell`). Returns how many.
+    ///
+    /// [`Emission`'s]: super::items::Emission
+    #[cfg(feature = "attach")]
+    pub(crate) fn take_carried(&self) -> usize {
+        let carried: Vec<Arc<Sink>> = self
+            .sinks
+            .lock()
+            .iter()
+            .filter(|s| s.is_carried())
+            .cloned()
+            .collect();
+        for sink in &carried {
+            self.remove_sink(sink);
+        }
+        carried.len()
+    }
+
+    /// Whether `sink` is one of this receiver's.
+    #[cfg(feature = "attach")]
+    pub(crate) fn holds(&self, sink: &Arc<Sink>) -> bool {
+        self.sinks.lock().iter().any(|s| Arc::ptr_eq(s, sink))
+    }
+
+    /// This process now holds a node (a promotion): every sink whose `Items` follows its cell
+    /// moves to `to`, fenced ([`Sink::holder_changed`]) before it can be given anything of the
+    /// node, at once, so an emission of the node made before the `Items` is next polled is not
+    /// lost. Returns how many.
+    #[cfg(feature = "attach")]
+    pub(crate) fn move_carried_to(&self, to: &Receivers) -> usize {
+        let carried: Vec<Arc<Sink>> = self
+            .sinks
+            .lock()
+            .iter()
+            .filter(|s| s.is_carried())
+            .cloned()
+            .collect();
+        for sink in &carried {
+            self.remove_sink(sink);
+            sink.holder_changed();
+            to.add_sink(Arc::clone(sink));
+        }
+        carried.len()
     }
 
     /// Whether frames of `id` queue behind a replay now.
@@ -2879,7 +3011,8 @@ struct UnknownHold {
 impl NodeInner {
     /// Take one channel frame the host read, at `now` (an injected clock for tests).
     pub(crate) async fn chan_deliver(&self, frame: Bytes, ingress: u64, now: Instant) -> Delivery {
-        let stats = &self.chan.stats.rx;
+        let node = self.rx_node();
+        let stats = node.stats;
         stats.frames.bump();
         if frame.len() < MIN_FRAME_LEN {
             stats.short.bump();
@@ -2891,14 +3024,14 @@ impl NodeInner {
         }
         let header = match Header::decode(&frame) {
             Ok(header) => header,
-            Err(error) => return self.refuse(error),
+            Err(error) => return refuse_header(stats, error),
         };
         let rx = &self.chan.rx;
         // The steady state: the channel this frame's id went through last, while the sessions held
         // have not moved since, takes it with no lookup of the session or of the channel.
         let generation = self.chan.sessions.generation();
         if let Some(channel) = rx.fast_channel(header.channel, generation) {
-            return channel.receive(self, header, frame, ingress, now).await;
+            return channel.receive(&node, header, frame, ingress, now).await;
         }
         loop {
             let known = self.chan.sessions.get(header.channel);
@@ -2918,9 +3051,9 @@ impl NodeInner {
                     self.chan.readers.dropped.bump();
                     return Delivery::Dropped(Dropped::ReadsOnly);
                 }
-                let channel = rx.channel_for(&session, self);
+                let channel = rx.channel_for(&session, &node);
                 rx.remember(generation, &channel);
-                return channel.receive(self, header, frame, ingress, now).await;
+                return channel.receive(&node, header, frame, ingress, now).await;
             }
             let unknown = self.chan.sessions.get(header.channel).is_none();
             // A datagram is not held: it is lost, as a datagram may be, whether it is early or
@@ -2952,7 +3085,8 @@ impl NodeInner {
     /// held for it are taken in, in the order they arrived, then later ones that queued behind
     /// them, until none is left; only then does the channel take frames directly.
     pub(crate) async fn chan_replay_held(&self, id: u64, replay: Draining<'_>) {
-        let stats = &self.chan.stats.rx;
+        let node = self.rx_node();
+        let stats = node.stats;
         loop {
             let now = Instant::now();
             let Some(batch) = self.chan.rx.take_unknown(id, stats, now) else {
@@ -2972,45 +3106,184 @@ impl NodeInner {
                 let Ok(header) = Header::decode(&held.frame) else {
                     continue;
                 };
-                let channel = self.chan.rx.channel_for(&session, self);
+                let channel = self.chan.rx.channel_for(&session, &node);
                 channel
-                    .receive(self, header, held.frame, held.ingress, now)
+                    .receive(&node, header, held.frame, held.ingress, now)
                     .await;
             }
         }
         drop(replay);
     }
 
-    /// Count a frame whose header is refused.
-    fn refuse(&self, error: FrameError) -> Delivery {
-        let stats = &self.chan.stats.rx;
-        let why = match error {
-            FrameError::Header(HeaderError::NotASideFrame { .. }) => {
-                stats.marker.bump();
-                Dropped::NotASideFrame
+    /// This node's side of the receiver ([`RxNode`]).
+    pub(crate) fn rx_node(&self) -> RxNode<'_> {
+        RxNode {
+            rx: &self.chan.rx,
+            stats: &self.chan.stats.rx,
+            sessions: &self.chan.sessions,
+            pool: &self.chan.pool,
+            host: self,
+        }
+    }
+}
+
+/// Count a frame whose header is refused.
+fn refuse_header(stats: &RxStats, error: FrameError) -> Delivery {
+    let why = match error {
+        FrameError::Header(HeaderError::NotASideFrame { .. }) => {
+            stats.marker.bump();
+            Dropped::NotASideFrame
+        }
+        FrameError::Header(HeaderError::Version { .. }) => {
+            stats.version.bump();
+            Dropped::Version
+        }
+        FrameError::Header(HeaderError::Truncated { .. }) | FrameError::Truncated { .. } => {
+            stats.truncated.bump();
+            Dropped::Truncated
+        }
+        FrameError::Count { .. } => {
+            stats.count.bump();
+            Dropped::Count
+        }
+        FrameError::SequenceExhausted { .. } => {
+            stats.sequence.bump();
+            Dropped::Sequence
+        }
+        _ => {
+            stats.kind.bump();
+            Dropped::Kind
+        }
+    };
+    Delivery::Dropped(why)
+}
+
+impl RxHost for NodeInner {
+    fn author_person(&self, device: &Name) -> Name {
+        self.person_of(device)
+    }
+
+    fn clock_ms(&self) -> u64 {
+        self.now()
+    }
+
+    fn recheck(&self, session: &RecvSession) -> Result<(), EndReason> {
+        session.recheck(self)
+    }
+
+    fn bar_said(&self, face: u64) -> String {
+        bar_said(self.chan.bar.get().is_some(), face)
+    }
+
+    fn bar(&self, ingress: u64) {
+        if let Some(bar) = self.chan.bar.get() {
+            bar.bar(ingress);
+        }
+    }
+
+    fn evidence(&self, evidence: ChannelEvidence) {
+        self.chan.evidence.push(evidence);
+    }
+
+    fn alert(&self, space: &Name, alert: Alert) {
+        if let Some(space) = self.space_of(space) {
+            space.tell(Change::Alert(alert));
+        }
+    }
+
+    fn ask_again(&self, ask: AskAgain) {
+        let AskAgain {
+            space,
+            sender,
+            mode,
+            slot,
+            channel,
+            why,
+            probed,
+        } = ask;
+        let node = self.arc();
+        self.tasks.spawn(async move {
+            match node.chan_ask_slot(&space, &sender, mode, Some(slot)).await {
+                Err(error) => {
+                    tracing::debug!(%space, %sender, ?mode, "asking again ({why}) failed: {error}");
+                }
+                Ok(_) => {
+                    if let Some(probed) = probed
+                        && let Some(ch) = node.chan.rx.channel(channel)
+                    {
+                        ch.window_checked(&node.rx_node(), probed);
+                    }
+                }
             }
-            FrameError::Header(HeaderError::Version { .. }) => {
-                stats.version.bump();
-                Dropped::Version
+        });
+    }
+
+    fn ask_since(&self, ask: AskSince, done: Arc<AtomicBool>) {
+        let node = self.arc();
+        self.tasks.spawn(async move {
+            if let Err(why) = node
+                .chan_ask_since(
+                    &ask.space,
+                    &ask.sender,
+                    ask.mode,
+                    Some(ask.slot),
+                    Some(ask.since),
+                )
+                .await
+            {
+                tracing::debug!(space = %ask.space, sender = %ask.sender, "asking again for a gap failed: {why}");
             }
-            FrameError::Header(HeaderError::Truncated { .. }) | FrameError::Truncated { .. } => {
-                stats.truncated.bump();
-                Dropped::Truncated
-            }
-            FrameError::Count { .. } => {
-                stats.count.bump();
-                Dropped::Count
-            }
-            FrameError::SequenceExhausted { .. } => {
-                stats.sequence.bump();
-                Dropped::Sequence
-            }
-            _ => {
-                stats.kind.bump();
-                Dropped::Kind
-            }
+            done.store(false, Ordering::Release);
+        });
+    }
+}
+
+impl Receivers {
+    /// One frame of the channel `session` the caller holds, read from a ring that carries that
+    /// channel alone (an attached app reads the rings the holder names; its sessions are installed
+    /// before the ring is attached, so no frame waits for one). The length and header checks are
+    /// [`NodeInner::chan_deliver`]'s; what the frame does after them is [`ChannelRx::receive`]'s,
+    /// the code every receiver runs. A frame that names another channel than the ring's is
+    /// dropped as of no channel held.
+    #[cfg(feature = "attach")]
+    pub(crate) async fn deliver_known(
+        &self,
+        node: &RxNode<'_>,
+        session: &Arc<RecvSession>,
+        frame: Bytes,
+        ingress: u64,
+    ) -> Delivery {
+        let stats = node.stats;
+        stats.frames.bump();
+        let octets = frame.len();
+        if octets < MIN_FRAME_LEN {
+            stats.short.bump();
+            return Delivery::Dropped(Dropped::Short);
+        }
+        if octets > STREAM_FRAME_MAX {
+            stats.oversize.bump();
+            return Delivery::Dropped(Dropped::Oversize);
+        }
+        let header = match Header::decode(&frame) {
+            Ok(header) => header,
+            Err(error) => return refuse_header(stats, error),
         };
-        Delivery::Dropped(why)
+        if header.channel != session.id() {
+            stats.unknown_channel.bump();
+            return Delivery::Dropped(Dropped::UnknownChannel);
+        }
+        if session.mode() == ChannelMode::Ask {
+            stats.kind.bump();
+            return Delivery::Dropped(Dropped::Kind);
+        }
+        let channel = self.channel_for(session, node);
+        let delivery = channel
+            .receive(node, header, frame, ingress, Instant::now())
+            .await;
+        if self.cooperate(octets) {
+            crate::rt::yield_now().await;
+        }
+        delivery
     }
 }
 

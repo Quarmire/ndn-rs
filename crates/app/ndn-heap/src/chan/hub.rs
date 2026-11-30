@@ -820,7 +820,7 @@ impl NodeInner {
         self.chan_ring_tick();
         // The channels whose session ended or was replaced tell their `Items`; held messages
         // past 50 ms are dropped.
-        self.chan.rx.sweep(self, now);
+        self.chan.rx.sweep(&self.rx_node(), now);
         for session in self.chan.sessions.due(now) {
             session.renewal_failed(now);
             let node = self.arc();

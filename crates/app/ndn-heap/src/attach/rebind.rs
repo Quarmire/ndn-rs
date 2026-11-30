@@ -181,7 +181,8 @@ impl Shared {
             match pending {
                 Pending::Kept(route) => kept.push(route.clone()),
                 Pending::Serve(route) => serves.push(route.clone()),
-                Pending::Call(_) | Pending::Answers(_) => {}
+                // A read is asked of the new holder again as its `Items` is next polled.
+                Pending::Call(_) | Pending::Answers(_) | Pending::Read(_) => {}
             }
         }
         for route in kept {

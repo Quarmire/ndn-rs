@@ -24,6 +24,7 @@ use ndn_foundation_types::Name;
 
 use super::auth::Right;
 use super::holder_kit::Bed;
+use super::limits::{DelegateLimits, DispatcherLimits};
 use super::node_kit::link_node_with;
 use crate::chan::items::Items;
 use crate::chan::verbs::{GetOptions, Got, Kind, Live, Select};
@@ -72,7 +73,13 @@ async fn held(queue: usize) -> Fx {
 
 /// An attached heap (the app owns the space) whose kept feeds queue `queue` changes.
 async fn attached(queue: usize) -> Fx {
-    let bed = Bed::new().await;
+    // A holder that serves channels: a held `get` takes emissions, so the attached one is given
+    // a holder that answers its `READ_OPEN` (a holder that does not tells the `get` so).
+    let bed = Bed::with(DispatcherLimits {
+        delegate: Some(DelegateLimits::default()),
+        ..DispatcherLimits::default()
+    })
+    .await;
     bed.rig.auth.set("app", &[(space(), Right::Own)]);
     let linked = link_node_with(&bed.rig, "app", |config| config.watch_queue = queue);
     let heap = linked

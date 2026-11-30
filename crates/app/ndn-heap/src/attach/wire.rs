@@ -278,6 +278,10 @@ pub const H_WELCOME: u64 = 0x0753;
 /// Field `H_EVIDENCE`: channel.md §15.5's evidence record, version 2, as
 /// [`ChannelEvidence::encode`] writes it (`0x0757`, the first number after `READ_CLOSE`).
 pub const H_EVIDENCE: u64 = 0x0757;
+/// Field `H_PERSON`: the person of the sender's device as the holder judged it (`Author::by` of
+/// the items the session delivers); a name. `READ_OPENED` carries it, since an app has no keyring
+/// to derive it from.
+pub const H_PERSON: u64 = 0x0759;
 /// Field `H_WINDOW` (even): what a `Window` channel replays, as channel.md's `S_WINDOW`.
 pub const H_WINDOW: u64 = 0x0722;
 /// Field `H_LIST` (even): the frames of a checkpoint, 24 octets each, `seq0` then hash (witness
@@ -378,7 +382,7 @@ pub const R9_RECORDS: [u64; 17] = [
 ];
 
 /// The fields R9 owns and R6 does not use, in number order within each parity.
-pub const R9_FIELDS: [u64; 25] = [
+pub const R9_FIELDS: [u64; 26] = [
     H_SLOT,
     H_RING_NAME,
     H_RING_SECRET,
@@ -399,6 +403,7 @@ pub const R9_FIELDS: [u64; 25] = [
     H_LIMITS,
     H_WELCOME,
     H_EVIDENCE,
+    H_PERSON,
     H_WINDOW,
     H_LIST,
     H_WITNESS,
@@ -1354,6 +1359,9 @@ pub struct ReadOpened {
     pub slots: Vec<u16>,
     /// The sender's device.
     pub sender: Name,
+    /// The person of the sender's device as the holder judged it: what `Author::by` of the items
+    /// of this session names.
+    pub person: Name,
     /// The mode: 1 to 3.
     pub mode: ChannelMode,
     /// The key `K`.
@@ -2204,6 +2212,7 @@ static S_READ_OPENED: Schema = Schema {
         one(H_SLOT, "H_SLOT"),
         opt(H_SLOTS, "H_SLOTS"),
         one(H_SENDER, "H_SENDER"),
+        one(H_PERSON, "H_PERSON"),
         one(H_MODE, "H_MODE"),
         F_KEY,
         F_KEY_EPOCH,
@@ -4045,6 +4054,7 @@ impl Record {
                     w.write_tlv(H_SLOTS, &octets);
                 }
                 put_name(w, H_SENDER, &r.sender, NAME_MAX, "a sender's name")?;
+                put_name(w, H_PERSON, &r.person, NAME_MAX, "a sender's person")?;
                 put_nni(w, H_MODE, r.mode.code());
                 w.write_tlv(H_KEY, &r.key.0);
                 put_nni(w, H_KEY_EPOCH, u64::from(r.key_epoch));
@@ -4850,6 +4860,7 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
                     .transpose()?
                     .unwrap_or_else(|| vec![slot]),
                 sender: name_of(f.must(H_SENDER)?, NAME_MAX, "a sender's name")?,
+                person: name_of(f.must(H_PERSON)?, NAME_MAX, "a sender's person")?,
                 mode: mode_of(f.must(H_MODE)?, false)?,
                 key: secret_of(f.must(H_KEY)?)?,
                 key_epoch: nni_u32(f.must(H_KEY_EPOCH)?)?,
