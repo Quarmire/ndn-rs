@@ -14,6 +14,7 @@
 mod rt;
 pub mod wire;
 
+pub mod attach;
 mod chan;
 mod error;
 mod face_up;

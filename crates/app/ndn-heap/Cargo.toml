@@ -63,6 +63,12 @@ chacha20poly1305  = { version = "0.10", default-features = false }
 # channel's key (a test outside this crate has no other way to forge one). Off by default; the
 # forwarder and the extensions never enable it; it changes nothing for a node that does not call it.
 adversary = []
+# The attach layer's runtime half (`SHAPES-ATTACH.md`): the in-memory loopback link `attach::test_kit`
+# and, in later stages, the holder's dispatcher and the attached node. They need a link, and the
+# link (sockets, rings and memfds) is Linux's, so the crate's default build does not carry them.
+# The seams and the codec (`attach::{link, auth, wire, error_map}`) build everywhere and need no
+# feature. Off by default; ndn-agent's pin turns it on.
+attach = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }

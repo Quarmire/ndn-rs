@@ -1,0 +1,218 @@
+//! What the holder asks of the program around it (`SHAPES-ATTACH.md` §5): who may do what
+//! ([`AttachAuth`]) and how spaces are made, joined and invited to ([`HolderSpaces`]).
+//!
+//! Both are traits because the policy is the program's, not the library's: ndn-agent keeps the
+//! grants file, the panel and ndf's naming of spaces. The dispatcher (stage A2) asks
+//! [`AttachAuth::grant`] for **every** record, so the lookup must be a lock-free snapshot.
+//! Nothing here names a socket or a file.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use ndn_foundation_types::Name;
+use tokio::sync::watch;
+
+use super::link::Peer;
+use crate::error::NextStep;
+use crate::host::NodeHandle;
+// `HolderSpaces` names the held heap. Stage A3 renames `Heap` to `HeldHeap` and this import
+// with it.
+use crate::{Heap, HeapError};
+
+/// What a grant lets an app do in a space, in the order of its power: a write right includes
+/// read, own includes both. A right is the whole space: a grant cannot name a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Right {
+    /// Read the space: `get`, `kept`, `members`.
+    Read = 1,
+    /// Write the space: `put`, `emit`, `serve`.
+    Write = 2,
+    /// Own the space: `change` its members and `invite`. The person grants it by making or
+    /// joining the space with the app, never in the panel.
+    Own = 3,
+}
+
+impl Right {
+    /// The number the wire carries.
+    pub fn number(self) -> u8 {
+        self as u8
+    }
+
+    /// The right a wire number names; `None` for any other.
+    pub fn from_number(number: u64) -> Option<Right> {
+        match number {
+            1 => Some(Right::Read),
+            2 => Some(Right::Write),
+            3 => Some(Right::Own),
+            _ => None,
+        }
+    }
+
+    /// Whether a grant of `self` allows what `needed` asks.
+    pub fn allows(self, needed: Right) -> bool {
+        self >= needed
+    }
+}
+
+/// How the app's name is known: what the grant is keyed by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum KnownBy {
+    /// By the name the app claims: a label on plain Linux, not a proof.
+    Claimed = 1,
+    /// By its Flatpak id, which comes from the app's sandbox.
+    Flatpak = 2,
+}
+
+impl KnownBy {
+    /// The number the wire carries.
+    pub fn number(self) -> u8 {
+        self as u8
+    }
+
+    /// The method a wire number names; `None` for any other.
+    pub fn from_number(number: u64) -> Option<KnownBy> {
+        match number {
+            1 => Some(KnownBy::Claimed),
+            2 => Some(KnownBy::Flatpak),
+            _ => None,
+        }
+    }
+}
+
+/// What the person allowed one app: a snapshot, replaced whole when the table changes. It is
+/// what `WELCOME` and `GRANT_CHANGED` carry (`A_GRANT`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppGrant {
+    /// The app's name, 1 to 64 octets.
+    pub app: String,
+    /// How the name is known.
+    pub known_by: KnownBy,
+    /// The spaces the grant names, each with its right. A space not listed is answered exactly
+    /// like one that does not exist.
+    pub spaces: Vec<(Name, Right)>,
+    /// Whether the holder witnesses this app's channels (R9's `H_WITNESS`): the holder reads the
+    /// app's frames itself before it signs a checkpoint.
+    pub witness: bool,
+    /// The generation of the whole table this snapshot is from; it moves when any grant does.
+    pub generation: u64,
+}
+
+impl AppGrant {
+    /// The right the grant gives on `space`, if it names it.
+    pub fn right(&self, space: &Name) -> Option<Right> {
+        self.spaces
+            .iter()
+            .find(|(name, _)| name == space)
+            .map(|(_, right)| *right)
+    }
+}
+
+/// Why [`AttachAuth::own`] could not record an app's right: the space exists and the person can
+/// still allow the app in the panel.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AuthError {
+    /// The person's policy caps the spaces one app may make or join.
+    #[error(
+        "this app already made or joined {limit} spaces, the most the person allows it; ask the \
+         person to raise the cap in the panel, or use a space the app already has"
+    )]
+    TooMany {
+        /// The cap.
+        limit: usize,
+    },
+    /// The right could not be written down (the grants file).
+    #[error(
+        "the app's right on the space could not be recorded: {reason}; fix the agent's grants \
+         file (its disk, its permissions), then allow the app in the space in the panel"
+    )]
+    Local {
+        /// What failed.
+        reason: String,
+    },
+}
+
+impl AuthError {
+    /// What to do about it.
+    pub fn next(&self) -> NextStep {
+        match self {
+            AuthError::TooMany { .. } => NextStep::AskOwner,
+            AuthError::Local { .. } => NextStep::FixLocal,
+        }
+    }
+}
+
+/// What the holder's dispatcher asks of the program that owns the grants.
+pub trait AttachAuth: Send + Sync {
+    /// The grant of the app on `peer`'s link: a lock-free snapshot, asked for every record.
+    fn grant(&self, peer: &Peer) -> Arc<AppGrant>;
+
+    /// Record that `peer`'s app made or joined `space`: it owns it from now on.
+    fn own(&self, peer: &Peer, space: &Name) -> Result<(), AuthError>;
+
+    /// `peer`'s app asked for `right` on `space` and the grant does not give it: the panel lists
+    /// the request. Called once per (app, space, right); the implementor bounds its list, since
+    /// a flood of distinct names must not grow the panel.
+    fn asked(&self, peer: &Peer, space: &Name, right: Right);
+
+    /// The generation of the whole table: it moves when any grant does.
+    fn changes(&self) -> watch::Receiver<u64>;
+}
+
+/// The parameters of an invitation an app asked for (`INVITE`): every field is optional, and the
+/// holder defaults and clamps what is absent or out of bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OfferRequest {
+    /// The role the invitation gives; the holder's default when absent.
+    pub role: Option<InviteRole>,
+    /// How long the invitation lives, in seconds; the holder's default when absent.
+    pub for_s: Option<u32>,
+    /// How many tries the code allows; the holder's default when absent.
+    pub tries: Option<u32>,
+}
+
+/// What an invitation lets the one who uses it be in the space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InviteRole {
+    /// A reader.
+    Reader = 0,
+    /// A writer.
+    Writer = 1,
+}
+
+impl InviteRole {
+    /// The number the wire carries.
+    pub fn number(self) -> u8 {
+        self as u8
+    }
+
+    /// The role a wire number names; `None` for any other.
+    pub fn from_number(number: u64) -> Option<InviteRole> {
+        match number {
+            0 => Some(InviteRole::Reader),
+            1 => Some(InviteRole::Writer),
+            _ => None,
+        }
+    }
+}
+
+/// How the holder makes, joins and invites to spaces: the program's, because it owns ndf's
+/// naming (`<person>/32=data/<tier>/<random>`) and the invitations (ndn-invite).
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait HolderSpaces: Send + Sync {
+    /// The node the holder runs.
+    fn node(&self) -> NodeHandle;
+
+    /// Make a space with `sharing` (1 private, 2 shared, 3 public: ndf's `Sharing`, opaque here)
+    /// and return it open.
+    async fn create(&self, sharing: u8) -> Result<Heap, HeapError>;
+
+    /// An invitation code to `space`, from `offer`: the holder asked `owner_device()` first.
+    async fn invite(&self, space: &Heap, offer: OfferRequest) -> Result<String, HeapError>;
+
+    /// Join the space `code` invites to, and return it open.
+    async fn join(&self, code: &str) -> Result<Heap, HeapError>;
+}
