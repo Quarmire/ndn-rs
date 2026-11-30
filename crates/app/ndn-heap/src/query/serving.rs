@@ -26,10 +26,12 @@ pub struct Serving {
 enum Inner {
     /// In the table of a node this process holds.
     Held { node: Arc<NodeInner>, token: u64 },
-    /// At the holder, through the link: `UNSERVE` is sent when the registration drops.
+    /// At the holder, through the link: `UNSERVE` is sent when the registration drops. After
+    /// `AttachedNode::promote` the registration is at the node this process holds, and dropping
+    /// the serving removes it there.
     #[cfg(feature = "attach")]
     Attached {
-        _registration: crate::attach::serve::Registration,
+        registration: crate::attach::serve::Registration,
     },
 }
 
@@ -37,6 +39,20 @@ impl Serving {
     /// The prefix served, relative to the space.
     pub fn prefix(&self) -> &Name {
         &self.prefix
+    }
+
+    /// Why this serving ended before it was dropped, if it did: a held serving never ends, and an
+    /// attached one ends when the holder withdraws the grant or refuses the prefix again after a
+    /// reattach, or when this process is promoted to hold the node and the prefix overlaps one
+    /// the node already serves (the exact [`ServeError`] the registration there refused with).
+    /// An ended serving answers no question; drop it, and serve again when the cause is fixed.
+    #[cfg(feature = "attach")]
+    #[must_use]
+    pub fn ended(&self) -> Option<ServeError> {
+        match &self.inner {
+            Inner::Held { .. } => None,
+            Inner::Attached { registration } => registration.ended(),
+        }
     }
 }
 
@@ -73,9 +89,7 @@ impl Serving {
         Serving {
             space,
             prefix,
-            inner: Inner::Attached {
-                _registration: registration,
-            },
+            inner: Inner::Attached { registration },
         }
     }
 }
@@ -109,6 +123,25 @@ impl HeldHeap {
     ///
     /// [`Reply`]: super::Reply
     pub async fn serve(&self, prefix: Name, handler: impl Handler) -> Result<Serving, ServeError> {
+        let token = self.register_serving(&prefix, Arc::new(handler))?;
+        Ok(Serving {
+            space: self.inner.name.clone(),
+            prefix,
+            inner: Inner::Held {
+                node: Arc::clone(&self.node),
+                token,
+            },
+        })
+    }
+
+    /// The judgement, the replay floor and the table of [`Self::serve`]: register `handler` for
+    /// `prefix` and announce it. What a [`Serving`] of an attached space that this process now
+    /// holds is registered with (`AttachedNode::promote`) goes through the same refusals.
+    pub(crate) fn register_serving(
+        &self,
+        prefix: &Name,
+        handler: Arc<dyn Handler>,
+    ) -> Result<u64, ServeError> {
         let space = self.inner.name.clone();
         if self.inner.follower {
             return Err(ServeError::NotWriter {
@@ -138,20 +171,9 @@ impl HeldHeap {
         // below leaves it armed, which is sound: the floor only has to be 120 s past a moment
         // that is after this process started, and this call is.
         self.node.query.arm_replay_floor(self.node.now());
-        let token = self
-            .node
-            .query
-            .table
-            .add(&space, prefix.clone(), Arc::new(handler))?;
+        let token = self.node.query.table.add(&space, prefix.clone(), handler)?;
         self.node.query_announce(&space);
-        Ok(Serving {
-            space,
-            prefix,
-            inner: Inner::Held {
-                node: Arc::clone(&self.node),
-                token,
-            },
-        })
+        Ok(token)
     }
 }
 

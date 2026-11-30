@@ -495,17 +495,16 @@ impl Items {
     pub fn next_batch(&mut self, buf: &mut Vec<Got>) -> usize {
         let before = buf.len();
         buf.extend(self.ready.drain(..));
-        if let Some(feed) = &mut self.kept {
-            loop {
-                match feed.listing(None) {
-                    KeptListing::Got(got) => buf.push(got),
-                    // The rest of the listing is on its way: nothing after it is given before it.
-                    KeptListing::Waiting => return buf.len() - before,
-                    KeptListing::Done => break,
-                }
+        if self.kept.is_some() {
+            #[cfg(feature = "attach")]
+            self.follow_promotion();
+            if !self.drain_kept(buf) {
+                return buf.len() - before;
             }
-            while let Some(got) = feed.next_item() {
-                buf.push(got);
+            // The old holder's last word is given: the source may change now.
+            #[cfg(feature = "attach")]
+            if self.follow_promotion() && !self.drain_kept(buf) {
+                return buf.len() - before;
             }
         }
         if let Some(live) = &self.live {
@@ -543,16 +542,31 @@ impl Items {
     /// first (the next call of `next` gives it, before anything else), so it does not wait for
     /// the caller to read it. At once for an `Items` with `kept: false`.
     pub async fn caught_up(&mut self) {
-        let Some(feed) = &mut self.kept else {
+        if self.kept.is_none() {
             return;
-        };
+        }
         let ready = &mut self.ready;
+        #[cfg(feature = "attach")]
+        let (kept, state, hold) = (&mut self.kept, &mut self.state, &mut self._hold);
+        #[cfg(not(feature = "attach"))]
+        let kept = &mut self.kept;
         std::future::poll_fn(|cx| {
             loop {
+                let Some(feed) = kept.as_mut() else {
+                    return Poll::Ready(());
+                };
                 match feed.listing(Some(cx.waker())) {
                     KeptListing::Got(got) => ready.push_back(got),
                     KeptListing::Done => return Poll::Ready(()),
-                    KeptListing::Waiting => return Poll::Pending,
+                    KeptListing::Waiting => {
+                        // The old holder's last word is given and the listing is not all here:
+                        // a process that holds the space now has the rest.
+                        #[cfg(feature = "attach")]
+                        if follow_promotion(kept, state, hold) {
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
                 }
             }
         })
@@ -594,6 +608,31 @@ impl Items {
             last: 0,
             _hold: Some(hold),
         }
+    }
+
+    /// Read the kept listing and the changes queued into `buf`, without waiting. `false` when
+    /// the rest of the listing is on its way (nothing after it is given before it).
+    fn drain_kept(&mut self, buf: &mut Vec<Got>) -> bool {
+        let Some(feed) = &mut self.kept else {
+            return true;
+        };
+        loop {
+            match feed.listing(None) {
+                KeptListing::Got(got) => buf.push(got),
+                KeptListing::Waiting => return false,
+                KeptListing::Done => break,
+            }
+        }
+        while let Some(got) = feed.next_item() {
+            buf.push(got);
+        }
+        true
+    }
+
+    /// See [`follow_promotion`].
+    #[cfg(feature = "attach")]
+    fn follow_promotion(&mut self) -> bool {
+        follow_promotion(&mut self.kept, &mut self.state, &mut self._hold)
     }
 
     /// The emissions side: the next item or notice, as the sink holds it.
@@ -653,6 +692,30 @@ impl Stream for Items {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        // An attached `Items` whose space this process holds now goes on from the register.
+        #[cfg(feature = "attach")]
+        {
+            this.follow_promotion();
+            loop {
+                let polled = Items::poll_sources(this, cx);
+                // Pending with the old holder's last word given: the source may change now.
+                if polled.is_pending() && this.follow_promotion() {
+                    continue;
+                }
+                return polled;
+            }
+        }
+        #[cfg(not(feature = "attach"))]
+        Items::poll_sources(this, cx)
+    }
+}
+
+impl Items {
+    /// One pass over the sources: the kept listing first, then each source in turn.
+    fn poll_sources(
+        this: &mut Items,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Got, GetNotice>>> {
         // The kept listing first, whatever the emissions hold.
         if let Some(got) = this.ready.pop_front() {
             return Poll::Ready(Some(Ok(got)));
@@ -733,6 +796,30 @@ impl Stream for Items {
             Poll::Pending
         }
     }
+}
+
+/// An attached `Items` whose space this process holds now (`AttachedNode::promote` swapped the
+/// cell's backend) goes on from the held space: its kept feed from the register (after the old
+/// holder's last word is given), its state feed from the space. Returns whether the kept source
+/// changed, so the caller reads it again. Once the kept part is no longer the old holder's, what
+/// the `Items` held for the attached space (its cell, its query's `WATCH`) is let go.
+#[cfg(feature = "attach")]
+pub(crate) fn follow_promotion(
+    kept: &mut Option<KeptFeed>,
+    state: &mut Option<StateFeed>,
+    hold: &mut Option<crate::attach::feed::Hold>,
+) -> bool {
+    let Some(held) = hold.as_ref().and_then(crate::attach::feed::Hold::held) else {
+        return false;
+    };
+    if let Some(state) = state {
+        state.follow(&held);
+    }
+    let moved = kept.as_mut().is_some_and(|feed| feed.follow(&held));
+    if !matches!(kept, Some(KeptFeed::Remote(_))) {
+        *hold = None;
+    }
+    moved
 }
 
 impl Drop for Items {

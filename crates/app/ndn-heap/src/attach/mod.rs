@@ -52,6 +52,10 @@ pub mod node;
 #[cfg(feature = "attach")]
 mod outbox;
 #[cfg(feature = "attach")]
+mod promote;
+#[cfg(feature = "attach")]
+mod rebind;
+#[cfg(feature = "attach")]
 pub(crate) mod serve;
 #[cfg(feature = "attach")]
 pub(crate) mod space;
@@ -75,6 +79,8 @@ mod holder_serve_tests;
 mod holder_teardown_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_tests;
+#[cfg(all(test, feature = "attach"))]
+mod kill_tests;
 #[cfg(test)]
 mod link_tests;
 #[cfg(all(test, feature = "attach"))]
@@ -83,5 +89,9 @@ mod measure_tests;
 mod node_kit;
 #[cfg(all(test, feature = "attach"))]
 mod node_tests;
+#[cfg(all(test, feature = "attach"))]
+mod promote_tests;
+#[cfg(all(test, feature = "attach"))]
+mod reattach_tests;
 #[cfg(test)]
 mod wire_tests;

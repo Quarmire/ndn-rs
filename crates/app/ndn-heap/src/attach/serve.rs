@@ -22,17 +22,39 @@ use super::error_map::Failure;
 use super::node::{Failed, Pending, Shared};
 use super::space::AttachedSpace;
 use super::wire::{self, ANSWER_MAX, Question, Record, Serve};
+use crate::node::NodeInner;
 use crate::query::{Asker, Handler, Query, Reply as AppReply, SERVE_PREFIX_MAX, ServeError};
 use crate::rt::Instant;
-use crate::space::SpaceCell;
+use crate::space::{HeldHeap, SpaceCell};
 
-/// What a serving shares with the reader task and its question tasks.
+/// What a serving shares with the reader task, its question tasks and its registration.
 pub(crate) struct ServeState {
     handler: Arc<dyn Handler>,
+    /// The `SERVE`'s request id (it stays the same across holders: a new link has its own ids).
+    req: u64,
+    space: Name,
+    prefix: Name,
     /// The holder's first answer, until it comes.
     first: Mutex<Option<oneshot::Sender<Result<(), Failed>>>>,
-    /// The holder ended the serve (the grant was withdrawn): no question is answered.
+    /// The serve ended (the grant was withdrawn, a holder refused it again, or it could not be
+    /// registered at the node of a process that was promoted): no question is answered.
     ended: AtomicBool,
+    /// Why it ended, in the words of the [`ServeError`] a `serve` would have returned.
+    why: Mutex<Option<ServeError>>,
+    /// `UNSERVE` is owed: a holder may hold the prefix.
+    armed: AtomicBool,
+    /// Where the prefix is registered once this process holds the node.
+    place: Mutex<Place>,
+}
+
+/// Where the prefix of a serving is registered.
+enum Place {
+    /// At a holder, through the link, or nowhere yet.
+    Holder,
+    /// At the node this process holds, under `token`.
+    Node { node: Arc<NodeInner>, token: u64 },
+    /// The serving was dropped: nothing is registered for it any more, and nothing may be.
+    Closed,
 }
 
 /// What the request table holds for a `SERVE`.
@@ -49,20 +71,74 @@ impl ServeRoute {
         }
     }
 
-    /// `REFUSED`: the first answer, or the end of a serve that was registered.
+    /// `REFUSED`: the first answer, or the end of a serve that was registered (the grant was
+    /// withdrawn, or a new holder refused the prefix).
     pub(crate) fn refused(&self, failure: Failure) {
         match self.state.first.lock().take() {
             Some(first) => {
                 let _ = first.send(Err(Failed::Refused(failure)));
             }
-            None => self.state.ended.store(true, Ordering::Release),
+            None => self.end(Failed::Refused(failure).serve(&self.state.space)),
         }
     }
 
-    /// The link was lost before the holder answered.
+    /// The link was lost: a serve not yet answered ends as lost; one that was registered is
+    /// registered again by [`Self::rebind`].
     pub(crate) fn lost(&self) {
         if let Some(first) = self.state.first.lock().take() {
+            self.state.armed.store(false, Ordering::Release);
             let _ = first.send(Err(Failed::Lost));
+        }
+    }
+
+    /// The serving ends: no question is answered after, and `why` is what it says to whoever
+    /// asks.
+    pub(crate) fn end(&self, why: ServeError) {
+        *self.state.why.lock() = Some(why);
+        self.state.ended.store(true, Ordering::Release);
+        self.state.armed.store(false, Ordering::Release);
+    }
+
+    /// The space of the serving.
+    pub(crate) fn space(&self) -> &Name {
+        &self.state.space
+    }
+
+    /// A new holder is reached: register the prefix there again, under the same request id (a
+    /// link has ids of its own). A serving that is not registered, or has ended, is left.
+    pub(crate) fn rebind(&self, shared: &Shared) {
+        let state = &self.state;
+        if !state.armed.load(Ordering::Acquire) || state.ended.load(Ordering::Acquire) {
+            return;
+        }
+        shared.send_control(Record::Serve(Serve {
+            req: state.req,
+            space: state.space.clone(),
+            prefix: state.prefix.clone(),
+        }));
+    }
+
+    /// This process holds the node now: register the prefix at it under the same handler.
+    /// `Overlap` with a prefix the node already holds (or any refusal a `serve` there would
+    /// make) ends the serving with that error.
+    pub(crate) fn adopt(&self, held: &HeldHeap) {
+        let state = &self.state;
+        let mut place = state.place.lock();
+        if !matches!(*place, Place::Holder) || state.ended.load(Ordering::Acquire) {
+            return;
+        }
+        match held.register_serving(&state.prefix, Arc::clone(&state.handler)) {
+            Ok(token) => {
+                *place = Place::Node {
+                    node: Arc::clone(&held.node),
+                    token,
+                };
+                state.armed.store(false, Ordering::Release);
+            }
+            Err(why) => {
+                drop(place);
+                self.end(why);
+            }
         }
     }
 
@@ -73,6 +149,8 @@ impl ServeRoute {
         }
         let state = Arc::clone(&self.state);
         let shared = Arc::clone(shared);
+        // The link this question came on: its answer is for that holder alone.
+        let epoch = shared.conn.load().epoch;
         tokio::spawn(async move {
             let budget = Duration::from_millis(u64::from(q.deadline_ms));
             let query = Query {
@@ -100,7 +178,7 @@ impl ServeRoute {
                 // The asker's deadline passed: nothing is sent that it would still read.
                 Err(_) => AppReply::Pass,
             };
-            if state.ended.load(Ordering::Acquire) {
+            if state.ended.load(Ordering::Acquire) || shared.conn.load().epoch != epoch {
                 return;
             }
             shared.send_control(Record::Reply(wire::Reply {
@@ -116,10 +194,8 @@ impl ServeRoute {
 pub(crate) struct Registration {
     space: AttachedSpace,
     prefix: Name,
-    req: u64,
+    state: Arc<ServeState>,
     first: Option<oneshot::Receiver<Result<(), Failed>>>,
-    /// `UNSERVE` is owed: the holder may hold the prefix.
-    armed: bool,
     _cell: Arc<SpaceCell>,
 }
 
@@ -135,17 +211,33 @@ impl Registration {
             Err(_) => Failed::Lost,
         };
         // A refused serve holds nothing at the holder.
-        self.armed = false;
+        self.state.armed.store(false, Ordering::Release);
         Err(failed.serve(self.space.name()))
+    }
+
+    /// Why the serving ended, if it did (see [`Serving::ended`](crate::Serving::ended)).
+    pub(crate) fn ended(&self) -> Option<ServeError> {
+        self.state.why.lock().clone()
     }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         let node = self.space.node();
-        node.unregister(self.req);
-        if self.armed {
-            node.send_control(Record::Unserve(wire::Unserve { req: self.req }));
+        node.unregister(self.state.req);
+        let place = std::mem::replace(&mut *self.state.place.lock(), Place::Closed);
+        match place {
+            Place::Node { node, token } => {
+                node.query.table.remove(&self.state.space, token);
+                node.query_announce(&self.state.space);
+            }
+            Place::Holder | Place::Closed => {
+                if self.state.armed.swap(false, Ordering::AcqRel) {
+                    node.send_control(Record::Unserve(wire::Unserve {
+                        req: self.state.req,
+                    }));
+                }
+            }
         }
         self.space.unreserve(&self.prefix);
     }
@@ -170,25 +262,34 @@ pub(crate) fn register(
     space.reserve(&prefix)?;
     let node = space.node();
     let (tx, rx) = oneshot::channel();
+    let req = node.alloc_req();
     let state = Arc::new(ServeState {
         handler: Arc::new(handler),
+        req,
+        space: space.name().clone(),
+        prefix: prefix.clone(),
         first: Mutex::new(Some(tx)),
         ended: AtomicBool::new(false),
+        why: Mutex::new(None),
+        armed: AtomicBool::new(false),
+        place: Mutex::new(Place::Holder),
     });
-    let req = node.alloc_req();
     let registration = Registration {
         space: space.clone(),
         prefix: prefix.clone(),
-        req,
+        state: Arc::clone(&state),
         first: Some(rx),
-        armed: false,
         _cell: Arc::clone(cell),
     };
-    if !node.register(req, Pending::Serve(ServeRoute { state })) {
+    if !node.register(
+        req,
+        Pending::Serve(ServeRoute {
+            state: Arc::clone(&state),
+        }),
+    ) {
         return Err(Failed::Down.serve(space.name()));
     }
-    let mut registration = registration;
-    registration.armed = true;
+    state.armed.store(true, Ordering::Release);
     let record = Record::Serve(Serve {
         req,
         space: space.name().clone(),

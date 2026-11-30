@@ -48,7 +48,7 @@ use crate::chan::items::Items;
 use crate::chan::verbs::{
     Author, GetNotice, GetOptions, Got, Heads, Kept, Kind, Select, StateNotices,
 };
-use crate::error::HeapError;
+use crate::error::{HeapError, NextStep};
 use crate::query::{AnswerSink, Answered, QueryError};
 use crate::register::EntryId;
 use crate::space::{Delivered, KeptFeed, KeptListing, KeptStep, SpaceCell, Told};
@@ -60,6 +60,13 @@ use super::link::Blob;
 pub(crate) struct Hold {
     _cell: Arc<SpaceCell>,
     _query: Option<QueryWatch>,
+}
+
+impl Hold {
+    /// The held space of the cell, once this process was promoted to hold the node.
+    pub(crate) fn held(&self) -> Option<crate::space::HeldHeap> {
+        self._cell.held_now()
+    }
 }
 
 /// A query's `WATCH`: ended with `UNWATCH` when the `Items` is dropped.
@@ -78,10 +85,10 @@ impl Drop for QueryWatch {
 
 /// What a kept `WATCH` is: the same for the first request and for every reopening of it.
 pub(crate) struct WatchSpec {
-    space: Name,
-    path: Name,
-    below: bool,
-    heads: Heads,
+    pub(crate) space: Name,
+    pub(crate) path: Name,
+    pub(crate) below: bool,
+    pub(crate) heads: Heads,
     pub(crate) applied: Arc<Applied>,
 }
 
@@ -256,13 +263,24 @@ impl RemoteQueue {
         (generation, old)
     }
 
-    fn req(&self) -> u64 {
+    pub(crate) fn req(&self) -> u64 {
         self.st.lock().req
+    }
+
+    /// Wake the feed's reader.
+    pub(crate) fn wake(&self) {
+        self.waker.wake();
     }
 
     /// The feed was dropped: nothing more is queued.
     fn close(&self) {
         self.st.lock().done = true;
+    }
+
+    /// Whether nothing is queued and nothing ended the stream.
+    fn is_quiet(&self) -> bool {
+        let st = self.st.lock();
+        st.entries.is_empty() && st.ended.is_none() && !st.done
     }
 }
 
@@ -290,9 +308,14 @@ impl KeptRoute {
     }
 
     /// The stream's queue and what it watches: what a reopening needs.
-    #[cfg(test)]
     pub(crate) fn queue_and_spec(&self) -> (Arc<RemoteQueue>, Arc<WatchSpec>) {
         (Arc::clone(&self.queue), Arc::clone(&self.spec))
+    }
+
+    /// The stream ends here, with `why` as the kept part's last word: what a rebind to a holder
+    /// whose grant no longer names the space does to the feeds of that space.
+    pub(crate) fn ended_by(&self, why: String) {
+        self.queue.end(self.generation, Some(why), true);
     }
 
     /// An `ITEM` of the stream.
@@ -403,13 +426,27 @@ impl AnswersRoute {
 
     /// `REFUSED`: the holder would not run the query: the one server asked, the holder, failed.
     pub(crate) fn refused(&self, failure: Failure) {
+        self.fail(failure.text(), failure.next());
+    }
+
+    /// The link was lost while the query ran: its answers are over. A query is asked once and
+    /// the holder that was asked it is gone, so it is not asked again behind the caller's back:
+    /// it ends with the holder-lost reason, and asking again is the caller's (a new `get`).
+    pub(crate) fn lost(&self) {
+        self.fail(
+            "the holder went away while this query ran: its answers are over, and the query is \
+             not asked again when the holder is reached (ask again with a new `get`)"
+                .into(),
+            NextStep::RetryLater,
+        );
+    }
+
+    /// The one server asked, the holder, failed with `text`; the query is over.
+    fn fail(&self, text: String, next: NextStep) {
         self.sink.notice(GetNotice::QueryFailed {
             server: self.space.clone(),
             why: QueryError::NoSession {
-                why: ChanError::Holder {
-                    text: failure.text(),
-                    next: failure.next(),
-                },
+                why: ChanError::Holder { text, next },
             },
         });
         self.sink.notice(GetNotice::AnswersDone {
@@ -481,6 +518,40 @@ impl RemoteFeed {
     /// Have the queue wake `waker` when it holds something.
     pub(crate) fn watch(&self, waker: &Waker) {
         self.queue.waker.register(waker);
+    }
+
+    /// Whether the feed has nothing left to give that the old holder told: nothing read and not
+    /// given, nothing queued, and no ending to tell. Only then does it go on from another
+    /// source ([`KeptFeed::follow`]), so what the old holder told is all given first, in order.
+    /// (Notices the listing found before an item are held for the end of the listing, which
+    /// the new source gives: they go with the feed.)
+    pub(crate) fn idle(&self) -> bool {
+        self.ready.is_empty()
+            && (self.held.is_empty() || !self.listing_done)
+            && self.queue.is_quiet()
+    }
+
+    /// What a feed that goes on from the register of this process needs: what this one told, what
+    /// it selects, whether its first listing was told, and the notices it still held.
+    pub(crate) fn take_over(&mut self) -> (Told, Select, Heads, bool, VecDeque<GetNotice>) {
+        let select = if self.spec.below {
+            Select::Prefix(self.spec.path.clone())
+        } else {
+            Select::Path(self.spec.path.clone())
+        };
+        (
+            std::mem::take(&mut self.told),
+            select,
+            self.spec.heads,
+            self.listing_done,
+            std::mem::take(&mut self.held),
+        )
+    }
+
+    /// The kept part ends here with `why` as its last word.
+    pub(crate) fn end_with(&self, why: String) {
+        let generation = self.queue.st.lock().generation;
+        self.queue.end(generation, Some(why), true);
     }
 
     /// The next of the first listing: its end, or that it is not all here yet.

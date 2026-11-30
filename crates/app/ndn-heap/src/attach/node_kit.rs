@@ -18,6 +18,17 @@ use crate::test_kit::n;
 /// An attached node and the task that serves its link at a real holder.
 pub(crate) struct Linked {
     pub(crate) node: AttachedNode,
+    /// The app's end of the link, to close it as a lost holder would.
+    pub(crate) link: Arc<dyn AttachLink>,
+}
+
+/// A new link to `rig`'s dispatcher, served at once: the app's end, which `rebind` takes.
+pub(crate) fn relink(rig: &Rig, app: &str) -> Arc<dyn AttachLink> {
+    let (holder_end, app_end) = pair_with(peer_of(app), peer_of("the-holder"));
+    let dispatcher = Arc::clone(&rig.dispatcher);
+    let link: Arc<dyn AttachLink> = Arc::new(holder_end);
+    tokio::spawn(async move { dispatcher.run(link).await });
+    Arc::new(app_end)
 }
 
 /// An attached node of `app` on a new link to `rig`'s dispatcher, with `tune` applied to its
@@ -33,8 +44,10 @@ pub(crate) fn link_node_with(
     tokio::spawn(async move { dispatcher.run(link).await });
     let mut config = AttachedConfig::new(app);
     tune(&mut config);
+    let app_end: Arc<dyn AttachLink> = Arc::new(app_end);
     Linked {
-        node: AttachedNode::new(Arc::new(app_end), config),
+        node: AttachedNode::new(Arc::clone(&app_end), config),
+        link: app_end,
     }
 }
 

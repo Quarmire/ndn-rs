@@ -129,6 +129,16 @@ impl Mirror {
             .feeds
             .retain(|feed| feed.upgrade().is_some_and(|q| !Arc::ptr_eq(&q, queue)));
     }
+
+    /// Wake the readers of the state feeds: this process holds the space now (`promote`), and
+    /// a feed that waits finds its owner changed when it is polled.
+    pub(crate) fn wake_feeds(&self) {
+        for feed in &self.inner.lock().feeds {
+            if let Some(queue) = feed.upgrade() {
+                queue.wake();
+            }
+        }
+    }
 }
 
 /// The entries the holder told a handle are applied, the latest [`APPLIED_MAX`] of them.
@@ -174,6 +184,14 @@ impl Applied {
     /// Whether the holder said `id` is applied, among the latest it said.
     pub(crate) fn contains(&self, id: &EntryId) -> bool {
         self.inner.lock().set.contains(id)
+    }
+
+    /// Forget what the old holder said: a new holder has said nothing, and `applied` answers
+    /// `false` for what it has not told (never `true` for what only a holder that is gone said).
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.lock();
+        inner.order.clear();
+        inner.set.clear();
     }
 
     /// An `Applied` that holds at most `max`: what a test fills without 8,192 entries.

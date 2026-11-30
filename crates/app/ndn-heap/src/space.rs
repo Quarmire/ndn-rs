@@ -715,11 +715,7 @@ impl RegisterFeed {
                     }
                 }
             }
-            for (path, _) in self.told.paths() {
-                if log.register.heads_of(path).is_empty() {
-                    owe(path, &[]);
-                }
-            }
+            owed.extend(gone_slots(&log, &self.told, Heads::All));
             self.again.extend(owed.into_values());
             return None;
         }
@@ -747,29 +743,50 @@ impl RegisterFeed {
                 None => {}
             }
         }
-        for (path, told) in self.told.paths() {
-            if log.register.value(path).is_some() {
-                continue;
-            }
-            let Some(told) = told.first() else {
-                continue;
-            };
-            let item = match log.register.winner(path) {
-                Some(removal) => removal.item(Bytes::new()),
-                None => Item {
-                    path: path.clone(),
-                    bytes: Bytes::new(),
-                    by: told.person.clone(),
-                    writer: told.id.device.clone(),
-                    id: told.id.clone(),
-                    as_of: None,
-                },
-            };
-            owed.insert(path.clone(), Slot::Change(Change::Removed(item)));
-        }
+        owed.extend(gone_slots(&log, &self.told, Heads::Winner));
         self.again.extend(owed.into_values());
         None
     }
+}
+
+/// What a feed that told `told` owes for the paths that have no value now (`Winner`) or no head
+/// (`All`): a removal, or `HeadsEnded` for every head it told there. A path the register still
+/// holds a value for is not owed (its change, if any, is the listing's).
+fn gone_slots(log: &Log, told: &Told, heads: Heads) -> Vec<(Name, Slot)> {
+    let mut out = Vec::new();
+    for (path, delivered) in told.paths() {
+        match heads {
+            Heads::All => {
+                if log.register.heads_of(path).is_empty() {
+                    out.push((
+                        path.clone(),
+                        Slot::Heads(Arc::new(HeadsEvent::of(path, &[]))),
+                    ));
+                }
+            }
+            Heads::Winner => {
+                if log.register.value(path).is_some() {
+                    continue;
+                }
+                let Some(told) = delivered.first() else {
+                    continue;
+                };
+                let item = match log.register.winner(path) {
+                    Some(removal) => removal.item(Bytes::new()),
+                    None => Item {
+                        path: path.clone(),
+                        bytes: Bytes::new(),
+                        by: told.person.clone(),
+                        writer: told.id.device.clone(),
+                        id: told.id.clone(),
+                        as_of: None,
+                    },
+                };
+                out.push((path.clone(), Slot::Change(Change::Removed(item))));
+            }
+        }
+    }
+    out
 }
 
 impl Drop for RegisterFeed {
@@ -792,8 +809,41 @@ impl SpaceInner {
         select: Select,
         heads: Heads,
     ) -> Result<RegisterFeed, HeapError> {
+        self.kept_feed_from(node, select, heads, None)
+    }
+
+    /// [`Self::kept_feed`] for a feed that goes on from another source (`AttachedNode::promote`:
+    /// the remote feed of an attached `get`, over the same space now held here): it remembers
+    /// what the other told (`told`), so no entry is told again, owes a removal (or `HeadsEnded`)
+    /// for each path it told that has nothing now, tells [`GetNotice::HolderChanged`] before the
+    /// first of what it gives, and with `listing_done` gives what changed as changes. Everything is
+    /// read in the step that registers its queue, under the log's lock.
+    #[cfg(feature = "attach")]
+    pub(crate) fn kept_feed_resumed(
+        self: &Arc<Self>,
+        node: &Arc<NodeInner>,
+        select: Select,
+        heads: Heads,
+        told: Told,
+        listing_done: bool,
+        notices: VecDeque<GetNotice>,
+    ) -> Result<RegisterFeed, HeapError> {
+        let mut feed = self.kept_feed_from(node, select, heads, Some((told, listing_done)))?;
+        // What the old source still held to say comes first, then that the holder changed.
+        feed.held = notices;
+        feed.held.push_back(GetNotice::HolderChanged);
+        Ok(feed)
+    }
+
+    fn kept_feed_from(
+        self: &Arc<Self>,
+        node: &Arc<NodeInner>,
+        select: Select,
+        heads: Heads,
+        resume: Option<(Told, bool)>,
+    ) -> Result<RegisterFeed, HeapError> {
         let mut gather: Vec<Blob> = Vec::new();
-        let (listed, queue, fold_version, checked) = {
+        let (listed, queue, fold_version, checked, gone) = {
             let log = self.log.lock();
             self.check_reader(&log)?;
             if log.sealed() && log.has_closed() {
@@ -846,11 +896,16 @@ impl SpaceInner {
                     }
                 }
             }
+            // What a feed that is resumed owes for the paths it told that have nothing now,
+            // read in the step that registers its queue: nothing lies between.
+            let gone = resume
+                .as_ref()
+                .map_or_else(Vec::new, |(told, _)| gone_slots(&log, told, heads));
             let queue = Queue::new(node.config.watch_queue, select.clone(), heads == Heads::All);
             self.watchers.lock().push(Arc::clone(&queue));
             let version = log.fold.version();
             let at = version.load(Ordering::SeqCst);
-            (listed, queue, version, at)
+            (listed, queue, version, at, gone)
         };
         if !gather.is_empty() {
             {
@@ -861,7 +916,7 @@ impl SpaceInner {
             }
             node.nudge(&self.name);
         }
-        Ok(RegisterFeed {
+        let mut feed = RegisterFeed {
             listed,
             again: VecDeque::new(),
             ready: VecDeque::new(),
@@ -875,7 +930,17 @@ impl SpaceInner {
             ended: false,
             checked,
             fold_version,
-        })
+        };
+        if let Some((told, listing_done)) = resume {
+            feed.told = told;
+            // A feed that had told its whole listing is told what changed since as changes, not
+            // as a listing: Items does not read a listing again.
+            if listing_done {
+                feed.again.extend(feed.listed.drain(..));
+            }
+            feed.again.extend(gone.into_iter().map(|(_, slot)| slot));
+        }
+        Ok(feed)
     }
 
     /// The heads of the path of the value in pieces `blob`, if it is one of them now: what a

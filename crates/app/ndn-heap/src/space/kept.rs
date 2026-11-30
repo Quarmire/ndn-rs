@@ -18,6 +18,8 @@ use std::task::Waker;
 
 use ndn_foundation_types::Name;
 
+#[cfg(feature = "attach")]
+use super::HeldHeap;
 use super::RegisterFeed;
 use crate::chan::verbs::{GetNotice, Got};
 use crate::register::EntryId;
@@ -215,5 +217,33 @@ impl KeptFeed {
             #[cfg(feature = "attach")]
             KeptFeed::Remote(feed) => feed.next_item(),
         }
+    }
+
+    /// The space is held by this process now (`AttachedNode::promote`): a remote feed that has
+    /// given everything it read from the old holder goes on from the register of `held`, with the
+    /// same memory of what it told (so no entry is told again), a removal for each path it told
+    /// that has nothing now, and [`GetNotice::HolderChanged`] before the first thing it gives.
+    /// Returns whether the source changed (the caller reads the feed again). A remote feed that
+    /// still has something to give, or that ended, is left as it is; one the register may not
+    /// feed (this device's person is no reader of the space) ends with the reason.
+    #[cfg(feature = "attach")]
+    pub(crate) fn follow(&mut self, held: &HeldHeap) -> bool {
+        let KeptFeed::Remote(remote) = self else {
+            return false;
+        };
+        if !remote.idle() {
+            return false;
+        }
+        let (told, select, heads, listing_done, notices) = remote.take_over();
+        match held
+            .inner
+            .kept_feed_resumed(&held.node, select, heads, told, listing_done, notices)
+        {
+            Ok(feed) => *self = KeptFeed::Register(feed),
+            Err(e) => remote.end_with(format!(
+                "this process holds the space now and its kept values are no longer given: {e}"
+            )),
+        }
+        true
     }
 }

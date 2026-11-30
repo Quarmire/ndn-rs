@@ -65,6 +65,9 @@ pub(super) struct Tap {
     sent: Mutex<Vec<(Name, Option<CachePolicyType>)>>,
     side: Mutex<Vec<(Bytes, SideClass)>>,
     swallow_queries: AtomicBool,
+    /// Ends the faces of this node: a node that died has none.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    stop: CancellationToken,
 }
 
 impl Tap {
@@ -255,12 +258,14 @@ async fn start_node(
     dev: &Dev,
     tweak: impl FnOnce(&mut Config),
 ) -> (Node, Arc<Tap>, Arc<dyn Connection>) {
-    let sync = engine.app_face(cancel.child_token());
+    let stop = cancel.child_token();
+    let sync = engine.app_face(stop.child_token());
     let tap = Arc::new(Tap {
-        inner: engine.app_face(cancel.child_token()),
+        inner: engine.app_face(stop.child_token()),
         sent: Mutex::new(Vec::new()),
         side: Mutex::new(Vec::new()),
         swallow_queries: AtomicBool::new(false),
+        stop,
     });
     let mut config = fast();
     config.clock = rig_clock(Arc::clone(&config.clock), Arc::clone(clocked));
@@ -345,6 +350,29 @@ impl Rig {
             ready(&self.nodes[i])
         })
         .await;
+    }
+
+    /// Node `i` dies at once (`Node::shutdown`: nothing is flushed or closed cleanly, as when a
+    /// process is killed) and a node starts over the same keys and store, as the process that
+    /// takes the holder's place finds them. The old node's handles stay as they are, dead.
+    /// Waits until the new node holds the space again.
+    #[cfg(feature = "attach")]
+    pub(crate) async fn kill_and_replace(&mut self, i: usize) {
+        self.nodes[i].shutdown();
+        // A process that died has no faces: nothing is routed to them any more.
+        self.taps[i].stop.cancel();
+        let (node, tap, sync) = start_node(
+            &self.engine,
+            &self.cancel,
+            &self.clocked,
+            &self.devs[i],
+            |_| {},
+        )
+        .await;
+        self.nodes[i] = node;
+        self.taps[i] = tap;
+        self.syncs[i] = sync;
+        eventually("the new node holds the space", || ready(&self.nodes[i])).await;
     }
 }
 

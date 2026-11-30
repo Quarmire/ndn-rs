@@ -47,6 +47,8 @@ pub(crate) struct SpaceShared {
     open: AtomicBool,
     /// The prefixes this space serves through this app, registered or being registered.
     serving: Mutex<BTreeSet<Name>>,
+    /// The new holder's grant no longer names the space: every call says so.
+    denied: Mutex<Option<HeapError>>,
 }
 
 impl Drop for SpaceShared {
@@ -75,6 +77,7 @@ impl AttachedSpace {
                 applied: Arc::new(Applied::new()),
                 open: AtomicBool::new(false),
                 serving: Mutex::new(BTreeSet::new()),
+                denied: Mutex::new(None),
             }),
         }
     }
@@ -166,6 +169,22 @@ impl AttachedSpace {
 
     // -- What the grant allows -------------------------------------------------------------------
 
+    /// What a new holder's grant did to this space: it no longer names it (a `rebind` found the
+    /// holder refusing the `OPEN`), so every call refuses in the holder's words and sends nothing.
+    pub(crate) fn denied(&self) -> Option<HeapError> {
+        self.shared.denied.lock().clone()
+    }
+
+    /// Set or clear the denial (a `rebind`).
+    pub(crate) fn set_denied(&self, denied: Option<HeapError>) {
+        *self.shared.denied.lock() = denied;
+    }
+
+    /// `Err` when the grant no longer names the space.
+    fn allowed(&self) -> Result<(), HeapError> {
+        self.denied().map_or(Ok(()), Err)
+    }
+
     /// The right the app has on the space, as the holder last pushed it.
     fn right(&self) -> Right {
         self.shared.mirror.now().right
@@ -174,6 +193,7 @@ impl AttachedSpace {
     /// The refusal of the grant for `needs`, in the holder's words, when the mirror's right is
     /// below it; nothing is sent.
     fn need(&self, needs: Right) -> Result<(), HeapError> {
+        self.allowed()?;
         let has = self.right();
         if has.allows(needs) {
             return Ok(());
@@ -298,6 +318,7 @@ impl AttachedSpace {
     }
 
     async fn read(&self, path: &Name, all: bool) -> Result<Vec<Item>, HeapError> {
+        self.allowed()?;
         // A path the codec refuses holds no value: a held `kept` answers none for it too.
         if check_path(path).is_err() {
             return Ok(Vec::new());
@@ -410,6 +431,9 @@ impl AttachedSpace {
         &self,
         proof: &[u8],
     ) -> Result<VerifiedAnswer, ProofError> {
+        if let Some(HeapError::NotAllowed { why, .. }) = self.denied() {
+            return Err(ProofError::NotJudged { why });
+        }
         if proof.len() > PROOF_MAX {
             return Err(ProofError::Malformed {
                 why: format!(
@@ -473,6 +497,7 @@ impl AttachedSpace {
         what: Select,
         opts: GetOptions,
     ) -> Result<Items, HeapError> {
+        self.allowed()?;
         // An attached heap tells no alerts: a state feed that asks only for them asks for nothing.
         let state = StateNotices {
             members: opts.state.members,

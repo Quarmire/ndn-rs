@@ -29,10 +29,11 @@
 //! again.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 use parking_lot::Mutex;
@@ -47,6 +48,8 @@ use super::serve::ServeRoute;
 use super::space::AttachedSpace;
 use super::wire::{self, Done, Open, Record, Refused, SpaceStateBody, Spaces, WireError, WireItem};
 use crate::error::HeapError;
+use crate::host::NodeHandle;
+use crate::node::NodeInner;
 use crate::query::{ProofError, ServeError, VerifiedAnswer};
 use crate::space::{Heap, SpaceCell};
 
@@ -300,40 +303,91 @@ pub(crate) enum Pending {
     Serve(ServeRoute),
 }
 
+/// Where the node stands with its holder (`SHAPES-ATTACH.md` §6.1).
 #[derive(Default)]
-struct Table {
-    map: HashMap<u64, Pending>,
-    /// The link is lost: nothing is registered any more that waits for an answer.
-    down: bool,
+pub(crate) enum Phase {
+    /// The link is up and the holder has not said it is leaving.
+    #[default]
+    Live,
+    /// The holder said it is leaving: the link is up, no new call starts, and the node waits for
+    /// [`AttachedNode::rebind`].
+    Leaving,
+    /// The link is lost: no new call starts, and the node waits for `rebind` or `promote`.
+    Lost,
+    /// `rebind` is reaching a new holder: only its own calls are made.
+    Staging,
+    /// This process became the holder (`promote`): the cells are held, the tasks are over.
+    Promoted(Weak<NodeInner>),
+}
+
+/// Who makes a call: an app's handle, or the node's own `rebind`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    User,
+    Rebind,
+}
+
+#[derive(Default)]
+pub(crate) struct Table {
+    pub(crate) map: HashMap<u64, Pending>,
+    pub(crate) phase: Phase,
+    /// The number of the connection now: what a loss names must be this one.
+    pub(crate) epoch: u64,
+}
+
+impl Table {
+    /// Whether `access` may register a request now.
+    fn admits(&self, access: Access) -> bool {
+        matches!(
+            (access, &self.phase),
+            (Access::User, Phase::Live) | (Access::Rebind, Phase::Staging)
+        )
+    }
+}
+
+/// One link of the node, with its queues: a [`AttachedNode::rebind`] makes a new one.
+pub(crate) struct Conn {
+    /// Which link of the node's life this is, from 1.
+    pub(crate) epoch: u64,
+    pub(crate) link: Arc<dyn AttachLink>,
+    pub(crate) outbox: Arc<Outbox>,
+}
+
+impl Conn {
+    /// Start the reader and the writer of this link.
+    pub(crate) fn start(self: &Arc<Self>, shared: &Arc<Shared>) {
+        tokio::spawn(read_loop(Arc::downgrade(shared), Arc::clone(self)));
+        tokio::spawn(write_loop(Arc::downgrade(shared), Arc::clone(self)));
+    }
 }
 
 /// What the node and every space of it share: the link, the queues, the table.
 pub(crate) struct Shared {
     pub(crate) config: AttachedConfig,
-    link: Arc<dyn AttachLink>,
-    outbox: Arc<Outbox>,
-    table: Mutex<Table>,
+    pub(crate) conn: ArcSwap<Conn>,
+    pub(crate) table: Mutex<Table>,
+    /// `rebind` and `promote` one at a time: each is all or nothing, and they exclude each other.
+    pub(crate) transition: tokio::sync::Mutex<()>,
     next_req: AtomicU64,
-    lost: watch::Sender<Option<LinkLost>>,
-    /// The holder said it is leaving: no new call is started.
-    leaving: AtomicBool,
+    pub(crate) lost: watch::Sender<Option<LinkLost>>,
     /// The live cells of the spaces this node opened, by name (weak: a handle owns its cell).
-    registry: Mutex<HashMap<Name, Weak<SpaceCell>>>,
+    pub(crate) registry: Mutex<HashMap<Name, Weak<SpaceCell>>>,
     /// States pushed for a space no cell holds yet.
-    pending: Mutex<VecDeque<(Name, SpaceStateBody)>>,
+    pub(crate) pending: Mutex<VecDeque<(Name, SpaceStateBody)>>,
     /// Opens, creates and joins one at a time: a space has one cell.
     gate: tokio::sync::Mutex<()>,
     /// Records for a request id the table does not hold.
     dropped: AtomicU64,
     /// How many times a kept stream was reopened (a slow reader's queue overflowed, or the
     /// holder changed).
-    reopened: AtomicU64,
+    pub(crate) reopened: AtomicU64,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.outbox.close();
-        self.link.close(CloseWhy::Normal);
+        let conn = self.conn.load();
+        conn.outbox.close();
+        conn.link.close(CloseWhy::Normal);
     }
 }
 
@@ -345,15 +399,30 @@ impl Shared {
         self.next_req.fetch_add(1, Ordering::AcqRel)
     }
 
-    /// Whether the link is down or the holder is leaving.
+    /// Whether the node is not live: the link is lost or the holder is leaving, a rebind is under
+    /// way, or this process holds the node now. No new call starts then.
     pub(crate) fn down(&self) -> bool {
-        self.table.lock().down || self.leaving.load(Ordering::Acquire)
+        !matches!(self.table.lock().phase, Phase::Live)
     }
 
-    /// Hold `pending` under `req`; `false` when the link is down.
-    pub(crate) fn register(&self, req: u64, pending: Pending) -> bool {
+    /// The holder said it is leaving: from now on no call starts (a call in flight goes on), and
+    /// the node waits for a rebind. Nothing waits for a grace.
+    fn holder_leaving(&self) {
         let mut table = self.table.lock();
-        if table.down {
+        if matches!(table.phase, Phase::Live) {
+            table.phase = Phase::Leaving;
+        }
+    }
+
+    /// Hold `pending` under `req`; `false` when the node is not live.
+    pub(crate) fn register(&self, req: u64, pending: Pending) -> bool {
+        self.register_as(Access::User, req, pending)
+    }
+
+    /// Hold `pending` under `req` for `access`; `false` when `access` is not allowed now.
+    pub(crate) fn register_as(&self, access: Access, req: u64, pending: Pending) -> bool {
+        let mut table = self.table.lock();
+        if !table.admits(access) {
             return false;
         }
         table.map.insert(req, pending);
@@ -367,30 +436,43 @@ impl Shared {
 
     /// Replace the route of a kept stream by one under a new request id, and send `UNWATCH` for
     /// the old and `WATCH` for the new, in one step under the table's lock so no `ITEM` of the old
-    /// stream can find the new route. `false` when the link is down.
+    /// stream can find the new route. `false` when the node is not live.
     pub(crate) fn rewatch(
         &self,
         queue: &Arc<super::feed::RemoteQueue>,
         watch: &Arc<super::feed::WatchSpec>,
         holder_changed: bool,
     ) -> bool {
-        let new = self.alloc_req();
-        {
-            let mut table = self.table.lock();
-            if table.down {
-                return false;
-            }
-            let (generation, old) = queue.restart(holder_changed, new);
-            table.map.remove(&old);
-            table
-                .map
-                .insert(new, Pending::Kept(KeptRoute::new(queue, generation, watch)));
-            drop(table);
-            self.reopened.fetch_add(1, Ordering::AcqRel);
-            self.send_control(Record::Unwatch(wire::Unwatch { req: old }));
-            self.send_control(watch.request(new));
+        let mut table = self.table.lock();
+        if !matches!(table.phase, Phase::Live) {
+            return false;
         }
+        self.restart_route(&mut table, queue, watch, holder_changed, true);
         true
+    }
+
+    /// The body of [`Self::rewatch`], under the table's lock the caller holds: the stream is
+    /// restarted under a new request id and `WATCH` is queued for it, with `UNWATCH` of the old
+    /// id when `unwatch_old` (a new link has never heard of the old one).
+    pub(crate) fn restart_route(
+        &self,
+        table: &mut Table,
+        queue: &Arc<super::feed::RemoteQueue>,
+        watch: &Arc<super::feed::WatchSpec>,
+        holder_changed: bool,
+        unwatch_old: bool,
+    ) {
+        let new = self.alloc_req();
+        let (generation, old) = queue.restart(holder_changed, new);
+        table.map.remove(&old);
+        table
+            .map
+            .insert(new, Pending::Kept(KeptRoute::new(queue, generation, watch)));
+        self.reopened.fetch_add(1, Ordering::AcqRel);
+        if unwatch_old {
+            self.send_control(Record::Unwatch(wire::Unwatch { req: old }));
+        }
+        self.send_control(watch.request(new));
     }
 
     /// How many times a kept stream was reopened.
@@ -422,7 +504,11 @@ impl Shared {
     /// cannot be written (a drop has no one to tell).
     pub(crate) fn send_control(&self, record: Record) -> bool {
         match record.encode() {
-            Ok(record) => self.outbox.push_urgent(Out { record, blob: None }),
+            Ok(record) => self
+                .conn
+                .load()
+                .outbox
+                .push_urgent(Out { record, blob: None }),
             Err(e) => {
                 tracing::warn!("a record the attached node made could not be written: {e}");
                 false
@@ -433,7 +519,7 @@ impl Shared {
     /// Queue a request, urgent, whose answer is a stream's or a serving's (`WATCH`, `SERVE`).
     pub(crate) fn send_request(&self, record: &Record) -> Result<(), Failed> {
         let octets = record.encode().map_err(Failed::Encode)?;
-        if self.outbox.push_urgent(Out {
+        if self.conn.load().outbox.push_urgent(Out {
             record: octets,
             blob: None,
         }) {
@@ -444,8 +530,8 @@ impl Shared {
     }
 
     /// The text of a holder that does not answer.
-    fn hung_text(&self) -> String {
-        let peer = self.link.peer();
+    fn hung_text(conn: &Conn) -> String {
+        let peer = conn.link.peer();
         format!(
             "the holder ({}, pid {}) does not answer; close it, or restart the agent",
             peer.claimed, peer.pid
@@ -461,9 +547,23 @@ impl Shared {
         lane: Lane,
         bound: Bound,
     ) -> Result<Answer, Failed> {
-        if self.leaving.load(Ordering::Acquire) {
-            return Err(Failed::Down);
-        }
+        self.call_as(Access::User, make, blob, expect, lane, bound)
+            .await
+    }
+
+    /// [`Self::call`] for `access`: the node's own `rebind` calls while it is staging.
+    pub(crate) async fn call_as(
+        &self,
+        access: Access,
+        make: impl FnOnce(u64) -> Record,
+        blob: Option<Bytes>,
+        expect: Expect,
+        lane: Lane,
+        bound: Bound,
+    ) -> Result<Answer, Failed> {
+        // The link this call is made on: if the node moves to another, this one's queue is closed
+        // and the call ends as lost, never sent to the new holder.
+        let conn = self.conn.load_full();
         let (tx, rx) = oneshot::channel();
         let req = self.alloc_req();
         let entry = Pending::Call(CallEntry {
@@ -472,7 +572,7 @@ impl Shared {
             kept: Vec::new(),
             spaces: Vec::new(),
         });
-        if !self.register(req, entry) {
+        if !self.register_as(access, req, entry) {
             return Err(Failed::Down);
         }
         let _forget = Forget { shared: self, req };
@@ -480,8 +580,8 @@ impl Shared {
         let out = Out { record, blob };
         let run = async {
             let pushed = match lane {
-                Lane::Urgent => self.outbox.push_urgent(out),
-                Lane::Bulk => self.outbox.push_bulk(out).await,
+                Lane::Urgent => conn.outbox.push_urgent(out),
+                Lane::Bulk => conn.outbox.push_bulk(out).await,
             };
             if !pushed {
                 return Err(Failed::Lost);
@@ -494,8 +594,8 @@ impl Shared {
                 Ok(reply) => reply?,
                 Err(_) => {
                     // The holder does not answer: say so to the link, and to the caller.
-                    let text = self.hung_text();
-                    self.link.close(CloseWhy::Silent);
+                    let text = Self::hung_text(&conn);
+                    conn.link.close(CloseWhy::Silent);
                     return Err(Failed::Hung(text));
                 }
             },
@@ -508,39 +608,63 @@ impl Shared {
 
     // -- The loss of the link --------------------------------------------------------------------
 
-    /// The link is lost: calls in flight are over (their receivers end), what waits for a first
-    /// answer ends, the queues are closed, and `lost` resolves. Streams and servings stay in the
-    /// table: they are what a holder reached again takes up.
-    fn lose(&self, lost: LinkLost) {
-        let routes: Vec<ServeRoute> = {
+    /// The link of connection `epoch` is lost: see [`Self::lose_if`]. A loss of a link the node
+    /// has left (a rebind moved it on) says nothing of the node and is ignored.
+    pub(crate) fn lose(&self, epoch: u64, lost: LinkLost) {
+        self.lose_if(Some(epoch), lost);
+    }
+
+    /// The link is lost (of connection `epoch` when given): calls in flight are over (their
+    /// receivers end and answer the unknown-outcome text), the queries of an `ask` end with the
+    /// holder-lost reason, what waits for a first answer ends, the queues are closed, and `lost`
+    /// resolves. Streams and servings stay in the table: they are what a holder reached again
+    /// takes up.
+    pub(crate) fn lose_if(&self, epoch: Option<u64>, lost: LinkLost) {
+        let (serves, answers, conn) = {
             let mut table = self.table.lock();
-            if table.down {
+            if epoch.is_some_and(|epoch| epoch != table.epoch) {
                 return;
             }
-            table.down = true;
+            if matches!(table.phase, Phase::Lost | Phase::Promoted(_)) {
+                return;
+            }
+            table.phase = Phase::Lost;
             table
                 .map
                 .retain(|_, pending| !matches!(pending, Pending::Call(_)));
-            table
-                .map
-                .values()
-                .filter_map(|p| match p {
-                    Pending::Serve(route) => Some(route.clone()),
+            let mut serves = Vec::new();
+            let mut gone = Vec::new();
+            for (req, pending) in &table.map {
+                match pending {
+                    Pending::Serve(route) => serves.push(route.clone()),
+                    Pending::Answers(_) => gone.push(*req),
+                    Pending::Call(_) | Pending::Kept(_) => {}
+                }
+            }
+            let answers: Vec<AnswersRoute> = gone
+                .into_iter()
+                .filter_map(|req| match table.map.remove(&req) {
+                    Some(Pending::Answers(route)) => Some(route),
                     _ => None,
                 })
-                .collect()
+                .collect();
+            (serves, answers, self.conn.load_full())
         };
-        for route in routes {
+        for route in serves {
             route.lost();
         }
-        self.outbox.close();
+        for route in answers {
+            route.lost();
+        }
+        conn.outbox.close();
+        conn.link.close(CloseWhy::Normal);
         self.lost.send_replace(Some(lost));
     }
 
     /// The holder broke the protocol: the link is closed, and says why.
-    fn fault(&self, why: String) {
+    pub(crate) fn fault(&self, why: String) {
         tracing::warn!("the holder broke the attach protocol: {why}");
-        self.link.close(CloseWhy::Protocol(why));
+        self.conn.load().link.close(CloseWhy::Protocol(why));
     }
 
     /// The holder broke the protocol (as [`Self::fault`], for a caller that holds a `&str`).
@@ -578,7 +702,7 @@ impl Shared {
             // The state that follows says what the grant changed.
             Record::GrantChanged(_) => {}
             // No new call starts: the link is going, and a holder is looked for.
-            Record::HolderLeaving => self.leaving.store(true, Ordering::Release),
+            Record::HolderLeaving => self.holder_leaving(),
             // Delegated channels are not offered here: the app never asks for them.
             Record::Delegated(_) => {}
             // What only an app sends, and the connection's own first records.
@@ -813,11 +937,30 @@ impl Shared {
 
     // -- Spaces ----------------------------------------------------------------------------------
 
-    /// The live cell of `space`, when it is open (the holder answered its `OPEN`).
+    /// The live cell of `space`: open at the holder (the holder answered its `OPEN`), or held
+    /// since this process was promoted.
     pub(crate) fn live(&self, space: &Name) -> Option<Arc<SpaceCell>> {
         let cell = self.registry.lock().get(space).and_then(Weak::upgrade)?;
-        cell.attached().filter(AttachedSpace::is_open)?;
-        Some(cell)
+        match cell.attached() {
+            Some(attached) if !attached.is_open() => None,
+            _ => Some(cell),
+        }
+    }
+
+    /// The node of this process, once it was promoted: `None` before. An error when that node
+    /// has stopped.
+    pub(crate) fn promoted(&self) -> Option<Result<NodeHandle, HeapError>> {
+        let Phase::Promoted(node) = &self.table.lock().phase else {
+            return None;
+        };
+        Some(match node.upgrade() {
+            Some(inner) => Ok(NodeHandle::of(inner)),
+            None => Err(HeapError::Local {
+                reason: "the node this process was promoted to hold has stopped: start the \
+                         node again, or restart the app"
+                    .into(),
+            }),
+        })
     }
 
     fn insert_cell(&self, space: &Name, cell: &Arc<SpaceCell>) {
@@ -876,7 +1019,7 @@ impl Drop for Forget<'_> {
 /// holder (following a space, flushing, closing the node, the trust calls) is not offered.
 #[derive(Clone)]
 pub struct AttachedNode {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl std::fmt::Debug for AttachedNode {
@@ -892,23 +1035,28 @@ impl AttachedNode {
     /// at once (call it inside a Tokio runtime). Dropping the last clone of the node, and every
     /// handle, `Items` and `Serving` made through it, closes the link.
     pub fn new(link: Arc<dyn AttachLink>, config: AttachedConfig) -> AttachedNode {
-        let outbox = Arc::new(Outbox::new());
+        let conn = Arc::new(Conn {
+            epoch: 1,
+            link,
+            outbox: Arc::new(Outbox::new()),
+        });
         let shared = Arc::new(Shared {
             config,
-            link: Arc::clone(&link),
-            outbox: Arc::clone(&outbox),
-            table: Mutex::new(Table::default()),
+            conn: ArcSwap::from(Arc::clone(&conn)),
+            table: Mutex::new(Table {
+                epoch: 1,
+                ..Table::default()
+            }),
+            transition: tokio::sync::Mutex::new(()),
             next_req: AtomicU64::new(1),
             lost: watch::Sender::new(None),
-            leaving: AtomicBool::new(false),
             registry: Mutex::new(HashMap::new()),
             pending: Mutex::new(VecDeque::new()),
             gate: tokio::sync::Mutex::new(()),
             dropped: AtomicU64::new(0),
             reopened: AtomicU64::new(0),
         });
-        tokio::spawn(read_loop(Arc::downgrade(&shared), Arc::clone(&link)));
-        tokio::spawn(write_loop(Arc::downgrade(&shared), link, outbox));
+        conn.start(&shared);
         AttachedNode { shared }
     }
 
@@ -926,6 +1074,9 @@ impl AttachedNode {
         let _gate = shared.gate.lock().await;
         if let Some(cell) = shared.live(space) {
             return Ok(Heap::of_cell(cell));
+        }
+        if let Some(node) = shared.promoted() {
+            return node?.open(space).await;
         }
         let attached = AttachedSpace::new(shared, space.clone());
         let cell = SpaceCell::of_attached(attached.clone());
@@ -967,6 +1118,7 @@ impl AttachedNode {
     /// As [`Self::open`]; `TooMany` and `Local` when the space was made and the app's right on it
     /// could not be recorded (the person can allow the app in the panel).
     pub async fn create(&self, share: u8) -> Result<Heap, HeapError> {
+        self.refuse_when_promoted("create")?;
         let _gate = self.shared.gate.lock().await;
         let answer = self
             .shared
@@ -994,6 +1146,7 @@ impl AttachedNode {
     ///
     /// As [`Self::create`]; the holder's refusal of a code that is no invitation.
     pub async fn join(&self, code: &str) -> Result<Heap, HeapError> {
+        self.refuse_when_promoted("join")?;
         let _gate = self.shared.gate.lock().await;
         let answer = self
             .shared
@@ -1022,6 +1175,7 @@ impl AttachedNode {
     /// [`HeapError::NotAllowed`] for a heap that is not attached through this node, and for a
     /// grant below own; what the holder refuses with otherwise.
     pub async fn invite(&self, space: &Heap, offer: OfferRequest) -> Result<String, HeapError> {
+        self.refuse_when_promoted("invite")?;
         let attached = space
             .cell()
             .attached()
@@ -1036,6 +1190,9 @@ impl AttachedNode {
 
     /// The spaces open at the holder that the app's grant names.
     pub async fn spaces(&self) -> Result<Vec<Name>, HeapError> {
+        if let Some(node) = self.shared.promoted() {
+            return node.map(|node| node.inner.member_spaces());
+        }
         let answer = self
             .shared
             .call(
@@ -1057,11 +1214,16 @@ impl AttachedNode {
     /// [`Self::create`] or [`Self::join`] that has not been dropped, with its clones and every
     /// `Items` and `Serving` of it).
     pub fn space(&self, space: &Name) -> Option<Heap> {
-        self.shared.live(space).map(Heap::of_cell)
+        if let Some(cell) = self.shared.live(space) {
+            return Some(Heap::of_cell(cell));
+        }
+        self.shared.promoted()?.ok()?.space(space)
     }
 
     /// Resolves with the loss when the link is lost, for any reason: the holder went away, did not
-    /// answer in time, or broke the protocol. Calls in flight have answered by then.
+    /// answer in time, or broke the protocol. Calls in flight have answered by then. After
+    /// [`Self::rebind`] succeeds the node is live again and this waits for the loss of the new
+    /// link; after [`Self::promote`] there is no link and it waits for ever.
     pub async fn lost(&self) -> LinkLost {
         self.shared.wait_lost().await
     }
@@ -1097,12 +1259,28 @@ impl AttachedNode {
         Ok(Heap::of_cell(cell))
     }
 
-    fn confused(&self, what: &str) -> HeapError {
+    pub(crate) fn confused(&self, what: &str) -> HeapError {
         HeapError::Local {
             reason: format!(
                 "the holder answered {what} with a record that does not answer it, and the link \
                  was closed: report it"
             ),
+        }
+    }
+
+    /// The refusal of `what` once this process holds the node: making, joining and inviting go
+    /// through the holder's policy (`HolderSpaces`), which an attached node has not.
+    fn refuse_when_promoted(&self, what: &str) -> Result<(), HeapError> {
+        match self.shared.promoted() {
+            None => Ok(()),
+            Some(Err(e)) => Err(e),
+            Some(Ok(_)) => Err(HeapError::BadRequest {
+                why: format!(
+                    "this process holds the node now (it was promoted), so `{what}` is the \
+                     holder's: make, join and invite through the program that holds the node \
+                     (its `HolderSpaces`), and open the space here with `open`"
+                ),
+            }),
         }
     }
 
@@ -1113,14 +1291,15 @@ impl AttachedNode {
     }
 }
 
-/// The reader task: every record of the link, until it is lost or the node is gone.
-async fn read_loop(shared: Weak<Shared>, link: Arc<dyn AttachLink>) {
+/// The reader task of one connection: every record of its link, until it is lost or the node is
+/// gone. A record that arrives after the node moved to another link is dropped.
+pub(crate) async fn read_loop(shared: Weak<Shared>, conn: Arc<Conn>) {
     loop {
-        let received = match link.recv().await {
+        let received = match conn.link.recv().await {
             Ok(received) => received,
             Err(lost) => {
                 if let Some(shared) = shared.upgrade() {
-                    shared.lose(lost);
+                    shared.lose(conn.epoch, lost);
                 }
                 return;
             }
@@ -1128,6 +1307,9 @@ async fn read_loop(shared: Weak<Shared>, link: Arc<dyn AttachLink>) {
         let Some(shared) = shared.upgrade() else {
             return;
         };
+        if shared.conn.load().epoch != conn.epoch {
+            return;
+        }
         match wire::open(received) {
             Ok(None) => {}
             Ok(Some(opened)) => shared.dispatch(opened.record, opened.blob),
@@ -1136,16 +1318,17 @@ async fn read_loop(shared: Weak<Shared>, link: Arc<dyn AttachLink>) {
     }
 }
 
-/// The writer task: what calls and drops queued, urgent first, until the link is lost.
-async fn write_loop(shared: Weak<Shared>, link: Arc<dyn AttachLink>, outbox: Arc<Outbox>) {
-    while let Some(out) = outbox.next().await {
+/// The writer task of one connection: what calls and drops queued, urgent first, until the link
+/// is lost.
+pub(crate) async fn write_loop(shared: Weak<Shared>, conn: Arc<Conn>) {
+    while let Some(out) = conn.outbox.next().await {
         let sent = match out.blob {
-            Some(blob) => link.send_with_blob(out.record, blob).await,
-            None => link.send(out.record).await,
+            Some(blob) => conn.link.send_with_blob(out.record, blob).await,
+            None => conn.link.send(out.record).await,
         };
         if let Err(lost) = sent {
             if let Some(shared) = shared.upgrade() {
-                shared.lose(lost);
+                shared.lose(conn.epoch, lost);
             }
             return;
         }

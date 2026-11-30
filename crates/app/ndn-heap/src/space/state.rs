@@ -23,6 +23,8 @@ use std::task::{Context, Poll};
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 
+#[cfg(feature = "attach")]
+use super::HeldHeap;
 use super::SpaceInner;
 use crate::chan::verbs::{GetNotice, StateNotices};
 use crate::error::HeapError;
@@ -123,6 +125,12 @@ impl StateQueue {
         self.waker.wake();
     }
 
+    /// Wake the feed's reader.
+    #[cfg(feature = "attach")]
+    pub(crate) fn wake(&self) {
+        self.waker.wake();
+    }
+
     /// Queue `alert` unless the feed is [`ALERTS_QUEUE_MAX`] behind: then it is counted.
     fn alert(&self, alert: &Alert) {
         if !self.ask.alerts {
@@ -214,6 +222,35 @@ impl StateFeed {
             owner: StateOwner::Mirror(Arc::clone(mirror)),
         };
         (feed, queue)
+    }
+}
+
+#[cfg(feature = "attach")]
+impl StateFeed {
+    /// The space is held by this process now (`AttachedNode::promote`): this feed is told by the
+    /// space from where effects are routed, and no longer by the mirror. What the mirror last
+    /// said is what the feed last had, so what differs now is told as a change; what was queued
+    /// stays queued. Returns whether the owner changed. A person who is no reader of the space
+    /// is told nothing more: the feed ends.
+    pub(crate) fn follow(&mut self, held: &HeldHeap) -> bool {
+        let StateOwner::Mirror(mirror) = &self.owner else {
+            return false;
+        };
+        let mirror = Arc::clone(mirror);
+        let space = &held.inner;
+        {
+            let log = space.log.lock();
+            if space.check_reader(&log).is_err() {
+                self.queue.close();
+                return true;
+            }
+            self.queue.offer(&Snapshot::of(space, &log));
+            space.state_feeds.lock().push(Arc::clone(&self.queue));
+            space.state_open.fetch_add(1, Ordering::Release);
+        }
+        mirror.unregister(&self.queue);
+        self.owner = StateOwner::Space(Arc::clone(space));
+        true
     }
 }
 

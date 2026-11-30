@@ -87,6 +87,22 @@ impl SpaceCell {
             Backend::Held(_) => None,
         }
     }
+
+    /// The held space this cell reaches now, if it is one: after a promotion every cell is.
+    #[cfg(feature = "attach")]
+    pub(crate) fn held_now(&self) -> Option<HeldHeap> {
+        match &**self.backend.load() {
+            Backend::Held(held) => Some(held.clone()),
+            Backend::Attached(_) => None,
+        }
+    }
+
+    /// Replace the backend by the held space `held`, in one step: a call that began on the
+    /// attached backend finishes on it, every call after this one runs on `held`.
+    #[cfg(feature = "attach")]
+    pub(crate) fn promote(&self, held: HeldHeap) {
+        self.backend.store(Arc::new(Backend::Held(held)));
+    }
 }
 
 /// A space of a node: what a host reads, writes and serves. Cloning is cheap (a pointer): every
@@ -113,10 +129,24 @@ impl SpaceCell {
 ///   [`Self::get`] delivers no emissions for the same reason, and its kept part, its answers and
 ///   its state notices work.
 /// * A call that the holder does not answer in one second ends the link and answers
-///   [`HeapError::Local`]; a call in flight when the link is lost answers [`HeapError::Local`]
-///   too (the write may or may not have been applied: read it with [`Self::kept`] before writing
-///   again), and the calls after it answer [`HeapError::NotReady`] until the holder is reached
-///   again.
+///   [`HeapError::Local`]; a call in flight when the link is lost answers
+///   [`HeapError::NotReady`] (the write may or may not have been applied: read it with
+///   [`Self::kept`] before writing again; a read in flight says it changed nothing), and the
+///   calls after it answer [`HeapError::NotReady`] until the holder is reached again
+///   (`AttachedNode::rebind`) or this process becomes the holder (`AttachedNode::promote`).
+///
+/// **A `Heap` kept across a promotion** is the same `Heap`: when the process that attached
+/// becomes the holder (`AttachedNode::promote`), the cell behind every handle it holds takes
+/// the held space in one step, so each call after it is a held call and each call before it was
+/// an attached one, never a mixture. Its clones, its [`Items`] and its [`Serving`]s are the
+/// same objects: an `Items` gives what the old holder told it, then [`crate::GetNotice::HolderChanged`],
+/// then what the register of this process says it did not tell (no entry again, a removal for a
+/// path told that has nothing now, and never an older entry after a newer one); a `Serving`
+/// answers the queries that come to this node under the same handler, and ends with the exact
+/// [`ServeError`] when the node already serves an overlapping prefix (`Serving::ended`). What
+/// does not carry over: a call in flight at the loss (it answered `NotReady`), the query of a
+/// `get` with `ask` (it ended with the holder-lost reason), and what [`Self::applied`] was told
+/// by the old holder (the held space answers it from its own log).
 #[derive(Clone)]
 pub struct Heap {
     cell: Arc<SpaceCell>,

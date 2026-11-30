@@ -43,7 +43,7 @@ struct Queues {
 }
 
 /// The queues of one link, and the wakes of its writer and of the callers waiting for room.
-pub(super) struct Outbox {
+pub(crate) struct Outbox {
     st: Mutex<Queues>,
     /// The writer waits here for something to send.
     wake: Notify,
