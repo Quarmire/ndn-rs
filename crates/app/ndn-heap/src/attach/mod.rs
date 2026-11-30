@@ -63,6 +63,7 @@ pub(crate) mod space;
 mod state_hub;
 
 #[cfg(any(test, feature = "attach"))]
+#[doc(hidden)]
 pub mod test_kit;
 
 #[cfg(all(test, feature = "attach"))]
@@ -73,6 +74,8 @@ mod error_map_tests;
 mod holder_kit;
 #[cfg(all(test, feature = "attach"))]
 mod holder_limits_tests;
+#[cfg(all(test, feature = "attach"))]
+mod holder_security_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_serve_tests;
 #[cfg(all(test, feature = "attach"))]

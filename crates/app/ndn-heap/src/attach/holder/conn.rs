@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -83,6 +83,7 @@ pub(super) struct Conn {
     pushed: Notify,
     /// The grant is moved to a new generation one at a time.
     grant_step: Mutex<()>,
+    uncounted: AtomicBool,
 }
 
 /// An admitted request: it is counted until it is answered.
@@ -112,6 +113,7 @@ impl Drop for BlobBudget {
             .shared
             .counters
             .sub(&self.conn.shared.counters.blob_octets, self.octets);
+        self.conn.shared.budget_freed.notify_waiters();
     }
 }
 
@@ -131,6 +133,9 @@ struct Gate {
     malformed: usize,
     unknown: VecDeque<Instant>,
     puts: Bucket,
+    put_bytes: Bucket,
+    creates: Bucket,
+    serves: Bucket,
 }
 
 enum Admit {
@@ -153,6 +158,9 @@ impl Gate {
             malformed: 0,
             unknown: VecDeque::new(),
             puts: Bucket::new(l.put_rate, now),
+            put_bytes: Bucket::octets(l.put_bytes, now),
+            creates: Bucket::new(l.create_rate, now),
+            serves: Bucket::new(l.serve_rate, now),
         }
     }
 
@@ -188,6 +196,7 @@ impl Conn {
         let peer = link.peer().clone();
         let grant = shared.auth.grant(&peer);
         let limits = &shared.limits;
+        let counters = Arc::clone(&shared.counters);
         shared.counters.add(&shared.counters.connections);
         shared.counters.add(&shared.counters.connections_total);
         Arc::new(Conn {
@@ -199,7 +208,8 @@ impl Conn {
             shared,
             link,
             peer,
-            tasks: Tasks::new(),
+            tasks: Tasks::new(counters),
+            uncounted: AtomicBool::new(false),
             puts: Arc::new(Puts::default()),
             st: Mutex::new(State {
                 grant,
@@ -218,6 +228,14 @@ impl Conn {
             pushed: Notify::new(),
             grant_step: Mutex::new(()),
         })
+    }
+
+    /// The connection is no longer served: counted out once, whichever of the teardown and the
+    /// drop of `run` gets there first.
+    fn uncount(&self) {
+        if !self.uncounted.swap(true, Ordering::AcqRel) {
+            self.counters().sub(&self.counters().connections, 1);
+        }
     }
 
     pub(super) fn counters(&self) -> &Counters {
@@ -288,7 +306,20 @@ impl Conn {
         self.reply(Record::Refused(refused));
     }
 
+    /// A refusal for a `HeapError`. **An internal failure (`Local`) is not told to an app**: its
+    /// words can name keys, paths and disks of the person's device; the detail is logged at the
+    /// holder and the app is told to look there.
     pub(super) fn refuse_heap(&self, req: u64, e: &HeapError) {
+        if let HeapError::Local { reason } = e {
+            tracing::warn!(req, "a local failure answered to an attached app: {reason}");
+            self.refuse(Refused::from_heap(
+                req,
+                &HeapError::Local {
+                    reason: "the holder failed locally (see the holder's log)".into(),
+                },
+            ));
+            return;
+        }
         self.refuse(Refused::from_heap(req, e));
     }
 
@@ -314,19 +345,52 @@ impl Conn {
         ));
     }
 
-    /// A record in the bulk queue once there is room: a reply that can be large.
-    pub(super) async fn reply_bulk(&self, record: Record, blob: Option<Bytes>, tag: u64) {
-        self.out.wait_room().await;
-        if self.st.lock().closing {
+    /// A record in the bulk queue once it fits: a reply that can be large. `hold` is what the
+    /// record's value is reserved by until the writer has sent it. `needs` is the right the app
+    /// must still have on a space when the record goes in the queue: a withdrawal in between
+    /// drops it. A record the codec cannot carry is answered with a refusal that says so.
+    pub(super) async fn reply_bulk(
+        &self,
+        record: Record,
+        blob: Option<Bytes>,
+        tag: u64,
+        hold: Option<Box<dyn Send + Sync>>,
+        needs: Option<(&Name, Right)>,
+    ) {
+        let octets = match record.encode() {
+            Ok(octets) => octets,
+            Err(e) => {
+                tracing::warn!(record = record.name(), "an answer cannot be encoded: {e}");
+                if let Some(req) = record.req() {
+                    self.refuse_heap(
+                        req,
+                        &HeapError::BadRequest {
+                            why: format!(
+                                "the holder cannot send this answer: something in it is too big \
+                                 or too long for the link ({e}); ask for less, or use shorter \
+                                 names"
+                            ),
+                        },
+                    );
+                }
+                return;
+            }
+        };
+        let out = Out {
+            record: octets,
+            blob,
+            tag,
+            hold,
+        };
+        let still = || {
+            let st = self.st.lock();
+            !st.closing
+                && needs.is_none_or(|(space, right)| {
+                    st.grant.right(space).is_some_and(|r| r.allows(right))
+                })
+        };
+        if !self.out.push_fit(None, out, &still).await {
             self.counters().add(&self.counters().answers_discarded);
-            return;
-        }
-        if let Some(octets) = self.octets(&record) {
-            self.out.push_bulk(Out {
-                record: octets,
-                blob,
-                tag,
-            });
         }
     }
 
@@ -368,26 +432,21 @@ impl Conn {
         })
     }
 
-    /// Reserve `octets` of blob for a `put`, against the connection and the holder.
-    fn budget(self: &Arc<Conn>, req: u64, octets: u64) -> Option<BlobBudget> {
+    /// Reserve `octets` of blob against this connection's budget and the holder's, for a value
+    /// that comes in (a `PUT`'s blob) or goes out (what the holder read for the app): taken
+    /// before the value is read, released when the writer has sent it or the put returned.
+    /// `Err`: the words of the refusal, naming the limit.
+    pub(super) fn try_reserve(self: &Arc<Conn>, octets: u64) -> Result<BlobBudget, String> {
         let limits = &self.shared.limits;
         let counters = self.counters();
         let mut st = self.st.lock();
         if st.blob_octets + octets > limits.blob_octets_per_connection {
-            let held = st.blob_octets;
-            drop(st);
-            self.refuse_limit(
-                req,
-                AttachReason::Busy,
-                format!(
-                    "this connection has {held} blob octets in flight and this value is {octets} \
-                     more, over the most the holder allows ({}, blob octets per connection): wait \
-                     for an answer, then send the value again",
-                    limits.blob_octets_per_connection
-                ),
-                Some(limits.request_retry * 10),
-            );
-            return None;
+            return Err(format!(
+                "this connection has {} blob octets in flight and this value is {octets} more, \
+                 over the most the holder allows ({}, blob octets per connection): wait for an \
+                 answer, then ask again",
+                st.blob_octets, limits.blob_octets_per_connection
+            ));
         }
         // The holder's bound is taken with one atomic step, so that two connections do not both
         // pass it.
@@ -397,63 +456,136 @@ impl Conn {
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                     (held + octets <= limits.blob_octets_per_holder).then_some(held + octets)
                 });
-        if taken.is_err() {
-            drop(st);
-            self.refuse_limit(
-                req,
-                AttachReason::Busy,
-                format!(
-                    "the holder has its most blob octets in flight for all apps together ({}, \
-                     blob octets in the holder): wait, then send the value again",
-                    limits.blob_octets_per_holder
-                ),
-                Some(limits.request_retry * 10),
-            );
-            return None;
-        }
+        let Ok(before) = taken else {
+            return Err(format!(
+                "the holder has its most blob octets in flight for all apps together ({}, blob \
+                 octets in the holder): wait, then ask again",
+                limits.blob_octets_per_holder
+            ));
+        };
+        counters
+            .blob_high_water
+            .fetch_max(before + octets, Ordering::AcqRel);
         st.blob_octets += octets;
         drop(st);
-        Some(BlobBudget {
+        Ok(BlobBudget {
             conn: Arc::clone(self),
             octets,
         })
     }
 
-    /// The holder's put bucket: shared by every connection.
-    fn holder_put_allowed(&self) -> Result<(), Duration> {
-        self.shared.put_bucket.lock().take(Instant::now())
+    /// [`Self::try_reserve`], refused `Busy` with the words when it does not fit.
+    pub(super) fn budget(self: &Arc<Conn>, req: u64, octets: u64) -> Option<BlobBudget> {
+        match self.try_reserve(octets) {
+            Ok(budget) => Some(budget),
+            Err(text) => {
+                self.refuse_limit(
+                    req,
+                    AttachReason::Busy,
+                    text,
+                    Some(self.shared.limits.request_retry * 10),
+                );
+                None
+            }
+        }
     }
 
-    /// Whether `put` may start now: this connection's rate and the holder's. `Err`: refused.
-    fn put_rate(self: &Arc<Conn>, gate: &mut Gate, req: u64) -> bool {
+    /// [`Self::try_reserve`], waiting up to the stall bound for the budget to be given back.
+    pub(super) async fn reserve_wait(self: &Arc<Conn>, octets: u64) -> Option<BlobBudget> {
+        let deadline = Instant::now() + self.shared.limits.app_stall;
+        loop {
+            let freed = self.shared.budget_freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if let Ok(budget) = self.try_reserve(octets) {
+                return Some(budget);
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Refuse `Busy` when `taken` is an `Err(wait)`.
+    fn bucket(&self, req: u64, taken: Result<(), Duration>, text: impl FnOnce() -> String) -> bool {
+        match taken {
+            Ok(()) => true,
+            Err(wait) => {
+                self.refuse_limit(req, AttachReason::Busy, text(), Some(wait));
+                false
+            }
+        }
+    }
+
+    /// Whether `put` of `octets` may start now: this connection's rate and the holder's, in puts
+    /// and in octets. `false`: refused.
+    fn put_rate(self: &Arc<Conn>, gate: &mut Gate, req: u64, octets: u64) -> bool {
         let limits = &self.shared.limits;
-        if let Err(wait) = gate.puts.take(Instant::now()) {
-            self.refuse_limit(
-                req,
-                AttachReason::Busy,
+        let now = Instant::now();
+        let (puts, bytes) = (limits.put_rate, limits.put_bytes);
+        self.bucket(req, gate.puts.take(now), || {
+            format!(
+                "this connection writes more than {} puts a second (bucket of {}), the most the \
+                 holder allows: ask again after the delay",
+                puts.per_second, puts.burst
+            )
+        }) && self.bucket(req, gate.put_bytes.take_n(now, octets as f64), || {
+            format!(
+                "this connection writes more than {} octets a second (bucket of {}), the most \
+                 the holder allows: ask again after the delay",
+                bytes.per_second, bytes.burst
+            )
+        }) && self.bucket(req, self.shared.put_bucket.lock().take(now), || {
+            format!(
+                "the holder as a whole is at its most of {} puts a second for all apps together \
+                 (bucket of {}): ask again after the delay",
+                limits.put_rate_holder.per_second, limits.put_rate_holder.burst
+            )
+        }) && self.bucket(
+            req,
+            self.shared
+                .put_bytes_bucket
+                .lock()
+                .take_n(now, octets as f64),
+            || {
                 format!(
-                    "this connection writes more than {} puts a second (bucket of {}), the most \
-                     the holder allows: ask again after the delay",
-                    limits.put_rate.per_second, limits.put_rate.burst
-                ),
-                Some(wait),
-            );
-            return false;
-        }
-        if let Err(wait) = self.holder_put_allowed() {
-            self.refuse_limit(
-                req,
-                AttachReason::Busy,
-                format!(
-                    "the holder as a whole is at its most of {} puts a second for all apps \
-                     together (bucket of {}): ask again after the delay",
-                    limits.put_rate_holder.per_second, limits.put_rate_holder.burst
-                ),
-                Some(wait),
-            );
-            return false;
-        }
-        true
+                    "the holder as a whole is at its most of {} octets a second for all apps \
+                     together: ask again after the delay",
+                    limits.put_bytes_holder.per_second
+                )
+            },
+        )
+    }
+
+    /// Whether a `CREATE` or `JOIN` may start now: this connection's rate and the holder's.
+    fn create_rate(self: &Arc<Conn>, gate: &mut Gate, req: u64) -> bool {
+        let limits = &self.shared.limits;
+        let now = Instant::now();
+        self.bucket(req, gate.creates.take(now), || {
+            format!(
+                "this connection makes or joins more than {} spaces a second (creates, bucket of \
+                 {}): ask again after the delay",
+                limits.create_rate.per_second, limits.create_rate.burst
+            )
+        }) && self.bucket(req, self.shared.create_bucket.lock().take(now), || {
+            format!(
+                "the holder as a whole is at its most of {} creates a second for all apps \
+                 together: ask again after the delay",
+                limits.create_rate_holder.per_second
+            )
+        })
+    }
+
+    /// Whether a `SERVE` may start now: every serve and its end announce to the space's peers.
+    fn serve_rate(self: &Arc<Conn>, gate: &mut Gate, req: u64) -> bool {
+        let limits = &self.shared.limits;
+        self.bucket(req, gate.serves.take(Instant::now()), || {
+            format!(
+                "this connection starts more than {} serves a second (bucket of {}): ask again \
+                 after the delay",
+                limits.serve_rate.per_second, limits.serve_rate.burst
+            )
+        })
     }
 
     // -- The heap, only for a judged record ----------------------------------------------------
@@ -527,40 +659,50 @@ impl Conn {
 
     /// Push the state of `space`: urgent, so it is sent before the answer that follows it.
     /// Nothing when the connection did not ask for it or the grant gives no read; nothing when
-    /// it says what the last push said, unless `force`.
-    pub(super) fn push_state(&self, space: &Name, force: bool) {
+    /// it says what the last push said, unless `force`. **A list of members the record cannot
+    /// carry (over 1,024 writers or readers) is told as its first 1,024**: the rule is stated
+    /// in the design note, and an app that needs the rest reads the space. `false` only when the
+    /// state cannot be encoded even so, which the caller of an `OPEN` turns into a refusal.
+    pub(super) fn push_state(&self, space: &Name, force: bool) -> bool {
         // One push at a time, so that what is queued is in the order it was read.
         let mut pushes = self.pushes.lock();
         let (heap, right) = {
             let st = self.st.lock();
             if st.closing {
-                return;
+                return true;
             }
             let Some(interest) = st.interests.get(space) else {
-                return;
+                return true;
             };
             let Some(right) = st.grant.right(space).filter(|r| r.allows(Right::Read)) else {
-                return;
+                return true;
             };
             (interest.heap().clone(), right)
         };
-        let body = state_body(&heap, right);
+        let mut body = state_body(&heap, right);
+        body.members.writers.truncate(STATE_LIST_MAX);
+        if let crate::Readers::Persons(readers) = &mut body.members.readers {
+            readers.truncate(STATE_LIST_MAX);
+        }
+        let record = Record::SpaceState(SpaceState {
+            space: space.clone(),
+            state: body.clone(),
+        });
+        if let Err(e) = record.encode() {
+            tracing::warn!(%space, "the state of a space cannot be encoded: {e}");
+            return false;
+        }
         {
             let mut st = self.st.lock();
             if !force && st.last_pushed.get(space) == Some(&body) {
-                return;
+                return true;
             }
-            st.last_pushed.insert(space.clone(), body.clone());
+            st.last_pushed.insert(space.clone(), body);
         }
         pushes.last.insert(space.clone(), Instant::now());
         self.counters().add(&self.counters().state_pushes);
-        self.push_urgent(
-            Record::SpaceState(SpaceState {
-                space: space.clone(),
-                state: body,
-            }),
-            false,
-        );
+        self.push_urgent(record, false);
+        true
     }
 
     /// The pusher: a space whose state may have changed is pushed when its window allows, once
@@ -611,22 +753,28 @@ impl Conn {
 
     // -- A changed grant (§5.5) ----------------------------------------------------------------
 
-    /// Read the grant and, if its generation moved, act on it.
+    /// Read the grant and, if its generation is newer than the one acted on, act on it. The read
+    /// is made inside `grant_step`, and an older read than the one acted on is ignored (and not
+    /// used to judge), so that two tasks cannot put an older grant back.
     pub(super) fn refresh_grant(self: &Arc<Conn>) -> Arc<AppGrant> {
-        let grant = self.shared.auth.grant(&self.peer);
-        if grant.generation != self.st.lock().grant.generation {
-            self.grant_moved(Arc::clone(&grant));
+        let _step = self.grant_step.lock();
+        let read = self.shared.auth.grant(&self.peer);
+        let current = self.st.lock().grant.clone();
+        if read.generation > current.generation {
+            self.grant_moved(Arc::clone(&read));
+            read
+        } else {
+            current
         }
-        grant
     }
 
     /// The grant is `new`: end what its right no longer covers, tell the app, resume what it
     /// now covers.
     fn grant_moved(self: &Arc<Conn>, new: Arc<AppGrant>) {
-        let _step = self.grant_step.lock();
+        // Called with `grant_step` held (see `refresh_grant`).
         let (streams, serves, tell) = {
             let mut st = self.st.lock();
-            if st.grant.generation == new.generation || st.closing {
+            if st.grant.generation >= new.generation || st.closing {
                 return;
             }
             let old = std::mem::replace(&mut st.grant, Arc::clone(&new));
@@ -726,12 +874,11 @@ impl Conn {
                 false,
             );
         }
-        self.push_urgent(
-            Record::GrantChanged(GrantChanged {
-                grant: (*new).clone(),
-            }),
-            false,
-        );
+        // A grant of more spaces than a record can name is told as its first 1,024 (the holder
+        // still judges by the whole grant).
+        let mut told = (*new).clone();
+        told.spaces.truncate(1024);
+        self.push_urgent(Record::GrantChanged(GrantChanged { grant: told }), false);
         for space in tell {
             self.push_state(&space, true);
         }
@@ -853,12 +1000,19 @@ impl Conn {
             Err(e) if e.is_protocol() => return Flow::Close(CloseWhy::Protocol(e.to_string())),
             Err(e) => return self.malformed(gate, &octets, &e),
         };
-        gate.malformed = 0;
         let grant = self.refresh_grant();
         let Opened { record, blob } = opened;
         match judge::judge(&record, &grant) {
-            Judgement::Go(pass) => self.handle(record, blob, pass, gate).await,
+            Judgement::Go(pass) => {
+                let flow = self.handle(record, blob, pass, gate).await;
+                if matches!(flow, Flow::Go) {
+                    // Only a handled record ends the run of malformed and misdirected ones.
+                    gate.malformed = 0;
+                }
+                flow
+            }
             Judgement::Denied(denial) => {
+                gate.malformed = 0;
                 self.deny(&denial, record.req());
                 Flow::Go
             }
@@ -872,6 +1026,7 @@ impl Conn {
                 self.count_malformed(gate, &e)
             }
             Judgement::Delegated => {
+                gate.malformed = 0;
                 counters.add(&counters.delegated_refused);
                 if let Record::Delegated(d) = &record
                     && let Some(req) = peek_req_in(d.body.clone())
@@ -988,15 +1143,35 @@ impl Conn {
             Record::Invite(r) => self
                 .admit(r.req)
                 .map(|f| (conn.verb_invite(r, pass, f), false)),
-            Record::Create(r) => self.admit(r.req).map(|f| (conn.verb_create(r, f), false)),
-            Record::Join(r) => self.admit(r.req).map(|f| (conn.verb_join(r, f), false)),
+            Record::Create(r) => match self.admit(r.req) {
+                Err(flow) => Err(flow),
+                Ok(flight) => {
+                    if !self.create_rate(gate, r.req) {
+                        return Flow::Go;
+                    }
+                    Ok((conn.verb_create(r, flight), false))
+                }
+            },
+            Record::Join(r) => match self.admit(r.req) {
+                Err(flow) => Err(flow),
+                Ok(flight) => {
+                    if !self.create_rate(gate, r.req) {
+                        return Flow::Go;
+                    }
+                    Ok((conn.verb_join(r, flight), false))
+                }
+            },
             Record::Spaces(r) => self.admit(r.req).map(|f| (conn.verb_spaces(r, f), false)),
             Record::Put(r) => {
                 let req = r.req;
                 match self.admit(req) {
                     Err(flow) => Err(flow),
                     Ok(flight) => {
-                        if !self.put_rate(gate, req) {
+                        let value_len = match &r.value {
+                            wire::Value::Inline(bytes) => bytes.len() as u64,
+                            wire::Value::Blob(n) => *n,
+                        };
+                        if !self.put_rate(gate, req, value_len) {
                             return Flow::Go;
                         }
                         let octets = blob.as_ref().map_or(0, |b| b.len() as u64);
@@ -1012,9 +1187,15 @@ impl Conn {
                     }
                 }
             }
-            Record::Serve(r) => self
-                .admit(r.req)
-                .map(|f| (conn.verb_serve(r, pass, f), false)),
+            Record::Serve(r) => match self.admit(r.req) {
+                Err(flow) => Err(flow),
+                Ok(flight) => {
+                    if !self.serve_rate(gate, r.req) {
+                        return Flow::Go;
+                    }
+                    Ok((conn.verb_serve(r, pass, flight), false))
+                }
+            },
             Record::Watch(r) => return self.verb_watch(r, pass),
             Record::Unwatch(r) => {
                 self.verb_unwatch(r.req);
@@ -1107,7 +1288,7 @@ impl Conn {
         // its octets until it returns.
         drop(interests);
         self.puts.drain(self.shared.limits.drain).await;
-        self.counters().sub(&self.counters().connections, 1);
+        self.uncount();
         self.counters().lost(lost);
     }
 
@@ -1127,6 +1308,7 @@ impl Conn {
             )
         };
         if was_closing {
+            self.uncount();
             return;
         }
         self.out.close();
@@ -1136,7 +1318,7 @@ impl Conn {
         }
         self.counters()
             .sub(&self.counters().questions, tickets.len() as u64);
-        self.counters().sub(&self.counters().connections, 1);
+        self.uncount();
         drop((streams, serves, interests, tickets));
     }
 }
@@ -1206,3 +1388,6 @@ fn judged_space(pass: &Pass) -> Result<&Name, HeapError> {
 pub(super) fn ctl() -> Arc<StreamCtl> {
     Arc::new(StreamCtl::default())
 }
+
+/// The most persons of a list (writers, readers) a `SPACE_STATE` tells: the codec's bound.
+const STATE_LIST_MAX: usize = 1024;

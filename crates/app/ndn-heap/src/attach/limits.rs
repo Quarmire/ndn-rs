@@ -75,6 +75,25 @@ pub struct DispatcherLimits {
     /// The (space, right) pairs one connection has `AttachAuth::asked` of: the panel's list is
     /// the implementor's to bound, and this bounds what one connection can ask it.
     pub asks_per_connection: usize,
+    /// `CREATE` and `JOIN`s of one connection: over it, `Busy`.
+    pub create_rate: Rate,
+    /// `CREATE` and `JOIN`s of all connections together.
+    pub create_rate_holder: Rate,
+    /// `SERVE`s of one connection (a serve and its `UNSERVE` each announce to the peers).
+    pub serve_rate: Rate,
+    /// `WATCH` streams with an `ask` that one connection holds open: an ask takes slots of the
+    /// node's small pool of outstanding queries, shared by every app.
+    pub asks_in_flight: usize,
+    /// The shortest an invitation lives, seconds: a shorter request is raised to it.
+    pub invite_for_s_min: u32,
+    /// The longest an invitation lives, seconds: a longer request is cut to it.
+    pub invite_for_s_max: u32,
+    /// The most tries an invitation allows (the fewest is 1).
+    pub invite_tries_max: u32,
+    /// Octets of values one connection `PUT`s a second.
+    pub put_bytes: ByteRate,
+    /// Octets of values all connections `PUT` a second.
+    pub put_bytes_holder: ByteRate,
     /// How long the teardown of a lost connection waits for the `put`s it had read.
     pub drain: Duration,
 }
@@ -114,6 +133,30 @@ impl Default for DispatcherLimits {
             unknown_replies_window: Duration::from_secs(10),
             state_push_window: Duration::from_millis(20),
             asks_per_connection: 256,
+            create_rate: Rate {
+                per_second: 10,
+                burst: 4,
+            },
+            create_rate_holder: Rate {
+                per_second: 20,
+                burst: 8,
+            },
+            serve_rate: Rate {
+                per_second: 20,
+                burst: 32,
+            },
+            asks_in_flight: 8,
+            invite_for_s_min: 60,
+            invite_for_s_max: 7 * 24 * 3600,
+            invite_tries_max: 10,
+            put_bytes: ByteRate {
+                per_second: 32 * 1024 * 1024,
+                burst: 32 * 1024 * 1024,
+            },
+            put_bytes_holder: ByteRate {
+                per_second: 64 * 1024 * 1024,
+                burst: 64 * 1024 * 1024,
+            },
             drain: Duration::from_secs(2),
         }
     }
@@ -122,34 +165,51 @@ impl Default for DispatcherLimits {
 /// A token bucket on tokio's clock.
 #[derive(Debug)]
 pub(crate) struct Bucket {
-    rate: Rate,
+    per_second: f64,
+    burst: f64,
     tokens: f64,
     at: Instant,
 }
 
 impl Bucket {
     pub(crate) fn new(rate: Rate, now: Instant) -> Bucket {
+        Bucket::with(f64::from(rate.per_second), f64::from(rate.burst), now)
+    }
+
+    /// A bucket of octets.
+    pub(crate) fn octets(rate: ByteRate, now: Instant) -> Bucket {
+        Bucket::with(rate.per_second as f64, rate.burst as f64, now)
+    }
+
+    fn with(per_second: f64, burst: f64, now: Instant) -> Bucket {
         Bucket {
-            rate,
-            tokens: f64::from(rate.burst),
+            per_second,
+            burst,
+            tokens: burst,
             at: now,
         }
     }
 
     /// Spend one unit; `Err` is how long until there is one.
     pub(crate) fn take(&mut self, now: Instant) -> Result<(), Duration> {
+        self.take_n(now, 1.0)
+    }
+
+    /// Spend `n` units (at most the burst: a larger ask spends the whole bucket); `Err` is how
+    /// long until the bucket holds them.
+    pub(crate) fn take_n(&mut self, now: Instant, n: f64) -> Result<(), Duration> {
+        let n = n.min(self.burst).max(1.0);
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
         self.at = now;
-        self.tokens = (self.tokens + elapsed * f64::from(self.rate.per_second))
-            .min(f64::from(self.rate.burst));
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        self.tokens = (self.tokens + elapsed * self.per_second).min(self.burst);
+        if self.tokens >= n {
+            self.tokens -= n;
             return Ok(());
         }
-        if self.rate.per_second == 0 {
+        if self.per_second <= 0.0 {
             return Err(Duration::from_secs(3600));
         }
-        let wait = (1.0 - self.tokens) / f64::from(self.rate.per_second);
+        let wait = (n - self.tokens) / self.per_second;
         Err(Duration::from_secs_f64(wait).max(Duration::from_millis(1)))
     }
 }
@@ -157,4 +217,13 @@ impl Bucket {
 /// Milliseconds, at least 1, as an `H_RETRY` says them.
 pub(crate) fn retry_ms(wait: Duration) -> u64 {
     u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1)
+}
+
+/// A rate in octets: `per_second` octets a second, with a bucket of `burst` octets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteRate {
+    /// Octets added to the bucket each second.
+    pub per_second: u64,
+    /// The most octets the bucket holds.
+    pub burst: u64,
 }

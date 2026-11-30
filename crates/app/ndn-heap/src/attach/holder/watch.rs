@@ -35,6 +35,8 @@ pub(super) struct Stream {
     pub(super) space: Name,
     pub(super) ctl: Arc<StreamCtl>,
     abort: Option<AbortHandle>,
+    /// The stream holds an `ask`: it takes slots of the node's pool of outstanding queries.
+    ask: bool,
     counters: Arc<super::stats::Counters>,
 }
 
@@ -86,6 +88,25 @@ impl Conn {
                 );
                 return Flow::Go;
             }
+            let asks_limit = limits.asks_in_flight;
+            if r.ask.is_some() {
+                let asks = st.streams.values().filter(|s| s.ask).count();
+                if asks >= asks_limit {
+                    drop(st);
+                    self.refuse_limit(
+                        r.req,
+                        AttachReason::TooMany,
+                        format!(
+                            "this connection has {asks} watches that ask the servers of a space \
+                             open, the most the holder allows ({asks_limit}, asks in flight): \
+                             the node's outstanding queries are shared by every app; UNWATCH one \
+                             first"
+                        ),
+                        None,
+                    );
+                    return Flow::Go;
+                }
+            }
         }
         // The holder's bound is taken in one atomic step.
         let taken = counters.watches.fetch_update(
@@ -109,6 +130,7 @@ impl Conn {
             space: r.space.clone(),
             ctl: super::conn::ctl(),
             abort,
+            ask: r.ask.is_some(),
             counters: Arc::clone(&self.shared.counters),
         };
         let heap = match self.reach(&pass) {
@@ -125,7 +147,6 @@ impl Conn {
         } else {
             Select::Path(r.path.clone())
         };
-        let query_only = r.no_kept;
         let opts = GetOptions {
             kept: !r.no_kept,
             heads: r.heads,
@@ -145,7 +166,7 @@ impl Conn {
         let stream = slot(None);
         let ctl = Arc::clone(&stream.ctl);
         self.st.lock().streams.insert(r.req, stream);
-        let task = Arc::clone(self).stream(r.req, ctl, items, !r.no_kept, query_only);
+        let task = Arc::clone(self).stream(r.req, ctl, items, !r.no_kept);
         let abort = self.tasks.spawn(task);
         {
             let mut st = self.st.lock();
@@ -175,9 +196,7 @@ impl Conn {
         ctl: Arc<StreamCtl>,
         mut items: Items,
         listing: bool,
-        query_only: bool,
     ) {
-        let _ = query_only;
         if listing {
             let mut given = 0usize;
             loop {
@@ -188,7 +207,7 @@ impl Conn {
                 let Some(got) = items.listing_next() else {
                     break;
                 };
-                if !self.push_got(&ctl, req, &got) {
+                if !self.push_got(&ctl, req, &got).await {
                     return;
                 }
                 given += 1;
@@ -208,7 +227,7 @@ impl Conn {
                     return;
                 }
                 Some(Ok(got)) => {
-                    if !self.push_got(&ctl, req, &got) {
+                    if !self.push_got(&ctl, req, &got).await {
                         return;
                     }
                 }
@@ -246,6 +265,7 @@ impl Conn {
                     record,
                     blob: None,
                     tag: req,
+                    hold: None,
                 },
             ),
             Err(e) => {
@@ -255,23 +275,50 @@ impl Conn {
         }
     }
 
-    /// Queue one item or answer; `false` when the stream is over.
-    fn push_got(&self, ctl: &StreamCtl, req: u64, got: &Got) -> bool {
+    /// Queue one item or answer: its value is reserved against the connection's and the
+    /// holder's octet budgets, and the reservation is held until the writer has sent it. The
+    /// item is already read (the held `get` reads a value as it hands it out), so one item per
+    /// stream is in hand while it waits for budget; that wait is bounded by the stall bound.
+    /// `false` when the stream is over.
+    async fn push_got(self: &Arc<Self>, ctl: &StreamCtl, req: u64, got: &Got) -> bool {
         let Some((item, blob)) = wire_item(got) else {
             return true;
+        };
+        let hold = if got.bytes.is_empty() {
+            None
+        } else {
+            match self.reserve_wait(got.bytes.len() as u64).await {
+                Some(budget) => Some(Box::new(budget) as Box<dyn Send + Sync>),
+                None => {
+                    self.end_unencodable(
+                        ctl,
+                        req,
+                        &format!(
+                            "{}: the app did not read what was queued within the stall bound, \
+                             so no octet budget was free for this value",
+                            got.path
+                        ),
+                    );
+                    return false;
+                }
+            }
         };
         let record = Record::Item(ItemRecord { req, item });
         match record.encode() {
             Ok(record) => {
                 self.counters().add(&self.counters().items_sent);
-                self.out.push_stream(
-                    ctl,
-                    Out {
-                        record,
-                        blob,
-                        tag: req,
-                    },
-                )
+                self.out
+                    .push_fit(
+                        Some(ctl),
+                        Out {
+                            record,
+                            blob,
+                            tag: req,
+                            hold,
+                        },
+                        &|| true,
+                    )
+                    .await
             }
             Err(e) => {
                 self.end_unencodable(ctl, req, &format!("{}: {e}", got.path));

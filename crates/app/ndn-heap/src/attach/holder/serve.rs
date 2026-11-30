@@ -240,12 +240,6 @@ impl Conn {
             ticket,
         };
         let deadline = Instant::now() + budget;
-        if tokio::time::timeout(budget, self.out.wait_room())
-            .await
-            .is_err()
-        {
-            return AppReply::Pass;
-        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let question = Record::Question(Question {
             req: serve,
@@ -258,16 +252,28 @@ impl Conn {
             via: query.via,
             deadline_ms: u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX),
         });
-        match question.encode() {
-            Ok(octets) => self.out.push_bulk(Out {
-                record: octets,
-                blob: None,
-                tag: serve,
-            }),
+        let octets = match question.encode() {
+            Ok(octets) => octets,
             Err(e) => {
                 tracing::warn!("a question could not be encoded: {e}");
                 return AppReply::Pass;
             }
+        };
+        // In the queue only while the serve stands: a serve ended by a withdrawn grant asks
+        // nothing more, and the push is the one step that checks it.
+        let standing = || {
+            let st = self.st.lock();
+            !st.closing && st.serves.contains_key(&serve)
+        };
+        let out = Out {
+            record: octets,
+            blob: None,
+            tag: serve,
+            hold: None,
+        };
+        match tokio::time::timeout(remaining, self.out.push_fit(None, out, &standing)).await {
+            Ok(true) => {}
+            _ => return AppReply::Pass,
         }
         match tokio::time::timeout(remaining, rx).await {
             Ok(Ok(reply)) => reply,

@@ -176,9 +176,17 @@ pub trait AttachAuth: Send + Sync {
     fn own(&self, peer: &Peer, space: &Name) -> Result<(), AuthError>;
 
     /// `peer`'s app asked for `right` on `space` and the grant does not give it: the panel lists
-    /// the request. Called once per (app, space, right); the implementor bounds its list, since
-    /// a flood of distinct names must not grow the panel.
+    /// the request. **The dispatcher calls it once per (connection, space, right)** (so again
+    /// after every reconnect, and at most `DispatcherLimits::asks_per_connection` times a
+    /// connection); the implementor dedupes across connections and bounds its list, since a
+    /// flood of distinct names must not grow the panel.
     fn asked(&self, peer: &Peer, space: &Name, right: Right);
+
+    /// May `peer`'s app make or join one more space now? Called **before**
+    /// [`HolderSpaces::create`] and [`HolderSpaces::join`] do anything, so that a refusal
+    /// creates nothing: the panel's cap on the spaces one app made or joined (`AuthError::TooMany`)
+    /// or a failure to read it. [`AttachAuth::own`] stays the place that records the right.
+    fn may_make(&self, peer: &Peer) -> Result<(), AuthError>;
 
     /// The generation of the whole table: it moves when any grant does.
     fn changes(&self) -> watch::Receiver<u64>;
@@ -231,10 +239,17 @@ pub trait HolderSpaces: Send + Sync {
     fn node(&self) -> NodeHandle;
 
     /// Make a space with `sharing` (1 private, 2 shared, 3 public: ndf's `Sharing`, opaque here)
-    /// and return it open.
+    /// and return it open. **`create` decides what a sharing value may be** (the dispatcher
+    /// invents no extra prompt for a public space): the person's panel is asked through
+    /// [`AttachAuth::may_make`], which the dispatcher calls first.
     async fn create(&self, sharing: u8) -> Result<HeldHeap, HeapError>;
 
-    /// An invitation code to `space`, from `offer`: the holder asked `owner_device()` first.
+    /// An invitation code to `space`, from `offer`: the holder asked `owner_device()` first and
+    /// **clamped** the offer before this call: `for_s` is raised to at least
+    /// `DispatcherLimits::invite_for_s_min` and cut to `invite_for_s_max`, `tries` is within 1 and
+    /// `invite_tries_max` (a field the app left out stays `None`: the implementor's default).
+    /// The role is the app's request unchanged; the invitation is a bearer credential, so the
+    /// implementor decides what a role may be.
     async fn invite(&self, space: &HeldHeap, offer: OfferRequest) -> Result<String, HeapError>;
 
     /// Join the space `code` invites to, and return it open.

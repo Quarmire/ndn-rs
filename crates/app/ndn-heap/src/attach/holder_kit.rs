@@ -66,6 +66,9 @@ pub(crate) struct Auth {
     pub(crate) own_fails: Mutex<Option<AuthError>>,
     /// How many times `grant` was read.
     pub(crate) grant_reads: AtomicUsize,
+    /// What `may_make` answers, when it is not `Ok`.
+    pub(crate) make_fails: Mutex<Option<AuthError>>,
+    frozen: Mutex<Option<Arc<AppGrant>>>,
 }
 
 impl Auth {
@@ -78,6 +81,8 @@ impl Auth {
             owned: Mutex::new(Vec::new()),
             own_fails: Mutex::new(None),
             grant_reads: AtomicUsize::new(0),
+            make_fails: Mutex::new(None),
+            frozen: Mutex::new(None),
         })
     }
 
@@ -96,6 +101,20 @@ impl Auth {
         self.generation.send_replace(generation);
     }
 
+    /// The grant table's snapshot of `app` now.
+    pub(crate) fn snapshot_of(&self, app: &str) -> Arc<AppGrant> {
+        self.snapshots
+            .lock()
+            .get(app)
+            .cloned()
+            .expect("the app has a grant")
+    }
+
+    /// Answer every `grant` with `grant` (an older read that raced), or with the table again.
+    pub(crate) fn freeze(&self, grant: Option<Arc<AppGrant>>) {
+        *self.frozen.lock() = grant;
+    }
+
     pub(crate) fn asked_of(&self, app: &str) -> Vec<(Name, Right)> {
         self.asked
             .lock()
@@ -109,12 +128,22 @@ impl Auth {
 impl AttachAuth for Auth {
     fn grant(&self, peer: &Peer) -> Arc<AppGrant> {
         self.grant_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(frozen) = self.frozen.lock().clone() {
+            return frozen;
+        }
         let generation = *self.generation.borrow();
         let mut snaps = self.snapshots.lock();
         snaps
             .entry(peer.claimed.clone())
             .or_insert_with(|| Arc::new(grant_of(&peer.claimed, &[], generation)))
             .clone()
+    }
+
+    fn may_make(&self, _peer: &Peer) -> Result<(), AuthError> {
+        match self.make_fails.lock().clone() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn own(&self, peer: &Peer, space: &Name) -> Result<(), AuthError> {
@@ -164,6 +193,10 @@ pub(crate) struct Spaces {
     made: AtomicU64,
     /// Codes `join` accepts, and the space each opens.
     pub(crate) codes: Mutex<HashMap<String, Name>>,
+    /// Every offer `invite` was given.
+    pub(crate) offers: Mutex<Vec<OfferRequest>>,
+    /// `create` fails with `HeapError::Local` with this text, when set.
+    pub(crate) local_text: Mutex<Option<String>>,
 }
 
 impl Spaces {
@@ -178,6 +211,8 @@ impl Spaces {
             gate: Mutex::new(None),
             made: AtomicU64::new(0),
             codes: Mutex::new(HashMap::new()),
+            offers: Mutex::new(Vec::new()),
+            local_text: Mutex::new(None),
         })
     }
 
@@ -203,6 +238,9 @@ impl HolderSpaces for Spaces {
         if let Some(gate) = gate {
             gate.acquire().await.expect("the gate stays open").forget();
         }
+        if let Some(reason) = self.local_text.lock().clone() {
+            return Err(HeapError::Local { reason });
+        }
         let Some(maker) = &self.maker else {
             return Err(HeapError::Local {
                 reason: "this test's holder makes no spaces".into(),
@@ -213,8 +251,9 @@ impl HolderSpaces for Spaces {
         maker.create(&name, public()).await.map(|heap| heap.held())
     }
 
-    async fn invite(&self, space: &HeldHeap, _offer: OfferRequest) -> Result<String, HeapError> {
+    async fn invite(&self, space: &HeldHeap, offer: OfferRequest) -> Result<String, HeapError> {
         self.invites.fetch_add(1, Ordering::SeqCst);
+        self.offers.lock().push(offer);
         let code = format!("code-for-{}", space.name());
         self.codes.lock().insert(code.clone(), space.name().clone());
         Ok(code)

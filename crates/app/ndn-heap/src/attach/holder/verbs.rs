@@ -16,7 +16,7 @@ use ndn_tlv::writer::tlv_size;
 
 use super::conn::{BlobBudget, Conn, InFlight};
 use super::judge::Pass;
-use crate::attach::auth::AuthError;
+use crate::attach::auth::{AuthError, OfferRequest, Right};
 use crate::attach::error_map::AttachReason;
 use crate::attach::link::Blob;
 use crate::attach::wire::{
@@ -48,12 +48,46 @@ impl Conn {
         .boxed()
     }
 
+    /// May the app make or join one more space? Asked of `AttachAuth` before anything is made, so
+    /// that a refusal makes nothing.
+    fn may_make(self: &Arc<Self>, req: u64, what: &str) -> bool {
+        match self.shared.auth.may_make(&self.peer) {
+            Ok(()) => true,
+            Err(e @ AuthError::TooMany { .. }) => {
+                let c = self.counters();
+                c.add(&c.refused_too_many);
+                self.refuse(Refused::attach(
+                    req,
+                    AttachReason::TooMany,
+                    NextStep::AskOwner,
+                    format!("no space was {what}: {e}"),
+                    None,
+                ));
+                false
+            }
+            Err(AuthError::Local { reason }) => {
+                self.refuse_heap(req, &HeapError::Local { reason });
+                false
+            }
+        }
+    }
+
     /// Hold the space's state for this connection, push it, and answer `SPACE_IS` after it.
     fn hold_and_say(self: &Arc<Self>, req: u64, heap: &HeldHeap) {
         if let Err(refused) = self.hold_interest(heap, req) {
             return self.refuse(refused);
         }
-        self.push_state(heap.name(), true);
+        // Never `SPACE_IS` without the state before it.
+        if !self.push_state(heap.name(), true) {
+            return self.refuse_heap(
+                req,
+                &HeapError::BadRequest {
+                    why: "the state of this space cannot be told over the link, even cut down: \
+                          the holder cannot open it for an attached app"
+                        .into(),
+                },
+            );
+        }
         self.reply(Record::SpaceIs(SpaceIs {
             req,
             space: heap.name().clone(),
@@ -67,6 +101,9 @@ impl Conn {
     ) -> BoxFuture<'static, ()> {
         async move {
             let _flight = flight;
+            if !self.may_make(r.req, "made") {
+                return;
+            }
             self.counters().add(&self.counters().heap_reached);
             let made = self.shared.spaces.create(r.sharing).await;
             self.own_and_say(r.req, made, "made");
@@ -77,6 +114,9 @@ impl Conn {
     pub(super) fn verb_join(self: Arc<Self>, r: Join, flight: InFlight) -> BoxFuture<'static, ()> {
         async move {
             let _flight = flight;
+            if !self.may_make(r.req, "joined") {
+                return;
+            }
             self.counters().add(&self.counters().heap_reached);
             let joined = self.shared.spaces.join(&r.code).await;
             self.own_and_say(r.req, joined, "joined");
@@ -104,7 +144,7 @@ impl Conn {
                     Refused::attach(req, AttachReason::TooMany, NextStep::AskOwner, text, None)
                 }
                 AuthError::Local { .. } => {
-                    Refused::from_heap(req, &HeapError::Local { reason: text })
+                    return self.refuse_heap(req, &HeapError::Local { reason: text });
                 }
             };
             return self.refuse(refused);
@@ -129,7 +169,20 @@ impl Conn {
             if let Err(e) = heap.owner_device() {
                 return self.refuse_heap(r.req, &e);
             }
-            match self.shared.spaces.invite(&heap, r.offer).await {
+            let offer = OfferRequest {
+                role: r.offer.role,
+                for_s: r.offer.for_s.map(|s| {
+                    s.clamp(
+                        self.shared.limits.invite_for_s_min,
+                        self.shared.limits.invite_for_s_max,
+                    )
+                }),
+                tries: r
+                    .offer
+                    .tries
+                    .map(|t| t.clamp(1, self.shared.limits.invite_tries_max.max(1))),
+            };
+            match self.shared.spaces.invite(&heap, offer).await {
                 Ok(code) => {
                     self.push_state(heap.name(), false);
                     self.reply(Record::CodeIs(wire::CodeIs { req: r.req, code }));
@@ -195,7 +248,7 @@ impl Conn {
                     .iter()
                     .map(|c| tlv_size(c.typ, c.value.len()))
                     .sum::<usize>();
-                if size + cost > CHUNK {
+                if size + cost > CHUNK || chunks.last().is_some_and(|c| c.len() >= LIST_CHUNK) {
                     chunks.push(Vec::new());
                     size = 0;
                 }
@@ -209,7 +262,7 @@ impl Conn {
                     spaces,
                     more: at < last,
                 });
-                self.reply_bulk(record, None, 0).await;
+                self.reply_bulk(record, None, 0, None, None).await;
             }
         }
         .boxed()
@@ -276,6 +329,24 @@ impl Conn {
                 Ok(heap) => heap,
                 Err(e) => return self.refuse_heap(r.req, &e),
             };
+            let Some(space) = pass.space().cloned() else {
+                return;
+            };
+            // The octets of what is about to be read are reserved first, against the
+            // connection's budget and the holder's, and held until the writer has sent them.
+            let cost = read_cost(&heap, &r.path, r.all);
+            let mut holds = Vec::new();
+            match self.try_reserve(cost) {
+                Ok(budget) => holds.push(budget),
+                Err(text) => {
+                    return self.refuse_limit(
+                        r.req,
+                        AttachReason::Busy,
+                        text,
+                        Some(self.shared.limits.request_retry * 10),
+                    );
+                }
+            }
             let items = if r.all {
                 heap.kept_all(&r.path).await
             } else {
@@ -283,10 +354,25 @@ impl Conn {
                     .await
                     .map(|item| item.into_iter().collect())
             };
-            let items = match items {
+            let items: Vec<crate::register::Item> = match items {
                 Ok(items) => items,
                 Err(e) => return self.refuse_heap(r.req, &e),
             };
+            // A value that grew between the estimate and the read is reserved for too.
+            let actual: u64 = items.iter().map(|i| i.bytes.len() as u64 + 4096).sum();
+            if actual > cost {
+                match self.try_reserve(actual - cost) {
+                    Ok(budget) => holds.push(budget),
+                    Err(text) => {
+                        return self.refuse_limit(
+                            r.req,
+                            AttachReason::Busy,
+                            text,
+                            Some(self.shared.limits.request_retry * 10),
+                        );
+                    }
+                }
+            }
             let wire_items: Vec<(WireItem, Option<Bytes>)> = items
                 .into_iter()
                 .enumerate()
@@ -306,8 +392,14 @@ impl Conn {
                     )
                 })
                 .collect();
-            for (record, blob) in kept_is(r.req, wire_items) {
-                self.reply_bulk(record, blob, 0).await;
+            let records = kept_is(r.req, wire_items);
+            let last = records.len() - 1;
+            let mut hold: Option<Box<dyn Send + Sync>> = Some(Box::new(holds));
+            for (at, (record, blob)) in records.into_iter().enumerate() {
+                // The octets are given back when the last record has been sent.
+                let held = if at == last { hold.take() } else { None };
+                self.reply_bulk(record, blob, 0, held, Some((&space, Right::Read)))
+                    .await;
             }
         }
         .boxed()
@@ -388,4 +480,30 @@ fn kept_is(req: u64, items: Vec<(WireItem, Option<Bytes>)>) -> Vec<(Record, Opti
         blob,
     ));
     records
+}
+
+/// The most names in one `SPACES_ARE` record (the codec's list bound is 1,024).
+const LIST_CHUNK: usize = 1000;
+
+/// What reading `path` costs in octets, estimated from what is stored before anything is read:
+/// the size of a value in pieces, the length of an inline one, and 4 KiB of fields for each head.
+fn read_cost(heap: &HeldHeap, path: &Name, all: bool) -> u64 {
+    let log = heap.inner.log.lock();
+    if !all {
+        let value = log
+            .blob_head(path)
+            .map_or(INLINE_MAX as u64, |blob| blob.size);
+        return value + 4096;
+    }
+    log.register
+        .heads_of(path)
+        .iter()
+        .map(|head| {
+            4096 + match log.shown(head) {
+                Some(Err(blob)) => blob.size,
+                Some(Ok(item)) => item.bytes.len() as u64,
+                None => 0,
+            }
+        })
+        .sum()
 }

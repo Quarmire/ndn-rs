@@ -33,6 +33,7 @@ mod watch;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use self::conn::Conn;
@@ -52,6 +53,12 @@ pub(crate) struct Shared {
     pub(crate) hub: StateHub,
     /// The holder-wide `put` bucket.
     pub(crate) put_bucket: Mutex<Bucket>,
+    /// The holder-wide bucket of `put` octets.
+    pub(crate) put_bytes_bucket: Mutex<Bucket>,
+    /// The holder-wide bucket of `CREATE` and `JOIN`.
+    pub(crate) create_bucket: Mutex<Bucket>,
+    /// Woken when blob octets are given back: what a stream waiting for budget waits on.
+    pub(crate) budget_freed: Notify,
 }
 
 /// The dispatcher of a holder: it serves the connections of attached apps.
@@ -74,6 +81,12 @@ impl Dispatcher {
                 auth,
                 hub: StateHub::new(Arc::clone(&counters)),
                 put_bucket: Mutex::new(Bucket::new(limits.put_rate_holder, Instant::now())),
+                put_bytes_bucket: Mutex::new(Bucket::octets(
+                    limits.put_bytes_holder,
+                    Instant::now(),
+                )),
+                create_bucket: Mutex::new(Bucket::new(limits.create_rate_holder, Instant::now())),
+                budget_freed: Notify::new(),
                 counters,
                 limits,
             }),

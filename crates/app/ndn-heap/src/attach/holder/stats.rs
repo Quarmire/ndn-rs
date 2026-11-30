@@ -84,6 +84,10 @@ counters! {
     state_pushes,
     /// Answers produced after their connection was lost and discarded.
     answers_discarded,
+    /// Gauge: tasks of connections (writer, pusher, request tasks, streams) alive now.
+    tasks,
+    /// The most blob octets (puts in flight and values read for apps, reserved) held at once.
+    blob_high_water,
     /// The most octets the urgent queue held at once.
     urgent_high_water,
     /// The most octets the bulk queue held at once.

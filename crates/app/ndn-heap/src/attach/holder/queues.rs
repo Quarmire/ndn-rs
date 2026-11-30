@@ -30,6 +30,13 @@ pub(super) struct Out {
     /// The stream or serve (its `H_REQ`) a bulk record belongs to; 0 for none. A withdrawn
     /// grant drops what a stream had queued and not yet sent.
     pub(super) tag: u64,
+    /// What is held until the writer has sent the record, or the queue is dropped: the octets
+    /// of a value the holder read for the app, counted against the budgets meanwhile.
+    #[allow(
+        dead_code,
+        reason = "held for its Drop: the reservation is given back with the record"
+    )]
+    pub(super) hold: Option<Box<dyn Send + Sync>>,
 }
 
 impl Out {
@@ -38,6 +45,7 @@ impl Out {
             record,
             blob: None,
             tag: 0,
+            hold: None,
         }
     }
 
@@ -113,23 +121,6 @@ impl Outbox {
         }
         self.wake.notify_one();
         Ok(())
-    }
-
-    /// Queue `out` in the bulk. The caller has waited for room, or is a record that must follow
-    /// one already queued; the queue may pass its bound by what is pushed meanwhile.
-    pub(super) fn push_bulk(&self, out: Out) {
-        {
-            let mut q = self.queues.lock();
-            if q.closed {
-                return;
-            }
-            q.bulk_bytes += out.weight();
-            self.counters
-                .bulk_high_water
-                .fetch_max(q.bulk_bytes as u64, Ordering::AcqRel);
-            q.bulk.push_back(out);
-        }
-        self.wake.notify_one();
     }
 
     /// Queue `out` in the bulk for a stream, unless the stream is over. `false`: it is.
@@ -242,6 +233,42 @@ impl Outbox {
         }
     }
 
+    /// Queue `out` in the bulk **as a reservation**: it waits until it fits (the queue is empty,
+    /// or holds at most the bound less its own weight) and takes its place in the same step, so
+    /// that no number of waiters can pass the bound together. A record heavier than the bound
+    /// goes in when the queue is empty. `check` is asked in that step, last: `false` drops the
+    /// record. `false`: the record was not queued (closed, stream over, or `check` said no).
+    pub(super) async fn push_fit(
+        &self,
+        ctl: Option<&StreamCtl>,
+        out: Out,
+        check: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        let weight = out.weight();
+        loop {
+            let notified = self.room.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut q = self.queues.lock();
+                if q.closed || ctl.is_some_and(StreamCtl::ended) || !check() {
+                    return false;
+                }
+                if q.bulk_bytes == 0 || q.bulk_bytes + weight <= self.bulk_bound {
+                    q.bulk_bytes += weight;
+                    self.counters
+                        .bulk_high_water
+                        .fetch_max(q.bulk_bytes as u64, Ordering::AcqRel);
+                    q.bulk.push_back(out);
+                    drop(q);
+                    self.wake.notify_one();
+                    return true;
+                }
+            }
+            notified.await;
+        }
+    }
+
     /// The next record to send, urgent first; waits for one. `None` once closed and empty.
     pub(super) async fn next(&self) -> Option<Out> {
         loop {
@@ -291,6 +318,7 @@ impl Outbox {
 pub(super) struct Tasks {
     inner: Mutex<TaskSet>,
     next: AtomicU64,
+    counters: Arc<Counters>,
 }
 
 struct TaskSet {
@@ -299,13 +327,14 @@ struct TaskSet {
 }
 
 impl Tasks {
-    pub(super) fn new() -> Arc<Tasks> {
+    pub(super) fn new(counters: Arc<Counters>) -> Arc<Tasks> {
         Arc::new(Tasks {
             inner: Mutex::new(TaskSet {
                 closed: false,
                 live: HashMap::new(),
             }),
             next: AtomicU64::new(1),
+            counters,
         })
     }
 
@@ -319,11 +348,17 @@ impl Tasks {
             return None;
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let tasks = Arc::clone(self);
-        // The lock is held across the spawn: the task's removal waits for its own insertion.
+        self.counters.add(&self.counters.tasks);
+        // Whichever way the task ends (it finishes, or it is aborted and dropped), the guard
+        // removes its entry: an aborted stream leaves nothing in the table.
+        let guard = TaskGuard {
+            tasks: Arc::clone(self),
+            id,
+        };
+        // The lock is held across the spawn: the guard's removal waits for the insertion.
         let handle = tokio::spawn(async move {
+            let _guard = guard;
             task.await;
-            tasks.inner.lock().live.remove(&id);
         })
         .abort_handle();
         set.live.insert(id, handle.clone());
@@ -332,11 +367,28 @@ impl Tasks {
 
     /// End every task and start none.
     pub(super) fn close(&self) {
-        let mut set = self.inner.lock();
-        set.closed = true;
-        for (_, handle) in set.live.drain() {
+        let handles: Vec<AbortHandle> = {
+            let mut set = self.inner.lock();
+            set.closed = true;
+            set.live.drain().map(|(_, handle)| handle).collect()
+        };
+        // Aborted with the lock released: a dropped task's guard takes it.
+        for handle in handles {
             handle.abort();
         }
+    }
+}
+
+/// Removes a task's entry when its future is dropped.
+struct TaskGuard {
+    tasks: Arc<Tasks>,
+    id: u64,
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.tasks.inner.lock().live.remove(&self.id);
+        self.tasks.counters.sub(&self.tasks.counters.tasks, 1);
     }
 }
 
