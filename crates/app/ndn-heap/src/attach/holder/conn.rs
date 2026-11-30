@@ -1039,20 +1039,21 @@ impl Conn {
                 }
                 self.count_malformed(gate, &e)
             }
-            Judgement::Delegated => {
+            Judgement::Issued(needs) => {
                 gate.malformed = 0;
-                counters.add(&counters.delegated_refused);
-                if let Record::Delegated(d) = &record
-                    && let Some(req) = peek_req_in(d.body.clone())
-                {
-                    let name = wire::R9_RECORDS
-                        .iter()
-                        .find(|(ty, _)| *ty == d.ty)
-                        .map_or("an unknown record", |(_, name)| name);
-                    self.refuse(judge::delegated(d.ty, name, req));
-                }
+                self.refuse_r9(&record, Some(needs));
                 Flow::Go
             }
+        }
+    }
+
+    /// An R9 record, decoded and judged: delegated channels are not enabled on this dispatcher,
+    /// so it is refused when it has a request to refuse and counted whether it has or not.
+    fn refuse_r9(&self, record: &Record, needs: Option<Right>) {
+        let counters = self.counters();
+        counters.add(&counters.delegated_refused);
+        if let Some(req) = record.req() {
+            self.refuse(judge::r9_not_enabled(record, req, needs));
         }
     }
 
@@ -1225,6 +1226,17 @@ impl Conn {
                 return Flow::Go;
             }
             Record::Bye => return Flow::Close(CloseWhy::Normal),
+            // R9's records an app sends, judged: delegated channels are not enabled here.
+            Record::ChanOpen(_)
+            | Record::ChanState(_)
+            | Record::CkptSign(_)
+            | Record::ReadOpen(_)
+            | Record::ReadClose(_)
+            | Record::ChanClose(_)
+            | Record::Evidence(_) => {
+                self.refuse_r9(&record, None);
+                return Flow::Go;
+            }
             // The judgement refused these: they cannot get here. If one does, the link is
             // broken and closes.
             Record::Hello(_)
@@ -1242,7 +1254,16 @@ impl Conn {
             | Record::SpacesAre(_)
             | Record::SpaceState(_)
             | Record::Verified(_)
-            | Record::Delegated(_) => {
+            | Record::ChanOpened(_)
+            | Record::ChanStateAsk(_)
+            | Record::CkptSigned(_)
+            | Record::CkptRefused(_)
+            | Record::ReceiverAdded(_)
+            | Record::Rekey(_)
+            | Record::ChanEnd(_)
+            | Record::ReadOpened(_)
+            | Record::ReadRekey(_)
+            | Record::ReadEnd(_) => {
                 return Flow::Close(CloseWhy::Protocol(
                     "internal: a record the judgement refused reached a handler".into(),
                 ));

@@ -497,7 +497,7 @@ pub(crate) const RING_PARAMS_LEN: usize = 11;
 
 /// Whose ring a kind 5 names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RingOwner {
+pub enum RingOwner {
     /// The ring the sender's own node writes (1).
     Origin,
     /// A forwarder's relay ring, which carries what it read onward (2).
@@ -579,7 +579,7 @@ impl RingParams {
 
 /// One name id a session binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Bind {
+pub struct Bind {
     /// The id.
     pub id: u64,
     /// The name it stands for.
@@ -588,7 +588,7 @@ pub(crate) struct Bind {
 
 /// What a `Window` channel replays to a late joiner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Window {
+pub struct Window {
     /// Messages.
     pub messages: u64,
     /// Octets.

@@ -29,8 +29,10 @@ pub(crate) enum Row<'a> {
     /// A record that only the holder sends (or `HELLO`, which is the connection code's): an app
     /// that sends it breaks the protocol.
     Misdirected,
-    /// A record of R9's block: delegated channels, which this holder does not offer yet.
-    Delegated,
+    /// A record about a channel the holder issued, whose space is the channel's, not the
+    /// record's (`CKPT_SIGN`): it needs `Right` on that space, which only the module that owns
+    /// the channel's id can look up.
+    Issued(Right),
 }
 
 /// The table of §5.1. Exhaustive: no wildcard, so a new record type has to say what it needs.
@@ -81,9 +83,33 @@ pub(crate) fn row(record: &Record) -> Row<'_> {
         | Record::Unserve(_)
         | Record::Reply(_)
         | Record::Bye => Row::Free,
-        // R9's block: the demultiplexer passes it to the delegated-channel module, which this
-        // holder does not have.
-        Record::Delegated(_) => Row::Delegated,
+        // R9, the app's records (SHAPES-ATTACH §5.1): open a channel (write) and read a space
+        // (read) name their space; a signature request needs write on the space the channel was
+        // issued for; the rest name only this connection's own ids.
+        Record::ChanOpen(r) => Row::Space {
+            space: &r.space,
+            needs: Right::Write,
+        },
+        Record::ReadOpen(r) => Row::Space {
+            space: &r.space,
+            needs: Right::Read,
+        },
+        Record::CkptSign(_) => Row::Issued(Right::Write),
+        Record::ChanState(_)
+        | Record::ChanClose(_)
+        | Record::ReadClose(_)
+        | Record::Evidence(_) => Row::Free,
+        // R9, holder to app: never accepted from an app.
+        Record::ChanOpened(_)
+        | Record::ChanStateAsk(_)
+        | Record::CkptSigned(_)
+        | Record::CkptRefused(_)
+        | Record::ReceiverAdded(_)
+        | Record::Rekey(_)
+        | Record::ChanEnd(_)
+        | Record::ReadOpened(_)
+        | Record::ReadRekey(_)
+        | Record::ReadEnd(_) => Row::Misdirected,
         // Holder to app, and the connection's own `HELLO`: not what an app sends here.
         Record::Hello(_)
         | Record::Welcome(_)
@@ -112,8 +138,9 @@ pub(crate) enum Judgement {
     Denied(Denial),
     /// Not a record an app sends.
     Misdirected,
-    /// A record of R9's block.
-    Delegated,
+    /// A record about a channel the holder issued: judged against the space it was issued for
+    /// ([`Row::Issued`]).
+    Issued(Right),
 }
 
 /// Proof that a record was judged, and for which space. Only [`judge`] makes one, and the
@@ -198,7 +225,7 @@ pub(crate) fn judge(record: &Record, grant: &AppGrant) -> Judgement {
         }
         Row::Free => Judgement::Go(Pass { space: None }),
         Row::Misdirected => Judgement::Misdirected,
-        Row::Delegated => Judgement::Delegated,
+        Row::Issued(needs) => Judgement::Issued(needs),
     }
 }
 
@@ -217,15 +244,25 @@ pub(crate) fn misdirected(record: &Record, req: u64) -> Refused {
     )
 }
 
-/// The refusal of a record of R9's block: delegated channels are not offered by this holder.
-pub(crate) fn delegated(ty: u64, name: &str, req: u64) -> Refused {
+/// The refusal of an R9 record while this dispatcher does not enable delegated channels. `needs`
+/// is the right a record judged by the channel's issue would need.
+pub(crate) fn r9_not_enabled(record: &Record, req: u64, needs: Option<Right>) -> Refused {
+    let judged = match needs {
+        Some(right) => format!(
+            "; once enabled it is judged against the {right:?} right on the space the channel \
+             was issued for"
+        ),
+        None => String::new(),
+    };
     Refused::attach(
         req,
         AttachReason::NotAttached,
         NextStep::FixRequest,
         format!(
-            "this holder does not offer delegated channels yet (record {ty:#06x} {name}): write \
-             values with put and read them with get; use channels when the holder offers them"
+            "R9 (delegated channels) is not enabled on this dispatcher ({} {:#06x}{judged}): \
+             write values with put and read them with get until the holder enables channels",
+            record.name(),
+            record.record_type()
         ),
         None,
     )

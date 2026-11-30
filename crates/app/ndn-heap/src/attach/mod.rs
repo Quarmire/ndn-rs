@@ -96,6 +96,8 @@ mod node_security_tests;
 mod node_tests;
 #[cfg(all(test, feature = "attach"))]
 mod promote_tests;
+#[cfg(test)]
+mod r9_wire_tests;
 #[cfg(all(test, feature = "attach"))]
 mod reattach_tests;
 #[cfg(test)]

@@ -35,11 +35,16 @@
 //! * `A_NOTICE` 6, "the holder changed", never travels: the attached side makes it.
 //! * A record names at most one blob; [`open`] pairs a record with the blob the link returned.
 //!
-//! **The delegated block.** A record type in `0x0701-0x0777` (R9's, stage A5) is not decoded
-//! here: it passes through as [`Record::Delegated`] with its body checked to be well-formed TLV
-//! and nothing more, so the demultiplexer of the dispatcher hands it to the module that owns it.
-//! An even type is skipped.
+//! **R9's records** (`0x0701-0x071F`, `READ_CLOSE` `0x0755`) are decoded here as typed records
+//! ([`ChanOpen`], [`CkptSign`], [`ReadOpened`], ...; `SHAPES-RING.md` §7 with `SHAPES-ATTACH.md`
+//! §7.2 and §11 applied), and their fields are `0x0721-0x0757`. What this layer fixed where the
+//! documents were silent is listed in `docs/specs/heap.md` and in each type's docs. A request
+//! or an answer carries `H_REQ` (the requester's, never 0: one namespace per connection and
+//! direction, for R6 and R9); a **notice** (`RECEIVER_ADDED`, `REKEY`, `CHAN_CLOSE`, `CHAN_END`,
+//! `READ_REKEY`, `EVIDENCE`) leaves it out, or writes 0. `K` and the ring secrets cross the link
+//! in the clear of the record: they are [`Secret`]s, which no `Debug` prints.
 
+use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -47,9 +52,15 @@ use ndn_foundation_types::Name;
 use ndn_tlv::TlvReader;
 use ndn_tlv::TlvWriter;
 use ndn_tlv::writer::tlv_size;
+use zeroize::Zeroize;
 
 use super::auth::{AppGrant, InviteRole, KnownBy, OfferRequest, Right};
+use super::error_map::{CkptReason, EndReason};
 use super::link::{Blob, PAYLOAD_MAX, RECORD_MAX, Received};
+use crate::chan::aead::Aead;
+use crate::chan::evidence::ChannelEvidence;
+use crate::chan::verbs::{Modes, Trust};
+use crate::chan::wire::{self as chan_wire, Bind, ChannelMode, RingOwner, Window};
 use crate::error::NextStep;
 use crate::wire::EpochId;
 use crate::{
@@ -170,15 +181,15 @@ pub const A_INVITE_CODE: u64 = 0x07F3;
 
 /// Shared field `H_REQ` (R9's number): the requester's id of a request, a number; 0 is a notice.
 pub const H_REQ: u64 = 0x0721;
-/// Shared field `H_ID` (R9's number): R9's channel or session id. Reserved for stage A5.
+/// Shared field `H_ID` (R9's number): the id of a channel, 8 octets, big-endian.
 pub const H_ID: u64 = 0x0723;
 /// Shared field `H_SPACE` (R9's number): a space name.
 pub const H_SPACE: u64 = 0x0727;
-/// Shared field `H_SENDER` (R9's number): a sender's device name. Reserved for stage A5.
+/// Shared field `H_SENDER` (R9's number): a sender's device name.
 pub const H_SENDER: u64 = 0x0729;
-/// Shared field `H_PREFIX` (R9's number): a name prefix. Reserved for stage A5.
+/// Shared field `H_PREFIX` (R9's number): the path prefix a read wants, relative to the space.
 pub const H_PREFIX: u64 = 0x072B;
-/// Shared field `H_MODE` (R9's number): a channel mode. Reserved for stage A5.
+/// Shared field `H_MODE` (R9's number): a channel mode, 1 `Latest`, 2 `Reliable`, 3 `Window`.
 pub const H_MODE: u64 = 0x072D;
 /// Shared field `H_REASON` (R9's number): the refusal registry of `error_map`, a number up to
 /// 65,535. In a `REPLY` it is the app's own refusal code.
@@ -187,8 +198,96 @@ pub const H_REASON: u64 = 0x0749;
 pub const H_TEXT: u64 = 0x0728;
 /// Shared field `H_RETRY` (R9's number, even): milliseconds before asking again is of use.
 pub const H_RETRY: u64 = 0x072A;
-/// Shared field `H_TRUST` (R9's number, even): R9's trust mode. Reserved for stage A5.
+/// Shared field `H_TRUST` (R9's number, even): a read's trust, 1 `Prompt`, 2 `Verified`; absent
+/// is `Prompt`.
 pub const H_TRUST: u64 = 0x072E;
+
+/// Record `CHAN_OPEN` (A to H): the app opens a delegated channel.
+pub const CHAN_OPEN: u64 = 0x0701;
+/// Record `CHAN_OPENED` (H to A): the answer to `CHAN_OPEN`.
+pub const CHAN_OPENED: u64 = 0x0703;
+/// Record `CHAN_STATE_ASK` (H to A): the holder asks for the values of a session.
+pub const CHAN_STATE_ASK: u64 = 0x0705;
+/// Record `CHAN_STATE` (A to H): the app's answer to `CHAN_STATE_ASK`.
+pub const CHAN_STATE: u64 = 0x0707;
+/// Record `CKPT_SIGN` (A to H): the app asks for a checkpoint's signature.
+pub const CKPT_SIGN: u64 = 0x0709;
+/// Record `CKPT_SIGNED` (H to A): the signature.
+pub const CKPT_SIGNED: u64 = 0x070B;
+/// Record `CKPT_REFUSED` (H to A): the holder signs nothing, and says why.
+pub const CKPT_REFUSED: u64 = 0x070D;
+/// Record `RECEIVER_ADDED` (H to A, a notice): a receiver joined and is owed a welcome.
+pub const RECEIVER_ADDED: u64 = 0x070F;
+/// Record `REKEY` (H to A, a notice): the channel's new key.
+pub const REKEY: u64 = 0x0711;
+/// Record `CHAN_CLOSE` (A to H): the app closes its channel.
+pub const CHAN_CLOSE: u64 = 0x0713;
+/// Record `CHAN_END` (H to A, a notice): the holder ends the channel.
+pub const CHAN_END: u64 = 0x0715;
+/// Record `READ_OPEN` (A to H): the app reads a space, or one sender of it.
+pub const READ_OPEN: u64 = 0x0717;
+/// Record `READ_OPENED` (H to A): a session the app may read (also pushed).
+pub const READ_OPENED: u64 = 0x0719;
+/// Record `READ_REKEY` (H to A, a notice): the key of a session the app reads.
+pub const READ_REKEY: u64 = 0x071B;
+/// Record `READ_END` (H to A): a session, or a whole read, ended.
+pub const READ_END: u64 = 0x071D;
+/// Record `EVIDENCE` (A to H, a notice): a frame the app's reader found not to be the sender's.
+pub const EVIDENCE: u64 = 0x071F;
+/// Record `READ_CLOSE` (A to H): the app ends a `READ_OPEN`, by its `H_REQ`.
+pub const READ_CLOSE: u64 = 0x0755;
+
+/// Field `H_SLOT`: an author slot, a number of at most 65,535.
+pub const H_SLOT: u64 = 0x0725;
+/// Field `H_RING_NAME`: a ring's name, as the components of a name.
+pub const H_RING_NAME: u64 = 0x072F;
+/// Field `H_RING_SECRET`: 32 octets, the secret that gates the attach of an audience reader.
+pub const H_RING_SECRET: u64 = 0x0731;
+/// Field `H_RELAY_SECRET`: 32 octets, the secret of the ring's relay slot.
+pub const H_RELAY_SECRET: u64 = 0x0733;
+/// Field `H_FRAME_MAX`: the most octets of a datagram frame, a 32-bit number.
+pub const H_FRAME_MAX: u64 = 0x0735;
+/// Field `H_KEY`: 32 octets, a channel key `K`.
+pub const H_KEY: u64 = 0x0737;
+/// Field `H_KEY_EPOCH`: how many times the channel was re-keyed, a 32-bit number.
+pub const H_KEY_EPOCH: u64 = 0x0739;
+/// Field `H_AEAD`: 1 AES-256-GCM, 2 ChaCha20-Poly1305.
+pub const H_AEAD: u64 = 0x073B;
+/// Field `H_CKPT_MS`: the checkpoint period in milliseconds.
+pub const H_CKPT_MS: u64 = 0x073D;
+/// Field `H_MESSAGE`: the 92 octets a checkpoint signs.
+pub const H_MESSAGE: u64 = 0x073F;
+/// Field `H_SIGNATURE`: 64 octets, an Ed25519 signature.
+pub const H_SIGNATURE: u64 = 0x0741;
+/// Field `H_OCTETS`: the octets a checkpoint's frames claim, a number.
+pub const H_OCTETS: u64 = 0x0743;
+/// Field `H_SEQ`: a sequence, a number.
+pub const H_SEQ: u64 = 0x0745;
+/// Field `H_TABLE`: the first name binds of a session, as channel.md's `S_TABLE`.
+pub const H_TABLE: u64 = 0x0747;
+/// Field `H_SENDER_KEY`: 32 octets, the sender device's public key, the holder's verdict.
+pub const H_SENDER_KEY: u64 = 0x074B;
+/// Field `H_RING`: a group, a ring to attach to: name, secret, owner and tag.
+pub const H_RING: u64 = 0x074D;
+/// Field `H_LIFETIME`: seconds a session lasts, 60 to 86,400.
+pub const H_LIFETIME: u64 = 0x074F;
+/// Field `H_LIMITS`: a group, the limits the holder holds the channel to.
+pub const H_LIMITS: u64 = 0x0751;
+/// Field `H_WELCOME`: what a new receiver is owed, 1 fresh, 2 claim, 3 since.
+pub const H_WELCOME: u64 = 0x0753;
+/// Field `H_EVIDENCE`: channel.md §15.5's evidence record, version 2, as
+/// [`ChannelEvidence::encode`] writes it (`0x0757`, the first number after `READ_CLOSE`).
+pub const H_EVIDENCE: u64 = 0x0757;
+/// Field `H_WINDOW` (even): what a `Window` channel replays, as channel.md's `S_WINDOW`.
+pub const H_WINDOW: u64 = 0x0722;
+/// Field `H_LIST` (even): the hashes of a checkpoint's frames, 32 octets each (witness mode).
+pub const H_LIST: u64 = 0x0724;
+/// Field `H_WITNESS` (even): a flag, the holder witnesses the channel (`AppGrant::witness`).
+pub const H_WITNESS: u64 = 0x0726;
+/// Field `H_SINCE` (even): the first sequence a `since` welcome replays, a number.
+pub const H_SINCE: u64 = 0x072C;
+/// Field `H_SLOTS` (even): the live slots of a session's space and mode, `u16` big-endian each.
+pub const H_SLOTS: u64 = 0x0730;
 
 /// The records of R6, in number order: the attach block `0x0781-0x07C5`.
 pub const R6_RECORDS: [u64; 31] = [
@@ -256,26 +355,54 @@ pub const SHARED_FIELDS: [u64; 10] = [
     H_REQ, H_ID, H_SPACE, H_SENDER, H_PREFIX, H_MODE, H_REASON, H_TEXT, H_RETRY, H_TRUST,
 ];
 
-/// The records of R9, whose numbers are reserved here and whose codec is stage A5's: the sixteen
-/// of `0x0701-0x071F` and `READ_CLOSE` at `0x0755`.
-pub const R9_RECORDS: [(u64, &str); 17] = [
-    (0x0701, "CHAN_OPEN"),
-    (0x0703, "CHAN_OPENED"),
-    (0x0705, "CHAN_STATE_ASK"),
-    (0x0707, "CHAN_STATE"),
-    (0x0709, "CKPT_SIGN"),
-    (0x070B, "CKPT_SIGNED"),
-    (0x070D, "CKPT_REFUSED"),
-    (0x070F, "RECEIVER_ADDED"),
-    (0x0711, "REKEY"),
-    (0x0713, "CHAN_CLOSE"),
-    (0x0715, "CHAN_END"),
-    (0x0717, "READ_OPEN"),
-    (0x0719, "READ_OPENED"),
-    (0x071B, "READ_REKEY"),
-    (0x071D, "READ_END"),
-    (0x071F, "EVIDENCE"),
-    (0x0755, "READ_CLOSE"),
+/// The records of R9, in number order: `0x0701-0x071F` and `READ_CLOSE` at `0x0755`.
+pub const R9_RECORDS: [u64; 17] = [
+    CHAN_OPEN,
+    CHAN_OPENED,
+    CHAN_STATE_ASK,
+    CHAN_STATE,
+    CKPT_SIGN,
+    CKPT_SIGNED,
+    CKPT_REFUSED,
+    RECEIVER_ADDED,
+    REKEY,
+    CHAN_CLOSE,
+    CHAN_END,
+    READ_OPEN,
+    READ_OPENED,
+    READ_REKEY,
+    READ_END,
+    EVIDENCE,
+    READ_CLOSE,
+];
+
+/// The fields R9 owns and R6 does not use, in number order within each parity.
+pub const R9_FIELDS: [u64; 25] = [
+    H_SLOT,
+    H_RING_NAME,
+    H_RING_SECRET,
+    H_RELAY_SECRET,
+    H_FRAME_MAX,
+    H_KEY,
+    H_KEY_EPOCH,
+    H_AEAD,
+    H_CKPT_MS,
+    H_MESSAGE,
+    H_SIGNATURE,
+    H_OCTETS,
+    H_SEQ,
+    H_TABLE,
+    H_SENDER_KEY,
+    H_RING,
+    H_LIFETIME,
+    H_LIMITS,
+    H_WELCOME,
+    H_EVIDENCE,
+    H_WINDOW,
+    H_LIST,
+    H_WITNESS,
+    H_SINCE,
+    H_SLOTS,
 ];
 
 /// Record numbers the design dropped and left unused: `REMOVE`, `MEMBERS`, `MEMBERS_ARE`,
@@ -286,36 +413,13 @@ pub const RETIRED_RECORDS: [u64; 4] = [0x0791, 0x07AF, 0x07B1, 0x07B3];
 /// reused.
 pub const RETIRED_FIELDS: [u64; 1] = [0x07D1];
 
-/// The first record type the demultiplexer passes to the delegated-channel module.
-pub const DELEGATED_FIRST: u64 = 0x0701;
-/// The last record type the demultiplexer passes to the delegated-channel module.
-pub const DELEGATED_LAST: u64 = 0x0777;
-
-/// Where the demultiplexer sends a record type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Class {
-    /// An R6 record: decoded here.
-    Attach,
-    /// A type of the delegated-channel block `0x0701-0x0777`: passed through undecoded.
-    Delegated,
-    /// Nothing this version knows: an odd type is malformed, an even one is skipped.
-    Unknown,
-}
-
-/// The module a record type belongs to.
-pub fn class(ty: u64) -> Class {
-    if R6_RECORDS.contains(&ty) {
-        Class::Attach
-    } else if (DELEGATED_FIRST..=DELEGATED_LAST).contains(&ty) {
-        Class::Delegated
-    } else {
-        Class::Unknown
-    }
-}
-
-/// Whether `ty` is a number this version has assigned to a field of an R6 record.
+/// Whether `ty` is a number this version has assigned to a record or to a field.
 fn is_assigned(ty: u64) -> bool {
-    R6_FIELDS.contains(&ty) || SHARED_FIELDS.contains(&ty) || R6_RECORDS.contains(&ty)
+    R6_FIELDS.contains(&ty)
+        || R9_FIELDS.contains(&ty)
+        || SHARED_FIELDS.contains(&ty)
+        || R6_RECORDS.contains(&ty)
+        || R9_RECORDS.contains(&ty)
 }
 
 // -- Limits ------------------------------------------------------------------------------------
@@ -342,6 +446,19 @@ pub const ANSWER_MAX: usize = ANSWER_MAX_CHANNEL;
 pub const PROOF_MAX: usize = 32 * 1024;
 /// The most items of any repeated field.
 pub const LIST_MAX: usize = 1024;
+/// The octets of a checkpoint's message (`H_MESSAGE`): `checkpoint::signed_message`.
+pub const MESSAGE_LEN: usize = 92;
+/// The octets of a signature (`H_SIGNATURE`).
+pub const SIGNATURE_LEN: usize = 64;
+/// The octets of a key or a secret.
+pub const SECRET_LEN: usize = 32;
+/// The most hashes of a witnessed checkpoint's list (`n <= 4,096`, SHAPES-RING §6.3). A record
+/// is at most [`RECORD_MAX`], so a list that fills 4,096 hashes does not fit one: the most that
+/// does is a few fewer (the record's own fields take about 170 octets). A sender cuts its
+/// witnessed checkpoints below that.
+pub const WITNESS_LIST_MAX: usize = 4096;
+/// The most a checkpoint's `hi` may be past the last signed `hi`: 2^24 (SHAPES-RING §6.3).
+pub const CKPT_SPAN_MAX: u64 = 1 << 24;
 /// The most heads one entry supersedes, and one merge names.
 const SUPERSEDES_MAX: usize = crate::HEADS_MAX;
 
@@ -988,13 +1105,323 @@ pub struct Verified {
     pub answer: VerifiedAnswer,
 }
 
-/// A record of the delegated-channel block, passed through undecoded.
+/// A key or a secret of R9: 32 octets that no `Debug` prints and that are zeroed when dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub [u8; SECRET_LEN]);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret([redacted])")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// The limits the holder holds a delegated channel to (`H_LIMITS`, a group of six numbers, all
+/// written, local inner types `0x81-0x8B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChanLimits {
+    /// `0x81`: the largest datagram frame the holder offers in the channel's sessions (a
+    /// clamp of `CHAN_OPEN`'s `H_FRAME_MAX`, at most 9,000), a 32-bit number above 0.
+    pub frame_max: u32,
+    /// `0x83`: `CKPT_SIGN` requests the app may have outstanding on the channel (4), above 0.
+    pub outstanding: u32,
+    /// `0x85`: milliseconds a `CKPT_SIGN` is answered within (250), above 0.
+    pub sign_ms: u32,
+    /// `0x87`: the most frames one checkpoint lists (`n`, at most 4,096), above 0.
+    pub list_max: u32,
+    /// `0x89`: the most `hi` may rise past the last signed one (at most 2^24), above 0.
+    pub span_max: u64,
+    /// `0x8B`: milliseconds of holder silence after which the app ends the channel (1,000),
+    /// above 0.
+    pub silent_ms: u32,
+}
+
+/// A ring to attach to (`H_RING`, a group): its name and secret (`H_RING_NAME`, `H_RING_SECRET`,
+/// the global numbers), then local `0x81 owner` (1 origin, 2 relay) and `0x83 tag` (8 octets;
+/// zeros for an origin ring). All four are written.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Delegated {
-    /// The record type, in `0x0701-0x0777`, odd.
-    pub ty: u64,
-    /// The octets of its fields: well-formed TLV, nothing more is known here.
-    pub body: Bytes,
+pub struct RingAddress {
+    /// The ring's name.
+    pub name: Name,
+    /// The secret that gates the attach.
+    pub secret: Secret,
+    /// Whose ring.
+    pub owner: RingOwner,
+    /// A relay ring's random tag; zeros for an origin ring.
+    pub tag: [u8; 8],
+}
+
+/// What a receiver that was added is owed (`H_WELCOME`, with `H_SINCE` for the third).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiverWelcome {
+    /// 1: a first ask: the whole welcome (`HELLO`, binds, standing values, the window's replay).
+    Fresh,
+    /// 2: a renewal that claims what it has: the welcome without a replay.
+    Claim,
+    /// 3: replay from this sequence (`Window` mode); written with `H_SINCE`.
+    Since(u64),
+}
+
+/// `CHAN_OPEN` (A to H): the app opens a channel it will write itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChanOpen {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The mode: 1 to 3, and 4 (`Ask`) so that the holder can refuse it as `OpenRefused`.
+    pub mode: ChannelMode,
+    /// The name of the ring pair the app made.
+    pub ring_name: Name,
+    /// The audience secret of the ring.
+    pub ring_secret: Secret,
+    /// The relay secret of the ring: never the audience's.
+    pub relay_secret: Secret,
+    /// The largest datagram frame the app writes; the holder clamps it.
+    pub frame_max: u32,
+}
+
+/// `CHAN_OPENED` (H to A): the answer to `CHAN_OPEN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChanOpened {
+    /// The `CHAN_OPEN`'s request id.
+    pub req: u64,
+    /// The channel id the holder made.
+    pub id: u64,
+    /// The author slot, 1 and up (0 is the holder's own).
+    pub slot: u16,
+    /// The channel key `K`.
+    pub key: Secret,
+    /// The key epoch, 0 at the start.
+    pub key_epoch: u32,
+    /// The AEAD of the frames.
+    pub aead: Aead,
+    /// The checkpoint period in milliseconds.
+    pub ckpt_ms: u64,
+    /// The limits of the channel.
+    pub limits: ChanLimits,
+    /// The holder witnesses the channel (`AppGrant::witness`): every `CKPT_SIGN` carries its
+    /// list.
+    pub witness: bool,
+}
+
+/// `CHAN_STATE_ASK` (H to A): the holder asks the app for what a session needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChanStateAsk {
+    /// The holder's request id.
+    pub req: u64,
+    /// The channel.
+    pub id: u64,
+}
+
+/// `CHAN_STATE` (A to H): the app's answer to `CHAN_STATE_ASK`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChanState {
+    /// The ask's request id.
+    pub req: u64,
+    /// The channel.
+    pub id: u64,
+    /// The next sequence the app will use.
+    pub seq: u64,
+    /// The first name binds, in the order of the ids: at most 64 and 4 KiB (channel.md `S_TABLE`).
+    /// Empty is left out.
+    pub table: Vec<Bind>,
+    /// `Window` mode: what is replayed (each of 1 to 4,096 messages, 16 MiB, 5 minutes).
+    pub window: Option<Window>,
+}
+
+/// `CKPT_SIGN` (A to H): the app asks for a checkpoint's signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CkptSign {
+    /// The request id.
+    pub req: u64,
+    /// The channel.
+    pub id: u64,
+    /// The key epoch the message was built under.
+    pub key_epoch: u32,
+    /// `checkpoint::signed_message`'s 92 octets.
+    pub message: [u8; MESSAGE_LEN],
+    /// The octets the checkpoint's frames claim.
+    pub octets: u64,
+    /// Witness mode: the hashes of the frames, 32 octets each, at most [`WITNESS_LIST_MAX`]: hash
+    /// `i` is `list[32 * i..32 * i + 32]`. Present, even when empty, means a list.
+    pub list: Option<Bytes>,
+}
+
+/// `CKPT_SIGNED` (H to A): the signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CkptSigned {
+    /// The `CKPT_SIGN`'s request id.
+    pub req: u64,
+    /// The channel.
+    pub id: u64,
+    /// The device key's signature of the message.
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+/// `CKPT_REFUSED` (H to A): nothing was signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CkptRefused {
+    /// The `CKPT_SIGN`'s request id.
+    pub req: u64,
+    /// The channel.
+    pub id: u64,
+    /// Why.
+    pub reason: CkptReason,
+    /// Words for a person.
+    pub text: Option<String>,
+    /// Milliseconds before asking again is of use (a `Rate` refusal).
+    pub retry_ms: Option<u64>,
+}
+
+/// `RECEIVER_ADDED` (H to A, a notice): a receiver joined; the app queues its welcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiverAdded {
+    /// The channel.
+    pub id: u64,
+    /// What it is owed.
+    pub welcome: ReceiverWelcome,
+}
+
+/// `REKEY` (H to A, a notice): the channel's new key; the app switches at the next frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rekey {
+    /// The channel.
+    pub id: u64,
+    /// The new key `K'`.
+    pub key: Secret,
+    /// The new key epoch.
+    pub key_epoch: u32,
+}
+
+/// `CHAN_CLOSE` (A to H): the app closes its channel (after its `END` and the checkpoint that
+/// lists it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChanClose {
+    /// The channel.
+    pub id: u64,
+}
+
+/// `CHAN_END` (H to A, a notice): the holder ends the channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChanEnd {
+    /// The channel.
+    pub id: u64,
+    /// Why: a reason [`EndReason::in_chan_end`].
+    pub reason: EndReason,
+    /// Words for a person.
+    pub text: Option<String>,
+}
+
+/// `READ_OPEN` (A to H): the app reads a space (no sender: it listens, SHAPES-ATTACH §4.4.1) or
+/// one sender of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOpen {
+    /// The request id; the holder's `READ_OPENED` and `READ_END` carry it, and `READ_CLOSE` names
+    /// it.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The sender's device: absent is "listen to the space".
+    pub sender: Option<Name>,
+    /// The modes read: a non-empty set of `Latest`, `Reliable`, `Window`; one `H_MODE` each,
+    /// ascending.
+    pub modes: Modes,
+    /// The path prefix wanted, relative to the space; empty (left out) is everything.
+    pub prefix: Name,
+    /// How far frames are trusted before a checkpoint; `Prompt` (left out) or `Verified`.
+    pub trust: Trust,
+    /// One author slot of the sender.
+    pub slot: Option<u16>,
+}
+
+/// `READ_OPENED` (H to A, also pushed): a session the app may read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOpened {
+    /// The `READ_OPEN`'s request id (a pushed one carries the read's own).
+    pub req: u64,
+    /// The sender's channel id of this slot.
+    pub id: u64,
+    /// The slot.
+    pub slot: u16,
+    /// The slots the sender has live, this one among them: at most 8, none twice. `[slot]` is
+    /// left out.
+    pub slots: Vec<u16>,
+    /// The sender's device.
+    pub sender: Name,
+    /// The mode: 1 to 3.
+    pub mode: ChannelMode,
+    /// The key `K`.
+    pub key: Secret,
+    /// The key epoch.
+    pub key_epoch: u32,
+    /// The AEAD.
+    pub aead: Aead,
+    /// The checkpoint period in milliseconds.
+    pub ckpt_ms: u64,
+    /// The sender device's key: the holder's verdict, which the app verifies checkpoints with.
+    pub sender_key: [u8; SECRET_LEN],
+    /// The ring to attach to.
+    pub ring: RingAddress,
+    /// The next sequence the sender will use.
+    pub seq: u64,
+    /// The first name binds (as [`ChanState::table`]).
+    pub table: Vec<Bind>,
+    /// `Window` mode: what is replayed.
+    pub window: Option<Window>,
+    /// The largest datagram frame.
+    pub frame_max: u32,
+    /// Seconds the session lasts, 60 to 86,400.
+    pub lifetime: u64,
+}
+
+/// `READ_REKEY` (H to A, a notice): the key of a session the app reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadRekey {
+    /// The channel.
+    pub id: u64,
+    /// The new key.
+    pub key: Secret,
+    /// The new key epoch.
+    pub key_epoch: u32,
+}
+
+/// `READ_END` (H to A): a session ended, or the whole read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadEnd {
+    /// The `READ_OPEN`'s request id.
+    pub req: u64,
+    /// The channel that ended; absent is the whole read named by `req` (a withdrawn grant, a
+    /// holder that closes).
+    pub id: Option<u64>,
+    /// The slot of that channel, redundantly (only with `id`).
+    pub slot: Option<u16>,
+    /// Why: a reason [`EndReason::in_read_end`].
+    pub reason: EndReason,
+    /// Words for a person.
+    pub text: Option<String>,
+}
+
+/// `EVIDENCE` (A to H, a notice): a frame the app's reader found not to be the sender's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    /// The channel (the read's `READ_OPENED` id).
+    pub id: u64,
+    /// Channel.md §15.5's record, version 2, as `H_EVIDENCE` carries it: the codec of
+    /// [`ChannelEvidence`] reads and writes it.
+    pub evidence: ChannelEvidence,
+}
+
+/// `READ_CLOSE` (A to H): the app ends the `READ_OPEN` whose request id this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadClose {
+    /// The `READ_OPEN`'s request id.
+    pub req: u64,
 }
 
 /// A record of an attach link.
@@ -1062,8 +1489,40 @@ pub enum Record {
     Verify(Verify),
     /// `VERIFIED`.
     Verified(Verified),
-    /// A record of R9's block, not decoded here.
-    Delegated(Delegated),
+    /// `CHAN_OPEN`.
+    ChanOpen(ChanOpen),
+    /// `CHAN_OPENED`.
+    ChanOpened(ChanOpened),
+    /// `CHAN_STATE_ASK`.
+    ChanStateAsk(ChanStateAsk),
+    /// `CHAN_STATE`.
+    ChanState(ChanState),
+    /// `CKPT_SIGN`.
+    CkptSign(CkptSign),
+    /// `CKPT_SIGNED`.
+    CkptSigned(CkptSigned),
+    /// `CKPT_REFUSED`.
+    CkptRefused(CkptRefused),
+    /// `RECEIVER_ADDED`.
+    ReceiverAdded(ReceiverAdded),
+    /// `REKEY`.
+    Rekey(Rekey),
+    /// `CHAN_CLOSE`.
+    ChanClose(ChanClose),
+    /// `CHAN_END`.
+    ChanEnd(ChanEnd),
+    /// `READ_OPEN`.
+    ReadOpen(ReadOpen),
+    /// `READ_OPENED`.
+    ReadOpened(ReadOpened),
+    /// `READ_REKEY`.
+    ReadRekey(ReadRekey),
+    /// `READ_END`.
+    ReadEnd(ReadEnd),
+    /// `EVIDENCE`.
+    Evidence(Evidence),
+    /// `READ_CLOSE`.
+    ReadClose(ReadClose),
 }
 
 impl Record {
@@ -1101,7 +1560,23 @@ impl Record {
             Record::Unserve(_) => UNSERVE,
             Record::Verify(_) => VERIFY,
             Record::Verified(_) => VERIFIED,
-            Record::Delegated(d) => d.ty,
+            Record::ChanOpen(_) => CHAN_OPEN,
+            Record::ChanOpened(_) => CHAN_OPENED,
+            Record::ChanStateAsk(_) => CHAN_STATE_ASK,
+            Record::ChanState(_) => CHAN_STATE,
+            Record::CkptSign(_) => CKPT_SIGN,
+            Record::CkptSigned(_) => CKPT_SIGNED,
+            Record::CkptRefused(_) => CKPT_REFUSED,
+            Record::ReceiverAdded(_) => RECEIVER_ADDED,
+            Record::Rekey(_) => REKEY,
+            Record::ChanClose(_) => CHAN_CLOSE,
+            Record::ChanEnd(_) => CHAN_END,
+            Record::ReadOpen(_) => READ_OPEN,
+            Record::ReadOpened(_) => READ_OPENED,
+            Record::ReadRekey(_) => READ_REKEY,
+            Record::ReadEnd(_) => READ_END,
+            Record::Evidence(_) => EVIDENCE,
+            Record::ReadClose(_) => READ_CLOSE,
         }
     }
 
@@ -1134,12 +1609,28 @@ impl Record {
             Record::Unserve(r) => Some(r.req),
             Record::Verify(r) => Some(r.req),
             Record::Verified(r) => Some(r.req),
+            Record::ChanOpen(r) => Some(r.req),
+            Record::ChanOpened(r) => Some(r.req),
+            Record::ChanStateAsk(r) => Some(r.req),
+            Record::ChanState(r) => Some(r.req),
+            Record::CkptSign(r) => Some(r.req),
+            Record::CkptSigned(r) => Some(r.req),
+            Record::CkptRefused(r) => Some(r.req),
+            Record::ReadOpen(r) => Some(r.req),
+            Record::ReadOpened(r) => Some(r.req),
+            Record::ReadEnd(r) => Some(r.req),
+            Record::ReadClose(r) => Some(r.req),
             Record::GrantChanged(_)
             | Record::HolderLeaving
             | Record::Bye
             | Record::SpaceState(_)
             | Record::Release(_)
-            | Record::Delegated(_) => None,
+            | Record::ReceiverAdded(_)
+            | Record::Rekey(_)
+            | Record::ChanClose(_)
+            | Record::ChanEnd(_)
+            | Record::ReadRekey(_)
+            | Record::Evidence(_) => None,
         }
     }
 
@@ -1163,7 +1654,7 @@ impl Record {
 
     /// The record's name for diagnostics (the schema's `what`).
     pub fn name(&self) -> &'static str {
-        schema_of(self.record_type()).map_or("a delegated record", |s| s.what)
+        schema_of(self.record_type()).map_or("a record", |s| s.what)
     }
 }
 
@@ -1569,7 +2060,193 @@ static S_PROVEN: Schema = Schema {
     ],
 };
 
-/// The schema of an R6 record type.
+// -- R9's schemas ------------------------------------------------------------------------------
+
+const F_ID: Field = one(H_ID, "H_ID");
+/// A notice, or a one-way record: `H_REQ` may be there, and only as 0.
+const F_NOTICE_REQ: Field = opt(H_REQ, "H_REQ");
+const F_TEXT: Field = opt(H_TEXT, "H_TEXT");
+const F_KEY: Field = one(H_KEY, "H_KEY");
+const F_KEY_EPOCH: Field = one(H_KEY_EPOCH, "H_KEY_EPOCH");
+const F_REASON: Field = one(H_REASON, "H_REASON");
+
+static S_CHAN_OPEN: Schema = Schema {
+    what: "CHAN_OPEN",
+    fields: &[
+        F_REQ,
+        F_SPACE,
+        one(H_MODE, "H_MODE"),
+        one(H_RING_NAME, "H_RING_NAME"),
+        one(H_RING_SECRET, "H_RING_SECRET"),
+        one(H_RELAY_SECRET, "H_RELAY_SECRET"),
+        one(H_FRAME_MAX, "H_FRAME_MAX"),
+    ],
+};
+static S_CHAN_OPENED: Schema = Schema {
+    what: "CHAN_OPENED",
+    fields: &[
+        F_REQ,
+        F_ID,
+        one(H_SLOT, "H_SLOT"),
+        F_KEY,
+        F_KEY_EPOCH,
+        one(H_AEAD, "H_AEAD"),
+        one(H_CKPT_MS, "H_CKPT_MS"),
+        one(H_LIMITS, "H_LIMITS"),
+        opt(H_WITNESS, "H_WITNESS"),
+    ],
+};
+static S_LIMITS: Schema = Schema {
+    what: "H_LIMITS",
+    fields: &[
+        one(0x81, "frame_max"),
+        one(0x83, "outstanding"),
+        one(0x85, "sign_ms"),
+        one(0x87, "list_max"),
+        one(0x89, "span_max"),
+        one(0x8B, "silent_ms"),
+    ],
+};
+static S_CHAN_STATE_ASK: Schema = Schema {
+    what: "CHAN_STATE_ASK",
+    fields: &[F_REQ, F_ID],
+};
+static S_CHAN_STATE: Schema = Schema {
+    what: "CHAN_STATE",
+    fields: &[
+        F_REQ,
+        F_ID,
+        one(H_SEQ, "H_SEQ"),
+        opt(H_TABLE, "H_TABLE"),
+        opt(H_WINDOW, "H_WINDOW"),
+    ],
+};
+static S_TABLE_GROUP: Schema = Schema {
+    what: "H_TABLE",
+    fields: &[many(chan_wire::S_BIND, "S_BIND")],
+};
+static S_BIND_GROUP: Schema = Schema {
+    what: "a bind",
+    fields: &[
+        one(chan_wire::B_ID, "B_ID"),
+        one(chan_wire::B_NAME, "B_NAME"),
+    ],
+};
+static S_WINDOW_GROUP: Schema = Schema {
+    what: "H_WINDOW",
+    fields: &[
+        one(chan_wire::W_MESSAGES, "W_MESSAGES"),
+        one(chan_wire::W_BYTES, "W_BYTES"),
+        one(chan_wire::W_MS, "W_MS"),
+    ],
+};
+static S_CKPT_SIGN: Schema = Schema {
+    what: "CKPT_SIGN",
+    fields: &[
+        F_REQ,
+        F_ID,
+        F_KEY_EPOCH,
+        one(H_MESSAGE, "H_MESSAGE"),
+        one(H_OCTETS, "H_OCTETS"),
+        opt(H_LIST, "H_LIST"),
+    ],
+};
+static S_CKPT_SIGNED: Schema = Schema {
+    what: "CKPT_SIGNED",
+    fields: &[F_REQ, F_ID, one(H_SIGNATURE, "H_SIGNATURE")],
+};
+static S_CKPT_REFUSED: Schema = Schema {
+    what: "CKPT_REFUSED",
+    fields: &[F_REQ, F_ID, F_REASON, F_TEXT, opt(H_RETRY, "H_RETRY")],
+};
+static S_RECEIVER_ADDED: Schema = Schema {
+    what: "RECEIVER_ADDED",
+    fields: &[
+        F_NOTICE_REQ,
+        F_ID,
+        one(H_WELCOME, "H_WELCOME"),
+        opt(H_SINCE, "H_SINCE"),
+    ],
+};
+static S_REKEY: Schema = Schema {
+    what: "REKEY",
+    fields: &[F_NOTICE_REQ, F_ID, F_KEY, F_KEY_EPOCH],
+};
+static S_READ_REKEY: Schema = Schema {
+    what: "READ_REKEY",
+    fields: &[F_NOTICE_REQ, F_ID, F_KEY, F_KEY_EPOCH],
+};
+static S_CHAN_CLOSE: Schema = Schema {
+    what: "CHAN_CLOSE",
+    fields: &[F_NOTICE_REQ, F_ID],
+};
+static S_CHAN_END: Schema = Schema {
+    what: "CHAN_END",
+    fields: &[F_NOTICE_REQ, F_ID, F_REASON, F_TEXT],
+};
+static S_READ_OPEN: Schema = Schema {
+    what: "READ_OPEN",
+    fields: &[
+        F_REQ,
+        F_SPACE,
+        opt(H_SENDER, "H_SENDER"),
+        many(H_MODE, "H_MODE"),
+        opt(H_PREFIX, "H_PREFIX"),
+        opt(H_TRUST, "H_TRUST"),
+        opt(H_SLOT, "H_SLOT"),
+    ],
+};
+static S_READ_OPENED: Schema = Schema {
+    what: "READ_OPENED",
+    fields: &[
+        F_REQ,
+        F_ID,
+        one(H_SLOT, "H_SLOT"),
+        opt(H_SLOTS, "H_SLOTS"),
+        one(H_SENDER, "H_SENDER"),
+        one(H_MODE, "H_MODE"),
+        F_KEY,
+        F_KEY_EPOCH,
+        one(H_AEAD, "H_AEAD"),
+        one(H_CKPT_MS, "H_CKPT_MS"),
+        one(H_SENDER_KEY, "H_SENDER_KEY"),
+        one(H_RING, "H_RING"),
+        one(H_SEQ, "H_SEQ"),
+        opt(H_TABLE, "H_TABLE"),
+        opt(H_WINDOW, "H_WINDOW"),
+        one(H_FRAME_MAX, "H_FRAME_MAX"),
+        one(H_LIFETIME, "H_LIFETIME"),
+    ],
+};
+static S_RING: Schema = Schema {
+    what: "H_RING",
+    fields: &[
+        one(H_RING_NAME, "H_RING_NAME"),
+        one(H_RING_SECRET, "H_RING_SECRET"),
+        one(0x81, "owner"),
+        one(0x83, "tag"),
+    ],
+};
+static S_READ_END: Schema = Schema {
+    what: "READ_END",
+    fields: &[
+        F_REQ,
+        opt(H_ID, "H_ID"),
+        opt(H_SLOT, "H_SLOT"),
+        F_REASON,
+        F_TEXT,
+    ],
+};
+static S_EVIDENCE: Schema = Schema {
+    what: "EVIDENCE",
+    fields: &[F_NOTICE_REQ, F_ID, one(H_EVIDENCE, "H_EVIDENCE")],
+};
+static S_READ_CLOSE: Schema = Schema {
+    what: "READ_CLOSE",
+    fields: &[F_REQ],
+};
+
+/// The schema of a record type of R6 or R9.
 fn schema_of(ty: u64) -> Option<&'static Schema> {
     Some(match ty {
         HELLO => &S_HELLO,
@@ -1598,6 +2275,23 @@ fn schema_of(ty: u64) -> Option<&'static Schema> {
         RELEASE => &S_RELEASE,
         VERIFY => &S_VERIFY,
         VERIFIED => &S_VERIFIED,
+        CHAN_OPEN => &S_CHAN_OPEN,
+        CHAN_OPENED => &S_CHAN_OPENED,
+        CHAN_STATE_ASK => &S_CHAN_STATE_ASK,
+        CHAN_STATE => &S_CHAN_STATE,
+        CKPT_SIGN => &S_CKPT_SIGN,
+        CKPT_SIGNED => &S_CKPT_SIGNED,
+        CKPT_REFUSED => &S_CKPT_REFUSED,
+        RECEIVER_ADDED => &S_RECEIVER_ADDED,
+        REKEY => &S_REKEY,
+        CHAN_CLOSE => &S_CHAN_CLOSE,
+        CHAN_END => &S_CHAN_END,
+        READ_OPEN => &S_READ_OPEN,
+        READ_OPENED => &S_READ_OPENED,
+        READ_REKEY => &S_READ_REKEY,
+        READ_END => &S_READ_END,
+        EVIDENCE => &S_EVIDENCE,
+        READ_CLOSE => &S_READ_CLOSE,
         _ => return None,
     })
 }
@@ -2006,6 +2700,474 @@ fn verdict_of(v: &Bytes, depth: usize) -> Result<Verdict, WireError> {
             .map(|v| text(v, 0, TEXT_MAX, "a verdict's why"))
             .transpose()?,
     })
+}
+
+// -- R9's values -------------------------------------------------------------------------------
+//
+// Each value is fixed by a golden vector in `r9_wire_tests.rs`. A reader and a writer share the
+// `check` of what they bound, so that whatever the decoder accepts the encoder writes.
+
+/// The octets of one hash of a checkpoint's list.
+const HASH_LEN: usize = 32;
+
+fn array_of<const N: usize>(v: &Bytes, what: &'static str) -> Result<[u8; N], WireError> {
+    v.as_ref().try_into().map_err(|_| bad(what))
+}
+
+/// `H_ID`: the 8 octets of a channel id, big-endian (as the session's `S_ID`).
+fn id_of(f: &Found, ty: u64) -> Result<u64, WireError> {
+    let id: [u8; 8] = array_of(f.must(ty)?, "H_ID is 8 octets: a channel id")?;
+    Ok(u64::from_be_bytes(id))
+}
+
+fn secret_of(v: &Bytes) -> Result<Secret, WireError> {
+    array_of(v, "a key or a secret is 32 octets").map(Secret)
+}
+
+/// A slot: a number of at most 65,535 (as the session's `S_SLOT`).
+fn slot_of(v: &Bytes) -> Result<u16, WireError> {
+    nni_max(
+        v,
+        u64::from(u16::MAX),
+        "a slot is a number of at most 65,535",
+    )
+    .map(|n| n as u16)
+}
+
+fn reason_of(f: &Found) -> Result<u16, WireError> {
+    nni_max(
+        f.must(H_REASON)?,
+        u64::from(u16::MAX),
+        "H_REASON is at most 65,535",
+    )
+    .map(|n| n as u16)
+}
+
+/// `H_MODE`: 1 `Latest`, 2 `Reliable`, 3 `Window`; 4 (`Ask`) only where `ask` says a request may
+/// carry it, so that the holder can refuse it by name.
+fn mode_of(v: &Bytes, ask: bool) -> Result<ChannelMode, WireError> {
+    match (nni(v)?, ask) {
+        (1, _) => Ok(ChannelMode::Latest),
+        (2, _) => Ok(ChannelMode::Reliable),
+        (3, _) => Ok(ChannelMode::Window),
+        (4, true) => Ok(ChannelMode::Ask),
+        _ => Err(bad(
+            "H_MODE is 1 (Latest), 2 (Reliable) or 3 (Window), and 4 (Ask) only in CHAN_OPEN",
+        )),
+    }
+}
+
+/// The modes of a `READ_OPEN`: a set of 1 to 3, one `H_MODE` each, strictly ascending so that a
+/// set has one encoding.
+fn modes_of(f: &Found) -> Result<Modes, WireError> {
+    let mut modes = Modes {
+        latest: false,
+        reliable: false,
+        window: false,
+    };
+    let mut last = 0;
+    for v in f.all(H_MODE) {
+        let m = nni(v)?;
+        if m <= last || m > 3 {
+            return Err(bad(
+                "the modes of a READ_OPEN are Latest (1), Reliable (2) and Window (3), each at \
+                 most once and in ascending order",
+            ));
+        }
+        last = m;
+        match m {
+            1 => modes.latest = true,
+            2 => modes.reliable = true,
+            _ => modes.window = true,
+        }
+    }
+    if last == 0 {
+        return Err(bad("a READ_OPEN names at least one mode in H_MODE"));
+    }
+    Ok(modes)
+}
+
+fn aead_of(v: &Bytes) -> Result<Aead, WireError> {
+    u8::try_from(nni(v)?)
+        .ok()
+        .and_then(Aead::from_code)
+        .ok_or(bad("H_AEAD is 1 (AES-256-GCM) or 2 (ChaCha20-Poly1305)"))
+}
+
+fn trust_of(v: &Bytes) -> Result<Trust, WireError> {
+    match nni(v)? {
+        1 => Ok(Trust::Prompt),
+        2 => Ok(Trust::Verified),
+        _ => Err(bad("H_TRUST is 1 (Prompt) or 2 (Verified)")),
+    }
+}
+
+fn flag_of(f: &Found, ty: u64) -> Result<bool, WireError> {
+    Ok(f.one(ty).map(flag).transpose()?.is_some())
+}
+
+fn opt_text_of(f: &Found) -> Result<Option<String>, WireError> {
+    f.one(H_TEXT)
+        .map(|v| text(v, 0, TEXT_MAX, "H_TEXT"))
+        .transpose()
+}
+
+/// A notice, or a one-way record, names no request: `H_REQ` is absent or 0.
+fn notice_req(f: &Found) -> Result<(), WireError> {
+    if let Some(req) = f.one(H_REQ)
+        && nni(req)? != 0
+    {
+        return Err(bad(
+            "a notice names no request: H_REQ is 0 or absent (an H_REQ names the request a \
+             record answers or makes)",
+        ));
+    }
+    Ok(())
+}
+
+/// The hashes of a checkpoint's list: whole hashes, at most [`WITNESS_LIST_MAX`].
+fn check_list(list: &[u8]) -> Result<(), WireError> {
+    if !list.len().is_multiple_of(HASH_LEN) {
+        return Err(bad("H_LIST is whole hashes of 32 octets each"));
+    }
+    let count = list.len() / HASH_LEN;
+    if count > WITNESS_LIST_MAX {
+        return Err(WireError::TooMany {
+            what: "the hashes of a checkpoint's list",
+            count,
+            max: WITNESS_LIST_MAX,
+        });
+    }
+    Ok(())
+}
+
+/// The live slots of a session: one to [`SLOTS_MAX`](chan_wire::SLOTS_MAX), none twice, the
+/// session's own among them.
+fn check_slots(slot: u16, slots: &[u16]) -> Result<(), WireError> {
+    if slots.len() > chan_wire::SLOTS_MAX {
+        return Err(WireError::TooMany {
+            what: "the live slots of a session",
+            count: slots.len(),
+            max: chan_wire::SLOTS_MAX,
+        });
+    }
+    if slots.is_empty()
+        || !slots.contains(&slot)
+        || slots
+            .iter()
+            .enumerate()
+            .any(|(i, s)| slots[..i].contains(s))
+    {
+        return Err(bad(
+            "a session's live slots are one to eight, none twice, with its own among them",
+        ));
+    }
+    Ok(())
+}
+
+fn slots_of(v: &Bytes) -> Result<Vec<u16>, WireError> {
+    if v.is_empty() || !v.len().is_multiple_of(2) {
+        return Err(bad(
+            "a list of slots is two octets for each slot, and at least one",
+        ));
+    }
+    if v.len() / 2 > chan_wire::SLOTS_MAX {
+        return Err(WireError::TooMany {
+            what: "the live slots of a session",
+            count: v.len() / 2,
+            max: chan_wire::SLOTS_MAX,
+        });
+    }
+    Ok(v.chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect())
+}
+
+/// A session's lifetime in seconds: 60 to 86,400, what a sender gives its asker.
+fn check_lifetime(seconds: u64) -> Result<(), WireError> {
+    if !(chan_wire::LIFETIME_MIN..=chan_wire::LIFETIME_MAX).contains(&seconds) {
+        return Err(bad(
+            "a session's lifetime is 60 to 86,400 seconds: a holder gives its asker's lifetime \
+             clamped to that",
+        ));
+    }
+    Ok(())
+}
+
+/// What a channel keeps for a window: each of 1 to what a channel may be asked to keep (the
+/// `Window::MAX` of `chan::verbs`: 4,096 messages, 16 MiB, 5 minutes).
+fn check_window(w: &Window) -> Result<(), WireError> {
+    let max = crate::chan::verbs::Window::MAX;
+    if (1..=max.messages as u64).contains(&w.messages)
+        && (1..=max.bytes as u64).contains(&w.bytes)
+        && (1..=max.age.as_millis() as u64).contains(&w.ms)
+    {
+        return Ok(());
+    }
+    Err(bad(
+        "a window keeps 1 to 4,096 messages, 1 octet to 16 MiB and 1 ms to 5 minutes (a channel \
+         clamps a larger one)",
+    ))
+}
+
+fn window_of(v: &Bytes, depth: usize) -> Result<Window, WireError> {
+    let g = scan(v.clone(), &S_WINDOW_GROUP, depth)?;
+    let window = Window {
+        messages: nni(g.must(chan_wire::W_MESSAGES)?)?,
+        bytes: nni(g.must(chan_wire::W_BYTES)?)?,
+        ms: nni(g.must(chan_wire::W_MS)?)?,
+    };
+    check_window(&window)?;
+    Ok(window)
+}
+
+fn put_window(w: &mut W, window: &Window) -> Result<(), WireError> {
+    check_window(window)?;
+    group(w, H_WINDOW, |w| {
+        put_nni(w, chan_wire::W_MESSAGES, window.messages);
+        put_nni(w, chan_wire::W_BYTES, window.bytes);
+        put_nni(w, chan_wire::W_MS, window.ms);
+        Ok(())
+    })
+}
+
+/// The binds of a name table: at most 64, each id once.
+fn check_table(binds: &[Bind]) -> Result<(), WireError> {
+    if binds.len() > chan_wire::TABLE_BINDS_MAX {
+        return Err(WireError::TooMany {
+            what: "a name table",
+            count: binds.len(),
+            max: chan_wire::TABLE_BINDS_MAX,
+        });
+    }
+    if binds
+        .iter()
+        .enumerate()
+        .any(|(i, b)| binds[..i].iter().any(|o| o.id == b.id))
+    {
+        return Err(bad("a name table binds each id once"));
+    }
+    Ok(())
+}
+
+/// `H_TABLE`'s value is `S_TABLE`'s: `S_BIND*` of `{ B_ID, B_NAME }`, at most 64 binds and 4 KiB.
+fn table_of(v: &Bytes, depth: usize) -> Result<Vec<Bind>, WireError> {
+    check_len(v.len(), chan_wire::TABLE_OCTETS_MAX, "a name table")?;
+    let f = scan(v.clone(), &S_TABLE_GROUP, depth)?;
+    let binds = list_of(
+        &f,
+        chan_wire::S_BIND,
+        depth,
+        chan_wire::TABLE_BINDS_MAX,
+        "a name table",
+        |b, depth| {
+            let g = scan(b.clone(), &S_BIND_GROUP, depth)?;
+            Ok(Bind {
+                id: nni(g.must(chan_wire::B_ID)?)?,
+                name: name_of(g.must(chan_wire::B_NAME)?, NAME_MAX, "a bind's name")?,
+            })
+        },
+    )?;
+    check_table(&binds)?;
+    Ok(binds)
+}
+
+/// Write `H_TABLE`; an empty table is left out.
+fn put_table(w: &mut W, binds: &[Bind]) -> Result<(), WireError> {
+    check_table(binds)?;
+    if binds.is_empty() {
+        return Ok(());
+    }
+    let mut inner = TlvWriter::new();
+    for bind in binds {
+        group(&mut inner, chan_wire::S_BIND, |w| {
+            put_nni(w, chan_wire::B_ID, bind.id);
+            put_name(w, chan_wire::B_NAME, &bind.name, NAME_MAX, "a bind's name")
+        })?;
+    }
+    let octets = inner.finish();
+    put_bytes(
+        w,
+        H_TABLE,
+        &octets,
+        chan_wire::TABLE_OCTETS_MAX,
+        "a name table",
+    )
+}
+
+impl ChanLimits {
+    fn check(&self) -> Result<(), WireError> {
+        if self.frame_max == 0 || self.outstanding == 0 || self.sign_ms == 0 || self.silent_ms == 0
+        {
+            return Err(bad("a limit of a channel is above 0"));
+        }
+        if self.list_max == 0 || self.list_max as usize > WITNESS_LIST_MAX {
+            return Err(bad(
+                "the most frames of a checkpoint is 1 to 4,096 (SHAPES-RING §6.3)",
+            ));
+        }
+        if self.span_max == 0 || self.span_max > CKPT_SPAN_MAX {
+            return Err(bad(
+                "the most a checkpoint's range may rise is 1 to 2^24 (SHAPES-RING §6.3)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn limits_of(v: &Bytes, depth: usize) -> Result<ChanLimits, WireError> {
+    let g = scan(v.clone(), &S_LIMITS, depth)?;
+    let limits = ChanLimits {
+        frame_max: nni_u32(g.must(0x81)?)?,
+        outstanding: nni_u32(g.must(0x83)?)?,
+        sign_ms: nni_u32(g.must(0x85)?)?,
+        list_max: nni_u32(g.must(0x87)?)?,
+        span_max: nni(g.must(0x89)?)?,
+        silent_ms: nni_u32(g.must(0x8B)?)?,
+    };
+    limits.check()?;
+    Ok(limits)
+}
+
+fn put_limits(w: &mut W, limits: &ChanLimits) -> Result<(), WireError> {
+    limits.check()?;
+    group(w, H_LIMITS, |w| {
+        put_nni(w, 0x81, u64::from(limits.frame_max));
+        put_nni(w, 0x83, u64::from(limits.outstanding));
+        put_nni(w, 0x85, u64::from(limits.sign_ms));
+        put_nni(w, 0x87, u64::from(limits.list_max));
+        put_nni(w, 0x89, limits.span_max);
+        put_nni(w, 0x8B, u64::from(limits.silent_ms));
+        Ok(())
+    })
+}
+
+fn ring_of(v: &Bytes, depth: usize) -> Result<RingAddress, WireError> {
+    let g = scan(v.clone(), &S_RING, depth)?;
+    let owner = match nni(g.must(0x81)?)? {
+        1 => RingOwner::Origin,
+        2 => RingOwner::Relay,
+        _ => return Err(bad("a ring's owner is 1 (origin) or 2 (relay)")),
+    };
+    Ok(RingAddress {
+        name: name_of(g.must(H_RING_NAME)?, NAME_MAX, "a ring's name")?,
+        secret: secret_of(g.must(H_RING_SECRET)?)?,
+        owner,
+        tag: array_of(g.must(0x83)?, "a ring's tag is 8 octets")?,
+    })
+}
+
+fn put_ring(w: &mut W, ring: &RingAddress) -> Result<(), WireError> {
+    group(w, H_RING, |w| {
+        put_name(w, H_RING_NAME, &ring.name, NAME_MAX, "a ring's name")?;
+        w.write_tlv(H_RING_SECRET, &ring.secret.0);
+        put_nni(
+            w,
+            0x81,
+            match ring.owner {
+                RingOwner::Origin => 1,
+                RingOwner::Relay => 2,
+            },
+        );
+        w.write_tlv(0x83, &ring.tag);
+        Ok(())
+    })
+}
+
+fn put_id(w: &mut W, id: u64) {
+    w.write_tlv(H_ID, &id.to_be_bytes());
+}
+
+fn put_opt_text(w: &mut W, text: Option<&String>) -> Result<(), WireError> {
+    match text {
+        Some(t) => put_text(w, H_TEXT, t, 0, TEXT_MAX, "H_TEXT"),
+        None => Ok(()),
+    }
+}
+
+fn put_modes(w: &mut W, modes: &Modes) -> Result<(), WireError> {
+    if !(modes.latest || modes.reliable || modes.window) {
+        return Err(bad("a READ_OPEN names at least one mode in H_MODE"));
+    }
+    for (on, code) in [(modes.latest, 1), (modes.reliable, 2), (modes.window, 3)] {
+        if on {
+            put_nni(w, H_MODE, code);
+        }
+    }
+    Ok(())
+}
+
+impl ChanOpen {
+    fn check(&self) -> Result<(), WireError> {
+        if self.ring_secret == self.relay_secret {
+            return Err(bad(
+                "the audience secret and the relay secret of a ring differ: the relay slot's \
+                 secret opens the ring as the forwarder",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ChanOpened {
+    fn check(&self) -> Result<(), WireError> {
+        if self.slot == 0 {
+            return Err(bad(
+                "the slot of a delegated channel is 1 or more: slot 0 is the holder's own",
+            ));
+        }
+        self.limits.check()
+    }
+}
+
+impl ChanState {
+    fn check(&self) -> Result<(), WireError> {
+        check_table(&self.table)?;
+        self.window.as_ref().map_or(Ok(()), check_window)
+    }
+}
+
+impl CkptSign {
+    fn check(&self) -> Result<(), WireError> {
+        self.list.as_deref().map_or(Ok(()), check_list)
+    }
+}
+
+impl ChanEnd {
+    fn check(&self) -> Result<(), WireError> {
+        if !self.reason.in_chan_end() {
+            return Err(bad(
+                "that is not a reason a CHAN_END gives (143, 144, 160, 161)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ReadOpened {
+    fn check(&self) -> Result<(), WireError> {
+        if self.mode == ChannelMode::Ask {
+            return Err(bad("a session carries Latest, Reliable or Window, not Ask"));
+        }
+        check_slots(self.slot, &self.slots)?;
+        check_table(&self.table)?;
+        self.window.as_ref().map_or(Ok(()), check_window)?;
+        check_lifetime(self.lifetime)
+    }
+}
+
+impl ReadEnd {
+    fn check(&self) -> Result<(), WireError> {
+        if !self.reason.in_read_end() {
+            return Err(bad(
+                "that is not a reason a READ_END gives (143, 144, 160, 162, 163, 164)",
+            ));
+        }
+        if self.slot.is_some() && self.id.is_none() {
+            return Err(bad("a READ_END names a slot of a channel: with its H_ID"));
+        }
+        Ok(())
+    }
 }
 
 /// Which fields a [`Detail`] has, as bits.
@@ -2765,13 +3927,163 @@ impl Record {
                 put_req(w, r.req)?;
                 put_verified(w, &r.answer)?;
             }
-            Record::Delegated(d) => {
-                if class(d.ty) != Class::Delegated || d.ty % 2 == 0 {
-                    return Err(bad("a delegated record has an odd type in 0x0701-0x0777"));
-                }
-                check_tlvs(&d.body)?;
-                w.write_raw(&d.body);
+            Record::ChanOpen(r) => {
+                r.check()?;
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                put_nni(w, H_MODE, r.mode.code());
+                put_name(w, H_RING_NAME, &r.ring_name, NAME_MAX, "a ring's name")?;
+                w.write_tlv(H_RING_SECRET, &r.ring_secret.0);
+                w.write_tlv(H_RELAY_SECRET, &r.relay_secret.0);
+                put_nni(w, H_FRAME_MAX, u64::from(r.frame_max));
             }
+            Record::ChanOpened(r) => {
+                r.check()?;
+                put_req(w, r.req)?;
+                put_id(w, r.id);
+                put_nni(w, H_SLOT, u64::from(r.slot));
+                w.write_tlv(H_KEY, &r.key.0);
+                put_nni(w, H_KEY_EPOCH, u64::from(r.key_epoch));
+                put_nni(w, H_AEAD, u64::from(r.aead.code()));
+                put_nni(w, H_CKPT_MS, r.ckpt_ms);
+                put_limits(w, &r.limits)?;
+                if r.witness {
+                    put_flag(w, H_WITNESS);
+                }
+            }
+            Record::ChanStateAsk(r) => {
+                put_req(w, r.req)?;
+                put_id(w, r.id);
+            }
+            Record::ChanState(r) => {
+                r.check()?;
+                put_req(w, r.req)?;
+                put_id(w, r.id);
+                put_nni(w, H_SEQ, r.seq);
+                put_table(w, &r.table)?;
+                if let Some(window) = &r.window {
+                    put_window(w, window)?;
+                }
+            }
+            Record::CkptSign(r) => {
+                r.check()?;
+                put_req(w, r.req)?;
+                put_id(w, r.id);
+                put_nni(w, H_KEY_EPOCH, u64::from(r.key_epoch));
+                w.write_tlv(H_MESSAGE, &r.message);
+                put_nni(w, H_OCTETS, r.octets);
+                if let Some(list) = &r.list {
+                    w.write_tlv(H_LIST, list);
+                }
+            }
+            Record::CkptSigned(r) => {
+                put_req(w, r.req)?;
+                put_id(w, r.id);
+                w.write_tlv(H_SIGNATURE, &r.signature);
+            }
+            Record::CkptRefused(r) => {
+                put_req(w, r.req)?;
+                put_id(w, r.id);
+                put_nni(w, H_REASON, u64::from(r.reason.number()));
+                put_opt_text(w, r.text.as_ref())?;
+                if let Some(ms) = r.retry_ms {
+                    put_nni(w, H_RETRY, ms);
+                }
+            }
+            Record::ReceiverAdded(r) => {
+                put_id(w, r.id);
+                let (code, since) = match r.welcome {
+                    ReceiverWelcome::Fresh => (1, None),
+                    ReceiverWelcome::Claim => (2, None),
+                    ReceiverWelcome::Since(seq) => (3, Some(seq)),
+                };
+                put_nni(w, H_WELCOME, code);
+                if let Some(seq) = since {
+                    put_nni(w, H_SINCE, seq);
+                }
+            }
+            Record::Rekey(r) => {
+                put_id(w, r.id);
+                w.write_tlv(H_KEY, &r.key.0);
+                put_nni(w, H_KEY_EPOCH, u64::from(r.key_epoch));
+            }
+            Record::ChanClose(r) => put_id(w, r.id),
+            Record::ChanEnd(r) => {
+                r.check()?;
+                put_id(w, r.id);
+                put_nni(w, H_REASON, u64::from(r.reason.number()));
+                put_opt_text(w, r.text.as_ref())?;
+            }
+            Record::ReadOpen(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                if let Some(sender) = &r.sender {
+                    put_name(w, H_SENDER, sender, NAME_MAX, "a sender's name")?;
+                }
+                put_modes(w, &r.modes)?;
+                if !r.prefix.is_empty() {
+                    put_name(w, H_PREFIX, &r.prefix, PATH_MAX, "H_PREFIX")?;
+                }
+                if r.trust == Trust::Verified {
+                    put_nni(w, H_TRUST, 2);
+                }
+                if let Some(slot) = r.slot {
+                    put_nni(w, H_SLOT, u64::from(slot));
+                }
+            }
+            Record::ReadOpened(r) => {
+                r.check()?;
+                put_req(w, r.req)?;
+                put_id(w, r.id);
+                put_nni(w, H_SLOT, u64::from(r.slot));
+                if r.slots != [r.slot] {
+                    let octets: Vec<u8> = r.slots.iter().flat_map(|s| s.to_be_bytes()).collect();
+                    w.write_tlv(H_SLOTS, &octets);
+                }
+                put_name(w, H_SENDER, &r.sender, NAME_MAX, "a sender's name")?;
+                put_nni(w, H_MODE, r.mode.code());
+                w.write_tlv(H_KEY, &r.key.0);
+                put_nni(w, H_KEY_EPOCH, u64::from(r.key_epoch));
+                put_nni(w, H_AEAD, u64::from(r.aead.code()));
+                put_nni(w, H_CKPT_MS, r.ckpt_ms);
+                w.write_tlv(H_SENDER_KEY, &r.sender_key);
+                put_ring(w, &r.ring)?;
+                put_nni(w, H_SEQ, r.seq);
+                put_table(w, &r.table)?;
+                if let Some(window) = &r.window {
+                    put_window(w, window)?;
+                }
+                put_nni(w, H_FRAME_MAX, u64::from(r.frame_max));
+                put_nni(w, H_LIFETIME, r.lifetime);
+            }
+            Record::ReadRekey(r) => {
+                put_id(w, r.id);
+                w.write_tlv(H_KEY, &r.key.0);
+                put_nni(w, H_KEY_EPOCH, u64::from(r.key_epoch));
+            }
+            Record::ReadEnd(r) => {
+                r.check()?;
+                put_req(w, r.req)?;
+                if let Some(id) = r.id {
+                    put_id(w, id);
+                }
+                if let Some(slot) = r.slot {
+                    put_nni(w, H_SLOT, u64::from(slot));
+                }
+                put_nni(w, H_REASON, u64::from(r.reason.number()));
+                put_opt_text(w, r.text.as_ref())?;
+            }
+            Record::Evidence(r) => {
+                put_id(w, r.id);
+                put_bytes(
+                    w,
+                    H_EVIDENCE,
+                    &r.evidence.encode(),
+                    RECORD_MAX,
+                    "the evidence",
+                )?;
+            }
+            Record::ReadClose(r) => put_req(w, r.req)?,
         }
         Ok(())
     }
@@ -3031,21 +4343,11 @@ fn put_verified(w: &mut W, v: &VerifiedAnswer) -> Result<(), WireError> {
 
 // -- Decoding a record -------------------------------------------------------------------------
 
-/// Whether `body` is a run of well-formed TLVs: all this layer checks of a delegated record.
-fn check_tlvs(body: &Bytes) -> Result<(), WireError> {
-    let mut r = TlvReader::new(body.clone());
-    while !r.is_empty() {
-        r.read_tlv().map_err(|_| {
-            WireError::NotTlv("a field is cut short, or its type or length is not minimal")
-        })?;
-    }
-    Ok(())
-}
-
 /// Decode one record. `Ok(None)` is a record of an even type this version does not know: skipped.
 ///
 /// The size is checked before anything is read, so a hostile length costs nothing; the record
-/// must fill `octets` exactly.
+/// must fill `octets` exactly. A type of R6 or R9 is decoded against its schema; any other odd
+/// type is [`WireError::UnknownCritical`] and any other even one is skipped.
 pub fn decode(octets: Bytes) -> Result<Option<Record>, WireError> {
     check_len(octets.len(), RECORD_MAX, "a record")?;
     let mut r = TlvReader::new(octets);
@@ -3055,15 +4357,12 @@ pub fn decode(octets: Bytes) -> Result<Option<Record>, WireError> {
     if !r.is_empty() {
         return Err(bad("octets follow the record: one record is one TLV"));
     }
-    match class(ty) {
-        Class::Attach => decode_attach(ty, value).map(Some),
-        Class::Delegated if ty % 2 == 1 => {
-            check_tlvs(&value)?;
-            Ok(Some(Record::Delegated(Delegated { ty, body: value })))
-        }
-        Class::Delegated => Ok(None),
-        Class::Unknown if ty % 2 == 0 => Ok(None),
-        Class::Unknown => Err(WireError::UnknownCritical(ty)),
+    if R6_RECORDS.contains(&ty) || R9_RECORDS.contains(&ty) {
+        decode_attach(ty, value).map(Some)
+    } else if ty % 2 == 0 {
+        Ok(None)
+    } else {
+        Err(WireError::UnknownCritical(ty))
     }
 }
 
@@ -3396,6 +4695,210 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
             req: req_of(&f)?,
             answer: verified_of(f.must(A_BODY)?, 2)?,
         }),
+        CHAN_OPEN => {
+            let r = ChanOpen {
+                req: req_of(&f)?,
+                space: space_of(&f)?,
+                mode: mode_of(f.must(H_MODE)?, true)?,
+                ring_name: name_of(f.must(H_RING_NAME)?, NAME_MAX, "a ring's name")?,
+                ring_secret: secret_of(f.must(H_RING_SECRET)?)?,
+                relay_secret: secret_of(f.must(H_RELAY_SECRET)?)?,
+                frame_max: nni_u32(f.must(H_FRAME_MAX)?)?,
+            };
+            r.check()?;
+            Record::ChanOpen(r)
+        }
+        CHAN_OPENED => {
+            let r = ChanOpened {
+                req: req_of(&f)?,
+                id: id_of(&f, H_ID)?,
+                slot: slot_of(f.must(H_SLOT)?)?,
+                key: secret_of(f.must(H_KEY)?)?,
+                key_epoch: nni_u32(f.must(H_KEY_EPOCH)?)?,
+                aead: aead_of(f.must(H_AEAD)?)?,
+                ckpt_ms: nni(f.must(H_CKPT_MS)?)?,
+                limits: limits_of(f.must(H_LIMITS)?, 2)?,
+                witness: flag_of(&f, H_WITNESS)?,
+            };
+            r.check()?;
+            Record::ChanOpened(r)
+        }
+        CHAN_STATE_ASK => Record::ChanStateAsk(ChanStateAsk {
+            req: req_of(&f)?,
+            id: id_of(&f, H_ID)?,
+        }),
+        CHAN_STATE => Record::ChanState(ChanState {
+            req: req_of(&f)?,
+            id: id_of(&f, H_ID)?,
+            seq: nni(f.must(H_SEQ)?)?,
+            table: f
+                .one(H_TABLE)
+                .map(|v| table_of(v, 2))
+                .transpose()?
+                .unwrap_or_default(),
+            window: f.one(H_WINDOW).map(|v| window_of(v, 2)).transpose()?,
+        }),
+        CKPT_SIGN => {
+            let r = CkptSign {
+                req: req_of(&f)?,
+                id: id_of(&f, H_ID)?,
+                key_epoch: nni_u32(f.must(H_KEY_EPOCH)?)?,
+                message: array_of(
+                    f.must(H_MESSAGE)?,
+                    "H_MESSAGE is the 92 octets of a checkpoint",
+                )?,
+                octets: nni(f.must(H_OCTETS)?)?,
+                list: f.one(H_LIST).cloned(),
+            };
+            r.check()?;
+            Record::CkptSign(r)
+        }
+        CKPT_SIGNED => Record::CkptSigned(CkptSigned {
+            req: req_of(&f)?,
+            id: id_of(&f, H_ID)?,
+            signature: array_of(f.must(H_SIGNATURE)?, "H_SIGNATURE is 64 octets")?,
+        }),
+        CKPT_REFUSED => Record::CkptRefused(CkptRefused {
+            req: req_of(&f)?,
+            id: id_of(&f, H_ID)?,
+            reason: CkptReason::from_number(reason_of(&f)?).ok_or(bad(
+                "that is not a reason of a checkpoint's refusal (132, 134 to 141)",
+            ))?,
+            text: opt_text_of(&f)?,
+            retry_ms: f.one(H_RETRY).map(nni).transpose()?,
+        }),
+        RECEIVER_ADDED => {
+            notice_req(&f)?;
+            let since = f.one(H_SINCE).map(nni).transpose()?;
+            let welcome = match (nni(f.must(H_WELCOME)?)?, since) {
+                (1, None) => ReceiverWelcome::Fresh,
+                (2, None) => ReceiverWelcome::Claim,
+                (3, Some(seq)) => ReceiverWelcome::Since(seq),
+                (1 | 2, Some(_)) => {
+                    return Err(bad("H_SINCE goes with welcome 3 (since) only"));
+                }
+                (3, None) => {
+                    return Err(bad("welcome 3 (since) names its sequence in H_SINCE"));
+                }
+                _ => {
+                    return Err(bad("H_WELCOME is 1 (fresh), 2 (claim) or 3 (since)"));
+                }
+            };
+            Record::ReceiverAdded(ReceiverAdded {
+                id: id_of(&f, H_ID)?,
+                welcome,
+            })
+        }
+        REKEY => {
+            notice_req(&f)?;
+            Record::Rekey(Rekey {
+                id: id_of(&f, H_ID)?,
+                key: secret_of(f.must(H_KEY)?)?,
+                key_epoch: nni_u32(f.must(H_KEY_EPOCH)?)?,
+            })
+        }
+        CHAN_CLOSE => {
+            notice_req(&f)?;
+            Record::ChanClose(ChanClose {
+                id: id_of(&f, H_ID)?,
+            })
+        }
+        CHAN_END => {
+            notice_req(&f)?;
+            let r = ChanEnd {
+                id: id_of(&f, H_ID)?,
+                reason: EndReason::from_number(reason_of(&f)?)
+                    .ok_or(bad("that is not an end reason (143, 144, 160 to 164)"))?,
+                text: opt_text_of(&f)?,
+            };
+            r.check()?;
+            Record::ChanEnd(r)
+        }
+        READ_OPEN => Record::ReadOpen(ReadOpen {
+            req: req_of(&f)?,
+            space: space_of(&f)?,
+            sender: f
+                .one(H_SENDER)
+                .map(|v| name_of(v, NAME_MAX, "a sender's name"))
+                .transpose()?,
+            modes: modes_of(&f)?,
+            prefix: f
+                .one(H_PREFIX)
+                .map(|v| name_of(v, PATH_MAX, "H_PREFIX"))
+                .transpose()?
+                .unwrap_or_else(Name::root),
+            trust: f
+                .one(H_TRUST)
+                .map(trust_of)
+                .transpose()?
+                .unwrap_or(Trust::Prompt),
+            slot: f.one(H_SLOT).map(slot_of).transpose()?,
+        }),
+        READ_OPENED => {
+            let slot = slot_of(f.must(H_SLOT)?)?;
+            let r = ReadOpened {
+                req: req_of(&f)?,
+                id: id_of(&f, H_ID)?,
+                slot,
+                slots: f
+                    .one(H_SLOTS)
+                    .map(slots_of)
+                    .transpose()?
+                    .unwrap_or_else(|| vec![slot]),
+                sender: name_of(f.must(H_SENDER)?, NAME_MAX, "a sender's name")?,
+                mode: mode_of(f.must(H_MODE)?, false)?,
+                key: secret_of(f.must(H_KEY)?)?,
+                key_epoch: nni_u32(f.must(H_KEY_EPOCH)?)?,
+                aead: aead_of(f.must(H_AEAD)?)?,
+                ckpt_ms: nni(f.must(H_CKPT_MS)?)?,
+                sender_key: array_of(f.must(H_SENDER_KEY)?, "H_SENDER_KEY is 32 octets")?,
+                ring: ring_of(f.must(H_RING)?, 2)?,
+                seq: nni(f.must(H_SEQ)?)?,
+                table: f
+                    .one(H_TABLE)
+                    .map(|v| table_of(v, 2))
+                    .transpose()?
+                    .unwrap_or_default(),
+                window: f.one(H_WINDOW).map(|v| window_of(v, 2)).transpose()?,
+                frame_max: nni_u32(f.must(H_FRAME_MAX)?)?,
+                lifetime: nni(f.must(H_LIFETIME)?)?,
+            };
+            r.check()?;
+            Record::ReadOpened(r)
+        }
+        READ_REKEY => {
+            notice_req(&f)?;
+            Record::ReadRekey(ReadRekey {
+                id: id_of(&f, H_ID)?,
+                key: secret_of(f.must(H_KEY)?)?,
+                key_epoch: nni_u32(f.must(H_KEY_EPOCH)?)?,
+            })
+        }
+        READ_END => {
+            let r = ReadEnd {
+                req: req_of(&f)?,
+                id: f.one(H_ID).map(|_| id_of(&f, H_ID)).transpose()?,
+                slot: f.one(H_SLOT).map(slot_of).transpose()?,
+                reason: EndReason::from_number(reason_of(&f)?)
+                    .ok_or(bad("that is not an end reason (143, 144, 160 to 164)"))?,
+                text: opt_text_of(&f)?,
+            };
+            r.check()?;
+            Record::ReadEnd(r)
+        }
+        EVIDENCE => {
+            notice_req(&f)?;
+            Record::Evidence(Evidence {
+                id: id_of(&f, H_ID)?,
+                evidence: ChannelEvidence::decode(f.must(H_EVIDENCE)?).map_err(|_| {
+                    bad(
+                        "H_EVIDENCE is channel.md's evidence record, version 2, and this is \
+                         not: it is cut, of another version or has octets left over",
+                    )
+                })?,
+            })
+        }
+        READ_CLOSE => Record::ReadClose(ReadClose { req: req_of(&f)? }),
         _ => return Err(WireError::UnknownCritical(ty)),
     })
 }

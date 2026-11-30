@@ -764,8 +764,18 @@ impl Shared {
             Record::GrantChanged(_) => {}
             // No new call starts: the link is going, and a holder is looked for.
             Record::HolderLeaving => self.holder_leaving(),
-            // Delegated channels are not offered here: the app never asks for them.
-            Record::Delegated(_) => {}
+            // R9's records of the holder: this node never opens a delegated channel or a read
+            // (the attached node of stage 8 does), so none was asked for and none is acted on.
+            Record::ChanOpened(_)
+            | Record::ChanStateAsk(_)
+            | Record::CkptSigned(_)
+            | Record::CkptRefused(_)
+            | Record::ReceiverAdded(_)
+            | Record::Rekey(_)
+            | Record::ChanEnd(_)
+            | Record::ReadOpened(_)
+            | Record::ReadRekey(_)
+            | Record::ReadEnd(_) => {}
             // What only an app sends, and the connection's own first records.
             Record::Hello(_)
             | Record::Welcome(_)
@@ -784,7 +794,14 @@ impl Shared {
             | Record::Change(_)
             | Record::Release(_)
             | Record::Unserve(_)
-            | Record::Verify(_) => self.fault(format!(
+            | Record::Verify(_)
+            | Record::ChanOpen(_)
+            | Record::ChanState(_)
+            | Record::CkptSign(_)
+            | Record::ChanClose(_)
+            | Record::ReadOpen(_)
+            | Record::Evidence(_)
+            | Record::ReadClose(_) => self.fault(format!(
                 "{} is a record an app sends, and the holder sent it: the holder and this \
                  library do not speak the same protocol",
                 record.name()

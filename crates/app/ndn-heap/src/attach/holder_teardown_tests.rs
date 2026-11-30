@@ -1,6 +1,7 @@
 //! A changed grant (`SHAPES-ATTACH.md` §5.5), the teardown on `LinkLost` (§5.4), the records of
 //! R9's block this holder does not offer, and the state hub.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,11 +9,13 @@ use bytes::Bytes;
 
 use super::auth::Right;
 use super::error_map::AttachReason;
+use super::holder::judge::{Row, row};
 use super::holder_kit::{Attached, Bed, eventually};
 use super::holder_tests::{done, octets, open, put, put_blob, refused, serve, watch_all};
 use super::limits::DispatcherLimits;
 use super::link::LostWhy;
-use super::wire::{self, Delegated, NoticeBody, NoticeRecord, Record};
+use super::r9_wire_tests::r9_goldens;
+use super::wire::{self, NoticeBody, NoticeRecord, Record};
 use crate::node::tests::{solo, space};
 use crate::query::Reply as AppReply;
 use crate::space::PutOptions;
@@ -274,30 +277,45 @@ async fn a_put_already_read_runs_to_completion_after_the_link_is_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delegated_record_is_refused_and_counted() {
+async fn an_r9_request_is_decoded_judged_and_refused_as_not_enabled() {
     let bed = Bed::new().await;
     bed.rig.auth.set("app", &[(space(), Right::Own)]);
     let attached = bed.rig.attach("app");
     let app = &attached.app;
-    let mut sent = 0u64;
-    for (ty, name) in wire::R9_RECORDS {
-        if ty % 2 == 0 {
+    let mut types = BTreeSet::new();
+    for (name, mut record, _) in r9_goldens() {
+        if !matches!(row(&record), Row::Space { .. } | Row::Free | Row::Issued(_))
+            || !types.insert(record.record_type())
+        {
             continue;
         }
-        let mut w = ndn_tlv::TlvWriter::new();
-        let req = 50 + sent;
-        w.write_tlv(wire::H_REQ, &[req as u8]);
-        app.send(Record::Delegated(Delegated {
-            ty,
-            body: w.finish(),
-        }))
-        .await;
+        // The app's own request id, and the space its grant names.
+        let req = app.req();
+        match &mut record {
+            Record::ChanOpen(r) => {
+                r.req = req;
+                r.space = space();
+            }
+            Record::ReadOpen(r) => {
+                r.req = req;
+                r.space = space();
+            }
+            Record::ChanState(r) => r.req = req,
+            Record::CkptSign(r) => r.req = req,
+            Record::ReadClose(r) => r.req = req,
+            Record::ChanClose(_) | Record::Evidence(_) => {}
+            other => panic!("{name}: a record the table does not judge as the app's: {other:?}"),
+        }
+        let answered = record.req().is_some();
+        app.send(record).await;
+        if !answered {
+            continue;
+        }
         let r = refused(app.answer_of(req).await.record);
-        sent += 1;
         assert_eq!(r.reason, AttachReason::NotAttached.number(), "{name}");
         let text = r.text.unwrap();
         assert!(
-            text.contains("delegated channels") && text.contains("yet"),
+            text.contains("R9") && text.contains("not enabled on this dispatcher"),
             "{name}: it says what this holder lacks: {text}"
         );
         assert_ne!(
@@ -306,10 +324,64 @@ async fn a_delegated_record_is_refused_and_counted() {
             "{name}: and what to do"
         );
     }
-    assert!(sent >= 1);
-    assert_eq!(bed.rig.dispatcher.stats().delegated_refused, sent);
-    // The connection goes on.
+    assert_eq!(
+        types.len(),
+        7,
+        "the app's seven R9 records: open, state, sign, read, two closes, evidence"
+    );
+    // The connection goes on, and each was counted.
     done(app.call(put(app.req(), &space(), "/ok", b"1")).await);
+    assert_eq!(
+        bed.rig.dispatcher.stats().delegated_refused,
+        types.len() as u64
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_r9_record_the_holder_sends_is_refused_as_malformed_when_an_app_sends_it() {
+    let bed = Bed::new().await;
+    bed.rig.auth.set("app", &[(space(), Right::Own)]);
+    let attached = bed.rig.attach("app");
+    let app = &attached.app;
+    let mut types = BTreeSet::new();
+    for (name, mut record, _) in r9_goldens() {
+        if !matches!(row(&record), Row::Misdirected) || !types.insert(record.record_type()) {
+            continue;
+        }
+        // A run of malformed records ends at a handled one: the connection is not closed.
+        done(app.call(put(app.req(), &space(), "/ok", b"1")).await);
+        let req = app.req();
+        match &mut record {
+            Record::ChanOpened(r) => r.req = req,
+            Record::ChanStateAsk(r) => r.req = req,
+            Record::CkptSigned(r) => r.req = req,
+            Record::CkptRefused(r) => r.req = req,
+            Record::ReadOpened(r) => r.req = req,
+            Record::ReadEnd(r) => r.req = req,
+            Record::ReceiverAdded(_)
+            | Record::Rekey(_)
+            | Record::ChanEnd(_)
+            | Record::ReadRekey(_) => {}
+            other => panic!("{name}: a record the table judges as the app's: {other:?}"),
+        }
+        let answered = record.req().is_some();
+        app.send(record).await;
+        if answered {
+            let r = refused(app.answer_of(req).await.record);
+            assert_eq!(r.reason, AttachReason::Malformed.number(), "{name}");
+            assert!(
+                r.text.unwrap().contains("holder sends"),
+                "{name}: says whose record it is"
+            );
+        }
+    }
+    assert_eq!(
+        types.len(),
+        10,
+        "the ten records of R9 that only the holder sends"
+    );
+    done(app.call(put(app.req(), &space(), "/ok", b"1")).await);
+    assert_eq!(bed.rig.dispatcher.stats().delegated_refused, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

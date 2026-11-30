@@ -23,7 +23,7 @@ pub(crate) const NONCE_LEN: usize = 12;
 
 /// An AEAD a frame may be sealed with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Aead {
+pub enum Aead {
     /// AES-256-GCM (`S_AEAD` 1).
     Aes256Gcm,
     /// ChaCha20-Poly1305 (`S_AEAD` 2).

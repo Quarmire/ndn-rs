@@ -47,7 +47,7 @@ counters! {
     refused_busy,
     /// Requests refused `TooMany` (a count limit).
     refused_too_many,
-    /// Records of R9's block refused: this holder does not offer delegated channels yet.
+    /// R9 records refused: delegated channels are not enabled on this dispatcher.
     delegated_refused,
     /// `attach_question_dropped`: queries the proxy passed because a question limit was reached.
     question_dropped,

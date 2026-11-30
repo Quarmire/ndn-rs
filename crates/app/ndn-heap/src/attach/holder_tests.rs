@@ -18,12 +18,13 @@ use super::holder::judge::{Row, row};
 use super::holder_kit::{Attached, Bed, PATIENCE, grant_of};
 use super::limits::DispatcherLimits;
 use super::link::{AttachLink, LostWhy, PAYLOAD_MAX};
+use super::r9_wire_tests::r9_goldens;
 use super::test_kit::HostileBlob;
 use super::wire::{
-    self, A_BLOB, A_PATH, Change, Create, Delegated, Done, Hello, Holder, HolderKind, ItemBody,
-    ItemRecord, Join, Kept, KeptIs, NoticeBody, NoticeRecord, Open, Put, R6_RECORDS, Record,
-    Refused, Release, Reply, Serve, SpaceIs, SpaceState, SpaceStateBody, Spaces, SpacesAre,
-    Unserve, Unwatch, Value, Verified, Verify, Watch, Welcome, WireItem,
+    self, A_BLOB, A_PATH, Change, Create, Done, Hello, Holder, HolderKind, ItemBody, ItemRecord,
+    Join, Kept, KeptIs, NoticeBody, NoticeRecord, Open, Put, R6_RECORDS, Record, Refused, Release,
+    Reply, Serve, SpaceIs, SpaceState, SpaceStateBody, Spaces, SpacesAre, Unserve, Unwatch, Value,
+    Verified, Verify, Watch, Welcome, WireItem,
 };
 use crate::chan::items::Items;
 use crate::chan::verbs::{GetOptions, Heads, Kind, Live, Select};
@@ -194,13 +195,7 @@ fn item_of(path: &str) -> WireItem {
 fn one_of_each() -> Vec<Record> {
     let s = space();
     let grant = grant_of("app", &[(s.clone(), Right::Read)], 1);
-    let mut delegated_body = Vec::new();
-    {
-        let mut w = ndn_tlv::TlvWriter::new();
-        w.write_tlv(wire::H_REQ, &[9]);
-        delegated_body.extend_from_slice(&w.finish());
-    }
-    vec![
+    let mut records = vec![
         Record::Hello(Hello {
             req: 1,
             app: "app".into(),
@@ -312,11 +307,15 @@ fn one_of_each() -> Vec<Record> {
                 answer: ProvenAnswer::NotServed,
             },
         }),
-        Record::Delegated(Delegated {
-            ty: 0x0701,
-            body: Bytes::from(delegated_body),
-        }),
-    ]
+    ];
+    // One record of each R9 type, from the codec's own vectors.
+    let mut seen = BTreeSet::new();
+    for (_, record, _) in r9_goldens() {
+        if seen.insert(record.record_type()) {
+            records.push(record);
+        }
+    }
+    records
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -324,7 +323,7 @@ enum Expect {
     Needs(Right),
     Free,
     Misdirected,
-    Delegated,
+    Issued(Right),
 }
 
 #[test]
@@ -342,14 +341,17 @@ fn every_record_type_has_a_row_in_the_judgment_table() {
             | wire::UNSERVE
             | wire::REPLY
             | wire::BYE => Expect::Free,
-            0x0701 => Expect::Delegated,
+            wire::CHAN_OPEN => Expect::Needs(Right::Write),
+            wire::READ_OPEN => Expect::Needs(Right::Read),
+            wire::CKPT_SIGN => Expect::Issued(Right::Write),
+            wire::CHAN_STATE | wire::CHAN_CLOSE | wire::READ_CLOSE | wire::EVIDENCE => Expect::Free,
             _ => Expect::Misdirected,
         }
     };
     let samples = one_of_each();
     let types: BTreeSet<u64> = samples.iter().map(Record::record_type).collect();
     let mut every: BTreeSet<u64> = R6_RECORDS.iter().copied().collect();
-    every.insert(0x0701);
+    every.extend(wire::R9_RECORDS);
     assert_eq!(
         types, every,
         "the sample has one record of every type of the codec: add the new one here and a row to \
@@ -360,7 +362,7 @@ fn every_record_type_has_a_row_in_the_judgment_table() {
             Row::Space { needs, .. } => Expect::Needs(needs),
             Row::Free => Expect::Free,
             Row::Misdirected => Expect::Misdirected,
-            Row::Delegated => Expect::Delegated,
+            Row::Issued(needs) => Expect::Issued(needs),
         };
         assert_eq!(
             got,
@@ -369,12 +371,12 @@ fn every_record_type_has_a_row_in_the_judgment_table() {
             record.name()
         );
         if let Row::Space { space, .. } = row(record) {
-            assert_eq!(
-                space,
-                &self::space(),
-                "{} judges the space it names",
-                record.name()
-            );
+            let named = if wire::R9_RECORDS.contains(&record.record_type()) {
+                n("/s")
+            } else {
+                self::space()
+            };
+            assert_eq!(space, &named, "{} judges the space it names", record.name());
         }
     }
 }

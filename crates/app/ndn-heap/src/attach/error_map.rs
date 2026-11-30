@@ -8,7 +8,9 @@
 //! * `H_REASON` is one registry: **1-15 [`HeapError`]** (1 `Unavailable` ... 10 `Local`),
 //!   **16-31 [`EmitError`]**, **32-47 [`ServeError`]**, **48-63 [`QueryError`]** (48 to 61, in
 //!   declared order), **64-79 [`ProofError`]**, and **128 and up the attach layer's own**
-//!   ([`AttachReason`]). A number this version does not know is [`Failure::Unknown`] and keeps
+//!   ([`AttachReason`], 128 to 144; a checkpoint refusal, [`CkptReason`], and the end of a
+//!   delegated channel or a local read, [`EndReason`], take their subsets of it and the latter
+//!   adds **160 to 167**). A number this version does not know is [`Failure::Unknown`] and keeps
 //!   its words and next step.
 //! * `A_NEXT` is the variant's [`NextStep`] by position; `H_TEXT` is the error's display, so a
 //!   log of the wire reads in words; `A_DETAIL` carries the typed fields the variant needs to be
@@ -157,6 +159,177 @@ impl AttachReason {
     /// The reason a number names; `None` for any other.
     pub fn from_number(number: u16) -> Option<AttachReason> {
         AttachReason::ALL.into_iter().find(|r| r.number() == number)
+    }
+}
+
+// -- R9's reasons ------------------------------------------------------------------------------
+
+/// Why the holder refuses a `CKPT_SIGN` (`CKPT_REFUSED`'s `H_REASON`): the rows of SHAPES-RING
+/// §6.3's table, each a number of [`AttachReason`]. Anything else is not a reason of a checkpoint.
+///
+/// Row 3 of that table gives `Rewind / SpanTooBig / TooMany`: `TooMany` is `n` over 4,096 frames
+/// and crosses as 132, the registry's `TooMany` ("an attach limit").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CkptReason {
+    /// The connection is not the one the channel was issued to (134).
+    NotYours,
+    /// The message is not 92 octets, or its label or channel id is wrong (135).
+    Malformed,
+    /// The message's key epoch is not the channel's current one (136): take the `REKEY`.
+    EpochStale,
+    /// `lo` is below the last signed `hi` (137): ranges only rise.
+    Rewind,
+    /// `hi` is more than 2^24 past the last signed `hi`, or `hi < lo`, or `n > hi - lo` (138).
+    SpanTooBig,
+    /// `n` is over 4,096 (132).
+    TooMany,
+    /// The channel is witnessed and the request carries no list (139).
+    ListRequired,
+    /// The list is not what the holder read in the range (140).
+    ListDiffers,
+    /// A rate ceiling was passed (141): ask again after `H_RETRY`.
+    Rate,
+}
+
+impl CkptReason {
+    /// Every reason, in the order of the table.
+    pub const ALL: [CkptReason; 9] = [
+        CkptReason::NotYours,
+        CkptReason::Malformed,
+        CkptReason::EpochStale,
+        CkptReason::Rewind,
+        CkptReason::SpanTooBig,
+        CkptReason::TooMany,
+        CkptReason::ListRequired,
+        CkptReason::ListDiffers,
+        CkptReason::Rate,
+    ];
+
+    /// The registry's reason.
+    pub fn attach(self) -> AttachReason {
+        match self {
+            CkptReason::NotYours => AttachReason::NotYours,
+            CkptReason::Malformed => AttachReason::Malformed,
+            CkptReason::EpochStale => AttachReason::EpochStale,
+            CkptReason::Rewind => AttachReason::Rewind,
+            CkptReason::SpanTooBig => AttachReason::SpanTooBig,
+            CkptReason::TooMany => AttachReason::TooMany,
+            CkptReason::ListRequired => AttachReason::ListRequired,
+            CkptReason::ListDiffers => AttachReason::ListDiffers,
+            CkptReason::Rate => AttachReason::Rate,
+        }
+    }
+
+    /// The `H_REASON` number.
+    pub fn number(self) -> u16 {
+        self.attach().number()
+    }
+
+    /// The reason a number names, if it is one of a checkpoint's.
+    pub fn from_number(number: u16) -> Option<CkptReason> {
+        CkptReason::ALL.into_iter().find(|r| r.number() == number)
+    }
+
+    /// What to do, as the table says: fix the request (`NotYours`, `Malformed`), fix the
+    /// app's own state (a stale epoch, a range, a list), or wait (`Rate`).
+    pub fn next(self) -> NextStep {
+        match self {
+            CkptReason::NotYours | CkptReason::Malformed => NextStep::FixRequest,
+            CkptReason::Rate => NextStep::RetryLater,
+            CkptReason::EpochStale
+            | CkptReason::Rewind
+            | CkptReason::SpanTooBig
+            | CkptReason::TooMany
+            | CkptReason::ListRequired
+            | CkptReason::ListDiffers => NextStep::FixLocal,
+        }
+    }
+}
+
+/// Why the holder ends a delegated channel (`CHAN_END`) or a local read (`READ_END`): the
+/// `H_REASON` of those two records. Two are the registry's (143, 144); the others are R9's own,
+/// **160 to 167** (160-164 are assigned, 165-167 are free for R9's additions). Each record takes
+/// the subset that is meaningful for it ([`EndReason::in_chan_end`], [`EndReason::in_read_end`]);
+/// a number outside the subset is malformed in that record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EndReason {
+    /// The holder is leaving or closing (143, `AttachReason::Closing`): reattach.
+    Closing,
+    /// The person withdrew the app's access (144, `AttachReason::GrantWithdrawn`).
+    GrantWithdrawn,
+    /// The person's trust moved (160): the audience, a sealed space's epoch or the person's own
+    /// standing in it changed under the channel or the read.
+    TrustMoved,
+    /// The space's record dropped this device as a writer (161): `CHAN_END` only.
+    WriterDropped,
+    /// The sender is gone (162, SHAPES-RING §6.8): its ring ended, or its process died:
+    /// `READ_END` only.
+    SenderGone,
+    /// The sender no longer stands (163): a revocation, a suspicion, a sealed space's moved
+    /// audience (SHAPES-RING §6.6): `READ_END` only.
+    StandingLost,
+    /// The key rotation ended the session (164): the reader is not in the audience of the new
+    /// key, so it stops at the re-key: `READ_END` only.
+    KeyRotationEnded,
+}
+
+impl EndReason {
+    /// Every reason, in number order.
+    pub const ALL: [EndReason; 7] = [
+        EndReason::Closing,
+        EndReason::GrantWithdrawn,
+        EndReason::TrustMoved,
+        EndReason::WriterDropped,
+        EndReason::SenderGone,
+        EndReason::StandingLost,
+        EndReason::KeyRotationEnded,
+    ];
+
+    /// The `H_REASON` number.
+    pub fn number(self) -> u16 {
+        match self {
+            EndReason::Closing => AttachReason::Closing.number(),
+            EndReason::GrantWithdrawn => AttachReason::GrantWithdrawn.number(),
+            EndReason::TrustMoved => 160,
+            EndReason::WriterDropped => 161,
+            EndReason::SenderGone => 162,
+            EndReason::StandingLost => 163,
+            EndReason::KeyRotationEnded => 164,
+        }
+    }
+
+    /// The reason a number names; `None` for any other.
+    pub fn from_number(number: u16) -> Option<EndReason> {
+        EndReason::ALL.into_iter().find(|r| r.number() == number)
+    }
+
+    /// What to do: reattach (`Closing`, `KeyRotationEnded`), ask the person (`GrantWithdrawn`,
+    /// `TrustMoved`, `WriterDropped`), or nothing (`SenderGone`, `StandingLost`: the sender's
+    /// own end, which the reader is told and need not mend).
+    pub fn next(self) -> NextStep {
+        match self {
+            EndReason::Closing | EndReason::KeyRotationEnded => NextStep::RetryLater,
+            EndReason::GrantWithdrawn | EndReason::TrustMoved | EndReason::WriterDropped => {
+                NextStep::AskOwner
+            }
+            EndReason::SenderGone | EndReason::StandingLost => NextStep::None,
+        }
+    }
+
+    /// Whether `CHAN_END` may carry it.
+    pub fn in_chan_end(self) -> bool {
+        matches!(
+            self,
+            EndReason::Closing
+                | EndReason::GrantWithdrawn
+                | EndReason::TrustMoved
+                | EndReason::WriterDropped
+        )
+    }
+
+    /// Whether `READ_END` may carry it.
+    pub fn in_read_end(self) -> bool {
+        !matches!(self, EndReason::WriterDropped)
     }
 }
 

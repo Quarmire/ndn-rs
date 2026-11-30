@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 
-use super::error_map::{AttachFailure, AttachReason, Failure, WHATS};
+use super::error_map::{AttachFailure, AttachReason, CkptReason, EndReason, Failure, WHATS};
 use super::wire::{self, NoticeBody, Record, Refused};
 use crate::chan::error::ChanError;
 use crate::{
@@ -1095,4 +1095,116 @@ fn a_notice_body_that_lacks_what_its_notice_needs_is_refused() {
         },
     };
     assert!(bad.into_notice().is_err());
+}
+
+// -- R9's reasons ---------------------------------------------------------------------------------
+
+#[test]
+fn the_registry_of_128_to_144_is_the_documents_and_r9s_end_reasons_sit_above_it() {
+    // SHAPES-ATTACH §7.5: 128 to 144, each by name, and nothing between 145 and 159.
+    let names = [
+        "NotAttached",
+        "NotGranted",
+        "AuthorsFull",
+        "OpenRefused",
+        "TooMany",
+        "Busy",
+        "NotYours",
+        "Malformed",
+        "EpochStale",
+        "Rewind",
+        "SpanTooBig",
+        "ListRequired",
+        "ListDiffers",
+        "Rate",
+        "BadVersion",
+        "Closing",
+        "GrantWithdrawn",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let reason = AttachReason::from_number(128 + i as u16).expect("assigned");
+        assert_eq!(format!("{reason:?}"), *name);
+    }
+    for number in 145..=159 {
+        assert_eq!(AttachReason::from_number(number), None);
+        assert_eq!(EndReason::from_number(number), None);
+    }
+    // CKPT_REFUSED: SHAPES-RING §6.3's table, with `TooMany` (132) for n over 4,096 (row 3's
+    // third reason), each with the next step of its row.
+    let ckpt = [
+        (CkptReason::NotYours, 134, NextStep::FixRequest),
+        (CkptReason::Malformed, 135, NextStep::FixRequest),
+        (CkptReason::EpochStale, 136, NextStep::FixLocal),
+        (CkptReason::Rewind, 137, NextStep::FixLocal),
+        (CkptReason::SpanTooBig, 138, NextStep::FixLocal),
+        (CkptReason::TooMany, 132, NextStep::FixLocal),
+        (CkptReason::ListRequired, 139, NextStep::FixLocal),
+        (CkptReason::ListDiffers, 140, NextStep::FixLocal),
+        (CkptReason::Rate, 141, NextStep::RetryLater),
+    ];
+    assert_eq!(CkptReason::ALL.len(), ckpt.len());
+    for (reason, number, next) in ckpt {
+        assert_eq!(reason.number(), number);
+        assert_eq!(reason.attach().number(), number);
+        assert_eq!(CkptReason::from_number(number), Some(reason));
+        assert_eq!(reason.next(), next);
+        assert!(CkptReason::ALL.contains(&reason));
+    }
+    assert_eq!(CkptReason::from_number(133), None);
+    assert_eq!(CkptReason::from_number(142), None);
+    // CHAN_END and READ_END: the two the registry already has (143, 144) and five of R9's own
+    // at 160 and up.
+    let end = [
+        (EndReason::Closing, 143, NextStep::RetryLater, true, true),
+        (
+            EndReason::GrantWithdrawn,
+            144,
+            NextStep::AskOwner,
+            true,
+            true,
+        ),
+        (EndReason::TrustMoved, 160, NextStep::AskOwner, true, true),
+        (
+            EndReason::WriterDropped,
+            161,
+            NextStep::AskOwner,
+            true,
+            false,
+        ),
+        (EndReason::SenderGone, 162, NextStep::None, false, true),
+        (EndReason::StandingLost, 163, NextStep::None, false, true),
+        (
+            EndReason::KeyRotationEnded,
+            164,
+            NextStep::RetryLater,
+            false,
+            true,
+        ),
+    ];
+    assert_eq!(EndReason::ALL.len(), end.len());
+    for (reason, number, next, in_chan_end, in_read_end) in end {
+        assert_eq!(reason.number(), number);
+        assert_eq!(EndReason::from_number(number), Some(reason));
+        assert_eq!(reason.next(), next);
+        assert_eq!(reason.in_chan_end(), in_chan_end, "{reason:?}");
+        assert_eq!(reason.in_read_end(), in_read_end, "{reason:?}");
+    }
+    assert_eq!(EndReason::from_number(165), None);
+    assert_eq!(EndReason::from_number(142), None);
+    // One registry: no number is two reasons.
+    let mut numbers: Vec<u16> = AttachReason::ALL.iter().map(|r| r.number()).collect();
+    numbers.extend(
+        EndReason::ALL
+            .iter()
+            .map(|r| r.number())
+            .filter(|n| *n >= 160),
+    );
+    let set: BTreeSet<u16> = numbers.iter().copied().collect();
+    assert_eq!(set.len(), numbers.len());
+    // The two reasons the end set takes from the attach table are that table's.
+    assert_eq!(EndReason::Closing.number(), AttachReason::Closing.number());
+    assert_eq!(
+        EndReason::GrantWithdrawn.number(),
+        AttachReason::GrantWithdrawn.number()
+    );
 }

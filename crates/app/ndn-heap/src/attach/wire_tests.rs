@@ -8,6 +8,7 @@ use ndn_foundation_types::Name;
 
 use super::auth::{AppGrant, InviteRole, KnownBy, OfferRequest, Right};
 use super::link::{AttachLink, RECORD_MAX};
+use super::r9_wire_tests::r9_goldens;
 use super::test_kit::pair;
 use super::wire::{self, *};
 use crate::chan::alloc_probe::count_large_allocations;
@@ -17,12 +18,12 @@ use crate::{
     QueryPath, Readers, Reply as AppReply, Targets, Timestamp, VerifiedAnswer, Via,
 };
 
-fn n(uri: &str) -> Name {
+pub(super) fn n(uri: &str) -> Name {
     uri.parse().expect("a valid name")
 }
 
 /// Octets from hex, whitespace ignored.
-fn hx(s: &str) -> Vec<u8> {
+pub(super) fn hx(s: &str) -> Vec<u8> {
     let digits: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     assert!(
         digits.len().is_multiple_of(2),
@@ -34,7 +35,7 @@ fn hx(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn hex(b: &[u8]) -> String {
+pub(super) fn hex(b: &[u8]) -> String {
     b.iter()
         .map(|x| format!("{x:02X}"))
         .collect::<Vec<_>>()
@@ -42,7 +43,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// A TLV built the long way, for the structural tests (the golden vectors are literal).
-fn tlv(ty: u64, value: &[u8]) -> Vec<u8> {
+pub(super) fn tlv(ty: u64, value: &[u8]) -> Vec<u8> {
     fn vn(v: usize) -> Vec<u8> {
         if v < 253 {
             vec![v as u8]
@@ -1017,14 +1018,6 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 "FD07C5 38 {REQ1} FD07D5 2F {VERIFIED_HEAD} 91 02 03 E8 93 07 81 01 05 83 02 CC DD"
             ),
         ),
-        (
-            "a record of the delegated block passes through undecoded",
-            Record::Delegated(Delegated {
-                ty: 0x0701,
-                body: Bytes::from(hx(REQ1)),
-            }),
-            format!("FD0701 05 {REQ1}"),
-        ),
     ]
 }
 
@@ -1098,11 +1091,27 @@ fn the_golden_table_names_each_record_variant_once_at_least() {
             Record::Unserve(_) => 28,
             Record::Verify(_) => 29,
             Record::Verified(_) => 30,
-            Record::Delegated(_) => 31,
+            Record::ChanOpen(_) => 31,
+            Record::ChanOpened(_) => 32,
+            Record::ChanStateAsk(_) => 33,
+            Record::ChanState(_) => 34,
+            Record::CkptSign(_) => 35,
+            Record::CkptSigned(_) => 36,
+            Record::CkptRefused(_) => 37,
+            Record::ReceiverAdded(_) => 38,
+            Record::Rekey(_) => 39,
+            Record::ChanClose(_) => 40,
+            Record::ChanEnd(_) => 41,
+            Record::ReadOpen(_) => 42,
+            Record::ReadOpened(_) => 43,
+            Record::ReadRekey(_) => 44,
+            Record::ReadEnd(_) => 45,
+            Record::Evidence(_) => 46,
+            Record::ReadClose(_) => 47,
         }
     }
-    let mut seen = [false; 32];
-    for (_, record, _) in goldens() {
+    let mut seen = [false; 48];
+    for (_, record, _) in goldens().into_iter().chain(r9_goldens()) {
         seen[index(&record)] = true;
     }
     assert!(
@@ -1434,38 +1443,29 @@ fn the_retired_numbers_decode_as_unknown_critical() {
 }
 
 #[test]
-fn the_delegated_block_passes_through_and_the_rest_is_classified() {
-    for ty in [0x0701, 0x071F, 0x0755, 0x0777] {
-        assert_eq!(class(ty), Class::Delegated, "{ty:#06x}");
+fn a_record_type_is_decoded_by_the_table_it_is_in_and_the_rest_is_unknown() {
+    // An odd number in neither table is malformed, an even one is skipped, wherever it lies:
+    // below R9's block, in the free numbers between the blocks, past R6's, in ndn-agent's block.
+    for ty in [0x0601u64, 0x0779, 0x0781 - 2, 0x0801, 0x0821] {
+        assert_eq!(
+            wire::decode(Bytes::from(tlv(ty, b""))),
+            Err(WireError::UnknownCritical(ty)),
+            "{ty:#06x}"
+        );
     }
-    for ty in R6_RECORDS {
-        assert_eq!(class(ty), Class::Attach, "{ty:#06x}");
+    for ty in [0x0600u64, 0x077A, 0x0780, 0x0800, 0x0802] {
+        assert_eq!(
+            wire::decode(Bytes::from(tlv(ty, b""))),
+            Ok(None),
+            "{ty:#06x}"
+        );
     }
-    assert_eq!(class(0x0779), Class::Unknown);
-    assert_eq!(class(0x0780), Class::Unknown);
-    assert_eq!(class(0x0600), Class::Unknown);
-    assert_eq!(
-        class(0x0800),
-        Class::Unknown,
-        "0x0800-0x083F is ndn-agent's block"
-    );
-    // An unknown odd type outside both blocks is malformed, an even one is skipped.
-    assert_eq!(
-        wire::decode(Bytes::from(tlv(0x0801, b""))),
-        Err(WireError::UnknownCritical(0x0801))
-    );
-    assert_eq!(wire::decode(Bytes::from(tlv(0x0802, b""))), Ok(None));
-    // A delegated record whose body is not well-formed TLV is malformed; an even one is skipped.
+    // A record of either table whose body is not well-formed TLV is malformed.
     assert!(wire::decode(Bytes::from(tlv(0x0701, &[0x05, 0x09]))).is_err());
-    assert_eq!(
-        wire::decode(Bytes::from(tlv(0x0702, &[0x05, 0x09]))),
-        Ok(None)
-    );
-    // Each of R9's 17 records has its number reserved.
+    assert!(wire::decode(Bytes::from(tlv(HELLO, &[0x05, 0x09]))).is_err());
+    // R9's 17 records and R6's 31 are all there is.
     assert_eq!(R9_RECORDS.len(), 17);
-    for (ty, _) in R9_RECORDS {
-        assert_eq!(class(ty), Class::Delegated);
-    }
+    assert_eq!(R6_RECORDS.len(), 31);
 }
 
 #[test]
@@ -1609,7 +1609,8 @@ fn the_registry_has_no_collision_and_the_right_parity() {
     all.extend(R6_RECORDS.iter().map(|ty| (*ty, "an R6 record")));
     all.extend(R6_FIELDS.iter().map(|ty| (*ty, "an R6 field")));
     all.extend(SHARED_FIELDS.iter().map(|ty| (*ty, "a shared field")));
-    all.extend(R9_RECORDS.iter().map(|(ty, _)| (*ty, "an R9 record")));
+    all.extend(R9_RECORDS.iter().map(|ty| (*ty, "an R9 record")));
+    all.extend(R9_FIELDS.iter().map(|ty| (*ty, "an R9 field")));
     all.sort_unstable();
     for pair in all.windows(2) {
         assert_ne!(
@@ -1650,12 +1651,21 @@ fn the_registry_has_no_collision_and_the_right_parity() {
         assert_eq!(ty % 2, 1);
     }
     // R9's records: 0x0701 to 0x071F and READ_CLOSE at 0x0755, all in the delegated block.
-    let r9: Vec<u64> = R9_RECORDS.iter().map(|(ty, _)| *ty).collect();
+    let r9: Vec<u64> = R9_RECORDS.to_vec();
     assert_eq!(
         r9[..16],
         (0..16).map(|i| 0x0701 + 2 * i).collect::<Vec<u64>>()[..]
     );
     assert_eq!(r9[16], 0x0755);
+    for ty in &r9 {
+        assert_eq!(ty % 2, 1, "records are odd, critical: {ty:#06x}");
+    }
+    for ty in R9_FIELDS {
+        assert!(
+            (0x0721..=0x0757).contains(&ty),
+            "{ty:#06x}: R9's field block"
+        );
+    }
     // No number of the attach block lies in R9's own, apart from the shared fields.
     for ty in R6_RECORDS.iter().chain(R6_FIELDS.iter()) {
         assert!(*ty > 0x077F, "{ty:#06x} is inside R9's numbers");
@@ -1699,7 +1709,8 @@ fn no_number_of_the_attach_block_collides_with_another_or_with_a_readme_block() 
         .chain(R6_FIELDS.iter())
         .chain(SHARED_FIELDS.iter())
         .copied()
-        .chain(R9_RECORDS.iter().map(|(ty, _)| *ty))
+        .chain(R9_RECORDS)
+        .chain(R9_FIELDS)
         .chain(RETIRED_RECORDS)
         .chain(RETIRED_FIELDS)
         .collect();
@@ -1781,7 +1792,11 @@ fn a_value_over_the_limits_of_its_field_is_refused_by_the_encoder() {
 fn the_decoder_never_panics_and_never_allocates_over_its_bounds_on_hostile_octets() {
     use proptest::prelude::*;
     use proptest::test_runner::{Config, TestRunner};
-    let table: Vec<Vec<u8>> = goldens().iter().map(|(_, _, octets)| hx(octets)).collect();
+    let table: Vec<Vec<u8>> = goldens()
+        .iter()
+        .chain(r9_goldens().iter())
+        .map(|(_, _, octets)| hx(octets))
+        .collect();
     let strategy = (
         proptest::collection::vec(any::<u8>(), 0..4096),
         0..table.len(),

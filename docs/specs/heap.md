@@ -4127,7 +4127,7 @@ new content; the block 0x0640–0x0653 belongs to the custodian remote signer of
 
 ## 16. The attach records
 
-**Status.** Built in `ndn-heap` (module `attach`) and exercised by the tests this section names: the seams (§16.2), the codec and its registry (§16.3 to §16.5), the error mapping (§16.6), the blob rule (§16.7), the holder's dispatcher (§16.8), the attached `Heap` with its state mirror (§16.9, §16.10), reattach (§16.11) and promotion in place (§16.12). The seams, the codec and the error mapping build on every target (`wasm32` included); the dispatcher and the attached node are behind the cargo feature **`attach`** (off by default in the crate), because the link they need is Linux's. **Not built, and nothing in this section says it is:** delegated channels (R9, the records of `0x0701`–`0x077F`: an attached `Heap` cannot `emit` and delivers no emission), the person's verbs (`0x0800`–`0x083F`: ndn-agent's own specification) and the program that owns the link (§16.1). §16.13 lists them and what stands in their place.
+**Status.** Built in `ndn-heap` (module `attach`) and exercised by the tests this section names: the seams (§16.2), the codec and its registry (§16.3 to §16.5, **R9's records and fields included, §16.5.3**), the error mapping (§16.6), the blob rule (§16.7), the holder's dispatcher (§16.8), the attached `Heap` with its state mirror (§16.9, §16.10), reattach (§16.11) and promotion in place (§16.12). The seams, the codec and the error mapping build on every target (`wasm32` included); the dispatcher and the attached node are behind the cargo feature **`attach`** (off by default in the crate), because the link they need is Linux's. **Not built, and nothing in this section says it is:** delegated channels (R9: the codec of its records is built, the holder's and the app's behaviour is not: an attached `Heap` cannot `emit` and delivers no emission, and the holder refuses every R9 record), the person's verbs (`0x0800`–`0x083F`: ndn-agent's own specification) and the program that owns the link (§16.1). §16.13 lists them and what stands in their place.
 
 ### 16.1 Model
 
@@ -4188,11 +4188,10 @@ The block **0x0700–0x07FF** is this section's, registered to heap.md in the [s
 
 | Numbers | What | State |
 |---|---|---|
-| 0x0701–0x071F | R9, the records of delegated channels: `CHAN_OPEN` 0x0701, `CHAN_OPENED` 0x0703, `CHAN_STATE_ASK` 0x0705, `CHAN_STATE` 0x0707, `CKPT_SIGN` 0x0709, `CKPT_SIGNED` 0x070B, `CKPT_REFUSED` 0x070D, `RECEIVER_ADDED` 0x070F, `REKEY` 0x0711, `CHAN_CLOSE` 0x0713, `CHAN_END` 0x0715, `READ_OPEN` 0x0717, `READ_OPENED` 0x0719, `READ_REKEY` 0x071B, `READ_END` 0x071D, `EVIDENCE` 0x071F | **reserved**; the numbers are `wire::R9_RECORDS`; not decoded (§16.13) |
-| 0x0721–0x0753 | R9's fields. Ten of them are shared with R6 and defined here (§16.5.1): `H_REQ` 0x0721, `H_ID` 0x0723, `H_SPACE` 0x0727, `H_SENDER` 0x0729, `H_PREFIX` 0x072B, `H_MODE` 0x072D, `H_REASON` 0x0749, `H_TEXT` 0x0728, `H_RETRY` 0x072A, `H_TRUST` 0x072E | the other numbers are **reserved** for R9 |
-| 0x0755 | R9's `READ_CLOSE` | **reserved** |
-| 0x0701–0x0777 | the numbers the holder's demultiplexer hands to the module of delegated channels: an odd record type in this range is not decoded, its body is checked to be well-formed TLV and it passes through as `Record::Delegated { ty, body }`; an even one is skipped (`wire::DELEGATED_FIRST`, `DELEGATED_LAST`) | **passed through, never interpreted here** |
-| 0x0757–0x077F | the rest of R9's block | **reserved**; 0x0779–0x077F are outside the pass-through: an odd one is `UnknownCritical`, an even one is skipped |
+| 0x0701–0x071F | R9, the records of delegated channels: `CHAN_OPEN` 0x0701, `CHAN_OPENED` 0x0703, `CHAN_STATE_ASK` 0x0705, `CHAN_STATE` 0x0707, `CKPT_SIGN` 0x0709, `CKPT_SIGNED` 0x070B, `CKPT_REFUSED` 0x070D, `RECEIVER_ADDED` 0x070F, `REKEY` 0x0711, `CHAN_CLOSE` 0x0713, `CHAN_END` 0x0715, `READ_OPEN` 0x0717, `READ_OPENED` 0x0719, `READ_REKEY` 0x071B, `READ_END` 0x071D, `EVIDENCE` 0x071F | built: **decoded and encoded** by the codec (§16.5.3); the numbers are `wire::R9_RECORDS`; the holder answers every one with a refusal until it enables delegated channels (§16.13) |
+| 0x0721–0x0757 | R9's fields. Ten are shared with R6 and defined in §16.5.1: `H_REQ` 0x0721, `H_ID` 0x0723, `H_SPACE` 0x0727, `H_SENDER` 0x0729, `H_PREFIX` 0x072B, `H_MODE` 0x072D, `H_REASON` 0x0749, `H_TEXT` 0x0728, `H_RETRY` 0x072A, `H_TRUST` 0x072E | built; the other 25 are `wire::R9_FIELDS`, in §16.5.3 |
+| 0x0755 | R9's `READ_CLOSE` | built (§16.5.3) |
+| 0x0759–0x077F | the rest of R9's block | free: an odd one is `UnknownCritical`, an even one is skipped (as is every unlisted number) |
 | 0x0781–0x07C5 | **R6's records**: 31 numbers in use, all odd (§16.4) | built |
 | 0x0791, 0x07AF, 0x07B1, 0x07B3 | retired records (the dropped `REMOVE`, `MEMBERS`, `MEMBERS_ARE`, `LET_GO`) | **never reused**; they decode as unknown critical (`wire::RETIRED_RECORDS`) |
 | 0x07C7–0x07FF | **R6's fields**: 22 numbers in use (§16.5.1) | built |
@@ -4223,7 +4222,7 @@ The block **0x0700–0x07FF** is this section's, registered to heap.md in the [s
 
 The holder's own bounds on what an app costs it are §16.8.
 
-Tested by: `wire_tests`: `every_record_round_trips_with_golden_octets`, `the_golden_table_names_each_record_variant_once_at_least`, `the_registry_has_no_collision_and_the_right_parity`, `no_number_of_the_attach_block_collides_with_another_or_with_a_readme_block` (it reads the registry table of the README), `the_retired_numbers_decode_as_unknown_critical`, `the_delegated_block_passes_through_and_the_rest_is_classified`, `an_unknown_odd_field_is_malformed_and_an_unknown_even_one_is_skipped`, `a_field_not_in_the_records_schema_is_malformed_even_with_a_known_number`, `a_record_over_131072_octets_is_refused_by_encode_and_decode`, `every_length_is_bounded_before_anything_is_allocated_or_mapped`, `a_value_over_the_limits_of_its_field_is_refused_by_the_encoder`, `nesting_deeper_than_four_is_malformed`, `hostile_lengths_cost_nothing_to_refuse`, `the_decoder_never_panics_and_never_allocates_over_its_bounds_on_hostile_octets`.
+Tested by: `wire_tests`: `every_record_round_trips_with_golden_octets`, `the_golden_table_names_each_record_variant_once_at_least`, `the_registry_has_no_collision_and_the_right_parity`, `no_number_of_the_attach_block_collides_with_another_or_with_a_readme_block` (it reads the registry table of the README), `the_retired_numbers_decode_as_unknown_critical`, `a_record_type_is_decoded_by_the_table_it_is_in_and_the_rest_is_unknown`, `an_unknown_odd_field_is_malformed_and_an_unknown_even_one_is_skipped`, `a_field_not_in_the_records_schema_is_malformed_even_with_a_known_number`, `a_record_over_131072_octets_is_refused_by_encode_and_decode`, `every_length_is_bounded_before_anything_is_allocated_or_mapped`, `a_value_over_the_limits_of_its_field_is_refused_by_the_encoder`, `nesting_deeper_than_four_is_malformed`, `hostile_lengths_cost_nothing_to_refuse`, `the_decoder_never_panics_and_never_allocates_over_its_bounds_on_hostile_octets` (R6's and R9's vectors both); R9's own are in §16.5.3.
 
 ### 16.4 The records
 
@@ -4324,6 +4323,69 @@ The inner types are local to the record or group named; each is decoded against 
 
 Tested by: `wire_tests`: `every_record_round_trips_with_golden_octets` (each record, each body and group), `h_req_zero_is_a_notice_and_a_request_with_it_is_malformed`, `notice_six_on_the_wire_is_malformed`; `error_map_tests`: `notices_carry_a_refusal_and_a_query_error_and_rebuild_them`, `holder_changed_and_every_local_notice_have_no_wire_form_and_the_rest_rebuild`, `a_notice_body_that_lacks_what_its_notice_needs_is_refused`.
 
+#### 16.5.3 R9's records, fields and groups
+
+R9's records (`SHAPES-RING.md` §7 as `SHAPES-ATTACH.md` §7.2 and §11 amend it) are typed by the codec like R6's. `?` is optional, `*` repeated. **A request or an answer carries `H_REQ` (the requester's, never 0; one namespace per connection and direction, for R6 and R9); a notice carries none, or 0** (`RECEIVER_ADDED`, `REKEY`, `CHAN_CLOSE`, `CHAN_END`, `READ_REKEY`, `EVIDENCE`).
+
+| Type | Record | Dir | Fields |
+|---|---|---|---|
+| 0x0701 | `CHAN_OPEN` | A→H | `H_REQ`, `H_SPACE`, `H_MODE` (1 to 4: `Ask` is decoded so that the holder refuses it as `OpenRefused`), `H_RING_NAME`, `H_RING_SECRET`, `H_RELAY_SECRET` (the two differ), `H_FRAME_MAX` |
+| 0x0703 | `CHAN_OPENED` | H→A | `H_REQ` (the `CHAN_OPEN`'s), `H_ID`, `H_SLOT` (1 and up), `H_KEY`, `H_KEY_EPOCH`, `H_AEAD`, `H_CKPT_MS`, `H_LIMITS`, `H_WITNESS`? |
+| 0x0705 | `CHAN_STATE_ASK` | H→A | `H_REQ` (the holder's), `H_ID` |
+| 0x0707 | `CHAN_STATE` | A→H | `H_REQ` (the ask's), `H_ID`, `H_SEQ`, `H_TABLE`? (empty is left out), `H_WINDOW`? |
+| 0x0709 | `CKPT_SIGN` | A→H | `H_REQ`, `H_ID`, `H_KEY_EPOCH`, `H_MESSAGE` (92 octets), `H_OCTETS`, `H_LIST`? |
+| 0x070B | `CKPT_SIGNED` | H→A | `H_REQ`, `H_ID`, `H_SIGNATURE` (64 octets) |
+| 0x070D | `CKPT_REFUSED` | H→A | `H_REQ`, `H_ID`, `H_REASON` (`CkptReason`), `H_TEXT`?, `H_RETRY`? |
+| 0x070F | `RECEIVER_ADDED` | H→A notice | `H_ID`, `H_WELCOME`, `H_SINCE`? (with welcome 3 only) |
+| 0x0711 | `REKEY` | H→A notice | `H_ID`, `H_KEY`, `H_KEY_EPOCH` |
+| 0x0713 | `CHAN_CLOSE` | A→H | `H_ID` |
+| 0x0715 | `CHAN_END` | H→A notice | `H_ID`, `H_REASON` (`EndReason` 143, 144, 160, 161), `H_TEXT`? |
+| 0x0717 | `READ_OPEN` | A→H | `H_REQ`, `H_SPACE`, `H_SENDER`? (**absent: listen to the space**, `SHAPES-ATTACH.md` §4.4.1), `H_MODE`+ (a set of 1 to 3 of 1 to 3, one field each, strictly ascending), `H_PREFIX`? (empty is left out), `H_TRUST`?, `H_SLOT`? |
+| 0x0719 | `READ_OPENED` | H→A | `H_REQ` (**the `READ_OPEN`'s, also on a pushed one**), `H_ID`, `H_SLOT`, `H_SLOTS`?, `H_SENDER`, `H_MODE` (1 to 3), `H_KEY`, `H_KEY_EPOCH`, `H_AEAD`, `H_CKPT_MS`, `H_SENDER_KEY` (32 octets), `H_RING`, `H_SEQ`, `H_TABLE`?, `H_WINDOW`?, `H_FRAME_MAX`, `H_LIFETIME` |
+| 0x071B | `READ_REKEY` | H→A notice | `H_ID`, `H_KEY`, `H_KEY_EPOCH` |
+| 0x071D | `READ_END` | H→A | `H_REQ` (the `READ_OPEN`'s), `H_ID`? (absent: the whole read ended), `H_SLOT`? (only with `H_ID`), `H_REASON` (`EndReason` 143, 144, 160, 162, 163, 164), `H_TEXT`? |
+| 0x071F | `EVIDENCE` | A→H notice | `H_ID`, `H_EVIDENCE` |
+| 0x0755 | `READ_CLOSE` | A→H | `H_REQ` (the `READ_OPEN` it ends) |
+
+R9's fields beyond the ten of §16.5.1. Odd is critical; `H_WINDOW`, `H_LIST`, `H_WITNESS`, `H_SINCE` and `H_SLOTS` are even (skippable). The values were fixed where `SHAPES-RING.md` §7 only named them, each by a golden vector (`r9_wire_tests`):
+
+| Type | Field | Value |
+|---|---|---|
+| 0x0723 | `H_ID` | 8 octets, big-endian: a channel id (as `S_ID`) |
+| 0x0725 | `H_SLOT` | number, at most 65,535 (a delegated channel's is 1 and up) |
+| 0x072D | `H_MODE` | number: 1 `Latest`, 2 `Reliable`, 3 `Window`; 4 `Ask` only in `CHAN_OPEN` |
+| 0x072B | `H_PREFIX` | name: the components of a path prefix, at most 255 octets |
+| 0x072E | `H_TRUST` | number, even: 1 `Prompt`, 2 `Verified`; absent is `Prompt` |
+| 0x072F | `H_RING_NAME` | name: the ring's name, at most 1,024 octets |
+| 0x0731, 0x0733 | `H_RING_SECRET`, `H_RELAY_SECRET` | 32 octets |
+| 0x0735 | `H_FRAME_MAX` | number below 2³² |
+| 0x0737 | `H_KEY` | 32 octets: `K` |
+| 0x0739 | `H_KEY_EPOCH` | number below 2³² |
+| 0x073B | `H_AEAD` | number: 1 AES-256-GCM, 2 ChaCha20-Poly1305 (as `S_AEAD`) |
+| 0x073D | `H_CKPT_MS` | number: the checkpoint period in milliseconds |
+| 0x073F | `H_MESSAGE` | 92 octets: `checkpoint::signed_message` |
+| 0x0741 | `H_SIGNATURE` | 64 octets |
+| 0x0743 | `H_OCTETS` | number |
+| 0x0745 | `H_SEQ` | number |
+| 0x0747 | `H_TABLE` | the value of channel.md's `S_TABLE`: `S_BIND`* of `B_ID` (number) and `B_NAME` (name), at most 64 binds and 4,096 octets, each id once; empty is left out |
+| 0x0722 | `H_WINDOW` | the value of `S_WINDOW`: `W_MESSAGES`, `W_BYTES`, `W_MS`, all written, each 1 to 4,096 / 16 MiB / 300,000 ms (what a channel may be asked to keep) |
+| 0x0724 | `H_LIST` | the hashes of a witnessed checkpoint's frames: a whole number of 32-octet hashes, at most 4,096 (`WITNESS_LIST_MAX`). Present, even empty, means a list. **A record is at most 131,072 octets, so a list of 4,096 does not fit one: the most that does is about 4,090; a witnessing sender cuts its checkpoints below that** |
+| 0x0726 | `H_WITNESS` | flag |
+| 0x0749 | `H_REASON` | number, at most 65,535, **in the registry of §16.6** |
+| 0x074B | `H_SENDER_KEY` | 32 octets: the sender device's key, the holder's verdict |
+| 0x074D | `H_RING` | group: `H_RING_NAME`, `H_RING_SECRET` (the global numbers), local `0x81 owner` (1 origin, 2 relay), `0x83 tag` (8 octets; zeros for an origin ring); all written |
+| 0x074F | `H_LIFETIME` | number of seconds, 60 to 86,400 (what a session carries, `S_LIFETIME`) |
+| 0x0751 | `H_LIMITS` | group, all six written: `0x81 frame_max` (32 bits, above 0), `0x83 outstanding` (the `CKPT_SIGN`s in flight, 4), `0x85 sign_ms` (250), `0x87 list_max` (at most 4,096), `0x89 span_max` (at most 2^24), `0x8B silent_ms` (1,000); each above 0 |
+| 0x0753 | `H_WELCOME` | number: 1 fresh, 2 claim, 3 since |
+| 0x0728, 0x072A | `H_TEXT`, `H_RETRY` | as everywhere: a text of at most 4,096 octets; milliseconds |
+| 0x072C | `H_SINCE` | number, even: the first sequence a welcome 3 replays; written with welcome 3 and only then |
+| 0x0730 | `H_SLOTS` | `u16` big-endian each, one to eight, none twice, the session's own among them; `[slot]` alone is left out (as `S_SLOTS`) |
+| 0x0757 | `H_EVIDENCE` | channel.md §15.5's evidence record, version 2: the octets of `ChannelEvidence::encode` (the codec of `chan/evidence.rs` reads them: a part over 128 KiB is its length and SHA-256, and a record over 131,072 octets is refused, so the sender keeps a part of the evidence as its hash) |
+
+Keys and secrets (`Secret`) are 32 octets that no `Debug` prints and that are zeroed when dropped. `CKPT_REFUSED`'s reasons are `error_map::CkptReason`: SHAPES-RING §6.3's table, with `TooMany` (132) for `n` over 4,096. `CHAN_END`'s and `READ_END`'s are `error_map::EndReason`: 143 `Closing` and 144 `GrantWithdrawn` of the registry, and R9's own **160 `TrustMoved`**, **161 `WriterDropped`** (`CHAN_END` only), **162 `SenderGone`**, **163 `StandingLost`**, **164 `KeyRotationEnded`** (`READ_END` only), 165 to 167 free. Each record refuses a number outside its own set. What the codec does not check: that `H_MESSAGE`'s label, channel id and epoch are right, that `EVIDENCE`'s channel is the `H_ID` it names, that a witness list is the frames' own: they are the holder's.
+
+Tested by: `r9_wire_tests`: `every_r9_record_round_trips_with_golden_octets`, `the_numbers_are_the_documents`, `the_free_numbers_of_r9s_block_are_unknown`, `a_record_over_131072_octets_is_refused_and_the_witness_list_is_bounded_by_both`, `an_unknown_odd_field_is_malformed_and_an_unknown_even_one_is_skipped_in_every_r9_record`, `an_unknown_field_inside_a_group_follows_the_same_rule`, `h_req_is_the_requesters_and_never_0_on_a_request_or_an_answer`, `read_open_with_and_without_h_sender_and_its_set_of_modes`, and one test for each field's value; `error_map_tests`: `the_registry_of_128_to_144_is_the_documents_and_r9s_end_reasons_sit_above_it`.
+
 ### 16.6 Errors across the link: `REFUSED` and `H_REASON`
 
 Every call that fails is answered by `REFUSED { H_REQ, H_REASON, A_NEXT, H_TEXT?, H_RETRY?, A_DETAIL? }`. `H_REASON` is one `u16` registry whose classes are the error types of the API; `A_NEXT` is the variant's `NextStep` by position; `H_TEXT` is the error's whole display, so that a log of the wire reads in words; `A_DETAIL` carries the typed fields the variant needs to be rebuilt (the free text of a variant, its `why` or `reason`, is `H_TEXT` inside the detail).
@@ -4339,7 +4401,7 @@ Every call that fails is answered by `REFUSED { H_REQ, H_REASON, A_NEXT, H_TEXT?
 
 | Reason | Name | Meaning | Sent by this crate |
 |---|---|---|---|
-| 128 | `NotAttached` | no `HELLO` was accepted on the link, or the record is of a block this holder does not serve | a record of R9's block (`0x0701`–`0x0777`) refused by the dispatcher, with `FixRequest` |
+| 128 | `NotAttached` | no `HELLO` was accepted on the link, or the holder does not enable what the record asks for | an R9 record (`0x0701`–`0x071F`, `0x0755`) refused by the dispatcher, with `FixRequest`: "R9 (delegated channels) is not enabled on this dispatcher" |
 | 129 | `NotGranted` | the grant does not allow it, in the form R9 uses | **no**: the kept verbs say `NotAllowed` (5, §16.8) |
 | 130 | `AuthorsFull` | the eight author slots of (space, mode) are taken | no (R9) |
 | 131 | `OpenRefused` | a channel open was refused (mode `Ask`) | no (R9) |
@@ -4351,6 +4413,7 @@ Every call that fails is answered by `REFUSED { H_REQ, H_REASON, A_NEXT, H_TEXT?
 | 142 | `BadVersion` | the protocol version is not one the holder speaks | no: the connection's, not the dispatcher's |
 | 143 | `Closing` | the holder is leaving | no: the connection's |
 | 144 | `GrantWithdrawn` | the person withdrew the app's access | yes: a `SERVE` ended by a withdrawn grant (§16.8) |
+| 160 to 167 | R9's end reasons (`error_map::EndReason`): 160 `TrustMoved`, 161 `WriterDropped`, 162 `SenderGone`, 163 `StandingLost`, 164 `KeyRotationEnded`; 165 to 167 free | why a delegated channel or a local read ended (`CHAN_END`, `READ_END`; 143 and 144 are theirs too) | no (R9) |
 
 **The attached side rebuilds the variant**, so a caller that matches the errors exhaustively sees what a held `Heap` gives. The acceptance rule, tested for every variant of the five enums: `decode(encode(e)).to_string() == e.to_string()`, `.next() == e.next()` and the typed fields are equal, **with two exceptions**:
 
@@ -4424,7 +4487,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | `RELEASE`, `UNWATCH`, `UNSERVE`, `REPLY` | none | — | the id or ticket must be one of this connection's |
 | `BYE` | none | — | `run` closes the link with `Normal` |
 | the ones only the holder sends, and `HELLO` | — | not a record an app sends: `REFUSED` 135 with `FixRequest` (when its `H_REQ` can be read), counted with the malformed records | |
-| a record of `0x0701`–`0x0777` (R9) | — | `REFUSED` 128 `NotAttached` with `FixRequest` ("this holder does not offer delegated channels yet …: write values with put and read them with get"), counted; the link stays | |
+| an R9 record (`0x0701`–`0x071F`, `0x0755`) | the judgement of §16.8 (`CHAN_OPEN` write, `READ_OPEN` read, `CKPT_SIGN` write on the space the channel was issued for, the other records an app sends only the connection's own ids; the ten the holder sends are refused as malformed, 135) | `REFUSED` 128 `NotAttached` with `FixRequest` ("R9 (delegated channels) is not enabled on this dispatcher …: write values with put and read them with get"), counted; the link stays | |
 
 **A space the grant does not name is answered as one that does not exist.** The refusal is `HeapError::NotAllowed` (reason 5, `AskOwner`) whose words are built from the app's name and the space name the app sent **alone**: "the person has not allowed `<app>` in this space: ask the person to allow it in the panel"; a `SERVE` is refused as `ServeError::NotWriter` (reason 32) with the same words, so that an attached `serve` rebuilds a `ServeError`. Nothing about the space has been read when it is made, so the same octets answer for a space that exists and one that does not, whether or not the person is in it (a test compares them). A space the grant names with too low a right says so ("this app may only read `<space>`: ask the person to allow `<app>` to write it in the panel"; "this app does not own `<space>`: only the app that made or joined it may change its members or invite to it …"), which tells the app nothing it does not know. `NotGranted` (129) is not used by the kept verbs. **`asked`** is called for a read or write refusal once per (connection, space, right), for at most `asks_per_connection` pairs of a connection (a refusal is still sent for the rest); the bound of the panel's own list is the implementor's.
 
@@ -4630,7 +4693,7 @@ Tested by: `promote_tests`: `promote_keeps_handles_items_and_servings_alive`, `p
 
 ### 16.13 What is not built, and the residuals
 
-- **R9, delegated channels (stages A5 and A6): not built.** An attached `emit` answers `EmitError::FixRequest` (§16.10), `Live::Emitted` delivers no emission, a `get` that asks for emissions only is `BadRequest`, and a record of `0x0701`–`0x0777` that an app sends is refused with `NotAttached` (128) and counted. **Not built with it:** the codec of R9's records and of R9's fields beyond the ten shared; the `H_REASON` values 129 to 131, 134 and 136 to 141 (nothing of this crate sends them); `READ_CLOSE` (0x0755); the app's chan-only node; the **listener** by which an attached `get` would hold the holder's announce-driven ask for it and be pushed the sessions of senders (a `READ_OPEN` with no sender), and the bound of 64 live reads a connection that goes with it. The listener is a design for those stages, written down in [channel.md](channel.md) §17.12 as a design and not as behaviour. The pass-through range of the demultiplexer (`0x0701`–`0x0777`) is wider than R9's records (it includes R9's field numbers and 0x0757–0x0777): until the module exists such a record is refused, and what it accepts and refuses is that module's to say.
+- **R9, delegated channels (stages A5 and A6): the codec is built, the rest is not.** The records and fields of R9 decode and encode (§16.5.3). An attached `emit` answers `EmitError::FixRequest` (§16.10), `Live::Emitted` delivers no emission, a `get` that asks for emissions only is `BadRequest`, and an R9 record that an app sends is judged (§16.8) and refused with `NotAttached` (128) and counted: the dispatcher has no module for delegated channels. **Not built:** the holder's behaviour (the issuance log, `CHAN_STATE`, the signing and its rate, the local sessions); the app's chan-only node; the **listener** by which an attached `get` would hold the holder's announce-driven ask for it and be pushed the sessions of senders (a `READ_OPEN` with no sender), and the bound of 64 live reads a connection that goes with it. The listener is a design for those stages, written down in [channel.md](channel.md) §17.12 as a design and not as behaviour. The `H_REASON` values 129 to 131, 134, 136 to 141 and 160 to 164 are in the registry and in the codec's typed reasons, and nothing of this crate sends them yet.
 - **The person's block `0x0800`–`0x083F`** is ndn-agent's own specification. This crate defines and decodes none of its numbers.
 - **The program that owns the link is not in this crate:** the sockets, the rings, the memfds and their kernel properties (§16.7 check 4), `HELLO` and `WELCOME` as an exchange (this crate carries their records, checks no `A_VERSION`, uses no `pid` or `grace_ms`), `BadVersion` and `Closing`, identification and `Peer`, the grants file and the panel behind `AttachAuth`, and the names of spaces and the invitations behind `HolderSpaces`. This crate tests the seam against the in-memory loopback, and `kill_tests` against a Unix-socket link of its own that has no memfd; **no real link has been run against it.**
 - **Durability is process durability.** A `put` the holder answered is in the holder's store before the answer (§4.4) and survives the death of the holder process, as `kill_tests` shows for SIGKILL. **Power-loss durability is not claimed:** the answer does not say that the entry survived a power cut or a kernel crash, which only a `put` with `durable: Some(true)` and a flush that covered it says (§4.9, §10.3). A caller that cannot lose an entry to a power cut asks for `durable`.
