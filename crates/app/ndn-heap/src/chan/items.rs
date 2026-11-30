@@ -540,6 +540,18 @@ impl Items {
         }
     }
 
+    /// The next item of the kept listing, `None` once the listing is told: the first two steps
+    /// of `Stream::poll_next` (what [`Items::caught_up`] buffered, then the feed's listing),
+    /// one item at a time and never waiting. The holder's `WATCH` stream reads the listing with
+    /// it so that it reads no further ahead than the connection's queue has room for.
+    #[cfg(feature = "attach")]
+    pub(crate) fn listing_next(&mut self) -> Option<Got> {
+        if let Some(got) = self.ready.pop_front() {
+            return Some(got);
+        }
+        self.kept.as_mut()?.listing_next()
+    }
+
     /// The emissions side: the next item or notice, as the sink holds it.
     fn poll_live(
         node: &NodeInner,

@@ -18,7 +18,7 @@ mod chan_serve;
 #[cfg(test)]
 mod chan_serve_tests;
 #[cfg(test)]
-mod rig;
+pub(crate) mod rig;
 mod seal;
 mod serve;
 #[cfg(test)]

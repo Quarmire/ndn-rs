@@ -172,8 +172,8 @@ impl Connection for Tap {
 
 /// Devices of a world, the first `started` of them started on one engine (the others are bare
 /// keys that sign queries by hand: [`bare_query_at`]).
-pub(super) struct Rig {
-    pub(super) nodes: Vec<Node>,
+pub(crate) struct Rig {
+    pub(crate) nodes: Vec<Node>,
     /// What each node sent a query answer through.
     pub(super) taps: Vec<Arc<Tap>>,
     /// Each node's sync face: what an announce is sent into by hand.
@@ -349,7 +349,7 @@ impl Rig {
 }
 
 /// The devices named, all started on one engine: a world of the names.
-pub(super) async fn rig(devices: &[&str]) -> Rig {
+pub(crate) async fn rig(devices: &[&str]) -> Rig {
     rig_with(world(devices).await, devices.len(), |_, _| {}).await
 }
 
@@ -396,7 +396,7 @@ fn persons(names: &[&str]) -> Vec<Name> {
 
 /// A public space the owner and `writers` write: every listed person writes, nobody else is
 /// listed (a public space lists no reader).
-pub(super) async fn public(rig: &Rig, writers: &[&str]) -> Heap {
+pub(crate) async fn public(rig: &Rig, writers: &[&str]) -> Heap {
     let share = Share {
         readers: Readers::Anyone,
         writers: persons(writers),
