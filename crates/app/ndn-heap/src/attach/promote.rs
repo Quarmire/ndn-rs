@@ -61,7 +61,7 @@ impl Shared {
     /// Commit a promotion: `opened` are the live cells with the held space of each, opened at
     /// the node `node` already. One step; `Err` (and nothing changed) when the node is no
     /// longer `Lost`.
-    fn install_promotion(
+    pub(crate) fn install_promotion(
         &self,
         node: &Arc<NodeInner>,
         opened: &[(Name, Arc<SpaceCell>, HeldHeap)],

@@ -391,6 +391,30 @@ async fn a_promotion_that_cannot_open_a_space_changes_nothing() {
     assert!(attached.promote(&node).await.is_err());
 }
 
+/// The two guards of exclusivity, each at its own layer: `promote` refuses a node that is
+/// promoted (`check_promotable`), and the install step refuses one that is not `Lost` by
+/// itself, so a caller that passed the first check (a race, were the transition lock absent)
+/// still cannot swap twice. The transition lock only makes the loser wait for the winner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_install_step_refuses_a_second_promotion_on_its_own() {
+    let l = lost_over_a_real_node().await;
+    let held = l.node.handle().open_held(&space()).await.unwrap();
+    let opened = vec![(space(), Arc::clone(l.heap.cell()), held)];
+    l.attached
+        .shared
+        .install_promotion(&l.node.inner, &opened)
+        .expect("the first install swaps");
+    let second = l
+        .attached
+        .shared
+        .install_promotion(&l.node.inner, &opened)
+        .unwrap_err();
+    assert!(
+        matches!(&second, HeapError::BadRequest { why } if why.contains("promoted already")),
+        "{second:?}"
+    );
+}
+
 // -- Servings -----------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

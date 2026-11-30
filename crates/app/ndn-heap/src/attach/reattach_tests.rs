@@ -969,3 +969,69 @@ async fn a_space_the_new_holders_grant_no_longer_names_ends_its_feeds_and_refuse
     ));
     assert!(holder2.pending().await.is_empty());
 }
+
+/// A rebind that fails with its new link still alive (the holder asks for a retry), and one whose
+/// future is dropped part way, each close that link and leave the node `Lost` and ready for the
+/// next: the staging guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebind_that_fails_or_is_dropped_on_a_live_link_closes_it_and_the_next_rebind_works() {
+    let (node, holder) = fake_holder("app");
+    let heap = open_by_hand(&node, &holder, &space(), state_body(Right::Own)).await;
+    drop(holder);
+    node.lost().await;
+
+    // The new holder is alive and answers the OPEN with a retry, not a denial.
+    let (holder2, link2) = new_link("app");
+    let rebinding = {
+        let node = node.clone();
+        tokio::spawn(async move { node.rebind(link2).await })
+    };
+    let Record::Open(open) = holder2.recv().await else {
+        panic!("OPEN");
+    };
+    holder2
+        .send(Record::Refused(Refused::from_heap(
+            open.req,
+            &HeapError::NotReady {
+                name: space(),
+                why: "busy".into(),
+            },
+        )))
+        .await;
+    let e = rebinding.await.unwrap().unwrap_err();
+    assert!(matches!(e, HeapError::NotReady { .. }), "{e:?}");
+    let closed = tokio::time::timeout(Duration::from_secs(2), holder2.link.recv()).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "the new link is closed: {closed:?}"
+    );
+
+    // A rebind whose future is dropped while it waits for the OPEN's answer.
+    let (holder3, link3) = new_link("app");
+    let rebinding = {
+        let node = node.clone();
+        tokio::spawn(async move { node.rebind(link3).await })
+    };
+    let Record::Open(_) = holder3.recv().await else {
+        panic!("OPEN");
+    };
+    rebinding.abort();
+    let _ = rebinding.await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), holder3.link.recv()).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "the dropped rebind's link is closed: {closed:?}"
+    );
+
+    // The node is still `Lost`, not stuck staging: the next rebind is taken up.
+    assert_reattaching(
+        &heap
+            .put(&n("/a"), Bytes::from_static(b"x"), PutOptions::default())
+            .await
+            .unwrap_err(),
+    );
+    let (holder4, link4) = new_link("app");
+    rebind_answering(&node, link4, &holder4, &[(space(), Right::Own)])
+        .await
+        .expect("the next rebind succeeds");
+}
