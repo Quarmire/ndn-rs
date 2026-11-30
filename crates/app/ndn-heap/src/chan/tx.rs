@@ -438,6 +438,50 @@ impl Stamp {
     }
 }
 
+/// The carrier an emission reads from the channel's state, and the two answers it asks of it for
+/// every message: [`Carrier::has_stream`] and [`Carrier::stream_frame_max`], read once when the
+/// carrier is read at its [`CarrierSlot::generation`] and held for as long as that generation is
+/// the slot's. **The contract this keeps** (the carriers of this tree each answer one value for
+/// the life of an attachment: a link's configuration, the face's medium and its grant): a carrier
+/// whose answers change is set again in its slot (a new generation). What a frame is built to
+/// (`pack_stream`, `pack_datagram`) still reads the carrier each time, so a carrier that broke
+/// the contract is refused its oversize frame as before.
+pub(crate) struct Attached {
+    generation: u64,
+    pub(crate) carrier: Arc<dyn Carrier>,
+    has_stream: bool,
+    stream_frame_max: usize,
+}
+
+impl Attached {
+    fn new(generation: u64, carrier: Arc<dyn Carrier>) -> Attached {
+        Attached {
+            generation,
+            has_stream: carrier.has_stream(),
+            stream_frame_max: carrier.stream_frame_max(),
+            carrier,
+        }
+    }
+
+    /// [`Carrier::has_stream`] as read with the carrier.
+    pub(crate) fn has_stream(&self) -> bool {
+        self.has_stream
+    }
+
+    /// [`Carrier::stream_frame_max`] as read with the carrier.
+    pub(crate) fn stream_frame_max(&self) -> usize {
+        self.stream_frame_max
+    }
+}
+
+impl std::ops::Deref for Attached {
+    type Target = Arc<dyn Carrier>;
+
+    fn deref(&self) -> &Arc<dyn Carrier> {
+        &self.carrier
+    }
+}
+
 /// What one try of an emission came to ([`TxChannel::attempt`]).
 pub(crate) enum Attempt<'a> {
     /// The message is queued: what the caller does now. `carrier` is set when the caller is the
@@ -486,9 +530,9 @@ struct State {
     standing: Standing,
     sent: SentFrames,
     scratch: Vec<(u64, u64)>,
-    /// The attached carrier and [`CarrierSlot::generation`] it was read at: an emission reads it
+    /// The attached carrier, as it was read at [`CarrierSlot::generation`]: an emission reads it
     /// here (under the lock it takes anyway) instead of the slot's lock and a reference count.
-    carrier: Option<(u64, Arc<dyn Carrier>)>,
+    carrier: Option<Attached>,
     ended: bool,
     /// The channel's `END` is queued on the stream: the lane sends what waits, then it, under the
     /// key in force when the channel ended, and goes idle. (`ended` alone means nothing more is
@@ -1327,23 +1371,25 @@ impl TxChannel {
     ) -> Result<Attempt<'a>, Refused> {
         let mut st = self.state.lock();
         let generation = self.slot.generation();
-        if st.carrier.as_ref().is_none_or(|(at, _)| *at != generation) {
-            st.carrier = self.slot.get().map(|carrier| (generation, carrier));
+        if st
+            .carrier
+            .as_ref()
+            .is_none_or(|c| c.generation != generation)
+        {
+            st.carrier = self
+                .slot
+                .get()
+                .map(|carrier| Attached::new(generation, carrier));
         }
         let carrier = st.carrier.take();
-        let step = self.enqueue(
-            &mut st,
-            path,
-            payload,
-            opts,
-            stamp,
-            carrier.as_ref().map(|(_, c)| c),
-        );
+        let step = self.enqueue(&mut st, path, payload, opts, stamp, carrier.as_ref());
         let end = std::mem::take(&mut st.end_kick);
         // Created under the lock: a wake-up between the lock and the wait is not lost.
         let waiting = matches!(step, Ok(Step::Wait)).then(|| self.room.notified());
         let writer = match &step {
-            Ok(Step::Done(kick)) if kick.datagram => carrier.as_ref().map(|(_, c)| Arc::clone(c)),
+            Ok(Step::Done(kick)) if kick.datagram => {
+                carrier.as_ref().map(|c| Arc::clone(&c.carrier))
+            }
             _ => None,
         };
         st.carrier = carrier;
@@ -1447,7 +1493,7 @@ impl TxChannel {
         payload: &mut Bytes,
         opts: &EmitOptions,
         stamp: Stamp,
-        carrier: Option<&Arc<dyn Carrier>>,
+        carrier: Option<&Attached>,
     ) -> Result<Step, Refused> {
         let now = stamp.now;
         self.refresh_key(st);
@@ -3263,17 +3309,19 @@ pub(crate) struct Tx {
 
 /// The senders one space handle emits on in author slot 0, the node's own, by mode, so that an
 /// emission does not look the sender up by hashing the space's name: valid while [`Tx::epoch`] is
-/// what it was when it was kept. The channels of other slots are looked up.
+/// what it was when it was kept. The channels of other slots are looked up. Read by one snapshot
+/// (arc-swap: no lock, no reference counted, and an emitter never waits for another's), replaced
+/// by [`Self::keep`].
 #[derive(Default)]
-pub(crate) struct SenderCache(parking_lot::Mutex<[Option<Kept>; 3]>);
+pub(crate) struct SenderCache([arc_swap::ArcSwapOption<Kept>; 3]);
 
 /// A sender and the [`Tx::epoch`] it was kept at.
 type Kept = (u64, Arc<TxChannel>);
 
 impl SenderCache {
     /// Run `f` on the sender kept for `mode`, if `tx` has not replaced any sender since it was
-    /// kept; `None` when there is none to run it on. The cache is locked while `f` runs: `f` must
-    /// not call anything that emits (take the sender out by a clone to do that).
+    /// kept; `None` when there is none to run it on. `f` runs on a snapshot: a sender kept
+    /// meanwhile does not stop it.
     pub(crate) fn with<R>(
         &self,
         tx: &Tx,
@@ -3281,8 +3329,8 @@ impl SenderCache {
         f: impl FnOnce(&Arc<TxChannel>) -> R,
     ) -> Option<R> {
         let epoch = tx.epoch();
-        match &self.0.lock()[index(mode)] {
-            Some((at, held)) if *at == epoch => Some(f(held)),
+        match &*self.0[index(mode)].load() {
+            Some(kept) if kept.0 == epoch => Some(f(&kept.1)),
             _ => None,
         }
     }
@@ -3290,7 +3338,7 @@ impl SenderCache {
     /// Keep `sender` for `mode`; `epoch` is [`Tx::epoch`] as read **before** the sender was
     /// looked up, so a replacement that raced the lookup leaves the entry stale, never wrong.
     pub(crate) fn keep(&self, epoch: u64, mode: ChannelMode, sender: &Arc<TxChannel>) {
-        self.0.lock()[index(mode)] = Some((epoch, Arc::clone(sender)));
+        self.0[index(mode)].store(Some(Arc::new((epoch, Arc::clone(sender)))));
     }
 }
 

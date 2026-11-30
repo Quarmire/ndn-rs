@@ -369,12 +369,20 @@ impl Heap {
     pub async fn emit(
         &self,
         path: &Name,
-        bytes: Bytes,
+        mut bytes: Bytes,
         opts: EmitOptions,
     ) -> Result<(), EmitError> {
+        // The emission that waits for nothing (nearly every one) runs on one snapshot of the
+        // backend, with no reference counted on it; the call that must wait takes a reference,
+        // as it holds the backend across an await.
+        if let Backend::Held(held) = &**self.cell.backend.load()
+            && let Some(done) = held.emit_now(path, &mut bytes, &opts)
+        {
+            return done;
+        }
         let backend = self.cell.backend.load_full();
         match &*backend {
-            Backend::Held(held) => held.emit(path, bytes, opts).await,
+            Backend::Held(held) => held.emit_waiting(path, bytes, opts).await,
             #[cfg(feature = "attach")]
             Backend::Attached(space) => space.emit(path, bytes, opts).await,
         }

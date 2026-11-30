@@ -252,11 +252,37 @@ impl HeldHeap {
         mut bytes: Bytes,
         opts: EmitOptions,
     ) -> Result<(), EmitError> {
-        TxChannel::validate(&opts)?;
-        let mode = opts.mode.channel();
-        if let Some(done) = self.emit_kept(mode, path, &mut bytes, &opts) {
+        if let Some(done) = self.emit_now(path, &mut bytes, &opts) {
             return done;
         }
+        self.emit_waiting(path, bytes, opts).await
+    }
+
+    /// The part of [`Self::emit`] that awaits nothing: the options judged, then the emission on
+    /// the sender this handle keeps ([`Self::emit_kept`]). `None`: the general path
+    /// ([`Self::emit_waiting`]) decides. [`Heap::emit`](crate::Heap::emit) calls it on one
+    /// snapshot of the space's cell, before it takes a reference on the cell.
+    pub(crate) fn emit_now(
+        &self,
+        path: &Name,
+        bytes: &mut Bytes,
+        opts: &EmitOptions,
+    ) -> Option<Result<(), EmitError>> {
+        if let Err(e) = TxChannel::validate(opts) {
+            return Some(Err(e));
+        }
+        self.emit_kept(opts.mode.channel(), path, bytes, opts)
+    }
+
+    /// [`Self::emit`] for an emission whose options [`Self::emit_now`] judged and which it did not
+    /// take: the sender is looked up (or made), and a full queue is waited for.
+    pub(crate) async fn emit_waiting(
+        &self,
+        path: &Name,
+        mut bytes: Bytes,
+        opts: EmitOptions,
+    ) -> Result<(), EmitError> {
+        let mode = opts.mode.channel();
         let now = Instant::now();
         for _ in 0..2 {
             let channel = self.sender(mode, 0, now)?;

@@ -27,7 +27,7 @@ use super::queues::MIN_WEIGHT;
 use super::table::name_octets;
 use super::tx::{
     Attempt, BURST_GAP, KeySource, QUEUE_BYTES, Refused, SEQ_END, SEQ_HEADROOM, SINCE_REPLAY_EVERY,
-    Stamp, TxChannel, TxStats,
+    SenderCache, Stamp, Tx, TxChannel, TxStats,
 };
 use super::verbs::{Congestion, EmitError, EmitOptions, Window};
 use super::wire::ChannelMode;
@@ -493,6 +493,39 @@ async fn a_bind_made_by_an_emission_with_a_coarse_stamp_is_stamped_with_the_prec
         messages(&seen).iter().all(|m| m.name.is_none()),
         "300 ms after it the path is told by its id"
     );
+}
+
+/// The sender a space handle keeps is read on a snapshot (no lock, so a call that keeps another
+/// sender while it runs, which the mutex it was behind could not allow, does not deadlock), by
+/// mode, and it is stale as soon as the table gave another sender to any slot.
+#[tokio::test]
+async fn the_sender_cache_gives_its_sender_until_the_table_replaces_one() {
+    let rig = rig(ChannelMode::Reliable, LinkConfig::default());
+    let (tx, cache) = (Tx::default(), SenderCache::default());
+    let epoch = tx.epoch();
+    let reliable = ChannelMode::Reliable;
+    assert!(cache.with(&tx, reliable, |_| ()).is_none(), "nothing kept");
+    cache.keep(epoch, reliable, &rig.tx);
+    assert_eq!(cache.with(&tx, reliable, |held| held.id()), Some(CHANNEL));
+    assert!(
+        cache.with(&tx, ChannelMode::Latest, |_| ()).is_none(),
+        "kept by mode"
+    );
+    // A call keeps a sender while it runs on the one it holds.
+    let seen = cache.with(&tx, reliable, |held| {
+        cache.keep(epoch, reliable, held);
+        held.id()
+    });
+    assert_eq!(seen, Some(CHANNEL));
+    // The table gives a slot another sender: what was kept is stale, until it is kept again.
+    let made = tx.get_or_make(&name(0), reliable, 0, 1, || Arc::clone(&rig.tx));
+    assert_ne!(tx.epoch(), epoch);
+    assert!(cache.with(&tx, reliable, |_| ()).is_none());
+    cache.keep(tx.epoch(), reliable, &made);
+    assert!(cache.with(&tx, reliable, |_| ()).is_some());
+    // A sender kept with the epoch read before the replacement is stale, never wrong.
+    cache.keep(epoch, reliable, &made);
+    assert!(cache.with(&tx, reliable, |_| ()).is_none());
 }
 
 #[tokio::test]
