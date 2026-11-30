@@ -19,20 +19,22 @@
 //! no holder to be wrong about it (a `Trust::Verified` reader takes it at once). The author is
 //! this node's device and its person; the slot is the channel's.
 
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::Waker;
 use std::time::Duration;
 
+use arc_swap::{ArcSwap, Guard};
 use bytes::Bytes;
 use futures::task::AtomicWaker;
 use ndn_foundation_types::Name;
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::rt::{Instant, sleep, spawn};
 
 use super::FastMap;
-use super::items::{Out, Sink};
+use super::items::Sink;
 use super::latest::{PAIRS_MAX, Pair};
 use super::verbs::{Author, Emitted, Got, Kind};
 use super::wire::ChannelMode;
@@ -245,6 +247,25 @@ impl Ids {
 /// charged its length, so at most 1 MiB / (this + 64) of them are queued at once.
 const COPY_MAX: usize = 16 * 1024;
 
+/// The sinks a [`Local`] selected from a [`SinkSet`] at one of its generations.
+struct Selected {
+    generation: u64,
+    sinks: Box<[Arc<Sink>]>,
+}
+
+/// The sinks that take a channel's messages now, as [`Local::sinks`] read them: a borrow of the
+/// feed's cached selection (a slice), held for as long as this is. Reading it clones no `Arc`
+/// and takes no lock; it is not kept across an `await`.
+pub(crate) struct Readers(Guard<Arc<Selected>>);
+
+impl Deref for Readers {
+    type Target = [Arc<Sink>];
+
+    fn deref(&self) -> &[Arc<Sink>] {
+        &self.0.sinks
+    }
+}
+
 /// One channel's local feed: the sinks of its space and mode, and what an item of it carries.
 pub(crate) struct Local {
     set: Arc<SinkSet>,
@@ -253,8 +274,16 @@ pub(crate) struct Local {
     author: Arc<Author>,
     slot: u16,
     /// The sinks that take this channel's space and mode, as of the set's generation.
-    cached: RwLock<(u64, Arc<[Arc<Sink>]>)>,
+    cached: ArcSwap<Selected>,
     ids: Mutex<Ids>,
+}
+
+/// What a feed holds before it has selected, and after it let go: the generation no set has.
+fn nothing_selected() -> Arc<Selected> {
+    Arc::new(Selected {
+        generation: u64::MAX,
+        sinks: Box::new([]),
+    })
 }
 
 impl Local {
@@ -272,40 +301,47 @@ impl Local {
             mode,
             author,
             slot,
-            cached: RwLock::new((u64::MAX, Arc::from([]))),
+            cached: ArcSwap::new(nothing_selected()),
             ids: Mutex::new(Ids::default()),
         }
     }
 
-    /// The sinks that take this channel's messages now; empty when no `Items` does. Read with no
-    /// lock but the cache's, so a node with no reader pays one atomic and one shared lock.
-    pub(crate) fn sinks(&self) -> Arc<[Arc<Sink>]> {
+    /// The sinks that take this channel's messages now; empty when no `Items` does. A node with
+    /// no reader pays one atomic load of the set's generation and one borrow of the cache (no
+    /// lock, no reference count); the cache is built again only when the set's generation moved,
+    /// so a reader added or removed between two emissions is seen by the next one.
+    pub(crate) fn sinks(&self) -> Readers {
         let generation = self.set.generation();
-        {
-            let cached = self.cached.read();
-            if cached.0 == generation {
-                return Arc::clone(&cached.1);
-            }
+        let cached = self.cached.load();
+        if cached.generation == generation {
+            return Readers(cached);
         }
-        let mine: Arc<[Arc<Sink>]> = self
+        drop(cached);
+        let mine: Box<[Arc<Sink>]> = self
             .set
             .lock()
             .iter()
             .filter(|s| s.takes(&self.space, self.mode))
             .cloned()
             .collect();
-        *self.cached.write() = (generation, Arc::clone(&mine));
-        mine
+        self.cached.store(Arc::new(Selected {
+            generation,
+            sinks: mine,
+        }));
+        Readers(self.cached.load())
     }
 
     /// Forget the readers this feed last saw: its channel ended, and a reader that is gone must
     /// not stay alive because the feed names it.
     pub(crate) fn release(&self) {
-        *self.cached.write() = (u64::MAX, Arc::from([]));
+        self.cached.store(nothing_selected());
     }
 
     /// The first of `sinks` that takes `path`, is a `Block` reader and has no room for a message
-    /// of `payload` octets: an emission of a `Reliable` or `Window` channel waits for it.
+    /// of `payload` octets: an emission of a `Reliable` or `Window` channel waits for it. Every
+    /// sink is asked before anything is given to any (the caller delivers only when none
+    /// blocks), and the answer for a sink with room is a load of one atomic, no lock
+    /// ([`Sink::blocks_path`]).
     pub(crate) fn blocked_by(
         sinks: &[Arc<Sink>],
         path: &Name,
@@ -320,6 +356,10 @@ impl Local {
     /// the readers (item 9), and only a payload too large to copy is cloned, so the sender's own
     /// buffer is not made shared for a message that is copied (a clone of a `Bytes` that is one
     /// vector's allocates a shared header, and later frees it).
+    ///
+    /// The item is built once and **moved** into the last reader that wants it (cloned for each
+    /// one before it): with one reader, the item goes from where it is built into the reader's
+    /// queue under that sink's one lock.
     pub(crate) fn deliver(
         &self,
         sinks: &[Arc<Sink>],
@@ -329,10 +369,10 @@ impl Local {
         seq: u64,
     ) {
         // Nothing is made for a message no reader's selector keeps.
-        if !sinks.iter().any(|s| s.wants(path)) {
+        let mut wanting = sinks.iter().filter(|s| s.wants(path));
+        let Some(mut sink) = wanting.next() else {
             return;
-        }
-        let last = sinks.len() - 1;
+        };
         let (id, bound) = if self.mode == ChannelMode::Latest {
             self.ids.lock().of(path)
         } else {
@@ -343,25 +383,23 @@ impl Local {
         } else {
             payload.clone()
         };
+        let pair = Pair::local(channel, id, bound);
         let weight = payload.len();
-        let mut out = [Out {
-            pair: Pair::local(channel, id, bound),
-            seq,
-            weight,
-            got: Some(Got {
-                path: path.clone(),
-                bytes: payload,
-                author: Arc::clone(&self.author),
-                kind: Kind::Emitted(Emitted {
-                    seq,
-                    slot: self.slot,
-                    stands: None,
-                    verified: true,
-                }),
+        let got = Got {
+            path: path.clone(),
+            bytes: payload,
+            author: Arc::clone(&self.author),
+            kind: Kind::Emitted(Emitted {
+                seq,
+                slot: self.slot,
+                stands: None,
+                verified: true,
             }),
-        }];
-        for (at, sink) in sinks.iter().enumerate() {
-            sink.deliver_local(self.mode, &mut out, at == last);
+        };
+        for next in wanting {
+            sink.deliver_local(self.mode, pair, seq, weight, got.clone());
+            sink = next;
         }
+        sink.deliver_local(self.mode, pair, seq, weight, got);
     }
 }

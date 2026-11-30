@@ -1090,3 +1090,227 @@ async fn the_channels_kept_readers_follow_the_nodes_readers() {
     );
     assert_eq!(seen(&mut second), ["3"]);
 }
+
+// ---- the emitting side of the feed: one pass for the check and the push -------------------------
+
+/// A `Reliable` reader of `space()` with the given congestion, in `set`.
+fn reader_in(
+    set: &std::sync::Arc<super::local::SinkSet>,
+    congestion: Congestion,
+) -> std::sync::Arc<super::items::Sink> {
+    use super::items::Sink;
+    use super::verbs::Modes;
+    use super::wire::ChannelMode;
+
+    let sink = std::sync::Arc::new(Sink::new(
+        space(),
+        everything(),
+        Modes::only(ChannelMode::Reliable),
+        congestion,
+        Trust::Prompt,
+    ));
+    set.add(std::sync::Arc::clone(&sink));
+    sink
+}
+
+/// The feed of a `Reliable` channel of `space()` over `set`.
+fn reliable_feed(set: &std::sync::Arc<super::local::SinkSet>) -> super::local::Local {
+    use super::verbs::Author;
+    use super::wire::ChannelMode;
+
+    super::local::Local::new(
+        std::sync::Arc::clone(set),
+        space(),
+        ChannelMode::Reliable,
+        Author::shared(n("/person"), n("/device")),
+        0,
+    )
+}
+
+/// An emission that a `Block` reader holds back changes nothing for any other reader: the room is
+/// asked of every reader before any is given anything, so the reader with room is given the
+/// message once, when the full one has made room, and not before (and the emission takes no
+/// sequence while it waits).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_with_no_room_holds_back_the_emission_for_every_reader() {
+    let (_dev, _node, heap) = solo_heap().await;
+    let mut full = heap.get(everything(), emitted_only()).unwrap();
+    let mut open = heap.get(everything(), emitted_only()).unwrap();
+    let chunk = eighth();
+    for i in 0..8 {
+        heap.emit(
+            &n(&format!("/m{i}")),
+            chunk.clone(),
+            EmitOptions::reliable(),
+        )
+        .await
+        .unwrap();
+    }
+    // `open` reads everything: it has room, `full` does not.
+    assert_eq!(drain(&mut open).len(), 8);
+    let late = n("/m8");
+    let mut ninth = Box::pin(heap.emit(&late, chunk.clone(), EmitOptions::reliable()));
+    for _ in 0..3 {
+        assert!(ninth.as_mut().now_or_never().is_none(), "held back");
+        assert!(
+            drain(&mut open).is_empty(),
+            "the reader with room is given nothing while another has none"
+        );
+    }
+    let first = full.next().await.unwrap().unwrap();
+    assert_eq!(first.path, n("/m0"));
+    tokio::time::timeout(Duration::from_secs(2), ninth)
+        .await
+        .expect("room again")
+        .unwrap();
+    let given: Vec<Got> = drain(&mut open).into_iter().map(Result::unwrap).collect();
+    assert_eq!(given.len(), 1, "given once, after the wait");
+    assert_eq!(given[0].path, n("/m8"));
+    assert_eq!(
+        emitted(&given[0]).seq,
+        emitted(&first).seq + 8,
+        "no sequence was taken while it waited"
+    );
+    let rest: Vec<Got> = drain(&mut full).into_iter().map(Result::unwrap).collect();
+    assert_eq!(rest.len(), 8);
+    assert_eq!(emitted(&rest[7]).seq, emitted(&first).seq + 8);
+}
+
+/// The same at the feed's own level, with two readers in one set: while one blocks, `deliver` is
+/// not called and the other holds nothing; a reader that is closed, or dropping, never blocks.
+#[test]
+fn the_feed_asks_every_reader_before_it_gives_any_and_a_closed_reader_blocks_nothing() {
+    use super::fifo::QUEUE_BYTES;
+    use super::local::Local;
+
+    let set = std::sync::Arc::new(super::local::SinkSet::default());
+    let feed = reliable_feed(&set);
+    let full = reader_in(&set, Congestion::Block);
+    let open = reader_in(&set, Congestion::Block);
+    let dropping = reader_in(&set, Congestion::Drop);
+    let path = n("/a");
+    let chunk = eighth();
+    for seq in 0..8 {
+        let sinks = feed.sinks();
+        assert!(Local::blocked_by(&sinks, &path, chunk.len()).is_none());
+        feed.deliver(&sinks, 1, &path, &chunk, seq);
+        // Only `open` reads: `full` and `dropping` keep what they were given.
+        assert_eq!(open.queued().len(), 1);
+    }
+    assert_eq!(full.charged(), QUEUE_BYTES, "eight fill the bound exactly");
+    let sinks = feed.sinks();
+    assert_eq!(sinks.len(), 3);
+    let blocked = Local::blocked_by(&sinks, &path, chunk.len()).expect("`full` has no room");
+    assert!(std::sync::Arc::ptr_eq(&blocked, &full));
+    assert!(open.queued().is_empty(), "asking gave `open` nothing");
+    // A small message does not fit either: the bound is the charged octets.
+    assert!(Local::blocked_by(&sinks, &path, 1).is_some());
+    // A reader that is closed never makes an emitter wait; one that is dropped neither.
+    full.close();
+    assert!(Local::blocked_by(&sinks, &path, chunk.len()).is_none());
+    full.cancel();
+    assert_eq!(full.charged(), 0);
+    assert_eq!(
+        dropping.queued().len(),
+        8,
+        "a dropping reader was given them"
+    );
+}
+
+/// A reader added or removed between two emissions is seen by the second; `release` lets go of
+/// every reader; a view taken earlier is the view it was.
+#[test]
+fn a_reader_added_or_removed_between_two_emissions_is_seen_by_the_next_and_release_drops_them() {
+    use std::sync::Arc;
+
+    let set = Arc::new(super::local::SinkSet::default());
+    let feed = reliable_feed(&set);
+    let path = n("/a");
+    let x = Bytes::from_static(b"x");
+    assert!(feed.sinks().is_empty());
+    feed.deliver(&feed.sinks(), 1, &path, &x, 0);
+
+    let a = reader_in(&set, Congestion::Block);
+    let before = feed.sinks();
+    assert_eq!(before.len(), 1);
+    let b = reader_in(&set, Congestion::Block);
+    assert_eq!(before.len(), 1, "a view taken earlier is the view it was");
+    drop(before);
+    feed.deliver(&feed.sinks(), 1, &path, &x, 1);
+    assert_eq!((a.queued().len(), b.queued().len()), (1, 1), "both saw it");
+
+    set.remove(&a);
+    let after = feed.sinks();
+    assert_eq!(after.len(), 1);
+    assert!(Arc::ptr_eq(&after[0], &b));
+    feed.deliver(&after, 1, &path, &x, 2);
+    drop(after);
+    assert_eq!(
+        (a.queued().len(), b.queued().len()),
+        (0, 1),
+        "a was removed"
+    );
+
+    // The feed names `b` until it selects again or lets go.
+    let weak = Arc::downgrade(&b);
+    set.remove(&b);
+    drop(b);
+    assert!(weak.upgrade().is_some(), "the cached view names it");
+    feed.release();
+    assert!(weak.upgrade().is_none(), "release lets go of the readers");
+    assert!(feed.sinks().is_empty());
+}
+
+/// The check and the push, with a reader that pops at any moment between them: an emitter that
+/// asks the room and then gives the message (the order `enqueue` uses) loses no message and gives
+/// none twice, however the reader's reads fall between the two, and the queue never passes its
+/// bound (one emitter: what the check let through fits).
+#[test]
+fn a_reader_that_pops_between_the_check_and_the_push_loses_and_repeats_nothing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::fifo::QUEUE_BYTES;
+    use super::local::Local;
+
+    const N: u64 = 30_000;
+    let set = Arc::new(super::local::SinkSet::default());
+    let feed = reliable_feed(&set);
+    let sink = reader_in(&set, Congestion::Block);
+    let done = Arc::new(AtomicBool::new(false));
+    let popper = {
+        let (sink, done) = (Arc::clone(&sink), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let mut seqs = Vec::new();
+            loop {
+                let finished = done.load(Ordering::Acquire);
+                let batch = sink.queued();
+                let empty = batch.is_empty();
+                seqs.extend(batch.iter().map(|got| emitted(got).seq));
+                if finished && empty {
+                    return seqs;
+                }
+                if empty {
+                    std::thread::yield_now();
+                }
+            }
+        })
+    };
+    let path = n("/a");
+    // Over 16 KiB: shared, not copied, so the loop is the check and the push and not a memcpy.
+    let payload = Bytes::from(vec![9u8; 40 * 1024]);
+    for seq in 0..N {
+        loop {
+            let sinks = feed.sinks();
+            if Local::blocked_by(&sinks, &path, payload.len()).is_none() {
+                feed.deliver(&sinks, 1, &path, &payload, seq);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(sink.charged() <= QUEUE_BYTES, "the bound holds at {seq}");
+    }
+    done.store(true, Ordering::Release);
+    let seqs = popper.join().unwrap();
+    assert_eq!(seqs, (0..N).collect::<Vec<_>>(), "all, once, in order");
+}
