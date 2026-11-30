@@ -55,6 +55,11 @@ aes-gcm           = { version = "0.10", default-features = false, features = ["a
 chacha20poly1305  = { version = "0.10", default-features = false }
 tokio      = { workspace = true, features = ["sync"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `CLOCK_MONOTONIC_COARSE` for `rt::coarse_now` (the emission's stamp): a safe call (the
+# workspace denies `unsafe`), the vDSO read, no libc binding of our own. `time` only.
+rustix     = { version = "1", default-features = false, features = ["time"] }
+
 # Native tests check `ring`'s frames against RustCrypto's: the wasm32 seal.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 aes-gcm           = { version = "0.10", default-features = false, features = ["aes"] }

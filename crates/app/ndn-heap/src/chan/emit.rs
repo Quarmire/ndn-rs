@@ -254,10 +254,10 @@ impl HeldHeap {
     ) -> Result<(), EmitError> {
         TxChannel::validate(&opts)?;
         let mode = opts.mode.channel();
-        let now = Instant::now();
-        if let Some(done) = self.emit_kept(mode, path, &mut bytes, &opts, now) {
+        if let Some(done) = self.emit_kept(mode, path, &mut bytes, &opts) {
             return done;
         }
+        let now = Instant::now();
         for _ in 0..2 {
             let channel = self.sender(mode, 0, now)?;
             match channel.emit_taking(path, &mut bytes, &opts, now).await {
@@ -282,7 +282,6 @@ impl HeldHeap {
         path: &Name,
         bytes: &mut Bytes,
         opts: &EmitOptions,
-        now: Instant,
     ) -> Option<Result<(), EmitError>> {
         let node = &self.node;
         let generation = node.judge.generation();
@@ -295,17 +294,20 @@ impl HeldHeap {
             if !live {
                 return None;
             }
-            match held.attempt(path, bytes, opts, now) {
+            // The stamp of the emission (`TxChannel::stamp`): the coarse clock where every use of
+            // it is liveness or cost, the precise one for the rest.
+            let stamp = held.stamp(opts, bytes.len());
+            match held.attempt(path, bytes, opts, stamp) {
                 Ok(Attempt::Done { kick, carrier }) => {
                     // The writer runs after the cache is released: it calls the carrier.
                     let runner = kick.any().then(|| Arc::clone(held));
-                    Some(Ok((runner, kick, carrier)))
+                    Some(Ok((runner, kick, carrier, stamp.now)))
                 }
                 Ok(Attempt::Wait(_) | Attempt::WaitLocal(_)) | Err(Refused::Gone) => None,
                 Err(Refused::Error(e)) => Some(Err(e)),
             }
         })??;
-        let (runner, kick, carrier) = match tried {
+        let (runner, kick, carrier, now) = match tried {
             Ok(done) => done,
             Err(e) => return Some(Err(e)),
         };

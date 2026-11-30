@@ -408,6 +408,36 @@ pub(crate) struct Kick {
     stream: bool,
 }
 
+/// The instant an emission is stamped with ([`TxChannel::stamp`]), and whether it was read from
+/// the coarse clock.
+#[derive(Clone, Copy)]
+pub(crate) struct Stamp {
+    pub(crate) now: Instant,
+    coarse: bool,
+}
+
+impl Stamp {
+    /// A stamp that is as exact as `now` is.
+    pub(crate) fn precise(now: Instant) -> Stamp {
+        Stamp { now, coarse: false }
+    }
+
+    /// A stamp read from the coarse clock.
+    pub(crate) fn coarse(now: Instant) -> Stamp {
+        Stamp { now, coarse: true }
+    }
+
+    /// The instant a bind made by this emission is stamped with: the precise clock when the stamp
+    /// is coarse (a bind is rare, and the table measures `BIND_WINDOW` from it), else `now`.
+    fn bound_at(self) -> Instant {
+        if self.coarse {
+            Instant::now()
+        } else {
+            self.now
+        }
+    }
+}
+
 /// What one try of an emission came to ([`TxChannel::attempt`]).
 pub(crate) enum Attempt<'a> {
     /// The message is queued: what the caller does now. `carrier` is set when the caller is the
@@ -1249,7 +1279,7 @@ impl TxChannel {
     ) -> Result<(), Refused> {
         Self::validate(opts)?;
         loop {
-            match self.attempt(path, payload, opts, now)? {
+            match self.attempt(path, payload, opts, Stamp::precise(now))? {
                 Attempt::Done { kick, carrier } => {
                     self.run(kick, carrier.as_ref(), now);
                     return Ok(());
@@ -1260,6 +1290,31 @@ impl TxChannel {
         }
     }
 
+    /// The stamp an emission of `len` octets with `opts` is given on [`Self::attempt`]: the
+    /// coarse clock ([`crate::rt::coarse_now`], never ahead of the precise clock and at most
+    /// [`crate::rt::COARSE_LAG`] behind) where every use of the reading is liveness or cost
+    /// ([`Self::stamps_coarsely`] says which and why), the precise clock for any other.
+    pub(crate) fn stamp(&self, opts: &EmitOptions, len: usize) -> Stamp {
+        if self.stamps_coarsely(opts, len) {
+            Stamp::coarse(crate::rt::coarse_now())
+        } else {
+            Stamp::precise(Instant::now())
+        }
+    }
+
+    /// Whether every use of the instant an emission is stamped with can read a clock that is a
+    /// little behind. It is a **whole `Reliable` message with no `stand`**: there the reading goes
+    /// only to the name table (`peek` and `touch_id`: whether the message is within `BIND_WINDOW`
+    /// of its bind, which a reading behind only extends, and the id's `last_used`, which the
+    /// sweep reads with the lag added) and to `Pending::at`, which only a `Window` message's
+    /// history reads. Everything else keeps the precise clock: a `stand` (the standing value's
+    /// lifetime), `Window` (the history's age), `Latest` (the datagram lane's `BURST_GAP` of 50 us
+    /// is finer than the coarse tick; the inline writer's burst test reads it), a message over one
+    /// frame (its fragments' checkpoint spacing, `ckpt.last`).
+    pub(crate) fn stamps_coarsely(&self, opts: &EmitOptions, len: usize) -> bool {
+        self.mode == ChannelMode::Reliable && opts.stand.is_none() && len <= self.message_limit
+    }
+
     /// One try of an emission: the queue step under the lock. Nothing changes when it is refused
     /// or must wait. The carrier is read from the state (kept by generation), and handed back
     /// only when the caller is to write datagrams.
@@ -1268,7 +1323,7 @@ impl TxChannel {
         path: &Name,
         payload: &mut Bytes,
         opts: &EmitOptions,
-        now: Instant,
+        stamp: Stamp,
     ) -> Result<Attempt<'a>, Refused> {
         let mut st = self.state.lock();
         let generation = self.slot.generation();
@@ -1281,7 +1336,7 @@ impl TxChannel {
             path,
             payload,
             opts,
-            now,
+            stamp,
             carrier.as_ref().map(|(_, c)| c),
         );
         let end = std::mem::take(&mut st.end_kick);
@@ -1391,9 +1446,10 @@ impl TxChannel {
         path: &Name,
         payload: &mut Bytes,
         opts: &EmitOptions,
-        now: Instant,
+        stamp: Stamp,
         carrier: Option<&Arc<dyn Carrier>>,
     ) -> Result<Step, Refused> {
+        let now = stamp.now;
         self.refresh_key(st);
         if st.ended {
             return Err(Refused::Gone);
@@ -1644,7 +1700,9 @@ impl TxChannel {
             Some(used) => used,
             None => {
                 let octets = fresh_octets.unwrap_or_else(|| table::name_octets(path));
-                st.bind(&self.stats, path, octets, now, stream)
+                // A bind is stamped with the precise clock when the stamp is coarse: the table's
+                // window (`BIND_WINDOW`) is measured from it (chan/table.rs, Which clock).
+                st.bind(&self.stats, path, octets, stamp.bound_at(), stream)
                     .map_err(Refused::Error)?
             }
         };

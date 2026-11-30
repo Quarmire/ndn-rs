@@ -26,8 +26,8 @@ use super::message::{Origin, ReadMessage};
 use super::queues::MIN_WEIGHT;
 use super::table::name_octets;
 use super::tx::{
-    BURST_GAP, KeySource, QUEUE_BYTES, Refused, SEQ_END, SEQ_HEADROOM, SINCE_REPLAY_EVERY,
-    TxChannel, TxStats,
+    Attempt, BURST_GAP, KeySource, QUEUE_BYTES, Refused, SEQ_END, SEQ_HEADROOM, SINCE_REPLAY_EVERY,
+    Stamp, TxChannel, TxStats,
 };
 use super::verbs::{Congestion, EmitError, EmitOptions, Window};
 use super::wire::ChannelMode;
@@ -394,6 +394,104 @@ async fn an_emission_hashes_its_path_once() {
         rig.tx.table_lookups() - before,
         10,
         "one hash of the path for each of 10 emissions"
+    );
+}
+
+/// Which emissions may be stamped with the coarse clock (`TxChannel::stamps_coarsely`): only a
+/// whole `Reliable` message with no `stand`. Every other use of the stamp reads a bound that a
+/// tick would blur: a standing value's lifetime, the window's age, the datagram lane's 50 us
+/// `BURST_GAP`, the checkpoint spacing of a run of fragments.
+#[tokio::test]
+async fn only_a_whole_reliable_message_with_no_stand_is_stamped_with_the_coarse_clock() {
+    let window = Window::default();
+    let stand = Duration::from_secs(5);
+    for (mode, opts, len, coarse) in [
+        (ChannelMode::Reliable, EmitOptions::reliable(), 8, true),
+        (
+            ChannelMode::Reliable,
+            EmitOptions::reliable(),
+            MESSAGE_DEFAULT,
+            true,
+        ),
+        (
+            ChannelMode::Reliable,
+            EmitOptions::reliable(),
+            MESSAGE_DEFAULT + 1,
+            false,
+        ),
+        (
+            ChannelMode::Reliable,
+            EmitOptions::reliable().standing(stand),
+            8,
+            false,
+        ),
+        (ChannelMode::Latest, EmitOptions::latest(), 8, false),
+        (
+            ChannelMode::Latest,
+            EmitOptions::latest().standing(stand),
+            8,
+            false,
+        ),
+        (ChannelMode::Window, EmitOptions::window(window), 8, false),
+    ] {
+        let rig = rig(mode, LinkConfig::default());
+        assert_eq!(
+            rig.tx.stamps_coarsely(&opts, len),
+            coarse,
+            "{mode:?} {len} octets, stand {:?}",
+            opts.stand
+        );
+    }
+}
+
+/// A bind is stamped with the precise clock when the emission's stamp is coarse, so the window of
+/// 200 ms in which every message names its path is measured from the true time of the bind, and
+/// lasts at least that long whatever the coarse clock reads. The stamps here are a second behind
+/// (far more than `COARSE_LAG`): were the bind stamped with them, a message 100 ms later would
+/// see a bind a second old.
+#[tokio::test]
+async fn a_bind_made_by_an_emission_with_a_coarse_stamp_is_stamped_with_the_precise_clock() {
+    let mut rig = rig(ChannelMode::Reliable, LinkConfig::default());
+    let opts = EmitOptions::reliable();
+    let path = name(3);
+    let t = Instant::now();
+    let behind = Stamp::coarse(t - Duration::from_secs(1));
+    async fn send_with(rig: &Rig, path: &Name, opts: &EmitOptions, stamp: Stamp) {
+        let mut payload = Bytes::from_static(b"v");
+        match rig.tx.attempt(path, &mut payload, opts, stamp).unwrap() {
+            Attempt::Done { kick, carrier } => rig.tx.run(kick, carrier.as_ref(), stamp.now),
+            _ => panic!("the message is queued"),
+        }
+        settle(&rig.tx).await;
+    }
+    // The bind, and the three named messages (the bind is the first).
+    for _ in 0..3 {
+        send_with(&rig, &path, &opts, behind).await;
+    }
+    let _ = stream(&mut rig);
+    send_with(
+        &rig,
+        &path,
+        &opts,
+        Stamp::precise(t + Duration::from_millis(100)),
+    )
+    .await;
+    let seen = stream(&mut rig);
+    assert!(
+        messages(&seen).iter().all(|m| m.name.is_some()),
+        "100 ms after the bind every message still names its path"
+    );
+    send_with(
+        &rig,
+        &path,
+        &opts,
+        Stamp::precise(t + Duration::from_millis(300)),
+    )
+    .await;
+    let seen = stream(&mut rig);
+    assert!(
+        messages(&seen).iter().all(|m| m.name.is_none()),
+        "300 ms after it the path is told by its id"
     );
 }
 

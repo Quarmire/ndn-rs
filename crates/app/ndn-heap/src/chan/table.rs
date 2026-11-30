@@ -10,7 +10,12 @@
 //! * An id is reused only after every other free id was: the one reused was idle at least
 //!   [`UNBIND_IDLE`] before it was freed, so no datagram that names it can still be in flight.
 //!
-//! The table is pure state: every operation takes the instant it happens at.
+//! The table is pure state: every operation takes the instant it happens at. **Which clock** an
+//! instant comes from matters in two places: a bind is stamped with the precise clock (it is
+//! rare), and the touch of an emission may be stamped with the coarse one
+//! ([`crate::rt::coarse_now`], never ahead of the precise clock). So the age that
+//! [`BIND_WINDOW`] is measured against is at most the true age (the window lasts **at least**
+//! its 200 ms), and the idle time of [`Table::sweep`] is read with [`COARSE_LAG`] added.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -21,7 +26,7 @@ use ndn_tlv::TlvReader;
 
 use super::limits::{NAME_MAX, NAMES_PER_CHANNEL};
 use super::wire::TABLE_BINDS_MAX;
-use crate::rt::Instant;
+use crate::rt::{COARSE_LAG, Instant};
 
 /// The first messages under a new id that carry the name inline: three.
 pub(crate) const NAMED_FIRST: u8 = 3;
@@ -184,6 +189,13 @@ impl Table {
 
     /// Free the ids not used for [`UNBIND_IDLE`], when the table is at [`SWEEP_PERCENT`] of its
     /// size and the last sweep was [`SWEEP_EVERY`] ago. Returns the ids freed, lowest first.
+    ///
+    /// `last_used` is stamped by an emission with the coarse clock ([`crate::rt::coarse_now`]),
+    /// which is never ahead of the precise one and at most [`COARSE_LAG`] behind it, while `now`
+    /// here is a precise reading (the sweep is run by a bind). So an id's idle time as measured
+    /// here is at most its true idle time plus [`COARSE_LAG`], and it is freed only once it
+    /// reads [`UNBIND_IDLE`] plus that: **after at least [`UNBIND_IDLE`] of true idleness**,
+    /// which is what makes its reuse safe.
     pub(crate) fn sweep(&mut self, now: Instant) -> Vec<u64> {
         if self.live * 100 < NAMES_PER_CHANNEL as usize * SWEEP_PERCENT {
             return Vec::new();
@@ -201,7 +213,8 @@ impl Table {
             .enumerate()
             .filter_map(|(id, e)| {
                 let e = e.as_ref()?;
-                (now.saturating_duration_since(e.last_used) >= UNBIND_IDLE).then_some(id as u64)
+                (now.saturating_duration_since(e.last_used) >= UNBIND_IDLE + COARSE_LAG)
+                    .then_some(id as u64)
             })
             .collect();
         for &id in &idle {
@@ -422,6 +435,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_id_stamped_by_the_coarse_clock_is_freed_only_after_unbind_idle_of_true_idleness() {
+        let (mut t, t0) = (Table::default(), Instant::now());
+        for i in 0..3687 {
+            bound(&mut t, i, t0);
+        }
+        // Every id is touched at `stamp`: a coarse reading, which is COARSE_LAG behind the moment
+        // of the touch at most (and the sweep's own reading is precise).
+        let stamp = t0 + Duration::from_secs(10);
+        let touched = stamp + COARSE_LAG;
+        for i in 0..3687 {
+            t.touch(&name(i), stamp).unwrap();
+        }
+        assert!(
+            t.sweep(touched + UNBIND_IDLE - Duration::from_millis(1))
+                .is_empty(),
+            "a millisecond short of UNBIND_IDLE after the true touch, no id is idle enough"
+        );
+        assert_eq!(
+            t.sweep(touched + UNBIND_IDLE + SWEEP_EVERY).len(),
+            3687,
+            "UNBIND_IDLE of true idleness frees them all"
+        );
+    }
+
     /// A name is chosen by the sender's own application (and a peer's path may be chosen by a
     /// remote writer), so the table's hash must be keyed: an attacker who cannot read the key
     /// cannot build names that collide. The table uses `foldhash::fast::RandomState` (a seed per
@@ -432,9 +470,19 @@ mod tests {
         use std::hash::BuildHasher;
         let n = name(1);
         let (a, b) = (Table::default(), Table::default());
-        let (ha, hb) = (a.by_name.hasher().hash_one(&n), b.by_name.hasher().hash_one(&n));
-        assert_ne!(ha, hb, "two tables share one hash of a name: the hash is not keyed");
-        assert_eq!(ha, a.by_name.hasher().hash_one(&n), "a table's hash is stable");
+        let (ha, hb) = (
+            a.by_name.hasher().hash_one(&n),
+            b.by_name.hasher().hash_one(&n),
+        );
+        assert_ne!(
+            ha, hb,
+            "two tables share one hash of a name: the hash is not keyed"
+        );
+        assert_eq!(
+            ha,
+            a.by_name.hasher().hash_one(&n),
+            "a table's hash is stable"
+        );
     }
 
     #[test]
