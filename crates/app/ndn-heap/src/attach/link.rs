@@ -6,8 +6,8 @@
 //! descriptor: a [`Peer`] says who is on the other side, a [`Blob`] is octets that nobody can
 //! change any more, and the link, not the codec, knows whether a record came with a blob.
 //!
-//! **What each call promises** (the link's obligations; the loopback of
-//! [`test_kit`](super::test_kit) keeps the same promises, and ndn-agent's link is tested against
+//! **What each call promises** (the link's obligations; the in-memory loopback of `test_kit`
+//! keeps the same promises, and ndn-agent's link is tested against
 //! the same list):
 //!
 //! * [`AttachLink::send`] awaits room in the ring ([`RING_SLOTS`] records, one record per slot,

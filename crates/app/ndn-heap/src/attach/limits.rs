@@ -1,0 +1,160 @@
+//! What one app may cost the holder, as data (`SHAPES-ATTACH.md` §5.2): [`DispatcherLimits`].
+//!
+//! The values are the design's first ones, to be tuned by the owner after the dispatcher is
+//! measured; a program that embeds the dispatcher passes its own. Every limit the dispatcher
+//! meets is refused with a `REFUSED` that names it and says what to do, and the limits that
+//! guard the link itself (a flood, a stalled app, an unreadable stream) close it.
+//!
+//! The rates are token buckets ([`Rate`]) on tokio's clock, so a paused clock moves them.
+
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+/// A rate: `per_second` units a second, with a bucket of `burst` units that may be spent at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate {
+    /// Units added to the bucket each second.
+    pub per_second: u32,
+    /// The most units the bucket holds: what may be spent at once.
+    pub burst: u32,
+}
+
+/// The bounds of one holder and of each connection to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatcherLimits {
+    /// Requests of one connection awaiting an answer (`PUT`, `KEPT`, `CHANGE`, ...): over it
+    /// the request is refused `Busy` and the app asks again after [`Self::request_retry`].
+    pub requests_in_flight: usize,
+    /// What the `H_RETRY` of that refusal says.
+    pub request_retry: Duration,
+    /// Spaces one connection holds open (`OPEN`, `CREATE`, `JOIN`): over it, `TooMany`.
+    pub open_interests: usize,
+    /// `WATCH` streams of one connection.
+    pub watches_per_connection: usize,
+    /// `WATCH` streams of all connections together.
+    pub watches_per_holder: usize,
+    /// Prefixes one connection serves (of the space's 64, shared by every app).
+    pub serves_per_connection: usize,
+    /// `QUESTION`s outstanding on one connection: over it the proxy passes.
+    pub questions_per_connection: usize,
+    /// `QUESTION`s outstanding for one `SERVE`.
+    pub questions_per_serve: usize,
+    /// `PUT`s of one connection: over it, `Busy` with the bucket's wait.
+    pub put_rate: Rate,
+    /// `PUT`s of all connections together.
+    pub put_rate_holder: Rate,
+    /// Records of one connection, read or not: over it, `Busy`.
+    pub record_rate: Rate,
+    /// A connection that reads more than `flood_factor` times [`Self::record_rate`] for
+    /// [`Self::flood_for`] is closed.
+    pub flood_factor: u32,
+    /// How long such a rate lasts before the link is closed.
+    pub flood_for: Duration,
+    /// Blob octets of one connection's `PUT`s in flight (until `put` returns).
+    pub blob_octets_per_connection: u64,
+    /// Blob octets of all connections' `PUT`s in flight.
+    pub blob_octets_per_holder: u64,
+    /// The urgent queue, octets (replies, refusals, `GRANT_CHANGED`, `SPACE_STATE`): over it the
+    /// link is closed, since an app that sends requests and reads no answer is hostile.
+    pub urgent_queue: usize,
+    /// The bulk queue, octets (`ITEM`, `QUESTION`, `NOTICE`, large replies): a stream pulls its
+    /// next item only while it is under it.
+    pub bulk_queue: usize,
+    /// How long output may be pending with no progress before the link is closed (`Silent`).
+    pub app_stall: Duration,
+    /// Malformed records in a row that close the link.
+    pub malformed_in_a_row: usize,
+    /// Replies for a request the holder never made, in [`Self::unknown_replies_window`], that
+    /// close the link.
+    pub unknown_replies: usize,
+    /// The window of [`Self::unknown_replies`].
+    pub unknown_replies_window: Duration,
+    /// The most often a connection is pushed one space's `SPACE_STATE`.
+    pub state_push_window: Duration,
+    /// The (space, right) pairs one connection has `AttachAuth::asked` of: the panel's list is
+    /// the implementor's to bound, and this bounds what one connection can ask it.
+    pub asks_per_connection: usize,
+    /// How long the teardown of a lost connection waits for the `put`s it had read.
+    pub drain: Duration,
+}
+
+impl Default for DispatcherLimits {
+    fn default() -> Self {
+        DispatcherLimits {
+            requests_in_flight: 64,
+            request_retry: Duration::from_millis(10),
+            open_interests: 256,
+            watches_per_connection: 256,
+            watches_per_holder: 1024,
+            serves_per_connection: 16,
+            questions_per_connection: 32,
+            questions_per_serve: 8,
+            put_rate: Rate {
+                per_second: 2_000,
+                burst: 256,
+            },
+            put_rate_holder: Rate {
+                per_second: 4_000,
+                burst: 512,
+            },
+            record_rate: Rate {
+                per_second: 20_000,
+                burst: 2_000,
+            },
+            flood_factor: 10,
+            flood_for: Duration::from_secs(5),
+            blob_octets_per_connection: 128 * 1024 * 1024,
+            blob_octets_per_holder: 512 * 1024 * 1024,
+            urgent_queue: 1024 * 1024,
+            bulk_queue: 8 * 1024 * 1024,
+            app_stall: Duration::from_secs(10),
+            malformed_in_a_row: 8,
+            unknown_replies: 64,
+            unknown_replies_window: Duration::from_secs(10),
+            state_push_window: Duration::from_millis(20),
+            asks_per_connection: 256,
+            drain: Duration::from_secs(2),
+        }
+    }
+}
+
+/// A token bucket on tokio's clock.
+#[derive(Debug)]
+pub(crate) struct Bucket {
+    rate: Rate,
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    pub(crate) fn new(rate: Rate, now: Instant) -> Bucket {
+        Bucket {
+            rate,
+            tokens: f64::from(rate.burst),
+            at: now,
+        }
+    }
+
+    /// Spend one unit; `Err` is how long until there is one.
+    pub(crate) fn take(&mut self, now: Instant) -> Result<(), Duration> {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        self.tokens = (self.tokens + elapsed * f64::from(self.rate.per_second))
+            .min(f64::from(self.rate.burst));
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            return Ok(());
+        }
+        if self.rate.per_second == 0 {
+            return Err(Duration::from_secs(3600));
+        }
+        let wait = (1.0 - self.tokens) / f64::from(self.rate.per_second);
+        Err(Duration::from_secs_f64(wait).max(Duration::from_millis(1)))
+    }
+}
+
+/// Milliseconds, at least 1, as an `H_RETRY` says them.
+pub(crate) fn retry_ms(wait: Duration) -> u64 {
+    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1)
+}

@@ -12,17 +12,38 @@
 //! * [`error_map`]: how a [`HeapError`](crate::HeapError) and its siblings cross as `REFUSED`
 //!   and come out the other side as the same variant.
 //!
-//! The in-memory loopback link [`test_kit`] is compiled for tests and behind the cargo feature
-//! `attach`, which is also where the holder's dispatcher and the attached node live (they need
-//! a link, and the link is Linux's).
+//! Behind the cargo feature `attach` (they need a link, and the link is Linux's):
+//!
+//! * `holder`: the holder's dispatcher, `Dispatcher`, which serves each attached app's link: the
+//!   kept and space verbs, a held `get` streamed as `WATCH`, the `SERVE` proxy.
+//! * `limits`: what one app may cost the holder, `DispatcherLimits`.
+//! * `test_kit`: the in-memory loopback link, also compiled for tests, with fault injection.
 
 pub mod auth;
 pub mod error_map;
 pub mod link;
 pub mod wire;
 
+#[cfg(feature = "attach")]
+pub mod holder;
+#[cfg(feature = "attach")]
+pub mod limits;
+#[cfg(feature = "attach")]
+mod state_hub;
+
 #[cfg(any(test, feature = "attach"))]
 pub mod test_kit;
+
+#[cfg(all(test, feature = "attach"))]
+mod holder_kit;
+#[cfg(all(test, feature = "attach"))]
+mod holder_limits_tests;
+#[cfg(all(test, feature = "attach"))]
+mod holder_serve_tests;
+#[cfg(all(test, feature = "attach"))]
+mod holder_teardown_tests;
+#[cfg(all(test, feature = "attach"))]
+mod holder_tests;
 
 #[cfg(test)]
 mod error_map_tests;

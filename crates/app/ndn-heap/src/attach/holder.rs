@@ -1,0 +1,116 @@
+//! The holder's dispatcher: what the program that holds the node runs for each attached app
+//! (`SHAPES-ATTACH.md` §5).
+//!
+//! ```text
+//! Dispatcher::run(link) ── reader ── judge(record, grant) ── handler ─┬─ HolderSpaces / the held HeldHeap
+//!                            │                                        └─ replies ─► urgent queue ─┐
+//!                            ├─ streams (WATCH) ─ pull only while the bulk queue has room ─► bulk ─┴─► writer ─► link
+//!                            └─ state hub (one get per open space) ─► SPACE_STATE, one per window
+//! ```
+//!
+//! The connection code of the program (`HELLO`, `WELCOME`, `HOLDER_LEAVING`) is not here: it
+//! calls [`Dispatcher::run`] once the app is welcomed, and `run` serves the link from its next
+//! record until it is lost. Many connections run on one dispatcher, each on the task that
+//! called `run`, and share only the holder-wide limits and the state hub.
+//!
+//! * **Judged before any heap method** (`judge`): the grant is read for every record and a
+//!   record is judged before a handler exists. A space the grant does not name is answered as
+//!   one that does not exist.
+//! * **Never blocked by an app** (`queues`): one writer task per connection, two bounded
+//!   queues; no request task awaits `send`; a stream pulls only while the bulk queue has room;
+//!   an app that makes no progress for [`DispatcherLimits::app_stall`] is closed.
+//! * **R9** (delegated channels, `0x0701-0x0777`) is not offered by this holder: such a record
+//!   is refused with the words that say so, and counted.
+
+mod conn;
+pub(crate) mod judge;
+mod queues;
+mod serve;
+mod stats;
+mod verbs;
+mod watch;
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tokio::time::Instant;
+
+use self::conn::Conn;
+pub(crate) use self::stats::Counters;
+pub use self::stats::DispatcherStats;
+use super::auth::{AttachAuth, HolderSpaces};
+use super::limits::{Bucket, DispatcherLimits};
+use super::link::{AttachLink, LinkLost};
+use super::state_hub::StateHub;
+
+/// What every connection of a holder shares.
+pub(crate) struct Shared {
+    pub(crate) spaces: Arc<dyn HolderSpaces>,
+    pub(crate) auth: Arc<dyn AttachAuth>,
+    pub(crate) limits: DispatcherLimits,
+    pub(crate) counters: Arc<Counters>,
+    pub(crate) hub: StateHub,
+    /// The holder-wide `put` bucket.
+    pub(crate) put_bucket: Mutex<Bucket>,
+}
+
+/// The dispatcher of a holder: it serves the connections of attached apps.
+pub struct Dispatcher {
+    shared: Arc<Shared>,
+}
+
+impl Dispatcher {
+    /// A dispatcher that makes and joins spaces through `spaces`, asks `auth` about every
+    /// record, and bounds every app by `limits`.
+    pub fn new(
+        spaces: Arc<dyn HolderSpaces>,
+        auth: Arc<dyn AttachAuth>,
+        limits: DispatcherLimits,
+    ) -> Dispatcher {
+        let counters = Arc::new(Counters::default());
+        Dispatcher {
+            shared: Arc::new(Shared {
+                spaces,
+                auth,
+                hub: StateHub::new(Arc::clone(&counters)),
+                put_bucket: Mutex::new(Bucket::new(limits.put_rate_holder, Instant::now())),
+                counters,
+                limits,
+            }),
+        }
+    }
+
+    /// Serve one connection, from the first record after `WELCOME` until the link is lost.
+    /// Returns the loss, after the teardown of §5.4: the streams and serves are ended, the
+    /// prefixes free, the interests and the budgets given back (a `put` already read runs to
+    /// completion, waited for up to [`DispatcherLimits::drain`]).
+    ///
+    /// Never panics on what an app sends, and never blocks another connection.
+    pub async fn run(&self, link: Arc<dyn AttachLink>) -> LinkLost {
+        let conn = Conn::new(Arc::clone(&self.shared), link);
+        // If this future is dropped before the teardown, the part of it that needs no await runs.
+        let _abandon = Abandon(Arc::clone(&conn));
+        let lost = conn.serve_link().await;
+        conn.teardown(&lost).await;
+        lost
+    }
+
+    /// The counters and gauges, as one snapshot.
+    pub fn stats(&self) -> DispatcherStats {
+        self.shared.counters.snapshot()
+    }
+
+    /// The limits this dispatcher runs with.
+    pub fn limits(&self) -> &DispatcherLimits {
+        &self.shared.limits
+    }
+}
+
+/// Ends a connection whose `run` was dropped.
+struct Abandon(Arc<Conn>);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
