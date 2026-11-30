@@ -1,6 +1,7 @@
 //! `Heap::serve`: register a handler for a prefix of the space, until the [`Serving`] drops.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ndn_foundation_types::Name;
 
@@ -8,6 +9,7 @@ use super::types::{Handler, ServeError};
 use crate::chan::standing::{Who, gate};
 use crate::error::HeapError;
 use crate::node::NodeInner;
+use crate::rt::{self, Instant};
 use crate::space::HeldHeap;
 
 /// A served prefix: the handler answers the queries under it until this is dropped.
@@ -177,13 +179,47 @@ impl HeldHeap {
     }
 }
 
+/// The most often a space's set of served prefixes is announced after a change: a loop of `serve`
+/// and drop costs the peers a announce each second, not one for each turn (the announce reads
+/// the table when it is sent, so one announce covers every change before it).
+const ANNOUNCE_GAP: Duration = Duration::from_secs(1);
+
+/// Where a space's announces stand: when the last was (or is due), and whether one is waiting.
+#[derive(Default)]
+pub(crate) struct AnnounceGate {
+    at: Option<Instant>,
+    waiting: bool,
+    /// Announces started for the space (what a test counts).
+    pub(crate) runs: u64,
+}
+
 impl NodeInner {
-    /// The set of prefixes `space` serves changed: announce it now (the maintenance task
-    /// announces it every 30 s besides).
+    /// The set of prefixes `space` serves changed: announce it now, or at the end of the
+    /// second the last announce began (the maintenance task announces it every 30 s besides).
     pub(crate) fn query_announce(&self, space: &Name) {
+        let now = Instant::now();
+        let wait = {
+            let mut gates = self.query.announce_gate.lock();
+            let gate = gates.entry(space.clone()).or_default();
+            if gate.waiting {
+                // The announce that waits will read the table after this change.
+                return;
+            }
+            let due = gate.at.map_or(now, |at| (at + ANNOUNCE_GAP).max(now));
+            gate.runs += 1;
+            gate.at = Some(due);
+            gate.waiting = due > now;
+            due.saturating_duration_since(now)
+        };
         let node = self.arc();
         let space = space.clone();
         self.tasks.spawn(async move {
+            if !wait.is_zero() {
+                rt::sleep(wait).await;
+                if let Some(gate) = node.query.announce_gate.lock().get_mut(&space) {
+                    gate.waiting = false;
+                }
+            }
             node.chan_announce(&space).await;
         });
     }

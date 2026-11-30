@@ -47,6 +47,10 @@ pub use types::{
 /// the state of each half.
 #[derive(Default)]
 pub(crate) struct QueryNode {
+    /// Where each space's announces stand (coalesced to one a second).
+    pub(crate) announce_gate: parking_lot::Mutex<
+        std::collections::HashMap<ndn_foundation_types::Name, serving::AnnounceGate>,
+    >,
     /// The prefixes this node's heaps serve.
     pub(crate) table: ServeTable,
     /// The devices announces say serve queries.
