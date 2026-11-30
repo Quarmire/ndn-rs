@@ -394,11 +394,11 @@ impl Sink {
 ///   other, with no order promised between the two. Within the kept source: the register's apply
 ///   order, never an older value of a path after a newer. Within the emissions: the mode's
 ///   (below). A notice is told after what is queued before it, as it always was.
-/// * **A slow reader never loses a kept value.** The kept queue is bounded as `watch`'s is
+/// * **A slow reader never loses a kept value.** The kept queue is bounded
 ///   (`Config::watch_queue`); when it overflowed the stream is not told a loss, it reads the
 ///   current value of each path it was not given from the store and goes on. A path that
 ///   changed several times meanwhile is given its latest value, never an older one after a newer;
-///   a path removed meanwhile is told as a removal. `watch` and the log have the history. The
+///   a path removed meanwhile is told as a removal. `get` gives no history. The
 ///   queue holds only what the feed can tell (values under the selector and withdrawals), so
 ///   members changes, alerts and other paths never make it read again. The kept part ends with
 ///   [`GetNotice::KeptEnded`] when its reader is removed from the sealed space, and when it must

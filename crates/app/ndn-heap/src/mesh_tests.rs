@@ -15,9 +15,10 @@ use ndn_sync::{DataStore, SyncUpdate};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::tests::{Dev, bytes, cfg, durable, public, space, until, world};
+use super::tests::{Dev, alert_until, bytes, cfg, durable, public, space, until, watch, world};
 use super::*;
-use crate::log::{Alert, Frontier};
+use crate::chan::verbs::Kind;
+use crate::log::Alert;
 use crate::space::PutOptions;
 use crate::test_kit::{CrashStore, n};
 use crate::wire::{Entry, log_name};
@@ -163,7 +164,7 @@ async fn a_put_reaches_a_peers_watcher_through_the_forwarder() {
     let (laptop, phone) = (m.boot(0, fast()).await, m.boot(1, fast()).await);
     let heap = laptop.create(&space(), public()).await.unwrap();
     let theirs = phone.open(&space()).await.unwrap();
-    let mut changes = theirs.watch(&Frontier::new()).await.unwrap();
+    let mut changes = watch(&theirs);
     eventually("the phone sees the space's creation", || async {
         theirs.ready()
     })
@@ -172,13 +173,15 @@ async fn a_put_reaches_a_peers_watcher_through_the_forwarder() {
         .put(&n("/a"), bytes("one"), PutOptions::default())
         .await
         .unwrap();
-    let item = until(&mut changes, |c| match c {
-        Change::Put(item) if item.path == n("/a") => Some(item.clone()),
-        _ => None,
+    let got = until(&mut changes, |got| {
+        (got.path == n("/a")).then(|| got.clone())
     })
     .await;
-    assert_eq!((item.bytes, item.id), (bytes("one"), id));
-    assert_eq!(item.writer, m.devs[0].name);
+    let Kind::Kept(kept) = &got.kind else {
+        panic!("a kept value was told as {:?}", got.kind);
+    };
+    assert_eq!((got.bytes.clone(), kept.id.clone()), (bytes("one"), id));
+    assert_eq!(got.author.writer, m.devs[0].name);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -291,20 +294,22 @@ async fn d9_a_crash_between_put_and_flush_never_re_signs_a_seq_a_peer_saw() {
     // it: nothing it was shown is contradicted.
     let phone = m.boot_on(1, Arc::clone(&m.devs[1].store), fast()).await;
     let theirs = phone.space(&space()).unwrap();
-    let mut changes = theirs.watch(&Frontier::new()).await.unwrap();
     eventually("the phone holds the new entry", || async {
         has(&theirs, "/b", "after").await
     })
     .await;
     assert!(has(&theirs, "/a", "seen").await || theirs.kept(&n("/a")).await.unwrap().is_none());
-    while let Ok(Some(Ok(change))) =
-        tokio::time::timeout(Duration::from_millis(300), changes.next()).await
-    {
-        assert!(
-            !matches!(change, Change::Alert(Alert::Equivocation { .. })),
-            "{change:?}"
-        );
-    }
+    // Nothing the phone raised since it opened the space says a device signed two packets at
+    // one name, whatever the new entry arrived beside.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !theirs
+            .alerts()
+            .iter()
+            .any(|alert| matches!(alert, Alert::Equivocation { .. })),
+        "{:?}",
+        theirs.alerts()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -368,9 +373,8 @@ async fn d12_a_restored_old_image_with_peers_online_raises_rolledback_and_reuses
         has(&heap, "/a", "v29").await
     })
     .await;
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
-    let (reserved, seen) = until(&mut changes, |c| match c {
-        Change::Alert(Alert::RolledBack { reserved, seen }) => Some((*reserved, *seen)),
+    let (reserved, seen) = alert_until(&heap, |alert| match alert {
+        Alert::RolledBack { reserved, seen } => Some((*reserved, *seen)),
         _ => None,
     })
     .await;

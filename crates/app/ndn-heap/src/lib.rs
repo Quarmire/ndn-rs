@@ -69,7 +69,7 @@ pub use crate::chan::verify::UNVERIFIED_MAX;
 pub use crate::chan::wire::{ChannelMode, RefusalCode};
 pub use crate::error::{Cut, HeapError, NextStep, Refusal, Timestamp};
 pub use crate::fold::Readers;
-pub use crate::log::{Alert, Change, Frontier, Members};
+pub use crate::log::{Alert, Members};
 pub use crate::node::{Clock, Config, Node, Transport};
 pub use crate::query::{
     ANSWER_MAX_CHANNEL, ANSWER_MAX_DEFAULT, Answered, AppRefusal, Ask, Asker, CHANNEL_QUERY_MAX,
@@ -79,9 +79,7 @@ pub use crate::query::{
 };
 pub use crate::register::{EntryId, Item};
 pub use crate::revocation::{CutBound, CutProposal};
-pub use crate::space::{
-    Changes, Follower, Heap, MERGED_MAX, MembersChange, Merged, PutOptions, Share,
-};
+pub use crate::space::{Follower, Heap, MERGED_MAX, MembersChange, Merged, PutOptions, Share};
 pub use crate::trust::{Adopter, Scoping};
 // The API takes and returns names; a caller needs no `ndn-packet` dependency for them.
 pub use ndn_packet::Name;

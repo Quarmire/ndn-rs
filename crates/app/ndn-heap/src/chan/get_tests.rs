@@ -21,7 +21,6 @@ use super::verbs::{
 };
 use super::wire::ChannelMode;
 use crate::error::{HeapError, Refusal};
-use crate::log::Frontier;
 use crate::node::Node;
 use crate::node::tests::{Dev, boot, cfg, public, solo, space, world};
 use crate::register::EntryId;
@@ -246,8 +245,6 @@ async fn a_removal_is_delivered_as_kept_with_removed_set() {
 async fn a_slow_reader_loses_no_path_and_is_given_the_latest_value_never_an_older_after_a_newer() {
     let (_dev, _node, heap) = solo_heap(4).await;
     let mut items = heap.get(everything(), GetOptions::default()).unwrap();
-    // `watch` has the same queue: what it does with this is the premise of the case.
-    let mut watched = heap.watch(&Frontier::everything()).await.unwrap();
 
     keep(&heap, "/x", "1").await;
     for i in 0..6 {
@@ -256,11 +253,11 @@ async fn a_slow_reader_loses_no_path_and_is_given_the_latest_value_never_an_olde
     keep(&heap, "/x", "2").await;
     keep(&heap, "/x", "3").await;
 
-    let mut lagged = false;
-    while let Some(Some(change)) = watched.next().now_or_never() {
-        lagged |= matches!(change, Ok(crate::log::Change::Lagged { .. }));
-    }
-    assert!(lagged, "the queue of 4 overflowed for `watch`");
+    assert_eq!(
+        heap.inner.overflowed(),
+        1,
+        "the queue of 4 overflowed: that is the premise of the case"
+    );
 
     assert_eq!(
         views(&mut items),

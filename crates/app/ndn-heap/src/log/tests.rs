@@ -2028,10 +2028,11 @@ async fn a_members_entry_that_only_removes_a_reader_is_a_membership_change() {
     ));
     let a = r.applied(&owner.members(members(None, vec![remove(1, vec![])])));
     assert!(a.effects.membership);
-    assert!(a.effects.changes.iter().any(|c| matches!(
-        c,
-        Change::Members(m) if m.readers == Readers::Persons(vec![n("/alice")])
-    )));
+    assert_eq!(
+        r.log.members().readers,
+        Readers::Persons(vec![n("/alice")]),
+        "the members the host reads now no longer list bob"
+    );
     assert!(!r.log.fold.complete(), "an epoch is owed");
 }
 

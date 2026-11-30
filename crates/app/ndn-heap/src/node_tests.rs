@@ -19,9 +19,12 @@ use ndn_sync::{DataStore, MemoryStore};
 use proptest::prelude::*;
 
 use super::*;
+use crate::chan::items::Items;
+use crate::chan::verbs::{GetOptions, Got, Kind as GotKind, Live, Select};
 use crate::error::NextStep;
-use crate::log::{Alert, Frontier};
-use crate::space::{Changes, MembersChange, PutOptions};
+use crate::log::Alert;
+use crate::register::EntryId;
+use crate::space::{Heap, MembersChange, PutOptions};
 use crate::sync::Taken;
 use crate::test_kit::{CrashStore, Engine, Held, Metered, PowerCut, n};
 use crate::wire::{Entry, log_name};
@@ -401,23 +404,53 @@ pub(crate) fn durable(d: bool) -> PutOptions {
     PutOptions { durable: Some(d) }
 }
 
-/// The next change, or the case fails.
-pub(crate) async fn next(changes: &mut Changes) -> Change {
-    tokio::time::timeout(Duration::from_secs(10), changes.next())
-        .await
-        .expect("a change within 10 s")
-        .expect("the watch is open")
-        .expect("no error")
+/// The kept values of the space and the changes of them, as one `get` tells them: the winner of
+/// every path, kept values only (no emissions).
+pub(crate) fn watch(heap: &Heap) -> Items {
+    let kept_only = GetOptions {
+        live: Live::Off,
+        ..GetOptions::default()
+    };
+    heap.get(Select::Prefix(Name::root()), kept_only)
+        .expect("a get of the kept values")
 }
 
-/// Changes until `pick` takes one.
-pub(crate) async fn until<T>(changes: &mut Changes, pick: impl Fn(&Change) -> Option<T>) -> T {
+/// The next item `items` tells, or the case fails: a notice is no item.
+pub(crate) async fn next(items: &mut Items) -> Got {
+    let next = tokio::time::timeout(Duration::from_secs(10), items.next())
+        .await
+        .expect("an item within 10 s")
+        .expect("the get is open");
+    next.unwrap_or_else(|notice| panic!("a notice where an item was told: {notice:?}"))
+}
+
+/// Items until `pick` takes one.
+pub(crate) async fn until<T>(items: &mut Items, pick: impl Fn(&Got) -> Option<T>) -> T {
     loop {
-        let change = next(changes).await;
-        if let Some(found) = pick(&change) {
+        let got = next(items).await;
+        if let Some(found) = pick(&got) {
             return found;
         }
     }
+}
+
+/// What `pick` takes of the alerts the space lists, waiting for it for 10 s: the version is read
+/// before the alerts are, so the wait ([`Heap::state_changed`]) never misses one.
+pub(crate) async fn alert_until<T>(heap: &Heap, pick: impl Fn(&Alert) -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut seen = heap.state_version();
+        loop {
+            if let Some(found) = heap.alerts().iter().find_map(&pick) {
+                return found;
+            }
+            seen = heap
+                .state_changed(seen)
+                .await
+                .expect("the node runs while an alert is waited for");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no such alert within 10 s: {:?}", heap.alerts()))
 }
 
 /// The entry a device wrote, read back from its store.
@@ -544,7 +577,7 @@ async fn a_clean_close_leaves_no_hole_and_no_gap_statement() {
 
     let (node, _) = boot(&dev, cfg()).await;
     let heap = node.space(&space()).unwrap();
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
+    let mut told = watch(&heap);
     let next_id = heap
         .put(&n("/a"), bytes("two"), PutOptions::default())
         .await
@@ -552,52 +585,37 @@ async fn a_clean_close_leaves_no_hole_and_no_gap_statement() {
     assert_eq!(next_id.seq, last.seq + 1, "no hole after a clean close");
     let prev = entry_of(&dev.store, &dev.name, next_id.seq).prev.unwrap();
     assert_eq!(prev.seq, None, "no gap statement after a clean close");
-    // Nothing but the put and its value came to the watcher.
-    loop {
-        match next(&mut changes).await {
-            Change::Alert(a) => panic!("a clean start raised {a:?}"),
-            Change::Put(item) if item.id == next_id => break,
-            _ => {}
-        }
-    }
+    // The held value came first, then the put.
+    until(&mut told, |got| {
+        matches!(&got.kind, GotKind::Kept(kept) if kept.id == next_id).then_some(())
+    })
+    .await;
+    assert_eq!(heap.alerts(), vec![], "a clean start raised no alert");
 }
 
-/// `set` on a frontier made by `Frontier::everything` says what it was told: the
-/// device is seen up to that seq, the others stay seen to the end.
-#[test]
-fn a_frontier_set_after_everything_is_what_get_answers() {
-    let (bob, carol) = (n("/bob/laptop"), n("/carol/laptop"));
-    let mut frontier = Frontier::everything();
-    assert_eq!(frontier.get(&bob), u64::MAX);
-    frontier.set(bob.clone(), 7);
-    assert_eq!(frontier.get(&bob), 7, "the device set is seen up to 7");
-    assert_eq!(frontier.get(&carol), u64::MAX, "the others stay seen");
-    let mut empty = Frontier::new();
-    empty.set(bob.clone(), 7);
-    assert_eq!((empty.get(&bob), empty.get(&carol)), (7, 0));
-}
-
-/// A watch from `Frontier::everything` lists no head and tells what follows: a members
-/// change reaches it, the values held before it began do not.
+/// A `get` lists the heads held when it was made, once each, and then tells what follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_watch_from_everything_replays_no_head() {
+async fn a_get_lists_the_held_heads_then_tells_the_puts_after_it() {
     let dev = solo().await;
     let (node, _) = boot(&dev, cfg()).await;
     let heap = node.create(&space(), public()).await.unwrap();
-    heap.put(&n("/a"), bytes("one"), PutOptions::default())
+    let before = heap
+        .put(&n("/a"), bytes("one"), PutOptions::default())
         .await
         .unwrap();
-    let mut changes = heap.watch(&Frontier::everything()).await.unwrap();
+    let mut told = watch(&heap);
     let after = heap
         .put(&n("/b"), bytes("two"), PutOptions::default())
         .await
         .unwrap();
-    match next(&mut changes).await {
-        Change::Put(item) => {
-            assert_eq!(item.id, after, "a head held before the watch was replayed")
-        }
-        other => panic!("the first thing told was {other:?}, not the put after the watch began"),
-    }
+    let ids: Vec<EntryId> = [next(&mut told).await, next(&mut told).await]
+        .into_iter()
+        .map(|got| match got.kind {
+            GotKind::Kept(kept) => kept.id,
+            other => panic!("a kept value was told as {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, vec![before, after]);
 }
 
 // -- What a crash takes ------------------------------------------------------------
@@ -649,7 +667,6 @@ async fn d11_with_no_peer_the_hole_is_signed_and_readers_do_not_wait() {
         None,
         "what no flush covered is gone"
     );
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
     let id = tokio::time::timeout(
         Duration::from_secs(5),
         heap.put(&n("/after"), bytes("after"), PutOptions::default()),
@@ -663,8 +680,8 @@ async fn d11_with_no_peer_the_hole_is_signed_and_readers_do_not_wait() {
         id.seq,
         lost.seq
     );
-    let (after, resumed) = until(&mut changes, |c| match c {
-        Change::Alert(Alert::GapSigned { after, resumed }) => Some((*after, *resumed)),
+    let (after, resumed) = alert_until(&heap, |alert| match alert {
+        Alert::GapSigned { after, resumed } => Some((*after, *resumed)),
         _ => None,
     })
     .await;
@@ -706,7 +723,6 @@ async fn d14_a_failed_reservation_flush_refuses_puts_past_r_with_the_disks_reaso
     heap.put(&n("/before"), bytes("before"), durable(true))
         .await
         .unwrap();
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
     store.fail_syncs("the disk is on fire");
     let mut refused = None;
     for i in 0..40 {
@@ -732,8 +748,8 @@ async fn d14_a_failed_reservation_flush_refuses_puts_past_r_with_the_disks_reaso
         bytes("before"),
         "reads continue"
     );
-    let why = until(&mut changes, |c| match c {
-        Change::Alert(Alert::StoreFailed { why }) => Some(why.clone()),
+    let why = alert_until(&heap, |alert| match alert {
+        Alert::StoreFailed { why } => Some(why.clone()),
         _ => None,
     })
     .await;
@@ -837,10 +853,9 @@ async fn an_unbacked_counter_does_not_raise_the_head() {
         .put(&n("/a"), bytes("one"), PutOptions::default())
         .await
         .unwrap();
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
     node.inner.note_own_counter(&space(), first.seq + 40);
-    let seen = until(&mut changes, |c| match c {
-        Change::Alert(Alert::UnbackedCounter { device, seen }) => Some((device.clone(), *seen)),
+    let seen = alert_until(&heap, |alert| match alert {
+        Alert::UnbackedCounter { device, seen } => Some((device.clone(), *seen)),
         _ => None,
     })
     .await;

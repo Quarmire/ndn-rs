@@ -9,7 +9,7 @@
 //!
 //! Memory is O(heads): per head a reference, the writer's person, whether it
 //! removes, and the payload's size. A value is never held; the log reads it
-//! from the store by the head's entry name when `get` or `watch` needs it.
+//! from the store by the head's entry name when `get` needs it.
 //!
 //! The register is sans-IO and reads no store. It is handed an already
 //! accepted entry's facts and returns the writes the log makes in the
@@ -50,10 +50,10 @@ use crate::wire::{
 mod tests;
 
 /// Which entry wrote a value: the [`EntryRef`] under the name readers know it
-/// by (`Change`, `put`'s result, `Item::id`).
+/// by (`put`'s result, `Item::id`).
 pub use crate::wire::EntryRef as EntryId;
 
-/// A path's value as `get` and `watch` hand it out.
+/// A path's value as `get` hands it out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     /// The path, relative to the space.
@@ -340,7 +340,7 @@ impl Register {
     }
 
     /// Every path that has a value, as its winner, in path order: the first
-    /// listing of a `watch`.
+    /// listing of a `get`.
     pub(crate) fn values(&self) -> impl Iterator<Item = &Head> {
         let winners = self.paths.values().filter_map(|heads| heads.first());
         winners.filter(|h| !h.removal)

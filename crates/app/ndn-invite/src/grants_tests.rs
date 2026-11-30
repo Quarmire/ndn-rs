@@ -4,7 +4,7 @@
 //! The first group is the notes' codec; the rest runs Alice's laptop (alone, or on a
 //! forwarder with her other devices) with a host that records what it is told. The
 //! members change by Alice's own `Heap::change`, and the grants follow what the data
-//! layer's watch delivers.
+//! layer's `state_changed` wakes them for.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -413,9 +413,9 @@ async fn a_grant_lapses_with_its_time_and_is_not_announced_as_revoked() {
 
 // ---- the grants follow the members ------------------------------------------------------
 
-/// Spec §10 rule 6, 7 (the plan's 5.3): the grants follow `Change::Members` of the
-/// space, not a poll. The data layer syncs once an hour here, so a poll of the members
-/// would come in half of it: what the host is told is what the watch delivered, and
+/// Spec §10 rule 6, 7 (the plan's 5.3): the grants follow the members' change through the
+/// space's `state_changed`, not a poll. The data layer syncs once an hour here, so a poll of
+/// the members would come in half of it: what the host is told is what the wake delivered, and
 /// the departure's record is the removing entry's log name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_follows_a_members_change_not_a_poll() {
@@ -462,6 +462,35 @@ async fn a_grant_follows_a_members_change_not_a_poll() {
     );
     assert_eq!(alice.laptop().invites.grants(), Vec::new());
     assert_eq!(alice.laptop().invites.departures(), departed);
+}
+
+/// The wake the grants wait on is the space's `state_changed`: a members removal moves its
+/// version, the grant ends through it (the data layer syncs once an hour here, so nothing
+/// else would carry the removal to the judgement), and a version read before the removal is
+/// answered at once with the one now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_removal_ends_the_grant_through_the_spaces_state_wake() {
+    let alice = Inviter::slow(Role::Writer).await;
+    let bob_phone = phone_of("/bob").await;
+    assert!(accepted(&alice.answers(&bob_phone).await));
+    let notes = heap(alice.laptop(), &notebook());
+    let seen = notes.state_version();
+    assert_eq!(alice.calls.revoked_in(), Vec::new());
+
+    alice.changes(&notebook(), &[], &[], &["/bob"]).await;
+    eventually("the removal ends the grant", || {
+        alice.calls.revoked_in().len() == 1
+    })
+    .await;
+    let woken = tokio::time::timeout(Duration::from_secs(1), notes.state_changed(seen))
+        .await
+        .expect("a version read before the removal is stale")
+        .expect("the node runs");
+    assert!(woken > seen, "the removal moved the space's version");
+    assert!(
+        !notes.members().writers.contains(&n("/bob")),
+        "what the wake is for: the members it says changed"
+    );
 }
 
 /// Spec §10 rule 6 (the plan's 5.3): a restart installs every live grant and every

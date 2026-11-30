@@ -21,7 +21,7 @@ use crate::wire::device_of;
 
 /// Why nothing about a space is decided here yet.
 pub(crate) const NO_RECORD: &str = "its creation, the owner's first members entry, is not held \
-                                    here yet; follow the space (watch it) so the owner's entries \
+                                    here yet; follow the space (`Node::follow`) so the owner's entries \
                                     arrive, then ask again";
 
 /// Whom a standing question is about.

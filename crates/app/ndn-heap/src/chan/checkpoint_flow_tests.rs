@@ -35,12 +35,11 @@ use super::rx_tests::{Rig, eventually, rig_with, shared};
 use super::sessions::{ChannelInfo, EndReason};
 use super::verbs::{EmitOptions, GetNotice, GetOptions, Got, LiveEnd, Select, Trust};
 use super::wire::ChannelMode;
-use crate::log::Frontier;
-use crate::log::{Alert, Change};
+use crate::log::Alert;
 use crate::node::Node;
 use crate::node::tests::{space, world};
 use crate::rt::Instant;
-use crate::space::Changes;
+use crate::space::Heap;
 use crate::test_kit::n;
 
 /// The faces of the cases: the link the sender's frames come over, and the one a key holder's do.
@@ -74,14 +73,14 @@ pub(super) struct Ck {
     pub(super) cipher: FrameCipher,
     pub(super) bars: Arc<Bars>,
     pub(super) items: Items,
-    pub(super) changes: Changes,
+    pub(super) heap: Heap,
     pub(super) mode: ChannelMode,
     pub(super) t0: Instant,
 }
 
 /// Bob sends, Carol receives: a channel of `mode` set up by the real ask over a carrier with a
 /// stream (so bob's session announces 20 ms checkpoints), an `Items` of Carol's asking for
-/// `opts`, a watch of her space for alerts, and bob's key to seal frames by hand.
+/// `opts`, Carol's space to read the alerts it raises, and bob's key to seal frames by hand.
 pub(super) async fn ck(mode: ChannelMode, opts: GetOptions, cfg: LinkConfig) -> Ck {
     ck_with(mode, opts, cfg, ChannelConfig::default().checkpoint).await
 }
@@ -113,7 +112,6 @@ pub(super) async fn ck_with(
     let bars = Arc::new(Bars::default());
     rig.nodes[2].attach_bar(bars.clone());
     let heap = rig.nodes[2].space(&space()).expect("carol is a member");
-    let changes = heap.watch(&Frontier::default()).await.expect("a watch");
     let items = heap
         .get(
             Select::Prefix(Name::root()),
@@ -145,7 +143,7 @@ pub(super) async fn ck_with(
         cipher,
         bars,
         items,
-        changes,
+        heap,
         mode,
         t0: Instant::now(),
     }
@@ -310,14 +308,8 @@ impl Ck {
     }
 
     /// The alerts Carol's space raised so far.
-    pub(super) fn alerts(&mut self) -> Vec<Alert> {
-        let mut out = Vec::new();
-        while let Some(Some(Ok(change))) = self.changes.next().now_or_never() {
-            if let Change::Alert(alert) = change {
-                out.push(alert);
-            }
-        }
-        out
+    pub(super) fn alerts(&self) -> Vec<Alert> {
+        self.heap.alerts()
     }
 
     pub(super) fn evidence(&self) -> Vec<ChannelEvidence> {
@@ -2196,7 +2188,7 @@ async fn a_frame_taken_for_a_verified_only_reader_is_deferred_until_a_checkpoint
 /// made, the session stands, and the sender's own next checkpoint is read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_genuine_checkpoint_sealed_again_at_fresh_sequences_is_bounded_before_it_is_verified() {
-    let mut ck = ck(ChannelMode::Latest, latest(), LinkConfig::default()).await;
+    let ck = ck(ChannelMode::Latest, latest(), LinkConfig::default()).await;
     ck.pause_tick();
     let s = ck.start();
     let g0 = ck.data(s, 0, b"one");

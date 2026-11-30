@@ -1,5 +1,5 @@
-//! The API a host sees: a space made, written, read and watched; who may
-//! change its members; what a sealed space shows to whom.
+//! The API a host sees: a space made, written, read and followed; who may
+//! change its members; what a sealed space shows to whom; what it says of itself.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,15 +8,17 @@ use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_sync::DataStore;
 
+use super::alerts::{RECENT_MAX, REFUSED_MAX, STANDING_MAX};
 use super::*;
 use crate::error::NextStep;
 use crate::log::Alert;
 use crate::node::tests::{
-    boot, bytes, cfg, deliver, durable, next, private, public, solo, space, until, world,
+    alert_until, boot, bytes, cfg, deliver, durable, next, private, public, solo, space, watch,
+    world,
 };
 use crate::test_kit::n;
 use crate::wire::{Body, Entry, log_name};
-use crate::{GetNotice, GetOptions, Live, Select};
+use crate::{GetNotice, GetOptions, Kind, Live, Select};
 
 fn changed(add_writers: &[&str], add_readers: &[&str], remove: &[&str]) -> MembersChange {
     let names = |v: &[&str]| v.iter().map(|s| n(s)).collect();
@@ -28,7 +30,7 @@ fn changed(add_writers: &[&str], add_readers: &[&str], remove: &[&str]) -> Membe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_put_get_watch_remove_round_trip() {
+async fn create_put_get_remove_round_trip() {
     let dev = solo().await;
     let (node, _) = boot(&dev, cfg()).await;
     let heap = node.create(&space(), public()).await.unwrap();
@@ -42,17 +44,19 @@ async fn create_put_get_watch_remove_round_trip() {
     assert_eq!((&item.by, &item.writer), (&n("/alice"), &dev.name));
     assert_eq!(item.id, id);
 
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
-    assert_eq!(next(&mut changes).await, Change::Put(item.clone()));
+    let mut told = watch(&heap);
+    assert_eq!(next(&mut told).await, kept_got(item.clone(), false));
 
     let gone = heap
         .put(&n("/a"), Bytes::new(), PutOptions::default())
         .await
         .unwrap();
     assert!(gone.seq > id.seq);
-    match next(&mut changes).await {
-        Change::Removed(removed) => assert_eq!(removed.id, gone),
-        other => panic!("a removal is told as Removed, got {other:?}"),
+    let removal = next(&mut told).await;
+    assert_eq!((&removal.path, removal.bytes.is_empty()), (&n("/a"), true));
+    match removal.kind {
+        Kind::Kept(kept) => assert!(kept.removed && kept.id == gone, "{kept:?}"),
+        other => panic!("a removal is told as a removed kept value, got {other:?}"),
     }
     assert_eq!(heap.kept(&n("/a")).await.unwrap(), None);
     assert_eq!(heap.kept(&n("/never")).await.unwrap(), None);
@@ -115,6 +119,238 @@ async fn members_lists_owner_first() {
     );
 }
 
+// -- What the space says of itself: `alerts`, `state_version`, `state_changed` -------
+
+/// The version once nothing has moved it for 150 ms: a space that was just made still routes its
+/// own first entries, and a case that waits for a change reads the version after them.
+async fn settled(heap: &Heap) -> u64 {
+    loop {
+        let version = heap.state_version();
+        if tokio::time::timeout(Duration::from_millis(150), heap.state_changed(version))
+            .await
+            .is_err()
+        {
+            return version;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_changed_wakes_on_a_members_change() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let seen = settled(&heap).await;
+    let waiting = {
+        let heap = heap.clone();
+        tokio::spawn(async move { heap.state_changed(seen).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "nothing changed: no wake");
+
+    heap.change(changed(&["/bob"], &[], &[])).await.unwrap();
+    let version = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("a members change wakes the waiter")
+        .unwrap()
+        .expect("the node runs");
+    assert!(version > seen, "{version} after {seen}");
+    assert!(
+        heap.members().writers.contains(&n("/bob")),
+        "what the wake says changed is read after it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_changed_wakes_on_an_alert() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let seen = settled(&heap).await;
+    let waiting = {
+        let heap = heap.clone();
+        tokio::spawn(async move { heap.state_changed(seen).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "nothing changed: no wake");
+
+    let alert = Alert::UnbackedCounter {
+        device: n("/alice/phone"),
+        seen: 9,
+    };
+    heap.inner.tell(Change::Alert(alert.clone()));
+    let version = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("an alert wakes the waiter")
+        .unwrap()
+        .expect("the node runs");
+    assert!(version > seen);
+    assert_eq!(heap.alerts(), vec![alert], "the alert stands in the record");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_changed_is_none_after_the_node_stops() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let seen = settled(&heap).await;
+    let waiting = {
+        let heap = heap.clone();
+        tokio::spawn(async move { heap.state_changed(seen).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    node.close().await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("a stopped node ends the wait")
+        .unwrap();
+    assert_eq!(ended, None);
+    assert_eq!(
+        heap.state_changed(0).await,
+        None,
+        "and a version that is stale gets no answer from a stopped node either"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_changed_with_a_stale_version_returns_at_once() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let before = settled(&heap).await;
+    heap.change(changed(&["/bob"], &[], &[])).await.unwrap();
+    let now = heap.state_version();
+    assert!(now > before, "the change moved the version");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), heap.state_changed(before))
+            .await
+            .expect("a version already left behind answers at once"),
+        Some(heap.state_version()),
+        "with the version now, not the one it was woken at"
+    );
+    let waiting = heap.state_changed(heap.state_version());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), waiting)
+            .await
+            .is_err(),
+        "the version now has nothing to tell"
+    );
+}
+
+/// The wake never leaves a waiter asleep below the version: after every bump of a storm made
+/// while waits are polled and dropped (the cancel-safety the counter of waiters depends on),
+/// each waiter has seen the last version, with no later bump to wake it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_changed_loses_no_bump_under_load_and_cancellation() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let start = settled(&heap).await;
+    let observed: Vec<Arc<AtomicU64>> = (0..4).map(|_| Arc::new(AtomicU64::new(start))).collect();
+    let waiters: Vec<_> = observed
+        .iter()
+        .map(|observed| {
+            let (heap, observed) = (heap.clone(), Arc::clone(observed));
+            tokio::spawn(async move {
+                let mut seen = start;
+                while let Some(version) = heap.state_changed(seen).await {
+                    seen = version;
+                    observed.store(version, Ordering::SeqCst);
+                }
+            })
+        })
+        .collect();
+    for round in 0..20_000u32 {
+        if round % 7 == 0 {
+            // A wait polled once and dropped.
+            let _ = tokio::time::timeout(Duration::ZERO, heap.state_changed(heap.state_version()))
+                .await;
+        }
+        heap.inner.bump();
+        if round % 64 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let last = heap.state_version();
+    assert!(last >= start + 20_000, "{last} after {start}");
+    for observed in &observed {
+        let mut waited = 0;
+        while observed.load(Ordering::SeqCst) < last {
+            assert!(waited < 500, "a waiter slept below version {last}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waited += 1;
+        }
+    }
+    node.close().await;
+    for waiter in waiters {
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("a stopped node ends every wait")
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alerts_lists_the_alerts_a_space_raised_oldest_first_and_bounded() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    assert_eq!(heap.alerts(), vec![], "a clean space raised none");
+
+    let rolled = Alert::RolledBack {
+        reserved: 5,
+        seen: 9,
+    };
+    let gap = |resumed| Alert::GapSigned { after: 1, resumed };
+    let refused = |seq| Alert::Refused {
+        id: EntryId {
+            device: n("/mallory/phone"),
+            seq,
+            digest: [seq as u8; 32],
+        },
+        why: Refusal::NotMember,
+        next: Refusal::NotMember.next(),
+    };
+    let equivocation = Alert::Equivocation {
+        device: n("/mallory/phone"),
+        seq: 1,
+    };
+    heap.inner.tell(Change::Alert(rolled.clone()));
+    for seq in 0..REFUSED_MAX as u64 + 40 {
+        heap.inner.tell(Change::Alert(refused(seq)));
+    }
+    for resumed in 0..100 {
+        heap.inner.tell(Change::Alert(gap(resumed)));
+    }
+    heap.inner.tell(Change::Alert(gap(99)));
+    heap.inner.tell(Change::Alert(equivocation.clone()));
+
+    let told = heap.alerts();
+    let mut expect = vec![rolled.clone()];
+    expect.extend((40..REFUSED_MAX as u64 + 40).map(refused));
+    expect.extend((100 - RECENT_MAX as u64..100).map(gap));
+    expect.push(equivocation);
+    assert_eq!(
+        told, expect,
+        "oldest first; each kind within its own bound: the last {REFUSED_MAX} refusals, the last \
+         {RECENT_MAX} of the transient ones, a repeat of the newest not twice"
+    );
+    assert!(heap.rolled_back(), "a rollback alert stands");
+    assert_eq!(heap.rollbacks(), 1);
+
+    for _ in 0..STANDING_MAX + 3 {
+        heap.inner.tell(Change::Alert(Alert::RolledBack {
+            reserved: 5,
+            seen: 9,
+        }));
+    }
+    assert_eq!(
+        heap.alerts().iter().filter(|a| **a == rolled).count(),
+        1,
+        "an identical standing alert is listed once"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn change_by_a_non_owner_device_is_refused_with_use_owner_device() {
     let devs = world(&["/alice/laptop", "/bob/laptop"]).await;
@@ -141,63 +377,51 @@ async fn change_by_a_non_owner_device_is_refused_with_use_owner_device() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_lists_held_then_live_and_lags_past_the_queue() {
+async fn get_lists_held_then_live_and_loses_nothing_past_the_queue() {
     let dev = solo().await;
     let mut small = cfg();
     small.watch_queue = 4;
     let (node, _) = boot(&dev, small).await;
     let heap = node.create(&space(), public()).await.unwrap();
-    let mut ids = Vec::new();
     for p in ["/h1", "/h2", "/h3"] {
-        ids.push(
-            heap.put(&n(p), bytes(p), PutOptions::default())
-                .await
-                .unwrap(),
-        );
+        heap.put(&n(p), bytes(p), PutOptions::default())
+            .await
+            .unwrap();
     }
-    // Held first: every current head, however long the queue is.
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
+    // Held first: every current head, in path order, however long the queue is.
+    let mut told = watch(&heap);
     let mut listed = Vec::new();
     for _ in 0..3 {
-        match next(&mut changes).await {
-            Change::Put(item) => listed.push(item.path),
-            other => panic!("the held heads come first, got {other:?}"),
-        }
+        listed.push(next(&mut told).await.path);
     }
-    listed.sort();
     assert_eq!(listed, vec![n("/h1"), n("/h2"), n("/h3")]);
 
-    // A watcher that has what the frontier says skips it.
-    let mut frontier = Frontier::new();
-    frontier.set(dev.name.clone(), ids[1].seq);
-    let mut partial = heap.watch(&frontier).await.unwrap();
-    match next(&mut partial).await {
-        Change::Put(item) => assert_eq!(item.id, ids[2]),
-        other => panic!("{other:?}"),
-    }
-
-    // Live: past the queue, changes are dropped and the watcher is told how
-    // many, after what it was owed.
+    // Live: past the queue, changes are dropped and the stream is not told how many: it reads
+    // the heads again and tells each path it was not given, in path order, after what was
+    // queued.
     for i in 0..10 {
         heap.put(&n(&format!("/l{i}")), bytes("v"), PutOptions::default())
             .await
             .unwrap();
     }
-    for i in 0..4 {
-        match next(&mut changes).await {
-            Change::Put(item) => assert_eq!(item.path, n(&format!("/l{i}"))),
-            other => panic!("queued changes first, got {other:?}"),
-        }
+    let mut live = Vec::new();
+    for _ in 0..10 {
+        live.push(next(&mut told).await.path);
     }
-    assert_eq!(next(&mut changes).await, Change::Lagged { missed: 6 });
+    let expect: Vec<Name> = (0..10).map(|i| n(&format!("/l{i}"))).collect();
+    assert_eq!(
+        live, expect,
+        "every path once, none lost, no notice of a lag"
+    );
     let later = heap
         .put(&n("/later"), bytes("v"), PutOptions::default())
         .await
         .unwrap();
-    match next(&mut changes).await {
-        Change::Put(item) => assert_eq!(item.id, later, "the watch goes on after the lag"),
-        other => panic!("{other:?}"),
-    }
+    let got = next(&mut told).await;
+    assert!(
+        matches!(&got.kind, Kind::Kept(kept) if kept.id == later),
+        "the stream goes on after the overflow: {got:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1168,7 +1392,7 @@ async fn a_payload_over_the_inline_limit_round_trips_in_pieces_in_one_entry_batc
     let (node, _) = boot(&dev, cfg()).await;
     let heap = node.create(&space(), private(&[])).await.unwrap();
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
+    let mut told = watch(&heap);
     let id = heap
         .put(&n("/big"), Bytes::from(big.clone()), PutOptions::default())
         .await
@@ -1176,10 +1400,12 @@ async fn a_payload_over_the_inline_limit_round_trips_in_pieces_in_one_entry_batc
     let item = heap.kept(&n("/big")).await.unwrap().expect("assembled");
     assert_eq!(&item.bytes[..], &big[..], "sealed, split, joined, opened");
     assert_eq!(item.id, id);
-    match next(&mut changes).await {
-        Change::Put(put) => assert_eq!(put.bytes.len(), big.len()),
-        other => panic!("a blob is told once it is whole, got {other:?}"),
-    }
+    let got = next(&mut told).await;
+    assert_eq!(
+        (got.path, got.bytes.len()),
+        (n("/big"), big.len()),
+        "a blob is told once it is whole"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1346,14 +1572,13 @@ async fn a_reader_that_lacks_the_epoch_entry_of_a_closed_entry_is_told_to_retry_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refusal_the_judge_or_the_mark_makes_is_alerted_once_and_replayed() {
+async fn a_refusal_the_judge_or_the_mark_makes_is_alerted_once_and_stays_listed() {
     let devs = world(&["/alice/laptop", "/bob/laptop"]).await;
     let (alice, _) = boot(&devs[0], cfg()).await;
     let heap = alice.create(&space(), public()).await.unwrap();
     let (bob, _) = boot(&devs[1], cfg()).await;
     let theirs = bob.open(&space()).await.unwrap();
     deliver(&devs[0], &bob).await;
-    let mut changes = theirs.watch(&Frontier::new()).await.unwrap();
     // Bob marks alice's laptop key suspected: its new entries are not taken.
     let key = devs[0].name.clone().append("KEY").append("1");
     bob.suspect(&key, crate::error::Timestamp(1)).unwrap();
@@ -1368,8 +1593,8 @@ async fn a_refusal_the_judge_or_the_mark_makes_is_alerted_once_and_replayed() {
     for _ in 0..2 {
         bob.inner.take(&space(), wire.clone(), false).await;
     }
-    let alert = until(&mut changes, |c| match c {
-        Change::Alert(a @ Alert::Refused { .. }) => Some(a.clone()),
+    let alert = alert_until(&theirs, |alert| match alert {
+        Alert::Refused { .. } => Some(alert.clone()),
         _ => None,
     })
     .await;
@@ -1389,15 +1614,14 @@ async fn a_refusal_the_judge_or_the_mark_makes_is_alerted_once_and_replayed() {
         other => panic!("{other:?}"),
     }
     // Once: the second take of the same entry says nothing more.
-    let more = tokio::time::timeout(Duration::from_millis(300), changes.next()).await;
-    assert!(more.is_err(), "told twice of one entry: {more:?}");
-    // A watcher that begins later is told what is still true.
-    let mut late = theirs.watch(&Frontier::new()).await.unwrap();
-    until(&mut late, |c| match c {
-        Change::Alert(Alert::Refused { .. }) => Some(()),
-        _ => None,
-    })
-    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refusals = |heap: &Heap| {
+        let told = heap.alerts();
+        told.iter()
+            .filter(|alert| matches!(alert, Alert::Refused { .. }))
+            .count()
+    };
+    assert_eq!(refusals(&theirs), 1, "told twice of one entry");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1494,11 +1718,10 @@ async fn a_device_of_another_person_under_the_owners_name_is_refused_at_once_and
     );
 }
 
-/// A watcher's queue holds a reference to a value in pieces, not the value: a
-/// watch over many large values reads none of them until the watcher reaches
-/// it, and reads one at a time.
+/// A feed's queue holds a reference to a value in pieces, not the value: a `get` over many
+/// large values reads none of them until the reader reaches it, and reads one at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_watch_reads_a_value_in_pieces_only_when_it_reaches_it() {
+async fn a_get_reads_a_value_in_pieces_only_when_it_reaches_it() {
     let mut dev = solo().await;
     let metered = Arc::new(crate::test_kit::Metered::new(Arc::new(
         ndn_sync::MemoryStore::new(),
@@ -1517,15 +1740,15 @@ async fn a_watch_reads_a_value_in_pieces_only_when_it_reaches_it() {
         .unwrap();
     }
     metered.reset();
-    let mut changes = heap.watch(&Frontier::new()).await.unwrap();
+    let mut told = watch(&heap);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         metered.octets_read() < payload,
-        "the watch read {} octets of 6 values of {payload} before the watcher asked for one",
+        "the get read {} octets of 6 values of {payload} before the reader asked for one",
         metered.octets_read()
     );
-    let first = next(&mut changes).await;
-    assert!(matches!(&first, Change::Put(item) if item.bytes.len() == payload));
+    let first = next(&mut told).await;
+    assert_eq!(first.bytes.len(), payload);
     assert!(
         metered.octets_read() < 2 * payload,
         "one value was asked for and {} octets were read",

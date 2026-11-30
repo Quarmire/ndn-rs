@@ -907,7 +907,7 @@ impl Log {
         }
     }
 
-    /// The members changed: tell the host, bring the cuts up to date, and owe
+    /// The members changed: tell the node, bring the cuts up to date, and owe
     /// a re-check of the persons whose standing changed.
     fn fold_changed(&mut self, before: FoldView, fx: &mut Effects) {
         let after = self.fold_view();
@@ -915,7 +915,6 @@ impl Log {
             return;
         }
         fx.membership = true;
-        fx.changes.push(Change::Members(self.members()));
         self.sync_kept(fx);
         if before.create != after.create {
             self.queue.push(Scope::All);

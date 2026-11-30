@@ -1,8 +1,8 @@
-//! The put -> watch benchmark of the data layer (plan §3.14, "Verification").
+//! The put -> get benchmark of the data layer (plan §3.14, "Verification").
 //!
 //! Two `ndn_heap::Node`s, one per device of `/alice`, on two app faces of ONE
 //! forwarder (`ndn_engine`), each with a fjall store on disk. A's `put` starts
-//! the clock; it stops when B's `watch` yields that `Put`. For every size
+//! the clock; it stops when B's `get` (the kept values and their changes) yields that value. For every size
 //! (1 KiB, 16 KiB, 1 MiB) there are warm-ups, then the runs; p50 and p95 are
 //! printed as markdown rows like `ndn-link`'s ladder, with the plan's gate
 //! beside them, the machine's load average, and the cores the process may run
@@ -19,7 +19,7 @@
 //! - `LADDER_RUNS` (200) timed runs per size after `LADDER_WARM` (10) warm-ups.
 //! - `LADDER_ONLY`: `1,2,3` picks the sizes (1 KiB, 16 KiB, 1 MiB).
 //! - `LADDER_GAP_MS` (0): idle time between runs. Back-to-back (0) is how the
-//!   ladder asks (the next put follows the previous watch at once); a gap lets
+//!   ladder asks (the next put follows the previous get at once); a gap lets
 //!   the tail of a run (A's flush, B's store write) finish and lets the cores
 //!   cool, and every put then starts cold: 10 ms and 100 ms cost 0.1 and 0.2
 //!   ms at 1 KiB on a schedutil machine.
@@ -50,7 +50,7 @@ use ndn_app::EngineAppExt;
 use ndn_engine::{EngineBuilder, ForwarderEngine};
 use ndn_foundation_types::Name;
 use ndn_heap::{
-    Change, Changes, Config, Frontier, Heap, Node, PutOptions, Readers, Share, Transport,
+    Config, GetOptions, Heap, Items, Live, Node, PutOptions, Readers, Select, Share, Transport,
 };
 use ndn_security::{SecurityManager, SignedTrustContext, TrustSchema, Validator};
 use ndn_sync::DataStore;
@@ -290,7 +290,7 @@ mod tape {
 struct Rig {
     a_name: Name,
     a: Heap,
-    changes: Changes,
+    changes: Items,
     path: Name,
     counter: u64,
     gap: Duration,
@@ -345,7 +345,7 @@ impl Rig {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let changes = b.watch(&Frontier::new()).await.expect("B watches");
+        let changes = kept_values(&b);
         Rig {
             a_name: ids[0].name.clone(),
             a,
@@ -374,7 +374,7 @@ impl Rig {
         (tag, Bytes::from(v))
     }
 
-    /// One put on A until B's watch yields it: (put -> watch, put returns, the
+    /// One put on A until B's get yields it: (put -> get, put returns, the
     /// recorder's clock at the put's start).
     async fn once(&mut self, size: usize) -> (Duration, Duration, u128) {
         let (tag, bytes) = self.payload(size);
@@ -391,18 +391,26 @@ impl Rig {
         loop {
             let next = tokio::time::timeout(Duration::from_secs(20), self.changes.next())
                 .await
-                .expect("B's watch yields within 20 s");
+                .expect("B's get yields within 20 s");
             match next {
-                Some(Ok(Change::Put(item)))
-                    if item.bytes.len() >= 8 && item.bytes[..8] == tag.to_be_bytes() =>
-                {
+                Some(Ok(got)) if got.bytes.len() >= 8 && got.bytes[..8] == tag.to_be_bytes() => {
                     return (t0.elapsed(), returned, t0_ns);
                 }
                 Some(Ok(_)) => {}
-                other => panic!("B's watch ended: {other:?}"),
+                other => panic!("B's get ended: {other:?}"),
             }
         }
     }
+}
+
+/// The kept values of `heap` and the changes of them, as one `get` tells them (no emissions).
+fn kept_values(heap: &Heap) -> Items {
+    let kept_only = GetOptions {
+        live: Live::Off,
+        ..GetOptions::default()
+    };
+    heap.get(Select::Prefix(Name::root()), kept_only)
+        .expect("B may read")
 }
 
 async fn wait(what: &str, mut f: impl FnMut() -> bool) {
@@ -420,7 +428,7 @@ async fn wait(what: &str, mut f: impl FnMut() -> bool) {
 /// The recorder's events in the order a put meets them. `judged`, `admitted`
 /// and `routed` are the seams inside B's `take` (between `verify_begin` and
 /// `verify_end`): the validator's verdict, the log's admission under the
-/// space's lock, the watchers told and the store batch handed over.
+/// space's lock, the feeds told and the store batch handed over.
 const STAGES: [&str; 13] = [
     "put_returns",
     "flush_begin",
@@ -508,7 +516,7 @@ struct Measured {
     load: String,
     /// p10 / p25 / p75 / p90, ms.
     spread: String,
-    /// Every run's put -> watch time, microseconds, in run order.
+    /// Every run's put -> get time, microseconds, in run order.
     series: Vec<u32>,
 }
 
@@ -549,7 +557,7 @@ async fn timeline(rig: &mut Rig, k: usize, runs: usize, per_run: bool) -> String
     let mut t = String::new();
     let _ = writeln!(
         t,
-        "\n### Timeline of the {label} put -> watch ({runs} traced runs, ms after the put began)\n"
+        "\n### Timeline of the {label} put -> get ({runs} traced runs, ms after the put began)\n"
     );
     if per_run {
         let _ = writeln!(t, "| run | {} | total | fetches |", STAGES.join(" | "));
@@ -608,7 +616,7 @@ async fn timeline(rig: &mut Rig, k: usize, runs: usize, per_run: bool) -> String
     let (p50, p95) = (pctf(&mut totals.clone(), 0.5), pctf(&mut totals, 0.95));
     let _ = writeln!(
         t,
-        "| (B's watch yields) | {p50:.3} | {p95:.3} | - | {runs} of {runs} |"
+        "| (B's get yields) | {p50:.3} | {p95:.3} | - | {runs} of {runs} |"
     );
     let mut fetches: Vec<f64> = all.iter().map(|r| r.fetches as f64).collect();
     let again: usize = all.iter().map(|r| r.again).sum();
@@ -695,7 +703,7 @@ async fn cold_open(dir: &Path, entries: usize, paths: usize) -> String {
     );
     let _ = writeln!(
         out,
-        "| reopen | store open ms | Node::start ms | first get ms | start + first get ms | first watch listing ms |\n|---|---|---|---|---|---|"
+        "| reopen | store open ms | Node::start ms | first get ms | start + first get ms | first get listing ms |\n|---|---|---|---|---|---|"
     );
     let probe = name(&format!("/e/{}", (entries / 2) % paths));
     for (round, clean) in [
@@ -712,10 +720,10 @@ async fn cold_open(dir: &Path, entries: usize, paths: usize) -> String {
         let got = heap.kept(&probe).await.expect("a get");
         let first_get = t.elapsed();
         assert!(got.is_some(), "the first get finds the entry");
-        // A watcher's first listing reads every head's entry from the store.
+        // The first listing of a `get` reads every head's entry from the store.
         let t = Instant::now();
-        let changes = heap.watch(&Frontier::new()).await.expect("a watch");
-        let first_watch = t.elapsed();
+        let changes = kept_values(&heap);
+        let first_listing = t.elapsed();
         drop(changes);
         let _ = writeln!(
             out,
@@ -724,7 +732,7 @@ async fn cold_open(dir: &Path, entries: usize, paths: usize) -> String {
             ms(started),
             ms(first_get),
             ms(started + first_get),
-            ms(first_watch)
+            ms(first_listing)
         );
         drop(heap);
         if clean {
@@ -787,7 +795,7 @@ fn main() {
         .filter(|k| (1..=SIZES.len()).contains(k))
         .map(|k| k - 1)
         .collect();
-    say!("# ndn-heap put on A -> B's watch yields (one forwarder, two app faces, fjall)");
+    say!("# ndn-heap put on A -> B's get yields (one forwarder, two app faces, fjall)");
     say!(
         "- {runs} runs per size after {warm} warm-ups; gap between runs {} ms; space {}; worker threads {threads}; cores allowed: {allowed}",
         gap.as_millis(),
@@ -824,7 +832,7 @@ fn main() {
     );
     say!("|---|{}", "---|".repeat(results.len()));
     say!(
-        "| ndn-heap put on A -> B's watch yields | {} |",
+        "| ndn-heap put on A -> B's get yields | {} |",
         results
             .iter()
             .map(|m| format!("{:.3} / {:.3}", ms(m.p50), ms(m.p95)))

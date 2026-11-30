@@ -105,7 +105,7 @@ async fn one_new_entry_reaches_the_watcher_with_one_fetch() {
     let (phone, tap) = m.boot_tapped(1, fast()).await;
     let heap = laptop.create(&space(), public()).await.unwrap();
     let theirs = phone.open(&space()).await.unwrap();
-    let mut changes = theirs.watch(&Frontier::new()).await.unwrap();
+    let mut changes = watch(&theirs);
     eventually("the phone sees the creation", || async { theirs.ready() }).await;
     // The creation is held and nothing is wanted before the put is counted.
     eventually("the phone holds the creation and wants nothing", || async {
@@ -117,12 +117,14 @@ async fn one_new_entry_reaches_the_watcher_with_one_fetch() {
         .put(&n("/a"), bytes("one"), PutOptions::default())
         .await
         .unwrap();
-    let item = until(&mut changes, |c| match c {
-        Change::Put(item) if item.path == n("/a") => Some(item.clone()),
-        _ => None,
+    let got = until(&mut changes, |got| {
+        (got.path == n("/a")).then(|| got.clone())
     })
     .await;
-    assert_eq!(item.id, id);
+    assert!(
+        matches!(&got.kind, Kind::Kept(kept) if kept.id == id),
+        "{got:?}"
+    );
     // Long enough for a repeat, a walk or a summary to show.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
@@ -646,7 +648,7 @@ async fn a_1_mib_payload_reaches_the_peer_in_pieces() {
     let (laptop, phone) = (m.boot(0, fast()).await, m.boot(1, fast()).await);
     let heap = laptop.create(&space(), public()).await.unwrap();
     let theirs = phone.open(&space()).await.unwrap();
-    let mut changes = theirs.watch(&Frontier::new()).await.unwrap();
+    let mut changes = watch(&theirs);
     eventually("the phone sees the creation", || async { theirs.ready() }).await;
     let payload: Vec<u8> = (0..1u32 << 20)
         .map(|i| (i.wrapping_mul(7) % 251) as u8)
@@ -659,16 +661,18 @@ async fn a_1_mib_payload_reaches_the_peer_in_pieces() {
         )
         .await
         .unwrap();
-    let item = until(&mut changes, |c| match c {
-        Change::Put(item) if item.path == n("/big") => Some(item.clone()),
-        _ => None,
+    let got = until(&mut changes, |got| {
+        (got.path == n("/big")).then(|| got.clone())
     })
     .await;
-    assert_eq!(item.id, id);
+    assert!(
+        matches!(&got.kind, Kind::Kept(kept) if kept.id == id),
+        "{got:?}"
+    );
     assert_eq!(
-        &item.bytes[..],
+        &got.bytes[..],
         &payload[..],
-        "the watcher's first sight of the put carries the whole value"
+        "the get's first sight of the put carries the whole value"
     );
     let read = theirs.kept(&n("/big")).await.unwrap().expect("held");
     assert_eq!(&read.bytes[..], &payload[..]);
@@ -1254,19 +1258,18 @@ async fn a_notice_lost_to_the_only_peer_is_announced_again() {
     let heap = laptop.create(&space(), public()).await.unwrap();
     let theirs = phone.open(&space()).await.unwrap();
     eventually("the phone sees the creation", || async { theirs.ready() }).await;
-    let mut changes = theirs.watch(&Frontier::new()).await.unwrap();
+    let mut changes = watch(&theirs);
     // The next Sync Interest the laptop sends, the notice of this put, is lost.
     swallow.store(1, Ordering::SeqCst);
     heap.put(&n("/a"), bytes("one"), PutOptions::default())
         .await
         .unwrap();
     let began = tokio::time::Instant::now();
-    let item = until(&mut changes, |c| match c {
-        Change::Put(item) if item.path == n("/a") => Some(item.clone()),
-        _ => None,
+    let got = until(&mut changes, |got| {
+        (got.path == n("/a")).then(|| got.clone())
     })
     .await;
-    assert_eq!(item.bytes, bytes("one"));
+    assert_eq!(got.bytes, bytes("one"));
     assert_eq!(swallow.load(Ordering::SeqCst), 0, "the notice was lost");
     assert!(
         began.elapsed() < Duration::from_secs(8),

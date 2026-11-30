@@ -414,7 +414,7 @@ impl Default for GetOptions {
     }
 }
 
-/// A kept value: what `watch` and `kept` call an `Item`, as `get` yields it.
+/// A kept value: what `kept` calls an `Item`, as `get` yields it.
 ///
 /// The struct grows: build one with [`Kept::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -247,9 +247,9 @@ pub(crate) enum Step {
     Wait(Ticket),
 }
 
-/// A change of a space, as `watch` yields it.
+/// A change of a space, as the feeds of `get` are told it.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Change {
+pub(crate) enum Change {
     /// A path has a new value.
     Put(Item),
     /// A path was removed (its value is empty).
@@ -262,15 +262,9 @@ pub enum Change {
         /// Why.
         why: Refusal,
     },
-    /// The members changed.
-    Members(Members),
-    /// Something the host should know.
+    /// Something the host should know: the space records it ([`Heap::alerts`](crate::Heap::alerts))
+    /// and no feed of `get` is told it.
     Alert(Alert),
-    /// The watcher was too slow: this many changes were dropped.
-    Lagged {
-        /// How many.
-        missed: u64,
-    },
 }
 
 /// What the host should know of a space.
@@ -381,45 +375,6 @@ pub struct Members {
     pub writers: Vec<Name>,
     /// The readers.
     pub readers: Readers,
-}
-
-/// A device → seq map: how far a watcher has seen each device.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Frontier {
-    seen: BTreeMap<Name, u64>,
-    /// Everything held now has been seen: a watch from it tells only what changes.
-    everything: bool,
-}
-
-impl Frontier {
-    /// The empty frontier: nothing seen.
-    pub fn new() -> Frontier {
-        Frontier::default()
-    }
-
-    /// Everything the space holds now seen: a watch from it lists no head and reads no
-    /// value, it tells the changes that follow (a watcher that cares for the members
-    /// alone, `ndn-invite`'s grants, does not replay every head of a large space).
-    pub fn everything() -> Frontier {
-        Frontier {
-            seen: BTreeMap::new(),
-            everything: true,
-        }
-    }
-
-    /// The seq seen of `device`: what [`Self::set`] said of it, else 0 (every seq,
-    /// for [`Self::everything`]).
-    pub fn get(&self, device: &Name) -> u64 {
-        let rest = if self.everything { u64::MAX } else { 0 };
-        self.seen.get(device).copied().unwrap_or(rest)
-    }
-
-    /// Say `device` was seen up to `seq`: [`Self::get`] answers it from then on,
-    /// also on a frontier made by [`Self::everything`], where the devices not set
-    /// stay seen to the end.
-    pub fn set(&mut self, device: Name, seq: u64) {
-        self.seen.insert(device, seq);
-    }
 }
 
 // -- The log ---------------------------------------------------------------------
@@ -784,18 +739,11 @@ impl Log {
         })
     }
 
-    /// Every path's current value that is inline, for a watcher's first
-    /// listing, and the blob heads the pieces layer must assemble.
-    pub(crate) fn items(&self) -> (Vec<Item>, Vec<Blob>) {
-        let (mut items, mut blobs) = (Vec::new(), Vec::new());
-        for head in self.register.values() {
-            match self.shown(head) {
-                Some(Ok(item)) => items.push(item),
-                Some(Err(blob)) => blobs.push(blob),
-                None => {}
-            }
-        }
-        (items, blobs)
+    /// The blob heads (the winner of each path whose payload is a value in pieces): what the
+    /// pieces layer must assemble.
+    pub(crate) fn blob_heads(&self) -> Vec<Blob> {
+        let shown = self.register.values().filter_map(|head| self.shown(head));
+        shown.filter_map(Result::err).collect()
     }
 
     /// The winning head of `path` when its payload is a blob (assembled by

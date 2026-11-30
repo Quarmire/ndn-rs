@@ -1,4 +1,4 @@
-//! One space: put, get, watch, change (spec §10).
+//! One space: put, get, change (spec §10).
 //!
 //! A [`Heap`] is a handle on one space of a [`Node`](crate::node::Node). The
 //! space's state is a [`Log`] behind one `parking_lot::Mutex`, never held
@@ -9,26 +9,24 @@
 //! **Effects routing.** After every `Log` call that wrote, a flush ticket is
 //! taken (`Flusher::note_write`, after the log's batch reached the store);
 //! the own entry it made is submitted to the in-order publisher, held for the
-//! ticket when it is a Members or Epoch entry; changes and alerts go to the
-//! watchers in the order the log made them; a change of members is told to
-//! the judge so it adopts the persons the space lists.
+//! ticket when it is a Members or Epoch entry; changes go to the feeds of
+//! `get` in the order the log made them and alerts are recorded
+//! ([`Heap::alerts`]); a change of members is told to the judge so it adopts
+//! the persons the space lists; and the space's state version moves
+//! ([`Heap::state_version`]).
 //!
-//! **Watchers.** A watcher is a queue: first every head the space holds at the
-//! moment it registered (never lagged), then live changes up to
-//! `Config.watch_queue`. A change that does not fit is dropped and counted;
-//! the watcher reads what was queued and is then told
-//! [`Change::Lagged`], and the changes after the drop are dropped until it
-//! has been told. The kept part of `Heap::get` ([`KeptFeed`]) is a watcher
-//! that is never told: when its queue overflowed it reads the heads again.
+//! **Feeds.** The kept part of `Heap::get` ([`KeptFeed`]) is a queue: first
+//! every head the space holds at the moment it registered (never lagged),
+//! then live changes up to `Config.watch_queue`. A change that does not fit is
+//! dropped and counted, and the changes after the drop are dropped until the
+//! feed has read what was queued; a feed whose queue overflowed reads the
+//! heads again and is never told it lagged.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
-use futures::Stream;
 use futures::task::AtomicWaker;
 use ndn_foundation_types::Name;
 use ndn_packet::Data;
@@ -41,7 +39,7 @@ use crate::chan::verbs::HEADS_MAX;
 use crate::chan::verbs::{Author, GetNotice, Got, Heads, Kept, Kind as GotKind, Select};
 use crate::error::{HeapError, Refusal};
 use crate::fold::Readers;
-use crate::log::{Alert, Blob, Change, Effects, Frontier, Log, Members, Step};
+use crate::log::{Alert, Blob, Change, Effects, Log, Members, Step};
 use crate::node::NodeInner;
 use crate::pieces;
 use crate::register::{EntryId, Head, HeadsChange, Item, highest};
@@ -55,6 +53,11 @@ use crate::wire::{
     AUDIENCE_MAX, ChunksBody, EpochId, GrantAsk, INLINE_MAX, MembersBody, Op, PAYLOAD_MAX, Payload,
     Role, device_of, log_name, parse_log_name, signed_digest_of,
 };
+
+mod alerts;
+mod wake;
+use self::alerts::Alerts;
+use self::wake::Wake;
 
 #[cfg(test)]
 #[path = "space_tests.rs"]
@@ -134,12 +137,12 @@ fn note_open(
     }
 }
 
-// -- Watching ----------------------------------------------------------------------
+// -- The feeds of `get` ------------------------------------------------------------
 
-/// One place in a watcher's queue: a change, or a value in pieces that is
-/// read from the store when the watcher reaches it. The queue holds the
+/// One place in a feed's queue: a change, or a value in pieces that is
+/// read from the store when the feed reaches it. The queue holds the
 /// reference (an entry's id, a size, a digest), never the value: a space of
-/// many 64 MiB values costs a watcher that reads slowly a few hundred octets
+/// many 64 MiB values costs a feed that reads slowly a few hundred octets
 /// each, not the values.
 enum Slot {
     Change(Change),
@@ -175,21 +178,20 @@ impl HeadsEvent {
 struct QueueState {
     /// Live changes, at most the queue's capacity.
     live: VecDeque<Slot>,
-    /// Changes dropped since the watcher last read.
+    /// Changes dropped since the feed last read.
     missed: u64,
     closed: bool,
 }
 
-/// One watcher's live changes.
+/// One feed's live changes.
 pub(crate) struct Queue {
     st: Mutex<QueueState>,
     waker: AtomicWaker,
     cap: usize,
-    /// What a kept feed wants: only the values under this selector, and the withdrawals of
-    /// entries (which name no path). `None` for a `watch`, which is told everything: members,
-    /// alerts and every path. A change the feed does not want would only fill its queue and make
-    /// it read the heads again (a scan of every head under the log's lock) for nothing.
-    only: Option<Select>,
+    /// What the feed wants: only the values under this selector, and the withdrawals of
+    /// entries (which name no path). A change the feed does not want would only fill its queue
+    /// and make it read the heads again (a scan of every head under the log's lock) for nothing.
+    only: Select,
     /// A kept feed that tells every head ([`Heads::All`]): it is told the changes of a path's
     /// heads ([`Slot::Heads`]) and not the changes of its winner, which the other feeds are told
     /// and it has no use for. No other feed is told heads, or pays for them.
@@ -197,7 +199,7 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    fn new(cap: usize, only: Option<Select>, heads: bool) -> Arc<Queue> {
+    fn new(cap: usize, only: Select, heads: bool) -> Arc<Queue> {
         Arc::new(Queue {
             st: Mutex::default(),
             waker: AtomicWaker::new(),
@@ -207,23 +209,18 @@ impl Queue {
         })
     }
 
-    /// Whether this watcher is told of a change at `path` (`None`: one that names no path).
-    fn wants(&self, path: Option<&Name>) -> bool {
-        match (&self.only, path) {
-            (None, _) => true,
-            (Some(select), Some(path)) => select.matches(path),
-            (Some(_), None) => false,
-        }
+    /// Whether this feed is told of a change at `path`.
+    fn wants(&self, path: &Name) -> bool {
+        self.only.matches(path)
     }
 
     pub(crate) fn push(&self, change: Change) {
         let wanted = match &change {
-            Change::Put(item) | Change::Removed(item) => {
-                !self.heads && self.wants(Some(&item.path))
-            }
+            Change::Put(item) | Change::Removed(item) => !self.heads && self.wants(&item.path),
             // Names no path: a feed that told the entry says so, and one that did not, ignores it.
             Change::Withdrawn { .. } => true,
-            Change::Members(_) | Change::Alert(_) | Change::Lagged { .. } => self.wants(None),
+            // Not a value of a path: the space records it ([`Heap::alerts`]).
+            Change::Alert(_) => false,
         };
         if wanted {
             self.put(Slot::Change(change));
@@ -254,25 +251,9 @@ impl Queue {
         self.st.lock().closed
     }
 
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<Option<Slot>> {
-        self.waker.register(cx.waker());
-        let mut st = self.st.lock();
-        if let Some(slot) = st.live.pop_front() {
-            return Poll::Ready(Some(slot));
-        }
-        if st.missed > 0 {
-            let missed = std::mem::take(&mut st.missed);
-            return Poll::Ready(Some(Slot::Change(Change::Lagged { missed })));
-        }
-        if st.closed {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
-    }
-
-    /// The next thing for a feed that reads a lag as a state to read again (a [`KeptFeed`]), not
-    /// as a number: a queued slot, that changes were dropped (told only once what was queued has
-    /// been read), that the queue is closed, or nothing yet. The caller registers its waker.
+    /// The next thing for a feed: a queued slot, that changes were dropped (told only once what
+    /// was queued has been read, so the feed reads the heads again and is never told a number),
+    /// that the queue is closed, or nothing yet. The caller registers its waker.
     fn take(&self) -> Taken {
         let mut st = self.st.lock();
         if let Some(slot) = st.live.pop_front() {
@@ -292,57 +273,6 @@ impl Queue {
     /// the forgetting and the read.
     fn caught_up(&self) {
         self.st.lock().missed = 0;
-    }
-}
-
-/// What a watch yields: every head the space held when it began, then the
-/// changes as they happen. Ends when the node stops. A value in pieces is
-/// read from the store as the watch reaches it, one at a time.
-pub struct Changes {
-    /// What the watch listed as it began: never lagged.
-    listed: VecDeque<Slot>,
-    queue: Arc<Queue>,
-    space: Arc<SpaceInner>,
-    node: Arc<NodeInner>,
-}
-
-impl Changes {
-    /// The next change; `None` once the node has stopped and the queue is
-    /// read.
-    pub async fn next(&mut self) -> Option<Result<Change, HeapError>> {
-        futures::StreamExt::next(self).await
-    }
-}
-
-impl Stream for Changes {
-    type Item = Result<Change, HeapError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            let next = match self.listed.pop_front() {
-                Some(slot) => Poll::Ready(Some(slot)),
-                None => self.queue.poll(cx),
-            };
-            let Some(slot) = ready!(next) else {
-                return Poll::Ready(None);
-            };
-            // A value in pieces is read now, and told only while it is the
-            // head of its path and still whole.
-            let change = match slot {
-                Slot::Change(change) => Some(change),
-                Slot::Blob(blob) => self.space.blob_change(&self.node, &blob),
-                Slot::Heads(_) => None,
-            };
-            if let Some(change) = change {
-                return Poll::Ready(Some(Ok(change)));
-            }
-        }
-    }
-}
-
-impl Drop for Changes {
-    fn drop(&mut self) {
-        self.queue.close();
     }
 }
 
@@ -385,8 +315,8 @@ enum HeadRead {
 }
 
 /// The kept part of an `Items` (`Heap::get`): the heads under the selector as they were when it
-/// was made, in path order, then the register's changes, with the same queue as a `watch`
-/// ([`Config::watch_queue`](crate::node::Config)). Unlike a watch it is never told it lagged: a
+/// was made, in path order, then the register's changes, in a queue of
+/// [`Config::watch_queue`](crate::node::Config) changes. It is never told it lagged: a
 /// feed whose queue overflowed reads the heads again under the log's lock, in the same step that
 /// forgets what was dropped, and goes on from there. It remembers the entries it told at each
 /// path, so what it told is not told twice and what changed while it was behind is.
@@ -542,7 +472,7 @@ impl KeptFeed {
                 .told_ids
                 .contains(&id)
                 .then_some(KeptStep::Notice(GetNotice::Withdrawn { id, why })),
-            Change::Members(_) | Change::Alert(_) | Change::Lagged { .. } => None,
+            Change::Alert(_) => None,
         }
     }
 
@@ -892,7 +822,7 @@ impl Drop for KeptFeed {
 
 impl SpaceInner {
     /// The kept part of an `Items` over `select`: the heads under it now, in path order, and a
-    /// watcher registered in the same step under the log's lock, so no change lies between the
+    /// feed registered in the same step under the log's lock, so no change lies between the
     /// listing and the queue. `heads` says which: the winner of each path, or every head. A
     /// feed of every head also owes the values in pieces of the heads that do not win and are
     /// among the [`HEADS_MAX`] of highest rank (the ones it tells): they are gathered (they are
@@ -958,11 +888,7 @@ impl SpaceInner {
                     }
                 }
             }
-            let queue = Queue::new(
-                node.config.watch_queue,
-                Some(select.clone()),
-                heads == Heads::All,
-            );
+            let queue = Queue::new(node.config.watch_queue, select.clone(), heads == Heads::All);
             self.watchers.lock().push(Arc::clone(&queue));
             let version = log.fold.version();
             let at = version.load(Ordering::SeqCst);
@@ -1018,7 +944,7 @@ impl SpaceInner {
         watchers.retain(|q| !q.is_closed());
         let wanting: Vec<&Arc<Queue>> = watchers
             .iter()
-            .filter(|q| q.heads && q.wants(Some(&change.path)))
+            .filter(|q| q.heads && q.wants(&change.path))
             .collect();
         if wanting.is_empty() {
             return;
@@ -1052,7 +978,7 @@ pub(crate) struct Routed {
     nudge: bool,
 }
 
-/// One space on one node: the log, its publication and its watchers.
+/// One space on one node: the log, its publication and its feeds.
 pub(crate) struct SpaceInner {
     pub(crate) name: Name,
     pub(crate) log: Mutex<Log>,
@@ -1066,15 +992,14 @@ pub(crate) struct SpaceInner {
     /// [`Self::unassembled`] lists. The pieces' own marker (`assembled/`)
     /// says when one is whole; nothing is read to know it.
     owed: Mutex<HashMap<EntryId, Blob>>,
-    /// Alerts that stay true (evidence of rollback, of equivocation): a
-    /// watcher that begins later is told them after the heads.
-    standing: Mutex<Vec<Alert>>,
+    /// What the space raised since it was opened ([`Heap::alerts`]).
+    alerts: Mutex<Alerts>,
     /// The [`Alert::RolledBack`] raised since the space was opened, standing or not
     /// ([`Heap::rollbacks`]).
     rollbacks: AtomicU64,
-    /// The entries whose refusal was told, last [`REFUSED_MAX`], with the
-    /// alert: a watcher that begins later is told them after the heads.
-    refused: Mutex<VecDeque<(Name, Alert)>>,
+    /// The space's state version ([`Heap::state_version`]): moved by [`Self::bump`] wherever
+    /// what the synchronous reads answer may have changed, and closed with the space.
+    wake: Wake,
     /// The keys of devices of readers this owner device granted epoch keys to whose
     /// certificates lapsed by this node's clock, as the last [`Self::sweep_lapsed`] found
     /// them: what owes the space a new epoch until one is signed (spec §6.5).
@@ -1089,12 +1014,6 @@ pub(crate) struct SpaceInner {
     /// The senders `Heap::emit` uses, kept so an emission does not look one up by the space's name.
     pub(crate) senders: crate::chan::tx::SenderCache,
 }
-
-/// The most standing alerts a space keeps for watchers that begin later.
-const STANDING_MAX: usize = 32;
-
-/// The most refused entries a space remembers having told.
-const REFUSED_MAX: usize = 256;
 
 /// The most devices of one person an owner device keeps of those it granted epoch keys of one
 /// space to (spec §6.5). A reader chooses how many devices she asks with, so the record is
@@ -1179,9 +1098,9 @@ impl SpaceInner {
             follower,
             closing: AtomicBool::new(false),
             owed: Mutex::new(HashMap::new()),
-            standing: Mutex::new(Vec::new()),
+            alerts: Mutex::new(Alerts::default()),
             rollbacks: AtomicU64::new(0),
-            refused: Mutex::new(VecDeque::new()),
+            wake: Wake::default(),
             lapsed: Mutex::new(BTreeSet::new()),
             pending: Mutex::new(BTreeMap::new()),
             last_loss_epoch: Mutex::new(None),
@@ -1189,8 +1108,14 @@ impl SpaceInner {
         }
     }
 
-    /// Tell every watcher.
+    /// Tell the feeds of `get` a change. An alert is no change of a path: it is recorded
+    /// ([`Heap::alerts`]) and the state version moves.
     pub(crate) fn tell(&self, change: Change) {
+        if let Change::Alert(alert) = change {
+            self.raise(alert, None);
+            self.bump();
+            return;
+        }
         let mut watchers = self.watchers.lock();
         watchers.retain(|q| !q.is_closed());
         for q in watchers.iter() {
@@ -1199,13 +1124,32 @@ impl SpaceInner {
         }
     }
 
+    /// Record an alert the space raises: it is counted when it is a rollback, and listed by
+    /// [`Heap::alerts`] (`packet`: the packet a refusal is told for). The caller moves the
+    /// state version.
+    fn raise(&self, alert: Alert, packet: Option<Name>) -> bool {
+        if matches!(alert, Alert::RolledBack { .. }) {
+            self.rollbacks.fetch_add(1, Ordering::AcqRel);
+        }
+        self.alerts.lock().record(alert, packet)
+    }
+
+    /// What the space's synchronous reads answer may have changed: move the version and wake
+    /// those waiting in [`Heap::state_changed`]. With none waiting it is one atomic add and one
+    /// atomic load.
+    pub(crate) fn bump(&self) {
+        self.wake.bump();
+    }
+
+    /// The space is over: the feeds end and [`Heap::state_changed`] answers `None`.
     pub(crate) fn close_watchers(&self) {
         for q in self.watchers.lock().drain(..) {
             q.close();
         }
+        self.wake.close();
     }
 
-    /// How many watchers are open (a `watch` and the kept feed of an `Items` each are one): what
+    /// How many feeds are open (the kept feed of each `Items`): what
     /// the tests of `Heap::get` count to see a feed closed.
     #[cfg(test)]
     pub(crate) fn watching(&self) -> usize {
@@ -1216,7 +1160,7 @@ impl SpaceInner {
             .count()
     }
 
-    /// How many open watchers dropped changes and have not read since (a kept feed that has to
+    /// How many open feeds dropped changes and have not read since (a kept feed that has to
     /// read the heads again is one): what the tests count to see that a change a feed does not
     /// want never takes a place in its queue.
     #[cfg(test)]
@@ -1271,17 +1215,10 @@ impl SpaceInner {
         }
         for alert in fx.alerts {
             tracing::warn!(space = %self.name, ?alert, "alert");
-            if matches!(alert, Alert::RolledBack { .. }) {
-                self.rollbacks.fetch_add(1, Ordering::AcqRel);
-            }
-            if matches!(alert, Alert::RolledBack { .. } | Alert::Equivocation { .. }) {
-                let mut standing = self.standing.lock();
-                if !standing.contains(&alert) && standing.len() < STANDING_MAX {
-                    standing.push(alert.clone());
-                }
-            }
-            self.tell(Change::Alert(alert));
+            self.raise(alert, None);
         }
+        // What `members`, `ready`, `epoch`, `alerts` and the rest answer may have changed.
+        self.bump();
         let mut repair = false;
         if fx.membership {
             node.judge.note(&self.name, &Self::listing(log));
@@ -1792,7 +1729,7 @@ impl SpaceInner {
         }
     }
 
-    /// Tell the watchers, once per entry, that `why` refused the packet
+    /// Record, once per entry, that `why` refused the packet
     /// `data`: the judge's refusals and the mark on its key, which the log
     /// alerts nothing of. A transient bad signature, a cut (the log alerts
     /// it) and the rest are not told here.
@@ -1814,21 +1751,13 @@ impl SpaceInner {
             why: why.clone(),
             next: why.next(),
         };
-        {
-            let mut told = self.refused.lock();
-            if told.iter().any(|(n, _)| n == name) {
-                return;
-            }
-            if told.len() >= REFUSED_MAX {
-                told.pop_front();
-            }
-            told.push_back((name.clone(), alert.clone()));
+        if self.raise(alert, Some(name.clone())) {
+            tracing::warn!(space = %self.name, entry = %name, ?why, "an entry is refused");
+            self.bump();
         }
-        tracing::warn!(space = %self.name, entry = %name, ?why, "an entry is refused");
-        self.tell(Change::Alert(alert));
     }
 
-    /// The reader check of `get` and `watch`: a sealed space shows nothing
+    /// The reader check of `get`: a sealed space shows nothing
     /// to a person outside its audience.
     fn check_reader(&self, log: &Log) -> Result<(), HeapError> {
         if log.sealed() && !log.fold.is_reader(&log.person) {
@@ -1889,7 +1818,7 @@ impl SpaceInner {
     }
 
     /// The change that puts the value of `blob`, if it is still the head of
-    /// its path and whole: read now, by the watcher that reaches it.
+    /// its path and whole: read now, by the feed that reaches it.
     fn blob_change(&self, node: &NodeInner, blob: &Blob) -> Option<Change> {
         let bytes = self.read_blob(node, blob).ok()?;
         let log = self.log.lock();
@@ -1897,8 +1826,8 @@ impl SpaceInner {
         Some(Change::Put(head.item(bytes)))
     }
 
-    /// Tell every watcher a blob head that is whole: the queues hold the
-    /// reference and each watcher reads the value when it gets to it. A feed of every head is
+    /// Tell every feed a blob head that is whole: the queues hold the
+    /// reference and each feed reads the value when it gets to it. A feed of every head is
     /// told whichever head it is; the others only the winner (nothing is told for a head that
     /// something newer superseded).
     fn tell_blob(&self, blob: &Blob) {
@@ -1917,7 +1846,7 @@ impl SpaceInner {
         watchers.retain(|q| !q.is_closed());
         for q in watchers
             .iter()
-            .filter(|q| q.wants(Some(&path)) && (q.heads || wins))
+            .filter(|q| q.wants(&path) && (q.heads || wins))
         {
             q.put(Slot::Blob(blob.clone()));
         }
@@ -1939,7 +1868,7 @@ impl SpaceInner {
     /// not all held: owed. One read of each head's entry, once; afterwards
     /// [`Self::finish`] adds what an entry newly makes a head.
     pub(crate) fn seed_owed(&self, node: &NodeInner) {
-        let blobs = self.log.lock().items().1;
+        let blobs = self.log.lock().blob_heads();
         let owed = blobs.into_iter().filter(|b| !self.is_whole(node, b));
         self.owed.lock().extend(owed.map(|b| (b.id.clone(), b)));
     }
@@ -2261,47 +2190,6 @@ impl Heap {
         Ok(items)
     }
 
-    /// Watch the space: first every head held now that `since` does not
-    /// already cover, then the changes as they happen.
-    pub async fn watch(&self, since: &Frontier) -> Result<Changes, HeapError> {
-        let inner = &self.inner;
-        let (listed, queue) = {
-            let log = inner.log.lock();
-            inner.check_reader(&log)?;
-            let (items, blobs) = log.items();
-            // A value in pieces is a reference here: it is read from the
-            // store when the watch reaches it, and skipped then if its
-            // pieces are not all held (it is told when its last is).
-            let heads = (items.into_iter())
-                .filter(|item| item.id.seq > since.get(&item.id.device))
-                .map(|item| Slot::Change(Change::Put(item)));
-            let blobs = (blobs.into_iter())
-                .filter(|blob| blob.id.seq > since.get(&blob.id.device))
-                .map(Slot::Blob);
-            let listed: VecDeque<Slot> = {
-                let (standing, refused) = (inner.standing.lock(), inner.refused.lock());
-                let alerts = (standing.iter())
-                    .chain(refused.iter().map(|(_, alert)| alert))
-                    .map(|alert| Slot::Change(Change::Alert(alert.clone())));
-                heads.chain(blobs).chain(alerts).collect()
-            };
-            let queue = Queue::new(self.node.config.watch_queue, None, false);
-            inner.watchers.lock().push(Arc::clone(&queue));
-            (listed, queue)
-        };
-        if let Some(why) = self.node.flusher.failure() {
-            queue.push(Change::Alert(Alert::StoreFailed {
-                why: why.to_string(),
-            }));
-        }
-        Ok(Changes {
-            listed,
-            queue,
-            space: Arc::clone(&self.inner),
-            node: Arc::clone(&self.node),
-        })
-    }
-
     /// Who the space lists, the owner first.
     pub fn members(&self) -> Members {
         self.inner.log.lock().members()
@@ -2336,20 +2224,74 @@ impl Heap {
     /// old image or a copy of it. A host that keeps its own notes beside the space reads it as:
     /// those notes may be older than what peers hold of this device.
     pub fn rolled_back(&self) -> bool {
-        self.inner
-            .standing
-            .lock()
-            .iter()
-            .any(|alert| matches!(alert, Alert::RolledBack { .. }))
+        self.inner.alerts.lock().rolled_back()
     }
 
     /// How many times this node has raised [`Alert::RolledBack`] for the space since it was
-    /// opened. It only grows and counts every alert, also those the standing list behind
-    /// [`Self::rolled_back`] no longer holds (it keeps `STANDING_MAX` distinct ones). A
+    /// opened. It only grows and counts every alert, also those [`Self::alerts`] no longer
+    /// lists (it keeps 32 distinct standing ones). A
     /// host that acted on a rollback compares it with the count it acted on: a later rollback
     /// is a new reason to distrust the notes it wrote since, which a standing flag cannot say.
     pub fn rollbacks(&self) -> u64 {
         self.inner.rollbacks.load(Ordering::Acquire)
+    }
+
+    /// The alerts this space raised since it was opened, oldest first: what a host that does not
+    /// watch the space reads where it stands. Each is listed once. It is bounded by kind, so no
+    /// kind pushes out another: the standing ones ([`Alert::RolledBack`] and
+    /// [`Alert::Equivocation`], the first 32 distinct), the refusals of entries
+    /// ([`Alert::Refused`], the last 256, one per packet) and the transient ones
+    /// ([`Alert::OutsideCut`], [`Alert::GapSigned`], [`Alert::UnbackedCounter`],
+    /// [`Alert::StoreFailed`], [`Alert::ChannelForgery`], [`Alert::ChannelCheckpoint`]: the last
+    /// 64). A store that failed to make writes durable is listed when it is read, also for a
+    /// space opened after the failure. A new alert moves [`Self::state_version`].
+    pub fn alerts(&self) -> Vec<Alert> {
+        let mut told = self.inner.alerts.lock().list();
+        if let Some(why) = self.node.flusher.failure() {
+            let failed = Alert::StoreFailed {
+                why: why.to_string(),
+            };
+            if !told.contains(&failed) {
+                told.push(failed);
+            }
+        }
+        told
+    }
+
+    /// The version of what this handle's synchronous reads answer: [`Self::members`],
+    /// [`Self::members_known`], [`Self::ready`], [`Self::epoch`], [`Self::holds_epoch_key`],
+    /// [`Self::owner_device`], [`Self::rolled_back`], [`Self::rollbacks`] and [`Self::alerts`].
+    /// It starts at 0 when the node opens the space and only grows. It moves whenever any of
+    /// them may have changed, and also for a change that left them as they were (every entry the
+    /// space takes moves it): the number says nothing but that it is not the one seen. A reader
+    /// that judges those answers reads the version first and the answers after, so a change
+    /// between the two is a wake and never a miss.
+    pub fn state_version(&self) -> u64 {
+        self.inner.wake.version()
+    }
+
+    /// Wait until [`Self::state_version`] is not `seen`, and return the version it is then: at
+    /// once when it already is not. `None` once the node has stopped or the space was left,
+    /// whatever `seen` is: the answers will not change again, so a loop that judges on each wake
+    /// ends with the space. A change after `seen` was read is never missed; the wake may be for
+    /// a change that left the answers as they were. Cancel-safe: dropping the future loses
+    /// nothing.
+    ///
+    /// This is the wake for a host or a library that keeps a view of the space's state (who is
+    /// listed, whether it is ready, what alerts stand) and has no stream of them:
+    ///
+    /// ```ignore
+    /// let mut seen = heap.state_version();
+    /// loop {
+    ///     judge(heap.members(), heap.alerts());
+    ///     match heap.state_changed(seen).await {
+    ///         Some(version) => seen = version,
+    ///         None => break,
+    ///     }
+    /// }
+    /// ```
+    pub async fn state_changed(&self, seen: u64) -> Option<u64> {
+        self.inner.wake.changed(seen).await
     }
 
     /// The epoch writers seal in, as this node's fold holds it: its id (the owner device that

@@ -10,7 +10,7 @@
 //! A child of `offer_tests`: it uses its `Inviter`.
 
 use bytes::Bytes;
-use ndn_heap::{Alert, Change, Frontier, Readers, Share};
+use ndn_heap::{Alert, Readers, Share};
 use ndn_packet::encode::DataBuilder;
 use ndn_security::confidentiality::{ContentKey, wrap_ck_to};
 use ndn_trust_envelope::TrustEnvelope;
@@ -1226,16 +1226,21 @@ async fn a_later_rollback_closes_the_offers_made_since_the_first() {
     let signed = signed.expect("the copy never wrote into the space");
     // The laptop tells RolledBack for that entry.
     let mine = heap(laptop, &notebook());
-    let mut changes = mine.watch(&Frontier::new()).await.unwrap();
     let told = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(change) = changes.next().await {
-            if let Ok(Change::Alert(Alert::RolledBack { seen, .. })) = change
-                && seen >= signed
-            {
+        let mut version = mine.state_version();
+        loop {
+            let rolled = mine
+                .alerts()
+                .into_iter()
+                .any(|alert| matches!(alert, Alert::RolledBack { seen, .. } if seen >= signed));
+            if rolled {
                 return true;
             }
+            match mine.state_changed(version).await {
+                Some(now) => version = now,
+                None => return false,
+            }
         }
-        false
     })
     .await;
     assert_eq!(

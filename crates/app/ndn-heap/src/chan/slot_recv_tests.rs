@@ -26,7 +26,7 @@ use super::setup_tests::{
 use super::verbs::{EmitOptions, GetNotice, GetOptions, Got, Kind, LiveEnd, Select};
 use super::wire::Announce;
 use super::wire::ChannelMode::Latest;
-use crate::log::{Alert, Frontier};
+use crate::log::Alert;
 use crate::node::tests::{space, world};
 use crate::test_kit::n;
 use crate::wire::{chan_prefix, sync_group_of};
@@ -379,7 +379,6 @@ async fn retracted_names_the_slot_and_only_its_sequences() {
     let bars = std::sync::Arc::new(Bars::default());
     rig.nodes[2].attach_bar(bars.clone());
     let heap = rig.nodes[2].space(&space()).expect("carol is a member");
-    let changes = heap.watch(&Frontier::default()).await.expect("a watch");
     let items = heap
         .get(Select::Prefix(Name::root()), emitted_only())
         .expect("carol may read");
@@ -416,7 +415,7 @@ async fn retracted_names_the_slot_and_only_its_sequences() {
         cipher,
         bars,
         items,
-        changes,
+        heap,
         mode: Latest,
         t0: crate::rt::Instant::now(),
     };

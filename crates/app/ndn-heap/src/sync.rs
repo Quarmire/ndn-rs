@@ -42,7 +42,7 @@ use crate::trust::Waiting;
 use crate::wire::{EpochId, parse_chan_announce_name, parse_space_name, sync_group_of};
 
 /// The `tracing` target of the timeline events (level `trace`): the few
-/// seams a put crosses on its way to another device's watch, each named by
+/// seams a put crosses on its way to another device's `get`, each named by
 /// its message so a recorder can lay one put's journey out in time:
 /// `put_returns`, `flush_begin`, `flush_end` (the node), `announce`,
 /// `sync_update`, `fetch_out`, `fetch_in`, `fetch_miss`, `verify_begin`,

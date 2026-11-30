@@ -1,7 +1,7 @@
 //! What the grants' tests add to the kit (`test_kit.rs`): an inviter whose laptop
 //! restarts over its store and keys, a joiner on a forwarder with it, a store whose flush
 //! can be frozen, notes changed in the store, and the wait a case makes for what a
-//! change of the members brings about (the grants follow `Change::Members`, never a
+//! change of the members brings about (the grants follow the space's `state_changed`, never a
 //! poll: nothing here advances a clock).
 //!
 //! Owner: InviteGrants.
@@ -37,7 +37,7 @@ pub(crate) fn config() -> Config {
 }
 
 /// Wait until `what` holds, for at most twenty seconds: a change of the members is
-/// carried to the devices that judge it by the network and the watchers of the data
+/// carried to the devices that judge it by the network and the feeds of the data
 /// layer, and the case waits for the effect, never for a time.
 pub(crate) async fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
     for _ in 0..2000 {
@@ -181,7 +181,7 @@ impl Inviter {
     }
 
     /// A laptop whose data layer syncs once an hour: the grants can only follow the
-    /// members by what the watch delivers.
+    /// members by what the space's state wake delivers.
     pub(crate) async fn slow(role: Role) -> Inviter {
         Self::build(
             role,

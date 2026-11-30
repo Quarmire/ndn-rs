@@ -18,11 +18,12 @@
 //! notes drive `Invites::joined_folders` and `joined_changes`: what the link to each
 //! inviter must route.
 //!
-//! Every note is re-evaluated on every `Change::Members` of the space it names
-//! (`Heap::watch`), and at start (a restart installs every live grant and every
+//! Every note is re-evaluated whenever the state of the space it names moves
+//! (`Heap::state_changed`: a members change, an alert, anything the space's synchronous
+//! reads answer), and at start (a restart installs every live grant and every
 //! departure mark in force through the host again). As the plan's contingency has it,
-//! the notes are also judged every `svs.sync_interval / 2` and on every `Change::Alert`,
-//! so a change a slow watcher has not yet delivered is still judged.
+//! the notes are also judged every `svs.sync_interval / 2`, so a change a slow follower
+//! has not yet woken for is still judged.
 //!
 //! [`notes`]: crate::notes
 
@@ -33,7 +34,7 @@ use std::time::Duration;
 use ndn_foundation_types::Name;
 use ndn_heap::host::NodeHandle;
 use ndn_heap::wire::{is_namespace, log_name, parse_log_name, parse_space_name};
-use ndn_heap::{Change, Frontier, Heap, HeapError, Readers, Timestamp};
+use ndn_heap::{Heap, HeapError, Readers, Timestamp};
 use ndn_security::self_certifying::personal_namespace_of;
 use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
@@ -165,7 +166,7 @@ impl Grants {
 
     /// Install what is in force through the host (every live grant and every departure
     /// mark: a restart brings them back), then follow the spaces of the notes: each
-    /// `Change::Members` of one, and every half sync interval, judges them all.
+    /// wake of the state of one (`Heap::state_changed`), and every half sync interval, judges them all.
     pub(crate) fn start(self: &Arc<Self>) {
         for grant in self.live_grants() {
             self.tell(&grant);
@@ -435,7 +436,7 @@ impl Grants {
         }
     }
 
-    /// Judge every note again on each `Change::Members` (and `Change::Alert`) of `space`
+    /// Judge every note again whenever the state of `space` moves (`Heap::state_changed`)
     /// until the node stops or the grants are gone.
     fn follow(self: &Arc<Self>, space: &Name) {
         let Some(heap) = self.node.space(space) else {
@@ -446,38 +447,29 @@ impl Grants {
         }
         let (weak, space) = (Arc::downgrade(self), space.clone());
         self.node.spawn(async move {
-            let ended = Self::watch(&weak, &heap).await;
+            Self::watch(&weak, &heap).await;
             if let Some(grants) = weak.upgrade() {
                 grants.following.lock().remove(&space);
-                if let Err(why) = ended {
-                    tracing::debug!(%space, %why, "the members of a space with a grant could not be watched: they are judged again at the next half sync interval");
-                }
             }
         });
     }
 
-    async fn watch(weak: &Weak<Grants>, heap: &Heap) -> Result<(), InviteError> {
-        // From everything held now: the members change is what is wanted, not a replay of
-        // every head (and a read of every value in pieces) of a space at each start.
-        let mut changes = heap.watch(&Frontier::everything()).await?;
-        // What changed before the watch was subscribed is judged now: nothing of the
-        // members' history is missed between a grant and the first change told.
-        match weak.upgrade() {
-            Some(grants) => grants.judge().await,
-            None => return Ok(()),
-        }
-        while let Some(change) = changes.next().await {
-            let Some(grants) = weak.upgrade() else {
-                return Ok(());
-            };
-            match change? {
-                Change::Members(_) | Change::Alert(_) | Change::Lagged { .. } => {
-                    grants.judge().await;
-                }
-                Change::Put(_) | Change::Removed(_) | Change::Withdrawn { .. } => {}
+    /// Judge at start and on each wake of the space's state, until the space ends (its node
+    /// stopped) or the grants are gone. The version is read **before** each judgement, so a
+    /// change that comes while the notes are judged wakes the next wait at once and is never
+    /// missed; what changed before this follower began is judged by the first judgement.
+    async fn watch(weak: &Weak<Grants>, heap: &Heap) {
+        let mut seen = heap.state_version();
+        loop {
+            match weak.upgrade() {
+                Some(grants) => grants.judge().await,
+                None => return,
+            }
+            match heap.state_changed(seen).await {
+                Some(version) => seen = version,
+                None => return,
             }
         }
-        Ok(())
     }
 
     // ---- judging ---------------------------------------------------------------------------

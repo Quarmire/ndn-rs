@@ -377,7 +377,7 @@ pub enum ProofError {
     /// The record of the space is not held here, so nobody's standing can be judged.
     #[error(
         "the space's record is not held here yet, so no standing can be judged: follow the \
-         space (watch it) until its owner's entries arrive, then verify again"
+         space (`Node::follow`) until its owner's entries arrive, then verify again"
     )]
     NoRecord,
     /// The signed query does not verify as its asker's.
