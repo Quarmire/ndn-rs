@@ -401,6 +401,25 @@ impl NodeInner {
                 admitted.fresh,
             );
         };
+        // An ask let through a hop with no stream for the ring's sake finds no ring here: the hop
+        // is judged after all (a delegated channel's frames reach a receiver by the route, whose
+        // first hop is that one), and the place the ask took is given back.
+        if who.ring_hop {
+            unadmit();
+            return self.chan_refusal(
+                name,
+                &RefusalRecord {
+                    code: RefusalCode::NoStream,
+                    text: "the path from this sender to you has no ordered stream (a hop carries \
+                           datagrams only, as an Ethernet segment does), and the channel for \
+                           this space is written by an app of this device, whose frames reach a \
+                           receiver by the route and not by a ring: put the value instead, or \
+                           ask from a link that carries streams"
+                        .into(),
+                    retry_ms: 0,
+                },
+            );
+        }
         let state = match remote.state().await {
             Ok(state) => state,
             Err(StateFailed::Gone) => {
@@ -449,20 +468,19 @@ impl NodeInner {
             // this node seals itself.
             ckpt_ms: if stream { state.ckpt_ms } else { 0 },
         };
-        let params = RingParams {
-            delegated: true,
-            ..RingParams::origin()
+        // Kind 5 is not offered: the app named its ring before the holder made the channel's id,
+        // so a receiver cannot derive its name from the session (it would find `NotHere` and
+        // fall back on the route a second late). The ring is reached by the app's siblings
+        // through `READ_OPENED`'s explicit address and by the forwarder through `attach_relay`;
+        // a stock receiver, on this host or another, reads the route.
+        let wire = match self.chan_session(name, &admitted, &ask, &who, terms, None) {
+            Ok((wire, _)) => wire,
+            Err(e) => {
+                unadmit();
+                tracing::warn!("a delegated channel's session cannot be signed: {e}");
+                return ChanAnswer::Nack(NackReason::NoRoute);
+            }
         };
-        let secret = remote.ring_secret();
-        let wire =
-            match self.chan_session(name, &admitted, &ask, &who, terms, Some((&params, &secret))) {
-                Ok((wire, _)) => wire,
-                Err(e) => {
-                    unadmit();
-                    tracing::warn!("a delegated channel's session cannot be signed: {e}");
-                    return ChanAnswer::Nack(NackReason::NoRoute);
-                }
-            };
         // The app queues the welcome before the receiver can attach.
         let welcome = if admitted.fresh {
             Some(Welcome::Fresh)

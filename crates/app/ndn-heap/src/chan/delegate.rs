@@ -21,8 +21,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use zeroize::Zeroizing;
-
 use super::carrier::{CarrierFuture, CarrierHost};
 use super::channels::Cap;
 use super::checkpoint;
@@ -89,10 +87,6 @@ pub(crate) trait Remote: Send + Sync {
     /// The 16-octet commitment `S_AUTHOR` carries: the first 16 octets of
     /// `SHA-256("ndn-channel/author/1" || channel id || the app's grant key id)`.
     fn author(&self) -> [u8; 16];
-
-    /// The audience secret of the app's ring: the origin ring a session offers (kind 5) carries it
-    /// in the wrap after `K`. Zeroed when dropped.
-    fn ring_secret(&self) -> Zeroizing<[u8; 32]>;
 
     /// Ask the app for what a session needs, and wait for its answer: at most the holder's bound
     /// (250 ms).

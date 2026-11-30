@@ -414,10 +414,6 @@ impl Remote for Issued {
         self.author
     }
 
-    fn ring_secret(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(*self.ring_secret)
-    }
-
     fn state(&self) -> CarrierFuture<'_, Result<RemoteState, StateFailed>> {
         Box::pin(async move {
             let Some(conn) = self.conn.upgrade() else {
