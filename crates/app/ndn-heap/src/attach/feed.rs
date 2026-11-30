@@ -320,10 +320,19 @@ impl RemoteQueue {
         self.st.lock().done = true;
     }
 
-    /// Whether nothing is queued, nothing owed and nothing ended the stream.
+    /// Whether nothing is queued and nothing ended the stream. A count of dropped withdrawals
+    /// that is owed does not make the queue busy: it is read as a notice by `take` while the
+    /// stream is read, and handed on by [`Self::take_owed`] when the feed goes on from another
+    /// source (a queue that is behind has no holder to read again once the node is promoted,
+    /// so a feed that waited for the count would wait for good).
     fn is_quiet(&self) -> bool {
         let st = self.st.lock();
-        st.entries.is_empty() && st.withdrawn_missed == 0 && st.ended.is_none() && !st.done
+        st.entries.is_empty() && st.ended.is_none() && !st.done
+    }
+
+    /// The withdrawals dropped and not told yet, taken.
+    fn take_owed(&self) -> u64 {
+        std::mem::take(&mut self.st.lock().withdrawn_missed)
     }
 }
 
@@ -567,7 +576,8 @@ impl RemoteFeed {
     /// given, nothing queued, and no ending to tell. Only then does it go on from another
     /// source ([`KeptFeed::follow`]), so what the old holder told is all given first, in order.
     /// (Notices the listing found before an item are held for the end of the listing, which
-    /// the new source gives: they go with the feed.)
+    /// the new source gives: they go with the feed, and so does the count of withdrawals the
+    /// queue dropped, as one more notice: [`Self::take_over`].)
     pub(crate) fn idle(&self) -> bool {
         self.ready.is_empty()
             && (self.held.is_empty() || !self.listing_done)
@@ -575,19 +585,27 @@ impl RemoteFeed {
     }
 
     /// What a feed that goes on from the register of this process needs: what this one told, what
-    /// it selects, whether its first listing was told, and the notices it still held.
+    /// it selects, whether its first listing was told, and the notices it still held, with
+    /// [`GetNotice::WithdrawalsMissed`] last for the withdrawals its queue dropped and had not
+    /// told (the register tells the entries it still holds as removals, and the withdrawals of
+    /// the old stream are not among what it can say).
     pub(crate) fn take_over(&mut self) -> (Told, Select, Heads, bool, VecDeque<GetNotice>) {
         let select = if self.spec.below {
             Select::Prefix(self.spec.path.clone())
         } else {
             Select::Path(self.spec.path.clone())
         };
+        let mut held = std::mem::take(&mut self.held);
+        let missed = self.queue.take_owed();
+        if missed > 0 {
+            held.push_back(GetNotice::WithdrawalsMissed { missed });
+        }
         (
             std::mem::take(&mut self.told),
             select,
             self.spec.heads,
             self.listing_done,
-            std::mem::take(&mut self.held),
+            held,
         )
     }
 

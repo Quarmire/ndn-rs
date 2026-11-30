@@ -12,7 +12,7 @@ use ndn_foundation_types::Name;
 use super::auth::Right;
 use super::link::CloseWhy;
 use super::node::AttachedNode;
-use super::node_kit::{duo, fake_holder, link_node, open_by_hand, state_body};
+use super::node_kit::{duo, fake_holder, link_node, link_node_with, open_by_hand, state_body};
 use super::reattach_tests::{
     all_heads, assert_reattaching, caught_up, id, kept_item, kept_only, new_link, next_within,
     other_space, watch_req,
@@ -665,4 +665,72 @@ async fn the_node_after_a_promotion_opens_held_handles_and_leaves_policy_to_the_
     // A space this node has not seen opens as held, as `Node::open` does for any name.
     let fresh = l.attached.open(&other_space()).await.unwrap();
     let _held = fresh.held();
+}
+
+/// A kept `get` whose queue dropped withdrawals and has not been read when the holder is lost
+/// still goes on from the register after the promotion: the count it owes is told (before
+/// `HolderChanged`, as what the old holder's stream left), not held back until a reading that
+/// can no longer happen (the reopening of a `WATCH` has no holder to go to).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_get_that_owes_a_count_of_dropped_withdrawals_is_promoted_and_tells_it() {
+    let mut d = duo().await;
+    d.holder.auth.set("preview", &[(space(), Right::Write)]);
+    let linked = link_node_with(&d.holder, "preview", |config| config.watch_queue = 2);
+    let heap = linked.node.open(&space()).await.unwrap();
+    let mut items = heap
+        .get(
+            Select::Prefix(Name::root()),
+            GetOptions {
+                live: Live::Off,
+                ..GetOptions::default()
+            },
+        )
+        .unwrap();
+    items.caught_up().await;
+    // Six values: the queue of two holds the first two and is behind from the third on.
+    let mut ids = Vec::new();
+    for i in 0..6 {
+        let put = d
+            .alice
+            .put(&n(&format!("/k{i}")), Bytes::from("v"), opts())
+            .await
+            .unwrap();
+        ids.push(put);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Their withdrawals are all dropped by the queue that is behind, and counted.
+    for id in &ids {
+        let held = d.alice.held();
+        let mut log = held.inner.log.lock();
+        let fx = log.withdraw(&id.device, id.seq, crate::error::Refusal::NotMember);
+        held.inner.route(&d._nodes.nodes[0].inner, &log, fx, false);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    drop(d.alice);
+    linked.link.close(CloseWhy::Normal);
+    linked.node.lost().await;
+    d._nodes.kill_and_replace(0).await;
+    linked
+        .node
+        .promote(&d._nodes.nodes[0])
+        .await
+        .expect("the process becomes the holder");
+
+    let told = told_until_quiet(&mut items, 700).await;
+    let changed = told
+        .iter()
+        .position(|t| t == &Err(GetNotice::HolderChanged))
+        .unwrap_or_else(|| panic!("the feed went on from the register: {told:?}"));
+    let missed: u64 = told[..changed]
+        .iter()
+        .filter_map(|t| match t {
+            Err(GetNotice::WithdrawalsMissed { missed }) => Some(*missed),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        missed, 6,
+        "the withdrawals the queue dropped are told before HolderChanged: {told:?}"
+    );
 }
