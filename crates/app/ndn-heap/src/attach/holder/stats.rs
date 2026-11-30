@@ -90,6 +90,10 @@ counters! {
     blob_high_water,
     /// Gauge: paths held by the listings of open `WATCH` streams.
     watch_listing,
+    /// Gauge: items a `WATCH` stream has read and not yet reserved against the octet budgets.
+    pulled,
+    /// The most items read and unreserved at once.
+    pulled_high_water,
     /// The most octets the urgent queue held at once.
     urgent_high_water,
     /// The most octets the bulk queue held at once.

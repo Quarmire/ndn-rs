@@ -88,6 +88,12 @@ pub struct DispatcherLimits {
     /// each path under it until it ends, so the sum is charged when a watch opens (the number of
     /// heads of the space, an upper bound), and over it a watch is refused `TooMany`.
     pub watch_listing_per_holder: u64,
+    /// Items one connection's streams may have read and not yet reserved against the octet
+    /// budgets: a stream polls its `Items` only while it holds one of these permits.
+    pub pull_permits_per_connection: usize,
+    /// The same for all connections together: at most this many items (each up to 64 MiB) are
+    /// read and unreserved at once.
+    pub pull_permits_per_holder: usize,
     /// What each connection keeps of the holder-wide put bucket: a `put` that the shared bucket
     /// refuses still goes through while this connection is within its own reserve, so that
     /// connections that use the bucket up cannot starve another.
@@ -155,6 +161,8 @@ impl Default for DispatcherLimits {
             },
             asks_in_flight: 8,
             watch_listing_per_holder: 1_000_000,
+            pull_permits_per_connection: 1,
+            pull_permits_per_holder: 8,
             put_reserve: Rate {
                 per_second: 50,
                 burst: 8,

@@ -12,13 +12,17 @@
 //! app resumes. The listing is read with [`Items::listing_next`], one item at a time: nothing
 //! reads the rest of it ahead.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use bytes::Bytes;
+use futures::Stream as _;
 use ndn_foundation_types::Name;
 use tokio::task::AbortHandle;
 
 use super::conn::{Conn, Flow};
+use super::gate::{Permit, pull};
 use super::judge::Pass;
 use super::queues::{Out, StreamCtl};
 use super::verbs::value_of;
@@ -240,10 +244,18 @@ impl Conn {
                 if ctl.ended() {
                     return;
                 }
-                let Some(got) = items.listing_next() else {
+                // The listing is read one item at a time, and only under a permit.
+                let (got, permit) = pull(
+                    &self.pull,
+                    &self.shared.pull,
+                    &self.shared.counters,
+                    |_cx| Poll::Ready(items.listing_next()),
+                )
+                .await;
+                let Some(got) = got else {
                     break;
                 };
-                if !self.push_got(&ctl, req, &got).await {
+                if !self.push_got(&ctl, req, &got, permit).await {
                     return;
                 }
                 given += 1;
@@ -257,17 +269,23 @@ impl Conn {
         }
         loop {
             self.out.wait_room().await;
-            match items.next().await {
+            let (next, permit) = pull(&self.pull, &self.shared.pull, &self.shared.counters, |cx| {
+                Pin::new(&mut items).poll_next(cx)
+            })
+            .await;
+            match next {
                 None => {
+                    drop(permit);
                     self.finish(&ctl, req);
                     return;
                 }
                 Some(Ok(got)) => {
-                    if !self.push_got(&ctl, req, &got).await {
+                    if !self.push_got(&ctl, req, &got, permit).await {
                         return;
                     }
                 }
                 Some(Err(notice)) => {
+                    drop(permit);
                     if let Some(body) = notice_of(notice)
                         && !self.push_notice(&ctl, req, body)
                     {
@@ -313,18 +331,31 @@ impl Conn {
 
     /// Queue one item or answer: its value is reserved against the connection's and the
     /// holder's octet budgets, and the reservation is held until the writer has sent it. The
-    /// item is already read (the held `get` reads a value as it hands it out), so one item per
-    /// stream is in hand while it waits for budget; that wait is bounded by the stall bound.
+    /// item is already read (the held `get` reads a value as it hands it out), and `permit` is
+    /// the pull gate's: it is held until the octets are reserved, so at most one item per
+    /// connection and the gate's few per holder are ever read and unreserved. The wait for
+    /// budget is bounded by the stall bound.
     /// `false` when the stream is over.
-    async fn push_got(self: &Arc<Self>, ctl: &StreamCtl, req: u64, got: &Got) -> bool {
+    async fn push_got(
+        self: &Arc<Self>,
+        ctl: &StreamCtl,
+        req: u64,
+        got: &Got,
+        permit: Permit,
+    ) -> bool {
         let Some((item, blob)) = wire_item(got) else {
             return true;
         };
         let hold = if got.bytes.is_empty() {
+            drop(permit);
             None
         } else {
             match self.reserve_wait(got.bytes.len() as u64).await {
-                Some(budget) => Some(Box::new(budget) as Box<dyn Send + Sync>),
+                Some(budget) => {
+                    // Reserved: nothing is unaccounted any more, so the next stream may read.
+                    drop(permit);
+                    Some(Box::new(budget) as Box<dyn Send + Sync>)
+                }
                 None => {
                     self.end_unencodable(
                         ctl,

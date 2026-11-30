@@ -600,3 +600,48 @@ async fn ten_thousand_serve_unserve_cycles_send_at_most_n_announces() {
         "ten thousand cycles sent {announced} announces in {allowed} seconds"
     );
 }
+
+// -- H-1 residual: the pull gate -------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_stopped_watches_of_a_large_value_never_hold_more_than_the_gate_allows() {
+    let value = 3 * 1024 * 1024;
+    let budget = 8 * 1024 * 1024;
+    let limits = limited(|l| {
+        l.blob_octets_per_connection = budget;
+        l.bulk_queue = 1024 * 1024;
+        l.record_rate = Rate {
+            per_second: 10_000_000,
+            burst: 10_000_000,
+        };
+    });
+    let gate = limits.pull_permits_per_connection as u64;
+    let bed = Bed::with(limits).await;
+    bed.rig.auth.set("viewer", &[(space(), Right::Read)]);
+    bed.heap
+        .put(&n("/big"), octets(value, 3), PutOptions::default())
+        .await
+        .unwrap();
+    let attached = bed.rig.attach("viewer");
+    let app = &attached.app;
+    app.link.stall_recv(true);
+    for _ in 0..256 {
+        app.send(watch_all(app.req(), &space())).await;
+    }
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let stats = bed.rig.dispatcher.stats();
+    assert!(
+        stats.pulled_high_water <= gate,
+        "items read and not yet reserved: {} at most {gate}",
+        stats.pulled_high_water
+    );
+    assert!(
+        stats.blob_high_water + stats.pulled_high_water * value as u64
+            <= budget + gate * value as u64,
+        "resident octets stay within the budget and what the gate lets in"
+    );
+    assert!(
+        stats.items_sent >= 1,
+        "the gate lets the streams through, one at a time"
+    );
+}

@@ -84,6 +84,8 @@ pub(super) struct Conn {
     /// The grant is moved to a new generation one at a time.
     grant_step: Mutex<()>,
     uncounted: AtomicBool,
+    /// The connection's pull gate (see `gate`).
+    pub(super) pull: Arc<super::gate::PullGate>,
 }
 
 /// An admitted request: it is counted until it is answered.
@@ -199,6 +201,7 @@ impl Conn {
         let grant = shared.auth.grant(&peer);
         let limits = &shared.limits;
         let counters = Arc::clone(&shared.counters);
+        let pull_permits = limits.pull_permits_per_connection;
         shared.counters.add(&shared.counters.connections);
         shared.counters.add(&shared.counters.connections_total);
         Arc::new(Conn {
@@ -212,6 +215,7 @@ impl Conn {
             peer,
             tasks: Tasks::new(counters),
             uncounted: AtomicBool::new(false),
+            pull: super::gate::PullGate::new(pull_permits),
             puts: Arc::new(Puts::default()),
             st: Mutex::new(State {
                 grant,

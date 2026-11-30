@@ -23,6 +23,7 @@
 //!   is refused with the words that say so, and counted.
 
 mod conn;
+mod gate;
 pub(crate) mod judge;
 mod queues;
 #[cfg(test)]
@@ -61,6 +62,8 @@ pub(crate) struct Shared {
     pub(crate) create_bucket: Mutex<Bucket>,
     /// Woken when blob octets are given back: what a stream waiting for budget waits on.
     pub(crate) budget_freed: Notify,
+    /// The holder's pull gate (see `gate`).
+    pub(crate) pull: Arc<gate::PullGate>,
 }
 
 /// The dispatcher of a holder: it serves the connections of attached apps.
@@ -89,6 +92,7 @@ impl Dispatcher {
                 )),
                 create_bucket: Mutex::new(Bucket::new(limits.create_rate_holder, Instant::now())),
                 budget_freed: Notify::new(),
+                pull: gate::PullGate::new(limits.pull_permits_per_holder),
                 counters,
                 limits,
             }),
