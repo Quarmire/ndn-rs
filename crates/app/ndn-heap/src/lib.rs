@@ -46,8 +46,8 @@ mod trust;
 
 pub use crate::chan::bar::IngressBar;
 pub use crate::chan::carrier::{
-    Carrier, CarrierFuture, CarrierHost, CarrierRefused, RingAttached, RingItem, RingOffered,
-    RingReader, RingRefused,
+    Carrier, CarrierFuture, CarrierHost, CarrierRefused, RelayBound, RingAttached, RingItem,
+    RingOffered, RingReader, RingRefused,
 };
 pub use crate::chan::config::{
     CHECKPOINT_DEFAULT, CHECKPOINT_MAX, CHECKPOINT_MIN, ChannelConfig, VERIFY_EPSILON,

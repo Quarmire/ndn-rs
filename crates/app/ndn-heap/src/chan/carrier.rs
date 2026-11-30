@@ -242,6 +242,29 @@ impl fmt::Debug for RingAttached {
     }
 }
 
+/// A ring bound at the host's forwarder as the relay reader of a ring an attached app made
+/// ([`CarrierHost::attach_relay`]). **Dropping it unbinds the ring.** It holds what the host needs
+/// to do that (a guard of its own making); the heap never reads inside.
+pub struct RelayBound {
+    _bound: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl RelayBound {
+    /// A binding that is undone when `guard` is dropped.
+    pub fn new(guard: impl std::any::Any + Send + Sync) -> RelayBound {
+        RelayBound {
+            _bound: Box::new(guard),
+        }
+    }
+}
+
+impl fmt::Debug for RelayBound {
+    /// Never what the host holds inside.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayBound").finish_non_exhaustive()
+    }
+}
+
 /// What a ring's reader yields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RingItem {
@@ -366,6 +389,44 @@ pub trait CarrierHost: Send + Sync {
         ring: &Name,
         secret: [u8; 32],
     ) -> CarrierFuture<'_, Result<RingAttached, RingRefused>>;
+
+    /// Bind the ring `ring`, which an **attached app made** (it is the ring's owner; this host
+    /// serves its control socket or an equivalent), at this host's forwarder as the ring's
+    /// **relay reader**: attach to the ring's relay slot with `relay_secret` (the app's, never the
+    /// audience's) and route its frames by `route`, the channel id, so the forwarder carries the
+    /// frames of both lanes onward to the receivers on other devices and fans them to those on
+    /// this one. The holder calls it once per delegated channel, at `CHAN_OPEN` (SHAPES-RING §6.2,
+    /// §5.2), and keeps the returned [`RelayBound`]: **dropping it unbinds** the ring (the
+    /// forwarder's route and the relay slot go, as `ring-detach` does), which the holder does when
+    /// the channel is closed, ended or its connection lost.
+    ///
+    /// A host MUST refuse, as `attach` does: [`RingRefused::NotHere`] when no such ring is served
+    /// here, [`RingRefused::Refused`] for a wrong secret, [`RingRefused::Declined`] when the ring's
+    /// owner declines the relay (another user, the relay slot taken), [`RingRefused::Unavailable`]
+    /// when it has no forwarder to bind at or its ring budget is spent. It never waits past the
+    /// ring-attach bound of 1 s.
+    ///
+    /// The default answers `Unavailable`: a host that does not implement it cannot carry the
+    /// frames of a ring it did not make itself, so a holder over it refuses `CHAN_OPEN` and says
+    /// so (`ndn-ring-host`'s `RingHost` implements it).
+    fn attach_relay(
+        &self,
+        ring: &Name,
+        relay_secret: [u8; 32],
+        route: u64,
+    ) -> CarrierFuture<'_, Result<RelayBound, RingRefused>> {
+        let _ = (ring, relay_secret, route);
+        Box::pin(async {
+            Err(RingRefused::Unavailable(
+                "this host cannot bind a ring made by an attached app: its CarrierHost does not \
+                 implement attach_relay (attach as the ring's relay reader with the app's relay \
+                 secret and route = the channel id, so the forwarder carries the frames onward); \
+                 use a host that does (ndn-ring-host's RingHost with delegated rings), or have \
+                 the app write with put and emit in its own process instead"
+                    .into(),
+            ))
+        })
+    }
 }
 
 impl NodeHandle {

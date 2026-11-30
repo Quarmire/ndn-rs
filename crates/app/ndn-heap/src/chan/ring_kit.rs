@@ -32,8 +32,8 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use super::carrier::{
-    Carrier, CarrierFuture, CarrierHost, CarrierRefused, RingAttached, RingItem, RingOffered,
-    RingReader, RingRefused,
+    Carrier, CarrierFuture, CarrierHost, CarrierRefused, RelayBound, RingAttached, RingItem,
+    RingOffered, RingReader, RingRefused,
 };
 use super::route::{ROUTE_WAIT, Routes};
 use crate::rt;
@@ -110,6 +110,10 @@ pub(crate) struct Ring {
     ended: Mutex<Option<bool>>,
     /// Stream frames the gate dropped for want of a reader or a keep.
     pub(crate) unrouted: AtomicU64,
+    /// The secret of the relay slot: what an attached app's ring is bound with.
+    pub(crate) relay_secret: [u8; 32],
+    /// The route the ring is bound at the host's forwarder for, while it is.
+    pub(crate) relay_bound: Mutex<Option<u64>>,
 }
 
 impl Ring {
@@ -468,6 +472,13 @@ pub(crate) struct Host {
     pub(crate) refuse_attach: Mutex<Option<RingRefused>>,
     /// How long `attach_ring` takes before it answers.
     pub(crate) attach_delay: Mutex<Duration>,
+    /// How many times `attach_relay` was called, how many bound a ring, and how many bindings
+    /// were dropped.
+    pub(crate) relay_calls: AtomicU64,
+    pub(crate) relay_binds: AtomicU64,
+    pub(crate) relay_unbinds: AtomicU64,
+    /// What `attach_relay` answers instead of binding.
+    pub(crate) refuse_relay: Mutex<Option<RingRefused>>,
     /// The carrier that stands for the forwarder reading every ring and carrying it onward.
     relay: Mutex<Option<Arc<dyn Carrier>>>,
     relay_stream: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Bytes>>>,
@@ -485,6 +496,10 @@ impl Host {
             refuse_offer: Mutex::new(None),
             refuse_attach: Mutex::new(None),
             attach_delay: Mutex::new(Duration::ZERO),
+            relay_calls: AtomicU64::new(0),
+            relay_binds: AtomicU64::new(0),
+            relay_unbinds: AtomicU64::new(0),
+            refuse_relay: Mutex::new(None),
             relay: Mutex::new(None),
             relay_stream: Mutex::new(None),
             routes: Mutex::new(None),
@@ -527,6 +542,19 @@ impl Host {
     }
 }
 
+/// A ring bound at the host's forwarder as a relay reader: dropped, it is unbound.
+struct Unbind {
+    ring: Arc<Ring>,
+    host: Arc<Host>,
+}
+
+impl Drop for Unbind {
+    fn drop(&mut self) {
+        *self.ring.relay_bound.lock() = None;
+        self.host.relay_unbinds.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 impl CarrierHost for Arc<Host> {
     fn offer_ring(
         &self,
@@ -563,6 +591,8 @@ impl CarrierHost for Arc<Host> {
                 log: Mutex::new(Vec::new()),
                 ended: Mutex::new(None),
                 unrouted: AtomicU64::new(0),
+                relay_secret: [7; 32],
+                relay_bound: Mutex::new(None),
             });
             let replaced = self.rings.lock().insert(ring.clone(), Arc::clone(&state));
             assert!(replaced.is_none(), "a ring is offered once: {ring}");
@@ -613,6 +643,41 @@ impl CarrierHost for Arc<Host> {
                 reader: Box::new(Reader { ring: state, index }),
                 ingress,
             })
+        })
+    }
+
+    fn attach_relay(
+        &self,
+        ring: &Name,
+        relay_secret: [u8; 32],
+        route: u64,
+    ) -> CarrierFuture<'_, Result<RelayBound, RingRefused>> {
+        let ring = ring.clone();
+        Box::pin(async move {
+            self.relay_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(refused) = self.refuse_relay.lock().clone() {
+                return Err(refused);
+            }
+            let Some(state) = self.ring(&ring).filter(|r| r.ended.lock().is_none()) else {
+                return Err(RingRefused::NotHere);
+            };
+            if state.relay_secret != relay_secret {
+                return Err(RingRefused::Refused);
+            }
+            {
+                let mut bound = state.relay_bound.lock();
+                if bound.is_some() {
+                    return Err(RingRefused::Declined(
+                        "the relay slot is taken: the ring is bound already".into(),
+                    ));
+                }
+                *bound = Some(route);
+            }
+            self.relay_binds.fetch_add(1, Ordering::SeqCst);
+            Ok(RelayBound::new(Unbind {
+                ring: state,
+                host: Arc::clone(self),
+            }))
         })
     }
 }
