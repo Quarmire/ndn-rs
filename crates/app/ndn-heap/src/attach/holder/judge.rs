@@ -170,6 +170,8 @@ pub(crate) struct Denial {
     pub(crate) app: String,
     /// The record is a `SERVE`, whose refusal is a [`ServeError`].
     pub(crate) serve: bool,
+    /// The record is a `CHAN_OPEN`, whose refusal is `NotGranted` (129).
+    pub(crate) open: bool,
 }
 
 impl Denial {
@@ -182,6 +184,21 @@ impl Denial {
     /// sent, and from nothing else: it is the answer for a space that does not exist too.
     pub(crate) fn refused(&self, req: u64) -> Refused {
         let space = &self.space;
+        if self.open {
+            // `CHAN_OPEN`'s own words (SHAPES-RING §9): the same decision as for a `PUT`, said
+            // the way an app that opens a channel is told. They name the space the app sent and
+            // nothing the holder knows of it.
+            return Refused::attach(
+                req,
+                AttachReason::NotGranted,
+                NextStep::AskOwner,
+                format!(
+                    "this app may not write {space}: the person's grant for it is read-only or \
+                     absent; ask the owner to widen it"
+                ),
+                None,
+            );
+        }
         let why = refusal_words(&self.app, space, self.has, self.needs);
         if self.serve {
             Refused::from_serve(
@@ -220,6 +237,7 @@ pub(crate) fn judge(record: &Record, grant: &AppGrant) -> Judgement {
                     has,
                     app: grant.app.clone(),
                     serve: matches!(record, Record::Serve(_)),
+                    open: matches!(record, Record::ChanOpen(_)),
                 })
             }
         }
@@ -244,9 +262,17 @@ pub(crate) fn misdirected(record: &Record, req: u64) -> Refused {
     )
 }
 
-/// The refusal of an R9 record while this dispatcher does not enable delegated channels. `needs`
-/// is the right a record judged by the channel's issue would need.
-pub(crate) fn r9_not_enabled(record: &Record, req: u64, needs: Option<Right>) -> Refused {
+/// The refusal of an R9 record the dispatcher does not serve: with `channels` the holder serves
+/// delegated channels (the app's writing: `CHAN_OPEN`, `CKPT_SIGN`, `CHAN_STATE`, `CHAN_CLOSE`) and
+/// the record is one of reading (`READ_OPEN`, `READ_CLOSE`, `EVIDENCE`), which it does not yet;
+/// without it, no R9 record is served. `needs` is the right a record judged by the channel's
+/// issue would need.
+pub(crate) fn r9_not_enabled(
+    record: &Record,
+    req: u64,
+    needs: Option<Right>,
+    channels: bool,
+) -> Refused {
     let judged = match needs {
         Some(right) => format!(
             "; once enabled it is judged against the {right:?} right on the space the channel \
@@ -254,13 +280,24 @@ pub(crate) fn r9_not_enabled(record: &Record, req: u64, needs: Option<Right>) ->
         ),
         None => String::new(),
     };
+    let (what, instead) = if channels {
+        (
+            "R9's reading half (attached reads of a channel's frames)",
+            "read values with get until the holder enables attached reads; the app's own channels \
+             are served",
+        )
+    } else {
+        (
+            "R9 (delegated channels)",
+            "write values with put and read them with get until the holder enables channels",
+        )
+    };
     Refused::attach(
         req,
         AttachReason::NotAttached,
         NextStep::FixRequest,
         format!(
-            "R9 (delegated channels) is not enabled on this dispatcher ({} {:#06x}{judged}): \
-             write values with put and read them with get until the holder enables channels",
+            "{what} is not enabled on this dispatcher ({} {:#06x}{judged}): {instead}",
             record.name(),
             record.record_type()
         ),

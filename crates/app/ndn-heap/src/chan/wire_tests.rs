@@ -84,6 +84,7 @@ fn session() -> SessionRecord {
         seq: 7,
         slot: 0,
         slots: vec![0],
+        author: None,
         certs: vec![Bytes::from_static(&[0xC0, 0xDE, 0x02])],
     }
 }

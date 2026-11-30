@@ -96,15 +96,15 @@ pub(crate) struct Record {
 }
 
 /// The octets the signature covers.
-fn signed_message(
+pub(crate) fn signed_message(
     channel: u64,
     epoch: u32,
     lo: u64,
     hi: u64,
     n: u64,
     digest: &[u8; 32],
-) -> [u8; LABEL.len() + 8 + 4 + 8 + 8 + 8 + 32] {
-    let mut out = [0u8; LABEL.len() + 8 + 4 + 8 + 8 + 8 + 32];
+) -> [u8; MESSAGE_LEN] {
+    let mut out = [0u8; MESSAGE_LEN];
     let mut at = 0;
     let mut put = |bytes: &[u8]| {
         out[at..at + bytes.len()].copy_from_slice(bytes);
@@ -118,6 +118,68 @@ fn signed_message(
     put(&n.to_be_bytes());
     put(digest);
     out
+}
+
+/// The octets of a checkpoint's signed message: the label, the channel id, the key epoch, `lo`,
+/// `hi`, `n` and the list's digest (channel.md 15.2).
+pub(crate) const MESSAGE_LEN: usize = LABEL.len() + 8 + 4 + 8 + 8 + 8 + 32;
+
+/// What a signed message says, read back: the one parser of the 92 octets, which a holder uses
+/// to judge a request to sign one for an app (`H_MESSAGE`) before anything is signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+pub(crate) struct Message {
+    /// The channel id.
+    pub(crate) channel: u64,
+    /// The whole key epoch.
+    pub(crate) epoch: u32,
+    /// First sequence covered.
+    pub(crate) lo: u64,
+    /// One past the last sequence covered.
+    pub(crate) hi: u64,
+    /// The frames listed.
+    pub(crate) n: u64,
+    /// SHA-256 of the list's octets.
+    pub(crate) digest: [u8; 32],
+}
+
+/// Why octets are not a checkpoint's signed message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+pub(crate) enum MessageForm {
+    /// Not 92 octets.
+    #[error(
+        "a checkpoint's message is {MESSAGE_LEN} octets and this one is {have}: build it with the checkpoint code"
+    )]
+    Length { have: usize },
+    /// The label is not `ndn-channel/checkpoint/1`.
+    #[error(
+        "a checkpoint's message begins with the label ndn-channel/checkpoint/1 and this one does not: it is not a checkpoint"
+    )]
+    Label,
+}
+
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+impl Message {
+    /// Read `octets` as the message [`signed_message`] writes.
+    pub(crate) fn parse(octets: &[u8]) -> Result<Message, MessageForm> {
+        if octets.len() != MESSAGE_LEN {
+            return Err(MessageForm::Length { have: octets.len() });
+        }
+        let (label, rest) = octets.split_at(LABEL.len());
+        if label != LABEL {
+            return Err(MessageForm::Label);
+        }
+        let u64_at = |at: usize| u64::from_be_bytes(rest[at..at + 8].try_into().expect("8 octets"));
+        Ok(Message {
+            channel: u64_at(0),
+            epoch: u32::from_be_bytes(rest[8..12].try_into().expect("4 octets")),
+            lo: u64_at(12),
+            hi: u64_at(20),
+            n: u64_at(28),
+            digest: rest[36..68].try_into().expect("32 octets"),
+        })
+    }
 }
 
 /// The list's octets: each `seq0` as a delta from the one before (the first from `lo`), then its
@@ -152,18 +214,33 @@ pub(crate) fn sign(
     entries: &[(u64, [u8; HASH_LEN])],
 ) -> Result<Bytes, CheckpointError> {
     sign_with(
-        |message| {
-            signer
-                .sign_sync(message)
-                .ok()
-                .and_then(|sig| <[u8; SIG_LEN]>::try_from(&sig[..]).ok())
-        },
+        |message| sign_message(signer, message),
         channel,
         epoch,
         lo,
         hi,
         entries,
     )
+}
+
+/// The device key's signature of `message`, the one path every checkpoint signature takes, a
+/// sender's own (through [`sign`]) and a holder's for an attached app's channel
+/// (`NodeInner::chan_sign_message`): `None` when the key did not sign (it is not Ed25519).
+pub(crate) fn sign_message(signer: &dyn Signer, message: &[u8]) -> Option<[u8; SIG_LEN]> {
+    signer
+        .sign_sync(message)
+        .ok()
+        .and_then(|sig| <[u8; SIG_LEN]>::try_from(&sig[..]).ok())
+}
+
+/// SHA-256 of the list's octets exactly as a checkpoint writes them: the digest the signed message
+/// carries (the hash of nothing for an empty list). `entries` rise in `seq0`.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+pub(crate) fn list_digest(
+    lo: u64,
+    entries: &[(u64, [u8; HASH_LEN])],
+) -> Result<[u8; 32], CheckpointError> {
+    Ok(Sha256::digest(&entries_octets(lo, entries)?).into())
 }
 
 /// [`sign`] with the signature made by `sign_message` (`None`: it did not sign).

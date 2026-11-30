@@ -69,6 +69,8 @@ pub(crate) struct Auth {
     /// What `may_make` answers, when it is not `Ok`.
     pub(crate) make_fails: Mutex<Option<AuthError>>,
     frozen: Mutex<Option<Arc<AppGrant>>>,
+    /// The apps whose grant says `witness` (set before `set`).
+    pub(crate) witnessed: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Auth {
@@ -83,6 +85,7 @@ impl Auth {
             grant_reads: AtomicUsize::new(0),
             make_fails: Mutex::new(None),
             frozen: Mutex::new(None),
+            witnessed: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -94,7 +97,9 @@ impl Auth {
         let mut snaps = self.snapshots.lock();
         snaps.clear();
         for (app, spaces) in table.iter() {
-            snaps.insert(app.clone(), Arc::new(grant_of(app, spaces, generation)));
+            let mut grant = grant_of(app, spaces, generation);
+            grant.witness = self.witnessed.lock().contains(app);
+            snaps.insert(app.clone(), Arc::new(grant));
         }
         drop(snaps);
         drop(table);

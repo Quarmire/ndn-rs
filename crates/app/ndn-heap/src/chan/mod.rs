@@ -20,6 +20,7 @@ pub(crate) mod channels;
 pub(crate) mod checkpoint;
 pub mod config;
 pub(crate) mod control;
+pub(crate) mod delegate;
 pub(crate) mod emit;
 pub(crate) mod error;
 pub mod evidence;

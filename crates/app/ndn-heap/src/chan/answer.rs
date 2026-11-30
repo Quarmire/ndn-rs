@@ -52,14 +52,14 @@ use sha2::{Digest, Sha256};
 use super::aead::Aead;
 
 use super::channels::{Admitted, Asker, Cap, receivers_cap};
+use super::delegate::{Remote, StateFailed, Welcome};
 use super::key::ChannelKey;
 use super::pair::{PAIR_LIFETIME_MAX, PairOwner, ServerPair, pair_context};
-use super::rings::Offered;
 use super::standing::{Who, chain_lasts, gate, standing};
 use super::tx::{ClaimRefused, Terms};
 use super::wire::{
-    ASK_MAX, CarrierOffer, ChanAsk, ChannelMode, RefusalCode, RefusalRecord, SessionRecord, Window,
-    carrier,
+    ASK_MAX, CarrierOffer, ChanAsk, ChannelMode, RefusalCode, RefusalRecord, RingParams,
+    SessionRecord, Window, carrier,
 };
 use crate::error::HeapError;
 use crate::node::NodeInner;
@@ -244,6 +244,11 @@ impl NodeInner {
             Verdict::Nack(reason) => ChanAnswer::Nack(reason),
             Verdict::Refuse(refusal) => self.chan_refusal(&name, &refusal),
             Verdict::Admit(admitted, ask, who) => {
+                if let Some(remote) = admitted.remote.clone() {
+                    return self
+                        .chan_answer_remote(&name, *admitted, ask, *who, remote)
+                        .await;
+                }
                 // The channel's ring, offered once by the host, before anything is queued: its
                 // carrier takes the channel's frames, and the welcome waits for the receiver's
                 // attach in it.
@@ -299,7 +304,8 @@ impl NodeInner {
                         }
                     }
                 };
-                match self.chan_session(&name, &admitted, &ask, &who, terms, ring.as_deref()) {
+                let offered = ring.as_deref().map(|ring| (&ring.params, ring.secret()));
+                match self.chan_session(&name, &admitted, &ask, &who, terms, offered) {
                     Ok((wire, pair)) => {
                         // The pair is held before the session leaves: the asker may query the
                         // moment it has the Data.
@@ -369,6 +375,116 @@ impl NodeInner {
         }
     }
 
+    /// Answer an ask admitted to a channel whose frames an attached app seals (R9, SHAPES-RING
+    /// §6.1, §6.2 item 4): the judgement and the admission were the same as for any channel, and
+    /// only the three inputs of a session that are the app's are fetched now, from the app, within
+    /// the holder's bound ([`Remote::state`]): past it no session is signed, the asker is told
+    /// `Busy` with the time to wait, and the place the ask took is given back. The session is the
+    /// one every channel gets, with the app's origin ring (kind 5, its audience secret in the
+    /// wrap), `S_AUTHOR`, the slot and its siblings; the app is then told the receiver it is to
+    /// welcome.
+    async fn chan_answer_remote(
+        &self,
+        name: &Name,
+        admitted: Admitted,
+        ask: ChanAsk,
+        who: AskerFacts,
+        remote: Arc<dyn Remote>,
+    ) -> ChanAnswer {
+        let unadmit = || {
+            self.chan.channels.unadmit(
+                &ask.space,
+                ask.mode,
+                admitted.slot,
+                &who.device,
+                who.at,
+                admitted.fresh,
+            );
+        };
+        let state = match remote.state().await {
+            Ok(state) => state,
+            Err(StateFailed::Gone) => {
+                unadmit();
+                return ChanAnswer::Nack(NackReason::NoRoute);
+            }
+            Err(StateFailed::Silent) => {
+                unadmit();
+                return self.chan_refusal(
+                    name,
+                    &RefusalRecord {
+                        code: RefusalCode::Busy,
+                        text: "the program that writes this channel did not answer this device \
+                               within 250 ms, so no session was made: ask again after the \
+                               time given, with the same ask"
+                            .into(),
+                        retry_ms: 250,
+                    },
+                );
+            }
+        };
+        if ask.mode == ChannelMode::Window && state.window.is_none() {
+            unadmit();
+            tracing::warn!(
+                channel = admitted.id,
+                "an attached app gave no window for its Window channel"
+            );
+            return self.chan_refusal(
+                name,
+                &RefusalRecord {
+                    code: RefusalCode::NotReady,
+                    text: "the program that writes this Window channel did not say what it \
+                           replays: ask again in a moment"
+                        .into(),
+                    retry_ms: 1000,
+                },
+            );
+        }
+        let stream = ask.carriers.contains(&carrier::STREAM);
+        let terms = Terms {
+            table: state.table,
+            window: state.window.filter(|_| ask.mode == ChannelMode::Window),
+            frame_max: state.frame_max,
+            seq: state.seq,
+            // A receiver behind a hop with no stream is given no checkpoints, as for a channel
+            // this node seals itself.
+            ckpt_ms: if stream { state.ckpt_ms } else { 0 },
+        };
+        let params = RingParams {
+            delegated: true,
+            ..RingParams::origin()
+        };
+        let secret = remote.ring_secret();
+        let wire =
+            match self.chan_session(name, &admitted, &ask, &who, terms, Some((&params, &secret))) {
+                Ok((wire, _)) => wire,
+                Err(e) => {
+                    unadmit();
+                    tracing::warn!("a delegated channel's session cannot be signed: {e}");
+                    return ChanAnswer::Nack(NackReason::NoRoute);
+                }
+            };
+        // The app queues the welcome before the receiver can attach.
+        let welcome = if admitted.fresh {
+            Some(Welcome::Fresh)
+        } else if admitted.claim {
+            Some(Welcome::Claim)
+        } else {
+            ask.since
+                .filter(|_| ask.mode == ChannelMode::Window)
+                .map(Welcome::Since)
+        };
+        if let Some(welcome) = welcome {
+            remote.receiver_added(welcome);
+        }
+        self.signatures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.chan.stats.answered.bump();
+        ChanAnswer::Session {
+            wire,
+            id: admitted.id,
+        }
+    }
+
     /// The signed refusal `refusal` as the answer to the ask named `name`.
     fn chan_refusal(&self, name: &Name, refusal: &RefusalRecord) -> ChanAnswer {
         self.chan.stats.refused.bump();
@@ -396,7 +512,7 @@ impl NodeInner {
         ask: &ChanAsk,
         who: &AskerFacts,
         terms: Terms,
-        ring: Option<&Offered>,
+        ring: Option<(&RingParams, &[u8; 32])>,
     ) -> Result<(Bytes, Option<(PairKeys, Aead)>), HeapError> {
         let mut carriers: Vec<CarrierOffer> = [carrier::DATAGRAM, carrier::STREAM]
             .into_iter()
@@ -409,8 +525,8 @@ impl NodeInner {
         // Kind 5 is offered to an ask that lists it, on a channel that has a ring: the ring's
         // secret then goes in the wrap, `K || secret`, and nowhere else.
         let ring = ring.filter(|_| ask.carriers.contains(&carrier::RING));
-        if let Some(ring) = ring {
-            carriers.push(CarrierOffer::ring(&ring.params));
+        if let Some((params, _)) = ring {
+            carriers.push(CarrierOffer::ring(params));
         }
         let mut session = SessionRecord {
             id: admitted.id,
@@ -431,6 +547,7 @@ impl NodeInner {
             seq: terms.seq,
             slot: admitted.slot,
             slots: admitted.slots.clone(),
+            author: admitted.remote.as_ref().map(|remote| remote.author()),
             certs: self.judge.chain_of(self.signer.key_name()),
         };
         // A session over its limit (counted with the wrapped key it will carry) gives up the
@@ -468,7 +585,7 @@ impl NodeInner {
             session,
             &admitted.key,
             &ask.recipient,
-            ring.map(Offered::secret),
+            ring.map(|(_, secret)| secret),
         )
         .map(|wire| (wire, None))
     }

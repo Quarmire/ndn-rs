@@ -53,6 +53,7 @@ fn record(id: u64, key_epoch: u32, lifetime: u64) -> SessionRecord {
         seq: 1,
         slot: 0,
         slots: vec![0],
+        author: None,
         certs: Vec::new(),
     }
 }

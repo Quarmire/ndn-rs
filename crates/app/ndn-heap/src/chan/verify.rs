@@ -172,6 +172,23 @@ impl Bucket {
         self.tokens = (self.tokens + earned).min(self.burst);
     }
 
+    /// Credit what a checkpoint's request claims: the larger of its share of
+    /// [`CHECKPOINT_OCTETS`] and of [`CHECKPOINT_FRAMES`], as a frame that opened earns it
+    /// ([`Self::credit`]) turned around: a holder signing for an attached app credits the claim of
+    /// the request it is asked to sign, and bounds what the claim can buy by its hard ceilings.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn credit_claim(&mut self, octets: u64, frames: u64) {
+        let earned = (octets as f64 / CHECKPOINT_OCTETS as f64)
+            .max(frames as f64 / CHECKPOINT_FRAMES as f64);
+        self.tokens = (self.tokens + earned).min(self.burst);
+    }
+
+    /// How long until a token is held again, after a [`Self::take`] that found none.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn retry_after(&self) -> Duration {
+        Duration::from_secs_f64((1.0 - self.tokens).max(0.0) / self.rate.max(1e-9))
+    }
+
     /// The tokens it holds, as of the last [`Self::take`] (no refill is counted).
     #[cfg(test)]
     pub(crate) fn tokens(&self) -> f64 {

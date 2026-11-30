@@ -29,6 +29,7 @@ use tokio::sync::Notify;
 use super::answer::{ASK_CLOCK_WINDOW_MS, ChanAnswer};
 use super::bar::BarSlot;
 use super::channels::Channels;
+use super::delegate::EndWhy;
 use super::evidence::EvidenceLog;
 use super::gates::Gates;
 use super::limits::FRAME_POOL_BYTES;
@@ -37,7 +38,7 @@ use super::rings::Rings;
 use super::route::Routes;
 use super::rx::{Receivers, RxStats};
 use super::sessions::{EndReason, RecvSessions};
-use super::standing::{Who, gate, standing};
+use super::standing::{Unstanding, Who, gate, standing};
 use super::tx::Tx;
 use super::verify::Bucket;
 use super::wire::{Announce, ChannelMode};
@@ -668,7 +669,7 @@ impl NodeInner {
     /// done.
     pub(crate) fn chan_rejudge(&self, space: &Name, now: Instant) -> super::channels::Rejudged {
         let Some(held) = self.space_of(space).filter(|s| !s.follower) else {
-            self.chan_close_space(space);
+            self.chan_close_space(space, EndWhy::WriterDropped);
             return Default::default();
         };
         let log = held.log.lock();
@@ -677,7 +678,16 @@ impl NodeInner {
             log.fold.version().load(Ordering::SeqCst),
         );
         if gate(&log, &self.judge, Who::Writer, "channels").is_err() {
-            self.chan_close_space(space);
+            // Whose fault: this device's own key (revoked, suspected, its chain not shown) is a
+            // trust move; no entry that lists it as a writer is the record's.
+            let why = match standing(&log, &self.judge, &log.key, Who::Writer) {
+                Err(Unstanding::Revoked | Unstanding::Suspected | Unstanding::Unchained) => {
+                    EndWhy::TrustMoved
+                }
+                _ => EndWhy::WriterDropped,
+            };
+            drop(log);
+            self.chan_close_space(space, why);
             return Default::default();
         }
         let sealed = log.sealed();

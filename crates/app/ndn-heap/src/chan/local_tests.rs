@@ -701,7 +701,8 @@ async fn a_dropped_reader_and_a_closed_channel_hold_nothing_of_the_local_feed() 
         is_freed(&flag),
         "a reader that is gone holds none of what was queued for it"
     );
-    node.inner.chan_close_space(&space());
+    node.inner
+        .chan_close_space(&space(), crate::chan::delegate::EndWhy::Closing);
     assert!(sink.upgrade().is_none(), "a closed channel names no reader");
 }
 

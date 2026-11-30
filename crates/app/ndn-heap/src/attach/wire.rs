@@ -280,7 +280,8 @@ pub const H_WELCOME: u64 = 0x0753;
 pub const H_EVIDENCE: u64 = 0x0757;
 /// Field `H_WINDOW` (even): what a `Window` channel replays, as channel.md's `S_WINDOW`.
 pub const H_WINDOW: u64 = 0x0722;
-/// Field `H_LIST` (even): the hashes of a checkpoint's frames, 32 octets each (witness mode).
+/// Field `H_LIST` (even): the frames of a checkpoint, 24 octets each, `seq0` then hash (witness
+/// mode).
 pub const H_LIST: u64 = 0x0724;
 /// Field `H_WITNESS` (even): a flag, the holder witnesses the channel (`AppGrant::witness`).
 pub const H_WITNESS: u64 = 0x0726;
@@ -452,10 +453,8 @@ pub const MESSAGE_LEN: usize = 92;
 pub const SIGNATURE_LEN: usize = 64;
 /// The octets of a key or a secret.
 pub const SECRET_LEN: usize = 32;
-/// The most hashes of a witnessed checkpoint's list (`n <= 4,096`, SHAPES-RING §6.3). A record
-/// is at most [`RECORD_MAX`], so a list that fills 4,096 hashes does not fit one: the most that
-/// does is a few fewer (the record's own fields take about 170 octets). A sender cuts its
-/// witnessed checkpoints below that.
+/// The most items of a witnessed checkpoint's list (`n <= 4,096`, SHAPES-RING §6.3). An item is
+/// 24 octets, so a full list is 98,304 octets and fits one record ([`RECORD_MAX`]).
 pub const WITNESS_LIST_MAX: usize = 4096;
 /// The most a checkpoint's `hi` may be past the last signed `hi`: 2^24 (SHAPES-RING §6.3).
 pub const CKPT_SPAN_MAX: u64 = 1 << 24;
@@ -1248,8 +1247,9 @@ pub struct CkptSign {
     pub message: [u8; MESSAGE_LEN],
     /// The octets the checkpoint's frames claim.
     pub octets: u64,
-    /// Witness mode: the hashes of the frames, 32 octets each, at most [`WITNESS_LIST_MAX`]: hash
-    /// `i` is `list[32 * i..32 * i + 32]`. Present, even when empty, means a list.
+    /// Witness mode: the frames of the checkpoint, one 24-octet item each (the frame's `seq0`, 8
+    /// octets big-endian, then its 16-octet hash), at most [`WITNESS_LIST_MAX`] and rising in
+    /// `seq0`: item `i` is `list[24 * i..24 * i + 24]`. Present, even when empty, means a list.
     pub list: Option<Bytes>,
 }
 
@@ -2707,8 +2707,9 @@ fn verdict_of(v: &Bytes, depth: usize) -> Result<Verdict, WireError> {
 // Each value is fixed by a golden vector in `r9_wire_tests.rs`. A reader and a writer share the
 // `check` of what they bound, so that whatever the decoder accepts the encoder writes.
 
-/// The octets of one hash of a checkpoint's list.
-const HASH_LEN: usize = 32;
+/// The octets of one item of a checkpoint's list: the frame's `seq0` (8, big-endian) and its
+/// 16-octet hash, the pair a checkpoint's list holds (channel.md §15.2).
+const LIST_ITEM_LEN: usize = 24;
 
 fn array_of<const N: usize>(v: &Bytes, what: &'static str) -> Result<[u8; N], WireError> {
     v.as_ref().try_into().map_err(|_| bad(what))
@@ -2825,15 +2826,18 @@ fn notice_req(f: &Found) -> Result<(), WireError> {
     Ok(())
 }
 
-/// The hashes of a checkpoint's list: whole hashes, at most [`WITNESS_LIST_MAX`].
+/// The items of a checkpoint's list: whole items, at most [`WITNESS_LIST_MAX`].
 fn check_list(list: &[u8]) -> Result<(), WireError> {
-    if !list.len().is_multiple_of(HASH_LEN) {
-        return Err(bad("H_LIST is whole hashes of 32 octets each"));
+    if !list.len().is_multiple_of(LIST_ITEM_LEN) {
+        return Err(bad(
+            "H_LIST is whole items of 24 octets each: the frame's seq0 (8, big-endian) and its \
+             16-octet hash",
+        ));
     }
-    let count = list.len() / HASH_LEN;
+    let count = list.len() / LIST_ITEM_LEN;
     if count > WITNESS_LIST_MAX {
         return Err(WireError::TooMany {
-            what: "the hashes of a checkpoint's list",
+            what: "the items of a checkpoint's list",
             count,
             max: WITNESS_LIST_MAX,
         });

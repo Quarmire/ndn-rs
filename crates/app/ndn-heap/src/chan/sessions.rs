@@ -141,6 +141,10 @@ pub(crate) struct Terms {
     /// The slots the sender had live for this (space, mode) when it answered, this session's among
     /// them: the siblings a receiver asks for in turn.
     pub(crate) slots: Vec<u16>,
+    /// The commitment of a delegated channel's author (`S_AUTHOR`), when the session carries one:
+    /// the channel's frames are sealed by an app attached to the sender, not by the sender's own
+    /// node. It names no app.
+    pub(crate) author: Option<[u8; 16]>,
 }
 
 impl Terms {
@@ -155,6 +159,7 @@ impl Terms {
             seq: record.seq,
             audience: record.audience_epoch.clone(),
             slots: record.slots.clone(),
+            author: record.author,
         }
     }
 }
@@ -251,6 +256,11 @@ pub struct ChannelInfo {
     /// them. A slot listed that this device holds no session of is asked for (see
     /// [`crate::host::NodeHandle::ask_channel_in`]).
     pub slots: Vec<u16>,
+    /// The channel's frames are sealed by an app attached to the sender (its session carries
+    /// `S_AUTHOR`), not by the sender's own node: what the sender's device vouches for is the
+    /// word of the author it delegated the channel to (SHAPES-RING §6.4). A receiver may show it
+    /// or refuse it by its own policy; it never says which app.
+    pub delegated: bool,
 }
 
 impl ChannelInfo {
@@ -446,6 +456,7 @@ impl RecvSession {
             checkpoint: (state.terms.ckpt_ms > 0)
                 .then(|| Duration::from_millis(state.terms.ckpt_ms.clamp(1, 2_000))),
             slots: state.terms.slots.clone(),
+            delegated: state.terms.author.is_some(),
         }
     }
 

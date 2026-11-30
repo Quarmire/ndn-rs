@@ -15,6 +15,7 @@ use ndn_foundation_types::Name;
 use super::answer::FRAME_MAX;
 use super::carrier::CarrierSlot;
 use super::channels::{Admitted, Cap, SendKey};
+use super::delegate::EndWhy;
 use super::local::Local;
 use super::rings::Offered;
 use super::standing::{Who, gate};
@@ -185,12 +186,16 @@ impl NodeInner {
     }
 
     /// End every channel of `space`, in every slot, as [`Self::chan_close`] ends one; returns the
-    /// senders that were told to.
-    pub(crate) fn chan_close_space(&self, space: &Name) -> Vec<Arc<TxChannel>> {
+    /// senders that were told to. A channel whose frames an attached app seals has no sender here:
+    /// its [`Remote`](super::delegate::Remote) is told `why` instead (and ends it at the app).
+    pub(crate) fn chan_close_space(&self, space: &Name, why: EndWhy) -> Vec<Arc<TxChannel>> {
         // The pairs of its `Ask` channels go with it: no query of the space opens again.
         self.chan.pairs.drop_space(space);
         let mut told = Vec::new();
         for (mode, slot, ended) in self.chan.channels.close_space(space) {
+            if let Some(remote) = ended.remote() {
+                remote.ended(why);
+            }
             if let Some(tx) = self.chan.tx.get(space, mode, slot) {
                 tx.end(&ended.key());
                 told.push(tx);
@@ -205,7 +210,7 @@ impl NodeInner {
     pub(crate) async fn chan_end_all(&self) {
         let mut told = Vec::new();
         for space in self.chan.channels.spaces() {
-            told.extend(self.chan_close_space(&space));
+            told.extend(self.chan_close_space(&space, EndWhy::Closing));
         }
         let _ = rt::timeout(
             END_WAIT,
@@ -377,7 +382,7 @@ impl HeldHeap {
     /// `(trust generation, fold version)` as read, the audience epoch in force in a sealed space,
     /// and the fold version to watch.
     #[allow(clippy::type_complexity)]
-    fn writer_gate(
+    pub(super) fn writer_gate(
         &self,
         generation: u64,
     ) -> Result<

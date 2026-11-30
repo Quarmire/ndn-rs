@@ -19,21 +19,30 @@
 //! * **Never blocked by an app** (`queues`): one writer task per connection, two bounded
 //!   queues; no request task awaits `send`; a stream pulls only while the bulk queue has room;
 //!   an app that makes no progress for [`DispatcherLimits::app_stall`] is closed.
-//! * **R9** (delegated channels, `0x0701-0x0777`) is not offered by this holder: such a record
-//!   is refused with the words that say so, and counted.
+//! * **R9** (delegated channels, `0x0701-0x0777`) is served when [`DispatcherLimits::delegate`]
+//!   enables it (`delegate`): `CHAN_OPEN`, `CKPT_SIGN`, `CHAN_STATE`, `CHAN_CLOSE`, and the
+//!   holder's `CHAN_OPENED`, `CHAN_STATE_ASK`, `CKPT_SIGNED`, `CKPT_REFUSED`, `RECEIVER_ADDED`,
+//!   `REKEY` and `CHAN_END`. The attached reads (`READ_OPEN`, `READ_CLOSE`, `EVIDENCE`) and every
+//!   R9 record while it is not enabled are refused with the words that say so, and counted.
 
 mod conn;
+mod delegate;
 mod gate;
 pub(crate) mod judge;
 mod queues;
 #[cfg(test)]
 mod reply_tests;
 mod serve;
+mod sign;
 mod stats;
 mod verbs;
 mod watch;
+mod witness;
 
+#[cfg(test)]
+pub(crate) use self::delegate::{ChannelEnd, ChannelEvents, ChannelFacts};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -64,6 +73,10 @@ pub(crate) struct Shared {
     pub(crate) budget_freed: Notify,
     /// The holder's pull gate (see `gate`).
     pub(crate) pull: Arc<gate::PullGate>,
+    /// R9, delegated channels: present when [`DispatcherLimits::delegate`] enables them.
+    pub(crate) delegate: Option<delegate::Delegate>,
+    /// The serial the next connection takes: a delegated channel is issued to one connection.
+    pub(crate) next_serial: AtomicU64,
 }
 
 /// The dispatcher of a holder: it serves the connections of attached apps.
@@ -82,6 +95,8 @@ impl Dispatcher {
         let counters = Arc::new(Counters::default());
         Dispatcher {
             shared: Arc::new(Shared {
+                delegate: limits.delegate.clone().map(delegate::Delegate::new),
+                next_serial: AtomicU64::new(1),
                 spaces,
                 auth,
                 hub: StateHub::new(Arc::clone(&counters)),

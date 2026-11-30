@@ -47,13 +47,14 @@ counters! {
     refused_busy,
     /// Requests refused `TooMany` (a count limit).
     refused_too_many,
-    /// R9 records refused: delegated channels are not enabled on this dispatcher.
+    /// R9 records refused: the record is one this dispatcher does not serve (delegated channels
+    /// are not enabled, or it is an attached read, which is not yet).
     delegated_refused,
     /// `attach_question_dropped`: queries the proxy passed because a question limit was reached.
     question_dropped,
-    /// Replies dropped: a late, unknown, repeated or foreign ticket.
+    /// Replies dropped: a late, unknown, repeated or foreign ticket (a `REPLY` or a `CHAN_STATE`).
     reply_dropped,
-    /// Replies for a `SERVE` this connection never made.
+    /// Replies for a `SERVE`, or a `CHAN_STATE` for a request, that this connection never made.
     unknown_req_replies,
     /// `attach_link_lost{why="peer_closed"}`.
     link_lost_peer_closed,
@@ -98,6 +99,14 @@ counters! {
     urgent_high_water,
     /// The most octets the bulk queue held at once.
     bulk_high_water,
+    /// Gauge: delegated channels open now (R9), all connections.
+    channels,
+    /// Delegated channels opened since the dispatcher was made.
+    channels_opened,
+    /// Checkpoints signed for apps (`CKPT_SIGNED`).
+    ckpt_signed,
+    /// Checkpoints refused (`CKPT_REFUSED`).
+    ckpt_refused,
 }
 
 impl Counters {

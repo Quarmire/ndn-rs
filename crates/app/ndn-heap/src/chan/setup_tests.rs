@@ -237,6 +237,7 @@ pub(super) fn record_of(sender: &Name, audience: Option<crate::wire::EpochId>) -
         seq: 1,
         slot: 0,
         slots: vec![0],
+        author: None,
         certs: Vec::new(),
     }
 }

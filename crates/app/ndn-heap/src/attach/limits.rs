@@ -110,6 +110,74 @@ pub struct DispatcherLimits {
     pub put_bytes_holder: ByteRate,
     /// How long the teardown of a lost connection waits for the `put`s it had read.
     pub drain: Duration,
+    /// R9, delegated channels: `Some` enables them on this dispatcher with these bounds; `None`
+    /// (the default) refuses every R9 record as not enabled. The holder's node must also have a
+    /// ring host ([`NodeHandle::attach_ring_host`](crate::NodeHandle::attach_ring_host)) that binds
+    /// an app's ring ([`CarrierHost::attach_relay`](crate::CarrierHost::attach_relay)).
+    pub delegate: Option<DelegateLimits>,
+}
+
+/// What one app may cost the holder through delegated channels (R9, `SHAPES-RING.md` §6.3, §9),
+/// and what the holder tells an app of its channel (`H_LIMITS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegateLimits {
+    /// Delegated channels one app holds at once, over all its connections: over it `TooMany`.
+    pub channels_per_app: usize,
+    /// `CKPT_SIGN` requests an app may have outstanding on one channel, answered in order: over
+    /// it `Rate`.
+    pub sign_outstanding: usize,
+    /// How long a `CKPT_SIGN` may take to answer: what `H_LIMITS` tells the app (its request not
+    /// answered by then is a checkpoint that failed).
+    pub sign_deadline: Duration,
+    /// How long a `CHAN_STATE_ASK` waits for its `CHAN_STATE`: past it the asker is told `Busy`.
+    pub state_deadline: Duration,
+    /// The most signatures a second one channel gets, whatever its claims earn.
+    pub sign_ceiling_channel: u32,
+    /// The most signatures a second one app gets over all its channels.
+    pub sign_ceiling_app: u32,
+    /// How far a checkpoint's `hi` may rise past the last signed one.
+    pub span_max: u64,
+    /// The most frames one checkpoint lists (`n`).
+    pub list_max: u32,
+    /// What `H_LIMITS` says of the holder's silence after which the app ends the channel.
+    pub silent: Duration,
+    /// How long an issuance record is kept.
+    pub issuance_age: Duration,
+    /// How many issuance records are kept: the oldest is forgotten.
+    pub issuance_records: usize,
+    /// How many signatures (range, count, digest) are remembered for each channel.
+    pub signed_kept: usize,
+    /// How long a witnessed `CKPT_SIGN` waits for the frames it lists to be read from the ring
+    /// before it compares (the writer writes frames before it asks, so what is waited for is
+    /// the holder's own reader).
+    pub witness_wait: Duration,
+    /// The frames a witnessing reader remembers for one channel (it forgets those below the last
+    /// signed `hi`): over it the oldest are given up and a range that needs them is not signed.
+    pub witness_frames: usize,
+    /// How long the ring host may take to bind or attach a ring (its own bound is 1 s).
+    pub ring_wait: Duration,
+}
+
+impl Default for DelegateLimits {
+    fn default() -> Self {
+        DelegateLimits {
+            channels_per_app: 16,
+            sign_outstanding: 4,
+            sign_deadline: Duration::from_millis(250),
+            state_deadline: Duration::from_millis(250),
+            sign_ceiling_channel: 4_000,
+            sign_ceiling_app: 8_000,
+            span_max: 1 << 24,
+            list_max: 4_096,
+            silent: Duration::from_secs(1),
+            issuance_age: Duration::from_secs(24 * 3600),
+            issuance_records: 4_096,
+            signed_kept: 64,
+            witness_wait: Duration::from_millis(100),
+            witness_frames: 16_384,
+            ring_wait: Duration::from_secs(2),
+        }
+    }
 }
 
 impl Default for DispatcherLimits {
@@ -179,6 +247,7 @@ impl Default for DispatcherLimits {
                 burst: 64 * 1024 * 1024,
             },
             drain: Duration::from_secs(2),
+            delegate: None,
         }
     }
 }

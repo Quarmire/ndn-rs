@@ -25,6 +25,7 @@ use std::time::Duration;
 use ndn_foundation_types::Name;
 use parking_lot::Mutex;
 
+use super::delegate::{Remote, RemoteOpened, Sealer};
 use super::key::{ChannelKey, FrameKey};
 use super::limits;
 use super::rings::RingCell;
@@ -164,6 +165,9 @@ pub(crate) struct Channel {
     live: Arc<Live>,
     /// The ring the host offered for this channel, if it has been asked yet and offered one.
     ring: Arc<RingCell>,
+    /// The sealer is another process (an attached app): the channel keeps the holder's side of
+    /// what is the app's (its sequence, names and window are fetched at each answer).
+    remote: Option<Arc<dyn Remote>>,
 }
 
 /// What a receiver is given.
@@ -199,6 +203,8 @@ pub(crate) struct Admitted {
     /// The channel's ring, offered by the host once, at the first ask admitted
     /// ([`NodeInner::chan_ring`]).
     pub(crate) ring: Arc<RingCell>,
+    /// The channel's sealer when it is another process's ([`Remote`]).
+    pub(crate) remote: Option<Arc<dyn Remote>>,
 }
 
 /// Which cap a refused ask or a refused slot hit.
@@ -376,7 +382,7 @@ pub(crate) struct Channels {
 }
 
 /// A fresh random channel id.
-fn random_id() -> u64 {
+pub(crate) fn random_id() -> u64 {
     let mut id = [0u8; 8];
     getrandom::getrandom(&mut id).expect("the operating system's randomness");
     u64::from_be_bytes(id)
@@ -398,16 +404,21 @@ impl Channel {
             empty_since: None,
             live: Arc::new(Live::default()),
             ring: Arc::new(RingCell::new()),
+            remote: None,
         }
     }
 
-    /// A new key at `now`: the next key epoch. Every receiver must ask again to hold it.
+    /// A new key at `now`: the next key epoch. Every receiver must ask again to hold it. A
+    /// channel whose frames are sealed in another process tells its sealer at once.
     fn rekey(&mut self, now: Instant) {
         self.key = ChannelKey::random();
         self.key_epoch = self.key_epoch.wrapping_add(1);
         self.live.key_epoch.store(self.key_epoch, Ordering::Release);
         self.last_rekey = now;
         self.rekey_owed = false;
+        if let Some(remote) = &self.remote {
+            remote.rekeyed(&self.key, self.key_epoch);
+        }
     }
 
     /// Whether a renewal or a lapsed lease may re-key the channel at `now`: [`REKEY_MIN`] has
@@ -458,6 +469,7 @@ impl Channel {
             fresh,
             claim,
             ring: Arc::clone(&self.ring),
+            remote: self.remote.clone(),
         }
     }
 }
@@ -477,6 +489,12 @@ impl Ended {
     /// The id and the key in force when the channel was taken out.
     pub(crate) fn key(&self) -> SendKey {
         self.0.send_key()
+    }
+
+    /// The channel's sealer, when its frames are sealed in another process: who is told the
+    /// channel ended ([`Remote::ended`]), since it holds a key of its own.
+    pub(crate) fn remote(&self) -> Option<Arc<dyn Remote>> {
+        self.0.remote.clone()
     }
 }
 
@@ -955,6 +973,61 @@ impl Channels {
                 Some((mode, slot, Ended(channel)))
             })
             .collect()
+    }
+
+    /// Whether the (space, mode) has no place left for an app's channel: the live slots, slot 0
+    /// counted whether it is live or not, are [`SLOTS_MAX`] (what [`Self::open_slot`] refuses as
+    /// [`Cap::Slots`], asked without making anything).
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn authors_full(&self, space: &Name, mode: ChannelMode) -> bool {
+        let table = self.table.lock();
+        let live = table.slots(space, mode);
+        live.len() + usize::from(!live.contains(&0)) >= SLOTS_MAX
+    }
+
+    /// Open a channel of `(space, mode)` in a new author slot for an app whose frames are sealed
+    /// in another process (R9, SHAPES-RING §6.1): as [`Self::open_slot`], with the channel id the
+    /// caller made (`seal.id`: the holder binds the app's ring for that route before the channel
+    /// exists, so a refused bind burns no slot number) and the channel's sealer [`Remote`]: its
+    /// sequence, name table and window are the app's, and a re-key (a receiver's renewal, a trust
+    /// move, the sequence limit) is told to it as it happens ([`Remote::rekeyed`]). `Err`: as
+    /// `open_slot`.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn open_remote(
+        &self,
+        space: &Name,
+        mode: ChannelMode,
+        seal: Sealer,
+        audience: Option<EpochId>,
+        judged_at: (u64, u64),
+        now: Instant,
+    ) -> Result<RemoteOpened, Cap> {
+        let mut table = self.table.lock();
+        let live = table.slots(space, mode);
+        let reserved = usize::from(!live.contains(&0));
+        if live.len() + reserved >= SLOTS_MAX {
+            return Err(Cap::Slots);
+        }
+        if table.delegated() >= DELEGATED_PER_SENDER {
+            return Err(Cap::Delegated);
+        }
+        let made = table.slots_made.entry((space.clone(), mode)).or_insert(0);
+        if *made >= SLOT_ALLOCATIONS_MAX {
+            return Err(Cap::SlotsExhausted);
+        }
+        *made += 1;
+        let slot = u16::try_from(*made).expect("at most 65,535 slot numbers");
+        let mut channel = Channel::new(audience, judged_at, now);
+        channel.id = seal.id;
+        channel.remote = Some(seal.remote);
+        channel.empty_since = Some(now);
+        let opened = RemoteOpened {
+            slot,
+            key: channel.key.clone(),
+            key_epoch: channel.key_epoch,
+        };
+        table.channels.insert((space.clone(), mode, slot), channel);
+        Ok(opened)
     }
 
     /// How many channels the sender keeps.

@@ -2158,7 +2158,9 @@ async fn closing_a_space_ends_each_of_its_channels_with_an_end() {
     let mut latest = w.items(GetOptions::default());
     w.join(ChannelMode::Latest).await;
     w.join(ChannelMode::Reliable).await;
-    w.rig.nodes[1].inner.chan_close_space(&space());
+    w.rig.nodes[1]
+        .inner
+        .chan_close_space(&space(), crate::chan::delegate::EndWhy::Closing);
     let told = until_ended(&w.link, w.carol(), &mut latest).await;
     assert_eq!(told, ["ended /bob/phone Closed"]);
     let started = std::time::Instant::now();

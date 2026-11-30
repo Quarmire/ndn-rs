@@ -112,6 +112,10 @@ pub(crate) const S_SLOT: u64 = 0x06B2;
 /// [`SLOTS_MAX`], this session's among them): how a receiver learns the siblings of the slot it
 /// asked. Absent: this session's slot alone. Even.
 pub(crate) const S_SLOTS: u64 = 0x06B4;
+/// 16 octets: the commitment of a delegated channel's author (SHAPES-RING §4.2): present only on a
+/// session whose frames an app attached to the holder seals. Even, so a receiver that predates it
+/// skips it and verifies the session as before.
+pub(crate) const S_AUTHOR: u64 = 0x06AE;
 /// In a `CHAN_ANNOUNCE`: one octet of mode, then that mode's live slots, `u16` big-endian each (at
 /// most [`SLOTS_MAX`]); once per mode. A mode with no such field has slot 0 alone. A hint, like
 /// the rest of the announce. Even.
@@ -638,6 +642,12 @@ pub(crate) struct SessionRecord {
     /// The slots the sender has live for this space and mode, this one among them (at most
     /// [`SLOTS_MAX`]): the siblings a receiver asks for in turn.
     pub slots: Vec<u16>,
+    /// The commitment that says the channel's author is an attached app (R9): the first 16 octets
+    /// of `SHA-256("ndn-channel/author/1" || channel id || the app's grant key id)`. It names no
+    /// app, and the id salts it, so it links nothing across channels; the holder proves from its
+    /// issuance log which of its apps was issued the channel. Absent: the device's own node
+    /// wrote it. Even, so a receiver that predates it skips it.
+    pub author: Option<[u8; 16]>,
     /// The certificates of the sender's chain, leaf first, each a whole Data.
     pub certs: Vec<Bytes>,
 }
@@ -719,6 +729,9 @@ impl SessionRecord {
             if self.slots != [self.slot] {
                 w.write_tlv(S_SLOTS, &slot_octets(&self.slots));
             }
+            if let Some(author) = &self.author {
+                w.write_tlv(S_AUTHOR, author);
+            }
             for cert in &self.certs {
                 w.write_tlv(S_CERT, cert);
             }
@@ -749,7 +762,7 @@ impl SessionRecord {
         let (mut carriers, mut table, mut ckpt_ms, mut window) = (Vec::new(), None, None, None);
         let (mut lifetime, mut audience, mut frame_max, mut seq) = (None, None, None, None);
         let (mut certs, mut octets) = (Vec::new(), 0);
-        let (mut slot, mut slots) = (None, None);
+        let (mut slot, mut slots, mut author) = (None, None, None);
         fields!(value, |v| {
             S_ID => once(&mut id, u64::from_be_bytes(read_array::<8>(&v, "a channel id is 8 octets")?), "a session's id")?,
             S_SENDER => once(&mut sender, read_name(v)?, "a session's sender")?,
@@ -798,6 +811,7 @@ impl SessionRecord {
             S_SEQ => once(&mut seq, read_nni(&v)?, "a session's sequence")?,
             S_SLOT => once(&mut slot, read_slot(&v, "a session's slot is at most 65,535")?, "a session's slot")?,
             S_SLOTS => once(&mut slots, read_slots(&v, "a session's slots")?, "a session's slots")?,
+            S_AUTHOR => once(&mut author, read_array::<16>(&v, "a session's author commitment is 16 octets")?, "a session's author")?,
             S_CERT => take_cert(&mut certs, &mut octets, v, "the certificates a session carries")?,
         });
         let slot = slot.unwrap_or(0);
@@ -829,6 +843,7 @@ impl SessionRecord {
             seq: need(seq, "a session's sequence")?,
             slot,
             slots,
+            author,
             certs,
         })
     }

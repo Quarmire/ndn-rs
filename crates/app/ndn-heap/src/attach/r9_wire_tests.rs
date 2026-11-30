@@ -110,7 +110,7 @@ fn read_opened(slot: u16, slots: Vec<u16>, mode: ChannelMode) -> ReadOpened {
 
 /// One golden vector for every R9 record, and variants that exercise an option.
 pub(super) fn r9_goldens() -> Vec<(&'static str, Record, String)> {
-    let hashes: Vec<u8> = [vec![0xA1; 32], vec![0xA2; 32]].concat();
+    let hashes: Vec<u8> = [vec![0xA1; 24], vec![0xA2; 24]].concat();
     let sign = |list: Option<Bytes>| CkptSign {
         req: 3,
         id: ID_N,
@@ -189,11 +189,11 @@ pub(super) fn r9_goldens() -> Vec<(&'static str, Record, String)> {
             "ckpt sign, with the witness list",
             Record::CkptSign(sign(Some(Bytes::from(hashes)))),
             format!(
-                "FD0709 C2 {REQ3} {ID} FD0739 01 01 FD073F 5C {} FD0743 04 00 08 00 00 \
-                 FD0724 40 {} {}",
+                "FD0709 B2 {REQ3} {ID} FD0739 01 01 FD073F 5C {} FD0743 04 00 08 00 00 \
+                 FD0724 30 {} {}",
                 rep(0x5A, 92),
-                rep(0xA1, 32),
-                rep(0xA2, 32)
+                rep(0xA1, 24),
+                rep(0xA2, 24)
             ),
         ),
         (
@@ -600,36 +600,24 @@ fn the_free_numbers_of_r9s_block_are_unknown() {
 // -- Size ------------------------------------------------------------------------------------------
 
 #[test]
-fn a_record_over_131072_octets_is_refused_and_the_witness_list_is_bounded_by_both() {
-    let sign = |hashes: usize| {
+fn a_record_over_131072_octets_is_refused_and_the_witness_list_is_bounded_by_n() {
+    let sign = |items: usize| {
         Record::CkptSign(CkptSign {
             req: 3,
             id: ID_N,
             key_epoch: 1,
             message: [0x5A; 92],
             octets: 1,
-            list: Some(Bytes::from(vec![0xA1; hashes * 32])),
+            list: Some(Bytes::from(vec![0xA1; items * 24])),
         })
     };
-    // 4,096 hashes of 32 octets are 131,072 octets: the list alone is the record's limit, so the
-    // record limit comes first for the biggest list the checkpoint rule allows.
+    // 4,096 items of 24 octets are 98,304 octets: the biggest list the checkpoint rule allows
+    // fits one record with room to spare, so `n` bounds it and the record limit never does.
     assert_eq!(WITNESS_LIST_MAX, 4096);
-    let fits = (0..=WITNESS_LIST_MAX)
-        .rev()
-        .find(|n| sign(*n).encode().is_ok())
-        .expect("some list fits");
-    assert!(
-        (4000..WITNESS_LIST_MAX).contains(&fits),
-        "a witnessed checkpoint of {fits} frames is the most one record holds"
-    );
-    let at_limit = sign(fits).encode().unwrap();
-    assert!(at_limit.len() <= RECORD_MAX && RECORD_MAX - at_limit.len() < 32 + 8);
+    let at_limit = sign(WITNESS_LIST_MAX).encode().expect("a full list fits");
+    assert!(at_limit.len() < RECORD_MAX - 20_000);
     assert!(wire::decode(at_limit.clone()).unwrap().is_some());
-    match sign(fits + 1).encode() {
-        Err(WireError::TooLarge { max, .. }) => assert_eq!(max, RECORD_MAX),
-        other => panic!("one hash over must be refused as a record: {other:?}"),
-    }
-    // More than 4,096 hashes is TooMany whatever the record holds.
+    // More than 4,096 items is TooMany whatever the record holds.
     assert!(matches!(
         sign(WITNESS_LIST_MAX + 1).encode(),
         Err(WireError::TooMany { max, .. }) if max == WITNESS_LIST_MAX
@@ -902,7 +890,7 @@ fn the_fixed_size_fields_are_exactly_their_size() {
             );
         }
     }
-    // The encoder checks what it can: a list is a whole number of 32-octet hashes.
+    // The encoder checks what it can: a list is a whole number of 24-octet items (seq0, hash).
     let sign = |list: Vec<u8>| {
         Record::CkptSign(CkptSign {
             req: 1,
@@ -913,14 +901,14 @@ fn the_fixed_size_fields_are_exactly_their_size() {
             list: Some(Bytes::from(list)),
         })
     };
-    assert!(sign(vec![0; 64]).encode().is_ok());
-    assert!(sign(vec![0; 63]).encode().is_err());
+    assert!(sign(vec![0; 48]).encode().is_ok());
+    assert!(sign(vec![0; 47]).encode().is_err());
     assert!(sign(vec![]).encode().is_ok(), "an empty range lists none");
     let (_, signed) = golden("ckpt sign, with the witness list");
-    for wrong in [1, 31, 33, 65] {
+    for wrong in [1, 23, 25, 49] {
         assert!(
             decoded(with(&signed, H_LIST, &vec![0xA1; wrong])).is_err(),
-            "a list of {wrong} octets is not whole hashes"
+            "a list of {wrong} octets is not whole items"
         );
     }
     assert!(decoded(with(&signed, H_LIST, &[])).is_ok());
