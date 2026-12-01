@@ -8,7 +8,8 @@
   lifetime and limits, how the first contact is chosen, the order in which the
   joiner verifies, the approval every pairing goes through, the refusals and
   their next steps, and the security properties. Implemented by
-  `ndn_namespace::pair` (derivations, `pair::wire` records).
+  `ndn_namespace::pair` (derivations, `pair::wire` records, `pair::ca` the CA
+  side, `pair::join` the joiner side).
 - **Out of scope:** the short-code grammar, its checksum and words
   ([invite.md](invite.md) §6.3, §6.4, unchanged); NDNCERT and its invite tokens
   and approvals ([ndncert-extensions.md](ndncert-extensions.md), unchanged);
@@ -20,11 +21,6 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT",
 "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this
 document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174)
 when, and only when, they appear in all capitals, as shown here.
-
-Items marked **[verify: …]** name behaviour whose code had not landed when this
-text was written (SHAPES-R2R3 stages S4, CA side, and S5, joiner side). The
-symbols named are the ones the design gives; a later pass MUST check each one
-against the code and remove the mark, or correct the text.
 
 ## 1. Terminology
 
@@ -98,7 +94,7 @@ In particular the record carries no token: it crosses a relay unencrypted.
 On making a code the CA MUST record an ordinary invite (`CaInvites`) whose stored
 value is the hash of `K`, together with `T`, the role, the mode (§4) and `U`, and
 MUST then forget `S` and `K`. A read of the CA's store yields neither the code
-nor the token. **[verify: S4 `Pairing::make`; test `make_records_hash_not_secret`]**
+nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
 
 ### 2.5 Lifetime, one use, limits
 
@@ -113,17 +109,17 @@ nor the token. **[verify: S4 `Pairing::make`; test `make_records_hash_not_secret
   one reason 3.
 - **Open codes.** Making a code does not withdraw the open ones. At most
   `PairingPolicy::open_max` (4) codes MAY be open per CA; one more is refused
-  with `pair-too-many-open`. **[verify: S4 `PairingPolicy::open_max`,
-  `Pairing::{make, list, withdraw}`; test `open_max`]**
-- **Rate.** The CA MUST bound NEW requests made under pairing codes:
-  `PairingPolicy::new_per_minute` (default 30, across all codes) and at most 3
-  open NEW sessions per open code; beyond either it answers `pair-busy`. These
-  bound denial of service, not guessing (§9). **[verify: S4
-  `PairingPolicy::new_per_minute`; test `pair-busy` limits]**
+  with `pair-too-many-open` (`Pairing::{make, list, withdraw}`).
+- **Rate.** The CA MUST bound the requests that present a code's token: at most
+  `PairingPolicy::new_per_minute` (default 30) per minute across all codes, and
+  at most `PairingPolicy::sessions_per_code` (default 3) distinct requesting
+  keys per code; beyond either it answers `pair-busy` (parameter `limit`:
+  `per-minute` or `per-code`). These bound denial of service, not guessing (§9).
 - **Roles.** A code MUST enrol only `member` or `guest`. Making a code for admin
-  or node MUST be refused with `invite-role-needs-approval` (`AskAdmin`): those
-  roles enrol only by the existing approval flow. **[verify: S4 test
-  `admin_role_refused`]**
+  or node MUST be refused with `invite-role-needs-approval` (`FixRequest`): those
+  roles enrol only by the existing approval flow.
+- **Namespace CA only.** A CA whose key is not `/<ns>/CA` certified by the
+  namespace's root (a demo CA) makes no codes: `pair-no-namespace`.
 
 ## 3. The records
 
@@ -135,8 +131,7 @@ nor the token. **[verify: S4 `Pairing::make`; test `make_records_hash_not_secret
 - `FreshnessPeriod` 0, `NoCache`: no cache answers for the CA. The CA makes the
   record on request and MAY keep it for `HINT_CACHE` seconds, as invite.md's hint.
 - An Interest for a `T` the CA does not know MUST answer nothing: the producer is
-  no oracle. **[verify: S4 hint producer under `<prefix>/CA/32=hint`; test
-  `hint_answers_only_known_token`]**
+  no oracle (`Pairing::answer`, served under `<prefix>/CA/32=hint`).
 
 ### 3.2 Content
 
@@ -179,30 +174,25 @@ unknown even field.
 
 ## 4. Approval: every pairing is token then approval
 
-The CA writes in `PairMode` what the namespace's trust context asks in its
-`EnrollmentHint`: `TokenThenApproval` (2) when the code's role is in the approval
-roles and requires-invite is set, else `Token` (1). The owner's decision is that
-every pairing is confirmed: a namespace that offers pairing puts `member` (and
-`guest`, if guest codes are made) in its approval roles with requires-invite.
-This is policy data in the context, not a CA setting, and a CA MUST NOT write a
-mode its held context does not ask. **[verify: S4 `Pairing::make` mode from the
-held `EnrollmentHint`; whether `init`'s default hint puts `member` in the approval
-roles]**
+The mode is policy data in the namespace's trust context, not a CA setting.
+Every pairing is confirmed at the CA device: the CA MUST make a code only when
+the newest held context's `EnrollmentHint` puts the code's role in the approval
+roles with an invite required, and then writes `TokenThenApproval` (2). Otherwise
+it MUST refuse to make the code with `pair-needs-confirmation` (`FixLocal`): a
+code alone never enrols a device. A CA never writes `Token` (1); the value stays
+on the wire for a reader. A new namespace's default hint
+(`EnrollmentHint::namespace_default`) puts admin, node and member in the approval
+roles with an invite required.
 
-- **`TokenThenApproval`.** The joiner opens a `device-approval` request that
-  redeems `K` once when it is opened (`DeviceApprovalChallenge::requiring_invite`).
-  Both screens MUST show the six-digit verification code bound to the requesting
-  key and request (ndncert-extensions §7); the CA device's panel lists the
-  request with `PairDevice` and the code, and the person compares and approves at
-  the CA device (the local-operator path, `ndn_namespace::approver::decide`). The
-  joiner waits on `<ca>/CA/STATUS/<id>` (`approval_wait`). The device name alone
-  MUST NOT be presented as sufficient to approve.
-- **`Token`.** The joiner runs NEW, then CHALLENGE `token` with `K`
-  (`ndn_namespace::enroll` with an invite). `RolePolicy` scopes the token to the
-  role and `single_key_identity` applies.
-
-Either way the CA enforces its held policy: a request the policy requires to be
-approved is not issued on the token alone.
+The joiner opens a `device-approval` request that redeems `K` once when it is
+opened (`DeviceApprovalChallenge::requiring_invite`). Both screens MUST show the
+six-digit verification code bound to the requesting key and request
+(ndncert-extensions §7); the CA device's panel lists the request with
+`PairDevice` and the code, and the person compares and approves at the CA device
+(the local-operator path, `ndn_namespace::approver::decide`). The joiner waits on
+`<ca>/CA/STATUS/<id>` (`approval_wait`). The device name alone MUST NOT be
+presented as sufficient to approve. A joiner given `Token` runs NEW, then
+CHALLENGE `token` with `K`; the CA's held policy decides either way.
 
 ## 5. The contact
 
@@ -220,41 +210,39 @@ code width (`PairingPolicy::short_width`, 294) of:
    works only on <person>'s home network; add a relay to pair from anywhere").
 
 There is no default relay: an implementation MUST NOT build in a third party's
-relay. With no candidate, `make` MUST refuse with `pair-no-contact` (`FixLocal`).
-**[verify: S4 contact choice in `Pairing::make`; tests `no_contact_refusal`,
-`pair-lan-only` warning]**
+relay. With no candidate, `make` MUST refuse with `pair-no-contact` (`FixLocal`)
+(`Pairing::make`).
 
 On one network the contact reaches the CA device itself, whose first-contact
 admission MUST carry `/<ns>/CA/32=hint` while a pairing code is open: ndn-link
-§8.6's introduction surface is open while "an offer or a pairing code is open".
-**[verify: S5 ndn-link one-condition change; test
-`same_lan_code_via_intro_surface_union`]**
+§8.6's introduction surface is open while "an offer or a pairing code is open"
+(`Pairing::open_hint_prefix` gives the host the prefix to open).
 
 ## 6. The joiner
 
 ### 6.1 Steps
 
-1. Parse the code (`ShortCode::parse`); refuse a code that does not read, or is
-   not a pairing code (§2.1), before any dial.
-2. Dial the contact as a first contact (`dial_first`): empty hello, no key
-   expected. The joiner's scope is the introduction prefixes of `/<ns>/CA`
+1. Read the code (`read_code` over `ShortCode::parse`); refuse a code that does
+   not read (`pair-code-unreadable`) or is not a pairing code
+   (`pair-not-a-pairing-code`) before any dial.
+2. Dial the contact as a first contact (`PairLinks::dial_first`): empty hello, no
+   key expected. The joiner's scope is the introduction prefixes of `/<ns>/CA`
    (`/<ns>/CA/32=intro`, `/<ns>/CA/32=hint`), which carry the record and no
    NDNCERT name.
 3. Fetch `/<ns>/CA/32=hint/<T>`, up to 8 tries.
-4. Verify the record (§6.2). On any failure nothing is dialled, adopted or asked.
-5. Adopt `PairContext` with the verified fingerprint (`keep::adopt`); take the
-   first-contact link down.
-6. Dial the relay chosen in check 6 **by its key from the adopted context** as an
-   enrollment link for `/<ns>` (ndn-link §8.2): the expected fingerprint, never
-   trust on first use.
-7. Enrol per `PairMode` (§4): generate the device key, NEW/CHALLENGE, check the
-   issued certificate's chain to the anchor, install
-   `/<ns>/<role>/<device>/KEY/…`.
-8. Close the enrollment link and link to the relay with the new certificate (a
-   full link).
+4. Verify the record (§6.2). On any failure nothing more is dialled, adopted or
+   asked.
+5. Take the first-contact link down, whatever the record said: it proved nothing.
+6. Dial the relay check 6 chose **by its key from the verified context** (or the
+   CA device by the key its record names) as an enrollment link for `/<ns>`
+   (ndn-link §8.2): the expected fingerprint, never trust on first use.
+7. Adopt `PairContext` with the verified fingerprint (`keep::adopt_link`).
+8. Enrol per §4: generate the device key, NEW/CHALLENGE, check the issued
+   certificate's chain to the anchor, install `/<ns>/<role>/<device>/KEY/…`.
+9. Link to the relay again with the new certificate (a full link); on a refusal,
+   close the enrollment link.
 
-**[verify: S5 `ndn_namespace::pair::join` composing `dial_first`, `keep::adopt`,
-`enroll`/`approval_wait`; test `relay_redial_is_by_expected_key`]**
+`ndn_namespace::pair::join` composes these.
 
 ### 6.2 Verification order
 
@@ -263,38 +251,44 @@ before check 5 (the signature) is damage or an impostor and is retryable; a
 failure after it is a refusal the CA signed.
 
 1. The Data's name is exactly the one asked.
-2. The Content reads (§3.2); `PairContext` parses and is self-consistent: signed
-   by an anchor of its own (trust-context §5).
-3. `keyed_fingerprint(S, fp(anchor))` equals the code's 10 octets, compared in
-   constant time (`verify_truncated_left`), or the anchor's fingerprint equals the
-   code's 32 octets for a self-certifying namespace. **This is the expected
-   fingerprint check: the anchor is judged here and only here.**
-4. `PairCaCert` is issued by that anchor, is currently valid, is not revoked by
-   `PairContext`, and is named `/<ns>/CA/KEY/…` with `/<ns>` the code's prefix
-   without its last component `CA`.
+2. The Content reads (§3.2); for a `PairHint`, `PairContext` parses and is
+   self-consistent: signed by an anchor of its own (trust-context §5).
+3. For a `PairHint`: `keyed_fingerprint(S, fp(anchor))` equals the code's 10
+   octets, compared in constant time, or the anchor's fingerprint equals the
+   code's 32 octets for a self-certifying namespace, and the context is the
+   code's namespace's. **This is the expected fingerprint check: the anchor is
+   judged here and only here.**
+4. `PairCaCert` is named `/<ns>/CA/KEY/…` with `/<ns>` the code's prefix without
+   its last component `CA`, and is currently valid; for a `PairHint` it is also
+   issued by that anchor and not revoked by `PairContext`. A `PairGone` carries
+   no context, so its certificate is judged by name and validity only.
 5. The record's signature verifies under `PairCaCert`.
-6. For a `PairHint`: `PairUntil` > now; `PairRole` is member or guest; the relay
-   the joiner will redial is in `PairContext` with a `RelayKey`, or is a device of
-   the namespace. A `PairGone` is reported here as the fact its reason states.
+6. A `PairGone` is reported as the fact its reason states. For a `PairHint`:
+   `PairUntil` > now; and the code's first contact is either a relay
+   `PairContext` lists with its `RelayKey` (that relay is redialled by that key),
+   or the CA device's own address named in the record's `LinkHint` with its
+   `LinkKey` (the CA device is redialled by that key). Any other contact is
+   refused with `pair-contact-unknown`: there is nothing to dial by an expected
+   key.
 7. The namespace is not one this device is already a member of
    (`pair-already-member`), and does not overlap one it holds under another
    anchor (`pair-namespace-conflict`): the judgements of invite.md §8.3 S5
    check 10.
 
-**[verify: S5 conformance c49 (refusal order corpus); tests
-`forged_hint_adopts_nothing`, `anchor_mismatch_says_make_new_code`]**
+A conforming reader stops at the same check as conformance case c49.
 
 ## 7. Refusals
 
 Every refusal is a `TrustRefusal` with a stable code, its parameters and a
-`NextStep`; the texts are in [mgmt-trust.md](mgmt-trust.md). **[verify: S4 adds the
-`pair-*` codes to `ndn_cert::report::code` and mgmt-trust.md]**
+`NextStep`; the codes are `ndn_cert::report::code`'s `pair-*` entries and their
+texts are in [mgmt-trust.md](mgmt-trust.md).
 
 | Code | Where | Why (parameters) | NextStep |
 |---|---|---|---|
-| ShortCode `Device`/`Contact`/`Words`/`Placeholder`/`UnknownWord`/`Checksum`/`Local` (invite.md §17.2) | joiner, step 1 | the code does not read; nothing dialled | `FixRequest` (check the code on the CA device) |
-| `pair-not-a-pairing-code` | joiner, step 1 | the device slot names a device, not `/<ns>/CA` | `FixRequest` (an invitation to a space: use join) |
-| `pair-unreachable` | joiner, steps 2–3 | the first contact did not answer, or no record after 8 tries (contact) | `RetryLater` |
+| `pair-code-unreadable` | joiner, step 1 | the code does not read (a ShortCode error of invite.md §17.2), or its first contact is no address; nothing dialled (error) | `FixRequest` (check the code on the CA device) |
+| `pair-not-a-pairing-code` | joiner, step 1 | the device slot names a device, not `/<ns>/CA` (device) | `FixRequest` (an invitation to a space: use join) |
+| `pair-unreachable` | joiner, steps 2–3, 6 | the first contact or the relay did not answer, or no record after 8 tries (contact, tries) | `RetryLater` |
+| `pair-contact-unknown` | joiner, check 6 | the first contact is neither a listed relay with its key nor the CA device's own address in the record (contact, namespace) | `GetInvite` |
 | `pair-hint-damaged` | joiner, checks 1, 2, 5 | name, parse or signature failed (which) | `RetryLater` |
 | `pair-anchor-mismatch` | joiner, check 3 | the anchor's fingerprint differs from the code's | `FixRequest` (make a new code and compare it) |
 | `pair-ca-not-certified` | joiner, check 4 | CA certificate not issued by the anchor, expired, or revoked (which) | `UseOtherDevice` (renew the CA on the root device) |
@@ -305,10 +299,13 @@ Every refusal is a `TrustRefusal` with a stable code, its parameters and a
 | `pair-namespace-conflict` | joiner, check 7 | the namespace is held under another anchor (held vs code fingerprint) | `UseOtherDevice` |
 | `invite-out-of-scope`, `single-key-identity` | CA, CHALLENGE | the device name is taken by another key | `FixRequest` or `AskAdmin` |
 | `approval-denied`, `approval-expired` | CA | denied at the panel (reason) / no decision in time | `GetInvite` |
-| `pair-busy` | CA | a rate bound of §2.5 (retry after) | `RetryLater` |
-| `pair-too-many-open` | CA device, make | `open_max` codes open | `FixRequest` (withdraw one or let it expire) |
+| `pair-busy` | CA, CHALLENGE with a code's token | per-minute or per-code bound of §2.5 (limit, max, retry after) | `RetryLater` |
+| `pair-too-many-open` | CA device, make | `open_max` codes open (open, max) | `FixRequest` (withdraw one or let it expire) |
 | `pair-no-contact` | CA device, make | §5: no relay and no reachable candidate | `FixLocal` (add a relay, or pair on the same network) |
-| `invite-role-needs-approval` | CA device, make | admin or node asked | `AskAdmin` |
+| `pair-needs-confirmation` | CA device, make | the context does not put the role in the approval roles with an invite required (namespace, version, advertised) | `FixLocal` |
+| `pair-no-namespace` | CA device, make | the CA is not a namespace's `/<ns>/CA` (prefix) | `FixLocal` |
+| `pair-unknown` | CA device, withdraw | no code with that id (id) | `FixRequest` |
+| `invite-role-needs-approval` | CA device, make | admin or node asked | `FixRequest` |
 
 `pair-lan-only` is a warning on a made code, not a refusal (§5).
 
@@ -323,9 +320,10 @@ A relay carries the pairing without new link kinds or scopes:
   link (ndn-link §5.8), valid, unrevoked, chaining to the held anchor, the peer
   admitted as a held device of that namespace (ndn-link §10, CA routes). An
   enrollment link never gets the route; revoking the CA certificate removes it.
-- The CA device MUST therefore supply its CA signer and certificate chain to its
-  links (`ndn_link::LinkTrust::own_ca_keys`). **[verify: S4/ca_host or the host's
-  link trust implements `own_ca_keys`]**
+- Supplying the CA signer and certificate chain to the links is the host's duty:
+  a host that runs a CA MUST return it from its link trust's
+  `ndn_link::LinkTrust::own_ca_keys` (`OwnMembership { namespace, chain, signer }`),
+  or no relay routes `/<ns>/CA` to it.
 
 ## 9. Security considerations
 
@@ -382,6 +380,6 @@ Neutral conformance cases (ndn-sim), continuing after c45:
   key). Also in `pair/tests.rs`.
 - **c48**: `PairGone` for each reason. Also in `pair/tests.rs`.
 - **c49**: refusal order: a corpus of bad records → the first failing check of
-  §6.2. **[verify: S5]**
+  §6.2.
 - **c50**: one use: two CHALLENGEs with the same `K` → issued, then
-  `invite-redeemed`. **[verify: S5]**
+  `invite-redeemed`.
