@@ -18,6 +18,7 @@ use ndn_trust_envelope::TrustEnvelope;
 use tokio_util::sync::CancellationToken;
 
 use crate::host::{Offer, Role};
+use crate::join_kit::join_until_admitted;
 use crate::policy::IntroPolicy;
 use crate::proofs::SECRET_LEN;
 use crate::store;
@@ -502,10 +503,7 @@ impl Joiner {
             )
             .await
             .unwrap();
-        let joined = self
-            .phone()
-            .invites
-            .join(&code.link)
+        let joined = join_until_admitted(|| self.phone().invites.join(&code.link))
             .await
             .expect("the join returns once Bob may write");
         assert_eq!(&joined.space, space);

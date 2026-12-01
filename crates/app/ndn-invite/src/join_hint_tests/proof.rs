@@ -183,9 +183,7 @@ async fn a_plain_truncated_fingerprint_is_refused_and_the_keyed_one_joins() {
         &keyed_fingerprint(&rig.secret, &fp),
     );
     let joined = rig
-        .phone
-        .invites
-        .join(&keyed)
+        .join_admitted(&keyed)
         .await
         .expect("the keyed code joins");
     assert_eq!(joined.space, rig.folder);

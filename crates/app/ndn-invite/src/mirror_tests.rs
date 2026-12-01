@@ -662,10 +662,7 @@ async fn mutual_invitations_are_entries_of_different_spaces() {
         )
         .await
         .unwrap();
-    let joined = j
-        .laptop
-        .invites
-        .join(&code.link)
+    let joined = crate::join_kit::join_until_admitted(|| j.laptop.invites.join(&code.link))
         .await
         .expect("Alice joins Bob's journal");
     assert_eq!(joined.space, journal);

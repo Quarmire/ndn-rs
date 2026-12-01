@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::credentials::{Fingerprint, credentials};
 use crate::error::InviteError;
 use crate::host::{HintCandidate, HintKind, Joined, LinkHint, Offer, Role};
-use crate::join_kit::{Gate, kit_config, sign_as};
+use crate::join_kit::{Gate, join_until_admitted, kit_config, sign_as};
 use crate::policy::{HINT_RETRIES_MAX, IntroPolicy, IntroRefusal};
 use crate::proofs::{SECRET_LEN, hint_token, keyed_fingerprint};
 use crate::short::{Contact, ShortCode};
@@ -239,6 +239,21 @@ impl Rig {
     fn sent(&self) -> Vec<crate::join_kit::Sent> {
         self.gate.sent()
     }
+
+    /// The joiner joins with `code`, and again while it answers `NotReady`
+    /// ([`join_until_admitted`]); what the test observes of the joiner (its dials, hint
+    /// fetches and Interests) is forgotten before each attempt, so it is of the attempt that
+    /// answered.
+    async fn join_admitted(&self, code: &str) -> Result<Joined, InviteError> {
+        join_until_admitted(|| {
+            self.phone_calls.forget_dials();
+            self.paths.hint_interests.store(0, Ordering::SeqCst);
+            self.paths.over_link.lock().unwrap().clear();
+            self.gate.forget();
+            self.phone.invites.join(code)
+        })
+        .await
+    }
 }
 
 /// Whether `name` is a hint record's.
@@ -413,7 +428,7 @@ async fn a_joiner_with_only_the_short_code_joins_over_an_address_first_contact()
     let rig = Rig::new(Shape::address()).await;
     rig.first_contact_answers();
     let short = rig.code.short.clone().unwrap();
-    let joined = rig.phone.invites.join(&short).await.expect("joins");
+    let joined = rig.join_admitted(&short).await.expect("joins");
     assert_eq!(joined.space, rig.folder);
     assert_eq!(joined.role, Role::Writer);
     assert_eq!(joined.inviter, n("/alice"));
@@ -444,7 +459,7 @@ async fn a_joiner_with_only_the_short_code_joins_over_an_address_first_contact()
 async fn a_joiner_with_only_the_short_code_joins_over_a_relay_first_contact() {
     let rig = Rig::new(Shape::relayed()).await;
     let short = rig.code.short.clone().unwrap();
-    let joined = rig.phone.invites.join(&short).await.expect("joins");
+    let joined = rig.join_admitted(&short).await.expect("joins");
     assert_eq!(joined.space, rig.folder);
     assert!(rig.phone_calls.first_dialled().is_empty());
     let hinted: Vec<_> = rig.sent().into_iter().filter(|(n, _)| is_hint(n)).collect();
@@ -464,7 +479,7 @@ async fn a_short_code_with_no_contact_is_routed_by_name() {
     rig.paths.by_name.store(true, Ordering::SeqCst);
     let fp = alice_fingerprint(&rig);
     let text = short_text(&rig, None, rig.secret, &keyed_fingerprint(&rig.secret, &fp));
-    let joined = rig.phone.invites.join(&text).await.expect("joins");
+    let joined = rig.join_admitted(&text).await.expect("joins");
     assert_eq!(joined.space, rig.folder);
     assert!(rig.phone_calls.first_dialled().is_empty());
 }
@@ -477,7 +492,7 @@ async fn a_short_code_with_no_contact_is_routed_by_name() {
 async fn the_compact_full_link_joins_with_no_hint_fetch() {
     let rig = Rig::new(Shape::address()).await;
     rig.phone_calls.dial_succeeds.store(true, Ordering::SeqCst);
-    let joined = rig.phone.invites.join(&rig.code.link).await.expect("joins");
+    let joined = rig.join_admitted(&rig.code.link).await.expect("joins");
     assert_eq!(joined.space, rig.folder);
     assert_eq!(rig.hint_fetches(), 0, "the full link fetched a hint");
     assert_eq!(rig.phone_calls.dialled(), vec![n("/alice/laptop")]);
@@ -489,12 +504,7 @@ async fn the_compact_full_link_joins_with_no_hint_fetch() {
 async fn the_old_words_form_joins_with_no_hint_fetch() {
     let rig = Rig::new(Shape::address()).await;
     rig.paths.by_name.store(true, Ordering::SeqCst);
-    let joined = rig
-        .phone
-        .invites
-        .join(&rig.code.words)
-        .await
-        .expect("joins");
+    let joined = rig.join_admitted(&rig.code.words).await.expect("joins");
     assert_eq!(joined.space, rig.folder);
     assert_eq!(rig.hint_fetches(), 0);
 }
@@ -507,7 +517,7 @@ async fn an_old_text_link_still_joins_with_no_hint_fetch() {
     let rig = Rig::new(Shape::address()).await;
     rig.phone_calls.dial_succeeds.store(true, Ordering::SeqCst);
     let link = old_link(&rig, true);
-    let joined = rig.phone.invites.join(&link).await.expect("joins");
+    let joined = rig.join_admitted(&link).await.expect("joins");
     assert_eq!(joined.space, rig.folder);
     assert_eq!(rig.hint_fetches(), 0);
     assert_eq!(rig.phone_calls.dialled(), vec![n("/alice/laptop")]);
@@ -516,7 +526,7 @@ async fn an_old_text_link_still_joins_with_no_hint_fetch() {
     let rig = Rig::new(Shape::address()).await;
     rig.paths.by_name.store(true, Ordering::SeqCst);
     let link = old_link(&rig, false);
-    let joined = rig.phone.invites.join(&link).await.expect("joins");
+    let joined = rig.join_admitted(&link).await.expect("joins");
     assert_eq!(joined.space, rig.folder);
     assert_eq!(rig.hint_fetches(), 0);
     assert!(rig.phone_calls.dialled().is_empty());
@@ -537,15 +547,35 @@ async fn a_typo_is_refused_with_the_message_before_anything_is_dialled() {
         t[at] = with;
         t.join(" ")
     };
-    let other = if tokens[2] == "abandon" {
-        "ability"
-    } else {
-        "abandon"
+    // The checksum refuses a typo with probability 1 − 2⁻¹² (invite.md §6.3): the 1 in 4096
+    // whose checksum matches by chance reads, and is tried. The code's secret is drawn anew
+    // each run, so each typo below is the first of its candidates the checksum refuses.
+    let refused = |at: usize, candidates: &[&str]| {
+        candidates
+            .iter()
+            .map(|with| swapped(at, with))
+            .find(|code| {
+                matches!(
+                    ShortCode::parse(code, false),
+                    Err(crate::short::ShortError::Checksum)
+                )
+            })
+            .expect("one of the typos is refused by the checksum")
     };
+    let words: Vec<&str> = ["abandon", "ability", "able", "about", "above"]
+        .into_iter()
+        .filter(|w| *w != tokens[2])
+        .collect();
     let cases = [
-        (swapped(2, other), "does not read"),
-        (swapped(1, "192.0.2.7:4434"), "does not read"),
-        (swapped(0, "/alice/laptoq"), "does not read"),
+        (refused(2, &words), "does not read"),
+        (
+            refused(1, &["192.0.2.7:4434", "192.0.2.7:4435", "192.0.2.7:4436"]),
+            "does not read",
+        ),
+        (
+            refused(0, &["/alice/laptoq", "/alice/laptor", "/alice/laptos"]),
+            "does not read",
+        ),
         (swapped(5, "zzzzzz"), "word 4 is not a BIP39 English word"),
         (tokens[..tokens.len() - 1].join(" "), "19 words"),
     ];
@@ -889,9 +919,7 @@ async fn a_record_corrupted_once_joins_on_the_hosts_retry() {
     );
     assert_nothing_went_further(&rig, Some(rig.inviter_key()));
     let joined = rig
-        .phone
-        .invites
-        .join(rig.code.share())
+        .join_admitted(rig.code.share())
         .await
         .expect("the retry joins");
     assert_eq!(joined.space, rig.folder);
@@ -1097,13 +1125,18 @@ fn assert_first_link_of_a_party_gone(rig: &Rig, party: [u8; 32]) {
         !rig.phone_calls.linked(),
         "a link to the party at the address outlives the join"
     );
+    // The join's own Interests (the offer fetch, the ask: introduction names) other than the
+    // hint. Once the namespace is adopted this network carries every name of the inviter
+    // over a live link, so a join made again ([`Rig::join_admitted`]) while the space the
+    // first attempt opened pulls its key would count the data layer's Interests too.
+    let intro = crate::wire::introduction_prefixes(&rig.paths.device);
     let beyond: Vec<Name> = rig
         .paths
         .over_link
         .lock()
         .unwrap()
         .iter()
-        .filter(|n| !is_hint(n))
+        .filter(|n| !is_hint(n) && intro.iter().any(|p| n.has_prefix(p)))
         .cloned()
         .collect();
     assert!(
@@ -1124,9 +1157,7 @@ async fn a_first_link_of_another_key_than_the_records_is_taken_down_at_once() {
     *rig.phone_calls.first_dial.lock().unwrap() = Some(Ok(party));
     rig.paths.by_name.store(true, Ordering::SeqCst);
     let joined = rig
-        .phone
-        .invites
-        .join(rig.code.share())
+        .join_admitted(rig.code.share())
         .await
         .expect("joins by name");
     assert_eq!(joined.space, rig.folder);
@@ -1148,9 +1179,7 @@ async fn a_first_link_of_another_key_than_a_record_with_no_address_is_not_used()
     *rig.inviter_calls.hint.lock().unwrap() = None;
     rig.paths.by_name.store(true, Ordering::SeqCst);
     let joined = rig
-        .phone
-        .invites
-        .join(rig.code.share())
+        .join_admitted(rig.code.share())
         .await
         .expect("joins by name");
     assert_eq!(joined.space, rig.folder);

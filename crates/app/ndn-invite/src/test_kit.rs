@@ -262,6 +262,15 @@ pub(crate) struct Calls {
 }
 
 impl Calls {
+    /// Forget the dials and the links taken down so far (what one attempt of a join did,
+    /// before [`crate::join_kit::joined_again`] makes the next).
+    pub(crate) fn forget_dials(&self) {
+        self.dialled.lock().unwrap().clear();
+        self.undialled.lock().unwrap().clear();
+        self.undialled_keys.lock().unwrap().clear();
+        self.first_dialled.lock().unwrap().clear();
+    }
+
     pub(crate) fn dialled(&self) -> Vec<Name> {
         self.dialled.lock().unwrap().clone()
     }

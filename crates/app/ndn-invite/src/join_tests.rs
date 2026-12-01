@@ -17,7 +17,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::InviteError;
 use crate::host::{HintCandidate, HintKind, LinkHint, Role};
-use crate::join_kit::{Gate, admitted_in, is_key, is_log_or_key, kit_config, sign_as};
+use crate::join_kit::{
+    Gate, admitted_in, is_key, is_log_or_key, join_until_admitted, joined_again, kit_config,
+    sign_as,
+};
 use crate::policy::IntroRefusal;
 use crate::proofs::{answer_proof, proof_key};
 use crate::test_kit::{Calls, Net, Person, Setup, alice, alice_offers, heap, n, notebook};
@@ -62,9 +65,7 @@ async fn on_a_net(
 async fn join_returns_only_when_listed_keyed_and_admitted() {
     let gate = Gate::new();
     let (offered, phone, cancel) = on_a_net(Role::Writer, &gate).await;
-    let joined = phone
-        .invites
-        .join(&offered.code.link)
+    let joined = join_until_admitted(|| phone.invites.join(&offered.code.link))
         .await
         .expect("the join returns once Bob may write");
     assert_eq!(joined.space, notebook());
@@ -94,7 +95,7 @@ async fn join_waits_for_what_the_data_layer_has_not_delivered() {
     let (offered, phone, cancel) = on_a_net(Role::Writer, &gate).await;
     let code = offered.code.link.clone();
     let joining = {
-        let phone = Arc::clone(&phone);
+        let (phone, code) = (Arc::clone(&phone), code.clone());
         tokio::spawn(async move { phone.invites.join(&code).await })
     };
     gate.wait_held().await;
@@ -103,9 +104,9 @@ async fn join_waits_for_what_the_data_layer_has_not_delivered() {
         "the join returned while the entries and keys it waits for were held back"
     );
     gate.release();
-    let joined = joining
+    let first = joining.await.unwrap();
+    let joined = joined_again(first, || phone.invites.join(&code))
         .await
-        .unwrap()
         .expect("the join returns once let through");
     assert_eq!(joined.space, notebook());
     cancel.cancel();
@@ -352,9 +353,7 @@ async fn joiner(world: &World, ns: &str, device: &str) -> crate::test_kit::Devic
 async fn a_reader_join_returns_once_listed_as_a_reader_and_keyed() {
     let w = world(Role::Reader).await;
     let phone = joiner(&w, "/bob", "/bob/phone").await;
-    let joined = phone
-        .invites
-        .join(&w.offered.code.link)
+    let joined = join_until_admitted(|| phone.invites.join(&w.offered.code.link))
         .await
         .expect("the reader joins");
     assert_eq!(joined.role, Role::Reader);
@@ -373,14 +372,10 @@ async fn a_reader_join_returns_once_listed_as_a_reader_and_keyed() {
 async fn joining_again_with_the_same_code_returns_the_same_join() {
     let w = world(Role::Writer).await;
     let phone = joiner(&w, "/bob", "/bob/phone").await;
-    let first = phone
-        .invites
-        .join(&w.offered.code.link)
+    let first = join_until_admitted(|| phone.invites.join(&w.offered.code.link))
         .await
         .expect("joins");
-    let again = phone
-        .invites
-        .join(&w.offered.code.link)
+    let again = join_until_admitted(|| phone.invites.join(&w.offered.code.link))
         .await
         .expect("the same code joins again");
     assert_eq!(again, first);
@@ -413,8 +408,7 @@ async fn a_wrong_secret_is_refused_and_the_space_is_not_opened() {
 async fn an_offer_used_by_one_device_is_refused_to_another_as_used() {
     let w = world(Role::Writer).await;
     let bob = joiner(&w, "/bob", "/bob/phone").await;
-    bob.invites
-        .join(&w.offered.code.link)
+    join_until_admitted(|| bob.invites.join(&w.offered.code.link))
         .await
         .expect("the first joins");
     let carol = joiner(&w, "/carol", "/carol/phone").await;
@@ -459,7 +453,7 @@ async fn a_waiting_join_has_opened_the_space_and_noted_the_join() {
     let (offered, phone, cancel) = on_a_net(Role::Writer, &gate).await;
     let code = offered.code.link.clone();
     let joining = {
-        let phone = Arc::clone(&phone);
+        let (phone, code) = (Arc::clone(&phone), code.clone());
         tokio::spawn(async move { phone.invites.join(&code).await })
     };
     gate.wait_held().await;
@@ -479,9 +473,9 @@ async fn a_waiting_join_has_opened_the_space_and_noted_the_join() {
         "the space is not open"
     );
     gate.release();
-    joining
+    let first = joining.await.unwrap();
+    joined_again(first, || phone.invites.join(&code))
         .await
-        .unwrap()
         .expect("the join returns once let through");
     cancel.cancel();
 }
@@ -593,9 +587,7 @@ async fn a_words_code_whose_inviter_overlaps_a_held_namespace_is_refused_after_t
 async fn the_offer_is_asked_for_fresh_so_that_no_cache_answers_a_damaged_copy_again() {
     let gate = Gate::new();
     let (offered, phone, cancel) = on_a_net(Role::Writer, &gate).await;
-    phone
-        .invites
-        .join(&offered.code.link)
+    join_until_admitted(|| phone.invites.join(&offered.code.link))
         .await
         .expect("the join returns");
     let asked = gate.sent_fresh_where(|name| parse_offer_name(name).is_some());

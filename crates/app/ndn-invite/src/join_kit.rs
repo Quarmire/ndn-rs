@@ -13,9 +13,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_app::{AppError, Connection};
 use ndn_foundation_types::{Name, tlv_type};
-use ndn_heap::Config;
+use ndn_heap::{Config, NextStep};
 use ndn_packet::Interest;
 use tokio::sync::Notify;
+
+use crate::error::InviteError;
+use crate::host::Joined;
 
 /// The heap layer's tuning of the joiner's cases: a short first look and settle, and an
 /// Interest lifetime a dropped Interest is waited out in half a second.
@@ -25,6 +28,58 @@ pub(crate) fn kit_config() -> Config {
     c.settle = Duration::from_millis(50);
     c.lifetime = Duration::from_millis(500);
     c
+}
+
+/// How long a test joins again with the same code while `join` answers `NotReady`: a guard
+/// against a hang, far past any machine's load, never a bound the outcome depends on.
+const JOIN_AGAIN_WITHIN: Duration = Duration::from_secs(60);
+
+/// What a host does with `first`, the answer of a join (invite.md §8.5): `join` waits for what
+/// lets the joiner write for at most `first_look * 3 + lifetime` — a liveness bound, which
+/// [`kit_config`]'s half-second lifetime makes 650 ms of wall clock — and past it answers
+/// `NotReady`, next step `RetryLater`: join again with the same code, which is safe (the offer
+/// answers the device it admitted). So a test that asserts a join succeeds joins again
+/// (`again`, which also forgets what the test observes of one attempt) while the answer is
+/// that `NotReady`, and asserts on the answer that is not: whether the exchange fits one
+/// bound on a loaded machine is timing, not what the join promises. Any other answer — a
+/// refusal, a bad request, a `NotReady` with another next step — is returned at once, so a
+/// real refusal still fails the test.
+pub(crate) async fn joined_again<F, Fut>(
+    first: Result<Joined, InviteError>,
+    mut again: F,
+) -> Result<Joined, InviteError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Joined, InviteError>>,
+{
+    let deadline = tokio::time::Instant::now() + JOIN_AGAIN_WITHIN;
+    let mut got = first;
+    loop {
+        match &got {
+            Err(e @ InviteError::NotReady { why, .. })
+                if tokio::time::Instant::now() < deadline =>
+            {
+                assert_eq!(
+                    e.next(),
+                    NextStep::RetryLater,
+                    "a join's NotReady says to retry later: {e:?}"
+                );
+                eprintln!("the join answered NotReady ({why}): joined again with the same code");
+            }
+            _ => return got,
+        }
+        got = again().await;
+    }
+}
+
+/// [`joined_again`] from the first attempt `attempt` makes.
+pub(crate) async fn join_until_admitted<F, Fut>(mut attempt: F) -> Result<Joined, InviteError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Joined, InviteError>>,
+{
+    let first = attempt().await;
+    joined_again(first, attempt).await
 }
 
 /// Whether `name` has a keyword component `word`.
@@ -180,6 +235,17 @@ impl Gate {
     /// Every Data received so far, as it arrived.
     pub(crate) fn received(&self) -> Vec<Bytes> {
         self.state().received.clone()
+    }
+
+    /// Forget what was sent, refused and received so far (what one attempt of a join did,
+    /// before [`joined_again`] makes the next); what the gate drops, holds, routes and
+    /// tampers with stays.
+    pub(crate) fn forget(&self) {
+        let mut state = self.state();
+        state.sent.clear();
+        state.fresh.clear();
+        state.refused.clear();
+        state.received.clear();
     }
 }
 
