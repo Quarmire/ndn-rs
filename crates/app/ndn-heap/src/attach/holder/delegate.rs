@@ -47,7 +47,7 @@ use super::witness::{Shared as Reader, Witness};
 use crate::EmitError;
 use crate::attach::auth::{AppGrant, KnownBy, Right};
 use crate::attach::error_map::{AttachReason, CkptReason, EndReason};
-use crate::attach::limits::{DelegateLimits, retry_ms};
+use crate::attach::limits::{Bucket, DelegateLimits, retry_ms};
 use crate::attach::wire::{
     ChanEnd, ChanLimits, ChanOpen, ChanOpened, ChanState, ChanStateAsk, CkptRefused, CkptSign,
     CkptSigned, ReceiverAdded, ReceiverWelcome, Record, Refused, Rekey, Secret,
@@ -122,6 +122,8 @@ struct AppState {
     channels: AtomicUsize,
     /// The ceiling on its signatures a second.
     ceiling: Mutex<Ceiling>,
+    /// What it may still open: each `CHAN_OPEN` takes a token (`DelegateLimits::chan_opens`).
+    opens: Mutex<Bucket>,
 }
 
 /// A place of an app's, taken at `CHAN_OPEN` and given back when the channel is gone.
@@ -267,12 +269,19 @@ impl Delegate {
 
     fn app(&self, key: &AppKey) -> Arc<AppState> {
         let limit = self.limits.sign_ceiling_app;
+        let opens = self.limits.chan_opens;
         Arc::clone(self.apps.lock().entry(key.clone()).or_insert_with(|| {
             Arc::new(AppState {
                 channels: AtomicUsize::new(0),
                 ceiling: Mutex::new(Ceiling::new(limit)),
+                opens: Mutex::new(Bucket::slow(opens, Instant::now())),
             })
         }))
+    }
+
+    /// Take one of `key`'s opens; `Err` is how long until it has one.
+    fn open_allowed(&self, key: &AppKey) -> Result<(), Duration> {
+        self.app(key).opens.lock().take(Instant::now())
     }
 
     /// Take a place of `key`'s; `Err` is how many it holds already.
@@ -764,6 +773,26 @@ impl Conn {
                 None,
             )
         })?;
+        // The opens of an app are a token bucket: a loop of `CHAN_OPEN` and `CHAN_CLOSE` would
+        // otherwise burn the (space, mode)'s slot numbers, which are never reused, for every
+        // app. Asked after the place, so a full app is told `TooMany` first; before anything the
+        // host is asked.
+        delegate.open_allowed(&key).map_err(|wait| {
+            let c = self.counters();
+            c.add(&c.refused_busy);
+            Refused::attach(
+                req,
+                AttachReason::Busy,
+                NextStep::RetryLater,
+                format!(
+                    "this app opened channels faster than the holder allows (a burst of {}, then \
+                     one every {} ms): open this channel again after the wait",
+                    limits.chan_opens.burst,
+                    limits.chan_opens.refill.as_millis()
+                ),
+                Some(retry_ms(wait)),
+            )
+        })?;
         // The node: a key that signs checkpoints, and a host that binds an app's ring.
         let node = Arc::clone(&heap.node);
         let Some(period) = node.chan_checkpoint_period() else {
@@ -873,14 +902,24 @@ impl Conn {
                     "this holder is closing, so it opens no channel: reattach, then open it again",
                     None,
                 ),
-                OpenFailed::Cap(_) => Refused::attach(
-                    req,
-                    AttachReason::TooMany,
-                    NextStep::FixLocal,
-                    "this space and mode gave all 65,535 author slot numbers in this holder's \
-                     life: restart the holder",
-                    None,
-                ),
+                OpenFailed::Cap(_) => {
+                    // Reusing a number was weighed and refused (heap.md §16.5.4): the holder says so
+                    // in its log, where its owner reads it, as well as to the app.
+                    tracing::error!(
+                        space = %r.space, mode = ?r.mode,
+                        "this space and mode gave all 65,535 author slot numbers in this holder's \
+                         life (the opens of an app are rate-limited, but apps are many): no \
+                         channel can be opened in it until the holder restarts"
+                    );
+                    Refused::attach(
+                        req,
+                        AttachReason::TooMany,
+                        NextStep::FixLocal,
+                        "this space and mode gave all 65,535 author slot numbers in this \
+                         holder's life: restart the holder",
+                        None,
+                    )
+                }
             })?;
         issued.slot.store(opened.slot, Ordering::Release);
         *issued.key.lock() = Some((Zeroizing::new(*opened.key.expose()), opened.key_epoch));

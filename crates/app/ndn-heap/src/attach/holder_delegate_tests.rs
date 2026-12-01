@@ -551,6 +551,69 @@ async fn an_app_holds_at_most_sixteen_channels_and_a_ring_that_fails_to_bind_bur
     assert_eq!(r.reason, AttachReason::TooMany.number());
 }
 
+/// An app that opens and closes channels in a loop burns the (space, mode)'s 65,535 slot
+/// numbers for every app until the holder restarts. Its opens are a token bucket (a burst of 8,
+/// one more every 2 s): the loop is refused `Busy` with when to ask again after the burst,
+/// another app opens at once, and the bucket refills on the clock (paused here).
+#[tokio::test(start_paused = true)]
+async fn an_app_that_opens_and_closes_in_a_loop_is_throttled_and_another_app_still_opens() {
+    let t = ringed(limits()).await;
+    t.grant("loop", Right::Write);
+    t.grant("other", Right::Write);
+    let looping = t.bed.rig.attach("loop");
+    let other = t.bed.rig.attach("other");
+
+    let mut passed = 0;
+    let mut busy = None;
+    for i in 0..100 {
+        let (answer, _ring) = t
+            .open(
+                &looping.app,
+                &format!("/ring/loop/{i}"),
+                ChannelMode::Latest,
+            )
+            .await;
+        match answer {
+            Record::ChanOpened(o) => {
+                passed += 1;
+                looping
+                    .app
+                    .send(Record::ChanClose(ChanClose { id: o.id }))
+                    .await;
+            }
+            other => {
+                busy = Some(refused(other));
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        passed, 8,
+        "the burst passes and the loop is throttled after it"
+    );
+    let busy = busy.expect("the ninth open of the loop is refused");
+    assert_eq!(busy.reason, AttachReason::Busy.number());
+    assert_eq!(busy.next, NextStep::RetryLater);
+    assert!(busy.retry_ms.is_some(), "it says when to ask again");
+    assert_eq!(t.bed.rig.dispatcher.stats().refused_busy, 1);
+
+    // The loop burnt 8 numbers; every other app's open still succeeds.
+    let (o, _ring) = t.opened(&other.app, "/ring/other").await;
+    assert_eq!(o.slot, 9, "the other app is given the next number");
+
+    // The bucket refills on the clock: one open in 2 s, not before.
+    tokio::time::advance(Duration::from_millis(1900)).await;
+    let (answer, _ring) = t
+        .open(&looping.app, "/ring/loop/again", ChannelMode::Latest)
+        .await;
+    assert!(matches!(answer, Record::Refused(_)), "{answer:?}");
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let (answer, _ring) = t
+        .open(&looping.app, "/ring/loop/after", ChannelMode::Latest)
+        .await;
+    assert!(matches!(answer, Record::ChanOpened(_)), "{answer:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_issuance_log_keeps_the_last_records_only() {
     let t = ringed(DispatcherLimits {

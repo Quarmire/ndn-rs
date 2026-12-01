@@ -20,6 +20,16 @@ pub struct Rate {
     pub burst: u32,
 }
 
+/// A rate too slow for [`Rate`]'s whole units a second: a bucket of `burst` units that earns one
+/// unit every `refill`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlowRate {
+    /// The most units the bucket holds: what may be spent at once.
+    pub burst: u32,
+    /// How long the bucket takes to earn one unit.
+    pub refill: Duration,
+}
+
 /// The bounds of one holder and of each connection to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatcherLimits {
@@ -163,6 +173,11 @@ pub struct DelegateLimits {
     /// cannot make the holder alert and bar without bound). What passes the bucket and does not
     /// agree with the session the connection reads is dropped and counted as ignored.
     pub evidence: Rate,
+    /// `CHAN_OPEN`s one app may make, over all its connections: a token bucket. A channel takes
+    /// one of the 65,535 author slot numbers a (space, mode) gives in the holder's life, and a
+    /// number is never reused (channel.md §3.8), so an app that opens and closes in a loop would
+    /// burn them for every app. Over it `Busy` with when to ask again.
+    pub chan_opens: SlowRate,
 }
 
 impl Default for DelegateLimits {
@@ -187,6 +202,10 @@ impl Default for DelegateLimits {
             evidence: Rate {
                 per_second: 1,
                 burst: 8,
+            },
+            chan_opens: SlowRate {
+                burst: 8,
+                refill: Duration::from_secs(2),
             },
         }
     }
@@ -281,6 +300,12 @@ impl Bucket {
     /// A bucket of octets.
     pub(crate) fn octets(rate: ByteRate, now: Instant) -> Bucket {
         Bucket::with(rate.per_second as f64, rate.burst as f64, now)
+    }
+
+    /// A bucket that earns one unit every `rate.refill`.
+    pub(crate) fn slow(rate: SlowRate, now: Instant) -> Bucket {
+        let per_second = 1.0 / rate.refill.as_secs_f64().max(f64::MIN_POSITIVE);
+        Bucket::with(per_second, f64::from(rate.burst), now)
     }
 
     fn with(per_second: f64, burst: f64, now: Instant) -> Bucket {
