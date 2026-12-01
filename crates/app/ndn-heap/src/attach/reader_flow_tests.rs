@@ -84,6 +84,37 @@ async fn quiet(items: &mut Items, within: Duration) -> bool {
     tokio::time::timeout(within, items.next()).await.is_err()
 }
 
+/// The next item of a `Trust::Verified` reader, the author emitting again every 100 ms until it
+/// comes (within `WAIT`). **One emission is not promised a verified item**: a datagram that reaches
+/// the sibling after the stream's checkpoint that lists it was verified is never judged
+/// (channel.md §15.11, counted `unchecked`), and the session of a sender that then goes quiet ends
+/// `Unverifiable` three seconds on. The ring of datagrams and the ring of the stream are read by
+/// tasks of their own, so under load the checkpoint can be read first. What is promised is that
+/// the emissions that follow are: the next checkpoint's range begins past the late frame and
+/// clears it, and judges the ones that came in order.
+async fn verified_item(items: &mut Items, author: &Heap) -> Got {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            author
+                .emit(
+                    &n("/x"),
+                    Bytes::from_static(b"again"),
+                    EmitOptions::latest(),
+                )
+                .await
+                .expect("the author emits");
+            match tokio::time::timeout(Duration::from_millis(100), items.next()).await {
+                Ok(Some(Ok(got))) => return got,
+                Ok(Some(Err(_notice))) => {}
+                Err(_) => {}
+                Ok(None) => panic!("the stream is open"),
+            }
+        }
+    })
+    .await
+    .expect("a verified item within 10 s")
+}
+
 fn text(got: &Got) -> String {
     String::from_utf8_lossy(&got.bytes).into_owned()
 }
@@ -177,7 +208,7 @@ async fn a_sibling_reads_the_origin_ring_pair_and_a_removed_member_stops_at_the_
     assert_eq!(got.author.writer, n("/alice/laptop"), "the holder's device");
     assert_eq!(got.author.by, n("/alice"));
     // The holder signs for the author, the sibling verifies from the key READ_OPENED gave it.
-    let got = item(&mut verified).await;
+    let got = verified_item(&mut verified, &a).await;
     assert_eq!(
         emitted(&got),
         (1, true),
