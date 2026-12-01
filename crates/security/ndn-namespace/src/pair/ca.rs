@@ -11,7 +11,11 @@
 //! - [`Pairing::answer`] answers a known `T` with the CA-signed [`PairHint`] while the code is
 //!   open, and a [`PairGone`] once it is used, withdrawn or past `U` (judged from the stored `U`,
 //!   the value the record and the token carry, against the clock now; no timer ends a code). An
-//!   unknown `T` is answered nothing.
+//!   unknown `T` is answered nothing. The hint carries the namespace's newest context the
+//!   device holds when it answers, read from its context store (signed durable data): a
+//!   version that revokes the CA's certificate after the code was made is what the joiner
+//!   judges, and its check 4 refuses (`pair-ca-not-certified`). With no stored context
+//!   readable, nothing is answered.
 //! - Limits against load, not guessing: at most [`PairingPolicy::open_max`] open codes, at most
 //!   [`PairingPolicy::new_per_minute`] requests presenting a code's token per minute across the
 //!   CA, and at most [`PairingPolicy::sessions_per_code`] requesting keys per code (`pair-busy`).
@@ -242,9 +246,9 @@ struct Inner {
     policy: PairingPolicy,
     invites: CaInvites,
     ca: Option<CaSide>,
-    /// The namespace's newest trust-context Data this CA knows: from its start, refreshed by
-    /// every [`Pairing::make`].
-    context: Mutex<Option<Bytes>>,
+    /// Where the namespace's trust contexts are kept: [`Pairing::make`] and every answer read
+    /// its newest version there.
+    contexts: Arc<dyn ContextStore>,
     /// Each open code's own link hint, by hint token (in memory: it only helps reach).
     links: Mutex<HashMap<String, LinkHint>>,
     limits: Mutex<Limits>,
@@ -254,9 +258,10 @@ struct Inner {
     served: Mutex<HashMap<String, (Instant, PairAnswerKind, Bytes)>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PairAnswerKind {
-    Open,
+    /// Open, carrying this context Data.
+    Open(Bytes),
     Gone(PairGoneReason),
 }
 
@@ -285,14 +290,14 @@ impl Pairing {
         policy: PairingPolicy,
         invites: CaInvites,
         ca: Option<CaSide>,
-        context: Option<Bytes>,
+        contexts: Arc<dyn ContextStore>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 policy,
                 invites,
                 ca,
-                context: Mutex::new(context),
+                contexts,
                 links: Mutex::default(),
                 limits: Mutex::default(),
                 making: tokio::sync::Mutex::new(()),
@@ -341,8 +346,8 @@ impl Pairing {
     }
 
     /// Make a code: see the [module docs](self). Reads the namespace's newest trust context in
-    /// `contexts` (the mode, the relays, the record's context); resolves a relay endpoint that
-    /// is a DNS name with `resolver`.
+    /// the CA's context store (the mode, the relays); resolves a relay endpoint that is a DNS
+    /// name with `resolver`.
     ///
     /// Refusals: `pair-no-namespace`, `ca-needs-trust-contexts`, `ca-store-unreadable`,
     /// `invite-role-needs-approval` (admin, node), `invite-role-unknown`,
@@ -351,7 +356,6 @@ impl Pairing {
     pub async fn make(
         &self,
         request: &PairRequest,
-        contexts: &dyn ContextStore,
         resolver: &dyn Resolver,
     ) -> Result<MadeCode, TrustRefusal> {
         let ca = self.ca()?;
@@ -378,7 +382,7 @@ impl Pairing {
             .with("ttl_secs", ttl.as_secs()));
         }
 
-        let (ctx, data) = newest(contexts, namespace)?.ok_or_else(|| {
+        let (ctx, _) = newest(self.inner.contexts.as_ref(), namespace)?.ok_or_else(|| {
             TrustRefusal::new(
                 code::CA_NEEDS_TRUST_CONTEXTS,
                 format!(
@@ -389,7 +393,6 @@ impl Pairing {
             .with("prefix", &ca.ca_prefix)
         })?;
         let mode = confirmed_mode(&ctx, role)?;
-        *self.inner.context.lock() = Some(data.clone());
 
         let _making = self.inner.making.lock().await;
         let open = self
@@ -573,7 +576,7 @@ impl Pairing {
         let hint = hex(&t);
         let record = self.record_of(&hint, now)?;
         let kind = match &record {
-            PairRecord::Hint(_) => PairAnswerKind::Open,
+            PairRecord::Hint(h) => PairAnswerKind::Open(h.context.clone()),
             PairRecord::Gone(g) => PairAnswerKind::Gone(g.reason),
         };
         if let Some((at, served, wire)) = self.inner.served.lock().get(&hint)
@@ -629,7 +632,14 @@ impl Pairing {
             .pairing
             .as_ref()
             .and_then(|p| PairMode::from_name(&p.mode))?;
-        let context = self.inner.context.lock().clone()?;
+        let context = match newest(self.inner.contexts.as_ref(), &ca.namespace) {
+            Ok(Some((_, data))) => data,
+            Ok(None) => return None,
+            Err(refusal) => {
+                tracing::warn!(target: "ca", ?refusal, "pairing: no trust context to answer with");
+                return None;
+            }
+        };
         Some(PairRecord::Hint(PairHint {
             until,
             role,

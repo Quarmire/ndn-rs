@@ -97,7 +97,7 @@ fn bob_ca_dir(dir: &Path) -> PathBuf {
 }
 
 async fn prepare_at(cfg: &CaHostConfig, pib: &Path) -> Result<PreparedCa, TrustRefusal> {
-    PreparedCa::prepare(cfg.clone(), &PibContextStore::new(pib), None).await
+    PreparedCa::prepare(cfg.clone(), Arc::new(PibContextStore::new(pib)), None).await
 }
 
 fn kinds(prepared: &PreparedCa) -> Vec<&'static str> {
@@ -961,7 +961,7 @@ async fn prepare_refuses_before_serving() {
         Arc::new(ndn_cert::FileCaStore::open(dir.path().join("x")).unwrap());
     let err = PreparedCa::prepare(
         ephemeral_cfg(Vec::new()),
-        &PibContextStore::new(no_pib()),
+        Arc::new(PibContextStore::new(no_pib())),
         Some(store),
     )
     .await
@@ -1090,7 +1090,7 @@ async fn ephemeral_keeps_nothing() {
         key: CaKey::Ephemeral,
         ..namespace_cfg(dir.path(), Vec::new())
     };
-    let prepared = PreparedCa::prepare(cfg.clone(), &PibContextStore::new(dir.path()), None)
+    let prepared = PreparedCa::prepare(cfg.clone(), Arc::new(PibContextStore::new(dir.path())), None)
         .await
         .unwrap();
     assert!(prepared.store.is_none());
@@ -1109,7 +1109,7 @@ async fn ephemeral_keeps_nothing() {
         "nothing written"
     );
 
-    let again = PreparedCa::prepare(cfg, &PibContextStore::new(dir.path()), None)
+    let again = PreparedCa::prepare(cfg, Arc::new(PibContextStore::new(dir.path())), None)
         .await
         .unwrap();
     assert!(again.invites().list().is_empty(), "no invite kept");

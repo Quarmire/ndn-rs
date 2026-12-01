@@ -169,7 +169,13 @@ A `LinkHint` that does not read is passed over: it only helps reach. A writer
 MUST write the fields in the order of the grammar; the canonical form drops an
 unknown even field.
 
-`PairContext` lets the joiner adopt the context without fetching anything.
+`PairContext` lets the joiner adopt the context without fetching anything. It is
+the newest version of the namespace's context the CA device holds **when it
+answers**, read from its context store (signed durable data), never a version
+cached when the code was made: a version made after the code that revokes the
+CA's certificate, or a certificate on its chain, is the one the joiner judges,
+and check 4 refuses (`pair-ca-not-certified`, signed by the CA). With no stored
+context of the namespace readable the CA answers nothing (fail closed).
 `PairCaCert` makes the chain to the anchor one step.
 
 ## 4. Approval: every pairing is token then approval
@@ -233,10 +239,14 @@ admission MUST carry `/<ns>/CA/32=hint` while a pairing code is open: ndn-link
 4. Verify the record (§6.2). On any failure nothing more is dialled, adopted or
    asked.
 5. Take the first-contact link down, whatever the record said: it proved nothing.
-6. Dial the relay check 6 chose **by its key from the verified context** (or the
+6. Adopt `PairContext` with the verified fingerprint (`keep::adopt_link`).
+7. Dial the relay check 6 chose **by its key from the verified context** (or the
    CA device by the key its record names) as an enrollment link for `/<ns>`
-   (ndn-link §8.2): the expected fingerprint, never trust on first use.
-7. Adopt `PairContext` with the verified fingerprint (`keep::adopt_link`).
+   (ndn-link §8.2): the expected fingerprint, never trust on first use. The
+   context is adopted first so the link is made holding the namespace: the
+   relay is identified on it at once, and a link dialled by key is not made
+   again when its namespace comes to be held (ndn-link §13.3) while NDNCERT
+   runs over it.
 8. Enrol per §4: generate the device key, NEW/CHALLENGE, check the issued
    certificate's chain to the anchor, install `/<ns>/<role>/<device>/KEY/…`.
 9. Link to the relay again with the new certificate (a full link); on a refusal,
@@ -314,7 +324,18 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 A relay carries the pairing without new link kinds or scopes:
 
 - On an enrollment link a relay passes the record name and NDNCERT, both under
-  the CA endpoint `/<ns>/CA` (ndn-link §8.1, §8.3).
+  the CA endpoint `/<ns>/CA` (ndn-link §8.1, §8.3). It admits enrollment links
+  for `/<ns>` only as a device of `/<ns>` whose role the link policy lets relay
+  (ndn-link §8.1: a certificate of its link key or a membership; `node` by
+  default): an advertised relay (`[[ca.relay]]`) is a device of the namespace.
+- The joiner fetches its issued certificate (`<identity>/KEY/…`, outside the CA
+  endpoint) with a ForwardingHint naming the CA endpoint `/<ns>/CA`
+  (`ndn_cert::client::fetch_issued_cert_via`): the relay routes the endpoint, not
+  the namespace.
+- The record is signed by a namespace the joiner does not hold yet: the joiner's
+  host carries `/<ns>/CA/32=hint` in transit for the length of the join, as an
+  introduction's hint (invite.md §12.1), so its forwarder passes the record to
+  the join unvalidated; the join judges it by §6.2.
 - A relay routes `/<ns>/CA` toward the CA device only over a full link whose peer
   proves the CA key in its hello: a Membership of `/<ns>/CA/KEY/…` bound to the
   link (ndn-link §5.8), valid, unrevoked, chaining to the held anchor, the peer
@@ -358,10 +379,23 @@ A relay carries the pairing without new link kinds or scopes:
   person's own verbs (`approve <digits>`, through `ndn_namespace::approver::decide`)
   may decide, and they MUST be refused to sandboxed apps.
 - **Compromise of the CA device.** The root device revokes the CA certificate in a
-  new context version; records signed under it then fail check 4, so open codes
-  die with the key. If the CA device is also the root device, recovery follows
-  [recovery-kit.md](recovery-kit.md); codes made before a recovery are not carried
-  over.
+  new context version; records signed under it then fail check 4 (the record
+  carries the newest version the CA device holds when it answers, §3.2), so open
+  codes die with the key once that device holds the version. If the CA device is
+  also the root device, recovery follows [recovery-kit.md](recovery-kit.md); codes
+  made before a recovery are not carried over.
+- **Codes made before a recovery** (residual). A code names the anchor of its
+  time: after a recovery that replaces the root, a pre-recovery code names the
+  **old** anchor. Its token is unknown to the new CA, so through the new root
+  nothing answers it (`pair-unreachable`). But a joiner that reaches a
+  still-running old root (the `compromised` case of recovery-kit.md) within the
+  code's lifetime enrols there: the old root never fetches the recovered version
+  (a root device makes versions, it does not fetch them), so its CA answers with
+  a context that does not revoke it, and the code's expected fingerprint is that
+  old anchor. This is bounded by the code's lifetime (5 minutes by default, 60 at
+  most) and is no worse than the attacker making a fresh code with the old key,
+  which holding the old root already allows. The remedy after a recovery is to
+  make new codes; old ones are useless against the new root anyway.
 - **Residuals.** A code carries one network address, so whoever sees it learns the
   relay's (already published) address. A relay address that changes within a
   code's life breaks the code (fail closed; make a new one). A link that proved

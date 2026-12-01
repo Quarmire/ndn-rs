@@ -516,7 +516,11 @@ through a relay, say): `ndn-fwd recover --kit words|<file>|yubikey
    anchors the operator vouches for — the kit used and those named with
    `--keep-kit` — and removes and revokes the rest: whoever held the old root
    could have added a kit of their own, and a kit is root-equivalent.
-   `destroyed` keeps every recovery anchor.
+   `destroyed` keeps every recovery anchor. Pairing codes made before a
+   recovery name the old anchor and are not carried over: make new codes
+   ([pairing.md](pairing.md) §9; after `compromised`, a joiner that reaches
+   the still-running old root within such a code's lifetime enrols there,
+   bounded by that lifetime and no worse than a fresh code from the old key).
    Cuts (slice 5): `N+1` and `N+2` carry every revocation cut of `N`
    verbatim, except orphan cuts (whose key no revocation covers) and cuts
    listing a name outside their key's device log, which they drop:

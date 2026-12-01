@@ -152,6 +152,8 @@ pub(crate) struct Bridge {
     engine: ForwarderEngine,
     face: FaceId,
     pub(crate) calls: StdMutex<Vec<Call>>,
+    /// Whether the phone held the relay's namespace when the relay was dialled.
+    held_at_enrollment: StdMutex<Option<bool>>,
 }
 
 impl Bridge {
@@ -177,6 +179,7 @@ impl Bridge {
             engine: phone.clone(),
             face: near_id,
             calls: StdMutex::new(Vec::new()),
+            held_at_enrollment: StdMutex::new(None),
         })
     }
 
@@ -215,6 +218,13 @@ impl PairLinks for Bridge {
     fn dial_enrollment<'a>(&'a self, relay: &'a RelayDial, _: Duration) -> Dialing<'a> {
         Box::pin(async move {
             self.record(Call::Enrollment(relay.clone()));
+            let held = self.engine.security().is_some_and(|m| {
+                m.keyring()
+                    .contexts()
+                    .iter()
+                    .any(|c| *c.namespace() == relay.namespace)
+            });
+            *self.held_at_enrollment.lock().unwrap() = Some(held);
             self.engine
                 .fib()
                 .add_nexthop(&relay.namespace, self.face, 0);
@@ -305,7 +315,7 @@ async fn laptop(dir: &Path) -> Laptop {
 }
 
 impl Laptop {
-    async fn make(&self, dir: &Path) -> MadeCode {
+    async fn make(&self) -> MadeCode {
         self.host
             .pairing()
             .make(
@@ -315,7 +325,6 @@ impl Laptop {
                     created_by: "uid 1000 (bob)".into(),
                     ..Default::default()
                 },
-                &PibContextStore::new(dir),
                 &SystemResolver,
             )
             .await
@@ -336,15 +345,27 @@ struct Paired {
     shown_on_phone: Option<String>,
     shown_on_laptop: Option<String>,
     calls: Vec<Call>,
+    held_at_enrollment: Option<bool>,
 }
 
 /// Pair a phone with an empty PIB by `bob`'s code, the person approving on the laptop the
 /// request whose six digits the phone shows (through `approver::decide`, as the local operator).
 async fn pair_by_code(laptop: &Laptop, phone: &Phone, code: &str) -> Paired {
+    pair_by_code_with(laptop, phone, code, false).await
+}
+
+/// [`pair_by_code`]; with `second_wait`, another wait on the request (as the daemon's status
+/// watch keeps one beside the join's) runs from the moment the phone shows the digits.
+async fn pair_by_code_with(
+    laptop: &Laptop,
+    phone: &Phone,
+    code: &str,
+    second_wait: bool,
+) -> Paired {
     let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
     let (shown_tx, mut shown_rx) = tokio::sync::mpsc::unbounded_channel();
     let on_code = move |pending: &crate::PendingEnrollInfo| {
-        let _ = shown_tx.send(pending.code.clone());
+        let _ = shown_tx.send(pending.clone());
     };
     let request = JoinRequest {
         code: code.to_owned(),
@@ -368,17 +389,32 @@ async fn pair_by_code(laptop: &Laptop, phone: &Phone, code: &str) -> Paired {
             .flatten()?;
         let pending = store.pending();
         let on_laptop = pending.first().map(|r| r.code.clone());
-        crate::approver::decide(
-            &laptop.p,
-            std::slice::from_ref(&store),
-            || Ok(Vec::new()),
-            &shown,
-            Decision::Approve,
-            "uid 1000 (bob)",
-        )
-        .await
-        .expect("the person approves on the laptop");
-        Some((shown, on_laptop))
+        let waiting = async {
+            if second_wait {
+                crate::approval_wait::wait_for_decision(
+                    &phone.p,
+                    &phone.vault,
+                    &shown.key,
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await;
+            }
+        };
+        let deciding = async {
+            crate::approver::decide(
+                &laptop.p,
+                std::slice::from_ref(&store),
+                || Ok(Vec::new()),
+                &shown.code,
+                Decision::Approve,
+                "uid 1000 (bob)",
+            )
+            .await
+            .expect("the person approves on the laptop");
+        };
+        tokio::join!(waiting, deciding);
+        Some((shown.code, on_laptop))
     };
     let (joined, shown) = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(joining, approving)
@@ -394,6 +430,7 @@ async fn pair_by_code(laptop: &Laptop, phone: &Phone, code: &str) -> Paired {
         shown_on_phone,
         shown_on_laptop,
         calls: bridge.calls(),
+        held_at_enrollment: *bridge.held_at_enrollment.lock().unwrap(),
     }
 }
 
@@ -403,7 +440,7 @@ async fn pair_by_code(laptop: &Laptop, phone: &Phone, code: &str) -> Paired {
 async fn token_then_approval_end_to_end() {
     let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let laptop = laptop(bob_dir.path()).await;
-    let made = laptop.make(bob_dir.path()).await;
+    let made = laptop.make().await;
     let phone = phone(phone_dir.path()).await;
 
     let paired = pair_by_code(&laptop, &phone, &made.code).await;
@@ -464,7 +501,7 @@ async fn token_then_approval_end_to_end() {
 async fn pair_join_into_an_empty_pib() {
     let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let laptop = laptop(bob_dir.path()).await;
-    let made = laptop.make(bob_dir.path()).await;
+    let made = laptop.make().await;
     let phone = phone(phone_dir.path()).await;
     assert!(!phone_dir.path().join("pib").exists(), "nothing there yet");
     assert!(phone.p.keyring().contexts().is_empty());
@@ -491,7 +528,7 @@ async fn pair_join_into_an_empty_pib() {
 async fn relay_redial_is_by_expected_key() {
     let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let laptop = laptop(bob_dir.path()).await;
-    let made = laptop.make(bob_dir.path()).await;
+    let made = laptop.make().await;
     let phone = phone(phone_dir.path()).await;
 
     let paired = pair_by_code(&laptop, &phone, &made.code).await;
@@ -517,6 +554,25 @@ async fn relay_redial_is_by_expected_key() {
     laptop.stop().await;
 }
 
+/// The verified context is adopted before the relay is dialled, so the link is made holding
+/// its namespace: the relay is identified on it at once, and the link is not made again (taking
+/// the route down) while NDNCERT runs over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relay_is_dialled_holding_the_namespace() {
+    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop.make().await;
+    let phone = phone(phone_dir.path()).await;
+
+    let paired = pair_by_code(&laptop, &phone, &made.code).await;
+    paired
+        .joined
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
+    assert_eq!(paired.held_at_enrollment, Some(true));
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
 /// Whoever answers at the first contact with a record of another root (a CA of its own for the
 /// same namespace name) is refused at the expected fingerprint: nothing is adopted, kept,
 /// generated or dialled, and the first contact is taken down.
@@ -530,9 +586,9 @@ async fn forged_hint_adopts_nothing() {
     // The genuine laptop makes the code; the impostor (its own /home/bob) answers the address,
     // serving a code of its own under the same token's name.
     let genuine = laptop(bob_dir.path()).await;
-    let made = genuine.make(bob_dir.path()).await;
+    let made = genuine.make().await;
     let impostor = laptop(impostor_dir.path()).await;
-    let theirs = impostor.make(impostor_dir.path()).await;
+    let theirs = impostor.make().await;
     let forged = impostor
         .host
         .pairing()
@@ -626,7 +682,7 @@ async fn the_hint_prefix_is_open_while_a_code_is() {
     let laptop = laptop(dir.path()).await;
     let pairing = laptop.host.pairing().clone();
     assert_eq!(pairing.open_hint_prefix(), None);
-    let made = laptop.make(dir.path()).await;
+    let made = laptop.make().await;
     assert_eq!(pairing.open_hint_prefix(), Some(n("/home/bob/CA/32=hint")));
     pairing.withdraw(&made.id).unwrap();
     assert_eq!(pairing.open_hint_prefix(), None);
@@ -650,7 +706,6 @@ async fn c50_a_code_redeems_once() {
                 created_by: "uid 1000 (bob)".into(),
                 ..Default::default()
             },
-            &PibContextStore::new(dir.path()),
             &SystemResolver,
         )
         .await
@@ -690,4 +745,34 @@ async fn c50_a_code_redeems_once() {
     drop(client);
     drop(ca.engine);
     ca.shutdown.shutdown().await;
+}
+
+/// Two waits on one approved request (the join's and the daemon's status watch) end it once:
+/// the CA issues one certificate and the phone installs it, never a second for the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_waits_on_one_approved_request_issue_one_certificate() {
+    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop.make().await;
+    let phone = phone(phone_dir.path()).await;
+
+    let paired = pair_by_code_with(&laptop, &phone, &made.code, true).await;
+    let Joined::Enrolled { key, .. } = paired
+        .joined
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason))
+    else {
+        panic!("enrolled")
+    };
+    let issued = ndn_cert::FileCaStore::open(ndn_cert::ca_dir(bob_dir.path(), &n("/home/bob")))
+        .unwrap()
+        .load()
+        .unwrap()
+        .issued;
+    let for_key: Vec<_> = issued
+        .iter()
+        .filter(|(cert, _)| cert.starts_with(&key.to_string()))
+        .collect();
+    assert_eq!(for_key.len(), 1, "{for_key:?}");
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
 }

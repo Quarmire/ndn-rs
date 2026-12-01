@@ -431,7 +431,7 @@ impl PreparedCa {
     /// `namespace-policy-refused`, `ca-not-started`.
     pub async fn prepare(
         cfg: CaHostConfig,
-        contexts: &dyn ContextStore,
+        contexts: Arc<dyn ContextStore>,
         store: Option<Arc<dyn CaStore>>,
     ) -> Result<Self, TrustRefusal> {
         check_prefix(&cfg.prefix, &cfg.identity)?;
@@ -514,9 +514,9 @@ impl PreparedCa {
             },
         );
 
-        let (approval_policy, gate, held_data) = match &namespace {
+        let (approval_policy, gate) = match &namespace {
             Some(ns) => {
-                let (held, held_data) = newest_context(contexts, ns)?.unzip();
+                let held = newest_context(contexts.as_ref(), ns)?.map(|(held, _)| held);
                 let policy = cfg
                     .approval
                     .enforced_policy(held.as_ref())
@@ -527,9 +527,9 @@ impl PreparedCa {
                     policy.clone(),
                     held.as_ref().map(SignedTrustContext::version),
                 );
-                (Some(policy), Some(Arc::new(gate)), held_data)
+                (Some(policy), Some(Arc::new(gate)))
             }
-            None => (None, None, None),
+            None => (None, None),
         };
 
         // Pairing codes: a namespace CA signs their records with its own key,
@@ -568,7 +568,7 @@ impl PreparedCa {
             cfg.pairing.clone(),
             invites.clone(),
             ca_side,
-            held_data.map(|d| d.raw().clone()),
+            contexts,
         );
 
         let role_policy = namespace.as_ref().map(|ns| {

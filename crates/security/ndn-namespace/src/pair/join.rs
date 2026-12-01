@@ -2,11 +2,13 @@
 //! enrols by a pairing code read off a device running the namespace's CA.
 //!
 //! [`join`] composes what exists: [`ShortCode::parse`] ([`read_code`]), the host's first contact
-//! ([`PairLinks::dial_first`]), the record's checks 1–7 in order ([`verify`]), the redial of the
-//! relay **by the key the verified context lists** as an enrollment link (never trust on first
-//! use), [`crate::keep::adopt_link`] with the verified fingerprint, then NDNCERT as the record's
-//! mode says: [`crate::enroll::enroll_by_approval`] with the code's token `K`
-//! (`device-approval` redeeming `K` once) and [`crate::approval_wait::wait_for_decision`], or
+//! ([`PairLinks::dial_first`]), the record's checks 1–7 in order ([`verify`]),
+//! [`crate::keep::adopt_link`] with the verified fingerprint, the redial of the relay **by the
+//! key the verified context lists** as an enrollment link (never trust on first use; made
+//! holding the namespace, so the relay is identified on it at once and the link is not made
+//! again while NDNCERT runs), then NDNCERT as the record's mode says:
+//! [`crate::enroll::enroll_by_approval`] with the code's token `K` (`device-approval` redeeming
+//! `K` once) and [`crate::approval_wait::wait_for_decision`], or
 //! [`crate::enroll::enroll_by_invite`]. The verification code the person compares on both screens
 //! is handed to the caller's `on_code` the moment the CA answers pending: no timer.
 //!
@@ -757,8 +759,18 @@ pub async fn join(
         .with("device", device));
     }
 
-    // 6: the relay, by the key the verified record vouches for.
-    let relay = verified.relay.clone();
+    // 6: adopt the verified context, then 7: the relay, by the key the verified record vouches
+    // for. Holding the namespace when it is dialled, this device identifies the relay on the
+    // link it makes, which is then not made again (taking its route down) mid-enrolment.
+    let Verified {
+        anchor,
+        context,
+        ca_cert,
+        hint,
+        relay,
+        ..
+    } = verified;
+    let adopted_context = adopt(p, &namespace, anchor, context).await?;
     links
         .dial_enrollment(&relay, RELAY_WITHIN)
         .await
@@ -776,7 +788,13 @@ pub async fn join(
     let enrolled = enrol(
         p,
         vault,
-        verified,
+        Granted {
+            namespace,
+            anchor,
+            ca_cert,
+            hint,
+        },
+        adopted_context,
         identity,
         one_at_a_time,
         &code.secret,
@@ -792,44 +810,68 @@ pub async fn join(
     enrolled
 }
 
-/// Steps 5 and 7 of §6.1: adopt the verified context, then enrol `identity` as the record's mode
-/// says, letting `one_at_a_time` go once a request for approval is recorded.
+/// Step 6 of §6.1: adopt `context`, the verified context of `namespace` whose anchor's
+/// fingerprint is `anchor`, unless the namespace is held already (`None` then).
+async fn adopt(
+    p: &Participant,
+    namespace: &Name,
+    anchor: [u8; 32],
+    context: Data,
+) -> Result<Option<AdoptedContextInfo>, TrustRefusal> {
+    if p.held_context(namespace).is_some() {
+        return Ok(None);
+    }
+    crate::keep::adopt_link(
+        p,
+        &AnchorLink {
+            namespace: namespace.clone(),
+            expected_fingerprint: anchor,
+            min_version: None,
+            context_data: Some(context),
+        },
+    )
+    .await
+    .map(Some)
+}
+
+/// What a verified record grants the enrolment: the namespace, its anchor's fingerprint, the
+/// CA's certificate and the hint.
+struct Granted {
+    namespace: Name,
+    anchor: [u8; 32],
+    ca_cert: Certificate,
+    hint: PairHint,
+}
+
+/// Step 8 of §6.1: enrol `identity` as the record's mode says, letting `one_at_a_time` go once a
+/// request for approval is recorded.
 #[allow(clippy::too_many_arguments)]
 async fn enrol(
     p: &Participant,
     vault: &dyn KeyVault,
-    verified: Verified,
+    granted: Granted,
+    adopted_context: Option<AdoptedContextInfo>,
     identity: Name,
     one_at_a_time: tokio::sync::MutexGuard<'_, ()>,
     secret: &[u8; ndn_invite::SECRET_LEN],
     on_code: &(dyn Fn(&PendingEnrollInfo) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<Joined, TrustRefusal> {
-    let namespace = verified.namespace.clone();
-    let adopted_context = match p.held_context(&namespace) {
-        Some(_) => None,
-        None => Some(
-            crate::keep::adopt_link(
-                p,
-                &AnchorLink {
-                    namespace: namespace.clone(),
-                    expected_fingerprint: verified.anchor,
-                    min_version: None,
-                    context_data: Some(verified.context),
-                },
-            )
-            .await?,
-        ),
-    };
+    let Granted {
+        namespace,
+        anchor,
+        ca_cert,
+        hint,
+    } = granted;
     // The CA's certificate, verified under the anchor: its answers validate without a fetch.
     if let Some(mgr) = p.engine().security() {
-        mgr.cert_cache().insert(verified.ca_cert.clone());
+        mgr.cert_cache().insert(ca_cert);
     }
     let ca = p
         .held_context(&namespace)
         .map(|ctx| ndn_cert::approval::ca_prefix_of(&ctx))
         .unwrap_or_else(|| namespace.clone());
-    let hint = &verified.hint;
+    let hint = &hint;
     let role = hint.role;
     let token = enrolment_token(secret, role, hint.until);
     let previous_identity = vault
@@ -850,7 +892,7 @@ async fn enrol(
                 role: role.role(),
                 identity_prefix: namespace.clone().append(role.role().as_str()),
                 token,
-                expected_fingerprint: Some(verified.anchor),
+                expected_fingerprint: Some(anchor),
                 expires_at_secs: Some(hint.until),
                 device_hint: None,
             };

@@ -70,14 +70,8 @@ fn phone() -> PairRequest {
     }
 }
 
-async fn make(
-    ca: &PreparedCa,
-    dir: &Path,
-    request: &PairRequest,
-) -> Result<MadeCode, TrustRefusal> {
-    ca.pairing()
-        .make(request, &PibContextStore::new(dir), &SystemResolver)
-        .await
+async fn make(ca: &PreparedCa, request: &PairRequest) -> Result<MadeCode, TrustRefusal> {
+    ca.pairing().make(request, &SystemResolver).await
 }
 
 /// A resolver that answers every name with `addr` and counts what it was asked.
@@ -133,7 +127,7 @@ fn hex(bytes: &[u8]) -> String {
 async fn make_records_hash_not_secret() {
     let dir = tempfile::tempdir().unwrap();
     let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
-    let made = make(&ca, dir.path(), &phone())
+    let made = make(&ca, &phone())
         .await
         .expect("a code is made");
     assert!(
@@ -194,7 +188,7 @@ async fn make_records_hash_not_secret() {
 async fn hint_answers_only_known_token() {
     let dir = tempfile::tempdir().unwrap();
     let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
-    let made = make(&ca, dir.path(), &phone()).await.unwrap();
+    let made = make(&ca, &phone()).await.unwrap();
 
     let unknown = ndn_invite::hint_name(&n("/home/bob/CA"), &[7u8; 16]);
     assert!(ca.pairing().answer(&unknown).await.is_none(), "no oracle");
@@ -247,9 +241,9 @@ async fn gone_mark_after_redeem_withdraw_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
     let pairing = ca.pairing();
-    let used = make(&ca, dir.path(), &phone()).await.unwrap();
-    let withdrawn = make(&ca, dir.path(), &phone()).await.unwrap();
-    let lapsing = make(&ca, dir.path(), &phone()).await.unwrap();
+    let used = make(&ca, &phone()).await.unwrap();
+    let withdrawn = make(&ca, &phone()).await.unwrap();
+    let lapsing = make(&ca, &phone()).await.unwrap();
 
     let gone = |wire: Option<Bytes>| match record(&wire.expect("answered")).1 {
         PairRecord::Gone(g) => Some(g.reason),
@@ -294,20 +288,20 @@ async fn open_max() {
     let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
     let mut made = Vec::new();
     for _ in 0..4 {
-        made.push(make(&ca, dir.path(), &phone()).await.unwrap());
+        made.push(make(&ca, &phone()).await.unwrap());
     }
-    let refused = make(&ca, dir.path(), &phone()).await.unwrap_err();
+    let refused = make(&ca, &phone()).await.unwrap_err();
     assert_eq!(refused.code, code::PAIR_TOO_MANY_OPEN.code);
     assert_eq!(refused.next, ndn_cert::report::NextStep::FixRequest);
     ca.pairing().withdraw(&made[0].id).unwrap();
-    make(&ca, dir.path(), &phone()).await.expect("room again");
+    make(&ca, &phone()).await.expect("room again");
 }
 
 #[tokio::test]
 async fn no_contact_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let ca = prepared(dir.path(), confirming(), vec![]).await;
-    let refused = make(&ca, dir.path(), &phone()).await.unwrap_err();
+    let refused = make(&ca, &phone()).await.unwrap_err();
     assert_eq!(refused.code, code::PAIR_NO_CONTACT.code);
     assert_eq!(refused.next, ndn_cert::report::NextStep::FixLocal);
     assert!(ca.pairing().list().is_empty(), "nothing recorded");
@@ -328,7 +322,7 @@ async fn lan_only_warning() {
         }),
         ..phone()
     };
-    let made = make(&ca, dir.path(), &request)
+    let made = make(&ca, &request)
         .await
         .expect("a home-network code");
     assert_eq!(made.contact, host);
@@ -352,7 +346,7 @@ async fn relay_dns_resolved_at_make() {
     };
     let made = ca
         .pairing()
-        .make(&phone(), &PibContextStore::new(dir.path()), &resolver)
+        .make(&phone(), &resolver)
         .await
         .unwrap();
     assert_eq!(made.contact, resolver.addr);
@@ -373,7 +367,7 @@ async fn admin_role_refused() {
             role: Some(role),
             ..phone()
         };
-        let refused = make(&ca, dir.path(), &request).await.unwrap_err();
+        let refused = make(&ca, &request).await.unwrap_err();
         assert_eq!(refused.code, code::INVITE_ROLE_NEEDS_APPROVAL.code);
     }
     assert!(ca.invites().list().is_empty());
@@ -383,7 +377,7 @@ async fn admin_role_refused() {
 async fn every_pairing_is_token_then_approval() {
     let dir = tempfile::tempdir().unwrap();
     let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
-    let made = make(&ca, dir.path(), &phone()).await.unwrap();
+    let made = make(&ca, &phone()).await.unwrap();
     assert_eq!(made.mode, PairMode::TokenThenApproval);
     assert_eq!(
         made.entry.info.pairing.as_ref().map(|p| p.mode.as_str()),
@@ -399,7 +393,7 @@ async fn every_pairing_is_token_then_approval() {
         vec![relay("192.0.2.7:6363")],
     )
     .await;
-    let refused = make(&ca, older.path(), &phone()).await.unwrap_err();
+    let refused = make(&ca, &phone()).await.unwrap_err();
     assert_eq!(refused.code, code::PAIR_NEEDS_CONFIRMATION.code);
     assert_eq!(refused.next, ndn_cert::report::NextStep::FixLocal);
     assert!(ca.invites().list().is_empty());
@@ -414,7 +408,7 @@ async fn an_open_code_survives_a_ca_stop_and_start() {
     let host = ca.start(&engine, CancellationToken::new()).unwrap();
     let made = host
         .pairing()
-        .make(&phone(), &PibContextStore::new(dir.path()), &SystemResolver)
+        .make(&phone(), &SystemResolver)
         .await
         .unwrap();
     host.stop().await;
@@ -448,4 +442,76 @@ async fn an_open_code_survives_a_ca_stop_and_start() {
     host.stop().await;
     drop(engine);
     shutdown.shutdown().await;
+}
+
+/// Version N+1 of /home/bob's newest stored context with `keys` revoked, signed by its root and
+/// kept in the PIB at `dir` as the newest; its signed Data.
+async fn revoke_in_store(dir: &Path, keys: &[Name]) -> Data {
+    let ns = n("/home/bob");
+    let (_, held) = ndn_cert::read_stored_context(dir, &ns).unwrap().unwrap();
+    let root = FilePib::open(dir)
+        .unwrap()
+        .get_signer(&ndn_cert::root_key_name(&ns))
+        .unwrap();
+    let bump = ndn_cert::bump_context_revoking(root.as_ref(), &held, keys, &[])
+        .await
+        .unwrap()
+        .expect("a new version");
+    crate::ContextStore::persist(&PibContextStore::new(dir), &bump.context, &bump.data).unwrap();
+    bump.data
+}
+
+fn hint_of(wire: Option<Bytes>) -> crate::pair::wire::PairHint {
+    match record(&wire.expect("an answer")).1 {
+        PairRecord::Hint(hint) => hint,
+        PairRecord::Gone(_) => panic!("the code is open"),
+    }
+}
+
+/// The record carries the namespace's newest context the CA's device holds when it answers,
+/// read from the store, not the one held when the code was made.
+#[tokio::test]
+async fn a_hint_carries_the_newest_held_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let made = make(&ca, &phone()).await.unwrap();
+    let (_, v1) = ndn_cert::read_stored_context(dir.path(), &n("/home/bob"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hint_of(ca.pairing().answer(&made.hint_name).await).context, *v1.raw());
+
+    let v2 = revoke_in_store(dir.path(), &[n("/home/bob/member/old/KEY/k1")]).await;
+    assert_eq!(hint_of(ca.pairing().answer(&made.hint_name).await).context, *v2.raw());
+}
+
+/// A code made before the CA's certificate is revoked: the record carries the version that
+/// revokes it, so the joiner's check 4 refuses with `pair-ca-not-certified`, signed.
+#[tokio::test]
+async fn a_code_made_before_the_ca_cert_is_revoked_fails_check_4() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let made = make(&ca, &phone()).await.unwrap();
+    let ca_cert = Data::decode(hint_of(ca.pairing().answer(&made.hint_name).await).ca_cert)
+        .expect("the CA certificate");
+    let ca_key = ndn_cert::key_name_of(&ca_cert.name).expect("a key name");
+    revoke_in_store(dir.path(), &[ca_key]).await;
+
+    let wire = ca.pairing().answer(&made.hint_name).await.expect("an answer");
+    let data = Data::decode(wire).unwrap();
+    let short = ShortCode::parse(&made.code, true).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let refused = crate::pair::join::verify(
+        &short,
+        &data,
+        &crate::pair::join::Held::default(),
+        &SystemResolver,
+        now,
+    )
+    .await
+    .expect_err("check 4 refuses");
+    assert_eq!(refused.check, 4, "{:?}", refused.refusal);
+    assert_eq!(refused.refusal.code, code::PAIR_CA_NOT_CERTIFIED.code);
 }

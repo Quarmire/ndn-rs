@@ -583,6 +583,15 @@ names (`<ns>/32=trust-context/v=<N+1>` and `v=<N+2>`). Every other node:
 A node that fetches only `N+2` while holding `N` MUST NOT adopt it
 directly: `N+2` is not signed by an anchor of `N`. It walks instead.
 
+**Pairing codes made before a recovery** ([pairing.md](pairing.md) §9). A
+code names the anchor of its time, so a pre-recovery code names the old one;
+the new CA holds no record of its token, and through the new root nothing
+answers it (`pair-unreachable`). After a `compromised` recovery, a joiner that
+reaches the still-running old root within the code's lifetime (5 minutes by
+default, at most 60) enrols there: the old root does not fetch `N+1`, so its
+CA answers with a context that does not revoke it. That is no worse than the
+old root's holder making a fresh code. After a recovery, make new codes.
+
 ## 7. Hand-over and undo rules
 
 Any implementation that signs a version in one process and has another
