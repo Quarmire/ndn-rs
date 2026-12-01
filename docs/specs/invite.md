@@ -378,7 +378,7 @@ each under a name no device serves:
 | `using/<id>` | while a use is under way, the key it is for: its Name TLV, then the public key's digest (32 octets) |
 | `accepted/<id>` | once used, the acceptance it answered (one `INTRO_ANSWER`, §9.3) |
 | `used/<id>` | the use mark: one `INTRO_USED` naming the offer, the key the offer was used by and its public key's digest |
-| `closed/<id>` | the closing mark: one octet, `1`; the offer admits no one new |
+| `closed/<id>` | the closing mark: one octet naming why, `1` withdrawn (`close_offer`), `2` the overall cap, `3` an unclean stop, `4` a rollback; any value closes; the offer admits no one new |
 
 Each is durable (`Node::flush`) before the reply that depends on it (§9.6). `<id>` is the offer's 16 octets as one
 generic component (§15). `key/<id>`, `hint/<id>`, `using/<id>`, `used/<id>`, `tries/<id>` and `tries/<id>/<digest>` end in
@@ -389,6 +389,25 @@ nobody knows; tries: the cap; a proof key: the offer is not held and an ask of i
 overall cap and by a start after an unclean stop or a rollback (§5.4), and writing it again changes nothing. Only the offering device marks its offer: the marks are local,
 not served, and authenticated by the MAC, not signed, because nobody else reads them. Other devices of the inviter do not hold an offer they
 did not make: an ask of it gets no answer (§9.2 step 4, §18).
+
+**The offers listing.** `Invites::offers()` lists this device's own offers from the table `restore()` rebuilt from these
+notes, each verified against the device's own signature: `OfferListing { offers: [OfferEntry], unreadable }`. An
+`OfferEntry` carries the offer's name, `id` (hex), `space`, `role` (`reader` or `writer`), the signed `until` (ms),
+`tries_left` (`wrong_tries_max` less the overall count) and one `state`, the first that holds:
+
+| `state` | Decided by | Clock |
+|---|---|---|
+| `closed {why: removed}` | the member the offer brought is no longer listed (§5.4's derivation; no mark) | none |
+| `used {by}` | `used/<id>`, the first mark | none |
+| `closed {why: withdrawn \| tries \| unclean-stop \| rolled-back}` | `closed/<id>` and its octet | none |
+| `closed {why: tries}` | the overall count at `wrong_tries_max` | none |
+| `expired {at}` | the signed `until` has passed | places now against `until` |
+| `open {until, tries_left}` | none of the above | as above |
+
+Order: open first, then the newest `until`, then `id`. An entry **never carries the code**, the link, the words or the
+secret: they are not stored (§4.2), so they cannot be shown again. A note that does not check, or a closing mark of unknown
+form, is not listed: its store key is put in `unreadable`, so the listing says a note on this device is damaged rather than
+showing a guess.
 
 ### 5.3 Offering
 
@@ -1027,7 +1046,8 @@ After step 5, `join`:
 
 1. calls `Node::open(space)` (heap.md §10.2: idempotent, never waits for the network); the heap then asks for what it lacks —
    the epoch key by its grant, among it (heap.md §6.5, §7.8);
-2. calls `Node::note_joined(space)` **before** the wait's first look. The note is the node's own, stored at
+2. calls `Node::note_joined(space, admission)` **before** the wait's first look, with what the answer told (the inviter's
+   key and digest, the role, the admitting entry), which `NodeHandle::joining()` lists while the note stands (heap.md §10.9). The note is the node's own, stored at
    `/localhost/ndn-heap/joined/<space>`, never served (heap.md §10.9): while it stands and the fold does not list this
    device's person, a `put` the fold would refuse as `NotAllowed` (`AskOwner`) answers `NotReady`
    (`RetryLater`) in its place, because the entry that lists the person is on its way. The node removes the

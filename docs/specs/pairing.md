@@ -436,7 +436,11 @@ A relay carries the pairing without new link kinds or scopes:
   old anchor. This is bounded by the code's lifetime (5 minutes by default, 60 at
   most) and is no worse than the attacker making a fresh code with the old key,
   which holding the old root already allows. The remedy after a recovery is to
-  make new codes; old ones are useless against the new root anyway.
+  make new codes; old ones are useless against the new root anyway. No listing
+  marks codes as made before a recovery: nothing held dates a recovery (a
+  trust-context version carries no time, an invite records no anchor, CA key
+  or version at make), and the new CA holds none of the old codes, which live
+  only on the old root. The remedy is said once, in the recovery's outcome.
 - **Residuals.** A code carries one network address, so whoever sees it learns the
   relay's (already published) address. A relay address that changes within a
   code's life breaks the code (fail closed; make a new one). A LAN-only code

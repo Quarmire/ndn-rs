@@ -691,7 +691,18 @@ the user's profile (see `ndn_security::secure_fs`).
    enrollment by pairing code ([pairing.md](pairing.md): token then approval at the CA's device) — records **have**,
    CA and joiner sides to build.
 3. `revoke` + context bump/publish + pulled updates (F4, F5) — **have**;
-   `devices list` is still to build.
+   devices list (`ndn_namespace::devices::list`) — **have**. One entry per key, in one of six states
+   decided from signed data, first rule wins: `revoked {by: version n | ca}`, `replaced {by, enrolled,
+   held_before}`, `key-to-end {lapsed_at, held_before}`, `lapsed {at}`, `renewing {until, last_failure?}`,
+   `valid {until}` (mgmt-trust.md "Issued certificates"; the same derivation as `ndn_cert::ending_keys`,
+   so the list and `end-keys` cannot disagree). The clock only places now against the signed instant each
+   state carries ("lapsed at …, by this device's clock"). Who sees what: the CA's device (the root device)
+   holds every issued certificate and lists every device, `scope: full`; any other device lists
+   `scope: this-device-only {ca}`: its own key or keys with their state, plus each key a held version
+   revokes (names only, `revoked`), and points to the CA's device for the full list; it never guesses the
+   rest. An unreadable newest held version refuses `devices-context-unreadable` (fail closed, never an older
+   version). `next_change` is the earliest signed instant after now at which some state would change: a
+   liveness hint telling a viewer when to read again, never an input to a state; every read recomputes.
 4. Recovery kit formats + `recover` (F7, F8) — **have**.
 5. CA delegation round trip (F3), then F6 tooling.
 6. Guest flow (F9), root rotation (F10).

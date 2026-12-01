@@ -825,26 +825,40 @@ of earlier CAs of its identity are not listed.
 
 | verb | ControlParameters | success (status text, JSON) |
 |---|---|---|
-| `ca/issued-list` | `Name`?: one CA, by namespace or prefix (absent: every CA) | `[ndn_cert::CaIssuedListing]` `[{ca, namespace, certificates: [IssuedEntry]}]`, CAs in the order the device runs them |
+| `ca/issued-list` | `Name`?: one CA, by namespace or prefix (absent: every CA) | `[ndn_cert::CaIssuedListing]` `[{ca, namespace, certificates: [IssuedEntry]}]`, one entry per key with its `state`, CAs in the order the device runs them |
 
 An `IssuedEntry` is `{certificate, key, identity, role?, device?,
-valid_from, valid_until, revoked}`:
+valid_from, valid_until, state}`, one entry per key:
 
-- `certificate`: the certificate's name; `key`: the key it certifies
-  (`<identity>/KEY/<id>`); `identity`: the key name without `KEY/<id>`.
+- `certificate`: the key's newest certificate (the latest NotAfter); `key`:
+  the key it certifies (`<identity>/KEY/<id>`); `identity`: the key name
+  without `KEY/<id>`.
 - `role` and `device`: the identity's role (`admin`, `member`, `node`,
   `guest`) and device name, when the identity follows the namespace's role
   layout `/<ns>/<role>/<device>`; absent otherwise.
-- `valid_from`, `valid_until`: the validity period, ISO 8601 basic, UTC
-  (`20261017T120000Z`).
-- `revoked`: the CA revoked the certificate or its key, or the trust
-  context version the device holds for the certificate's name revokes the
-  certificate, its key, or a key on its issuer chain (the CA's key, the
-  namespace root's).
+- `valid_from`, `valid_until`: the newest certificate's validity period,
+  ISO 8601 basic, UTC (`20261017T120000Z`).
+- `state`: the key's one state (`ndn_cert::devices::DeviceState`), an object
+  tagged by its own `state` field, decided by the first rule that holds. Each
+  carries the signed value it was judged by (instants in ms since the Unix
+  epoch); the device's clock only places now against them:
 
-Certificates are ordered by `identity`, then newest first (latest
-`valid_from`), then by `certificate`. A renewed device has one entry per
-certificate it was issued.
+  | `state` | fields | decided by |
+  |---|---|---|
+  | `revoked` | `by`: `{kind: "version", version}` or `{kind: "ca"}` | a revocation of the key, its newest certificate or a key on its issuer chain (the CA's key, the namespace root's) in the newest held trust-context version; otherwise the CA's own revocation record |
+  | `replaced` | `by` (the newer key), `enrolled`, `held_before` | the CA certified a newer key for the same device, whose NotBefore `enrolled` has come |
+  | `key-to-end` | `lapsed_at`, `held_before` | the newest NotAfter passed and the held version lists the role in `DataRequiresCut`: its Data fails closed until `end-keys` revokes it |
+  | `lapsed` | `at` | the newest NotAfter passed and the role is not in `DataRequiresCut`: its Data stays accepted, nothing to end |
+  | `renewing` | `until`, `last_failure`? | a role the CA renews, in the last third of the newest certificate's validity |
+  | `valid` | `until` | none of the above |
+
+  `replaced` and `key-to-end` are exactly the keys `end-keys` ends. There is
+  no `revoked` boolean; `state` says it.
+
+Certificates are ordered by state (valid, renewing, key to end, replaced,
+lapsed, revoked), then device name, then the newest first NotBefore first,
+then by key name. A renewed device keeps one entry: renewal re-certifies the
+same key.
 
 | code | status | retry | next | params | meaning |
 |---|---|---|---|---|---|
