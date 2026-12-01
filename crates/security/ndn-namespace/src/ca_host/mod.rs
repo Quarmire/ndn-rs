@@ -278,6 +278,7 @@ pub struct PreparedCa {
     invites: CaInvites,
     store: Option<Arc<dyn CaStore>>,
     pairing: Pairing,
+    membership: Option<CaMembership>,
 }
 
 /// The CA namespace `prefix` must not end in `/CA`: the CA appends `/CA`
@@ -531,14 +532,12 @@ impl PreparedCa {
             None => (None, None, None),
         };
 
-        // Pairing codes: a namespace CA signs their records with its own key.
-        let ca_side = match (&namespace, ca_cert_wire) {
-            (Some(ns), Some(ca_cert)) => Some(CaSide {
-                namespace: ns.clone(),
-                ca_prefix: cfg.prefix.clone().append("CA"),
-                anchor: ndn_security::anchor_fingerprint(&anchor),
-                ca_cert,
-                signer: keychain.signer().map_err(|e| {
+        // Pairing codes: a namespace CA signs their records with its own key,
+        // and shows that key on the host's links as a membership of its
+        // namespace (the CA certificate, then the root that issued it).
+        let (ca_side, membership) = match (&namespace, ca_cert_wire) {
+            (Some(ns), Some(ca_cert)) => {
+                let signer = keychain.signer().map_err(|e| {
                     TrustRefusal::new(
                         code::CA_IDENTITY_MISSING,
                         format!("[ca] the CA key {} cannot sign: {e}", keychain.key_name()),
@@ -546,9 +545,24 @@ impl PreparedCa {
                     .with("identity", identity)
                     .with("location", keychain.key_name())
                     .with("error", e)
-                })?,
-            }),
-            _ => None,
+                })?;
+                let membership = CaMembership {
+                    namespace: ns.clone(),
+                    chain: std::iter::once(ca_cert.clone())
+                        .chain(anchor.data_wire())
+                        .collect(),
+                    signer: Arc::clone(&signer),
+                };
+                let side = CaSide {
+                    namespace: ns.clone(),
+                    ca_prefix: cfg.prefix.clone().append("CA"),
+                    anchor: ndn_security::anchor_fingerprint(&anchor),
+                    ca_cert,
+                    signer,
+                };
+                (Some(side), Some(membership))
+            }
+            _ => (None, None),
         };
         let pairing = Pairing::new(
             cfg.pairing.clone(),
@@ -605,6 +619,7 @@ impl PreparedCa {
             invites,
             store,
             pairing,
+            membership,
         })
     }
 
@@ -678,6 +693,7 @@ impl PreparedCa {
             invites,
             store,
             pairing,
+            membership,
         } = self;
         // The node's trust contexts: the CA stops serving what the held
         // version of its namespace's context revokes, renewals of
@@ -825,6 +841,7 @@ impl PreparedCa {
             status,
             pairing,
             hints,
+            membership,
         })
     }
 }
@@ -952,6 +969,29 @@ struct HintFace {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// A namespace CA's key as a membership of its namespace: what a host shows
+/// on its links so a peer of the namespace knows it reached the CA.
+#[derive(Clone)]
+pub struct CaMembership {
+    /// The namespace the CA serves, e.g. `/home`.
+    pub namespace: Name,
+    /// The CA certificate, then the namespace root that issued it
+    /// (wire-encoded Data).
+    pub chain: Vec<bytes::Bytes>,
+    /// The CA key.
+    pub signer: Arc<dyn ndn_security::Signer>,
+}
+
+impl std::fmt::Debug for CaMembership {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaMembership")
+            .field("namespace", &self.namespace)
+            .field("chain", &self.chain.len())
+            .field("key", self.signer.key_name())
+            .finish()
+    }
+}
+
 /// A CA serving on an engine ([`PreparedCa::start`]).
 pub struct CaHost {
     prefix: Name,
@@ -965,6 +1005,7 @@ pub struct CaHost {
     status: Option<ApprovalService>,
     pairing: Pairing,
     hints: Option<HintFace>,
+    membership: Option<CaMembership>,
 }
 
 impl CaHost {
@@ -1001,6 +1042,12 @@ impl CaHost {
     /// The CA's pairing codes: make, list, withdraw.
     pub fn pairing(&self) -> &Pairing {
         &self.pairing
+    }
+
+    /// The CA key as a membership of the namespace it serves, which the
+    /// host shows on its links; `None` for a demo CA.
+    pub fn own_membership(&self) -> Option<&CaMembership> {
+        self.membership.as_ref()
     }
 
     /// Stop serving: release held status Interests (devices then ask a
