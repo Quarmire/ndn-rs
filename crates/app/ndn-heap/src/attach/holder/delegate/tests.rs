@@ -317,3 +317,29 @@ async fn a_frame_inside_a_signed_range_ends_the_channel_and_nothing_more_is_sign
     );
     assert_eq!(t.bed.rig.dispatcher.stats().ckpt_signed, 1);
 }
+
+/// The holder's own witness attach is not a receiver that came: it goes through the seam that
+/// says so (`CarrierHost::attach_witness`), which a host whose rings count attaches as receivers
+/// does not count (ndn-ext: `RingRole::Witness`). Through `attach_ring` it paid the welcome
+/// gate's credit for the first remote receiver, whose welcome was then written before its route
+/// was up and dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_holders_witness_attaches_through_the_witness_seam_and_a_plain_channel_attaches_nothing()
+ {
+    use std::sync::atomic::Ordering;
+
+    let t = witnessing().await;
+    t.grant("p", Right::Write);
+    let plain = t.bed.rig.attach("p");
+    let (_o, _ring) = t.opened(&plain.app, "/ring/plain").await;
+    assert_eq!(t.host.witness_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        t.host.attach_calls.load(Ordering::SeqCst),
+        0,
+        "no witness: no attach"
+    );
+    let w = t.bed.rig.attach("w");
+    let (o, _ring) = t.opened(&w.app, "/ring/w").await;
+    assert!(o.witness);
+    assert_eq!(t.host.witness_calls.load(Ordering::SeqCst), 1);
+}

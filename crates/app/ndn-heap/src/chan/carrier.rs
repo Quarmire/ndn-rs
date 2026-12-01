@@ -465,6 +465,20 @@ pub trait CarrierHost: Send + Sync {
         secret: [u8; 32],
     ) -> CarrierFuture<'_, Result<RingAttached, RingRefused>>;
 
+    /// [`Self::attach_ring`] as **the holder's own witness** of an attached app's ring
+    /// (SHAPES-RING §6.5): the holder reads the ring to hash its frames, and is no receiver. A
+    /// host whose ring owner counts attaches as receivers that came (the welcome gate, §4.3)
+    /// must not count this one: otherwise the first remote receiver's welcome is written before
+    /// its route is up, and dropped. The default is `attach_ring` (a host with no such count
+    /// need not tell the two apart).
+    fn attach_witness(
+        &self,
+        ring: &Name,
+        secret: [u8; 32],
+    ) -> CarrierFuture<'_, Result<RingAttached, RingRefused>> {
+        self.attach_ring(ring, secret)
+    }
+
     /// Bind the ring `ring`, which an **attached app made** (it is the ring's owner; this host
     /// serves its control socket or an equivalent), at this host's forwarder as the ring's
     /// **relay reader**: attach to the ring's relay slot, proving `secret` (the ring's audience

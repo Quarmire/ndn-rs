@@ -496,6 +496,8 @@ pub(crate) struct Host {
     /// last handle on the carrier dropped).
     pub(crate) delegated_calls: AtomicU64,
     pub(crate) delegated_closed: AtomicU64,
+    /// How many times `attach_witness` was called (each is also an `attach_ring`).
+    pub(crate) witness_calls: AtomicU64,
     /// What `offer_delegated` answers instead of a ring.
     pub(crate) refuse_delegated: Mutex<Option<RingRefused>>,
     /// The routes `bar_route` was asked to bar, in order.
@@ -520,6 +522,7 @@ impl Host {
             relay_calls: AtomicU64::new(0),
             relay_binds: AtomicU64::new(0),
             relay_unbinds: AtomicU64::new(0),
+            witness_calls: AtomicU64::new(0),
             refuse_relay: Mutex::new(None),
             relay_ring_calls: AtomicU64::new(0),
             relay_rings_closed: AtomicU64::new(0),
@@ -761,6 +764,15 @@ impl CarrierHost for Arc<Host> {
                 }),
             })
         })
+    }
+
+    fn attach_witness(
+        &self,
+        ring: &Name,
+        secret: [u8; 32],
+    ) -> CarrierFuture<'_, Result<RingAttached, RingRefused>> {
+        self.witness_calls.fetch_add(1, Ordering::SeqCst);
+        CarrierHost::attach_ring(self, ring, secret)
     }
 
     fn attach_ring(

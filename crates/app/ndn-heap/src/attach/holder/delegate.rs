@@ -829,7 +829,7 @@ impl Conn {
         .map_err(|why| ring_refusal(req, &r.space, &why, "bind"))?;
         let witness = if grant.witness {
             let attached = bounded(
-                host.attach_ring(&r.ring_name, r.ring_secret.0),
+                host.attach_witness(&r.ring_name, r.ring_secret.0),
                 limits.ring_wait,
             )
             .await
