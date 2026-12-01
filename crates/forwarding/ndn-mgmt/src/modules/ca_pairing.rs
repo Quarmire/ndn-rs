@@ -202,7 +202,10 @@ mod tests {
         // No request at all: the CA's defaults (member, the policy's ttl).
         let made = call(verb::PAIR_MAKE, None, None, Some(&backend));
         assert!(made.is_ok(), "{}", made.status_text);
-        assert_eq!(recording.made.lock()[1].1, ndn_cert::PairCodeRequest::default());
+        assert_eq!(
+            recording.made.lock()[1].1,
+            ndn_cert::PairCodeRequest::default()
+        );
 
         let listed = call(verb::PAIR_LIST, None, None, Some(&backend));
         assert!(listed.is_ok(), "{}", listed.status_text);

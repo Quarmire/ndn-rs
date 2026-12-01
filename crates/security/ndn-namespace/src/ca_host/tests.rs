@@ -1090,9 +1090,13 @@ async fn ephemeral_keeps_nothing() {
         key: CaKey::Ephemeral,
         ..namespace_cfg(dir.path(), Vec::new())
     };
-    let prepared = PreparedCa::prepare(cfg.clone(), Arc::new(PibContextStore::new(dir.path())), None)
-        .await
-        .unwrap();
+    let prepared = PreparedCa::prepare(
+        cfg.clone(),
+        Arc::new(PibContextStore::new(dir.path())),
+        None,
+    )
+    .await
+    .unwrap();
     assert!(prepared.store.is_none());
     assert!(prepared.approvals().is_none(), "no namespace, no approvals");
     let (engine, shutdown, mut handles) = engine(1).await;

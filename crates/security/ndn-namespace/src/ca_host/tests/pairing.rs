@@ -127,9 +127,7 @@ fn hex(bytes: &[u8]) -> String {
 async fn make_records_hash_not_secret() {
     let dir = tempfile::tempdir().unwrap();
     let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
-    let made = make(&ca, &phone())
-        .await
-        .expect("a code is made");
+    let made = make(&ca, &phone()).await.expect("a code is made");
     assert!(
         made.code.starts_with("/home/bob/CA 192.0.2.7:6363 "),
         "{}",
@@ -322,9 +320,7 @@ async fn lan_only_warning() {
         }),
         ..phone()
     };
-    let made = make(&ca, &request)
-        .await
-        .expect("a home-network code");
+    let made = make(&ca, &request).await.expect("a home-network code");
     assert_eq!(made.contact, host);
     assert_eq!(made.warnings.len(), 1);
     assert_eq!(made.warnings[0].code, code::PAIR_LAN_ONLY.code);
@@ -344,11 +340,7 @@ async fn relay_dns_resolved_at_make() {
         addr: "192.0.2.9:6363".parse().unwrap(),
         asked: StdMutex::default(),
     };
-    let made = ca
-        .pairing()
-        .make(&phone(), &resolver)
-        .await
-        .unwrap();
+    let made = ca.pairing().make(&phone(), &resolver).await.unwrap();
     assert_eq!(made.contact, resolver.addr);
     assert!(made.code.starts_with("/home/bob/CA 192.0.2.9:6363 "));
     assert_eq!(
@@ -478,10 +470,16 @@ async fn a_hint_carries_the_newest_held_context() {
     let (_, v1) = ndn_cert::read_stored_context(dir.path(), &n("/home/bob"))
         .unwrap()
         .unwrap();
-    assert_eq!(hint_of(ca.pairing().answer(&made.hint_name).await).context, *v1.raw());
+    assert_eq!(
+        hint_of(ca.pairing().answer(&made.hint_name).await).context,
+        *v1.raw()
+    );
 
     let v2 = revoke_in_store(dir.path(), &[n("/home/bob/member/old/KEY/k1")]).await;
-    assert_eq!(hint_of(ca.pairing().answer(&made.hint_name).await).context, *v2.raw());
+    assert_eq!(
+        hint_of(ca.pairing().answer(&made.hint_name).await).context,
+        *v2.raw()
+    );
 }
 
 /// A code made before the CA's certificate is revoked: the record carries the version that
@@ -496,7 +494,11 @@ async fn a_code_made_before_the_ca_cert_is_revoked_fails_check_4() {
     let ca_key = ndn_cert::key_name_of(&ca_cert.name).expect("a key name");
     revoke_in_store(dir.path(), &[ca_key]).await;
 
-    let wire = ca.pairing().answer(&made.hint_name).await.expect("an answer");
+    let wire = ca
+        .pairing()
+        .answer(&made.hint_name)
+        .await
+        .expect("an answer");
     let data = Data::decode(wire).unwrap();
     let short = ShortCode::parse(&made.code, true).unwrap();
     let now = std::time::SystemTime::now()

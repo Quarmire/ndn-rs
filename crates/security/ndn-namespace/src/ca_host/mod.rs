@@ -564,12 +564,7 @@ impl PreparedCa {
             }
             _ => (None, None),
         };
-        let pairing = Pairing::new(
-            cfg.pairing.clone(),
-            invites.clone(),
-            ca_side,
-            contexts,
-        );
+        let pairing = Pairing::new(cfg.pairing.clone(), invites.clone(), ca_side, contexts);
 
         let role_policy = namespace.as_ref().map(|ns| {
             role_policy(
