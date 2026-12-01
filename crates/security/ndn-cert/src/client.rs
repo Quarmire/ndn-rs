@@ -547,9 +547,12 @@ where
 }
 
 /// [`fetch_issued_cert`] steered to the CA at `ca_prefix` by a
-/// ForwardingHint. A forwarder that routes the device's own prefix toward the
-/// device — which serves its certificate once it holds one — would otherwise
-/// send this fetch to the device that is still waiting for it.
+/// ForwardingHint naming its endpoint `<ca_prefix>/CA`. A forwarder that
+/// routes the device's own prefix toward the device — which serves its
+/// certificate once it holds one — would otherwise send this fetch to the
+/// device that is still waiting for it; and the endpoint is the name a relay
+/// routes to the CA's device by its proof of the CA key (pairing.md §8),
+/// where the bare namespace has no route.
 pub async fn fetch_issued_cert_via<E>(
     exchange: &mut E,
     ca_prefix: &Name,
@@ -561,7 +564,7 @@ where
     exchange
         .express(
             InterestBuilder::new(cert_name.clone())
-                .forwarding_hint(vec![ca_prefix.clone()])
+                .forwarding_hint(vec![ca_prefix.clone().append("CA")])
                 .build(),
         )
         .await
@@ -900,5 +903,32 @@ mod tests {
             session.issued_cert_name().map(|n| n.to_string()).as_deref(),
             Some(cert_uri)
         );
+    }
+
+    /// The issued certificate is fetched toward the CA endpoint `<ca-prefix>/CA`, the one name
+    /// a relay routes to the CA's device by its proof of the CA key (pairing.md §8): a hint of
+    /// the bare namespace finds no route there.
+    #[tokio::test]
+    async fn the_issued_certificate_is_fetched_toward_the_ca_endpoint() {
+        struct Capture(Option<Bytes>);
+        impl CaExchange for Capture {
+            async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+                self.0 = Some(interest);
+                Err(CertError::RequestNotFound("captured".into()))
+            }
+        }
+        let mut capture = Capture(None);
+        let ca: Name = "/pg".parse().unwrap();
+        let cert: Name = "/pg/node/relay/KEY/k1/NDNCERT/v=1".parse().unwrap();
+        let _ = fetch_issued_cert_via(&mut capture, &ca, &cert).await;
+        let wire = capture.0.expect("an Interest was expressed");
+        let interest = ndn_packet::Interest::decode(wire).unwrap();
+        let hint: Vec<Name> = interest
+            .forwarding_hint()
+            .expect("a ForwardingHint")
+            .iter()
+            .map(|n| (**n).clone())
+            .collect();
+        assert_eq!(hint, vec!["/pg/CA".parse::<Name>().unwrap()]);
     }
 }

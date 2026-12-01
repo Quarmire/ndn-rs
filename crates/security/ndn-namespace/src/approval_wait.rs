@@ -407,6 +407,18 @@ async fn issue(
             return Issue::Ended(Box::new(request));
         }
     };
+    // One enrollment at a time in this namespace; another namespace's
+    // enrollment neither waits on it nor changes. Taken before the CA is
+    // asked: another wait on this request (the join's beside the status
+    // watch's) may have ended it meanwhile, and the record as kept then
+    // decides, so the CA is asked to issue once.
+    let lock = p.enroll_lock(&namespace);
+    let _one_at_a_time = lock.lock().await;
+    if let Ok((_, Some(kept))) = current(vault, &request.key_name)
+        && kept.state != OutgoingState::Pending
+    {
+        return Issue::Ended(Box::new(kept));
+    }
     let poll = ndn_identity::poll_approval_via_engine(
         p.engine(),
         p.keyring(),
@@ -420,10 +432,6 @@ async fn issue(
     match poll {
         Ok(ApprovalPoll::Pending(_)) => Issue::Pending,
         Ok(ApprovalPoll::Issued(issued)) => {
-            // One enrollment at a time in this namespace; another
-            // namespace's enrollment neither waits on it nor changes.
-            let lock = p.enroll_lock(&namespace);
-            let _one_at_a_time = lock.lock().await;
             let enrolling = Enrolling {
                 namespace,
                 identity,
