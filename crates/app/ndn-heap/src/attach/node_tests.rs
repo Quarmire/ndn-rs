@@ -1235,3 +1235,26 @@ async fn a_reopened_feed_says_holder_changed_first_repeats_nothing_and_removes_w
     );
     assert_eq!(items_told.len(), 3, "{items_told:?}");
 }
+
+/// A ring's owner is another program of the user's, and its reason for declining an attach is its
+/// own text, which reaches the app's logs and errors: the words of a `RingRefused` carry no escape
+/// or control character, whoever made them.
+#[test]
+fn a_ring_owners_declining_words_reach_a_person_clean() {
+    use crate::chan::carrier::RingRefused;
+    let hostile = "no\u{1b}[31m thanks\u{1b}]0;x\u{7}\u{202e}!\r\nuser denied";
+    for refused in [
+        RingRefused::Declined(hostile.into()),
+        RingRefused::Unavailable(hostile.into()),
+    ] {
+        let words = refused.to_string();
+        assert!(!words.chars().any(char::is_control), "{words:?}");
+        assert!(!words.contains('\u{202e}'), "{words:?}");
+        assert!(words.contains("no thanks!"), "{words:?}");
+    }
+    // What to do about it still reads the owner's words (here: a user).
+    assert_eq!(
+        RingRefused::Declined(hostile.into()).next(),
+        crate::error::NextStep::AskOwner
+    );
+}

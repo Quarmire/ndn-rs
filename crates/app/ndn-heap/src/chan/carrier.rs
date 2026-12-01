@@ -418,8 +418,18 @@ impl fmt::Display for RingRefused {
             RingRefused::Refused => f.write_str(
                 "the ring's owner does not share this secret: the session may be old, ask again",
             ),
-            RingRefused::Declined(why) => write!(f, "the ring's owner declined this reader: {why}"),
-            RingRefused::Unavailable(why) => write!(f, "this host cannot run a ring now: {why}"),
+            // The owner's words and the host's are another program's text, and reach a person:
+            // cleaned here, where every consumer takes them from (`text::words`).
+            RingRefused::Declined(why) => write!(
+                f,
+                "the ring's owner declined this reader: {}",
+                crate::text::words(why)
+            ),
+            RingRefused::Unavailable(why) => write!(
+                f,
+                "this host cannot run a ring now: {}",
+                crate::text::words(why)
+            ),
         }
     }
 }

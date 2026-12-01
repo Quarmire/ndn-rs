@@ -1281,12 +1281,11 @@ async fn a_delegated_open_after_part_one_began_is_refused_and_no_channel_survive
 /// ones there are for `close_all` to end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_that_stopped_making_channels_refuses_each_and_keeps_the_rest_for_close_all() {
-    use crate::chan::channels::{Asker, Cap};
+    use crate::chan::channels::{Asker, Cap, Channels};
     use crate::chan::wire::ChannelMode;
 
-    let dev = solo().await;
-    let (node, _) = boot(&dev, cfg()).await;
-    let channels = &node.inner.chan.channels;
+    // A bare table: a node's own tasks would rejudge a space this one never made.
+    let channels = Channels::default();
     let (device, person, key) = (n("/bob/phone"), n("/bob"), n("/bob/phone/KEY/1"));
     let asker = |slot| Asker {
         device: &device,

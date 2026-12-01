@@ -99,94 +99,19 @@ const LABEL_SCAN: usize = 512;
 /// Of a claim longer than [`LABEL_SCAN`] characters the rest is ignored; a result longer than
 /// [`LABEL_MAX`] is cut with an ellipsis; nothing left is `unnamed`.
 pub(crate) fn peer_label(claimed: &str) -> String {
-    let mut chars = claimed.chars().take(LABEL_SCAN).peekable();
-    let mut plain = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => {
-                if let Some(kind) = chars.next() {
-                    skip_escape(kind, &mut chars);
-                }
-            }
-            // The 8-bit forms: `CSI` is U+009B, the escape `ESC [`.
-            '\u{80}'..='\u{9f}' => {
-                skip_escape(
-                    char::from_u32(u32::from(c) - 0x40).unwrap_or('@'),
-                    &mut chars,
-                );
-            }
-            c if c.is_whitespace() => plain.push(' '),
-            c if c.is_control() || is_format(c) => {}
-            '(' => plain.push('['),
-            ')' => plain.push(']'),
-            ',' => plain.push(';'),
-            c => plain.push(c),
-        }
-    }
-    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = crate::text::plain(claimed, LABEL_SCAN, LABEL_MAX);
     if words.is_empty() {
         return "unnamed".into();
     }
-    if words.chars().count() <= LABEL_MAX {
-        return words;
-    }
-    let mut cut: String = words.chars().take(LABEL_MAX - 1).collect();
-    cut.truncate(cut.trim_end().len());
-    cut.push('…');
-    cut
-}
-
-/// Characters that show as nothing, or that move the text around it.
-fn is_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0000}'..='\u{e007f}'
-    )
-}
-
-/// Skip the rest of the escape sequence whose second character is `kind`.
-fn skip_escape(kind: char, chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) {
-    match kind {
-        // `CSI`: parameters and intermediates, then one final byte.
-        '[' => {
-            while chars
-                .next_if(|c| ('\u{20}'..='\u{3f}').contains(c))
-                .is_some()
-            {}
-            chars.next_if(|c| ('\u{40}'..='\u{7e}').contains(c));
-        }
-        // `OSC`, `DCS`, `SOS`, `PM`, `APC`: a string up to `BEL` or `ST`, or the end.
-        ']' | 'P' | 'X' | '^' | '_' => {
-            while let Some(c) = chars.next() {
-                match c {
-                    '\u{7}' | '\u{9c}' => break,
-                    '\u{1b}' => {
-                        chars.next_if_eq(&'\\');
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // `ESC ( B` and the like: intermediates, then one final. Any other second character
-        // is the whole sequence.
-        '\u{20}'..='\u{2f}' => {
-            while chars
-                .next_if(|c| ('\u{20}'..='\u{2f}').contains(c))
-                .is_some()
-            {}
-            chars.next_if(|c| ('\u{30}'..='\u{7e}').contains(c));
-        }
-        _ => {}
-    }
+    words
+        .chars()
+        .map(|c| match c {
+            '(' => '[',
+            ')' => ']',
+            ',' => ';',
+            c => c,
+        })
+        .collect()
 }
 
 /// How many `SPACE_STATE`s of spaces no cell holds yet the node keeps for the answer that names
@@ -819,7 +744,9 @@ impl Shared {
     /// The name and the pid are **the peer's own claims** as the link reports them
     /// ([`Peer::claimed`](super::link::Peer::claimed), [`Peer::pid`](super::link::Peer::pid)):
     /// identification is the program's that made the link (`SO_PEERCRED`), not this library's, so
-    /// the text is a hint for the person, never proof of which process hangs. The name is
+    /// the text is a hint for the person, never proof of which process hangs (the holder is
+    /// "notes, pid 4711" **as it says itself**; the sentence keeps the shape the owner asked
+    /// for and the hedge lives here and in `heap.md` §16.8.4). The name is
     /// sanitised ([`peer_label`]) because a hostile holder can claim any name and the words reach
     /// a person's terminal or panel. No secret is in the text: nothing but those two claims and
     /// the bound.

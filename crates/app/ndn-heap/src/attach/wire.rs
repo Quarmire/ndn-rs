@@ -2818,7 +2818,7 @@ fn flag_of(f: &Found, ty: u64) -> Result<bool, WireError> {
 
 fn opt_text_of(f: &Found) -> Result<Option<String>, WireError> {
     f.one(H_TEXT)
-        .map(|v| text(v, 0, TEXT_MAX, "H_TEXT"))
+        .map(|v| text(v, 0, TEXT_MAX, "H_TEXT").map(|s| crate::text::words(&s)))
         .transpose()
 }
 
@@ -3281,7 +3281,7 @@ fn detail_of(
         writer: name(A_WRITER, "A_WRITER")?,
         text: f
             .one(H_TEXT)
-            .map(|v| text(v, 0, TEXT_MAX, "H_TEXT"))
+            .map(|v| text(v, 0, TEXT_MAX, "H_TEXT").map(|s| crate::text::words(&s)))
             .transpose()?,
     };
     let reason = number(H_REASON)?;
@@ -4444,7 +4444,7 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
                 next: next_of(f.must(A_NEXT)?)?,
                 text: f
                     .one(H_TEXT)
-                    .map(|v| text(v, 0, TEXT_MAX, "H_TEXT"))
+                    .map(|v| text(v, 0, TEXT_MAX, "H_TEXT").map(|s| crate::text::words(&s)))
                     .transpose()?,
                 retry_ms: f.one(H_RETRY).map(nni).transpose()?,
                 detail,

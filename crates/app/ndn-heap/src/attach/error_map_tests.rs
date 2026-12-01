@@ -888,7 +888,9 @@ fn a_long_text_is_cut_at_a_character_boundary_and_still_crosses() {
         panic!("not a BadRequest");
     };
     assert!(why.len() <= wire::TEXT_MAX && !why.is_empty());
-    assert!(why.chars().all(|c| c == 'é'));
+    // What crosses is cleaned and cut (`text::words`: 1,024 characters, an ellipsis at the cut).
+    assert!(why.chars().count() <= 1024, "{}", why.chars().count());
+    assert!(why.chars().all(|c| c == 'é' || c == '…'));
     // A name of more components than fit is cut at a whole component.
     let long = Name::from_components((0..400).map(|i| {
         ndn_foundation_types::NameComponent::generic(Bytes::from(format!("component-{i}")))

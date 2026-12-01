@@ -44,6 +44,7 @@ mod surface_tests;
 mod sync;
 #[cfg(test)]
 mod test_kit;
+mod text;
 mod trust;
 
 pub use crate::chan::bar::IngressBar;

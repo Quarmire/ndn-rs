@@ -1438,3 +1438,39 @@ fn a_key_or_a_secret_never_reaches_a_log_line() {
     assert_eq!(secret(1), secret(1));
     assert_ne!(secret(1), secret(2));
 }
+
+/// The words a holder puts in `CHAN_END`, `READ_END`, `CKPT_REFUSED` and `REFUSED` reach an app's
+/// log and errors, and a hostile holder chooses them: what the app reads has no escape, control
+/// or bidirectional character, and is bounded (`text::plain`, the one cleaner).
+#[test]
+fn the_words_of_a_holder_are_cleaned_where_they_are_decoded() {
+    let hostile = "ended\u{1b}[2J\u{1b}]0;own\u{7} by\u{202e} \u{0}me\r\nnow";
+    let Record::ChanEnd(mut end) = golden("chan end").0 else {
+        panic!()
+    };
+    end.text = Some(hostile.into());
+    let Ok(Record::ChanEnd(got)) = decoded(Record::ChanEnd(end).encode().unwrap()) else {
+        panic!("a CHAN_END decodes");
+    };
+    assert_eq!(got.text.as_deref(), Some("ended by me now"));
+    let Record::CkptRefused(mut refused) = golden("ckpt refused").0 else {
+        panic!()
+    };
+    refused.text = Some(hostile.into());
+    let Ok(Record::CkptRefused(got)) = decoded(Record::CkptRefused(refused).encode().unwrap())
+    else {
+        panic!("a CKPT_REFUSED decodes");
+    };
+    assert_eq!(got.text.as_deref(), Some("ended by me now"));
+    let Record::ReadEnd(mut end) = golden("read end, one slot").0 else {
+        panic!()
+    };
+    end.text = Some(format!("{hostile}{}", "x".repeat(2000)));
+    let Ok(Record::ReadEnd(got)) = decoded(Record::ReadEnd(end).encode().unwrap()) else {
+        panic!("a READ_END decodes");
+    };
+    let text = got.text.unwrap();
+    assert!(text.starts_with("ended by me now"), "{text:?}");
+    assert!(text.chars().count() <= 1024, "bounded: {}", text.len());
+    assert!(!text.chars().any(char::is_control), "{text:?}");
+}
