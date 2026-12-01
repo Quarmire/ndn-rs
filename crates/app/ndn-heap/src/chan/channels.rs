@@ -505,6 +505,8 @@ impl Channel {
         self.key_epoch = self.key_epoch.wrapping_add(1);
         self.live.key_epoch.store(self.key_epoch, Ordering::Release);
         self.last_rekey = now;
+        // Whatever re-key was owed (a lapsed lease: `expire`) is paid by this one.
+        self.rekey_owed = false;
         if let Some(remote) = &self.remote {
             remote.rekeyed(&self.key, self.key_epoch);
         } else if let Some(tap) = &self.own {

@@ -331,6 +331,46 @@ fn renewals_and_lapses_rekey_at_most_once_per_rekey_min_and_a_removal_at_once() 
     assert_eq!(epoch(), 2);
 }
 
+/// A lapsed lease owes the channel one re-key; making the re-key pays the debt. A debt that is
+/// never cleared re-keys the channel at every REKEY_MIN for its whole life, and every receiver
+/// asks again each time.
+#[test]
+fn a_lapse_owes_one_rekey_and_the_rekey_clears_it() {
+    let table = Channels::default();
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let epoch = || {
+        table
+            .current(&space(), ChannelMode::Latest, 0)
+            .unwrap()
+            .key_epoch
+    };
+    // Bob holds on for an hour; Carol asks once with the shortest lifetime and vanishes.
+    admit(&table, &n("/bob/phone"), &n("/bob/phone/KEY/1"), 3600, t0).unwrap();
+    admit(
+        &table,
+        &n("/carol/tablet"),
+        &n("/carol/tablet/KEY/1"),
+        60,
+        t0,
+    )
+    .unwrap();
+    let (lapsed, _) = table.expire(at(70));
+    assert_eq!(lapsed.len(), 1);
+    let rekey_min = REKEY_MIN.as_secs();
+    let _ = table.expire(at(rekey_min));
+    assert_eq!(epoch(), 1, "the lapse is paid with one re-key");
+    for k in 2..8 {
+        let _ = table.expire(at(k * rekey_min));
+        assert_eq!(
+            epoch(),
+            1,
+            "no lease lapsed since: the channel is not re-keyed again (at {} s)",
+            k * rekey_min
+        );
+    }
+}
+
 #[test]
 fn the_lifetime_is_the_asks_clamped_between_a_minute_and_24_hours_and_never_refused() {
     assert_eq!(lifetime_for(0), 3600);
