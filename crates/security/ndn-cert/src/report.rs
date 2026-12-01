@@ -430,6 +430,90 @@ pub mod code {
     pub const INVITE_NOT_MADE: RefusalCode =
         RefusalCode::new("invite-not-made", 500, true, NextStep::FixLocal);
 
+    // --- pairing codes (`ndn_namespace::pair`: the CA device makes a code,
+    //     the new device joins by it; SHAPES-R2R3 §2.7)
+
+    /// The CA is at a pairing limit: too many new requests by pairing codes
+    /// in the last minute, or too many requests on this one code. Params:
+    /// `limit` (`per-minute`, `per-code`), `max`, `retry_after_secs`?.
+    pub const PAIR_BUSY: RefusalCode =
+        RefusalCode::new("pair-busy", 409, true, NextStep::RetryLater);
+    /// As many codes as the CA keeps open are open: withdraw one or let it
+    /// expire. Params: `open`, `max`.
+    pub const PAIR_TOO_MANY_OPEN: RefusalCode =
+        RefusalCode::new("pair-too-many-open", 409, false, NextStep::FixRequest);
+    /// No address another device can dial first: no relay is advertised
+    /// (or none resolves) and this device has no candidate of its own.
+    /// Params: `namespace`, `error`?.
+    pub const PAIR_NO_CONTACT: RefusalCode =
+        RefusalCode::new("pair-no-contact", 409, false, NextStep::FixLocal);
+    /// A warning carried beside a code, not a refusal: no relay is
+    /// advertised, so the code's first contact is this device's own host
+    /// address and the code works only on its network. Params: `namespace`,
+    /// `contact`.
+    pub const PAIR_LAN_ONLY: RefusalCode =
+        RefusalCode::new("pair-lan-only", 409, false, NextStep::FixLocal);
+    /// The namespace's trust context does not ask for every pairing to be
+    /// confirmed (member in its approval roles, with an invite required), so
+    /// no code is made: a code alone never enrols a device. Params:
+    /// `namespace`, `version`?, `advertised`.
+    pub const PAIR_NEEDS_CONFIRMATION: RefusalCode =
+        RefusalCode::new("pair-needs-confirmation", 409, false, NextStep::FixLocal);
+    /// This CA is not a namespace's CA (a demo CA): it makes no pairing
+    /// codes. Params: `prefix`.
+    pub const PAIR_NO_NAMESPACE: RefusalCode =
+        RefusalCode::new("pair-no-namespace", 404, false, NextStep::FixLocal);
+    /// The CA holds no open or ended code with this id. Params: `id`.
+    pub const PAIR_UNKNOWN: RefusalCode =
+        RefusalCode::new("pair-unknown", 404, false, NextStep::FixRequest);
+    /// The code read names a device, not a CA (`/<ns>/CA`): an invitation
+    /// to a space, for joining, not pairing. Params: `device`.
+    pub const PAIR_NOT_A_PAIRING_CODE: RefusalCode =
+        RefusalCode::new("pair-not-a-pairing-code", 400, false, NextStep::FixRequest);
+    /// The first contact did not answer, or no record came back. Params:
+    /// `contact`, `tries`?.
+    pub const PAIR_UNREACHABLE: RefusalCode =
+        RefusalCode::new("pair-unreachable", 504, true, NextStep::RetryLater);
+    /// The record's name, its content or its signature failed (damage, or
+    /// an impostor). Params: `check` (`name`, `parse`, `signature`),
+    /// `error`?.
+    pub const PAIR_HINT_DAMAGED: RefusalCode =
+        RefusalCode::new("pair-hint-damaged", 403, true, NextStep::RetryLater);
+    /// The anchor's keyed fingerprint differs from the code's: a wrong
+    /// code, or not the device that made it. Params: `namespace`.
+    pub const PAIR_ANCHOR_MISMATCH: RefusalCode =
+        RefusalCode::new("pair-anchor-mismatch", 403, false, NextStep::FixRequest);
+    /// The CA's certificate is not issued by the anchor, expired, or
+    /// revoked. Params: `certificate`, `why` (`issuer`, `expired`,
+    /// `revoked`, `name`).
+    pub const PAIR_CA_NOT_CERTIFIED: RefusalCode = RefusalCode::new(
+        "pair-ca-not-certified",
+        403,
+        false,
+        NextStep::UseOtherDevice,
+    );
+    /// The code's expiry passed. Params: `until`.
+    pub const PAIR_EXPIRED: RefusalCode =
+        RefusalCode::new("pair-expired", 403, false, NextStep::GetInvite);
+    /// The code was used already. Params: `ended_secs`?, `redeemed_for`?.
+    pub const PAIR_USED: RefusalCode =
+        RefusalCode::new("pair-used", 403, false, NextStep::GetInvite);
+    /// The code was withdrawn on the CA's device. Params: none.
+    pub const PAIR_WITHDRAWN: RefusalCode =
+        RefusalCode::new("pair-withdrawn", 403, false, NextStep::GetInvite);
+    /// This device is already a member of the namespace. Params:
+    /// `namespace`, `identity`.
+    pub const PAIR_ALREADY_MEMBER: RefusalCode =
+        RefusalCode::new("pair-already-member", 409, false, NextStep::None);
+    /// The namespace is held here under another anchor. Params:
+    /// `namespace`, `held_fingerprint`, `code_fingerprint`.
+    pub const PAIR_NAMESPACE_CONFLICT: RefusalCode = RefusalCode::new(
+        "pair-namespace-conflict",
+        409,
+        false,
+        NextStep::UseOtherDevice,
+    );
+
     // --- issued certificates (ca/issued-list)
 
     /// This node runs no CA, so it issued no certificates. Params: none.

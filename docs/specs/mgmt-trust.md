@@ -752,8 +752,10 @@ effect.
 | `ca/invite-withdraw` | `Uri`: the invite id; `Name`?: the CA | the withdrawn `ndn_cert::InviteEntry` |
 
 An `InviteEntry` is `{id, role?, scope?, created_secs, expires_secs?,
-device?, created_by?, state, ended_secs?, redeemed_for?}`. `state` is
-`outstanding`, `expired`, `redeemed` or `withdrawn`. `device` is a hint: the
+device?, created_by?, state, ended_secs?, redeemed_for?, pairing?}`. `state` is
+`outstanding`, `expired`, `redeemed` or `withdrawn`. `pairing` marks a pairing
+code's invite: `{hint, mode}`, the hex hint token and `token` or
+`token-then-approval` (see Pairing codes). `device` is a hint: the
 invitee's default device name, not a constraint. A request that names no CA
 goes to the device's only CA. Changes are announced on the trust stream as
 `invite-created`, `invite-withdrawn` and `invite-redeemed` (see
@@ -861,6 +863,49 @@ that agrees.
 | `ca-config-invalid` | 400 | no | fix-local | `key`, `error` | a configuration value cannot be used: a name that does not parse, an unknown role or challenge, a challenge without its secret, a store given to an ephemeral CA |
 | `ca-needs-trust-contexts` | 500 | no | fix-local | `prefix` | the CA offers device-approval, which validates admin devices' decisions under the node's trust contexts, but the engine has no security manager |
 | `ca-not-started` | 500 | no | fix-local | `prefix`, `error` | the CA could not be built from what was prepared |
+
+## Pairing codes
+
+A device running a namespace's CA makes pairing codes through
+`ndn_namespace::pair::ca::Pairing` (`CaHost::pairing`): `make`, `list`,
+`withdraw`. A code is `/<ns>/CA <contact> <20 or 36 words>`; its record
+`/<ns>/CA/32=hint/<T>` is answered CA-signed while it is open and with a
+signed gone mark once used, withdrawn or past its expiry. The CA keeps the
+code as an invite (`pairing` set): the hash of its enrolment token, the hint
+token, the expiry, the mode and the suggested device, never the code's secret.
+A code is made only when the namespace's trust context confirms every pairing
+(the role in the approval roles, with an invite required): the joiner then
+opens a `device-approval` request redeeming the token, and the person approves
+on the CA's device. `[ca.pairing]` bounds it (`ttl_minutes` 1–60, default 5;
+`open_max` 4; `new_per_minute` 30; `sessions_per_code` 3).
+
+`pair-lan-only` is a warning carried beside a made code, never a refusal. The
+joiner's codes are reported by the device that reads a code. When the CA
+refuses a request over a limit, its NDNCERT denial text starts with
+`pair-busy: `. The CA also answers `invite-role-needs-approval` (admin, node),
+`invite-expiry-invalid`, `invite-device-invalid`, `invite-not-recorded`,
+`invite-not-made`, `ca-needs-trust-contexts` (no stored context) and
+`ca-store-unreadable` at `make`.
+
+| code | status | retry | next | params | meaning |
+|---|---|---|---|---|---|
+| `pair-busy` | 409 | yes | retry-later | `limit` (`per-minute`, `per-code`), `max`, `retry_after_secs`? | the CA's requests by pairing code in the last minute, or the requesting devices of this code, are at their bound |
+| `pair-too-many-open` | 409 | no | fix-request | `open`, `max` | as many codes as the CA keeps are open: withdraw one or let it expire |
+| `pair-no-contact` | 409 | no | fix-local | `namespace`, `error`? | no relay can be reached by address (a DNS name is resolved when the code is made) and the device has no candidate of its own: add a relay, or pair on the same network |
+| `pair-lan-only` | 409 | no | fix-local | `namespace`, `contact` | warning: no relay is advertised, so the code carries this device's own address and works only on its network |
+| `pair-needs-confirmation` | 409 | no | fix-local | `namespace`, `version`, `advertised` | the trust context does not confirm pairings (role in approval roles, invite required): no code is made; state it in `[ca]` and publish a new version |
+| `pair-no-namespace` | 404 | no | fix-local | `prefix` | a demo CA (not `/<ns>/CA` certified by the root) makes no codes |
+| `pair-unknown` | 404 | no | fix-request | `id` | the CA holds no pairing code with this id |
+| `pair-not-a-pairing-code` | 400 | no | fix-request | `device` | the code names a device, not `/<ns>/CA`: an invitation to a space, for joining |
+| `pair-unreachable` | 504 | yes | retry-later | `contact`, `tries`? | the first contact did not answer, or no record came back |
+| `pair-hint-damaged` | 403 | yes | retry-later | `check` (`name`, `parse`, `signature`), `error`? | the record's name, content or signature failed: damage or an impostor |
+| `pair-anchor-mismatch` | 403 | no | fix-request | `namespace` | the anchor's keyed fingerprint differs from the code's: a wrong code, or not the device that made it |
+| `pair-ca-not-certified` | 403 | no | use-other-device | `certificate`, `why` (`issuer`, `expired`, `revoked`, `name`) | the CA certificate in the record is not issued by the anchor, expired or revoked |
+| `pair-expired` | 403 | no | get-invite | `until` | the code's expiry passed: make a new one |
+| `pair-used` | 403 | no | get-invite | `ended_secs`?, `redeemed_for`? | the code was used already |
+| `pair-withdrawn` | 403 | no | get-invite | — | the code was withdrawn on the CA's device |
+| `pair-already-member` | 409 | no | none | `namespace`, `identity` | this device is a member of the namespace already |
+| `pair-namespace-conflict` | 409 | no | use-other-device | `namespace`, `held_fingerprint`, `code_fingerprint` | the namespace is held here under another anchor |
 
 ## Data inspection
 

@@ -92,8 +92,8 @@ pub use invite::{
 };
 pub use invites::{
     CaInviteListing, CaInvites, CreatedInvite, HostInvites, InviteEntry, InviteEvent,
-    InviteEventKind, InviteInfo, InviteIssuer, InviteObserver, InviteRecord, InviteRequest,
-    InviteState, TokenDenial,
+    InviteEventKind, InviteInfo, InviteIssuer, InviteObserver, InvitePairing, InviteRecord,
+    InviteRequest, InviteState, TokenDenial,
 };
 pub use issued::{CaIssued, CaIssuedListing, HostCas, HostIssued, IssuedEntry};
 pub use namespace::{

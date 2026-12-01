@@ -56,7 +56,7 @@ pub fn new_encryption_iv() -> Result<[u8; 12], CertError> {
 
 /// Fill `buf` from the system RNG. Its failure is an error: a zero salt,
 /// IV or request id would repeat on the next failure.
-pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), CertError> {
+pub fn fill_random(buf: &mut [u8]) -> Result<(), CertError> {
     fill_from(buf, getrandom::getrandom)
 }
 

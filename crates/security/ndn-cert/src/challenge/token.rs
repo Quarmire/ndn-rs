@@ -35,7 +35,7 @@ use crate::{
     error::CertError,
     invites::{
         ENDED_INVITE_RETENTION_SECS, InviteEntry, InviteEvent, InviteEventKind, InviteInfo,
-        InviteObserver, InviteRecord, InviteState, TokenDenial,
+        InviteObserver, InvitePairing, InviteRecord, InviteState, TokenDenial,
     },
     policy::TOKEN_SCOPE_EVIDENCE,
     protocol::CertRequest,
@@ -194,7 +194,7 @@ impl TokenStore {
     /// provisions its own tokens, tests). Invites are made by
     /// [`CaInvites::create`](crate::invites::CaInvites::create).
     pub fn add(&self, token: &str) -> Result<InviteEntry, CertError> {
-        self.insert(token, None, None, None, None, "")
+        self.insert(token, None, None, None, None, "", None)
     }
 
     /// Record a token the caller chose, bounded by an optional TTL and/or
@@ -213,11 +213,12 @@ impl TokenStore {
             .as_ref()
             .and_then(|s| s.components().last())
             .and_then(Role::from_component);
-        self.insert(token, role, scope, expires_secs, None, "")
+        self.insert(token, role, scope, expires_secs, None, "", None)
     }
 
     /// Record the invite of `token`, persisted before it is held. Refuses a
     /// token already held.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &self,
         token: &str,
@@ -226,6 +227,7 @@ impl TokenStore {
         expires_secs: Option<u64>,
         device: Option<String>,
         created_by: &str,
+        pairing: Option<InvitePairing>,
     ) -> Result<InviteEntry, CertError> {
         let hash = token_hash(token);
         let now = now_secs();
@@ -256,6 +258,7 @@ impl TokenStore {
                 state: InviteState::Outstanding,
                 ended_secs: None,
                 redeemed_for: None,
+                pairing,
             },
         };
         if let Some(store) = &self.inner.persist {
@@ -279,6 +282,14 @@ impl TokenStore {
             .collect();
         listed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
         listed.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// The invite of `token` as listed now (an outstanding one past its
+    /// expiry is `expired`); `None` when it is not one of this CA's.
+    pub fn get(&self, token: &str) -> Option<InviteEntry> {
+        self.entries()
+            .get(&token_hash(token))
+            .map(|e| e.record.entry(now_secs()))
     }
 
     /// Withdraw the invite `id` (outstanding or expired): its token is
@@ -513,6 +524,7 @@ mod tests {
                 Some(now_secs()),
                 None,
                 "",
+                None,
             )
             .unwrap();
         assert!(!store.is_live("member-m3"));

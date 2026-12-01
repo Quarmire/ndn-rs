@@ -108,6 +108,24 @@ pub struct InviteInfo {
     /// The name it certified, once redeemed (when the CA knew it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redeemed_for: Option<String>,
+    /// Set when the invite is a pairing code's (`ndn_namespace::pair`): its
+    /// token is derived from the code's secret, which the CA never keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<InvitePairing>,
+}
+
+/// What a pairing code's invite keeps besides an invite's fields (its
+/// expiry `U` is [`InviteInfo::expires_secs`], its device the suggested
+/// device): the hint token naming the CA's record, and what the joiner
+/// runs. Never the code's secret nor the token.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InvitePairing {
+    /// Lowercase hex of the hint token `T`: the record is
+    /// `<ca>/32=hint/<T>`.
+    pub hint: String,
+    /// What the joiner runs, as `ndn_namespace::pair::wire::PairMode`
+    /// names it (`token`, `token-then-approval`).
+    pub mode: String,
 }
 
 /// An invite with its id, as listed by [`CaInvites::list`].
@@ -286,6 +304,33 @@ impl TokenDenial {
     }
 }
 
+/// No random token or id could be drawn.
+fn not_made(e: crate::CertError) -> TrustRefusal {
+    TrustRefusal::new(
+        code::INVITE_NOT_MADE,
+        format!("no random token could be drawn ({e}); no invite was made"),
+    )
+    .with("error", &e)
+}
+
+/// A suggested device name, checked; `None` when none (or blank) is given.
+fn device_hint(device: Option<&str>) -> Result<Option<String>, TrustRefusal> {
+    match device.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(device) => {
+            validate_device_name(device).map_err(|e| {
+                TrustRefusal::new(
+                    code::INVITE_DEVICE_INVALID,
+                    format!("{device:?} is not a device name: {e}"),
+                )
+                .with("device", device)
+                .with("error", &e)
+            })?;
+            Ok(Some(device.to_owned()))
+        }
+    }
+}
+
 /// A CA's invites: its [`TokenStore`] (the `token` challenge redeems from
 /// it) and what its links name. Cloning shares the store.
 #[derive(Clone)]
@@ -321,18 +366,7 @@ impl CaInvites {
             TrustRefusal::new(code::INVITE_ROLE_UNKNOWN, e.to_string())
                 .with("role", request.role.trim())
         })?;
-        if !matches!(role, Role::Member | Role::Guest) {
-            return Err(TrustRefusal::new(
-                code::INVITE_ROLE_NEEDS_APPROVAL,
-                format!(
-                    "{namespace} certifies {role} devices only on an admin's approval, never by \
-                     an invite: invite a member or a guest, or have the device ask for the {role} \
-                     role with the namespace's anchor link"
-                ),
-            )
-            .with("role", role)
-            .with("namespace", namespace));
-        }
+        self.invitable(role)?;
         let now = crate::approval::now_secs();
         let expires_secs = match request.ttl_secs {
             None => None,
@@ -347,27 +381,7 @@ impl CaInvites {
                 }
             },
         };
-        let device = match request.device.as_deref().map(str::trim) {
-            None | Some("") => None,
-            Some(device) => {
-                validate_device_name(device).map_err(|e| {
-                    TrustRefusal::new(
-                        code::INVITE_DEVICE_INVALID,
-                        format!("{device:?} is not a device name: {e}"),
-                    )
-                    .with("device", device)
-                    .with("error", &e)
-                })?;
-                Some(device.to_owned())
-            }
-        };
-        let not_made = |e: crate::CertError| {
-            TrustRefusal::new(
-                code::INVITE_NOT_MADE,
-                format!("no random token could be drawn ({e}); no invite was made"),
-            )
-            .with("error", &e)
-        };
+        let device = device_hint(request.device.as_deref())?;
         let mut secret = [0u8; TOKEN_BYTES];
         crate::ecdh::fill_random(&mut secret).map_err(not_made)?;
         let secret: String = secret.iter().map(|b| format!("{b:02x}")).collect();
@@ -378,24 +392,7 @@ impl CaInvites {
             token = token_with_expiry(&token, at);
         }
         let scope = role_prefix(namespace, role);
-        let entry = self
-            .tokens
-            .insert(
-                &token,
-                Some(role),
-                Some(scope.clone()),
-                expires_secs,
-                device.clone(),
-                created_by,
-            )
-            .map_err(|e| match e {
-                crate::CertError::Storage(e) => TrustRefusal::new(
-                    code::INVITE_NOT_RECORDED,
-                    format!("the CA could not record the invite ({e}); no invite was made"),
-                )
-                .with("error", e),
-                other => not_made(other),
-            })?;
+        let entry = self.record(&token, role, expires_secs, device.clone(), created_by, None)?;
         let envelope = TrustEnvelope::Invite {
             ca_prefix: self.issuer.ca_prefix.to_string(),
             identity_namespace: scope.to_string(),
@@ -412,6 +409,81 @@ impl CaInvites {
             token,
             link: envelope.to_uri(),
         })
+    }
+
+    /// Record the invite of a pairing code: `token` is the code's enrolment
+    /// token (derived from its secret by the maker, which keeps neither),
+    /// for a `member` or `guest`, redeemable once until `expires_secs`, with
+    /// the suggested `device` and the code's `pairing` fields. Only the
+    /// token's hash is kept; recorded before it is returned.
+    pub fn create_pairing(
+        &self,
+        token: &str,
+        role: Role,
+        expires_secs: u64,
+        device: Option<&str>,
+        created_by: &str,
+        pairing: InvitePairing,
+    ) -> Result<InviteEntry, TrustRefusal> {
+        self.invitable(role)?;
+        let device = device_hint(device)?;
+        self.record(
+            token,
+            role,
+            Some(expires_secs),
+            device,
+            created_by,
+            Some(pairing),
+        )
+    }
+
+    /// Refuses a role an invite never admits (admin, node).
+    fn invitable(&self, role: Role) -> Result<(), TrustRefusal> {
+        if matches!(role, Role::Member | Role::Guest) {
+            return Ok(());
+        }
+        let namespace = &self.issuer.namespace;
+        Err(TrustRefusal::new(
+            code::INVITE_ROLE_NEEDS_APPROVAL,
+            format!(
+                "{namespace} certifies {role} devices only on an admin's approval, never by \
+                 an invite: invite a member or a guest, or have the device ask for the {role} \
+                 role with the namespace's anchor link"
+            ),
+        )
+        .with("role", role)
+        .with("namespace", namespace))
+    }
+
+    /// Hold the invite of `token` scoped to `role`, recorded first.
+    fn record(
+        &self,
+        token: &str,
+        role: Role,
+        expires_secs: Option<u64>,
+        device: Option<String>,
+        created_by: &str,
+        pairing: Option<InvitePairing>,
+    ) -> Result<InviteEntry, TrustRefusal> {
+        let scope = role_prefix(&self.issuer.namespace, role);
+        self.tokens
+            .insert(
+                token,
+                Some(role),
+                Some(scope),
+                expires_secs,
+                device,
+                created_by,
+                pairing,
+            )
+            .map_err(|e| match e {
+                crate::CertError::Storage(e) => TrustRefusal::new(
+                    code::INVITE_NOT_RECORDED,
+                    format!("the CA could not record the invite ({e}); no invite was made"),
+                )
+                .with("error", e),
+                other => not_made(other),
+            })
     }
 
     /// Every invite the CA holds (outstanding, and ended ones it still
@@ -740,6 +812,7 @@ mod tests {
                 Some(now),
                 None,
                 "",
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -873,6 +946,7 @@ mod tests {
             state: InviteState::Withdrawn,
             ended_secs: Some(old),
             redeemed_for: None,
+            pairing: None,
         };
         store
             .record_invite(&InviteRecord {
