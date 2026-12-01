@@ -392,10 +392,10 @@ impl MgmtClient {
             .await
     }
 
-    /// `ca/issued-list`: the certificates the CA `ca` names issued, or every
-    /// CA of the daemon's when `None` — by identity, newest first, each with
-    /// its role and device (under the namespace's role layout), validity
-    /// and whether the held trust context or the CA revokes it. Local
+    /// `ca/issued-list`: the keys the CA `ca` names certified, or every
+    /// CA of the daemon's when `None` — one entry per key in the devices
+    /// order, each with its role and device (under the namespace's role
+    /// layout), its newest certificate's validity and its `state`. Local
     /// operators only. A refusal (`issued-no-ca`, `issued-ca-unknown`) is
     /// [`ForwarderError::Command`] carrying a structured refusal
     /// ([`crate::trust_refusal_in`]).
