@@ -1353,7 +1353,7 @@ async fn a_latest_datagram_emitted_during_a_run_that_takes_seconds_does_not_end_
 /// trigger queues sits at the tail behind about 5,000 of them, so a receiver finds more than the
 /// 4,096 frames it holds at uncovered. Opened, the stream is read by the receiver: nothing is
 /// forgotten, held or told.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "current_thread")]
 async fn three_thousand_names_queued_on_a_stalled_stream_are_cut_by_checkpoints() {
     let ck = ck_with(
         ChannelMode::Reliable,
@@ -1365,6 +1365,8 @@ async fn three_thousand_names_queued_on_a_stalled_stream_are_cut_by_checkpoints(
         super::config::CHECKPOINT_MAX,
     )
     .await;
+    ck.pause_tick();
+    tokio::time::pause();
     let bob = ck.bob().space(&space()).expect("bob holds the space");
     for i in 0..3_000u32 {
         let at = Name::root().append(format!("n{i}"));
@@ -1382,21 +1384,34 @@ async fn three_thousand_names_queued_on_a_stalled_stream_are_cut_by_checkpoints(
         .get(&space(), ChannelMode::Reliable, 0)
         .expect("bob's channel");
     let _pump = Pump::start(&ck.link, ck.carol());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // The clock is tokio's, paused, and moves a millisecond for each round of the tasks: the
+    // receiver's silence rule (3 s with no verified checkpoint) is a clock, and a machine that
+    // is slow ends the session of a receiver that is only starved (seen: eight in ten runs of
+    // this case with three copies of the suite on the machine). What is asked is that the
+    // checkpoints come by what was queued, not by the time.
     let report = || rx_report(&carol.chan.stats.rx);
-    while carol.chan.stats.rx.messages.get() < 3_000 || !tx.is_idle() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the receiver did not read the 3,000 messages in 30 s: {}",
-            report()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    for _ in 0..30_000 {
+        let rx = &carol.chan.stats.rx;
+        if (rx.messages.get() >= 3_000 && tx.is_idle()) || rx.unverifiable.get() > 0 {
+            break;
+        }
+        super::checkpoint_flow_tests::settle().await;
+        tokio::time::advance(Duration::from_millis(1)).await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let rx = &carol.chan.stats.rx;
+    assert!(
+        rx.messages.get() >= 3_000 && tx.is_idle(),
+        "the receiver did not read the 3,000 messages: {}",
+        report()
+    );
     assert_eq!(
-        (rx.unchecked.get(), rx.held.get(), rx.held_dropped.get()),
-        (0, 0, 0),
+        (
+            rx.unverifiable.get(),
+            rx.unchecked.get(),
+            rx.held.get(),
+            rx.held_dropped.get()
+        ),
+        (0, 0, 0, 0),
         "{}",
         report()
     );
