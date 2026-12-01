@@ -193,12 +193,18 @@ const DATA: &str = "06fd015e07210803616e6e08024341200468696e7408102a3c513f7461bd
                     ef8d7ca2b97353520607f3b90af2df8d06ff8612ce2a863a7f27c6697590d8374bd30ac6a9cc\
                     b808ad493a867994f281350a";
 const GONE: [&str; 3] = [
-    "fd08434cfd084f0101fd084d43064107120803616e6e0802434108034b455908026b3115046365727416031b01\
-     0017201fd5e96508aeaeb978469ddbc770eeb4f86b2c262350b635fd22776456e4a49a",
-    "fd08434cfd084f0102fd084d43064107120803616e6e0802434108034b455908026b3115046365727416031b01\
-     0017201fd5e96508aeaeb978469ddbc770eeb4f86b2c262350b635fd22776456e4a49a",
-    "fd08434cfd084f0103fd084d43064107120803616e6e0802434108034b455908026b3115046365727416031b01\
-     0017201fd5e96508aeaeb978469ddbc770eeb4f86b2c262350b635fd22776456e4a49a",
+    "fd08438afd084f0101fd084b3a0638070a0803616e6e0803637478150363747816031b010017203778fb81a4225797\
+     2a5d853fc4899e4f8422d2a689ecec53e91609eadc189f51fd084d43064107120803616e6e0802434108034b4559\
+     08026b3115046365727416031b010017201fd5e96508aeaeb978469ddbc770eeb4f86b2c262350b635fd22776456\
+     e4a49a",
+    "fd08438afd084f0102fd084b3a0638070a0803616e6e0803637478150363747816031b010017203778fb81a4225797\
+     2a5d853fc4899e4f8422d2a689ecec53e91609eadc189f51fd084d43064107120803616e6e0802434108034b4559\
+     08026b3115046365727416031b010017201fd5e96508aeaeb978469ddbc770eeb4f86b2c262350b635fd22776456\
+     e4a49a",
+    "fd08438afd084f0103fd084b3a0638070a0803616e6e0803637478150363747816031b010017203778fb81a4225797\
+     2a5d853fc4899e4f8422d2a689ecec53e91609eadc189f51fd084d43064107120803616e6e0802434108034b4559\
+     08026b3115046365727416031b010017201fd5e96508aeaeb978469ddbc770eeb4f86b2c262350b635fd22776456\
+     e4a49a",
 ];
 
 fn ctx() -> Bytes {
@@ -279,6 +285,7 @@ fn c48_a_gone_mark_for_each_reason_is_the_golden_octets() {
         let golden: String = golden.split_whitespace().collect();
         let record = PairRecord::Gone(PairGone {
             reason,
+            context: ctx(),
             ca_cert: cert(),
         });
         assert_eq!(hex(&record.encode()), golden, "{reason:?}");
@@ -290,6 +297,7 @@ fn c48_a_gone_mark_for_each_reason_is_the_golden_octets() {
     }
     let bad = PairRecord::Gone(PairGone {
         reason: PairGoneReason::Used,
+        context: ctx(),
         ca_cert: cert(),
     })
     .encode();
@@ -331,9 +339,18 @@ fn an_unknown_odd_field_is_refused_and_an_unknown_even_one_skipped() {
 fn a_record_missing_a_field_repeating_one_or_of_another_type_is_refused() {
     // PairCaCert repeated.
     assert!(PairRecord::decode(with_field(HINT, tlv::PAIR_CA_CERT, &cert())).is_err());
-    // A gone mark without its certificate.
+    // A gone mark without its certificate, and one without its context.
     let mut w = ndn_tlv::TlvWriter::new();
-    w.write_nested(tlv::PAIR_GONE, |w| w.write_tlv(tlv::PAIR_GONE_REASON, &[1]));
+    w.write_nested(tlv::PAIR_GONE, |w| {
+        w.write_tlv(tlv::PAIR_GONE_REASON, &[1]);
+        w.write_tlv(tlv::PAIR_CONTEXT, &ctx());
+    });
+    assert!(PairRecord::decode(w.finish()).is_err());
+    let mut w = ndn_tlv::TlvWriter::new();
+    w.write_nested(tlv::PAIR_GONE, |w| {
+        w.write_tlv(tlv::PAIR_GONE_REASON, &[1]);
+        w.write_tlv(tlv::PAIR_CA_CERT, &cert());
+    });
     assert!(PairRecord::decode(w.finish()).is_err());
     // A context that is not a Data.
     let mut w = ndn_tlv::TlvWriter::new();

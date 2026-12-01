@@ -27,7 +27,7 @@ use ndn_config::{ControlParameters, ControlResponse};
 use ndn_engine::{EngineBuilder, EngineConfig};
 use ndn_face_local::InProcFace;
 use ndn_mgmt::{MgmtHandles, mount_management};
-use ndn_packet::{Data, Name, encode::InterestBuilder};
+use ndn_packet::{Name, encode::InterestBuilder};
 use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
@@ -127,7 +127,7 @@ async fn web_wire_cs_config_returns_200() {
     handle.send(interest).await.expect("send Interest");
     let data_wire = recv_response(&handle).await;
 
-    let data = Data::decode(data_wire).expect("Data decode");
+    let data = crate::support::mgmt_data(data_wire).expect("Data decode");
     let content = data.content().cloned().unwrap_or_default();
     let cr = ControlResponse::decode(content).expect("ControlResponse decode");
     assert!(
@@ -151,7 +151,7 @@ async fn web_wire_status_general_returns_dataset() {
     handle.send(interest).await.expect("send Interest");
     let data_wire = recv_response(&handle).await;
 
-    let data = Data::decode(data_wire).expect("Data decode");
+    let data = crate::support::mgmt_data(data_wire).expect("Data decode");
     let content = data.content().cloned().unwrap_or_default();
     // status/general is the spec NFD ForwarderStatus (GeneralStatus) dataset.
     let gs = ndn_mgmt_wire::GeneralStatus::decode(content).expect("GeneralStatus decode");
@@ -176,7 +176,7 @@ async fn web_wire_faces_list_returns_dataset() {
     handle.send(interest).await.expect("send Interest");
     let data_wire = recv_response(&handle).await;
 
-    let data = Data::decode(data_wire).expect("Data decode");
+    let data = crate::support::mgmt_data(data_wire).expect("Data decode");
     let content = data.content().cloned().unwrap_or_default();
     // Dataset replies are concatenated FaceStatus TLVs — at least the
     // test face itself should appear, so the content is non-empty.

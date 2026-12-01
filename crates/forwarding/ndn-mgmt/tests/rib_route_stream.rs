@@ -19,7 +19,7 @@ use ndn_face_local::{InProcFace, InProcHandle};
 use ndn_heap::{Config, Node, Readers, Share, Transport};
 use ndn_ipc::ForwarderClient;
 use ndn_mgmt::{MgmtHandles, mount_management};
-use ndn_packet::{Data, Interest, Name, encode::InterestBuilder};
+use ndn_packet::{Interest, Name, encode::InterestBuilder};
 use ndn_security::{SecurityManager, SignedTrustContext, TrustSchema, Validator};
 use ndn_transport::{FaceId, FaceKind};
 use tokio_util::sync::CancellationToken;
@@ -119,7 +119,7 @@ async fn ask_raw(
         .build();
     handle.send(interest).await.expect("send the Interest");
     let wire = tokio::time::timeout(wait, handle.recv()).await.ok()??;
-    let data = Data::decode(wire).expect("Data");
+    let data = crate::support::mgmt_data(wire).expect("Data");
     assert_eq!(*data.name, name, "answered at the requested name");
     Some(data.content().cloned().unwrap_or_default())
 }

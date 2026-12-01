@@ -35,14 +35,16 @@ use ndn_cert::{
     InviteState, Role,
 };
 use ndn_invite::{Contact, HintKind, LinkHint, SECRET_LEN};
-use ndn_packet::{Data, Name, NameComponent};
+use ndn_packet::{Name, NameComponent};
 use ndn_security::{SignedTrustContext, Signer};
 use parking_lot::Mutex;
+use zeroize::Zeroizing;
 
 use super::wire::{
     PairGone, PairGoneReason, PairHint, PairMode, PairRecord, PairRole, sign_record,
 };
 use super::{DEFAULT_TTL, TTL_MAX, TTL_MIN, enrolment_token, hint_token, pairing_code};
+use crate::ca_host::newest_context;
 use crate::{ContextStore, TrustRefusal, code};
 
 /// How long a signed record is reused for the same answer (as ndn-invite keeps its hint).
@@ -153,8 +155,8 @@ pub struct PairRequest {
     pub own: Option<LinkHint>,
 }
 
-/// A code just made: the only time its text exists.
-#[derive(Clone, Debug)]
+/// A code just made: the only time its text exists. Its `Debug` prints the code redacted.
+#[derive(Clone)]
 pub struct MadeCode {
     /// The invite's id (to list and withdraw it).
     pub id: String,
@@ -176,6 +178,22 @@ pub struct MadeCode {
     pub warnings: Vec<TrustRefusal>,
 }
 
+impl std::fmt::Debug for MadeCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MadeCode")
+            .field("id", &self.id)
+            .field("code", &"<secret>")
+            .field("contact", &self.contact)
+            .field("until", &self.until)
+            .field("role", &self.role)
+            .field("mode", &self.mode)
+            .field("hint_name", &self.hint_name)
+            .field("entry", &self.entry)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
+
 /// What the CA signs pairing records with.
 pub(crate) struct CaSide {
     pub(crate) namespace: Name,
@@ -190,17 +208,23 @@ pub(crate) struct CaSide {
 #[derive(Default)]
 struct Limits {
     recent: VecDeque<Instant>,
+    /// The keys that requested by each open code; a code that ended is forgotten.
     keys: HashMap<String, HashSet<String>>,
 }
 
 impl Limits {
+    /// Count a request presenting a pairing token for `key`: against the CA's per-minute bound
+    /// always, and against `code_id`'s per-code bound when the token is that open code's.
+    /// `is_open` says whether a code is still open; the sets of those that ended are dropped.
     fn admit(
         &mut self,
         policy: &PairingPolicy,
-        code_id: &str,
+        code_id: Option<&str>,
         key: &str,
         now: Instant,
+        is_open: impl Fn(&str) -> bool,
     ) -> Result<(), TrustRefusal> {
+        self.keys.retain(|id, _| is_open(id));
         while self
             .recent
             .front()
@@ -223,20 +247,22 @@ impl Limits {
             .with("max", policy.new_per_minute)
             .with("retry_after_secs", after));
         }
-        let keys = self.keys.entry(code_id.to_owned()).or_default();
-        if !keys.contains(key) && keys.len() >= policy.sessions_per_code {
-            return Err(TrustRefusal::new(
-                code::PAIR_BUSY,
-                format!(
-                    "this code was tried by {} devices already: make a new code on the CA's \
-                     device, or try again from the device that tried first",
-                    policy.sessions_per_code
-                ),
-            )
-            .with("limit", "per-code")
-            .with("max", policy.sessions_per_code));
+        if let Some(code_id) = code_id {
+            let keys = self.keys.entry(code_id.to_owned()).or_default();
+            if !keys.contains(key) && keys.len() >= policy.sessions_per_code {
+                return Err(TrustRefusal::new(
+                    code::PAIR_BUSY,
+                    format!(
+                        "this code was tried by {} devices already: make a new code on the CA's \
+                         device, or try again from the device that tried first",
+                        policy.sessions_per_code
+                    ),
+                )
+                .with("limit", "per-code")
+                .with("max", policy.sessions_per_code));
+            }
+            keys.insert(key.to_owned());
         }
-        keys.insert(key.to_owned());
         self.recent.push_back(now);
         Ok(())
     }
@@ -249,20 +275,20 @@ struct Inner {
     /// Where the namespace's trust contexts are kept: [`Pairing::make`] and every answer read
     /// its newest version there.
     contexts: Arc<dyn ContextStore>,
-    /// Each open code's own link hint, by hint token (in memory: it only helps reach).
+    /// Each open code's own link hint, by hint token (in memory: it only helps reach); dropped
+    /// when the code ends.
     links: Mutex<HashMap<String, LinkHint>>,
+    /// Every code the CA holds (open, and ended ones still listed), by hint token: its invite
+    /// id. An answer for a `T` not here reads nothing.
+    codes: Mutex<HashMap<String, String>>,
+    /// The codes that may still be open, by invite id: their `U` and hint token. One that is
+    /// found ended leaves.
+    open: Mutex<HashMap<String, (u64, String)>>,
     limits: Mutex<Limits>,
     /// One make at a time, so the open-code bound holds.
     making: tokio::sync::Mutex<()>,
     /// Signed answers by hint token: when, which record, the Data.
-    served: Mutex<HashMap<String, (Instant, PairAnswerKind, Bytes)>>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum PairAnswerKind {
-    /// Open, carrying this context Data.
-    Open(Bytes),
-    Gone(PairGoneReason),
+    served: Mutex<HashMap<String, (Instant, PairRecord, Bytes)>>,
 }
 
 /// A CA's pairing codes ([`crate::ca_host::CaHost::pairing`]). Cloning shares it.
@@ -292,6 +318,18 @@ impl Pairing {
         ca: Option<CaSide>,
         contexts: Arc<dyn ContextStore>,
     ) -> Self {
+        let (mut codes, mut open) = (HashMap::new(), HashMap::new());
+        for entry in invites.list() {
+            let Some(pairing) = &entry.info.pairing else {
+                continue;
+            };
+            codes.insert(pairing.hint.clone(), entry.id.clone());
+            if let (InviteState::Outstanding, Some(until)) =
+                (entry.info.state, entry.info.expires_secs)
+            {
+                open.insert(entry.id.clone(), (until, pairing.hint.clone()));
+            }
+        }
         Self {
             inner: Arc::new(Inner {
                 policy,
@@ -299,6 +337,8 @@ impl Pairing {
                 ca,
                 contexts,
                 links: Mutex::default(),
+                codes: Mutex::new(codes),
+                open: Mutex::new(open),
                 limits: Mutex::default(),
                 making: tokio::sync::Mutex::new(()),
                 served: Mutex::default(),
@@ -321,14 +361,28 @@ impl Pairing {
 
     /// [`hint_prefix`](Self::hint_prefix) while a code is open (neither used, withdrawn nor
     /// past its `U`), else `None`: what keeps this device's first-contact admission open for a
-    /// code made on its own network (`docs/specs/pairing.md` §5, ndn-link §8.6).
+    /// code made on its own network (`docs/specs/pairing.md` §5, ndn-link §8.6). Asked per
+    /// packet on an introduction link: it looks only at the codes that may still be open.
     pub fn open_hint_prefix(&self) -> Option<Name> {
         let now = now_secs();
-        let open = self.list().iter().any(|e| {
-            e.info.state == InviteState::Outstanding
-                && e.info.expires_secs.is_some_and(|u| !token_expired(u, now))
+        let mut open = self.inner.open.lock();
+        let mut ended = Vec::new();
+        open.retain(|id, (until, hint)| {
+            let still = !token_expired(*until, now) && self.is_open(id, now);
+            if !still {
+                ended.push(std::mem::take(hint));
+            }
+            still
         });
-        open.then(|| self.hint_prefix()).flatten()
+        let any = !open.is_empty();
+        drop(open);
+        if !ended.is_empty() {
+            let mut links = self.inner.links.lock();
+            for hint in &ended {
+                links.remove(hint);
+            }
+        }
+        any.then(|| self.hint_prefix()).flatten()
     }
 
     fn ca(&self) -> Result<&CaSide, TrustRefusal> {
@@ -382,16 +436,17 @@ impl Pairing {
             .with("ttl_secs", ttl.as_secs()));
         }
 
-        let (ctx, _) = newest(self.inner.contexts.as_ref(), namespace)?.ok_or_else(|| {
-            TrustRefusal::new(
-                code::CA_NEEDS_TRUST_CONTEXTS,
-                format!(
-                    "no trust context of {namespace} is stored on this device, so a code could \
+        let (ctx, _) =
+            newest_context(self.inner.contexts.as_ref(), namespace)?.ok_or_else(|| {
+                TrustRefusal::new(
+                    code::CA_NEEDS_TRUST_CONTEXTS,
+                    format!(
+                        "no trust context of {namespace} is stored on this device, so a code could \
                      carry none: adopt the namespace's context here first"
-                ),
-            )
-            .with("prefix", &ca.ca_prefix)
-        })?;
+                    ),
+                )
+                .with("prefix", &ca.ca_prefix)
+            })?;
         let mode = confirmed_mode(&ctx, role)?;
 
         let _making = self.inner.making.lock().await;
@@ -412,8 +467,9 @@ impl Pairing {
             .with("max", self.inner.policy.open_max));
         }
 
-        let mut secret = [0u8; SECRET_LEN];
-        ndn_cert::ecdh::fill_random(&mut secret).map_err(|e| {
+        // `S` and `K` are overwritten when they go, on every path: only the code's text leaves.
+        let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+        ndn_cert::ecdh::fill_random(&mut secret[..]).map_err(|e| {
             TrustRefusal::new(
                 code::INVITE_NOT_MADE,
                 format!("no random secret could be drawn ({e}); no code was made"),
@@ -425,7 +481,7 @@ impl Pairing {
             .await?;
 
         let until = now_secs().saturating_add(ttl.as_secs());
-        let token = enrolment_token(&secret, pair_role, until);
+        let token = Zeroizing::new(enrolment_token(&secret, pair_role, until));
         let t = hint_token(&secret);
         let hint = hex(&t);
         let entry = self.inner.invites.create_pairing(
@@ -439,6 +495,14 @@ impl Pairing {
                 mode: mode.as_str().to_owned(),
             },
         )?;
+        self.inner
+            .codes
+            .lock()
+            .insert(hint.clone(), entry.id.clone());
+        self.inner
+            .open
+            .lock()
+            .insert(entry.id.clone(), (until, hint.clone()));
         if let Some(own) = &request.own {
             self.inner.links.lock().insert(hint, own.clone());
         }
@@ -562,7 +626,8 @@ impl Pairing {
     }
 
     /// The CA-signed answer to `name` (`<ns>/CA/32=hint/<T>`); `None` for a `T` the CA holds no
-    /// code of, or any other name.
+    /// code of, or any other name, and while the namespace's newest stored context cannot be
+    /// read (never an older one in its place).
     pub async fn answer(&self, name: &Name) -> Option<Bytes> {
         self.answer_at(name, now_secs()).await
     }
@@ -574,13 +639,11 @@ impl Pairing {
             return None;
         }
         let hint = hex(&t);
-        let record = self.record_of(&hint, now)?;
-        let kind = match &record {
-            PairRecord::Hint(h) => PairAnswerKind::Open(h.context.clone()),
-            PairRecord::Gone(g) => PairAnswerKind::Gone(g.reason),
-        };
+        // A `T` the CA holds no code of costs one map lookup: no store is read.
+        let id = self.inner.codes.lock().get(&hint).cloned()?;
+        let record = self.record_of(&hint, &id, now)?;
         if let Some((at, served, wire)) = self.inner.served.lock().get(&hint)
-            && *served == kind
+            && *served == record
             && at.elapsed() < HINT_CACHE
         {
             return Some(wire.clone());
@@ -594,24 +657,33 @@ impl Pairing {
         };
         let mut served = self.inner.served.lock();
         served.retain(|_, (at, _, _)| at.elapsed() < HINT_CACHE);
-        served.insert(hint, (Instant::now(), kind, wire.clone()));
+        served.insert(hint, (Instant::now(), record, wire.clone()));
         Some(wire)
     }
 
-    /// The record of the code whose hint token is `hint` (hex), at `now`.
-    fn record_of(&self, hint: &str, now: u64) -> Option<PairRecord> {
+    /// The record of the code `id` whose hint token is `hint` (hex), at `now`: its invite found
+    /// without listing the store, and the namespace's newest context read alone.
+    fn record_of(&self, hint: &str, id: &str, now: u64) -> Option<PairRecord> {
         let ca = self.inner.ca.as_ref()?;
-        let entry = self
-            .inner
-            .invites
-            .list()
-            .into_iter()
-            .find(|e| e.info.pairing.as_ref().is_some_and(|p| p.hint == hint))?;
+        let Some(entry) = self.inner.invites.tokens().find(|r| r.id == id) else {
+            // Forgotten (ended long ago): no longer held.
+            self.inner.codes.lock().remove(hint);
+            return None;
+        };
         let info = &entry.info;
         let until = info.expires_secs?;
+        let context = match newest_context(self.inner.contexts.as_ref(), &ca.namespace) {
+            Ok(Some((_, data))) => data.raw().clone(),
+            Ok(None) => return None,
+            Err(refusal) => {
+                tracing::warn!(target: "ca", ?refusal, "pairing: no trust context to answer with");
+                return None;
+            }
+        };
         let gone = |reason| {
             Some(PairRecord::Gone(PairGone {
                 reason,
+                context: context.clone(),
                 ca_cert: ca.ca_cert.clone(),
             }))
         };
@@ -632,14 +704,6 @@ impl Pairing {
             .pairing
             .as_ref()
             .and_then(|p| PairMode::from_name(&p.mode))?;
-        let context = match newest(self.inner.contexts.as_ref(), &ca.namespace) {
-            Ok(Some((_, data))) => data,
-            Ok(None) => return None,
-            Err(refusal) => {
-                tracing::warn!(target: "ca", ?refusal, "pairing: no trust context to answer with");
-                return None;
-            }
-        };
         Some(PairRecord::Hint(PairHint {
             until,
             role,
@@ -654,35 +718,28 @@ impl Pairing {
         }))
     }
 
-    /// Count a request presenting the token of the open code `code_id` for `key`.
-    fn admit(&self, code_id: &str, key: &str, now: Instant) -> Result<(), TrustRefusal> {
+    /// Whether the code `id` is open now (neither used, withdrawn nor past its `U`).
+    fn is_open(&self, id: &str, now: u64) -> bool {
+        self.inner
+            .invites
+            .tokens()
+            .find(|r| r.id == id)
+            .is_some_and(|e| {
+                e.info.state == InviteState::Outstanding
+                    && e.info.expires_secs.is_some_and(|u| !token_expired(u, now))
+            })
+    }
+
+    /// Count a request presenting a code's token for `key`: `code_id` when it is an open code's.
+    fn admit(&self, code_id: Option<&str>, key: &str, now: Instant) -> Result<(), TrustRefusal> {
+        let secs = now_secs();
         self.inner
             .limits
             .lock()
-            .admit(&self.inner.policy, code_id, key, now)
+            .admit(&self.inner.policy, code_id, key, now, |id| {
+                self.is_open(id, secs)
+            })
     }
-}
-
-/// The newest stored trust context of `namespace` with its Data.
-fn newest(
-    contexts: &dyn ContextStore,
-    namespace: &Name,
-) -> Result<Option<(SignedTrustContext, Bytes)>, TrustRefusal> {
-    let stored = contexts.stored_contexts().map_err(|e| {
-        TrustRefusal::new(
-            code::CA_STORE_UNREADABLE,
-            format!("reading the stored trust contexts: {e}"),
-        )
-        .with("what", "contexts")
-        .with("location", contexts.location())
-        .with("error", e)
-    })?;
-    Ok(stored
-        .into_iter()
-        .filter_map(|s| s.read.ok())
-        .filter(|(ctx, _)| ctx.namespace() == namespace)
-        .max_by_key(|(ctx, _)| ctx.version())
-        .map(|(ctx, data): (SignedTrustContext, Data)| (ctx, data.raw().clone())))
 }
 
 /// The mode the context dictates for a code of `role`: confirmed at the CA's device
@@ -736,27 +793,29 @@ impl ChallengeHandler for PairLimited {
         state: &'a ChallengeState,
         parameters: &'a serde_json::Map<String, serde_json::Value>,
     ) -> Pin<Box<dyn Future<Output = Result<ChallengeOutcome, CertError>> + Send + 'a>> {
-        let open_code = parameters
-            .get("token")
-            .and_then(|v| v.as_str())
-            .and_then(|t| self.pairing.inner.invites.tokens().get(t))
-            .filter(|e| e.info.pairing.is_some() && e.info.state == InviteState::Outstanding);
-        if let Some(entry) = open_code {
-            let key = ["request_name", "key"]
-                .iter()
-                .find_map(|k| state.data.get(*k).and_then(|v| v.as_str()))
-                .unwrap_or_default();
-            if let Err(refusal) = self.pairing.admit(&entry.id, key, Instant::now()) {
-                tracing::warn!(target: "ca", code = %entry.id, reason = %refusal.reason, "pairing: request refused");
-                let denial = format!("{}: {}", refusal.code, refusal.reason);
-                return Box::pin(async move { Ok(ChallengeOutcome::Denied(denial)) });
+        if let Some(token) = parameters.get("token").and_then(|v| v.as_str()) {
+            let entry = self.pairing.inner.invites.tokens().get(token);
+            // A token of an invite link is no pairing request; any other token (an open code's,
+            // a spent code's, or one this CA never made, a guess) counts against the CA's
+            // per-minute bound, and an open code's against its own.
+            if entry.as_ref().is_none_or(|e| e.info.pairing.is_some()) {
+                let open = entry
+                    .filter(|e| {
+                        e.info.pairing.is_some() && e.info.state == InviteState::Outstanding
+                    })
+                    .map(|e| e.id);
+                let key = ["request_name", "key"]
+                    .iter()
+                    .find_map(|k| state.data.get(*k).and_then(|v| v.as_str()))
+                    .unwrap_or_default();
+                if let Err(refusal) = self.pairing.admit(open.as_deref(), key, Instant::now()) {
+                    tracing::warn!(target: "ca", code = ?open, reason = %refusal.reason, "pairing: request refused");
+                    let denial = format!("{}: {}", refusal.code, refusal.reason);
+                    return Box::pin(async move { Ok(ChallengeOutcome::Denied(denial)) });
+                }
             }
         }
         self.inner.verify(state, parameters)
-    }
-
-    fn can_attest(&self, kind: &str) -> bool {
-        self.inner.can_attest(kind)
     }
 
     fn pending_parameters(
@@ -776,30 +835,58 @@ mod tests {
         let policy = PairingPolicy::default();
         let mut limits = Limits::default();
         let t0 = Instant::now();
+        let open = |_: &str| true;
         // Per code: three requesting keys; the same key again is the same session.
         for key in ["k1", "k2", "k3", "k1"] {
-            limits.admit(&policy, "c1", key, t0).unwrap();
+            limits.admit(&policy, Some("c1"), key, t0, open).unwrap();
         }
-        let busy = limits.admit(&policy, "c1", "k4", t0).unwrap_err();
+        let busy = limits
+            .admit(&policy, Some("c1"), "k4", t0, open)
+            .unwrap_err();
         assert_eq!(busy.code, code::PAIR_BUSY.code);
         assert_eq!(busy.next, ndn_cert::report::NextStep::RetryLater);
         assert_eq!(
             busy.params.get("limit").map(String::as_str),
             Some("per-code")
         );
-        // Per CA: 30 a minute across codes (4 counted above).
-        for i in 0..26 {
+        // Per CA: 30 a minute across codes (4 counted above), a token no open code holds
+        // counted with them.
+        for i in 0..20 {
             limits
-                .admit(&policy, &format!("c{}", 2 + i), "k", t0)
+                .admit(&policy, Some(&format!("c{}", 2 + i)), "k", t0, open)
                 .unwrap();
         }
-        let busy = limits.admit(&policy, "c99", "k", t0).unwrap_err();
+        for _ in 0..6 {
+            limits.admit(&policy, None, "k", t0, open).unwrap();
+        }
+        let busy = limits.admit(&policy, None, "k", t0, open).unwrap_err();
         assert_eq!(
             busy.params.get("limit").map(String::as_str),
             Some("per-minute")
         );
         // A minute on, the CA takes requests again.
-        limits.admit(&policy, "c99", "k", t0 + MINUTE).unwrap();
+        limits
+            .admit(&policy, Some("c99"), "k", t0 + MINUTE, open)
+            .unwrap();
+    }
+
+    /// The per-code sets are kept only for open codes: one that ended is forgotten at the next
+    /// request.
+    #[test]
+    fn pair_limits_forget_ended_codes() {
+        let policy = PairingPolicy::default();
+        let mut limits = Limits::default();
+        let t0 = Instant::now();
+        limits
+            .admit(&policy, Some("c1"), "k1", t0, |_| true)
+            .unwrap();
+        limits
+            .admit(&policy, Some("c2"), "k1", t0, |_| true)
+            .unwrap();
+        limits
+            .admit(&policy, Some("c2"), "k2", t0, |id: &str| id == "c2")
+            .unwrap();
+        assert_eq!(limits.keys.keys().collect::<Vec<_>>(), vec!["c2"]);
     }
 
     #[test]

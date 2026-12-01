@@ -43,8 +43,10 @@ impl CaTomlConfig {
     /// the node's PIB (`[security] pib_path`), where a CA that is not
     /// `ephemeral` finds its key and keeps its state; `email` gives the
     /// `email` challenge its sender from the entry's `smtp` table (the
-    /// transport is the host's). `token` and `device-approval` entries are
-    /// the CA's own challenges and only stated here.
+    /// transport is the host's). A `token` entry is only stated (every CA
+    /// redeems its invites); a `device-approval` entry places that challenge
+    /// in the offer order, and a CA that cannot offer it refuses to start
+    /// (`ca-config-invalid`, `why`).
     ///
     /// Refusals: `ca-config-invalid` (a name, role, challenge, relay or
     /// `[ca.pairing]` bound that cannot be used), `ca-lifetime-zero` (0 days).
@@ -171,14 +173,15 @@ fn lifetimes(table: &CertValidityDays) -> Result<RoleLifetimes, TrustRefusal> {
     })
 }
 
-/// One `[[ca.challenge]]` entry; `None` for `token` and `device-approval`,
-/// which the CA offers itself.
+/// One `[[ca.challenge]]` entry; `None` for `token`, which every CA offers
+/// itself.
 fn challenge(
     c: &ChallengeConfig,
     email: &dyn Fn(Option<&SmtpConfig>) -> Arc<dyn EmailSender>,
 ) -> Result<Option<ChallengeSpec>, TrustRefusal> {
     Ok(Some(match c.kind.as_str() {
-        "token" | "device-approval" => return Ok(None),
+        "token" => return Ok(None),
+        "device-approval" => ChallengeSpec::DeviceApproval,
         "nop" => ChallengeSpec::Nop,
         "pin" => ChallengeSpec::Pin {
             pin: c
@@ -267,8 +270,9 @@ mod tests {
         let kinds: Vec<_> = host.challenges.iter().map(ChallengeSpec::kind).collect();
         assert_eq!(
             kinds,
-            ["pin", "email"],
-            "token and device-approval are the CA's own"
+            ["pin", "device-approval", "email"],
+            "token is every CA's own; a listed device-approval is kept, for the CA to offer \
+             there or refuse"
         );
         cfg.ephemeral = true;
         assert_eq!(

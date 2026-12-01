@@ -175,10 +175,6 @@ impl ChallengeHandler for Gated {
         }
     }
 
-    fn can_attest(&self, kind: &str) -> bool {
-        self.inner.can_attest(kind)
-    }
-
     fn pending_parameters(
         &self,
         state: &ChallengeState,

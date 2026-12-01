@@ -46,6 +46,14 @@ pub trait ContextStore: Send + Sync {
     /// Every stored version of `namespace`, oldest first.
     fn stored_versions(&self, namespace: &Name) -> Result<Vec<StoredContext>, String>;
 
+    /// The newest stored version of `namespace` alone, read back and
+    /// re-verified, or why it could not be; `None` when none is stored. One
+    /// read, for a lookup that runs per packet (a pairing hint answer). By
+    /// default the last of [`stored_versions`](Self::stored_versions).
+    fn newest_stored(&self, namespace: &Name) -> Result<Option<StoredContext>, String> {
+        Ok(self.stored_versions(namespace)?.pop())
+    }
+
     /// Whether this device holds the root key of `ctx`'s namespace (the key
     /// of one of its anchors): it is the namespace's root device, where new
     /// versions are made, and never fetches them. Public keys only; the
@@ -124,6 +132,23 @@ impl ContextStore for PibContextStore {
                     ndn_cert::context_versions_dir(&self.root, namespace).display()
                 )
             })
+    }
+
+    fn newest_stored(&self, namespace: &Name) -> Result<Option<StoredContext>, String> {
+        let location = ndn_cert::context_file_path(&self.root, namespace)
+            .display()
+            .to_string();
+        Ok(match ndn_cert::read_stored_context(&self.root, namespace) {
+            Ok(None) => None,
+            Ok(Some(read)) => Some(StoredContext {
+                location,
+                read: Ok(read),
+            }),
+            Err(e) => Some(StoredContext {
+                location,
+                read: Err(e.to_string()),
+            }),
+        })
     }
 
     fn holds_root_key(&self, ctx: &SignedTrustContext) -> bool {

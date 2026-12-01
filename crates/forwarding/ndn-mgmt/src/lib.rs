@@ -507,6 +507,8 @@ pub fn approval_row(record: &ndn_cert::ApprovalRecord) -> ndn_mgmt_wire::Pending
         expires_secs: record.expires_secs,
         approver,
         reason,
+        invite_id: record.invite_id.clone().unwrap_or_default(),
+        suggested_device: record.suggested_device.clone().unwrap_or_default(),
     }
 }
 
@@ -1046,7 +1048,7 @@ pub async fn run_ndn_mgmt_handler(
         if let Some(segment) =
             held_datasets.answer(&interest.name, mgmt_handles.response_signer().as_deref())
         {
-            if let Err(e) = handle.send(segment).await {
+            if let Err(e) = wire::send_uncached(&handle, segment).await {
                 tracing::warn!(target: "engine", error = %e, "nfd-mgmt: failed to send dataset segment");
             }
             continue;

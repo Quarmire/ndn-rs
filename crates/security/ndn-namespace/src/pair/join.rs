@@ -277,12 +277,12 @@ async fn issued_by(cert: &Certificate, public_key: &[u8]) -> bool {
 /// first failure:
 ///
 /// 1. named exactly as asked;
-/// 2. the content reads, and a `PairHint`'s context is signed by an anchor of its own;
+/// 2. the content reads, and its context (a `PairHint`'s or a `PairGone`'s: both carry one) is
+///    signed by an anchor of its own;
 /// 3. that anchor's fingerprint is the code's (keyed under `S`, compared in constant time; all
 ///    32 octets for a self-certifying namespace), and the context is the code's namespace's;
 /// 4. the CA certificate is named `/<ns>/CA/KEY/…`, valid now, issued by that anchor and not
-///    revoked by the context (a `PairGone` carries no context: its certificate is judged by
-///    name and validity);
+///    revoked by the context;
 /// 5. the record's signature verifies under the CA certificate;
 /// 6. a `PairGone` is reported as the fact its reason states; a `PairHint`'s `U` is after
 ///    `now` (Unix seconds), and the code's first contact is a relay the context lists with its
@@ -312,52 +312,38 @@ pub async fn verify(
     // 2.
     let record = PairRecord::decode(data.content().cloned().unwrap_or_default())
         .map_err(|e| damaged(2, "parse", e))?;
-    let (hint, ca_cert_wire) = match &record {
-        PairRecord::Hint(hint) => (Some(hint), &hint.ca_cert),
-        PairRecord::Gone(gone) => (None, &gone.ca_cert),
+    let (context_wire, ca_cert_wire) = match &record {
+        PairRecord::Hint(hint) => (&hint.context, &hint.ca_cert),
+        PairRecord::Gone(gone) => (&gone.context, &gone.ca_cert),
     };
-    let opened = match hint {
-        Some(hint) => {
-            let context =
-                Data::decode(hint.context.clone()).map_err(|e| damaged(2, "context", e))?;
-            let (ctx, anchor) = SignedTrustContext::open_received(&context)
-                .await
-                .map_err(|e| damaged(2, "context", e))?;
-            Some((context, ctx, anchor))
-        }
-        None => None,
-    };
+    let context = Data::decode(context_wire.clone()).map_err(|e| damaged(2, "context", e))?;
+    let (ctx, anchor) = SignedTrustContext::open_received(&context)
+        .await
+        .map_err(|e| damaged(2, "context", e))?;
     // 3.
-    let anchor_fp = match &opened {
-        Some((_, ctx, anchor)) => {
-            let fp = anchor_fingerprint(anchor);
-            let matches = match code.fingerprint.len() {
-                ndn_invite::SHORT_FINGERPRINT_LEN => ndn_invite::proofs::keyed_fingerprint_matches(
-                    &code.secret,
-                    &fp,
-                    &code.fingerprint,
-                ),
-                _ => same(&code.fingerprint, &fp),
-            };
-            if !matches || *ctx.namespace() != namespace {
-                return Err(refused(
-                    3,
-                    TrustRefusal::new(
-                        code::PAIR_ANCHOR_MISMATCH,
-                        format!(
-                            "the device that answered does not hold the trusted prefix {namespace} \
-                             the code names (its anchor is not the code's): a wrong code, or not \
-                             the device that made it; make a new code on the CA's device and \
-                             compare it"
-                        ),
-                    )
-                    .with("namespace", &namespace),
-                ));
-            }
-            Some(fp)
-        }
-        None => None,
+    let anchor_fp = anchor_fingerprint(&anchor);
+    let matches = match code.fingerprint.len() {
+        ndn_invite::SHORT_FINGERPRINT_LEN => ndn_invite::proofs::keyed_fingerprint_matches(
+            &code.secret,
+            &anchor_fp,
+            &code.fingerprint,
+        ),
+        _ => same(&code.fingerprint, &anchor_fp),
     };
+    if !matches || *ctx.namespace() != namespace {
+        return Err(refused(
+            3,
+            TrustRefusal::new(
+                code::PAIR_ANCHOR_MISMATCH,
+                format!(
+                    "the device that answered does not hold the trusted prefix {namespace} the \
+                     code names (its anchor is not the code's): a wrong code, or not the device \
+                     that made it; make a new code on the CA's device and compare it"
+                ),
+            )
+            .with("namespace", &namespace),
+        ));
+    }
     // 4.
     let ca_data = Data::decode(ca_cert_wire.clone()).map_err(|e| damaged(2, "parse", e))?;
     let ca_cert = Certificate::decode(&ca_data).map_err(|e| {
@@ -390,28 +376,26 @@ pub async fn verify(
             ),
         ));
     }
-    if let Some((_, ctx, anchor)) = &opened {
-        if !issued_by(&ca_cert, &anchor.public_key).await {
-            return Err(not_certified(
-                &ca_cert.name,
-                "issuer",
-                format!(
-                    "the CA certificate {} is not issued by the anchor of {namespace}",
-                    ca_cert.name
-                ),
-            ));
-        }
-        if ctx.is_revoked(&ca_cert.name) || ctx.is_revoked(&ca_key) {
-            return Err(not_certified(
-                &ca_cert.name,
-                "revoked",
-                format!(
-                    "the trust context of {namespace} revokes the CA certificate {}: the CA must \
-                     be certified again on the root device",
-                    ca_cert.name
-                ),
-            ));
-        }
+    if !issued_by(&ca_cert, &anchor.public_key).await {
+        return Err(not_certified(
+            &ca_cert.name,
+            "issuer",
+            format!(
+                "the CA certificate {} is not issued by the anchor of {namespace}",
+                ca_cert.name
+            ),
+        ));
+    }
+    if ctx.is_revoked(&ca_cert.name) || ctx.is_revoked(&ca_key) {
+        return Err(not_certified(
+            &ca_cert.name,
+            "revoked",
+            format!(
+                "the trust context of {namespace} revokes the CA certificate {}: the CA must be \
+                 certified again on the root device",
+                ca_cert.name
+            ),
+        ));
     }
     // 5.
     if !signed_by(data, &ca_cert.public_key).await {
@@ -422,12 +406,11 @@ pub async fn verify(
         ));
     }
     // 6.
-    let (Some(hint), Some((context, ctx, _)), Some(anchor)) = (hint, opened, anchor_fp) else {
-        let PairRecord::Gone(gone) = &record else {
-            unreachable!("a hint is opened above")
-        };
-        return Err(refused(6, gone_refusal(gone.reason)));
+    let hint = match &record {
+        PairRecord::Hint(hint) => hint,
+        PairRecord::Gone(gone) => return Err(refused(6, gone_refusal(gone.reason))),
     };
+    let anchor = anchor_fp;
     if hint.until <= now {
         return Err(refused(
             6,
@@ -575,13 +558,22 @@ async fn relay_for(
         })
 }
 
-/// What [`join`] is asked.
-#[derive(Clone, Debug, Default)]
+/// What [`join`] is asked. Its `Debug` prints the code redacted (a secret until it is used).
+#[derive(Clone, Default)]
 pub struct JoinRequest {
     /// The code as read off the CA's device.
     pub code: String,
     /// The device name to enrol as; absent: the one the record suggests.
     pub device: Option<String>,
+}
+
+impl std::fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("code", &"<secret>")
+            .field("device", &self.device)
+            .finish()
+    }
 }
 
 /// What [`join`] ended with.

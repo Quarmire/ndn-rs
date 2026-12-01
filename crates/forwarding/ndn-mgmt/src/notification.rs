@@ -231,7 +231,7 @@ async fn serve_one<T: NotificationEvent>(
         Some(s) => s,
         None => match stream.newest() {
             Some(wire) => {
-                let _ = handle.send(wire).await;
+                let _ = crate::wire::send_uncached(&handle, wire).await;
                 return;
             }
             None => stream.current_seq() + 1,
@@ -248,7 +248,7 @@ async fn serve_one<T: NotificationEvent>(
         tokio::pin!(published);
         published.as_mut().enable();
         if let Some(wire) = stream.answer(requested) {
-            let _ = handle.send(wire).await;
+            let _ = crate::wire::send_uncached(&handle, wire).await;
             return;
         }
         tokio::select! {

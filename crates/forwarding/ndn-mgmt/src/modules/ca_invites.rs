@@ -238,7 +238,9 @@ mod tests {
             Some(r#"{"role":"admin"}"#),
             Some(&two),
         );
-        assert_eq!(refusal_code(&admin), code::INVITE_ROLE_NEEDS_APPROVAL.code);
+        assert!(admin.is_ok(), "{}", admin.status_text);
+        let admin: ndn_cert::CreatedInvite = serde_json::from_str(&admin.status_text).unwrap();
+        assert!(admin.info.approval_only, "an admin invite is approval-only");
         for v in [verb::INVITE_CREATE, verb::INVITE_WITHDRAW] {
             let missing = call(v, Some("/work/acme"), None, Some(&two));
             assert_eq!(refusal_code(&missing), code::MISSING_PARAMETER.code);

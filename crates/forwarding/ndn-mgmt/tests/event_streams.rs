@@ -16,7 +16,7 @@ use ndn_mgmt::{
     TrustAdminMgmtBackend, TrustEvent, TrustRefusal, mount_management,
 };
 use ndn_mgmt_wire::events::{LinkEvent, RESYNC_KIND};
-use ndn_packet::{Data, Name, encode::InterestBuilder};
+use ndn_packet::{Name, encode::InterestBuilder};
 use ndn_transport::FaceId;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -50,7 +50,7 @@ async fn fetch(handle: &InProcHandle, prefix: &Name, seq: u64) -> (u64, serde_js
         .await
         .expect("answer within 5s")
         .expect("face open");
-    let data = Data::decode(wire).expect("Data");
+    let data = crate::support::mgmt_data(wire).expect("Data");
     assert_eq!(*data.name, name, "answered at the requested name");
     let content = data.content().cloned().unwrap_or_default();
     (seq, serde_json::from_slice(&content).expect("JSON content"))

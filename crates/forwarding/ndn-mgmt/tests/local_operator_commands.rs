@@ -14,8 +14,8 @@ use ndn_face::local::ProgramPeers;
 use ndn_face_local::InProcFace;
 use ndn_ipc::MgmtClient;
 use ndn_mgmt::{MgmtHandles, mount_management, run_face_listener};
+use ndn_packet::Name;
 use ndn_packet::encode::encode_interest;
-use ndn_packet::{Data, Name};
 use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
@@ -106,7 +106,7 @@ async fn local_operator_needs_no_signature_unidentified_face_does() {
         .expect("response within 2s")
         .expect("response not None");
     let cr = ControlResponse::decode(
-        Data::decode(wire)
+        crate::support::mgmt_data(wire)
             .unwrap()
             .content()
             .cloned()

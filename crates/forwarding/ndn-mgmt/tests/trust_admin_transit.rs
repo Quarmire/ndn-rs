@@ -18,8 +18,8 @@ use ndn_mgmt::{
     AdoptedContextInfo, MgmtHandles, TransitInfo, TrustAdminMgmtBackend, TrustRefusal,
     mount_management, run_face_listener,
 };
+use ndn_packet::Name;
 use ndn_packet::encode::encode_interest;
-use ndn_packet::{Data, Name};
 use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
@@ -162,7 +162,7 @@ async fn transit_needs_a_local_operator() {
         .expect("response within 2s")
         .expect("response not None");
     let cr = ControlResponse::decode(
-        Data::decode(wire)
+        crate::support::mgmt_data(wire)
             .unwrap()
             .content()
             .cloned()

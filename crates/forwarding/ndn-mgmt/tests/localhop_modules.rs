@@ -10,8 +10,8 @@ use ndn_config::{ControlParameters, ControlResponse};
 use ndn_engine::{EngineBuilder, EngineConfig};
 use ndn_face_local::{InProcFace, InProcHandle};
 use ndn_mgmt::{MgmtHandles, mount_management};
+use ndn_packet::Name;
 use ndn_packet::encode::InterestBuilder;
-use ndn_packet::{Data, Name};
 use ndn_security::Validator;
 use ndn_security::cert_cache::Certificate;
 use ndn_security::signer::{Ed25519Signer, Signer as _};
@@ -71,7 +71,7 @@ async fn send_localhop(
         .expect("response within 2s")
         .expect("response not None");
     ControlResponse::decode(
-        Data::decode(wire)
+        crate::support::mgmt_data(wire)
             .unwrap()
             .content()
             .cloned()

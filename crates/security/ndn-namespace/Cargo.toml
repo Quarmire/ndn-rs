@@ -44,6 +44,8 @@ ndn-invite    = { workspace = true }
 ndn-tlv       = { workspace = true, features = ["std"] }
 hmac          = "0.13"
 sha2          = { workspace = true }
+# The code's secret `S` and enrolment token `K` are overwritten when dropped.
+zeroize       = "1"
 
 [dev-dependencies]
 tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util"] }

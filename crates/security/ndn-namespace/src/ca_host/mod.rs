@@ -169,7 +169,9 @@ pub struct RequireAttestation {
     pub accept_local_operator: bool,
 }
 
-/// One challenge a CA offers, besides its own `token` and `device-approval`.
+/// One challenge a CA offers. `token` is always the CA's own (its invites); `device-approval`
+/// is offered by a namespace CA whose trust context names approval roles, last unless an entry
+/// lists it ([`ChallengeSpec::DeviceApproval`]).
 #[derive(Clone)]
 pub enum ChallengeSpec {
     /// Every request approved without authentication. Demo only.
@@ -191,6 +193,10 @@ pub enum ChallengeSpec {
         window: Option<u64>,
         max_tries: Option<u8>,
     },
+    /// The entry lists `device-approval`: offered at its place in the list. Only a namespace
+    /// CA whose trust context names approval roles can offer it; any other CA refuses to
+    /// start (`ca-config-invalid`, `why`), never drops it in silence.
+    DeviceApproval,
 }
 
 impl ChallengeSpec {
@@ -202,11 +208,13 @@ impl ChallengeSpec {
             Self::Email { .. } => "email",
             Self::Possession { .. } => "possession",
             Self::Yubikey { .. } => "yubikey-hotp",
+            Self::DeviceApproval => ndn_cert::approval::DEVICE_APPROVAL,
         }
     }
 
-    fn build(self) -> Box<dyn ChallengeHandler> {
-        match self {
+    /// Its handler; `None` for `device-approval`, which the CA builds over its approval store.
+    fn build(self) -> Option<Box<dyn ChallengeHandler>> {
+        let handler: Box<dyn ChallengeHandler> = match self {
             Self::Nop => {
                 tracing::warn!(
                     target: "ca",
@@ -234,6 +242,7 @@ impl ChallengeSpec {
                 Box::new(handler)
             }
             Self::Possession { trusted } => Box::new(PossessionChallenge::new(trusted)),
+            Self::DeviceApproval => return None,
             Self::Yubikey {
                 seed,
                 counter,
@@ -249,7 +258,8 @@ impl ChallengeSpec {
                 }
                 Box::new(handler)
             }
-        }
+        };
+        Some(handler)
     }
 }
 
@@ -347,25 +357,37 @@ fn namespace_of(identity: &Name) -> Option<Name> {
 }
 
 /// The newest stored trust context of `namespace`; `None` when none is
-/// stored.
-fn newest_context(
+/// stored. A newest version that is stored but cannot be read is refused,
+/// never passed over for an older one: the CA would judge its policy, and a
+/// pairing hint would carry a context, the namespace has moved past.
+pub(crate) fn newest_context(
     contexts: &dyn ContextStore,
     namespace: &Name,
 ) -> Result<Option<(SignedTrustContext, ndn_packet::Data)>, TrustRefusal> {
-    let stored = contexts.stored_contexts().map_err(|e| {
+    let unreadable = |location: String, e: String| {
         TrustRefusal::new(
             code::CA_STORE_UNREADABLE,
-            format!("[ca] reading the stored trust contexts: {e}"),
+            format!(
+                "the newest stored trust context of {namespace} cannot be read ({e}): restore \
+                 it from the root device (`ndn-fwd adopt` its newest version again) or remove \
+                 the damaged file"
+            ),
         )
-        .with("what", "contexts")
-        .with("location", contexts.location())
+        .with("what", "context")
+        .with("namespace", namespace)
+        .with("location", location)
         .with("error", e)
-    })?;
-    Ok(stored
-        .into_iter()
-        .filter_map(|s| s.read.ok())
-        .filter(|(ctx, _)| ctx.namespace() == namespace)
-        .max_by_key(|(ctx, _)| ctx.version()))
+    };
+    let newest = contexts
+        .newest_stored(namespace)
+        .map_err(|e| unreadable(contexts.location(), e))?;
+    match newest {
+        None => Ok(None),
+        Some(stored) => match stored.read {
+            Ok(read) => Ok(Some(read)),
+            Err(e) => Err(unreadable(stored.location, e)),
+        },
+    }
 }
 
 /// A stated policy refused under the held context `held` of `namespace`.
@@ -759,6 +781,8 @@ impl PreparedCa {
                 "issuance follows the role layout: <namespace>/<role>/<device>/KEY/...; a \
                  current certificate of a renewable role renews without an invite",
             );
+            // Only names the role policy could issue reach a challenge.
+            builder = builder.policy(ndn_cert::RoleLayoutPolicy::new(namespace.clone()));
             issuance.push(Box::new(policy));
         }
         if let Some(ra) = require_attestation {
@@ -892,6 +916,22 @@ fn build_challenges(
     gate: Option<&Arc<PolicyGate>>,
     pairing: Option<&Pairing>,
 ) -> Result<Challenges, TrustRefusal> {
+    // Every namespace CA holds approvals (a trust context naming no approval roles means admins
+    // and nodes by approval, `ApprovalPolicy::of_context`); a CA of no namespace holds none.
+    if approval.is_none()
+        && specs
+            .iter()
+            .any(|s| matches!(s, ChallengeSpec::DeviceApproval))
+    {
+        return Err(TrustRefusal::new(
+            code::CA_CONFIG_INVALID,
+            "[ca] lists the device-approval challenge, but this CA is not a namespace's CA (it \
+             runs ephemeral, or its key is not /<ns>/CA certified by the namespace's root), so \
+             it holds no approvals: remove the entry from [[ca.challenge]]",
+        )
+        .with("challenge", ndn_cert::approval::DEVICE_APPROVAL)
+        .with("why", "not-a-namespace-ca"));
+    }
     let order = ndn_cert::challenge_order(
         specs.iter().map(ChallengeSpec::kind),
         approval.map(|(_, policy)| policy),
@@ -907,7 +947,7 @@ fn build_challenges(
         );
     }
     let mut built: Vec<Option<Box<dyn ChallengeHandler>>> =
-        specs.into_iter().map(|s| Some(s.build())).collect();
+        specs.into_iter().map(ChallengeSpec::build).collect();
     let mut approvals = None;
     let mut approval_store = Some(approval_store);
     let mut handlers: Vec<Box<dyn ChallengeHandler>> = Vec::with_capacity(order.slots.len());

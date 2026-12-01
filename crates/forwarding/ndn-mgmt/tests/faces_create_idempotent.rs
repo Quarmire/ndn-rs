@@ -10,7 +10,7 @@ use ndn_config::{ControlParameters, ControlResponse};
 use ndn_engine::{EngineBuilder, EngineConfig};
 use ndn_face_local::InProcFace;
 use ndn_mgmt::{MgmtHandles, mount_management};
-use ndn_packet::{Data, Name, encode::InterestBuilder};
+use ndn_packet::{Name, encode::InterestBuilder};
 use ndn_transport::{BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceId};
 use tokio_util::sync::CancellationToken;
 
@@ -88,7 +88,7 @@ async fn dispatch(env: &TestEnv, verb: &[u8], params: &ControlParameters) -> Con
         .await
         .expect("response within 2s")
         .expect("response not None");
-    let data = Data::decode(wire).expect("Data decode");
+    let data = crate::support::mgmt_data(wire).expect("Data decode");
     let content = data.content().cloned().unwrap_or_default();
     ControlResponse::decode(content).expect("ControlResponse decode")
 }

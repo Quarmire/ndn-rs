@@ -15,12 +15,30 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_face_local::InProcHandle;
 use ndn_packet::{
-    Name, NameComponent,
+    CachePolicyType, LpHeaders, Name, NameComponent,
     encode::{DataBuilder, encode_data_unsigned},
+    lp::encode_lp_with_headers,
     meta_info::ContentType,
 };
 
 use ndn_mgmt_wire::{ControlResponse, control_response::status};
+
+/// Send a management Data to the engine marked `CachePolicy = NoCache`: no
+/// management answer is kept in a Content Store. An answer can carry a
+/// secret only its asker may see (`ca/pair-make` answers the pairing code,
+/// `ca/invite-create` the invite token); a cached copy would answer any
+/// face's CanBePrefix Interest without the operator check. Every answer is
+/// computed for its own command, so nothing is lost by not caching it.
+pub(crate) async fn send_uncached(
+    handle: &InProcHandle,
+    data: Bytes,
+) -> Result<(), ndn_transport::FaceError> {
+    let headers = LpHeaders {
+        cache_policy: Some(CachePolicyType::NoCache),
+        ..LpHeaders::default()
+    };
+    handle.send(encode_lp_with_headers(&data, &headers)).await
+}
 
 pub(crate) async fn send_response(
     handle: &InProcHandle,
@@ -32,7 +50,7 @@ pub(crate) async fn send_response(
     let data = build_mgmt_response_wire(name, &content, signer);
     let data_len = data.len();
     tracing::debug!(target: "mgmt", name = %name, status = resp.status_code, bytes = data_len, "nfd-mgmt: sending Control Data response");
-    if let Err(e) = handle.send(data).await {
+    if let Err(e) = send_uncached(handle, data).await {
         tracing::warn!(target: "mgmt", error = %e, "nfd-mgmt: failed to send Data response");
     } else {
         tracing::debug!(target: "mgmt", name = %name, bytes = data_len, "nfd-mgmt: Control Data response queued to engine");
@@ -283,7 +301,7 @@ pub(crate) async fn send_dataset(
     if segments.len() > 1 {
         held.hold(name.clone().append_version(version), segments);
     }
-    if let Err(e) = handle.send(first).await {
+    if let Err(e) = send_uncached(handle, first).await {
         tracing::warn!(target: "engine", error = %e, "nfd-mgmt: failed to send dataset segment");
     }
 }

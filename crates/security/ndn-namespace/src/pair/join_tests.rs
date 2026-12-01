@@ -443,6 +443,7 @@ async fn gone_mark_reports_used_withdrawn_expired() {
     ] {
         let gone = PairRecord::Gone(PairGone {
             reason,
+            context: ann.context.clone(),
             ca_cert: ann.ca_cert.clone(),
         });
         let data = ann.signed(ann.asked(), &gone, &ann.ca).await;
@@ -474,6 +475,7 @@ async fn gone_mark_reports_used_withdrawn_expired() {
         let device = Ed25519Signer::from_seed(&[0x77; 32], n("/ann/member/tab/KEY/k"));
         let misnamed = PairRecord::Gone(PairGone {
             reason,
+            context: ann.context.clone(),
             ca_cert: certificate(
                 device.key_name(),
                 device.public_key_bytes(),
@@ -493,6 +495,93 @@ async fn gone_mark_reports_used_withdrawn_expired() {
             "{reason:?}"
         );
     }
+}
+
+/// A gone mark is judged as a hint is (checks 2–4 in full): a first contact that forges one under
+/// a certificate it signed itself, or under another namespace's context, is refused before any
+/// fact is reported; a gone mark that carries no context is damage, which the joiner may retry.
+#[tokio::test]
+async fn a_forged_gone_mark_is_never_reported_as_a_fact() {
+    let ann = ann().await;
+    // A self-signed certificate named as the CA's key.
+    let forger = Ed25519Signer::from_seed(&[0x66; 32], n("/ann/CA/KEY/x"));
+    let self_signed = certificate(
+        forger.key_name(),
+        forger.public_key_bytes(),
+        &forger,
+        "self",
+    )
+    .await;
+    let forged = PairRecord::Gone(PairGone {
+        reason: PairGoneReason::Used,
+        context: ann.context.clone(),
+        ca_cert: self_signed,
+    });
+    let data = ann.signed(ann.asked(), &forged, &forger).await;
+    let refused = verify(&ann.code(), &data, &Held::default(), &NoDns, NOW)
+        .await
+        .expect_err("a forged gone mark is refused");
+    assert_eq!(
+        (refused.check, refused.refusal.code.as_str()),
+        (4, code::PAIR_CA_NOT_CERTIFIED.code)
+    );
+
+    // An impostor's own namespace, context and CA.
+    let impostor = namespace("/ann", 40, vec![vps()]).await;
+    let theirs = PairRecord::Gone(PairGone {
+        reason: PairGoneReason::Withdrawn,
+        context: impostor.context.clone(),
+        ca_cert: impostor.ca_cert.clone(),
+    });
+    let data = impostor.signed(ann.asked(), &theirs, &impostor.ca).await;
+    let refused = verify(&ann.code(), &data, &Held::default(), &NoDns, NOW)
+        .await
+        .expect_err("an impostor's gone mark is refused");
+    assert_eq!(
+        (refused.check, refused.refusal.code.as_str()),
+        (3, code::PAIR_ANCHOR_MISMATCH.code)
+    );
+
+    // No context: damage, retryable.
+    let mut w = ndn_tlv::TlvWriter::new();
+    w.write_nested(super::wire::tlv::PAIR_GONE, |w| {
+        w.write_tlv(super::wire::tlv::PAIR_GONE_REASON, &[1]);
+        w.write_tlv(super::wire::tlv::PAIR_CA_CERT, &ann.ca_cert);
+    });
+    let bare = ndn_packet::encode::DataBuilder::new(ann.asked(), &w.finish()).sign_sync(
+        ann.ca.sig_type(),
+        Some(ann.ca.key_name()),
+        |region| ann.ca.sign_sync(region).unwrap(),
+    );
+    let data = Data::decode(bare).unwrap();
+    let refused = verify(&ann.code(), &data, &Held::default(), &NoDns, NOW)
+        .await
+        .expect_err("a gone mark without a context is refused");
+    assert_eq!(
+        (refused.check, refused.refusal.code.as_str()),
+        (2, code::PAIR_HINT_DAMAGED.code)
+    );
+    assert!(refused.refusal.retry);
+}
+
+/// The code is a secret until it is used: a request to join prints it redacted.
+#[test]
+fn a_join_request_never_prints_its_code() {
+    let code = pairing_code(n("/ann/CA"), Contact::Address(contact()), S, &[3; 32])
+        .encode()
+        .unwrap();
+    let request = super::join::JoinRequest {
+        code: code.clone(),
+        device: Some("phone".into()),
+    };
+    let printed = format!("{request:?}");
+    let words = code
+        .split_whitespace()
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!printed.contains(&words), "{printed}");
+    assert!(printed.contains("phone"), "{printed}");
 }
 
 /// A code made on one network: its contact is the CA device's own address, which the CA-signed

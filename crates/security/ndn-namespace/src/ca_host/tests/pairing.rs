@@ -250,7 +250,9 @@ async fn gone_mark_after_redeem_withdraw_expiry() {
 
     let k = enrolment_token(&secret_of(&used), PairRole::Member, used.until);
     assert_eq!(
-        ca.invites().tokens().redeem(&k),
+        ca.invites()
+            .tokens()
+            .redeem_for(&k, &n("/home/bob/member/phone/KEY/k")),
         ndn_cert::challenge::token::TokenCheck::Ok
     );
     assert_eq!(
@@ -424,11 +426,15 @@ async fn an_open_code_survives_a_ca_stop_and_start() {
     // And its token redeems once.
     let k = enrolment_token(&secret_of(&made), PairRole::Member, made.until);
     assert_eq!(
-        host.invites().tokens().redeem(&k),
+        host.invites()
+            .tokens()
+            .redeem_for(&k, &n("/home/bob/member/phone/KEY/k")),
         ndn_cert::challenge::token::TokenCheck::Ok
     );
     assert_eq!(
-        host.invites().tokens().redeem(&k),
+        host.invites()
+            .tokens()
+            .redeem_for(&k, &n("/home/bob/member/phone/KEY/k")),
         ndn_cert::challenge::token::TokenCheck::Redeemed
     );
     host.stop().await;
@@ -516,4 +522,48 @@ async fn a_code_made_before_the_ca_cert_is_revoked_fails_check_4() {
     .expect_err("check 4 refuses");
     assert_eq!(refused.check, 4, "{:?}", refused.refusal);
     assert_eq!(refused.refusal.code, code::PAIR_CA_NOT_CERTIFIED.code);
+}
+
+/// A made code is shown once, to its maker: printed for a log it is redacted.
+#[tokio::test]
+async fn a_made_code_never_prints_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let made = make(&ca, &phone()).await.unwrap();
+    let printed = format!("{made:?}");
+    let words = made
+        .code
+        .split_whitespace()
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!printed.contains(&words), "{printed}");
+    assert!(printed.contains(&made.id), "{printed}");
+}
+
+/// A newest stored context that cannot be read is refused, never passed over for an older
+/// version: at start-up, when a code is made, and when a code's record is answered.
+#[tokio::test]
+async fn an_unreadable_newest_context_refuses_never_falls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let made = make(&ca, &phone()).await.unwrap();
+    assert!(ca.pairing().answer(&made.hint_name).await.is_some());
+
+    // A newer version is kept, then its newest file is damaged; the older version still reads.
+    revoke_in_store(dir.path(), &[n("/home/bob/member/old/KEY/k1")]).await;
+    let newest = ndn_cert::context_file_path(dir.path(), &n("/home/bob"));
+    std::fs::write(&newest, b"not a context").unwrap();
+
+    assert!(
+        ca.pairing().answer(&made.hint_name).await.is_none(),
+        "a record must not carry an older context in place of the unreadable newest"
+    );
+    let refused = make(&ca, &phone()).await.unwrap_err();
+    assert_eq!(refused.code, code::CA_STORE_UNREADABLE.code);
+    let refused = prepare_at(&namespace_cfg(dir.path(), vec![]), dir.path())
+        .await
+        .err()
+        .expect("the CA does not start on an older context");
+    assert_eq!(refused.code, code::CA_STORE_UNREADABLE.code);
 }

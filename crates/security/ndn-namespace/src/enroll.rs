@@ -449,8 +449,10 @@ pub fn route(p: &Participant, link: &EnrollLink, role: Role) -> Result<Route, Tr
     let by_approval = policy.roles.contains(&role);
     match (link, by_approval) {
         (EnrollLink::Invite(invite), false) if invite.role == role => return Ok(Route::Invite),
-        (_, true) => {}
-        (EnrollLink::Invite(invite), false) => {
+        // An invite redeems only under its own role, beside an approval too.
+        (EnrollLink::Invite(invite), true) if invite.role == role => {}
+        (EnrollLink::Anchor(_), true) => {}
+        (EnrollLink::Invite(invite), _) => {
             return Err(refuse(
                 code::INVITE_FOR_ANOTHER_ROLE,
                 [

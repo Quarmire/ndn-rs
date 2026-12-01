@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! PairHint = PAIR_HINT { PairUntil PairRole PairMode [PairDevice] PairContext PairCaCert [LinkHint] }
-//! PairGone = PAIR_GONE { PairGoneReason PairCaCert }
+//! PairGone = PAIR_GONE { PairGoneReason PairContext PairCaCert }
 //! ```
 //!
 //! The TLV-TYPEs are ndn-namespace's block 0x0840–0x085F (`docs/specs/README.md`). Odd numbers
@@ -210,11 +210,15 @@ pub struct PairHint {
     pub link: Option<LinkHint>,
 }
 
-/// A spent code's record, signed as the hint is: after the signature checks, a fact.
+/// A spent code's record, signed as the hint is. It carries the same context a hint would, so
+/// the joiner judges its CA certificate against the code's anchor (checks 2–4 in full) before it
+/// reports the reason as a fact the CA signed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairGone {
     /// Why it is spent.
     pub reason: PairGoneReason,
+    /// The namespace's newest trust-context Data, byte for byte.
+    pub context: Bytes,
     /// The CA's certificate Data.
     pub ca_cert: Bytes,
 }
@@ -301,6 +305,7 @@ impl PairRecord {
             }),
             PairRecord::Gone(g) => w.write_nested(tlv::PAIR_GONE, |w| {
                 write_nni(w, tlv::PAIR_GONE_REASON, g.reason.code());
+                w.write_tlv(tlv::PAIR_CONTEXT, &g.context);
                 w.write_tlv(tlv::PAIR_CA_CERT, &g.ca_cert);
             }),
         }
@@ -367,7 +372,7 @@ impl PairRecord {
                 }))
             }
             tlv::PAIR_GONE => {
-                let (mut reason, mut ca_cert) = (None, None);
+                let (mut reason, mut context, mut ca_cert) = (None, None, None);
                 each(value, |t, v| {
                     match t {
                         tlv::PAIR_GONE_REASON => {
@@ -376,6 +381,9 @@ impl PairRecord {
                                     bad("PairGoneReason is not used (1), withdrawn (2) or expired (3)")
                                 })?;
                             once(&mut reason, g, "PairGoneReason")?;
+                        }
+                        tlv::PAIR_CONTEXT => {
+                            once(&mut context, read_data(v, "PairContext")?, "PairContext")?
                         }
                         tlv::PAIR_CA_CERT => {
                             once(&mut ca_cert, read_data(v, "PairCaCert")?, "PairCaCert")?
@@ -386,6 +394,7 @@ impl PairRecord {
                 })?;
                 Ok(PairRecord::Gone(PairGone {
                     reason: reason.ok_or_else(|| bad("a PairGone names its reason"))?,
+                    context: context.ok_or_else(|| bad("a PairGone carries the trust context"))?,
                     ca_cert: ca_cert.ok_or_else(|| bad("a PairGone carries the CA certificate"))?,
                 }))
             }

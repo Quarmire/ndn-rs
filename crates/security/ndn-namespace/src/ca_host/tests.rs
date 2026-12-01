@@ -525,6 +525,52 @@ async fn nop_is_only_offered_when_listed() {
     assert_eq!(kinds(&prepared), ["nop", "token"]);
 }
 
+/// A listed `device-approval` entry is offered where it is listed on a CA that can offer it,
+/// and refused, saying why, on one that cannot: never dropped in silence.
+#[tokio::test]
+async fn a_listed_device_approval_is_offered_or_refused_never_dropped() {
+    let err = prepare_at(
+        &ephemeral_cfg(vec![ChallengeSpec::DeviceApproval, ChallengeSpec::Nop]),
+        no_pib(),
+    )
+    .await
+    .err()
+    .expect("an ephemeral CA cannot offer device-approval");
+    assert!(err.is(code::CA_CONFIG_INVALID), "{err:?}");
+    assert_eq!(err.param("challenge"), Some("device-approval"));
+    assert_eq!(err.param("why"), Some("not-a-namespace-ca"));
+
+    // A namespace that confirms members: offered where it is listed.
+    let dir = tempfile::tempdir().unwrap();
+    let pib = FilePib::new(dir.path()).unwrap();
+    ndn_cert::init_namespace_in_pib_with(
+        &pib,
+        &n("/home/bob"),
+        "desk",
+        false,
+        &ndn_cert::NewRootStore::File,
+        &ndn_cert::NamespacePolicies {
+            approval: ApprovalPolicy {
+                roles: vec![Role::Member],
+                invite_also: true,
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let prepared = prepare_at(
+        &namespace_cfg(
+            dir.path(),
+            vec![ChallengeSpec::DeviceApproval, ChallengeSpec::Nop],
+        ),
+        dir.path(),
+    )
+    .await
+    .expect("a namespace CA with approval roles offers it");
+    assert_eq!(kinds(&prepared), ["device-approval", "nop", "token"]);
+}
+
 #[tokio::test]
 async fn prefix_ending_in_ca_is_rejected() {
     let mut cfg = ephemeral_cfg(vec![ChallengeSpec::Nop]);

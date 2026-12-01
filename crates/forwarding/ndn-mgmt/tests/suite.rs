@@ -32,6 +32,8 @@ mod ipc_seam;
 mod local_operator_commands;
 #[path = "localhop_modules.rs"]
 mod localhop_modules;
+#[path = "mgmt_responses_uncached.rs"]
+mod mgmt_responses_uncached;
 #[path = "ndnsd_adapter.rs"]
 mod ndnsd_adapter;
 #[path = "notifications.rs"]
@@ -44,6 +46,8 @@ mod security_safebag_import;
 mod security_v1_verbs;
 #[path = "status_bridge.rs"]
 mod status_bridge;
+#[path = "support.rs"]
+mod support;
 #[path = "trust_admin_localhop_refused.rs"]
 mod trust_admin_localhop_refused;
 #[path = "trust_admin_transit.rs"]

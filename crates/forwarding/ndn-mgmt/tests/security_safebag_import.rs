@@ -18,7 +18,7 @@ use ndn_config::{ControlParameters, ControlResponse};
 use ndn_engine::{EngineBuilder, EngineConfig};
 use ndn_face_local::InProcFace;
 use ndn_mgmt::{MgmtHandles, mount_management};
-use ndn_packet::{Data, Name, NameComponent, encode::InterestBuilder};
+use ndn_packet::{Name, NameComponent, encode::InterestBuilder};
 use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
@@ -99,7 +99,7 @@ async fn send_verb(
         .await
         .expect("response within 2s")
         .expect("response not None");
-    let data = Data::decode(raw).expect("data decode");
+    let data = crate::support::mgmt_data(raw).expect("data decode");
     let body = data.content().cloned().unwrap_or_default();
     ControlResponse::decode(body).expect("ControlResponse decode")
 }

@@ -14,7 +14,7 @@ use bytes::Bytes;
 use ndn_engine::{EngineBuilder, EngineConfig};
 use ndn_face_local::InProcFace;
 use ndn_mgmt::{FaceEvent, NotificationEvent, NotificationStream};
-use ndn_packet::{Data, Name, encode::InterestBuilder};
+use ndn_packet::{Name, encode::InterestBuilder};
 use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
@@ -61,7 +61,7 @@ async fn published_event_reaches_subscriber_by_segment() {
         .expect("response within 2s")
         .expect("response not None");
 
-    let data = Data::decode(wire).expect("Data decode");
+    let data = crate::support::mgmt_data(wire).expect("Data decode");
     assert_eq!(*data.name, pending_name, "Data name matches Interest");
 
     let content = data.content().cloned().unwrap_or(Bytes::new());
@@ -105,7 +105,7 @@ async fn cached_event_serves_immediately() {
         .await
         .expect("response within 2s")
         .expect("response not None");
-    let data = Data::decode(wire).expect("Data decode");
+    let data = crate::support::mgmt_data(wire).expect("Data decode");
     assert_eq!(*data.name, name);
     cancel.cancel();
 }
