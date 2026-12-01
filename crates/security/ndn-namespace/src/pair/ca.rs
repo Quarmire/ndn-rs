@@ -1,5 +1,6 @@
-//! The CA side of pairing (SHAPES-R2R3 §2.2–§2.7): making a code, listing and withdrawing the
-//! open ones, answering `<ca>/32=hint/<T>` and bounding what codes let in.
+//! The CA side of pairing (SHAPES-R2R3 §2.2–§2.7): making a code, answering `<ca>/32=hint/<T>`
+//! and bounding what codes let in. Open codes are listed and withdrawn as the invites they are
+//! (`ca/invite-list`, `ca/invite-withdraw`, marked by their `pairing`).
 //!
 //! - [`Pairing::make`] draws the code's secret `S`, picks the first contact (§2.6), records an
 //!   ordinary invite holding the hash of the enrolment token `K` with the hint token `T`, the
