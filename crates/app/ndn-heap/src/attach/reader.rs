@@ -308,6 +308,7 @@ fn end_text(reason: HolderEnd, text: Option<&str>) -> String {
             HolderEnd::SenderGone => "the sender is gone",
             HolderEnd::StandingLost => "the sender no longer stands",
             HolderEnd::KeyRotationEnded => "the key moved on and this reader was not given it",
+            HolderEnd::WitnessLied => "the holder ended the channel: its app wrote a frame inside a range the holder had signed",
         }
         .to_owned(),
     }

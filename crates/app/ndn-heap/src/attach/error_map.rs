@@ -249,7 +249,7 @@ impl CkptReason {
 
 /// Why the holder ends a delegated channel (`CHAN_END`) or a local read (`READ_END`): the
 /// `H_REASON` of those two records. Two are the registry's (143, 144); the others are R9's own,
-/// **160 to 167** (160-164 are assigned, 165-167 are free for R9's additions). Each record takes
+/// **160 to 167** (160-165 are assigned, 166-167 are free for R9's additions). Each record takes
 /// the subset that is meaningful for it ([`EndReason::in_chan_end`], [`EndReason::in_read_end`]);
 /// a number outside the subset is malformed in that record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -272,11 +272,15 @@ pub enum EndReason {
     /// The key rotation ended the session (164): the reader is not in the audience of the new
     /// key, so it stops at the re-key: `READ_END` only.
     KeyRotationEnded,
+    /// The holder's witness read a frame from the app's ring inside a range it had signed (165,
+    /// SHAPES-RING §6.5): the app wrote after the list was compared, and the channel is ended:
+    /// `CHAN_END` only.
+    WitnessLied,
 }
 
 impl EndReason {
     /// Every reason, in number order.
-    pub const ALL: [EndReason; 7] = [
+    pub const ALL: [EndReason; 8] = [
         EndReason::Closing,
         EndReason::GrantWithdrawn,
         EndReason::TrustMoved,
@@ -284,6 +288,7 @@ impl EndReason {
         EndReason::SenderGone,
         EndReason::StandingLost,
         EndReason::KeyRotationEnded,
+        EndReason::WitnessLied,
     ];
 
     /// The `H_REASON` number.
@@ -296,6 +301,7 @@ impl EndReason {
             EndReason::SenderGone => 162,
             EndReason::StandingLost => 163,
             EndReason::KeyRotationEnded => 164,
+            EndReason::WitnessLied => 165,
         }
     }
 
@@ -305,14 +311,15 @@ impl EndReason {
     }
 
     /// What to do: reattach (`Closing`, `KeyRotationEnded`), ask the person (`GrantWithdrawn`,
-    /// `TrustMoved`, `WriterDropped`), or nothing (`SenderGone`, `StandingLost`: the sender's
-    /// own end, which the reader is told and need not mend).
+    /// `TrustMoved`, `WriterDropped`), fix the app (`WitnessLied`), or nothing (`SenderGone`,
+    /// `StandingLost`: the sender's own end, which the reader is told and need not mend).
     pub fn next(self) -> NextStep {
         match self {
             EndReason::Closing | EndReason::KeyRotationEnded => NextStep::RetryLater,
             EndReason::GrantWithdrawn | EndReason::TrustMoved | EndReason::WriterDropped => {
                 NextStep::AskOwner
             }
+            EndReason::WitnessLied => NextStep::FixLocal,
             EndReason::SenderGone | EndReason::StandingLost => NextStep::None,
         }
     }
@@ -325,12 +332,13 @@ impl EndReason {
                 | EndReason::GrantWithdrawn
                 | EndReason::TrustMoved
                 | EndReason::WriterDropped
+                | EndReason::WitnessLied
         )
     }
 
     /// Whether `READ_END` may carry it.
     pub fn in_read_end(self) -> bool {
-        !matches!(self, EndReason::WriterDropped)
+        !matches!(self, EndReason::WriterDropped | EndReason::WitnessLied)
     }
 }
 

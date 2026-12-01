@@ -4371,7 +4371,7 @@ R9's records (`SHAPES-RING.md` §7 as `SHAPES-ATTACH.md` §7.2 and §11 amend it
 | 0x070F | `RECEIVER_ADDED` | H→A notice | `H_ID`, `H_WELCOME`, `H_SINCE`? (with welcome 3 only) |
 | 0x0711 | `REKEY` | H→A notice | `H_ID`, `H_KEY`, `H_KEY_EPOCH` |
 | 0x0713 | `CHAN_CLOSE` | A→H | `H_ID` |
-| 0x0715 | `CHAN_END` | H→A notice | `H_ID`, `H_REASON` (`EndReason` 143, 144, 160, 161), `H_TEXT`? |
+| 0x0715 | `CHAN_END` | H→A notice | `H_ID`, `H_REASON` (`EndReason` 143, 144, 160, 161, 165), `H_TEXT`? |
 | 0x0717 | `READ_OPEN` | A→H | `H_REQ`, `H_SPACE`, `H_SENDER`? (**absent: listen to the space**, `SHAPES-ATTACH.md` §4.4.1), `H_MODE`+ (a set of 1 to 3 of 1 to 3, one field each, strictly ascending), `H_PREFIX`? (empty is left out), `H_TRUST`?, `H_SLOT`? |
 | 0x0719 | `READ_OPENED` | H→A | `H_REQ` (**the `READ_OPEN`'s, also on a pushed one**), `H_ID`, `H_SLOT`, `H_SLOTS`?, `H_SENDER`, `H_PERSON`, `H_MODE` (1 to 3), `H_KEY`, `H_KEY_EPOCH`, `H_AEAD`, `H_CKPT_MS`, `H_SENDER_KEY` (32 octets), `H_RING`, `H_SEQ`, `H_TABLE`?, `H_WINDOW`?, `H_FRAME_MAX`, `H_LIFETIME` |
 | 0x071B | `READ_REKEY` | H→A notice | `H_ID`, `H_KEY`, `H_KEY_EPOCH` |
@@ -4547,7 +4547,7 @@ Every call that fails is answered by `REFUSED { H_REQ, H_REASON, A_NEXT, H_TEXT?
 | 142 | `BadVersion` | the protocol version is not one the holder speaks | no: the connection's, not the dispatcher's |
 | 143 | `Closing` | the holder is leaving | yes, in `CHAN_END` and `READ_END` (the node closing, `Dispatcher::holder_leaving`, §16.5.4, §16.5.5) and as the refusal of a `CHAN_OPEN` whose connection ended while its ring was bound; a `REFUSED` for the connection's own leaving is the program's |
 | 144 | `GrantWithdrawn` | the person withdrew the app's access | yes: a `SERVE` ended by a withdrawn grant (§16.8), a `CHAN_END` of a delegated channel and a whole-read `READ_END` (§16.5.4, §16.5.5) |
-| 160 to 167 | R9's end reasons (`error_map::EndReason`): 160 `TrustMoved`, 161 `WriterDropped`, 162 `SenderGone`, 163 `StandingLost`, 164 `KeyRotationEnded`; 165 to 167 free | why a delegated channel or a local read ended (`CHAN_END`, `READ_END`; 143 and 144 are theirs too) | yes, in `CHAN_END`: 160, 161 (§16.5.4); 143 and 144 also; in `READ_END`: 143, 144, 160, 162 and 163 (§16.5.5); 164 is not sent: a reader's standing is the holder's own, whose loss ends the channels and sessions as 160 or 163 |
+| 160 to 167 | R9's end reasons (`error_map::EndReason`): 160 `TrustMoved`, 161 `WriterDropped`, 162 `SenderGone`, 163 `StandingLost`, 164 `KeyRotationEnded`, 165 `WitnessLied` (the holder's witness read a frame inside a range it had signed, `FixLocal`); 166 and 167 free | why a delegated channel or a local read ended (`CHAN_END`, `READ_END`; 143 and 144 are theirs too) | yes, in `CHAN_END`: 160, 161, 165 (§16.5.4); 143 and 144 also; in `READ_END`: 143, 144, 160, 162 and 163 (§16.5.5); 164 is not sent: a reader's standing is the holder's own, whose loss ends the channels and sessions as 160 or 163 |
 
 **The attached side rebuilds the variant**, so a caller that matches the errors exhaustively sees what a held `Heap` gives. The acceptance rule, tested for every variant of the five enums: `decode(encode(e)).to_string() == e.to_string()`, `.next() == e.next()` and the typed fields are equal, **with two exceptions**:
 

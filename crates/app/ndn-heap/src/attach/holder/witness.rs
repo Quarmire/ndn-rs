@@ -66,7 +66,16 @@ struct State {
     /// Sequences below this were blind and are forgotten as a stretch (past [`BLIND_MAX`] gaps).
     blind_floor: u64,
     ended: bool,
+    /// The highest `hi` the holder signed: a frame read below it is a frame the app wrote after
+    /// the list it had signed was compared, inside the range the signature covers.
+    signed: u64,
+    /// The app was caught: what was said of it (it is said once).
+    lied: Option<String>,
 }
+
+/// What is done when the app is caught writing inside a range already signed: the reader says
+/// so once, with the words, from its own task.
+pub(crate) type Lied = Box<dyn Fn(String) + Send + Sync>;
 
 /// What the reader holds of one channel.
 pub(crate) struct Shared {
@@ -74,6 +83,7 @@ pub(crate) struct Shared {
     kept: usize,
     state: Mutex<State>,
     wake: Notify,
+    lied: Lied,
 }
 
 /// Why a range is not the one the holder read.
@@ -114,6 +124,25 @@ impl Shared {
                 self.wake.notify_waiters();
                 return;
             };
+            if seq0 < st.signed {
+                // A frame inside a range the holder has signed: the signature covers the range
+                // whole, and the list it signed lacks this frame (or has another at the sequence).
+                // The app wrote it after the comparison: it lied (SHAPES-RING §6.5).
+                if st.lied.is_none() {
+                    let words = format!(
+                        "the holder read, from this channel's ring, a frame at sequence {seq0} \
+                         inside the range below {} that it had signed: the checkpoint it signed \
+                         does not list that frame, so the app wrote a frame after the list was \
+                         compared; the channel is ended and nothing more is signed for it",
+                        st.signed
+                    );
+                    st.lied = Some(words.clone());
+                    drop(st);
+                    (self.lied)(words);
+                    self.wake.notify_waiters();
+                }
+                return;
+            }
             if seq0 < st.floor {
                 return;
             }
@@ -157,6 +186,9 @@ impl Shared {
     /// Whether `list` (rising, within `[lo, hi)`) is what was read in `[lo, hi)`.
     fn verdict(&self, lo: u64, hi: u64, list: &[(u64, [u8; HASH_LEN])]) -> Verdict {
         let st = self.state.lock();
+        if let Some(words) = &st.lied {
+            return Verdict::Differs(words.clone());
+        }
         if lo < st.floor.max(st.blind_floor) {
             return Verdict::Differs(format!(
                 "the holder could not witness frames below {} of this range [{lo}, {hi}): it \
@@ -286,6 +318,7 @@ impl Shared {
     /// `hi` or above).
     pub(crate) fn settled(&self, hi: u64) {
         let mut st = self.state.lock();
+        st.signed = st.signed.max(hi);
         st.floor = st.floor.max(hi);
         let keep = st.frames.split_off(&hi);
         st.frames = keep;
@@ -307,12 +340,13 @@ pub(crate) struct Witness {
 impl Witness {
     /// Read both lanes of the ring `reader` is attached to, for the channel `id`, holding at most
     /// `kept` frames.
-    pub(crate) fn start(reader: Box<dyn RingReader>, id: u64, kept: usize) -> Witness {
+    pub(crate) fn start(reader: Box<dyn RingReader>, id: u64, kept: usize, lied: Lied) -> Witness {
         let shared = Arc::new(Shared {
             id,
             kept: kept.max(1),
             state: Mutex::new(State::default()),
             wake: Notify::new(),
+            lied,
         });
         let reader: Arc<dyn RingReader> = Arc::from(reader);
         let tasks = [0usize, 1]

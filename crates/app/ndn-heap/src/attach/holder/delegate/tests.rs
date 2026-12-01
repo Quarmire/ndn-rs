@@ -256,3 +256,64 @@ fn the_author_commitment_depends_on_the_holders_secret_and_the_channel() {
         );
     }
 }
+
+/// Witness mode narrows the framing attack and used to leave its last step: the holder signs a
+/// list it compared, and the app then writes a frame **inside** the signed range (a second frame
+/// at a sequence under `K`) before its checkpoint frame, which receivers read as a frame the
+/// checkpoint does not list. A frame the witness reads below its signed floor is the app lying:
+/// the channel ends (`CHAN_END`, 165), the relay is unbound, it is counted, and nothing more is
+/// signed for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_inside_a_signed_range_ends_the_channel_and_nothing_more_is_signed() {
+    let t = witnessing().await;
+    let w = t.bed.rig.attach("w");
+    let (o, ring) = t.opened(&w.app, "/ring/1").await;
+    let (f1, f2) = (
+        frame(o.id, 1, SideKind::Data, 1),
+        frame(o.id, 2, SideKind::Data, 2),
+    );
+    ring.carrier.try_send_datagram(f1.clone()).unwrap();
+    ring.carrier.try_send_datagram(f2.clone()).unwrap();
+    let list = [(1u64, frame_hash(&f1)), (2, frame_hash(&f2))];
+    let r = request(&w.app, o.id, 0, 0, 3, &list, true);
+    assert!(
+        matches!(sign(&w.app, r).await, Signed::Yes(_)),
+        "the list is signed"
+    );
+    assert_eq!(t.bed.rig.dispatcher.stats().witness_lies, 0);
+
+    // The lie: another frame at sequence 2, inside the range just signed.
+    ring.carrier
+        .try_send_datagram(frame(o.id, 2, SideKind::Data, 9))
+        .unwrap();
+    let end = loop {
+        let record = tokio::time::timeout(Duration::from_secs(5), w.app.recv())
+            .await
+            .expect("the holder ends the channel the app lied on");
+        if let Record::ChanEnd(end) = record {
+            break end;
+        }
+    };
+    assert_eq!((end.id, end.reason.number()), (o.id, 165));
+    assert!(
+        end.text.as_deref().unwrap_or("").contains("signed"),
+        "{:?}",
+        end.text
+    );
+    eventually("the relay is unbound", || {
+        t.host
+            .relay_unbinds
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    assert_eq!(t.bed.rig.dispatcher.stats().witness_lies, 1);
+    assert_eq!(t.bed.rig.dispatcher.delegate().unwrap().live_count(), 0);
+    // Nothing more is signed for it.
+    let again = request(&w.app, o.id, 0, 3, 4, &[], true);
+    assert_eq!(
+        crate::attach::holder_delegate_tests::reason(sign(&w.app, again).await),
+        CkptReason::NotYours
+    );
+    assert_eq!(t.bed.rig.dispatcher.stats().ckpt_signed, 1);
+}

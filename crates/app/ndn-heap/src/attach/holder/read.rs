@@ -1405,6 +1405,13 @@ impl ChannelEvents for Reading {
                  person's trust"
                     .to_owned(),
             ),
+            ChannelEnd::Holder(EndReason::WitnessLied) => (
+                EndReason::StandingLost,
+                "the holder ended the channel of the app that wrote this slot: the app wrote a \
+                 frame inside a range the holder had signed, so what it sent after is not \
+                 vouched for"
+                    .to_owned(),
+            ),
             ChannelEnd::Holder(_) => (
                 EndReason::StandingLost,
                 "the sender no longer stands: the person withdrew the app that wrote this slot, \

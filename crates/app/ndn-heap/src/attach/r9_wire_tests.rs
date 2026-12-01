@@ -265,6 +265,15 @@ pub(super) fn r9_goldens() -> Vec<(&'static str, Record, String)> {
             format!("FD0715 1A {ID} FD0749 01 A0 FD0728 05 6D 6F 76 65 64"),
         ),
         (
+            "chan end, the witness caught the app",
+            Record::ChanEnd(ChanEnd {
+                id: ID_N,
+                reason: EndReason::WitnessLied,
+                text: None,
+            }),
+            format!("FD0715 11 {ID} FD0749 01 A5"),
+        ),
+        (
             "read open, one named sender",
             Record::ReadOpen(ReadOpen {
                 req: 4,
@@ -1306,7 +1315,7 @@ fn the_reasons_of_ckpt_refused_chan_end_and_read_end_are_their_own_sets() {
     // CHAN_END and READ_END: each its own set of the end reasons.
     let (_, chan_end) = golden("chan end");
     let (_, read_end) = golden("read end, one slot");
-    let chan: &[u16] = &[143, 144, 160, 161];
+    let chan: &[u16] = &[143, 144, 160, 161, 165];
     let read: &[u16] = &[143, 144, 160, 162, 163, 164];
     for number in 0u16..=300 {
         assert_eq!(

@@ -1180,6 +1180,7 @@ fn the_registry_of_128_to_144_is_the_documents_and_r9s_end_reasons_sit_above_it(
             false,
             true,
         ),
+        (EndReason::WitnessLied, 165, NextStep::FixLocal, true, false),
     ];
     assert_eq!(EndReason::ALL.len(), end.len());
     for (reason, number, next, in_chan_end, in_read_end) in end {
@@ -1189,7 +1190,7 @@ fn the_registry_of_128_to_144_is_the_documents_and_r9s_end_reasons_sit_above_it(
         assert_eq!(reason.in_chan_end(), in_chan_end, "{reason:?}");
         assert_eq!(reason.in_read_end(), in_read_end, "{reason:?}");
     }
-    assert_eq!(EndReason::from_number(165), None);
+    assert_eq!(EndReason::from_number(166), None);
     assert_eq!(EndReason::from_number(142), None);
     // One registry: no number is two reasons.
     let mut numbers: Vec<u16> = AttachReason::ALL.iter().map(|r| r.number()).collect();

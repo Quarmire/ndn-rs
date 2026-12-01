@@ -834,7 +834,17 @@ impl Conn {
             )
             .await
             .map_err(|why| ring_refusal(req, &r.space, &why, "witness"))?;
-            Some(Witness::start(attached.reader, id, limits.witness_frames))
+            let weak = Arc::downgrade(self);
+            Some(Witness::start(
+                attached.reader,
+                id,
+                limits.witness_frames,
+                Box::new(move |words| {
+                    if let Some(conn) = weak.upgrade() {
+                        conn.witness_lied(id, words);
+                    }
+                }),
+            ))
         } else {
             None
         };
@@ -1034,6 +1044,24 @@ impl Conn {
         if let Some(events) = delegate.events() {
             events.ended(&live.facts(), ChannelEnd::Holder(reason));
         }
+    }
+
+    /// The holder's witness read a frame from the app's ring inside a range it had signed: the
+    /// app lied (SHAPES-RING §6.5). The channel ends with `CHAN_END { WitnessLied }`, its relay
+    /// is unbound (the forwarder carries no more of it), it is counted and logged, and nothing
+    /// more is signed for it (the channel is gone). The frame itself was forwarded before the
+    /// holder read it: it reached the links once.
+    fn witness_lied(&self, id: u64, words: String) {
+        let Some(issued) = self.delegate().issued(id) else {
+            return;
+        };
+        let c = self.counters();
+        c.add(&c.witness_lies);
+        tracing::warn!(
+            channel = format_args!("{id:016x}"),
+            "a witnessed app wrote inside a range the holder had signed: {words}"
+        );
+        self.end_issued(&issued, EndReason::WitnessLied, words);
     }
 
     /// End a channel the holder ends (a grant withdrawn, the holder leaving): the node's table

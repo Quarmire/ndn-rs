@@ -137,6 +137,9 @@ counters! {
     /// authentic frames at one sequence (a conflict), which says no face lied until a
     /// checkpoint says which frame is the sender's.
     evidence_kept,
+    /// Channels the holder ended because its witness read a frame from the app's ring inside a
+    /// range it had signed (the app wrote what the checkpoint it had signed does not list).
+    witness_lies,
 }
 
 impl Counters {
