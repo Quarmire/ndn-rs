@@ -30,6 +30,8 @@
 mod conn;
 mod delegate;
 mod gate;
+#[cfg(test)]
+mod gate_tests;
 pub(crate) mod judge;
 mod queues;
 mod read;

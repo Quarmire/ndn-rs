@@ -7,10 +7,13 @@
 //! `pull_permits_per_holder` for the holder, so at most that many items are read and unreserved
 //! at any time, whatever the number of streams.
 //!
-//! A permit is taken only for the poll: a poll that finds nothing gives it back without waking
-//! anyone (nothing was freed), and the stream stays registered with its `Items` for the wake. A
-//! permit that held an item wakes the streams that waited for one when it is dropped, which
-//! happens on every path: reserved, refused, the stream ended, aborted, or the connection lost.
+//! A permit is taken only for the poll: a poll that finds nothing gives it back without waking the
+//! streams that found nothing too (nothing was freed), and the stream stays registered with its
+//! `Items` for the wake. A stream that was **refused** a permit while another poll held it is
+//! woken by that permit's release whatever it held: it never polled its `Items`, so no `Items`
+//! holds its waker. A permit that held an item wakes the streams that waited for one when it is
+//! dropped, which happens on every path: reserved, refused, the stream ended, aborted, or the
+//! connection lost.
 
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -27,7 +30,12 @@ pub(crate) struct PullGate {
 
 struct State {
     taken: usize,
+    /// Polls that found nothing (they wait on their source and registered here to be woken when
+    /// an item is reserved or dropped).
     wakers: Vec<Waker>,
+    /// Polls that were refused a permit: they never reached their source, so nothing but this
+    /// gate can wake them, whatever the permit that refused them held.
+    refused: Vec<Waker>,
 }
 
 impl PullGate {
@@ -37,16 +45,21 @@ impl PullGate {
             state: Mutex::new(State {
                 taken: 0,
                 wakers: Vec::new(),
+                refused: Vec::new(),
             }),
         })
     }
 
-    fn try_take(&self) -> bool {
+    /// A permit, or `false` and `waker` is woken at the next release of one.
+    fn try_take(&self, waker: &Waker) -> bool {
         let mut state = self.state.lock();
         if state.taken < self.limit {
             state.taken += 1;
             true
         } else {
+            if !state.refused.iter().any(|w| w.will_wake(waker)) {
+                state.refused.push(waker.clone());
+            }
             false
         }
     }
@@ -58,18 +71,22 @@ impl PullGate {
         }
     }
 
-    /// Give a permit back; wake the polls that waited for one when `wake`.
+    /// Give a permit back. The polls it refused are woken, whatever it held (they could not poll
+    /// their sources while it was out); the polls that found nothing are woken when `wake`
+    /// (the permit held an item, so something was freed for them).
     fn release(&self, wake: bool) {
-        let wakers = {
+        let (refused, idle) = {
             let mut state = self.state.lock();
             state.taken -= 1;
-            if wake {
+            let refused = std::mem::take(&mut state.refused);
+            let idle = if wake {
                 std::mem::take(&mut state.wakers)
             } else {
                 Vec::new()
-            }
+            };
+            (refused, idle)
         };
-        for waker in wakers {
+        for waker in refused.into_iter().chain(idle) {
             waker.wake();
         }
     }
@@ -105,8 +122,10 @@ pub(super) async fn pull<T>(
 ) -> (T, Permit) {
     futures::future::poll_fn(|cx| {
         for attempt in 0..2 {
-            if conn.try_take() {
-                if holder.try_take() {
+            // A gate that refuses keeps the waker, so a release after this point wakes it; the
+            // second attempt covers a release between the refusal and the keeping.
+            if conn.try_take(cx.waker()) {
+                if holder.try_take(cx.waker()) {
                     let mut permit = Permit {
                         conn: Arc::clone(conn),
                         holder: Arc::clone(holder),
@@ -122,7 +141,8 @@ pub(super) async fn pull<T>(
                         );
                         return Poll::Ready((value, permit));
                     }
-                    // Nothing read: the permit goes back without waking anyone.
+                    // Nothing read: the permit goes back without waking a poll that found
+                    // nothing too.
                     drop(permit);
                 } else {
                     conn.release(false);
