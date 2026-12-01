@@ -241,7 +241,14 @@ async fn take_departure_takes_only_an_entry_of_a_space_it_is_a_member_of() {
 /// minute.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn take_departure_is_one_at_a_time_for_a_space_and_bounded_a_minute() {
-    let j = Joiner::joined("/bob", Role::Writer).await;
+    let gate = Gate::new();
+    let j = Joiner::unjoined_gated(
+        "/bob",
+        std::sync::Arc::new(ndn_sync::MemoryStore::new()),
+        Some(std::sync::Arc::clone(&gate)),
+    )
+    .await;
+    j.join(&j.space, Role::Writer).await;
     let surface = j.phone().invites.surface();
     let laptop = j.laptop.name.clone();
     let missing = |seq: u64| log_name(&laptop, &j.space, 900 + seq);
@@ -254,12 +261,19 @@ async fn take_departure_is_one_at_a_time_for_a_space_and_bounded_a_minute() {
         "an entry nobody serves was answered {e:?}"
     );
 
-    // Two at once for one space: the second is told one is under way.
+    // Two at once for one space: the second is told one is under way. The first's ask is
+    // held at the gate while the second is made, so the first is in flight then: a fetch
+    // the network answers at once (a Nack, under a millisecond) could otherwise end before
+    // the second begins, and the second would be a take of its own.
     let (one, two) = (missing(1), missing(2));
-    let (first, second) = tokio::join!(
-        surface.take_departure(&laptop, &j.space, &one),
-        surface.take_departure(&laptop, &j.space, &two),
-    );
+    let asked = one.clone();
+    gate.hold_names(move |name| *name == asked);
+    let (first, second) = tokio::join!(surface.take_departure(&laptop, &j.space, &one), async {
+        gate.wait_held().await;
+        let second = surface.take_departure(&laptop, &j.space, &two).await;
+        gate.release();
+        second
+    },);
     assert!(
         matches!(&first, Err(InviteError::NotReady { why, .. }) if why.contains("could not be fetched")),
         "{first:?}"
