@@ -825,6 +825,43 @@ certificate it was issued.
 | `issued-no-ca` | 404 | no | use-other-device | — | this device runs no CA, so it issued no certificates |
 | `issued-ca-unknown` | 404 | no | fix-request | `requested`, `namespaces` | this device runs no CA of the namespace (or prefix) asked |
 
+## Running a CA (library)
+
+A device that holds a namespace runs its CA through the library
+`ndn_namespace::ca_host`, on any engine: `PreparedCa::prepare` checks the
+configuration, loads the CA identity (`/<ns>/CA` from the PIB, or an
+ephemeral demo key), opens its store and checks the stated policy against
+the namespace's newest stored trust context; `PreparedCa::start` adds the
+CA's own face and the route for its prefix; `CaHost::stop` withdraws both.
+Everything that can refuse refuses in `prepare`, before anything serves. These
+refusals are `TrustRefusal`s that never cross the wire: a host reports them
+when its CA does not start (a forwarder does not start). `ndn_config`'s
+`CaTomlConfig::host_config` refuses a `[ca]` entry the same way, in the words
+of its keys.
+
+A running namespace CA fails closed on a narrowing: once the trust context
+version the device holds is newer than the one the CA started under and
+advertises another approval policy (enrollment hint) than the CA runs with,
+every challenge a new request runs is refused before it begins, with the
+sentence of `ca-policy-disagrees` as the CA's refusal (NDNCERT error info),
+so no invite is redeemed and no approval request recorded. NEW itself is
+answered (it commits nothing). Renewals (the CA's built-in challenge) and
+request status continue. The host starts the CA again with a configuration
+that agrees.
+
+| code | status | retry | next | params | meaning |
+|---|---|---|---|---|---|
+| `ca-prefix-ends-in-ca` | 400 | no | fix-local | `prefix`, `parent` | the CA prefix ends in `/CA`, which the CA appends itself; `parent` is the prefix to use |
+| `ca-lifetime-zero` | 400 | no | fix-local | `what` (`cert-validity`, `approval-request-ttl`), `role`? | a lifetime of 0: certificates already expired, or approval requests that expire at once |
+| `ca-identity-missing` | 404 | no | fix-local | `identity`, `location`, `error`? | the CA's signing identity is not on this device: no PIB, no CA certificate, or its key is not held |
+| `ca-identity-invalid` | 409 | no | fix-local | `identity`, `certificate`?, `why` (`unreadable`, `other-identity`, `not-valid-now`, `key-mismatch`, `no-issuer`, `issuer-not-anchor`, `unsigned`, `bad-signature`, `anchor-not-valid-now`) | the CA certificate cannot sign for the CA |
+| `ca-store-unreadable` | 500 | no | fix-local | `what` (`ca-store`, `invites`, `approvals`, `contexts`), `location`?, `error` | the CA's durable state or the stored trust contexts cannot be read |
+| `ca-policy-disagrees` | 409 | no | fix-local | `namespace`, `version`, `advertised`, `running`? | the stated approval policy, link policy or relays disagree with the namespace's trust context (at prepare), or a newer held version advertises another approval policy than the running CA's (new requests) |
+| `namespace-policy-refused` | 400 | no | fix-local | `error` | the stated policy itself is refused (an unknown role, a relay without endpoint or key) |
+| `ca-config-invalid` | 400 | no | fix-local | `key`, `error` | a configuration value cannot be used: a name that does not parse, an unknown role or challenge, a challenge without its secret, a store given to an ephemeral CA |
+| `ca-needs-trust-contexts` | 500 | no | fix-local | `prefix` | the CA offers device-approval, which validates admin devices' decisions under the node's trust contexts, but the engine has no security manager |
+| `ca-not-started` | 500 | no | fix-local | `prefix`, `error` | the CA could not be built from what was prepared |
+
 ## Data inspection
 
 `security/data-inspect` says what a device's own validator makes of the

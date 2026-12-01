@@ -865,6 +865,59 @@ pub mod code {
     /// `groups` (trust-admin groups, as above), `transit_groups` (likewise).
     pub const TRANSIT_NOT_PERMITTED: RefusalCode =
         RefusalCode::new("transit-not-permitted", 403, false, NextStep::FixLocal);
+
+    // --- running a namespace CA (`ndn_namespace::ca_host`: prepare, start,
+    //     and new requests to a running CA)
+
+    /// The CA prefix ends in `/CA`, but the CA appends `/CA` itself and
+    /// would serve `<prefix>/CA/INFO`. Params: `prefix`, `parent` (the prefix
+    /// to use).
+    pub const CA_PREFIX_ENDS_IN_CA: RefusalCode =
+        RefusalCode::new("ca-prefix-ends-in-ca", 400, false, NextStep::FixLocal);
+    /// A lifetime of 0: certificates already expired, or requests for an
+    /// admin's approval that expire at once. Params: `what`
+    /// (`cert-validity`, `approval-request-ttl`), `role`? (`cert-validity`).
+    pub const CA_LIFETIME_ZERO: RefusalCode =
+        RefusalCode::new("ca-lifetime-zero", 400, false, NextStep::FixLocal);
+    /// The CA's signing identity is not on this device: no key store where
+    /// one is expected, no CA certificate, or its key is not held. Params:
+    /// `identity`, `location`, `error`?.
+    pub const CA_IDENTITY_MISSING: RefusalCode =
+        RefusalCode::new("ca-identity-missing", 404, false, NextStep::FixLocal);
+    /// The CA's certificate cannot sign for it: another identity's key, a
+    /// key that does not match, expired, no issuer, not issued and signed by
+    /// the namespace's root anchor. Params: `identity`, `certificate`?,
+    /// `why`.
+    pub const CA_IDENTITY_INVALID: RefusalCode =
+        RefusalCode::new("ca-identity-invalid", 409, false, NextStep::FixLocal);
+    /// The CA's durable state (issued certificates, invites, approval
+    /// requests) or the stored trust contexts cannot be read. Params:
+    /// `what` (`ca-store`, `invites`, `approvals`, `contexts`), `location`?,
+    /// `error`.
+    pub const CA_STORE_UNREADABLE: RefusalCode =
+        RefusalCode::new("ca-store-unreadable", 500, false, NextStep::FixLocal);
+    /// The approval policy, link policy or relays the CA host states
+    /// disagree with what the namespace's trust context advertises: the CA
+    /// does not start, and a running CA takes no new request once a newer
+    /// version advertises another approval policy (renewals and request
+    /// status continue) until it is started again with a configuration that
+    /// agrees. Params: `namespace`, `version`, `advertised`, `running`?.
+    pub const CA_POLICY_DISAGREES: RefusalCode =
+        RefusalCode::new("ca-policy-disagrees", 409, false, NextStep::FixLocal);
+    /// A CA configuration value cannot be used: a name that does not parse,
+    /// an unknown role or challenge, a challenge without its secret, a
+    /// store given to an ephemeral CA. Params: `key`, `error`.
+    pub const CA_CONFIG_INVALID: RefusalCode =
+        RefusalCode::new("ca-config-invalid", 400, false, NextStep::FixLocal);
+    /// The CA offers device-approval, which validates the decisions admin
+    /// devices push under the node's trust contexts, but the engine has no
+    /// security manager (no trust contexts). Params: `prefix`.
+    pub const CA_NEEDS_TRUST_CONTEXTS: RefusalCode =
+        RefusalCode::new("ca-needs-trust-contexts", 500, false, NextStep::FixLocal);
+    /// The CA could not be built from what was prepared. Params: `prefix`,
+    /// `error`.
+    pub const CA_NOT_STARTED: RefusalCode =
+        RefusalCode::new("ca-not-started", 500, false, NextStep::FixLocal);
 }
 
 /// Why a trust-admin operation changed nothing, as structured data: a
