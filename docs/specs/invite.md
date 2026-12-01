@@ -328,6 +328,7 @@ never verifies here.
 | grant note MAC key (HKDF) | `ndn-invite/grant-note/mac-key/1` |
 | mirror note MAC key (HKDF), and MAC | `ndn-invite/mirror-note/mac-key/1`, `ndn-invite/mirror-note/mac/1` |
 | short-code checksum | `ndn-trust/intro-short/1` (unchanged) |
+| pairing code (ndn-namespace, its own records; its keyed fingerprint is the row `ndn-invite/intro/fp/1`) | hint token `ndn-namespace/pair/hint/1`, enrolment token `ndn-namespace/pair/token/1` |
 
 The two binding labels end in a zero octet so none is a prefix of another.
 
@@ -560,6 +561,11 @@ contact    = "[" IPv6 "]" ":" port                 ; [2001:db8::7]:4433
            | relay-name                            ; an absolute NDN URI, starting with "/"
 word       = a BIP39 English word, 11 bits
 ```
+
+`device` is the name whose `32=hint` the record is under: an introduction code has
+the inviter's device there, and a pairing code (ndn-namespace's `pair`, which
+enrols one's own new device) has the namespace's CA prefix `/<ns>/CA`, a name no
+device has since devices are `/<ns>/<role>/<device>`.
 
 1. **Tokens.** Whitespace of any amount separates the tokens. The first is the
    device. The second is the contact when it starts with `/`, `[` or an ASCII
