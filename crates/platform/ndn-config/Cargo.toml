@@ -28,6 +28,10 @@ boot = ["dep:ndn-mgmt", "dep:ndn-engine", "dep:ndn-security", "dep:ndn-store"]
 # sign a namespace's trust context (the forwarder, an admin screen); the
 # plain config stays free of ndn-cert.
 ca-policy = ["dep:ndn-cert", "dep:ndn-security"]
+# `ca-host`: a `[ca]` entry as the `ndn_namespace::ca_host::CaHostConfig` a
+# host runs its CA from (`CaTomlConfig::host_config`). For the hosts that run
+# a namespace CA; an extension -> spec edge.
+ca-host = ["ca-policy", "dep:ndn-namespace"]
 
 [dependencies]
 portable-atomic = { workspace = true }
@@ -35,6 +39,7 @@ ndn-mgmt-wire = { workspace = true }
 ndn-mgmt      = { workspace = true, optional = true }
 ndn-engine    = { workspace = true, optional = true }
 ndn-cert      = { workspace = true, optional = true }
+ndn-namespace = { workspace = true, optional = true }
 # Path dep so `default-features = false` sticks (as in ndn-mgmt): boot needs
 # only `SecurityProfile` / `SchemaRule`, not the sqlite PIB.
 ndn-security  = { path = "../../security/ndn-security", default-features = false, optional = true }

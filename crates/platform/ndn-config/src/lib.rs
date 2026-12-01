@@ -10,6 +10,9 @@
 // `ndn_engine::EngineConfig` / `EngineBuilder` are native-only.
 #[cfg(all(feature = "boot", not(target_arch = "wasm32")))]
 pub mod boot;
+// The CA host (`ndn_namespace::ca_host`) is native-only, as the engine.
+#[cfg(all(feature = "ca-host", not(target_arch = "wasm32")))]
+pub mod ca_host;
 #[cfg(feature = "ca-policy")]
 pub mod ca_policy;
 pub mod config;
