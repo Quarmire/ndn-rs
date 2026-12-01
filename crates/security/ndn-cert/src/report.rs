@@ -470,6 +470,17 @@ pub mod code {
     /// to a space, for joining, not pairing. Params: `device`.
     pub const PAIR_NOT_A_PAIRING_CODE: RefusalCode =
         RefusalCode::new("pair-not-a-pairing-code", 400, false, NextStep::FixRequest);
+    /// The code does not read (a word, the address or the name is
+    /// mistyped, words are missing), or its first contact is no address:
+    /// nothing was dialled. Params: `error`.
+    pub const PAIR_CODE_UNREADABLE: RefusalCode =
+        RefusalCode::new("pair-code-unreadable", 400, false, NextStep::FixRequest);
+    /// The code's first contact is neither a relay the trust context lists
+    /// with its key nor the CA device's own address the record names: the
+    /// device has nothing to dial by an expected key. Params: `contact`,
+    /// `namespace`.
+    pub const PAIR_CONTACT_UNKNOWN: RefusalCode =
+        RefusalCode::new("pair-contact-unknown", 403, false, NextStep::GetInvite);
     /// The first contact did not answer, or no record came back. Params:
     /// `contact`, `tries`?.
     pub const PAIR_UNREACHABLE: RefusalCode =

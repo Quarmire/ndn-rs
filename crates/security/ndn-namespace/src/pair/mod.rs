@@ -35,8 +35,11 @@ use ndn_packet::{Name, NameComponent};
 use sha2::Sha256;
 
 pub mod ca;
+pub mod join;
 pub mod wire;
 
+#[cfg(test)]
+mod join_tests;
 #[cfg(test)]
 mod tests;
 

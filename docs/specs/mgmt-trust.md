@@ -897,6 +897,8 @@ refuses a request over a limit, its NDNCERT denial text starts with
 | `pair-no-namespace` | 404 | no | fix-local | `prefix` | a demo CA (not `/<ns>/CA` certified by the root) makes no codes |
 | `pair-unknown` | 404 | no | fix-request | `id` | the CA holds no pairing code with this id |
 | `pair-not-a-pairing-code` | 400 | no | fix-request | `device` | the code names a device, not `/<ns>/CA`: an invitation to a space, for joining |
+| `pair-code-unreadable` | 400 | no | fix-request | `error` | the code does not read (a mistyped word, address or name, or words missing), or its first contact is no address: nothing was dialled |
+| `pair-contact-unknown` | 403 | no | get-invite | `contact`, `namespace` | the code's first contact is neither a relay the trust context lists with its key nor the CA device's address the record names: nothing to dial by an expected key |
 | `pair-unreachable` | 504 | yes | retry-later | `contact`, `tries`? | the first contact did not answer, or no record came back |
 | `pair-hint-damaged` | 403 | yes | retry-later | `check` (`name`, `parse`, `signature`), `error`? | the record's name, content or signature failed: damage or an impostor |
 | `pair-anchor-mismatch` | 403 | no | fix-request | `namespace` | the anchor's keyed fingerprint differs from the code's: a wrong code, or not the device that made it |

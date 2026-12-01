@@ -314,6 +314,18 @@ impl Pairing {
             .map(|ca| ndn_invite::hint_prefix(&ca.ca_prefix))
     }
 
+    /// [`hint_prefix`](Self::hint_prefix) while a code is open (neither used, withdrawn nor
+    /// past its `U`), else `None`: what keeps this device's first-contact admission open for a
+    /// code made on its own network (`docs/specs/pairing.md` §5, ndn-link §8.6).
+    pub fn open_hint_prefix(&self) -> Option<Name> {
+        let now = now_secs();
+        let open = self.list().iter().any(|e| {
+            e.info.state == InviteState::Outstanding
+                && e.info.expires_secs.is_some_and(|u| !token_expired(u, now))
+        });
+        open.then(|| self.hint_prefix()).flatten()
+    }
+
     fn ca(&self) -> Result<&CaSide, TrustRefusal> {
         self.inner.ca.as_ref().ok_or_else(|| {
             let prefix = self.inner.invites.issuer().ca_prefix.clone();

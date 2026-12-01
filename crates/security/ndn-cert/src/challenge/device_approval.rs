@@ -19,6 +19,7 @@ use crate::{
     attestation::{AttestationSet, ChallengeAttestation},
     challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState, token::TokenStore},
     error::CertError,
+    invites::{InviteState, TokenDenial},
     protocol::CertRequest,
     roles::Role,
 };
@@ -95,12 +96,20 @@ impl DeviceApprovalChallenge {
                  with an invite link of this namespace"
             ));
         };
+        // The denial leads the text (`invite-redeemed: …`), as the token challenge's does, so a
+        // client tells a spent invite from an unknown one (`TokenDenial::of_reason`).
         let refused = move || {
-            format!(
+            let denial = match req.tokens.get(token).map(|e| e.info.state) {
+                None => TokenDenial::Unknown,
+                Some(InviteState::Redeemed) => TokenDenial::Redeemed,
+                Some(InviteState::Withdrawn) => TokenDenial::Withdrawn,
+                Some(InviteState::Outstanding | InviteState::Expired) => TokenDenial::Expired,
+            };
+            denial.reason(&format!(
                 "the invite token was not accepted (already redeemed, expired, or not this \
                  CA's); a {role} device needs a valid invite beside an admin's approval: ask \
                  for a new invite"
-            )
+            ))
         };
         if !req.tokens.is_live(token) {
             return Err(refused());
