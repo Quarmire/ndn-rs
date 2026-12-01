@@ -26,6 +26,8 @@ ndn-mgmt-wire = { workspace = true }
 # The running device of a root operation over its management socket
 # (`root::daemon`); already in the tree through ndn-app.
 ndn-ipc       = { workspace = true }
+# The devices list's JSON (`devices::DeviceListing`).
+serde         = { workspace = true }
 serde_json    = { workspace = true }
 bytes         = { workspace = true, features = ["std"] }
 # When an owner says a key was lost (`root::revoke::parse_when`): RFC 3339

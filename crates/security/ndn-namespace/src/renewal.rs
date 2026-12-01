@@ -289,7 +289,7 @@ pub async fn renew_now(
         let result = renew_one(p, vault, h).await;
         if let Err((state, why)) = &result {
             tracing::warn!(target: "security", key = %h.key, error = %why.text, "certificate not renewed");
-            crate::events::renewal_failed(p, &h.key, *state, Some(&why.code));
+            crate::events::renewal_failed(p, &h.key, &h.cert.name, *state, Some(&why.code));
         }
         out.push(info(h, &result));
     }
@@ -358,7 +358,7 @@ pub fn spawn_periodic(
                     }
                     Err(failure) => failure,
                 };
-                crate::events::renewal_failed(&p, &h.key, state, Some(&why.code));
+                crate::events::renewal_failed(&p, &h.key, &h.cert.name, state, Some(&why.code));
                 match schedule.failed(&h.cert, state == RenewalState::Refused, Now::current()) {
                     Failed::Expired => tracing::error!(
                         target: "security",

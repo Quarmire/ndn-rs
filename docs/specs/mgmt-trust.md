@@ -850,6 +850,7 @@ certificate it was issued.
 |---|---|---|---|---|---|
 | `issued-no-ca` | 404 | no | use-other-device | — | this device runs no CA, so it issued no certificates |
 | `issued-ca-unknown` | 404 | no | fix-request | `requested`, `namespaces` | this device runs no CA of the namespace (or prefix) asked |
+| `devices-context-unreadable` | 500 | no | fix-local | `namespace`, `file`, `error` | the devices list (`ndn_namespace::devices::list`, a library call, served by no verb): the newest held trust-context version cannot be read, so nothing is judged against an older one |
 
 ## Running a CA (library)
 

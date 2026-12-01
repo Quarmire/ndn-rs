@@ -79,6 +79,7 @@ pub mod approval_wait;
 pub mod approver;
 pub mod ca_host;
 pub mod cut_manifests;
+pub mod devices;
 pub mod enroll;
 mod events;
 pub mod host;
@@ -169,6 +170,10 @@ pub struct Participant {
     pub(crate) context_change: tokio::sync::Mutex<()>,
     /// One certificate renewal at a time.
     pub(crate) renewing: tokio::sync::Mutex<()>,
+    /// Per key, the last renewal of it that failed: of which certificate,
+    /// and the detail code ([`events::renewal_failed`]).
+    pub(crate) renewal_failures:
+        parking_lot::Mutex<std::collections::HashMap<ndn_packet::Name, RenewalFailed>>,
     /// Woken whenever the device's certificates change (an enrollment, a
     /// renewal), so the renewal timer reads them again.
     pub(crate) certificates_changed: tokio::sync::Notify,
@@ -209,6 +214,7 @@ impl Participant {
             keeping: std::sync::Mutex::new(()),
             context_change: tokio::sync::Mutex::new(()),
             renewing: tokio::sync::Mutex::new(()),
+            renewal_failures: parking_lot::Mutex::new(std::collections::HashMap::new()),
             certificates_changed: tokio::sync::Notify::new(),
             requests_changed: tokio::sync::Notify::new(),
         }
@@ -300,10 +306,33 @@ impl Participant {
         );
         self.emit(TrustEvent::MembershipChanged(event));
     }
+
+    /// The detail code of the last failed renewal of `key`'s certificate
+    /// `certificate`; `None` when none failed since it was issued (a failure
+    /// of an older certificate of the key does not count).
+    pub fn renewal_failure(
+        &self,
+        key: &ndn_packet::Name,
+        certificate: &ndn_packet::Name,
+    ) -> Option<String> {
+        self.renewal_failures
+            .lock()
+            .get(key)
+            .filter(|f| &f.certificate == certificate)
+            .map(|f| f.code.clone())
+    }
 }
 
 /// One namespace's enrollment lock ([`Participant::enroll_lock`]).
 pub(crate) type EnrollLock = Arc<tokio::sync::Mutex<()>>;
+
+/// A failed renewal of one key ([`Participant::renewal_failure`]).
+pub(crate) struct RenewalFailed {
+    /// The certificate the renewal was of.
+    pub(crate) certificate: ndn_packet::Name,
+    /// Its detail code.
+    pub(crate) code: String,
+}
 
 /// How many trust events a slow receiver may fall behind.
 const EVENTS_CAP: usize = 256;

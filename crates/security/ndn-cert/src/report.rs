@@ -536,6 +536,14 @@ pub mod code {
     pub const ISSUED_CA_UNKNOWN: RefusalCode =
         RefusalCode::new("issued-ca-unknown", 404, false, NextStep::FixRequest);
 
+    // --- the devices list
+
+    /// The newest held trust-context version of the namespace cannot be
+    /// read, so the devices list is refused rather than judged against an
+    /// older one. Params: `namespace`, `file` (where it is kept), `error`.
+    pub const DEVICES_CONTEXT_UNREADABLE: RefusalCode =
+        RefusalCode::new("devices-context-unreadable", 500, false, NextStep::FixLocal);
+
     // --- trust-admin gate and management parameters
 
     /// This node does not do `operation` at runtime (its host has no such

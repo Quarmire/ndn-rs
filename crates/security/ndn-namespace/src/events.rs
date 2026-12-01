@@ -46,8 +46,25 @@ pub(crate) fn request_ended(p: &Participant, request: &OutgoingRequest) {
     });
 }
 
-/// The renewal of `key`'s certificate failed (`state`, detail `code`).
-pub(crate) fn renewal_failed(p: &Participant, key: &Name, state: RenewalState, code: Option<&str>) {
+/// The renewal of `key`'s certificate `certificate` failed (`state`, detail
+/// `code`): told to every receiver, and kept as the key's last failure
+/// until a newer certificate of it is issued ([`Participant::renewal_failure`]).
+pub(crate) fn renewal_failed(
+    p: &Participant,
+    key: &Name,
+    certificate: &Name,
+    state: RenewalState,
+    code: Option<&str>,
+) {
+    p.renewal_failures.lock().insert(
+        key.clone(),
+        crate::RenewalFailed {
+            certificate: certificate.clone(),
+            code: code
+                .unwrap_or(ndn_cert::report::detail_code::RENEWAL_FAILED)
+                .to_owned(),
+        },
+    );
     p.emit(TrustEvent::RenewalFailed {
         key: key.to_string(),
         state: match state {
