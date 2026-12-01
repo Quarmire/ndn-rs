@@ -243,8 +243,8 @@ impl Node {
     ///    store).
     ///
     /// **What the handles do afterwards.** A `Heap` is the same `Heap`. An `Items` gives what it
-    /// had read, then, once `rebind` has reached the holder, [`GetNotice::HolderChanged`]
-    /// (crate::GetNotice::HolderChanged), then what the new holder says it did not tell: its kept
+    /// had read, then, once `rebind` has reached the holder,
+    /// [`GetNotice::HolderChanged`](crate::GetNotice::HolderChanged), then what the new holder says it did not tell: its kept
     /// feed reopens as a `WATCH` with the **same memory** of what it told (no entry told twice, a
     /// removal for a path told that is gone, `HeadsEnded` for the heads of `Heads::All` that
     /// are no longer heads); what it had queued and not read is not given from the old

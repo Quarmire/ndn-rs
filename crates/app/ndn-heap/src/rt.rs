@@ -22,6 +22,7 @@ pub(crate) use ndn_app::rt::{sleep, spawn, timeout};
 /// The most the coarse clock's tick can be: 10 ms is Linux's slowest (`CONFIG_HZ=100`). Where the
 /// kernel's tick is longer, there is no safe reading to take and [`coarse_now`] is
 /// [`Instant::now`].
+#[cfg(target_os = "linux")]
 const COARSE_TICK_MAX: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// How far [`coarse_now`] may be behind [`Instant::now`] at the same moment: two ticks. A reading

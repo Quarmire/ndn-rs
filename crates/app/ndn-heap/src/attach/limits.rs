@@ -122,8 +122,8 @@ pub struct DispatcherLimits {
     pub drain: Duration,
     /// R9, delegated channels: `Some` enables them on this dispatcher with these bounds; `None`
     /// (the default) refuses every R9 record as not enabled. The holder's node must also have a
-    /// ring host ([`NodeHandle::attach_ring_host`](crate::NodeHandle::attach_ring_host)) that binds
-    /// an app's ring ([`CarrierHost::attach_relay`](crate::CarrierHost::attach_relay)).
+    /// ring host (`attach_ring_host` on the node's `NodeHandle`) that binds
+    /// an app's ring (`CarrierHost::attach_relay`).
     pub delegate: Option<DelegateLimits>,
 }
 
