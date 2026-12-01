@@ -756,7 +756,7 @@ impl Conn {
         // The app's ring is bound at the host's forwarder first, for the route the channel id
         // names: a bind that fails burns no author slot.
         let relay = bounded(
-            host.attach_relay(&r.ring_name, r.relay_secret.0, id),
+            host.attach_relay(&r.ring_name, r.ring_secret.0, r.relay_secret.0, id),
             limits.ring_wait,
         )
         .await

@@ -805,6 +805,7 @@ impl CarrierHost for Arc<Host> {
     fn attach_relay(
         &self,
         ring: &Name,
+        secret: [u8; 32],
         relay_secret: [u8; 32],
         route: u64,
     ) -> CarrierFuture<'_, Result<RelayBound, RingRefused>> {
@@ -817,7 +818,7 @@ impl CarrierHost for Arc<Host> {
             let Some(state) = self.ring(&ring).filter(|r| r.ended.lock().is_none()) else {
                 return Err(RingRefused::NotHere);
             };
-            if state.relay_secret != relay_secret {
+            if state.secret != secret || state.relay_secret != relay_secret {
                 return Err(RingRefused::Refused);
             }
             {

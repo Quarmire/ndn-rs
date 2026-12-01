@@ -235,7 +235,10 @@ async fn the_default_attach_relay_says_what_the_host_must_do() {
             unreachable!()
         }
     }
-    let why = Bare.attach_relay(&n("/r"), [0; 32], 1).await.unwrap_err();
+    let why = Bare
+        .attach_relay(&n("/r"), [0; 32], [0; 32], 1)
+        .await
+        .unwrap_err();
     assert_eq!(why.next(), NextStep::FixLocal);
     assert!(
         why.to_string()

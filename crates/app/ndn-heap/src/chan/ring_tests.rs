@@ -1055,22 +1055,22 @@ async fn a_delegated_ring_has_two_secrets_no_engine_and_ends_when_its_carrier_is
         None,
         "the relay slot is free: the app binds no engine"
     );
-    // The holder's host binds the relay slot with the app's relay secret; the audience secret
-    // is not it, and the slot is bound once.
+    // The holder's host binds the relay slot with both of the app's secrets; the audience secret
+    // is not the relay secret, and the slot is bound once.
     assert!(matches!(
         on(&host)
-            .attach_relay(&name, offered.secret, 7)
+            .attach_relay(&name, offered.secret, offered.secret, 7)
             .await
             .unwrap_err(),
         RingRefused::Refused
     ));
     let bound = on(&host)
-        .attach_relay(&name, offered.relay_secret, 7)
+        .attach_relay(&name, offered.secret, offered.relay_secret, 7)
         .await
         .expect("the relay secret binds");
     assert!(matches!(
         on(&host)
-            .attach_relay(&name, offered.relay_secret, 8)
+            .attach_relay(&name, offered.secret, offered.relay_secret, 8)
             .await
             .unwrap_err(),
         RingRefused::Declined(_)

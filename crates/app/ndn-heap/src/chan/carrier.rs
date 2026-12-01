@@ -457,19 +457,21 @@ pub trait CarrierHost: Send + Sync {
 
     /// Bind the ring `ring`, which an **attached app made** (it is the ring's owner; this host
     /// serves its control socket or an equivalent), at this host's forwarder as the ring's
-    /// **relay reader**: attach to the ring's relay slot with `relay_secret` (the app's, never the
-    /// audience's) and route its frames by `route`, the channel id, so the forwarder carries the
-    /// frames of both lanes onward to the receivers on other devices and fans them to those on
-    /// this one. The holder calls it once per delegated channel, at `CHAN_OPEN` (SHAPES-RING §6.2,
-    /// §5.2), and keeps the returned [`RelayBound`]: **dropping it unbinds** the ring (the
+    /// **relay reader**: attach to the ring's relay slot, proving `secret` (the ring's audience
+    /// secret: the owner's handshake runs on it first, whatever role is asked for) and then
+    /// `relay_secret` (the app's, never the audience's), and route its frames by `route`, the
+    /// channel id, so the forwarder carries the frames of both lanes onward to the receivers on
+    /// other devices and fans them to those on this one. Both secrets are what the app sent in
+    /// `CHAN_OPEN`. The holder calls it once per delegated channel, at `CHAN_OPEN` (SHAPES-RING
+    /// §6.2, §5.2), and keeps the returned [`RelayBound`]: **dropping it unbinds** the ring (the
     /// forwarder's route and the relay slot go, as `ring-detach` does), which the holder does when
     /// the channel is closed, ended or its connection lost.
     ///
     /// A host MUST refuse, as `attach` does: [`RingRefused::NotHere`] when no such ring is served
-    /// here, [`RingRefused::Refused`] for a wrong secret, [`RingRefused::Declined`] when the ring's
-    /// owner declines the relay (another user, the relay slot taken), [`RingRefused::Unavailable`]
-    /// when it has no forwarder to bind at or its ring budget is spent. It never waits past the
-    /// ring-attach bound of 1 s.
+    /// here, [`RingRefused::Refused`] for a wrong audience secret, [`RingRefused::Declined`] when
+    /// the ring's owner declines the relay (another user, a wrong relay secret, the relay slot
+    /// taken: the owner's words), [`RingRefused::Unavailable`] when it has no forwarder to bind at
+    /// or its ring budget is spent. It never waits past the ring-attach bound of 1 s.
     ///
     /// The default answers `Unavailable`: a host that does not implement it cannot carry the
     /// frames of a ring it did not make itself, so a holder over it refuses `CHAN_OPEN` and says
@@ -477,10 +479,11 @@ pub trait CarrierHost: Send + Sync {
     fn attach_relay(
         &self,
         ring: &Name,
+        secret: [u8; 32],
         relay_secret: [u8; 32],
         route: u64,
     ) -> CarrierFuture<'_, Result<RelayBound, RingRefused>> {
-        let _ = (ring, relay_secret, route);
+        let _ = (ring, secret, relay_secret, route);
         Box::pin(async {
             Err(RingRefused::Unavailable(
                 "this host cannot bind a ring made by an attached app: its CarrierHost does not \
