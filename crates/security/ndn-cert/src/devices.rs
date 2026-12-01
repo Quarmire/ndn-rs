@@ -6,24 +6,30 @@
 //! one listed until it is ended. Each state is decided by a signed record
 //! and the clock only places `now` against the signed instant the state
 //! carries (a NotAfter, a NotBefore), so a surface says "lapsed at 3 Jan by
-//! this device's clock". The first rule that matches decides:
+//! this device's clock". Only a version's revocation ends a key's authority
+//! over Data; the CA's own record of a revocation does not (validators never
+//! read it). The first rule that matches decides:
 //!
 //! 1. **revoked**: the held version revokes the key or its newest
-//!    certificate, or the CA's record does ([`RevokedBy`]);
-//! 2. **replaced**: the CA certified a newer key of the same device whose
+//!    certificate, or a key on its issuer chain ([`RevokedBy`]);
+//! 2. **revoked at the CA only**: the CA's record revokes the certificate
+//!    or the key ([`RevokedHere::CaRecord`]): the CA no longer serves or
+//!    renews it, but its Data stays accepted until the root revokes it;
+//! 3. **replaced**: the CA certified a newer key of the same device whose
 //!    first NotBefore has come;
-//! 3. **key to end**: the newest certificate's NotAfter passed and the held
+//! 4. **key to end**: the newest certificate's NotAfter passed and the held
 //!    version lists the key's role in `DataRequiresCut`;
-//! 4. **lapsed**: the newest certificate's NotAfter passed, the role is not
+//! 5. **lapsed**: the newest certificate's NotAfter passed, the role is not
 //!    listed (its Data stays accepted; the device enrols again);
-//! 5. **renewing**: the role is renewable at the CA ([`RolePolicy`]) and the
+//! 6. **renewing**: the role is renewable at the CA ([`RolePolicy`]) and the
 //!    newest certificate is current and in the last third of its validity
 //!    ("renewal due": a fixed rule, it claims no activity by the device);
-//! 6. **valid**: none of the above.
+//! 7. **valid**: none of the above.
 //!
-//! A key both replaced and lapsed is in whichever state began first, as
-//! [`crate::ending_keys`] ends it: that list is the filter of these states
-//! to key to end and replaced, so the two cannot disagree.
+//! A key both replaced and lapsed is in whichever state began first.
+//! [`crate::ending_keys`] is the filter of these states to revoked at the
+//! CA only, key to end and replaced, given the same `revoked_here`: a
+//! surface that lists both from the same inputs cannot show them disagree.
 
 use ndn_packet::Name;
 use ndn_security::{Certificate, SignedTrustContext};
@@ -42,8 +48,36 @@ pub enum RevokedBy {
     /// (signed by an anchor): of the key, its newest certificate, or a key
     /// on that certificate's issuer chain.
     Version { version: u64 },
-    /// The CA's own revocation record of the certificate.
-    Ca,
+}
+
+/// What revokes a key's newest certificate besides the held version's
+/// entries for the key or the certificate: what a `revoked_here` of
+/// [`states`] and [`crate::ending_keys`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokedHere {
+    /// The held version revokes a key on the certificate's issuer chain.
+    IssuerChain,
+    /// The CA's own record revokes the certificate or its key (NDNCERT
+    /// `REVOKE`, signed by the holder or the CA key, or the CA's operator).
+    CaRecord,
+}
+
+/// What revokes `cert` besides the held version's entries for its key or
+/// itself: a key of `issuer_chain` (the issuers above it) `ctx` revokes,
+/// else the CA's record (`ca_record`: it revokes the certificate or its
+/// key). One rule for every surface that derives the states.
+pub fn revoked_here(
+    ctx: &SignedTrustContext,
+    issuer_chain: &[Name],
+    ca_record: bool,
+) -> Option<RevokedHere> {
+    if issuer_chain.iter().any(|issuer| ctx.is_revoked(issuer)) {
+        Some(RevokedHere::IssuerChain)
+    } else if ca_record {
+        Some(RevokedHere::CaRecord)
+    } else {
+        None
+    }
 }
 
 /// The state of one key, carrying the signed instant (ms since the Unix
@@ -69,6 +103,12 @@ pub enum DeviceState {
     /// in `DataRequiresCut`: its Data fails closed until the root revokes it
     /// with a cut bounded at `held_before`.
     KeyToEnd { lapsed_at: u64, held_before: u64 },
+    /// The CA's record revokes it (the CA no longer serves or renews its
+    /// certificate), but no version does: its Data stays accepted until the
+    /// root revokes it with a cut bounded at `held_before`. The record
+    /// carries no instant, so `held_before` is the key's first NotBefore:
+    /// the cut re-admits nothing it signed.
+    CaRevoked { held_before: u64 },
     /// The CA certified the key `by` for the same device, first valid from
     /// `enrolled`; the root revokes this one with a cut bounded at
     /// `held_before`.
@@ -84,15 +124,16 @@ pub enum DeviceState {
 
 impl DeviceState {
     /// Its place in the listing order: valid, renewing, key to end,
-    /// replaced, lapsed, revoked.
+    /// revoked at the CA only, replaced, lapsed, revoked.
     fn rank(&self) -> u8 {
         match self {
             DeviceState::Valid { .. } => 0,
             DeviceState::Renewing { .. } => 1,
             DeviceState::KeyToEnd { .. } => 2,
-            DeviceState::Replaced { .. } => 3,
-            DeviceState::Lapsed { .. } => 4,
-            DeviceState::Revoked { .. } => 5,
+            DeviceState::CaRevoked { .. } => 3,
+            DeviceState::Replaced { .. } => 4,
+            DeviceState::Lapsed { .. } => 5,
+            DeviceState::Revoked { .. } => 6,
         }
     }
 }
@@ -161,8 +202,8 @@ pub struct DeviceStates {
 }
 
 /// Put `entries` in listing order: state (valid, renewing, key to end,
-/// replaced, lapsed, revoked), then device name, then the newest first
-/// NotBefore first, then key name (a total order).
+/// revoked at the CA only, replaced, lapsed, revoked), then device name,
+/// then the newest first NotBefore first, then key name (a total order).
 pub fn sort(entries: &mut [DeviceEntry]) {
     entries.sort_by(|a, b| {
         a.state
@@ -246,7 +287,7 @@ fn identity(key: &Name) -> Name {
 /// What decides the states besides the spans.
 struct Judge<'a> {
     ctx: &'a SignedTrustContext,
-    revoked_here: &'a dyn Fn(&Certificate) -> Option<RevokedBy>,
+    revoked_here: &'a dyn Fn(&Certificate) -> Option<RevokedHere>,
     roles: &'a RolePolicy,
 }
 
@@ -260,8 +301,20 @@ impl Judge<'_> {
                 },
             };
         }
-        if let Some(by) = (self.revoked_here)(span.newest) {
-            return DeviceState::Revoked { by };
+        match (self.revoked_here)(span.newest) {
+            Some(RevokedHere::IssuerChain) => {
+                return DeviceState::Revoked {
+                    by: RevokedBy::Version {
+                        version: self.ctx.version(),
+                    },
+                };
+            }
+            Some(RevokedHere::CaRecord) => {
+                return DeviceState::CaRevoked {
+                    held_before: span.first,
+                };
+            }
+            None => {}
         }
         // The next key of the same identity the CA certified after this
         // one, once valid; a key the held version revokes replaces nothing.
@@ -346,13 +399,13 @@ fn window_start(from: u64, until: u64) -> u64 {
 ///
 /// `revoked_here` says what else revokes a key's newest certificate besides
 /// the held version's entries for the key or the certificate (checked
-/// first): the CA's record ([`RevokedBy::Ca`]), or a revoked issuer on its
-/// chain. `roles` says which roles the CA renews. Never an anchor's key or
-/// a key under `<ns>/CA`.
+/// first): a revoked issuer on its chain, or the CA's record (built with
+/// [`revoked_here`]). `roles` says which roles the CA renews. Never an
+/// anchor's key or a key under `<ns>/CA`.
 pub fn states(
     ctx: &SignedTrustContext,
     issued: &[Certificate],
-    revoked_here: &dyn Fn(&Certificate) -> Option<RevokedBy>,
+    revoked_here: &dyn Fn(&Certificate) -> Option<RevokedHere>,
     roles: &RolePolicy,
     now: u64,
 ) -> DeviceStates {
@@ -449,7 +502,7 @@ mod tests {
         RolePolicy::new(n("/home/bob"))
     }
 
-    fn none(_: &Certificate) -> Option<RevokedBy> {
+    fn none(_: &Certificate) -> Option<RevokedHere> {
         None
     }
 
@@ -479,7 +532,7 @@ mod tests {
         let held = ctx()
             .with_version(3)
             .with_revocation(n("/home/bob/admin/desk/KEY/d"));
-        let ca_record = |c: &Certificate| (c.name == lost.name).then_some(RevokedBy::Ca);
+        let ca_record = |c: &Certificate| (c.name == lost.name).then_some(RevokedHere::CaRecord);
         let got = states(&held, &issued, &ca_record, &roles(), now);
         let table: [(&str, DeviceState); 8] = [
             // The newest certificate's NotAfter, now inside it.
@@ -528,10 +581,11 @@ mod tests {
                     by: RevokedBy::Version { version: 3 },
                 },
             ),
-            // The CA's record.
+            // The CA's record alone: its Data is still accepted, so it is
+            // to end, its cut bounded at its first NotBefore.
             (
                 "/home/bob/member/lost/KEY/l",
-                DeviceState::Revoked { by: RevokedBy::Ca },
+                DeviceState::CaRevoked { held_before: 100 },
             ),
         ];
         assert_eq!(got.entries.len(), table.len());
@@ -564,13 +618,51 @@ mod tests {
                 by: RevokedBy::Version { version: 2 }
             }
         );
-        let ca = |_: &Certificate| Some(RevokedBy::Ca);
+        // The CA's record wins over lapsed and replaced; an issuer revoked
+        // by the version over the CA's record.
+        let ca = |_: &Certificate| Some(RevokedHere::CaRecord);
         let got = states(&ctx(), &issued, &ca, &roles(), 1_000);
-        assert!(
-            got.entries
-                .iter()
-                .all(|e| e.state == DeviceState::Revoked { by: RevokedBy::Ca })
+        assert_eq!(
+            state_of(&got, "/home/bob/guest/ann/KEY/a"),
+            &DeviceState::CaRevoked { held_before: 100 }
         );
+        assert_eq!(
+            revoked_here(&held, &[n("/home/bob/guest/ann/KEY/a")], true),
+            Some(RevokedHere::IssuerChain)
+        );
+        assert_eq!(
+            revoked_here(&held, &[n("/home/bob/CA/KEY/ca")], true),
+            Some(RevokedHere::CaRecord)
+        );
+        assert_eq!(
+            revoked_here(&held, &[n("/home/bob/CA/KEY/ca")], false),
+            None
+        );
+    }
+
+    /// A key the CA's record alone revokes is not shown as removed while
+    /// its Data is accepted: the devices list and `ending_keys` both list
+    /// it to end, whatever else its certificates say.
+    #[test]
+    fn a_ca_record_alone_is_to_end_in_both_lists() {
+        let lost = "/home/bob/member/lost/KEY/l";
+        for (from, until, now) in [(100, 5_000, 1_000), (100, 500, 1_000)] {
+            let issued = [cert(lost, from, until)];
+            let ca = |_: &Certificate| Some(RevokedHere::CaRecord);
+            let got = states(&ctx(), &issued, &ca, &roles(), now);
+            assert_eq!(
+                state_of(&got, lost),
+                &DeviceState::CaRevoked { held_before: from }
+            );
+            assert_eq!(
+                ending_keys(&ctx(), &issued, &ca, now),
+                [EndingKey {
+                    key: n(lost),
+                    why: Ending::CaRevoked,
+                    held_before: from,
+                }]
+            );
+        }
     }
 
     #[test]
@@ -622,23 +714,39 @@ mod tests {
         let got = states(&ctx(), &issued, &none, &roles(), 1_000);
         assert_eq!(got.entries[0].state, DeviceState::Lapsed { at: 500 });
         assert_eq!(got.next_change, None);
-        assert!(ending_keys(&ctx(), &issued, 1_000).is_empty());
+        assert!(ending_keys(&ctx(), &issued, &none, 1_000).is_empty());
     }
 
-    /// `ending_keys` as it was before the states: the reference the filter
-    /// must equal.
+    /// `ending_keys` as it was before the states, plus the CA's record:
+    /// the reference the filter must equal.
     fn reference_ending_keys(
         ctx: &SignedTrustContext,
         issued: &[Certificate],
+        revoked_here: &dyn Fn(&Certificate) -> Option<RevokedHere>,
         now: u64,
     ) -> Vec<EndingKey> {
-        let keys: Vec<(Name, u64, u64)> = key_spans(ctx, issued)
+        let spans: Vec<KeySpan<'_>> = key_spans(ctx, issued)
             .into_iter()
-            .filter(|s| !ctx.is_revoked(&s.key))
-            .map(|s| (s.key, s.first, s.last))
+            .filter(|s| !ctx.is_revoked(&s.key) && !ctx.is_revoked(&s.newest.name))
+            .collect();
+        let keys: Vec<(Name, u64, u64)> = spans
+            .iter()
+            .map(|s| (s.key.clone(), s.first, s.last))
             .collect();
         let mut ending = Vec::new();
-        for (key, first, last) in &keys {
+        for (span, (key, first, last)) in spans.iter().zip(&keys) {
+            match revoked_here(span.newest) {
+                Some(RevokedHere::IssuerChain) => continue,
+                Some(RevokedHere::CaRecord) => {
+                    ending.push(EndingKey {
+                        key: key.clone(),
+                        why: Ending::CaRevoked,
+                        held_before: *first,
+                    });
+                    continue;
+                }
+                None => {}
+            }
             let lapsed = (ctx.requires_cut_for(key) && *last < now)
                 .then_some(Ending::Lapsed { not_after: *last });
             let replaced = keys
@@ -654,6 +762,7 @@ mod tests {
             let at = |e: &Ending| match e {
                 Ending::Lapsed { not_after } => *not_after,
                 Ending::Replaced { enrolled, .. } => *enrolled,
+                Ending::CaRevoked => *first,
             };
             let why = match (lapsed, replaced) {
                 (Some(l), Some(r)) => Some(if at(&r) < at(&l) { r } else { l }),
@@ -714,12 +823,36 @@ mod tests {
                     held = held.with_revocation(n(key));
                 }
             }
+            // The CA's record and revoked issuers, per certificate.
+            let mut ca_record = Vec::new();
+            let mut chain = Vec::new();
+            for cert in &issued {
+                match rng.below(8) {
+                    0 => ca_record.push(cert.name.clone()),
+                    1 => chain.push(cert.name.clone()),
+                    _ => {}
+                }
+            }
+            let revoked_here = |c: &Certificate| {
+                if chain.contains(&c.name) {
+                    Some(RevokedHere::IssuerChain)
+                } else if ca_record.contains(&c.name) {
+                    Some(RevokedHere::CaRecord)
+                } else {
+                    None
+                }
+            };
             let now = rng.below(4_000);
             let filtered: Vec<EndingKey> = {
-                let mut f: Vec<EndingKey> = states(&held, &issued, &none, &roles(), now)
+                let mut f: Vec<EndingKey> = states(&held, &issued, &revoked_here, &roles(), now)
                     .entries
                     .into_iter()
                     .filter_map(|e| match e.state {
+                        DeviceState::CaRevoked { held_before } => Some(EndingKey {
+                            key: e.key,
+                            why: Ending::CaRevoked,
+                            held_before,
+                        }),
                         DeviceState::KeyToEnd {
                             lapsed_at,
                             held_before,
@@ -745,9 +878,12 @@ mod tests {
                 f.sort_by(|a, b| a.key.cmp(&b.key));
                 f
             };
-            let ending = ending_keys(&held, &issued, now);
+            let ending = ending_keys(&held, &issued, &revoked_here, now);
             assert_eq!(ending, filtered, "issued {issued:?} at {now}");
-            assert_eq!(ending, reference_ending_keys(&held, &issued, now));
+            assert_eq!(
+                ending,
+                reference_ending_keys(&held, &issued, &revoked_here, now)
+            );
         }
     }
 

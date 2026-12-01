@@ -167,23 +167,31 @@ impl Certified {
     }
 }
 
-/// Device keys in `namespace` the vault holds a currently valid certificate
-/// for, each with what revokes its chain, if anything. Issuer certificates
-/// come from those the vault keeps ([`KeyVault::issuers`]), else the
-/// validation cache.
-pub fn certified_in(p: &Participant, vault: &dyn KeyVault, namespace: &Name) -> Vec<Certified> {
+/// Where the issuer certificate a KeyLocator names is found: among those
+/// the vault keeps ([`KeyVault::issuers`], the newest under the locator),
+/// else the validation cache. What [`revoked_on_chain`] walks with.
+pub(crate) fn issuer_lookup<'a>(
+    p: &'a Participant,
+    vault: &dyn KeyVault,
+) -> impl Fn(&Name) -> Option<Certificate> + 'a {
     let kept: Vec<Certificate> = vault
         .issuers()
         .into_iter()
         .filter_map(|wire| Certificate::decode(&Data::decode(wire).ok()?).ok())
         .collect();
-    let issuer_cert = |key: &Name| {
+    move |key: &Name| {
         kept.iter()
             .filter(|c| c.name.has_prefix(key))
             .max_by_key(|c| c.valid_from)
             .cloned()
             .or_else(|| p.engine().security()?.cert_cache().get_valid(key))
-    };
+    }
+}
+
+/// Device keys in `namespace` the vault holds a currently valid certificate
+/// for, each with what revokes its chain, if anything ([`issuer_lookup`]).
+pub fn certified_in(p: &Participant, vault: &dyn KeyVault, namespace: &Name) -> Vec<Certified> {
+    let issuer_cert = issuer_lookup(p, vault);
     let mut held: Vec<Certified> = vault
         .keys()
         .unwrap_or_default()
@@ -194,7 +202,7 @@ pub fn certified_in(p: &Participant, vault: &dyn KeyVault, namespace: &Name) -> 
             if !cert.is_valid_now() {
                 return None;
             }
-            let revoked = revoked_on_chain(&p.keyring().context_for(&key), &cert, issuer_cert);
+            let revoked = revoked_on_chain(&p.keyring().context_for(&key), &cert, &issuer_cert);
             Some(Certified {
                 key,
                 valid_until: cert.valid_until,

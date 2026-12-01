@@ -879,3 +879,33 @@ async fn the_root_devices_own_lapsed_key_is_listed_to_end() {
         ndn_cert::Ending::Lapsed { .. }
     ));
 }
+
+/// A current key the CA's record alone revokes still signs accepted Data:
+/// `end-keys` lists it to end now, its cut bounded at its first NotBefore,
+/// as the devices list shows it.
+#[tokio::test]
+async fn a_key_revoked_at_the_ca_only_is_listed_to_end() {
+    let (_dir, pib) = two_roots().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let a = n("/a");
+    let dir = ndn_cert::ca_dir(&pib, &a);
+    let wire = std::fs::read(dir.join(ndn_cert::namespace::DEVICE_CERT_FILE)).unwrap();
+    let desk = ndn_cert::ca::deserialize_cert(&wire).unwrap();
+    ndn_cert::store::CaStore::record_revoked(
+        &ndn_cert::FileCaStore::open(&dir).unwrap(),
+        &desk.name.to_string(),
+    )
+    .unwrap();
+    let pending = end_keys::pending(&pib, Some(&a), now).unwrap();
+    assert_eq!(
+        pending.ending,
+        [ndn_cert::EndingKey {
+            key: desk.key_name(),
+            why: ndn_cert::Ending::CaRevoked,
+            held_before: desk.valid_from / 1_000_000,
+        }]
+    );
+}

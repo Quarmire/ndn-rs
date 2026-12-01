@@ -426,7 +426,7 @@ impl DataRequiresCutPlan {
         pib_dir: &Path,
         now: u64,
     ) -> Result<Vec<ndn_cert::EndingKey>, RootError> {
-        let issued = super::end_keys::issued(pib_dir, self.root.context.namespace())?;
+        let issued = super::end_keys::ca_record(pib_dir, self.root.context.namespace())?.issued;
         Ok(
             ndn_cert::lapsed_for_roles(&self.root.context, &issued, now, &self.after)
                 .into_iter()

@@ -3,7 +3,7 @@
 //!
 //! Data is judged without a clock (a key's certificate expiring does not end
 //! what it signs), so a key's authority over Data ends only by a revocation.
-//! Two kinds of keys must end even though nobody lost them:
+//! Three kinds of keys must end even though no version revokes them yet:
 //!
 //! - **Lapsed**: a key of a role the trust context lists in
 //!   `DataRequiresCut` (every role, in a context `ndn-fwd init` makes; an
@@ -18,18 +18,25 @@
 //! - **Replaced**: a key of a device identity the CA certified a newer key
 //!   for (one key per device name): the old key's Data stays accepted until
 //!   it is revoked.
+//! - **Revoked at the CA only**: a key the CA's record revokes (NDNCERT
+//!   `REVOKE` from its holder, from whoever holds a copy of its key, or
+//!   from the CA): the CA no longer serves or renews it, but validators
+//!   never read that record, so its Data stays accepted until a version
+//!   revokes it. The record carries no instant: its cut is bounded at the
+//!   key's first NotBefore, re-admitting nothing it signed.
 //!
 //! Each is ended by a revocation with a cut bounded at the moment it ended
-//! ([`EndingKey::held_before`]: the NotAfter, or the replacement's first
-//! NotBefore): the cut holds only entries the root's data layer first
-//! verified before then. The list is derived from what the root device
-//! holds (the CA's issued certificates and the held version), never stored,
-//! so it cannot drift: a key leaves it once a version revokes it.
+//! ([`EndingKey::held_before`]: the NotAfter, the replacement's first
+//! NotBefore, or the key's own first NotBefore): the cut holds only entries
+//! the root's data layer first verified before then. The list is derived
+//! from what the root device holds (the CA's issued certificates and
+//! revocation record, and the held version), never stored, so it cannot
+//! drift: a key leaves it once a version revokes it.
 
 use ndn_packet::Name;
 use ndn_security::{Certificate, SignedTrustContext};
 
-use crate::devices::{DeviceState, key_spans, states};
+use crate::devices::{DeviceState, RevokedHere, key_spans, states};
 use crate::policy::RolePolicy;
 
 /// Why a key's authority over Data ended.
@@ -41,6 +48,8 @@ pub enum Ending {
     /// The CA certified the key `by` for the same device identity, first
     /// valid from `enrolled` (ms since the Unix epoch).
     Replaced { by: Name, enrolled: u64 },
+    /// The CA's record revokes it; no version does.
+    CaRevoked,
 }
 
 /// A key to revoke with a cut bounded at `held_before`.
@@ -87,23 +96,35 @@ pub fn lapsed_for_roles(
 
 /// The keys of `ctx`'s namespace whose authority over Data ended by `now`
 /// (ms since the Unix epoch) and that `ctx` does not revoke, from the
-/// certificates `issued` (what the namespace CA issued): lapsed keys of a
-/// role `ctx` lists in `DataRequiresCut`, and keys replaced by a newer key
-/// of the same identity. A key both lapsed and replaced ends at the
-/// earlier of the two. Never an anchor's key or a key under `<ns>/CA`; the
-/// root device's own admin key is listed like any other once it lapses.
-/// Ordered by key name.
+/// certificates `issued` (what the namespace CA issued): keys the CA's
+/// record alone revokes, lapsed keys of a role `ctx` lists in
+/// `DataRequiresCut`, and keys replaced by a newer key of the same
+/// identity. A key both lapsed and replaced ends at the earlier of the
+/// two. Never an anchor's key or a key under `<ns>/CA`; the root device's
+/// own admin key is listed like any other once it lapses. Ordered by key
+/// name.
 ///
-/// The filter of [`states`] to key to end and replaced, so the devices
-/// list and this list cannot disagree. What the CA's record revokes is
-/// listed: only a version's revocation ends a key's authority over Data.
-pub fn ending_keys(ctx: &SignedTrustContext, issued: &[Certificate], now: u64) -> Vec<EndingKey> {
+/// The filter of [`states`] (with the same `revoked_here`) to revoked at
+/// the CA only, key to end and replaced: the devices list derived from the
+/// same inputs shows exactly these keys as needing their end. A key whose
+/// issuer a version revokes is not listed (its Data is refused already).
+pub fn ending_keys(
+    ctx: &SignedTrustContext,
+    issued: &[Certificate],
+    revoked_here: &dyn Fn(&Certificate) -> Option<RevokedHere>,
+    now: u64,
+) -> Vec<EndingKey> {
     // Renewal is no ending: which roles renew does not matter here.
     let roles = RolePolicy::new(ctx.namespace().clone());
-    let mut ending: Vec<EndingKey> = states(ctx, issued, &|_| None, &roles, now)
+    let mut ending: Vec<EndingKey> = states(ctx, issued, revoked_here, &roles, now)
         .entries
         .into_iter()
         .filter_map(|entry| match entry.state {
+            DeviceState::CaRevoked { held_before } => Some(EndingKey {
+                key: entry.key,
+                why: Ending::CaRevoked,
+                held_before,
+            }),
             DeviceState::KeyToEnd {
                 lapsed_at,
                 held_before,
@@ -163,6 +184,33 @@ mod tests {
         SignedTrustContext::hierarchical(n("/home/bob")).with_data_requires_cut("guest")
     }
 
+    fn none(_: &Certificate) -> Option<RevokedHere> {
+        None
+    }
+
+    /// A current key the CA's record alone revokes still signs accepted
+    /// Data: it is a key to end, its cut bounded at its first NotBefore;
+    /// once a version revokes it, it leaves the list.
+    #[test]
+    fn a_current_key_revoked_at_the_ca_only_is_listed_to_end() {
+        let lost = cert("/home/bob/member/lost/KEY/l", 100, 5_000);
+        let issued = [lost.clone(), cert("/home/bob/member/tv/KEY/t", 100, 5_000)];
+        let ca_record = |c: &Certificate| (c.name == lost.name).then_some(RevokedHere::CaRecord);
+        assert_eq!(
+            ending_keys(&ctx(), &issued, &ca_record, 1_000),
+            [EndingKey {
+                key: n("/home/bob/member/lost/KEY/l"),
+                why: Ending::CaRevoked,
+                held_before: 100,
+            }]
+        );
+        let revoked = ctx().with_revocation(n("/home/bob/member/lost/KEY/l"));
+        assert!(ending_keys(&revoked, &issued, &ca_record, 1_000).is_empty());
+        // A key whose issuer a version revokes is refused already: not listed.
+        let chain = |_: &Certificate| Some(RevokedHere::IssuerChain);
+        assert!(ending_keys(&ctx(), &issued, &chain, 1_000).is_empty());
+    }
+
     #[test]
     fn a_lapsed_key_of_a_listed_role_ends_at_its_last_not_after() {
         let now = 1_000;
@@ -177,7 +225,7 @@ mod tests {
             // Never the CA's keys.
             cert("/home/bob/CA/KEY/ca", 100, 500),
         ];
-        let ending = ending_keys(&ctx(), &issued, now);
+        let ending = ending_keys(&ctx(), &issued, &none, now);
         assert_eq!(
             ending,
             [EndingKey {
@@ -188,10 +236,10 @@ mod tests {
         );
         // Without DataRequiresCut nothing lapses.
         let unlisted = SignedTrustContext::hierarchical(n("/home/bob"));
-        assert!(ending_keys(&unlisted, &issued, now).is_empty());
+        assert!(ending_keys(&unlisted, &issued, &none, now).is_empty());
         // A key the held version revokes is not listed again.
         let revoked = ctx().with_revocation(n("/home/bob/guest/ann/KEY/a"));
-        assert!(ending_keys(&revoked, &issued, now).is_empty());
+        assert!(ending_keys(&revoked, &issued, &none, now).is_empty());
     }
 
     /// `/home/bob` listing every role, as a namespace the creation path makes
@@ -229,10 +277,10 @@ mod tests {
             lapsed("/home/bob/node/vps/KEY/v"),
         ];
         want.sort_by(|a, b| a.key.cmp(&b.key));
-        assert_eq!(ending_keys(&ctx_every_role(), &issued, now), want);
+        assert_eq!(ending_keys(&ctx_every_role(), &issued, &none, now), want);
         // A context made before this rule lists guest alone: the member
         // key's lapse is not listed (and `ndn-fwd status` says so).
-        let only_member = ending_keys(&ctx(), &issued, now);
+        let only_member = ending_keys(&ctx(), &issued, &none, now);
         assert_eq!(only_member, [lapsed("/home/bob/guest/ann/KEY/a")]);
     }
 
@@ -249,7 +297,7 @@ mod tests {
             // Keys of another device are no replacement.
             cert("/home/bob/member/laptop/KEY/a", 100, 5_000),
         ];
-        let ending = ending_keys(&ctx(), &issued, now);
+        let ending = ending_keys(&ctx(), &issued, &none, now);
         assert_eq!(
             ending,
             [
@@ -280,7 +328,7 @@ mod tests {
             cert("/home/bob/guest/ann/KEY/a", 100, 600),
             cert("/home/bob/guest/ann/KEY/b", 400, 5_000),
         ];
-        let ending = ending_keys(&ctx(), &replaced_first, now);
+        let ending = ending_keys(&ctx(), &replaced_first, &none, now);
         assert_eq!(ending.len(), 1);
         assert_eq!(ending[0].held_before, 400);
         assert!(matches!(ending[0].why, Ending::Replaced { .. }));
@@ -289,7 +337,7 @@ mod tests {
             cert("/home/bob/guest/ann/KEY/a", 100, 300),
             cert("/home/bob/guest/ann/KEY/b", 400, 5_000),
         ];
-        let ending = ending_keys(&ctx(), &lapsed_first, now);
+        let ending = ending_keys(&ctx(), &lapsed_first, &none, now);
         assert_eq!(ending.len(), 1);
         assert_eq!(ending[0].why, Ending::Lapsed { not_after: 300 });
     }
@@ -311,7 +359,7 @@ mod tests {
             cert("/home/bob/admin/phone/KEY/p", 100, 5_000),
         ];
         assert_eq!(
-            ending_keys(&ctx, &issued, 1_000),
+            ending_keys(&ctx, &issued, &none, 1_000),
             [EndingKey {
                 key: n(desk),
                 why: Ending::Lapsed { not_after: 500 },

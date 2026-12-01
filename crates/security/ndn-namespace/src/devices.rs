@@ -5,7 +5,11 @@
 //! The states are [`ndn_cert::devices::states`], one derivation for every
 //! surface, judged against the newest trust-context version this device
 //! keeps; an unreadable newest version refuses the list
-//! (`devices-context-unreadable`), never an older version's states.
+//! (`devices-context-unreadable`), never an older version's states, and so
+//! does a stored version newer than the held one that the held one does
+//! not prove (signed by one of its anchors, as an update is adopted).
+//! A key whose issuer chain the version revokes is revoked, on every
+//! device, as its Data is refused.
 //!
 //! Who lists what:
 //! - the device running the namespace's CA holds every issued certificate,
@@ -17,7 +21,7 @@
 
 use std::sync::Arc;
 
-use ndn_cert::devices::{self, DeviceEntry, DeviceState, name_text};
+use ndn_cert::devices::{self, DeviceEntry, DeviceState, RevokedHere, name_text};
 use ndn_cert::roles::parse_device_key;
 use ndn_cert::{CaIssued, RolePolicy, key_name_of};
 use ndn_packet::{Data, Name};
@@ -68,16 +72,17 @@ pub struct KeyName(#[serde(with = "name_text")] pub Name);
 /// its last failed renewal since its newest certificate was issued.
 ///
 /// Refused: `devices-context-unreadable` (the newest version this device
-/// keeps cannot be read; names the file), `context-not-held`,
+/// keeps cannot be read, names the file; or it is newer than the held one
+/// and not proven by it, `why` `not-proven`), `context-not-held`,
 /// `keys-unreadable`.
-pub fn list(
+pub async fn list(
     p: &Participant,
     namespace: &Name,
     ca: Option<&CaIssued>,
     vault: &dyn KeyVault,
     now: u64,
 ) -> Result<DeviceListing, TrustRefusal> {
-    let ctx = newest_context(p, namespace)?;
+    let ctx = newest_context(p, namespace).await?;
     let own = own_certificates(vault, namespace)?;
     let mut this_device: Vec<Name> = own.iter().map(Certificate::key_name).collect();
     this_device.sort();
@@ -88,7 +93,13 @@ pub fn list(
             // The CA's renewal terms are the CA's data; this device knows
             // only the defaults (every role but guest renews).
             let roles = RolePolicy::new(namespace.clone());
-            let mut states = devices::states(&ctx, &own, &|_| None, &roles, now);
+            // This device holds not the CA's record, only its issuers.
+            let issuer_cert = crate::enroll::issuer_lookup(p, vault);
+            let revoked_here = |cert: &Certificate| {
+                crate::enroll::revoked_on_chain(&ctx, cert, &issuer_cert)
+                    .map(|_| RevokedHere::IssuerChain)
+            };
+            let mut states = devices::states(&ctx, &own, &revoked_here, &roles, now);
             let under_ca = namespace.clone().append("CA");
             for revoked in ctx.revocations() {
                 let Some(key) = key_name_of(revoked) else {
@@ -128,8 +139,9 @@ pub fn list(
 }
 
 /// The newest version of `namespace` this device keeps or holds; refused
-/// when the newest stored one cannot be read.
-fn newest_context(
+/// when the newest stored one cannot be read, or is newer than the held one
+/// and not proven by it.
+async fn newest_context(
     p: &Participant,
     namespace: &Name,
 ) -> Result<Arc<SignedTrustContext>, TrustRefusal> {
@@ -146,6 +158,16 @@ fn newest_context(
         .with("file", &file)
         .with("error", &error)
     };
+    let not_held = || {
+        TrustRefusal::new(
+            code::CONTEXT_NOT_HELD,
+            format!(
+                "this device holds no trust context of {namespace}, so it knows none of its \
+                 devices: adopt the namespace first"
+            ),
+        )
+        .with("namespace", namespace)
+    };
     let stored = match p.store().newest_stored(namespace) {
         Err(error) => return Err(unreadable(p.store().location(), error)),
         Ok(None) => None,
@@ -154,21 +176,38 @@ fn newest_context(
             read: Err(error),
         })) => return Err(unreadable(location, error)),
         Ok(Some(StoredContext {
-            read: Ok((ctx, _)), ..
-        })) => Some(ctx),
+            location,
+            read: Ok((ctx, data)),
+        })) => Some((location, ctx, data)),
     };
-    match (stored, p.held_context(namespace)) {
-        (Some(stored), Some(held)) if held.version() >= stored.version() => Ok(held),
-        (Some(stored), _) => Ok(Arc::new(stored)),
-        (None, Some(held)) => Ok(held),
-        (None, None) => Err(TrustRefusal::new(
-            code::CONTEXT_NOT_HELD,
-            format!(
-                "this device holds no trust context of {namespace}, so it knows none of its \
-                 devices: adopt the namespace first"
-            ),
-        )
-        .with("namespace", namespace)),
+    let held = p.held_context(namespace).ok_or_else(not_held)?;
+    match stored {
+        Some((location, stored, data)) if stored.version() > held.version() => {
+            // Its own anchors vouch for any file; only the held version's
+            // anchors make it the namespace's next version.
+            match ndn_cert::open_context_update(&held, &data).await {
+                Ok((ctx, _)) => Ok(Arc::new(ctx)),
+                Err(refusal) => {
+                    let error = refusal.to_string();
+                    Err(TrustRefusal::new(
+                        code::DEVICES_CONTEXT_UNREADABLE,
+                        format!(
+                            "the newest trust-context version of {namespace} this device keeps \
+                             (version {}, {location}) is newer than the held version {} and \
+                             not proven by it ({error}); its devices are not listed from \
+                             either: fetch the namespace's context again, or remove that file",
+                            stored.version(),
+                            held.version()
+                        ),
+                    )
+                    .with("namespace", namespace)
+                    .with("file", &location)
+                    .with("error", &error)
+                    .with("why", "not-proven"))
+                }
+            }
+        }
+        _ => Ok(held),
     }
 }
 
@@ -437,7 +476,9 @@ mod tests {
         let (p, shutdown) = device(pib.path(), held).await;
         let now = ms(phone.valid_from) + DAY_MS;
 
-        let listed = list(&p, &ns(), Some(&ca), &Vault::holding(&[&desk]), now).unwrap();
+        let listed = list(&p, &ns(), Some(&ca), &Vault::holding(&[&desk]), now)
+            .await
+            .unwrap();
         assert_eq!(listed.scope, Scope::Full);
         assert_eq!(listed.this_device, [KeyName(desk.key_name())]);
         assert_eq!(
@@ -452,10 +493,12 @@ mod tests {
         assert!(matches!(listed.entries[0].state, DeviceState::Valid { .. }));
         assert_eq!(
             listed.entries[3].state,
-            DeviceState::Revoked { by: RevokedBy::Ca }
+            DeviceState::CaRevoked {
+                held_before: ms(tv.valid_from)
+            }
         );
         // Each state is the CA listing's.
-        let issued = ca.listing(p.keyring(), now);
+        let issued = ca.listing(p.keyring(), now).unwrap();
         for entry in &issued.certificates {
             let mine = listed
                 .entries
@@ -485,7 +528,9 @@ mod tests {
         let other = ca(other_store.path(), &issuer, &[&phone], &[], n("/work/acme"));
 
         for ca in [None, Some(&other)] {
-            let listed = list(&p, &ns(), ca, &Vault::holding(&[&phone]), now).unwrap();
+            let listed = list(&p, &ns(), ca, &Vault::holding(&[&phone]), now)
+                .await
+                .unwrap();
             assert_eq!(
                 listed.scope,
                 Scope::ThisDeviceOnly {
@@ -537,6 +582,7 @@ mod tests {
             &Vault::holding(&[&phone]),
             ms(phone.valid_from),
         )
+        .await
         .unwrap_err();
         assert_eq!(refused.code, code::DEVICES_CONTEXT_UNREADABLE.code);
         assert_eq!(refused.next, NextStep::FixLocal);
@@ -545,6 +591,97 @@ mod tests {
             Some(file.display().to_string().as_str())
         );
         assert!(refused.reason.contains(&file.display().to_string()));
+        shutdown.shutdown().await;
+    }
+
+    /// When the held version revokes the CA key that issued this device's
+    /// certificate, validators refuse its Data: its own listing says so,
+    /// as the CA's listing of the same key does.
+    #[tokio::test]
+    async fn a_member_key_whose_issuer_is_revoked_lists_as_revoked() {
+        let issuer = Issuer::new().await;
+        let phone = issuer.issue("/home/bob/member/phone/KEY/p", 3, 90).await;
+        let pib = tempfile::tempdir().unwrap();
+        let held = SignedTrustContext::hierarchical(ns())
+            .with_version(5)
+            .with_revocation(ca_key());
+        let (p, shutdown) = device(pib.path(), held).await;
+        let now = ms(phone.valid_from) + DAY_MS;
+        let listed = list(&p, &ns(), None, &Vault::holding(&[&phone]), now)
+            .await
+            .unwrap();
+        assert_eq!(keys(&listed), ["/home/bob/member/phone/KEY/p"]);
+        assert_eq!(
+            listed.entries[0].state,
+            DeviceState::Revoked {
+                by: RevokedBy::Version { version: 5 }
+            }
+        );
+        shutdown.shutdown().await;
+    }
+
+    /// Version `version` of `/home/bob`, its anchor `anchor`'s key, revoking
+    /// `revoked`, signed by `by`: the context and its Data.
+    async fn signed_version(
+        anchor: &Arc<dyn Signer>,
+        by: &Arc<dyn Signer>,
+        version: u64,
+        revoked: &[Name],
+    ) -> (SignedTrustContext, Data) {
+        let mut ctx = SignedTrustContext::hierarchical(ns()).with_version(version);
+        for r in revoked {
+            ctx = ctx.with_revocation(r.clone());
+        }
+        assert!(ctx.add_anchor(ndn_cert::recovery_anchor(Arc::clone(anchor)).await.unwrap()));
+        let data = ctx.sign_into_data_async(by.as_ref()).await.unwrap();
+        let (ctx, _) = ndn_cert::open_signed_context(&data).unwrap();
+        (ctx, data)
+    }
+
+    /// A stored version newer than the held one is listed from only when
+    /// the held version vouches for it (signed by one of its anchors); one
+    /// signed by any other key, here dropping a revocation, is refused.
+    #[tokio::test]
+    async fn a_newer_stored_version_is_used_only_when_the_held_one_proves_it() {
+        let issuer = Issuer::new().await;
+        let phone = issuer.issue("/home/bob/member/phone/KEY/p", 3, 90).await;
+        let tv = n("/home/bob/member/tv/KEY/t");
+        let root: Arc<dyn Signer> = Arc::new(ndn_security::Ed25519Signer::from_seed(
+            &[7; 32],
+            n("/home/bob/KEY/root"),
+        ));
+        let other: Arc<dyn Signer> = Arc::new(ndn_security::Ed25519Signer::from_seed(
+            &[8; 32],
+            n("/home/bob/KEY/other"),
+        ));
+        let now = ms(phone.valid_from) + DAY_MS;
+        let vault = Vault::holding(&[&phone]);
+
+        // Signed by a key the held version does not name: refused.
+        let pib = tempfile::tempdir().unwrap();
+        let (forged, data) = signed_version(&other, &other, 2, &[]).await;
+        ndn_cert::persist_context(pib.path(), &forged, &data).unwrap();
+        let (held, _) = signed_version(&root, &root, 1, std::slice::from_ref(&tv)).await;
+        let (p, shutdown) = device(pib.path(), held).await;
+        let refused = list(&p, &ns(), None, &vault, now).await.unwrap_err();
+        assert_eq!(refused.code, code::DEVICES_CONTEXT_UNREADABLE.code);
+        assert_eq!(refused.param("why"), Some("not-proven"));
+        shutdown.shutdown().await;
+
+        // Signed by the held version's anchor: listed from.
+        let pib = tempfile::tempdir().unwrap();
+        let (next, data) = signed_version(&root, &root, 2, std::slice::from_ref(&tv)).await;
+        ndn_cert::persist_context(pib.path(), &next, &data).unwrap();
+        let (held, _) = signed_version(&root, &root, 1, std::slice::from_ref(&tv)).await;
+        let (p, shutdown) = device(pib.path(), held).await;
+        let listed = list(&p, &ns(), None, &vault, now).await.unwrap();
+        let tv_entry = listed.entries.iter().find(|e| e.key == tv).unwrap();
+        assert_eq!(
+            tv_entry.state,
+            DeviceState::Revoked {
+                by: RevokedBy::Version { version: 2 }
+            }
+        );
         shutdown.shutdown().await;
     }
 
@@ -561,13 +698,13 @@ mod tests {
         let vault = Vault::holding(&[&phone]);
         // In the last third of its 90 days.
         let now = ms(phone.valid_from) + 80 * DAY_MS;
-        let renewing = |p: &Participant| {
-            list(p, &ns(), None, &vault, now).unwrap().entries[0]
+        let renewing = async |p: &Participant| {
+            list(p, &ns(), None, &vault, now).await.unwrap().entries[0]
                 .state
                 .clone()
         };
         assert_eq!(
-            renewing(&p),
+            renewing(&p).await,
             DeviceState::Renewing {
                 until: ms(phone.valid_until),
                 last_failure: None
@@ -582,7 +719,7 @@ mod tests {
             Some("renewal-failed"),
         );
         assert!(matches!(
-            renewing(&p),
+            renewing(&p).await,
             DeviceState::Renewing {
                 last_failure: None,
                 ..
@@ -596,7 +733,7 @@ mod tests {
             Some("renewal-refused"),
         );
         assert_eq!(
-            renewing(&p),
+            renewing(&p).await,
             DeviceState::Renewing {
                 until: ms(phone.valid_until),
                 last_failure: Some("renewal-refused".into())

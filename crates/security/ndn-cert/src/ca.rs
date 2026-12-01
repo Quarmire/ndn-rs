@@ -1211,15 +1211,9 @@ impl CaState {
     /// certificate of (the namespace root's). At most
     /// [`MAX_ISSUER_CHAIN`] names.
     pub fn issuer_chain(&self, cert: &Certificate) -> Vec<ndn_packet::Name> {
-        let mut chain: Vec<ndn_packet::Name> = Vec::new();
-        let mut next = cert.issuer.clone();
-        while let Some(locator) = next.take() {
-            if chain.len() == MAX_ISSUER_CHAIN || chain.contains(&*locator) {
-                break;
-            }
-            let key = ndn_security::cert_name::key_name_of(&locator);
-            next = self
-                .served_certs
+        issuer_chain_through(cert, |locator| {
+            let key = ndn_security::cert_name::key_name_of(locator);
+            self.served_certs
                 .get(&locator.to_string())
                 .and_then(|wire| deserialize_cert(&wire))
                 .or_else(|| {
@@ -1228,10 +1222,7 @@ impl CaState {
                         (issuer.key_name() == key).then_some(issuer)
                     })
                 })
-                .and_then(|issuer| issuer.issuer);
-            chain.push((*locator).clone());
-        }
-        chain
+        })
     }
 
     /// Revoke, as this CA's operator, every certificate it issued under
@@ -1522,6 +1513,26 @@ fn generate_request_id_bytes() -> Result<[u8; 8], CertError> {
 
 /// The most issuers [`CaState::issuer_chain`] walks above a certificate.
 pub const MAX_ISSUER_CHAIN: usize = 8;
+
+/// The issuers above `cert`: each KeyLocator from `cert`'s up, the next
+/// found by `issuer_of` (the certificate a locator names, or one of its
+/// key). The last one names a key `issuer_of` finds no certificate of. At
+/// most [`MAX_ISSUER_CHAIN`] names.
+pub fn issuer_chain_through(
+    cert: &Certificate,
+    issuer_of: impl Fn(&ndn_packet::Name) -> Option<Certificate>,
+) -> Vec<ndn_packet::Name> {
+    let mut chain: Vec<ndn_packet::Name> = Vec::new();
+    let mut next = cert.issuer.clone();
+    while let Some(locator) = next.take() {
+        if chain.len() == MAX_ISSUER_CHAIN || chain.contains(&*locator) {
+            break;
+        }
+        next = issuer_of(&locator).and_then(|issuer| issuer.issuer);
+        chain.push((*locator).clone());
+    }
+    chain
+}
 
 /// What [`CaState::revoke_issued_under`] revoked.
 #[derive(Debug, Default)]

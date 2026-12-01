@@ -821,7 +821,12 @@ management socket, never over `/localhop`. It lists what the running CA
 holds: the record in its own directory (`<ca dir>/issued/`,
 `<ca dir>/revoked/`), loaded when it starts and written before every
 issuance and revocation takes effect. The CA's own certificate and those
-of earlier CAs of its identity are not listed.
+of earlier CAs of its identity are not listed. The states are judged
+against the trust context the device holds for exactly the CA's namespace;
+with none held (none adopted, or its stored version could not be read at
+start) the verb refuses `context-not-held`, naming the namespace: it never
+judges against an empty context or a parent namespace's, where a key a
+version revokes would read as valid.
 
 | verb | ControlParameters | success (status text, JSON) |
 |---|---|---|
@@ -845,18 +850,23 @@ valid_from, valid_until, state}`, one entry per key:
 
   | `state` | fields | decided by |
   |---|---|---|
-  | `revoked` | `by`: `{kind: "version", version}` or `{kind: "ca"}` | a revocation of the key, its newest certificate or a key on its issuer chain (the CA's key, the namespace root's) in the newest held trust-context version; otherwise the CA's own revocation record |
+  | `revoked` | `by`: `{kind: "version", version}` | a revocation of the key, its newest certificate or a key on its issuer chain (the CA's key, the namespace root's) in the newest held trust-context version: only a version revokes, as only a version ends a key's authority over Data |
+  | `ca-revoked` | `held_before` | the CA's own revocation record revokes the certificate or any certificate of the key (NDNCERT `REVOKE`, signed by the key's holder or the CA key, or the CA's operator), and no version does: the CA no longer serves or renews it, but validators never read that record, so its Data stays accepted until `end-keys` revokes it. The record carries no instant, so `held_before` is the key's first NotBefore (its cut re-admits nothing it signed) |
   | `replaced` | `by` (the newer key), `enrolled`, `held_before` | the CA certified a newer key for the same device, whose NotBefore `enrolled` has come |
   | `key-to-end` | `lapsed_at`, `held_before` | the newest NotAfter passed and the held version lists the role in `DataRequiresCut`: its Data fails closed until `end-keys` revokes it |
   | `lapsed` | `at` | the newest NotAfter passed and the role is not in `DataRequiresCut`: its Data stays accepted, nothing to end |
   | `renewing` | `until`, `last_failure`? | a role the CA renews, in the last third of the newest certificate's validity |
   | `valid` | `until` | none of the above |
 
-  `replaced` and `key-to-end` are exactly the keys `end-keys` ends. There is
-  no `revoked` boolean; `state` says it.
+  `ca-revoked`, `replaced` and `key-to-end` are exactly the keys `end-keys`
+  ends: on the root device it derives them from the same record (the CA's
+  store and revocation record, the held version) by the same rule
+  (`ndn_cert::devices::revoked_here`). There is no `revoked` boolean;
+  `state` says it.
 
-Certificates are ordered by state (valid, renewing, key to end, replaced,
-lapsed, revoked), then device name, then the newest first NotBefore first,
+Certificates are ordered by state (valid, renewing, key to end, revoked at
+the CA only, replaced, lapsed, revoked), then device name, then the newest
+first NotBefore first,
 then by key name. A renewed device keeps one entry: renewal re-certifies the
 same key.
 
@@ -864,7 +874,8 @@ same key.
 |---|---|---|---|---|---|
 | `issued-no-ca` | 404 | no | use-other-device | — | this device runs no CA, so it issued no certificates |
 | `issued-ca-unknown` | 404 | no | fix-request | `requested`, `namespaces` | this device runs no CA of the namespace (or prefix) asked |
-| `devices-context-unreadable` | 500 | no | fix-local | `namespace`, `file`, `error` | the devices list (`ndn_namespace::devices::list`, a library call, served by no verb): the newest held trust-context version cannot be read, so nothing is judged against an older one |
+| `context-not-held` | 404 | no | adopt | `namespace` | the device holds no trust context of exactly the CA's namespace, so no state is judged |
+| `devices-context-unreadable` | 500 | no | fix-local | `namespace`, `file`, `error`, `why`? | the devices list (`ndn_namespace::devices::list`, a library call, served by no verb): the newest held trust-context version cannot be read, or (`why` `not-proven`) it is newer than the held version and not signed by one of its anchors, so nothing is judged against it or an older one |
 
 ## Running a CA (library)
 

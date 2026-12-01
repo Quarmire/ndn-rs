@@ -691,18 +691,35 @@ the user's profile (see `ndn_security::secure_fs`).
    enrollment by pairing code ([pairing.md](pairing.md): token then approval at the CA's device) — records **have**,
    CA and joiner sides to build.
 3. `revoke` + context bump/publish + pulled updates (F4, F5) — **have**;
-   devices list (`ndn_namespace::devices::list`) — **have**. One entry per key, in one of six states
-   decided from signed data, first rule wins: `revoked {by: version n | ca}`, `replaced {by, enrolled,
-   held_before}`, `key-to-end {lapsed_at, held_before}`, `lapsed {at}`, `renewing {until, last_failure?}`,
-   `valid {until}` (mgmt-trust.md "Issued certificates"; the same derivation as `ndn_cert::ending_keys`,
-   so the list and `end-keys` cannot disagree). The clock only places now against the signed instant each
-   state carries ("lapsed at …, by this device's clock"). Who sees what: the CA's device (the root device)
-   holds every issued certificate and lists every device, `scope: full`; any other device lists
-   `scope: this-device-only {ca}`: its own key or keys with their state, plus each key a held version
-   revokes (names only, `revoked`), and points to the CA's device for the full list; it never guesses the
-   rest. An unreadable newest held version refuses `devices-context-unreadable` (fail closed, never an older
-   version). `next_change` is the earliest signed instant after now at which some state would change: a
-   liveness hint telling a viewer when to read again, never an input to a state; every read recomputes.
+   devices list (`ndn_namespace::devices::list`) — **have**. One entry per key, in one of seven states
+   decided from signed data, first rule wins: `revoked {by: version n}` (the key, its newest certificate
+   or a key on its issuer chain, revoked by the held version: only a version revokes), `ca-revoked
+   {held_before}` (the CA's own record revokes it, no version does: its Data is still accepted, so it is a
+   key to end, its cut bounded at its first NotBefore since the record carries no instant), `replaced {by,
+   enrolled, held_before}`, `key-to-end {lapsed_at, held_before}`, `lapsed {at}`, `renewing {until,
+   last_failure?}`, `valid {until}` (mgmt-trust.md "Issued certificates"). `ndn_cert::ending_keys` is the
+   filter of these states to `ca-revoked`, `replaced` and `key-to-end`, given the same `revoked_here`
+   (`ndn_cert::devices::revoked_here`: a revoked issuer, else the CA's record): from the same certificates,
+   CA record and held version the list and `end-keys` cannot disagree, and every key whose Data is still
+   accepted though it should end shows as needing its end on both. The clock only places now against the
+   signed instant each state carries ("lapsed at …, by this device's clock"). Who sees what: the CA's
+   device (the root device) holds every issued certificate and lists every device, `scope: full`; any
+   other device lists `scope: this-device-only {ca}`: its own key or keys with their state (revoked when
+   the held version revokes a key on its issuer chain, walked through the issuer certificates it keeps),
+   plus each key a held version revokes (names only, `revoked`), and points to the CA's device for the
+   full list; it never guesses the rest. An unreadable newest held version refuses
+   `devices-context-unreadable` (fail closed, never an older version), and so does a stored version newer
+   than the held one that is not signed by an anchor of the held one (`why: not-proven`; its own anchors
+   vouch for any file). `ca/issued-list` with no held context of exactly the CA's namespace refuses
+   `context-not-held`. `next_change` is the earliest signed instant after now at which some state would
+   change: a liveness hint telling a viewer when to read again, never an input to a state; every read
+   recomputes.
+
+   **Residual (CA record read twice).** The running CA's listing reads the CA's record in memory; `end-keys`
+   on the root device reads the same record from the CA's store. A revocation the CA applied but could not
+   write to its store (logged: "it will be lost on restart") shows `ca-revoked` in the listing and is
+   absent from `end-keys` until it is recorded again; both read the same store otherwise. This only delays
+   an ending a version still has to make; it never shows a key as ended.
 4. Recovery kit formats + `recover` (F7, F8) — **have**.
 5. CA delegation round trip (F3), then F6 tooling.
 6. Guest flow (F9), root rotation (F10).

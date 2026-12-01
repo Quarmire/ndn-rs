@@ -1,12 +1,15 @@
 //! Ending, on the root device, the keys whose authority over Data has ended
-//! but which no version revokes yet ([`ndn_cert::ending_keys`]): lapsed keys
-//! of a role the trust context lists in `DataRequiresCut` (every role, in a
-//! context `ndn-fwd init` makes; an older one lists `guest` alone) and keys
-//! replaced by a newer key of the same device identity.
+//! but which no version revokes yet ([`ndn_cert::ending_keys`]): keys the
+//! CA's record alone revokes, lapsed keys of a role the trust context lists
+//! in `DataRequiresCut` (every role, in a context `ndn-fwd init` makes; an
+//! older one lists `guest` alone) and keys replaced by a newer key of the
+//! same device identity.
 //!
 //! [`pending`] lists them, read from the PIB (the namespace CA's issued
-//! certificates and the held version), each with the moment its authority
-//! ended. Nothing is queued: a key leaves the list once a version revokes
+//! certificates and revocation record, and the held version), each with
+//! the moment its authority ended, by the same rule as the devices list
+//! ([`ndn_cert::devices::revoked_here`]). Nothing is queued: a key leaves
+//! the list once a version revokes
 //! it. [`plan`] matches the cut files given (one per key, written by the
 //! root's data layer: its `cut <key> <file> --held-before <when>`) to them —
 //! each bounded at or before its key's end, with its manifest or its tips — and
@@ -16,8 +19,9 @@
 //! without one would refuse forever what the key published honestly; it is
 //! listed instead. Meanwhile a lapsed key fails closed by itself (its Data
 //! is refused once no certificate of it is valid by the reader's clock),
-//! while a replaced key keeps signing accepted Data until it is ended (or,
-//! for a listed role, until its certificate lapses).
+//! while a replaced key, or one the CA's record alone revokes, keeps
+//! signing accepted Data until it is ended (or, for a listed role, until
+//! its certificate lapses).
 //!
 //! The running device never unlocks the root, and the data layer runs
 //! beside it, so ending keys is a root operation like any other: a host
@@ -27,6 +31,7 @@
 
 use std::path::Path;
 
+use ndn_cert::devices::RevokedHere;
 use ndn_cert::report::code;
 use ndn_cert::{
     BumpError, CutFile, EndingKey, FileCaStore, Role, RootDevice, bump_context_revoking, ca_dir,
@@ -130,15 +135,57 @@ pub fn lapsed_own_keys(pib_dir: &Path, now: u64) -> Result<Vec<OwnLapse>, RootEr
     Ok(lapsed)
 }
 
-/// The certificates of the device keys of `namespace` that the PIB at
-/// `pib_dir` knows: what the namespace CA issued, as recorded in its store,
-/// and the root device's own admin certificate, which `init` writes beside
-/// the store ([`ndn_cert::namespace::DEVICE_CERT_FILE`]) without recording it
-/// there (none when the PIB holds no CA directory).
-pub(super) fn issued(pib_dir: &Path, namespace: &Name) -> Result<Vec<Certificate>, RootError> {
+/// What the PIB at `pib_dir` knows of the namespace CA's record (empty when
+/// it holds no CA directory).
+pub(super) struct CaRecord {
+    /// The certificates of the device keys of the namespace: what the CA
+    /// issued, as recorded in its store, and the root device's own admin
+    /// certificate, which `init` writes beside the store
+    /// ([`ndn_cert::namespace::DEVICE_CERT_FILE`]) without recording it there.
+    pub issued: Vec<Certificate>,
+    /// Those and the CA's own certificate: what issuer chains are walked
+    /// through.
+    issuers: Vec<Certificate>,
+    /// The certificates the CA's store records as revoked.
+    revoked: Vec<Name>,
+}
+
+impl CaRecord {
+    /// What revokes a certificate besides `ctx`'s entries for it or its
+    /// key: `ctx` revoking a key on its issuer chain, else the CA's record
+    /// revoking it or any certificate of its key.
+    pub(super) fn revoked_here<'a>(
+        &'a self,
+        ctx: &'a ndn_security::SignedTrustContext,
+    ) -> impl Fn(&Certificate) -> Option<RevokedHere> + 'a {
+        move |cert: &Certificate| {
+            let chain = ndn_cert::ca::issuer_chain_through(cert, |locator| {
+                let key = ndn_security::cert_name::key_name_of(locator);
+                self.issuers
+                    .iter()
+                    .find(|c| &*c.name == locator)
+                    .or_else(|| self.issuers.iter().find(|c| c.key_name() == key))
+                    .cloned()
+            });
+            let key = cert.key_name();
+            let by_ca = self
+                .revoked
+                .iter()
+                .any(|r| *r == *cert.name || ndn_security::cert_name::key_name_of(r) == key);
+            ndn_cert::devices::revoked_here(ctx, &chain, by_ca)
+        }
+    }
+}
+
+/// The CA's record of `namespace` as the PIB at `pib_dir` keeps it.
+pub(super) fn ca_record(pib_dir: &Path, namespace: &Name) -> Result<CaRecord, RootError> {
     let dir = ca_dir(pib_dir, namespace);
     if !dir.is_dir() {
-        return Ok(Vec::new());
+        return Ok(CaRecord {
+            issued: Vec::new(),
+            issuers: Vec::new(),
+            revoked: Vec::new(),
+        });
     }
     let loaded = FileCaStore::open(&dir)
         .and_then(|store| ndn_cert::CaStore::load(&store))
@@ -147,32 +194,52 @@ pub(super) fn issued(pib_dir: &Path, namespace: &Name) -> Result<Vec<Certificate
                 .with("dir", dir.display())
                 .caused_by(e)
         })?;
-    let mut certs: Vec<Certificate> = loaded
+    let mut issued: Vec<Certificate> = loaded
         .issued
         .iter()
         .filter_map(|(_, wire)| ndn_cert::ca::deserialize_cert(wire))
         .collect();
-    let own = dir.join(ndn_cert::namespace::DEVICE_CERT_FILE);
-    match std::fs::read(&own) {
-        Ok(wire) => certs.extend(ndn_cert::ca::deserialize_cert(&wire)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(RootError::new(
-                code::ROOT_LOCAL_FAILURE,
-                "the root device's certificate cannot be read",
-            )
-            .with("file", own.display())
-            .caused_by(e));
+    let read = |file: &str, what: &'static str| -> Result<Option<Certificate>, RootError> {
+        let path = dir.join(file);
+        match std::fs::read(&path) {
+            Ok(wire) => Ok(ndn_cert::ca::deserialize_cert(&wire)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(RootError::new(code::ROOT_LOCAL_FAILURE, what)
+                .with("file", path.display())
+                .caused_by(e)),
         }
-    }
-    Ok(certs)
+    };
+    issued.extend(read(
+        ndn_cert::namespace::DEVICE_CERT_FILE,
+        "the root device's certificate cannot be read",
+    )?);
+    let mut issuers = issued.clone();
+    issuers.extend(read(
+        ndn_cert::namespace::CA_CERT_FILE,
+        "the CA's certificate cannot be read",
+    )?);
+    let revoked = loaded
+        .revoked
+        .iter()
+        .filter_map(|uri| uri.parse().ok())
+        .collect();
+    Ok(CaRecord {
+        issued,
+        issuers,
+        revoked,
+    })
 }
 
 fn pending_of(pib_dir: &Path, root: &RootDevice, now: u64) -> Result<Pending, RootError> {
     let namespace = root.context.namespace().clone();
-    let issued = issued(pib_dir, &namespace)?;
+    let record = ca_record(pib_dir, &namespace)?;
     Ok(Pending {
-        ending: ending_keys(&root.context, &issued, now),
+        ending: ending_keys(
+            &root.context,
+            &record.issued,
+            &record.revoked_here(&root.context),
+            now,
+        ),
         version: root.context.version(),
         data_requires_cut: root.context.data_requires_cut().to_vec(),
         namespace,
@@ -234,8 +301,9 @@ pub fn plan(
         let Some(end) = pending.ending.iter().find(|e| e.key == key) else {
             return Err(RootError::new(
                 code::CUT_REFUSED,
-                "the cut's key is not one whose authority ended (lapsed or replaced) and is still \
-                 unrevoked; nothing was signed",
+                "the cut's key is not one whose authority ended (revoked at the CA only, lapsed \
+                 or replaced) and is still unrevoked; nothing was signed: list the keys to end \
+                 and give a cut file of one of them",
             )
             .with("key", &key)
             .with("namespace", &pending.namespace)
