@@ -981,6 +981,12 @@ async fn an_attached_get_is_told_each_withdrawal_under_its_selector_a_superseded
     bed.rig.auth.set("app", &[(space(), Right::Read)]);
     let linked = link_node(&bed.rig, "app");
     let heap = linked.node.open(&space()).await.unwrap();
+    async fn next(items: &mut Items) -> Result<Got, GetNotice> {
+        tokio::time::timeout(Duration::from_secs(20), items.next())
+            .await
+            .expect("the stream tells in time")
+            .expect("it does not end")
+    }
     let mut items = heap
         .get(
             Select::Prefix(n("/a")),
@@ -990,12 +996,10 @@ async fn an_attached_get_is_told_each_withdrawal_under_its_selector_a_superseded
             },
         )
         .unwrap();
-    async fn next(items: &mut Items) -> Result<Got, GetNotice> {
-        tokio::time::timeout(Duration::from_secs(20), items.next())
-            .await
-            .expect("the stream tells in time")
-            .expect("it does not end")
-    }
+    // The holder opens the `WATCH` when it reads the record, not when `get` returns: a put
+    // made before that is in the listing (as its winner alone), not told as a change. The
+    // listing's end says the stream is open at the holder, so what follows is told as it comes.
+    items.caught_up().await;
     let first = bed
         .heap
         .put(&n("/a"), Bytes::from("v1"), put_options())
