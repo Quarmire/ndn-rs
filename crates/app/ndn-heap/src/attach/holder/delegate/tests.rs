@@ -403,3 +403,73 @@ async fn a_lagging_lane_reading_a_skipped_range_after_a_later_range_was_signed_e
     let after = request(&w.app, o.id, 0, 6, 7, &list(&[6]), true);
     assert!(matches!(sign(&w.app, after).await, Signed::Yes(_)));
 }
+
+/// The node ends a channel (the holder closing, a trust that moved, the writer dropped) between
+/// the moment `open_remote` made it and the moment the open records it. The end finds no live
+/// entry to finish, and the open used to record a channel the node no longer has: a zombie that
+/// holds the app's place, the relay binding and `K` until the connection ends. The open is
+/// refused, saying why, and nothing is kept. (The open is paused between the two steps, by
+/// `Delegate::recording_gate`, and the node's channels are ended meanwhile.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_the_node_ended_before_the_open_recorded_it_is_refused_not_kept() {
+    let t = ringed(limits()).await;
+    t.grant("a", Right::Write);
+    let a = t.bed.rig.attach("a");
+    let (first, _ring) = t.opened(&a.app, "/ring/1").await;
+    let delegate = t.bed.rig.dispatcher.delegate().expect("R9 is enabled");
+    let conn = delegate
+        .issued(first.id)
+        .and_then(|i| i.conn.upgrade())
+        .expect("the channel's connection is up");
+
+    let (ring, offered) = t.ring("/ring/2").await;
+    let gate = std::sync::Arc::new(crate::attach::holder::delegate::RecordingGate {
+        reached: tokio::sync::Notify::new(),
+        go: tokio::sync::Notify::new(),
+    });
+    *delegate.recording_gate.lock() = Some(std::sync::Arc::clone(&gate));
+    let req = a.app.req();
+    a.app
+        .send(Record::ChanOpen(ChanOpen {
+            req,
+            space: space(),
+            mode: ChannelMode::Latest,
+            ring_name: ring,
+            ring_secret: Secret(offered.secret),
+            relay_secret: Secret(offered.relay_secret),
+            frame_max: 1200,
+        }))
+        .await;
+    // The node made the second channel; the open waits before recording it.
+    tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        .await
+        .expect("the open reached the pause");
+    let channels = &t.bed.node.inner.chan.channels;
+    assert!(
+        channels
+            .modes(&space())
+            .iter()
+            .any(|(mode, slots)| *mode == ChannelMode::Latest && slots.len() == 2),
+        "the node holds both channels"
+    );
+    // The node ends everything it sends on, the second channel among it.
+    t.bed.node.inner.chan_end_all().await;
+    gate.go.notify_one();
+
+    match a.app.answer_of(req).await.record {
+        Record::Refused(refused) => assert!(
+            refused.text.as_deref().unwrap_or("").contains("clos"),
+            "{refused:?}"
+        ),
+        other => panic!("a channel the node ended is not opened: {other:?}"),
+    }
+    eventually("nothing is kept", || delegate.live_count() == 0).await;
+    assert_eq!(
+        conn.st.lock().channels.len(),
+        0,
+        "the connection holds none"
+    );
+    // The place the open took is given back: the app opens again where it can (a fresh node
+    // table refuses, the holder having closed it, but not for want of a place).
+    assert_eq!(t.bed.rig.dispatcher.stats().channels, 0);
+}

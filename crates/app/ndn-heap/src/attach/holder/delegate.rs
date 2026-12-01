@@ -218,6 +218,17 @@ pub(crate) struct Delegate {
     /// the app's name is a word of a short list: only a key the receiver lacks keeps it from
     /// hashing the list to find which app wrote the channel (`SHAPES-RING.md` §4.2).
     author_key: Zeroizing<[u8; 32]>,
+    /// A test's pause between the node making a channel and the open recording it.
+    #[cfg(test)]
+    pub(super) recording_gate: Mutex<Option<Arc<RecordingGate>>>,
+}
+
+/// The two ends of a pause the open takes before it records a channel it made: it says
+/// `reached`, then waits for `go`.
+#[cfg(test)]
+pub(super) struct RecordingGate {
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) go: tokio::sync::Notify,
 }
 
 impl Delegate {
@@ -231,6 +242,8 @@ impl Delegate {
             live: Mutex::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             author_key,
+            #[cfg(test)]
+            recording_gate: Mutex::new(None),
         }
     }
 
@@ -376,6 +389,10 @@ pub(crate) struct Issued {
     /// The holder's reader of the ring, for a witnessed channel.
     witness: Mutex<Option<Witness>>,
     retired: AtomicBool,
+    /// Why the node ended the channel itself, with the words told to the app: set before the
+    /// channel retires, so that an open that has made the channel and not yet recorded it finds
+    /// it over (the end then found no live entry to finish).
+    node_ended: Mutex<Option<(EndReason, &'static str)>>,
     /// Requests to sign are served one at a time, in the order they came.
     order: tokio::sync::Mutex<()>,
     outstanding: AtomicUsize,
@@ -424,6 +441,11 @@ impl Issued {
         drop(self.relay.lock().take());
         drop(self.witness.lock().take());
         drop(self.key.lock().take());
+    }
+
+    /// How the node ended the channel itself, if it did.
+    fn node_ended(&self) -> Option<(EndReason, &'static str)> {
+        *self.node_ended.lock()
     }
 
     /// What a local reader of this slot is told, from the holder's own table: `None` for a
@@ -513,10 +535,6 @@ impl Remote for Issued {
     }
 
     fn ended(&self, why: EndWhy) {
-        let Some(conn) = self.conn.upgrade() else {
-            self.retire();
-            return;
-        };
         let (reason, text) = match why {
             EndWhy::Closing => (
                 EndReason::Closing,
@@ -532,6 +550,13 @@ impl Remote for Issued {
                 "the space's record no longer lists this device as a writer, so the channel \
                  ended: ask the space's owner to add this device's person as a writer",
             ),
+        };
+        // First, whatever the connection does: an open that made the channel and has not
+        // recorded it yet finds it over (`open_delegated`), where `finish_ended` finds nothing.
+        *self.node_ended.lock() = Some((reason, text));
+        self.retire();
+        let Some(conn) = self.conn.upgrade() else {
+            return;
         };
         conn.finish_ended(self, reason, text);
     }
@@ -870,6 +895,7 @@ impl Conn {
             relay: Mutex::new(Some(relay)),
             witness: Mutex::new(witness),
             retired: AtomicBool::new(false),
+            node_ended: Mutex::new(None),
             order: tokio::sync::Mutex::new(()),
             outstanding: AtomicUsize::new(0),
             signing: Mutex::new(Signing::new(period, limits)),
@@ -937,6 +963,14 @@ impl Conn {
         // The connection's record and the live table are made in one step under `st` (the live
         // table is a leaf), so that a teardown, which takes the ids from `st` and sweeps the live
         // table, never finds a channel in one and not the other.
+        #[cfg(test)]
+        {
+            let gate = delegate.recording_gate.lock().clone();
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.go.notified().await;
+            }
+        }
         {
             let mut st = self.st.lock();
             if st.closing {
@@ -951,6 +985,17 @@ impl Conn {
                      again",
                     None,
                 ));
+            }
+            // The node ended the channel after it made it and before it was recorded: it is out
+            // of the node's table and retired already, nothing is kept (the place and the relay
+            // go with `issued`), and the app is told the node's reason.
+            if let Some((reason, text)) = issued.node_ended() {
+                drop(st);
+                let (attach, next) = match reason {
+                    EndReason::Closing => (AttachReason::Closing, NextStep::RetryLater),
+                    _ => (AttachReason::OpenRefused, NextStep::AskOwner),
+                };
+                return Err(Refused::attach(req, attach, next, text, None));
             }
             st.channels.insert(id);
             delegate.live.lock().insert(id, Arc::clone(&issued));
