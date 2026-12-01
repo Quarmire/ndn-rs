@@ -737,7 +737,12 @@ async fn the_host_ends_and_renews_a_grant_durably() {
     assert_eq!(renewed.until, Some(later));
     assert_eq!(renewed.key, bob);
     assert_eq!(alice.laptop().invites.grants(), vec![renewed.clone()]);
-    alice.restart().await;
+    // The invitations told the host nothing of all of it. Each host is read while its node runs:
+    // the node that is torn down judges its notes a last time as its spaces close, finds none
+    // open, and tells its host `revoke_grant` (it cannot vouch for the person: the grant is
+    // revoked until the space is open again). That is its stop, not what the host asked of it.
+    assert_eq!(alice.calls.revoked(), Vec::<[u8; 32]>::new());
+    let second = alice.restart().await;
     assert_eq!(
         alice.laptop().invites.grants(),
         vec![renewed.clone()],
@@ -767,7 +772,8 @@ async fn the_host_ends_and_renews_a_grant_durably() {
         .unwrap();
     assert_eq!(undated.until, None);
     alice.skew.store(TEN_YEARS_MS, Ordering::SeqCst);
-    alice.restart().await;
+    assert_eq!(second.revoked(), Vec::<[u8; 32]>::new());
+    let third = alice.restart().await;
     assert_eq!(alice.laptop().invites.grants(), vec![undated]);
 
     // The host ends it: durably, once; a key nobody granted is none.
@@ -787,6 +793,11 @@ async fn the_host_ends_and_renews_a_grant_durably() {
         None
     );
     assert!(!alice.laptop().invites.end_grant(&[7; 32]).await.unwrap());
+    assert_eq!(
+        third.revoked(),
+        Vec::<[u8; 32]>::new(),
+        "the host's own end of a grant was told to the host as a revocation"
+    );
     let again = alice.restart().await;
     assert_eq!(
         alice.laptop().invites.grants(),
@@ -794,8 +805,7 @@ async fn the_host_ends_and_renews_a_grant_durably() {
         "the host's end of a grant did not survive a restart"
     );
     assert_eq!(again.granted(), Vec::new());
-    // The invitations themselves told the host nothing of all of it.
-    assert_eq!(alice.calls.revoked(), Vec::<[u8; 32]>::new());
+    assert_eq!(again.revoked(), Vec::<[u8; 32]>::new());
     assert_eq!(alice.calls.granted().len(), 1);
 }
 
