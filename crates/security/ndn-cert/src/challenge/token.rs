@@ -13,12 +13,17 @@
 //!   refused.
 //! - **Expiry** — an expired invite is refused at challenge time.
 //! - **Name scope** — a token authorizes a cert only under a constrained name
-//!   prefix (`/<ns>/<role>` for an invite); a request for a name outside the
-//!   scope is refused without spending the token. A redeemed scoped token's
-//!   attestation leaf records the scope (evidence
+//!   prefix (`/<ns>/<role>` for an invite), whether redeemed by the token
+//!   challenge or beside an admin's approval; a request for a name outside
+//!   the scope is refused without spending the token. A redeemed scoped
+//!   token's attestation leaf records the scope (evidence
 //!   [`TOKEN_SCOPE_EVIDENCE`]), so an
 //!   issuance policy such as [`RolePolicy`](crate::RolePolicy) can tell a
 //!   guest invite from a member invite.
+//! - **Approval** — an invite that needs an admin's approval
+//!   ([`InviteInfo::requires_approval`]: an admin or node invite, a pairing
+//!   code run token-then-approval) is refused by the token challenge alone,
+//!   unspent; only `device-approval` redeems it.
 //!
 //! The challenge's denials start with a stable [`TokenDenial`] code.
 
@@ -59,6 +64,9 @@ pub enum TokenCheck {
     /// The requested name is not under the token's scope (boxed: a `Name` is
     /// much larger than the other variants).
     OutOfScope(Box<Name>),
+    /// The invite needs an admin's approval: the token alone never redeems
+    /// it (it was not consumed).
+    NeedsApproval,
     /// Valid, but the redemption could not be persisted; the token was not
     /// consumed (fail closed: an unrecorded redemption would be reusable
     /// after a restart).
@@ -124,9 +132,16 @@ enum ScopeCheck<'a> {
     Name(&'a Name),
     /// The name is unknown: a scoped token is refused.
     Unknown,
-    /// The token is redeemed beside an admin's approval, which decides the
-    /// role: any of the CA's invites will do.
-    Ignored,
+}
+
+/// What a token is redeemed for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Redemption {
+    /// The token challenge: the token alone admits, so an invite that
+    /// needs an approval is refused.
+    TokenAlone,
+    /// Beside an admin's approval (`device-approval`).
+    BesideApproval,
 }
 
 impl TokenStore {
@@ -217,7 +232,7 @@ impl TokenStore {
     }
 
     /// Record the invite of `token`, persisted before it is held. Refuses a
-    /// token already held.
+    /// token already held. An admin or node invite is approval-only.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &self,
@@ -259,6 +274,7 @@ impl TokenStore {
                 ended_secs: None,
                 redeemed_for: None,
                 pairing,
+                approval_only: matches!(role, Some(Role::Admin | Role::Node)),
             },
         };
         if let Some(store) = &self.inner.persist {
@@ -289,6 +305,17 @@ impl TokenStore {
     pub fn get(&self, token: &str) -> Option<InviteEntry> {
         self.entries()
             .get(&token_hash(token))
+            .map(|e| e.record.entry(now_secs()))
+    }
+
+    /// The first invite held whose record satisfies `pred`, as listed now;
+    /// `None` when none does. Nothing is copied or sorted but the match: a
+    /// lookup that runs per packet (a pairing hint answer) uses this, not
+    /// [`list`](Self::list).
+    pub fn find(&self, pred: impl Fn(&InviteRecord) -> bool) -> Option<InviteEntry> {
+        self.entries()
+            .values()
+            .find(|e| pred(&e.record))
             .map(|e| e.record.entry(now_secs()))
     }
 
@@ -329,16 +356,37 @@ impl TokenStore {
     }
 
     /// Consume `token` beside an admin's approval (`device-approval` with an
-    /// invite): any outstanding invite of this CA, whatever its scope — the
-    /// approval decides the role. Telling why a refused token was refused.
-    pub fn redeem(&self, token: &str) -> TokenCheck {
-        self.claim(token, ScopeCheck::Ignored)
+    /// invite) for the key `request_name`: refused, unspent, unless the key
+    /// is under the invite's scope (its own `/<ns>/<role>`). The one
+    /// redemption an invite that [requires an
+    /// approval](InviteInfo::requires_approval) allows.
+    pub fn redeem_for(&self, token: &str, request_name: &Name) -> TokenCheck {
+        self.claim(
+            token,
+            ScopeCheck::Name(request_name),
+            Redemption::BesideApproval,
+            true,
+        )
+    }
+
+    /// What [`redeem_for`](Self::redeem_for) would answer now, consuming
+    /// nothing.
+    pub fn check_for(&self, token: &str, request_name: &Name) -> TokenCheck {
+        self.claim(
+            token,
+            ScopeCheck::Name(request_name),
+            Redemption::BesideApproval,
+            false,
+        )
     }
 
     /// Single-use consume without a requested name: a scoped token is
     /// refused. Returns `true` only on [`TokenCheck::Ok`].
     pub fn consume(&self, token: &str) -> bool {
-        matches!(self.claim(token, ScopeCheck::Unknown), TokenCheck::Ok)
+        matches!(
+            self.claim(token, ScopeCheck::Unknown, Redemption::TokenAlone, true),
+            TokenCheck::Ok
+        )
     }
 
     /// Whether `token` is an outstanding, unexpired invite (consumes
@@ -350,12 +398,17 @@ impl TokenStore {
         })
     }
 
-    /// Single-use consume enforcing the expiry and (if set) that
-    /// `request_name` is under the token's scope. The token is consumed only
-    /// when valid and in scope; an out-of-scope or expired token is *not*
-    /// silently accepted, and stays as it was.
+    /// Single-use consume by the token alone, enforcing the expiry, that
+    /// the invite needs no approval and (if set) that `request_name` is
+    /// under the token's scope. The token is consumed only when all hold; a
+    /// refused token is *not* silently accepted, and stays as it was.
     pub fn consume_for(&self, token: &str, request_name: &Name) -> TokenCheck {
-        self.claim(token, ScopeCheck::Name(request_name))
+        self.claim(
+            token,
+            ScopeCheck::Name(request_name),
+            Redemption::TokenAlone,
+            true,
+        )
     }
 
     /// The name scope of the token `token`, if it has one.
@@ -365,7 +418,13 @@ impl TokenStore {
             .and_then(|e| e.scope.clone())
     }
 
-    fn claim(&self, token: &str, scope_check: ScopeCheck<'_>) -> TokenCheck {
+    fn claim(
+        &self,
+        token: &str,
+        scope_check: ScopeCheck<'_>,
+        by: Redemption,
+        spend: bool,
+    ) -> TokenCheck {
         let now = now_secs();
         let mut entries = self.entries();
         let Some(entry) = entries.get_mut(&token_hash(token)) else {
@@ -379,6 +438,9 @@ impl TokenStore {
         if !live_at(entry.record.info.expires_secs, now) {
             return TokenCheck::Expired;
         }
+        if by == Redemption::TokenAlone && entry.record.info.requires_approval() {
+            return TokenCheck::NeedsApproval;
+        }
         let redeemed_for = match (scope_check, &entry.scope) {
             (ScopeCheck::Name(name), Some(scope)) if !name.has_prefix(scope) => {
                 return TokenCheck::OutOfScope(Box::new(scope.clone()));
@@ -387,8 +449,11 @@ impl TokenStore {
                 return TokenCheck::OutOfScope(Box::new(scope.clone()));
             }
             (ScopeCheck::Name(name), _) => Some(name.to_string()),
-            _ => None,
+            (ScopeCheck::Unknown, None) => None,
         };
+        if !spend {
+            return TokenCheck::Ok;
+        }
         let mut record = entry.record.clone();
         record.info.state = InviteState::Redeemed;
         record.info.ended_secs = Some(now);
@@ -463,7 +528,9 @@ impl ChallengeHandler for TokenChallenge {
             let scope = self.store.scope_of(&t);
             let check = match &request_name {
                 Some(name) => self.store.consume_for(&t, name),
-                None => self.store.claim(&t, ScopeCheck::Unknown),
+                None => self
+                    .store
+                    .claim(&t, ScopeCheck::Unknown, Redemption::TokenAlone, true),
             };
             match check {
                 TokenCheck::Ok => Ok(ChallengeOutcome::Approved {
@@ -480,6 +547,12 @@ impl ChallengeHandler for TokenChallenge {
                 TokenCheck::OutOfScope(scope) => deny(
                     TokenDenial::OutOfScope,
                     &format!("the invite is scoped to {scope}; the requested name is outside it"),
+                ),
+                TokenCheck::NeedsApproval => deny(
+                    TokenDenial::NeedsApproval,
+                    "this invite certifies a device only on an admin's approval, never by the \
+                     token alone; the invite was not used: ask again with device-approval and \
+                     have an admin approve the request at the CA's device",
                 ),
                 TokenCheck::NotFound => deny(
                     TokenDenial::Unknown,
@@ -528,13 +601,18 @@ mod tests {
             )
             .unwrap();
         assert!(!store.is_live("member-m3"));
-        assert_eq!(store.redeem("member-m3"), TokenCheck::Expired);
+        assert_eq!(
+            store.redeem_for("member-m3", &name("/home/bob/member/a/KEY/k")),
+            TokenCheck::Expired
+        );
     }
 
-    /// Beside an admin's approval any invite of the CA will do (the approval
-    /// decides the role); without a requested name a scoped token is refused.
+    /// Beside an admin's approval a token is redeemed under its own scope
+    /// only (a member invite never opens an admin request); without a
+    /// requested name a scoped token is refused. A refused token is not
+    /// spent.
     #[test]
-    fn scope_is_checked_by_name_ignored_beside_an_approval() {
+    fn scope_is_checked_by_name_beside_an_approval_too() {
         let store = TokenStore::new();
         store
             .add_scoped("member-a", None, Some(name("/home/bob/member")))
@@ -544,7 +622,15 @@ mod tests {
             .unwrap();
         assert!(!store.consume("member-a"));
         assert!(store.is_live("member-a"), "a refused token is not spent");
-        assert_eq!(store.redeem("member-a"), TokenCheck::Ok);
+        assert_eq!(
+            store.redeem_for("member-a", &name("/home/bob/admin/x/KEY/k")),
+            TokenCheck::OutOfScope(Box::new(name("/home/bob/member")))
+        );
+        assert!(store.is_live("member-a"), "a refused token is not spent");
+        assert_eq!(
+            store.redeem_for("member-a", &name("/home/bob/member/x/KEY/k")),
+            TokenCheck::Ok
+        );
         assert_eq!(
             store.consume_for("member-b", &name("/home/bob/admin/x")),
             TokenCheck::OutOfScope(Box::new(name("/home/bob/member")))
@@ -553,6 +639,45 @@ mod tests {
             store.consume_for("member-b", &name("/home/bob/member/x")),
             TokenCheck::Ok
         );
+    }
+
+    /// A pairing code that runs token-then-approval never issues by the
+    /// token challenge alone, and the refusal does not spend it: it is
+    /// still redeemable beside an admin's approval.
+    #[tokio::test]
+    async fn the_token_challenge_refuses_an_invite_that_needs_an_approval() {
+        let store = TokenStore::new();
+        store
+            .insert(
+                "pair-token",
+                Some(Role::Member),
+                Some(name("/home/bob/member")),
+                Some(now_secs() + 300),
+                None,
+                "",
+                Some(InvitePairing {
+                    hint: "00".repeat(16),
+                    mode: "token-then-approval".into(),
+                }),
+            )
+            .unwrap();
+        let challenge = TokenChallenge::new(store.clone());
+        let state = ChallengeState {
+            challenge_type: "token".into(),
+            data: serde_json::json!({ "request_name": "/home/bob/member/phone/KEY/k" }),
+        };
+        let mut params = serde_json::Map::new();
+        params.insert("token".into(), "pair-token".into());
+        let outcome = challenge.verify(&state, &params).await.unwrap();
+        let ChallengeOutcome::Denied(why) = outcome else {
+            panic!("the token alone issued: {outcome:?}");
+        };
+        assert_eq!(
+            TokenDenial::of_reason(&why),
+            Some(TokenDenial::NeedsApproval),
+            "{why}"
+        );
+        assert!(store.is_live("pair-token"), "the refusal spent the code");
     }
 
     /// The observer sees every change, never the token.

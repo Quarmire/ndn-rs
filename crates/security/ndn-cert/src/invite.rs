@@ -129,7 +129,7 @@ impl InviteLink {
         let comps = identity_prefix.components();
         let role = comps.last().and_then(Role::from_component);
         let (namespace, role) = match (role, comps.len()) {
-            (Some(role @ (Role::Member | Role::Guest)), n) if n >= 2 => {
+            (Some(role), n) if n >= 2 => {
                 (Name::from_components(comps[..n - 1].iter().cloned()), role)
             }
             _ => return Err(InviteEnrollError::InviteRole(identity_namespace.clone())),
@@ -278,9 +278,8 @@ pub enum InviteEnrollError {
     #[error("the invite carries an invalid {field} {value:?}; ask for a new invite")]
     InviteField { field: &'static str, value: String },
     #[error(
-        "the invite names {0} as the identity namespace, but an invite token only certifies \
-         /<namespace>/member or /<namespace>/guest devices; admin and node certificates need an \
-         admin's approval"
+        "the invite names {0} as the identity namespace, which is not /<namespace>/<role> (role \
+         admin, member, node or guest); ask for a new invite"
     )]
     InviteRole(String),
     #[error(

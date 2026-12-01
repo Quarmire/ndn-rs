@@ -19,7 +19,7 @@ use crate::{
     error::CertError,
     policy::{
         AcceptAllIssuance, IssuanceContext, IssuanceDecision, IssuancePolicy, NamespacePolicy,
-        PolicyDecision, SingleKeyIdentity, attested,
+        PolicyDecision, SingleKeyIdentity,
     },
     protocol::{CertRequest, ErrorCode},
     store::CaStore,
@@ -771,6 +771,14 @@ impl CaState {
             PolicyDecision::Deny(reason) => return Err(CertError::PolicyDenied(reason)),
         }
 
+        if self.pending.len() >= MAX_PENDING_SESSIONS {
+            return Err(CertError::PolicyDenied(format!(
+                "{}: the CA holds {MAX_PENDING_SESSIONS} enrolment sessions, the most it keeps: \
+                 try again in a minute",
+                crate::report::code::CA_BUSY.code
+            )));
+        }
+
         if self.config.challenges.is_empty() {
             return Err(CertError::InvalidRequest(
                 "CA has no challenge handlers".to_string(),
@@ -909,12 +917,10 @@ impl CaState {
             }
         };
 
-        // A request the single-key rule refuses whatever this challenge
-        // proves is refused before the challenge runs, so it spends nothing:
-        // a one-time token stays redeemable under another name.
-        if let Some((rule, held)) = self.identity_taken(&cert_request)
-            && !handler.is_some_and(|h| h.can_attest(rule.unless_attested))
-        {
+        // A request the single-key rule refuses is refused before the
+        // challenge runs, so it spends nothing: a one-time token stays
+        // redeemable under another name, and no approval is asked for.
+        if let Some((rule, held)) = self.identity_taken(&cert_request) {
             self.pending.remove(request_id);
             let response = refused(
                 ErrorCode::NameNotAllowed,
@@ -1023,22 +1029,18 @@ impl CaState {
                         // for one identity, only the first is certified.
                         let _issuing = self.issuing.lock().await;
                         match self.identity_taken(&pending.cert_request) {
-                            Some((rule, held))
-                                if !attested(&issuance_ctx, rule.unless_attested) =>
-                            {
-                                refused(
-                                    ErrorCode::NameNotAllowed,
-                                    identity_taken_reason(
-                                        &rule,
-                                        &held,
-                                        &format!(
-                                            "the `{challenge_type}` challenge was met first, so \
+                            Some((rule, held)) => refused(
+                                ErrorCode::NameNotAllowed,
+                                identity_taken_reason(
+                                    &rule,
+                                    &held,
+                                    &format!(
+                                        "the `{challenge_type}` challenge was met first, so \
                                              a one-time token it used is spent"
-                                        ),
                                     ),
-                                )
-                            }
-                            _ => {
+                                ),
+                            ),
+                            None => {
                                 self.issue(&pending.cert_request, validity, &attestation_set)
                                     .await?
                             }
@@ -1461,6 +1463,12 @@ async fn verify_possession(message: &[u8], signature: &[u8], public_key: &[u8]) 
 /// The NDNCERT 0.3 NEW → CHALLENGE window (§3.1), in seconds.
 const NEW_TO_CHALLENGE_SECS: u64 = 60;
 
+/// The most NDNCERT sessions a CA holds at once (each lives at most
+/// [`NEW_TO_CHALLENGE_SECS`] after NEW unless a CHALLENGE answer extends it).
+/// A NEW past it is refused `ca-busy` once the expired ones are dropped, so
+/// a flood of NEW requests costs bounded memory.
+pub const MAX_PENDING_SESSIONS: usize = 1024;
+
 /// The longest chain an earlier CA's certificate is walked along to an
 /// anchor, and the most issuer certificates taken from a renewal.
 const EARLIER_CA_MAX_CHAIN: usize = 8;
@@ -1553,12 +1561,12 @@ fn identity_taken_reason(rule: &SingleKeyIdentity, held: &Certificate, outcome: 
     let until = ndn_security::iso8601::format_iso_basic(held.valid_until);
     format!(
         "{} is already certified to another key ({}, valid until {}Z, not revoked); this CA \
-         certifies a new key under it only once that certificate is revoked, or when an admin \
-         approves the new key (the {} challenge); {outcome}",
+         certifies a new key under it only once that certificate is revoked (an admin's \
+         approval does not re-key a device): revoke it, or enrol under another device name; \
+         {outcome}",
         rule.identity,
         held.name,
         String::from_utf8_lossy(&until),
-        rule.unless_attested,
     )
 }
 

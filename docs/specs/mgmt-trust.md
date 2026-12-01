@@ -204,6 +204,7 @@ YubiKey PIV support (`operation` = `yubikey`).
 |---|---|---|---|---|---|
 | `not-an-enroll-link` | 400 | no | fix-request | `error` | neither an invite nor an anchor link |
 | `enroll-busy` | 409 | yes | wait | `namespace` | another enrollment in the namespace runs |
+| `ca-busy` | 409 | yes | retry-later | — | the CA holds as many NDNCERT enrolment sessions as it keeps (1024; each ends within a minute unless a challenge extends it); a NEW is refused until older ones end |
 | `identity-invalid` | 400 | no | fix-request | `identity`, `namespace` | not `/<namespace>/<role>/<device>` in the link's namespace |
 | `identity-outside-invite` | 400 | no | fix-request | `identity`, `prefix` (or `error`) | not `<device>` under the invite's identity namespace |
 | `invite-for-another-role` | 400 | no | get-invite | `namespace`, `invite_role`, `role` | the invite admits another role, certified by invite |
@@ -396,7 +397,14 @@ above applies.
 `ApprovalDecision` is the request as decided: `request_id`, `key_name`,
 `namespace` (the CA), `role`, `device`, `code`, `state` (`approved`,
 `denied`), `approver`, `reason` (a denial's), `expires_secs` (until when the
-CA keeps the record).
+CA keeps the record), `invite_id` and `suggested_device`.
+
+A row (TLV `PENDING_APPROVAL` 0xCA) carries the same fields. `invite_id`
+(0xF2) is the id of the invite the request redeemed (as `ca/invite-list`
+lists it). `suggested_device` (0xF4) is the device name that invite was made
+for; the approver compares it with `device`, which the requester chose.
+Both are empty, and omitted on the wire, when the request redeemed no
+invite.
 
 A listing note is a nested TLV `NOTE` (0xE6) beside the rows, with
 `NOTE_CODE` (0xE8), one `NOTE_PARAM` (0xEA: `PARAM_NAME` 0xEC,
@@ -754,14 +762,26 @@ effect.
 | `ca/invite-withdraw` | `Uri`: the invite id; `Name`?: the CA | the withdrawn `ndn_cert::InviteEntry` |
 
 An `InviteEntry` is `{id, role?, scope?, created_secs, expires_secs?,
-device?, created_by?, state, ended_secs?, redeemed_for?, pairing?}`. `state` is
+device?, created_by?, state, ended_secs?, redeemed_for?, pairing?,
+approval_only?}`. `state` is
 `outstanding`, `expired`, `redeemed` or `withdrawn`. `pairing` marks a pairing
 code's invite: `{hint, mode}`, the hex hint token and `token` or
-`token-then-approval` (see Pairing codes). `device` is a hint: the
+`token-then-approval` (see Pairing codes). `approval_only` (`true`, absent
+otherwise) marks an admin or node invite: `invite-create` makes one for
+either role, and it only lets the device open a request under that role for
+an admin to approve. `device` is a hint: the
 invitee's default device name, not a constraint. A request that names no CA
 goes to the device's only CA. Changes are announced on the trust stream as
 `invite-created`, `invite-withdrawn` and `invite-redeemed` (see
 Notifications).
+
+Every invite redeems only under its own scope `/<ns>/<role>`, by the `token`
+challenge and beside an admin's approval (`device-approval`) alike, and a
+refused invite is not spent. An invite that needs an approval (an
+approval-only invite, or a pairing code whose mode is
+`token-then-approval`) is refused by the `token` challenge alone; only
+`device-approval` redeems it. A request that redeems an invite records its
+id and suggested device (`ca/list-approvals`, Approvals).
 
 Params are strings. Lists are `, `-separated.
 
@@ -773,7 +793,7 @@ Params are strings. Lists are `, `-separated.
 | `invite-request-invalid` | 400 | no | fix-request | `error` | the `Uri` of `invite-create` is not an invite request |
 | `missing-parameter` | 400 | no | fix-request | `operation`, `parameter` (`Uri`), `expects` | `invite-create` without a request, or `invite-withdraw` without an id |
 | `invite-role-unknown` | 400 | no | fix-request | `role` | not a role of the namespace layout |
-| `invite-role-needs-approval` | 400 | no | fix-request | `role`, `namespace` | the role (admin, node) is certified only on an admin's approval, never by an invite |
+| `invite-role-needs-approval` | 400 | no | fix-request | `role`, `namespace` | `ca/pair-make` only: a pairing code enrols only a member or a guest; for an admin or node, make an (approval-only) invite |
 | `invite-expiry-invalid` | 400 | no | fix-request | `ttl_secs` | the lifetime is zero, or beyond what a time can hold |
 | `invite-device-invalid` | 400 | no | fix-request | `device`, `error` | the suggested device name is not a device name |
 | `invite-unknown` | 404 | no | fix-request | `id` | this CA holds no invite with this id |
@@ -786,7 +806,9 @@ When the CA's `token` challenge refuses a token, its NDNCERT denial text
 starts with a stable code followed by `: ` (`ndn_cert::TokenDenial`, read
 back with `TokenDenial::of_reason`). The codes are `invite-missing`,
 `invite-unknown`, `invite-redeemed`, `invite-withdrawn`, `invite-expired`,
-`invite-out-of-scope` and `invite-not-recorded`. The enrolling device reports
+`invite-out-of-scope`, `invite-needs-approval` (the invite admits only beside
+an admin's approval) and `invite-not-recorded`. `device-approval` leads its
+invite refusals with the same codes. The enrolling device reports
 such a denial as `invite-refused` (Trust-admin verbs), with the denial in
 `error`.
 

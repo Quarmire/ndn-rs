@@ -63,15 +63,20 @@ nothing about another — issuer chain kept and served).
 - an anchor link for a role the namespace certifies by invite (member,
   guest): ask an admin for an invite (`ndn-fwd-tokens new --role <role>`);
 - an anchor link when the namespace requires an invite *and* an approval:
-  run `ndn-fwd enroll <invite link> --role <role>` instead. The invite is
-  redeemed once, when the request is opened.
+  run `ndn-fwd enroll <invite link> --role <role>` instead, with an invite of
+  that very role (`ndn-fwd-tokens new --role admin` makes an approval-only
+  invite: it never admits by itself). The invite is redeemed once, when the
+  request is opened, and only under its own role: an invite for another role
+  is refused (`invite-for-another-role` at the device, `invite-out-of-scope`
+  at the CA) and not spent.
 
 `enroll --status` lists the records in `<pib>/requests/`: identity, state
 (`pending`, `issued`, `denied`, `expired`, `failed`), ca, request, code,
 key, asked, and expires, certificate or reason.
 
 `approvals list` prints per request: request, code, state, namespace,
-device (role and name), key, created, expires and the copyable `approve`
+device (role and name), the invite it redeemed and the device name that
+invite suggested (if any), key, created, expires and the copyable `approve`
 command (pending) or kept_until (decided), decided_by and reason. A code
 may be typed `482913`, `482 913` (quoted, or pasted unquoted as listed) or
 `482-913`.
@@ -191,13 +196,22 @@ schema (a `DigestSha256` is not a signature: it is refused).
 
 CA record fields: `request_id` (16 hex), `ca_prefix`, `key_name`,
 `public_key_sha256`, `role`, `device`, `code`, `created_secs`,
-`expires_secs`, `invite`, `state` (`pending`; `approved` with `by`,
+`expires_secs`, `invite_id` and `suggested_device` (the invite the request
+redeemed and the device name it suggested), `state` (`pending`; `approved` with `by`,
 `at_secs`; `denied` with `by`, `at_secs`, `reason`). `by` is the local
 operator (`uid N (user)`) or the admin key with its signed decision as
 evidence. The issued certificate's `device-approval` attestation leaf
 carries `request_id`, `code`, `approver_kind` (`local-operator` |
 `admin-key`), `approved_by`, `invite`, and for an admin key the signed
 decision.
+
+A namespace CA approves device keys only: NEW refuses any name not
+`/<ns>/<role>/<device>/KEY/<id>` (`RoleLayoutPolicy`), and so does
+`device-approval`. Requests without an invite hold at most half of the CA's
+pending budget and 32 per role; the invite is checked before those caps, and
+invited requests are not counted against them. An approval never certifies a
+new key for a device name another key's valid certificate holds: revoke that
+certificate first.
 
 Management (local socket, operator peer credentials only, refused over
 `/localhop`): `security/enroll` (answers `state: "pending"`),
@@ -220,8 +234,9 @@ accept_local_operator = false  # under require_signed, count a local operator's 
 `enrollment = admin, node by an admin's approval; member, guest by invite`.
 The namespace CA enforces what the hint advertises, refuses to start when
 `[ca]` says otherwise, and offers `device-approval` whenever approval roles
-exist. Tokens admit member and guest only. With invite-also, the request
-redeems a token once, when it is opened, and only after the request is
+exist. Tokens alone admit member and guest only; an admin or node invite is
+approval-only. With invite-also, the request
+redeems a token of its own role once, when it is opened, and only after the request is
 saved: a request the CA could not record leaves the invite unspent. Under
 `require_signed`, a local
 operator's approval carries no signature and counts only with

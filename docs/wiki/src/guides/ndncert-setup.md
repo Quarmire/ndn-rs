@@ -194,10 +194,10 @@ and pushes it to `/<prefix>/CA/APPROVAL` (listing via `/<prefix>/CA/PENDING`).
 Invites carry their role. `ndn-fwd-tokens -c <config> new --role
 member|guest` (default `member`) makes a `member-<hex>` or `guest-<hex>`
 token, and the CA scopes it to `/<ns>/<role>`, so it cannot certify another
-role. `--role admin` (and `node`) is refused with the code
-`invite-role-needs-approval`: those certificates need an admin's approval
-(`ndn-fwd enroll <anchor link> --role admin` on the device,
-`ndn-fwd approvals approve <code>` by an admin). Because every invite is
+role. `--role admin` (and `node`) makes an approval-only invite: the device
+asks with it (`ndn-fwd enroll <invite link> --role admin`) and an admin
+approves the request (`ndn-fwd approvals approve <code>`); its token alone is
+refused (`invite-needs-approval`). Because every invite is
 scoped, a request for a name it cannot certify is refused before it is
 spent.
 

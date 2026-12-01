@@ -358,8 +358,8 @@ fn malformed_invites_are_refused_without_panicking() {
         env("", "/home/bob/member", "member-aa"),
         env("/home/bob", "/home/bob", "member-aa"),
         env("/home/bob", "/member", "member-aa"),
-        env("/home/bob", "/home/bob/admin", "admin-aa"),
-        env("/home/bob", "/home/bob/node", "node-aa"),
+        env("/home/bob", "/home/bob/admin", "member-aa"),
+        env("/home/bob", "/home/bob/node", "admin-aa"),
         env("/home/bob", "/home/bob/member", ""),
         env("/home/bob", "/home/bob/member", "guest-aa"),
         env("/home/bob", "/home/bob/guest", "member-aa"),
@@ -370,6 +370,17 @@ fn malformed_invites_are_refused_without_panicking() {
         let refused = InviteLink::from_uri(&uri);
         assert!(refused.is_err(), "accepted {uri:?}");
         assert!(!refused.unwrap_err().to_string().is_empty());
+    }
+
+    // An admin or node invite link reads: its invite is approval-only at the CA.
+    for role in ["admin", "node"] {
+        let link = InviteLink::from_uri(&env(
+            "/home/bob",
+            &format!("/home/bob/{role}"),
+            &format!("{role}-aa"),
+        ))
+        .unwrap();
+        assert_eq!(link.role.as_str(), role);
     }
 
     let ok = InviteLink::from_uri(&env("/home/bob", "/home/bob/member", "member-aa")).unwrap();

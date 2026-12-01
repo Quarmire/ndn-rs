@@ -301,7 +301,7 @@ same as ndf-rs's `record::personal_root` gives for that key.
   `ndn_cert::RolePolicy`, the default for the namespace CA in `[ca]`).
 - One key per device name: the CA refuses a new key for `/<ns>/<role>/<dev>`
   while a valid certificate it issued for that name to another key is
-  unrevoked, unless an admin approves the new key; the refusal comes before
+  unrevoked, an admin's approval included; the refusal comes before
   the token is redeemed, also for the loser of two concurrent requests for
   one name (**have**: `IssuancePolicy::single_key_identity`, the CA's
   in-flight reservation).

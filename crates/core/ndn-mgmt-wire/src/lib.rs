@@ -262,6 +262,10 @@ pub mod ca_tlv {
     pub const PARAM_VALUE: u64 = 0xEE;
     /// UTF-8 string in a note: its neutral sentence.
     pub const NOTE_TEXT: u64 = 0xF0;
+    /// UTF-8 string, optional: the id of the invite the request redeemed.
+    pub const INVITE_ID: u64 = 0xF2;
+    /// UTF-8 string, optional: the device name that invite suggested.
+    pub const SUGGESTED_DEVICE: u64 = 0xF4;
 }
 
 /// One request for an admin's approval, as `ca/list-approvals` lists it.
@@ -288,6 +292,12 @@ pub struct PendingApproval {
     pub approver: String,
     /// A denial's reason (empty otherwise).
     pub reason: String,
+    /// The id of the invite the request redeemed (as `ca/invite-list`
+    /// lists it); empty when it redeemed none.
+    pub invite_id: String,
+    /// The device name that invite suggested; empty when none. Compare
+    /// with [`device`](Self::device), which the requester chose.
+    pub suggested_device: String,
 }
 
 /// Why a namespace's requests are missing from a `ca/list-approvals`
@@ -339,6 +349,8 @@ impl ApprovalListing {
                 text(ca_tlv::STATE, &r.state);
                 text(ca_tlv::APPROVER, &r.approver);
                 text(ca_tlv::REASON, &r.reason);
+                text(ca_tlv::INVITE_ID, &r.invite_id);
+                text(ca_tlv::SUGGESTED_DEVICE, &r.suggested_device);
                 for (typ, v) in [
                     (ca_tlv::CREATED, r.created_secs),
                     (ca_tlv::EXPIRES, r.expires_secs),
@@ -394,6 +406,8 @@ impl ApprovalListing {
                     ca_tlv::STATE => row.state = s(),
                     ca_tlv::APPROVER => row.approver = s(),
                     ca_tlv::REASON => row.reason = s(),
+                    ca_tlv::INVITE_ID => row.invite_id = s(),
+                    ca_tlv::SUGGESTED_DEVICE => row.suggested_device = s(),
                     ca_tlv::CREATED => row.created_secs = read_nni(&v).unwrap_or(0),
                     ca_tlv::EXPIRES => row.expires_secs = read_nni(&v).unwrap_or(0),
                     _ => {}
@@ -453,6 +467,8 @@ mod tests {
                 state: "pending".into(),
                 created_secs: 1_760_000_000,
                 expires_secs: 1_760_604_800,
+                invite_id: "0a1b2c3d".into(),
+                suggested_device: "pixel".into(),
                 ..Default::default()
             },
             PendingApproval {

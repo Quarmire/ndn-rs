@@ -365,8 +365,14 @@ Producers MUST NOT emit a `secret` that contains `-until`.
 - If refused, the answer is status 4 with ErrorCode 7. ErrorInfo starts
   with a stable code, then `: ` and a sentence. The code is one of
   `invite-missing`, `invite-unknown`, `invite-redeemed`, `invite-withdrawn`,
-  `invite-expired`, `invite-out-of-scope` or `invite-not-recorded`
-  (`ndn_cert::TokenDenial`, read back with `TokenDenial::of_reason`).
+  `invite-expired`, `invite-out-of-scope`, `invite-needs-approval` or
+  `invite-not-recorded` (`ndn_cert::TokenDenial`, read back with
+  `TokenDenial::of_reason`).
+- An invite that needs an admin's approval (`InviteInfo::requires_approval`:
+  an approval-only admin or node invite, or a pairing code whose mode is
+  `token-then-approval`) is refused with `invite-needs-approval` and not
+  spent; only `device-approval` redeems it, and only for a key under the
+  invite's scope.
 
 ### 5.4 Invitee checks
 
@@ -385,7 +391,7 @@ Challenge type `device-approval`. Parameters:
 | Key | Value | When |
 |---|---|---|
 | `request` | request id (16 lowercase hex) | when resuming a known request; OPTIONAL |
-| `token` | invite token (§5.1) | when `require_all` applies to the role; only the opening poll redeems it |
+| `token` | invite token (§5.1) | when `require_all` applies to the role; only the opening poll redeems it, and only for a key under the invite's scope `/<ns>/<role>` (else `invite-out-of-scope`, unspent) |
 
 The first poll for a new key carries no parameter. Its plaintext is
 `SelectedChallenge` alone.
@@ -401,6 +407,13 @@ The CA chooses the record as follows:
    public-key digest, whatever its state. If that record is pending past
    its expiry, the CA removes it and continues with step 3.
 3. Otherwise it opens a new record (§6.3).
+
+A namespace CA refuses, before any record, a key not shaped
+`/<ns>/<role>/<device>/KEY/<id>` (status 4, code 7). It checks a new
+request's invite before its pending caps: requests without an invite hold at
+most `MAX_UNINVITED_PENDING` (half of `MAX_PENDING`) and
+`MAX_PENDING_PER_PREFIX` per parent prefix; invited requests count only
+against `MAX_PENDING`.
 
 The CA then answers from the record's state:
 
@@ -418,7 +431,8 @@ new NEW→CHALLENGE exchange.
 A CA MUST keep, durably, per request: request id; CA prefix (URI); key name
 (URI); hex SHA-256 of the public key; role and device (when the key follows
 the role layout); verification code; created and expires times (Unix
-seconds); whether an invite was redeemed; and the state. The state is
+seconds); the id of the invite redeemed with it and the device name that
+invite suggested (absent when none); and the state. The state is
 pending, approved (by whom, when) or denied (by whom, when, reason). The
 JSON form is in §11.3.
 
@@ -704,7 +718,8 @@ Tagged by `outcome`:
 ```json
 {"request_id":"…","ca_prefix":"<uri>","key_name":"<uri>","public_key_sha256":"<64 hex>",
  "role":"admin"|null,"device":"laptop"|null,"code":"ddd ddd","created_secs":<u64>,
- "expires_secs":<u64>,"invite":<bool>,"state":"pending"|"approved"|"denied", …}
+ "expires_secs":<u64>[,"invite_id":"<id>"][,"suggested_device":"<name>"],
+ "state":"pending"|"approved"|"denied", …}
 ```
 
 State fields, flattened into the record:
@@ -715,8 +730,11 @@ State fields, flattened into the record:
   - `{"kind":"local-operator","who":"uid 1000 (alice)"}`
   - `{"kind":"admin-key","key":"<uri>","evidence":"<base64url Data>"}`
 
-`role`, `device` and `invite` MAY be absent: absent means `null`, `null`,
-`false`.
+`role` and `device` MAY be absent: absent means `null`. `invite_id` (the
+invite redeemed with the request) and `suggested_device` (the device name
+that invite suggested) are absent when none; the evidence `invite` of §11.4
+is `true` exactly when `invite_id` is present. The retired boolean `invite`
+is ignored when read: a pending record that has only it carries no invite.
 
 ### 11.4 Attestation of an approved request
 

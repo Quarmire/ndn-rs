@@ -112,9 +112,14 @@ pub const MAX_HELD_STATUS: usize = 1024;
 /// budget serves this many ([`MAX_HELD_STATUS`] / [`MAX_HELD_PER_REQUEST`]),
 /// so unauthenticated requesters cannot starve real devices of it.
 pub const MAX_PENDING: usize = MAX_HELD_STATUS / MAX_HELD_PER_REQUEST;
-/// Requests waiting at once under one prefix (the parent of the key's
-/// identity, e.g. one role of a namespace), so one flood cannot take the
-/// whole [`MAX_PENDING`] budget.
+/// Of [`MAX_PENDING`], how many may be requests that redeemed no invite:
+/// the rest is kept for requests carrying a live invite (which an operator
+/// made), so unauthenticated requesters never crowd them out.
+pub const MAX_UNINVITED_PENDING: usize = MAX_PENDING / 2;
+/// Uninvited requests waiting at once under one prefix (the parent of the
+/// key's identity: one role of a namespace, whose CA takes device keys
+/// only), so one flood cannot take the whole [`MAX_UNINVITED_PENDING`]
+/// share. Invited requests are bounded by the invites an operator made.
 pub const MAX_PENDING_PER_PREFIX: usize = 32;
 /// How far the SignatureTime of a `<ca>/CA/PENDING` Interest may be from
 /// the CA's clock (the NDN signed-Interest grace period, ndn-cxx's
@@ -127,9 +132,17 @@ pub const LISTING_SIG_TIME_GRACE: Duration = Duration::from_secs(120);
 const LISTING_REPLAY_PER_KEY: usize = 64;
 const LISTING_REPLAY_KEYS: usize = 256;
 
-/// Consumes a new request's one-time invite (see
-/// [`ApprovalStore::open_request`]); `Err` says why and what to do.
-pub(crate) type Redeem<'r> = Box<dyn FnOnce() -> Result<(), String> + 'r>;
+/// A new request's one-time invite, checked (see
+/// [`ApprovalStore::open_request`]): which invite it is, and how to
+/// consume it.
+pub(crate) struct InviteClaim<'r> {
+    /// The invite's id.
+    pub id: String,
+    /// The device name the inviter suggested.
+    pub suggested_device: Option<String>,
+    /// Consumes the invite; `Err` says why and what to do.
+    pub redeem: Box<dyn FnOnce() -> Result<(), String> + 'r>,
+}
 
 /// The prefix [`MAX_PENDING_PER_PREFIX`] counts under: the parent of the
 /// key's identity (`/ns/role/device/KEY/x` → `/ns/role`).
@@ -182,10 +195,14 @@ pub struct ApprovalRecord {
     /// Pending: when it expires undecided. Decided: until when the decision
     /// is kept for the requester to learn.
     pub expires_secs: u64,
-    /// An invite token was redeemed with this request (the CA requires one
-    /// beside the approval for its role).
-    #[serde(default)]
-    pub invite: bool,
+    /// The invite redeemed with this request (the CA requires one beside
+    /// the approval for its role): its id, as `ca/invite-list` lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_id: Option<String>,
+    /// The device name that invite suggested, if any — to compare with
+    /// [`device`](Self::device), which the requester chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_device: Option<String>,
     #[serde(flatten)]
     pub state: ApprovalState,
 }
@@ -446,6 +463,12 @@ impl ApprovalStore {
         &self.inner.ca_prefix
     }
 
+    /// The namespace whose device keys the CA approves (`None`: a CA
+    /// without one).
+    pub fn namespace(&self) -> Option<&Name> {
+        self.inner.namespace.as_ref()
+    }
+
     /// How long a request waits for a decision.
     pub fn ttl(&self) -> Duration {
         self.inner.ttl
@@ -576,16 +599,18 @@ impl ApprovalStore {
 
     /// The record a poll for `key_name` (with `public_key`) is about:
     /// `resume` names the request it continues; without it, the key's
-    /// current record, or a new one. `invite` runs only for a new one:
-    /// `Ok(None)` when no invite is needed, `Ok(Some(redeem))` when one is,
-    /// and `redeem` consumes it — called only once the new record is saved,
-    /// so a storage failure never burns the one-time invite.
+    /// current record, or a new one. `invite` runs only for a new one,
+    /// before the pending caps (so a request carrying a live invite is
+    /// counted against the share kept for invited requests): `Ok(None)`
+    /// when no invite is needed, `Ok(Some(claim))` when one is, and the
+    /// claim's `redeem` consumes it — called only once the new record is
+    /// saved, so a storage failure never burns the one-time invite.
     pub(crate) fn open_request<'r>(
         &self,
         key_name: &Name,
         public_key: &[u8],
         resume: Option<&str>,
-        invite: impl FnOnce() -> Result<Option<Redeem<'r>>, String>,
+        invite: impl FnOnce() -> Result<Option<InviteClaim<'r>>, String>,
     ) -> Result<ApprovalRecord, OpenRefusal> {
         self.prune();
         let now = now_secs();
@@ -634,6 +659,7 @@ impl ApprovalStore {
                 iso_secs(other.expires_secs)
             )));
         }
+        let claim = invite().map_err(OpenRefusal::Refused)?;
         if live.len() >= MAX_PENDING {
             return Err(OpenRefusal::Refused(format!(
                 "this CA already holds {MAX_PENDING} requests waiting for an admin's decision; \
@@ -641,18 +667,29 @@ impl ApprovalStore {
                  then ask again"
             )));
         }
-        let group = pending_group(&key_uri);
-        if live
-            .iter()
-            .filter(|r| pending_group(&r.key_name) == group)
-            .count()
-            >= MAX_PENDING_PER_PREFIX
-        {
-            return Err(OpenRefusal::Refused(format!(
-                "{MAX_PENDING_PER_PREFIX} requests under {group} are already waiting for an \
-                 admin's decision; nothing is pending for {key_uri}: ask an admin to decide \
-                 them, then ask again"
-            )));
+        if claim.is_none() {
+            let uninvited: Vec<&&ApprovalRecord> =
+                live.iter().filter(|r| r.invite_id.is_none()).collect();
+            if uninvited.len() >= MAX_UNINVITED_PENDING {
+                return Err(OpenRefusal::Refused(format!(
+                    "this CA already holds {MAX_UNINVITED_PENDING} requests without an invite \
+                     waiting for an admin's decision; nothing is pending for {key_uri}: ask an \
+                     admin to decide the waiting requests, or ask again with an invite"
+                )));
+            }
+            let group = pending_group(&key_uri);
+            if uninvited
+                .iter()
+                .filter(|r| pending_group(&r.key_name) == group)
+                .count()
+                >= MAX_PENDING_PER_PREFIX
+            {
+                return Err(OpenRefusal::Refused(format!(
+                    "{MAX_PENDING_PER_PREFIX} requests without an invite under {group} are \
+                     already waiting for an admin's decision; nothing is pending for {key_uri}: \
+                     ask an admin to decide them, or ask again with an invite"
+                )));
+            }
         }
         let request_id = new_request_id().map_err(|e| {
             OpenRefusal::Refused(format!(
@@ -660,7 +697,6 @@ impl ApprovalStore {
                  invite was not used: ask again later"
             ))
         })?;
-        let redeem = invite().map_err(OpenRefusal::Refused)?;
         let device = self
             .inner
             .namespace
@@ -676,7 +712,8 @@ impl ApprovalStore {
             device: device.map(|d| d.device),
             created_secs: now,
             expires_secs: now.saturating_add(self.inner.ttl.as_secs()),
-            invite: redeem.is_some(),
+            invite_id: claim.as_ref().map(|c| c.id.clone()),
+            suggested_device: claim.as_ref().and_then(|c| c.suggested_device.clone()),
             state: ApprovalState::Pending,
         };
         self.save(&record).map_err(|e| {
@@ -687,8 +724,8 @@ impl ApprovalStore {
         })?;
         // The invite is consumed only now that the request is durable; if
         // consuming it fails, the request goes again.
-        if let Some(redeem) = redeem
-            && let Err(why) = redeem()
+        if let Some(claim) = claim
+            && let Err(why) = (claim.redeem)()
         {
             self.forget(&mut records, &request_id);
             return Err(OpenRefusal::Refused(why));

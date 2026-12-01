@@ -187,6 +187,10 @@ pub mod code {
     /// Another enrollment in the namespace runs on this device. Params:
     /// `namespace`.
     pub const ENROLL_BUSY: RefusalCode = RefusalCode::new("enroll-busy", 409, true, NextStep::Wait);
+    /// The CA holds as many NDNCERT enrolment sessions as it keeps
+    /// ([`crate::ca::MAX_PENDING_SESSIONS`]): a NEW is refused until older
+    /// sessions end (each within a minute unless a challenge extends it).
+    pub const CA_BUSY: RefusalCode = RefusalCode::new("ca-busy", 409, true, NextStep::RetryLater);
     /// The identity to enroll is not `/<namespace>/<role>/<device>` in the
     /// link's namespace. Params: `identity`, `namespace`.
     pub const IDENTITY_INVALID: RefusalCode =
@@ -195,9 +199,9 @@ pub mod code {
     /// namespace. Params: `identity`, `prefix`.
     pub const IDENTITY_OUTSIDE_INVITE: RefusalCode =
         RefusalCode::new("identity-outside-invite", 400, false, NextStep::FixRequest);
-    /// The invite admits another role than the one asked, which the
-    /// namespace certifies by invite. Params: `namespace`, `invite_role`,
-    /// `role`.
+    /// The invite admits another role than the one asked (an invite
+    /// redeems only under its own role, beside an admin's approval too).
+    /// Params: `namespace`, `invite_role`, `role`.
     pub const INVITE_FOR_ANOTHER_ROLE: RefusalCode =
         RefusalCode::new("invite-for-another-role", 400, false, NextStep::GetInvite);
     /// An anchor link was given for a role the namespace certifies by
@@ -392,9 +396,9 @@ pub mod code {
     /// The role asked is not a role of the namespace layout. Params: `role`.
     pub const INVITE_ROLE_UNKNOWN: RefusalCode =
         RefusalCode::new("invite-role-unknown", 400, false, NextStep::FixRequest);
-    /// The role is certified only on an admin's approval, never by an
-    /// invite: invite a member or a guest, or have the device ask for the
-    /// role with the namespace's anchor link. Params: `role`, `namespace`.
+    /// A pairing code enrols only a member or a guest: for an admin or a
+    /// node, make an invite of that role (approval-only: an admin approves
+    /// the device's request). Params: `role`, `namespace`.
     pub const INVITE_ROLE_NEEDS_APPROVAL: RefusalCode = RefusalCode::new(
         "invite-role-needs-approval",
         400,

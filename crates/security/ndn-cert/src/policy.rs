@@ -60,6 +60,39 @@ impl NamespacePolicy for HierarchicalPolicy {
     }
 }
 
+/// A namespace CA's NEW-time policy: only names its [`RolePolicy`] could
+/// ever issue — device keys `/<ns>/<role>/<device>/KEY/<id>` — reach a
+/// challenge, so a stranger cannot open requests (or hold the CA's
+/// approval budget) under made-up names.
+pub struct RoleLayoutPolicy {
+    namespace: Name,
+}
+
+impl RoleLayoutPolicy {
+    pub fn new(namespace: Name) -> Self {
+        Self { namespace }
+    }
+}
+
+impl NamespacePolicy for RoleLayoutPolicy {
+    fn evaluate(
+        &self,
+        requested_name: &Name,
+        _requester_cert: Option<&Certificate>,
+        _ca_prefix: &Name,
+    ) -> PolicyDecision {
+        if crate::roles::parse_device_key(&self.namespace, requested_name).is_some() {
+            return PolicyDecision::Allow;
+        }
+        let ns = &self.namespace;
+        PolicyDecision::Deny(format!(
+            "{requested_name} is not a device key {ns}/<role>/<device>/KEY/<id> (role admin, \
+             member, node or guest): this CA certifies device keys only; ask again as \
+             {ns}/<role>/<device>"
+        ))
+    }
+}
+
 /// Explicit (requester_prefix → allowed_prefix) delegation rules.
 pub struct DelegationPolicy {
     pub rules: Vec<(Name, Name)>,
@@ -153,10 +186,9 @@ pub trait IssuancePolicy: Send + Sync {
     /// policy holds that identity to one certified key at a time. The CA
     /// then refuses to certify a new key under an identity that already
     /// holds a valid certificate it issued for another key, until that
-    /// certificate is revoked — unless the satisfied challenge carries a
-    /// leaf of [`SingleKeyIdentity::unless_attested`] (an admin approved the
-    /// new key). `None` (the default): an identity may hold any number of
-    /// certified keys.
+    /// certificate is revoked — whatever the challenge proves, an admin's
+    /// approval included (nothing expresses a re-key). `None` (the
+    /// default): an identity may hold any number of certified keys.
     fn single_key_identity(&self, _key_name: &Name) -> Option<SingleKeyIdentity> {
         None
     }
@@ -179,9 +211,6 @@ pub trait IssuancePolicy: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SingleKeyIdentity {
     pub identity: Name,
-    /// The challenge kind whose satisfied leaf lets a new key be certified
-    /// while the identity's current certificate is still valid.
-    pub unless_attested: &'static str,
 }
 
 /// Issues every challenge-passing request at `default_validity`.
@@ -346,11 +375,10 @@ pub const TOKEN_SCOPE_EVIDENCE: &str = "scope";
 ///   access simply ends);
 /// - other challenges (pin, email, nop, …) admit no role;
 /// - a device identity `/<ns>/<role>/<device>` holds one certified key at a
-///   time ([`single_key_identity`](IssuancePolicy::single_key_identity)): a
-///   token never certifies a new key under a name already certified to
-///   another key, so it cannot be used to take over an enrolled device's
-///   name; that needs the old certificate revoked first or an admin's
-///   device approval.
+///   time ([`single_key_identity`](IssuancePolicy::single_key_identity)):
+///   neither a token nor an admin's approval certifies a new key under a
+///   name already certified to another key, so neither can take over an
+///   enrolled device's name; that needs the old certificate revoked first.
 ///
 /// Each role's certificates last [`RoleTerms::validity`] (the CA's default
 /// validity when unset).
@@ -641,7 +669,6 @@ impl IssuancePolicy for RolePolicy {
         let identity_len = self.namespace.len() + 2;
         Some(SingleKeyIdentity {
             identity: Name::from_components(key_name.components()[..identity_len].iter().cloned()),
-            unless_attested: DEVICE_APPROVAL,
         })
     }
 
@@ -990,6 +1017,32 @@ mod issuance_tests {
                 !issued(&policy, name, "device-approval", Some(&approval)),
                 "{name} must not be issued"
             );
+        }
+    }
+
+    /// A namespace CA takes at NEW only names its role policy could ever
+    /// issue: device keys `/<ns>/<role>/<device>/KEY/<id>`.
+    #[test]
+    fn role_layout_policy_admits_only_device_keys_at_new() {
+        let policy = RoleLayoutPolicy::new("/home/bob".parse().unwrap());
+        let ca: Name = "/home/bob/CA".parse().unwrap();
+        let admits = |name: &str| {
+            matches!(
+                policy.evaluate(&name.parse().unwrap(), None, &ca),
+                PolicyDecision::Allow
+            )
+        };
+        for name in ["/home/bob/member/phone/KEY/k1", "/home/bob/guest/tv/KEY/k1"] {
+            assert!(admits(name), "{name}");
+        }
+        for name in [
+            "/home/bob/laptop/KEY/k1",
+            "/home/bob/g0/d0/KEY/k1",
+            "/home/bob/CA/KEY/ca2",
+            "/home/bob/member/phone",
+            "/home/alice/member/phone/KEY/k1",
+        ] {
+            assert!(!admits(name), "{name}");
         }
     }
 }

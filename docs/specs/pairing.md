@@ -117,7 +117,8 @@ nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
   `per-minute` or `per-code`). These bound denial of service, not guessing (§9).
 - **Roles.** A code MUST enrol only `member` or `guest`. Making a code for admin
   or node MUST be refused with `invite-role-needs-approval` (`FixRequest`): those
-  roles enrol only by the existing approval flow.
+  roles enrol by the approval flow, with an approval-only invite of that role
+  where the namespace requires an invite (mgmt-trust.md, Invites).
 - **Namespace CA only.** A CA whose key is not `/<ns>/CA` certified by the
   namespace's root (a demo CA) makes no codes: `pair-no-namespace`.
 
@@ -191,14 +192,23 @@ on the wire for a reader. A new namespace's default hint
 roles with an invite required.
 
 The joiner opens a `device-approval` request that redeems `K` once when it is
-opened (`DeviceApprovalChallenge::requiring_invite`). Both screens MUST show the
+opened (`DeviceApprovalChallenge::requiring_invite`). The CA MUST redeem it only
+for a key under the code's own `/<ns>/<role>` (the invite's scope): a member
+code never opens an admin, node or guest request; the refusal is
+`invite-out-of-scope` and spends nothing. The request records the code's invite
+id and its `PairDevice` (`ApprovalRecord::{invite_id, suggested_device}`). Both
+screens MUST show the
 six-digit verification code bound to the requesting key and request
 (ndncert-extensions §7); the CA device's panel lists the request with
-`PairDevice` and the code, and the person compares and approves at the CA device
+`PairDevice`, the invite id and the code, and the person compares and approves at the CA device
 (the local-operator path, `ndn_namespace::approver::decide`). The joiner waits on
 `<ca>/CA/STATUS/<id>` (`approval_wait`). The device name alone MUST NOT be
 presented as sufficient to approve. A joiner given `Token` runs NEW, then
-CHALLENGE `token` with `K`; the CA's held policy decides either way.
+CHALLENGE `token` with `K`; the CA's held policy decides either way. Whatever
+policy the CA runs, its `token` challenge MUST refuse the token of a code whose
+stored mode is `token-then-approval` with `invite-needs-approval`, unspent
+(`InviteInfo::requires_approval`): a restart under a wider policy never lets a
+pending code issue by its token alone.
 
 ## 5. The contact
 
@@ -307,7 +317,9 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 | `pair-withdrawn` | `PairGone` reason 2, or `invite-withdrawn` | withdrawn on the CA device | `GetInvite` |
 | `pair-already-member` | joiner, check 7 | already in the namespace (identity) | `None` |
 | `pair-namespace-conflict` | joiner, check 7 | the namespace is held under another anchor (held vs code fingerprint) | `UseOtherDevice` |
-| `invite-out-of-scope`, `single-key-identity` | CA, CHALLENGE | the device name is taken by another key | `FixRequest` or `AskAdmin` |
+| `invite-out-of-scope` | CA, CHALLENGE | the key is not under the code's `/<ns>/<role>` (nothing spent) | `FixRequest` |
+| `single-key-identity` | CA, NEW / CHALLENGE | the device name is held by another key's valid certificate; no approval takes it over (nothing spent) | `FixRequest` (another device name, or revoke the old one) |
+| `invite-needs-approval` | CA, CHALLENGE `token` | the code runs token then approval; its token alone never issues (nothing spent) | `FixRequest` |
 | `approval-denied`, `approval-expired` | CA | denied at the panel (reason) / no decision in time | `GetInvite` |
 | `pair-busy` | CA, CHALLENGE with a code's token | per-minute or per-code bound of §2.5 (limit, max, retry after) | `RetryLater` |
 | `pair-too-many-open` | CA device, make | `open_max` codes open (open, max) | `FixRequest` (withdraw one or let it expire) |
@@ -359,8 +371,11 @@ A relay carries the pairing without new link kinds or scopes:
   link and no route forms from it (personal-namespace.md §9).
 - **Stolen code** (photographed, overheard). With token then approval (§4), a
   code alone enrols nothing: the person must also compare six digits and approve
-  at the CA device. Further bounds: 5-minute default life, one use (the loser of a
-  race sees `pair-used`), the panel shows the key that used it, revocation is the
+  at the CA device. A code opens a request only under its own role, and never
+  under a device name another key holds (the single-key rule binds approvals
+  too: nothing expresses a re-key), so a wrong tap admits at most a device of
+  the code's role under a free name. Further bounds: 5-minute default life, one use (the loser of a
+  race sees `pair-used`), the panel shows the key and the invite that used it, revocation is the
   remedy.
 - **Guessed code.** `S` is 128 bits; `T` is an HMAC output and reveals nothing of
   `S`; `K` carries 128 bits. The checksum is no authenticator and MUST NOT be
@@ -374,8 +389,14 @@ A relay carries the pairing without new link kinds or scopes:
   both sides and sent only inside NDNCERT's encrypted CHALLENGE.
 - **Denial of service at the CA.** Records are made on request and an unknown `T`
   answers nothing; NEW is bounded per relay link by enrollment-link limits and at
-  the CA by §2.5's bounds; approval records by the `ApprovalStore`'s TTL; open
-  codes by `open_max`.
+  the CA by §2.5's bounds; a namespace CA takes at NEW only device keys
+  `/<ns>/<role>/<device>/KEY/<id>` (`RoleLayoutPolicy`) and `device-approval`
+  refuses any other key, so pending groups are the four roles. Requests without
+  an invite may hold at most `MAX_UNINVITED_PENDING` (half of `MAX_PENDING`) and
+  `MAX_PENDING_PER_PREFIX` per role; the invite is checked before those caps and
+  invited requests are not counted against them, so strangers cannot crowd out
+  a real code's request. Approval records end by the `ApprovalStore`'s TTL; open
+  codes are bounded by `open_max`.
 - **Replay.** NDNCERT sessions are ECDH-keyed per request; a spent token answers
   `invite-redeemed`; a replayed record is checked against the signed `U` and
   adopting the same context twice changes nothing; a replayed `PairGone` is only

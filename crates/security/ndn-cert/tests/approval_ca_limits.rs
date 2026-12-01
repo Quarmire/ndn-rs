@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use ndn_cert::approval::{MAX_PENDING, MAX_PENDING_PER_PREFIX, decision_name};
+use ndn_cert::approval::{MAX_PENDING_PER_PREFIX, MAX_UNINVITED_PENDING, decision_name};
 use ndn_cert::roles::Role;
 use ndn_cert::{
     ApprovalRecord, ApprovalStore, CaSnapshot, CaStore, CertError, ChallengeHandler,
@@ -92,14 +92,17 @@ async fn second_pending_request_for_key_is_refused() {
     );
 }
 
+/// Requests that redeemed no invite are capped per prefix and in all (at
+/// a share of the CA's pending budget, the rest kept for invited ones).
+/// Prefixes are the requester's choice only at a CA without a namespace.
 #[tokio::test]
-async fn pending_requests_are_capped() {
-    let store = ApprovalStore::new(ns(), Some(ns()), TTL);
+async fn uninvited_requests_are_capped() {
+    let store = ApprovalStore::new(ns(), None, TTL);
     let ch = DeviceApprovalChallenge::new(store.clone());
     let mut opened = 0;
     let mut group = 0;
-    while opened < MAX_PENDING {
-        for d in 0..MAX_PENDING_PER_PREFIX.min(MAX_PENDING - opened) {
+    while opened < MAX_UNINVITED_PENDING {
+        for d in 0..MAX_PENDING_PER_PREFIX.min(MAX_UNINVITED_PENDING - opened) {
             let key = format!("/home/bob/g{group}/d{d}/KEY/k");
             pending_id(&ask(&ch, &key, key.as_bytes(), Default::default()).await);
             opened += 1;
@@ -113,7 +116,7 @@ async fn pending_requests_are_capped() {
     }
     let key = format!("/home/bob/g{group}/d0/KEY/k");
     denied(ask(&ch, &key, key.as_bytes(), Default::default()).await);
-    assert_eq!(store.pending().len(), MAX_PENDING);
+    assert_eq!(store.pending().len(), MAX_UNINVITED_PENDING);
 }
 
 /// Loads no records and fails every write.
@@ -163,8 +166,157 @@ async fn failed_save_keeps_invite() {
         tokens.clone(),
     );
     let id = pending_id(&ask(&ch, key, b"pk", params).await);
-    assert!(working.get(&id).unwrap().invite);
+    assert!(working.get(&id).unwrap().invite_id.is_some());
     assert!(!tokens.is_live("invite-token"));
+}
+
+fn token_params(token: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut params = serde_json::Map::new();
+    params.insert("token".into(), token.into());
+    params
+}
+
+/// A member invite opens a member request only: asked for an admin key it
+/// is refused as out of scope, nothing is pending and the invite is not
+/// spent.
+#[tokio::test]
+async fn an_invite_opens_a_request_only_under_its_own_role() {
+    let tokens = TokenStore::new();
+    tokens
+        .add_scoped(
+            "member-invite",
+            None,
+            Some("/home/bob/member".parse().unwrap()),
+        )
+        .unwrap();
+    let store = ApprovalStore::new(ns(), Some(ns()), TTL);
+    let ch = DeviceApprovalChallenge::new(store.clone()).requiring_invite(
+        ns(),
+        vec![Role::Admin, Role::Node, Role::Member],
+        tokens.clone(),
+    );
+    let why = denied(
+        ask(
+            &ch,
+            "/home/bob/admin/x/KEY/k",
+            b"pk",
+            token_params("member-invite"),
+        )
+        .await,
+    );
+    assert!(why.starts_with("invite-out-of-scope"), "{why}");
+    assert!(store.pending().is_empty());
+    assert!(tokens.is_live("member-invite"));
+    pending_id(
+        &ask(
+            &ch,
+            "/home/bob/member/phone/KEY/k",
+            b"pk",
+            token_params("member-invite"),
+        )
+        .await,
+    );
+    assert!(!tokens.is_live("member-invite"));
+}
+
+/// The request records which invite it redeemed and the device name the
+/// inviter suggested, so the approver sees where it came from.
+#[tokio::test]
+async fn the_request_records_its_invite_and_suggested_device() {
+    use ndn_cert::{CaInvites, InviteIssuer, InviteRequest};
+    let invites = CaInvites::new(
+        TokenStore::new(),
+        InviteIssuer {
+            ca_prefix: ns(),
+            namespace: ns(),
+            expected_fingerprint: None,
+        },
+    );
+    let made = invites
+        .create(
+            &InviteRequest {
+                role: "member".into(),
+                ttl_secs: None,
+                device: Some("phone".into()),
+            },
+            "",
+        )
+        .unwrap();
+    let store = ApprovalStore::new(ns(), Some(ns()), TTL);
+    let ch = DeviceApprovalChallenge::new(store.clone()).requiring_invite(
+        ns(),
+        vec![Role::Member],
+        invites.tokens().clone(),
+    );
+    let id = pending_id(
+        &ask(
+            &ch,
+            "/home/bob/member/laptop/KEY/k",
+            b"pk",
+            token_params(&made.token),
+        )
+        .await,
+    );
+    let record = store.get(&id).unwrap();
+    assert_eq!(record.invite_id.as_deref(), Some(made.id.as_str()));
+    assert_eq!(record.suggested_device.as_deref(), Some("phone"));
+    assert_eq!(record.device.as_deref(), Some("laptop"));
+}
+
+/// A namespace CA's approval requests are for device keys only: a key not
+/// shaped `/<ns>/<role>/<device>/KEY/<id>` is refused and opens nothing.
+#[tokio::test]
+async fn a_key_off_the_role_layout_opens_no_request() {
+    let store = ApprovalStore::new(ns(), Some(ns()), TTL);
+    let ch = DeviceApprovalChallenge::new(store.clone());
+    for key in [
+        "/home/bob/g0/d0/KEY/k",
+        "/home/bob/member/KEY/k",
+        "/home/bob/member/a/b/KEY/k",
+    ] {
+        denied(ask(&ch, key, key.as_bytes(), Default::default()).await);
+    }
+    assert!(store.pending().is_empty());
+}
+
+/// Requests that redeemed an invite are not crowded out by requests that
+/// did not: a role's uninvited requests are capped, invited ones are not
+/// counted against that cap.
+#[tokio::test]
+async fn invited_requests_are_not_crowded_out() {
+    let tokens = TokenStore::new();
+    let store = ApprovalStore::new(ns(), Some(ns()), TTL);
+    let ch = DeviceApprovalChallenge::new(store.clone()).requiring_invite(
+        ns(),
+        vec![Role::Member],
+        tokens.clone(),
+    );
+    for d in 0..MAX_PENDING_PER_PREFIX {
+        let key = format!("/home/bob/guest/d{d}/KEY/k");
+        pending_id(&ask(&ch, &key, key.as_bytes(), Default::default()).await);
+    }
+    let key = format!("/home/bob/guest/d{MAX_PENDING_PER_PREFIX}/KEY/k");
+    denied(ask(&ch, &key, key.as_bytes(), Default::default()).await);
+    for d in 0..=MAX_PENDING_PER_PREFIX {
+        let token = format!("member-{d}");
+        tokens
+            .add_scoped(&token, None, Some("/home/bob/member".parse().unwrap()))
+            .unwrap();
+        let key = format!("/home/bob/member/d{d}/KEY/k");
+        pending_id(&ask(&ch, &key, key.as_bytes(), token_params(&token)).await);
+    }
+}
+
+/// A record written before requests named their invite (the boolean
+/// `invite`) still loads, carrying no invite: a CA restarts over it.
+#[test]
+fn a_record_with_the_retired_invite_flag_loads_without_an_invite() {
+    let json = r#"{"request_id":"00112233aabbccdd","ca_prefix":"/home/bob",
+        "key_name":"/home/bob/node/vps/KEY/k","public_key_sha256":"ab","code":"482 913",
+        "created_secs":1,"expires_secs":2,"invite":true,"state":"pending"}"#;
+    let record: ApprovalRecord = serde_json::from_str(json).unwrap();
+    assert_eq!(record.invite_id, None);
+    assert!(record.is_pending());
 }
 
 /// A PENDING Interest is answered once: replayed (same SignatureNonce and

@@ -46,8 +46,8 @@ invite suggests, else the host name.
 
 A device name holds one certified key at a time. The namespace CA (`RolePolicy`)
 refuses to certify a key for `/<ns>/<role>/<device>` while it holds a valid,
-unrevoked certificate it issued for that name to another key, unless an admin
-approves the new key (`device-approval`). So a member token cannot be used to
+unrevoked certificate it issued for that name to another key, even on an
+admin's approval (nothing expresses a re-key). So a member token cannot be used to
 enroll as an existing device and publish under its name. The CA checks this
 before running the token challenge, so a refused request does not redeem the
 token: enroll again under another `--device` name, or revoke the old

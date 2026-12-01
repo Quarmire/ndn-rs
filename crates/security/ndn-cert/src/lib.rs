@@ -113,7 +113,7 @@ pub use onboarding::{
 pub use policy::{
     AcceptAllIssuance, AllIssuance, ApprovalPolicy, DelegationPolicy, HierarchicalPolicy,
     IssuanceContext, IssuanceDecision, IssuancePolicy, NamespacePolicy, PolicyDecision,
-    RequireAttestationKind, RolePolicy, RoleTerms, SingleKeyIdentity,
+    RequireAttestationKind, RoleLayoutPolicy, RolePolicy, RoleTerms, SingleKeyIdentity,
 };
 pub use protocol::{
     CaProfile, CertRequest, ChallengeRequest, ChallengeResponse, ChallengeStatus, ErrorCode,

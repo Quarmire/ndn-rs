@@ -206,23 +206,25 @@ async fn a_token_never_certifies_a_second_key_for_a_device_name() {
     );
 }
 
-/// Once the certificate holding a name is revoked, a token certifies a new
-/// key for it; while it is valid, only an admin's device approval does.
+/// While the certificate holding a name is valid, no new key gets the name
+/// — not by a token, not by an admin's approval (nothing expresses a
+/// re-key, so an approval never takes over an enrolled device's name).
+/// Once it is revoked, a token certifies a new key for it.
 #[tokio::test]
-async fn revocation_or_admin_approval_lets_a_new_key_have_the_name() {
+async fn only_revocation_lets_a_new_key_have_the_name() {
     let root_dev = root_dev(&["member-1", "member-2", "member-3"]).await;
     let old = key("phone", 1);
     let cert = enroll(&root_dev, "member-1", Arc::clone(&old))
         .await
         .unwrap();
 
-    // An admin approves a new key for the held name.
-    let approved = key("phone", 2);
+    // An admin's approval does not certify a new key for the held name, and
+    // the request is refused before any approval is asked for.
     let approvals = root_dev.approvals.clone();
-    let approved_cert = ndn_cert::client::enroll(
+    let approved = ndn_cert::client::enroll(
         &mut root_dev.wire.clone(),
         &ns(),
-        Arc::clone(&approved),
+        key("phone", 2),
         86_400,
         "device-approval",
         move |round| {
@@ -236,23 +238,22 @@ async fn revocation_or_admin_approval_lets_a_new_key_have_the_name() {
             std::future::ready(Ok(Some(serde_json::Map::new())))
         },
     )
-    .await
-    .expect("an admin's approval certifies a new key for a held name");
+    .await;
+    assert!(approved.is_err(), "an approval took over a held name");
+    assert!(root_dev.approvals.records().is_empty());
 
-    // A token does not, until every valid certificate for it is revoked.
+    // A token does not either, until the name's certificate is revoked.
     let taken = enroll(&root_dev, "member-2", key("phone", 3)).await;
     assert!(
         matches!(taken, Err(InviteEnrollError::NameRefused(_))),
         "{taken:?}"
     );
-    for (cert_name, holder) in [(cert.name.as_ref().clone(), old), (approved_cert, approved)] {
-        let revoked =
-            ndn_cert::client::revoke(&mut root_dev.wire.clone(), &ns(), &cert_name, holder)
-                .await
-                .unwrap();
-        assert_eq!(revoked, RevokeStatus::Revoked);
-    }
+    let revoked =
+        ndn_cert::client::revoke(&mut root_dev.wire.clone(), &ns(), cert.name.as_ref(), old)
+            .await
+            .unwrap();
+    assert_eq!(revoked, RevokeStatus::Revoked);
     enroll(&root_dev, "member-3", key("phone", 3))
         .await
-        .expect("a token certifies a new key once the name's certificates are revoked");
+        .expect("a token certifies a new key once the name's certificate is revoked");
 }

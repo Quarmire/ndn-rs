@@ -112,6 +112,28 @@ pub struct InviteInfo {
     /// token is derived from the code's secret, which the CA never keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing: Option<InvitePairing>,
+    /// An approval-only invite (every admin or node invite): it opens a
+    /// request under its own role for an admin to approve, and never admits
+    /// by the token alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_only: bool,
+}
+
+/// [`InvitePairing::mode`] of a code whose joiner redeems the token beside
+/// an admin's approval (`ndn_namespace::pair::wire::PairMode::TokenThenApproval`).
+pub const PAIR_MODE_TOKEN_THEN_APPROVAL: &str = "token-then-approval";
+
+impl InviteInfo {
+    /// Whether the invite admits only beside an admin's approval: an
+    /// approval-only invite, or a pairing code run token-then-approval. The
+    /// token challenge refuses it, unspent.
+    pub fn requires_approval(&self) -> bool {
+        self.approval_only
+            || self
+                .pairing
+                .as_ref()
+                .is_some_and(|p| p.mode == PAIR_MODE_TOKEN_THEN_APPROVAL)
+    }
 }
 
 /// What a pairing code's invite keeps besides an invite's fields (its
@@ -229,8 +251,9 @@ pub struct PairCodeRequest {
 
 /// A pairing code just made, as `ca/pair-make` answers it: the only time its
 /// text is shown. The CA keeps it as an invite (`id`, listed by
-/// `ca/pair-list`, ended by `ca/pair-withdraw`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// `ca/pair-list`, ended by `ca/pair-withdraw`). Its `Debug` prints the code
+/// redacted.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MadePairCode {
     /// The invite's id.
     pub id: String,
@@ -253,9 +276,26 @@ pub struct MadePairCode {
     pub warnings: Vec<crate::report::TrustRefusal>,
 }
 
+impl std::fmt::Debug for MadePairCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MadePairCode")
+            .field("id", &self.id)
+            .field("ca", &self.ca)
+            .field("namespace", &self.namespace)
+            .field("code", &"<secret>")
+            .field("contact", &self.contact)
+            .field("until_secs", &self.until_secs)
+            .field("role", &self.role)
+            .field("mode", &self.mode)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
+
 /// What `security/pair` is asked (JSON): pair this device by a pairing code
-/// (`ndn_namespace::pair::join`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// (`ndn_namespace::pair::join`). Its `Debug` prints the code redacted (a
+/// secret until it is used).
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PairJoinRequest {
     /// The code as read off the CA's device.
     pub code: String,
@@ -263,6 +303,15 @@ pub struct PairJoinRequest {
     /// suggests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+}
+
+impl std::fmt::Debug for PairJoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairJoinRequest")
+            .field("code", &"<secret>")
+            .field("device", &self.device)
+            .finish()
+    }
 }
 
 /// What a CA's invite links name about it.
@@ -311,24 +360,29 @@ pub enum TokenDenial {
     Expired,
     /// The name asked for is outside the invite's scope.
     OutOfScope,
+    /// The invite admits only beside an admin's approval
+    /// ([`InviteInfo::requires_approval`]); it was not used.
+    NeedsApproval,
     /// The CA could not record the redemption; the invite was not used.
     NotRecorded,
 }
 
 impl TokenDenial {
-    const ALL: [TokenDenial; 7] = [
+    const ALL: [TokenDenial; 8] = [
         Self::Missing,
         Self::Unknown,
         Self::Redeemed,
         Self::Withdrawn,
         Self::Expired,
         Self::OutOfScope,
+        Self::NeedsApproval,
         Self::NotRecorded,
     ];
 
     /// The stable code: `invite-missing`, `invite-unknown`,
     /// `invite-redeemed`, `invite-withdrawn`, `invite-expired`,
-    /// `invite-out-of-scope`, `invite-not-recorded`.
+    /// `invite-out-of-scope`, `invite-needs-approval`,
+    /// `invite-not-recorded`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Missing => "invite-missing",
@@ -337,6 +391,7 @@ impl TokenDenial {
             Self::Withdrawn => "invite-withdrawn",
             Self::Expired => "invite-expired",
             Self::OutOfScope => "invite-out-of-scope",
+            Self::NeedsApproval => "invite-needs-approval",
             Self::NotRecorded => "invite-not-recorded",
         }
     }
@@ -406,10 +461,13 @@ impl CaInvites {
         &self.issuer
     }
 
-    /// Make an invite: a random token for a `member` or `guest` of the
-    /// namespace, redeemable once, until `ttl_secs` from now when given;
-    /// recorded before it is returned. `created_by` is who asked (the local
-    /// operator; empty when unknown).
+    /// Make an invite: a random token for a role of the namespace,
+    /// redeemable once, until `ttl_secs` from now when given; recorded
+    /// before it is returned. A `member` or `guest` invite admits under its
+    /// role as the CA's policy says; an `admin` or `node` invite is
+    /// approval-only ([`InviteInfo::approval_only`]): it lets the device ask
+    /// for that role, and an admin still approves it. `created_by` is who
+    /// asked (the local operator; empty when unknown).
     pub fn create(
         &self,
         request: &InviteRequest,
@@ -420,7 +478,6 @@ impl CaInvites {
             TrustRefusal::new(code::INVITE_ROLE_UNKNOWN, e.to_string())
                 .with("role", request.role.trim())
         })?;
-        self.invitable(role)?;
         let now = crate::approval::now_secs();
         let expires_secs = match request.ttl_secs {
             None => None,
@@ -479,7 +536,7 @@ impl CaInvites {
         created_by: &str,
         pairing: InvitePairing,
     ) -> Result<InviteEntry, TrustRefusal> {
-        self.invitable(role)?;
+        self.pairable(role)?;
         let device = device_hint(device)?;
         self.record(
             token,
@@ -491,8 +548,9 @@ impl CaInvites {
         )
     }
 
-    /// Refuses a role an invite never admits (admin, node).
-    fn invitable(&self, role: Role) -> Result<(), TrustRefusal> {
+    /// Refuses a role a pairing code never enrols (admin, node: those need
+    /// an approval-only invite).
+    fn pairable(&self, role: Role) -> Result<(), TrustRefusal> {
         if matches!(role, Role::Member | Role::Guest) {
             return Ok(());
         }
@@ -500,9 +558,9 @@ impl CaInvites {
         Err(TrustRefusal::new(
             code::INVITE_ROLE_NEEDS_APPROVAL,
             format!(
-                "{namespace} certifies {role} devices only on an admin's approval, never by \
-                 an invite: invite a member or a guest, or have the device ask for the {role} \
-                 role with the namespace's anchor link"
+                "a pairing code enrols only a member or a guest of {namespace}, never a \
+                 {role}: make a {role} invite instead (it is approval-only: an admin approves \
+                 the device's request at the CA's device)"
             ),
         )
         .with("role", role)
@@ -898,16 +956,39 @@ mod tests {
         );
     }
 
-    /// A namespace never admits an admin or a relay by invite; an unknown
-    /// role or device name is refused.
+    /// An admin or node invite is approval-only: it opens a request under
+    /// its own role for an admin to approve and never admits by the token
+    /// alone (refused unspent). An unknown role or device name is refused.
     #[test]
-    fn approval_roles_and_bad_requests_are_refused() {
+    fn approval_role_invites_are_approval_only_and_bad_requests_are_refused() {
         let invites = CaInvites::new(TokenStore::new(), issuer());
         for role in ["admin", "node"] {
-            let refusal = invites.create(&request(role), "").unwrap_err();
-            assert!(refusal.is(code::INVITE_ROLE_NEEDS_APPROVAL), "{role}");
-            assert_eq!(refusal.param("role"), Some(role));
+            let made = invites.create(&request(role), "").unwrap();
+            assert!(made.info.approval_only, "{role}");
+            assert_eq!(
+                made.info.scope.as_deref(),
+                Some(&*format!("/home/bob/{role}"))
+            );
+            let key = name(&format!("/home/bob/{role}/box/KEY/k"));
+            assert_eq!(
+                invites.tokens().consume_for(&made.token, &key),
+                TokenCheck::NeedsApproval,
+                "{role}"
+            );
+            assert_eq!(
+                invites.tokens().redeem_for(&made.token, &key),
+                TokenCheck::Ok,
+                "{role}"
+            );
         }
+        assert!(
+            !invites
+                .create(&request("member"), "")
+                .unwrap()
+                .info
+                .approval_only
+        );
+        let before = invites.list().len();
         assert!(
             invites
                 .create(&request("boss"), "")
@@ -924,7 +1005,7 @@ mod tests {
                 .unwrap_err()
                 .is(code::INVITE_DEVICE_INVALID)
         );
-        assert!(invites.list().is_empty(), "nothing refused was made");
+        assert_eq!(invites.list().len(), before, "nothing refused was made");
     }
 
     /// A member invite certifies only members, a guest invite only guests;
@@ -1001,6 +1082,7 @@ mod tests {
             ended_secs: Some(old),
             redeemed_for: None,
             pairing: None,
+            approval_only: false,
         };
         store
             .record_invite(&InviteRecord {
@@ -1076,5 +1158,31 @@ mod tests {
             one.create(None, &request("member"), "").unwrap().namespace,
             "/home/bob"
         );
+    }
+
+    /// A pairing code is a secret until it is used: neither the made code nor
+    /// a request to pair prints it.
+    #[test]
+    fn pairing_codes_print_redacted() {
+        let words = "abandon ability able about above absent";
+        let code = format!("/home/bob/CA 192.0.2.1:6367 {words}");
+        let made = MadePairCode {
+            id: "c1".into(),
+            ca: "/home/bob/CA".into(),
+            namespace: "/home/bob".into(),
+            code: code.clone(),
+            contact: "192.0.2.1:6367".into(),
+            until_secs: 300,
+            role: "member".into(),
+            mode: "token-then-approval".into(),
+            warnings: Vec::new(),
+        };
+        let request = PairJoinRequest {
+            code,
+            device: Some("phone".into()),
+        };
+        for printed in [format!("{made:?}"), format!("{request:?}")] {
+            assert!(!printed.contains(words), "{printed}");
+        }
     }
 }

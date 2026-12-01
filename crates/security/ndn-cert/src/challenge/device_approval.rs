@@ -14,12 +14,15 @@ use ndn_packet::Name;
 use crate::{
     approval::{
         ApprovalRecord, ApprovalState, ApprovalStore, Approver, CODE_PARAM, DEVICE_APPROVAL,
-        EXPIRES_PARAM, OpenRefusal, POLL_SESSION_SECS, REQUEST_PARAM, Redeem, TOKEN_PARAM,
+        EXPIRES_PARAM, InviteClaim, OpenRefusal, POLL_SESSION_SECS, REQUEST_PARAM, TOKEN_PARAM,
     },
     attestation::{AttestationSet, ChallengeAttestation},
-    challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState, token::TokenStore},
+    challenge::{
+        ChallengeHandler, ChallengeOutcome, ChallengeState,
+        token::{TokenCheck, TokenStore},
+    },
     error::CertError,
-    invites::{InviteState, TokenDenial},
+    invites::TokenDenial,
     protocol::CertRequest,
     roles::Role,
 };
@@ -52,9 +55,10 @@ impl DeviceApprovalChallenge {
     }
 
     /// A request for a role in `roles` (keys `/<namespace>/<role>/…`) must
-    /// also redeem one of `tokens` — an invite of this CA, whatever role it
-    /// names: the admin's approval decides the role. The token is redeemed
-    /// once, when the request is opened, and recorded with it.
+    /// also redeem one of `tokens`: an invite of this CA for that very role
+    /// (the key must be under the invite's `/<namespace>/<role>` scope).
+    /// The token is redeemed once, when the request is opened, and recorded
+    /// with it (its id and suggested device).
     pub fn requiring_invite(
         mut self,
         namespace: Name,
@@ -74,12 +78,13 @@ impl DeviceApprovalChallenge {
     }
 
     /// The invite a new request for `key` needs, if it needs one: checked
-    /// now, consumed by the returned [`Redeem`] once the request is saved.
+    /// now (live, and `key` under its scope), consumed by the returned
+    /// claim once the request is saved.
     fn redeem_invite<'a>(
         &'a self,
-        key: &Name,
+        key: &'a Name,
         params: &'a serde_json::Map<String, serde_json::Value>,
-    ) -> Result<Option<Redeem<'a>>, String> {
+    ) -> Result<Option<InviteClaim<'a>>, String> {
         let Some(req) = &self.invite else {
             return Ok(None);
         };
@@ -93,36 +98,70 @@ impl DeviceApprovalChallenge {
         let Some(token) = params.get(TOKEN_PARAM).and_then(|v| v.as_str()) else {
             return Err(format!(
                 "this CA approves a {role} device only together with an invite: ask as {role} \
-                 with an invite link of this namespace"
+                 with a {role} invite of this namespace"
             ));
         };
         // The denial leads the text (`invite-redeemed: …`), as the token challenge's does, so a
         // client tells a spent invite from an unknown one (`TokenDenial::of_reason`).
-        let refused = move || {
-            let denial = match req.tokens.get(token).map(|e| e.info.state) {
-                None => TokenDenial::Unknown,
-                Some(InviteState::Redeemed) => TokenDenial::Redeemed,
-                Some(InviteState::Withdrawn) => TokenDenial::Withdrawn,
-                Some(InviteState::Outstanding | InviteState::Expired) => TokenDenial::Expired,
-            };
-            denial.reason(&format!(
-                "the invite token was not accepted (already redeemed, expired, or not this \
-                 CA's); a {role} device needs a valid invite beside an admin's approval: ask \
-                 for a new invite"
-            ))
-        };
-        if !req.tokens.is_live(token) {
-            return Err(refused());
-        }
-        Ok(Some(Box::new(move || match req.tokens.redeem(token) {
-            crate::challenge::token::TokenCheck::Ok => Ok(()),
-            crate::challenge::token::TokenCheck::NotRecorded(e) => Err(format!(
+        let refused = move |check: TokenCheck| match check {
+            TokenCheck::OutOfScope(scope) => TokenDenial::OutOfScope.reason(&format!(
+                "the invite is for {scope}, not for {key}: a {role} device needs a {role} \
+                 invite beside an admin's approval; ask for a {role} invite, or ask under the \
+                 role the invite is for"
+            )),
+            TokenCheck::NotRecorded(e) => format!(
                 "the CA could not record the invite's redemption durably ({e}); nothing is \
                  pending and the invite was not used: ask again once the CA operator has fixed \
                  its storage"
-            )),
-            _ => Err(refused()),
-        })))
+            ),
+            other => {
+                let denial = match other {
+                    TokenCheck::Redeemed => TokenDenial::Redeemed,
+                    TokenCheck::Withdrawn => TokenDenial::Withdrawn,
+                    TokenCheck::Expired => TokenDenial::Expired,
+                    _ => TokenDenial::Unknown,
+                };
+                denial.reason(&format!(
+                    "the invite token was not accepted (already redeemed, withdrawn, expired, \
+                     or not this CA's); a {role} device needs a valid {role} invite beside an \
+                     admin's approval: ask for a new invite"
+                ))
+            }
+        };
+        match req.tokens.check_for(token, key) {
+            TokenCheck::Ok => {}
+            other => return Err(refused(other)),
+        }
+        let entry = req
+            .tokens
+            .get(token)
+            .ok_or_else(|| refused(TokenCheck::NotFound))?;
+        Ok(Some(InviteClaim {
+            id: entry.id,
+            suggested_device: entry.info.device,
+            redeem: Box::new(move || match req.tokens.redeem_for(token, key) {
+                TokenCheck::Ok => Ok(()),
+                other => Err(refused(other)),
+            }),
+        }))
+    }
+
+    /// Why `key` is not a key this CA approves, if it is not: a namespace
+    /// CA approves device keys `/<ns>/<role>/<device>/KEY/<id>` only.
+    fn off_layout(&self, key: &Name) -> Option<String> {
+        let namespace = self
+            .invite
+            .as_ref()
+            .map(|req| &req.namespace)
+            .or(self.store.namespace())?;
+        if crate::roles::parse_device_key(namespace, key).is_some() {
+            return None;
+        }
+        Some(format!(
+            "{key} is not a device key {namespace}/<role>/<device>/KEY/<id> (role admin, \
+             member, node or guest): this CA approves device keys only; nothing is pending: \
+             ask again as {namespace}/<role>/<device>"
+        ))
     }
 }
 
@@ -167,6 +206,9 @@ impl ChallengeHandler for DeviceApprovalChallenge {
             let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .decode(public_b64)
                 .map_err(|_| CertError::InvalidRequest("invalid public key base64".into()))?;
+            if let Some(reason) = self.off_layout(&key) {
+                return Ok(ChallengeOutcome::Denied(reason));
+            }
             let resume = parameters
                 .get(REQUEST_PARAM)
                 .and_then(|v| v.as_str())
@@ -238,7 +280,7 @@ fn attestation(record: &ApprovalRecord, by: &Approver) -> AttestationSet {
             leaf
         }
     };
-    if record.invite {
+    if record.invite_id.is_some() {
         leaf = leaf.with_evidence(INVITE_EVIDENCE, serde_json::json!(true));
     }
     AttestationSet::single(leaf)
