@@ -138,14 +138,18 @@ fn is_keyword(word: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
-/// The first octet of a join note ([`Kind::JOINED`]): its form.
-const JOINED_NOTE: u8 = 2;
+/// The first octet of a join note ([`Kind::JOINED`]): its form. A note of another form
+/// (`2`, before the note kept the inviter's namespace) does not read and is removed.
+const JOINED_NOTE: u8 = 3;
 
 /// What an offer's answer told this device of its admission to a space, kept in the
 /// join note ([`NodeHandle::note_joined`]) and listed while it waits
 /// ([`NodeHandle::joining`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admission {
+    /// The inviter's namespace, as verified when the answer was accepted: the only
+    /// namespace [`NodeHandle::joining`] names the inviter by.
+    pub inviter: Name,
     /// The key of the inviter's device that signed the answer.
     pub inviter_key: Name,
     /// SHA-256 of that key's public key.
@@ -160,13 +164,15 @@ pub struct Admission {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "inviter", rename_all = "kebab-case")]
 pub enum Inviter {
-    /// A trust context held here covers the inviter's key: its namespace.
+    /// The trust context held here for the key that signed the answer is that of the
+    /// namespace verified at join, and it does not revoke the key: its namespace.
     Known {
-        /// The namespace of the held context.
+        /// The namespace verified at join.
         namespace: String,
     },
-    /// No held context covers the inviter's key: "an inviter not yet trusted (key
-    /// <digest>)", never a name it claims.
+    /// Else (no held context covers the key, the one that does is another namespace, or
+    /// it revokes the key): "an inviter not yet trusted (key <digest>)", never a name it
+    /// claims.
     Unknown {
         /// SHA-256 of the key's public key, lowercase hex.
         key: String,
@@ -252,9 +258,9 @@ struct JoinedNote {
 }
 
 impl JoinedNote {
-    /// `2`, the writer flag, the inviter's key digest, its key name (length-prefixed
-    /// Name TLV), the admitting entry (0, or 1 then its device's Name TLV
-    /// length-prefixed, its seq and its digest), then the removers' digests.
+    /// `3`, the writer flag, the inviter's key digest, its namespace and its key name
+    /// (each a length-prefixed Name TLV), the admitting entry (0, or 1 then its device's
+    /// Name TLV length-prefixed, its seq and its digest), then the removers' digests.
     fn encode(&self) -> Bytes {
         fn name(out: &mut Vec<u8>, name: &Name) {
             let tlv = name.encode_to_tlv();
@@ -264,6 +270,7 @@ impl JoinedNote {
         let a = &self.admission;
         let mut out = vec![JOINED_NOTE, u8::from(a.writer)];
         out.extend_from_slice(&a.inviter_digest);
+        name(&mut out, &a.inviter);
         name(&mut out, &a.inviter_key);
         match &a.admitted {
             None => out.push(0),
@@ -297,6 +304,7 @@ impl JoinedNote {
         };
         let writer = *writer == 1;
         let inviter_digest = take(&mut b, 32)?.try_into().ok()?;
+        let inviter = name(&mut b)?;
         let inviter_key = name(&mut b)?;
         let admitted = match take(&mut b, 1)? {
             [0] => None,
@@ -316,6 +324,7 @@ impl JoinedNote {
             .collect();
         Some(JoinedNote {
             admission: Admission {
+                inviter,
                 inviter_key,
                 inviter_digest,
                 writer,
@@ -773,10 +782,14 @@ impl NodeHandle {
     /// ([`Self::note_joined`]), judged now against the space's fold (a note the
     /// fold has made moot is released here, as a put would), with who admitted
     /// this device and the first thing it still waits for
-    /// ([`Heap::admission_missing`]). The inviter is named by the namespace of a
-    /// trust context held here that covers the key that signed the answer, else
-    /// by that key's digest. A join whose offer never answered has no note and
-    /// is not listed.
+    /// ([`Heap::admission_missing`]). The inviter is named by the namespace verified
+    /// at join only while the trust context held here for the key that signed the
+    /// answer is that namespace's and does not revoke the key, else by that key's
+    /// digest. A join whose offer never answered has no note and is not listed.
+    ///
+    /// Releasing a moot note here is the same derivation a put makes (a signed
+    /// listing or removal decides it, no clock), so a read that releases it changes
+    /// no answer: the note was already no wait.
     pub fn joining(&self) -> Vec<Joining> {
         let inner = &self.inner;
         let keyring = self.validator().keyring();
@@ -807,10 +820,12 @@ impl NodeHandle {
                 }
             };
             let inviter = match keyring.held_for(&a.inviter_key) {
-                Some(ctx) => Inviter::Known {
-                    namespace: ctx.namespace().to_string(),
-                },
-                None => Inviter::Unknown {
+                Some(ctx) if ctx.namespace() == &a.inviter && !ctx.is_revoked(&a.inviter_key) => {
+                    Inviter::Known {
+                        namespace: a.inviter.to_string(),
+                    }
+                }
+                _ => Inviter::Unknown {
                     key: a
                         .inviter_digest
                         .iter()

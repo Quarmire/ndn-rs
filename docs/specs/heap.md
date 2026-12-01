@@ -868,7 +868,7 @@ big-endian, so keys order numerically. Other names are appended as components.
 | `rule/<S>` | 1 octet: the version of the owner rule (§2.1, §9.9) the space's entries were last judged by here; 2 is the current rule (1: the role rule alone, before the stage-7 grant rules) | at the first open of a space with no entries, and after the one judgement at start (and the fresh epoch an owner device of a sealed space signs) of a space stored under an earlier rule |
 | `granted/<S>/<person>/<key>` (each as a TLV component) | the grant ask (§6.5: the seal key packet and the certificate chain it carried, at most 2,048 + 6,144 octets) of a device of `<person>` this owner device granted an epoch key of the sealed space to, by the key that signed the packet; at most 32 a person | before the grant is answered, and again only if the ask differs; removed when the epoch signed for the device's lapse is, when `<person>` no longer reads the space (at the change and at each sweep), and when the key is revoked (at each sweep) |
 | `space/<S>` | 1 octet: 1 a space this node is a member of, 2 a space it only follows (§10) | when the space is created, opened or followed |
-| `joined/<S>` | 1 octet, 2 (the form), the admission the answer told: 1 octet writer flag, the 32-octet digest of the inviter's public key, the inviter's key name (u16 length, Name TLV), the admitting entry (0, or 1 then its device's Name TLV u16-length-prefixed, its 8-octet seq and 32-octet digest); then the 32-octet signed-region digest of each `Members` entry held that removes the device's person: an offer's answer admitted this device to the space and the fold does not list its person yet (§10.9); while it stands, a refusal for want of a listing is a wait. A note of another form is removed with a warning (join again) | at `note_joined`, when the fold does not list the person; removed when it does, and when a removal of her arrives that it does not name |
+| `joined/<S>` | 1 octet, 3 (the form), the admission the answer told: 1 octet writer flag, the 32-octet digest of the inviter's public key, the inviter's namespace as verified at join (u16 length, Name TLV), the inviter's key name (u16 length, Name TLV), the admitting entry (0, or 1 then its device's Name TLV u16-length-prefixed, its 8-octet seq and 32-octet digest); then the 32-octet signed-region digest of each `Members` entry held that removes the device's person: an offer's answer admitted this device to the space and the fold does not list its person yet (§10.9); while it stands, a refusal for want of a listing is a wait. A note of another form (form 2 included) is removed with a warning (join again) | at `note_joined`, when the fold does not list the person; removed when it does, and when a removal of her arrives that it does not name |
 | `structural/<S as TLV component>/<device as TLV component>/<seq 8>` | empty | with a `Members` or `Epoch` entry (start replays only these) |
 | `heads/<S as TLV component>/<SHA-256 of the PATH TLV>` | the `PATH` TLV ‖ `ENTRY_REF`* | with the apply |
 | `supers/<S as TLV component>/<device as TLV component>/<seq 8>/<digest 32>` | `ENTRY_REF`* of the applied entries that name the entry `<device>/<seq>` of that signed-region digest in their `after` (not recorded for a target held at another path than the namer's) | with the apply |
@@ -3561,11 +3561,16 @@ entries.
 
 **Joins pending.** `joining()` lists each `joined/<S>` record that stands, as
 `Joining { space, inviter, waiting_for }`, judged now against the fold held here
-(a record the fold has made moot is released then, as a put would release it).
-`inviter` is `{inviter: known, namespace}` only when a trust context held here
-covers the key that signed the answer (`keyring.held_for`), else
-`{inviter: unknown, key}` with the key's digest in hex, never a name the answer
-claims. `waiting_for` is the first thing still missing, in the order it
+(a record the fold has made moot is released then, as a put would release it:
+the same derivation from signed entries, no clock, so the read changes no
+answer — the record was already no wait; a record of another form is removed
+too, failing closed). The record keeps the inviter's namespace as verified when
+the answer was accepted (`Admission::inviter`). `inviter` is
+`{inviter: known, namespace}` only when the trust context held here for the key
+that signed the answer (`keyring.held_for`) is exactly that namespace's and does
+not revoke the key; else (none held, a parent or other namespace's context, or
+a version that revokes the key) `{inviter: unknown, key}` with the key's digest
+in hex, never a name the answer claims. `waiting_for` is the first thing still missing, in the order it
 arrives, as `Heap::admission_missing(person, writer, admitted)` computes it for
 the join's wait too (invite.md §8.5): `not-open`, `creation`,
 `listing {writer}`, `epoch-key`, `entry {device, seq}`; a record with nothing
@@ -3573,6 +3578,12 @@ missing is not listed. The record decides the entry, not a timer: it leaves the
 list when the record is released. A join whose offer never answered has no
 record and is not listed (the app holding the code retries). Leaving the space
 ends it; there is nothing to withdraw.
+
+**Residual (join records of the earlier form).** A `joined/<S>` record of form `2`,
+written before the record kept the inviter's namespace, does not read and is
+removed: a join pending across the upgrade waits no more, a put is `NotAllowed`
+until the listing arrives. Join again with the same code: the inviter answers the
+same key again until the offer's `until`.
 
 **One entry by name.** `fetch_entry(name)` takes the log name of one entry,
 `<device>/32=log/<S>/seq=<n>`, of a space **open here** (`BadName` for any

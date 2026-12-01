@@ -462,6 +462,7 @@ async fn a_joined_note_ends_when_the_listing_it_waited_for_was_undone() {
 /// What Alice's laptop's answer told Bob: he is admitted as a writer by her laptop's key.
 fn admitted_by_alice() -> Admission {
     Admission {
+        inviter: n("/alice"),
         inviter_key: n("/alice/laptop/KEY/1"),
         inviter_digest: [7; 32],
         writer: true,
@@ -504,6 +505,21 @@ async fn a_join_answered_but_not_listed_is_pending() {
             key: "07".repeat(32),
         },
         "an inviter no held context covers is shown by its key digest"
+    );
+
+    // The held context that covers the key is not the namespace verified at join (a
+    // parent of it, here): the inviter is not named by it.
+    let unverified = Admission {
+        inviter: n("/alice/laptop"),
+        ..admitted_by_alice()
+    };
+    bob.note_joined(&space(), &unverified);
+    assert_eq!(
+        bob.joining()[0].inviter,
+        Inviter::Unknown {
+            key: "07".repeat(32),
+        },
+        "only the namespace verified at join names the inviter"
     );
 }
 

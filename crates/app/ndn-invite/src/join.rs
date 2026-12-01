@@ -649,6 +649,7 @@ impl Inner {
             self.node.note_joined(
                 &space,
                 &ndn_heap::host::Admission {
+                    inviter: inviter.clone(),
                     inviter_key: key.clone(),
                     inviter_digest: inviter_key,
                     writer: role == Role::Writer,
