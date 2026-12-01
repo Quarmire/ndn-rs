@@ -1463,8 +1463,8 @@ async fn verify_possession(message: &[u8], signature: &[u8], public_key: &[u8]) 
 /// The NDNCERT 0.3 NEW → CHALLENGE window (§3.1), in seconds.
 const NEW_TO_CHALLENGE_SECS: u64 = 60;
 
-/// The most NDNCERT sessions a CA holds at once (each lives at most
-/// [`NEW_TO_CHALLENGE_SECS`] after NEW unless a CHALLENGE answer extends it).
+/// The most NDNCERT sessions a CA holds at once (each lives at most the
+/// 60 s NEW → CHALLENGE window after NEW unless a CHALLENGE answer extends it).
 /// A NEW past it is refused `ca-busy` once the expired ones are dropped, so
 /// a flood of NEW requests costs bounded memory.
 pub const MAX_PENDING_SESSIONS: usize = 1024;
