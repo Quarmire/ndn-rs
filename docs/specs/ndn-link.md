@@ -587,7 +587,7 @@ A side is eligible to relay enrollments for namespace `ns` when all of these hol
 
 - the link policy has `enrollment_links` = true;
 - the context names at least one CA endpoint;
-- the side holds a device certificate in `ns` (of its link key, or of a membership, §5.8) whose role the policy lets relay.
+- the side holds a device certificate in `ns` (of its link key, or of a membership, §5.8) whose role the policy lets relay, **or it runs `ns`'s CA** (it holds the key of a CA endpoint the context lists, `LinkTrust::own_ca_keys`): the enrollment then ends at this side and nothing is relayed, so its own role does not matter (a joiner dialling the CA device of a pairing code made on one network, [pairing.md](pairing.md) §6.1 step 7).
 
 The relay's LinkVerdict carries an EnrollmentLink listing **every** namespace it is eligible for, in no defined order. Its face scope (§8.3) is:
 
@@ -1022,7 +1022,7 @@ A listener bounds the inbound connections that have not been admitted yet. A sou
 
 ### 13.3 Dialing by key: a code's link hint
 
-A device that holds an introduction code whose link hint ([invite.md](invite.md) §6.1) names a device key and addresses dials the inviter's device by them: `Links::dial_by_key(key, device, addresses, within, routes)`.
+A device that holds an introduction code whose link hint ([invite.md](invite.md) §6.1) names a device key and addresses dials the inviter's device by them: `Links::dial_by_key(key, device, addresses, within, routes)`. `device` is `None` when nothing names the device, only its key: a pairing record's CA device (pairing.md §6.1 step 7), dialled once this device holds the namespace, so the party is identified on the first link by the certificates it shows (rule 4 has nothing to make again), and no device name is checked against them; the expected key is what the CA-signed record vouches for.
 
 1. It adds a peer entry `{key, device, unidentified_routes: routes}`: not persistent, direct paths off, whose only paths are the hint's addresses in the order given (at most `CANDIDATES_MAX` = 8; the rest are dropped). The addresses are **where to try and nothing more**: no address is trusted for anything. Nor is `device`: it is only what the code claims.
 2. It starts a handshake to **every address at once**, each expecting `key` (§3.4: the handshake fails unless the listener presents exactly that key), from the host's link socket when it has that address family, else a dial-only socket (§13.1). The first handshake to succeed becomes the link and is admitted as a dialed peer entry's link (§7.3 rule 7: the key is expected); the other attempts are dropped. When no handshake succeeds within `within`, or admission refuses, the dial fails saying, per address, why; the peer entry is removed. An address whose device presents another key is no link.
