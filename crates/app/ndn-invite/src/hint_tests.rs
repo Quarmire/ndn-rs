@@ -396,19 +396,40 @@ async fn a_self_certifying_namespace_writes_its_fingerprint_whole_as_161_star() 
         )
         .await
         .unwrap();
-    let code = laptop
-        .invites
-        .offer(
-            &space,
-            Offer {
-                role: Role::Writer,
-                until: Timestamp(laptop.node.now().0 + 3_600_000),
-                tries: 3,
-            },
-        )
-        .await
-        .unwrap();
-    let short = code.short.clone().expect("a short code");
+    // The 36 words are of the offer's secret, drawn anew for each offer, and a word is 3 to 8
+    // characters: the line with this address is 288 characters for the secret invite.md §6.5
+    // measured, and moves by a few with another, past `short_width` (294) for some. Such an
+    // offer has no short code and says so (§6.5: "over `short_width`: no short code"); the
+    // case reads the first offer whose line fits.
+    let mut short = None;
+    for _ in 0..16 {
+        let code = laptop
+            .invites
+            .offer(
+                &space,
+                Offer {
+                    role: Role::Writer,
+                    until: Timestamp(laptop.node.now().0 + 3_600_000),
+                    tries: 3,
+                },
+            )
+            .await
+            .unwrap();
+        match code.short.clone() {
+            Some(fits) => {
+                short = Some(fits);
+                break;
+            }
+            None => assert!(
+                code.short_why
+                    .as_deref()
+                    .is_some_and(|why| why.contains("past IntroPolicy::short_width")),
+                "an offer with no short code that is not too wide: {:?}",
+                code.short_why
+            ),
+        }
+    }
+    let short = short.expect("a short code");
     let columns = short.chars().count();
     assert!(columns <= 3 * 98, "{columns} columns: {short}");
     assert!(short.starts_with("/user/161=*/laptop "), "{short}");

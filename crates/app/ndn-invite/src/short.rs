@@ -13,7 +13,8 @@
 //! when the namespace is self-certifying) with a 12-bit checksum
 //! ([`ndn_trust_envelope::words::encode_checked`]) that also covers the text
 //! before the words — the device name and the first contact — so a typo anywhere
-//! in the line is refused, not tried. One self-certifying component equal to the
+//! in the line is refused, not tried, but for the 2⁻¹² of typos whose checksum
+//! matches by chance (invite.md §6.3). One self-certifying component equal to the
 //! whole fingerprint is written `161=*` instead of its 96 characters of escapes; a
 //! 36-word code carries the fingerprint it stands for.
 //!
