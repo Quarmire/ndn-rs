@@ -356,8 +356,9 @@ A relay carries the pairing without new link kinds or scopes:
   adopting the same context twice changes nothing; a replayed `PairGone` is only
   a refusal.
 - **The approval panel.** A local operator's decision is recorded as such, with no
-  signature claimed; the panel is as trustworthy as the local socket and its
-  grants.
+  signature claimed; the panel is as trustworthy as the local socket. Only the
+  person's own verbs (`approve <digits>`, through `ndn_namespace::approver::decide`)
+  may decide, and they MUST be refused to sandboxed apps.
 - **Compromise of the CA device.** The root device revokes the CA certificate in a
   new context version; records signed under it then fail check 4, so open codes
   die with the key. If the CA device is also the root device, recovery follows
