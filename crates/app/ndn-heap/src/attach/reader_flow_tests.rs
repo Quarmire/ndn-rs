@@ -619,13 +619,14 @@ async fn a_forged_frame_in_a_siblings_ring_is_evidence_to_the_holder_and_never_d
         .await
         .unwrap();
 
-    // The reader tells the holder; the holder raises the alert and keeps the evidence. The ring
-    // is an app's of this device: no route is barred.
-    eventually("the holder raised the alert", || {
-        t.bed.rig.dispatcher.stats().evidence_raised == 1
+    // The reader tells the holder; the holder proves it, counts and logs it, and does no more: a
+    // reader holds the key, so its word bars no face and raises no alert, and the node's own
+    // evidence log is the node's own receivers'. The ring is an app's of this device anyway.
+    eventually("the holder recorded the report", || {
+        t.bed.rig.dispatcher.stats().evidence_reported == 1
     })
     .await;
-    assert_eq!(t.bed.node.channel_evidence().len(), 1);
+    assert!(t.bed.node.channel_evidence().is_empty());
     assert!(
         t.host.barred.lock().is_empty(),
         "an origin ring has no face to bar"
@@ -817,7 +818,8 @@ async fn the_attached_get_over_a_promoted_process_continues_on_the_nodes_own_cha
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_forged_frame_in_a_relay_ring_is_evidence_and_the_holder_bars_the_route() {
+async fn a_forged_frame_in_a_relay_ring_is_refused_and_reported_and_nothing_is_barred_on_a_readers_word()
+ {
     let t = super::emit_tests::flow().await;
     let (alice, bob) = (t.rig.alice(), t.rig.bob());
     alice
@@ -899,12 +901,20 @@ async fn a_forged_frame_in_a_relay_ring_is_evidence_and_the_holder_bars_the_rout
         .await
         .unwrap();
 
-    // The holder raises the alert and has the host bar the face the channel's frames come over.
-    eventually("the holder barred the route", || {
-        t.host.barred.lock().contains(&held.channel)
+    // The holder proves the report, counts and logs it, and does not bar the route: the frame
+    // reached the reader through a relay ring, and a reader holds the key (the report proves a
+    // holder of the key made the frame, not that the link did). The reader's own receiver still
+    // refuses the frame, and the session ends below.
+    eventually("the holder recorded the report", || {
+        t.holder.dispatcher.stats().evidence_reported == 1
     })
     .await;
-    assert_eq!(t.holder.dispatcher.stats().evidence_raised, 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        t.host.barred.lock().is_empty(),
+        "no route is barred on a reader's word"
+    );
+    assert!(t.rig.bob().channel_evidence().is_empty());
     loop {
         match tokio::time::timeout(WAIT, verified.next())
             .await

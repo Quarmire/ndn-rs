@@ -12,8 +12,9 @@
 //!        only receiver, `chan::readers`) ─ a RELAY ring made once for the channel and shared by
 //!        its readers ─ READ_OPENED; READ_REKEY on a new key; READ_END when it ends
 //! READ_CLOSE ─ the read, its listener, its sessions and its relay-ring references go
-//! EVIDENCE   ─ the Alert, the evidence kept, the nearest face barred, for a session this
-//!              connection reads; any other is counted and ignored
+//! EVIDENCE   ─ proved from the holder's keys, then only counted and logged: no face barred, no
+//!              Alert, nothing in the node's log on a reader's word (a reader holds the key);
+//!              for a session this connection reads; any other is counted and ignored
 //! ```
 //!
 //! **Which queue.** `READ_OPENED`, `READ_REKEY` and `READ_END` go on the **urgent** queue: each is
@@ -75,14 +76,12 @@ use crate::chan::carrier::{RelayRingOffered, RingRefused};
 use crate::chan::channels::{LIFETIME_DEFAULT, OwnEvents};
 use crate::chan::delegate::{Remote, StateFailed, Welcome};
 use crate::chan::error::ChanError;
-use crate::chan::evidence::EvidenceKind;
 use crate::chan::key::ChannelKey;
 use crate::chan::readers::{ReadHold, SessionEvents};
 use crate::chan::sessions::{EndReason as NodeEnd, RecvSession, SessionWatch};
 use crate::chan::verbs::Modes;
 use crate::chan::wire::{ChannelMode, RingOwner};
 use crate::error::{HeapError, NextStep};
-use crate::log::{Alert, Change};
 use crate::node::NodeInner;
 use crate::wire::ring_name;
 
@@ -1533,9 +1532,14 @@ impl Conn {
     }
 
     /// `EVIDENCE`: a reader says a frame it read was not the sender's. Taken only for a session
-    /// this connection reads, and only when it names that session and its sender; the holder then
-    /// raises the alert (with the slot), keeps the evidence and, for a remote sender, has the host
-    /// bar the face the channel's frames come over. Anything else is counted and ignored.
+    /// this connection reads, and only when it names that session and its sender. The holder
+    /// proves it from the keys it holds, and then **only counts and logs it**: the proof shows
+    /// that a holder of the channel key made the frame, a reader holds the key (it can seal a
+    /// frame that proves), and a reader's word says nothing of the link the frame came over. So
+    /// nothing is barred, no `Alert` names the sender's device, and nothing enters the node's
+    /// evidence log (which has no way to say who reported): the reader's own verification still
+    /// refuses the frame. What the holder bars and alerts on is the evidence its own receivers
+    /// raise from frames that came over a face it can name. Anything else is counted and ignored.
     pub(super) fn evidence(self: &Arc<Conn>, e: Evidence) {
         let Some(reading) = self.reading() else {
             return;
@@ -1579,53 +1583,17 @@ impl Conn {
             );
             return;
         }
-        let alert = match ev.kind {
-            EvidenceKind::BadCheckpoint => Alert::ChannelCheckpoint {
-                writer: ev.sender.clone(),
-                channel: e.id,
-                slot,
-                key_epoch: ev.key_epoch,
-                via: ev.ingress,
-            },
-            EvidenceKind::Mismatch => Alert::ChannelForgery {
-                writer: ev.sender.clone(),
-                channel: e.id,
-                slot,
-                key_epoch: ev.key_epoch,
-                seq: ev.seq0,
-                via: ev.ingress,
-            },
-            // Two authentic frames at one sequence: kept, and no face is named or barred until
-            // a checkpoint says which frame is the sender's (as the node's own receivers).
-            EvidenceKind::Conflict => {
-                node.chan.evidence.push(ev);
-                c.add(&c.evidence_kept);
-                return;
-            }
-        };
-        node.chan.evidence.push(ev);
-        if let Some(space) = node.space_of(&read.space) {
-            space.tell(Change::Alert(alert));
-        }
-        c.add(&c.evidence_raised);
-        // A frame of a remote sender came over a link: that face is barred, by the host. A frame
-        // read from an origin ring is the ring owner's (an app of this device): the alert and the
-        // evidence are the answer, and no face is barred.
-        if remote.is_some() {
-            let id = e.id;
-            self.tasks.spawn(async move {
-                let Some(host) = node.chan_ring_host() else {
-                    return;
-                };
-                if let Err(why) = host.bar_route(id).await {
-                    tracing::warn!(
-                        channel = format_args!("{id:016x}"),
-                        "a reader showed that a frame of this channel was forged, and its face \
-                         could NOT be barred: {why}"
-                    );
-                }
-            });
-        }
+        // A reader holds the channel key: this proves a holder of the key made the frame, not
+        // that the frame came over the link. Counted and warned of; nothing is done to a link or
+        // a device on a reader's word.
+        c.add(&c.evidence_reported);
+        tracing::warn!(
+            channel = format_args!("{:016x}", e.id),
+            space = %read.space, slot, remote = remote.is_some(),
+            kind = ?ev.kind, seq = ev.seq0, key_epoch = ev.key_epoch,
+            "an attached reader reports a frame of this channel that its own checks refused and \
+             the holder verified; no face is barred and no alert is raised on a reader's word"
+        );
     }
 
     /// A changed grant (SHAPES-ATTACH §5.5): the reads of a space the grant no longer lets the

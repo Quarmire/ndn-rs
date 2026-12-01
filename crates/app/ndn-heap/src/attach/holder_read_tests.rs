@@ -40,7 +40,7 @@ use crate::chan::verbs::{GetNotice, GetOptions, Modes, Select, StateNotices, Tru
 use crate::chan::wire::{Bind, ChannelMode, RingOwner, Window, carrier};
 use crate::error::{NextStep, Timestamp};
 use crate::node::Node;
-use crate::node::tests::{boot, cfg, notice, solo, space, state_feed, world};
+use crate::node::tests::{boot, cfg, solo, space, state_feed, world};
 use crate::rt::Instant;
 use crate::test_kit::n;
 use crate::wire::ring_name;
@@ -936,13 +936,15 @@ async fn evidence_for_another_connections_channel_is_ignored_and_counted() {
         }))
         .await;
     eventually("counted again", || stats().evidence_ignored == 2).await;
-    assert_eq!(stats().evidence_raised, 0);
+    assert_eq!(stats().evidence_reported, 0);
     assert!(bob.channel_evidence().is_empty());
     assert!(t.host.barred.lock().is_empty());
 
-    // The reader's own, for the session it holds, that proves a forgery: a frame of the channel
-    // that a signed checkpoint of the sender, in whose range it lies, does not list. The alert,
-    // the evidence kept, the face barred.
+    // The reader's own, for the session it holds, that proves a frame of the channel that a
+    // signed checkpoint of the sender, in whose range it lies, does not list. A reader holds the
+    // channel key, so what this proves is that a holder of the key made the frame, not that it
+    // came over the link: the holder counts and records the report and bars nothing, names no
+    // device in an alert and keeps nothing in the node's evidence log.
     let keys = Mint::of(&o1);
     let forged = keys.data(5, b"forged");
     let genuine = keys.data(5, b"genuine");
@@ -953,24 +955,34 @@ async fn evidence_for_another_connections_channel_is_ignored_and_counted() {
             evidence: keys.evidence(EvidenceKind::Mismatch, alice.name(), 5, &forged, &signed),
         }))
         .await;
-    eventually("raised", || stats().evidence_raised == 1).await;
-    assert_eq!(bob.channel_evidence().len(), 1);
-    assert_eq!(*t.host.barred.lock(), vec![o1.id]);
-    loop {
-        let GetNotice::Alert(alert) = notice(&mut alerts).await else {
-            continue;
-        };
-        assert!(
-            matches!(
-                alert,
-                crate::Alert::ChannelForgery { channel, slot: 0, .. } if channel == o1.id
-            ),
-            "{alert:?}"
-        );
-        break;
-    }
+    eventually("reported", || stats().evidence_reported == 1).await;
+    assert!(
+        bob.channel_evidence().is_empty(),
+        "no entry in the node's log"
+    );
+    assert!(
+        t.host.barred.lock().is_empty(),
+        "no face is barred on a reader's word"
+    );
+    no_alert(&mut alerts).await;
     assert_eq!(stats().evidence_ignored, 2);
     assert_eq!(stats().evidence_unproven, 0);
+}
+
+/// Nothing says a device forged: no alert reaches the space's state feed in a moment.
+async fn no_alert(alerts: &mut crate::chan::items::Items) {
+    let alert = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            if let Err(GetNotice::Alert(alert)) = alerts.next().await.expect("the feed is open") {
+                return alert;
+            }
+        }
+    })
+    .await;
+    assert!(
+        alert.is_err(),
+        "an alert was raised on a reader's word: {alert:?}"
+    );
 }
 
 /// What a reader of a session can make with what it was told (the key, the epoch, the AEAD): a
@@ -1127,7 +1139,7 @@ async fn evidence_that_proves_nothing_neither_alerts_nor_bars() {
     })
     .await;
     assert_eq!(stats().evidence_unproven, said, "each is counted unproven");
-    assert_eq!(stats().evidence_raised, 0, "no alert");
+    assert_eq!(stats().evidence_reported, 0, "nothing was reported");
     assert!(bob.channel_evidence().is_empty(), "nothing enters the log");
     assert!(t.host.barred.lock().is_empty(), "no face is barred");
 }
@@ -1137,7 +1149,8 @@ async fn evidence_that_proves_nothing_neither_alerts_nor_bars() {
 /// A checkpoint that opens under the key and is not the sender's is a holder of the key's, and
 /// does alert and bar.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_proven_conflict_is_kept_and_a_proven_bad_checkpoint_alerts_and_bars() {
+async fn proven_evidence_of_a_conflict_and_of_a_bad_checkpoint_is_recorded_and_bars_and_alerts_nothing()
+ {
     let t = remote2().await;
     let (alice, bob) = (t.alice(), t.bob());
     t.alice_sends(ChannelMode::Latest);
@@ -1160,9 +1173,11 @@ async fn a_proven_conflict_is_kept_and_a_proven_bad_checkpoint_alerts_and_bars()
             evidence: keys.evidence(EvidenceKind::Conflict, alice.name(), 5, &two, &one),
         }))
         .await;
-    eventually("kept", || stats().evidence_kept == 1).await;
-    assert_eq!(bob.channel_evidence().len(), 1);
-    assert_eq!(stats().evidence_raised, 0);
+    eventually("conflict reported", || stats().evidence_reported == 1).await;
+    assert!(
+        bob.channel_evidence().is_empty(),
+        "nothing enters the node's log"
+    );
     assert!(t.host.barred.lock().is_empty());
 
     let eve = ndn_security::Ed25519Signer::from_seed(&[9; 32], n("/eve/phone/KEY/1"));
@@ -1180,27 +1195,19 @@ async fn a_proven_conflict_is_kept_and_a_proven_bad_checkpoint_alerts_and_bars()
             ),
         }))
         .await;
-    eventually("raised", || stats().evidence_raised == 1).await;
-    assert_eq!(*t.host.barred.lock(), vec![o.id]);
-    loop {
-        let GetNotice::Alert(alert) = notice(&mut alerts).await else {
-            continue;
-        };
-        assert!(
-            matches!(
-                alert,
-                crate::Alert::ChannelCheckpoint { channel, slot: 0, .. } if channel == o.id
-            ),
-            "{alert:?}"
-        );
-        break;
-    }
+    eventually("bad checkpoint reported", || stats().evidence_reported == 2).await;
+    assert!(
+        t.host.barred.lock().is_empty(),
+        "a reader's own checkpoint under the key proves key possession, not a forged link"
+    );
+    assert!(bob.channel_evidence().is_empty());
+    no_alert(&mut alerts).await;
     assert_eq!(stats().evidence_unproven, 0);
 }
 
 /// A sibling slot of this device: the checkpoints are the holder's own signatures. Evidence
-/// that proves a forgery alerts and keeps the evidence, and bars no face (the frames came from
-/// an app's ring, not over a link); what proves nothing does neither.
+/// that proves a forgery is counted and warned of, and bars no face and alerts nothing (the
+/// frames came from an app's ring, not over a link); what proves nothing does neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn evidence_about_a_sibling_slot_is_proved_too_and_never_bars() {
     let t = solo_site().await;
@@ -1237,7 +1244,7 @@ async fn evidence_about_a_sibling_slot_is_proved_too_and_never_bars() {
         }))
         .await;
     eventually("both unproven", || stats().evidence_unproven == 2).await;
-    assert_eq!(stats().evidence_raised, 0);
+    assert_eq!(stats().evidence_reported, 0);
     assert!(node.channel_evidence().is_empty());
 
     // The holder's own signature over a checkpoint that does not list the frame: proved.
@@ -1249,8 +1256,11 @@ async fn evidence_about_a_sibling_slot_is_proved_too_and_never_bars() {
             evidence: keys.evidence(EvidenceKind::Mismatch, &device, 5, &forged, &c),
         }))
         .await;
-    eventually("raised", || stats().evidence_raised == 1).await;
-    assert_eq!(node.channel_evidence().len(), 1);
+    eventually("reported", || stats().evidence_reported == 1).await;
+    assert!(
+        node.channel_evidence().is_empty(),
+        "nothing in the node's log"
+    );
     assert!(
         t.host.barred.lock().is_empty(),
         "an app's ring has no face to bar"

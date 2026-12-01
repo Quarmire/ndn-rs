@@ -169,9 +169,11 @@ pub struct DelegateLimits {
     /// `READ_OPEN`s one connection holds live, listeners and named reads together (SHAPES-RING §9):
     /// over it `TooMany`.
     pub reads_per_connection: usize,
-    /// `EVIDENCE` records one connection may have raise an alert: a token bucket (a hostile app
-    /// cannot make the holder alert and bar without bound). What passes the bucket and does not
-    /// agree with the session the connection reads is dropped and counted as ignored.
+    /// `EVIDENCE` records one connection may have the holder prove: a token bucket (proving costs
+    /// an AEAD open and a signature check). What passes the bucket and proves is counted and
+    /// logged and nothing more (a reader holds the channel key: no bar, no alert on its word);
+    /// what does not prove is counted and dropped; what disagrees with the session the connection
+    /// reads is counted as ignored.
     pub evidence: Rate,
     /// `CHAN_OPEN`s one app may make, over all its connections: a token bucket. A channel takes
     /// one of the 65,535 author slot numbers a (space, mode) gives in the holder's life, and a

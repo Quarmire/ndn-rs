@@ -123,8 +123,6 @@ counters! {
     reads_unserved,
     /// Gauge: relay rings the holder holds for its readers (one for each channel).
     relay_rings,
-    /// `EVIDENCE` records that raised an alert.
-    evidence_raised,
     /// `EVIDENCE` records for a channel this connection does not read, or that disagree with the
     /// session it reads: counted and dropped.
     evidence_ignored,
@@ -133,10 +131,11 @@ counters! {
     /// not the sender's, the checkpoint lists the frame, a part is missing): counted and
     /// dropped, no alert and no bar.
     evidence_unproven,
-    /// `EVIDENCE` records the holder proved and kept in the evidence log with no alert: two
-    /// authentic frames at one sequence (a conflict), which says no face lied until a
-    /// checkpoint says which frame is the sender's.
-    evidence_kept,
+    /// `EVIDENCE` records a reader sent that the holder proved (the frames open under the channel
+    /// key and contradict the sender's signature): a holder of the key made the frame, and a
+    /// reader holds the key, so the report is counted and warned of, and nothing is barred,
+    /// alerted or kept in the node's evidence log on a reader's word.
+    evidence_reported,
     /// Channels the holder ended because its witness read a frame from the app's ring inside a
     /// range it had signed (the app wrote what the checkpoint it had signed does not list).
     witness_lies,
