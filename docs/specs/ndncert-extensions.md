@@ -262,8 +262,10 @@ meaning here:
   means the default, `admin,node`.
 - `require_all` set (`invite_also`): a request for an approval role must
   also redeem an invite token when the request is opened (§6.3).
-- `ndn-fwd init` writes `token,device-approval;admin,node`, with
-  `require_all` clear.
+- `ndn-fwd init` writes `token,device-approval;admin,node,member`, with
+  `require_all` set, for a new namespace unless `[ca]` states otherwise:
+  every member (a pairing code's too) is confirmed on an admin's approval
+  beside its invite. Namespaces made before keep what their context says.
 - A namespace CA MUST enforce exactly what the newest context it holds
   advertises. ndn-fwd refuses to start the CA when its configuration states
   something else.

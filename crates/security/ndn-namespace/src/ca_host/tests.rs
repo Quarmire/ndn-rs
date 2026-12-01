@@ -62,21 +62,32 @@ fn ephemeral_cfg(challenges: Vec<ChallengeSpec>) -> CaHostConfig {
 
 /// Provision the PIB as a namespace's root device does (root key + anchor,
 /// `/home/bob/CA` key, CA cert issued by the root under `ca/`, admin device
-/// `/home/bob/admin/desk`). Returns the root anchor.
+/// `/home/bob/admin/desk`), its context advertising members by invite alone
+/// (a namespace made before members were confirmed). Returns the root anchor.
 async fn write_namespace_pib(dir: &Path) -> Certificate {
     let pib = FilePib::new(dir).unwrap();
-    ndn_cert::init_namespace_in_pib(
-        &pib,
-        &n("/home/bob"),
-        "desk",
-        false,
-        &ndn_cert::NewRootStore::File,
-    )
-    .await
-    .expect("namespace init");
+    init_by_invite(&pib, &n("/home/bob")).await;
     identity::read_cert_wire(&bob_ca_dir(dir).join(ANCHOR_CERT_FILE))
         .unwrap()
         .expect("init writes the root anchor cert")
+}
+
+/// `ns` initialized in `pib`, its members enrolled by invite alone
+/// ([`ApprovalPolicy::default`]).
+async fn init_by_invite(pib: &FilePib, ns: &Name) {
+    ndn_cert::init_namespace_in_pib_with(
+        pib,
+        ns,
+        "desk",
+        false,
+        &ndn_cert::NewRootStore::File,
+        &ndn_cert::NamespacePolicies {
+            approval: ApprovalPolicy::default(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("namespace init");
 }
 
 /// The CA directory of `/home/bob` in the PIB at `dir`.
@@ -776,9 +787,7 @@ async fn a_root_of_two_namespaces_runs_both_cas() {
     let bob = n("/home/bob");
     let acme = n("/work/acme");
     for ns in [&bob, &acme] {
-        ndn_cert::init_namespace_in_pib(&pib, ns, "desk", false, &ndn_cert::NewRootStore::File)
-            .await
-            .expect("root of both");
+        init_by_invite(&pib, ns).await;
     }
     let (engine, shutdown, handles) = engine(2).await;
     let mut hosts = Vec::new();

@@ -52,8 +52,9 @@ pub struct PolicyInput {
 }
 
 /// What a new namespace's first trust context advertises
-/// ([`PolicyInput::new_namespace_policies`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// ([`PolicyInput::new_namespace_policies`]); by default
+/// [`ApprovalPolicy::new_namespace`], the default link policy, no relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamespacePolicies {
     /// Which roles enroll only on an admin's approval.
     pub approval: ApprovalPolicy,
@@ -61,6 +62,16 @@ pub struct NamespacePolicies {
     pub link: LinkPolicy,
     /// The relays every member learns.
     pub relays: Vec<AdvertisedRelay>,
+}
+
+impl Default for NamespacePolicies {
+    fn default() -> Self {
+        Self {
+            approval: ApprovalPolicy::new_namespace(),
+            link: LinkPolicy::default(),
+            relays: Vec::new(),
+        }
+    }
 }
 
 /// Why a CA's stated policy was refused.
@@ -334,7 +345,9 @@ impl PolicyInput {
         namespace: &Name,
     ) -> Result<NamespacePolicies, PolicyError> {
         Ok(NamespacePolicies {
-            approval: self.approval_policy()?.unwrap_or_default(),
+            approval: self
+                .approval_policy()?
+                .unwrap_or_else(ApprovalPolicy::new_namespace),
             link: self
                 .link_policy(&LinkPolicy::default())?
                 .unwrap_or_default(),
@@ -774,7 +787,7 @@ mod tests {
         assert_eq!(
             new,
             NamespacePolicies {
-                approval: ApprovalPolicy::default(),
+                approval: ApprovalPolicy::new_namespace(),
                 link: link.clone(),
                 relays: Vec::new(),
             }

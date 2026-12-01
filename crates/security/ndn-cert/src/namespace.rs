@@ -131,7 +131,7 @@ pub struct NamespaceInit {
     pub anchor: Certificate,
     /// The published, versioned trust context (generated namespace
     /// schema, authoritative; the default enrollment policy:
-    /// [`ApprovalPolicy::default`](crate::policy::ApprovalPolicy::default)):
+    /// [`ApprovalPolicy::new_namespace`](crate::policy::ApprovalPolicy::new_namespace)):
     /// version 1, or version 2 of a self-certifying namespace, whose
     /// version 1 is its [`genesis`](Self::genesis).
     pub context: Arc<SignedTrustContext>,
@@ -655,7 +655,7 @@ pub enum NamespaceInitError {
 /// be the root device of several namespaces.
 ///
 /// The context advertises the default enrollment policy
-/// ([`ApprovalPolicy::default`](crate::policy::ApprovalPolicy::default)), states the default link policy
+/// ([`ApprovalPolicy::new_namespace`](crate::policy::ApprovalPolicy::new_namespace)), states the default link policy
 /// ([`LinkPolicy::default`]) and advertises no relay;
 /// [`init_namespace_in_pib_with`] takes others.
 pub async fn init_namespace_in_pib(

@@ -365,8 +365,9 @@ with `,`) follow. Nothing is escaped: an identifier MUST NOT contain `,` or
 - A malformed hint never rejects the context.
 
 The known challenge ids are `token`, `pin`, `email`, `proof-of-possession`,
-`device-approval` and `yubikey`. The default that `ndn-fwd init` writes is
-`flags=0x02`, `token,device-approval;admin,node`. The meaning is in
+`device-approval` and `yubikey`. The default that `ndn-fwd init` writes for
+a new namespace is `flags=0x03`, `token,device-approval;admin,node,member`
+(every pairing and invited member confirmed). The meaning is in
 [ndncert-extensions.md](ndncert-extensions.md).
 
 #### 3.3.8 SourceBundleHash (`0x041A`)
@@ -2546,7 +2547,8 @@ Contents:
 - one native-text blob `/home/bob/shared/<**d> => /home/bob/admin/<dev>/KEY/<**k>`;
 - SchemaAuthoritative;
 - CaEndpoint `/home/bob/CA`;
-- the default EnrollmentHint;
+- the EnrollmentHint `flags=0x02`, `token,device-approval;admin,node` (the
+  default before members were confirmed; the vector keeps it);
 - Revocation `/home/bob/member/phone/KEY/k1`;
 - KeyRole root-device `/home/bob/CA/KEY/ca`;
 - the default LinkPolicy, stated.

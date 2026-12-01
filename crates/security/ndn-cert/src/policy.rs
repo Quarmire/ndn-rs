@@ -374,7 +374,8 @@ pub struct ApprovalPolicy {
 }
 
 impl Default for ApprovalPolicy {
-    /// Admins and nodes by an admin's approval alone.
+    /// Admins and nodes by an admin's approval alone: what a context made
+    /// before its enrollment hint carried roles means.
     fn default() -> Self {
         Self {
             roles: vec![crate::roles::Role::Admin, crate::roles::Role::Node],
@@ -384,6 +385,22 @@ impl Default for ApprovalPolicy {
 }
 
 impl ApprovalPolicy {
+    /// What a new namespace's first context advertises unless told
+    /// otherwise ([`ndn_security::EnrollmentHint::namespace_default`]):
+    /// admins, nodes and members by an invite AND an admin's approval, so
+    /// every pairing is confirmed at the CA's device (SHAPES-R2R3 §7 Q1);
+    /// guests by invite.
+    pub fn new_namespace() -> Self {
+        Self {
+            roles: vec![
+                crate::roles::Role::Admin,
+                crate::roles::Role::Node,
+                crate::roles::Role::Member,
+            ],
+            invite_also: true,
+        }
+    }
+
     /// What enrollment in `ctx`'s namespace needs an admin's approval for:
     /// what its enrollment hint advertises, the default for a context made
     /// before the hint carried it.

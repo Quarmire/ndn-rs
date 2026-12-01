@@ -228,14 +228,15 @@ const HINT_REQUIRE_ALL: u8 = 0x01;
 const HINT_HAS_ROLES: u8 = 0x02;
 
 impl EnrollmentHint {
-    /// The default enrollment policy `ndn-fwd init` puts on a namespace:
-    /// members and guests by invite token, admins and nodes by an admin's
-    /// approval alone.
+    /// The default enrollment policy `ndn-fwd init` puts on a new namespace:
+    /// admins, nodes and members on an admin's approval together with an
+    /// invite token, so every pairing or invited member is confirmed at the
+    /// CA's device; guests by invite token alone.
     pub fn namespace_default() -> Self {
         Self {
             challenges: vec!["token".into(), "device-approval".into()],
-            require_all: false,
-            approval_roles: vec!["admin".into(), "node".into()],
+            require_all: true,
+            approval_roles: vec!["admin".into(), "node".into(), "member".into()],
         }
     }
 
@@ -2576,10 +2577,11 @@ mod tests {
         let h = EnrollmentHint::namespace_default();
         let decoded = EnrollmentHint::decode(&h.encode());
         assert_eq!(decoded, h);
-        // Admins and nodes by an admin's approval alone; members, guests by invite.
-        assert!(!decoded.require_all);
+        // Admins, nodes and members by an invite AND an admin's approval;
+        // guests by invite.
+        assert!(decoded.require_all);
         assert_eq!(decoded.challenges, vec!["token", "device-approval"]);
-        assert_eq!(decoded.approval_roles, vec!["admin", "node"]);
+        assert_eq!(decoded.approval_roles, vec!["admin", "node", "member"]);
     }
 
     #[test]
@@ -3768,7 +3770,11 @@ mod tests {
             .unwrap()
             .schema_authoritative()
             .with_ca_endpoint(n("/home/bob/CA"))
-            .with_enrollment_hint(EnrollmentHint::namespace_default())
+            .with_enrollment_hint(EnrollmentHint {
+                challenges: vec!["token".into(), "device-approval".into()],
+                require_all: false,
+                approval_roles: vec!["admin".into(), "node".into()],
+            })
             .with_revocation(n(PHONE_KEY))
             .with_key_role(KeyRole::ROOT_DEVICE, n("/home/bob/CA/KEY/ca"))
             .with_link_policy(LinkPolicy::default());
