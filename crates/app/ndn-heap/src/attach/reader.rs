@@ -361,6 +361,16 @@ impl Reader {
         self.state.lock().sessions.len()
     }
 
+    /// How many reads tell session `id` (a test asks).
+    #[cfg(test)]
+    pub(crate) fn told_by(&self, id: u64) -> usize {
+        self.state
+            .lock()
+            .sessions
+            .get(&id)
+            .map_or(0, |s| s.told_by.lock().len())
+    }
+
     /// The listener of `space` and `modes`: the one the app holds, or a new one opened now (at
     /// the first `get`, before it returns). `None` for no mode.
     pub(crate) fn listen(

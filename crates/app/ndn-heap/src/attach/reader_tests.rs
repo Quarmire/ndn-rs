@@ -635,6 +635,44 @@ async fn a_frame_a_checkpoint_does_not_list_is_never_delivered_as_the_senders_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evidence_is_sent_to_the_holder_at_the_holders_rate_and_the_rest_is_counted_and_dropped() {
+    let d = drive().await;
+    let items = d.get(Trust::Prompt, reliable());
+    let open = d.read_open().await;
+    let mut s = Sender::new(&d.host, "/ring/ev", 32, 1, ChannelMode::Reliable)
+        .await
+        .with_checkpoints(50);
+    d.tell(open.req, &s).await;
+    // A key holder's frame at each of 40 sequences, then a checkpoint of the sender's that lists
+    // the sender's own frames there: a mismatch for each.
+    const PAIRS: u64 = 40;
+    let mut genuine = Vec::new();
+    for i in 0..PAIRS {
+        let forged = s.forged_at(START + i, "x", b"FORGED");
+        s.write(forged).await;
+        let frame = s.forged_at(START + i, "x", b"genuine");
+        s.write(frame.clone()).await;
+        genuine.push((START + i, frame));
+    }
+    let ck = s.checkpoint(&genuine);
+    s.write_stream(ck).await;
+    eventually("the evidence was judged", || {
+        let st = d.stats();
+        st.evidence_sent.load(Ordering::SeqCst) + st.evidence_limited.load(Ordering::SeqCst)
+            >= PAIRS
+    })
+    .await;
+    let (sent, limited) = (
+        d.stats().evidence_sent.load(Ordering::SeqCst),
+        d.stats().evidence_limited.load(Ordering::SeqCst),
+    );
+    // The holder's bound: a burst of 8, then one a second. The rest is counted and dropped.
+    assert!((8..=10).contains(&sent), "sent {sent}, limited {limited}");
+    assert!(limited >= PAIRS - 10, "sent {sent}, limited {limited}");
+    drop(items);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_checkpoint_the_senders_key_did_not_sign_is_evidence_and_ends_the_session() {
     let d = drive().await;
     let mut items = d.get(Trust::Prompt, reliable());
@@ -871,6 +909,19 @@ async fn a_session_told_by_two_listeners_is_one_ring_and_ends_with_the_last_that
     d.holder.send(s.opened(second.req)).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(d.stats().shared.load(Ordering::SeqCst), 1);
+    // The holder renews and pushes it again: a read is in the list once.
+    for _ in 0..20 {
+        d.holder.send(s.opened(second.req)).await;
+    }
+    eventually("the repeats were taken", || {
+        d.stats().shared.load(Ordering::SeqCst) >= 21
+    })
+    .await;
+    assert_eq!(
+        d.node.shared().reader.told_by(71),
+        2,
+        "two reads, once each"
+    );
     assert_eq!(
         d.host.attach_calls.load(Ordering::SeqCst),
         1,
@@ -1064,7 +1115,19 @@ async fn a_frame_under_a_key_the_reader_was_never_given_is_never_delivered_and_o
         2,
         "one wait for each epoch"
     );
-    // The key it holds still reads.
+    // A READ_REKEY of an older epoch or of the one held (late, replayed, or a holder's mistake)
+    // changes nothing: it is not a new key, and the key held still reads.
+    for (epoch, key) in [(0u32, s.key), (1, [0xEE; 32])] {
+        d.holder
+            .send(Record::ReadRekey(ReadRekey {
+                id: s.id,
+                key: Secret(key),
+                key_epoch: epoch,
+            }))
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(d.stats().rekeyed.load(Ordering::SeqCst), 1);
     let (_, frame) = s.data_under("a", b"epoch one again", new_key, 1);
     s.write(frame).await;
     assert_eq!(text(&item(&mut items).await), "epoch one again");
@@ -1253,6 +1316,46 @@ async fn a_session_the_new_holder_does_not_give_again_lapses_after_the_resync_an
         "{texts:?}"
     );
     assert_eq!(d.stats().stale_ended.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_that_names_an_id_another_channel_holds_takes_nothing_over() {
+    let d = drive().await;
+    let mut items = d.get(Trust::Prompt, latest());
+    let open = d.read_open().await;
+    let s = Sender::new(&d.host, "/ring/ih", 171, 1, ChannelMode::Latest).await;
+    d.tell(open.req, &s).await;
+    let new_app = reach_new_holder(&d).await;
+    let (reopened, _) = polled_until_reopened(&mut items, &new_app).await;
+    // The new holder names the same id for another slot of the sender: the id belongs to the
+    // channel that holds it (it is in the clear in every frame), so nothing is taken over.
+    let clash = Sender::new(&d.host, "/ring/ih2", 171, 2, ChannelMode::Latest).await;
+    new_app.send(clash.opened(reopened.req)).await;
+    eventually("the holder's say-so was refused", || {
+        d.stats().id_held.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let ring = d.host.ring(&clash.ring_name).unwrap();
+    assert_eq!(ring.attaches(), 0, "its ring was not attached");
+    assert_eq!(d.node.shared().reader.sessions(), 1, "the held one stands");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_dropped_after_a_rebind_closes_nothing_at_the_new_holder() {
+    let d = drive().await;
+    let items = d.get(Trust::Prompt, latest());
+    let open = d.read_open().await;
+    let s = Sender::new(&d.host, "/ring/dc", 161, 1, ChannelMode::Latest).await;
+    d.tell(open.req, &s).await;
+    let new_app = reach_new_holder(&d).await;
+    // The listener opened its read at the old holder and has not asked the new one: dropping it
+    // says nothing there (the old request id means nothing to it).
+    drop(items);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        new_app.pending().await.is_empty(),
+        "no READ_CLOSE for a read the new holder never saw"
+    );
 }
 
 // -- The silence rule, back pressure -----------------------------------------------------------------

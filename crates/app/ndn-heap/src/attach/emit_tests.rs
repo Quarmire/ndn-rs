@@ -556,6 +556,45 @@ impl Fake {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_handle_dropped_writes_the_end_and_then_tells_the_holder_the_channel_is_closed() {
+    let f = fake(false, 3_600_000).await;
+    f.emit(1).await;
+    let Fake {
+        node,
+        app,
+        heap,
+        host,
+        id,
+        ..
+    } = f;
+    let ring = host.all().pop().expect("the app's ring");
+    // The welcome and the first frames are out before the close is measured.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = ring.log().len();
+    drop(heap);
+    loop {
+        match recv(&app).await {
+            Record::ChanClose(c) => {
+                assert_eq!(c.id, id);
+                break;
+            }
+            // The END's checkpoint is signed by the holder like any other: nobody answers here.
+            Record::CkptSign(_) | Record::ChanStateAsk(_) | Record::Release(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let written = ring.log();
+    assert!(
+        written[before..].iter().any(|(_, frame)| {
+            crate::chan::frame::Header::decode(frame)
+                .is_ok_and(|h| h.kind == ndn_transport::SideKind::Control)
+        }),
+        "the END (a control frame) was written before the holder was told"
+    );
+    assert_eq!(node.shared().chan.open_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_apps_state_answer_names_its_next_sequence_and_a_rekey_is_taken_at_the_next_frame() {
     let f = fake(false, 3_600_000).await;
     f.app
@@ -1076,4 +1115,19 @@ async fn a_restarted_holder_reusing_slot_1_replaces_the_session_at_a_remote_stoc
             .is_none(),
         "the dead process's session for slot 1 was replaced"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rate_refusal_that_asks_for_longer_than_the_deadline_is_given_up_not_waited_for() {
+    let f = fake(false, 20).await;
+    let first = refuse_first(&f, CkptReason::Rate, Some(10_000)).await;
+    eventually("the writer gave the range up", || {
+        f.stats().ckpt_deadline.load(Ordering::Acquire) == 1
+    })
+    .await;
+    assert_eq!(f.stats().ckpt_rate_waits.load(Ordering::Acquire), 0);
+    // The next period asks again, as a new request, and the channel goes on.
+    let again = f.ckpt().await;
+    assert_ne!(first.req, again.req);
+    assert_eq!(f.node.shared().chan.open_count(), 1);
 }

@@ -1007,6 +1007,44 @@ async fn a_get_with_live_emitted_over_a_demoted_process_keeps_reading() {
     emitting.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_over_a_node_demoted_and_then_promoted_before_it_is_polled_is_told_the_holder_changed_and_goes_on_at_the_new_node()
+ {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let mut items = heap
+        .get(
+            Select::Prefix(Name::root()),
+            GetOptions {
+                kept: false,
+                ..GetOptions::default()
+            },
+        )
+        .unwrap();
+    // Demoted, and the process takes a new node over at once: `items` sees the cell at the new
+    // node, though it followed the old one when it was last polled.
+    let attached = node.demote(config()).await.unwrap();
+    let (second, _) = boot(&dev, cfg()).await;
+    let second = Arc::new(second);
+    let own = second.open(&space()).await.unwrap();
+    attached.promote(&second).await.expect("promoted");
+    let told = tokio::time::timeout(Duration::from_secs(5), items.next())
+        .await
+        .expect("told that the source changed")
+        .expect("the stream goes on");
+    assert_eq!(told, Err(GetNotice::HolderChanged));
+    own.emit(&n("/e"), Bytes::from("hello"), EmitOptions::latest())
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), items.next())
+        .await
+        .expect("the new node's emission is read")
+        .expect("the stream goes on")
+        .expect("an item");
+    assert_eq!(got.bytes, Bytes::from("hello"));
+}
+
 // -- Own channels, the query of a `get`, a refused serving, a stranger ---------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
