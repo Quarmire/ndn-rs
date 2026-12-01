@@ -453,6 +453,17 @@ impl Reading {
         )
     }
 
+    /// Whether `id` is the id of a channel of this device: an app's live one or the node's own.
+    fn is_local_id(&self, id: u64) -> bool {
+        let app = self
+            .shared()
+            .and_then(|s| s.delegate.as_ref().and_then(|d| d.issued(id)));
+        app.is_some()
+            || self
+                .node()
+                .is_some_and(|node| node.chan.channels.holds_id(id))
+    }
+
     fn me(&self) -> Arc<Reading> {
         self.me
             .upgrade()
@@ -791,6 +802,20 @@ impl Reading {
             return Ok(());
         }
         let id = session.id();
+        // A remote sender chooses its channel id: one that is the id of a channel of this device
+        // would make `told` and `touched` (keyed by id) say one session of two. It is not told.
+        if self.is_local_id(id) {
+            tracing::warn!(
+                channel = format_args!("{id:016x}"),
+                "a remote sender's session has the id of a channel of this device: not told"
+            );
+            return Err(Unserved::Own(
+                "a remote sender's session has the id of a channel of this device, which a read \
+                 cannot tell apart: the sender chose it (2^-64 by chance): ask it to open a new \
+                 channel"
+                    .into(),
+            ));
+        }
         if !read.begin(id) {
             return Ok(());
         }
@@ -1199,9 +1224,35 @@ impl Reading {
             };
             loop {
                 let next = read.outbox.lock().pop_front();
-                let Some(record) = next else {
+                let Some(mut record) = next else {
                     break;
                 };
+                // A session the codec refuses to tell (a field out of its bounds) would be
+                // marked told and never sent: the reader is told `READ_END` for it instead.
+                if let Record::ReadOpened(opened) = &record
+                    && let Err(why) = record.encode()
+                {
+                    let (id, slot) = (opened.id, opened.slot);
+                    let gone = read.told.lock().remove(&id);
+                    drop(gone);
+                    if let Some(c) = self.counters() {
+                        c.add(&c.reads_unserved);
+                    }
+                    tracing::warn!(
+                        space = %read.space, channel = format_args!("{id:016x}"),
+                        "a session cannot be told to a reader: {why}"
+                    );
+                    record = Record::ReadEnd(ReadEnd {
+                        req: read.req,
+                        id: Some(id),
+                        slot: Some(slot),
+                        reason: EndReason::SenderGone,
+                        text: Some(format!(
+                            "the session of this sender cannot be told to an app ({why}): the \
+                             sender's terms are out of the attach protocol's bounds"
+                        )),
+                    });
+                }
                 if let Some(conn) = read.conn.upgrade() {
                     self.sent(&conn, record);
                 }

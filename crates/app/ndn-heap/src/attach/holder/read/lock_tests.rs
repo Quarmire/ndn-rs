@@ -179,3 +179,45 @@ async fn a_rekey_told_by_the_table_does_not_wait_for_a_read() {
     );
     drop(told);
 }
+
+/// A session the codec refuses to tell (a field out of its bounds: a remote sender's window, its
+/// lifetime) used to leave the read with the session marked told and nothing sent: it waited for
+/// a `READ_OPENED` or a `READ_END` that never came. The read is told `READ_END` for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_the_codec_refuses_to_tell_is_ended_for_the_reader_not_dropped() {
+    use crate::attach::error_map::EndReason;
+
+    let l = lined().await;
+    let mut bad = l.opened.clone();
+    bad.id ^= 0x55;
+    bad.lifetime = 0;
+    assert!(Record::ReadOpened(bad.clone()).encode().is_err());
+    l.read
+        .told
+        .lock()
+        .insert(bad.id, super::Told::Local { slot: bad.slot });
+    l.read.post(Record::ReadOpened(bad.clone()));
+    l.reading.deliver(&l.read);
+
+    let Record::ReadEnd(end) = l.reader.app.recv().await else {
+        panic!("the reader is told the session ended");
+    };
+    assert_eq!(
+        (end.id, end.slot, end.reason),
+        (Some(bad.id), Some(bad.slot), EndReason::SenderGone)
+    );
+    assert!(
+        !l.read.told.lock().contains_key(&bad.id),
+        "and the holder forgets it"
+    );
+}
+
+/// A remote sender chooses its channel id; the ids `told` and `touched` are keyed by must not be
+/// shared with a channel of this device. A live channel of an app is local, and an id nobody
+/// holds is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_id_of_a_channel_of_this_device_is_known_to_the_reading_half() {
+    let l = lined().await;
+    assert!(l.reading.is_local_id(l.opened.id));
+    assert!(!l.reading.is_local_id(l.opened.id ^ 0xA5A5));
+}

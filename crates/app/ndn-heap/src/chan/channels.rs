@@ -1102,6 +1102,12 @@ impl Channels {
             .collect()
     }
 
+    /// Whether a channel of this table has id `id` (any space, mode and slot).
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn holds_id(&self, id: u64) -> bool {
+        self.table.lock().channels.values().any(|c| c.id == id)
+    }
+
     /// The node is being handed over (a demotion): no channel is made from here, as after
     /// [`Self::close_all`], but the channels there are stay until `close_all` ends them. A
     /// channel made before this call is in the table for `close_all` to end; one asked for
