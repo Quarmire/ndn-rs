@@ -343,3 +343,63 @@ async fn the_holders_witness_attaches_through_the_witness_seam_and_a_plain_chann
     assert!(o.witness);
     assert_eq!(t.host.witness_calls.load(Ordering::SeqCst), 1);
 }
+
+/// A lane that lags is not a lie. The holder's compare of a range waits for a frame the list
+/// names and has not read (`ListDiffers` at the end of the wait), the app skips the range and has
+/// the next one signed, and then the lagging lane reads the skipped range's frame: it lies in a
+/// range no signature covers, which receivers read as unchecked, so it is no framing and the
+/// channel is not ended. (A frame inside a range that *was* signed still ends it:
+/// `a_frame_inside_a_signed_range_ends_the_channel_and_nothing_more_is_signed`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lagging_lane_reading_a_skipped_range_after_a_later_range_was_signed_ends_nothing() {
+    let t = ringed(DispatcherLimits {
+        delegate: Some(DelegateLimits {
+            witness_wait: Duration::from_millis(300),
+            ..DelegateLimits::default()
+        }),
+        ..limits()
+    })
+    .await;
+    t.bed.rig.auth.witnessed.lock().insert("w".into());
+    t.grant("w", Right::Write);
+    let w = t.bed.rig.attach("w");
+    let (o, ring) = t.opened(&w.app, "/ring/1").await;
+    let delegate = t.bed.rig.dispatcher.delegate().expect("R9 is enabled");
+    let frames: Vec<_> = (1..=7u64)
+        .map(|s| frame(o.id, s, SideKind::Data, s as u8))
+        .collect();
+    let list = |seqs: &[u64]| -> Vec<(u64, [u8; crate::chan::ring::HASH_LEN])> {
+        seqs.iter()
+            .map(|s| (*s, frame_hash(&frames[*s as usize - 1])))
+            .collect()
+    };
+    // Frames 1 and 2 are read; frame 3 is on the lagging lane: not read yet.
+    for s in [1, 2] {
+        ring.carrier
+            .try_send_datagram(frames[s as usize - 1].clone())
+            .unwrap();
+    }
+    let first = request(&w.app, o.id, 0, 0, 4, &list(&[1, 2, 3]), true);
+    assert_eq!(
+        crate::attach::holder_delegate_tests::reason(sign(&w.app, first).await),
+        CkptReason::ListDiffers,
+        "the compare waits for frame 3 and gives it up"
+    );
+    // The app skips [0, 4) and has [4, 6) signed.
+    for s in [4, 5] {
+        ring.carrier
+            .try_send_datagram(frames[s as usize - 1].clone())
+            .unwrap();
+    }
+    let next = request(&w.app, o.id, 0, 4, 6, &list(&[4, 5]), true);
+    assert!(matches!(sign(&w.app, next).await, Signed::Yes(_)));
+    // Now the lagging lane reads frame 3, inside the skipped range.
+    ring.carrier.try_send_datagram(frames[2].clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(delegate.live_count(), 1, "the channel is not ended");
+    assert_eq!(t.bed.rig.dispatcher.stats().witness_lies, 0);
+    // And it goes on: the next range is signed.
+    ring.carrier.try_send_datagram(frames[5].clone()).unwrap();
+    let after = request(&w.app, o.id, 0, 6, 7, &list(&[6]), true);
+    assert!(matches!(sign(&w.app, after).await, Signed::Yes(_)));
+}

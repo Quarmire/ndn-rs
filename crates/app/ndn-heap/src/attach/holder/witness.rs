@@ -42,6 +42,10 @@ use ndn_transport::SideKind;
 /// How many gaps are remembered at once: the oldest are merged into the blind floor.
 const BLIND_MAX: usize = 64;
 
+/// How many signed ranges are remembered: a frame below the oldest is not looked at (a lane
+/// would have to lag by 64 checkpoints).
+const SIGNED_KEPT: usize = 64;
+
 /// A stretch of one lane's sequences the holder may have lost frames in.
 #[derive(Clone, Copy, Debug)]
 struct Blind {
@@ -66,9 +70,12 @@ struct State {
     /// Sequences below this were blind and are forgotten as a stretch (past [`BLIND_MAX`] gaps).
     blind_floor: u64,
     ended: bool,
-    /// The highest `hi` the holder signed: a frame read below it is a frame the app wrote after
-    /// the list it had signed was compared, inside the range the signature covers.
-    signed: u64,
+    /// The ranges `[lo, hi)` the holder signed, by `lo` (the last [`SIGNED_KEPT`]): the compare
+    /// returned the list, every frame of it had been read, and a frame read now with a sequence
+    /// inside one is a frame the app wrote after the list was compared (or a second at a
+    /// sequence). A sequence in no range was skipped or refused, and a frame there is unchecked,
+    /// as receivers read it: a lagging lane may read it late.
+    signed: BTreeMap<u64, u64>,
     /// The app was caught: what was said of it (it is said once).
     lied: Option<String>,
 }
@@ -124,17 +131,24 @@ impl Shared {
                 self.wake.notify_waiters();
                 return;
             };
-            if seq0 < st.signed {
+            let inside = st
+                .signed
+                .range(..=seq0)
+                .next_back()
+                .map(|(lo, hi)| (*lo, *hi))
+                .filter(|(_, hi)| seq0 < *hi);
+            if let Some((lo, hi)) = inside {
                 // A frame inside a range the holder has signed: the signature covers the range
-                // whole, and the list it signed lacks this frame (or has another at the sequence).
-                // The app wrote it after the comparison: it lied (SHAPES-RING §6.5).
+                // whole, and every frame the holder read in it was listed, so this one was
+                // written after the comparison (or is a second at a sequence).
+                // The app lied (SHAPES-RING §6.5).
                 if st.lied.is_none() {
                     let words = format!(
                         "the holder read, from this channel's ring, a frame at sequence {seq0} \
-                         inside the range below {} that it had signed: the checkpoint it signed \
-                         does not list that frame, so the app wrote a frame after the list was \
-                         compared; the channel is ended and nothing more is signed for it",
-                        st.signed
+                         inside the range [{lo}, {hi}) that it had signed: the checkpoint it \
+                         signed lists every frame the holder had read there, so the app wrote a \
+                         frame after the list was compared; the channel is ended and nothing \
+                         more is signed for it"
                     );
                     st.lied = Some(words.clone());
                     drop(st);
@@ -313,12 +327,15 @@ impl Shared {
             }
         }
     }
-
-    /// The range below `hi` was signed: what is below it is forgotten (the next range starts at
-    /// `hi` or above).
-    pub(crate) fn settled(&self, hi: u64) {
+    /// The range `[lo, hi)` was signed for the list that was compared: it is remembered (the
+    /// last [`SIGNED_KEPT`]), and what is below `hi` is forgotten (the next range starts at `hi`
+    /// or above).
+    pub(crate) fn settled(&self, lo: u64, hi: u64) {
         let mut st = self.state.lock();
-        st.signed = st.signed.max(hi);
+        st.signed.insert(lo, hi);
+        while st.signed.len() > SIGNED_KEPT {
+            st.signed.pop_first();
+        }
         st.floor = st.floor.max(hi);
         let keep = st.frames.split_off(&hi);
         st.frames = keep;

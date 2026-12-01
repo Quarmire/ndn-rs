@@ -1320,7 +1320,7 @@ impl Conn {
             signature
         };
         if let Some(reader) = reader {
-            reader.settled(message.hi);
+            reader.settled(message.lo, message.hi);
         }
         Ok(signature)
     }
