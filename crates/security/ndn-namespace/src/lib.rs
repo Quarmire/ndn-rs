@@ -18,6 +18,8 @@
 //! - [`approval_wait`]: wait for an admin's decision on a request, with a
 //!   held status Interest at the CA, and finish the enrollment.
 //! - [`approver`]: as an admin device, list and decide pending requests.
+//! - [`ca_host`]: run the namespace's CA on the device that holds it, on
+//!   any engine (prepare, start, stop).
 //! - [`renewal`]: renew the device's certificates before they expire.
 //! - [`publish`]: serve held trust contexts by name (RDR) and the device's
 //!   own certificates.
@@ -75,6 +77,7 @@
 pub mod admin;
 pub mod approval_wait;
 pub mod approver;
+pub mod ca_host;
 pub mod cut_manifests;
 pub mod enroll;
 mod events;
