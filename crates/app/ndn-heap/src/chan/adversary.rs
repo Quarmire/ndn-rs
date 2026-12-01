@@ -167,6 +167,82 @@ impl NodeHandle {
         seal(&cipher, &header, &record).ok()
     }
 
+    /// What a **hostile attached app** asks its holder to sign for a checkpoint of `channel` over
+    /// `[lo, hi)` that lists `listed` (frames as they travelled) and no others: the 92-octet
+    /// message (`H_MESSAGE`) and the list as `CKPT_SIGN` carries it for a witnessed channel
+    /// (`seq0` 8 octets big-endian then the 16-octet hash, rising). A test makes a frame the list
+    /// omits (the framing attack) and asks the holder to sign this. `None` when this node holds
+    /// no usable session of `channel` or the range cannot be written.
+    pub fn adversary_checkpoint_request(
+        &self,
+        channel: u64,
+        lo: u64,
+        hi: u64,
+        listed: &[Bytes],
+    ) -> Option<([u8; 92], Bytes)> {
+        let session = self.inner.chan.sessions.get(channel)?;
+        let (_, epoch) = session.current_frame_key()?;
+        let mut entries = Vec::with_capacity(listed.len());
+        for frame in listed {
+            entries.push((Header::decode(frame).ok()?.seq0, frame_hash(frame)));
+        }
+        entries.sort_by_key(|(seq0, _)| *seq0);
+        let mut message = None;
+        checkpoint::sign_with(
+            |m| {
+                message = <[u8; 92]>::try_from(m).ok();
+                Some([0u8; 64])
+            },
+            channel,
+            epoch,
+            lo,
+            hi,
+            &entries,
+        )
+        .ok()?;
+        let mut list = Vec::with_capacity(entries.len() * 24);
+        for (seq0, hash) in &entries {
+            list.extend_from_slice(&seq0.to_be_bytes());
+            list.extend_from_slice(hash);
+        }
+        Some((message?, Bytes::from(list)))
+    }
+
+    /// The checkpoint frame a hostile app writes once the holder signed its request
+    /// ([`adversary_checkpoint_request`](Self::adversary_checkpoint_request)): `signature` is the
+    /// holder's (`CKPT_SIGNED`) over the message of that request, sealed under the channel's key
+    /// at sequence `seq`. `None` as the other methods.
+    pub fn adversary_checkpoint_frame_signed(
+        &self,
+        channel: u64,
+        seq: u64,
+        lo: u64,
+        hi: u64,
+        listed: &[Bytes],
+        signature: [u8; 64],
+    ) -> Option<Bytes> {
+        let session = self.inner.chan.sessions.get(channel)?;
+        let (key, epoch) = session.current_frame_key()?;
+        let cipher = FrameCipher::new(&key, session.terms().aead);
+        let mut entries = Vec::with_capacity(listed.len());
+        for frame in listed {
+            entries.push((Header::decode(frame).ok()?.seq0, frame_hash(frame)));
+        }
+        entries.sort_by_key(|(seq0, _)| *seq0);
+        let record =
+            checkpoint::sign_with(|_| Some(signature), channel, epoch, lo, hi, &entries).ok()?;
+        let header = Header::new(
+            SideClass::Stream,
+            SideKind::Checkpoint,
+            channel,
+            epoch as u8,
+            seq,
+            0,
+        )
+        .ok()?;
+        seal(&cipher, &header, &record).ok()
+    }
+
     /// What this node's receiver counted so far, as `(name, count)` (node-wide, every channel):
     /// how many frames it took, how many no checkpoint judged (`unchecked`: forgotten for the
     /// ring's bounds or below a range verified without them), the checkpoints it read and
