@@ -404,3 +404,48 @@ async fn every_pairing_is_token_then_approval() {
     assert_eq!(refused.next, ndn_cert::report::NextStep::FixLocal);
     assert!(ca.invites().list().is_empty());
 }
+
+#[tokio::test]
+async fn an_open_code_survives_a_ca_stop_and_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let (engine, shutdown, mut handles) = engine(1).await;
+    let mut consumer = Consumer::from_handle(handles.remove(0));
+    let host = ca.start(&engine, CancellationToken::new()).unwrap();
+    let made = host
+        .pairing()
+        .make(&phone(), &PibContextStore::new(dir.path()), &SystemResolver)
+        .await
+        .unwrap();
+    host.stop().await;
+
+    // Prepared and started again from the store: the hint answers, open.
+    let again = prepare_at(&namespace_cfg(dir.path(), vec![]), dir.path())
+        .await
+        .unwrap();
+    let host = again.start(&engine, CancellationToken::new()).unwrap();
+    let fetched = tokio::time::timeout(
+        Duration::from_secs(3),
+        consumer.fetch(made.hint_name.clone()),
+    )
+    .await
+    .expect("answered after the restart")
+    .expect("fetched");
+    let PairRecord::Hint(hint) = record(&fetched.raw().clone()).1 else {
+        panic!("still open")
+    };
+    assert_eq!(hint.until, made.until);
+    // And its token redeems once.
+    let k = enrolment_token(&secret_of(&made), PairRole::Member, made.until);
+    assert_eq!(
+        host.invites().tokens().redeem(&k),
+        ndn_cert::challenge::token::TokenCheck::Ok
+    );
+    assert_eq!(
+        host.invites().tokens().redeem(&k),
+        ndn_cert::challenge::token::TokenCheck::Redeemed
+    );
+    host.stop().await;
+    drop(engine);
+    shutdown.shutdown().await;
+}
