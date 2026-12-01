@@ -1239,3 +1239,137 @@ async fn no_record_a_connection_can_send_demotes_the_node() {
         .await
         .expect("the held handle still answers");
 }
+
+/// A connection that was not counted when the demotion checked (it had not reached the node)
+/// reaches it while part 1 is under way: a delegated open is refused, and no channel is there
+/// when the node closes or signs for it after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegated_open_after_part_one_began_is_refused_and_no_channel_survives() {
+    use super::holder_delegate_tests::{limits, ringed};
+    use super::holder_tests::refused;
+    use crate::chan::wire::ChannelMode;
+
+    let t = ringed(limits()).await;
+    t.bed.rig.auth.set("late", &[(space(), Right::Write)]);
+    // A call in flight holds part 1 in its drain for up to 2 s.
+    let hold = t.bed.heap.cell().backend_now();
+    let node = Arc::clone(&t.bed.node);
+    let demotion = tokio::spawn(async move { node.demote(config()).await });
+    eventually("part 1 has begun", || t.bed.node.inner.is_demoting()).await;
+
+    let late = t.bed.rig.attach("late");
+    let (answer, _ring) = t.open(&late.app, "/ring/late", ChannelMode::Latest).await;
+    let r = refused(answer);
+    assert!(
+        matches!(r.next, NextStep::RetryLater | NextStep::FixRequest),
+        "{r:?}"
+    );
+    assert_eq!(
+        t.bed.rig.dispatcher.delegate().unwrap().live_count(),
+        0,
+        "no channel was made"
+    );
+    assert!(
+        t.bed.node.inner.chan.channels.spaces().is_empty(),
+        "nor is there one in the node's table"
+    );
+    drop(hold);
+    demotion.await.unwrap().expect("the demotion finishes");
+}
+
+/// The table refuses every channel from the moment part 1 stops making them, and keeps the
+/// ones there are for `close_all` to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_that_stopped_making_channels_refuses_each_and_keeps_the_rest_for_close_all() {
+    use crate::chan::channels::{Asker, Cap};
+    use crate::chan::wire::ChannelMode;
+
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let channels = &node.inner.chan.channels;
+    let (device, person, key) = (n("/bob/phone"), n("/bob"), n("/bob/phone/KEY/1"));
+    let asker = |slot| Asker {
+        device: &device,
+        person: &person,
+        key: &key,
+        wanted: 3600,
+        new: false,
+        stream: true,
+        slot,
+    };
+    let now = crate::rt::Instant::now();
+    channels
+        .admit(
+            &space(),
+            ChannelMode::Latest,
+            &asker(None),
+            None,
+            (0, 0),
+            now,
+        )
+        .expect("slot 0 is made before");
+    channels.stop_making();
+    let after = channels.admit(
+        &space(),
+        ChannelMode::Reliable,
+        &asker(None),
+        None,
+        (0, 0),
+        now,
+    );
+    assert!(
+        matches!(after, Err(Cap::Closed)),
+        "a new channel is refused"
+    );
+    assert!(!channels.spaces().is_empty(), "the one there is stays");
+    assert_eq!(channels.close_all().len(), 1, "and close_all ends it");
+}
+
+/// Dropping the future of `demote` after the cells were swapped does not leave the node at
+/// "under way" for good with the attached node lost: the handover finishes on its own, and the
+/// next `demote` returns the attached node, whose `rebind` works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demote_future_dropped_in_the_drain_still_finishes_and_hands_back_the_attached_node() {
+    let mut d = duo().await;
+    let heap = d.alice.clone();
+    let hold = heap.cell().backend_now();
+    {
+        let demotion = d._nodes.nodes[0].demote(config());
+        tokio::pin!(demotion);
+        tokio::select! {
+            _ = &mut demotion => panic!("the demotion waits for the call in flight"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        // The future is dropped here, in the drain.
+    }
+    assert!(d._nodes.nodes[0].inner.is_demoting());
+    drop(hold);
+    eventually("the handover finished without its caller", || {
+        d._nodes.nodes[0]
+            .inner
+            .demotion
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 2
+    })
+    .await;
+    assert_handover(
+        &heap
+            .put(&n("/x"), Bytes::from("x"), opts())
+            .await
+            .unwrap_err(),
+    );
+    let attached = d._nodes.nodes[0]
+        .demote(config())
+        .await
+        .expect("the attached node the finished handover kept");
+    let again = d._nodes.nodes[0].demote(config()).await.unwrap_err();
+    assert!(
+        matches!(&again, HeapError::BadRequest { why } if why.contains("demoted already")),
+        "it is handed back once: {again:?}"
+    );
+    let agent = the_agent_starts(&mut d).await;
+    attached
+        .rebind(relink(&agent, "editor"))
+        .await
+        .expect("part 2 on the node that was kept");
+}

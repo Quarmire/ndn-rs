@@ -638,6 +638,7 @@ impl Conn {
         self.counters().add(&self.counters().heap_reached);
         let node = self.shared.spaces.node();
         self.note_node(&node);
+        handing_over(&node, space)?;
         node.space_held(space)
             .ok_or_else(|| HeapError::Unavailable {
                 name: space.clone(),
@@ -651,6 +652,7 @@ impl Conn {
         self.counters().add(&self.counters().heap_reached);
         let node = self.shared.spaces.node();
         self.note_node(&node);
+        handing_over(&node, space)?;
         node.open_held(space).await
     }
 
@@ -1514,3 +1516,17 @@ pub(super) fn ctl() -> Arc<StreamCtl> {
 
 /// The most persons of a list (writers, readers) a `SPACE_STATE` tells: the codec's bound.
 const STATE_LIST_MAX: usize = 1024;
+
+/// A node whose demotion has begun reaches no app: its channels are being ended and it opens
+/// none (`Node::demote`, part 1).
+fn handing_over(node: &NodeHandle, space: &Name) -> Result<(), HeapError> {
+    if node.inner.is_demoting() {
+        return Err(HeapError::NotReady {
+            name: space.clone(),
+            why: "this node is being handed over to another holder: reattach to the holder that \
+                  takes over, then ask again"
+                .into(),
+        });
+    }
+    Ok(())
+}

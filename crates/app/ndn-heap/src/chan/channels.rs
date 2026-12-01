@@ -1102,6 +1102,15 @@ impl Channels {
             .collect()
     }
 
+    /// The node is being handed over (a demotion): no channel is made from here, as after
+    /// [`Self::close_all`], but the channels there are stay until `close_all` ends them. A
+    /// channel made before this call is in the table for `close_all` to end; one asked for
+    /// after is [`Cap::Closed`]: none survives the close or is signed for after its end.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn stop_making(&self) {
+        self.table.lock().closed = true;
+    }
+
     /// Whether the (space, mode) has no place left for an app's channel: the live slots, slot 0
     /// counted whether it is live or not, are [`SLOTS_MAX`] (what [`Self::open_slot`] refuses as
     /// [`Cap::Slots`], asked without making anything).

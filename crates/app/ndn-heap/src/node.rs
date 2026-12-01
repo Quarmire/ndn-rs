@@ -247,6 +247,10 @@ pub(crate) struct NodeInner {
     /// Where a demotion stands: 0 none, 1 under way, 2 done (feature `attach`).
     #[cfg(feature = "attach")]
     pub(crate) demotion: AtomicU8,
+    /// The attached node a finished demotion keeps for the caller that asks again, when the
+    /// caller that began it went away (feature `attach`).
+    #[cfg(feature = "attach")]
+    pub(crate) demoted: Mutex<Option<crate::attach::node::AttachedNode>>,
     /// Attached apps' connections a dispatcher is serving on this node now (feature `attach`).
     #[cfg(feature = "attach")]
     pub(crate) links: AtomicUsize,
@@ -369,6 +373,8 @@ impl Node {
             leases: Mutex::new(Vec::new()),
             #[cfg(feature = "attach")]
             demotion: AtomicU8::new(0),
+            #[cfg(feature = "attach")]
+            demoted: Mutex::new(None),
             #[cfg(feature = "attach")]
             links: AtomicUsize::new(0),
         });

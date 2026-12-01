@@ -1213,6 +1213,15 @@ impl Conn {
         // The channel's key epoch as the node has it now (the channel is gone: not this
         // connection's). Asked again at the signature, after the witness wait.
         let in_force = || -> Result<(), Refusal> {
+            // A node whose demotion has begun signs for no channel: they are ended with it.
+            if node.is_demoting() {
+                return Err(Refusal::new(
+                    CkptReason::NotYours,
+                    "this holder is handing the node over to another holder: its channels end, \
+                     and it signs no checkpoint; reattach to the holder that takes over and \
+                     open the channel again",
+                ));
+            }
             let Some(current) = node.chan_epoch_of(&issued.space, issued.mode, issued.slot())
             else {
                 return Err(not_yours());

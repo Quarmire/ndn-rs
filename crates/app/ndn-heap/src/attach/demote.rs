@@ -104,6 +104,12 @@ impl NodeInner {
         self.links.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Whether this node's demotion has begun (part 1: under way or done): the node opens no
+    /// channel and reaches no app from then on.
+    pub(crate) fn is_demoting(&self) -> bool {
+        self.demotion.load(Ordering::Acquire) != 0
+    }
+
     /// A dispatcher run ended.
     pub(crate) fn link_ends(&self) {
         self.links.fetch_sub(1, Ordering::AcqRel);
@@ -269,11 +275,8 @@ impl Node {
                 });
             }
             Err(_) => {
-                return Err(HeapError::BadRequest {
-                    why: "this node was demoted already: this process is attached now (rebind \
-                          its attached node), and a demotion happens once"
-                        .into(),
-                });
+                // A demotion whose caller went away has finished and kept its attached node.
+                return Self::collect(inner);
             }
         }
         let mut under = Under {
@@ -313,8 +316,12 @@ impl Node {
             });
         }
 
-        // Nothing can fail from here: the demotion is done.
+        // Nothing can fail from here: the demotion is done. No channel is made from here
+        // (`Channels::stop_making`): one made before is ended with the rest below, one asked for
+        // after (a delegated open, an ask, an emission) is refused, so none survives the close
+        // of the node or is signed for after its end.
         under.armed = false;
+        inner.chan.channels.stop_making();
         let attached = AttachedNode::handed_over(config);
         let shared = Arc::clone(&attached.shared);
         let mut spaces: BTreeMap<Name, (AttachedSpace, Arc<SpaceInner>)> = BTreeMap::new();
@@ -335,39 +342,83 @@ impl Node {
             retired.push(cell.demote(space.clone()));
         }
 
-        // The calls in flight each hold the backend they began on: it is alone when they end.
-        let drained = async {
-            while retired.iter().any(|backend| Arc::strong_count(backend) > 1) {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        };
-        if tokio::time::timeout(DRAIN, drained).await.is_err() {
-            tracing::warn!("a call was still in flight on a demoted space after {DRAIN:?}");
+        // The rest awaits (the drain, the flush, the channels' ends). It runs as a task of its
+        // own: the cells are swapped, and a caller that drops this future must not leave the
+        // node half handed over (`demotion` at 1 for good, the attached node lost). The task
+        // finishes whatever becomes of this future and keeps the attached node for the caller
+        // that asks again.
+        let finish = tokio::spawn(hand_over(
+            Arc::clone(inner),
+            attached,
+            shared,
+            spaces,
+            retired,
+            leases,
+        ));
+        if finish.await.is_err() {
+            return Err(HeapError::Local {
+                reason: "the handover of this node failed inside (see the log)".into(),
+            });
         }
-        drop(retired);
-
-        // The live part of every `get` made through a handle goes on: its sink leaves this node
-        // before the node closes the sinks, and its `Items` moves it to the new holder's node
-        // as it is next polled (a listener there asks the holder again once `rebind` has
-        // reached it). The live part of any other `get` is told it ended.
-        inner.chan.rx.take_carried();
-        inner.chan.rx.tell_live_ended(&LiveEnd::NoPath {
-            why: LIVE_ENDED.into(),
-        });
-
-        // The close flushes (every acknowledged put is in the store), ends the channels this
-        // device sends on, and stops every task; then the store is let go.
-        inner.close_clean().await;
-        inner.gate.release();
-        inner.demotion.store(2, Ordering::Release);
-
-        let handover = Handover {
-            spaces: spaces.into_values().map(|(_, held)| held).collect(),
-            leases: leases.iter().map(Arc::downgrade).collect(),
-        };
-        // The feeds that waited on the node find their cell's backend changed.
-        handover.wake();
-        *shared.handed.lock() = Some(handover);
-        Ok(attached)
+        Self::collect(inner)
     }
+
+    /// The attached node a finished demotion kept, once: `Err` when there is none.
+    fn collect(inner: &Arc<NodeInner>) -> Result<AttachedNode, HeapError> {
+        inner
+            .demoted
+            .lock()
+            .take()
+            .ok_or_else(|| HeapError::BadRequest {
+                why: "this node was demoted already: this process is attached now (rebind its \
+                      attached node), and a demotion happens once"
+                    .into(),
+            })
+    }
+}
+
+/// Demote, part 1's second half: the calls in flight finish, the live sinks are told, the node
+/// closes and lets go of its store. The attached node is kept in `inner.demoted` for the caller.
+async fn hand_over(
+    inner: Arc<NodeInner>,
+    attached: AttachedNode,
+    shared: Arc<super::node::Shared>,
+    spaces: BTreeMap<Name, (AttachedSpace, Arc<SpaceInner>)>,
+    retired: Vec<Arc<Backend>>,
+    leases: Vec<Arc<Lease>>,
+) {
+    // The calls in flight each hold the backend they began on: it is alone when they end.
+    let drained = async {
+        while retired.iter().any(|backend| Arc::strong_count(backend) > 1) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    if tokio::time::timeout(DRAIN, drained).await.is_err() {
+        tracing::warn!("a call was still in flight on a demoted space after {DRAIN:?}");
+    }
+    drop(retired);
+
+    // The live part of every `get` made through a handle goes on: its sink leaves this node
+    // before the node closes the sinks, and its `Items` moves it to the new holder's node
+    // as it is next polled (a listener there asks the holder again once `rebind` has
+    // reached it). The live part of any other `get` is told it ended.
+    inner.chan.rx.take_carried();
+    inner.chan.rx.tell_live_ended(&LiveEnd::NoPath {
+        why: LIVE_ENDED.into(),
+    });
+
+    // The close flushes (every acknowledged put is in the store), ends the channels this
+    // device sends on, and stops every task; then the store is let go.
+    inner.close_clean().await;
+    inner.gate.release();
+
+    let handover = Handover {
+        spaces: spaces.into_values().map(|(_, held)| held).collect(),
+        leases: leases.iter().map(Arc::downgrade).collect(),
+    };
+    // The feeds that waited on the node find their cell's backend changed.
+    handover.wake();
+    *shared.handed.lock() = Some(handover);
+    *inner.demoted.lock() = Some(attached);
+    inner.demotion.store(2, Ordering::Release);
 }
