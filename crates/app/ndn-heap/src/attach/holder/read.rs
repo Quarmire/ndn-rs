@@ -403,6 +403,56 @@ impl Reading {
         }
     }
 
+    /// Whether `evidence` a reader sent for session or slot `id` proves itself from the keys the
+    /// holder holds: a remote session's key and sender key are the session's; a slot of this
+    /// device is the app's (or the node's own) `K` and the device key that signs its
+    /// checkpoints. The keys of the epoch in force are all the holder has of a slot (a remote
+    /// session also keeps the epoch before for a moment): older evidence proves nothing here.
+    fn proves(
+        &self,
+        node: &NodeInner,
+        read: &Read,
+        id: u64,
+        session: Option<&Arc<RecvSession>>,
+        evidence: &crate::chan::evidence::ChannelEvidence,
+    ) -> bool {
+        if let Some(session) = session {
+            let now = crate::rt::Instant::now();
+            let signer = session.signer_key();
+            return evidence.proven(
+                session.terms().aead,
+                |low| session.frame_key_epoch(low, now),
+                signer.as_ref().and_then(|s| s.key()),
+            );
+        }
+        let from_app = self
+            .shared()
+            .and_then(|s| s.delegate.as_ref().and_then(|d| d.issued(id)))
+            .and_then(|issued| issued.key_now())
+            .map(|(key, epoch)| (ChannelKey::from_bytes(*key), epoch));
+        let own = || {
+            modes_of(&read.modes).into_iter().find_map(|mode| {
+                node.chan
+                    .channels
+                    .own_view(&read.space, mode)
+                    .filter(|v| v.id == id)
+                    .map(|v| (v.key, v.key_epoch))
+            })
+        };
+        let Some((key, epoch)) = from_app.or_else(own) else {
+            return false;
+        };
+        let frame_key = key.frame_key(id, epoch);
+        let signer = node
+            .chan_sender_key()
+            .and_then(|octets| ndn_security::Ed25519PublicKey::from_bytes(&octets));
+        evidence.proven(
+            Aead::preferred(),
+            |low| (epoch as u8 == low).then(|| (frame_key.clone(), epoch)),
+            signer.as_ref(),
+        )
+    }
+
     fn me(&self) -> Arc<Reading> {
         self.me
             .upgrade()
@@ -1433,27 +1483,25 @@ impl Conn {
             return;
         };
         let c = self.counters();
-        let Some(node) = Some(Arc::clone(&self.shared.spaces.node().inner)) else {
-            return;
-        };
+        let node = Arc::clone(&self.shared.spaces.node().inner);
         // The session this connection reads for `id`, whichever of its reads told it.
         // The reads are copied out of `st` first: `told` is never waited for with `st` held.
         let reads: Vec<Arc<Read>> = self.st.lock().reads.values().cloned().collect();
         let known = reads.iter().find_map(|r| match r.told.lock().get(&e.id) {
-            Some(Told::Local { slot }) => Some((r.space.clone(), *slot, None)),
+            Some(Told::Local { slot }) => Some((Arc::clone(r), *slot, None)),
             Some(Told::Remote { slot, session, .. }) => {
-                Some((r.space.clone(), *slot, Some(session.sender().clone())))
+                Some((Arc::clone(r), *slot, Some(Arc::clone(session))))
             }
             _ => None,
         });
-        let agrees = known.as_ref().is_some_and(|(_, _, sender)| {
+        let agrees = known.as_ref().is_some_and(|(_, _, session)| {
             e.evidence.channel == e.id
-                && match sender {
-                    Some(sender) => e.evidence.sender == *sender,
+                && match session {
+                    Some(session) => e.evidence.sender == *session.sender(),
                     None => e.evidence.sender == node.device,
                 }
         });
-        let Some((space, slot, remote)) = known.filter(|_| agrees) else {
+        let Some((read, slot, remote)) = known.filter(|_| agrees) else {
             c.add(&c.evidence_ignored);
             return;
         };
@@ -1463,6 +1511,16 @@ impl Conn {
             return;
         }
         let ev = e.evidence;
+        // Believed only when it proves itself from the keys the holder holds (a reader holds
+        // the channel key and says what it likes): else dropped and counted, no alert, no bar.
+        if !reading.proves(&node, &read, e.id, remote.as_ref(), &ev) {
+            c.add(&c.evidence_unproven);
+            tracing::debug!(
+                channel = format_args!("{:016x}", e.id),
+                "evidence a reader sent proves nothing from the keys the holder holds: dropped"
+            );
+            return;
+        }
         let alert = match ev.kind {
             EvidenceKind::BadCheckpoint => Alert::ChannelCheckpoint {
                 writer: ev.sender.clone(),
@@ -1471,7 +1529,7 @@ impl Conn {
                 key_epoch: ev.key_epoch,
                 via: ev.ingress,
             },
-            _ => Alert::ChannelForgery {
+            EvidenceKind::Mismatch => Alert::ChannelForgery {
                 writer: ev.sender.clone(),
                 channel: e.id,
                 slot,
@@ -1479,9 +1537,16 @@ impl Conn {
                 seq: ev.seq0,
                 via: ev.ingress,
             },
+            // Two authentic frames at one sequence: kept, and no face is named or barred until
+            // a checkpoint says which frame is the sender's (as the node's own receivers).
+            EvidenceKind::Conflict => {
+                node.chan.evidence.push(ev);
+                c.add(&c.evidence_kept);
+                return;
+            }
         };
         node.chan.evidence.push(ev);
-        if let Some(space) = node.space_of(&space) {
+        if let Some(space) = node.space_of(&read.space) {
             space.tell(Change::Alert(alert));
         }
         c.add(&c.evidence_raised);
@@ -1490,7 +1555,6 @@ impl Conn {
         // evidence are the answer, and no face is barred.
         if remote.is_some() {
             let id = e.id;
-            let _ = reading;
             self.tasks.spawn(async move {
                 let Some(host) = node.chan_ring_host() else {
                     return;

@@ -128,6 +128,15 @@ counters! {
     /// `EVIDENCE` records for a channel this connection does not read, or that disagree with the
     /// session it reads: counted and dropped.
     evidence_ignored,
+    /// `EVIDENCE` records for a session this connection reads that the holder could not prove
+    /// from the keys it holds (the frames do not open under the channel key, the checkpoint is
+    /// not the sender's, the checkpoint lists the frame, a part is missing): counted and
+    /// dropped, no alert and no bar.
+    evidence_unproven,
+    /// `EVIDENCE` records the holder proved and kept in the evidence log with no alert: two
+    /// authentic frames at one sequence (a conflict), which says no face lied until a
+    /// checkpoint says which frame is the sender's.
+    evidence_kept,
 }
 
 impl Counters {

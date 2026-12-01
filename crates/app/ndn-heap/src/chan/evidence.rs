@@ -11,10 +11,17 @@ use std::collections::VecDeque;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use ndn_foundation_types::Name;
-use ndn_transport::FaceId;
+use ndn_security::Ed25519PublicKey;
+use ndn_transport::{FaceId, SideKind};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
+use super::aead::{Aead, FrameCipher};
+use super::checkpoint::Record;
+use super::frame::{Header, open_in};
+use super::key::FrameKey;
+use super::limits::STREAM_FRAME_MAX;
+use super::ring::frame_hash;
 use super::varint;
 use crate::error::Timestamp;
 
@@ -350,6 +357,120 @@ impl EvidenceLog {
     #[cfg(test)]
     pub(crate) fn octets(&self) -> usize {
         self.kept.lock().octets
+    }
+}
+
+/// The pool the frames of evidence are opened with: one that keeps nothing.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+static NO_POOL: std::sync::LazyLock<ndn_transport::FramePool> =
+    std::sync::LazyLock::new(|| ndn_transport::FramePool::new(0));
+
+/// A sealed frame that opened under a key the verifier holds.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+struct Authentic {
+    header: Header,
+    plaintext: Bytes,
+    /// The whole key epoch of the key it opened under (the header carries its low octet).
+    epoch: u32,
+}
+
+/// `octets` as a frame of `channel` that opens under the key `keys` gives for its epoch octet.
+#[cfg_attr(not(feature = "attach"), allow(dead_code))]
+fn authentic(
+    octets: &Bytes,
+    channel: u64,
+    aead: Aead,
+    keys: &impl Fn(u8) -> Option<(FrameKey, u32)>,
+) -> Option<Authentic> {
+    let header = Header::decode(octets).ok()?;
+    if header.channel != channel {
+        return None;
+    }
+    let (key, epoch) = keys(header.key_epoch)?;
+    let opened = open_in(
+        &FrameCipher::new(&key, aead),
+        octets.clone(),
+        STREAM_FRAME_MAX,
+        &NO_POOL,
+    )
+    .ok()?;
+    Some(Authentic {
+        header,
+        plaintext: opened.plaintext().clone(),
+        epoch,
+    })
+}
+
+impl ChannelEvidence {
+    /// Whether this evidence proves what it says, from what the caller holds: `keys` gives the
+    /// frame key and the whole key epoch for the epoch octet of a frame's header, `aead` is the
+    /// session's, `signer` the sender's checkpoint key. It is what a node's own receiver
+    /// concludes before it keeps evidence, done again from the octets, for evidence an attached
+    /// app reports:
+    ///
+    /// * every part is whole (a part kept as its hash cannot be opened);
+    /// * `Mismatch`: frame and proof open under the channel's key, the proof is a checkpoint
+    ///   whose signature verifies under the sender's key, the frame is no checkpoint, lies in its
+    ///   range, and the checkpoint does not list its hash at its sequence;
+    /// * `Conflict`: both open under the key, at the named sequence, with different octets,
+    ///   neither a checkpoint;
+    /// * `BadCheckpoint`: the frame is a checkpoint that opens under the key, parses, and whose
+    ///   signature does not verify under the sender's key.
+    ///
+    /// It proves that **a holder of the channel key** made the frame, as the evidence says of
+    /// itself: an attached app that reads the session holds the key, and what it cannot make is
+    /// the sender's signature.
+    #[cfg_attr(not(feature = "attach"), allow(dead_code))]
+    pub(crate) fn proven(
+        &self,
+        aead: Aead,
+        keys: impl Fn(u8) -> Option<(FrameKey, u32)>,
+        signer: Option<&Ed25519PublicKey>,
+    ) -> bool {
+        if self.frame_digest.is_some() || self.proof_digest.is_some() {
+            return false;
+        }
+        let Some(frame) = authentic(&self.frame, self.channel, aead, &keys) else {
+            return false;
+        };
+        if frame.header.seq0 != self.seq0 || frame.epoch != self.key_epoch {
+            return false;
+        }
+        let is_checkpoint = |a: &Authentic| a.header.kind == SideKind::Checkpoint;
+        match self.kind {
+            EvidenceKind::Mismatch => {
+                let Some(proof) = authentic(&self.proof, self.channel, aead, &keys) else {
+                    return false;
+                };
+                if !is_checkpoint(&proof) || is_checkpoint(&frame) {
+                    return false;
+                }
+                let (Ok(record), Some(signer)) = (Record::decode(&proof.plaintext), signer) else {
+                    return false;
+                };
+                record.verify(self.channel, proof.epoch, signer)
+                    && (record.lo..record.hi).contains(&frame.header.seq0)
+                    && !record
+                        .listed(frame.header.seq0)
+                        .any(|listed| *listed == frame_hash(&self.frame))
+            }
+            EvidenceKind::Conflict => {
+                let Some(first) = authentic(&self.proof, self.channel, aead, &keys) else {
+                    return false;
+                };
+                !is_checkpoint(&frame)
+                    && !is_checkpoint(&first)
+                    && first.header.seq0 == frame.header.seq0
+                    && first.epoch == frame.epoch
+                    && self.frame != self.proof
+            }
+            EvidenceKind::BadCheckpoint => {
+                let (Ok(record), Some(signer)) = (Record::decode(&frame.plaintext), signer) else {
+                    return false;
+                };
+                is_checkpoint(&frame) && !record.verify(self.channel, frame.epoch, signer)
+            }
+        }
     }
 }
 

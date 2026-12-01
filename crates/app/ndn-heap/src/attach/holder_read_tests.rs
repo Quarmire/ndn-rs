@@ -940,11 +940,17 @@ async fn evidence_for_another_connections_channel_is_ignored_and_counted() {
     assert!(bob.channel_evidence().is_empty());
     assert!(t.host.barred.lock().is_empty());
 
-    // The reader's own, for the session it holds: the alert, the evidence kept, the face barred.
+    // The reader's own, for the session it holds, that proves a forgery: a frame of the channel
+    // that a signed checkpoint of the sender, in whose range it lies, does not list. The alert,
+    // the evidence kept, the face barred.
+    let keys = Mint::of(&o1);
+    let forged = keys.data(5, b"forged");
+    let genuine = keys.data(5, b"genuine");
+    let signed = keys.checkpoint(&*alice.inner.signer, 5, 6, &[&genuine]);
     r1.app
         .send(Record::Evidence(Evidence {
             id: o1.id,
-            evidence: evidence_of(o1.id, alice.name()),
+            evidence: keys.evidence(EvidenceKind::Mismatch, alice.name(), 5, &forged, &signed),
         }))
         .await;
     eventually("raised", || stats().evidence_raised == 1).await;
@@ -964,6 +970,291 @@ async fn evidence_for_another_connections_channel_is_ignored_and_counted() {
         break;
     }
     assert_eq!(stats().evidence_ignored, 2);
+    assert_eq!(stats().evidence_unproven, 0);
+}
+
+/// What a reader of a session can make with what it was told (the key, the epoch, the AEAD): a
+/// sealed frame of the channel, and a checkpoint that any signer signed. It cannot make a
+/// signature of the sender's, which is what evidence is proved by.
+struct Mint {
+    id: u64,
+    epoch: u32,
+    cipher: FrameCipher,
+}
+
+impl Mint {
+    fn of(o: &ReadOpened) -> Mint {
+        Mint::under(o.id, o.key.0, o.key_epoch, o.aead)
+    }
+
+    fn under(id: u64, key: [u8; 32], epoch: u32, aead: crate::chan::aead::Aead) -> Mint {
+        let frame_key = ChannelKey::from_bytes(key).frame_key(id, epoch);
+        Mint {
+            id,
+            epoch,
+            cipher: FrameCipher::new(&frame_key, aead),
+        }
+    }
+
+    /// A sealed data frame at `seq0` with one message.
+    fn data(&self, seq0: u64, payload: &[u8]) -> Bytes {
+        let mut w = MessageWriter::new(
+            SideClass::Stream,
+            self.id,
+            self.epoch as u8,
+            seq0,
+            1_200,
+            1_200,
+            MESSAGE_DEFAULT,
+        )
+        .unwrap();
+        let name = [0x08, 0x01, b'a'];
+        let mut m = OutMessage::new(1, payload);
+        m.name = Some(&name);
+        w.push(&m).unwrap();
+        w.seal(&self.cipher).unwrap()
+    }
+
+    /// A checkpoint over `[lo, hi)` listing `frames` (each at the `seq0` it was made for: the
+    /// range's first sequence for one frame), signed by `signer`, sealed at sequence `hi`.
+    fn checkpoint(
+        &self,
+        signer: &dyn ndn_security::Signer,
+        lo: u64,
+        hi: u64,
+        frames: &[&Bytes],
+    ) -> Bytes {
+        let entries: Vec<(u64, [u8; crate::chan::ring::HASH_LEN])> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (lo + i as u64, frame_hash(f)))
+            .collect();
+        let plaintext = checkpoint::sign(signer, self.id, self.epoch, lo, hi, &entries).unwrap();
+        let header = Header::new(
+            SideClass::Stream,
+            SideKind::Checkpoint,
+            self.id,
+            self.epoch as u8,
+            hi,
+            0,
+        )
+        .unwrap();
+        seal(&self.cipher, &header, &plaintext).unwrap()
+    }
+
+    fn evidence(
+        &self,
+        kind: EvidenceKind,
+        sender: &Name,
+        seq0: u64,
+        frame: &Bytes,
+        proof: &Bytes,
+    ) -> ChannelEvidence {
+        ChannelEvidence::new(
+            kind,
+            self.id,
+            sender.clone(),
+            self.epoch,
+            seq0,
+            frame.clone(),
+            FaceId(9_001),
+            proof.clone(),
+            Timestamp(1),
+        )
+    }
+}
+
+/// Evidence that proves nothing from what the holder holds neither alerts nor bars: it is
+/// dropped and counted. A reader tells the holder nothing it can believe by naming a session and
+/// its sender: the frames must open under the channel's key, and what they contradict must be
+/// the sender's signature.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evidence_that_proves_nothing_neither_alerts_nor_bars() {
+    let t = remote2().await;
+    let (alice, bob) = (t.alice(), t.bob());
+    t.alice_sends(ChannelMode::Latest);
+    let reader = t.site().reader("reader");
+    reader
+        .app
+        .send(read_open(&reader.app, Some(alice.name()), latest()))
+        .await;
+    let o = opened_of(&reader.app).await;
+    let stats = || t.holder.dispatcher.stats();
+    let keys = Mint::of(&o);
+    let eve = ndn_security::Ed25519Signer::from_seed(&[9; 32], n("/eve/phone/KEY/1"));
+    let (forged, genuine) = (keys.data(5, b"forged"), keys.data(5, b"genuine"));
+    let sender = alice.name();
+    let real = keys.checkpoint(&*alice.inner.signer, 5, 6, &[&genuine]);
+    let other_key = Mint::under(o.id, [0x77; 32], o.key_epoch, o.aead);
+    let other_channel = Mint::under(o.id ^ 1, o.key.0, o.key_epoch, o.aead);
+
+    let mut said = 0;
+    let mut tell = async |evidence: ChannelEvidence| {
+        reader
+            .app
+            .send(Record::Evidence(Evidence { id: o.id, evidence }))
+            .await;
+        said += 1;
+    };
+    // Random octets.
+    let junk = Bytes::from_static(&[7; 80]);
+    tell(keys.evidence(EvidenceKind::Mismatch, sender, 5, &junk, &junk)).await;
+    // A frame and a checkpoint sealed under a key that is not the channel's.
+    let (f, c) = (
+        other_key.data(5, b"forged"),
+        other_key.checkpoint(&*alice.inner.signer, 5, 6, &[&genuine]),
+    );
+    tell(keys.evidence(EvidenceKind::Mismatch, sender, 5, &f, &c)).await;
+    // The key is the channel's and the frame is another channel's.
+    let f = other_channel.data(5, b"forged");
+    tell(keys.evidence(EvidenceKind::Mismatch, sender, 5, &f, &real)).await;
+    // A real frame and a real checkpoint that lists it: nothing is contradicted.
+    let c = keys.checkpoint(&*alice.inner.signer, 5, 6, &[&genuine]);
+    tell(keys.evidence(EvidenceKind::Mismatch, sender, 5, &genuine, &c)).await;
+    // A checkpoint that contradicts the frame but is not the sender's (the key is eve's).
+    let c = keys.checkpoint(&eve, 5, 6, &[&genuine]);
+    tell(keys.evidence(EvidenceKind::Mismatch, sender, 5, &forged, &c)).await;
+    // A checkpoint "that does not verify" which does.
+    tell(keys.evidence(EvidenceKind::BadCheckpoint, sender, 6, &real, &Bytes::new())).await;
+    // A conflict between a frame and itself.
+    tell(keys.evidence(EvidenceKind::Conflict, sender, 5, &genuine, &genuine)).await;
+    // A frame outside the range of the checkpoint.
+    let c = keys.checkpoint(&*alice.inner.signer, 7, 8, &[&keys.data(7, b"x")]);
+    tell(keys.evidence(EvidenceKind::Mismatch, sender, 5, &forged, &c)).await;
+
+    eventually("every record is judged", || {
+        stats().evidence_unproven + stats().evidence_ignored == said
+    })
+    .await;
+    assert_eq!(stats().evidence_unproven, said, "each is counted unproven");
+    assert_eq!(stats().evidence_raised, 0, "no alert");
+    assert!(bob.channel_evidence().is_empty(), "nothing enters the log");
+    assert!(t.host.barred.lock().is_empty(), "no face is barred");
+}
+
+/// A conflict is two authentic frames at one sequence: kept, and neither face is named or
+/// barred until a checkpoint says which frame is the sender's (as the node's own receivers).
+/// A checkpoint that opens under the key and is not the sender's is a holder of the key's, and
+/// does alert and bar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proven_conflict_is_kept_and_a_proven_bad_checkpoint_alerts_and_bars() {
+    let t = remote2().await;
+    let (alice, bob) = (t.alice(), t.bob());
+    t.alice_sends(ChannelMode::Latest);
+    let reader = t.site().reader("reader");
+    reader
+        .app
+        .send(read_open(&reader.app, Some(alice.name()), latest()))
+        .await;
+    let o = opened_of(&reader.app).await;
+    let heap = bob.space(&space()).unwrap();
+    let mut alerts = state_feed(&heap, StateNotices::ALERTS);
+    let stats = || t.holder.dispatcher.stats();
+    let keys = Mint::of(&o);
+    let (one, two) = (keys.data(5, b"one"), keys.data(5, b"two"));
+
+    reader
+        .app
+        .send(Record::Evidence(Evidence {
+            id: o.id,
+            evidence: keys.evidence(EvidenceKind::Conflict, alice.name(), 5, &two, &one),
+        }))
+        .await;
+    eventually("kept", || stats().evidence_kept == 1).await;
+    assert_eq!(bob.channel_evidence().len(), 1);
+    assert_eq!(stats().evidence_raised, 0);
+    assert!(t.host.barred.lock().is_empty());
+
+    let eve = ndn_security::Ed25519Signer::from_seed(&[9; 32], n("/eve/phone/KEY/1"));
+    let bad = keys.checkpoint(&eve, 5, 6, &[&one]);
+    reader
+        .app
+        .send(Record::Evidence(Evidence {
+            id: o.id,
+            evidence: keys.evidence(
+                EvidenceKind::BadCheckpoint,
+                alice.name(),
+                6,
+                &bad,
+                &Bytes::new(),
+            ),
+        }))
+        .await;
+    eventually("raised", || stats().evidence_raised == 1).await;
+    assert_eq!(*t.host.barred.lock(), vec![o.id]);
+    loop {
+        let GetNotice::Alert(alert) = notice(&mut alerts).await else {
+            continue;
+        };
+        assert!(
+            matches!(
+                alert,
+                crate::Alert::ChannelCheckpoint { channel, slot: 0, .. } if channel == o.id
+            ),
+            "{alert:?}"
+        );
+        break;
+    }
+    assert_eq!(stats().evidence_unproven, 0);
+}
+
+/// A sibling slot of this device: the checkpoints are the holder's own signatures. Evidence
+/// that proves a forgery alerts and keeps the evidence, and bars no face (the frames came from
+/// an app's ring, not over a link); what proves nothing does neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_about_a_sibling_slot_is_proved_too_and_never_bars() {
+    let t = solo_site().await;
+    let s = site_of(&t);
+    let reader = s.reader("reader");
+    reader
+        .app
+        .send(read_open(&reader.app, None, latest()))
+        .await;
+    let _a1 = s.author("a1", "/ring/a1", ChannelMode::Latest).await;
+    let o = opened_of(&reader.app).await;
+    let node = &t.bed.node;
+    let stats = || t.bed.rig.dispatcher.stats();
+    let keys = Mint::of(&o);
+    let (forged, genuine) = (keys.data(5, b"forged"), keys.data(5, b"genuine"));
+    let device = node.name().clone();
+
+    // Octets that are no frames, and a checkpoint that is not the holder's.
+    let junk = Bytes::from_static(&[7; 80]);
+    reader
+        .app
+        .send(Record::Evidence(Evidence {
+            id: o.id,
+            evidence: keys.evidence(EvidenceKind::Mismatch, &device, 5, &junk, &junk),
+        }))
+        .await;
+    let eve = ndn_security::Ed25519Signer::from_seed(&[9; 32], n("/eve/phone/KEY/1"));
+    let c = keys.checkpoint(&eve, 5, 6, &[&genuine]);
+    reader
+        .app
+        .send(Record::Evidence(Evidence {
+            id: o.id,
+            evidence: keys.evidence(EvidenceKind::Mismatch, &device, 5, &forged, &c),
+        }))
+        .await;
+    eventually("both unproven", || stats().evidence_unproven == 2).await;
+    assert_eq!(stats().evidence_raised, 0);
+    assert!(node.channel_evidence().is_empty());
+
+    // The holder's own signature over a checkpoint that does not list the frame: proved.
+    let c = keys.checkpoint(&*node.inner.signer, 5, 6, &[&genuine]);
+    reader
+        .app
+        .send(Record::Evidence(Evidence {
+            id: o.id,
+            evidence: keys.evidence(EvidenceKind::Mismatch, &device, 5, &forged, &c),
+        }))
+        .await;
+    eventually("raised", || stats().evidence_raised == 1).await;
+    assert_eq!(node.channel_evidence().len(), 1);
+    assert!(
+        t.host.barred.lock().is_empty(),
+        "an app's ring has no face to bar"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
