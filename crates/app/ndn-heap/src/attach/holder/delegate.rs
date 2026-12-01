@@ -64,6 +64,9 @@ use crate::chan::wire::ChannelMode;
 use crate::error::NextStep;
 use crate::host::NodeHandle;
 
+#[cfg(test)]
+mod tests;
+
 /// The octets of one item of a witnessed checkpoint's list: the frame's `seq0` and its hash.
 const ITEM_LEN: usize = 8 + HASH_LEN;
 
@@ -847,6 +850,9 @@ impl Conn {
         issued.slot.store(opened.slot, Ordering::Release);
         *issued.key.lock() = Some((Zeroizing::new(*opened.key.expose()), opened.key_epoch));
         // The connection may have ended while the ring was bound: then the channel goes with it.
+        // The connection's record and the live table are made in one step under `st` (the live
+        // table is a leaf), so that a teardown, which takes the ids from `st` and sweeps the live
+        // table, never finds a channel in one and not the other.
         {
             let mut st = self.st.lock();
             if st.closing {
@@ -863,8 +869,8 @@ impl Conn {
                 ));
             }
             st.channels.insert(id);
+            delegate.live.lock().insert(id, Arc::clone(&issued));
         }
-        delegate.live.lock().insert(id, Arc::clone(&issued));
         delegate.record(
             Instant::now(),
             Issuance {
@@ -1130,20 +1136,27 @@ impl Conn {
             ));
         }
         let node = self.node().inner;
-        let Some(current) = node.chan_epoch_of(&issued.space, issued.mode, issued.slot()) else {
-            return Err(not_yours());
+        // The channel's key epoch as the node has it now (the channel is gone: not this
+        // connection's). Asked again at the signature, after the witness wait.
+        let in_force = || -> Result<(), Refusal> {
+            let Some(current) = node.chan_epoch_of(&issued.space, issued.mode, issued.slot())
+            else {
+                return Err(not_yours());
+            };
+            if r.key_epoch != current {
+                return Err(Refusal::new(
+                    CkptReason::EpochStale,
+                    format!(
+                        "the message is under key epoch {} and the channel's is {current}: take \
+                         the REKEY the holder sent, seal under the new key, and build the \
+                         checkpoint under {current}",
+                        r.key_epoch
+                    ),
+                ));
+            }
+            Ok(())
         };
-        if r.key_epoch != current {
-            return Err(Refusal::new(
-                CkptReason::EpochStale,
-                format!(
-                    "the message is under key epoch {} and the channel's is {current}: take the \
-                     REKEY the holder sent, seal under the new key, and build the checkpoint \
-                     under {current}",
-                    r.key_epoch
-                ),
-            ));
-        }
+        in_force()?;
         // 3. The range.
         issued.signing.lock().range(&message)?;
         // 4. The witness: the list is required and is what the holder read.
@@ -1165,9 +1178,14 @@ impl Conn {
                 .map_err(|differs| Refusal::new(CkptReason::ListDiffers, differs.0))?;
         }
         // 5. The rate. 6. The signature (the one path the node's own checkpoints take), then the
-        //    range is spent and logged.
+        //    range is spent and logged. The witness wait above lets a close, an end or a re-key
+        //    land: the channel and its epoch are looked at again, in the step that signs.
         let signature = {
             let mut signing = issued.signing.lock();
+            if issued.is_retired() {
+                return Err(not_yours());
+            }
+            in_force()?;
             signing.rate(
                 Claim {
                     octets: r.octets,

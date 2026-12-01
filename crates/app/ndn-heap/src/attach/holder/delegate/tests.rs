@@ -1,0 +1,191 @@
+//! What the holder keeps for a delegated channel, held to its invariants with the locks the
+//! tests take themselves: the connection's record of its channels and the live table agree
+//! whenever the connection's `st` is free (a teardown that reads one and sweeps the other leaks
+//! the difference), and the signature is the last step, taken with the channel's own state
+//! looked at again.
+
+use std::time::Duration;
+
+use ndn_transport::SideKind;
+
+use crate::attach::auth::Right;
+use crate::attach::error_map::CkptReason;
+use crate::attach::holder_delegate_tests::{Signed, frame, limits, request, ringed, sign};
+use crate::attach::holder_kit::eventually;
+use crate::attach::limits::DelegateLimits;
+use crate::attach::limits::DispatcherLimits;
+use crate::attach::wire::{ChanClose, ChanOpen, Record, Secret};
+use crate::chan::channels::Asker;
+use crate::chan::ring::frame_hash;
+use crate::chan::wire::ChannelMode;
+use crate::node::tests::space;
+use crate::rt::Instant;
+use crate::test_kit::n;
+
+/// A connection that is lost between the record of a channel in its `st` and the channel's entry
+/// in the live table leaks the channel: the teardown takes the ids from `st`, finds none of them
+/// live, and nothing ever ends it (its slot, its place, the relay binding and `K` stay). The
+/// test holds the live table, as the thread that is between the two does, and looks at `st`
+/// whenever it can take it: it never says a channel the live table lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_is_in_the_live_table_whenever_the_connections_record_says_it_is() {
+    let t = ringed(limits()).await;
+    t.grant("a", Right::Write);
+    let a = t.bed.rig.attach("a");
+    let (first, _ring) = t.opened(&a.app, "/ring/1").await;
+    let delegate = t.bed.rig.dispatcher.delegate().expect("R9 is enabled");
+    let conn = delegate
+        .issued(first.id)
+        .and_then(|i| i.conn.upgrade())
+        .expect("the channel's connection is up");
+
+    // The second open is made to wait for the live table.
+    let (ring, offered) = t.ring("/ring/2").await;
+    let live = delegate.live.lock();
+    let req = a.app.req();
+    a.app
+        .send(Record::ChanOpen(ChanOpen {
+            req,
+            space: space(),
+            mode: ChannelMode::Latest,
+            ring_name: ring,
+            ring_secret: Secret(offered.secret),
+            relay_secret: Secret(offered.relay_secret),
+            frame_max: 1200,
+        }))
+        .await;
+    let until = std::time::Instant::now() + Duration::from_millis(800);
+    while std::time::Instant::now() < until {
+        if let Some(st) = conn.st.try_lock_for(Duration::from_millis(5)) {
+            assert!(
+                st.channels.len() <= live.len(),
+                "the connection's record holds {} channels and the live table {}: a connection \
+                 lost now ends the first and never finds the second",
+                st.channels.len(),
+                live.len()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    drop(live);
+    let answer = a.app.answer_of(req).await.record;
+    assert!(matches!(answer, Record::ChanOpened(_)), "{answer:?}");
+    assert_eq!(delegate.live_count(), 2);
+    assert_eq!(conn.st.lock().channels.len(), 2);
+}
+
+/// A holder whose witnessed app `w` may wait for its frames up to ten seconds.
+async fn witnessing() -> crate::attach::holder_delegate_tests::Ringed {
+    let t = ringed(DispatcherLimits {
+        delegate: Some(DelegateLimits {
+            witness_wait: Duration::from_secs(10),
+            ..DelegateLimits::default()
+        }),
+        ..limits()
+    })
+    .await;
+    t.bed.rig.auth.witnessed.lock().insert("w".into());
+    t.grant("w", Right::Write);
+    t
+}
+
+/// A `CHAN_CLOSE` that lands after the request was judged, and after the witness wait, and
+/// before it is signed leaves no signature for a closed channel: the last step looks at the
+/// channel again. (The request is held at the last step by the test, which holds the channel's
+/// signing state as the thread that is in that window does.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_is_not_signed_for_a_channel_closed_since_it_was_judged() {
+    let t = witnessing().await;
+    let w = t.bed.rig.attach("w");
+    let (o, ring) = t.opened(&w.app, "/ring/1").await;
+    let delegate = t.bed.rig.dispatcher.delegate().expect("R9 is enabled");
+    let issued = delegate.issued(o.id).expect("the channel is live");
+
+    // The list names a frame the holder has not read yet: the request waits for it (and is
+    // spawned off the connection's loop).
+    let f1 = frame(o.id, 1, SideKind::Data, 1);
+    let r = request(&w.app, o.id, 0, 0, 2, &[(1, frame_hash(&f1))], true);
+    let req = r.req;
+    w.app.send(Record::CkptSign(r)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let hold = issued.signing.lock();
+    ring.carrier.try_send_datagram(f1).unwrap();
+    // The wait ends well and the request is at the signature, held there.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.app.send(Record::ChanClose(ChanClose { id: o.id })).await;
+    eventually("the channel is closed", || delegate.live_count() == 0).await;
+    drop(hold);
+
+    match w.app.answer_of(req).await.record {
+        Record::CkptRefused(refused) => assert_eq!(refused.reason, CkptReason::NotYours),
+        other => panic!("a closed channel's checkpoint is not signed: {other:?}"),
+    }
+    assert_eq!(t.bed.rig.dispatcher.stats().ckpt_signed, 0);
+}
+
+/// The witness wait is up to `witness_wait`; a re-key that lands in it makes the epoch of the
+/// message stale, and the signature is not given under the old key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_that_waited_for_the_witness_is_not_signed_under_a_key_replaced_meanwhile() {
+    let t = ringed(DispatcherLimits {
+        delegate: Some(DelegateLimits {
+            witness_wait: Duration::from_secs(10),
+            ..DelegateLimits::default()
+        }),
+        ..limits()
+    })
+    .await;
+    t.bed.rig.auth.witnessed.lock().insert("w".into());
+    t.grant("w", Right::Write);
+    let w = t.bed.rig.attach("w");
+    let (o, ring) = t.opened(&w.app, "/ring/1").await;
+    assert!(o.witness);
+
+    // The list names a frame the holder has not read yet: it waits for it.
+    let f1 = frame(o.id, 1, SideKind::Data, 1);
+    let r = request(&w.app, o.id, 0, 0, 2, &[(1, frame_hash(&f1))], true);
+    let req = r.req;
+    w.app.send(Record::CkptSign(r)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A receiver is admitted and then no longer stands: the channel is re-keyed.
+    let channels = &t.bed.node.inner.chan.channels;
+    let (device, person, key) = (n("/bob/phone"), n("/bob"), n("/bob/phone/KEY"));
+    let asker = Asker {
+        device: &device,
+        person: &person,
+        key: &key,
+        wanted: 3600,
+        new: false,
+        stream: true,
+        slot: Some(o.slot),
+    };
+    channels
+        .admit(
+            &space(),
+            ChannelMode::Latest,
+            &asker,
+            None,
+            (0, 0),
+            Instant::now(),
+        )
+        .unwrap();
+    channels.rejudged(&space(), (1, 1), None, Instant::now(), |_, _| false);
+    // Now the frame arrives, and the wait ends well.
+    ring.carrier.try_send_datagram(f1).unwrap();
+
+    match w.app.answer_of(req).await.record {
+        Record::CkptRefused(refused) => assert_eq!(refused.reason, CkptReason::EpochStale),
+        other => panic!("a message under a replaced key is not signed: {other:?}"),
+    }
+    // The message under the key in force is signed.
+    let again = request(
+        &w.app,
+        o.id,
+        1,
+        0,
+        2,
+        &[(1, frame_hash(&frame(o.id, 1, SideKind::Data, 1)))],
+        true,
+    );
+    assert!(matches!(sign(&w.app, again).await, Signed::Yes(_)));
+}
