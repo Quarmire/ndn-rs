@@ -121,7 +121,10 @@ fn a_pairing_first_contact_routes_the_ca_hint_and_no_ndncert_name() {
     let ca = n("/ann/CA");
     let scope = introduction_prefixes(&ca);
     let routed = |name: &Name| scope.iter().any(|p| name.has_prefix(p));
-    assert!(routed(&crate::wire::hint_name(&ca, &[7; crate::wire::HINT_TOKEN_LEN])));
+    assert!(routed(&crate::wire::hint_name(
+        &ca,
+        &[7; crate::wire::HINT_TOKEN_LEN]
+    )));
     for verb in ["INFO", "PROBE", "NEW", "CHALLENGE", "STATUS", "KEY"] {
         assert!(!routed(&ca.clone().append(verb)), "{verb}");
     }
