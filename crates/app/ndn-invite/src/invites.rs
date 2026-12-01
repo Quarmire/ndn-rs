@@ -127,6 +127,9 @@ pub(crate) struct Held {
 pub(crate) struct State {
     /// The own offers, by id.
     pub(crate) offers: BTreeMap<OfferId, Held>,
+    /// The store keys of the offer notes `restore` read back and skipped: they do not
+    /// decode, hold no offer, are named otherwise or are not signed by this device.
+    pub(crate) damaged: Vec<Name>,
     /// The own offers that publish a hint record, by their hint token: an Interest
     /// for `<D>/32=hint/<token>` is answered only for a token held here.
     pub(crate) hints: BTreeMap<[u8; HINT_TOKEN_LEN], OfferId>,
@@ -239,6 +242,7 @@ impl Invites {
             own_public,
             state: Mutex::new(State {
                 offers: BTreeMap::new(),
+                damaged: Vec::new(),
                 hints: BTreeMap::new(),
                 hint_served: BTreeMap::new(),
                 queued: 0,
@@ -423,6 +427,7 @@ impl Inner {
             let name = offer_name(device, &id);
             let Ok(data) = Data::decode(wire.clone()) else {
                 tracing::warn!(%name, "an offer note that does not decode; ignored");
+                st.damaged.push(key);
                 continue;
             };
             let record = data
@@ -430,10 +435,12 @@ impl Inner {
                 .and_then(|c| IntroRecord::decode(c.clone()).ok());
             let Some(IntroRecord::Offer(body)) = record else {
                 tracing::warn!(%name, "an offer note that holds no offer; ignored");
+                st.damaged.push(key);
                 continue;
             };
             if *data.name != name {
                 tracing::warn!(%name, "an offer note named otherwise than its key; ignored");
+                st.damaged.push(key);
                 continue;
             }
             // The device's own key signed every offer it made: a note that anyone else
@@ -451,6 +458,7 @@ impl Inner {
             });
             if !signed {
                 tracing::warn!(%name, "an offer note the device's key did not sign; ignored");
+                st.damaged.push(key);
                 continue;
             }
             let hint = store::hint_key(&id);

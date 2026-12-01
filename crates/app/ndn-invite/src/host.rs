@@ -18,7 +18,8 @@ use crate::wire::{WireError, bad, each, read_candidate, read_digest, tlv, write_
 // ---- what callers see -------------------------------------------------------------------------
 
 /// What an offer grants.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
     /// The joiner reads the space.
     Reader,

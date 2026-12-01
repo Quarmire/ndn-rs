@@ -106,7 +106,8 @@ pub fn accepted_key(id: &OfferId) -> Name {
     of_id("accepted", id)
 }
 
-/// `closed/<id>`: that the offer was closed.
+/// `closed/<id>`: that the offer was closed; one octet says why
+/// ([`ClosedWhy`](crate::ClosedWhy)). Any value closes.
 pub fn closed_key(id: &OfferId) -> Name {
     of_id("closed", id)
 }

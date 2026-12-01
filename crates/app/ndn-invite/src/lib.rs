@@ -36,6 +36,7 @@ pub(crate) mod join_hint;
 pub(crate) mod marks;
 pub(crate) mod notes;
 pub(crate) mod offer;
+pub(crate) mod offers;
 pub mod policy;
 pub mod proofs;
 pub(crate) mod sealed;
@@ -71,6 +72,8 @@ mod mirror_tests;
 #[cfg(test)]
 mod offer_tests;
 #[cfg(test)]
+mod offers_tests;
+#[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
 mod proofs_tests;
@@ -90,6 +93,7 @@ pub use crate::host::{
     JOINED_WRITERS_MAX, Joined, JoinedFolder, LINK_HINT_CANDIDATES_MAX, LinkHint, Offer, Role,
 };
 pub use crate::invites::{Entropy, InviteConfig, Invites};
+pub use crate::offers::{ClosedWhy, OfferEntry, OfferListing, OfferState};
 pub use crate::policy::{DEPARTURE_FOR, HINT_RETRIES_MAX, IntroPolicy, IntroRefusal};
 pub use crate::proofs::{SECRET_LEN, hint_token};
 pub use crate::short::{Contact, SHORT_FINGERPRINT_LEN, ShortCode, ShortError};
