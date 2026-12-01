@@ -17,6 +17,7 @@ pub mod client;
 pub mod context_store;
 pub mod context_update;
 pub mod cut_file;
+pub mod devices;
 pub mod ecdh;
 pub mod ending;
 pub mod enroll_target;
@@ -81,6 +82,7 @@ pub use context_update::{
     relay_narrowing, revocations_to_add, schema_change, split_full_name,
 };
 pub use cut_file::{CutFile, CutFileError};
+pub use devices::{DeviceEntry, DeviceState, DeviceStates, RevokedBy};
 pub use ecdh::{EcdhKeypair, SessionKey};
 pub use ending::{Ending, EndingKey, ending_keys, lapsed_for_roles};
 pub use enroll_target::{EnrollTarget, EnrollTargetError};

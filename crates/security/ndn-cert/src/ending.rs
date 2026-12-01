@@ -29,7 +29,8 @@
 use ndn_packet::Name;
 use ndn_security::{Certificate, SignedTrustContext};
 
-use crate::context_update::key_name_of;
+use crate::devices::{DeviceState, key_spans, states};
+use crate::policy::RolePolicy;
 
 /// Why a key's authority over Data ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,43 +53,11 @@ pub struct EndingKey {
     pub held_before: u64,
 }
 
-const NS_PER_MS: u64 = 1_000_000;
-
-/// Per key of `ctx`'s namespace that ending may list, from the certificates
-/// `issued`: its first NotBefore and its last NotAfter, in ms. Never a key
-/// `ctx` revokes, an anchor's key or a key under `<ns>/CA`.
-fn key_spans(ctx: &SignedTrustContext, issued: &[Certificate]) -> Vec<(Name, u64, u64)> {
-    let namespace = ctx.namespace();
-    let ca = namespace.clone().append("CA");
-    let mut keys: Vec<(Name, u64, u64)> = Vec::new();
-    for cert in issued {
-        let Some(key) = key_name_of(&cert.name) else {
-            continue;
-        };
-        if !key.has_prefix(namespace)
-            || key.has_prefix(&ca)
-            || ctx.is_revoked(&key)
-            || ctx.anchors().iter().any(|a| a.key().has_prefix(&key))
-        {
-            continue;
-        }
-        let (from, until) = (cert.valid_from / NS_PER_MS, cert.valid_until / NS_PER_MS);
-        match keys.iter_mut().find(|(k, _, _)| *k == key) {
-            Some((_, first, last)) => {
-                *first = (*first).min(from);
-                *last = (*last).max(until);
-            }
-            None => keys.push((key, from, until)),
-        }
-    }
-    keys
-}
-
 /// The keys of `ctx`'s namespace, from the certificates `issued`, that are
 /// lapsed at `now` (ms since the Unix epoch) and of a device role among
 /// `roles` (role names), whatever `ctx` itself lists in `DataRequiresCut`:
 /// the keys a context listing exactly `roles` would refuse the Data of.
-/// Ordered by key name.
+/// Never a key `ctx` revokes. Ordered by key name.
 pub fn lapsed_for_roles(
     ctx: &SignedTrustContext,
     issued: &[Certificate],
@@ -97,16 +66,19 @@ pub fn lapsed_for_roles(
 ) -> Vec<EndingKey> {
     let mut lapsed: Vec<EndingKey> = key_spans(ctx, issued)
         .into_iter()
-        .filter(|(key, _, last)| {
-            *last < now
+        .filter(|span| {
+            span.last < now
+                && !ctx.is_revoked(&span.key)
                 && ctx
-                    .role_of(key)
+                    .role_of(&span.key)
                     .is_some_and(|role| roles.iter().any(|r| r.as_bytes() == role))
         })
-        .map(|(key, _, last)| EndingKey {
-            key,
-            why: Ending::Lapsed { not_after: last },
-            held_before: last,
+        .map(|span| EndingKey {
+            key: span.key,
+            why: Ending::Lapsed {
+                not_after: span.last,
+            },
+            held_before: span.last,
         })
         .collect();
     lapsed.sort_by(|a, b| a.key.cmp(&b.key));
@@ -121,43 +93,39 @@ pub fn lapsed_for_roles(
 /// earlier of the two. Never an anchor's key or a key under `<ns>/CA`; the
 /// root device's own admin key is listed like any other once it lapses.
 /// Ordered by key name.
+///
+/// The filter of [`states`] to key to end and replaced, so the devices
+/// list and this list cannot disagree. What the CA's record revokes is
+/// listed: only a version's revocation ends a key's authority over Data.
 pub fn ending_keys(ctx: &SignedTrustContext, issued: &[Certificate], now: u64) -> Vec<EndingKey> {
-    let keys = key_spans(ctx, issued);
-    let identity = |key: &Name| {
-        let comps = key.components();
-        Name::from_components(comps[..comps.len().saturating_sub(2)].iter().cloned())
-    };
-    let mut ending: Vec<EndingKey> = Vec::new();
-    for (key, first, last) in &keys {
-        let lapsed = (ctx.requires_cut_for(key) && *last < now)
-            .then_some(Ending::Lapsed { not_after: *last });
-        // The next key of the same identity the CA certified after this one.
-        let replaced = keys
-            .iter()
-            .filter(|(other, from, _)| {
-                other != key && identity(other) == identity(key) && from > first && *from <= now
-            })
-            .min_by_key(|(other, from, _)| (*from, other.clone()))
-            .map(|(by, from, _)| Ending::Replaced {
-                by: by.clone(),
-                enrolled: *from,
-            });
-        let at = |e: &Ending| match e {
-            Ending::Lapsed { not_after } => *not_after,
-            Ending::Replaced { enrolled, .. } => *enrolled,
-        };
-        let why = match (lapsed, replaced) {
-            (Some(l), Some(r)) => Some(if at(&r) < at(&l) { r } else { l }),
-            (l, r) => l.or(r),
-        };
-        if let Some(why) = why {
-            ending.push(EndingKey {
-                key: key.clone(),
-                held_before: at(&why),
-                why,
-            });
-        }
-    }
+    // Renewal is no ending: which roles renew does not matter here.
+    let roles = RolePolicy::new(ctx.namespace().clone());
+    let mut ending: Vec<EndingKey> = states(ctx, issued, &|_| None, &roles, now)
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry.state {
+            DeviceState::KeyToEnd {
+                lapsed_at,
+                held_before,
+            } => Some(EndingKey {
+                key: entry.key,
+                why: Ending::Lapsed {
+                    not_after: lapsed_at,
+                },
+                held_before,
+            }),
+            DeviceState::Replaced {
+                by,
+                enrolled,
+                held_before,
+            } => Some(EndingKey {
+                key: entry.key,
+                why: Ending::Replaced { by, enrolled },
+                held_before,
+            }),
+            _ => None,
+        })
+        .collect();
     ending.sort_by(|a, b| a.key.cmp(&b.key));
     ending
 }
@@ -169,6 +137,8 @@ mod tests {
     use ndn_security::KeyRole;
 
     use super::*;
+
+    const NS_PER_MS: u64 = 1_000_000;
 
     fn n(s: &str) -> Name {
         s.parse().unwrap()
