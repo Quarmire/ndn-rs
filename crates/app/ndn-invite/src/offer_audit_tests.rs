@@ -10,7 +10,7 @@
 //! A child of `offer_tests`: it uses its `Inviter`.
 
 use bytes::Bytes;
-use ndn_heap::{Alert, GetNotice, GetOptions, Live, Readers, Select, Share, StateNotices};
+use ndn_heap::{Readers, Share};
 use ndn_packet::encode::DataBuilder;
 use ndn_security::confidentiality::{ContentKey, wrap_ck_to};
 use ndn_trust_envelope::TrustEnvelope;
@@ -1186,6 +1186,11 @@ async fn a_later_rollback_closes_the_offers_made_since_the_first() {
         !laptop.store.contains(&store::closed_key(&later_id)),
         "precondition: the new offer starts open"
     );
+    // The rollbacks the laptop's space has counted when the offer is made: one more, and the
+    // offer is closed (every `Alert::RolledBack` above the count acted on closes the offers
+    // held then, `Heap::rollbacks`).
+    let mine = heap(laptop, &notebook());
+    let before = mine.rollbacks();
 
     // A copy of the laptop's key, over a store of its own, signs an entry in the space.
     let copy_run = CancellationToken::new();
@@ -1199,59 +1204,48 @@ async fn a_later_rollback_closes_the_offers_made_since_the_first() {
     )
     .await;
     let theirs = copy.node.open(&notebook()).await.unwrap();
+    // The copy's store is empty, so it signs at seq 1 (heap.md §4.5 rule 2) until the laptop's
+    // own entries arrive and it resumes above them (§4.8 rule 3). An entry it signs at a seq
+    // the laptop holds is no rollback there (the laptop has that seq, and never fetches the
+    // copy's), so it signs once it holds the entry that admitted Bob and what it has heard of,
+    // and signs again while the laptop counts no new rollback: each entry is one seq higher,
+    // and the first above the laptop's own head is a rollback when it arrives. The laptop's
+    // count, not a time, says it was; the pause between two entries only spaces them.
     for _ in 0..300 {
-        if theirs.members_known() {
+        if theirs.members_known() && theirs.members().writers.contains(&n("/bob")) && theirs.ready()
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(theirs.members_known(), "the copy never held the space");
-    let mut signed = None;
-    for _ in 0..300 {
-        match theirs
+    assert!(
+        theirs.members().writers.contains(&n("/bob")) && theirs.ready(),
+        "the copy never held the laptop's entries"
+    );
+    let mut signed = Vec::new();
+    'signing: for _ in 0..300 {
+        let put = theirs
             .put(
                 &n("/copy"),
                 Bytes::from_static(b"signed by a copy"),
                 Default::default(),
             )
-            .await
-        {
-            Ok(id) => {
-                signed = Some(id.seq);
-                break;
+            .await;
+        let Ok(id) = put else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        signed.push(id.seq);
+        for _ in 0..40 {
+            if mine.rollbacks() > before {
+                break 'signing;
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    let signed = signed.expect("the copy never wrote into the space");
-    // The laptop tells RolledBack for that entry.
-    let mine = heap(laptop, &notebook());
-    let mut alerts = mine
-        .get(
-            Select::Prefix(Name::root()),
-            GetOptions {
-                kept: false,
-                live: Live::Off,
-                state: StateNotices::ALERTS,
-                ..GetOptions::default()
-            },
-        )
-        .unwrap();
-    let told = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(notice) = alerts.next().await {
-            if let Err(GetNotice::Alert(Alert::RolledBack { seen, .. })) = notice
-                && seen >= signed
-            {
-                return true;
-            }
-        }
-        false
-    })
-    .await;
-    assert_eq!(
-        told,
-        Ok(true),
-        "precondition: the laptop never told RolledBack for seq {signed}"
+    assert!(
+        mine.rollbacks() > before,
+        "precondition: the laptop counted no rollback for the copy's entries at seqs {signed:?}"
     );
     let dave = phone_of("/dave").await;
     let got = answer(laptop, ask(&dave, laptop, &later.offer, &intro.secret, &[])).await;
