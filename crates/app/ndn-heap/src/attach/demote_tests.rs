@@ -5,6 +5,7 @@
 //! scripted driver stands for the holder where a case needs its exact words.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -642,6 +643,67 @@ async fn demote_refuses_while_an_attached_apps_connection_is_live_and_changes_no
         .demote(config())
         .await
         .expect("no connection is live");
+}
+
+/// A demotion refused for a served connection never shows the node as demoting: the refusal is
+/// made before the claim, so no request of an app is refused for it, not even for a moment. A
+/// thread watches `is_demoting` while many refused demotions run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_demote_refused_for_a_served_connection_never_shows_the_node_as_demoting() {
+    let bed = Bed::new().await;
+    bed.node.inner.link_begins();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (inner, stop, seen) = (
+            Arc::clone(&bed.node.inner),
+            Arc::clone(&stop),
+            Arc::clone(&seen),
+        );
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if inner.is_demoting() {
+                    seen.store(true, Ordering::Release);
+                }
+            }
+        })
+    };
+    for _ in 0..20_000 {
+        let e = bed.node.demote(config()).await.unwrap_err();
+        assert!(matches!(e, HeapError::NotReady { .. }), "{e:?}");
+    }
+    stop.store(true, Ordering::Release);
+    watcher.join().unwrap();
+    assert!(
+        !seen.load(Ordering::Acquire),
+        "a refused demotion showed the node as demoting"
+    );
+    assert!(!bed.node.inner.is_demoting());
+    bed.node.inner.link_ends();
+    let _attached = bed
+        .node
+        .demote(config())
+        .await
+        .expect("no connection is live");
+}
+
+/// A handover that panics inside leaves the demotion failed for good, said so, not "under way"
+/// for ever: the node is half handed over and the process is to be restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_that_panics_leaves_the_demotion_failed_for_good_and_says_so() {
+    let bed = Bed::new().await;
+    bed.node
+        .inner
+        .fail_handover
+        .store(true, std::sync::atomic::Ordering::Release);
+    for attempt in 0..2 {
+        let e = bed.node.demote(config()).await.unwrap_err();
+        let HeapError::Local { reason } = &e else {
+            panic!("attempt {attempt}: {e:?}");
+        };
+        assert!(reason.contains("restart the process"), "{reason}");
+        assert_eq!(e.next(), NextStep::FixLocal);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

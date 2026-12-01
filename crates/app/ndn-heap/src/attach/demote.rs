@@ -98,6 +98,23 @@ impl Drop for Under<'_> {
     }
 }
 
+/// Armed in the handover's task: if the task ends without finishing (a panic, or a runtime that
+/// shut down), the demotion is **failed for good** (`demotion` 3), not under way for ever. The
+/// node is then half handed over (its cells are swapped, its channels may be open); nothing
+/// here undoes that, and every later `demote` says so.
+struct Failing {
+    node: Arc<NodeInner>,
+    armed: bool,
+}
+
+impl Drop for Failing {
+    fn drop(&mut self) {
+        if self.armed {
+            self.node.demotion.store(3, Ordering::Release);
+        }
+    }
+}
+
 impl NodeInner {
     /// A dispatcher run began serving an attached app on this node.
     pub(crate) fn link_begins(&self) {
@@ -263,6 +280,14 @@ impl Node {
     /// [`HeapError::Local`] for a node that was stopped. Every error leaves the node as it was.
     pub async fn demote(&self, config: AttachedConfig) -> Result<AttachedNode, HeapError> {
         let inner = &self.inner;
+        // A served connection refuses before anything is claimed: a refused attempt never shows
+        // the node as demoting, so no request of an app is refused for it, not even for a
+        // moment. It is asked again below, once the claim stops a new connection from
+        // beginning.
+        let links = inner.links();
+        if links > 0 {
+            return Err(links_served(links));
+        }
         match inner
             .demotion
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -274,6 +299,7 @@ impl Node {
                         .into(),
                 });
             }
+            Err(3) => return Err(failed_inside()),
             Err(_) => {
                 // A demotion whose caller went away has finished and kept its attached node.
                 return Self::collect(inner);
@@ -290,13 +316,7 @@ impl Node {
         }
         let links = inner.links();
         if links > 0 {
-            return Err(HeapError::NotReady {
-                name: Name::root(),
-                why: format!(
-                    "{links} attached app connection(s) are still served on this node: tell each \
-                     app `HOLDER_LEAVING` and let the dispatcher's runs end, then demote"
-                ),
-            });
+            return Err(links_served(links));
         }
         let leases = inner.live_leases();
         let stray = inner.uncarried(&leases);
@@ -346,19 +366,21 @@ impl Node {
         // own: the cells are swapped, and a caller that drops this future must not leave the
         // node half handed over (`demotion` at 1 for good, the attached node lost). The task
         // finishes whatever becomes of this future and keeps the attached node for the caller
-        // that asks again.
-        let finish = tokio::spawn(hand_over(
-            Arc::clone(inner),
-            attached,
-            shared,
-            spaces,
-            retired,
-            leases,
-        ));
+        // that asks again. If the task itself fails (a panic), the demotion is failed for good
+        // (`Failing`), and this caller and every later one are told so.
+        let finish = tokio::spawn({
+            let node = Arc::clone(inner);
+            async move {
+                let mut failing = Failing {
+                    node: Arc::clone(&node),
+                    armed: true,
+                };
+                hand_over(node, attached, shared, spaces, retired, leases).await;
+                failing.armed = false;
+            }
+        });
         if finish.await.is_err() {
-            return Err(HeapError::Local {
-                reason: "the handover of this node failed inside (see the log)".into(),
-            });
+            return Err(failed_inside());
         }
         Self::collect(inner)
     }
@@ -377,6 +399,26 @@ impl Node {
     }
 }
 
+/// A demotion refused for the dispatcher's runs that still serve an attached app.
+fn links_served(links: usize) -> HeapError {
+    HeapError::NotReady {
+        name: Name::root(),
+        why: format!(
+            "{links} attached app connection(s) are still served on this node: tell each \
+             app `HOLDER_LEAVING` and let the dispatcher's runs end, then demote"
+        ),
+    }
+}
+
+/// What a demotion says once its handover failed inside: the node is half handed over.
+fn failed_inside() -> HeapError {
+    HeapError::Local {
+        reason: "the demotion of this node failed inside (see the log) and left it half handed \
+                 over: restart the process"
+            .into(),
+    }
+}
+
 /// Demote, part 1's second half: the calls in flight finish, the live sinks are told, the node
 /// closes and lets go of its store. The attached node is kept in `inner.demoted` for the caller.
 async fn hand_over(
@@ -387,6 +429,10 @@ async fn hand_over(
     retired: Vec<Arc<Backend>>,
     leases: Vec<Arc<Lease>>,
 ) {
+    #[cfg(test)]
+    if inner.fail_handover.load(Ordering::Acquire) {
+        panic!("a handover that fails inside: a test made it");
+    }
     // The calls in flight each hold the backend they began on: it is alone when they end.
     let drained = async {
         while retired.iter().any(|backend| Arc::strong_count(backend) > 1) {

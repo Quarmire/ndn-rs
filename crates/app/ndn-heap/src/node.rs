@@ -244,9 +244,14 @@ pub(crate) struct NodeInner {
     /// The store's gate: released when the node hands over (feature `attach`).
     #[cfg(feature = "attach")]
     pub(crate) gate: Arc<crate::store_gate::StoreGate>,
-    /// Where a demotion stands: 0 none, 1 under way, 2 done (feature `attach`).
+    /// Where a demotion stands: 0 none, 1 under way, 2 done, 3 failed inside for good (the
+    /// handover task panicked: the node is half handed over, the process restarts) (feature
+    /// `attach`).
     #[cfg(feature = "attach")]
     pub(crate) demotion: AtomicU8,
+    /// A test makes the handover's task panic.
+    #[cfg(all(test, feature = "attach"))]
+    pub(crate) fail_handover: std::sync::atomic::AtomicBool,
     /// The attached node a finished demotion keeps for the caller that asks again, when the
     /// caller that began it went away (feature `attach`).
     #[cfg(feature = "attach")]
@@ -373,6 +378,8 @@ impl Node {
             leases: Mutex::new(Vec::new()),
             #[cfg(feature = "attach")]
             demotion: AtomicU8::new(0),
+            #[cfg(all(test, feature = "attach"))]
+            fail_handover: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "attach")]
             demoted: Mutex::new(None),
             #[cfg(feature = "attach")]
