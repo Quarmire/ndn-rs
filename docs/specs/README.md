@@ -16,6 +16,7 @@ define the bytes on the wire:
 | [ndncert-extensions.md](ndncert-extensions.md) | NDNCERT extensions: approval (CA/APPROVAL, CA/PENDING, CA/STATUS, verification code), renewal challenge, invite tokens |
 | [trust-envelope.md](trust-envelope.md) | `ndn-trust://` envelopes: kinds, TLV 0x0470–0x049F, carriage forms incl. QR |
 | [recovery-kit.md](recovery-kit.md) | Recovery kits: BIP39 → Ed25519 recovery key, key naming, file kit (PBES2), hardware kit |
+| [pairing.md](pairing.md) | Pairing: a device that runs the namespace's CA shows a short code (`/<ns>/CA contact words`) another of the person's devices enrols by; derivations, the CA-signed `PairHint`/`PairGone` records (block 0x0840–0x085F), lifetime, contact choice, joiner verification order, approval, refusals |
 | [local-refusal.md](local-refusal.md) | NackReason 170–176 for local faces |
 | [mgmt-trust.md](mgmt-trust.md) | Trust management outcomes: refusal codes, next-step classes, details, per-verb catalogues (trust-admin, approvals, links, side routes, invites, root-device operations, notifications) |
 
