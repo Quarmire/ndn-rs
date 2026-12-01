@@ -2003,6 +2003,10 @@ impl SideTable {
         }
         q.sinks -= removed;
         if kept.is_empty() {
+            // The route is over. A frame in flight still holds this `Arc` (`on_frame` reads the
+            // route before it takes the quota lock), so empty it: the pass that comes with the
+            // stale `Arc` then finds no sink to count again, and removal is idempotent.
+            route.sinks.store(Arc::new(Vec::new()));
             let gone = self
                 .routes
                 .remove_if(&id, |_, r| Arc::ptr_eq(r, route))
@@ -2740,5 +2744,85 @@ impl SideTable {
             }
         }
         !live
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> SideTable {
+        SideTable::with_clock(SideConfig::default(), Arc::new(|| CLOCK_ORIGIN))
+    }
+
+    fn counts(table: &SideTable, face: FaceId) -> (usize, usize, usize) {
+        let q = table.quota.lock().unwrap();
+        (
+            q.routes,
+            q.sinks,
+            q.per_sink.get(&face).copied().unwrap_or(0),
+        )
+    }
+
+    /// A frame in flight holds a route's `Arc` without the quota lock (`on_frame` reads the route,
+    /// then `on_up` takes the lock to remove a sink). If the route is removed meanwhile (its source
+    /// face was cancelled), the pass that holds the stale `Arc` found the route's sinks still in
+    /// it and counted them a second time: `q.sinks -= removed` overflowed (a panic in the
+    /// forwarder's worker with the quota mutex held, which poisons it), and `per_sink` lost the
+    /// count of another route's sink on the same face.
+    #[test]
+    fn removing_a_route_twice_counts_its_sinks_once() {
+        let table = table();
+        let (source, other_source, sink) = (FaceId(10), FaceId(11), FaceId(20));
+        let ttl = Duration::from_secs(10);
+        table.install(SideId(1), source, sink, ttl).unwrap();
+        table.install(SideId(1), source, FaceId(21), ttl).unwrap();
+        table.install(SideId(2), other_source, sink, ttl).unwrap();
+        assert_eq!(counts(&table, sink), (2, 3, 2));
+
+        // The frame in flight: the route as `on_frame` read it.
+        let stale = table.routes.get(&1).map(|r| Arc::clone(&r)).unwrap();
+
+        // The route's source face goes: both its sinks are removed and counted.
+        table.remove_face(source);
+        assert_eq!(
+            counts(&table, sink),
+            (1, 1, 1),
+            "route 2 holds the one sink"
+        );
+
+        // The stale pass (an `Unsub` of `sink`, then the whole route) removes nothing.
+        {
+            let mut q = table.quota.lock().unwrap();
+            assert_eq!(
+                table.retain_sinks(&mut q, 1, &stale, |s| s.face != sink),
+                (0, false),
+                "the route is gone: its sinks are not counted again"
+            );
+            table.remove_route(&mut q, 1, &stale);
+        }
+        assert_eq!(
+            counts(&table, sink),
+            (1, 1, 1),
+            "route 2's sink is still counted"
+        );
+        assert_eq!(table.sinks(SideId(2)), 1);
+    }
+
+    /// The same pass with nothing else in the table: the count is zero, and subtracting from it
+    /// is the overflow that panicked the worker (A6Read's restart rig, once in about 40 runs).
+    #[test]
+    fn a_stale_pass_over_a_removed_route_does_not_underflow_the_quota() {
+        let table = table();
+        let ttl = Duration::from_secs(10);
+        table
+            .install(SideId(1), FaceId(10), FaceId(20), ttl)
+            .unwrap();
+        let stale = table.routes.get(&1).map(|r| Arc::clone(&r)).unwrap();
+        table.remove_face(FaceId(10));
+        assert_eq!(counts(&table, FaceId(20)), (0, 0, 0));
+        let mut q = table.quota.lock().unwrap();
+        assert_eq!(table.retain_sinks(&mut q, 1, &stale, |_| false), (0, false));
+        assert_eq!(q.sinks, 0);
     }
 }
