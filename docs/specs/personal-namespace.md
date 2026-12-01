@@ -683,7 +683,9 @@ the user's profile (see `ndn_security::secure_fs`).
 ## 7. Build order
 
 1. Generated schema + role naming in `init` and enrollment (F1, F2 roles) — **have**.
-2. `adopt` by fingerprint + `enroll` by invite + enrollment by approval, local or remote admin (F2) — **have**.
+2. `adopt` by fingerprint + `enroll` by invite + enrollment by approval, local or remote admin (F2) — **have**;
+   enrollment by pairing code ([pairing.md](pairing.md): token then approval at the CA's device) — records **have**,
+   CA and joiner sides to build.
 3. `revoke` + context bump/publish + pulled updates (F4, F5) — **have**;
    `devices list` is still to build.
 4. Recovery kit formats + `recover` (F7, F8) — **have**.
@@ -723,17 +725,24 @@ Two separate planes, configured separately:
 
 Consequences:
 
-- **A link never forms from an invite or an anchor link.** Neither carries a
-  host: an invite holds a CA prefix, a namespace, a token and a fingerprint;
+- **A link never forms from a code, an invite or an anchor link.** A pairing
+  or short code carries one first contact (the relay's published address, or
+  on one network the CA device's own); an invite link and an anchor link carry
+  none: an invite holds a CA prefix, a namespace, a token and a fingerprint;
   an anchor link holds a namespace, a fingerprint, a version and optionally
-  the signed context. Adopting or enrolling adds no face and no route.
+  the signed context. Nothing is trusted on a first contact's account, and no
+  full link or route forms from it; trust comes only from the expected
+  fingerprint ([pairing.md](pairing.md) §5, §6). Adopting or enrolling adds
+  no face and no route.
 - On one segment, multicast/discovery faces usually reach the root device
   already, so a fingerprint-only adoption or an enrollment just works.
 - **Across NATs or the internet**, a device needs a configured link to a
   relay and a route for `/<ns>` (and the CA prefix) over it before a
   fingerprint-only adoption or an enrollment can reach the context or the
   CA. The relay itself only forwards; it need not hold the CA (F3 is
-  optional) and never holds the root.
+  optional) and never holds the root. A pairing code is the exception for
+  enrollment only: its first contact reaches the relay, and the device then
+  redials the relay by the key in the adopted context (pairing.md §6.1).
 - **The one deliberate coupling: admitting a QUIC link reads the trust
   plane.** Who may link, and on what terms (a full link, or an enrollment
   link), is decided from held trust contexts (below); a full link carries
