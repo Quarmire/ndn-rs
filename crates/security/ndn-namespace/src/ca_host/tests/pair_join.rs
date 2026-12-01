@@ -684,7 +684,7 @@ async fn the_hint_prefix_is_open_while_a_code_is() {
     assert_eq!(pairing.open_hint_prefix(), None);
     let made = laptop.make().await;
     assert_eq!(pairing.open_hint_prefix(), Some(n("/home/bob/CA/32=hint")));
-    pairing.withdraw(&made.id).unwrap();
+    laptop.host.invites().withdraw(&made.id).unwrap();
     assert_eq!(pairing.open_hint_prefix(), None);
     laptop.stop().await;
 }

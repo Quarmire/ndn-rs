@@ -272,4 +272,27 @@ mod ca_tests {
             code::APPROVAL_TARGET_MISSING.code
         );
     }
+
+    /// Pairing codes are listed and withdrawn through `ca/invite-list` and
+    /// `ca/invite-withdraw` only: `ca/pair-list` and `ca/pair-withdraw` are
+    /// no verbs, so neither the pairing nor the invite module claims them,
+    /// they are no trust-admin verbs, and the CA module answers them unknown.
+    #[tokio::test]
+    async fn pair_list_and_pair_withdraw_are_unknown_verbs() {
+        let backend: Arc<dyn ApprovalMgmtBackend> = Arc::new(Recording::default());
+        for v in [b"pair-list" as &[u8], b"pair-withdraw"] {
+            let name = String::from_utf8_lossy(v);
+            assert!(!super::super::ca_pairing::is_pairing_verb(v), "{name}");
+            assert!(!super::super::ca_invites::is_invite_verb(v), "{name}");
+            assert!(!crate::auth::is_trust_admin_verb(module::CA, v), "{name}");
+            let resp = answer(handle_ca(
+                v,
+                ControlParameters::default(),
+                Some(&backend),
+                String::new(),
+            ))
+            .await;
+            assert_eq!(resp.status_code, status::NOT_FOUND, "{name}");
+        }
+    }
 }

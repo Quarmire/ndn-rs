@@ -467,9 +467,6 @@ pub mod code {
     /// codes. Params: `prefix`.
     pub const PAIR_NO_NAMESPACE: RefusalCode =
         RefusalCode::new("pair-no-namespace", 404, false, NextStep::FixLocal);
-    /// The CA holds no open or ended code with this id. Params: `id`.
-    pub const PAIR_UNKNOWN: RefusalCode =
-        RefusalCode::new("pair-unknown", 404, false, NextStep::FixRequest);
     /// The code read names a device, not a CA (`/<ns>/CA`): an invitation
     /// to a space, for joining, not pairing. Params: `device`.
     pub const PAIR_NOT_A_PAIRING_CODE: RefusalCode =

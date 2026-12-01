@@ -251,8 +251,8 @@ pub struct PairCodeRequest {
 
 /// A pairing code just made, as `ca/pair-make` answers it: the only time its
 /// text is shown. The CA keeps it as an invite (`id`, listed by
-/// `ca/pair-list`, ended by `ca/pair-withdraw`). Its `Debug` prints the code
-/// redacted.
+/// `ca/invite-list` with `pairing` set, ended by `ca/invite-withdraw`). Its
+/// `Debug` prints the code redacted.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MadePairCode {
     /// The invite's id.

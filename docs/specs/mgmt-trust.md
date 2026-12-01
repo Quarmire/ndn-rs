@@ -157,7 +157,7 @@ in `cause` and carries its params too.
 
 | code | status | retry | next | params | meaning |
 |---|---|---|---|---|---|
-| `not-at-runtime` | 404 | no | use-other-device | `operation` (`context-adopt`, `enroll`, `enroll-status`, `pair`, `pair-make`, `pair-list`, `pair-withdraw`, `context-refresh`, `context-update`, `renew`, `transit`, `memberships`, `approvals`, `ca-info`, `yubikey`) | this node does not do it at runtime (no backend) |
+| `not-at-runtime` | 404 | no | use-other-device | `operation` (`context-adopt`, `enroll`, `enroll-status`, `pair`, `pair-make`, `context-refresh`, `context-update`, `renew`, `transit`, `memberships`, `approvals`, `ca-info`, `yubikey`) | this node does not do it at runtime (no backend) |
 | `missing-parameter` | 400 | no | fix-request | `operation`, `parameter` (`Uri`, `Name`, `ContextData`), `expects` | a required parameter is missing |
 | `trust-change-over-localhop` | 403 | no | use-other-device | `operation` (`<module>/<verb>`) | a trust change arrived over `/localhop`; trust changes are made on the node itself |
 | `trust-change-unidentified` | 403 | no | fix-local | `daemon_uid`, `groups` (`, `-separated trust-admin groups; empty: none), `transit_groups` (likewise; `transit` only) | the face carries no caller identity (not the local management socket) |
@@ -911,18 +911,19 @@ refuses a request over a limit, its NDNCERT denial text starts with
 `invite-not-made`, `ca-needs-trust-contexts` (no stored context) and
 `ca-store-unreadable` at `make`.
 
-The CA side's verbs are trust-admin verbs like the invite verbs (a local
-operator on the management socket, recorded as the code's maker):
+The CA side's one pairing verb is a trust-admin verb like the invite verbs (a
+local operator on the management socket, recorded as the code's maker):
 
 | verb | ControlParameters | success (status text, JSON) |
 |---|---|---|
 | `ca/pair-make` | `Uri`?: `ndn_cert::PairCodeRequest` `{role?, device?, ttl_secs?}` (absent: a member, the CA's lifetime); `Name`?: the CA's namespace or prefix | `ndn_cert::MadePairCode` `{id, ca, namespace, code, contact, until_secs, role, mode, warnings}`; `warnings` holds `pair-lan-only` refusals as JSON. This is the only time the code is shown. |
-| `ca/pair-list` | `Name`?: one CA (absent: every CA) | `[ndn_cert::CaInviteListing]`: the CA's pairing codes as invites (`pairing` set), with no secret |
-| `ca/pair-withdraw` | `Uri`: the code's id; `Name`?: the CA | the withdrawn `ndn_cert::InviteEntry` |
 
-A request to `pair-make` that does not read is `invite-request-invalid`; a
-`pair-withdraw` without an id is `missing-parameter`; a node that runs no CA
-answers `invite-no-ca`.
+A made code is a CA invite with `pairing` set (`{hint, mode}`), so it is listed
+by `ca/invite-list` and withdrawn by `ca/invite-withdraw` (an unknown id is
+`invite-unknown`); there is no pairing-only list or withdraw verb, and
+`ca/pair-list` and `ca/pair-withdraw` are unknown verbs. A request to
+`pair-make` that does not read is `invite-request-invalid`; a node that runs no
+CA answers `invite-no-ca`.
 
 | code | status | retry | next | params | meaning |
 |---|---|---|---|---|---|
@@ -932,7 +933,6 @@ answers `invite-no-ca`.
 | `pair-lan-only` | 409 | no | fix-local | `namespace`, `contact` | warning: no relay is advertised, so the code carries this device's own address and works only on its network |
 | `pair-needs-confirmation` | 409 | no | fix-local | `namespace`, `version`, `advertised` | the trust context does not confirm pairings (role in approval roles, invite required): no code is made; state it in `[ca]` and publish a new version |
 | `pair-no-namespace` | 404 | no | fix-local | `prefix` | a demo CA (not `/<ns>/CA` certified by the root) makes no codes |
-| `pair-unknown` | 404 | no | fix-request | `id` | the CA holds no pairing code with this id |
 | `pair-not-a-pairing-code` | 400 | no | fix-request | `device` | the code names a device, not `/<ns>/CA`: an invitation to a space, for joining |
 | `pair-code-unreadable` | 400 | no | fix-request | `error` | the code does not read (a mistyped word, address or name, or words missing), or its first contact is no address: nothing was dialled |
 | `pair-contact-unknown` | 403 | no | get-invite | `contact`, `namespace` | the code's first contact is neither a relay the trust context lists with its key nor the CA device's address the record names: nothing to dial by an expected key |

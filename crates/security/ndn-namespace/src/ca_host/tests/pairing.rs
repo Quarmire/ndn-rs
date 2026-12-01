@@ -178,7 +178,9 @@ async fn make_records_hash_not_secret() {
     let again = prepare_at(&namespace_cfg(dir.path(), vec![]), dir.path())
         .await
         .unwrap();
-    assert_eq!(again.pairing().list().len(), 1);
+    let listed = again.invites().list();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].info.pairing.is_some(), "listed as a pairing code");
     assert!(again.pairing().answer(&made.hint_name).await.is_some());
 }
 
@@ -260,14 +262,18 @@ async fn gone_mark_after_redeem_withdraw_expiry() {
         Some(PairGoneReason::Used)
     );
 
-    pairing.withdraw(&withdrawn.id).unwrap();
+    // A pairing code is withdrawn as the invite it is: the invite listing marks it withdrawn
+    // and its record answers the gone mark.
+    let entry = ca.invites().withdraw(&withdrawn.id).unwrap();
+    assert!(entry.info.pairing.is_some());
+    assert_eq!(entry.info.state.as_str(), "withdrawn");
     assert_eq!(
         gone(pairing.answer(&withdrawn.hint_name).await),
         Some(PairGoneReason::Withdrawn)
     );
     assert_eq!(
-        pairing.withdraw("nope").unwrap_err().code,
-        code::PAIR_UNKNOWN.code
+        ca.invites().withdraw("nope").unwrap_err().code,
+        code::INVITE_UNKNOWN.code
     );
 
     // Expiry is the stored U against now, not a timer.
@@ -293,7 +299,7 @@ async fn open_max() {
     let refused = make(&ca, &phone()).await.unwrap_err();
     assert_eq!(refused.code, code::PAIR_TOO_MANY_OPEN.code);
     assert_eq!(refused.next, ndn_cert::report::NextStep::FixRequest);
-    ca.pairing().withdraw(&made[0].id).unwrap();
+    ca.invites().withdraw(&made[0].id).unwrap();
     make(&ca, &phone()).await.expect("room again");
 }
 
@@ -304,7 +310,7 @@ async fn no_contact_refusal() {
     let refused = make(&ca, &phone()).await.unwrap_err();
     assert_eq!(refused.code, code::PAIR_NO_CONTACT.code);
     assert_eq!(refused.next, ndn_cert::report::NextStep::FixLocal);
-    assert!(ca.pairing().list().is_empty(), "nothing recorded");
+    assert!(ca.invites().list().is_empty(), "nothing recorded");
 }
 
 #[tokio::test]

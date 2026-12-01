@@ -93,14 +93,6 @@ pub mod verb {
     /// warnings) — the only time the code is shown. Authorized like
     /// `approve`.
     pub const PAIR_MAKE: &[u8] = b"pair-make";
-    /// `ca/pair-list` — the pairing codes of this node's CAs (no secrets),
-    /// as a JSON list of `ndn_cert::CaInviteListing`. Authorized like
-    /// `approve`.
-    pub const PAIR_LIST: &[u8] = b"pair-list";
-    /// `ca/pair-withdraw` — withdraw the pairing code whose id is in `uri`;
-    /// the answer is its `ndn_cert::InviteEntry` as JSON. Authorized like
-    /// `approve`.
-    pub const PAIR_WITHDRAW: &[u8] = b"pair-withdraw";
     /// `ca/issued-list` — the certificates this node's CAs issued (the one
     /// `ControlParameters.name` names, by namespace or prefix; absent: every
     /// CA), as a JSON list of `ndn_cert::CaIssuedListing` in the status

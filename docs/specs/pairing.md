@@ -109,7 +109,10 @@ nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
   one reason 3.
 - **Open codes.** Making a code does not withdraw the open ones. At most
   `PairingPolicy::open_max` (4) codes MAY be open per CA; one more is refused
-  with `pair-too-many-open` (`Pairing::{make, list, withdraw}`).
+  with `pair-too-many-open` (`Pairing::make`). A code is a CA invite with
+  `pairing` set: it is listed and withdrawn as an invite (`CaInvites::{list,
+  withdraw}`, mgmt `ca/invite-list` and `ca/invite-withdraw`); there is no
+  pairing-only list or withdraw.
 - **Rate.** The CA MUST bound the requests that present a pairing token: at most
   `PairingPolicy::new_per_minute` (default 30) per minute across the CA, and
   at most `PairingPolicy::sessions_per_code` (default 3) distinct requesting
@@ -337,7 +340,7 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 | `pair-no-contact` | CA device, make | §5: no relay and no reachable candidate | `FixLocal` (add a relay, or pair on the same network) |
 | `pair-needs-confirmation` | CA device, make | the context does not put the role in the approval roles with an invite required (namespace, version, advertised) | `FixLocal` |
 | `pair-no-namespace` | CA device, make | the CA is not a namespace's `/<ns>/CA` (prefix) | `FixLocal` |
-| `pair-unknown` | CA device, withdraw | no code with that id (id) | `FixRequest` |
+| `invite-unknown` | CA device, withdraw (`ca/invite-withdraw`) | no invite, so no code, with that id (id) | `FixRequest` |
 | `invite-role-needs-approval` | CA device, make | admin or node asked | `FixRequest` |
 
 `pair-lan-only` is a warning on a made code, not a refusal (§5).

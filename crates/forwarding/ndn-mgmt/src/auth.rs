@@ -327,14 +327,6 @@ const TRUST_ADMIN_VERBS: &[(&[u8], &[u8])] = &[
         ndn_mgmt_wire::nfd_command::module::CA,
         ndn_mgmt_wire::nfd_command::verb::PAIR_MAKE,
     ),
-    (
-        ndn_mgmt_wire::nfd_command::module::CA,
-        ndn_mgmt_wire::nfd_command::verb::PAIR_LIST,
-    ),
-    (
-        ndn_mgmt_wire::nfd_command::module::CA,
-        ndn_mgmt_wire::nfd_command::verb::PAIR_WITHDRAW,
-    ),
     // Deciding who joins the namespace is a trust change too, and the
     // pending requests (keys, devices, codes) stay with local operators.
     (
@@ -808,8 +800,6 @@ mod trust_admin_tests {
             b"invite-withdraw",
             b"issued-list",
             b"pair-make",
-            b"pair-list",
-            b"pair-withdraw",
         ] {
             assert!(is_trust_admin_verb(b"ca", verb));
         }

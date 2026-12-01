@@ -451,9 +451,11 @@ impl Pairing {
 
         let _making = self.inner.making.lock().await;
         let open = self
+            .inner
+            .invites
             .list()
             .iter()
-            .filter(|e| e.info.state == InviteState::Outstanding)
+            .filter(|e| e.info.pairing.is_some() && e.info.state == InviteState::Outstanding)
             .count();
         if open >= self.inner.policy.open_max {
             return Err(TrustRefusal::new(
@@ -598,31 +600,6 @@ impl Pairing {
             refusal = refusal.with("error", unresolved.join("; "));
         }
         Err(refusal)
-    }
-
-    /// Every pairing code the CA holds (open, and ended ones still listed), oldest first.
-    pub fn list(&self) -> Vec<InviteEntry> {
-        self.inner
-            .invites
-            .list()
-            .into_iter()
-            .filter(|e| e.info.pairing.is_some())
-            .collect()
-    }
-
-    /// Withdraw the code `id`: its record answers a gone mark from now on. Recorded first.
-    /// Refusals: `pair-unknown`, `invite-already-redeemed`, `invite-already-withdrawn`,
-    /// `invite-not-recorded`.
-    pub fn withdraw(&self, id: &str) -> Result<InviteEntry, TrustRefusal> {
-        let id = id.trim();
-        if !self.list().iter().any(|e| e.id == id) {
-            return Err(TrustRefusal::new(
-                code::PAIR_UNKNOWN,
-                format!("the CA holds no pairing code {id:?}"),
-            )
-            .with("id", id));
-        }
-        self.inner.invites.withdraw(id)
     }
 
     /// The CA-signed answer to `name` (`<ns>/CA/32=hint/<T>`); `None` for a `T` the CA holds no

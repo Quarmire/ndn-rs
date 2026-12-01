@@ -781,28 +781,6 @@ pub trait TrustAdminMgmtBackend: Send + Sync {
         ))
     }
 
-    /// `ca/pair-list`: the pairing codes of the CA named, or of every CA.
-    fn pair_list(&self, ca: Option<&Name>) -> Result<Vec<ndn_cert::CaInviteListing>, TrustRefusal> {
-        let _ = ca;
-        Err(not_at_runtime(
-            "pair-list",
-            "this node makes no pairing codes",
-        ))
-    }
-
-    /// `ca/pair-withdraw`: withdraw the pairing code `id`.
-    fn pair_withdraw(
-        &self,
-        ca: Option<&Name>,
-        id: &str,
-    ) -> Result<ndn_cert::InviteEntry, TrustRefusal> {
-        let _ = (ca, id);
-        Err(not_at_runtime(
-            "pair-withdraw",
-            "this node makes no pairing codes",
-        ))
-    }
-
     /// The node identity and every identity the node signs as, if the
     /// backend tracks them (they change at runtime through
     /// `security/enroll`).
