@@ -745,10 +745,15 @@ async fn an_answer_that_fails_the_aead_is_a_bad_answer_and_one_outcome() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_silent_queries_let_the_session_go_and_the_next_asks_again() {
     let duo = duo(false).await;
+    // The session is made before the run, with no deadline of the run's: a query that has to
+    // make it spends its own deadline on the setup (query.md: a `Channel` query asks for the
+    // session inside its deadline), and one whose setup does not end inside 400 ms is silent
+    // with no session to count it against, which says nothing of a server that forgot a pair.
+    warm(&duo, &alice()).await;
     duo.tap().swallow_queries(true);
     let mut quick = ask(QueryPath::Channel, &["/alice/laptop"], b"q");
     quick.deadline = Duration::from_millis(400);
-    // The first query makes the session; nothing answers it, nor the next two.
+    // Nothing answers the three queries over the session.
     for i in 0..3 {
         let told = asked(&duo.bob, "/world/x", quick.clone()).await;
         assert!(
@@ -1087,6 +1092,20 @@ async fn asked_equals_answered_refused_failed_silent_on_the_channel_path() {
     let _alice = rig::public(&rig, &["/bob", "/carol", "/erin", "/frank"]).await;
     let bob = heap_of(&rig.nodes[1]);
     rig.taps[1].swallow_queries(true);
+    // The four sessions are made first: a `Channel` query that has to make them spends its
+    // own deadline on the setups, and a setup that does not end inside it leaves its server
+    // silent with no QUERY sent.
+    for server in [
+        "/alice/laptop",
+        "/carol/phone",
+        "/erin/phone",
+        "/frank/phone",
+    ] {
+        rig.nodes[1]
+            .ask_channel_in(&space(), &n(server), ChannelMode::Ask)
+            .await
+            .expect("the server gives an Ask session");
+    }
     let servers = [
         "/alice/laptop",
         "/carol/phone",
@@ -1384,6 +1403,9 @@ async fn a_refusal_a_not_served_path_and_a_pass_on_a_real_server() {
         })
         .await
         .unwrap();
+    // The session is made first: a `Channel` query that has to make it spends its own
+    // deadline on the setup, and one whose setup does not end inside it is silent.
+    warm(&duo, &alice()).await;
     let mut quick = ask(QueryPath::Channel, &["/alice/laptop"], b"refuse");
     quick.deadline = Duration::from_secs(2);
     let told = asked(&duo.bob, "/world/x", quick.clone()).await;
