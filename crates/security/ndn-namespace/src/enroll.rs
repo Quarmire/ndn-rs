@@ -189,7 +189,7 @@ pub(crate) fn issuer_lookup<'a>(
 }
 
 /// Device keys in `namespace` the vault holds a currently valid certificate
-/// for, each with what revokes its chain, if anything ([`issuer_lookup`]).
+/// for, each with what revokes its chain, if anything (`issuer_lookup`).
 pub fn certified_in(p: &Participant, vault: &dyn KeyVault, namespace: &Name) -> Vec<Certified> {
     let issuer_cert = issuer_lookup(p, vault);
     let mut held: Vec<Certified> = vault

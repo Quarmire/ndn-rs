@@ -129,7 +129,7 @@ pub struct OfferListing {
     /// The offers.
     pub offers: Vec<OfferEntry>,
     /// The store keys of the offer notes that do not verify or read: skipped, not
-    /// listed. Each is "an offer note on this device is damaged: <key>"; the offer it
+    /// listed. Each is "an offer note on this device is damaged: `<key>`"; the offer it
     /// was, if any, admits no one (a note that does not read is judged closed).
     pub unreadable: Vec<String>,
 }

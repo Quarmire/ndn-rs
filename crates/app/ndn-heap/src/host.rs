@@ -171,7 +171,7 @@ pub enum Inviter {
         namespace: String,
     },
     /// Else (no held context covers the key, the one that does is another namespace, or
-    /// it revokes the key): "an inviter not yet trusted (key <digest>)", never a name it
+    /// it revokes the key): "an inviter not yet trusted (key `<digest>`)", never a name it
     /// claims.
     Unknown {
         /// SHA-256 of the key's public key, lowercase hex.
