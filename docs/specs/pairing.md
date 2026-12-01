@@ -340,7 +340,9 @@ A relay carries the pairing without new link kinds or scopes:
   proves the CA key in its hello: a Membership of `/<ns>/CA/KEY/…` bound to the
   link (ndn-link §5.8), valid, unrevoked, chaining to the held anchor, the peer
   admitted as a held device of that namespace (ndn-link §10, CA routes). An
-  enrollment link never gets the route; revoking the CA certificate removes it.
+  enrollment link never gets the route. The route ends, the link staying, when
+  the CA certificate (or an issuer sent with it) passes its signed NotAfter, and
+  when an adopted context version revokes it or no longer lists the endpoint.
 - Supplying the CA signer and certificate chain to the links is the host's duty:
   a host that runs a CA MUST return it from its link trust's
   `ndn_link::LinkTrust::own_ca_keys` (`OwnMembership { namespace, chain, signer }`),
@@ -398,11 +400,8 @@ A relay carries the pairing without new link kinds or scopes:
   make new codes; old ones are useless against the new root anyway.
 - **Residuals.** A code carries one network address, so whoever sees it learns the
   relay's (already published) address. A relay address that changes within a
-  code's life breaks the code (fail closed; make a new one). A link that proved
-  the CA key keeps the CA route until revocation even if the CA certificate's
-  validity period ends during the link (ndn-link checks it at hello time only).
-  A LAN-only code needs the CA device's introduction surface open while it is
-  open.
+  code's life breaks the code (fail closed; make a new one). A LAN-only code
+  needs the CA device's introduction surface open while it is open.
 
 ## 10. Golden vectors
 
