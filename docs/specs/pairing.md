@@ -328,6 +328,10 @@ A relay carries the pairing without new link kinds or scopes:
   for `/<ns>` only as a device of `/<ns>` whose role the link policy lets relay
   (ndn-link §8.1: a certificate of its link key or a membership; `node` by
   default): an advertised relay (`[[ca.relay]]`) is a device of the namespace.
+  The CA device itself, when its role may not relay, admits them only while a
+  code of `/<ns>` is open, and delivers them only to its CA: Interests under
+  `/<ns>/CA`, or hinted toward it (ndn-link §8.1, "Enrollment that ends at the
+  CA"); otherwise it refuses with `enrollment-ca-no-open-code`.
 - The joiner fetches its issued certificate (`<identity>/KEY/…`, outside the CA
   endpoint) with a ForwardingHint naming the CA endpoint `/<ns>/CA`
   (`ndn_cert::client::fetch_issued_cert_via`): the relay routes the endpoint, not

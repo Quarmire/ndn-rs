@@ -289,6 +289,7 @@ pub mod link_code {
     pub const ENROLLMENT_LINKS_OFF: &str = "enrollment-links-off";
     pub const ENROLLMENT_NO_CA: &str = "enrollment-no-ca";
     pub const ENROLLMENT_ROLE_MAY_NOT_RELAY: &str = "enrollment-role-may-not-relay";
+    pub const ENROLLMENT_CA_NO_OPEN_CODE: &str = "enrollment-ca-no-open-code";
     pub const ENROLLMENT_NO_CERTIFICATE: &str = "enrollment-no-certificate";
     pub const ENROLLMENT_NO_NAMESPACE: &str = "enrollment-no-namespace";
 
@@ -426,6 +427,7 @@ pub mod link_code {
         ENROLLMENT_LINKS_OFF,
         ENROLLMENT_NO_CA,
         ENROLLMENT_ROLE_MAY_NOT_RELAY,
+        ENROLLMENT_CA_NO_OPEN_CODE,
         ENROLLMENT_NO_CERTIFICATE,
         ENROLLMENT_NO_NAMESPACE,
         SERVE_OWN,

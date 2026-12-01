@@ -587,7 +587,7 @@ A side is eligible to relay enrollments for namespace `ns` when all of these hol
 
 - the link policy has `enrollment_links` = true;
 - the context names at least one CA endpoint;
-- the side holds a device certificate in `ns` (of its link key, or of a membership, §5.8) whose role the policy lets relay, **or it runs `ns`'s CA** (it holds the key of a CA endpoint the context lists, `LinkTrust::own_ca_keys`): the enrollment then ends at this side and nothing is relayed, so its own role does not matter (a joiner dialling the CA device of a pairing code made on one network, [pairing.md](pairing.md) §6.1 step 7).
+- the side holds a device certificate in `ns` (of its link key, or of a membership, §5.8) whose role the policy lets relay, **or it runs `ns`'s CA** (it holds the key of a CA endpoint the context lists, `LinkTrust::own_ca_keys`) **and has a pairing code of `ns` open** ([pairing.md](pairing.md) §5; `PairingCodes::open_hints` names `<ns>/CA/32=hint`): a joiner dialling the CA device of a code made on one network (pairing.md §6.1 step 7). Without an open code such a CA device is not eligible, and says so with cause `enrollment-ca-no-open-code` (make a code, or enroll over a relay). A link admitted so stays up after the code closes, until it ends.
 
 The relay's LinkVerdict carries an EnrollmentLink listing **every** namespace it is eligible for, in no defined order. Its face scope (§8.3) is:
 
@@ -597,6 +597,8 @@ The relay's LinkVerdict carries an EnrollmentLink listing **every** namespace it
 | sends to the device | answers only (Data and Nacks) |
 | name filter | `in_enrollment(namespaces, name, relay = true)` |
 | receive rate limit | `ENROLLMENT_INTERESTS` (burst 32, 4/s) |
+
+**Enrollment that ends at the CA.** For a namespace this side is eligible for only by running its CA (its role may not relay), the enrollment is delivered to its CA: of the device's Interests in that namespace the link carries only those whose name is under a CA endpoint the held context lists (NDNCERT, the code's record), and those whose ForwardingHint names only such endpoints (the issued certificate's fetch, `fetch_issued_cert_via`); no trust-context, key or certificate name of the namespace is carried by its name alone. On this side the CA's registration of its endpoint is the endpoint's route, so the first kind reaches only the CA. The hinted kind follows the forwarder's ForwardingHint rule (toward the hint while its name has no route here, else by its name): a peer may hint a name of the filter toward the CA and have it forwarded by name where this side routes it, which reaches only certificates and the trust context (public data), at the enrollment rate. (ndn-face-quic: `LinkScope::interests_in` with `InterestsIn::by_hint`.) The answers it sends are judged by the name filter above.
 
 The relay installs **no routes** over an enrollment link. Answers return the way their Interests came.
 

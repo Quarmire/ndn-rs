@@ -643,6 +643,7 @@ A punch refused for an admission reason carries that refusal's detail
 | `enrollment-links-off` | — | — | — | `namespace` | the namespace's link policy turns enrollment links off |
 | `enrollment-no-ca` | — | — | — | `namespace` | its trust context names no CA to enroll at |
 | `enrollment-role-may-not-relay` | — | — | — | `namespace`, `role` | its link policy does not let this relay's role relay |
+| `enrollment-ca-no-open-code` | — | — | — | `namespace` | this device runs its CA but its role may not relay and no pairing code of it is open (make a code, or enroll over a relay) |
 | `enrollment-no-certificate` | — | — | — | `namespace` | this relay holds no certificate in it |
 | `enrollment-no-namespace` | — | — | — | — | this relay holds no namespace |
 
