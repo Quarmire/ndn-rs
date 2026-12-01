@@ -36,6 +36,12 @@ tokio-util    = { workspace = true }
 tracing       = { workspace = true }
 async-trait   = { workspace = true }
 parking_lot   = { workspace = true }
+# The pairing code (`pair`): ndn-invite's short code, hint names and keyed
+# fingerprint, and the code's own derivations (HMAC-SHA256).
+ndn-invite    = { workspace = true }
+ndn-tlv       = { workspace = true, features = ["std"] }
+hmac          = "0.13"
+sha2          = { workspace = true }
 
 [dev-dependencies]
 tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util"] }

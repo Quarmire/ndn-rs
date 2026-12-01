@@ -33,6 +33,9 @@
 //!   kits, recover, move the root key, update the schema — with the host's
 //!   secret entry and running device behind traits, typed outcomes and
 //!   coded refusals.
+//! - [`pair`]: the pairing code — ndn-invite's short code naming the
+//!   namespace's CA `/<ns>/CA`, its derivations (hint token, enrolment
+//!   token) and the CA's signed records ([`pair::wire`]).
 //!
 //! # What a host provides
 //!
@@ -78,6 +81,7 @@ mod events;
 pub mod host;
 pub mod keep;
 pub mod membership;
+pub mod pair;
 pub mod publish;
 pub mod refresh;
 pub mod renewal;
