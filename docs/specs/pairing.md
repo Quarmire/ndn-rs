@@ -110,11 +110,15 @@ nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
 - **Open codes.** Making a code does not withdraw the open ones. At most
   `PairingPolicy::open_max` (4) codes MAY be open per CA; one more is refused
   with `pair-too-many-open` (`Pairing::{make, list, withdraw}`).
-- **Rate.** The CA MUST bound the requests that present a code's token: at most
-  `PairingPolicy::new_per_minute` (default 30) per minute across all codes, and
+- **Rate.** The CA MUST bound the requests that present a pairing token: at most
+  `PairingPolicy::new_per_minute` (default 30) per minute across the CA, and
   at most `PairingPolicy::sessions_per_code` (default 3) distinct requesting
-  keys per code; beyond either it answers `pair-busy` (parameter `limit`:
-  `per-minute` or `per-code`). These bound denial of service, not guessing (§9).
+  keys per open code; beyond either it answers `pair-busy` (parameter `limit`:
+  `per-minute` or `per-code`). The per-minute bound counts every request whose
+  token is not an invite link's: an open code's, a spent code's, and one the CA
+  never made (a guess). The per-code sets of codes that ended are dropped. The CA
+  also holds at most 1024 NDNCERT sessions (`ca-busy`). These bound denial of
+  service, not guessing (§9).
 - **Roles.** A code MUST enrol only `member` or `guest`. Making a code for admin
   or node MUST be refused with `invite-role-needs-approval` (`FixRequest`): those
   roles enrol by the approval flow, with an approval-only invite of that role
@@ -130,9 +134,14 @@ nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
 - **Signed by the CA key** `/<ns>/CA/KEY/…`, whose certificate the namespace
   root issues; the KeyLocator is the CA certificate's name (`sign_record`).
 - `FreshnessPeriod` 0, `NoCache`: no cache answers for the CA. The CA makes the
-  record on request and MAY keep it for `HINT_CACHE` seconds, as invite.md's hint.
+  record on request and MAY reuse the signed Data for `HINT_CACHE` seconds, as
+  invite.md's hint, only while the record it would make now is the same, octet
+  for octet: the record is rebuilt (the code's state from memory, the newest
+  context read alone) on every answer, so a newer context is carried at once;
+  the cache saves only the signature.
 - An Interest for a `T` the CA does not know MUST answer nothing: the producer is
-  no oracle (`Pairing::answer`, served under `<prefix>/CA/32=hint`).
+  no oracle (`Pairing::answer`, served under `<prefix>/CA/32=hint`). The CA keeps
+  an index of the codes it holds, so such an Interest reads no store.
 
 ### 3.2 Content
 
@@ -140,7 +149,7 @@ The Content is exactly one of:
 
 ```text
 PairHint = PAIR_HINT { PairUntil PairRole PairMode [PairDevice] PairContext PairCaCert [LinkHint] }
-PairGone = PAIR_GONE { PairGoneReason PairCaCert }
+PairGone = PAIR_GONE { PairGoneReason PairContext PairCaCert }
 ```
 
 | TLV | Type | Value |
@@ -170,13 +179,16 @@ A `LinkHint` that does not read is passed over: it only helps reach. A writer
 MUST write the fields in the order of the grammar; the canonical form drops an
 unknown even field.
 
-`PairContext` lets the joiner adopt the context without fetching anything. It is
-the newest version of the namespace's context the CA device holds **when it
-answers**, read from its context store (signed durable data), never a version
-cached when the code was made: a version made after the code that revokes the
-CA's certificate, or a certificate on its chain, is the one the joiner judges,
-and check 4 refuses (`pair-ca-not-certified`, signed by the CA). With no stored
-context of the namespace readable the CA answers nothing (fail closed).
+`PairContext` lets the joiner adopt the context without fetching anything, and
+lets it judge `PairCaCert` against the code's anchor for a gone mark as for a
+hint. It is the newest version of the namespace's context the CA device holds
+**when it answers**, read from its context store (signed durable data), never a
+version cached when the code was made: a version made after the code that
+revokes the CA's certificate, or a certificate on its chain, is the one the
+joiner judges, and check 4 refuses (`pair-ca-not-certified`, signed by the CA).
+With no stored context of the namespace the CA answers nothing; when the newest
+stored version cannot be read it answers nothing, never an older version in its
+place, and `make` and the CA's start refuse `ca-store-unreadable` (fail closed).
 `PairCaCert` makes the chain to the anchor one step.
 
 ## 4. Approval: every pairing is token then approval
@@ -271,17 +283,16 @@ before check 5 (the signature) is damage or an impostor and is retryable; a
 failure after it is a refusal the CA signed.
 
 1. The Data's name is exactly the one asked.
-2. The Content reads (§3.2); for a `PairHint`, `PairContext` parses and is
+2. The Content reads (§3.2); `PairContext` (a hint's or a gone mark's: both
+   carry one, and a gone mark without it does not read) parses and is
    self-consistent: signed by an anchor of its own (trust-context §5).
-3. For a `PairHint`: `keyed_fingerprint(S, fp(anchor))` equals the code's 10
-   octets, compared in constant time, or the anchor's fingerprint equals the
-   code's 32 octets for a self-certifying namespace, and the context is the
-   code's namespace's. **This is the expected fingerprint check: the anchor is
-   judged here and only here.**
+3. `keyed_fingerprint(S, fp(anchor))` equals the code's 10 octets, compared in
+   constant time, or the anchor's fingerprint equals the code's 32 octets for a
+   self-certifying namespace, and the context is the code's namespace's. **This
+   is the expected fingerprint check: the anchor is judged here and only here.**
 4. `PairCaCert` is named `/<ns>/CA/KEY/…` with `/<ns>` the code's prefix without
-   its last component `CA`, and is currently valid; for a `PairHint` it is also
-   issued by that anchor and not revoked by `PairContext`. A `PairGone` carries
-   no context, so its certificate is judged by name and validity only.
+   its last component `CA`, is currently valid, is issued by that anchor and is
+   not revoked by `PairContext`, for a gone mark as for a hint.
 5. The record's signature verifies under `PairCaCert`.
 6. A `PairGone` is reported as the fact its reason states. For a `PairHint`:
    `PairUntil` > now; and the code's first contact is either a relay
@@ -436,7 +447,8 @@ Neutral conformance cases (ndn-sim), continuing after c45:
   keyed fingerprint. Also `ndn-namespace/src/pair/tests.rs`.
 - **c47**: a fixed `PairHint` → exact octets and the signed Data (fixed Ed25519
   key). Also in `pair/tests.rs`.
-- **c48**: `PairGone` for each reason. Also in `pair/tests.rs`.
+- **c48**: `PairGone` for each reason, carrying the context and the certificate;
+  a gone mark without its context is refused. Also in `pair/tests.rs`.
 - **c49**: refusal order: a corpus of bad records → the first failing check of
   §6.2.
 - **c50**: one use: two CHALLENGEs with the same `K` → issued, then
