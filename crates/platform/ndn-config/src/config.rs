@@ -329,6 +329,29 @@ pub struct CaTomlConfig {
     /// Default 7.
     #[serde(default = "CaTomlConfig::default_approval_request_ttl_days")]
     pub approval_request_ttl_days: u32,
+    /// `[ca.pairing]`: what the CA's pairing codes allow (every key
+    /// optional).
+    #[serde(default)]
+    pub pairing: CaPairingConfig,
+}
+
+/// `[ca.pairing]`: bounds of the CA's pairing codes (SHAPES-R2R3 §2.2,
+/// §3). Unset keys take the defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaPairingConfig {
+    /// How long a code lives, in minutes (1–60). Default 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_minutes: Option<u64>,
+    /// The most codes open at once. Default 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_max: Option<usize>,
+    /// The most requests by pairing code a minute, across codes. Default 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_per_minute: Option<usize>,
+    /// The most requesting devices one code is tried by. Default 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_per_code: Option<usize>,
 }
 
 /// One `[[ca.relay]]` entry: a relay the namespace advertises.
@@ -664,6 +687,7 @@ impl Default for CaTomlConfig {
             direct_pairs: None,
             relays: None,
             approval_request_ttl_days: Self::DEFAULT_APPROVAL_REQUEST_TTL_DAYS,
+            pairing: CaPairingConfig::default(),
         }
     }
 }

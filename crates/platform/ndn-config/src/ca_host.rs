@@ -14,6 +14,7 @@ use ndn_cert::roles::Role;
 use ndn_namespace::ca_host::{
     CaHostConfig, CaKey, ChallengeSpec, RequireAttestation, RoleLifetimes,
 };
+use ndn_namespace::pair::ca::PairingPolicy;
 use ndn_packet::Name;
 
 use crate::config::{CaTomlConfig, CertValidityDays, ChallengeConfig, SmtpConfig};
@@ -45,8 +46,8 @@ impl CaTomlConfig {
     /// transport is the host's). `token` and `device-approval` entries are
     /// the CA's own challenges and only stated here.
     ///
-    /// Refusals: `ca-config-invalid` (a name, role, challenge or relay that
-    /// cannot be used), `ca-lifetime-zero` (0 days).
+    /// Refusals: `ca-config-invalid` (a name, role, challenge, relay or
+    /// `[ca.pairing]` bound that cannot be used), `ca-lifetime-zero` (0 days).
     pub fn host_config(
         &self,
         pib_root: &Path,
@@ -99,6 +100,18 @@ impl CaTomlConfig {
         let approval = self
             .policy_input()
             .map_err(|e| invalid("relay", e.to_string()))?;
+        let defaults = PairingPolicy::default();
+        let p = &self.pairing;
+        let pairing = PairingPolicy {
+            ttl: p
+                .ttl_minutes
+                .map_or(defaults.ttl, |m| Duration::from_secs(m.saturating_mul(60))),
+            open_max: p.open_max.unwrap_or(defaults.open_max),
+            new_per_minute: p.new_per_minute.unwrap_or(defaults.new_per_minute),
+            sessions_per_code: p.sessions_per_code.unwrap_or(defaults.sessions_per_code),
+            short_width: defaults.short_width,
+        };
+        pairing.check()?;
         Ok(CaHostConfig {
             identity,
             prefix,
@@ -116,6 +129,7 @@ impl CaTomlConfig {
             challenges,
             require_attestation,
             emit_attestations: self.emit_attestations,
+            pairing,
             info: INFO.to_owned(),
         })
     }
@@ -293,5 +307,29 @@ mod tests {
         cfg.challenges = vec![kind("carrier-pigeon")];
         let err = cfg.host_config(Path::new("/pib"), &logging).err().unwrap();
         assert!(err.reason.contains("unsupported challenge kind"), "{err}");
+    }
+
+    #[test]
+    fn ca_pairing_keys_are_optional_and_bounded() {
+        let host = entry().host_config(Path::new("/pib"), &logging).unwrap();
+        assert_eq!(host.pairing, PairingPolicy::default());
+
+        let cfg: crate::config::CaTomlConfig = toml::from_str(
+            "prefix = \"/home/bob\"\nidentity = \"/home/bob/CA\"\n[pairing]\nttl_minutes = 10\nopen_max = 2\n",
+        )
+        .unwrap();
+        let host = cfg.host_config(Path::new("/pib"), &logging).unwrap();
+        assert_eq!(host.pairing.ttl, Duration::from_secs(600));
+        assert_eq!(host.pairing.open_max, 2);
+        assert_eq!(host.pairing.new_per_minute, 30);
+
+        let mut cfg = entry();
+        cfg.pairing.ttl_minutes = Some(61);
+        let err = cfg.host_config(Path::new("/pib"), &logging).err().unwrap();
+        assert!(err.is(code::CA_CONFIG_INVALID), "{err:?}");
+        assert_eq!(
+            err.params.get("key").map(String::as_str),
+            Some("pairing.ttl")
+        );
     }
 }
