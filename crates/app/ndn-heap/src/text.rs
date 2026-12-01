@@ -102,7 +102,10 @@ fn skip_escape(kind: char, chars: &mut std::iter::Peekable<impl Iterator<Item = 
 }
 
 /// The words of a peer, as a person is told them: [`plain`] to [`WORDS_MAX`] characters.
-pub(crate) fn words(peer_text: &str) -> String {
+/// The words of a peer, as a person is told them: [`plain`] to 1,024 characters (at most 4,096 are
+/// looked at). Public so that a host that logs or shows a peer's words (a ring's owner's reason)
+/// cleans them with the one function the heap does.
+pub fn words(peer_text: &str) -> String {
     plain(peer_text, WORDS_SCAN, WORDS_MAX)
 }
 

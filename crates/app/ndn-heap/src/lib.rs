@@ -45,6 +45,7 @@ mod sync;
 #[cfg(test)]
 mod test_kit;
 mod text;
+pub use text::words as peer_words;
 mod trust;
 
 pub use crate::chan::bar::IngressBar;
