@@ -112,6 +112,21 @@ fn a_dialled_introduction_link_routes_two_prefixes() {
     assert!(offer_name(&device, &id()).has_prefix(&intro));
 }
 
+/// SHAPES-R2R3 §2.5 step 3: a pairing code's `device` slot is `/<ns>/CA`, so
+/// the joiner's first-contact link (`Host::dial_first`) routes the hint record
+/// `/<ns>/CA/32=hint/<T>` and none of the NDNCERT names under `/<ns>/CA`:
+/// NEW/CHALLENGE go over the enrollment link the joiner dials afterwards.
+#[test]
+fn a_pairing_first_contact_routes_the_ca_hint_and_no_ndncert_name() {
+    let ca = n("/ann/CA");
+    let scope = introduction_prefixes(&ca);
+    let routed = |name: &Name| scope.iter().any(|p| name.has_prefix(p));
+    assert!(routed(&crate::wire::hint_name(&ca, &[7; crate::wire::HINT_TOKEN_LEN])));
+    for verb in ["INFO", "PROBE", "NEW", "CHALLENGE", "STATUS", "KEY"] {
+        assert!(!routed(&ca.clone().append(verb)), "{verb}");
+    }
+}
+
 /// Both records round-trip through their TLV; a use mark naming a key without
 /// its digest, one naming no offer, an offer allowing no wrong try and an offer
 /// of what is no space are refused.
