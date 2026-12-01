@@ -406,6 +406,74 @@ impl MgmtClient {
         self.invite_command(verb::ISSUED_LIST, ca, None).await
     }
 
+    /// `ca/pair-make`: make a pairing code at the CA `ca` names (its
+    /// namespace or prefix; `None`: the daemon's only CA). Local operators
+    /// only (trust-admin verb). The command Interest lives `timeout` (a
+    /// relay's DNS name is resolved while the code is made). Returns the
+    /// code, shown this once, with its contact, expiry and warnings. A
+    /// refusal is [`ForwarderError::Command`] carrying a structured refusal
+    /// ([`crate::trust_refusal_in`]).
+    pub async fn ca_pair_make(
+        &self,
+        ca: Option<&Name>,
+        request: &ndn_cert::PairCodeRequest,
+        timeout: std::time::Duration,
+    ) -> Result<ndn_cert::MadePairCode, ForwarderError> {
+        let params = ControlParameters {
+            name: ca.cloned(),
+            // Strings and numbers: serializing cannot fail.
+            uri: Some(serde_json::to_string(request).expect("a pairing request serializes")),
+            ..Default::default()
+        };
+        let resp = self
+            .deferred_command(module::CA, verb::PAIR_MAKE, &params, timeout)
+            .await?;
+        json_answer(resp)
+    }
+
+    /// `ca/pair-list`: the pairing codes of the CA `ca` names, or of every
+    /// CA of the daemon when `None`, without their text. Refused like
+    /// [`ca_pair_make`](Self::ca_pair_make).
+    pub async fn ca_pair_list(
+        &self,
+        ca: Option<&Name>,
+    ) -> Result<Vec<ndn_cert::CaInviteListing>, ForwarderError> {
+        self.invite_command(verb::PAIR_LIST, ca, None).await
+    }
+
+    /// `ca/pair-withdraw`: withdraw the pairing code `id` of the CA `ca`
+    /// names (`None`: the daemon's only CA); returns it as withdrawn.
+    /// Refused like [`ca_pair_make`](Self::ca_pair_make).
+    pub async fn ca_pair_withdraw(
+        &self,
+        ca: Option<&Name>,
+        id: &str,
+    ) -> Result<ndn_cert::InviteEntry, ForwarderError> {
+        self.invite_command(verb::PAIR_WITHDRAW, ca, Some(id.to_owned()))
+            .await
+    }
+
+    /// `security/pair`: pair this node by a pairing code. The command
+    /// Interest lives `timeout`, and so does the wait for the answer: the
+    /// request pending the person's approval (its six-digit code), or the
+    /// join's end. A refusal is [`ForwarderError::Command`] carrying a
+    /// structured refusal ([`crate::trust_refusal_in`]).
+    pub async fn security_pair(
+        &self,
+        request: &ndn_cert::PairJoinRequest,
+        timeout: std::time::Duration,
+    ) -> Result<ndn_cert::report::PairOutcome, ForwarderError> {
+        let params = ControlParameters {
+            // Strings: serializing cannot fail.
+            uri: Some(serde_json::to_string(request).expect("a pairing request serializes")),
+            ..Default::default()
+        };
+        let resp = self
+            .deferred_command(module::SECURITY, verb::PAIR, &params, timeout)
+            .await?;
+        json_answer(resp)
+    }
+
     /// A `ca/invite-*` or `ca/issued-list` command: the CA in `Name`, the
     /// argument in `Uri`; the answer is JSON in the status text.
     async fn invite_command<T: serde::de::DeserializeOwned>(

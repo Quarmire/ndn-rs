@@ -211,6 +211,60 @@ pub struct CaInviteListing {
     pub invites: Vec<InviteEntry>,
 }
 
+/// What `ca/pair-make` is asked for (JSON): a pairing code at a namespace's
+/// CA (`ndn_namespace::pair::ca::Pairing::make`). Every field may be absent:
+/// a member, the CA's `[ca.pairing]` lifetime, no suggested device name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PairCodeRequest {
+    /// `member` or `guest`; absent: `member`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The device name to suggest to the joining device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The code's life in seconds (60 to 3600); absent: the CA's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// A pairing code just made, as `ca/pair-make` answers it: the only time its
+/// text is shown. The CA keeps it as an invite (`id`, listed by
+/// `ca/pair-list`, ended by `ca/pair-withdraw`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MadePairCode {
+    /// The invite's id.
+    pub id: String,
+    /// The prefix of the CA that made it.
+    pub ca: String,
+    /// The namespace it enrols into.
+    pub namespace: String,
+    /// The code: `/<ns>/CA <contact> <20 or 36 words>`.
+    pub code: String,
+    /// The first contact the code carries (`address:port`).
+    pub contact: String,
+    /// The code's signed expiry `U`, Unix seconds.
+    pub until_secs: u64,
+    /// The role it enrols.
+    pub role: String,
+    /// What the joiner runs (`token-then-approval`).
+    pub mode: String,
+    /// What the person should know (`pair-lan-only`); never a refusal.
+    #[serde(default)]
+    pub warnings: Vec<crate::report::TrustRefusal>,
+}
+
+/// What `security/pair` is asked (JSON): pair this device by a pairing code
+/// (`ndn_namespace::pair::join`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PairJoinRequest {
+    /// The code as read off the CA's device.
+    pub code: String,
+    /// The device name to enrol as; absent: the one the code's record
+    /// suggests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
 /// What a CA's invite links name about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteIssuer {

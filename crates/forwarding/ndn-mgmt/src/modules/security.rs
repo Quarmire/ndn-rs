@@ -284,6 +284,9 @@ impl MgmtModule for SecurityModule {
         if verb == verb::ENROLL {
             return security_enroll(params, ctx.trust_context_handler);
         }
+        if verb == verb::PAIR {
+            return security_pair(params, ctx.trust_context_handler);
+        }
         if verb == verb::CONTEXT_REFRESH {
             return security_context_refresh(params, ctx.trust_context_handler);
         }
@@ -409,6 +412,50 @@ fn security_enroll(
         };
         json_answer(backend.enroll(request).await)
     }))
+}
+
+/// `security/pair`: pair this node by the pairing code in the JSON
+/// [`ndn_cert::PairJoinRequest`] in `ControlParameters.uri`. Already
+/// authorized by the trust-admin peer-credential gate (and refused over
+/// `/localhop`). Answered deferred, once the CA's device shows the request
+/// (`pending`, its six-digit code) or the join ended: [`ndn_cert::report::PairOutcome`]
+/// as JSON status text, or a refusal.
+fn security_pair(
+    params: ControlParameters,
+    backend: Option<&Arc<dyn crate::TrustAdminMgmtBackend>>,
+) -> MgmtResponse {
+    let raw = match params.uri {
+        Some(uri) if !uri.trim().is_empty() => uri,
+        _ => {
+            return refused(&crate::missing_parameter(
+                "pair",
+                "Uri",
+                "a JSON pairing request: code, device",
+            ));
+        }
+    };
+    let request: ndn_cert::PairJoinRequest = match serde_json::from_str(&raw) {
+        Ok(request) => request,
+        Err(e) => {
+            return refused(
+                &crate::TrustRefusal::new(
+                    ndn_cert::report::code::PAIR_CODE_UNREADABLE,
+                    format!("the pairing request is not readable: {e}"),
+                )
+                .with("error", e),
+            );
+        }
+    };
+    let Some(backend) = backend else {
+        return refused(&crate::not_at_runtime(
+            "pair",
+            "this node does not pair at runtime",
+        ));
+    };
+    let backend = Arc::clone(backend);
+    MgmtResponse::Deferred(Box::pin(
+        async move { json_answer(backend.pair(request).await) },
+    ))
 }
 
 /// The JSON answer of a deferred trust-admin verb: the outcome, or the
@@ -888,6 +935,33 @@ mod security_v1_handler_tests {
         };
         assert_eq!(
             refused(security_transit(carol, None, None)),
+            code::NOT_AT_RUNTIME.code
+        );
+        // pair: the JSON join request (the code), and a backend that joins.
+        for uri in [None, Some(String::new()), Some("   ".to_string())] {
+            let params = ControlParameters {
+                uri,
+                ..Default::default()
+            };
+            assert_eq!(
+                refused(security_pair(params, Some(&backend))),
+                code::MISSING_PARAMETER.code
+            );
+        }
+        let unreadable = ControlParameters {
+            uri: Some("{code".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            refused(security_pair(unreadable, Some(&backend))),
+            code::PAIR_CODE_UNREADABLE.code
+        );
+        let pair = ControlParameters {
+            uri: Some(r#"{"code":"/home/CA 192.0.2.1:6367 abandon"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            refused(security_pair(pair, None)),
             code::NOT_AT_RUNTIME.code
         );
     }

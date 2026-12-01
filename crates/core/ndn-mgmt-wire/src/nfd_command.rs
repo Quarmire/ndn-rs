@@ -85,6 +85,22 @@ pub mod verb {
     /// answer is the withdrawn `ndn_cert::InviteEntry` as JSON. Authorized
     /// like `approve`.
     pub const INVITE_WITHDRAW: &[u8] = b"invite-withdraw";
+    /// `ca/pair-make` — make a pairing code at this node's CA (the one
+    /// `ControlParameters.name` names, by namespace or prefix; absent: the
+    /// only one): a JSON `ndn_cert::PairCodeRequest` (`role`, `device`,
+    /// `ttl_secs`, each optional) in `uri`, or none; the answer is the JSON
+    /// `ndn_cert::MadePairCode` (the code, its contact, expiry and
+    /// warnings) — the only time the code is shown. Authorized like
+    /// `approve`.
+    pub const PAIR_MAKE: &[u8] = b"pair-make";
+    /// `ca/pair-list` — the pairing codes of this node's CAs (no secrets),
+    /// as a JSON list of `ndn_cert::CaInviteListing`. Authorized like
+    /// `approve`.
+    pub const PAIR_LIST: &[u8] = b"pair-list";
+    /// `ca/pair-withdraw` — withdraw the pairing code whose id is in `uri`;
+    /// the answer is its `ndn_cert::InviteEntry` as JSON. Authorized like
+    /// `approve`.
+    pub const PAIR_WITHDRAW: &[u8] = b"pair-withdraw";
     /// `ca/issued-list` — the certificates this node's CAs issued (the one
     /// `ControlParameters.name` names, by namespace or prefix; absent: every
     /// CA), as a JSON list of `ndn_cert::CaIssuedListing` in the status
@@ -185,6 +201,15 @@ pub mod verb {
     /// `security/enroll-status` — the requests for an admin's approval this
     /// node made and where each stands. Authorized like [`CONTEXT_ADOPT`].
     pub const ENROLL_STATUS: &[u8] = b"enroll-status";
+    /// `security/pair` — pair this node by a pairing code: a JSON
+    /// `ndn_cert::PairJoinRequest` (`code`, optional `device`) in
+    /// `ControlParameters.uri`. The answer comes once the CA's device shows
+    /// the request (`pending`, with the six-digit code to compare) or the
+    /// join ended (`enrolled`, or a refusal): the JSON `PairOutcome`; the
+    /// node finishes a pending one on its own once the person approves
+    /// (`security/enroll-status` tells where it stands). Authorized like
+    /// [`CONTEXT_ADOPT`].
+    pub const PAIR: &[u8] = b"pair";
     /// `security/context-refresh` — check the held trust context of the
     /// namespace in `ControlParameters.name` (every held one when absent) for
     /// a newer version and adopt it if the held version's root signed it.

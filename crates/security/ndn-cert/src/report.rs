@@ -1196,6 +1196,25 @@ pub enum EnrollOutcome {
     Pending(PendingEnrollInfo),
 }
 
+/// The answer to `security/pair`, JSON in the ControlResponse status text,
+/// tagged by `state`: `pending` once the CA's device shows the request (its
+/// six-digit `code`; the node finishes it once the person approves), or
+/// `enrolled` when the join ended with a certificate first.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum PairOutcome {
+    Enrolled {
+        namespace: String,
+        /// `/<ns>/<role>/<device>`.
+        identity: String,
+        key: String,
+        certificate: String,
+        /// The trust context adopted on the way; `None` when it was held.
+        adopted_context: Option<AdoptedContextInfo>,
+    },
+    Pending(PendingEnrollInfo),
+}
+
 /// A `security/enroll` waiting for an admin's approval.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingEnrollInfo {

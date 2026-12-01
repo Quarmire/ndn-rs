@@ -750,6 +750,57 @@ pub trait TrustAdminMgmtBackend: Send + Sync {
         ))
     }
 
+    /// `security/pair`: pair this node by a pairing code
+    /// (`ndn_namespace::pair::join`). Answers once the CA's device shows the
+    /// request ([`ndn_cert::report::PairOutcome::Pending`], its six-digit code) or the join
+    /// ended; a pending one is finished by the node once the person
+    /// approves.
+    async fn pair(
+        &self,
+        request: ndn_cert::PairJoinRequest,
+    ) -> Result<ndn_cert::report::PairOutcome, TrustRefusal> {
+        let _ = request;
+        Err(not_at_runtime("pair", "this node does not pair at runtime"))
+    }
+
+    /// `ca/pair-make`: make a pairing code at the CA `ca` names (absent: the
+    /// node's only CA); `operator` is the local operator the kernel attests,
+    /// recorded as its maker.
+    async fn pair_make(
+        &self,
+        ca: Option<Name>,
+        request: ndn_cert::PairCodeRequest,
+        operator: String,
+    ) -> Result<ndn_cert::MadePairCode, TrustRefusal> {
+        let _ = (ca, request, operator);
+        Err(not_at_runtime(
+            "pair-make",
+            "this node makes no pairing codes",
+        ))
+    }
+
+    /// `ca/pair-list`: the pairing codes of the CA named, or of every CA.
+    fn pair_list(&self, ca: Option<&Name>) -> Result<Vec<ndn_cert::CaInviteListing>, TrustRefusal> {
+        let _ = ca;
+        Err(not_at_runtime(
+            "pair-list",
+            "this node makes no pairing codes",
+        ))
+    }
+
+    /// `ca/pair-withdraw`: withdraw the pairing code `id`.
+    fn pair_withdraw(
+        &self,
+        ca: Option<&Name>,
+        id: &str,
+    ) -> Result<ndn_cert::InviteEntry, TrustRefusal> {
+        let _ = (ca, id);
+        Err(not_at_runtime(
+            "pair-withdraw",
+            "this node makes no pairing codes",
+        ))
+    }
+
     /// The node identity and every identity the node signs as, if the
     /// backend tracks them (they change at runtime through
     /// `security/enroll`).

@@ -113,6 +113,7 @@ always signed.
 | `context-adopt` | Uri: an `ndn-trust://anchor` link | `AdoptedContextInfo` |
 | `enroll` | Uri: an `ndn-trust://invite` link, or an anchor link for a role certified on an admin's approval; Name: `/<ns>/<role>/<device>`; Flags `ENROLL_FORCE`: although already certified | `EnrollOutcome`, tagged `state`: `enrolled` (`EnrolledInfo`) or `pending` (`PendingEnrollInfo`) |
 | `enroll-status` | — | list of `ndn_cert::OutgoingRequest` (its `state`; an ended one's `reason` is a detail) |
+| `pair` | Uri: `ndn_cert::PairJoinRequest` `{code, device?}` | `ndn_cert::report::PairOutcome`, tagged `state`: `pending` (`PendingEnrollInfo`) once the CA's device shows the request (its six-digit `code`), or `enrolled` (`{namespace, identity, key, certificate, adopted_context?}`) when the join ended first; the node finishes a pending one itself once the person approves (`enroll-status` tells where it stands). A refusal is a pairing code's (`pair-*`) or an enrollment's |
 | `context-refresh` | Name: a namespace (absent: every held one) | list of `ContextRefreshInfo` (`detail` is a detail) |
 | `context-update` | ContextData: a signed trust-context Data made on this device | one `ContextRefreshInfo` |
 | `renew` | — | list of `RenewalInfo` (`detail` of a refused or failed one is a detail) |
@@ -156,7 +157,7 @@ in `cause` and carries its params too.
 
 | code | status | retry | next | params | meaning |
 |---|---|---|---|---|---|
-| `not-at-runtime` | 404 | no | use-other-device | `operation` (`context-adopt`, `enroll`, `enroll-status`, `context-refresh`, `context-update`, `renew`, `transit`, `memberships`, `approvals`, `ca-info`, `yubikey`) | this node does not do it at runtime (no backend) |
+| `not-at-runtime` | 404 | no | use-other-device | `operation` (`context-adopt`, `enroll`, `enroll-status`, `pair`, `pair-make`, `pair-list`, `pair-withdraw`, `context-refresh`, `context-update`, `renew`, `transit`, `memberships`, `approvals`, `ca-info`, `yubikey`) | this node does not do it at runtime (no backend) |
 | `missing-parameter` | 400 | no | fix-request | `operation`, `parameter` (`Uri`, `Name`, `ContextData`), `expects` | a required parameter is missing |
 | `trust-change-over-localhop` | 403 | no | use-other-device | `operation` (`<module>/<verb>`) | a trust change arrived over `/localhop`; trust changes are made on the node itself |
 | `trust-change-unidentified` | 403 | no | fix-local | `daemon_uid`, `groups` (`, `-separated trust-admin groups; empty: none), `transit_groups` (likewise; `transit` only) | the face carries no caller identity (not the local management socket) |
@@ -886,6 +887,19 @@ refuses a request over a limit, its NDNCERT denial text starts with
 `invite-expiry-invalid`, `invite-device-invalid`, `invite-not-recorded`,
 `invite-not-made`, `ca-needs-trust-contexts` (no stored context) and
 `ca-store-unreadable` at `make`.
+
+The CA side's verbs are trust-admin verbs like the invite verbs (a local
+operator on the management socket, recorded as the code's maker):
+
+| verb | ControlParameters | success (status text, JSON) |
+|---|---|---|
+| `ca/pair-make` | `Uri`?: `ndn_cert::PairCodeRequest` `{role?, device?, ttl_secs?}` (absent: a member, the CA's lifetime); `Name`?: the CA's namespace or prefix | `ndn_cert::MadePairCode` `{id, ca, namespace, code, contact, until_secs, role, mode, warnings}`; `warnings` holds `pair-lan-only` refusals as JSON. This is the only time the code is shown. |
+| `ca/pair-list` | `Name`?: one CA (absent: every CA) | `[ndn_cert::CaInviteListing]`: the CA's pairing codes as invites (`pairing` set), with no secret |
+| `ca/pair-withdraw` | `Uri`: the code's id; `Name`?: the CA | the withdrawn `ndn_cert::InviteEntry` |
+
+A request to `pair-make` that does not read is `invite-request-invalid`; a
+`pair-withdraw` without an id is `missing-parameter`; a node that runs no CA
+answers `invite-no-ca`.
 
 | code | status | retry | next | params | meaning |
 |---|---|---|---|---|---|

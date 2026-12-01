@@ -137,6 +137,14 @@ impl MgmtModule for CaModule {
         if super::ca_invites::is_invite_verb(verb) {
             return super::ca_invites::handle_invites(verb, params, ctx.invite_handler, &operator);
         }
+        if super::ca_pairing::is_pairing_verb(verb) {
+            return super::ca_pairing::handle_pairing(
+                verb,
+                params,
+                ctx.trust_context_handler,
+                operator,
+            );
+        }
         handle_ca(verb, params, ctx.approval_handler, operator)
     }
 }
