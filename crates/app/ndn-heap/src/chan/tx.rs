@@ -2644,6 +2644,13 @@ impl TxChannel {
                     if empty {
                         self.stats.empty_checkpoints.bump();
                     }
+                    // A frame sent while this checkpoint waited for its signature is above its
+                    // range, and no timer was armed for it (a checkpoint was queued): arm the
+                    // period for what the ring holds now, or it waits for the idle checkpoint,
+                    // longer than the 3 s a receiver gives a frame.
+                    if st.sent.has_frames() {
+                        self.arm_checkpoint(&mut st);
+                    }
                 } else {
                     // The checkpoint could not be sealed or signed (a holder that did not answer
                     // in time, an app's channel; the local key does not fail). The counters
@@ -2667,6 +2674,9 @@ impl TxChannel {
                 st.ckpt.octets = st.sent.bytes();
                 st.ckpt.frames = st.sent.len();
                 resume |= std::mem::take(&mut st.ckpt.gated);
+                if st.sent.has_frames() {
+                    self.arm_checkpoint(&mut st);
+                }
             }
             Done::Fifo => {
                 let window = st.window;

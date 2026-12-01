@@ -3112,3 +3112,57 @@ async fn a_checkpoint_that_failed_is_asked_for_again_by_the_period_when_nothing_
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].entries.len(), data.len());
 }
+
+/// Until `done` holds, at most five seconds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what}");
+}
+
+/// A datagram sent while a checkpoint waits for its signature is above what that checkpoint
+/// lists (its range was taken when it was queued), and the period's timer was not armed for it
+/// (a checkpoint is queued): when the signature comes and the checkpoint is written, the period
+/// is armed again for what it did not list. Left unarmed, the frame waited for the idle
+/// checkpoint (5 s), past the 3 s a receiver gives a frame before it ends the session.
+#[tokio::test]
+async fn a_frame_sent_while_a_checkpoint_waits_for_its_signature_is_listed_by_the_next_period() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let holder = Holder::new(vec![Say::After(Arc::clone(&release))]);
+    let rig = rig_signing(
+        ChannelMode::Latest,
+        LinkConfig::default(),
+        FramePool::new(1 << 20),
+        Some(Checkpointing {
+            signer: CheckpointSigner::Holder(holder.clone()),
+            period: Duration::from_millis(40),
+        }),
+    );
+    send(&rig, &name(1), b"zero", &EmitOptions::latest(), at(&rig, 0)).await;
+    until("the period asked the holder to sign", || {
+        holder.asked.lock().len() == 1
+    })
+    .await;
+    // The checkpoint waits for the holder; this frame is sent behind its range.
+    send(&rig, &name(1), b"one", &EmitOptions::latest(), at(&rig, 0)).await;
+    release.notify_one();
+    until(
+        "the frame sent behind the first checkpoint was asked about",
+        || holder.asked.lock().len() == 2,
+    )
+    .await;
+    let asked = holder.asked.lock();
+    assert_eq!(
+        asked[1].message.lo, asked[0].message.hi,
+        "the second range begins where the first ended"
+    );
+    assert_eq!(
+        asked[1].entries.len(),
+        1,
+        "and lists the frame sent behind it"
+    );
+}
