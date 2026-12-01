@@ -288,7 +288,9 @@ mod tests {
                     device: Some("phone".into()),
                     valid_from: "20261017T120000Z".into(),
                     valid_until: "20271017T120000Z".into(),
-                    revoked: false,
+                    state: ndn_cert::DeviceState::Valid {
+                        until: 1_823_860_800_000,
+                    },
                 }],
             }])
         }

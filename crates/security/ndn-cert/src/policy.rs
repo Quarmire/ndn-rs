@@ -382,6 +382,7 @@ pub const TOKEN_SCOPE_EVIDENCE: &str = "scope";
 ///
 /// Each role's certificates last [`RoleTerms::validity`] (the CA's default
 /// validity when unset).
+#[derive(Clone)]
 pub struct RolePolicy {
     namespace: Name,
     terms: [RoleTerms; 4],

@@ -1,5 +1,5 @@
-//! The certificates the CAs of a host issued, as `ca/issued-list` answers
-//! them: the members of each namespace as its CA knows them.
+//! The keys the CAs of a host certified, as `ca/issued-list` answers them:
+//! the members of each namespace as its CA knows them.
 //!
 //! A listing is read from the running CA ([`CaState::issued_certificates`]),
 //! which loads its durable record (`issued/` and `revoked/` of its store,
@@ -7,11 +7,12 @@
 //! and revocation before it takes effect. The CA's own certificate and those
 //! of earlier CAs of its identity are not listed.
 //!
-//! An entry is `revoked` when the CA revoked it (or its key), or when the
-//! trust context the host holds for its name revokes the certificate, its
-//! key, or a key on its issuer chain (the CA's key, the namespace root's).
-//! Entries are ordered by identity, then newest first (latest `valid_from`),
-//! then by certificate name.
+//! An entry is one key (renewals add certificates to it), in the state the
+//! devices list derives ([`crate::devices::states`]) against the trust
+//! context the host holds for the namespace, and in its order: revoked when
+//! that context revokes the key or its newest certificate, or a key on its
+//! issuer chain (the CA's key, the namespace root's), or the CA revoked the
+//! certificate.
 
 use std::sync::Arc;
 
@@ -19,16 +20,17 @@ use ndn_packet::Name;
 use ndn_security::{Certificate, Keyring, SignedTrustContext};
 
 use crate::ca::CaState;
+use crate::devices::{DeviceState, DeviceStates, RevokedBy};
 use crate::invites::HostInvites;
+use crate::policy::RolePolicy;
 use crate::report::{TrustRefusal, code};
-use crate::roles::parse_device_key;
 
-/// One certificate a CA issued.
+/// One key a CA certified.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IssuedEntry {
-    /// The certificate's name.
+    /// The name of its newest certificate (latest NotAfter).
     pub certificate: String,
-    /// The key it certifies (`<identity>/KEY/<id>`).
+    /// The key (`<identity>/KEY/<id>`).
     pub key: String,
     /// The key's identity: the key name without `KEY/<id>`.
     pub identity: String,
@@ -39,23 +41,23 @@ pub struct IssuedEntry {
     /// The device name of the identity, under the same layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
-    /// Start of the validity period, ISO 8601 basic, UTC (`20261017T120000Z`).
+    /// Start of the newest certificate's validity, ISO 8601 basic, UTC
+    /// (`20261017T120000Z`).
     pub valid_from: String,
-    /// End of the validity period, ISO 8601 basic, UTC.
+    /// End of the newest certificate's validity, ISO 8601 basic, UTC.
     pub valid_until: String,
-    /// The CA revoked it, or the held trust context revokes it, its key or
-    /// a key on its issuer chain.
-    pub revoked: bool,
+    /// The key's state, with the signed instant it was decided against.
+    pub state: DeviceState,
 }
 
-/// The certificates one CA issued, as `ca/issued-list` answers them.
+/// The keys one CA certified, as `ca/issued-list` answers them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CaIssuedListing {
     /// The CA's prefix.
     pub ca: String,
     /// The namespace it certifies in.
     pub namespace: String,
-    /// By identity, then newest first.
+    /// In the devices list's order ([`crate::devices::sort`]).
     pub certificates: Vec<IssuedEntry>,
 }
 
@@ -65,16 +67,20 @@ pub struct CaIssued {
     state: Arc<CaState>,
     ca_prefix: Name,
     namespace: Name,
+    /// Which roles the CA renews.
+    roles: Arc<RolePolicy>,
 }
 
 impl CaIssued {
-    /// The running CA `state`, whose prefix is `ca_prefix` and which
-    /// certifies in `namespace` (its prefix for a CA without one).
-    pub fn new(state: Arc<CaState>, ca_prefix: Name, namespace: Name) -> Self {
+    /// The running CA `state`, whose prefix is `ca_prefix`, which certifies
+    /// in `namespace` (its prefix for a CA without one) and renews the roles
+    /// `roles` says.
+    pub fn new(state: Arc<CaState>, ca_prefix: Name, namespace: Name, roles: RolePolicy) -> Self {
         Self {
             state,
             ca_prefix,
             namespace,
+            roles: Arc::new(roles),
         }
     }
 
@@ -83,48 +89,95 @@ impl CaIssued {
         &self.namespace == name || &self.ca_prefix == name
     }
 
-    /// Every certificate the CA issued, revocation judged also against the
-    /// trust contexts `keyring` holds.
-    pub fn listing(&self, keyring: &Keyring) -> CaIssuedListing {
-        let mut issued: Vec<(u64, IssuedEntry)> = self
-            .state
+    /// The namespace it certifies in.
+    pub fn namespace(&self) -> &Name {
+        &self.namespace
+    }
+
+    /// The certificates the CA issued.
+    pub fn certificates(&self) -> Vec<Certificate> {
+        self.state
             .issued_certificates()
             .into_iter()
-            .map(|(cert, revoked_here)| {
-                let revoked = revoked_here
-                    || revoked_by(
-                        &keyring.context_for(&cert.name),
-                        &cert,
-                        &self.state.issuer_chain(&cert),
-                    );
-                (cert.valid_from, self.entry(&cert, revoked))
+            .map(|(cert, _)| cert)
+            .collect()
+    }
+
+    /// The state of every key the CA certified, against `ctx` (the trust
+    /// context of its namespace) at `now` (ms since the Unix epoch), with
+    /// the certificates `also` (this device's own, which the CA's record
+    /// may not hold) besides those it issued.
+    pub fn states_with(
+        &self,
+        ctx: &SignedTrustContext,
+        also: &[Certificate],
+        now: u64,
+    ) -> DeviceStates {
+        let issued = self.state.issued_certificates();
+        let mut certs: Vec<Certificate> = issued.iter().map(|(c, _)| c.clone()).collect();
+        for cert in also {
+            if !certs.iter().any(|c| c.name == cert.name) {
+                certs.push(cert.clone());
+            }
+        }
+        let revoked_here = |cert: &Certificate| {
+            if issued
+                .iter()
+                .any(|(c, by_ca)| *by_ca && c.name == cert.name)
+            {
+                Some(RevokedBy::Ca)
+            } else if self
+                .state
+                .issuer_chain(cert)
+                .iter()
+                .any(|issuer| ctx.is_revoked(issuer))
+            {
+                Some(RevokedBy::Version {
+                    version: ctx.version(),
+                })
+            } else {
+                None
+            }
+        };
+        crate::devices::states(ctx, &certs, &revoked_here, &self.roles, now)
+    }
+
+    /// [`states_with`](Self::states_with) the CA's certificates alone.
+    pub fn states(&self, ctx: &SignedTrustContext, now: u64) -> DeviceStates {
+        self.states_with(ctx, &[], now)
+    }
+
+    /// Every key the CA certified at `now` (ms since the Unix epoch), its
+    /// state judged against the trust context `keyring` holds for the
+    /// namespace (none held: one revoking nothing).
+    pub fn listing(&self, keyring: &Keyring, now: u64) -> CaIssuedListing {
+        let ctx = keyring
+            .held_for(&self.namespace)
+            .unwrap_or_else(|| Arc::new(SignedTrustContext::hierarchical(self.namespace.clone())));
+        let issued = self.certificates();
+        let certificates = self
+            .states(&ctx, now)
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                let newest = &entry.certified.as_ref()?.certificate;
+                let cert = issued.iter().find(|c| &*c.name == newest)?;
+                Some(IssuedEntry {
+                    certificate: newest.to_string(),
+                    identity: identity_of(&entry.key).to_string(),
+                    key: entry.key.to_string(),
+                    role: entry.role,
+                    device: entry.device,
+                    valid_from: iso(cert.valid_from),
+                    valid_until: iso(cert.valid_until),
+                    state: entry.state,
+                })
             })
             .collect();
-        issued.sort_by(|(a_from, a), (b_from, b)| {
-            a.identity
-                .cmp(&b.identity)
-                .then(b_from.cmp(a_from))
-                .then_with(|| a.certificate.cmp(&b.certificate))
-        });
         CaIssuedListing {
             ca: self.ca_prefix.to_string(),
             namespace: self.namespace.to_string(),
-            certificates: issued.into_iter().map(|(_, entry)| entry).collect(),
-        }
-    }
-
-    fn entry(&self, cert: &Certificate, revoked: bool) -> IssuedEntry {
-        let key = cert.key_name();
-        let device = parse_device_key(&self.namespace, &key);
-        IssuedEntry {
-            certificate: cert.name.to_string(),
-            identity: identity_of(&key).to_string(),
-            key: key.to_string(),
-            role: device.as_ref().map(|d| d.role.as_str().to_owned()),
-            device: device.map(|d| d.device),
-            valid_from: iso(cert.valid_from),
-            valid_until: iso(cert.valid_until),
-            revoked,
+            certificates,
         }
     }
 }
@@ -153,11 +206,18 @@ impl HostIssued {
                 "this node runs no CA, so it issued no certificates",
             ));
         }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
         let Some(name) = ca else {
-            return Ok(self.cas.iter().map(|c| c.listing(&self.keyring)).collect());
+            return Ok(self
+                .cas
+                .iter()
+                .map(|c| c.listing(&self.keyring, now))
+                .collect());
         };
         match self.cas.iter().find(|c| c.is_named(name)) {
-            Some(c) => Ok(vec![c.listing(&self.keyring)]),
+            Some(c) => Ok(vec![c.listing(&self.keyring, now)]),
             None => {
                 let held = self
                     .cas
@@ -198,12 +258,6 @@ impl HostCas {
     }
 }
 
-/// Whether `ctx` revokes `cert`: the certificate or its key (a revocation
-/// covers every name under it), or a key on its issuer chain.
-fn revoked_by(ctx: &SignedTrustContext, cert: &Certificate, chain: &[Name]) -> bool {
-    ctx.is_revoked(&cert.name) || chain.iter().any(|issuer| ctx.is_revoked(issuer))
-}
-
 /// The identity of `key`: `<identity>/KEY/<id>` without `KEY/<id>`; a name
 /// of another shape is its own identity.
 fn identity_of(key: &Name) -> Name {
@@ -224,6 +278,8 @@ mod tests {
     use super::*;
     use crate::ca::{CaConfig, serialize_cert};
     use crate::challenge::ChallengeHandler;
+    use crate::devices::{DeviceState, RevokedBy};
+    use crate::policy::RolePolicy;
     use crate::store::{CaStore, FileCaStore};
     use crate::{HierarchicalPolicy, NopChallenge};
     use ndn_security::SecurityManager;
@@ -292,15 +348,20 @@ mod tests {
 
     fn host(state: Arc<CaState>, keyring: Arc<Keyring>) -> HostIssued {
         HostIssued::new(
-            vec![CaIssued::new(state, n("/home/bob"), n("/home/bob"))],
+            vec![CaIssued::new(
+                state,
+                n("/home/bob"),
+                n("/home/bob"),
+                RolePolicy::new(n("/home/bob")),
+            )],
             keyring,
         )
     }
 
-    /// Every certificate the store records as issued is listed with its
-    /// identity, role, device and validity, by identity; the one the store
-    /// records as revoked is revoked; the CA's own certificate is not
-    /// listed.
+    /// Every key the store records a certificate of is listed with its
+    /// identity, role, device and validity, in the states' order; the one
+    /// the store records as revoked is revoked by the CA; the CA's own
+    /// certificate is not listed.
     #[tokio::test]
     async fn lists_what_the_store_records() {
         let dir = tempfile::tempdir().unwrap();
@@ -314,19 +375,24 @@ mod tests {
         assert_eq!(
             identities,
             [
-                "/home/bob/guest/tv",
                 "/home/bob/member/phone",
-                "/home/bob/member/tablet"
+                "/home/bob/member/tablet",
+                "/home/bob/guest/tv"
             ]
         );
-        let tv = &certs[0];
+        let tv = &certs[2];
         assert_eq!(tv.certificate, issued[1].name.to_string());
         assert_eq!(tv.key, "/home/bob/guest/tv/KEY/t");
         assert_eq!(tv.role.as_deref(), Some("guest"));
         assert_eq!(tv.device.as_deref(), Some("tv"));
-        assert!(tv.revoked, "the store records it revoked");
+        assert_eq!(
+            tv.state,
+            DeviceState::Revoked { by: RevokedBy::Ca },
+            "the store records it revoked"
+        );
         assert!(tv.valid_from.ends_with('Z') && tv.valid_from < tv.valid_until);
-        assert!(!certs[1].revoked && !certs[2].revoked);
+        assert!(matches!(certs[0].state, DeviceState::Valid { .. }));
+        assert!(matches!(certs[1].state, DeviceState::Valid { .. }));
         assert!(
             certs.iter().all(|c| !c.key.starts_with("/home/bob/CA/")),
             "the CA's own certificate is not listed"
@@ -338,8 +404,8 @@ mod tests {
         );
     }
 
-    /// The held trust context revokes a key (that certificate only), or the
-    /// CA's key on every chain (each certificate).
+    /// The held trust context revokes a key (that key only), or the CA's
+    /// key on every chain (each key).
     #[tokio::test]
     async fn the_held_context_revokes_a_key_or_its_chain() {
         let dir = tempfile::tempdir().unwrap();
@@ -350,17 +416,22 @@ mod tests {
             .with_revocation(n("/home/bob/member/tablet/KEY/s"));
         keyring.adopt(Arc::new(ctx)).unwrap();
         let hosted = host(Arc::clone(&state), Arc::clone(&keyring));
-        let revoked: Vec<(String, bool)> = hosted.list(None).unwrap()[0]
+        let states: Vec<(String, DeviceState)> = hosted.list(None).unwrap()[0]
             .certificates
             .iter()
-            .map(|c| (c.device.clone().unwrap(), c.revoked))
+            .map(|c| (c.device.clone().unwrap(), c.state.clone()))
             .collect();
+        assert!(matches!(&states[0], (d, DeviceState::Valid { .. }) if d == "phone"));
         assert_eq!(
-            revoked,
+            states[1..],
             [
-                ("tv".to_owned(), true),
-                ("phone".to_owned(), false),
-                ("tablet".to_owned(), true)
+                (
+                    "tablet".to_owned(),
+                    DeviceState::Revoked {
+                        by: RevokedBy::Version { version: 2 }
+                    }
+                ),
+                ("tv".to_owned(), DeviceState::Revoked { by: RevokedBy::Ca }),
             ]
         );
 
@@ -372,9 +443,85 @@ mod tests {
             hosted.list(None).unwrap()[0]
                 .certificates
                 .iter()
-                .all(|c| c.revoked),
+                .all(|c| matches!(c.state, DeviceState::Revoked { .. })),
             "a revoked issuer revokes every certificate it signed"
         );
+    }
+
+    /// Each key's state is the devices list's, at the instant asked: the
+    /// same keys lapse once their NotAfter passed (no role is in
+    /// `DataRequiresCut` here), the revoked one stays revoked.
+    #[tokio::test]
+    async fn issued_listing_reports_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, issued) = ca_with_store(dir.path()).await;
+        let keyring = Keyring::new();
+        let ca = CaIssued::new(
+            state,
+            n("/home/bob"),
+            n("/home/bob"),
+            RolePolicy::new(n("/home/bob")),
+        );
+        let now = issued[0].valid_from / 1_000_000;
+        let until = issued[0].valid_until / 1_000_000;
+        let listed = ca.listing(&keyring, now);
+        let held = SignedTrustContext::hierarchical(n("/home/bob"));
+        let want = ca.states(&held, now);
+        assert_eq!(
+            listed
+                .certificates
+                .iter()
+                .map(|c| (c.key.clone(), c.state.clone()))
+                .collect::<Vec<_>>(),
+            want.entries
+                .iter()
+                .map(|e| (e.key.to_string(), e.state.clone()))
+                .collect::<Vec<_>>(),
+            "the listing is the states, in their order"
+        );
+        assert_eq!(
+            listed.certificates[0].state,
+            DeviceState::Valid {
+                until: issued[0].valid_until / 1_000_000
+            }
+        );
+        let later = ca.listing(&keyring, until + 1);
+        let lapsed: Vec<(&str, &DeviceState)> = later
+            .certificates
+            .iter()
+            .map(|c| (c.device.as_deref().unwrap(), &c.state))
+            .collect();
+        assert_eq!(
+            lapsed[2],
+            ("tv", &DeviceState::Revoked { by: RevokedBy::Ca })
+        );
+        for (device, state) in &lapsed[..2] {
+            assert!(
+                matches!(state, DeviceState::Lapsed { .. }),
+                "{device}: {state:?}"
+            );
+        }
+    }
+
+    /// `ca/issued-list` JSON carries each key's tagged state with its
+    /// signed instant, and no `revoked` bool.
+    #[tokio::test]
+    async fn issued_list_json_has_state_and_no_revoked_bool() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = ca_with_store(dir.path()).await;
+        let listed = host(state, Arc::new(Keyring::new())).list(None).unwrap();
+        let json = serde_json::to_value(&listed).unwrap();
+        let entries = json[0]["certificates"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        for entry in entries {
+            assert!(entry.get("revoked").is_none(), "{entry}");
+            let state = &entry["state"];
+            match state["state"].as_str().unwrap() {
+                "valid" | "renewing" => assert!(state["until"].is_u64(), "{state}"),
+                "revoked" => assert_eq!(state["by"]["kind"], "ca"),
+                other => panic!("unexpected state {other}"),
+            }
+        }
     }
 
     /// Following a version that revokes one key with a cut and one without:

@@ -758,6 +758,16 @@ impl PreparedCa {
             builder = builder.challenge_box(challenge);
         }
         let mut issuance: Vec<Box<dyn IssuancePolicy>> = Vec::new();
+        // What `ca/issued-list` and the devices list read: the CA's record,
+        // and which roles it renews (none outside a role layout).
+        let issued_in = namespace.clone().unwrap_or_else(|| prefix.clone());
+        let issued_roles = role_policy.clone().unwrap_or_else(|| {
+            Role::ALL
+                .into_iter()
+                .fold(RolePolicy::new(issued_in.clone()), |p, role| {
+                    p.with_renewable(role, false)
+                })
+        });
         if let (Some(namespace), Some(policy)) = (&namespace, role_policy) {
             let approval = approval_policy.unwrap_or_default();
             let terms: Vec<String> = Role::ALL
@@ -806,6 +816,8 @@ impl PreparedCa {
         let mut ca = builder.build().map_err(|e| not_started(e.to_string()))?;
 
         let state = ca.state();
+        let issued =
+            ndn_cert::CaIssued::new(Arc::clone(&state), prefix.clone(), issued_in, issued_roles);
         match &keyring {
             Some(keyring) => {
                 state.follow_held(keyring);
@@ -860,6 +872,7 @@ impl PreparedCa {
             status,
             pairing,
             hints,
+            issued,
             membership,
         })
     }
@@ -1041,6 +1054,7 @@ pub struct CaHost {
     pairing: Pairing,
     hints: Option<HintFace>,
     membership: Option<CaMembership>,
+    issued: ndn_cert::CaIssued,
 }
 
 impl CaHost {
@@ -1077,6 +1091,12 @@ impl CaHost {
     /// The CA's pairing codes: make, list, withdraw.
     pub fn pairing(&self) -> &Pairing {
         &self.pairing
+    }
+
+    /// The keys the CA certified, as `ca/issued-list` and the devices list
+    /// read them.
+    pub fn issued(&self) -> &ndn_cert::CaIssued {
+        &self.issued
     }
 
     /// The CA key as a membership of the namespace it serves, which the
