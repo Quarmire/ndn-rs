@@ -41,6 +41,8 @@ tracing      = { workspace = true }
 web-time     = { workspace = true }
 # Tasks end with a cancellation token (`Net`, `Group`).
 tokio-util   = { workspace = true }
+# The pending joins listing's JSON (`host::Joining`), what a panel shows.
+serde        = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ndn-packet = { workspace = true, features = ["std"] }

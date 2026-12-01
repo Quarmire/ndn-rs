@@ -100,8 +100,10 @@ impl Kind {
     pub(crate) const SUPERS: Kind = Kind("supers");
     /// `joined/<S>`: that an offer's answer admitted this device to the space
     /// `S` and the space's members do not list its person yet
-    /// ([`crate::Node::note_joined`]): one octet, 1, then the 32-octet
-    /// signed-region digest of each members entry held that removes her. While
+    /// ([`crate::Node::note_joined`]): the admission the answer told
+    /// (`host::JoinedNote`: form octet 2, the role, the inviter's key and its
+    /// digest, the admitting entry), then the 32-octet signed-region digest of
+    /// each members entry held that removes her. While
     /// it stands, a put the fold refuses for want of a listing is a wait; it is
     /// removed when the fold lists the person, and when a removal of her
     /// arrives that it does not name.

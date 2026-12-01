@@ -646,7 +646,15 @@ impl Inner {
             // noted as joined, so that a put in the window before the entry that lists
             // this person arrives is `NotReady`, never a refusal to ask the owner about.
             let heap = self.node.open(&space).await?;
-            self.node.note_joined(&space);
+            self.node.note_joined(
+                &space,
+                &ndn_heap::host::Admission {
+                    inviter_key: key.clone(),
+                    inviter_digest: inviter_key,
+                    writer: role == Role::Writer,
+                    admitted: admitted.clone(),
+                },
+            );
             self.await_admission(&heap, &space, role, admitted.as_ref()).await?;
             // The grant's other end (spec §19.8): the inviter, by the key that signed
             // the answer verified above, may link back for this space while it lists
@@ -667,59 +675,8 @@ impl Inner {
         joined
     }
 
-    /// What `join` still waits for before this device, admitted to `space` as `role`,
-    /// may write there, in the order it arrives: the space's creation, the entry that
-    /// lists this person, the epoch key (the grant) and the entry the answer names as
-    /// the one that admitted it. `None`: all are held.
-    fn admission_missing(
-        &self,
-        heap: &Heap,
-        space: &Name,
-        role: Role,
-        admitted: Option<&EntryId>,
-    ) -> Option<String> {
-        if !heap.members_known() {
-            return Some(format!(
-                "the creation of {space} has not been heard here yet: it comes from the \
-                 inviter's device once it answers"
-            ));
-        }
-        let person = self.node.namespace();
-        let members = heap.members();
-        let listed = match role {
-            Role::Writer => members.writers.contains(person),
-            Role::Reader => true,
-        } && members.readers.contains(person);
-        if !listed {
-            return Some(format!(
-                "the members of {space} held here do not list {person} as {} yet: the entry \
-                 that admits it, signed when the offer admitted it, has not arrived",
-                match role {
-                    Role::Writer => "a writer",
-                    Role::Reader => "a reader",
-                }
-            ));
-        }
-        if !heap.holds_epoch_key() {
-            return Some(format!(
-                "this device is admitted to {space}, but the epoch key of the space (its \
-                 grant) is not held here yet: it is asked of the owner's devices and arrives \
-                 once one answers"
-            ));
-        }
-        if let Some(id) = admitted.filter(|id| !heap.applied(id)) {
-            return Some(format!(
-                "the members entry {} seq {} that admitted this device to {space} is not \
-                 applied here yet: it is fetched from its writer and arrives once that device \
-                 answers",
-                id.device, id.seq
-            ));
-        }
-        None
-    }
-
     /// Wait until the space lists this person, its epoch key is held and the entry
-    /// the answer named is applied ([`Self::admission_missing`]), for at most
+    /// the answer named is applied ([`Heap::admission_missing`]), for at most
     /// `first_look * 3 + lifetime` (the bound of every wait of a join), fetching the
     /// admitting entry by name while it is missing. [`InviteError::NotReady`] naming
     /// what is missing when the bound passes: join again with the same code, which is
@@ -733,8 +690,10 @@ impl Inner {
     ) -> Result<(), InviteError> {
         let config = self.node.config();
         let deadline = Instant::now() + config.first_look * 3 + config.lifetime;
+        let person = self.node.namespace();
+        let writer = role == Role::Writer;
         loop {
-            let Some(missing) = self.admission_missing(heap, space, role, admitted) else {
+            let Some(missing) = heap.admission_missing(person, writer, admitted) else {
                 return Ok(());
             };
             let left = deadline.saturating_duration_since(Instant::now());
@@ -742,8 +701,9 @@ impl Inner {
                 return Err(InviteError::NotReady {
                     name: space.clone(),
                     why: format!(
-                        "{missing}; join again with the same code (the offer answers the \
-                         device it admitted)"
+                        "{}; join again with the same code (the offer answers the \
+                         device it admitted)",
+                        missing.why(space, person)
                     ),
                 });
             }
@@ -752,10 +712,7 @@ impl Inner {
                 // The writer is asked, then the members that vouch for its log; a
                 // miss is waited out like any other absence.
                 let _ = ndn_app::rt::timeout(left, self.node.fetch_entry(&entry)).await;
-                if self
-                    .admission_missing(heap, space, role, admitted)
-                    .is_none()
-                {
+                if heap.admission_missing(person, writer, admitted).is_none() {
                     return Ok(());
                 }
             }

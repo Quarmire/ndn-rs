@@ -16,6 +16,7 @@ use ndn_security::ValidationResult;
 
 use super::*;
 use crate::error::{NextStep, Refusal};
+use crate::host::{Admission, Inviter, Joining, WaitingFor};
 use crate::host::{Answer, AnswerFuture, Extension, NodeHandle};
 use crate::node::tests::{Counting, boot, solo};
 use crate::space::MembersChange;
@@ -327,7 +328,7 @@ async fn note_joined_turns_not_allowed_into_not_ready_until_listed() {
     );
     assert_eq!(refused.next(), NextStep::AskOwner);
 
-    bob.note_joined(&space());
+    bob.note_joined(&space(), &admitted_by_alice());
     assert!(
         bob.store().get(&note).is_some(),
         "the note is in the store, under /localhost/ndn-heap/joined/<space>"
@@ -362,7 +363,7 @@ async fn note_joined_turns_not_allowed_into_not_ready_until_listed() {
     );
 
     // Noting a join of a space that lists the device keeps nothing.
-    bob.note_joined(&space());
+    bob.note_joined(&space(), &admitted_by_alice());
     assert!(bob.store().get(&note).is_none());
 }
 
@@ -375,7 +376,7 @@ async fn a_joined_note_survives_a_restart() {
     alice.create(&space(), public()).await.unwrap();
     let theirs = bob.open(&space()).await.unwrap();
     eventually("bob sees the creation", || async { theirs.members_known() }).await;
-    bob.note_joined(&space());
+    bob.note_joined(&space(), &admitted_by_alice());
     bob.flush().await.unwrap();
     drop(theirs);
     drop(bob);
@@ -429,7 +430,7 @@ async fn a_joined_note_ends_when_the_listing_it_waited_for_was_undone() {
     let bobs = bob.open(&space()).await.unwrap();
     let creation = wire::log_name(&m.devs[0].name, &space(), 1);
     bob.fetch_entry(&creation).await.expect("the creation");
-    bob.note_joined(&space());
+    bob.note_joined(&space(), &admitted_by_alice());
     let note = Kind::JOINED.of(&space());
     let path = n("/b");
     let put = || bobs.put(&path, bytes("bob"), PutOptions::default());
@@ -455,6 +456,153 @@ async fn a_joined_note_ends_when_the_listing_it_waited_for_was_undone() {
     assert!(
         bob.store().get(&note).is_none(),
         "the note ended with the wait"
+    );
+}
+
+/// What Alice's laptop's answer told Bob: he is admitted as a writer by her laptop's key.
+fn admitted_by_alice() -> Admission {
+    Admission {
+        inviter_key: n("/alice/laptop/KEY/1"),
+        inviter_digest: [7; 32],
+        writer: true,
+        admitted: None,
+    }
+}
+
+/// A join answered and not yet listed is pending, named by the inviter's person (a context
+/// held here covers the inviter's key) and by the first thing it waits for: the members
+/// entry. An inviter no held context covers is shown by its key's digest, never by a name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_answered_but_not_listed_is_pending() {
+    let m = mesh(&["/alice/laptop", "/bob/laptop"]).await;
+    let (alice, bob) = (m.boot(0, fast()).await, m.boot(1, fast()).await);
+    alice.create(&space(), public()).await.unwrap();
+    let theirs = bob.open(&space()).await.unwrap();
+    eventually("bob sees the creation", || async { theirs.members_known() }).await;
+    assert!(bob.joining().is_empty(), "nothing noted, nothing pending");
+
+    bob.note_joined(&space(), &admitted_by_alice());
+    assert_eq!(
+        bob.joining(),
+        vec![Joining {
+            space: space().to_string(),
+            inviter: Inviter::Known {
+                namespace: "/alice".into(),
+            },
+            waiting_for: WaitingFor::Listing { writer: true },
+        }]
+    );
+
+    let stranger = Admission {
+        inviter_key: n("/zed/phone/KEY/1"),
+        ..admitted_by_alice()
+    };
+    bob.note_joined(&space(), &stranger);
+    assert_eq!(
+        bob.joining()[0].inviter,
+        Inviter::Unknown {
+            key: "07".repeat(32),
+        },
+        "an inviter no held context covers is shown by its key digest"
+    );
+}
+
+/// The pending join ends when the fold lists the person: the note is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_ends_when_the_fold_lists_the_person() {
+    let m = mesh(&["/alice/laptop", "/bob/laptop"]).await;
+    let (alice, bob) = (m.boot(0, fast()).await, m.boot(1, fast()).await);
+    let heap = alice.create(&space(), public()).await.unwrap();
+    let theirs = bob.open(&space()).await.unwrap();
+    eventually("bob sees the creation", || async { theirs.members_known() }).await;
+    bob.note_joined(&space(), &admitted_by_alice());
+    assert_eq!(bob.joining().len(), 1);
+    heap.change(MembersChange {
+        add_writers: vec![n("/bob")],
+        add_readers: vec![n("/bob")],
+        ..MembersChange::default()
+    })
+    .await
+    .unwrap();
+    eventually("bob is listed", || async {
+        theirs.members().writers.contains(&n("/bob"))
+    })
+    .await;
+    assert!(bob.joining().is_empty(), "listed: no longer pending");
+    assert!(bob.store().get(&Kind::JOINED.of(&space())).is_none());
+}
+
+/// A removal of the person the note did not know of ends the pending join: the admission
+/// was undone before it was ever seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_ends_on_a_removal_it_did_not_know() {
+    let m = mesh(&["/alice/laptop", "/alice/phone", "/bob/laptop"]).await;
+    let (laptop, phone) = (m.boot(0, fast()).await, m.boot(1, fast()).await);
+    let heap = laptop.create(&space(), public()).await.unwrap();
+    let add = heap
+        .change(MembersChange {
+            add_writers: vec![n("/bob")],
+            ..MembersChange::default()
+        })
+        .await
+        .unwrap();
+    let theirs = phone.open(&space()).await.unwrap();
+    eventually("the phone holds the listing", || async {
+        theirs.members().writers.contains(&n("/bob"))
+    })
+    .await;
+    let removal = theirs
+        .change(MembersChange {
+            remove: vec![n("/bob")],
+            ..MembersChange::default()
+        })
+        .await
+        .unwrap();
+    let bob = boot_deaf(&m, 2).await;
+    let _bobs = bob.open(&space()).await.unwrap();
+    bob.fetch_entry(&wire::log_name(&m.devs[0].name, &space(), 1))
+        .await
+        .expect("the creation");
+    bob.note_joined(&space(), &admitted_by_alice());
+    assert_eq!(bob.joining().len(), 1);
+    bob.fetch_entry(&wire::log_name(&m.devs[1].name, &space(), removal.seq))
+        .await
+        .unwrap();
+    bob.fetch_entry(&wire::log_name(&m.devs[0].name, &space(), add.seq))
+        .await
+        .unwrap();
+    assert!(
+        bob.joining().is_empty(),
+        "a removal the note did not know of ends the pending join"
+    );
+    assert!(bob.store().get(&Kind::JOINED.of(&space())).is_none());
+}
+
+/// The pending join is read from the durable note: a restart still lists it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_survives_a_restart() {
+    let m = mesh(&["/alice/laptop", "/bob/laptop"]).await;
+    let (alice, bob) = (m.boot(0, fast()).await, m.boot(1, fast()).await);
+    alice.create(&space(), public()).await.unwrap();
+    let theirs = bob.open(&space()).await.unwrap();
+    eventually("bob sees the creation", || async { theirs.members_known() }).await;
+    bob.note_joined(&space(), &admitted_by_alice());
+    let before = bob.joining();
+    assert_eq!(before.len(), 1);
+    bob.flush().await.unwrap();
+    drop(theirs);
+    drop(bob);
+    m.kill(1);
+    let again = m.boot(1, fast()).await;
+    let heap = again.space(&space()).expect("the space is held again");
+    eventually("bob sees the creation again", || async {
+        heap.members_known()
+    })
+    .await;
+    assert_eq!(
+        again.joining(),
+        before,
+        "the pending join survived the restart"
     );
 }
 

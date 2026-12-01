@@ -23,7 +23,8 @@
 //!   own keys from), [`now`](NodeHandle::now), [`config`](NodeHandle::config)
 //!   (the lifetimes its waits are bounded by), [`person_of`](NodeHandle::person_of)
 //!   and [`adopted_persons`](NodeHandle::adopted_persons).
-//! * [`note_joined`](NodeHandle::note_joined) and
+//! * [`note_joined`](NodeHandle::note_joined),
+//!   [`joining`](NodeHandle::joining), [`Heap::admission_missing`] and
 //!   [`fetch_entry`](NodeHandle::fetch_entry): what a join and a departure need
 //!   of the space that the space's own surface does not give.
 //! * [`HeldHeap::removed_by`]: the Members entry that removed a person.
@@ -138,7 +139,226 @@ fn is_keyword(word: &str) -> bool {
 }
 
 /// The first octet of a join note ([`Kind::JOINED`]): its form.
-const JOINED_NOTE: u8 = 1;
+const JOINED_NOTE: u8 = 2;
+
+/// What an offer's answer told this device of its admission to a space, kept in the
+/// join note ([`NodeHandle::note_joined`]) and listed while it waits
+/// ([`NodeHandle::joining`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admission {
+    /// The key of the inviter's device that signed the answer.
+    pub inviter_key: Name,
+    /// SHA-256 of that key's public key.
+    pub inviter_digest: [u8; 32],
+    /// Admitted as a writer (else as a reader).
+    pub writer: bool,
+    /// The members entry the answer names as the one that admitted this device.
+    pub admitted: Option<EntryId>,
+}
+
+/// Who admitted this device to a space it waits to be listed in.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "inviter", rename_all = "kebab-case")]
+pub enum Inviter {
+    /// A trust context held here covers the inviter's key: its namespace.
+    Known {
+        /// The namespace of the held context.
+        namespace: String,
+    },
+    /// No held context covers the inviter's key: "an inviter not yet trusted (key
+    /// <digest>)", never a name it claims.
+    Unknown {
+        /// SHA-256 of the key's public key, lowercase hex.
+        key: String,
+    },
+}
+
+/// What a device admitted to a space still waits for before it may write there, in the
+/// order it arrives.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "waiting_for", rename_all = "kebab-case")]
+pub enum WaitingFor {
+    /// The space is not open on this device: open it ([`NodeHandle::open`]).
+    NotOpen,
+    /// The space's creation has not been heard here.
+    Creation,
+    /// The members held here do not list this person yet.
+    Listing {
+        /// As a writer (else as a reader).
+        writer: bool,
+    },
+    /// The space's epoch key (the grant) is not held here.
+    EpochKey,
+    /// The members entry that admitted this device is not applied here.
+    Entry {
+        /// Its writing device.
+        device: String,
+        /// Its seq.
+        seq: u64,
+    },
+}
+
+impl WaitingFor {
+    /// Why `person` cannot write `space` yet, and what brings it.
+    pub fn why(&self, space: &Name, person: &Name) -> String {
+        match self {
+            WaitingFor::NotOpen => format!(
+                "{space} is not open on this device: open it, and what the admission waits \
+                 for is fetched"
+            ),
+            WaitingFor::Creation => format!(
+                "the creation of {space} has not been heard here yet: it comes from the \
+                 inviter's device once it answers"
+            ),
+            WaitingFor::Listing { writer } => format!(
+                "the members of {space} held here do not list {person} as {} yet: the entry \
+                 that admits it, signed when the offer admitted it, has not arrived",
+                if *writer { "a writer" } else { "a reader" }
+            ),
+            WaitingFor::EpochKey => format!(
+                "this device is admitted to {space}, but the epoch key of the space (its \
+                 grant) is not held here yet: it is asked of the owner's devices and arrives \
+                 once one answers"
+            ),
+            WaitingFor::Entry { device, seq } => format!(
+                "the members entry {device} seq {seq} that admitted this device to {space} is \
+                 not applied here yet: it is fetched from its writer and arrives once that \
+                 device answers"
+            ),
+        }
+    }
+}
+
+/// One space this device was admitted to by an offer's answer and is not yet listed in:
+/// its join note stands. It ends when the note is released (the space lists the person,
+/// or a removal of her arrives that the note did not know of).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Joining {
+    /// The space.
+    pub space: String,
+    /// Who admitted this device.
+    #[serde(flatten)]
+    pub inviter: Inviter,
+    /// The first thing still missing.
+    #[serde(flatten)]
+    pub waiting_for: WaitingFor,
+}
+
+/// A join note as kept: the admission, then the digests of the removals of the person
+/// held when it was made.
+struct JoinedNote {
+    admission: Admission,
+    removers: Vec<[u8; 32]>,
+}
+
+impl JoinedNote {
+    /// `2`, the writer flag, the inviter's key digest, its key name (length-prefixed
+    /// Name TLV), the admitting entry (0, or 1 then its device's Name TLV
+    /// length-prefixed, its seq and its digest), then the removers' digests.
+    fn encode(&self) -> Bytes {
+        fn name(out: &mut Vec<u8>, name: &Name) {
+            let tlv = name.encode_to_tlv();
+            out.extend_from_slice(&u16::try_from(tlv.len()).unwrap_or(u16::MAX).to_be_bytes());
+            out.extend_from_slice(&tlv);
+        }
+        let a = &self.admission;
+        let mut out = vec![JOINED_NOTE, u8::from(a.writer)];
+        out.extend_from_slice(&a.inviter_digest);
+        name(&mut out, &a.inviter_key);
+        match &a.admitted {
+            None => out.push(0),
+            Some(id) => {
+                out.push(1);
+                name(&mut out, &id.device);
+                out.extend_from_slice(&id.seq.to_be_bytes());
+                out.extend_from_slice(&id.digest);
+            }
+        }
+        for r in &self.removers {
+            out.extend_from_slice(r);
+        }
+        Bytes::from(out)
+    }
+
+    /// The note `b`, if it is one of this form.
+    fn decode(b: &[u8]) -> Option<JoinedNote> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = (b.get(..n)?, b.get(n..)?);
+            *b = rest;
+            Some(head)
+        }
+        fn name(b: &mut &[u8]) -> Option<Name> {
+            let len = u16::from_be_bytes(take(b, 2)?.try_into().ok()?);
+            Name::decode_from_tlv(Bytes::copy_from_slice(take(b, usize::from(len))?)).ok()
+        }
+        let mut b = b;
+        let [JOINED_NOTE, writer @ (0 | 1)] = take(&mut b, 2)? else {
+            return None;
+        };
+        let writer = *writer == 1;
+        let inviter_digest = take(&mut b, 32)?.try_into().ok()?;
+        let inviter_key = name(&mut b)?;
+        let admitted = match take(&mut b, 1)? {
+            [0] => None,
+            [1] => Some(EntryId {
+                device: name(&mut b)?,
+                seq: u64::from_be_bytes(take(&mut b, 8)?.try_into().ok()?),
+                digest: take(&mut b, 32)?.try_into().ok()?,
+            }),
+            _ => return None,
+        };
+        if !b.len().is_multiple_of(32) {
+            return None;
+        }
+        let removers = b
+            .chunks_exact(32)
+            .map(|c| c.try_into().expect("32 octets"))
+            .collect();
+        Some(JoinedNote {
+            admission: Admission {
+                inviter_key,
+                inviter_digest,
+                writer,
+                admitted,
+            },
+            removers,
+        })
+    }
+}
+
+impl Heap {
+    /// What this device, admitted to the space as a writer (`writer`) or a reader for
+    /// the person `person`, still waits for before it may write there, in the order it
+    /// arrives: the space's creation, the entry that lists the person, the epoch key
+    /// (the grant) and the entry the answer named as the one that admitted it
+    /// (`admitted`). `None`: all are held.
+    pub fn admission_missing(
+        &self,
+        person: &Name,
+        writer: bool,
+        admitted: Option<&EntryId>,
+    ) -> Option<WaitingFor> {
+        if !self.members_known() {
+            return Some(WaitingFor::Creation);
+        }
+        let members = self.members();
+        let listed =
+            (!writer || members.writers.contains(person)) && members.readers.contains(person);
+        if !listed {
+            return Some(WaitingFor::Listing { writer });
+        }
+        if !self.holds_epoch_key() {
+            return Some(WaitingFor::EpochKey);
+        }
+        if let Some(id) = admitted.filter(|id| !self.applied(id)) {
+            return Some(WaitingFor::Entry {
+                device: id.device.to_string(),
+                seq: id.seq,
+            });
+        }
+        None
+    }
+}
 
 fn stopped() -> HeapError {
     HeapError::local("the node is stopped")
@@ -300,19 +520,47 @@ impl NodeInner {
     }
 
     /// [`NodeHandle::note_joined`].
-    pub(crate) fn note_joined(&self, space: &Name) {
-        let mut note = vec![JOINED_NOTE];
+    pub(crate) fn note_joined(&self, space: &Name, admission: &Admission) {
+        let mut removers = Vec::new();
         if let Some(held) = self.space_of(space) {
             let log = held.log.lock();
             if log.fold.lists(&log.person) {
                 return;
             }
-            for remover in log.fold.removers(&log.person) {
-                note.extend_from_slice(&remover.digest);
-            }
+            removers.extend(log.fold.removers(&log.person).iter().map(|r| r.digest));
         }
-        self.store.insert(Kind::JOINED.of(space), Bytes::from(note));
+        let note = JoinedNote {
+            admission: admission.clone(),
+            removers,
+        };
+        self.store.insert(Kind::JOINED.of(space), note.encode());
         self.flusher.note_write();
+    }
+
+    /// The join note of `log`'s space, if one stands: the note is removed (and `None`)
+    /// when the fold lists the person, when a removal of her arrived that the note did
+    /// not know of, and when it does not read (a note of another form).
+    fn joined_note(&self, log: &Log) -> Option<JoinedNote> {
+        let key = Kind::JOINED.of(&log.space);
+        let note = self.store.get(&key)?;
+        if log.fold.lists(&log.person) {
+            self.release_joined(log);
+            return None;
+        }
+        let Some(note) = JoinedNote::decode(&note) else {
+            tracing::warn!(%key, "a join note that does not read: removed, so a refusal for want of a listing stands; join again with the code if the admission is still wanted");
+            self.store.remove(&key);
+            self.flusher.note_write();
+            return None;
+        };
+        let undone =
+            (log.fold.removers(&log.person).iter()).any(|r| !note.removers.contains(&r.digest));
+        if undone {
+            self.store.remove(&key);
+            self.flusher.note_write();
+            return None;
+        }
+        Some(note)
     }
 
     /// Whether a refusal for want of a listing is a wait: an offer's answer
@@ -323,23 +571,7 @@ impl NodeInner {
     /// of her arrived that the note did not know of: what it waited for is no
     /// more to come.
     pub(crate) fn joining(&self, log: &Log) -> bool {
-        let key = Kind::JOINED.of(&log.space);
-        let Some(note) = self.store.get(&key) else {
-            return false;
-        };
-        if log.fold.lists(&log.person) {
-            self.release_joined(log);
-            return false;
-        }
-        let known: Vec<&[u8]> = note.get(1..).unwrap_or_default().chunks_exact(32).collect();
-        let undone =
-            (log.fold.removers(&log.person).iter()).any(|r| !known.contains(&&r.digest[..]));
-        if undone {
-            self.store.remove(&key);
-            self.flusher.note_write();
-            return false;
-        }
-        true
+        self.joined_note(log).is_some()
     }
 
     /// Remove the join note of `log`'s space once its fold lists this device's
@@ -519,11 +751,13 @@ impl NodeHandle {
     }
 
     /// Note that an offer's answer admitted this device to `space` while the
-    /// space's members do not list its person yet: stored at
+    /// space's members do not list its person yet, with what the answer told of
+    /// the admission (`admission`): stored at
     /// `/localhost/ndn-heap/joined/<space>`. While it stands and the space's
     /// fold does not list the person, a put the fold would refuse as
     /// [`HeapError::NotAllowed`] answers [`HeapError::NotReady`] (retry: the
-    /// entry that lists the person is on its way); the note is removed when the
+    /// entry that lists the person is on its way), and [`Self::joining`] lists
+    /// it; the note is removed when the
     /// fold lists the person (owner, writer or reader) and when a removal of her
     /// arrives that the note did not know of (the admission was undone before it
     /// was ever seen: the refusal is `NotAllowed` again), and nothing is noted
@@ -531,8 +765,66 @@ impl NodeHandle {
     /// as the host's own notes are. Open the space first: the note keeps the
     /// removals of her held then, so that an earlier invitation's are not taken
     /// for this one's.
-    pub fn note_joined(&self, space: &Name) {
-        self.inner.note_joined(space);
+    pub fn note_joined(&self, space: &Name, admission: &Admission) {
+        self.inner.note_joined(space, admission);
+    }
+
+    /// The joins pending on this device, by space: each join note that stands
+    /// ([`Self::note_joined`]), judged now against the space's fold (a note the
+    /// fold has made moot is released here, as a put would), with who admitted
+    /// this device and the first thing it still waits for
+    /// ([`Heap::admission_missing`]). The inviter is named by the namespace of a
+    /// trust context held here that covers the key that signed the answer, else
+    /// by that key's digest. A join whose offer never answered has no note and
+    /// is not listed.
+    pub fn joining(&self) -> Vec<Joining> {
+        let inner = &self.inner;
+        let keyring = self.validator().keyring();
+        let mut out = Vec::new();
+        for (space, value) in Kind::JOINED.named(inner.store.as_ref()) {
+            let note = match inner.space_of(&space) {
+                Some(held) => match inner.joined_note(&held.log.lock()) {
+                    Some(note) => note,
+                    None => continue,
+                },
+                // Not open here: the note is read as kept, the fold not judged.
+                None => match JoinedNote::decode(&value) {
+                    Some(note) => note,
+                    None => {
+                        tracing::warn!(%space, "a join note that does not read: not listed");
+                        continue;
+                    }
+                },
+            };
+            let a = &note.admission;
+            let waiting_for = match self.space(&space) {
+                None => WaitingFor::NotOpen,
+                Some(heap) => {
+                    match heap.admission_missing(self.namespace(), a.writer, a.admitted.as_ref()) {
+                        Some(missing) => missing,
+                        None => continue,
+                    }
+                }
+            };
+            let inviter = match keyring.held_for(&a.inviter_key) {
+                Some(ctx) => Inviter::Known {
+                    namespace: ctx.namespace().to_string(),
+                },
+                None => Inviter::Unknown {
+                    key: a
+                        .inviter_digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect(),
+                },
+            };
+            out.push(Joining {
+                space: space.to_string(),
+                inviter,
+                waiting_for,
+            });
+        }
+        out
     }
 
     /// Fetch the entry `name` (`<device>/32=log/<space>/seq=<n>`) of a space
