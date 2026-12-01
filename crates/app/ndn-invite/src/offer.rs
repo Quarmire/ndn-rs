@@ -21,7 +21,7 @@ use crate::error::InviteError;
 use crate::host::{Code, LinkHint, Offer, Role};
 use crate::invites::{Held, Inner, Invites, Queued};
 use crate::marks::{self, Use};
-use crate::offers::{ClosedWhy, OfferState};
+use crate::offers::{ClosedWhy, Mark, OfferState};
 use crate::policy::IntroRefusal;
 use crate::proofs::{SECRET_LEN, answer_proof, ask_proves, commitment, proof_key};
 use crate::sealed::{open_ask, open_note, wrap_note};
@@ -93,7 +93,7 @@ impl Invites {
                     .into(),
             });
         }
-        inner.close(&id, ClosedWhy::Withdrawn).await
+        inner.close(&id, Mark::Withdrawn).await
     }
 }
 
@@ -374,12 +374,14 @@ impl Inner {
     }
 
     /// The state the listing shows of the own offer `id` (SHAPES-R4R5 §2.2), and the
-    /// wrong tries of all askers left before it closes. The first that holds decides:
-    /// the member its use mark names is removed (closed, `removed`); used; a closing
-    /// mark (closed, its reason); the wrong tries at the policy's cap (closed, `tries`);
-    /// the signed `until` passed by this device's clock (expired); else open. The key of
-    /// a note that does not read (a use mark, a closing mark of no known form) when one
-    /// decides: the offer admits no one new, and the listing names the note damaged.
+    /// wrong tries of all askers left before it closes. The use is its use mark, else its
+    /// use under way (`using/<id>`), as [`Self::offer_closed`] judges it. The first that
+    /// holds decides: the member the use names is removed (closed, `removed`); used (a use
+    /// under way shows the key it is for); a closing mark (closed, its reason); the wrong
+    /// tries at the policy's cap (closed, `tries`); the signed `until` passed by this
+    /// device's clock (expired); else open. The key of a note that does not read (a use
+    /// mark, a use under way, a closing mark of no known form) when one decides: the offer
+    /// admits no one new, and the listing names the note damaged.
     pub(crate) fn offer_state(
         &self,
         id: &OfferId,
@@ -388,9 +390,17 @@ impl Inner {
         self.close_after_rollback();
         let counted = self.overall_tries(id).0;
         let tries_left = self.policy.wrong_tries_max.saturating_sub(counted);
-        let state = match self.used(id) {
+        let used = match self.used(id) {
             Use::Unreadable => return Err(store::used_key(id)),
-            Use::By(key, _) => {
+            Use::By(key, _) => Some(key),
+            Use::Not => match self.using(id) {
+                Use::Unreadable => return Err(store::using_key(id)),
+                Use::By(key, _) => Some(key),
+                Use::Not => None,
+            },
+        };
+        let state = match used {
+            Some(key) => {
                 let removed = device_of(&key)
                     .zip(self.node.space_held(&body.space))
                     .is_some_and(|(device, heap)| {
@@ -406,10 +416,10 @@ impl Inner {
                     }
                 }
             }
-            Use::Not => {
+            None => {
                 if let Some(mark) = self.store.get(&store::closed_key(id)) {
-                    let why = ClosedWhy::from_mark(&mark).ok_or_else(|| store::closed_key(id))?;
-                    OfferState::Closed { why }
+                    let mark = Mark::read(&mark).ok_or_else(|| store::closed_key(id))?;
+                    OfferState::Closed { why: mark.into() }
                 } else if counted >= self.policy.wrong_tries_max {
                     OfferState::Closed {
                         why: ClosedWhy::Tries,
@@ -438,7 +448,7 @@ impl Inner {
     /// ends is an unclean start, which closes them again. Whether any was closed.
     fn close_every_offer_if(
         &self,
-        mark: ClosedWhy,
+        mark: Mark,
         why: &str,
         distrusts: impl Fn(&HeldHeap) -> bool,
     ) -> bool {
@@ -464,7 +474,7 @@ impl Inner {
         if !open.is_empty() {
             self.store.apply(
                 open.iter()
-                    .map(|id| StoreOp::Insert(store::closed_key(id), mark.mark()))
+                    .map(|id| StoreOp::Insert(store::closed_key(id), mark.octet()))
                     .collect(),
             );
             for id in &open {
@@ -486,7 +496,7 @@ impl Inner {
     /// than what this device did and the peers hold.
     pub(crate) fn close_after_unclean_start(&self) {
         self.close_every_offer_if(
-            ClosedWhy::UncleanStop,
+            Mark::UncleanStop,
             "the space they name was opened after a stop the node did not make, so the notes of the offers may be older than what this device did",
             HeldHeap::started_unclean,
         );
@@ -502,7 +512,7 @@ impl Inner {
         let mut acted = self.rollbacks_acted.lock();
         let seen = std::cell::RefCell::new(Vec::new());
         let closed = self.close_every_offer_if(
-            ClosedWhy::RolledBack,
+            Mark::RolledBack,
             "a space they name found this device's store older than what its peers hold, so the notes of the offers cannot be trusted",
             |heap| {
                 let count = heap.rollbacks();
@@ -521,9 +531,9 @@ impl Inner {
     /// Close the offer `id`, durably, for `why`, and drop the packet kept for its hint
     /// token so that the next ask of the token is answered with the gone mark. An offer
     /// closed already keeps its first mark.
-    pub(crate) async fn close(&self, id: &OfferId, why: ClosedWhy) -> Result<(), InviteError> {
+    pub(crate) async fn close(&self, id: &OfferId, why: Mark) -> Result<(), InviteError> {
         if !self.closing_mark(id) {
-            store::put_durable(&self.store, store::closed_key(id), why.mark()).await?;
+            store::put_durable(&self.store, store::closed_key(id), why.octet()).await?;
         }
         self.drop_hint_served(id);
         Ok(())
@@ -676,7 +686,7 @@ impl Inner {
         if !ask_proves(&pk, offer, &by.0, &by.1, &body.nonce, &body.proof) {
             let (mine, all) = self.count_wrong(&id, &by.1).await.ok()?;
             if all >= self.policy.wrong_tries_max {
-                self.close(&id, ClosedWhy::Tries).await.ok()?;
+                self.close(&id, Mark::Tries).await.ok()?;
                 return Some(refuse(by, IntroRefusal::Closed));
             }
             if mine >= ob.tries {

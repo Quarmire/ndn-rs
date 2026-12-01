@@ -26,29 +26,47 @@ pub enum ClosedWhy {
     RolledBack,
 }
 
-impl ClosedWhy {
-    /// The closing mark `closed/<id>` written for this reason: one octet. `Removed` is
-    /// derived, never marked.
-    pub(crate) fn mark(self) -> bytes::Bytes {
+/// A reason an offer is closed by its closing mark `closed/<id>`: every [`ClosedWhy`] but
+/// `Removed`, which is derived from the members in force and never marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mark {
+    Withdrawn,
+    Tries,
+    UncleanStop,
+    RolledBack,
+}
+
+impl Mark {
+    /// The closing mark written for this reason: one octet, `1` to `4`.
+    pub(crate) fn octet(self) -> bytes::Bytes {
         bytes::Bytes::from_static(match self {
-            ClosedWhy::Withdrawn => &[1],
-            ClosedWhy::Tries => &[2],
-            ClosedWhy::UncleanStop => &[3],
-            ClosedWhy::RolledBack => &[4],
-            ClosedWhy::Removed => &[5],
+            Mark::Withdrawn => &[1],
+            Mark::Tries => &[2],
+            Mark::UncleanStop => &[3],
+            Mark::RolledBack => &[4],
         })
     }
 
     /// The reason a closing mark gives; `None` for a mark of no known form (it still
     /// closes the offer: a forged closing mark only closes).
-    pub(crate) fn from_mark(mark: &[u8]) -> Option<ClosedWhy> {
+    pub(crate) fn read(mark: &[u8]) -> Option<Mark> {
         match mark {
-            [1] => Some(ClosedWhy::Withdrawn),
-            [2] => Some(ClosedWhy::Tries),
-            [3] => Some(ClosedWhy::UncleanStop),
-            [4] => Some(ClosedWhy::RolledBack),
-            [5] => Some(ClosedWhy::Removed),
+            [1] => Some(Mark::Withdrawn),
+            [2] => Some(Mark::Tries),
+            [3] => Some(Mark::UncleanStop),
+            [4] => Some(Mark::RolledBack),
             _ => None,
+        }
+    }
+}
+
+impl From<Mark> for ClosedWhy {
+    fn from(mark: Mark) -> ClosedWhy {
+        match mark {
+            Mark::Withdrawn => ClosedWhy::Withdrawn,
+            Mark::Tries => ClosedWhy::Tries,
+            Mark::UncleanStop => ClosedWhy::UncleanStop,
+            Mark::RolledBack => ClosedWhy::RolledBack,
         }
     }
 }

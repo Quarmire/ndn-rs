@@ -187,3 +187,17 @@ async fn a_damaged_note_is_counted_not_listed() {
     assert_eq!(listing.offers.len(), 1, "only the offer that verifies");
     assert_eq!(listing.unreadable, vec![damaged.to_string()]);
 }
+
+/// A use under way (`using/<id>`) that does not read closes the offer for every ask
+/// (`offer_closed`), so the listing never shows that offer open: it names the note damaged.
+#[tokio::test]
+async fn an_unreadable_use_under_way_is_not_listed_open() {
+    let a = alice().await;
+    let (_, id) = parse_offer_name(&a.offer()).unwrap();
+    a.laptop
+        .store
+        .insert(store::using_key(&id), Bytes::from_static(b"junk"));
+    let listing = a.laptop.invites.offers();
+    assert!(listing.offers.is_empty(), "listed: {:?}", listing.offers);
+    assert_eq!(listing.unreadable, vec![store::using_key(&id).to_string()]);
+}

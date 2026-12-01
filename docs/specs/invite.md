@@ -378,7 +378,7 @@ each under a name no device serves:
 | `using/<id>` | while a use is under way, the key it is for: its Name TLV, then the public key's digest (32 octets) |
 | `accepted/<id>` | once used, the acceptance it answered (one `INTRO_ANSWER`, §9.3) |
 | `used/<id>` | the use mark: one `INTRO_USED` naming the offer, the key the offer was used by and its public key's digest |
-| `closed/<id>` | the closing mark: one octet naming why, `1` withdrawn (`close_offer`), `2` the overall cap, `3` an unclean stop, `4` a rollback; any value closes; the offer admits no one new |
+| `closed/<id>` | the closing mark: one octet naming why, `1` withdrawn (`close_offer`), `2` the overall cap, `3` an unclean stop, `4` a rollback; any value closes; the offer admits no one new. `removed` is never marked (it is derived, §5.4), so no octet names it |
 
 Each is durable (`Node::flush`) before the reply that depends on it (§9.6). `<id>` is the offer's 16 octets as one
 generic component (§15). `key/<id>`, `hint/<id>`, `using/<id>`, `used/<id>`, `tries/<id>` and `tries/<id>/<digest>` end in
@@ -390,6 +390,11 @@ overall cap and by a start after an unclean stop or a rollback (§5.4), and writ
 not served, and authenticated by the MAC, not signed, because nobody else reads them. Other devices of the inviter do not hold an offer they
 did not make: an ask of it gets no answer (§9.2 step 4, §18).
 
+**Residual (pre-upgrade closing marks).** A device before the closing mark named its reason wrote `1` for every
+closing — withdrawn, the overall cap, an unclean stop, a rollback. Such a mark reads back as `withdrawn`: the offer is
+closed either way (any value closes), only the reason the listing shows may be wrong. It cannot be told apart from a
+real withdrawal, so it is not corrected.
+
 **The offers listing.** `Invites::offers()` lists this device's own offers from the table `restore()` rebuilt from these
 notes, each verified against the device's own signature: `OfferListing { offers: [OfferEntry], unreadable }`. An
 `OfferEntry` carries the offer's name, `id` (hex), `space`, `role` (`reader` or `writer`), the signed `until` (ms),
@@ -397,15 +402,15 @@ notes, each verified against the device's own signature: `OfferListing { offers:
 
 | `state` | Decided by | Clock |
 |---|---|---|
-| `closed {why: removed}` | the member the offer brought is no longer listed (§5.4's derivation; no mark) | none |
-| `used {by}` | `used/<id>`, the first mark | none |
+| `closed {why: removed}` | the member the offer's use names (`used/<id>`, else `using/<id>`) is no longer listed (§5.4's derivation; no mark) | none |
+| `used {by}` | `used/<id>`, the first mark; else `using/<id>`, the key a use under way is for — the offer is closed to every other key, as §5.4 judges it | none |
 | `closed {why: withdrawn \| tries \| unclean-stop \| rolled-back}` | `closed/<id>` and its octet | none |
 | `closed {why: tries}` | the overall count at `wrong_tries_max` | none |
 | `expired {at}` | the signed `until` has passed | places now against `until` |
 | `open {until, tries_left}` | none of the above | as above |
 
 Order: open first, then the newest `until`, then `id`. An entry **never carries the code**, the link, the words or the
-secret: they are not stored (§4.2), so they cannot be shown again. A note that does not check, or a closing mark of unknown
+secret: they are not stored (§4.2), so they cannot be shown again. A note that does not check (`used/<id>`, `using/<id>`), or a closing mark of unknown
 form, is not listed: its store key is put in `unreadable`, so the listing says a note on this device is damaged rather than
 showing a guess.
 
