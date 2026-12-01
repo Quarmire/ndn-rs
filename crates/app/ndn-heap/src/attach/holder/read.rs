@@ -29,8 +29,27 @@
 //! **Fail closed.** A session whose sender key the holder does not know, a slot whose author does
 //! not answer its state in time, a relay ring the host cannot make: not told, counted
 //! (`reads_unserved`) and logged with the cause; a named read is refused with it.
+//!
+//! **Lock order** (a failing wedge of `Conn::st` against a read's `told` was the defect; the
+//! cases of `lock_tests` hold it). `told` is a leaf for everything but the read's own outbox:
+//! under it a path decides what a read is told (the key, the table, the entry) and *posts* the
+//! record to the read's outbox, in that order; the guard is dropped, and only then is the record
+//! sent (`deliver`: one thread at a time takes the outbox in order and queues each record on the
+//! connection, which takes `Conn::st`). So `told` is never held while `st` (or any lock outside
+//! this module) is taken, and `st` is never held while `told` is taken (`EVIDENCE` copies the
+//! reads out of `st` first). What the node tells this half under its own locks (a re-key under
+//! the channel table, an end under the sessions' store) is only queued (`Event`) and told by
+//! `pump`, a task of the half, with none of the node's locks held. Order among the rest:
+//! `reads` -> `told` -> `outbox`; `touched` -> `told`; `st`, `turn` and the host's locks are
+//! never held across a wait for `told`. The channel table's lock may be held while `Conn::st` is
+//! taken (its callbacks `Issued::rekeyed` and `receiver_added` queue a notice, which looks at
+//! `st.closing`), so **`st` is never held across a call into the node's tables** (the `open`
+//! below takes only the leaf locks of the readers' holds under it).
 
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+mod lock_tests;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -115,7 +134,14 @@ pub(super) struct Read {
     opening: AtomicBool,
     /// What holds the space for readers (and the interest of announces, for a listener).
     hold: Mutex<Option<ReadHold>>,
+    /// What the read was told, by session or slot id. A leaf: nothing else is locked while it is
+    /// held but `outbox`, and nothing is sent (see the module docs).
     told: Mutex<HashMap<u64, Told>>,
+    /// The records decided under `told`, in the order they were decided, until they are queued
+    /// on the connection (`Reading::deliver`).
+    outbox: Mutex<VecDeque<Record>>,
+    /// Taken, never waited for, by whoever drains `outbox`.
+    turn: Mutex<()>,
 }
 
 impl Read {
@@ -128,6 +154,12 @@ impl Read {
 
     fn matches(&self, s: &RecvSession) -> bool {
         self.wants(s.space(), s.mode(), s.sender(), s.slot())
+    }
+
+    /// Decide to tell `record`: call with `told` held, so that the order the records are decided
+    /// in is the order they are sent in, then drop the guard and `Reading::deliver`.
+    fn post(&self, record: Record) {
+        self.outbox.lock().push_back(record);
     }
 
     /// Start telling session `id`: `false` when it is told or being told already.
@@ -291,8 +323,41 @@ pub(crate) struct Reading {
     relays: tokio::sync::Mutex<HashMap<u64, Weak<RelayRing>>>,
     /// The sessions some read was told: the ones this half lets go when nobody reads them.
     touched: Mutex<HashSet<u64>>,
-    /// The node's install events are taken (once).
+    /// The node's install events are taken (once), and `pump` runs.
     watching: AtomicBool,
+    /// What the node tells under its own locks, for `pump` to tell the readers.
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+    /// The receiving end, until `pump` takes it.
+    pump: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Event>>>,
+}
+
+/// What the node tells this half with its own lock held: queued, and told by [`pump`].
+enum Event {
+    /// Session or slot `id` was re-keyed.
+    Rekey {
+        id: u64,
+        key: Secret,
+        key_epoch: u32,
+    },
+    /// Session or slot `id` is over.
+    End {
+        id: u64,
+        reason: EndReason,
+        text: String,
+    },
+}
+
+/// Tell the readers what the node queued, in the order it queued it, until the half is gone.
+async fn pump(reading: Weak<Reading>, mut events: tokio::sync::mpsc::UnboundedReceiver<Event>) {
+    while let Some(event) = events.recv().await {
+        let Some(reading) = reading.upgrade() else {
+            return;
+        };
+        match event {
+            Event::Rekey { id, key, key_epoch } => reading.rekey_readers(id, &key.0, key_epoch),
+            Event::End { id, reason, text } => reading.end_channel(id, reason, &text),
+        }
+    }
 }
 
 /// The watcher this half puts on a session it holds for readers.
@@ -317,6 +382,7 @@ impl SessionWatch for SessionTell {
 
 impl Reading {
     pub(super) fn new(shared: Weak<Shared>) -> Arc<Reading> {
+        let (events, pump) = tokio::sync::mpsc::unbounded_channel();
         Arc::new_cyclic(|me| Reading {
             me: me.clone(),
             shared,
@@ -324,7 +390,17 @@ impl Reading {
             relays: tokio::sync::Mutex::new(HashMap::new()),
             touched: Mutex::new(HashSet::new()),
             watching: AtomicBool::new(false),
+            events,
+            pump: Mutex::new(Some(pump)),
         })
+    }
+
+    /// Queue what the node tells under its own lock. Nothing is queued before the first read:
+    /// no read has been told anything, so there is no one to tell.
+    fn queue(&self, event: Event) {
+        if self.watching.load(Ordering::Acquire) {
+            let _ = self.events.send(event);
+        }
     }
 
     fn me(&self) -> Arc<Reading> {
@@ -438,6 +514,8 @@ impl Reading {
                 opening: AtomicBool::new(!listener && !named_here),
                 hold: Mutex::new(hold),
                 told: Mutex::new(HashMap::new()),
+                outbox: Mutex::new(VecDeque::new()),
+                turn: Mutex::new(()),
             });
             st.reads.insert(req, Arc::clone(&read));
             read
@@ -454,6 +532,9 @@ impl Reading {
             node.chan
                 .channels
                 .watch_own(self.me() as Arc<dyn OwnEvents>);
+            if let Some(events) = self.pump.lock().take() {
+                tokio::spawn(pump(self.me.clone(), events));
+            }
         }
         let me = self.me();
         conn.tasks.spawn(async move {
@@ -687,9 +768,13 @@ impl Reading {
             reading: self.me.clone(),
             id,
         }));
-        let conn = read.conn.upgrade().ok_or(Unserved::Gone)?;
-        // The key, the record and its push are one step under the read's lock: a re-key told by
-        // the watcher waits and follows the `READ_OPENED` it changes.
+        if read.conn.upgrade().is_none() {
+            return Err(Unserved::Gone);
+        }
+        let person = node.person_of(session.sender());
+        // The key, the decision to tell and the record's place in the read's outbox are one step
+        // under the read's lock: a re-key told by the pump waits for it and follows the
+        // `READ_OPENED` it changes. The record is sent after the guard is dropped.
         let mut told = read.told.lock();
         if !matches!(told.get(&id), Some(Told::Pending)) {
             return Ok(());
@@ -706,7 +791,7 @@ impl Reading {
             slot: session.slot(),
             slots: listed(&terms.slots, session.slot()),
             sender: session.sender().clone(),
-            person: node.person_of(session.sender()),
+            person,
             mode: session.mode(),
             key: Secret(*key.expose()),
             key_epoch,
@@ -733,7 +818,9 @@ impl Reading {
                 _ring: ring,
             },
         );
-        self.sent(&conn, Record::ReadOpened(opened));
+        read.post(Record::ReadOpened(opened));
+        drop(told);
+        self.deliver(read);
         Ok(())
     }
 
@@ -763,11 +850,16 @@ impl Reading {
                 "the holder left the space, or is stopping".into(),
             ),
         };
-        self.end_channel(id, reason, &text);
+        self.queue(Event::End { id, reason, text });
     }
 
+    /// Called by the session under its own lock: queued.
     fn remote_rekeyed(&self, id: u64, key: &ChannelKey, key_epoch: u32) {
-        self.rekey_readers(id, key.expose(), key_epoch);
+        self.queue(Event::Rekey {
+            id,
+            key: Secret(*key.expose()),
+            key_epoch,
+        });
     }
 
     // -- A slot of this device -------------------------------------------------------------------
@@ -830,7 +922,10 @@ impl Reading {
         let state = issued.state().await.map_err(Unserved::State)?;
         // The state is the author's: its sequence, names and window.
         let sender_key = node.chan_sender_key().ok_or(Unserved::NoKey)?;
-        let conn = read.conn.upgrade().ok_or(Unserved::Gone)?;
+        if read.conn.upgrade().is_none() {
+            return Err(Unserved::Gone);
+        }
+        let person = node.person_of(&node.device);
         // The author queues the welcome the reader's attach will bring (HELLO, binds, standing
         // values, a window's replay), as it does for a receiver the holder admitted.
         issued.receiver_added(Welcome::Fresh);
@@ -842,6 +937,7 @@ impl Reading {
             .find(|(mode, _)| *mode == local.mode)
             .map(|(_, slots)| slots)
             .unwrap_or_default();
+        // The key, the decision to tell and the record's place in the outbox: one step.
         let mut told = read.told.lock();
         if !matches!(told.get(&local.id), Some(Told::Pending)) {
             return Ok(());
@@ -856,7 +952,7 @@ impl Reading {
             slot: local.slot,
             slots: listed(&slots, local.slot),
             sender: node.device.clone(),
-            person: node.person_of(&node.device),
+            person,
             mode: local.mode,
             key: Secret(*key),
             key_epoch,
@@ -877,34 +973,40 @@ impl Reading {
         };
         // The record is whole before the read is told it.
         told.insert(local.id, Told::Local { slot: local.slot });
-        self.sent(&conn, Record::ReadOpened(opened));
+        read.post(Record::ReadOpened(opened));
+        drop(told);
+        self.deliver(read);
         Ok(())
     }
 
-    /// A slot's key moved: the readers of it are told `READ_REKEY`.
+    /// A slot's key moved: the readers of it are told `READ_REKEY`. Called under the channel
+    /// table's lock: queued, and told by the pump.
     pub(super) fn local_rekeyed(&self, id: u64, key: &ChannelKey, key_epoch: u32) {
-        self.rekey_readers(id, key.expose(), key_epoch);
+        self.queue(Event::Rekey {
+            id,
+            key: Secret(*key.expose()),
+            key_epoch,
+        });
     }
 
+    /// Tell every read that was told `id` its new key. Called with no lock of the node held.
     fn rekey_readers(&self, id: u64, key: &[u8; 32], key_epoch: u32) {
         for read in self.reads_where(|_| true) {
-            let told = read.told.lock();
-            if !matches!(
-                told.get(&id),
-                Some(Told::Local { .. } | Told::Remote { .. })
-            ) {
-                continue;
+            {
+                let told = read.told.lock();
+                if !matches!(
+                    told.get(&id),
+                    Some(Told::Local { .. } | Told::Remote { .. })
+                ) {
+                    continue;
+                }
+                read.post(Record::ReadRekey(ReadRekey {
+                    id,
+                    key: Secret(*key),
+                    key_epoch,
+                }));
             }
-            if let Some(conn) = read.conn.upgrade() {
-                self.sent(
-                    &conn,
-                    Record::ReadRekey(ReadRekey {
-                        id,
-                        key: Secret(*key),
-                        key_epoch,
-                    }),
-                );
-            }
+            self.deliver(&read);
         }
     }
 
@@ -950,7 +1052,9 @@ impl Reading {
             return Ok(());
         };
         let sender_key = node.chan_sender_key().ok_or(Unserved::NoKey)?;
-        let conn = read.conn.upgrade().ok_or(Unserved::Gone)?;
+        if read.conn.upgrade().is_none() {
+            return Err(Unserved::Gone);
+        }
         // The key as it is now; a re-key after this is told below.
         let Some(view) = node
             .chan
@@ -993,8 +1097,9 @@ impl Reading {
                 return Ok(());
             }
             told.insert(own.id, Told::Local { slot: 0 });
-            self.sent(&conn, Record::ReadOpened(opened));
+            read.post(Record::ReadOpened(opened));
         }
+        self.deliver(read);
         // A re-key between the key read above and the entry (the table's event found no entry).
         if let Some(now) = node.chan.channels.own_view(space, mode)
             && now.id == own.id
@@ -1011,24 +1116,49 @@ impl Reading {
     /// that was still being told it is never told.
     fn end_channel(&self, id: u64, reason: EndReason, text: &str) {
         for read in self.reads_where(|_| true) {
-            let slot = {
+            let removed;
+            {
                 let mut told = read.told.lock();
-                match told.remove(&id) {
-                    Some(Told::Local { slot }) | Some(Told::Remote { slot, .. }) => slot,
+                removed = told.remove(&id);
+                let slot = match &removed {
+                    Some(Told::Local { slot }) | Some(Told::Remote { slot, .. }) => *slot,
                     Some(Told::Pending) | None => continue,
-                }
+                };
+                read.post(Record::ReadEnd(ReadEnd {
+                    req: read.req,
+                    id: Some(id),
+                    slot: Some(slot),
+                    reason,
+                    text: Some(text.to_owned()),
+                }));
+            }
+            // (the session and the ring it held are let go with no lock held)
+            drop(removed);
+            self.deliver(&read);
+        }
+    }
+
+    /// Queue what `read`'s outbox holds on its connection, in the order it was posted, with no
+    /// lock of the read held. One thread drains at a time; a thread that finds another draining
+    /// leaves its record to it (the drainer looks again after it lets go of its turn), so no one
+    /// waits for a turn, and a record is queued once, in order.
+    fn deliver(&self, read: &Read) {
+        loop {
+            let Some(turn) = read.turn.try_lock() else {
+                return;
             };
-            if let Some(conn) = read.conn.upgrade() {
-                self.sent(
-                    &conn,
-                    Record::ReadEnd(ReadEnd {
-                        req: read.req,
-                        id: Some(id),
-                        slot: Some(slot),
-                        reason,
-                        text: Some(text.to_owned()),
-                    }),
-                );
+            loop {
+                let next = read.outbox.lock().pop_front();
+                let Some(record) = next else {
+                    break;
+                };
+                if let Some(conn) = read.conn.upgrade() {
+                    self.sent(&conn, record);
+                }
+            }
+            drop(turn);
+            if read.outbox.lock().is_empty() {
+                return;
             }
         }
     }
@@ -1047,22 +1177,26 @@ impl Reading {
     }
 
     /// The whole read ends and the app is told (`READ_END` with no channel), then it is released.
+    /// What the read holds is emptied in the step that posts the end, so a record being made for
+    /// it is not told after.
     fn end_read(&self, read: &Arc<Read>, reason: EndReason, text: String) {
         if self.is_over(read) {
             return;
         }
-        if let Some(conn) = read.conn.upgrade() {
-            self.sent(
-                &conn,
-                Record::ReadEnd(ReadEnd {
-                    req: read.req,
-                    id: None,
-                    slot: None,
-                    reason,
-                    text: Some(text),
-                }),
-            );
+        let held;
+        {
+            let mut told = read.told.lock();
+            held = std::mem::take(&mut *told);
+            read.post(Record::ReadEnd(ReadEnd {
+                req: read.req,
+                id: None,
+                slot: None,
+                reason,
+                text: Some(text),
+            }));
         }
+        drop(held);
+        self.deliver(read);
         self.me().finish(read);
     }
 
@@ -1153,16 +1287,21 @@ impl OwnEvents for Reading {
     }
 
     fn rekeyed(&self, id: u64, key: &ChannelKey, key_epoch: u32) {
-        self.rekey_readers(id, key.expose(), key_epoch);
+        self.queue(Event::Rekey {
+            id,
+            key: Secret(*key.expose()),
+            key_epoch,
+        });
     }
 
     fn closed(&self, id: u64) {
-        self.end_channel(
+        self.queue(Event::End {
             id,
-            EndReason::SenderGone,
-            "the holder's own channel ended (it was closed, it lapsed idle, or the holder stopped \
-             writing the space)",
-        );
+            reason: EndReason::SenderGone,
+            text: "the holder's own channel ended (it was closed, it lapsed idle, or the holder \
+                   stopped writing the space)"
+                .into(),
+        });
     }
 }
 
@@ -1298,18 +1437,15 @@ impl Conn {
             return;
         };
         // The session this connection reads for `id`, whichever of its reads told it.
-        let known = self
-            .st
-            .lock()
-            .reads
-            .values()
-            .find_map(|r| match r.told.lock().get(&e.id) {
-                Some(Told::Local { slot }) => Some((r.space.clone(), *slot, None)),
-                Some(Told::Remote { slot, session, .. }) => {
-                    Some((r.space.clone(), *slot, Some(session.sender().clone())))
-                }
-                _ => None,
-            });
+        // The reads are copied out of `st` first: `told` is never waited for with `st` held.
+        let reads: Vec<Arc<Read>> = self.st.lock().reads.values().cloned().collect();
+        let known = reads.iter().find_map(|r| match r.told.lock().get(&e.id) {
+            Some(Told::Local { slot }) => Some((r.space.clone(), *slot, None)),
+            Some(Told::Remote { slot, session, .. }) => {
+                Some((r.space.clone(), *slot, Some(session.sender().clone())))
+            }
+            _ => None,
+        });
         let agrees = known.as_ref().is_some_and(|(_, _, sender)| {
             e.evidence.channel == e.id
                 && match sender {
