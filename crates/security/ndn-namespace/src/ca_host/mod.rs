@@ -61,6 +61,7 @@ use ndn_security::{CertCache, Certificate, KeyChain, Keyring, SignedTrustContext
 use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
+use crate::pair::ca::{CaSide, PairLimited, Pairing, PairingPolicy};
 use crate::{ContextStore, TrustRefusal, code};
 
 use gate::{Gated, PolicyGate};
@@ -94,6 +95,8 @@ pub struct CaHostConfig {
     pub require_attestation: Option<RequireAttestation>,
     /// Embed the challenge attestation in issued certificates.
     pub emit_attestations: bool,
+    /// What the CA's pairing codes allow ([`CaHost::pairing`]).
+    pub pairing: PairingPolicy,
     /// The CA's INFO text.
     pub info: String,
 }
@@ -274,6 +277,7 @@ pub struct PreparedCa {
     approvals: Option<ApprovalStore>,
     invites: CaInvites,
     store: Option<Arc<dyn CaStore>>,
+    pairing: Pairing,
 }
 
 /// The CA namespace `prefix` must not end in `/CA`: the CA appends `/CA`
@@ -346,7 +350,7 @@ fn namespace_of(identity: &Name) -> Option<Name> {
 fn newest_context(
     contexts: &dyn ContextStore,
     namespace: &Name,
-) -> Result<Option<SignedTrustContext>, TrustRefusal> {
+) -> Result<Option<(SignedTrustContext, ndn_packet::Data)>, TrustRefusal> {
     let stored = contexts.stored_contexts().map_err(|e| {
         TrustRefusal::new(
             code::CA_STORE_UNREADABLE,
@@ -359,9 +363,8 @@ fn newest_context(
     Ok(stored
         .into_iter()
         .filter_map(|s| s.read.ok())
-        .map(|(ctx, _)| ctx)
-        .filter(|ctx| ctx.namespace() == namespace)
-        .max_by_key(SignedTrustContext::version))
+        .filter(|(ctx, _)| ctx.namespace() == namespace)
+        .max_by_key(|(ctx, _)| ctx.version()))
 }
 
 /// A stated policy refused under the held context `held` of `namespace`.
@@ -432,9 +435,10 @@ impl PreparedCa {
     ) -> Result<Self, TrustRefusal> {
         check_prefix(&cfg.prefix, &cfg.identity)?;
         check_lifetimes(&cfg)?;
+        cfg.pairing.check()?;
         let identity = &cfg.identity;
 
-        let (keychain, anchor, store, namespace) = match &cfg.key {
+        let (keychain, anchor, store, namespace, ca_cert_wire) = match &cfg.key {
             CaKey::Ephemeral => {
                 if store.is_some() {
                     return Err(TrustRefusal::new(
@@ -455,10 +459,11 @@ impl PreparedCa {
                      Demo only.",
                 );
                 let (keychain, anchor) = identity::ephemeral(identity)?;
-                (keychain, anchor, None, None)
+                (keychain, anchor, None, None, None)
             }
             CaKey::Pib { pib_root } => {
-                let (keychain, anchor) = identity::load_pib(identity, pib_root).await?;
+                let (keychain, anchor, ca_cert_wire) =
+                    identity::load_pib(identity, pib_root).await?;
                 let ca_dir = ndn_cert::ca_dir_of(pib_root, identity);
                 let store = match store {
                     Some(store) => store,
@@ -484,7 +489,7 @@ impl PreparedCa {
                     namespace = ?namespace.as_ref().map(Name::to_string),
                     "CA identity loaded from PIB",
                 );
-                (keychain, anchor, Some(store), namespace)
+                (keychain, anchor, Some(store), namespace, Some(ca_cert_wire))
             }
         };
 
@@ -508,9 +513,9 @@ impl PreparedCa {
             },
         );
 
-        let (approval_policy, gate) = match &namespace {
+        let (approval_policy, gate, held_data) = match &namespace {
             Some(ns) => {
-                let held = newest_context(contexts, ns)?;
+                let (held, held_data) = newest_context(contexts, ns)?.unzip();
                 let policy = cfg
                     .approval
                     .enforced_policy(held.as_ref())
@@ -521,10 +526,36 @@ impl PreparedCa {
                     policy.clone(),
                     held.as_ref().map(SignedTrustContext::version),
                 );
-                (Some(policy), Some(Arc::new(gate)))
+                (Some(policy), Some(Arc::new(gate)), held_data)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
+
+        // Pairing codes: a namespace CA signs their records with its own key.
+        let ca_side = match (&namespace, ca_cert_wire) {
+            (Some(ns), Some(ca_cert)) => Some(CaSide {
+                namespace: ns.clone(),
+                ca_prefix: cfg.prefix.clone().append("CA"),
+                anchor: ndn_security::anchor_fingerprint(&anchor),
+                ca_cert,
+                signer: keychain.signer().map_err(|e| {
+                    TrustRefusal::new(
+                        code::CA_IDENTITY_MISSING,
+                        format!("[ca] the CA key {} cannot sign: {e}", keychain.key_name()),
+                    )
+                    .with("identity", identity)
+                    .with("location", keychain.key_name())
+                    .with("error", e)
+                })?,
+            }),
+            _ => None,
+        };
+        let pairing = Pairing::new(
+            cfg.pairing.clone(),
+            invites.clone(),
+            ca_side,
+            held_data.map(|d| d.raw().clone()),
+        );
 
         let role_policy = namespace.as_ref().map(|ns| {
             role_policy(
@@ -554,6 +585,7 @@ impl PreparedCa {
                 )),
             },
             gate.as_ref(),
+            pairing.hint_prefix().is_some().then_some(&pairing),
         )?;
 
         Ok(Self {
@@ -572,6 +604,7 @@ impl PreparedCa {
             approvals,
             invites,
             store,
+            pairing,
         })
     }
 
@@ -612,6 +645,11 @@ impl PreparedCa {
         self.approvals.as_ref()
     }
 
+    /// The CA's pairing codes, for the host before it starts.
+    pub fn pairing(&self) -> &Pairing {
+        &self.pairing
+    }
+
     /// Serve on `engine`: add the CA's own in-process face and the route for
     /// its prefix, follow the engine's trust contexts and spawn the CA,
     /// until [`CaHost::stop`] or `cancel`. Call after the engine has a
@@ -639,6 +677,7 @@ impl PreparedCa {
             approvals,
             invites,
             store,
+            pairing,
         } = self;
         // The node's trust contexts: the CA stops serving what the held
         // version of its namespace's context revokes, renewals of
@@ -759,6 +798,21 @@ impl PreparedCa {
         engine.fib().add_nexthop(&prefix, face_id, 0);
         let task = tokio::spawn(serve(ca, handle, prefix.clone(), approvals.is_some()));
 
+        // A namespace CA answers its pairing codes' records under
+        // `<prefix>/CA/32=hint` from a face of its own (the longer route wins).
+        let hints = pairing.hint_prefix().map(|hint_prefix| {
+            let hint_face = engine.faces().alloc_id();
+            let (face, handle) = InProcFace::new(hint_face, 64);
+            engine.add_face(face, cancel.clone());
+            engine.fib().add_nexthop(&hint_prefix, hint_face, 0);
+            let task = tokio::spawn(serve_hints(pairing.clone(), handle, hint_prefix.clone()));
+            HintFace {
+                prefix: hint_prefix,
+                face_id: hint_face,
+                task,
+            }
+        });
+
         Ok(CaHost {
             prefix,
             face_id,
@@ -769,6 +823,8 @@ impl PreparedCa {
             invites,
             approvals,
             status,
+            pairing,
+            hints,
         })
     }
 }
@@ -787,6 +843,25 @@ async fn serve(ca: NdncertCa, handle: InProcHandle, prefix: Name, approvals: boo
     }
 }
 
+/// Answer `<prefix>/CA/32=hint/<T>` with the CA-signed pairing record; nothing for a `T` the CA
+/// holds no code of (no oracle).
+async fn serve_hints(pairing: Pairing, handle: InProcHandle, prefix: Name) {
+    let producer = Producer::from_handle(handle, prefix);
+    let served = producer
+        .serve(move |interest, responder| {
+            let pairing = pairing.clone();
+            async move {
+                if let Some(wire) = pairing.answer(&interest.name).await {
+                    responder.respond_bytes(wire).await.ok();
+                }
+            }
+        })
+        .await;
+    if let Err(e) = served {
+        tracing::error!(target: "ca", error = %e, "pairing records: serving ended");
+    }
+}
+
 /// A CA's challenge handlers in offer order, and the approval store its
 /// `device-approval` challenge reads (when it offers one).
 type Challenges = (Vec<Box<dyn ChallengeHandler>>, Option<ApprovalStore>);
@@ -795,13 +870,15 @@ type Challenges = (Vec<Box<dyn ChallengeHandler>>, Option<ApprovalStore>);
 /// `specs`, then `token` over `tokens`, then — on a namespace CA whose
 /// policy names approval roles — `device-approval` on the store
 /// `approval_store` opens, with the invite it requires redeemed from the
-/// same tokens. On a namespace CA every challenge is [`Gated`].
+/// same tokens. The two that take a token are bounded by `pairing`'s limits
+/// ([`PairLimited`]) on a namespace CA; every challenge there is [`Gated`].
 fn build_challenges(
     specs: Vec<ChallengeSpec>,
     tokens: &TokenStore,
     approval: Option<(&Name, &ApprovalPolicy)>,
     approval_store: impl FnOnce() -> Result<ApprovalStore, TrustRefusal>,
     gate: Option<&Arc<PolicyGate>>,
+    pairing: Option<&Pairing>,
 ) -> Result<Challenges, TrustRefusal> {
     let order = ndn_cert::challenge_order(
         specs.iter().map(ChallengeSpec::kind),
@@ -825,7 +902,7 @@ fn build_challenges(
     for slot in order.slots {
         let handler: Box<dyn ChallengeHandler> = match slot {
             ChallengeSlot::Configured(i) => built[i].take().expect("each spec once"),
-            ChallengeSlot::Token => Box::new(TokenChallenge::new(tokens.clone())),
+            ChallengeSlot::Token => limited(Box::new(TokenChallenge::new(tokens.clone())), pairing),
             ChallengeSlot::DeviceApproval => {
                 let open = approval_store.take().expect("one device-approval slot");
                 let store = open()?;
@@ -840,7 +917,7 @@ fn build_challenges(
                     );
                 }
                 approvals = Some(store);
-                Box::new(challenge)
+                limited(Box::new(challenge), pairing)
             }
         };
         handlers.push(match gate {
@@ -854,6 +931,27 @@ fn build_challenges(
     Ok((handlers, approvals))
 }
 
+/// `handler`, bounded by `pairing`'s limits when given.
+fn limited(
+    handler: Box<dyn ChallengeHandler>,
+    pairing: Option<&Pairing>,
+) -> Box<dyn ChallengeHandler> {
+    match pairing {
+        Some(pairing) => Box::new(PairLimited {
+            inner: handler,
+            pairing: pairing.clone(),
+        }),
+        None => handler,
+    }
+}
+
+/// The face answering a namespace CA's pairing records.
+struct HintFace {
+    prefix: Name,
+    face_id: FaceId,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// A CA serving on an engine ([`PreparedCa::start`]).
 pub struct CaHost {
     prefix: Name,
@@ -865,6 +963,8 @@ pub struct CaHost {
     invites: CaInvites,
     approvals: Option<ApprovalStore>,
     status: Option<ApprovalService>,
+    pairing: Pairing,
+    hints: Option<HintFace>,
 }
 
 impl CaHost {
@@ -898,8 +998,13 @@ impl CaHost {
         self.status.as_ref()
     }
 
+    /// The CA's pairing codes: make, list, withdraw.
+    pub fn pairing(&self) -> &Pairing {
+        &self.pairing
+    }
+
     /// Stop serving: release held status Interests (devices then ask a
-    /// restarted CA), withdraw the route, remove the face and wait for the
+    /// restarted CA), withdraw the routes, remove the faces and wait for the
     /// CA to end.
     pub async fn stop(self) {
         if let Some(status) = &self.status {
@@ -908,6 +1013,15 @@ impl CaHost {
         self.cancel.cancel();
         self.engine.fib().remove_nexthop(&self.prefix, self.face_id);
         self.engine.remove_face(self.face_id);
+        if let Some(hints) = self.hints {
+            self.engine
+                .fib()
+                .remove_nexthop(&hints.prefix, hints.face_id);
+            self.engine.remove_face(hints.face_id);
+            if let Err(e) = hints.task.await {
+                tracing::warn!(target: "ca", prefix = %hints.prefix, error = %e, "the pairing records task ended abnormally");
+            }
+        }
         if let Err(e) = self.task.await {
             tracing::warn!(target: "ca", prefix = %self.prefix, error = %e, "the CA task ended abnormally");
         }

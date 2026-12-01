@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::{PibContextStore, code};
 
+mod pairing;
+
 const CLIENT_FACE: u64 = 10;
 
 /// A PIB path that does not exist (ephemeral CAs never open it).
@@ -46,6 +48,7 @@ fn namespace_cfg(pib: &Path, challenges: Vec<ChallengeSpec>) -> CaHostConfig {
         challenges,
         require_attestation: None,
         emit_attestations: false,
+        pairing: crate::pair::ca::PairingPolicy::default(),
         info: "test CA".into(),
     }
 }

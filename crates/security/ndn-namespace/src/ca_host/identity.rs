@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use ndn_cert::namespace::{ANCHOR_CERT_FILE, CA_CERT_FILE};
 use ndn_packet::Name;
 use ndn_security::{Certificate, FilePib, KeyChain, SecurityManager};
@@ -45,11 +46,11 @@ pub(super) fn ephemeral(identity: &Name) -> Result<(KeyChain, Certificate), Trus
 /// `ca-cert.data` in the CA's directory ([`ndn_cert::ca_dir_of`]) names the
 /// key, whose private half must be in the PIB; the certificate must be
 /// signed by the namespace root anchor (the key its KeyLocator names).
-/// Returns the keychain and that anchor.
+/// Returns the keychain, that anchor and the CA certificate's Data wire.
 pub(super) async fn load_pib(
     identity: &Name,
     pib_root: &Path,
-) -> Result<(KeyChain, Certificate), TrustRefusal> {
+) -> Result<(KeyChain, Certificate, Bytes), TrustRefusal> {
     let pib = FilePib::open(pib_root).map_err(|e| {
         missing(
             identity,
@@ -64,7 +65,7 @@ pub(super) async fn load_pib(
     })?;
     let ca_dir = ndn_cert::ca_dir_of(pib_root, identity);
     let cert_path = ca_dir.join(CA_CERT_FILE);
-    let ca_cert = read_cert_wire(&cert_path)
+    let (ca_cert, ca_cert_wire) = read_cert_data(&cert_path)
         .map_err(|e| invalid(identity, "unreadable", e))?
         .ok_or_else(|| {
             let ns = super::namespace_of(identity)
@@ -196,17 +197,23 @@ pub(super) async fn load_pib(
     Ok((
         KeyChain::from_parts(Arc::new(mgr), identity.clone(), key_name),
         anchor,
+        ca_cert_wire,
     ))
 }
 
 /// Decode a certificate stored as a signed Data wire; `None` if absent.
 pub(super) fn read_cert_wire(path: &Path) -> Result<Option<Certificate>, String> {
+    Ok(read_cert_data(path)?.map(|(cert, _)| cert))
+}
+
+/// [`read_cert_wire`] with the wire.
+fn read_cert_data(path: &Path) -> Result<Option<(Certificate, Bytes)>, String> {
     let wire = match std::fs::read(path) {
-        Ok(w) => w,
+        Ok(w) => Bytes::from(w),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("[ca] reading {}: {e}", path.display())),
     };
     ndn_cert::ca::deserialize_cert(&wire)
-        .map(Some)
+        .map(|cert| Some((cert, wire)))
         .ok_or_else(|| format!("[ca] {} is not a certificate Data", path.display()))
 }

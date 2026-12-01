@@ -34,6 +34,7 @@ use ndn_packet::tlv_type::{NAME_COMPONENT, SELF_CERTIFYING};
 use ndn_packet::{Name, NameComponent};
 use sha2::Sha256;
 
+pub mod ca;
 pub mod wire;
 
 #[cfg(test)]

@@ -139,6 +139,23 @@ impl PairMode {
             _ => None,
         }
     }
+
+    /// Its name as the CA's invite record keeps it (`ndn_cert::InvitePairing::mode`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PairMode::Token => "token",
+            PairMode::TokenThenApproval => "token-then-approval",
+        }
+    }
+
+    /// The mode a stored name names; `None` for any other.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "token" => Some(PairMode::Token),
+            "token-then-approval" => Some(PairMode::TokenThenApproval),
+            _ => None,
+        }
+    }
 }
 
 /// Why a code is spent.

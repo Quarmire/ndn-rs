@@ -1,0 +1,406 @@
+//! The CA side of pairing on a prepared namespace CA (SHAPES-R2R3 S4).
+
+use std::net::SocketAddr;
+use std::sync::Mutex as StdMutex;
+
+use bytes::Bytes;
+use ndn_cert::{ApprovalPolicy, InviteState, NamespacePolicies};
+use ndn_invite::{HintCandidate, HintKind, LinkHint, ShortCode};
+use ndn_packet::Data;
+use ndn_security::AdvertisedRelay;
+
+use super::*;
+use crate::pair::ca::{MadeCode, PairRequest, ResolveFuture, Resolver, SystemResolver};
+use crate::pair::wire::{PairGoneReason, PairMode, PairRecord, PairRole};
+use crate::pair::{enrolment_token, hint_token};
+
+/// The confirmation policy (§7 Q1): member among the approval roles, an invite required.
+fn confirming() -> ApprovalPolicy {
+    ApprovalPolicy {
+        roles: vec![Role::Admin, Role::Node, Role::Member],
+        invite_also: true,
+    }
+}
+
+/// `/home/bob` in a PIB at `dir` whose context advertises `approval` and `relays`.
+async fn bob_with(dir: &Path, approval: ApprovalPolicy, relays: Vec<AdvertisedRelay>) {
+    let pib = FilePib::new(dir).unwrap();
+    ndn_cert::init_namespace_in_pib_with(
+        &pib,
+        &n("/home/bob"),
+        "desk",
+        false,
+        &ndn_cert::NewRootStore::File,
+        &NamespacePolicies {
+            approval,
+            relays,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("namespace init");
+}
+
+fn relay(endpoint: &str) -> AdvertisedRelay {
+    AdvertisedRelay {
+        device: n("/home/bob/node/vps"),
+        key: None,
+        endpoints: vec![endpoint.into()],
+        preference: 0,
+    }
+}
+
+async fn prepared(
+    dir: &Path,
+    approval: ApprovalPolicy,
+    relays: Vec<AdvertisedRelay>,
+) -> PreparedCa {
+    bob_with(dir, approval, relays).await;
+    prepare_at(&namespace_cfg(dir, vec![]), dir)
+        .await
+        .expect("CA prepares")
+}
+
+fn phone() -> PairRequest {
+    PairRequest {
+        role: Some(Role::Member),
+        device: Some("phone".into()),
+        created_by: "uid 1000 (bob)".into(),
+        ..Default::default()
+    }
+}
+
+async fn make(
+    ca: &PreparedCa,
+    dir: &Path,
+    request: &PairRequest,
+) -> Result<MadeCode, TrustRefusal> {
+    ca.pairing()
+        .make(request, &PibContextStore::new(dir), &SystemResolver)
+        .await
+}
+
+/// A resolver that answers every name with `addr` and counts what it was asked.
+struct FixedResolver {
+    addr: SocketAddr,
+    asked: StdMutex<Vec<String>>,
+}
+
+impl Resolver for FixedResolver {
+    fn resolve<'a>(&'a self, endpoint: &'a str) -> ResolveFuture<'a> {
+        self.asked.lock().unwrap().push(endpoint.to_owned());
+        let addr = self.addr;
+        Box::pin(async move { Ok(vec![addr]) })
+    }
+}
+
+/// The secret a made code carries (read back as the joiner reads it).
+fn secret_of(made: &MadeCode) -> [u8; 16] {
+    ShortCode::parse(&made.code, true)
+        .expect("the code reads")
+        .secret
+}
+
+fn record(wire: &Bytes) -> (Data, PairRecord) {
+    let data = Data::decode(wire.clone()).expect("a Data");
+    let record = PairRecord::decode(data.content().cloned().unwrap_or_default()).expect("a record");
+    (data, record)
+}
+
+/// Every file's octets under `dir`.
+fn all_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(all_files(&path));
+        } else {
+            out.push((path.clone(), std::fs::read(&path).unwrap()));
+        }
+    }
+    out
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn make_records_hash_not_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let made = make(&ca, dir.path(), &phone())
+        .await
+        .expect("a code is made");
+    assert!(
+        made.code.starts_with("/home/bob/CA 192.0.2.7:6363 "),
+        "{}",
+        made.code
+    );
+    assert!(made.warnings.is_empty());
+
+    let secret = secret_of(&made);
+    let k = enrolment_token(&secret, PairRole::Member, made.until);
+    let t = hex(&hint_token(&secret));
+    // The CA redeems K, so it holds its hash.
+    assert!(ca.invites().tokens().is_live(&k));
+
+    let files = all_files(dir.path());
+    let mut record_seen = false;
+    for (path, octets) in &files {
+        assert!(
+            !contains(octets, k.as_bytes()),
+            "{} holds K",
+            path.display()
+        );
+        assert!(!contains(octets, &secret), "{} holds S", path.display());
+        assert!(
+            !contains(octets, hex(&secret).as_bytes()),
+            "{} holds S (hex)",
+            path.display()
+        );
+        assert!(
+            !contains(octets, made.code.as_bytes()),
+            "{} holds the code",
+            path.display()
+        );
+        if contains(octets, t.as_bytes()) {
+            let text = String::from_utf8_lossy(octets);
+            assert!(text.contains("token-then-approval"), "{text}");
+            assert!(text.contains(&made.until.to_string()), "{text}");
+            assert!(text.contains("\"phone\""), "{text}");
+            record_seen = true;
+        }
+    }
+    assert!(
+        record_seen,
+        "the invite record keeps T, U, the mode and the device"
+    );
+
+    // Kept across a restart: listed, and its record still answered.
+    drop(ca);
+    let again = prepare_at(&namespace_cfg(dir.path(), vec![]), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(again.pairing().list().len(), 1);
+    assert!(again.pairing().answer(&made.hint_name).await.is_some());
+}
+
+#[tokio::test]
+async fn hint_answers_only_known_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let made = make(&ca, dir.path(), &phone()).await.unwrap();
+
+    let unknown = ndn_invite::hint_name(&n("/home/bob/CA"), &[7u8; 16]);
+    assert!(ca.pairing().answer(&unknown).await.is_none(), "no oracle");
+
+    let wire = ca
+        .pairing()
+        .answer(&made.hint_name)
+        .await
+        .expect("answered");
+    let (data, rec) = record(&wire);
+    assert_eq!(&*data.name, &made.hint_name);
+    let ca_cert = ca.certificate().expect("the CA's certificate");
+    assert!(
+        signed_by(&data, &ca_cert.public_key).await,
+        "signed by the CA key"
+    );
+    let PairRecord::Hint(hint) = rec else {
+        panic!("an open code answers its hint")
+    };
+    assert_eq!(hint.until, made.until);
+    assert_eq!(hint.mode, PairMode::TokenThenApproval);
+    assert_eq!(hint.role, PairRole::Member);
+    assert_eq!(
+        hint.device.as_ref().map(|d| d.value.as_ref()),
+        Some(&b"phone"[..])
+    );
+    assert!(Data::decode(hint.context.clone()).is_ok());
+
+    // Over the engine: the known record, and nothing for an unknown T.
+    let (engine, shutdown, mut handles) = engine(1).await;
+    let host = ca.start(&engine, CancellationToken::new()).unwrap();
+    let mut consumer = Consumer::from_handle(handles.remove(0));
+    let fetched = consumer
+        .fetch(made.hint_name.clone())
+        .await
+        .expect("fetched");
+    assert_eq!(&*fetched.name, &made.hint_name);
+    let none = tokio::time::timeout(Duration::from_millis(600), consumer.fetch(unknown)).await;
+    assert!(
+        !matches!(none, Ok(Ok(_))),
+        "an unknown T is answered nothing"
+    );
+    host.stop().await;
+    drop(engine);
+    shutdown.shutdown().await;
+}
+
+#[tokio::test]
+async fn gone_mark_after_redeem_withdraw_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let pairing = ca.pairing();
+    let used = make(&ca, dir.path(), &phone()).await.unwrap();
+    let withdrawn = make(&ca, dir.path(), &phone()).await.unwrap();
+    let lapsing = make(&ca, dir.path(), &phone()).await.unwrap();
+
+    let gone = |wire: Option<Bytes>| match record(&wire.expect("answered")).1 {
+        PairRecord::Gone(g) => Some(g.reason),
+        PairRecord::Hint(_) => None,
+    };
+
+    let k = enrolment_token(&secret_of(&used), PairRole::Member, used.until);
+    assert_eq!(
+        ca.invites().tokens().redeem(&k),
+        ndn_cert::challenge::token::TokenCheck::Ok
+    );
+    assert_eq!(
+        gone(pairing.answer(&used.hint_name).await),
+        Some(PairGoneReason::Used)
+    );
+
+    pairing.withdraw(&withdrawn.id).unwrap();
+    assert_eq!(
+        gone(pairing.answer(&withdrawn.hint_name).await),
+        Some(PairGoneReason::Withdrawn)
+    );
+    assert_eq!(
+        pairing.withdraw("nope").unwrap_err().code,
+        code::PAIR_UNKNOWN.code
+    );
+
+    // Expiry is the stored U against now, not a timer.
+    let u = lapsing.until;
+    assert_eq!(
+        gone(pairing.answer_at(&lapsing.hint_name, u - 1).await),
+        None
+    );
+    assert_eq!(
+        gone(pairing.answer_at(&lapsing.hint_name, u).await),
+        Some(PairGoneReason::Expired)
+    );
+}
+
+#[tokio::test]
+async fn open_max() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let mut made = Vec::new();
+    for _ in 0..4 {
+        made.push(make(&ca, dir.path(), &phone()).await.unwrap());
+    }
+    let refused = make(&ca, dir.path(), &phone()).await.unwrap_err();
+    assert_eq!(refused.code, code::PAIR_TOO_MANY_OPEN.code);
+    assert_eq!(refused.next, ndn_cert::report::NextStep::FixRequest);
+    ca.pairing().withdraw(&made[0].id).unwrap();
+    make(&ca, dir.path(), &phone()).await.expect("room again");
+}
+
+#[tokio::test]
+async fn no_contact_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![]).await;
+    let refused = make(&ca, dir.path(), &phone()).await.unwrap_err();
+    assert_eq!(refused.code, code::PAIR_NO_CONTACT.code);
+    assert_eq!(refused.next, ndn_cert::report::NextStep::FixLocal);
+    assert!(ca.pairing().list().is_empty(), "nothing recorded");
+}
+
+#[tokio::test]
+async fn lan_only_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![]).await;
+    let host: SocketAddr = "192.168.1.5:6363".parse().unwrap();
+    let request = PairRequest {
+        own: Some(LinkHint {
+            key: [3u8; 32],
+            candidates: vec![HintCandidate {
+                kind: HintKind::Host,
+                addr: host,
+            }],
+        }),
+        ..phone()
+    };
+    let made = make(&ca, dir.path(), &request)
+        .await
+        .expect("a home-network code");
+    assert_eq!(made.contact, host);
+    assert_eq!(made.warnings.len(), 1);
+    assert_eq!(made.warnings[0].code, code::PAIR_LAN_ONLY.code);
+    // The record carries the device's own link hint.
+    let PairRecord::Hint(hint) = record(&ca.pairing().answer(&made.hint_name).await.unwrap()).1
+    else {
+        panic!("open")
+    };
+    assert_eq!(hint.link.map(|l| l.key), Some([3u8; 32]));
+}
+
+#[tokio::test]
+async fn relay_dns_resolved_at_make() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("relay.example:6363")]).await;
+    let resolver = FixedResolver {
+        addr: "192.0.2.9:6363".parse().unwrap(),
+        asked: StdMutex::default(),
+    };
+    let made = ca
+        .pairing()
+        .make(&phone(), &PibContextStore::new(dir.path()), &resolver)
+        .await
+        .unwrap();
+    assert_eq!(made.contact, resolver.addr);
+    assert!(made.code.starts_with("/home/bob/CA 192.0.2.9:6363 "));
+    assert_eq!(
+        *resolver.asked.lock().unwrap(),
+        vec!["relay.example:6363".to_owned()]
+    );
+    assert!(made.warnings.is_empty());
+}
+
+#[tokio::test]
+async fn admin_role_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    for role in [Role::Admin, Role::Node] {
+        let request = PairRequest {
+            role: Some(role),
+            ..phone()
+        };
+        let refused = make(&ca, dir.path(), &request).await.unwrap_err();
+        assert_eq!(refused.code, code::INVITE_ROLE_NEEDS_APPROVAL.code);
+    }
+    assert!(ca.invites().list().is_empty());
+}
+
+#[tokio::test]
+async fn every_pairing_is_token_then_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let made = make(&ca, dir.path(), &phone()).await.unwrap();
+    assert_eq!(made.mode, PairMode::TokenThenApproval);
+    assert_eq!(
+        made.entry.info.pairing.as_ref().map(|p| p.mode.as_str()),
+        Some("token-then-approval")
+    );
+    assert_eq!(made.entry.info.state, InviteState::Outstanding);
+
+    // A context that does not confirm members makes no code.
+    let older = tempfile::tempdir().unwrap();
+    let ca = prepared(
+        older.path(),
+        ApprovalPolicy::default(),
+        vec![relay("192.0.2.7:6363")],
+    )
+    .await;
+    let refused = make(&ca, older.path(), &phone()).await.unwrap_err();
+    assert_eq!(refused.code, code::PAIR_NEEDS_CONFIRMATION.code);
+    assert_eq!(refused.next, ndn_cert::report::NextStep::FixLocal);
+    assert!(ca.invites().list().is_empty());
+}
