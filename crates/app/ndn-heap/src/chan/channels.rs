@@ -228,6 +228,9 @@ pub(crate) enum Cap {
     /// The ask names an author slot that is not live (and is not slot 0 of a sender with no live
     /// slot, which an ask makes).
     NoSuchSlot,
+    /// The node is closing: its channels were ended ([`Channels::close_all`]) and it makes no
+    /// other, for a channel made after that is one nothing ends.
+    Closed,
 }
 
 /// What the table needs to know of an asker the caller judged.
@@ -344,6 +347,8 @@ struct Table {
     /// reused, so the next is this plus one, and it outlives the channels it numbered.
     slots_made: BTreeMap<(Name, ChannelMode), u32>,
     buckets: Buckets,
+    /// The node ended its channels ([`Channels::close_all`]): none is made again.
+    closed: bool,
 }
 
 impl Table {
@@ -628,6 +633,9 @@ impl Channels {
         now: Instant,
     ) -> Result<Admitted, Cap> {
         let mut table = self.table.lock();
+        if table.closed {
+            return Err(Cap::Closed);
+        }
         let live = table.slots(space, mode);
         let slot = match asker.slot {
             // Slot 0 is the only one an ask makes, and only for a sender with no live slot.
@@ -764,6 +772,9 @@ impl Channels {
         now: Instant,
     ) -> Result<SendKey, Cap> {
         let mut table = self.table.lock();
+        if table.closed {
+            return Err(Cap::Closed);
+        }
         let at = (space.clone(), mode, 0);
         if !table.channels.contains_key(&at) {
             if table.own() >= CHANNELS_PER_SENDER {
@@ -802,6 +813,9 @@ impl Channels {
         now: Instant,
     ) -> Result<(u16, SendKey), Cap> {
         let mut table = self.table.lock();
+        if table.closed {
+            return Err(Cap::Closed);
+        }
         // Slot 0, the node's own, is counted live while it is absent: it is made by the node's
         // first emission, which must find its place, so the apps never take the eighth.
         let live = table.slots(space, mode);
@@ -1073,6 +1087,19 @@ impl Channels {
             .collect()
     }
 
+    /// The node is closing: take every channel, in every space, slot and mode, out of the table as
+    /// [`Self::close`] does one, **in the step that closes the table**: no channel is made after
+    /// it ([`Cap::Closed`]), whoever asks (a receiver that is told an `END` asks again at once, and
+    /// the channel that ask made would be one nothing ends).
+    pub(crate) fn close_all(&self) -> Vec<(Name, ChannelMode, u16, Ended)> {
+        let mut table = self.table.lock();
+        table.closed = true;
+        std::mem::take(&mut table.channels)
+            .into_iter()
+            .map(|((space, mode, slot), channel)| (space, mode, slot, Ended(channel)))
+            .collect()
+    }
+
     /// Whether the (space, mode) has no place left for an app's channel: the live slots, slot 0
     /// counted whether it is live or not, are [`SLOTS_MAX`] (what [`Self::open_slot`] refuses as
     /// [`Cap::Slots`], asked without making anything).
@@ -1101,6 +1128,9 @@ impl Channels {
         now: Instant,
     ) -> Result<RemoteOpened, Cap> {
         let mut table = self.table.lock();
+        if table.closed {
+            return Err(Cap::Closed);
+        }
         let live = table.slots(space, mode);
         let reserved = usize::from(!live.contains(&0));
         if live.len() + reserved >= SLOTS_MAX {

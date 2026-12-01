@@ -6,6 +6,7 @@ use std::time::Duration;
 use ndn_foundation_types::Name;
 
 use super::*;
+use crate::chan::delegate::RemoteState;
 use crate::wire::EpochId;
 
 fn n(s: &str) -> Name {
@@ -717,4 +718,82 @@ fn an_app_slot_with_no_receiver_does_not_expire_into_a_zombie() {
     // The holder closes it: that ends it.
     assert!(table.close(&space(), mode, slot).is_some());
     assert!(table.current(&space(), mode, slot).is_none());
+}
+
+/// The sealer of a channel an app seals elsewhere, for a table that is asked to open one.
+struct Elsewhere;
+
+impl Remote for Elsewhere {
+    fn author(&self) -> [u8; 16] {
+        [0; 16]
+    }
+    fn state(
+        &self,
+    ) -> crate::chan::carrier::CarrierFuture<
+        '_,
+        Result<RemoteState, crate::chan::delegate::StateFailed>,
+    > {
+        Box::pin(async { Err(crate::chan::delegate::StateFailed::Gone) })
+    }
+    fn receiver_added(&self, _: crate::chan::delegate::Welcome) {}
+    fn rekeyed(&self, _: &ChannelKey, _: u32) {}
+    fn ended(&self, _: crate::chan::delegate::EndWhy) {}
+}
+
+/// A node that ended its channels as it closes makes no other: a receiver that was told the
+/// `END` asks again at once, and a channel made by that ask is one nothing ends (the node is
+/// stopped with it in the table, and its receivers hear nothing more).
+#[test]
+fn a_table_whose_channels_were_ended_makes_no_channel() {
+    let table = Channels::default();
+    let t0 = Instant::now();
+    let (bob, bob_key) = (n("/bob/phone"), n("/bob/phone/KEY/1"));
+    admit(&table, &bob, &bob_key, 3600, t0).expect("an open table admits");
+    table
+        .open_slot(&space(), ChannelMode::Reliable, None, (1, 1), t0)
+        .expect("and opens an author slot");
+    assert_eq!(
+        table.close_all().len(),
+        2,
+        "both channels were in the table"
+    );
+    assert!(table.spaces().is_empty());
+
+    assert_eq!(
+        admit(&table, &bob, &bob_key, 3600, t0).err(),
+        Some(Cap::Closed),
+        "the receiver's ask after its END"
+    );
+    assert_eq!(
+        table
+            .open(&space(), ChannelMode::Window, None, (1, 1), t0)
+            .err(),
+        Some(Cap::Closed),
+        "the node's own first emission"
+    );
+    assert_eq!(
+        table
+            .open_slot(&space(), ChannelMode::Latest, None, (1, 1), t0)
+            .err(),
+        Some(Cap::Closed),
+        "an app's slot"
+    );
+    assert_eq!(
+        table
+            .open_remote(
+                &space(),
+                ChannelMode::Latest,
+                Sealer {
+                    id: 9,
+                    remote: Arc::new(Elsewhere),
+                },
+                None,
+                (1, 1),
+                t0,
+            )
+            .err(),
+        Some(Cap::Closed),
+        "an app's delegated channel"
+    );
+    assert!(table.spaces().is_empty(), "nothing was made");
 }

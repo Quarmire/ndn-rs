@@ -911,7 +911,13 @@ impl NodeInner {
                  session of one of your other devices has lapsed (at most its lifetime)",
                 30_000,
             ),
-            // Only an ask that names a slot reaches this, and only after it was judged in: a
+            // A sender that ended its channels as its node closes makes no other.
+            Err(Cap::Closed) => refuse(
+                RefusalCode::NotReady,
+                "this sender is closing and has ended its channels: ask again when it is back",
+                2000,
+            ),
+            // Only an ask that names a slot reaches the next, and only after it was judged in: a
             // stranger learns nothing of the slots a sender has.
             Err(Cap::NoSuchSlot) => refuse(
                 RefusalCode::NoSuchSlot,

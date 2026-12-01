@@ -828,6 +828,13 @@ impl Conn {
                      apps): close a channel, then open this one",
                     None,
                 ),
+                OpenFailed::Cap(Cap::Closed) => Refused::attach(
+                    req,
+                    AttachReason::Closing,
+                    NextStep::RetryLater,
+                    "this holder is closing, so it opens no channel: reattach, then open it again",
+                    None,
+                ),
                 OpenFailed::Cap(_) => Refused::attach(
                     req,
                     AttachReason::TooMany,

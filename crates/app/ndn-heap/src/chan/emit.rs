@@ -32,6 +32,16 @@ use crate::space::HeldHeap;
 /// How long the close of a node waits for its channels' `END` frames to be written.
 const END_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// What a call that would make a channel is told when the node ended its channels as it closes.
+fn closed_error() -> EmitError {
+    EmitError::Local {
+        reason:
+            "this node is closing: it has ended its channels and makes no other (it was closed, \
+                 or handed to another process): emit through the holder that has the node now"
+                .into(),
+    }
+}
+
 /// Where a channel's key comes from: the node's table.
 struct NodeKeys {
     node: Weak<NodeInner>,
@@ -207,12 +217,26 @@ impl NodeInner {
     }
 
     /// This device's channels end with the node: each sends its `END` (what waits on a stream is
-    /// written first). Returns when the frames are written, or after [`END_WAIT`]: a stream that
-    /// takes none does not hold the node's close.
+    /// written first), and the table makes no channel after this (an ask that comes while the
+    /// `END`s are written, from a receiver that was just told one, is refused). Returns when the
+    /// frames are written, or after [`END_WAIT`]: a stream that takes none does not hold the
+    /// node's close.
     pub(crate) async fn chan_end_all(&self) {
         let mut told = Vec::new();
-        for space in self.chan.channels.spaces() {
-            told.extend(self.chan_close_space(&space, EndWhy::Closing));
+        let mut spaces = std::collections::BTreeSet::new();
+        for (space, mode, slot, ended) in self.chan.channels.close_all() {
+            if let Some(remote) = ended.remote() {
+                remote.ended(EndWhy::Closing);
+            }
+            if let Some(tx) = self.chan.tx.get(&space, mode, slot) {
+                tx.end(&ended.key());
+                told.push(tx);
+            }
+            spaces.insert(space);
+        }
+        // The pairs of the `Ask` channels go with them: no query of the space opens again.
+        for space in &spaces {
+            self.chan.pairs.drop_space(space);
         }
         let _ = rt::timeout(
             END_WAIT,
@@ -377,6 +401,7 @@ impl HeldHeap {
                 .channels
                 .open(space, mode, audience, judged_at, now)
                 .map_err(|cap: Cap| match cap {
+                    Cap::Closed => closed_error(),
                     Cap::Slots => EmitError::TooLarge {
                         what: "live author slots of this space and mode (AuthorsFull: close one, or write another mode)",
                         size: SLOTS_MAX + 1,
@@ -490,6 +515,7 @@ impl HeldHeap {
             .open_slot(&self.inner.name, mode, audience, judged_at, Instant::now())
             .map(|(slot, _)| slot)
             .map_err(|cap| match cap {
+                Cap::Closed => closed_error(),
                 Cap::Slots => EmitError::TooLarge {
                     what: "live author slots of this space and mode (AuthorsFull: close one, or write another mode)",
                     size: SLOTS_MAX + 1,
