@@ -84,8 +84,8 @@ pub(crate) enum EndWhy {
 /// non-blocking except [`Self::state`], and none holds a lock of the channel table across an
 /// await: the table calls [`Self::rekeyed`] under its own lock and the implementation only queues.
 pub(crate) trait Remote: Send + Sync {
-    /// The 16-octet commitment `S_AUTHOR` carries: the first 16 octets of
-    /// `SHA-256("ndn-channel/author/1" || channel id || the app's grant key id)`.
+    /// The 16-octet commitment `S_AUTHOR` carries: the first 16 octets of `HMAC-SHA256(holder
+    /// key, "ndn-channel/author/1" || channel id || the app's grant key id)`.
     fn author(&self) -> [u8; 16];
 
     /// Ask the app for what a session needs, and wait for its answer: at most the holder's bound

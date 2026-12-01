@@ -27,6 +27,8 @@ use crate::test_kit::n;
 /// live, and nothing ever ends it (its slot, its place, the relay binding and `K` stay). The
 /// test holds the live table, as the thread that is between the two does, and looks at `st`
 /// whenever it can take it: it never says a channel the live table lacks.
+// (the test holds the live table across awaits on purpose: it is the thread in the window)
+#[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_channel_is_in_the_live_table_whenever_the_connections_record_says_it_is() {
     let t = ringed(limits()).await;
@@ -93,6 +95,9 @@ async fn witnessing() -> crate::attach::holder_delegate_tests::Ringed {
 /// before it is signed leaves no signature for a closed channel: the last step looks at the
 /// channel again. (The request is held at the last step by the test, which holds the channel's
 /// signing state as the thread that is in that window does.)
+// (the test holds the channel's signing state across awaits on purpose, as the thread in the
+// window does)
+#[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_checkpoint_is_not_signed_for_a_channel_closed_since_it_was_judged() {
     let t = witnessing().await;
@@ -188,4 +193,66 @@ async fn a_checkpoint_that_waited_for_the_witness_is_not_signed_under_a_key_repl
         true,
     );
     assert!(matches!(sign(&w.app, again).await, Signed::Yes(_)));
+}
+
+/// `S_AUTHOR` is keyed by the holder: what a receiver holds, the channel id and the commitment,
+/// is not enough to confirm a guess of the app's name, by hashing a list of names or otherwise.
+/// (A test cannot prove a MAC secure: it asserts the construction, that the value depends on a
+/// secret nobody else has, and that the unkeyed hash the attack needs is not the value.)
+#[test]
+fn the_author_commitment_depends_on_the_holders_secret_and_the_channel() {
+    use sha2::{Digest, Sha256};
+
+    let (one, two) = (
+        super::Delegate::new(DelegateLimits::default()),
+        super::Delegate::new(DelegateLimits::default()),
+    );
+    // How an app is known (a byte), then its name.
+    let app = |name: &str| {
+        let mut id = vec![1u8];
+        id.extend_from_slice(name.as_bytes());
+        id
+    };
+    let id = 0x1122_3344_5566_7788u64;
+    let value = one.commit(id, &app("notes"));
+    assert_eq!(
+        value,
+        one.commit(id, &app("notes")),
+        "the holder recomputes it"
+    );
+    assert_ne!(
+        value,
+        two.commit(id, &app("notes")),
+        "two holders give two values for one channel id and app"
+    );
+    assert_ne!(
+        value,
+        one.commit(id + 1, &app("notes")),
+        "one app's channels share no value"
+    );
+    assert_ne!(
+        value,
+        one.commit(id, &app("editor")),
+        "another app's differs"
+    );
+
+    // The attack: hash the channel id with each name of a list and compare. Unkeyed, the right
+    // name confirms itself; keyed, no name does.
+    let unkeyed = |name: &str| -> [u8; 16] {
+        let mut hash = Sha256::new();
+        hash.update(b"ndn-channel/author/1");
+        hash.update(id.to_be_bytes());
+        hash.update(app(name));
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&hash.finalize()[..16]);
+        out
+    };
+    for name in ["editor", "notes", "health", "mail", "calendar"] {
+        assert_ne!(
+            value,
+            unkeyed(name),
+            "the value of a channel of `notes` is the unkeyed hash of a name: a receiver finds \
+             the app by hashing candidates"
+        );
+    }
 }

@@ -1830,6 +1830,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "hkdf 0.13.0",
+ "hmac 0.13.0",
  "ndn-app",
  "ndn-cert",
  "ndn-engine",

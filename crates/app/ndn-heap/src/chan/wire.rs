@@ -643,10 +643,12 @@ pub(crate) struct SessionRecord {
     /// [`SLOTS_MAX`]): the siblings a receiver asks for in turn.
     pub slots: Vec<u16>,
     /// The commitment that says the channel's author is an attached app (R9): the first 16 octets
-    /// of `SHA-256("ndn-channel/author/1" || channel id || the app's grant key id)`. It names no
-    /// app, and the id salts it, so it links nothing across channels; the holder proves from its
-    /// issuance log which of its apps was issued the channel. Absent: the device's own node
-    /// wrote it. Even, so a receiver that predates it skips it.
+    /// of `HMAC-SHA256(holder key, "ndn-channel/author/1" || channel id || the app's grant key
+    /// id)`, the key the holder's alone. It names no app and a receiver cannot confirm a guess
+    /// of one (an unkeyed hash of a name would be confirmed); the id is in it, so it links
+    /// nothing across channels; the holder recomputes it from its issuance log to say which of
+    /// its apps was issued the channel. Absent: the device's own node wrote it. Even, so a
+    /// receiver that predates it skips it.
     pub author: Option<[u8; 16]>,
     /// The certificates of the sender's chain, leaf first, each a whole Data.
     pub certs: Vec<Bytes>,

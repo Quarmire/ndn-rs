@@ -31,9 +31,11 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use hmac::{Hmac, Mac};
 use ndn_foundation_types::Name;
 use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
+use sha2::digest::KeyInit;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -72,6 +74,8 @@ const ITEM_LEN: usize = 8 + HASH_LEN;
 
 /// The domain label of the commitment `S_AUTHOR` carries.
 const AUTHOR_LABEL: &[u8] = b"ndn-channel/author/1";
+
+type HmacSha256 = Hmac<Sha256>;
 
 // -- What the holder keeps ------------------------------------------------------------------------
 
@@ -207,17 +211,47 @@ pub(crate) struct Delegate {
     apps: Mutex<HashMap<AppKey, Arc<AppState>>>,
     live: Mutex<HashMap<u64, Arc<Issued>>>,
     events: Mutex<Vec<Arc<dyn ChannelEvents>>>,
+    /// The key of the author commitments: 32 random octets made with the holder, kept nowhere
+    /// else and zeroed when it goes. A receiver holds a commitment and the channel id, and
+    /// the app's name is a word of a short list: only a key the receiver lacks keeps it from
+    /// hashing the list to find which app wrote the channel (`SHAPES-RING.md` §4.2).
+    author_key: Zeroizing<[u8; 32]>,
 }
 
 impl Delegate {
     pub(super) fn new(limits: DelegateLimits) -> Delegate {
+        let mut author_key = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *author_key).expect("the operating system's randomness");
         Delegate {
             limits,
             issuance: Mutex::new(VecDeque::new()),
             apps: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
+            author_key,
         }
+    }
+
+    /// `S_AUTHOR`: the first 16 octets of `HMAC-SHA256(key, "ndn-channel/author/1" || channel id
+    /// || the app's grant key id)`, the key this holder's alone. One app's channels share no
+    /// value, another holder gives another value for the same channel id and app, and the
+    /// holder recomputes it from an issuance record ([`Self::commitment_of`]).
+    pub(super) fn commit(&self, id: u64, app: &[u8]) -> [u8; 16] {
+        let mut mac = HmacSha256::new_from_slice(&*self.author_key)
+            .expect("HMAC accepts a key of any length");
+        mac.update(AUTHOR_LABEL);
+        mac.update(&id.to_be_bytes());
+        mac.update(app);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&mac.finalize().into_bytes()[..16]);
+        out
+    }
+
+    /// The commitment of the channel an issuance record is of: how the holder answers "which of
+    /// my apps held the channel this `S_AUTHOR` is of".
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn commitment_of(&self, record: &Issuance) -> [u8; 16] {
+        self.commit(record.id, &record.app)
     }
 
     /// Be told when channels open and end. Every watcher is told, in the order they were added:
@@ -775,6 +809,7 @@ impl Conn {
         } else {
             None
         };
+        let grant_key_id = key.grant_key_id();
         let frame_max = u64::from(r.frame_max)
             .clamp(crate::chan::limits::MIN_FRAME_LEN as u64, FRAME_CAP as u64);
         let ckpt_ms = u64::try_from(period.as_millis()).unwrap_or(u64::MAX);
@@ -786,10 +821,10 @@ impl Conn {
             serial: self.serial,
             conn: Arc::downgrade(self),
             app: Arc::clone(&place.0),
-            grant_key_id: key.grant_key_id(),
+            grant_key_id: grant_key_id.clone(),
             ring: r.ring_name.clone(),
             ring_secret: Zeroizing::new(r.ring_secret.0),
-            author: author_of(id, &key),
+            author: delegate.commit(id, &grant_key_id),
             frame_max,
             ckpt_ms,
             key: Mutex::new(None),
@@ -1280,19 +1315,6 @@ fn list_items(list: &[u8], m: &Message) -> Result<Vec<(u64, [u8; HASH_LEN])>, Re
                 .to_owned(),
         )),
     }
-}
-
-/// `S_AUTHOR`: the first 16 octets of `SHA-256("ndn-channel/author/1" || channel id || the app's
-/// grant key id)`.
-fn author_of(id: u64, app: &AppKey) -> [u8; 16] {
-    let mut hash = Sha256::new();
-    hash.update(AUTHOR_LABEL);
-    hash.update(id.to_be_bytes());
-    hash.update(app.grant_key_id());
-    let digest = hash.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
 }
 
 fn ms32(d: Duration) -> u32 {

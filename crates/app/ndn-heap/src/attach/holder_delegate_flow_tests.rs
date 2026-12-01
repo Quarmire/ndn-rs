@@ -10,7 +10,6 @@ use bytes::Bytes;
 use futures::FutureExt;
 use ndn_foundation_types::Name;
 use ndn_transport::{SideClass, SideKind};
-use sha2::{Digest, Sha256};
 
 use super::auth::Right;
 use super::holder_delegate_tests::{Signed, limits, request, ringed, sign};
@@ -427,14 +426,17 @@ async fn the_session_of_a_delegated_channel_carries_s_author_slot_and_siblings_a
     let info = session.info();
     assert!(info.delegated, "the session says the channel is delegated");
     assert_eq!((info.slot, info.slots.clone()), (1, vec![1, 2]));
-    // `S_AUTHOR` is the commitment of the channel id and the app's grant key id: it names no
-    // app, and another channel's differs.
-    let mut hash = Sha256::new();
-    hash.update(b"ndn-channel/author/1");
-    hash.update(f.opened.id.to_be_bytes());
-    hash.update([1u8]);
-    hash.update(b"app");
-    assert_eq!(session.terms().author.unwrap()[..], hash.finalize()[..16]);
+    // `S_AUTHOR` is the holder-keyed commitment of the channel id and the app's grant key id:
+    // it names no app (a receiver cannot hash a list of names to find it), the holder recomputes
+    // it from the issuance record of the channel, and another channel's differs.
+    let delegate = f.holder.dispatcher.delegate().expect("R9 is enabled");
+    let record = delegate
+        .who_held(f.opened.id)
+        .expect("the issuance is logged");
+    assert_eq!(
+        session.terms().author.unwrap(),
+        delegate.commitment_of(&record)
+    );
     // The sibling is asked by slot and answered by the other app.
     let sibling = async {
         loop {

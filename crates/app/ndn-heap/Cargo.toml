@@ -26,6 +26,8 @@ parking_lot  = { workspace = true }
 # The pointer a `Heap`'s cell reads on every call (`space/cell.rs`).
 arc-swap     = { workspace = true }
 sha2         = { workspace = true }
+# The author commitment of a delegated channel is keyed by the holder (`attach::holder`).
+hmac         = "0.13"
 hkdf         = { workspace = true }
 # The checkpoint hash of a sent frame above 2,048 octets (channel.md).
 blake3       = { workspace = true }
