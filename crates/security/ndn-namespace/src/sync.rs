@@ -307,6 +307,7 @@ impl Group {
     /// Join `namespace`'s group as `<group>/<member>` announcing `seq`,
     /// and subscribe: each version announced by another member is adopted
     /// under the continuity rule and kept as a refreshed one is.
+    #[allow(clippy::too_many_arguments)]
     fn join(
         admin: &Arc<Participant>,
         member: &NameComponent,
