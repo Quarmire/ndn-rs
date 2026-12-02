@@ -93,7 +93,19 @@ pub(crate) struct Flusher {
     done: Notify,
     /// The flush task, and the end of it: [`Self::ended`].
     tasks: Arc<Tasks>,
+    /// To the flush thread, started at the first flush that is not
+    /// immediate. It ends when the flusher is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    thread: Mutex<Option<std::sync::mpsc::Sender<FlushJob>>>,
 }
+
+/// One flush for the flush thread: the store to sync, lent for this flush
+/// only, and where to say it returned.
+#[cfg(not(target_arch = "wasm32"))]
+type FlushJob = (
+    Arc<dyn DataStore>,
+    tokio::sync::oneshot::Sender<std::io::Result<()>>,
+);
 
 impl Flusher {
     /// Start the flusher over `store`. The task ends when the flusher is
@@ -107,6 +119,8 @@ impl Flusher {
             wake: Arc::clone(&wake),
             done: Notify::new(),
             tasks: Arc::clone(&tasks),
+            #[cfg(not(target_arch = "wasm32"))]
+            thread: Mutex::new(None),
         });
         tasks.spawn(Self::run(Arc::downgrade(&flusher), wake));
         flusher
@@ -155,9 +169,15 @@ impl Flusher {
         }
     }
 
-    /// The store's barrier, on a thread of its own: a flush takes as long as
-    /// the disk does. A store whose flush returns at once is flushed inline,
-    /// and so is a browser store, which commits each write durably.
+    /// The store's barrier, on the flusher's own thread: a flush takes as
+    /// long as the disk does. A store whose flush returns at once is flushed
+    /// inline, and so is a browser store, which commits each write durably.
+    ///
+    /// One long-lived thread serves every flush (a thread start per flush
+    /// cost a durable put tens of µs). Flushes are one at a time (the task
+    /// awaits each), so they run in order. The thread holds the store only
+    /// during a flush: whoever waited for it may release the store the moment
+    /// it returns.
     ///
     /// The thread is not one of the runtime's blocking pool: a paused tokio
     /// clock (a simulation) advances only while no pool task runs, so a flush
@@ -165,17 +185,10 @@ impl Flusher {
     async fn sync(&self) -> std::io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if !self.store.sync_is_immediate() {
-            let store = Arc::clone(&self.store);
             let (done, flushed) = tokio::sync::oneshot::channel();
-            std::thread::Builder::new()
-                .name("ndn-heap-flush".into())
-                .spawn(move || {
-                    let synced = store.sync();
-                    // The thread lets go of the store before it says it is done: whoever
-                    // waited for the flush may release the store the moment it returns.
-                    drop(store);
-                    let _ = done.send(synced);
-                })?;
+            self.flush_thread()?
+                .send((Arc::clone(&self.store), done))
+                .map_err(|_| std::io::Error::other("the flush thread ended"))?;
             return flushed.await.unwrap_or_else(|e| {
                 Err(std::io::Error::other(format!(
                     "the flush did not finish ({e})"
@@ -183,6 +196,28 @@ impl Flusher {
             });
         }
         self.store.sync()
+    }
+
+    /// The flush thread, started the first time.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush_thread(&self) -> std::io::Result<std::sync::mpsc::Sender<FlushJob>> {
+        let mut thread = self.thread.lock();
+        if let Some(jobs) = &*thread {
+            return Ok(jobs.clone());
+        }
+        let (jobs, next) = std::sync::mpsc::channel::<FlushJob>();
+        std::thread::Builder::new()
+            .name("ndn-heap-flush".into())
+            .spawn(move || {
+                while let Ok((store, done)) = next.recv() {
+                    let synced = store.sync();
+                    // Let go of the store before saying the flush is done.
+                    drop(store);
+                    let _ = done.send(synced);
+                }
+            })?;
+        *thread = Some(jobs.clone());
+        Ok(jobs)
     }
 
     /// Say that a write returned from the store, and ask for a flush: the

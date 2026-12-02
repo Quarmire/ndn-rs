@@ -971,10 +971,21 @@ entry's key check (§6.2); otherwise it is dropped.
 - **One flusher per node.** While any write is unsynced it calls
   `DataStore::sync`, which covers every write that returned before the call;
   writes arriving meanwhile share the next flush; no timer. Natively the call
-  runs on a blocking thread, except for a store whose `sync` returns at once; on
-  `wasm32` it runs inline. A write is made durable when a flush that began after
-  it returned has returned: a node takes its flush ticket **after** the write
-  returned, never before.
+  runs on the flusher's one long-lived thread (`ndn-heap-flush`, started at the
+  first flush, ended with the flusher; not the runtime's blocking pool, which a
+  paused clock waits on), except for a store whose `sync` returns at once; on
+  `wasm32` it runs inline. The thread holds the store only during a flush. A
+  write is made durable when a flush that began after it returned has returned:
+  a node takes its flush ticket **after** the write returned, never before.
+- **A reopened fjall store syncs slower than a fresh one (known residual).**
+  fjall pre-sizes a new journal to 64 MiB, so appends stay inside its size; on
+  reopen it truncates the active journal to its used length and appends to it,
+  so every append grows the file and each `fdatasync` also commits the inode's
+  size (about 2× a fresh store's sync, measured). fjall 3.1 has no public call
+  that rotates or re-sizes the journal at open, and re-sizing it from outside
+  would put fjall's appends after the zeros, which its recovery drops. The fix
+  is upstream: a public `Database::rotate_journal()`, called by `FjallBackend`
+  when it opens an existing database.
 - **Failure is sticky.** Once a `sync` fails, no flush is begun again. Signing
   past `R_durable`, every wait for a flush that has not covered a write, and
   every structural change answer `Local` (next step `FixLocal`; the reason is

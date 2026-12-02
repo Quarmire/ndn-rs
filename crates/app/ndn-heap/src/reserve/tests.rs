@@ -638,3 +638,77 @@ fn a_held_flush_does_not_stop_a_paused_clock() {
         .expect("a second of virtual time passed while the flush was held");
     assert_eq!(began, 1, "the flush began, and was held while time passed");
 }
+
+/// A memory store that names the thread each `sync` ran on.
+#[derive(Default)]
+struct ThreadNoted {
+    inner: ndn_sync::MemoryStore,
+    threads: Mutex<Vec<(std::thread::ThreadId, Option<String>)>>,
+}
+
+impl DataStore for ThreadNoted {
+    fn insert(&self, name: Name, wire: Bytes) {
+        self.inner.insert(name, wire);
+    }
+    fn get(&self, name: &Name) -> Option<Bytes> {
+        self.inner.get(name)
+    }
+    fn find_under(&self, prefix: &Name) -> Option<Bytes> {
+        self.inner.find_under(prefix)
+    }
+    fn scan_under(&self, prefix: &Name, limit: usize) -> Vec<(Name, Bytes)> {
+        self.inner.scan_under(prefix, limit)
+    }
+    fn remove(&self, name: &Name) {
+        self.inner.remove(name);
+    }
+    fn apply(&self, ops: Vec<ndn_sync::StoreOp>) {
+        self.inner.apply(ops);
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        let me = std::thread::current();
+        self.threads
+            .lock()
+            .push((me.id(), me.name().map(str::to_owned)));
+        Ok(())
+    }
+}
+
+/// R17: a thread start per flush costs a durable put tens of µs. Every flush of one flusher runs
+/// on its one long-lived `ndn-heap-flush` thread, each returning only after its own sync.
+#[tokio::test]
+async fn the_flusher_uses_one_thread() {
+    let store = Arc::new(ThreadNoted::default());
+    let flusher = Flusher::spawn(Arc::clone(&store) as Arc<dyn DataStore>);
+    for i in 0..100 {
+        store.insert(n(&format!("/w/{i}")), Bytes::from_static(b"x"));
+        flusher.flush().await.unwrap();
+        assert_eq!(
+            store.threads.lock().len(),
+            i + 1,
+            "the flush returned after its sync"
+        );
+    }
+    let threads = store.threads.lock().clone();
+    assert!(
+        threads
+            .iter()
+            .all(|(_, name)| name.as_deref() == Some("ndn-heap-flush")),
+        "every flush ran on the flush thread: {threads:?}"
+    );
+    let ids: std::collections::HashSet<_> = threads.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids.len(), 1, "100 flushes ran on one thread");
+}
+
+/// The flush thread outlives each flush but holds the store only during one: once the flusher
+/// stopped and ended, whoever owns the store is its only owner.
+#[tokio::test]
+async fn an_ended_flusher_holds_the_store_no_longer() {
+    let store = Arc::new(ThreadNoted::default());
+    let flusher = Flusher::spawn(Arc::clone(&store) as Arc<dyn DataStore>);
+    flusher.flush().await.unwrap();
+    flusher.stop();
+    flusher.ended().await;
+    drop(flusher);
+    assert_eq!(Arc::strong_count(&store), 1, "the store was let go");
+}
