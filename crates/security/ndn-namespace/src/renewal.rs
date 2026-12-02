@@ -41,6 +41,7 @@ use ndn_identity::renewal::{Due, Failed, Now, RenewalSchedule};
 use ndn_packet::{Data, Name};
 use ndn_security::Certificate;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::words::refuse;
 use crate::{KeyVault, Participant, iso};
@@ -114,6 +115,11 @@ fn held_certificates(p: &Participant, vault: &dyn KeyVault) -> Result<Vec<Held>,
 
 /// Renew `held` and keep the new certificate: vault, validation cache,
 /// served by name. The failure's state says whether retrying can help.
+///
+/// **Invariant:** nothing is written before the last await (the CA's
+/// answer); everything after it is synchronous. [`spawn_periodic`] relies on
+/// it to abandon a renewal at the holder's cancel with nothing written: keep
+/// every write after the last `.await`.
 async fn renew_one(
     p: &Participant,
     vault: &dyn KeyVault,
@@ -297,17 +303,25 @@ pub async fn renew_now(
 }
 
 /// Renew each held certificate on the [`RenewalSchedule`] for `before`,
-/// until `cancel`. The first scan runs 10 s after start; a scan also runs
-/// whenever the device's certificates change (an enrollment, a renewal,
-/// [`Participant::notify_certificates_changed`]).
+/// until `cancel`, on a task of `tasks` (cancel, then close and await
+/// `tasks`: the task has ended). The first scan runs 10 s after start; a scan
+/// also runs whenever the device's certificates change (an enrollment, a
+/// renewal, [`Participant::notify_certificates_changed`]).
+///
+/// A renewal still asking the CA at the cancel is abandoned with nothing
+/// written: everything `renew_one` keeps (vault, cache, signer, served
+/// certificates) is written after its last await, so dropping it at an await
+/// leaves the held certificate as it was; one past its last await runs to its
+/// end before the task can see the cancel. No renewal starts after it.
 pub fn spawn_periodic(
     p: Arc<Participant>,
     vault: Arc<dyn KeyVault>,
     before: RenewBefore,
     cancel: CancellationToken,
+    tasks: &TaskTracker,
 ) {
     tracing::info!(target: "security", renew_before = ?before, "renewing certificates before they expire");
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut schedule = RenewalSchedule::new(before);
         let mut wait = FIRST_CHECK_AFTER;
         loop {
@@ -347,9 +361,15 @@ pub fn spawn_periodic(
                 if schedule.check(&h.key, &h.cert, Now::current()) != Due::Now {
                     continue;
                 }
-                let result = {
+                let renewal = async {
                     let _one_at_a_time = p.renewing.lock().await;
                     renew_one(&p, vault.as_ref(), h).await
+                };
+                // Abandoned at an await, before anything is written (see above).
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    result = renewal => result,
                 };
                 let (state, why) = match result {
                     Ok(issued) => {

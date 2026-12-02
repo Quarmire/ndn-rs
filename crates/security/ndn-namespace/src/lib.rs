@@ -92,6 +92,8 @@ pub mod renewal;
 pub mod root;
 pub mod sync;
 pub mod sync_group;
+#[cfg(test)]
+mod task_tests;
 mod words;
 
 use std::sync::Arc;

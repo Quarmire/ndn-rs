@@ -43,6 +43,8 @@ use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, NackReason, Name};
 use ndn_security::SignedTrustContext;
 use ndn_transport::FaceId;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::ContextStore;
 
@@ -272,9 +274,16 @@ fn with_version(current: &[Published], ctx: &SignedTrustContext, data: &Data) ->
 }
 
 impl ContextPublisher {
-    /// Install one FIB entry per published context and start serving.
-    /// Returns the handle that publishes contexts adopted later.
-    pub fn spawn(self, engine: &ForwarderEngine) -> PublishedContexts {
+    /// Install one FIB entry per published context and start serving, on a
+    /// task of `tasks` that ends at `cancel` (cancel, then close and await
+    /// `tasks`: it has ended). Returns the handle that publishes contexts
+    /// adopted later.
+    pub fn spawn(
+        self,
+        engine: &ForwarderEngine,
+        cancel: CancellationToken,
+        tasks: &TaskTracker,
+    ) -> PublishedContexts {
         for c in &self.contexts {
             log_published(engine, c, self.face_id);
         }
@@ -286,27 +295,30 @@ impl ContextPublisher {
         };
         let list = Arc::clone(&published.list);
         let producer = Producer::from_handle(self.handle, Name::root());
-        tokio::spawn(async move {
-            let served = producer
-                .serve(|interest, responder| {
-                    let snapshot: Snapshot =
-                        Arc::clone(&list.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
-                    async move {
-                        let sent = match answer(&snapshot, &interest.name) {
-                            Some(wire) => responder.respond_bytes(wire.clone()).await,
-                            None => responder.nack(NackReason::NoRoute).await,
-                        };
-                        if let Err(e) = sent {
-                            tracing::debug!(
-                                target: "security",
-                                name = %interest.name,
-                                error = %e,
-                                "trust-context reply not sent"
-                            );
-                        }
+        tasks.spawn(async move {
+            let serving = producer.serve(|interest, responder| {
+                let snapshot: Snapshot =
+                    Arc::clone(&list.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                async move {
+                    let sent = match answer(&snapshot, &interest.name) {
+                        Some(wire) => responder.respond_bytes(wire.clone()).await,
+                        None => responder.nack(NackReason::NoRoute).await,
+                    };
+                    if let Err(e) = sent {
+                        tracing::debug!(
+                            target: "security",
+                            name = %interest.name,
+                            error = %e,
+                            "trust-context reply not sent"
+                        );
                     }
-                })
-                .await;
+                }
+            });
+            let served = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                served = serving => served,
+            };
             if let Err(e) = served {
                 tracing::error!(target: "security", error = %e, "trust-context publisher exited");
             }
@@ -688,7 +700,11 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-        let published = publisher.spawn(&engine);
+        let published = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         let upstream = FaceId(4242);
         engine.fib().add_nexthop(&n("/home/bob"), upstream, 0);
         let metadata = ndn_cert::rdr_metadata_name(&n("/home/bob"));
@@ -730,7 +746,11 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-        let published = publisher.spawn(&engine);
+        let published = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         let cs = engine.cs();
         let cache = |wire: Bytes| {
             let name = Arc::new(Name::clone(&Data::decode(wire.clone()).unwrap().name));
@@ -785,7 +805,11 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-        let _serving = publisher.spawn(&engine);
+        let _serving = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         let ns = n("/home/bob");
         let stale = metadata_data(&ns, &v1.0.rdr_name(), 1);
         let name = Arc::new(Name::clone(&Data::decode(stale.clone()).unwrap().name));

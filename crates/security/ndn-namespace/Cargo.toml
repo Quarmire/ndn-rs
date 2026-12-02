@@ -36,7 +36,7 @@ humantime     = "2"
 # `net`: a pairing code's relay endpoint that is a DNS name is resolved when
 # the code is made (`pair::ca::SystemResolver`).
 tokio         = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
-tokio-util    = { workspace = true }
+tokio-util    = { workspace = true, features = ["rt"] }
 tracing       = { workspace = true }
 async-trait   = { workspace = true }
 parking_lot   = { workspace = true }

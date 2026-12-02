@@ -68,6 +68,7 @@ use ndn_sync::{SvsConfig, join_svs_group};
 use ndn_transport::{FaceId, FacePersistency, FaceScope};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::keep::keep_update;
 use crate::refresh::faces_up;
@@ -203,11 +204,17 @@ impl Groups {
     /// route has a face ([`faces_up`]), at most one SVS period after start:
     /// joining announces this node to the group at once, and an announcement
     /// sent before the face is up is lost until the next period.
-    pub fn spawn(self, p: Arc<Participant>, cancel: CancellationToken) {
-        tokio::spawn(self.run(p, cancel));
+    ///
+    /// Every task of the groups (the groups task, each group's server, pump
+    /// and follower) runs on `tasks`: cancel, then close and await `tasks`,
+    /// and none runs. Each SVS task ([`join_svs_group`] spawns it) is waited
+    /// for through its group's outbound pump, which ends only once that SVS
+    /// task has dropped its sending half.
+    pub fn spawn(self, p: Arc<Participant>, cancel: CancellationToken, tasks: &TaskTracker) {
+        tasks.spawn(self.run(p, cancel, tasks.clone()));
     }
 
-    async fn run(mut self, admin: Arc<Participant>, cancel: CancellationToken) {
+    async fn run(mut self, admin: Arc<Participant>, cancel: CancellationToken, tasks: TaskTracker) {
         let mut joined: HashMap<Name, Group> = HashMap::new();
         let (roots, fetched): (Vec<_>, Vec<_>) = admin
             .keyring()
@@ -226,6 +233,7 @@ impl Groups {
                 &self.svs,
                 self.retry,
                 &cancel,
+                &tasks,
             );
             group.serve_stored(admin.store(), &namespace);
             joined.insert(namespace, group);
@@ -248,6 +256,7 @@ impl Groups {
                 &self.svs,
                 self.retry,
                 &cancel,
+                &tasks,
             );
             joined.insert(namespace, group);
         }
@@ -269,6 +278,7 @@ impl Groups {
                     &self.svs,
                     self.retry,
                     &cancel,
+                    &tasks,
                 )
             });
             if kept.root {
@@ -305,6 +315,7 @@ impl Group {
         svs: &SvsConfig,
         retry: group::Retry,
         cancel: &CancellationToken,
+        tasks: &TaskTracker,
     ) -> Self {
         let engine = admin.engine();
         let prefix = group::group_prefix(namespace);
@@ -321,7 +332,13 @@ impl Group {
         let (serve_id, serve_face) = local_face(engine, cancel);
         engine.fib().add_nexthop(&node, serve_id, 0);
         let served = Arc::new(RwLock::new(BTreeMap::new()));
-        serve(serve_face, node.clone(), Arc::clone(&served));
+        serve(
+            serve_face,
+            node.clone(),
+            Arc::clone(&served),
+            cancel.clone(),
+            tasks,
+        );
 
         let routes = Routes {
             engine: engine.clone(),
@@ -349,6 +366,7 @@ impl Group {
             out_rx,
             in_tx,
             cancel.child_token(),
+            tasks,
         );
 
         let fetcher: Arc<dyn ContextFetcher> = Arc::new(EngineFetcher(tokio::sync::Mutex::new(
@@ -357,7 +375,7 @@ impl Group {
         let keeper = Arc::clone(admin);
         let verified = admin.sync().map(|s| Arc::clone(&s.verified));
         let group_namespace = namespace.clone();
-        tokio::spawn(group::run(
+        tasks.spawn(group::run(
             handle,
             namespace.clone(),
             fetcher,
@@ -483,10 +501,16 @@ fn local_face(engine: &ForwarderEngine, cancel: &CancellationToken) -> (FaceId, 
 /// Answer `<node>/seg=<version>` with the group Data served for that
 /// version; Nack anything else, so a member walking past a version this
 /// node does not hold moves on at once.
-fn serve(handle: InProcHandle, node: Name, served: Arc<RwLock<BTreeMap<u64, Bytes>>>) {
+fn serve(
+    handle: InProcHandle,
+    node: Name,
+    served: Arc<RwLock<BTreeMap<u64, Bytes>>>,
+    cancel: CancellationToken,
+    tasks: &TaskTracker,
+) {
     let producer = Producer::from_handle(handle, node.clone());
-    tokio::spawn(async move {
-        let result = producer
+    tasks.spawn(async move {
+        let serving = producer
             .serve(|interest, responder| {
                 let wire = (interest.name.len() == node.len() + 1)
                     .then(|| interest.name.components().last()?.as_segment())
@@ -512,8 +536,12 @@ fn serve(handle: InProcHandle, node: Name, served: Arc<RwLock<BTreeMap<u64, Byte
                         );
                     }
                 }
-            })
-            .await;
+            });
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = serving => result,
+        };
         if let Err(e) = result {
             tracing::warn!(target: "security", error = %e, "trust-context sync group Data is no longer served");
         }
@@ -589,19 +617,24 @@ fn pump(
     mut out: mpsc::Receiver<Bytes>,
     into_svs: mpsc::Sender<Bytes>,
     cancel: CancellationToken,
+    tasks: &TaskTracker,
 ) {
     routes.upstream();
     let routes = Arc::new(routes);
     let (out_face, out_routes) = (Arc::clone(&face), Arc::clone(&routes));
-    tokio::spawn(async move {
+    // Ends only when the SVS task drops its sending half, so that a holder
+    // awaiting `tasks` also waits for the SVS task: after the face is gone it
+    // drains what SVS still sends.
+    tasks.spawn(async move {
+        let mut face_up = true;
         while let Some(pkt) = out.recv().await {
-            out_routes.upstream();
-            if out_face.send(pkt).await.is_err() {
-                break;
+            if face_up {
+                out_routes.upstream();
+                face_up = out_face.send(pkt).await.is_ok();
             }
         }
     });
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         loop {
             let pkt = tokio::select! {
                 biased;
@@ -751,7 +784,11 @@ mod tests {
             cas: Vec::new(),
             words: Default::default(),
         }));
-        groups.spawn(Arc::clone(&admin), cancel.child_token());
+        groups.spawn(
+            Arc::clone(&admin),
+            cancel.child_token(),
+            &TaskTracker::new(),
+        );
         admin
     }
 
@@ -1281,7 +1318,11 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let _serving = publisher.spawn(&engine);
+        let _serving = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         let keyring = Keyring::new();
         keyring
             .adopt(Arc::new(

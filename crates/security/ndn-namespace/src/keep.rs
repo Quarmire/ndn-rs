@@ -590,12 +590,20 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let _upstream = upstream_publisher.spawn(&engine);
+        let _upstream = upstream_publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         // The upstream is farther than this device's own publisher.
         let prefix = ndn_cert::rdr_prefix(&ns);
         engine.fib().remove_nexthop(&prefix, FaceId(0xFFFF_0005));
         engine.fib().add_nexthop(&prefix, FaceId(0xFFFF_0005), 10);
-        let own = own_publisher.spawn(&engine);
+        let own = own_publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         let p = Participant::new(ParticipantParts {
             engine,
             keyring: Arc::new(Keyring::new()),
@@ -640,7 +648,11 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let _upstream = publisher.spawn(&engine);
+        let _upstream = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         let p = Participant::new(ParticipantParts {
             engine,
             keyring: Arc::new(Keyring::new()),

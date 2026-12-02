@@ -41,6 +41,7 @@ use ndn_engine::ForwarderEngine;
 use ndn_packet::Name;
 use ndn_security::SignedTrustContext;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::Participant;
 use crate::keep::{keep_update, kept_params};
@@ -288,12 +289,20 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
     }
 }
 
-/// Check every held context every `period` until `cancel`. The first check
-/// runs as soon as the routes of the namespaces this device fetches have
-/// their faces ([`faces_up`]), so a device that starts, or comes back after
-/// being off, catches up at once rather than a period later.
-pub fn spawn_periodic(p: Arc<Participant>, period: Duration, cancel: CancellationToken) {
-    tokio::spawn(async move {
+/// Check every held context every `period` until `cancel`, on a task of
+/// `tasks` (cancel, then close and await `tasks`: the task has ended). The
+/// first check runs as soon as the routes of the namespaces this device
+/// fetches have their faces ([`faces_up`]), so a device that starts, or comes
+/// back after being off, catches up at once rather than a period later. A
+/// check in flight at the cancel completes (each fetch is bounded by its
+/// Interest lifetime) and no new one starts: an adoption is never cut short.
+pub fn spawn_periodic(
+    p: Arc<Participant>,
+    period: Duration,
+    cancel: CancellationToken,
+    tasks: &TaskTracker,
+) {
+    tasks.spawn(async move {
         let fetched = fetched_namespaces(&p);
         tokio::select! {
             biased;
@@ -396,7 +405,11 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let _serving = publisher.spawn(&engine);
+        let _serving = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         let keyring = Arc::new(Keyring::new());
         keyring
             .adopt(Arc::new(ndn_cert::open_signed_context(&v2.data).unwrap().0))
@@ -557,7 +570,11 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let _serving = publisher.spawn(&engine);
+        let _serving = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
         // The namespace's route names a face that is not up yet.
         let late = engine.faces().alloc_id();
         engine.fib().add_nexthop(&ns, late, 10);
@@ -577,10 +594,12 @@ mod tests {
             words: Default::default(),
         }));
         let cancel = CancellationToken::new();
+        let tasks = TaskTracker::new();
         spawn_periodic(
             Arc::clone(&admin),
             Duration::from_secs(3600),
             cancel.clone(),
+            &tasks,
         );
 
         tokio::time::sleep(Duration::from_millis(300)).await;

@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::{PibContextStore, code};
 
-mod pair_join;
+pub(crate) mod pair_join;
 mod pairing;
 
 const CLIENT_FACE: u64 = 10;

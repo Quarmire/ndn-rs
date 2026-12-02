@@ -39,6 +39,7 @@ use ndn_security::cert_name::key_name_of;
 use ndn_security::{CertSet, Certificate, Keyring, SecurityManager, SignedTrustContext};
 use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// The certificates this device serves, by certificate name.
 pub struct OwnCertificates {
@@ -52,17 +53,19 @@ impl OwnCertificates {
     /// certificates the engine's key store caches for `signing_keys` (the
     /// keys the device signs with: its node key and each signing identity's)
     /// that `keyring` does not revoke, now and as long as `cancel` runs, and
-    /// withdraw each one a context adopted later revokes.
+    /// withdraw each one a context adopted later revokes. The server runs on
+    /// `tasks`: cancel, then close and await `tasks`, and it has ended.
     pub fn spawn(
         engine: &ForwarderEngine,
         stored: Vec<Bytes>,
         signing_keys: &[Name],
         keyring: &Keyring,
         cancel: CancellationToken,
+        tasks: &TaskTracker,
     ) -> Arc<Self> {
         let face_id = engine.faces().alloc_id();
         let (face, handle) = InProcFace::new(face_id, 64);
-        engine.add_face(face, cancel);
+        engine.add_face(face, cancel.clone());
         let own = Arc::new(Self {
             engine: engine.clone(),
             face_id,
@@ -102,18 +105,21 @@ impl OwnCertificates {
         });
         let served = Arc::downgrade(&own);
         let producer = Producer::from_handle(handle, Name::root());
-        tokio::spawn(async move {
-            let result = producer
-                .serve(|interest, responder| {
-                    let reply = served.upgrade().and_then(|own| own.answer(&interest));
-                    async move {
-                        let _ = match reply {
-                            Some(wire) => responder.respond_bytes(wire).await,
-                            None => responder.nack(NackReason::NoRoute).await,
-                        };
-                    }
-                })
-                .await;
+        tasks.spawn(async move {
+            let serving = producer.serve(|interest, responder| {
+                let reply = served.upgrade().and_then(|own| own.answer(&interest));
+                async move {
+                    let _ = match reply {
+                        Some(wire) => responder.respond_bytes(wire).await,
+                        None => responder.nack(NackReason::NoRoute).await,
+                    };
+                }
+            });
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                result = serving => result,
+            };
             if let Err(e) = result {
                 tracing::error!(target: "security", error = %e, "certificate server exited");
             }
