@@ -1208,6 +1208,31 @@ params too; a param shown `?` is set only when it applies.
 | `schema-unreadable` | 500 | no | fix-local | `blob`, `format` (`lvs`, `native`), `error` | a schema blob of the held context cannot be read (one of the blobs of a schema view) |
 | `no-context-governs` | 404 | no | adopt | `name` | no held trust context governs the name |
 
+The key-custody codes (`keychain-locked` through `no-default-key-store`
+above, and `keychain-unreachable` for a PIB key) answer a PIB key or secret
+kept by the OS keychain that did not open (at start, at a CA host's start,
+or in a verb such as `security/identity-generate`, `safebag-import`,
+`key-delete`). Their words (`ndn_cert::report::key_store_refusal`) say why
+and what to do:
+
+| code | words |
+|---|---|
+| `keychain-locked` | the key {key} is sealed by the OS keychain, which is locked ({reason}): unlock it (log in to the desktop session, or unlock the login keyring), then start again |
+| `keychain-unreachable` | no OS keychain is reachable ({reason}) to open {key}; on Linux start a Secret Service (gnome-keyring, KeePassXC) on the session D-Bus. A device that runs without a login session keeps its keys with `--key-store file` |
+| `keychain-denied` | the keychain refused this program access to {key} ({reason}): allow this program in the keychain's access list |
+| `keychain-entry-missing` | the keychain holds no entry {service}/{account} for {key}: the keychain was reset, or this PIB was moved or copied from another user or machine. The key cannot be opened; enroll this device again (and revoke the old key from an admin device) |
+| `key-store-inconsistent` | {key} was being moved into the keychain and the move did not finish: run `key protect {key}` to finish it |
+| `key-store-not-built` | {key} is kept in the OS keychain, which this build cannot reach (build with the `os-keyring` feature) |
+| `key-store-unknown` | {key} is kept by a key store of kind {kind}, which this build does not know: open this PIB with the build that made it |
+| `key-store-wrong-key` | {key} opened through the keychain is not the key its record names: the sealed file or the keychain entry was replaced; enroll this device again |
+| `no-default-key-store` | the PIB {pib} records no store for new keys and no OS keychain is reachable ({reason}): choose `--key-store file` (keys readable by every program of this user) or start a keychain |
+| `root-keychain-entry-missing` | the OS keychain holds no entry {service}/{account} for the sealed root key: the keychain was reset or this PIB was copied from another user or machine; nothing can open {path} without that entry |
+
+A keychain entry is bound to the PIB's canonical path, so moving or copying
+the PIB directory gives `keychain-entry-missing` for every sealed key
+(`root-keychain-entry-missing` for an `os-keyring` root). Custody, the
+sealing and what it does not protect: personal-namespace.md §2.
+
 ## Notifications
 
 A client follows what changes on a device — approvals arriving and decided,

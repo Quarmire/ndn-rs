@@ -386,7 +386,7 @@ value = RoleCode Name      ; RoleCode = 1 OCTET; Name = complete 0x07 TLV
 | RoleCode | Meaning |
 |---|---|
 | `1` | **recovery-anchor**: the named key is an anchor generated for a recovery kit. It is kept offline and used only to sign a version that replaces a lost root device ([recovery-kit.md](recovery-kit.md)). |
-| `2` | **root-device**: the named key lives on the root device beside the root, e.g. the CA key `/<ns>/CA/KEY/ca` and the root device's admin key. A recovery after a compromise revokes these keys. |
+| `2` | **root-device**: the named key lives on the root device beside the root, e.g. the CA key `/<ns>/CA/KEY/ca` and the root device's admin key. A recovery after a compromise revokes these keys. Unlike the root these keys are used unattended; they are kept in the root device PIB's key store (sealed by the OS keychain, or in files by recorded choice: [personal-namespace.md](personal-namespace.md) §2), protected together by `ndn-fwd key protect --all`, and never exported: moving the CA is a new CA key on the new device (personal-namespace.md, F3). The role is a fact of the context, not of custody. |
 | other | Unknown. A decoder MUST keep the entry and MUST re-emit it unchanged when it makes a new version from this one. |
 
 The Name is a key name. Entries are unique per (code, name). A value of

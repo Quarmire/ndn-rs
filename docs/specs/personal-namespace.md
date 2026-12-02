@@ -97,8 +97,83 @@ then the plaintext copy is overwritten and deleted); a software (Ed25519)
 root cannot move onto PIV, so a hardware root is a new namespace or F10.
 A self-certifying namespace's root goes onto a YubiKey only through a
 recovery (F8), which keeps its name (F1).
-The CA key and admin device keys stay in the FilePib: the daemon uses them
-unattended. A relay never holds the root.
+A relay never holds the root.
+
+The CA key, admin and member device keys, and the PIB's secrets (heap's
+seal key, `secrets/`) are held by the daemon and used unattended, without
+an operator per signature. Where they are kept is the PIB's **key store**
+(**have**, `ndn_security::keeper`), recorded in data: per key a record
+`keys/<hash>/custody.toml` (`secrets/<hash>/custody.toml` for a secret),
+and for new keys the PIB's policy `<pib>/custody.toml`
+`new_keys = "os-keyring" | "file"`:
+
+| Key store | Private key on disk | Opens without an operator |
+|---|---|---|
+| `os-keyring` (default when a keychain is reachable) | `private.sealed` (`secret.sealed`): ChaCha20-Poly1305 under a fresh random 32-octet secret per key, random nonce, associated data the key's (secret's) NDN name, so a sealed file moved to another key's directory does not open. The secret is kept in the OS keychain, entry service `ndn device key` (`ndn device secret`), account `<key name> @ <canonical PIB path>`. No plaintext file | once the login session unlocks the keychain: a keychain waits for the login session, not for an operator |
+| `file` | plaintext PKCS#8 `private.pkcs8.der` (legacy `private.key`), `0600` | always: readable by every program of this user. The choice of a host without a login session (a relay, a headless CA), recorded, and shown as "keys in files" in `ndn-fwd status` |
+
+The record names its kind, entry and the public key the opened key must
+carry. `FilePib::get_signer` decides from the record, never by trying: a
+recorded keychain key is never read from a file, and a process without a
+keychain never falls back to one (`key-store-not-built`); a record beside a
+plaintext file is an interrupted move (`key-store-inconsistent`); a record
+of an unknown kind is `key-store-unknown`; a key that opens as another
+public key is `key-store-wrong-key`. The keychain's own refusals are
+`keychain-locked`, `keychain-unreachable`, `keychain-denied` and
+`keychain-entry-missing` (codes, retry and next step: `mgmt-trust.md`,
+"Root-device operations"). A key that does not open is a fact in the
+node's status (`KeyUnavailable`, with its code), not a skipped identity;
+the node key's refusal stops the start, and a CA host whose key does not
+open does not serve and says why.
+
+- **Choosing.** `ndn-fwd init` and `recover` take `--key-store
+  os-keyring|file` and record it. With no policy recorded, each new key or
+  secret goes to the keychain when one is reachable and is otherwise
+  refused `no-default-key-store` before anything is written (as
+  `no-default-root-store` for roots); scripted
+  and headless installs give `--key-store file`. `ndn-fwd key store
+  os-keyring|file` changes the policy for keys made from now on (an
+  `os-keyring` choice the process cannot reach is refused at once); keys
+  made before stay where they are.
+- **Moving existing keys.** Only `ndn-fwd key protect <key> | --all`,
+  never at start (`FilePib::protect`): (1) probe the keychain, refusing
+  before anything is touched; (2) write `private.sealed` beside the
+  plaintext and put its secret in the keychain; (3) write `custody.toml` by
+  rename, the commit point; (4) open the key through the keychain and
+  compare it with the plaintext's public key; (5) shred the plaintext. A
+  crash before (3) leaves the file key authoritative (the next `protect`
+  overwrites the leftovers); after (3) the key is refused
+  `key-store-inconsistent` until `protect` is run again, which finishes
+  (4) and (5). `--all` also seals every secret and sets `new_keys =
+  "os-keyring"`. A running daemon keeps the keys it opened; it opens them
+  through the keychain at its next start. There is no reverse verb: moving
+  keys to a headless host is a new enrolment, not a key copy.
+- **At run time.** Keys open at start; the signer holds the decrypted key,
+  zeroed on drop. Locking the keychain later does not stop a running
+  daemon; a restart while locked is refused `keychain-locked`.
+
+The root store's `os-keyring` root shares the mechanism: a SafeBag
+(`root-keychain.safebag`, PBES2 as `sealed-file`) whose random passphrase
+the same keeper keeps; a lost entry there is `root-keychain-entry-missing`.
+
+**What the key store does not protect** (stated, not hidden):
+- On Linux, malware running as the same user while the keychain is
+  unlocked can ask Secret Service for the secret, or use the running
+  daemon's signatures through any verb it grants. The keychain removes the
+  copy from disk (a backup tool, a sync client, a disk image, a stolen
+  unencrypted disk get sealed files only), not same-uid access.
+- A keychain entry is bound to the PIB's canonical path, as roots are:
+  moving or copying the PIB directory breaks every sealed key with
+  `keychain-entry-missing`, whose next step is to enroll the device again
+  (and revoke the old key from an admin device), never the recovery kit.
+  A reset keychain gives the same refusal.
+- A key in a running process's memory is readable by a same-uid debugger
+  where `ptrace` is allowed (Yama `ptrace_scope` 0).
+- On macOS the item's access list names the holder's code signature; an
+  unsigned or re-signed holder binary resets it, and the person is asked
+  again after each upgrade. A prompt is a boundary only if read.
+- Shredding the plaintext in `key protect` does not remove copies in
+  backups or snapshots taken before; the verb says so.
 
 ## 3. Wire objects (all exist today unless marked NEW)
 
@@ -344,6 +419,20 @@ same as ndf-rs's `record::personal_root` gives for that key.
    while paired) and bumps the context with the new CA endpoint.
 3. The relay starts `[ca]` from its PIB (**have**: PIB-backed CA).
 Gap: the request/sign round trip.
+
+**Moving the CA is a new CA key on the new device.** Private keys never
+leave the device that made them: the CA key is sealed by that device's
+key store (§2) and nothing exports it, so a CA moving from the root device
+to a relay (or between relays) is a fresh `/<ns>/CA/KEY/<id>` generated on
+the new device, certified by the root (a root operation in the CLI, never
+the daemon), and the old CA certificate revoked in the next context
+version or left to lapse. As with a CA compromise: pairing codes and open
+invitations signed by the old CA die with it; certificates it issued stay
+valid until revoked. The CA already accepts an identity with several CA
+keys (`CaState::is_earlier_ca_key` treats any other key of the CA identity
+as an earlier one), but `init` names the first CA key with the fixed id
+`ca` (`ndn_cert::namespace::ca_key_name`): the new key MUST take another
+id. The same rule lets a future non-exportable CA key need no other design.
 
 ### F4 Lose a member device
 On the root device: `ndn-fwd revoke /<ns>/<role>/<dev> [--cut <file>]
@@ -654,6 +743,12 @@ local segment (§9).
 <pib>/                FilePib keys + certs (default); ndnsec-compat may read ~/.ndn
 <pib>/keys/*/certs/*.data  each certificate of the key as the CA returned it
                       (`<key>/<issuer-id>/<version>`; legacy cert.data still loads)
+<pib>/custody.toml    new_keys = "os-keyring" | "file": where new keys and
+                      secrets go (§2, key store)
+<pib>/keys/*/custody.toml + private.sealed  a key sealed by the OS keychain
+                      (no plaintext); a file key has private.pkcs8.der
+<pib>/secrets/*/      heap's seal secret and others: secret.sealed +
+                      custody.toml, or a plaintext file under `file`
 <pib>/default-identity  identity loaded when [security] identity is unset
                       (set by `ndn-fwd enroll`)
 <pib>/contexts/*.tc   adopted signed contexts, newest version per namespace
