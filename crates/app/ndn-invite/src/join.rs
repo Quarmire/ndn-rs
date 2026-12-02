@@ -360,7 +360,10 @@ impl Inner {
             return Err(InviteError::Refused(why));
         }
         let host = Arc::clone(&self.host);
-        let credentials = credentials(&self.node, host.as_ref())?;
+        let crate::credentials::Shown {
+            credentials,
+            lineage,
+        } = credentials(&self.node, host.as_ref())?;
         let own = open_credentials(&credentials).await.ok_or_else(|| {
             InviteError::local(
                 "the host gives an anchor that is no signed trust context: fix the host's \
@@ -528,6 +531,7 @@ impl Inner {
                 nonce,
                 proof: ask_proof(&pk, &offer, &me, &digest, &nonce),
                 credentials,
+                lineage,
                 asker: Bytes::new(),
             };
             body.asker = self
@@ -568,16 +572,25 @@ impl Inner {
                 .and_then(|c| AnswerBody::decode(c.clone()).ok())
                 .filter(|a| a.offer == offer && a.asker == me && a.digest == digest)
                 .ok_or_else(forged)?;
-            let (space, role, theirs_credentials, signed, admitted) = match &answer.outcome {
-                Outcome::Refused(why) => return Err(InviteError::Refused(why.clone())),
-                Outcome::Accepted {
-                    space,
-                    role,
-                    credentials,
-                    inviter,
-                    admitted,
-                } => (space.clone(), *role, credentials, inviter, admitted.clone()),
-            };
+            let (space, role, theirs_credentials, theirs_lineage, signed, admitted) =
+                match &answer.outcome {
+                    Outcome::Refused(why) => return Err(InviteError::Refused(why.clone())),
+                    Outcome::Accepted {
+                        space,
+                        role,
+                        credentials,
+                        lineage,
+                        inviter,
+                        admitted,
+                    } => (
+                        space.clone(),
+                        *role,
+                        credentials,
+                        lineage,
+                        inviter,
+                        admitted.clone(),
+                    ),
+                };
             if !answer_proves(&pk, &answer) {
                 return Err(forged());
             }
@@ -609,7 +622,8 @@ impl Inner {
                     why,
                 }));
             }
-            host.adopt(&theirs.link()).await.map_err(|why| {
+            let adoption = crate::host::Adoption::new(theirs.link(), theirs_lineage.clone());
+            host.adopt(&adoption).await.map_err(|why| {
                 InviteError::local(format!(
                     "this device's host did not adopt {inviter}'s anchor ({why}): fix that and \
                      join again with the same code (the offer is yours: asking again is \

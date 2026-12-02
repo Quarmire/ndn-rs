@@ -70,6 +70,12 @@ pub fn adopt_refusal(e: &AdoptError) -> TrustRefusal {
                 ],
             );
         }
+        // Its own words: what two versions 1 mean, and to ask the owner.
+        AdoptError::GenesisFork { namespace } => {
+            return TrustRefusal::new(code::GENESIS_FORK, e.to_string())
+                .with("namespace", namespace)
+                .with("error", e);
+        }
         _ => {}
     }
     let kind = match e {
@@ -78,7 +84,8 @@ pub fn adopt_refusal(e: &AdoptError) -> TrustRefusal {
         | AdoptError::LinkMissing(_)
         | AdoptError::BadNamespace(_)
         | AdoptError::BadData(_)
-        | AdoptError::UnsignedLegacyContext => code::LINK_INVALID,
+        | AdoptError::UnsignedLegacyContext
+        | AdoptError::LineageTooLong { .. } => code::LINK_INVALID,
         AdoptError::Fetch { .. } | AdoptError::GenesisUnreachable { .. } => {
             code::CONTEXT_UNREACHABLE
         }
@@ -166,17 +173,19 @@ pub fn keep(
         .keeping
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(held) = p.keyring().version_of(ctx.namespace())
-        && held > ctx.version()
-    {
-        return Err(refuse(
-            code::CONTEXT_SUPERSEDED,
-            [
-                ("namespace", ctx.namespace().to_string()),
-                ("version", ctx.version().to_string()),
-                ("now", held.to_string()),
-            ],
-        ));
+    match p.keyring().version_of(ctx.namespace()) {
+        None => return Err(forgotten_meanwhile(ctx)),
+        Some(held) if held > ctx.version() => {
+            return Err(refuse(
+                code::CONTEXT_SUPERSEDED,
+                [
+                    ("namespace", ctx.namespace().to_string()),
+                    ("version", ctx.version().to_string()),
+                    ("now", held.to_string()),
+                ],
+            ));
+        }
+        Some(_) => {}
     }
     let ca = p
         .ca_for(ctx.namespace())
@@ -205,7 +214,26 @@ pub fn keep_walked(
         .keeping
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if p.keyring().version_of(ctx.namespace()).is_none() {
+        return Err(forgotten_meanwhile(ctx));
+    }
     store_and_publish(p, ctx, data)
+}
+
+/// The refusal of keeping `ctx`, whose namespace was forgotten
+/// ([`forget`]) since it was adopted.
+fn forgotten_meanwhile(ctx: &SignedTrustContext) -> TrustRefusal {
+    let namespace = ctx.namespace();
+    TrustRefusal::new(
+        code::CONTEXT_FORGOTTEN,
+        format!(
+            "{namespace} was forgotten while its version {} was being kept: it is not stored, \
+             and {namespace} is not trusted. Adopt it again to trust it",
+            ctx.version()
+        ),
+    )
+    .with("namespace", namespace)
+    .with("version", ctx.version())
 }
 
 /// Under `keeping`.
@@ -317,6 +345,64 @@ pub async fn adopt_link(
             adopt_refusal(&e)
         })?;
     drop(bypass);
+    keep_adopted(p, &adopted, &link.expected_fingerprint)
+}
+
+/// Adopt the namespace an introduction presents — `link`, the inline anchor
+/// link of the context its credentials carry, and `lineage`, the versions
+/// before it the introduction carried (invite.md §9.3 step 2, §8.2 step 5) —
+/// with no network ([`ndn_cert::adopt_introduced`]), then keep it. Called
+/// only by a host for an introduction (`ndn_invite::Host::adopt`), never for
+/// a link from a QR code or URI ([`adopt_link`]).
+///
+/// A self-certifying namespace not held is taken from the lineage, checked
+/// against its name: its offline-genesis mark is stored first
+/// ([`ContextStore::mark_offline_genesis`](crate::ContextStore::mark_offline_genesis)),
+/// and nothing is adopted when it cannot be (fail closed), so every start
+/// until [`crate::refresh`] confirms that genesis by name, or refuses it as a
+/// fork, knows it was not checked against the network. Any other namespace,
+/// or one held, is adopted from the presented context alone, the lineage not
+/// read.
+pub async fn adopt_introduced(
+    p: &Participant,
+    link: &AnchorLink,
+    lineage: &[Bytes],
+) -> Result<AdoptedContextInfo, TrustRefusal> {
+    let lineage = lineage
+        .iter()
+        .map(|wire| Data::decode(wire.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| adopt_refusal(&AdoptError::BadData(e.to_string())))?;
+    let offline = link.is_self_certifying() && p.keyring().held(&link.namespace).is_none();
+    if offline {
+        p.store()
+            .mark_offline_genesis(&link.namespace)
+            .map_err(|e| {
+                refuse(
+                    code::CONTEXT_NOT_STORED,
+                    [
+                        ("namespace", link.namespace.to_string()),
+                        ("error", e),
+                        ("location", p.store().location()),
+                    ],
+                )
+            })?;
+    }
+    let adopted = ndn_cert::adopt_introduced(p.keyring(), link, &lineage)
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                target: "security",
+                namespace = %link.namespace,
+                error = %e,
+                "introduced trust context not adopted"
+            );
+            if offline && p.keyring().held(&link.namespace).is_none() {
+                // Nothing of the namespace is held: its mark marks nothing.
+                let _ = p.store().clear_offline_genesis(&link.namespace);
+            }
+            adopt_refusal(&e)
+        })?;
     keep_adopted(p, &adopted, &link.expected_fingerprint)
 }
 
@@ -492,6 +578,160 @@ fn stored_copy(p: &Participant, held: &SignedTrustContext, data: &Data) -> Optio
             let (_, kept) = stored.read.ok()?;
             (kept.raw() == data.raw()).then_some((version, stored.location))
         })
+}
+
+/// What [`forget`] undid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forgotten {
+    pub namespace: Name,
+    /// The version the keyring held; `None`: none was held (a forget
+    /// finishing an earlier one, or nothing of the namespace was kept).
+    pub version: Option<u64>,
+    /// Why something kept beside the newest version is left in the store:
+    /// the namespace is not held at the next start all the same, and that
+    /// start forgets the rest ([`crate::ContextStore::unfinished_forgets`]).
+    pub leftover: Option<String>,
+}
+
+/// Stop trusting `namespace` on this device, for good: undo [`keep`] and
+/// every adoption. `listed_by`: the spaces this device holds that list the
+/// namespace as a member (the host's data layer knows them).
+///
+/// Refused, changing nothing, for the device's own namespace (it holds the
+/// root key or signs the namespace's Data with a certificate in it:
+/// `forget-own-namespace`) and while a space lists it
+/// (`forget-space-member`, naming the spaces). Otherwise it is forgotten
+/// as [`drop_namespace`] does; forgetting a namespace not held finishes
+/// what an earlier forget left.
+pub fn forget(
+    p: &Participant,
+    namespace: &Name,
+    listed_by: &[Name],
+) -> Result<Forgotten, TrustRefusal> {
+    if let Some(held) = p.held_context(namespace) {
+        let relation = crate::membership::relation_now(p, &held);
+        if relation != ndn_cert::report::MembershipRelation::Following {
+            return Err(TrustRefusal::new(
+                code::FORGET_OWN_NAMESPACE,
+                format!(
+                    "{namespace} is this device's own ({relation}): forgetting it would leave the \
+                     device unable to check its own data; nothing was changed. Forget another \
+                     trusted prefix, or leave {namespace} first"
+                ),
+            )
+            .with("namespace", namespace)
+            .with("relation", relation));
+        }
+    }
+    if !listed_by.is_empty() {
+        let spaces = listed_by
+            .iter()
+            .map(Name::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(TrustRefusal::new(
+            code::FORGET_SPACE_MEMBER,
+            format!(
+                "{namespace} is still a member of {spaces}: remove it from those spaces first, \
+                 then forget it; nothing was changed"
+            ),
+        )
+        .with("namespace", namespace)
+        .with("spaces", spaces));
+    }
+    drop_namespace(p, namespace)
+}
+
+/// Drop `namespace` from this device: whatever trusted it, for good.
+///
+/// The commit point is the store's newest version going, durably
+/// ([`crate::ContextStore::forget`]): refused (`context-not-forgotten`)
+/// when it cannot, and then nothing changed. From then on the namespace is
+/// not held at the next start, whatever else an interruption leaves (the
+/// next [`Participant::new`] forgets that). Then, in this run: the keyring
+/// drops it, the publisher serves none of it (nor the Content Store), its
+/// trust-context sync group is left and its data-layer sync group no longer
+/// carried. A version of it being kept meanwhile is refused
+/// (`context-forgotten`), never stored after it.
+pub(crate) fn drop_namespace(p: &Participant, namespace: &Name) -> Result<Forgotten, TrustRefusal> {
+    let (version, leftover) = {
+        let _keeping = p
+            .keeping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let version = p.keyring().version_of(namespace);
+        let leftover = p.store().forget(namespace).map_err(|e| {
+            TrustRefusal::new(
+                code::CONTEXT_NOT_FORGOTTEN,
+                format!(
+                    "could not remove {namespace}'s trust context from {}: {e}; nothing was \
+                     changed, and {namespace} is still trusted. Fix the store, then forget it \
+                     again",
+                    p.store().location()
+                ),
+            )
+            .with("namespace", namespace)
+            .with("error", e)
+            .with("location", p.store().location())
+        })?;
+        p.keyring().forget(namespace);
+        if let Some(publisher) = p.publisher() {
+            publisher.withdraw(namespace);
+        }
+        (version, leftover)
+    };
+    p.seen.lock().remove(namespace);
+    if let Some(sync) = p.sync() {
+        sync.forgotten(namespace);
+    }
+    crate::sync_group::forgotten(p.engine(), p.keyring(), &p.carried, namespace);
+    tracing::info!(
+        target: "security",
+        %namespace,
+        version = ?version,
+        leftover = ?leftover,
+        "forgot trust context"
+    );
+    Ok(Forgotten {
+        namespace: namespace.clone(),
+        version,
+        leftover,
+    })
+}
+
+/// Finish forgetting what `store` names as left by a forget interrupted
+/// after its commit point ([`crate::ContextStore::unfinished_forgets`]).
+/// Nothing of it is held or read: what fails is logged, and tried again at
+/// the next start.
+pub(crate) fn finish_forgets(store: &dyn crate::ContextStore) {
+    let unfinished = match store.unfinished_forgets() {
+        Ok(unfinished) => unfinished,
+        Err(e) => {
+            tracing::warn!(
+                target: "security",
+                store = %store.location(),
+                error = %e,
+                "cannot read what earlier forgets left"
+            );
+            return;
+        }
+    };
+    for namespace in unfinished {
+        match store.forget(&namespace) {
+            Ok(None) => tracing::info!(
+                target: "security",
+                %namespace,
+                "finished forgetting trust context"
+            ),
+            Ok(Some(e)) | Err(e) => tracing::warn!(
+                target: "security",
+                %namespace,
+                store = %store.location(),
+                error = %e,
+                "could not finish forgetting trust context; tried again at the next start"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -681,6 +921,258 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        shutdown.shutdown().await;
+    }
+
+    /// A device of its own: an engine with this device's publisher (from
+    /// `device`'s store) and, when given, an upstream one (lower priority),
+    /// and a participant whose keyring is what `device` stores.
+    async fn device_on(
+        device: &std::path::Path,
+        upstream: Option<&std::path::Path>,
+    ) -> (Participant, ndn_engine::ShutdownHandle) {
+        let (own_face, own_publisher) =
+            crate::publish::prepare(&PibContextStore::new(device), FaceId(0xFFFF_0006));
+        let upstream = upstream
+            .map(|dir| crate::publish::prepare(&PibContextStore::new(dir), FaceId(0xFFFF_0005)));
+        let mut builder = EngineBuilder::new(EngineConfig::default())
+            .security_profile(ndn_security::SecurityProfile::Disabled)
+            .security(Arc::new(SecurityManager::new()))
+            .face(own_face);
+        let upstream = match upstream {
+            Some((face, publisher)) => {
+                builder = builder.face(face);
+                Some(publisher)
+            }
+            None => None,
+        };
+        let (engine, shutdown) = builder.build().await.unwrap();
+        let tasks = tokio_util::task::TaskTracker::new();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        if let Some(upstream) = upstream {
+            upstream.spawn(&engine, cancel.clone(), &tasks);
+        }
+        let own = own_publisher.spawn(&engine, cancel, &tasks);
+        let keyring = Keyring::new();
+        ndn_cert::load_persisted_contexts(device, &keyring).unwrap();
+        let p = Participant::new(ParticipantParts {
+            engine,
+            keyring: Arc::new(keyring),
+            store: Arc::new(PibContextStore::new(device)),
+            publisher: Some(own),
+            own_certs: None,
+            sync: None,
+            cas: Vec::new(),
+            words: Default::default(),
+        });
+        (p, shutdown)
+    }
+
+    /// Adopt `ns` on `p` from the link carrying `newest` inline.
+    async fn adopt(p: &Participant, ns: &Name, newest: &Data, version: u64) {
+        let link = AnchorLink::from_envelope(&TrustEnvelope::Anchor {
+            namespace: Some(ns.to_string()),
+            fingerprint: None,
+            version: Some(version),
+            context_data: Some(newest.raw().clone()),
+            context_content: None,
+        })
+        .unwrap();
+        adopt_link(p, &link)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.reason));
+    }
+
+    /// Whether `p`'s engine answers `name` (from its publisher or its
+    /// Content Store) within a second.
+    async fn answers(p: &Participant, name: Name) -> bool {
+        use ndn_app::EngineAppExt;
+        let mut consumer = p
+            .engine()
+            .app_consumer(tokio_util::sync::CancellationToken::new());
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), consumer.fetch(name)).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// The strategy set at exactly `ns`'s data-layer sync group.
+    fn group_strategy(p: &Participant, ns: &Name) -> Option<String> {
+        let group = ndn_security::sync_group(ns);
+        p.engine()
+            .strategy_table()
+            .dump()
+            .into_iter()
+            .find(|(prefix, _)| *prefix == group)
+            .map(|(_, s)| s.name().to_string())
+    }
+
+    /// Forget undoes keep: at once (the keyring, the publisher and the
+    /// Content Store answer nothing of the namespace, its sync group runs
+    /// no more), a second adoption carries it again, and once forgotten for
+    /// good the device rebuilt from the same PIB holds and serves nothing
+    /// of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forgotten_namespace_stays_forgotten_after_a_restart() {
+        let (ns, line, _) = recovered_line().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        store(upstream.path(), &line);
+        let v4 = ndn_cert::rdr_prefix(&ns).append_version(4);
+        let (p, shutdown) = device_on(device.path(), Some(upstream.path())).await;
+        adopt(&p, &ns, line.last().unwrap(), 4).await;
+        assert!(group_strategy(&p, &ns).is_some());
+
+        let forgotten = forget(&p, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!(forgotten.version, Some(4));
+        assert!(p.held_context(&ns).is_none());
+        assert_eq!(group_strategy(&p, &ns), None);
+        // Only this device's publisher and Content Store left to answer.
+        p.engine()
+            .fib()
+            .remove_nexthop(&ndn_cert::rdr_prefix(&ns), FaceId(0xFFFF_0005));
+        assert!(!answers(&p, v4.clone()).await, "v4 still answered");
+        p.engine()
+            .fib()
+            .add_nexthop(&ndn_cert::rdr_prefix(&ns), FaceId(0xFFFF_0005), 10);
+
+        adopt(&p, &ns, line.last().unwrap(), 4).await;
+        assert!(group_strategy(&p, &ns).is_some(), "not carried again");
+        forget(&p, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        shutdown.shutdown().await;
+
+        let (p, shutdown) = device_on(device.path(), None).await;
+        assert!(p.held_context(&ns).is_none());
+        assert!(!answers(&p, v4).await, "v4 answered after the restart");
+        shutdown.shutdown().await;
+    }
+
+    /// The commit point is the newest version's file: a forget interrupted
+    /// right after it leaves nothing trusted, and the device rebuilt from
+    /// that PIB finishes it (no version of the namespace is left stored).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forget_interrupted_after_its_commit_point_is_finished_at_the_restart() {
+        let (ns, line, _) = recovered_line().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        store(upstream.path(), &line);
+        let (p, shutdown) = device_on(device.path(), Some(upstream.path())).await;
+        adopt(&p, &ns, line.last().unwrap(), 4).await;
+        shutdown.shutdown().await;
+        drop(p);
+        // The crash: the newest file is gone, nothing else is.
+        std::fs::remove_file(ndn_cert::context_file_path(device.path(), &ns)).unwrap();
+
+        let (p, shutdown) = device_on(device.path(), None).await;
+        assert!(p.held_context(&ns).is_none());
+        assert!(
+            !ndn_cert::context_versions_dir(device.path(), &ns).exists(),
+            "the versions are left stored"
+        );
+        assert!(!answers(&p, ndn_cert::rdr_prefix(&ns).append_version(1)).await);
+        shutdown.shutdown().await;
+    }
+
+    /// An offline-genesis mark goes with the namespace: forgotten with it,
+    /// and a mark an interrupted forget left alone is gone after the
+    /// restart (a later adoption by link starts unmarked).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forgotten_namespace_leaves_no_offline_genesis_mark() {
+        let (ns, line, _) = recovered_line().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        store(upstream.path(), &line);
+        let (p, shutdown) = device_on(device.path(), Some(upstream.path())).await;
+        adopt(&p, &ns, line.last().unwrap(), 4).await;
+        p.store().mark_offline_genesis(&ns).unwrap();
+        forget(&p, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!(
+            p.store().offline_genesis_marks().unwrap(),
+            Vec::<Name>::new()
+        );
+
+        // A mark left alone by a forget interrupted after its commit point.
+        p.store().mark_offline_genesis(&ns).unwrap();
+        shutdown.shutdown().await;
+        drop(p);
+        let (p, shutdown) = device_on(device.path(), None).await;
+        assert_eq!(
+            p.store().offline_genesis_marks().unwrap(),
+            Vec::<Name>::new()
+        );
+        shutdown.shutdown().await;
+    }
+
+    /// A namespace a held space lists as a member is not forgotten: the
+    /// refusal names the spaces, and nothing changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_namespace_a_space_lists_is_not_forgotten() {
+        let (ns, line, _) = recovered_line().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        store(upstream.path(), &line);
+        let (p, shutdown) = device_on(device.path(), Some(upstream.path())).await;
+        adopt(&p, &ns, line.last().unwrap(), 4).await;
+        let spaces: [Name; 2] = [
+            "/alice/32=space/a".parse().unwrap(),
+            "/alice/32=space/b".parse().unwrap(),
+        ];
+        let refused = forget(&p, &ns, &spaces).expect_err("forgotten while a space lists it");
+        assert!(refused.is(code::FORGET_SPACE_MEMBER), "{}", refused.code);
+        let named = refused.param("spaces").unwrap_or_default();
+        assert!(
+            spaces.iter().all(|s| named.contains(&s.to_string())),
+            "{named}"
+        );
+        assert_eq!(p.keyring().version_of(&ns), Some(4));
+        assert!(
+            ndn_cert::read_stored_context(device.path(), &ns)
+                .unwrap()
+                .is_some()
+        );
+        shutdown.shutdown().await;
+    }
+
+    /// The device's own namespace (it holds the root key) is not
+    /// forgotten, and nothing changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_own_namespace_is_not_forgotten() {
+        let device = tempfile::tempdir().unwrap();
+        let ns: Name = "/home/bob".parse().unwrap();
+        let pib =
+            FilePib::create(device.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+        ndn_cert::init_namespace_in_pib(&pib, &ns, "desk", false, &ndn_cert::NewRootStore::File)
+            .await
+            .unwrap();
+        let (p, shutdown) = device_on(device.path(), None).await;
+        assert!(p.held_context(&ns).is_some());
+        let refused = forget(&p, &ns, &[]).expect_err("forgot its own namespace");
+        assert!(refused.is(code::FORGET_OWN_NAMESPACE), "{}", refused.code);
+        assert!(p.held_context(&ns).is_some());
+        assert!(
+            ndn_cert::read_stored_context(device.path(), &ns)
+                .unwrap()
+                .is_some()
+        );
+        shutdown.shutdown().await;
+    }
+
+    /// A forgotten namespace that is in transit here (a relay serves its
+    /// devices) keeps its data-layer group carried until its last transit
+    /// ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forgotten_namespace_in_transit_stays_carried_until_its_last_transit() {
+        let (ns, line, _) = recovered_line().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        store(upstream.path(), &line);
+        let (p, shutdown) = device_on(device.path(), Some(upstream.path())).await;
+        adopt(&p, &ns, line.last().unwrap(), 4).await;
+        let engine = p.engine().clone();
+        let transit = engine.transit();
+        transit.add(&ns, || crate::sync_group::carry(&engine, &ns));
+        forget(&p, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert!(
+            group_strategy(&p, &ns).is_some(),
+            "dropped while in transit"
+        );
+        transit.remove(&ns, || crate::sync_group::release(&engine, &ns));
+        assert_eq!(group_strategy(&p, &ns), None);
         shutdown.shutdown().await;
     }
 }

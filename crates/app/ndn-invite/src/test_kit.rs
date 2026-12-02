@@ -30,7 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::credentials;
 use crate::host::{
-    Adopting, Code, Departure, Dialing, FirstDialing, Grant, Host, LinkHint, Offer, Role,
+    Adopting, Adoption, Anchor, Code, Departure, Dialing, FirstDialing, Grant, Host, LinkHint,
+    Offer, Role,
 };
 use crate::invites::{InviteConfig, Invites};
 use crate::policy::IntroPolicy;
@@ -331,8 +332,11 @@ pub(crate) struct TestHost {
 }
 
 impl Host for TestHost {
-    fn anchor(&self) -> Option<Bytes> {
-        Some(self.anchor.clone())
+    fn anchor(&self) -> Option<Anchor> {
+        Some(Anchor {
+            context: self.anchor.clone(),
+            lineage: Vec::new(),
+        })
     }
 
     fn grant(&self, grant: &Grant) {
@@ -407,7 +411,7 @@ impl Host for TestHost {
         self.calls.linked.store(false, Ordering::SeqCst);
     }
 
-    fn adopt<'a>(&'a self, link: &'a TrustEnvelope) -> Adopting<'a> {
+    fn adopt<'a>(&'a self, adoption: &'a Adoption) -> Adopting<'a> {
         Box::pin(async move {
             if let Some((started, gate)) = &self.hold {
                 started.notify_one();
@@ -418,7 +422,7 @@ impl Host for TestHost {
                 fingerprint,
                 context_data: Some(data),
                 ..
-            } = link
+            } = adoption.link()
             else {
                 return Err("not an inline anchor link".into());
             };
@@ -849,13 +853,16 @@ fn built_ask(
     let digest = j.own_key_digest();
     let pk = proof_key(secret, offer);
     let nonce = j.nonce();
-    let mut cred = credentials::credentials(&j.node, &*j.host).unwrap();
+    let mut cred = credentials::credentials(&j.node, &*j.host)
+        .unwrap()
+        .credentials;
     cred.extend(extra.iter().map(|c| c.data_wire().unwrap()));
     let mut body = AskBody {
         offer: offer.clone(),
         nonce,
         proof: ask_proof(&pk, offer, &me, &digest, &nonce),
         credentials: cred,
+        lineage: Vec::new(),
         asker: Bytes::new(),
     };
     let binding = if unproven {

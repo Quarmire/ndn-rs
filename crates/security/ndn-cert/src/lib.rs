@@ -69,17 +69,18 @@ pub use context_store::{
     ContextStoreError, StoredCutManifestPacket, adopt_envelope_into_store, adopt_stored_context,
     context_file_path, context_version_path, context_versions_dir, cut_manifests_dir,
     load_persisted_contexts, persist_adoption, persist_context, persist_cut_manifest_packet,
-    read_cut_manifest_packets, read_stored_context, read_stored_contexts, read_stored_versions,
-    remove_stored_context,
+    persist_offline_genesis_mark, read_cut_manifest_packets, read_offline_genesis_marks,
+    read_stored_context, read_stored_contexts, read_stored_versions, remove_offline_genesis_mark,
+    remove_stored_context, unfinished_removals,
 };
 pub use context_update::{
     BumpError, CatchUpStop, ContextBump, ContextRefresh, ContextStep, ContextUpdate,
     MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, RefreshError, SchemaBump,
     SchemaChange, Unfetched, UpdateRefusal, VersionSource, adopt_by_name, adopt_scoped,
     bump_context_data_requires_cut, bump_context_readmitting, bump_context_revoking,
-    bump_context_schema, check_cut, check_cuts, device_log_of, follow_versions, key_name_of,
-    link_narrowing, open_context_update, orphan_cuts, readmissions_to_add, refresh_context,
-    relay_narrowing, revocations_to_add, schema_change, split_full_name,
+    bump_context_schema, check_cut, check_cuts, confirm_genesis, device_log_of, follow_versions,
+    key_name_of, link_narrowing, open_context_update, orphan_cuts, readmissions_to_add,
+    refresh_context, relay_narrowing, revocations_to_add, schema_change, split_full_name,
 };
 pub use cut_file::{CutFile, CutFileError};
 pub use devices::{DeviceEntry, DeviceState, DeviceStates, RevokedBy};
@@ -108,9 +109,10 @@ pub use namespace::{
 pub use node_identity::{NodeIdentity, NodeIdentitySource, choose_node_identity};
 pub use onboarding::{
     AdoptError, AdvertConfig, AnchorAdvert, AnchorLink, CONTEXT_EXPECTATION_TTL, FetchContextError,
-    LinkAdoption, adopt_anchor_envelope, adopt_anchor_link, adopt_unsigned_legacy_with_tofu,
-    adopt_with_tofu, anchor_fingerprint, context_pointer, fetch_context, fetch_context_pointer,
-    fetch_versioned_context, open_signed_context, rdr_metadata_name, rdr_prefix,
+    LinkAdoption, adopt_anchor_envelope, adopt_anchor_link, adopt_introduced,
+    adopt_unsigned_legacy_with_tofu, adopt_with_tofu, anchor_fingerprint, context_pointer,
+    fetch_context, fetch_context_pointer, fetch_versioned_context, open_signed_context,
+    rdr_metadata_name, rdr_prefix,
 };
 pub use policy::{
     AcceptAllIssuance, AllIssuance, ApprovalPolicy, DelegationPolicy, HierarchicalPolicy,

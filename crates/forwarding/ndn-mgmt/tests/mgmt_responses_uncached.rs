@@ -28,7 +28,11 @@ struct OneCode;
 
 #[async_trait::async_trait]
 impl TrustAdminMgmtBackend for OneCode {
-    async fn adopt(&self, _: String) -> Result<ndn_mgmt::AdoptedContextInfo, TrustRefusal> {
+    async fn adopt(
+        &self,
+        _: String,
+        _: Option<Vec<bytes::Bytes>>,
+    ) -> Result<ndn_mgmt::AdoptedContextInfo, TrustRefusal> {
         panic!("not used");
     }
     async fn pair_make(

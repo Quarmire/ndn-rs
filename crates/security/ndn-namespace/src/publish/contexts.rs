@@ -419,6 +419,44 @@ impl PublishedContexts {
         added
     }
 
+    /// Serve nothing of `namespace` from now on (it was forgotten): its
+    /// versions, metadata and cut manifest packets leave the published set
+    /// and its FIB entry toward this publisher is removed, then everything
+    /// under its trust-context prefix is evicted from this node's own
+    /// Content Store before this returns, so no Interest after `withdraw`
+    /// is answered with any of it here. Returns whether it was published.
+    pub fn withdraw(&self, namespace: &Name) -> bool {
+        let prefix = ndn_cert::rdr_prefix(namespace);
+        let withdrawn = {
+            // Under `bypassed`, so a bypass ending meanwhile finds the
+            // namespace gone and does not route it back here.
+            let _bypassed = self.lock_bypassed();
+            let mut list = self
+                .list
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let before = list.len();
+            let next: Vec<Published> = list
+                .iter()
+                .filter(|c| c.prefix != prefix)
+                .cloned()
+                .collect();
+            let withdrawn = next.len() != before;
+            *list = Arc::new(next);
+            self.engine.fib().remove_nexthop(&prefix, self.face_id);
+            withdrawn
+        };
+        let evicted = evict_now(self.engine.cs().as_ref(), &prefix);
+        tracing::info!(
+            target: "security",
+            prefix = %prefix,
+            withdrawn,
+            evicted,
+            "no longer publishing trust context (RDR)"
+        );
+        withdrawn
+    }
+
     /// While the returned guard lives, Interests under `namespace`'s
     /// trust-context prefix are not routed to this publisher, so an adoption
     /// or refresh fetch reaches the forwarders that serve the namespace

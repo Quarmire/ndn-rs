@@ -543,7 +543,8 @@ async fn a_closed_or_expired_offer_is_answered_by_a_signed_gone_mark() {
             &rig.laptop.invites.inner().node,
             &*rig.laptop.invites.inner().host,
         )
-        .unwrap(),
+        .unwrap()
+        .credentials,
     )
     .await
     .unwrap();

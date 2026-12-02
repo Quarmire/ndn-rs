@@ -1139,7 +1139,26 @@ CLI adopting into the PIB with no daemon running (`ndn-fwd adopt`, ndn-cert
 checked by §4.5.2 alone, and the adoption says so
 (`LinkAdoption::offline_genesis`, `LinkAdoption::OFFLINE_GENESIS_NOTE`:
 "adopted from the link's own version 1 without checking the network; …").
-An introduction never takes it alone ([invite.md](invite.md) §8.2).
+An introduction never takes an inline version 1 alone either: it carries the
+namespace's **lineage** — the signed versions 1 to the presented one less
+one, oldest first ([invite.md](invite.md) §16.1 `LINEAGE`, at most 16
+versions in 24 KiB) — and the host adopts a `/user/<h>` it does not hold from
+it with no network (ndn-cert `adopt_introduced`, ndn-namespace
+`keep::adopt_introduced`; invite.md §8.2 step 5, §9.3 step 2): version 1
+checked by §4.5.2, then each next version by the continuity rule (§5.2) up
+to the presented one; a lineage with a gap (`AdoptError::LineageGap`), one
+that does not reach it (`NotReached`) or one over its bounds
+(`LineageTooLong`) adopts nothing. Before it adopts, the host stores a
+durable **offline-genesis mark** for the namespace (`ContextStore::
+mark_offline_genesis`; nothing is adopted when it cannot); the mark is kept
+across restarts until a refresh (§8.2) fetches version 1 by name
+(ndn-cert `confirm_genesis`): the same one clears it (detail
+`genesis-confirmed`), a different one is a fork — the namespace is dropped
+from the node, keyring and store (detail `refresh-genesis-fork`, refusal
+code `genesis-fork`, next step `ask-owner`) — and an unreachable network
+leaves the mark for the next refresh. A lineage is read only for a
+self-certifying namespace not held; any other is adopted from the
+presented context, and a held one ignores it.
 A namespace already held moves on only by the continuity rule, from a link
 as from anywhere (§5.1).
 Adopting a held `/user/<h>` by name again is a refresh of it (§8.2): the
@@ -1299,12 +1318,19 @@ These are refused before anything is written:
    - What a thief hands over is not a network position. A link, an
      envelope or an introduction carrying the thief's own version 1 inline
      (one leaving out the owner's recovery anchor) moves no node with a
-     network: it adopts by name, and the inline version 1 only checks
-     against the fetched one — a different one, when the owner's line is
-     what its network serves, is refused as a fork and nothing is adopted
-     (§4.5.3). Only a node with no network bound takes an inline version 1
-     alone, and its adoption says it did not check the network
-     (`LinkAdoption::offline_genesis`).
+     network by name: it adopts by name, and the inline version 1 only
+     checks against the fetched one — a different one, when the owner's
+     line is what its network serves, is refused as a fork and nothing is
+     adopted (§4.5.3). Only a node with no network bound takes an inline
+     version 1 alone, and its adoption says it did not check the network
+     (`LinkAdoption::offline_genesis`). An introduction's host is such a
+     node for a stranger (it has no route to the party it judges, and a
+     fetch would ask that party): it adopts the thief's lineage, marked as
+     an offline genesis, and the first refresh that reaches the owner's
+     line finds the fork and drops the namespace node-wide; until then the
+     thief is trusted as that namespace on that node. Fail closed: the
+     drop is not undone automatically, the person re-adopts after checking
+     with the owner by another channel.
 2. **Two lines from one key.** If the owner signs two different versions
    1, or two lines after one genesis, a node holding one refuses the other
    as a fork (§5.1); a node holding neither follows whichever it fetches

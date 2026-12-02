@@ -94,7 +94,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::TrustAdminMgmtBackend for Recording {
-        async fn adopt(&self, _: String) -> Result<crate::AdoptedContextInfo, TrustRefusal> {
+        async fn adopt(
+            &self,
+            _: String,
+            _: Option<Vec<bytes::Bytes>>,
+        ) -> Result<crate::AdoptedContextInfo, TrustRefusal> {
             panic!("not a pairing verb");
         }
         async fn pair_make(

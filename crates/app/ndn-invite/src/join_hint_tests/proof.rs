@@ -37,7 +37,7 @@ fn refusal_of(got: Result<Joined, InviteError>) -> InviteError {
 /// The credentials a device shows.
 fn credentials_of(device: &Device) -> Vec<Bytes> {
     let inner = device.invites.inner();
-    credentials(&inner.node, &*inner.host).unwrap()
+    credentials(&inner.node, &*inner.host).unwrap().credentials
 }
 
 /// A mark that does not prove itself: the join is refused as a retry — never the

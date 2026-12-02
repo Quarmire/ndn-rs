@@ -251,7 +251,7 @@ impl DeviceSession for Session {
         .to_uri();
         let resp = self
             .client
-            .security_context_adopt(&link, FETCH_TIMEOUT)
+            .security_context_adopt(&link, None, FETCH_TIMEOUT)
             .await
             .map_err(|e| self.failed(self.error_text(&e)).caused_by(e))?;
         if !resp.is_ok() {

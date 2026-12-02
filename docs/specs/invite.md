@@ -883,19 +883,28 @@ offer's name is a `BadRequest` too (§6.2).
    `InviterConflict { inviter, why }` (`AskOwner`: do not use the code), and nothing is
    adopted: a stranger's code can never make this device trust a name it trusts
    already, nor names under or over it.
-5. **Has its host adopt the inviter's anchor** (an inline anchor link of the context
-   the answer carried, `Host::adopt`); a refusal is `Local` (fix the host and join
-   again with the same code: the same key asking again is answered again). A
-   self-certifying inviter namespace `/user/<h>` not held is adopted from its genesis
-   by name, never from the credentials (trust-context.md §4.5.3: the host fetches
-   version 1 and the newest; a version 1 the credentials carry only checks against the
-   fetched one, a different one refused as a fork; with no network to fetch over, the
-   host refuses, saying to join again once the inviter's devices are reachable), so the
-   credentials only count if they are that namespace's: every anchor they carry MUST
-   then be an anchor of the context the host holds for it (by public key), else
-   `InviterConflict` (`why`: its credentials carry anchors its namespace, adopted from
-   its genesis, does not hold). For any other namespace the host adopted these very
-   credentials, or holds the namespace already. Then, for every namespace, the
+5. **Has its host adopt the inviter's anchor** (`Host::adopt` of an `Adoption`: the
+   inline anchor link of the context the answer carried and the answer's `LINEAGE`,
+   §12); a refusal is `Local` (fix the host and join again with the same code: the
+   same key asking again is answered again). A self-certifying inviter namespace
+   `/user/<h>` not held is adopted **with no network**, from the lineage the answer
+   carried (versions 1 to the presented one less one, oldest first; empty when the
+   presented version is 1): version 1 checked against the name — its root key's
+   digest is `<h>` and it signs itself — then each next version walked under the
+   continuity rule to the presented context (trust-context.md §4.5.3). A lineage that
+   does not reach the presented context adopts nothing: the host's refusal (its
+   reason names the gap or the fork), so the join fails `Local` as any refusal of the
+   host's does. The host marks such an adoption durably as an **offline genesis** before
+   it adopts (nothing is adopted when the mark cannot be stored) and confirms it by
+   name at its first refresh: the same version 1 clears the mark (`genesis-confirmed`);
+   a different one is a fork, and the namespace is dropped from the device
+   (`refresh-genesis-fork`, trust-context.md §4.5.6). The credentials only count if
+   they are that namespace's: every anchor they carry MUST then be an anchor of the
+   context the host holds for it (by public key), else `InviterConflict` (`why`: its
+   credentials carry anchors its namespace, adopted from its genesis, does not hold).
+   A namespace held is never moved back: the lineage is not read and the held context
+   judges. For any other namespace the host adopted these very credentials, the
+   lineage not read, or holds the namespace already. Then, for every namespace, the
    inviter's proof packet and its offer packet are checked again by this device's
    validator — by the context it now holds (its anchors, schema and revocations),
    through the credentials' certificates — and MUST still be signed by the key that
@@ -1179,10 +1188,16 @@ at once (8 by default), before any unwrapping.
 Then the use. The device, in this order:
 
 1. **Notes the key the use is for**, durably: `using/<id>`.
-2. **Has its host adopt the asker's anchor** (`Host::adopt` of an inline anchor link of the
-   presented context; a self-certifying asker namespace is adopted from its genesis, as in §8.2
-   step 5, and then every anchor of the presented context MUST be an anchor of the context the
-   host holds for it, by public key, else `Conflict`).
+2. **Has its host adopt the asker's anchor** (`Host::adopt` of an `Adoption`: the inline anchor
+   link of the presented context and the ask's `LINEAGE`, §12). A self-certifying asker
+   namespace not held is adopted with no network from that lineage, checked against its name,
+   marked as an offline genesis and confirmed by name later, as in §8.2 step 5 — the inviter
+   needs no route to the asker, whose devices it cannot reach before the answer; a lineage that
+   does not reach the presented context adopts nothing, so the host refuses and the device gives
+   no answer, as for any failed adoption (below). Then every anchor of
+   the presented context MUST be an anchor of the context the host holds for it, by public key,
+   else `Conflict`. A namespace held keeps its context (the lineage is not read); any other
+   namespace is adopted from the presented context alone.
 3. **Checks the asker's proof packet again** by this device's validator — by the context it now
    holds for the asker's namespace, through the presented certificates — which MUST find the same
    key, else `Conflict` (a key the held version revokes, shown with an older version, does not
@@ -1540,8 +1555,8 @@ node, not to the invitations). A host implements `Host` for `Invites::start` and
 
 ```rust
 pub trait Host: Send + Sync {
-    fn anchor(&self) -> Option<Bytes>;
-    fn adopt<'a>(&'a self, link: &'a TrustEnvelope) -> Adopting<'a>;
+    fn anchor(&self) -> Option<Anchor>;
+    fn adopt<'a>(&'a self, adoption: &'a Adoption) -> Adopting<'a>;
     fn link_hint(&self) -> Option<LinkHint> { None }
     fn dial<'a>(&'a self, hint: &'a LinkHint, inviter: &'a Name, within: Duration) -> Dialing<'a> { /* Err: no link layer */ }
     fn dial_first<'a>(&'a self, inviter: &'a Name, addr: SocketAddr, within: Duration) -> FirstDialing<'a> { /* Err: no link layer */ }
@@ -1557,8 +1572,8 @@ pub type FirstDialing<'a> = BoxFuture<'a, Result<[u8; 32], String>>;
 
 | Method | When the crate calls it | What it MUST do | Default |
 |---|---|---|---|
-| `anchor` | to give credentials: the signed trust-context Data of this device's namespace, whole, as the host adopted it (what an inline anchor link carries), by `offer`, a join, an answer and a hint record | return it, or `None` when none can be made: `offer` and `join` then refuse with `Local` (fix the host's enrollment), and a hint request is met with silence | — (required) |
-| `adopt(link)` | after the crate checked `link`, an inline anchor link (`TrustEnvelope::Anchor`: namespace, fingerprint, signed context): by the joiner at §8.2 step 5, by the inviter at §9.3 step 2 | `Ok` once this device's validator trusts the namespace; an error says why not. A host on a forwarder adopts through it so the forwarder also validates and routes the namespace. A self-certifying `/user/<h>` not held is adopted by name over the network (version 1 fetched and checked against the name, the newest reached from it; the context the link carries is never taken alone, a version 1 only compared with the fetched one, a different one refused as a fork); with no network to fetch over, refuse, saying to join again once the person's devices are reachable | — (required) |
+| `anchor` | to give credentials: an `Anchor` — the signed trust-context Data of this device's namespace, whole, as the host adopted it (what an inline anchor link carries), and, for a self-certifying namespace, its `lineage`: the signed versions before it from version 1, oldest first, as the host keeps them (empty for any other namespace, and at version 1) — by `offer`, a join, an answer and a hint record | return it, or `None` when none can be made: `offer` and `join` then refuse with `Local` (fix the host's enrollment), and a hint request is met with silence. A lineage over its bounds (§16.4) is refused by the crate with `Local` | — (required) |
+| `adopt(adoption)` | after the crate checked it: an `Adoption` — the inline anchor link (`TrustEnvelope::Anchor`: namespace, fingerprint, signed context) and the lineage the verified ask or answer carried; only this crate makes one, so a lineage never arrives by a QR code or a URI — by the joiner at §8.2 step 5, by the inviter at §9.3 step 2 | `Ok` once this device's validator trusts the namespace; an error says why not. With no network (`ndn_namespace::keep::adopt_introduced`): a self-certifying `/user/<h>` not held from the lineage, version 1 checked against the name and each next version walked to the presented one, marked durably as an offline genesis first (nothing adopted when the mark cannot be stored) and confirmed by name at the first refresh — a different version 1 found then is a fork, and the namespace is dropped (`genesis-fork`, next step `AskOwner`); a namespace held from its held context, never moved back; any other from the link's context. A host on a forwarder adopts through it (mgmt-trust.md `context-adopt` with `ContextLineage`) so the forwarder also validates and routes the namespace | — (required) |
 | `link_hint` | once per `offer`, and once for each hint record made on request (§7.1 item 4) | the device's link key and at most `LINK_HINT_CANDIDATES_MAX` candidates, so a joiner with no routes and no daemon dials this device by key | `None`: the code carries no hint |
 | `dial(hint, inviter, within)` | by the joiner, once per `join`, before any Interest (§8.2 step 0, §8.3 S6) | try `hint.candidates` in order and link only to the device whose key is `hint.key` (the handshake proves it; an address that answers with another key is no link), within `within` in all. `Ok` once a link is up that carries `inviter`'s introduction names to it, **in transit** (§12.1). Send nothing of the code's secret | an error saying the host has no link layer to dial with and what to do |
 | `dial_first(inviter, addr, within)` | by the joiner, once, for a short code's address first contact (§8.3 S3) | dial **one** address with **no key to expect** and an **empty hello** (no certificate, no membership: ndn-link.md §13.3A); `Ok(key)` is the SHA-256 of the public key the handshake proved; until the joiner holds the inviter's namespace the link routes only `introduction_prefixes(inviter)` (§2.3), carried in transit (§12.1), never the names the code claims for the device, and receives answers under those prefixes and Interests under the joiner's own device names only | an error saying the host has no link layer, so the join says the first contact could not be reached |
@@ -1616,6 +1631,12 @@ Implementations: ndn-link's `LinkHints::dial` and `LinkHints::dial_first` pass `
 (`security/transit`, mgmt-trust.md "Transit") for the length of each `join` verb, naming the inviter by `Invites::inviter_of(code)` (the
 device a code names, read as `join` reads it, with nothing dialled or asked): a host with no dial has no other call before the first
 Interest.
+
+Note. Neither side's adoption needs a route or a transit mark for the other's namespace: the
+lineage the ask and the answer carry (§16.1 `LINEAGE`) lets each host adopt a self-certifying
+namespace it does not hold with no network (§8.2 step 5, §9.3 step 2). Transit here carries the
+introduction prefixes only; it never carries `<ns>/32=trust-context`, and the fetch by name that
+confirms an offline genesis happens later, at a refresh, over whatever routes the device then has.
 
 ## 13. The introduction surface and the folder scope
 
@@ -1803,12 +1824,13 @@ read only by a device that implements this specification.
 |---|---|---|
 | 0x0561 | `INTRO_OFFER` | `Name` (the space), `ROLE`, `KEEP_UNTIL` (its expiry), `TRIES`, `DIGEST` (the commitment), `SEAL_KEY` (the offering device's): the Content of an offer packet (§5.1) |
 | 0x0563 | `INTRO_USED` | `Name` (the offer), then `WRITER` and `DIGEST` (the asker key it was used by and its public key's digest) when used, neither when closed: the value of `used/<id>` (§5.2); the closed form is read but not written (`closed/<id>` is one octet). It is no longer a log record |
-| 0x0565 | `INTRO_ASK` | `EPHEMERAL_KEY`, `CIPHERTEXT` (a content key wrapped to the offer's `SEAL_KEY`), `CIPHERTEXT` (the `AskBody`: `Name` (offer), `NONCE`, `PROOF`, `CREDENTIALS`, `ASKER`, sealed under it): an ask Interest's ApplicationParameters (§8.2 step 2) |
-| 0x0567 | `INTRO_ANSWER` | `Name` (offer), `WRITER` (the asker key), `DIGEST` (its public key's digest), then `Name` (space), `ROLE`, `ADMITTED`, `CREDENTIALS`, `ASKER` (the offering device's proof), `PROOF` — or `INTRO_REFUSED`, with no `PROOF`: an answer's Content (§8.2 step 3, §9) |
+| 0x0565 | `INTRO_ASK` | `EPHEMERAL_KEY`, `CIPHERTEXT` (a content key wrapped to the offer's `SEAL_KEY`), `CIPHERTEXT` (the `AskBody`: `Name` (offer), `NONCE`, `PROOF`, `CREDENTIALS`, `LINEAGE`?, `ASKER`, sealed under it): an ask Interest's ApplicationParameters (§8.2 step 2) |
+| 0x0567 | `INTRO_ANSWER` | `Name` (offer), `WRITER` (the asker key), `DIGEST` (its public key's digest), then `Name` (space), `ROLE`, `ADMITTED`, `CREDENTIALS`, `LINEAGE`?, `ASKER` (the offering device's proof), `PROOF` — or `INTRO_REFUSED`, with no `PROOF`: an answer's Content (§8.2 step 3, §9) |
 | 0x0569 | `ROLE` | NonNegativeInteger: 0 reader, 1 writer. (heap.md's `ROLE` 0x062B reads 0 writer, 1 reader: they are different TLVs, and this one is an offer's, never a members operation's) |
 | 0x056B | `TRIES` | NonNegativeInteger: in an offer, the wrong tries that close it (≥ 1); in a refusal, those left |
 | 0x056D | `INTRO_REFUSED` | NonNegativeInteger: 1 unknown, 2 used, 3 expired, 4 closed, 5 wrong proof (then `TRIES`, left), 6 conflict (the code a joiner's own `Hint` refusal would have: it is never sent) |
 | 0x056F | `CREDENTIALS` | octets: whole Data packets, a signed trust context then the certificates of its signer key's chain to that context's anchor, at most 8 |
+| 0x05B1 | `LINEAGE` | octets: whole Data packets, the presenter's self-certifying namespace's signed trust-context versions before the one `CREDENTIALS` carries, from version 1, oldest first; at least one when present, absent when there are none (any other namespace, or version 1). After `CREDENTIALS` in an ask and an acceptance, so inside the bytes the asker's proof packet and the answer proof cover. Critical (odd): a reader passing over it would adopt a self-certifying namespace it cannot check. The one odd number of the block 0x05B0–0x05BF (§16.2) |
 | 0x052A | `ADMITTED` | one nested TLV naming the members entry that admitted the asker: `Name` (the owner device that signed it), `SEQ` (0x0526), `DIGEST` (0x055E; the entry's signed-region digest, heap.md §1.5), each exactly once; an answer's field, optional in the grammar (`None` in an answer that names none), written after `ROLE` and before `CREDENTIALS`, so inside the bytes the answer proof covers. The number is the old `Revision`'s, a NonNegativeInteger there; the proof labels of §4.5 already keep an answer of one crate from verifying in the other (§20) |
 | 0x0526 | `SEQ` | NonNegativeInteger: a sequence number; only inside `ADMITTED` (the data layer's `Seq` number, reused) |
 | 0x052E | `KEEP_UNTIL` | NonNegativeInteger, ms since the Unix epoch; an offer's expiry |
@@ -1845,7 +1867,7 @@ Data `<D>/32=hint/<token>` (§2.1), with the same reader rule.
 
 ### 16.3 The numbers the block does not use
 
-The README's rows 0x0520–0x057F (only the numbers §16.1 lists; the rest of that block is retired and MUST NOT be reused) and 0x05B0–0x05BF point to this specification. The
+The README's rows 0x0520–0x057F (only the numbers §16.1 lists; the rest of that block is retired and MUST NOT be reused) and 0x05B0–0x05BF (the even numbers of §16.2 and `LINEAGE` 0x05B1) point to this specification. The
 shared numbers of §16.1 (0x052A, 0x0526 inside it, 0x052E, 0x0531, 0x053B,
 0x053F, 0x055E, 0x0568, 0x0574, 0x0576, 0x057C) were the former data layer's, reused here as they were; none is renumbered. A decoder
 of this crate and a decoder of the removed `ndn-data` read the same bytes for them; they differ in the labels of the proofs (§4.5), in
@@ -1863,6 +1885,9 @@ the offer's name and in `ADMITTED`'s shape (§20).
 5. `ADMITTED` is one nested TLV naming one entry whole: a half-written one, a twice-written field or a digest of another size is
    refused.
 6. Credentials are Data packets, whole, and at least one.
+7. A `LINEAGE` is Data packets, whole, at least one, at most `LINEAGE_VERSIONS_MAX` (16) of them in at most
+   `LINEAGE_OCTETS_MAX` (24 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
+   the answer does not read. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`).
 
 ## 17. Refusals and their next steps
 
@@ -1889,7 +1914,9 @@ in a class (`NextStep`, heap.md §10.5); `retry()` says the same call can succee
 | `GoneUnproven { why }` | a gone mark that fails any check of §8.3 S5 (3–7): anyone on the path can make one (never on the wire; code 6) | `RetryLater`: retry at most 3 times, or ask the inviter | yes, bounded |
 
 The inviter unreachable is `NotReady { name: <offer> }` (`RetryLater`): the offer waits. A code that does not
-parse is `BadRequest`; a host without a link layer when one is needed, or one that refuses an adoption, is `Local`.
+parse is `BadRequest`; a host without a link layer when one is needed, or one that refuses an adoption — a lineage that does not
+reach the presented context, a version 1 that does not hash to the self-certifying name, an offline-genesis mark that cannot be
+stored (§8.2 step 5) — is `Local` on the joiner's side, and no answer (the offer not spent) on the inviter's (§9.3).
 Other errors wrap the heap's (`InviteError::Heap`, with the step of what they wrap): `NotOwner` (`UseOwnerDevice`)
 from an offer of a space this device does not own, `Refused` from a revoked or suspected own key.
 
@@ -2004,6 +2031,16 @@ first, and the ones that changed say so.
   link's name filter and its `answers_in` filter are judged at every packet against the grants in force then (ndn-link.md §8.7 rules
   5 and 10), so a person whose grant ended sends an Interest along a route that is still there and gets a Nack, and receives nothing:
   the cost of the persistence is a Nack at the link, never data.
+- **A self-certifying stranger is adopted offline, then confirmed.** The ask and the answer carry the presenter's lineage
+  (§16.1 `LINEAGE`), and a namespace `/user/<h>` not held is adopted from it with no network: version 1 is checked against the
+  name (its root key hashes to `<h>` and it signs itself), so no party can present a namespace under a name it does not hold
+  the genesis key of. **Residual:** whoever holds that key — the person, or a thief of it — can present a version 1 other than
+  the one the person's network serves (a fork), or an older version than the newest (a rollback to a version before a
+  revocation). Before, the inviter fetched version 1 by name from the very party being judged, since it had no other route, so
+  the fetch added nothing. Now the adoption is marked durably as an **offline genesis** and confirmed by name at the first
+  refresh: a different version 1 then is a fork, and the namespace is dropped from the device node-wide (`refresh-genesis-fork`,
+  next step `AskOwner`: check with the person by another channel). A rollback is undone by continuity at the first refresh or
+  sync. A namespace already held is never moved back by a lineage. The lineage is bounded (§16.4), so it costs a bounded walk.
 
 ### 18.2 Carried over
 

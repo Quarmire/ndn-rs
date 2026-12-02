@@ -11,8 +11,9 @@
 //! the group over a link while it is up and admitted in the namespace, as it
 //! routes the linked device's name). [`Participant::new`](crate::Participant::new)
 //! carries the group of every namespace the keyring holds then and of each
-//! one it adopts later; nothing in this crate drops a held namespace, so the
-//! strategy stays while the forwarder runs.
+//! one it adopts later, until the namespace is forgotten
+//! ([`crate::keep::forget`]): then the group takes the strategy of the
+//! prefixes above it again, unless the namespace is in transit here.
 //!
 //! A relay carries the group of a namespace it serves without holding it
 //! while the namespace is in transit there (the link library's host calls
@@ -66,12 +67,16 @@ fn install(strategies: &StrategyTable<dyn ErasedStrategy>, namespace: &Name) {
     );
 }
 
+/// The namespaces whose group [`carry_held`] carries: each once, from when
+/// it is first held until it is forgotten ([`forgotten`]).
+pub(crate) type Carried = Arc<parking_lot::Mutex<HashSet<Name>>>;
+
 /// Carry the group of every namespace `keyring` holds, now and as it adopts
 /// new ones: each once, when first held (a newer version of a held
 /// namespace leaves its strategy as it is).
-pub(crate) fn carry_held(engine: &ForwarderEngine, keyring: &Keyring) {
+pub(crate) fn carry_held(engine: &ForwarderEngine, keyring: &Keyring) -> Carried {
     let strategies = engine.strategy_table();
-    let carried = Arc::new(parking_lot::Mutex::new(HashSet::new()));
+    let carried = Carried::default();
     let first = {
         let strategies = Arc::clone(&strategies);
         let carried = Arc::clone(&carried);
@@ -88,6 +93,28 @@ pub(crate) fn carry_held(engine: &ForwarderEngine, keyring: &Keyring) {
     for ctx in keyring.contexts() {
         first(ctx.namespace());
     }
+    carried
+}
+
+/// `namespace` was forgotten ([`crate::keep::forget`]): its group is
+/// carried again once it is held again, and takes the strategy of the
+/// prefixes above it now — unless the keyring holds the namespace again
+/// already (adopted meanwhile: carried as it is), or the namespace is in
+/// transit here, whose last transit releases it ([`release`]).
+pub(crate) fn forgotten(
+    engine: &ForwarderEngine,
+    keyring: &Keyring,
+    carried: &Carried,
+    namespace: &Name,
+) {
+    let mut carried = carried.lock();
+    if keyring.version_of(namespace).is_some() {
+        return;
+    }
+    carried.remove(namespace);
+    engine.transit().unless_in_transit(namespace, || {
+        engine.strategy_table().remove(&sync_group(namespace));
+    });
 }
 
 #[cfg(test)]

@@ -88,6 +88,7 @@ fn arb_control_parameters() -> impl Strategy<Value = ControlParameters> {
             mtu,
             shm_control_token: token.map(Bytes::from),
             context_data: None,
+            context_lineage: None,
             base_cong_interval: base_cong,
             def_cong_threshold: def_cong,
             capacity,

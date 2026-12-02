@@ -39,7 +39,11 @@ struct CountingBackend {
 
 #[async_trait::async_trait]
 impl TrustAdminMgmtBackend for CountingBackend {
-    async fn adopt(&self, _link_uri: String) -> Result<AdoptedContextInfo, TrustRefusal> {
+    async fn adopt(
+        &self,
+        _link_uri: String,
+        _: Option<Vec<bytes::Bytes>>,
+    ) -> Result<AdoptedContextInfo, TrustRefusal> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(reached())
     }

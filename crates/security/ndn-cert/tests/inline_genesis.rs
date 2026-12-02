@@ -8,15 +8,23 @@
 //!   of his own (a fork), whatever link carries it;
 //! - the owner's inline version 1 leads to her newest version;
 //! - an inline version 1 is taken alone only with no network bound, and the
-//!   adoption says so.
+//!   adoption says so;
+//! - an introduction (invite.md §9.3, §8.2 step 5) adopts a self-certifying
+//!   namespace not held from the lineage it carries, checked against the
+//!   name and marked offline, and only then: a lineage that does not reach the
+//!   presented version from the name's genesis, or is over its bounds, adopts
+//!   nothing, a held namespace is never moved by one, and a namespace of
+//!   another kind never reads one;
+//! - an offline genesis is confirmed by name, and a network that serves
+//!   another version 1 is a fork.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_cert::{
     AdoptError, AnchorLink, CaExchange, CertError, NewRootStore, OldRoot, RecoverySeed,
-    add_recovery_anchor, adopt_anchor_link, anchor_fingerprint, rdr_metadata_name,
-    recover_namespace_in_pib, recovery_anchor,
+    add_recovery_anchor, adopt_anchor_link, adopt_introduced, anchor_fingerprint, confirm_genesis,
+    rdr_metadata_name, recover_namespace_in_pib, recovery_anchor,
 };
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Interest, Name};
@@ -40,7 +48,11 @@ struct Line {
 
 impl Line {
     async fn new() -> Self {
-        let seed = [41u8; 32];
+        Self::new_with_seed([41u8; 32]).await
+    }
+
+    /// The line of the namespace whose genesis key is the Ed25519 secret `seed`.
+    async fn new_with_seed(seed: [u8; 32]) -> Self {
         let public = Ed25519Signer::from_seed(&seed, Name::root()).public_key_bytes();
         let ns = self_certifying_name(&public);
         let a: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(
@@ -100,6 +112,19 @@ impl Line {
             context_data: Some(v1.raw().clone()),
             context_content: None,
         }
+    }
+
+    /// The anchor link an introduction's credentials make of `versions[at]`.
+    fn presented(&self, at: usize) -> AnchorLink {
+        let data = &self.versions[at];
+        AnchorLink::from_envelope(&TrustEnvelope::Anchor {
+            namespace: Some(self.ns.to_string()),
+            fingerprint: Some(self.genesis_fingerprint),
+            version: Some(at as u64 + 1),
+            context_data: Some(data.raw().clone()),
+            context_content: None,
+        })
+        .unwrap()
     }
 
     /// What Bob's network serves of the namespace: Alice's line.
@@ -220,4 +245,146 @@ async fn an_inline_genesis_is_taken_alone_only_with_no_network_and_says_so() {
     let refused = ndn_cert::adopt_anchor_envelope(&bob, &line.inline(&line.thief_v1))
         .expect_err("a second version 1 replaced the held one");
     assert!(matches!(refused, AdoptError::Fork(1)), "{refused}");
+}
+
+/// An introduction presenting Alice's v4 with v1–v3 as its lineage: Bob, who
+/// holds nothing of her and has no network, adopts v4 walked from the genesis
+/// her name hashes, marked as an offline genesis, with the versions before it
+/// to keep.
+#[tokio::test]
+async fn a_lineage_that_reaches_the_presented_version_adopts_it_marked_offline() {
+    let line = Line::new().await;
+    let bob = Keyring::new();
+    let adopted = adopt_introduced(&bob, &line.presented(3), &line.versions[..3])
+        .await
+        .unwrap();
+    assert!(adopted.offline_genesis && !adopted.fetched);
+    assert_eq!(adopted.context.version(), 4);
+    let earlier: Vec<u64> = adopted
+        .earlier
+        .iter()
+        .map(|s| s.context.version())
+        .collect();
+    assert_eq!(earlier, [1, 2, 3]);
+    assert_eq!(bob.version_of(&line.ns), Some(4));
+}
+
+/// A lineage whose version 1 is not the genesis the name hashes (another
+/// person's), one with a gap, and one that stops short each adopt nothing.
+#[tokio::test]
+async fn a_lineage_that_does_not_reach_the_presented_version_from_the_name_adopts_nothing() {
+    let line = Line::new().await;
+    let other = Line::new_with_seed([42u8; 32]).await;
+    let bob = Keyring::new();
+    for (lineage, what) in [
+        (vec![re(&other.versions[0])], "another name's genesis"),
+        (vec![re(&line.versions[0]), re(&line.versions[2])], "a gap"),
+        (vec![re(&line.versions[0])], "short of v4"),
+        (Vec::new(), "none at all"),
+    ] {
+        let refused = adopt_introduced(&bob, &line.presented(3), &lineage)
+            .await
+            .expect_err(what);
+        assert!(
+            !matches!(refused, AdoptError::LineageTooLong { .. }),
+            "{what}: {refused}"
+        );
+        assert!(bob.held(&line.ns).is_none(), "{what}: adopted");
+    }
+}
+
+/// More than 16 versions is refused as too long before anything is checked.
+#[tokio::test]
+async fn a_lineage_over_its_bounds_is_refused() {
+    let line = Line::new().await;
+    let bob = Keyring::new();
+    let lineage: Vec<Data> = (0..=ndn_security::self_certifying::LINEAGE_VERSIONS_MAX)
+        .map(|_| re(&line.versions[0]))
+        .collect();
+    let refused = adopt_introduced(&bob, &line.presented(3), &lineage)
+        .await
+        .expect_err("an over-long lineage was read");
+    assert!(
+        matches!(refused, AdoptError::LineageTooLong { .. }),
+        "{refused}"
+    );
+    assert!(bob.held(&line.ns).is_none());
+}
+
+/// A copy of `data` (a Data is not `Clone`).
+fn re(data: &Data) -> Data {
+    Data::decode(data.raw().clone()).unwrap()
+}
+
+/// Held at v4, an introduction presenting v2 with its lineage does not move
+/// Bob back; the lineage is not read.
+#[tokio::test]
+async fn a_held_namespace_ignores_the_lineage_and_is_never_moved_back() {
+    let line = Line::new().await;
+    let bob = Keyring::new();
+    adopt_introduced(&bob, &line.presented(3), &line.versions[..3])
+        .await
+        .unwrap();
+    let refused = adopt_introduced(&bob, &line.presented(1), &line.versions[..1])
+        .await
+        .expect_err("an older version replaced the held one");
+    assert!(matches!(refused, AdoptError::Rollback { .. }), "{refused}");
+    assert_eq!(bob.version_of(&line.ns), Some(4));
+}
+
+/// A namespace that is not self-certifying is adopted from the presented
+/// context as before; a lineage beside it is not read, and nothing is marked.
+#[tokio::test]
+async fn a_namespace_of_another_kind_ignores_the_lineage() {
+    let line = Line::new().await;
+    let signer: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(
+        &[7u8; 32],
+        "/alice/KEY/root".parse().unwrap(),
+    ));
+    let anchor = recovery_anchor(Arc::clone(&signer)).await.unwrap();
+    let ctx = SignedTrustContext::hierarchical("/alice".parse().unwrap()).with_version(1);
+    assert!(ctx.add_anchor(anchor.clone()));
+    let data = ctx.sign_into_data_async(signer.as_ref()).await.unwrap();
+    let link = AnchorLink::from_envelope(&TrustEnvelope::Anchor {
+        namespace: Some("/alice".into()),
+        fingerprint: Some(anchor_fingerprint(&anchor)),
+        version: Some(1),
+        context_data: Some(data.raw().clone()),
+        context_content: None,
+    })
+    .unwrap();
+    let bob = Keyring::new();
+    let adopted = adopt_introduced(&bob, &link, &line.versions).await.unwrap();
+    assert!(!adopted.offline_genesis && adopted.earlier.is_empty());
+    assert_eq!(bob.version_of(&"/alice".parse().unwrap()), Some(1));
+}
+
+/// An offline genesis is confirmed by name: the same version 1 served is
+/// confirmed, another one (the thief's) is a fork, and nothing answering is
+/// neither.
+#[tokio::test]
+async fn an_offline_genesis_is_confirmed_by_name_or_refused_as_a_fork() {
+    let line = Line::new().await;
+    confirm_genesis(None, &mut line.network(), &line.versions[0])
+        .await
+        .unwrap();
+    let mut thiefs = Upstream {
+        ns: line.ns.clone(),
+        versions: vec![line.thief_v1.raw().clone()],
+    };
+    let fork = confirm_genesis(None, &mut thiefs, &line.versions[0])
+        .await
+        .expect_err("another version 1 confirmed the held one");
+    assert!(matches!(fork, AdoptError::GenesisFork { .. }), "{fork}");
+    let mut nobody = Upstream {
+        ns: line.ns.clone(),
+        versions: Vec::new(),
+    };
+    let unreached = confirm_genesis(None, &mut nobody, &line.versions[0])
+        .await
+        .expect_err("nothing answering confirmed it");
+    assert!(
+        matches!(unreached, AdoptError::GenesisUnreachable { .. }),
+        "{unreached}"
+    );
 }

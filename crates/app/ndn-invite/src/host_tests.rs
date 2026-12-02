@@ -4,7 +4,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_tlv::{TlvReader, TlvWriter};
 use ndn_trust_envelope::{IntroWords, Introduction, TrustEnvelope};
@@ -360,11 +359,11 @@ fn a_code_never_shows_its_secret_and_shares_the_short_form_first() {
 struct Bare;
 
 impl Host for Bare {
-    fn anchor(&self) -> Option<Bytes> {
+    fn anchor(&self) -> Option<crate::Anchor> {
         None
     }
 
-    fn adopt<'a>(&'a self, _link: &'a TrustEnvelope) -> Adopting<'a> {
+    fn adopt<'a>(&'a self, _adoption: &'a crate::Adoption) -> Adopting<'a> {
         Box::pin(async { Ok(()) })
     }
 }

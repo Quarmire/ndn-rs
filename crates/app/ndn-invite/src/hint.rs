@@ -130,7 +130,9 @@ impl Inner {
         {
             return Some(s.wire.clone());
         }
-        let credentials = crate::credentials::credentials(&self.node, &*self.host).ok()?;
+        let credentials = crate::credentials::credentials(&self.node, &*self.host)
+            .ok()?
+            .credentials;
         let record = match state.clone() {
             Some(why) => HintRecord::Gone { why, credentials },
             None => self.hint_offered(&id, body.until, credentials)?,

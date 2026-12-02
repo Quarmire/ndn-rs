@@ -750,6 +750,21 @@ mod tests {
         fn stored_cut_manifests(&self, namespace: &Name) -> Result<Vec<bytes::Bytes>, String> {
             self.inner.stored_cut_manifests(namespace)
         }
+        fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String> {
+            self.inner.mark_offline_genesis(namespace)
+        }
+        fn offline_genesis_marks(&self) -> Result<Vec<Name>, String> {
+            self.inner.offline_genesis_marks()
+        }
+        fn clear_offline_genesis(&self, namespace: &Name) -> Result<(), String> {
+            self.inner.clear_offline_genesis(namespace)
+        }
+        fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
+            self.inner.forget(namespace)
+        }
+        fn unfinished_forgets(&self) -> Result<Vec<Name>, String> {
+            self.inner.unfinished_forgets()
+        }
     }
 
     fn store(dir: &std::path::Path, refuse: bool) -> CountingStore {

@@ -137,6 +137,14 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
             ),
         );
     }
+    if let Some(forked) = confirm_offline_genesis(p, &namespace).await {
+        return info(
+            RefreshState::Failed,
+            p.keyring().version_of(&namespace).unwrap_or(0),
+            Vec::new(),
+            forked,
+        );
+    }
 
     let bypass = p.publisher().map(|publisher| publisher.bypass(&namespace));
     // The question is "what is newest now": not a pointer this device cached.
@@ -285,6 +293,124 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
                 Vec::new(),
                 Detail::new(code, e.to_string()).with("error", &e),
             )
+        }
+    }
+}
+
+/// The offline genesis of `namespace`, when it is marked so (taken from an
+/// introduction's lineage, `keep::adopt_introduced`), confirmed by name before
+/// anything else is fetched of it: the version 1 it serves is fetched past
+/// this device's own publisher and compared with the one kept.
+///
+/// - The same: the mark goes, and the refresh goes on. `None`.
+/// - Another version 1 the name's key signed: two lines of the namespace
+///   exist. It is dropped from this device whole (fail closed: its data stops
+///   verifying), and the detail of the refresh names the fork and the next
+///   step, `AskOwner`. `Some(detail)`.
+/// - No answer, or one that proves nothing: the mark stays and nothing is
+///   refused; the refresh goes on. `None`.
+async fn confirm_offline_genesis(p: &Participant, namespace: &Name) -> Option<Detail> {
+    match p.store().offline_genesis_marks() {
+        Ok(marks) if marks.contains(namespace) => {}
+        Ok(_) => return None,
+        Err(e) => {
+            tracing::warn!(
+                target: "security",
+                namespace = %namespace,
+                error = %e,
+                "could not read the offline-genesis marks; the genesis is not confirmed now"
+            );
+            return None;
+        }
+    }
+    let genesis = p
+        .store()
+        .stored_versions(namespace)
+        .ok()
+        .and_then(|versions| {
+            versions
+                .into_iter()
+                .filter_map(|stored| stored.read.ok())
+                .find(|(ctx, _)| ctx.version() == 1)
+                .map(|(_, data)| data)
+        });
+    let Some(genesis) = genesis else {
+        tracing::warn!(
+            target: "security",
+            namespace = %namespace,
+            location = %p.store().location(),
+            "the offline genesis of a namespace is marked, and its version 1 is not stored: it \
+             cannot be confirmed; the mark stays"
+        );
+        return None;
+    };
+    let bypass = p.publisher().map(|publisher| publisher.bypass(namespace));
+    crate::publish::forget_cached_metadata(p.engine(), namespace);
+    let confirmed = ndn_identity::confirm_genesis_via_engine(p.engine(), &genesis).await;
+    drop(bypass);
+    match confirmed {
+        Ok(()) => {
+            if let Err(e) = p.store().clear_offline_genesis(namespace) {
+                tracing::warn!(
+                    target: "security",
+                    namespace = %namespace,
+                    error = %e,
+                    "the offline genesis was confirmed, and its mark could not be removed: it \
+                     is confirmed again at the next refresh"
+                );
+            } else {
+                tracing::info!(
+                    target: "security",
+                    namespace = %namespace,
+                    code = detail_code::GENESIS_CONFIRMED,
+                    "the offline genesis is the version 1 the namespace serves"
+                );
+            }
+            None
+        }
+        Err(e @ ndn_cert::AdoptError::GenesisFork { .. }) => {
+            let dropped = match crate::keep::drop_namespace(p, namespace) {
+                Ok(forgotten) => match forgotten.leftover {
+                    None => "forgotten".to_owned(),
+                    Some(left) => format!("forgotten; left in the store: {left}"),
+                },
+                Err(refused) => format!("not forgotten: {}", refused.reason),
+            };
+            let refusal = crate::keep::adopt_refusal(&e);
+            tracing::warn!(
+                target: "security",
+                namespace = %namespace,
+                dropped = %dropped,
+                "two lines of {namespace} exist: the version 1 this device took from an \
+                 introduction differs from the one its network serves, both signed by the key \
+                 the name hashes. The namespace is dropped from this device and its data no \
+                 longer verifies here. Ask its owner, by another channel than the one that \
+                 brought it, which line is theirs; adopt it again only after that check"
+            );
+            Some(
+                Detail::new(
+                    detail_code::REFRESH_GENESIS_FORK,
+                    format!(
+                        "two lines of {namespace} exist (a fork): {e}. It was dropped from \
+                         this device ({dropped}); ask its owner, by another channel than the \
+                         one that brought it, which line is theirs, and adopt it again only \
+                         after that check"
+                    ),
+                )
+                .with("namespace", namespace)
+                .with("error", &e)
+                .with("dropped", &dropped)
+                .with("code", &refusal.code),
+            )
+        }
+        Err(e) => {
+            tracing::info!(
+                target: "security",
+                namespace = %namespace,
+                error = %e,
+                "the offline genesis could not be confirmed now; the mark stays"
+            );
+            None
         }
     }
 }
@@ -618,6 +744,160 @@ mod tests {
         .await;
         assert!(adopted.is_ok(), "no check once the face was up");
         cancel.cancel();
+        shutdown.shutdown().await;
+    }
+
+    /// A self-certifying namespace's v1 (its genesis) and v2, and a thief's
+    /// own v1 signed with the same (stolen) genesis key.
+    struct Lines {
+        ns: Name,
+        v1: ndn_packet::Data,
+        v2: ndn_packet::Data,
+        thief_v1: ndn_packet::Data,
+    }
+
+    async fn lines() -> Lines {
+        use ndn_security::{Ed25519Signer, Signer};
+        let seed = [77u8; 32];
+        let public = Ed25519Signer::from_seed(&seed, Name::root()).public_key_bytes();
+        let ns = ndn_security::self_certifying::self_certifying_name(&public);
+        let key: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(
+            &seed,
+            ns.clone().append("KEY").append("genesis"),
+        ));
+        let anchor = ndn_cert::recovery_anchor(Arc::clone(&key)).await.unwrap();
+        let first = SignedTrustContext::hierarchical(ns.clone()).with_version(1);
+        assert!(first.add_anchor(anchor));
+        let v1 = first.sign_into_data_async(key.as_ref()).await.unwrap();
+        let second = SignedTrustContext::decode_content(v1.content().unwrap(), 2)
+            .unwrap()
+            .with_ca_endpoint(ns.clone().append("CA"));
+        let v2 = second.sign_into_data_async(key.as_ref()).await.unwrap();
+        let thief = SignedTrustContext::decode_content(v1.content().unwrap(), 1)
+            .unwrap()
+            .with_ca_endpoint(ns.clone().append("thief").append("CA"));
+        let thief_v1 = thief.sign_into_data_async(key.as_ref()).await.unwrap();
+        Lines {
+            ns,
+            v1,
+            v2,
+            thief_v1,
+        }
+    }
+
+    /// A device that took `lines`' namespace from an introduction (v2 with
+    /// its lineage v1), on an engine whose network serves `served`.
+    async fn introduced(
+        lines: &Lines,
+        served: &[&ndn_packet::Data],
+        upstream: &std::path::Path,
+        device: &std::path::Path,
+    ) -> (Participant, ndn_engine::ShutdownHandle) {
+        use ndn_engine::{EngineBuilder, EngineConfig};
+        use ndn_security::{Keyring, SecurityManager};
+        for data in served {
+            let ctx = ndn_cert::open_signed_context(data).unwrap().0;
+            ndn_cert::persist_context(upstream, &ctx, data).unwrap();
+        }
+        let (face, publisher) = crate::publish::prepare(
+            &crate::PibContextStore::new(upstream),
+            ndn_transport::FaceId(0xFFFF_0005),
+        );
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .security_profile(ndn_security::SecurityProfile::Disabled)
+            .security(Arc::new(SecurityManager::new()))
+            .face(face)
+            .build()
+            .await
+            .unwrap();
+        std::mem::forget(publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        ));
+        let p = Participant::new(ParticipantParts {
+            engine,
+            keyring: Arc::new(Keyring::new()),
+            store: Arc::new(crate::PibContextStore::new(device)),
+            publisher: None,
+            own_certs: None,
+            sync: None,
+            cas: Vec::new(),
+            words: Default::default(),
+        });
+        let link =
+            ndn_cert::AnchorLink::from_envelope(&ndn_trust_envelope::TrustEnvelope::Anchor {
+                namespace: Some(lines.ns.to_string()),
+                fingerprint: None,
+                version: Some(2),
+                context_data: Some(lines.v2.raw().clone()),
+                context_content: None,
+            })
+            .unwrap();
+        let adopted = crate::keep::adopt_introduced(&p, &link, &[lines.v1.raw().clone()])
+            .await
+            .unwrap();
+        assert!(adopted.offline_genesis);
+        assert_eq!(
+            p.store().offline_genesis_marks().unwrap(),
+            std::slice::from_ref(&lines.ns)
+        );
+        (p, shutdown)
+    }
+
+    /// An offline genesis whose network serves the same version 1 is
+    /// confirmed at the refresh: its mark goes, and the namespace stays held.
+    #[tokio::test]
+    async fn a_refresh_confirms_an_offline_genesis_the_network_serves() {
+        let lines = lines().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (p, shutdown) = introduced(
+            &lines,
+            &[&lines.v1, &lines.v2],
+            upstream.path(),
+            device.path(),
+        )
+        .await;
+        let results = refresh_contexts(&p, Some(lines.ns.clone())).await.unwrap();
+        assert_eq!(
+            results[0].state,
+            RefreshState::Current,
+            "{:?}",
+            results[0].detail
+        );
+        assert!(p.store().offline_genesis_marks().unwrap().is_empty());
+        assert_eq!(p.keyring().version_of(&lines.ns), Some(2));
+        shutdown.shutdown().await;
+    }
+
+    /// An offline genesis whose network serves another version 1 is a fork:
+    /// the namespace is dropped from the device whole (keyring, store, mark),
+    /// and the refresh says so with the next step: ask the owner.
+    #[tokio::test]
+    async fn a_refresh_that_meets_another_genesis_drops_the_namespace_as_a_fork() {
+        let lines = lines().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (p, shutdown) =
+            introduced(&lines, &[&lines.thief_v1], upstream.path(), device.path()).await;
+        let results = refresh_contexts(&p, Some(lines.ns.clone())).await.unwrap();
+        assert_eq!(results[0].state, RefreshState::Failed);
+        let detail = &results[0].detail;
+        assert_eq!(detail.code, detail_code::REFRESH_GENESIS_FORK, "{detail:?}");
+        assert_eq!(
+            detail.params.get("code").map(String::as_str),
+            Some(code::GENESIS_FORK.code)
+        );
+        assert_eq!(
+            code::GENESIS_FORK.next,
+            ndn_cert::report::NextStep::AskOwner
+        );
+        assert!(detail.text.contains("ask its owner"), "{detail:?}");
+        assert!(
+            p.keyring().held(&lines.ns).is_none(),
+            "the forked namespace is held"
+        );
+        assert!(p.store().offline_genesis_marks().unwrap().is_empty());
+        assert!(p.store().newest_stored(&lines.ns).unwrap().is_none());
         shutdown.shutdown().await;
     }
 }

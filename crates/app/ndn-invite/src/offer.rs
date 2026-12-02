@@ -161,7 +161,7 @@ impl Inner {
         // Only an owner device (an `admin` or `member` device of the owner) signs the members
         // entry that admits a joiner: a guest or a node device of the owner shows no code.
         heap.owner_device()?;
-        let credentials = crate::credentials::credentials(&self.node, &*self.host)?;
+        let credentials = crate::credentials::credentials(&self.node, &*self.host)?.credentials;
         let own = open_credentials(&credentials)
             .await
             .filter(|o| *o.ctx.namespace() == ns)
@@ -721,7 +721,8 @@ impl Inner {
         )
         .await
         .ok()?;
-        if let Err(why) = self.host.adopt(&opened.link()).await {
+        let adoption = crate::host::Adoption::new(opened.link(), body.lineage.clone());
+        if let Err(why) = self.host.adopt(&adoption).await {
             tracing::warn!(%offer, namespace = %theirs, "the host did not adopt the asker's anchor: {why}; the offer is not spent and the asker's retry is judged again");
             self.release(&id).await;
             return None;
@@ -839,7 +840,7 @@ impl Inner {
         (key, digest): (Name, [u8; 32]),
         admitted: Option<ndn_heap::EntryId>,
     ) -> Option<AnswerBody> {
-        let credentials = crate::credentials::credentials(&self.node, &*self.host).ok()?;
+        let shown = crate::credentials::credentials(&self.node, &*self.host).ok()?;
         let mut answer = AnswerBody {
             offer: offer.clone(),
             asker: key,
@@ -847,7 +848,8 @@ impl Inner {
             outcome: Outcome::Accepted {
                 space: ob.space.clone(),
                 role: ob.role,
-                credentials,
+                credentials: shown.credentials,
+                lineage: shown.lineage,
                 inviter: Bytes::new(),
                 admitted,
             },

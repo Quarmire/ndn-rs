@@ -84,6 +84,19 @@ pub async fn refresh_context_via_engine(
     ndn_cert::refresh_context(keyring, validator.as_deref(), &mut exchange, namespace).await
 }
 
+/// Confirm by name, through `engine`, the version 1 `genesis` a node took
+/// offline from an introduction's lineage ([`ndn_cert::confirm_genesis`]):
+/// `Ok` when the namespace serves the same, [`AdoptError::GenesisFork`] when
+/// it serves another, and no evidence either way when nothing answers.
+pub async fn confirm_genesis_via_engine(
+    engine: &ForwarderEngine,
+    genesis: &Data,
+) -> Result<(), AdoptError> {
+    let validator = engine.validator();
+    let mut exchange = EngineExchange::fetching(engine);
+    ndn_cert::confirm_genesis(validator.as_deref(), &mut exchange, genesis).await
+}
+
 /// The exchange for an inline link that fetches nothing
 /// (`!AnchorLink::fetches`), which never expresses an Interest.
 struct NoNetwork;

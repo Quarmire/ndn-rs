@@ -11,7 +11,9 @@
 //! following the versions in between when needed — and kept by
 //! [`crate::keep::keep_update`], the code a refresh keeps with:
 //! stored, published, and the versions walked through too. A refused version
-//! is logged with its reason; the held version stays in force.
+//! is logged with its reason; the held version stays in force. A namespace
+//! forgotten ([`crate::keep::forget`]) has its group left: its tasks, faces,
+//! routes and strategy go.
 //!
 //! **The root device publishes.** Every version this device keeps
 //! ([`crate::keep::keep`], whichever way it came: a revocation, a version
@@ -90,10 +92,19 @@ struct KeptVersion {
     root: bool,
 }
 
+/// What the groups task is told.
+enum ToGroups {
+    /// A version kept: join its namespace's group, and put it there on the
+    /// root device.
+    Kept(KeptVersion),
+    /// A namespace forgotten: leave its group.
+    Forgotten(Name),
+}
+
 /// The handle [`crate::keep`] hands each kept version to.
 pub struct ContextSync {
     store: Arc<dyn ContextStore>,
-    kept: mpsc::UnboundedSender<KeptVersion>,
+    kept: mpsc::UnboundedSender<ToGroups>,
     /// The newest version of each namespace verified from its group, and
     /// who served it.
     verified: Verified,
@@ -114,7 +125,7 @@ impl ContextSync {
             data: data.raw().clone(),
             root: self.store.holds_root_key(ctx),
         };
-        if self.kept.send(kept).is_err() {
+        if self.kept.send(ToGroups::Kept(kept)).is_err() {
             tracing::debug!(
                 target: "security",
                 namespace = %ctx.namespace(),
@@ -134,12 +145,33 @@ impl ContextSync {
             .get(namespace)
             .cloned()
     }
+
+    /// `namespace` was forgotten ([`crate::keep::forget`]): leave its group
+    /// (its tasks end, its routes and strategy go), and forget what was
+    /// verified from it.
+    pub(crate) fn forgotten(&self, namespace: &Name) {
+        self.verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(namespace);
+        if self
+            .kept
+            .send(ToGroups::Forgotten(namespace.clone()))
+            .is_err()
+        {
+            tracing::debug!(
+                target: "security",
+                %namespace,
+                "trust-context sync is stopped; no group of the namespace to leave"
+            );
+        }
+    }
 }
 
 /// The groups task between start-up (its [`ContextSync`] goes into the
 /// [`Participant`]) and [`Groups::spawn`].
 pub struct Groups {
-    kept: mpsc::UnboundedReceiver<KeptVersion>,
+    kept: mpsc::UnboundedReceiver<ToGroups>,
     member: NameComponent,
     pub svs: SvsConfig,
     pub retry: group::Retry,
@@ -261,13 +293,22 @@ impl Groups {
             joined.insert(namespace, group);
         }
         loop {
-            let kept = tokio::select! {
+            let told = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                kept = self.kept.recv() => match kept {
-                    Some(kept) => kept,
+                told = self.kept.recv() => match told {
+                    Some(told) => told,
                     None => return,
                 },
+            };
+            let kept = match told {
+                ToGroups::Kept(kept) => kept,
+                ToGroups::Forgotten(namespace) => {
+                    if let Some(group) = joined.remove(&namespace) {
+                        group.leave(admin.engine());
+                    }
+                    continue;
+                }
             };
             let group = joined.entry(kept.namespace.clone()).or_insert_with(|| {
                 Group::join(
@@ -301,9 +342,32 @@ struct Group {
     seq: u64,
     /// The group Data this node serves, by sequence number (= version).
     served: Arc<RwLock<BTreeMap<u64, Bytes>>>,
+    /// `<group>/v=<dialect>`: its Sync Interests.
+    sync: Name,
+    /// Ends every task of this group, and its faces ([`leave`](Self::leave)).
+    cancel: CancellationToken,
 }
 
 impl Group {
+    /// Leave the group: its tasks and faces end, and its routes and
+    /// strategy on `engine` go.
+    fn leave(self, engine: &ForwarderEngine) {
+        self.cancel.cancel();
+        let prefix = group::group_prefix(&self.namespace);
+        let fib = engine.fib();
+        for routed in [&self.node, &self.sync, &prefix] {
+            fib.remove_prefix(routed);
+        }
+        engine.strategy_table().remove(&prefix);
+        tracing::info!(
+            target: "security",
+            namespace = %self.namespace,
+            group = %prefix,
+            member = %self.node,
+            "left the namespace's trust-context sync group"
+        );
+    }
+
     /// Join `namespace`'s group as `<group>/<member>` announcing `seq`,
     /// and subscribe: each version announced by another member is adopted
     /// under the continuity rule and kept as a refreshed one is.
@@ -318,6 +382,9 @@ impl Group {
         cancel: &CancellationToken,
         tasks: &TaskTracker,
     ) -> Self {
+        // The group's own: `leave` ends its tasks and faces alone.
+        let own = cancel.child_token();
+        let cancel = &own;
         let engine = admin.engine();
         let prefix = group::group_prefix(namespace);
         let node = prefix.clone().append_component(member.clone());
@@ -345,7 +412,7 @@ impl Group {
             engine: engine.clone(),
             namespace: namespace.clone(),
             group: prefix.clone(),
-            sync,
+            sync: sync.clone(),
             own: sync_id,
         };
         let (out_tx, out_rx) = mpsc::channel(FACE_BUFFER);
@@ -414,6 +481,8 @@ impl Group {
             publish,
             seq,
             served,
+            sync,
+            cancel: own,
         }
     }
 
@@ -986,6 +1055,91 @@ mod tests {
 
         cancel.cancel();
         drop(rogue_handle);
+        root_down.shutdown().await;
+        dev_down.shutdown().await;
+    }
+
+    /// A forgotten namespace's trust-context group is left: the device runs
+    /// it no more, and a version the root device announces after the forget
+    /// is neither adopted nor stored there.
+    #[tokio::test]
+    async fn a_forgotten_namespace_leaves_its_group() {
+        let (root_dev, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ns: Name = "/home/bob".parse().unwrap();
+        let pib =
+            FilePib::create(root_dev.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+        let init = ndn_cert::init_namespace_in_pib(
+            &pib,
+            &ns,
+            "desk",
+            false,
+            &ndn_cert::NewRootStore::File,
+        )
+        .await
+        .unwrap();
+        let root_signer = RootStore::open_for(&pib, &ns)
+            .unwrap()
+            .unwrap()
+            .signer(None)
+            .await
+            .unwrap();
+        let v1 = &init.init.context_data;
+        let next = |base: &Data, n: u64| {
+            let ctx = SignedTrustContext::decode_content(base.content().unwrap(), n).unwrap();
+            let signer = Arc::clone(&root_signer);
+            async move { ctx.sign_into_data_async(signer.as_ref()).await.unwrap() }
+        };
+        let cancel = CancellationToken::new();
+        let ((root_engine, root_down), (dev_engine, dev_down)) = (engine().await, engine().await);
+        let up = link(&root_engine, &dev_engine, &cancel);
+        dev_engine.fib().add_nexthop(&ns, up, 10);
+        let root_keyring = Keyring::new();
+        ndn_cert::load_persisted_contexts(root_dev.path(), &root_keyring).unwrap();
+        let root = node(&root_engine, root_keyring, root_dev.path(), &cancel);
+        let dev_keyring = Keyring::new();
+        ndn_cert::adopt_with_tofu(
+            &dev_keyring,
+            v1,
+            &ns,
+            &ndn_cert::anchor_fingerprint(&init.init.anchor),
+        )
+        .unwrap();
+        let dev = node(&dev_engine, dev_keyring, device.path(), &cancel);
+        let v2 = next(v1, 2).await;
+        crate::keep::apply_update(&root, v2.raw().clone())
+            .await
+            .unwrap();
+        holds(dev.keyring(), &ns, 2).await;
+
+        crate::keep::forget(&dev, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        let group = group::group_prefix(&ns);
+        let runs = |e: &ForwarderEngine| {
+            e.strategy_table()
+                .dump()
+                .into_iter()
+                .any(|(prefix, _)| prefix == group)
+        };
+        // The groups task leaves it as it reads the forget.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runs(&dev_engine) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the group still runs");
+        let v3 = next(&v2, 3).await;
+        crate::keep::apply_update(&root, v3.raw().clone())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(dev.keyring().version_of(&ns), None);
+        assert!(
+            ndn_cert::read_stored_versions(device.path(), &ns)
+                .unwrap()
+                .is_empty()
+        );
+
+        cancel.cancel();
         root_down.shutdown().await;
         dev_down.shutdown().await;
     }

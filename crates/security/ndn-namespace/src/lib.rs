@@ -10,7 +10,8 @@
 //! - [`keep`]: keep a version adopted into the keyring — the namespace's CA
 //!   on this device follows its revocations, it is stored, published and
 //!   handed to the namespace's sync group; take a version made on this
-//!   device (`apply_update`); adopt a namespace from its anchor link.
+//!   device (`apply_update`); adopt a namespace from its anchor link; and
+//!   undo all of it for good (`forget`).
 //! - [`refresh`]: check held contexts for newer versions (continuity rule,
 //!   the "behind" rule against versions verified over sync), periodically.
 //! - [`enroll`]: enroll with an invite, or ask for an admin's approval
@@ -146,6 +147,9 @@ pub struct Participant {
     sync: Option<sync::ContextSync>,
     cas: Vec<Arc<CaState>>,
     words: HostWords,
+    /// The namespaces whose data-layer sync group is carried
+    /// ([`sync_group`]).
+    pub(crate) carried: sync_group::Carried,
     /// One enrollment at a time per namespace: enrolling in one namespace
     /// (or an approval in it landing) never waits on, nor changes, another.
     enroll_locks: parking_lot::Mutex<std::collections::HashMap<ndn_packet::Name, EnrollLock>>,
@@ -186,7 +190,9 @@ pub struct Participant {
 impl Participant {
     /// The participant `parts` make. Every namespace the keyring holds, now
     /// and once adopted, gets its sync group run on the engine
-    /// ([`sync_group`]).
+    /// ([`sync_group`]). What a [`keep::forget`] interrupted after its
+    /// commit point left in the store is forgotten now
+    /// ([`ContextStore::unfinished_forgets`]).
     pub fn new(parts: ParticipantParts) -> Self {
         let ParticipantParts {
             engine,
@@ -198,7 +204,8 @@ impl Participant {
             cas,
             words,
         } = parts;
-        sync_group::carry_held(&engine, &keyring);
+        keep::finish_forgets(store.as_ref());
+        let carried = sync_group::carry_held(&engine, &keyring);
         Self {
             engine,
             keyring: Arc::clone(&keyring),
@@ -208,6 +215,7 @@ impl Participant {
             sync,
             cas,
             words,
+            carried,
             enroll_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             installing: parking_lot::Mutex::new(()),
             events: tokio::sync::broadcast::channel(EVENTS_CAP).0,

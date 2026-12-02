@@ -276,21 +276,46 @@ impl Fingerprint {
     }
 }
 
-/// This device's credentials: its namespace's signed trust context, as the host
-/// gives it, then the certificates of its key up to the context's anchor.
-pub(crate) fn credentials(node: &NodeHandle, host: &dyn Host) -> Result<Vec<Bytes>, InviteError> {
-    let context = host.anchor().ok_or_else(|| {
+/// What this device shows in an introduction: its credentials and its
+/// namespace's lineage (empty unless self-certifying).
+pub(crate) struct Shown {
+    pub(crate) credentials: Vec<Bytes>,
+    pub(crate) lineage: Vec<Bytes>,
+}
+
+/// This device's credentials — its namespace's signed trust context, as the
+/// host gives it, then the certificates of its key up to the context's anchor
+/// — and the lineage the host gives with it, within its bounds (§16.4).
+pub(crate) fn credentials(node: &NodeHandle, host: &dyn Host) -> Result<Shown, InviteError> {
+    use ndn_security::self_certifying::{LINEAGE_OCTETS_MAX, LINEAGE_VERSIONS_MAX};
+    let anchor = host.anchor().ok_or_else(|| {
         InviteError::local(
             "the host gives no anchor (this device's namespace's signed trust context): enroll \
              the device in its namespace first",
         )
     })?;
+    let octets: usize = anchor.lineage.iter().map(Bytes::len).sum();
+    if anchor.lineage.len() > LINEAGE_VERSIONS_MAX || octets > LINEAGE_OCTETS_MAX {
+        return Err(InviteError::local(format!(
+            "the host gives a lineage of {} versions and {octets} octets, over the {} versions \
+             and {} octets an introduction carries: a person met by an introduction could not \
+             check this device's namespace against its name; refresh the namespace's held \
+             versions, or have the person adopt it by name",
+            anchor.lineage.len(),
+            LINEAGE_VERSIONS_MAX,
+            LINEAGE_OCTETS_MAX
+        )));
+    }
     let ctx = node.validator().keyring().context_for(node.name());
-    let mut out = vec![context];
+    let mut out = vec![anchor.context];
+    let shown = |credentials| Shown {
+        credentials,
+        lineage: anchor.lineage.clone(),
+    };
     let mut at = node.writer().clone();
     for _ in 0..CHAIN_MAX {
         if ctx.anchor_for(&at).is_some() {
-            return Ok(out);
+            return Ok(shown(out));
         }
         let cert = node
             .keys()

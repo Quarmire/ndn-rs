@@ -672,7 +672,16 @@ pub fn refusal_response(refusal: &TrustRefusal) -> ControlResponse {
 /// trust-admin peer-credential gate).
 #[async_trait::async_trait]
 pub trait TrustAdminMgmtBackend: Send + Sync {
-    async fn adopt(&self, link_uri: String) -> Result<AdoptedContextInfo, TrustRefusal>;
+    /// Adopt the context the `ndn-trust://anchor` link `link_uri` names.
+    /// `introduced`: `Some(lineage)` (possibly empty) when an introduction
+    /// asks for it — adopted with no network from the link's inline context
+    /// and that lineage (`ndn_namespace::keep::adopt_introduced`); `None` for
+    /// a link from a QR code or a URI (`keep::adopt_link`).
+    async fn adopt(
+        &self,
+        link_uri: String,
+        introduced: Option<Vec<bytes::Bytes>>,
+    ) -> Result<AdoptedContextInfo, TrustRefusal>;
 
     async fn enroll(&self, request: EnrollRequest) -> Result<EnrollOutcome, TrustRefusal> {
         let _ = request;

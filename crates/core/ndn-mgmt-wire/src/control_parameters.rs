@@ -60,6 +60,11 @@ pub mod tlv {
     // held context `security/context-update` hands to the daemon. Carried in
     // ApplicationParameters (it is kilobytes).
     pub const CONTEXT_DATA: u64 = 0xB4;
+    // An introduction's adoption (ndn-rs extension, `security/context-adopt`):
+    // the lineage the introduction carried, each version a CONTEXT_DATA
+    // inside it, oldest first. Present, even empty, only for an adoption an
+    // introduction asks for. Carried in ApplicationParameters.
+    pub const CONTEXT_LINEAGE: u64 = 0xB2;
 
     // The forwarder as a ring reader (ndn-rs extension, `side/ring-attach`, `side/ring-detach`):
     // this crate's own numbers, not the channel registry's blocks. Even, so non-critical.
@@ -136,6 +141,11 @@ pub struct ControlParameters {
     /// A signed trust-context Data wire (ndn-rs extension), for
     /// `security/context-update`.
     pub context_data: Option<Bytes>,
+    /// An introduction's lineage (ndn-rs extension), for
+    /// `security/context-adopt`: the signed versions before the presented
+    /// context, oldest first. `Some` (even empty) only when an introduction
+    /// asks for the adoption.
+    pub context_lineage: Option<Vec<Bytes>>,
     /// NFD `BaseCongestionMarkingInterval`, microseconds.
     pub base_cong_interval: Option<u64>,
     /// NFD `DefaultCongestionThreshold`, bytes.
@@ -205,6 +215,7 @@ impl core::fmt::Debug for ControlParameters {
             .field("mtu", &self.mtu)
             .field("shm_control_token", &redacted(&self.shm_control_token))
             .field("context_data", &self.context_data)
+            .field("context_lineage", &self.context_lineage)
             .field("base_cong_interval", &self.base_cong_interval)
             .field("def_cong_threshold", &self.def_cong_threshold)
             .field("capacity", &self.capacity)
@@ -294,6 +305,13 @@ impl ControlParameters {
         }
         if let Some(data) = &self.context_data {
             w.write_tlv(tlv::CONTEXT_DATA, data);
+        }
+        if let Some(lineage) = &self.context_lineage {
+            w.write_nested(tlv::CONTEXT_LINEAGE, |w| {
+                for version in lineage {
+                    w.write_tlv(tlv::CONTEXT_DATA, version);
+                }
+            });
         }
         if let Some(v) = self.base_cong_interval {
             write_non_neg_int(w, tlv::BASE_CONG_INTERVAL, v);
@@ -463,6 +481,20 @@ impl ControlParameters {
                 }
                 tlv::CONTEXT_DATA => {
                     params.context_data = Some(val);
+                }
+                tlv::CONTEXT_LINEAGE => {
+                    let mut versions = TlvReader::new(val);
+                    let mut lineage = Vec::new();
+                    while !versions.is_empty() {
+                        let (t, v) = versions
+                            .read_tlv()
+                            .map_err(|_| ControlParametersError::MalformedTlv)?;
+                        if t != tlv::CONTEXT_DATA {
+                            return Err(ControlParametersError::WrongType(t));
+                        }
+                        lineage.push(v);
+                    }
+                    params.context_lineage = Some(lineage);
                 }
                 tlv::BASE_CONG_INTERVAL => {
                     params.base_cong_interval = Some(read_non_neg_int(&val)?);
@@ -759,6 +791,10 @@ mod tests {
             mtu: Some(8800),
             shm_control_token: Some(Bytes::from(vec![0x5Au8; 32])),
             context_data: Some(Bytes::from_static(b"\x06\x03ctx")),
+            context_lineage: Some(vec![
+                Bytes::from_static(b"\x06\x02v1"),
+                Bytes::from_static(b"\x06\x02v2"),
+            ]),
             base_cong_interval: Some(100_000),
             def_cong_threshold: Some(64 * 1024),
             capacity: Some(1024 * 1024),

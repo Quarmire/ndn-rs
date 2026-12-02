@@ -398,6 +398,54 @@ pub type Adopting<'a> = futures::future::BoxFuture<'a, Result<(), String>>;
 #[cfg(target_arch = "wasm32")]
 pub type Adopting<'a> = futures::future::LocalBoxFuture<'a, Result<(), String>>;
 
+/// What this device presents of its namespace in an introduction (an offer's
+/// answer, an ask, a hint record): the signed trust-context Data the host
+/// adopted, whole, and — for a self-certifying namespace — its lineage, the
+/// signed versions before it from version 1, oldest first, as the host keeps
+/// them, so a device that holds nothing of the namespace and has no route to
+/// it checks it against the name (spec §9.3 step 2, §8.2 step 5). Empty for a
+/// namespace of another kind. At most
+/// [`LINEAGE_VERSIONS_MAX`](ndn_security::self_certifying::LINEAGE_VERSIONS_MAX)
+/// versions and
+/// [`LINEAGE_OCTETS_MAX`](ndn_security::self_certifying::LINEAGE_OCTETS_MAX)
+/// octets travel (§16.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    /// The signed trust-context Data, whole.
+    pub context: Bytes,
+    /// The signed versions before it from version 1, oldest first.
+    pub lineage: Vec<Bytes>,
+}
+
+/// What an introduction asks the host to adopt ([`Host::adopt`]): the inline
+/// anchor link of the context the other party's credentials carry, and the
+/// lineage its sealed ask or answer carried. Only this crate makes one, and
+/// only from an ask or answer it verified: a lineage never arrives by a QR
+/// code or a URI (§12 rule 4).
+#[derive(Clone, Debug)]
+pub struct Adoption {
+    link: TrustEnvelope,
+    lineage: Vec<Bytes>,
+}
+
+impl Adoption {
+    pub(crate) fn new(link: TrustEnvelope, lineage: Vec<Bytes>) -> Self {
+        Self { link, lineage }
+    }
+
+    /// The inline anchor link (`TrustEnvelope::Anchor`: namespace,
+    /// fingerprint, version and signed context) of the presented context.
+    pub fn link(&self) -> &TrustEnvelope {
+        &self.link
+    }
+
+    /// The versions before it, oldest first (signed Data, whole); empty when
+    /// none was carried.
+    pub fn lineage(&self) -> &[Bytes] {
+        &self.lineage
+    }
+}
+
 /// What the host does for introductions (`Invites::start`'s host): give this
 /// device's anchor link, adopt another person's, dial the inviter, and tell its link
 /// layer of grants, departures and joined spaces. Adopting a namespace for one
@@ -426,23 +474,22 @@ pub type Adopting<'a> = futures::future::LocalBoxFuture<'a, Result<(), String>>;
 /// - A call into a host whose links are gone fails closed and says why (`ndn_link::LinkHints`
 ///   refuses a dial with "the device's links are closed", gives no hint, installs no grant).
 pub trait Host: Send + Sync {
-    /// The signed trust-context Data of this device's namespace, whole, as the host
-    /// adopted it (what an inline anchor link carries).
-    fn anchor(&self) -> Option<Bytes>;
+    /// This device's namespace as an introduction presents it: its signed
+    /// trust context and, when self-certifying, its lineage ([`Anchor`]).
+    fn anchor(&self) -> Option<Anchor>;
 
-    /// Adopt `link`, an inline anchor link (`TrustEnvelope::Anchor` with namespace,
-    /// fingerprint and signed context) the layer has already checked: `Ok` once
-    /// this device's validator trusts the namespace; an error says why not. A host
-    /// on a forwarder adopts through it, so the forwarder also validates and routes
-    /// the namespace.
+    /// Adopt `adoption`, which the layer has already checked: `Ok` once this
+    /// device's validator trusts the namespace; an error says why not. A host
+    /// on a forwarder adopts through it, so the forwarder also validates and
+    /// routes the namespace.
     ///
-    /// A self-certifying namespace (`/user/<0xA1: …>`) not held is adopted by name
-    /// over the network (`ndn_cert::adopt_anchor_link`): its version 1 fetched and
-    /// checked against the name, the newest reached from it; the context the link
-    /// carries is never taken alone — a version 1 is only compared with the fetched
-    /// one, and a different one refused as a fork. With no network to fetch over,
-    /// refuse, saying to join again once the person's devices are reachable.
-    fn adopt<'a>(&'a self, link: &'a TrustEnvelope) -> Adopting<'a>;
+    /// The host adopts with no network (`ndn_namespace::keep::adopt_introduced`):
+    /// a self-certifying namespace (`/user/<0xA1: …>`) not held from the
+    /// lineage, checked against its name, marked durably as an offline genesis
+    /// and confirmed by name later (a different version 1 found then is a fork,
+    /// and the namespace is dropped); any other namespace, or one held, from
+    /// the link's context alone. The host never makes an `Adoption` itself.
+    fn adopt<'a>(&'a self, adoption: &'a Adoption) -> Adopting<'a>;
 
     /// This device's link hint for an offer's code (spec §19.2): its link key's
     /// fingerprint and the direct-path addresses a joiner may try now (at most

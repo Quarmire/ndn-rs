@@ -90,6 +90,11 @@ pub mod tlv {
     /// Data packets, each whole: a signed trust context, then certificates of
     /// its signer key's chain.
     pub const CREDENTIALS: u64 = 0x056F;
+    /// Whole Data packets: the presenter's namespace's signed trust-context
+    /// versions before the one `CREDENTIALS` carries, from version 1, oldest
+    /// first — present only for a self-certifying namespace, in an ask and an
+    /// acceptance (spec §16.1). Critical: the proofs cover it.
+    pub const LINEAGE: u64 = 0x05B1;
 
     /// 32 octets: SHA-256 of the inviter device's public key as a certificate
     /// carries it (an Ed25519 key's 32 octets): the key the link handshake must
@@ -305,6 +310,36 @@ fn read_credentials(v: Bytes) -> Result<Vec<Bytes>, WireError> {
     }
     if packets.is_empty() {
         return Err(bad("credentials carry a trust context"));
+    }
+    Ok(packets)
+}
+
+/// Write a `LINEAGE` of `packets`, none when empty.
+fn write_lineage(w: &mut TlvWriter, packets: &[Bytes]) {
+    if packets.is_empty() {
+        return;
+    }
+    let mut inner = TlvWriter::new();
+    for p in packets {
+        inner.write_raw(p);
+    }
+    w.write_tlv(tlv::LINEAGE, &inner.finish());
+}
+
+/// Read a `LINEAGE`: whole Data packets, at least one, within the bounds of
+/// spec §16.4.
+fn read_lineage(v: Bytes) -> Result<Vec<Bytes>, WireError> {
+    use ndn_security::self_certifying::{LINEAGE_OCTETS_MAX, LINEAGE_VERSIONS_MAX};
+    if v.len() > LINEAGE_OCTETS_MAX {
+        return Err(bad(format!(
+            "a lineage takes at most {LINEAGE_OCTETS_MAX} octets"
+        )));
+    }
+    let packets = read_credentials(v).map_err(|_| bad("a lineage is one or more Data packets"))?;
+    if packets.len() > LINEAGE_VERSIONS_MAX {
+        return Err(bad(format!(
+            "a lineage carries at most {LINEAGE_VERSIONS_MAX} versions"
+        )));
     }
     Ok(packets)
 }
@@ -657,6 +692,9 @@ pub struct AskBody {
     pub proof: [u8; 32],
     /// The asker's signed trust context and its key's certificates.
     pub credentials: Vec<Bytes>,
+    /// The versions before the asker's context, from version 1 (a
+    /// self-certifying namespace's; empty otherwise): `LINEAGE`.
+    pub lineage: Vec<Bytes>,
     /// The asker's proof packet `<J>/32=ask/<binding>`, signed by its key.
     pub asker: Bytes,
 }
@@ -669,6 +707,7 @@ impl AskBody {
         w.write_tlv(tlv::NONCE, &self.nonce);
         w.write_tlv(tlv::PROOF, &self.proof);
         write_credentials(&mut w, &self.credentials);
+        write_lineage(&mut w, &self.lineage);
         w.finish()
     }
 
@@ -693,12 +732,18 @@ impl AskBody {
     pub fn decode(plain: Bytes) -> Result<Self, WireError> {
         let (mut offer, mut nonce, mut proof, mut credentials, mut asker) =
             (None, None, None, None, None);
+        let mut lineage = None;
         each(plain, |t, v| {
             match t {
                 tlv_type::NAME => offer = Some(read_name(v)?),
                 tlv::NONCE => nonce = Some(read_nonce(&v)?),
                 tlv::PROOF => proof = Some(read_digest(&v)?),
                 tlv::CREDENTIALS => credentials = Some(read_credentials(v)?),
+                tlv::LINEAGE => {
+                    if lineage.replace(read_lineage(v)?).is_some() {
+                        return Err(bad("an ask carries one lineage"));
+                    }
+                }
                 tlv::ASKER => asker = Some(v),
                 _ => return Ok(false),
             }
@@ -709,6 +754,7 @@ impl AskBody {
             nonce: nonce.ok_or_else(|| bad("an ask carries a nonce"))?,
             proof: proof.ok_or_else(|| bad("an ask carries its proof"))?,
             credentials: credentials.ok_or_else(|| bad("an ask carries its credentials"))?,
+            lineage: lineage.unwrap_or_default(),
             asker: asker.ok_or_else(|| bad("an ask carries the asker's proof"))?,
         })
     }
@@ -765,6 +811,9 @@ pub enum Outcome {
         role: Role,
         /// The inviter's signed trust context and its device key's certificates.
         credentials: Vec<Bytes>,
+        /// The versions before the inviter's context, from version 1 (a
+        /// self-certifying namespace's; empty otherwise): `LINEAGE`.
+        lineage: Vec<Bytes>,
         /// The offering device's proof packet `<D>/32=ask/<binding>`, signed by
         /// its key ([`AnswerBody::binding`]).
         inviter: Bytes,
@@ -808,6 +857,7 @@ impl AnswerBody {
                 space,
                 role,
                 credentials,
+                lineage,
                 inviter,
                 admitted,
             } => {
@@ -817,6 +867,7 @@ impl AnswerBody {
                     write_admitted(w, admitted);
                 }
                 write_credentials(w, credentials);
+                write_lineage(w, lineage);
                 if with_inviter {
                     w.write_tlv(tlv::ASKER, inviter);
                 }
@@ -868,7 +919,7 @@ impl AnswerBody {
         let mut names = Vec::new();
         let (mut asker, mut digest, mut role, mut credentials, mut inviter) =
             (None, None, None, None, None);
-        let mut admitted = None;
+        let (mut admitted, mut lineage) = (None, None);
         let (mut refused, mut left, mut proof) = (None, None, None);
         each(value, |t, v| {
             match t {
@@ -882,6 +933,11 @@ impl AnswerBody {
                     }
                 }
                 tlv::CREDENTIALS => credentials = Some(read_credentials(v)?),
+                tlv::LINEAGE => {
+                    if lineage.replace(read_lineage(v)?).is_some() {
+                        return Err(bad("an answer carries one lineage"));
+                    }
+                }
                 tlv::ASKER => inviter = Some(v),
                 tlv::INTRO_REFUSED => refused = Some(read_nni(&v)?),
                 tlv::TRIES => left = Some(read_nni(&v)?),
@@ -901,6 +957,7 @@ impl AnswerBody {
                 role: role.ok_or_else(|| bad("an answer names the role"))?,
                 credentials: credentials
                     .ok_or_else(|| bad("an answer carries the inviter's credentials"))?,
+                lineage: lineage.take().unwrap_or_default(),
                 inviter: inviter.ok_or_else(|| bad("an answer carries the inviter's proof"))?,
                 admitted,
             },

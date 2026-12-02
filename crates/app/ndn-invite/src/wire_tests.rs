@@ -227,6 +227,7 @@ fn an_ask_round_trips_and_its_binding_covers_its_fields() {
         nonce: [6; NONCE_LEN],
         proof: [7; 32],
         credentials: vec![data_packet(1), data_packet(2)],
+        lineage: vec![data_packet(9)],
         asker: data_packet(3),
     };
     assert_eq!(AskBody::decode(body.encode()).unwrap(), body);
@@ -239,9 +240,19 @@ fn an_ask_round_trips_and_its_binding_covers_its_fields() {
         credentials: vec![data_packet(1)],
         ..body.clone()
     };
+    let other_lineage = AskBody {
+        lineage: Vec::new(),
+        ..body.clone()
+    };
     assert_ne!(body.binding(&d), other_nonce.binding(&d));
     assert_ne!(body.binding(&d), other_creds.binding(&d));
+    assert_ne!(body.binding(&d), other_lineage.binding(&d));
     assert_ne!(body.binding(&d), body.binding(&n("/alice/phone")));
+    assert_eq!(
+        AskBody::decode(other_lineage.encode()).unwrap(),
+        other_lineage,
+        "an ask with no lineage reads as one"
+    );
 }
 
 /// A proof made for one protocol never verifies as another's, and the labels
@@ -284,6 +295,7 @@ fn answers_round_trip_and_their_proof_binds_the_asker_and_every_field() {
             space: n("/alice/32=data/notes"),
             role: Role::Reader,
             credentials: vec![data_packet(1)],
+            lineage: vec![data_packet(8)],
             inviter: data_packet(4),
             admitted: Some(admitted()),
         },
@@ -306,6 +318,7 @@ fn answers_round_trip_and_their_proof_binds_the_asker_and_every_field() {
             space,
             role,
             credentials,
+            lineage,
             inviter,
             ..
         } = accepted.outcome.clone()
@@ -317,6 +330,7 @@ fn answers_round_trip_and_their_proof_binds_the_asker_and_every_field() {
                 space,
                 role,
                 credentials,
+                lineage,
                 inviter,
                 admitted,
             },
@@ -342,6 +356,12 @@ fn answers_round_trip_and_their_proof_binds_the_asker_and_every_field() {
             "the admitting entry is not proven"
         );
     }
+    // The lineage is covered too.
+    let mut unlined = accepted.clone();
+    if let Outcome::Accepted { lineage, .. } = &mut unlined.outcome {
+        lineage.clear();
+    }
+    assert!(!answer_proves(&key, &unlined), "the lineage is not covered");
     assert!(!answer_proves(&key, &at(None)));
     let mut kept = at(None);
     kept.proof = Some(answer_proof(&key, &kept));
@@ -435,9 +455,66 @@ fn credentials_are_data_packets_and_not_empty() {
         nonce: [6; NONCE_LEN],
         proof: [7; 32],
         credentials,
+        lineage: Vec::new(),
         asker: data_packet(3),
     };
     assert!(AskBody::decode(ask(vec![]).encode()).is_err(), "none");
     let body = ask(vec![Bytes::from_static(&[0x05, 0x01, 0x00])]);
     assert!(AskBody::decode(body.encode()).is_err(), "not Data");
+}
+
+/// A lineage is Data packets, whole, at least one, and within its bounds (§16.4): one
+/// more version, or one octet more, and the ask does not read.
+#[test]
+fn a_lineage_is_data_packets_within_its_bounds() {
+    use ndn_security::self_certifying::{LINEAGE_OCTETS_MAX, LINEAGE_VERSIONS_MAX};
+    let ask = |lineage: Vec<Bytes>| AskBody {
+        offer: offer(),
+        nonce: [6; NONCE_LEN],
+        proof: [7; 32],
+        credentials: vec![data_packet(1)],
+        lineage,
+        asker: data_packet(3),
+    };
+    let most = ask((0..LINEAGE_VERSIONS_MAX as u8).map(data_packet).collect());
+    assert_eq!(AskBody::decode(most.encode()).unwrap(), most);
+    let over = ask((0..=LINEAGE_VERSIONS_MAX as u8).map(data_packet).collect());
+    assert!(AskBody::decode(over.encode()).is_err(), "too many versions");
+    let big = ask(vec![
+        ndn_packet::encode::DataBuilder::new(n("/big"), &vec![0u8; LINEAGE_OCTETS_MAX]).build(),
+    ]);
+    assert!(AskBody::decode(big.encode()).is_err(), "too many octets");
+    let not_data = ask(vec![Bytes::from_static(&[0x05, 0x01, 0x00])]);
+    assert!(AskBody::decode(not_data.encode()).is_err(), "not Data");
+}
+
+/// The golden octets of a `LINEAGE` (§16.1): type 0x05B1 written as `FD 05 B1`, its length,
+/// then each version's Data whole, oldest first; an empty lineage writes nothing at all, so
+/// an ask with none is the octets an ask was before the field existed.
+#[test]
+fn the_lineage_golden_octets() {
+    let ask = |lineage: Vec<Bytes>| AskBody {
+        offer: offer(),
+        nonce: [6; NONCE_LEN],
+        proof: [7; 32],
+        credentials: vec![data_packet(1)],
+        lineage,
+        asker: data_packet(3),
+    };
+    let (v1, v2) = (data_packet(4), data_packet(5));
+    let without = ask(Vec::new()).encode();
+    let with = ask(vec![v1.clone(), v2.clone()]).encode();
+    let len = v1.len() + v2.len();
+    assert!(len < 0xFD, "a one-octet length in this vector");
+    let mut field = vec![0xFD, 0x05, 0xB1, len as u8];
+    field.extend_from_slice(&v1);
+    field.extend_from_slice(&v2);
+    assert!(
+        with.windows(field.len()).any(|w| w == field.as_slice()),
+        "the LINEAGE field is in the ask, whole"
+    );
+    assert!(
+        !without.windows(3).any(|w| w == [0xFD, 0x05, 0xB1]),
+        "no LINEAGE when empty"
+    );
 }

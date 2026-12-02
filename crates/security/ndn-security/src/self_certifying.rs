@@ -37,6 +37,15 @@ pub fn personal_prefix() -> Name {
     Name::root().append(PERSONAL_PREFIX)
 }
 
+/// The most versions an introduction carries before the context it presents
+/// (its lineage: versions 1 to N−1 of a self-certifying namespace, oldest
+/// first): invite.md §16.4. A lineage longer is refused, not truncated.
+pub const LINEAGE_VERSIONS_MAX: usize = 16;
+
+/// The most octets the versions of a lineage take in all (whole Data
+/// packets): invite.md §16.4.
+pub const LINEAGE_OCTETS_MAX: usize = 24 * 1024;
+
 /// SHA-256 of a raw 32-byte Ed25519 public key: the value of its
 /// self-certifying component.
 pub fn key_digest(public_key: &[u8; 32]) -> [u8; 32] {

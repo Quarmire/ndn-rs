@@ -1003,7 +1003,7 @@ async fn a_record_signed_by_another_device_of_the_namespace_is_refused() {
         candidates,
         relays,
         until,
-        credentials: credentials(&inner.node, &*inner.host).unwrap(),
+        credentials: credentials(&inner.node, &*inner.host).unwrap().credentials,
     };
     let signer = Arc::clone(&other);
     rig.gate.tamper(move |wire| {

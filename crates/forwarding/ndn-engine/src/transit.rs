@@ -84,6 +84,17 @@ impl TransitPrefixes {
             .take_while(|&&len| len <= components.len())
             .any(|&len| held.reasons.contains_key(&components[..len]))
     }
+
+    /// Run `f` unless `prefix` itself is in transit, under the lock: no
+    /// first [`add`](Self::add) or last [`remove`](Self::remove) of it runs
+    /// meanwhile (e.g. so a host undoing what it set up for a namespace
+    /// leaves alone what the namespace's transit set up).
+    pub fn unless_in_transit(&self, prefix: &Name, f: impl FnOnce()) {
+        let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        if !held.reasons.contains_key(prefix.components()) {
+            f();
+        }
+    }
 }
 
 #[cfg(test)]

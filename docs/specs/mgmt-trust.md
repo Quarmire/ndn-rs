@@ -73,6 +73,7 @@ A detail is the JSON object `{ "code": …, "params": { … }, "text": … }`
 | `fix-local` | fix this device's own setup (key storage, configuration, permissions) |
 | `provide-secret` | give the right secret (passphrase, PIN, recovery words) |
 | `wait` | wait for what is under way (a pending approval, a busy device) |
+| `ask-owner` | ask the namespace's owner, by another channel than the one that brought it, which of two lines of their namespace is theirs (a fork); adopt it again only after that check |
 | `other` | a step this client does not know (a newer peer): show `reason` |
 
 A client that reads an unknown `next` value treats it as `other`.
@@ -110,7 +111,7 @@ always signed.
 
 | verb | ControlParameters | answer (JSON in the status text) |
 |---|---|---|
-| `context-adopt` | Uri: an `ndn-trust://anchor` link | `AdoptedContextInfo` |
+| `context-adopt` | Uri: an `ndn-trust://anchor` link; ContextLineage (0xB2, ndn-rs extension, in ApplicationParameters): present — even empty — only when an introduction asks for the adoption (invite.md §12 `adopt`), each version a ContextData (0xB4) inside it, oldest first: the link's inline context is then adopted with no network, a self-certifying namespace not held from that lineage checked against its name and marked as an offline genesis (`ndn_namespace::keep::adopt_introduced`); absent for a link from a QR code or a URI | `AdoptedContextInfo` |
 | `enroll` | Uri: an `ndn-trust://invite` link, or an anchor link for a role certified on an admin's approval; Name: `/<ns>/<role>/<device>`; Flags `ENROLL_FORCE`: although already certified | `EnrollOutcome`, tagged `state`: `enrolled` (`EnrolledInfo`) or `pending` (`PendingEnrollInfo`) |
 | `enroll-status` | — | list of `ndn_cert::OutgoingRequest` (its `state`; an ended one's `reason` is a detail) |
 | `pair` | Uri: `ndn_cert::PairJoinRequest` `{code, device?}` | `ndn_cert::report::PairOutcome`, tagged `state`: `pending` (`PendingEnrollInfo`) once the CA's device shows the request (its six-digit `code`), or `enrolled` (`{namespace, identity, key, certificate, adopted_context?}`) when the join ended first; the node finishes a pending one itself once the person approves (`enroll-status` tells where it stands). A refusal is a pairing code's (`pair-*`) or an enrollment's |
@@ -191,12 +192,25 @@ YubiKey PIV support (`operation` = `yubikey`).
 | `context-unreachable` | 504 | yes | retry-later | `error`, `namespace`? | the trust context could not be fetched |
 | `trust-change-in-progress` | 409 | yes | wait | `error` | another adoption or update of the namespace runs |
 | `context-refused` | 403 | no | fix-request | `error`, `namespace`? | the context failed its checks (fingerprint, signature, version) |
+| `genesis-fork` | 409 | no | ask-owner | `namespace`, `error` | two versions 1 of a self-certifying namespace exist, both signed by the key its name hashes (the introduction's lineage and what its network serves): nothing of it is trusted here |
 | `different-root` | 403 | no | fix-request | `namespace`, `held`, `expected` (hex fingerprints) | the held context is signed by another root than the link expects; the held one stays |
 | `context-superseded` | 409 | no | none | `namespace`, `version`, `now` | a newer version (`now`) was adopted meanwhile and is kept |
 | `context-not-stored` | 500 | no | fix-local | `namespace`, `version`, `error`, `location` | the version holds for this run, storing it failed |
 | `update-invalid` | 400 | no | fix-request | `error` | the update is not a trust-context Data |
 | `update-refused` | 403 | no | fix-request | `namespace`, `held_version`, `error` | the update does not follow the held version |
 | `context-changed-meanwhile` | 409 | no | fix-request | `namespace`, `now` | the held version changed while the update was checked |
+
+### Forget
+
+`ndn_namespace::keep::forget` (personal-namespace.md F12), and a version
+kept while its namespace was forgotten.
+
+| code | status | retry | next | params | meaning |
+|---|---|---|---|---|---|
+| `forget-own-namespace` | 409 | no | fix-request | `namespace`, `relation` (`owner`, `member`) | the namespace is the device's own; nothing changed |
+| `forget-space-member` | 409 | no | fix-request | `namespace`, `spaces` (comma-separated) | spaces the device holds still list the namespace as a member: remove it from them first; nothing changed |
+| `context-not-forgotten` | 500 | no | fix-local | `namespace`, `error`, `location` | the newest stored version could not be removed; nothing changed, the namespace is still trusted |
+| `context-forgotten` | 409 | no | adopt | `namespace`, `version` | the namespace was forgotten while this version of it was kept; it is not stored |
 
 ### Enroll and enroll-status
 
@@ -369,6 +383,8 @@ served it from this node.
 | `renewal-refused` | 〃 | `error` | the CA refused for good |
 | `renewal-failed` | 〃 | `error` | the attempt failed; it can be retried |
 | `renewal-not-stored` | 〃 | `certificate`, `location`, `error` | the new certificate could not be stored |
+| `refresh-genesis-fork` | `ContextRefreshInfo.detail` | `namespace`, `error`, `dropped`, `code` = `genesis-fork` | the version 1 of a namespace adopted offline from an introduction's lineage differs from the one its network serves: a fork; the namespace was dropped from this device node-wide (its data no longer verifies; next step ask-owner) |
+| `genesis-confirmed` | 〃 | `namespace` | the version 1 adopted offline from an introduction's lineage is the one its network serves: its offline-genesis mark is gone |
 | `next-start-unsigned` | `EnrolledInfo.at_next_start` | `identity` | the device started unsigned: it signs as the identity after a restart |
 | `next-start-configured-identity` | 〃 | `configured`, `identity` | the configuration names the node identity; the new one is recorded as default |
 | `next-start-routing-key` | 〃 | `key` | routing keeps the startup key until a restart; neighbours must trust `key` |

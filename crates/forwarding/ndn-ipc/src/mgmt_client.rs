@@ -946,17 +946,24 @@ impl MgmtClient {
 
     /// `security/context-adopt`: ask the daemon to adopt the trust context
     /// the `ndn-trust://anchor` link names (it may fetch the context by
-    /// name). The command Interest lives `timeout`, and so does the wait;
-    /// the daemon answers within it. Success carries
+    /// name). `introduced`: the lineage an introduction carried with the
+    /// link (`ndn_invite::Adoption::lineage`, possibly empty), when an
+    /// introduction asks for the adoption — the daemon then adopts with no
+    /// network (`ndn_namespace::keep::adopt_introduced`) and the parameters
+    /// travel in ApplicationParameters; `None` for a link from a QR code or a
+    /// URI. The command Interest lives `timeout`, and so does the wait; the
+    /// daemon answers within it. Success carries
     /// `ndn_mgmt::AdoptedContextInfo` as JSON in `status_text`; a refusal
     /// carries a `TrustRefusal` as JSON ([`crate::trust_refusal`]).
     pub async fn security_context_adopt(
         &self,
         link_uri: &str,
+        introduced: Option<&[bytes::Bytes]>,
         timeout: std::time::Duration,
     ) -> Result<ControlResponse, ForwarderError> {
         let params = ControlParameters {
             uri: Some(link_uri.to_owned()),
+            context_lineage: introduced.map(<[bytes::Bytes]>::to_vec),
             ..Default::default()
         };
         self.deferred_command(module::SECURITY, verb::CONTEXT_ADOPT, &params, timeout)
@@ -1140,13 +1147,14 @@ impl MgmtClient {
         params: &ControlParameters,
         timeout: std::time::Duration,
     ) -> Result<ControlResponse, ForwarderError> {
-        // A context Data travels in ApplicationParameters (kilobytes, too
-        // long for a Name component).
-        let (name, app_params) = if params.context_data.is_some() {
-            (dataset_name(module_name, verb), Some(params.encode()))
-        } else {
-            (command_name(module_name, verb, params), None)
-        };
+        // A context Data or a lineage travels in ApplicationParameters
+        // (kilobytes, too long for a Name component).
+        let (name, app_params) =
+            if params.context_data.is_some() || params.context_lineage.is_some() {
+                (dataset_name(module_name, verb), Some(params.encode()))
+            } else {
+                (command_name(module_name, verb, params), None)
+            };
         let interest_wire =
             build_signed_interest_with_lifetime(&self.signing, name, Some(timeout), app_params)
                 .await?;

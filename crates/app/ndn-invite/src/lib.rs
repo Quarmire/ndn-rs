@@ -89,8 +89,9 @@ mod wire_tests;
 pub use crate::error::InviteError;
 pub use crate::folder_scope::{departure_carries, folder_carries, writer_carries};
 pub use crate::host::{
-    Adopting, Code, Departure, Dialing, FirstDialing, Grant, HintCandidate, HintKind, Host,
-    JOINED_WRITERS_MAX, Joined, JoinedFolder, LINK_HINT_CANDIDATES_MAX, LinkHint, Offer, Role,
+    Adopting, Adoption, Anchor, Code, Departure, Dialing, FirstDialing, Grant, HintCandidate,
+    HintKind, Host, JOINED_WRITERS_MAX, Joined, JoinedFolder, LINK_HINT_CANDIDATES_MAX, LinkHint,
+    Offer, Role,
 };
 pub use crate::invites::{Entropy, InviteConfig, Invites};
 pub use crate::offers::{ClosedWhy, OfferEntry, OfferListing, OfferState};

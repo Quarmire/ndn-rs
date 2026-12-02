@@ -232,6 +232,30 @@ pub enum AdoptError {
         #[source]
         refusal: Box<UpdateRefusal>,
     },
+    #[error(
+        "the introduction carries a lineage of {namespace} of {versions} versions and {octets} \
+         octets: at most {max_versions} versions and {max_octets} octets are read. Nothing was \
+         adopted; the person's device must present a shorter lineage (its namespace's versions \
+         since its genesis), or be adopted by name over NDN",
+        max_versions = ndn_security::self_certifying::LINEAGE_VERSIONS_MAX,
+        max_octets = ndn_security::self_certifying::LINEAGE_OCTETS_MAX
+    )]
+    LineageTooLong {
+        namespace: String,
+        versions: usize,
+        octets: usize,
+    },
+    #[error(
+        "the introduction presents {namespace} at version {presented}, and the lineage it \
+         carries does not reach it from the namespace's genesis ({why}); nothing was adopted. \
+         The person's device must present its namespace's versions from version 1, each in \
+         turn"
+    )]
+    LineageGap {
+        namespace: String,
+        presented: u64,
+        why: String,
+    },
 }
 
 impl From<OpenContextError> for AdoptError {
@@ -584,6 +608,151 @@ where
         });
     }
     adopt_fetched(keyring, forwarder, exchange, link).await
+}
+
+/// Adopt the namespace an introduction presents (invite.md §9.3 step 2, §8.2
+/// step 5): `link` is the inline anchor link of the context its credentials
+/// carry, `lineage` the versions before it the introduction carried
+/// (`LINEAGE`, oldest first). Only an introduction whose secret was proved
+/// reaches this; a link from a QR code or a URI never carries a lineage, and
+/// is adopted by [`adopt_anchor_link`].
+///
+/// - A namespace held, or not self-certifying: the presented context alone,
+///   as an inline link is adopted (a held one moves on only by continuity,
+///   never back); the lineage is not read.
+/// - A self-certifying namespace not held: its version 1 is the lineage's
+///   first (or the presented context, at version 1), checked as the genesis
+///   the name hashes ([`Genesis::open_received`]); each next version, one
+///   version on, must follow from the one before by the continuity rule
+///   ([`open_context_update`]), up to the presented context. Adopted with no
+///   network: [`LinkAdoption::offline_genesis`] says so, and the caller keeps
+///   a durable mark until a fetch by name confirms that version 1
+///   ([`crate::confirm_genesis`]) or finds a fork. At most
+///   [`LINEAGE_VERSIONS_MAX`](ndn_security::self_certifying::LINEAGE_VERSIONS_MAX)
+///   versions and
+///   [`LINEAGE_OCTETS_MAX`](ndn_security::self_certifying::LINEAGE_OCTETS_MAX)
+///   octets are read ([`AdoptError::LineageTooLong`]); a lineage that does not
+///   reach the presented context is [`AdoptError::LineageGap`] or
+///   [`AdoptError::NotReached`], and adopts nothing.
+pub async fn adopt_introduced(
+    keyring: &Keyring,
+    link: &AnchorLink,
+    lineage: &[Data],
+) -> Result<LinkAdoption, AdoptError> {
+    let data = link
+        .context_data
+        .as_ref()
+        .ok_or(AdoptError::InlineContextRequired)?;
+    let presented = link.authenticate(data).await?;
+    let copy =
+        |d: &Data| Data::decode(d.raw().clone()).map_err(|e| AdoptError::BadData(e.to_string()));
+    if !link.genesis_not_held(keyring) {
+        let (context, _) = adopt_checked_as(
+            keyring,
+            Arc::new(presented),
+            Some(data),
+            InlineGenesis::Refused,
+        )
+        .await?;
+        return Ok(LinkAdoption {
+            context,
+            data: copy(data)?,
+            fetched: false,
+            earlier: Vec::new(),
+            offline_genesis: false,
+        });
+    }
+
+    let namespace = &link.namespace;
+    let octets: usize = lineage.iter().map(|d| d.raw().len()).sum();
+    if lineage.len() > ndn_security::self_certifying::LINEAGE_VERSIONS_MAX
+        || octets > ndn_security::self_certifying::LINEAGE_OCTETS_MAX
+    {
+        return Err(AdoptError::LineageTooLong {
+            namespace: namespace.to_string(),
+            versions: lineage.len(),
+            octets,
+        });
+    }
+    let gap = |why: String| AdoptError::LineageGap {
+        namespace: namespace.to_string(),
+        presented: presented.version(),
+        why,
+    };
+    let (first, rest) = match lineage.split_first() {
+        Some((first, rest)) => (first, rest),
+        None if presented.version() == 1 => (data, &[][..]),
+        None => return Err(gap("it carries no version 1".into())),
+    };
+    if crate::context_update::version_of(first) != Some(1) {
+        return Err(gap(format!(
+            "its first version is not version 1: {}",
+            first.name
+        )));
+    }
+    let genesis = Genesis::open_received(first).await?;
+    if genesis.namespace() != namespace {
+        return Err(AdoptError::NamespaceMismatch {
+            expected: namespace.to_string(),
+            found: genesis.namespace().to_string(),
+        });
+    }
+    let mut steps = vec![ContextStep {
+        context: Arc::clone(genesis.context()),
+        data: copy(first)?,
+        signer: genesis.root().clone(),
+    }];
+    let after = rest
+        .iter()
+        .chain(std::iter::once(data).filter(|_| !lineage.is_empty()));
+    for next in after {
+        let from = Arc::clone(&steps.last().expect("the genesis is the first step").context);
+        let expected = from.version() + 1;
+        if crate::context_update::version_of(next) != Some(expected) {
+            return Err(gap(format!(
+                "version {expected} is missing after version {}: {} follows",
+                from.version(),
+                next.name
+            )));
+        }
+        let (context, signer) =
+            open_context_update(&from, next)
+                .await
+                .map_err(|refusal| AdoptError::NotReached {
+                    namespace: namespace.to_string(),
+                    version: presented.version(),
+                    refusal: Box::new(refusal),
+                })?;
+        steps.push(ContextStep {
+            context: Arc::new(context),
+            data: copy(next)?,
+            signer,
+        });
+    }
+    let newest = steps.pop().expect("the walk holds the presented context");
+    if newest.context.version() != presented.version() {
+        return Err(gap(format!(
+            "it ends at version {}",
+            newest.context.version()
+        )));
+    }
+    let offline_genesis = match keyring.adopt_genesis(&genesis, Arc::clone(&newest.context)) {
+        Ok(()) => true,
+        Err(refusal) => {
+            // Taken meanwhile by another adoption: this one moves it on only
+            // by continuity from what is held.
+            refused(refusal, newest.context.version())?;
+            adopt_checked(keyring, Arc::clone(&newest.context), Some(&newest.data)).await?;
+            false
+        }
+    };
+    Ok(LinkAdoption {
+        context: newest.context,
+        data: newest.data,
+        fetched: false,
+        earlier: if offline_genesis { steps } else { Vec::new() },
+        offline_genesis,
+    })
 }
 
 /// [`adopt_anchor_link`] of a link without its context inline: fetched by

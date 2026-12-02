@@ -85,6 +85,10 @@ pub enum NextStep {
     ProvideSecret,
     /// Wait for what is under way (a pending approval, a busy device).
     Wait,
+    /// Ask the namespace's owner, by another channel than the one that
+    /// brought it, which of two lines of their namespace is theirs (a fork);
+    /// adopt it again only after that check.
+    AskOwner,
     /// A step this client does not know (a newer peer): show the reason.
     #[serde(other)]
     Other,
@@ -154,6 +158,11 @@ pub mod code {
     /// version). Params: `namespace`, `error`.
     pub const CONTEXT_REFUSED: RefusalCode =
         RefusalCode::new("context-refused", 403, false, NextStep::FixRequest);
+    /// Two versions 1 of a self-certifying namespace exist, both signed by
+    /// the key its name hashes (that key stolen, or misused): nothing of it is
+    /// trusted here. Params: `namespace`, `error`.
+    pub const GENESIS_FORK: RefusalCode =
+        RefusalCode::new("genesis-fork", 409, false, NextStep::AskOwner);
     /// The held context of `namespace` is signed by another root than the
     /// link expects; the held one stays. Params: `namespace`, `held`,
     /// `expected` (fingerprints, hex).
@@ -184,6 +193,30 @@ pub mod code {
         false,
         NextStep::FixRequest,
     );
+
+    // --- forget
+
+    /// The namespace is this device's own (it holds the root key, or signs
+    /// the namespace's Data with a certificate in it): forgetting it would
+    /// leave the device unable to check its own data. Params: `namespace`,
+    /// `relation` (`owner`, `member`).
+    pub const FORGET_OWN_NAMESPACE: RefusalCode =
+        RefusalCode::new("forget-own-namespace", 409, false, NextStep::FixRequest);
+    /// Spaces this device holds still list the namespace as a member:
+    /// remove it from them first. Params: `namespace`, `spaces` (the
+    /// spaces, comma-separated).
+    pub const FORGET_SPACE_MEMBER: RefusalCode =
+        RefusalCode::new("forget-space-member", 409, false, NextStep::FixRequest);
+    /// The newest stored version could not be removed: nothing changed,
+    /// and the namespace is still trusted. Params: `namespace`, `error`,
+    /// `location` (the store).
+    pub const CONTEXT_NOT_FORGOTTEN: RefusalCode =
+        RefusalCode::new("context-not-forgotten", 500, false, NextStep::FixLocal);
+    /// The namespace was forgotten while this version of it was being
+    /// kept: it is not stored. Adopt it again to trust it. Params:
+    /// `namespace`, `version`.
+    pub const CONTEXT_FORGOTTEN: RefusalCode =
+        RefusalCode::new("context-forgotten", 409, false, NextStep::Adopt);
     /// Another enrollment in the namespace runs on this device. Params:
     /// `namespace`.
     pub const ENROLL_BUSY: RefusalCode = RefusalCode::new("enroll-busy", 409, true, NextStep::Wait);
@@ -1745,6 +1778,16 @@ pub mod detail_code {
     pub const REFRESH_UNREACHABLE: &str = "refresh-unreachable";
     /// The check failed or the update was refused. Params: `error`.
     pub const REFRESH_FAILED: &str = "refresh-failed";
+    /// The version 1 of a namespace adopted offline from an introduction's
+    /// lineage differs from the version 1 its network serves: two lines
+    /// exist (a fork), and the namespace was dropped from this device. Its
+    /// data no longer verifies here. Params: `namespace`, `error`, `dropped`
+    /// (what of it was forgotten, or why not), and `code` = `genesis-fork`.
+    pub const REFRESH_GENESIS_FORK: &str = "refresh-genesis-fork";
+    /// The version 1 of a namespace adopted offline from an introduction's
+    /// lineage is the one its network serves: its offline mark is gone.
+    /// Params: `namespace`.
+    pub const GENESIS_CONFIRMED: &str = "genesis-confirmed";
     /// A refresh adopted a newer version. Params: `version`, `signer`,
     /// `from`, `walked` (`,`-separated versions walked through, absent if
     /// none), `published` (`true`/`false`), `stored` (where) or else

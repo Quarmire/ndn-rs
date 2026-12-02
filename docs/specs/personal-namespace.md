@@ -801,6 +801,43 @@ fallback ([ndn-link.md](ndn-link.md) §14; off by the link policy's
 they do need that link and route whenever the context or the CA is not on the
 local segment (§9).
 
+### F12 Stop trusting a namespace (forget) (**have**)
+A device stops trusting a namespace it adopted — a person, a friend's
+trusted prefix — for good with `ndn_namespace::keep::forget(participant,
+namespace, listed_by)`, the undo of every adoption (`keep`):
+
+1. **Refused, nothing changed,** for the device's own namespace — it holds
+   the root key (owner) or signs the namespace's Data with a certificate in
+   it (member): `forget-own-namespace` — and while a space the device holds
+   still lists the namespace as a member: `forget-space-member`, naming the
+   spaces (`listed_by`, which the host's data layer knows). Each refusal
+   says what to do (mgmt-trust.md, "Forget").
+2. **Commit point:** the newest stored version (`<pib>/contexts/<hex>.tc`)
+   is removed and its directory synced. That file is what the next start
+   loads and what every other file of the namespace is read through, so
+   from here the namespace is untrusted at the next start, whatever an
+   interruption leaves. If it cannot be removed the forget is refused
+   (`context-not-forgotten`) and the namespace is still trusted.
+3. Then, in this run: the keyring drops the namespace; the publisher stops
+   answering its versions, metadata and cut manifests, and everything under
+   `<ns>/32=trust-context` is evicted from the node's Content Store; the
+   device leaves the namespace's trust-context sync group (its tasks,
+   faces, routes and strategy go); its data-layer sync group `<ns>/32=sync`
+   takes the strategy of the prefixes above it again — unless the namespace
+   is in transit here (a relay serving its devices), whose last transit
+   releases it. Transit marks belong to the links that set them and are
+   left alone. A version of the namespace being kept meanwhile (a refresh
+   or sync group adoption in flight) is refused (`context-forgotten`),
+   never stored after the forget.
+4. The rest of the store goes: every version (`*.versions/`), the cut
+   manifest packets (`*.cuts/`) and the offline-genesis mark. An
+   interruption here leaves only files no one reads; the next start
+   (`Participant::new`) forgets them (`ContextStore::unfinished_forgets`).
+   Forgetting a namespace not held finishes the same way.
+
+Adopting the namespace again later starts from nothing: it is fetched and
+checked like a first adoption.
+
 ## 6. Storage layout (per node PIB directory)
 
 ```

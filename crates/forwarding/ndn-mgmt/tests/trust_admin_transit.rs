@@ -35,7 +35,11 @@ struct Marking {
 
 #[async_trait::async_trait]
 impl TrustAdminMgmtBackend for Marking {
-    async fn adopt(&self, _link_uri: String) -> Result<AdoptedContextInfo, TrustRefusal> {
+    async fn adopt(
+        &self,
+        _link_uri: String,
+        _: Option<Vec<bytes::Bytes>>,
+    ) -> Result<AdoptedContextInfo, TrustRefusal> {
         Err(ndn_mgmt::not_at_runtime(
             "context-adopt",
             "not in this test",

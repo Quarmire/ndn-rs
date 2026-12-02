@@ -2091,3 +2091,67 @@ where
         offline_genesis: false,
     })
 }
+
+/// Confirm by name the version 1 of a self-certifying namespace adopted
+/// offline from an introduction's lineage ([`crate::adopt_introduced`]):
+/// `genesis` is the version 1 this node took. `<ns>/32=trust-context/v=1` is
+/// fetched through `exchange` (a validating `forwarder` told to expect a
+/// context signed by the key the name hashes) and checked as the genesis.
+///
+/// - The same version 1: `Ok`, and the namespace's offline mark may go.
+/// - Another version 1 the key the name hashes signed: two lines exist, a
+///   fork ([`AdoptError::GenesisFork`]); the caller drops the namespace.
+/// - Nothing answered ([`AdoptError::GenesisUnreachable`]) or a reply this
+///   node's forwarder refused ([`AdoptError::WrongContext`]): no evidence
+///   either way; the mark stays and nothing is refused.
+pub async fn confirm_genesis<E>(
+    forwarder: Option<&Validator>,
+    exchange: &mut E,
+    genesis: &Data,
+) -> Result<(), AdoptError>
+where
+    E: CaExchange + Send + ?Sized,
+{
+    let held = Genesis::open_received(genesis).await?;
+    let namespace = held.namespace().clone();
+    let digest =
+        self_certifying_digest(&namespace)?.ok_or_else(|| GenesisError::NotSelfCertifying {
+            namespace: namespace.to_string(),
+        })?;
+    let expectation = forwarder
+        .map(|v| v.expect_context(namespace.clone(), digest, CONTEXT_EXPECTATION_TTL))
+        .transpose()?;
+    let fetched =
+        fetch_versioned_context(&mut *exchange, &rdr_prefix(&namespace).append_version(1)).await;
+    let outcome = expectation.map(|e| e.finish()).unwrap_or_default();
+    let fetched = fetched.map_err(|source| match outcome.refused {
+        Some(reason) => AdoptError::WrongContext {
+            namespace: namespace.to_string(),
+            reason,
+        },
+        None => AdoptError::GenesisUnreachable {
+            namespace: namespace.to_string(),
+            source: Box::new(source),
+        },
+    })?;
+    // Only a version 1 the name's key signed is evidence: anything else that
+    // answers is someone else's reply, not a second line.
+    let served = Genesis::open_received(&fetched)
+        .await
+        .map_err(|e| AdoptError::WrongContext {
+            namespace: namespace.to_string(),
+            reason: e.to_string(),
+        })?;
+    if served.namespace() != &namespace {
+        return Err(AdoptError::WrongContext {
+            namespace: namespace.to_string(),
+            reason: format!("the reply is the genesis of {}", served.namespace()),
+        });
+    }
+    if served.data().content() != held.data().content() {
+        return Err(AdoptError::GenesisFork {
+            namespace: namespace.to_string(),
+        });
+    }
+    Ok(())
+}

@@ -341,7 +341,9 @@ fn refused(refusal: &crate::TrustRefusal) -> MgmtResponse {
 }
 
 /// `security/context-adopt`: adopt the trust context the `ndn-trust://anchor`
-/// link in `ControlParameters.uri` names. Already authorized by the
+/// link in `ControlParameters.uri` names; with `ContextLineage` (even empty),
+/// as an introduction asks for it, from the link's inline context and that
+/// lineage with no network. Already authorized by the
 /// trust-admin peer-credential gate (and refused over `/localhop`). Answered
 /// deferred: a fingerprint-only link fetches the context over the network,
 /// which must not stall other mgmt clients.
@@ -367,10 +369,11 @@ fn security_context_adopt(
             ));
         }
     };
+    let introduced = params.context_lineage;
     let backend = Arc::clone(backend);
-    MgmtResponse::Deferred(Box::pin(
-        async move { json_answer(backend.adopt(link).await) },
-    ))
+    MgmtResponse::Deferred(Box::pin(async move {
+        json_answer(backend.adopt(link, introduced).await)
+    }))
 }
 
 /// `security/enroll`: enroll the identity in `ControlParameters.name` with the
@@ -851,6 +854,7 @@ mod security_v1_handler_tests {
             async fn adopt(
                 &self,
                 _: String,
+                _: Option<Vec<bytes::Bytes>>,
             ) -> Result<crate::AdoptedContextInfo, crate::TrustRefusal> {
                 panic!("the backend must not be called");
             }
