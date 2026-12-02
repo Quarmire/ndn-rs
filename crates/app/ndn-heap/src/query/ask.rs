@@ -484,7 +484,7 @@ impl NodeInner {
         if held.follower {
             return Err(HeapError::NotAllowed {
                 space: space.clone(),
-                refused: Access::Read,
+                refused: Access::TakePart,
                 why: "this device only follows the space and takes no part in queries: open it \
                       as a member (a listed writer or reader asks)"
                     .into(),

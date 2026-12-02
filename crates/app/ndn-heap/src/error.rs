@@ -205,6 +205,11 @@ pub enum Access {
     Write,
     /// Owning: changing the members, inviting.
     Own,
+    /// Taking part in the space's channels or queries: what a device that only follows a space
+    /// may not do (it can still read the kept values).
+    TakePart,
+    /// Making or joining a space: what an app over its person's cap of spaces may not do.
+    Make,
 }
 
 impl Access {
@@ -214,14 +219,22 @@ impl Access {
             Access::Read => "read",
             Access::Write => "write",
             Access::Own => "own",
+            Access::TakePart => "take-part",
+            Access::Make => "make",
         }
     }
 
     /// The access a wire word names; `None` for any other.
     pub fn from_word(word: &str) -> Option<Access> {
-        [Access::Read, Access::Write, Access::Own]
-            .into_iter()
-            .find(|a| a.word() == word)
+        [
+            Access::Read,
+            Access::Write,
+            Access::Own,
+            Access::TakePart,
+            Access::Make,
+        ]
+        .into_iter()
+        .find(|a| a.word() == word)
     }
 }
 
@@ -231,6 +244,8 @@ impl fmt::Display for Access {
             Access::Read => "read",
             Access::Write => "write into",
             Access::Own => "own",
+            Access::TakePart => "take part in",
+            Access::Make => "make or join a space under",
         })
     }
 }
@@ -281,8 +296,8 @@ pub enum HeapError {
         /// The most it carries.
         limit: u64,
     },
-    /// This device (or app) may not do what was asked in the space: read it, write it or own it,
-    /// as `refused` names.
+    /// This device (or app) may not do what was asked in the space: read it, write it, own it,
+    /// take part in it, or make or join a space, as `refused` names.
     #[error("this device may not {refused} {space}: {why}")]
     NotAllowed {
         /// The space.

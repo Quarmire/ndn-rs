@@ -1494,7 +1494,7 @@ impl AttachedNode {
                 Bound::Unbounded,
             )
             .await
-            .map_err(|f| f.heap(&Name::root(), Access::Own))?;
+            .map_err(|f| f.heap(&Name::root(), Access::Make))?;
         self.adopt(answer, "CREATE")
     }
 
@@ -1522,7 +1522,7 @@ impl AttachedNode {
                 Bound::Unbounded,
             )
             .await
-            .map_err(|f| f.heap(&Name::root(), Access::Own))?;
+            .map_err(|f| f.heap(&Name::root(), Access::Make))?;
         self.adopt(answer, "JOIN")
     }
 

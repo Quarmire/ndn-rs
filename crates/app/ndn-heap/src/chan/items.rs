@@ -1274,7 +1274,7 @@ impl std::fmt::Debug for Items {
 pub(crate) fn follower_refusal(space: &Name) -> HeapError {
     HeapError::NotAllowed {
         space: space.clone(),
-        refused: Access::Read,
+        refused: Access::TakePart,
         why: "this device only follows the space and takes no part in its channels: open it as a \
               member, or read the kept values with `Live::Off`"
             .into(),
@@ -1437,5 +1437,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A follower can read the kept values; what it is refused is taking part in channels.
+    #[test]
+    fn a_follower_is_refused_taking_part_not_reading() {
+        let words = follower_refusal(&crate::test_kit::n("/s")).to_string();
+        assert!(
+            words.starts_with("this device may not take part in /s"),
+            "{words}"
+        );
     }
 }

@@ -278,6 +278,12 @@ async fn a_follower_and_an_unlisted_device_may_not_ask() {
         matches!(&refused, HeapError::NotAllowed { why, .. } if why.contains("member")),
         "{refused:?}"
     );
+    assert!(
+        refused
+            .to_string()
+            .starts_with(&format!("this device may not take part in {}", space())),
+        "a follower can read; what it may not do is take part in queries: {refused}"
+    );
 
     // A device of a person the space does not list.
     let rig = super::rig::rig(&["/alice/laptop", "/dave/phone"]).await;

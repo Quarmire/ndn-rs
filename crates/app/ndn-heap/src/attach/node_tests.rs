@@ -1258,3 +1258,21 @@ fn a_ring_owners_declining_words_reach_a_person_clean() {
         crate::error::NextStep::AskOwner
     );
 }
+
+/// A refused create or join names the right it refused, making a space, never owning `/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_create_or_join_says_the_app_may_not_make_a_space() {
+    let bed = Bed::new().await;
+    bed.rig.auth.set("app", &[]);
+    *bed.rig.auth.make_fails.lock() = Some(super::auth::AuthError::TooMany { limit: 3 });
+    let linked = link_node(&bed.rig, "app");
+    let created = linked.node.create(3).await.expect_err("over the cap");
+    let joined = linked.node.join("x").await.expect_err("over the cap");
+    for err in [created, joined] {
+        let words = err.to_string();
+        assert!(
+            words.starts_with("this device may not make or join a space under /"),
+            "{words}"
+        );
+    }
+}

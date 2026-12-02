@@ -2899,7 +2899,10 @@ octets in all, counted with their TLV headers: the codec's one definition,
 (the space's creation is not held yet; or, sealed, no epoch is in force or its
 key is not held, §6.4: ask again), `NotAllowed` (carrying `why` and `refused`,
 the right refused, here `Access::Write`; a refused read names `Access::Read` and
-its words never say "write"; `AskOwner`:
+its words never say "write"; a follower refused a channel or a query names
+`Access::TakePart` ("may not take part in", wire word `take-part`: it can still
+read), and an attached app refused a create or join over its cap names
+`Access::Make` ("may not make or join a space under /", wire word `make`); `AskOwner`:
 this device's person is no writer, or, in a sealed space, a writer that is no
 reader and so can never hold the key, §10.7), `Refused` (`AskOwner`: this
 device's own key is revoked by a context held here, `Untrusted`, or marked
