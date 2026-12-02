@@ -259,9 +259,9 @@ async fn start_node(
     tweak: impl FnOnce(&mut Config),
 ) -> (Node, Arc<Tap>, Arc<dyn Connection>) {
     let stop = cancel.child_token();
-    let sync = engine.app_face(stop.child_token());
+    let sync = engine.app_face(stop.child_token()).connection;
     let tap = Arc::new(Tap {
-        inner: engine.app_face(stop.child_token()),
+        inner: engine.app_face(stop.child_token()).connection,
         sent: Mutex::new(Vec::new()),
         side: Mutex::new(Vec::new()),
         swallow_queries: AtomicBool::new(false),

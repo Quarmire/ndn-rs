@@ -59,7 +59,7 @@ async fn an_ask_is_stamped_by_the_nodes_clock_and_answered_where_that_is_not_the
             Node::start(
                 Transport {
                     node: engine.app_node(cancel.child_token()),
-                    sync: engine.app_face(cancel.child_token()),
+                    sync: engine.app_face(cancel.child_token()).connection,
                 },
                 dev.name.clone(),
                 Arc::clone(&dev.keys),

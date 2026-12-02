@@ -64,7 +64,7 @@ impl Mesh {
         };
         let dev = &self.devs[i];
         let tap = Arc::new(Tap {
-            inner: self.engine.app_face(cancel.child_token()),
+            inner: self.engine.app_face(cancel.child_token()).connection,
             asked: Mutex::new(Vec::new()),
         });
         let node = tokio::time::timeout(
@@ -72,7 +72,7 @@ impl Mesh {
             Node::start(
                 Transport {
                     node: ndn_app::Node::from_connection(Arc::clone(&tap) as Arc<dyn Connection>),
-                    sync: self.engine.app_face(cancel.child_token()),
+                    sync: self.engine.app_face(cancel.child_token()).connection,
                 },
                 dev.name.clone(),
                 Arc::clone(&dev.keys),
@@ -1265,7 +1265,7 @@ async fn a_notice_lost_to_the_only_peer_is_announced_again() {
         Transport {
             node: m.engine.app_node(cancel.child_token()),
             sync: Arc::new(Swallow {
-                inner: m.engine.app_face(cancel.child_token()),
+                inner: m.engine.app_face(cancel.child_token()).connection,
                 swallow: Arc::clone(&swallow),
             }),
         },

@@ -560,7 +560,7 @@ impl<'a> Setup<'a> {
         ndn_namespace::sync_group::carry(&net.engine, &self.namespace());
         self.transport = Some((
             net.engine.app_node(cancel.child_token()),
-            net.engine.app_face(cancel.child_token()),
+            net.engine.app_face(cancel.child_token()).connection,
         ));
         self
     }

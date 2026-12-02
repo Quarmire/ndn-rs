@@ -206,8 +206,8 @@ async fn start_node(
     attach: bool,
 ) -> (Node, Arc<Switch>, CancellationToken) {
     let stop = cancel.child_token();
-    let sync = engine.app_face(stop.child_token());
-    let link = Switch::new(engine.app_face(stop.child_token()));
+    let sync = engine.app_face(stop.child_token()).connection;
+    let link = Switch::new(engine.app_face(stop.child_token()).connection);
     let node = Node::start(
         Transport {
             node: ndn_app::Node::from_connection(Arc::clone(&link) as Arc<dyn Connection>),

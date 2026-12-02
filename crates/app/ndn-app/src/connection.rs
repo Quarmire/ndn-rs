@@ -652,7 +652,7 @@ mod tests {
             .await
             .unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let conn = engine.app_face(cancel.child_token());
+        let conn = engine.app_face(cancel.child_token()).connection;
         let mut routes = conn.routes().expect("an engine's connection tells routes");
         let group = ndn_packet::name!("/alice/32=sync");
 
@@ -712,7 +712,7 @@ mod tests {
         // The link's route first, the registration after it.
         engine.rib().add(&namespace, route(link));
         engine.rib().apply_to_fib(&namespace, &engine.fib());
-        let conn = engine.app_face(cancel.child_token());
+        let conn = engine.app_face(cancel.child_token()).connection;
         let group = ndn_packet::name!("/alice/32=sync");
         conn.register_prefix(&group).await.unwrap();
         let sent = ndn_packet::name!("/alice/32=sync/doc/v=1");
@@ -936,7 +936,7 @@ mod tests {
             .await
             .unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let conn = engine.app_face(cancel.child_token());
+        let conn = engine.app_face(cancel.child_token()).connection;
         let link = FaceId(4242);
         let (link_face, _link_handle) = InProcFace::new(link, 4);
         engine.add_face(link_face, cancel.child_token());
@@ -974,7 +974,9 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let conn = engine.app_face(tokio_util::sync::CancellationToken::new());
+        let conn = engine
+            .app_face(tokio_util::sync::CancellationToken::new())
+            .connection;
         let gone = FaceId(4242);
         let refused = conn.side_quarantine(gone).await;
         assert!(

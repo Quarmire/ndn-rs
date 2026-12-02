@@ -112,7 +112,7 @@ pub fn demux_cert_fetcher(demux: Arc<DemuxConnection>, cache: Arc<CertCache>) ->
 /// A [`FetchFn`] that expresses each cert Interest through `engine` on one
 /// in-process app face (tied to `cancel`): [`demux_fetch_fn`] over it.
 pub fn engine_fetch_fn(engine: &ForwarderEngine, cancel: CancellationToken) -> FetchFn {
-    demux_fetch_fn(DemuxConnection::new(engine.app_face(cancel)))
+    demux_fetch_fn(DemuxConnection::new(engine.app_face(cancel).connection))
 }
 
 /// A [`DirectFetchFn`]: the same cert Interest, expressed through `engine`

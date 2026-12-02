@@ -82,7 +82,7 @@ async fn rig_with(devs: Vec<Dev>, tweak: impl Fn(usize, &mut Config)) -> Rig {
     let cancel = CancellationToken::new();
     let (mut nodes, mut syncs) = (Vec::new(), Vec::new());
     for (i, dev) in devs.iter().enumerate() {
-        let sync = engine.app_face(cancel.child_token());
+        let sync = engine.app_face(cancel.child_token()).connection;
         syncs.push(Arc::clone(&sync));
         let mut config = fast();
         tweak(i, &mut config);

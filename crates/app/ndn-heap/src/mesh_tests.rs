@@ -118,7 +118,7 @@ impl Mesh {
             Node::start(
                 Transport {
                     node: self.engine.app_node(cancel.child_token()),
-                    sync: self.engine.app_face(cancel.child_token()),
+                    sync: self.engine.app_face(cancel.child_token()).connection,
                 },
                 dev.name.clone(),
                 Arc::clone(&dev.keys),

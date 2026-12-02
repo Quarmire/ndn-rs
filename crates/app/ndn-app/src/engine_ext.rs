@@ -79,6 +79,17 @@ async fn pause(dur: Duration) {
 /// Per-app in-process face buffer depth. Matches `MobileEngine`'s default.
 const APP_FACE_BUFFER: usize = 256;
 
+/// An in-process app face of an embedded engine: its id on the engine and the connection over
+/// it. The id is what an embedder that binds engine-side state to the face needs, such as
+/// `ndn_ring_host::EngineBinding::registrant` for the face given to `attach_forwarder`, so it
+/// never has to find the face by diffing the engine's face list.
+pub struct AppFace {
+    /// The face's id on the engine.
+    pub id: FaceId,
+    /// The connection over the face.
+    pub connection: Arc<dyn Connection>,
+}
+
 /// In-process producer/consumer registration for an embedded engine.
 pub trait EngineAppExt {
     /// Allocate an in-process app face, install a FIB route for `prefix`, and
@@ -92,14 +103,14 @@ pub trait EngineAppExt {
     /// answer them).
     fn app_consumer(&self, cancel: CancellationToken) -> Consumer;
 
-    /// Allocate an in-process app face and return a raw [`Connection`] over it,
-    /// whose `register_prefix` installs a FIB route to this face. This is the
-    /// building block *below* [`app_node`](Self::app_node): an embedder that
+    /// Allocate an in-process app face and return its id and a raw [`Connection`]
+    /// over it, whose `register_prefix` installs a FIB route to this face. This is
+    /// the building block *below* [`app_node`](Self::app_node): an embedder that
     /// drives its own protocol loop over a bare bidirectional packet channel
     /// (e.g. binding an `SvsPubSub` group to a real engine) pumps this
     /// connection's `send`/`recv` directly, rather than going through the
     /// demultiplexed fetch/serve surface. The face is tied to `cancel`.
-    fn app_face(&self, cancel: CancellationToken) -> Arc<dyn Connection>;
+    fn app_face(&self, cancel: CancellationToken) -> AppFace;
 
     /// Allocate an in-process app face and return a [`Node`] over it — the
     /// unified surface for embedding and for test harnesses. The node's
@@ -403,16 +414,19 @@ impl EngineAppExt for ForwarderEngine {
         Consumer::from_handle(handle)
     }
 
-    fn app_face(&self, cancel: CancellationToken) -> Arc<dyn Connection> {
+    fn app_face(&self, cancel: CancellationToken) -> AppFace {
         let face_id = self.faces().alloc_id();
         let (face, handle) = InProcFace::new(face_id, APP_FACE_BUFFER);
         self.add_face(face, cancel);
-        Arc::new(EngineConnection {
-            inner: InProcConnection::new(handle),
-            engine: self.clone(),
-            face_id,
-            refused: Mutex::default(),
-        })
+        AppFace {
+            id: face_id,
+            connection: Arc::new(EngineConnection {
+                inner: InProcConnection::new(handle),
+                engine: self.clone(),
+                face_id,
+                refused: Mutex::default(),
+            }),
+        }
     }
 
     fn app_node(&self, cancel: CancellationToken) -> Node {
@@ -548,14 +562,8 @@ mod tests {
             .expect("an engine");
         shutdown.detach();
         let cancel = CancellationToken::new();
-        let before = engine.faces().face_ids();
-        let conn = engine.app_face(cancel.child_token());
-        let source = engine
-            .faces()
-            .face_ids()
-            .into_iter()
-            .find(|id| !before.contains(id))
-            .expect("the connection's face");
+        let face = engine.app_face(cancel.child_token());
+        let (conn, source) = (face.connection, face.id);
         let mut gates = Vec::new();
         let mut frees = Vec::new();
         let mut seen = Vec::new();

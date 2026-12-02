@@ -118,7 +118,7 @@ pub(super) async fn rig_tuned(devs: Vec<Dev>, tune: impl Fn(&mut Config)) -> Rig
     let cancel = CancellationToken::new();
     let mut nodes = Vec::new();
     for dev in &devs {
-        let sync = engine.app_face(cancel.child_token());
+        let sync = engine.app_face(cancel.child_token()).connection;
         let mut config = fast();
         tune(&mut config);
         nodes.push(

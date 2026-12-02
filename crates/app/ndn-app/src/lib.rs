@@ -83,7 +83,7 @@ pub use consumer::{
     Subscription, VerifiedConsumer,
 };
 pub use demux::{DemuxConnection, Replies, Reply, ServeGuard};
-pub use engine_ext::EngineAppExt;
+pub use engine_ext::{AppFace, EngineAppExt};
 pub use error::AppError;
 pub use object::ObjectFetch;
 pub use object_stream::serve_object_stream;

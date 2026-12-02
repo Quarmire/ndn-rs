@@ -67,7 +67,7 @@ impl DeviceKit {
 fn faces_on(engine: &ForwarderEngine, cancel: &CancellationToken) -> (Node, Arc<dyn Connection>) {
     (
         engine.app_node(cancel.child_token()),
-        engine.app_face(cancel.child_token()),
+        engine.app_face(cancel.child_token()).connection,
     )
 }
 

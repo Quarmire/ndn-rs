@@ -214,7 +214,7 @@ async fn start(
         Node::start(
             Transport {
                 node: engine.app_node(cancel.child_token()),
-                sync: engine.app_face(cancel.child_token()),
+                sync: engine.app_face(cancel.child_token()).connection,
             },
             id.name.clone(),
             Arc::clone(&id.keys),
