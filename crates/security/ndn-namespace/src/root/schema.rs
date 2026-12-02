@@ -246,8 +246,12 @@ pub fn view(ctx: &SignedTrustContext) -> SchemaView {
 /// namespace whose root it holds), for a schema update: `not-root-device`,
 /// `other-namespace-root` (it holds the roots of other namespaces only),
 /// `several-namespaces` (none named, several held), `no-longer-root`.
-pub fn root_of(pib_dir: &Path, namespace: Option<&Name>) -> Result<RootDevice, RootError> {
-    let pib = open_pib(pib_dir)?;
+pub fn root_of(
+    pib_dir: &Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+    namespace: Option<&Name>,
+) -> Result<RootDevice, RootError> {
+    let pib = open_pib(pib_dir, keeper)?;
     Ok(ndn_cert::root_device(
         &pib,
         namespace,

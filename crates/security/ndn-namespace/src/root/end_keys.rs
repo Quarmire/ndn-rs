@@ -30,6 +30,7 @@
 //! unattended from a timer, with the cut files the data layer writes.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use ndn_cert::devices::RevokedHere;
 use ndn_cert::report::code;
@@ -38,7 +39,7 @@ use ndn_cert::{
     check_cuts, ending_keys, load_persisted_contexts,
 };
 use ndn_packet::Name;
-use ndn_security::{Certificate, FilePib, Keyring};
+use ndn_security::{Certificate, FilePib, Keyring, SecretKeeper};
 
 use super::device::{check_device, hand_over, settle};
 use super::revoke::store_manifest;
@@ -97,8 +98,12 @@ pub struct OwnLapse {
 /// `DataRequiresCut` and none of whose certificates is valid at `now` (ms
 /// since the Unix epoch): every node refuses the Data they sign until they
 /// are enrolled again, and nothing but this says so on the device itself.
-pub fn lapsed_own_keys(pib_dir: &Path, now: u64) -> Result<Vec<OwnLapse>, RootError> {
-    let Ok(pib) = FilePib::open(pib_dir, None) else {
+pub fn lapsed_own_keys(
+    pib_dir: &Path,
+    keeper: Option<Arc<dyn SecretKeeper>>,
+    now: u64,
+) -> Result<Vec<OwnLapse>, RootError> {
+    let Ok(pib) = FilePib::open(pib_dir, keeper) else {
         return Ok(Vec::new());
     };
     let local = |what: &'static str, e: &dyn std::fmt::Display| {
@@ -248,8 +253,13 @@ fn pending_of(pib_dir: &Path, root: &RootDevice, now: u64) -> Result<Pending, Ro
 
 /// The keys to end of `namespace` (else the only namespace whose root the
 /// PIB at `pib_dir` holds) at `now` (ms since the Unix epoch).
-pub fn pending(pib_dir: &Path, namespace: Option<&Name>, now: u64) -> Result<Pending, RootError> {
-    let pib = open_pib(pib_dir)?;
+pub fn pending(
+    pib_dir: &Path,
+    keeper: Option<Arc<dyn SecretKeeper>>,
+    namespace: Option<&Name>,
+    now: u64,
+) -> Result<Pending, RootError> {
+    let pib = open_pib(pib_dir, keeper)?;
     let root = ndn_cert::root_device(&pib, namespace, "keys are ended")?;
     pending_of(pib_dir, &root, now)
 }
@@ -257,8 +267,12 @@ pub fn pending(pib_dir: &Path, namespace: Option<&Name>, now: u64) -> Result<Pen
 /// The keys to end of every namespace whose root the PIB at `pib_dir`
 /// holds, at `now`: what a host lists after any root operation and in its
 /// status. A PIB holding no root lists none.
-pub fn pending_all(pib_dir: &Path, now: u64) -> Result<Vec<Pending>, RootError> {
-    let Ok(pib) = FilePib::open(pib_dir, None) else {
+pub fn pending_all(
+    pib_dir: &Path,
+    keeper: Option<Arc<dyn SecretKeeper>>,
+    now: u64,
+) -> Result<Vec<Pending>, RootError> {
+    let Ok(pib) = FilePib::open(pib_dir, keeper) else {
         return Ok(Vec::new());
     };
     let stores = ndn_cert::RootStore::open_all(&pib).map_err(RootError::from)?;
@@ -288,11 +302,12 @@ pub struct EndPlan {
 /// only its device log (`cut-refused`).
 pub fn plan(
     pib_dir: &Path,
+    keeper: Option<Arc<dyn SecretKeeper>>,
     namespace: Option<&Name>,
     cuts: Vec<CutFile>,
     now: u64,
 ) -> Result<EndPlan, RootError> {
-    let pib = open_pib(pib_dir)?;
+    let pib = open_pib(pib_dir, keeper)?;
     let root = ndn_cert::root_device(&pib, namespace, "keys are ended")?;
     let pending = pending_of(pib_dir, &root, now)?;
     let mut ending: Vec<(EndingKey, CutFile)> = Vec::new();

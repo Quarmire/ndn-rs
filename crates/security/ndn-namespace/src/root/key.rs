@@ -80,9 +80,13 @@ pub struct HeldRoots {
     stores: Vec<RootStore>,
 }
 
-/// The PIB at `pib_dir` and its root stores.
-pub fn open(pib_dir: &Path) -> Result<HeldRoots, RootError> {
-    let pib = open_pib(pib_dir)?;
+/// The PIB at `pib_dir` and its root stores, opened with the process's
+/// `keeper`.
+pub fn open(
+    pib_dir: &Path,
+    keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>>,
+) -> Result<HeldRoots, RootError> {
+    let pib = open_pib(pib_dir, keeper)?;
     let stores = RootStore::open_all(&pib)?;
     Ok(HeldRoots {
         pib_dir: pib_dir.to_path_buf(),

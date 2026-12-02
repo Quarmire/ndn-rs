@@ -62,7 +62,7 @@ pub(super) async fn security_ca_enroll(
 
     let signer: std::sync::Arc<dyn ndn_security::Signer> = match pib.get_signer(&identity_name) {
         Ok(s) => s,
-        Err(e) => return ControlResponse::error(status::SERVER_ERROR, e.to_string()),
+        Err(e) => return super::identity::pib_refusal(e),
     };
 
     let face_id = engine.faces().alloc_id();
@@ -72,7 +72,8 @@ pub(super) async fn security_ca_enroll(
     engine.add_face(app_face, face_cancel.clone());
 
     let engine_clone = engine.clone();
-    let pib_path = pib.root().to_owned();
+    // The certificate goes back into the same PIB, opened with the same keeper.
+    let pib = pib.clone();
     let identity_name_echo = identity_name.clone();
 
     tokio::spawn(
@@ -91,19 +92,16 @@ pub(super) async fn security_ca_enroll(
 
         match result {
             Ok(cert_data) => {
-                match ndn_security::FilePib::open(&pib_path, None) {
-                    // One more certificate of the key, stored as received;
-                    // refused unless it certifies this key.
-                    Ok(pib) => match pib.store_issued_cert(&identity_name, cert_data.raw()) {
-                        Ok(cert) => tracing::info!(
-                            target: "mgmt.security",
-                            name = %identity_name,
-                            certificate = %cert.name,
-                            "ca-enroll: certificate installed"
-                        ),
-                        Err(e) => tracing::error!(target: "mgmt.security", error = %e, "ca-enroll: failed to store cert"),
-                    },
-                    Err(e) => tracing::error!(target: "mgmt.security", error = %e, "ca-enroll: failed to open PIB"),
+                // One more certificate of the key, stored as received;
+                // refused unless it certifies this key.
+                match pib.store_issued_cert(&identity_name, cert_data.raw()) {
+                    Ok(cert) => tracing::info!(
+                        target: "mgmt.security",
+                        name = %identity_name,
+                        certificate = %cert.name,
+                        "ca-enroll: certificate installed"
+                    ),
+                    Err(e) => tracing::error!(target: "mgmt.security", error = %e, "ca-enroll: failed to store cert"),
                 }
             }
             Err(e) => {

@@ -42,16 +42,20 @@ pub(super) fn ephemeral(identity: &Name) -> Result<(KeyChain, Certificate), Trus
     Ok((keychain, anchor))
 }
 
-/// Load the CA signing identity from the PIB at `pib_root`: the certificate
-/// `ca-cert.data` in the CA's directory ([`ndn_cert::ca_dir_of`]) names the
-/// key, whose private half must be in the PIB; the certificate must be
-/// signed by the namespace root anchor (the key its KeyLocator names).
-/// Returns the keychain, that anchor and the CA certificate's Data wire.
+/// Load the CA signing identity from the PIB at `pib_root`, opened with the
+/// process's `keeper`: the certificate `ca-cert.data` in the CA's directory
+/// ([`ndn_cert::ca_dir_of`]) names the key, whose private half must be in
+/// the PIB; the certificate must be signed by the namespace root anchor
+/// (the key its KeyLocator names). A key the key store refuses (a locked
+/// keychain, no keeper in this build, …) is refused with that store's code
+/// (§3.4), naming the identity. Returns the keychain, that anchor and the
+/// CA certificate's Data wire.
 pub(super) async fn load_pib(
     identity: &Name,
     pib_root: &Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
 ) -> Result<(KeyChain, Certificate, Bytes), TrustRefusal> {
-    let pib = FilePib::open(pib_root, None).map_err(|e| {
+    let pib = FilePib::open(pib_root, keeper).map_err(|e| {
         missing(
             identity,
             pib_root,
@@ -100,8 +104,11 @@ pub(super) async fn load_pib(
             format!("[ca] CA certificate {cert_name} is expired or not yet valid"),
         ));
     }
-    let signer = pib.get_signer(&key_name).map_err(|e| {
-        missing(
+    let signer = pib.get_signer(&key_name).map_err(|e| match e {
+        ndn_security::PibError::KeyStore(refused) => {
+            ndn_cert::report::key_store_refusal(&refused).with("identity", identity)
+        }
+        e => missing(
             identity,
             pib_root,
             format!(
@@ -109,7 +116,7 @@ pub(super) async fn load_pib(
                 pib_root.display()
             ),
         )
-        .with("error", e)
+        .with("error", e),
     })?;
     if signer.public_key().as_deref() != Some(ca_cert.public_key.as_ref()) {
         return Err(invalid(

@@ -445,16 +445,19 @@ impl PreparedCa {
     /// identity, open its store — `store`, or for a PIB-backed CA without
     /// one a [`FileCaStore`] in its directory; an ephemeral CA takes none —
     /// and check the stated policy against the namespace's newest trust
-    /// context in `contexts`. Nothing serves yet.
+    /// context in `contexts`. A PIB-backed CA's key opens with the
+    /// process's `keeper`. Nothing serves yet.
     ///
     /// Refusals: `ca-prefix-ends-in-ca`, `ca-lifetime-zero`,
     /// `ca-config-invalid`, `ca-identity-missing`, `ca-identity-invalid`,
-    /// `ca-store-unreadable`, `ca-policy-disagrees`,
+    /// the key store's (`keychain-locked`, `key-store-not-built`, …, with
+    /// param `identity`), `ca-store-unreadable`, `ca-policy-disagrees`,
     /// `namespace-policy-refused`, `ca-not-started`.
     pub async fn prepare(
         cfg: CaHostConfig,
         contexts: Arc<dyn ContextStore>,
         store: Option<Arc<dyn CaStore>>,
+        keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
     ) -> Result<Self, TrustRefusal> {
         check_prefix(&cfg.prefix, &cfg.identity)?;
         check_lifetimes(&cfg)?;
@@ -486,7 +489,7 @@ impl PreparedCa {
             }
             CaKey::Pib { pib_root } => {
                 let (keychain, anchor, ca_cert_wire) =
-                    identity::load_pib(identity, pib_root).await?;
+                    identity::load_pib(identity, pib_root, keeper).await?;
                 let ca_dir = ndn_cert::ca_dir_of(pib_root, identity);
                 let store = match store {
                     Some(store) => store,

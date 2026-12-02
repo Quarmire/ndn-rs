@@ -1574,6 +1574,14 @@ pub struct IdentityStatus {
     /// interrupted move …), sorted by identity; each with its refusal.
     #[serde(default)]
     pub unavailable_keys: Vec<UnavailableKeyStatus>,
+    /// Where each key of the node's PIB is kept, sorted by key.
+    #[serde(default)]
+    pub keys: Vec<KeyCustodyStatus>,
+    /// Some key of the PIB is kept in a file, readable by every program of
+    /// this user ("keys in files"), until `key protect --all` moves them
+    /// into the OS keychain.
+    #[serde(default)]
+    pub keys_in_files: bool,
 }
 
 /// An identity whose key did not open ([`IdentityStatus::unavailable_keys`]).
@@ -1602,6 +1610,14 @@ impl UnavailableKeyStatus {
             refusal,
         }
     }
+}
+
+/// Where one key of the PIB is kept ([`IdentityStatus::keys`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeyCustodyStatus {
+    pub key: String,
+    /// `os-keyring` or `file` ([`ndn_security::KeyStore`]).
+    pub custody: String,
 }
 
 /// An identity a node signs Data as ([`IdentityStatus::signing_identities`]).

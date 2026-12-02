@@ -52,6 +52,7 @@ zeroize       = "1"
 [dev-dependencies]
 tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util"] }
 tempfile      = "3"
+ndn-security  = { workspace = true, features = ["custodian", "memory-keeper"] }
 
 [lints]
 workspace = true

@@ -59,11 +59,12 @@ pub struct ReadmitPlan {
 /// key name of the namespace).
 pub fn plan(
     pib_dir: &Path,
+    keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>>,
     key: &Name,
     names: &[Name],
     namespace: Option<&Name>,
 ) -> Result<ReadmitPlan, RootError> {
-    let pib = open_pib(pib_dir)?;
+    let pib = open_pib(pib_dir, keeper)?;
     let Some(root) = root_device_covering(&pib, key, "packets are re-admitted")? else {
         let held: Vec<String> = ndn_cert::RootStore::open_all(&pib)?
             .iter()

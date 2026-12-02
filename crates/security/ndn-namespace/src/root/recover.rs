@@ -441,10 +441,11 @@ fn v_cuts(recovered: &RecoveredNamespace) -> Vec<RevocationCut> {
 /// unlocked. A host shows the cuts ([`cut_keys`]) and asks before calling it.
 pub async fn recertify(
     pib_dir: &Path,
+    keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>>,
     namespace: Option<&Name>,
     certificates: &[Certificate],
 ) -> Result<(Name, CutKeyCertificates), RootError> {
-    let pib = super::open_pib(pib_dir)?;
+    let pib = super::open_pib(pib_dir, keeper)?;
     let root = ndn_cert::root_device(&pib, namespace, "keys are re-certified")?;
     let namespace = root.context.namespace().clone();
     let done = recertify_cut_keys_in_pib(&pib, &namespace, certificates).await?;
@@ -457,9 +458,10 @@ pub async fn recertify(
 /// [`recertify`]; with the namespace.
 pub fn cut_keys(
     pib_dir: &Path,
+    keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>>,
     namespace: Option<&Name>,
 ) -> Result<(Name, Vec<RevocationCut>), RootError> {
-    let pib = super::open_pib(pib_dir)?;
+    let pib = super::open_pib(pib_dir, keeper)?;
     let root = ndn_cert::root_device(&pib, namespace, "keys are re-certified")?;
     let ctx = &root.context;
     let cuts = ctx

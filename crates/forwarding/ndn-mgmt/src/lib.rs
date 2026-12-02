@@ -591,8 +591,8 @@ impl InviteMgmtBackend for ndn_cert::HostCas {
 pub use ndn_cert::NodeIdentitySource;
 pub use ndn_cert::report::{
     AdoptedContextInfo, ApprovalDecision, ContextRefreshInfo, EnrollOutcome, EnrollRequest,
-    EnrolledInfo, IdentityStatus, MembershipChange, MembershipEvent, MembershipInfo,
-    MembershipRelation, PendingEnrollInfo, RefreshState, RenewalInfo, RenewalState,
+    EnrolledInfo, IdentityStatus, KeyCustodyStatus, MembershipChange, MembershipEvent,
+    MembershipInfo, MembershipRelation, PendingEnrollInfo, RefreshState, RenewalInfo, RenewalState,
     RootStoreStatus, SigningIdentityStatus, TransitInfo, TrustEvent, TrustRefusal,
     UnavailableKeyStatus,
 };

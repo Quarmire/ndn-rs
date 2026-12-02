@@ -143,6 +143,8 @@ pub enum KitLocation {
 /// What [`create`] makes.
 pub struct KitRequest {
     pub pib_dir: PathBuf,
+    /// The process's keeper: an `os-keyring` root opens through it.
+    pub keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
     /// The namespace whose root signs; `None`: the only one whose root the
     /// PIB holds (several: `several-namespaces`, listing them).
     pub namespace: Option<Name>,
@@ -190,6 +192,7 @@ pub async fn create(
 ) -> Result<KitCreated, RootError> {
     let KitRequest {
         pib_dir,
+        keeper,
         namespace,
         format,
         out,
@@ -216,7 +219,7 @@ pub async fn create(
         }
         _ => None,
     };
-    let pib = open_pib(&pib_dir)?;
+    let pib = open_pib(&pib_dir, keeper)?;
     let ndn_cert::RootDevice {
         store,
         context: ctx,
@@ -485,12 +488,13 @@ pub struct KitRevoked {
 /// (param `key`).
 pub async fn revoke(
     pib_dir: &Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
     key: &Name,
     namespace: Option<&Name>,
     device: &dyn RunningDevice,
     secrets: &dyn SecretSource,
 ) -> Result<KitRevoked, RootError> {
-    let pib = open_pib(pib_dir)?;
+    let pib = open_pib(pib_dir, keeper)?;
     let root = match namespace {
         Some(_) => ndn_cert::root_device(&pib, namespace, KIT_WORK)?,
         None => match ndn_cert::root_device_covering(&pib, key, KIT_WORK)? {

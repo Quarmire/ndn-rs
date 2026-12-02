@@ -16,10 +16,12 @@ use ndn_security::FilePib;
 /// identity the node signs Data as (each trusted prefix with its own key).
 /// Without one, the configured identity, else the first trust anchor's.
 /// `root_stores`: one per namespace this node is the root device of, where
-/// its root key lives.
+/// its root key lives. `keys`: where each key of the node's PIB is kept;
+/// `keys_in_files` while any of them is a file key.
 pub(super) fn security_identity_status(
     engine: &ForwarderEngine,
     config: &dyn crate::MgmtConfig,
+    pib: Option<&FilePib>,
     is_ephemeral: bool,
     signing: Option<crate::SigningIdentityInfo>,
     root_stores: Vec<crate::RootStoreInfo>,
@@ -57,7 +59,28 @@ pub(super) fn security_identity_status(
                     .collect()
             })
             .unwrap_or_default(),
+        keys: Vec::new(),
+        keys_in_files: false,
     };
+    if let Some(pib) = pib {
+        let keys = match pib.list_keys() {
+            Ok(keys) => keys,
+            Err(e) => return ControlResponse::error(status::SERVER_ERROR, e.to_string()),
+        };
+        for key in keys {
+            // A key without a private half here (a certificate only) is
+            // kept nowhere; one whose record is unreadable is listed in
+            // `unavailable_keys` by the manager.
+            if let Ok(Some(store)) = pib.key_custody(&key) {
+                report.keys_in_files |= store == ndn_security::KeyStore::File;
+                report.keys.push(crate::KeyCustodyStatus {
+                    key: key.to_string(),
+                    custody: store.to_string(),
+                });
+            }
+        }
+        report.keys.sort_by(|a, b| a.key.cmp(&b.key));
+    }
     if let Some(signing) = signing {
         let key = signing.key.to_string();
         report.identity = Some(identity_of(key.clone()));
@@ -149,6 +172,8 @@ pub(super) fn security_identity_generate(
         Some(n) => n,
         None => return ControlResponse::error(status::BAD_PARAMS, "Name is required"),
     };
+    // The key goes where the PIB's policy for new keys says (the OS
+    // keychain or a file); unset without a keychain it is refused.
     match pib.generate_ed25519(&name) {
         Ok(_signer) => {
             tracing::info!(target: "mgmt.security", name = %name, "security/identity-generate: generated Ed25519 key");
@@ -158,7 +183,18 @@ pub(super) fn security_identity_generate(
             };
             ControlResponse::ok("OK", echo)
         }
-        Err(e) => ControlResponse::error(status::SERVER_ERROR, e.to_string()),
+        Err(e) => pib_refusal(e),
+    }
+}
+
+/// A PIB error as the answer: a key store's refusal with its code and what
+/// to do (§3.4), anything else a server error.
+pub(super) fn pib_refusal(e: ndn_security::PibError) -> ControlResponse {
+    match e {
+        ndn_security::PibError::KeyStore(refused) => {
+            crate::refusal_response(&ndn_cert::report::key_store_refusal(&refused))
+        }
+        e => ControlResponse::error(status::SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -200,7 +236,7 @@ pub(super) fn security_anchor_list(
         (config.localhop_trust_anchor_pib(), "localhop"),
     ] {
         if let Some(p) = path
-            && let Ok(other) = FilePib::open(p, None)
+            && let Ok(other) = FilePib::open(p, pib.and_then(|p| p.keeper().cloned()))
             && let Ok(names) = other.list_anchors()
         {
             push(names, source);
@@ -451,6 +487,7 @@ pub(super) fn security_safebag_import(params: ControlParameters, pib: &FilePib) 
             };
             ControlResponse::ok("OK", echo)
         }
+        Err(e @ ndn_security::PibError::KeyStore(_)) => pib_refusal(e),
         Err(e) => {
             tracing::warn!(
                 target: "mgmt.security",
@@ -477,7 +514,7 @@ pub(super) fn security_key_delete(params: ControlParameters, pib: &FilePib) -> C
             };
             ControlResponse::ok("OK", echo)
         }
-        Err(e) => ControlResponse::error(status::SERVER_ERROR, e.to_string()),
+        Err(e) => pib_refusal(e),
     }
 }
 

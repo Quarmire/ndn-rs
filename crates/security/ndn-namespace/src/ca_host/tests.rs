@@ -97,7 +97,7 @@ fn bob_ca_dir(dir: &Path) -> PathBuf {
 }
 
 async fn prepare_at(cfg: &CaHostConfig, pib: &Path) -> Result<PreparedCa, TrustRefusal> {
-    PreparedCa::prepare(cfg.clone(), Arc::new(PibContextStore::new(pib)), None).await
+    PreparedCa::prepare(cfg.clone(), Arc::new(PibContextStore::new(pib)), None, None).await
 }
 
 fn kinds(prepared: &PreparedCa) -> Vec<&'static str> {
@@ -1009,6 +1009,7 @@ async fn prepare_refuses_before_serving() {
         ephemeral_cfg(Vec::new()),
         Arc::new(PibContextStore::new(no_pib())),
         Some(store),
+        None,
     )
     .await
     .err()
@@ -1140,6 +1141,7 @@ async fn ephemeral_keeps_nothing() {
         cfg.clone(),
         Arc::new(PibContextStore::new(dir.path())),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1159,7 +1161,7 @@ async fn ephemeral_keeps_nothing() {
         "nothing written"
     );
 
-    let again = PreparedCa::prepare(cfg, Arc::new(PibContextStore::new(dir.path())), None)
+    let again = PreparedCa::prepare(cfg, Arc::new(PibContextStore::new(dir.path())), None, None)
         .await
         .unwrap();
     assert!(again.invites().list().is_empty(), "no invite kept");
@@ -1207,4 +1209,133 @@ async fn two_cas_on_one_engine() {
     drop(clients);
     drop(engine);
     shutdown.shutdown().await;
+}
+
+/// A memory keeper, and the same keeper as the process passes it.
+fn memory_keeper() -> (
+    Arc<ndn_security::keeper::MemoryKeeper>,
+    Option<Arc<dyn ndn_security::SecretKeeper>>,
+) {
+    let keeper = Arc::new(ndn_security::keeper::MemoryKeeper::new());
+    (
+        Arc::clone(&keeper),
+        Some(keeper as Arc<dyn ndn_security::SecretKeeper>),
+    )
+}
+
+async fn prepare_kept(
+    cfg: &CaHostConfig,
+    pib: &Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+) -> Result<PreparedCa, TrustRefusal> {
+    PreparedCa::prepare(
+        cfg.clone(),
+        Arc::new(PibContextStore::new(pib)),
+        None,
+        keeper,
+    )
+    .await
+}
+
+/// Every file named as a plaintext private key under `dir`.
+fn plaintext_keys(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(plaintext_keys(&path));
+        } else if matches!(
+            path.file_name().and_then(|f| f.to_str()),
+            Some("private.pkcs8.der" | "private.key")
+        ) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// `protect --all` on a root device moves its root key (a `file` root), its
+/// own admin device key and the CA key into the keychain together; the CA
+/// host then starts and the root signs, both through the process's keeper,
+/// with no plaintext key left; without a keeper the CA host refuses.
+#[tokio::test]
+async fn the_root_device_admin_and_ca_keys_protect_together() {
+    let dir = tempfile::tempdir().unwrap();
+    write_namespace_pib(dir.path()).await;
+    let (_memory, keeper) = memory_keeper();
+    let pib = FilePib::open(dir.path(), keeper.clone()).unwrap();
+    let keys = pib.list_keys().unwrap();
+    for held in [
+        "/home/bob/KEY",
+        "/home/bob/CA/KEY",
+        "/home/bob/admin/desk/KEY",
+    ] {
+        assert!(
+            keys.iter().any(|k| k.has_prefix(&n(held))),
+            "{held} in {keys:?}"
+        );
+    }
+    pib.protect_all().unwrap();
+    for key in &keys {
+        assert_eq!(
+            pib.key_custody(key).unwrap(),
+            Some(ndn_security::KeyStore::OsKeyring),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        pib.new_keys().unwrap(),
+        Some(ndn_security::KeyStore::OsKeyring)
+    );
+    assert_eq!(
+        plaintext_keys(&dir.path().join("keys")),
+        Vec::<PathBuf>::new()
+    );
+
+    let cfg = namespace_cfg(dir.path(), Vec::new());
+    prepare_kept(&cfg, dir.path(), keeper.clone())
+        .await
+        .expect("the CA host opens its kept key");
+    let roots = crate::root::key::open(dir.path(), keeper.clone()).unwrap();
+    roots
+        .store(None, "a test signs")
+        .unwrap()
+        .signer(None)
+        .await
+        .expect("the root opens through the keeper");
+
+    let refused = prepare_kept(&cfg, dir.path(), None).await.err().unwrap();
+    assert_eq!(refused.code, code::KEY_STORE_NOT_BUILT.code, "{refused:?}");
+}
+
+/// A CA host started while the keychain is locked does not serve: it is
+/// refused `keychain-locked` naming its identity and key, retryable, with
+/// what to do; once unlocked the same start serves.
+#[tokio::test]
+async fn a_ca_host_whose_key_is_locked_does_not_serve_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    write_namespace_pib(dir.path()).await;
+    let (memory, keeper) = memory_keeper();
+    FilePib::open(dir.path(), keeper.clone())
+        .unwrap()
+        .protect_all()
+        .unwrap();
+    memory.lock();
+
+    let cfg = namespace_cfg(dir.path(), Vec::new());
+    let refused = prepare_kept(&cfg, dir.path(), keeper.clone())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code, code::KEYCHAIN_LOCKED.code, "{refused:?}");
+    assert!(refused.retry);
+    assert_eq!(refused.param("identity"), Some("/home/bob/CA"));
+    let key = refused.param("key").expect("the key is named").to_owned();
+    assert!(key.starts_with("/home/bob/CA/KEY"), "{key}");
+    assert!(refused.reason.contains("unlock"), "{}", refused.reason);
+
+    memory.unlock();
+    prepare_kept(&cfg, dir.path(), keeper)
+        .await
+        .expect("unlocked, the CA host serves");
 }

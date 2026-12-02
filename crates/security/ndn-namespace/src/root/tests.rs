@@ -152,6 +152,7 @@ fn versions(pib: &Path) -> (u64, u64) {
 fn word_kit(namespace: Option<&str>) -> KitRequest {
     KitRequest {
         pib_dir: PathBuf::new(),
+        keeper: None,
         namespace: namespace.map(n),
         format: KitFormat::Words,
         out: None,
@@ -182,8 +183,8 @@ async fn several_roots_and_none_named_is_refused_listing_them() {
             .await
             .err()
             .unwrap(),
-        schema::root_of(&pib, None).err().unwrap(),
-        key::open(&pib)
+        schema::root_of(&pib, None, None).err().unwrap(),
+        key::open(&pib, None)
             .unwrap()
             .move_to(None, RootStoreKind::SealedFile, &secrets)
             .await
@@ -196,9 +197,9 @@ async fn several_roots_and_none_named_is_refused_listing_them() {
         assert_eq!(e.param("count"), Some("2"));
     }
     // A namespace named whose root this PIB does not hold.
-    let roots = key::open(&pib).unwrap();
+    let roots = key::open(&pib, None).unwrap();
     for e in [
-        schema::root_of(&pib, Some(&n("/b"))).err().unwrap(),
+        schema::root_of(&pib, None, Some(&n("/b"))).err().unwrap(),
         roots.status(Some(&n("/b"))).err().unwrap(),
     ] {
         assert_code(&e, code::OTHER_NAMESPACE_ROOT);
@@ -242,7 +243,7 @@ async fn init_adds_a_root_beside_the_others_and_never_replaces_one() {
             confirm: true,
         }]
     );
-    let kinds: Vec<(Name, RootStoreKind)> = key::open(&pib)
+    let kinds: Vec<(Name, RootStoreKind)> = key::open(&pib, None)
         .unwrap()
         .status(None)
         .unwrap()
@@ -353,15 +354,15 @@ async fn a_revocation_changes_only_the_namespace_of_the_name() {
     let secrets = Secrets::new(b"unused");
     let key = n("/a/member/phone/KEY/k");
 
-    let planned = revoke::plan(&pib, &key, None, None).unwrap();
+    let planned = revoke::plan(&pib, None, &key, None, None).unwrap();
     assert_eq!(planned.root.context.namespace(), &n("/a"));
-    let other = revoke::plan(&pib, &key, Some(&n("/c")), None)
+    let other = revoke::plan(&pib, None, &key, Some(&n("/c")), None)
         .err()
         .unwrap();
     assert_code(&other, code::REVOKE_OTHER_NAMESPACE);
     assert_eq!(other.param("namespace"), Some("/a"));
     assert_eq!(other.param("requested"), Some("/c"));
-    let outside = revoke::plan(&pib, &n("/b/member/x/KEY/k"), None, None)
+    let outside = revoke::plan(&pib, None, &n("/b/member/x/KEY/k"), None, None)
         .err()
         .unwrap();
     assert_code(&outside, code::REVOKE_OUTSIDE_NAMESPACE);
@@ -381,7 +382,7 @@ async fn a_revocation_changes_only_the_namespace_of_the_name() {
 
     // The running device refuses the version: nothing changed.
     let refused = revoke::revoke(
-        revoke::plan(&pib, &key, None, None).unwrap(),
+        revoke::plan(&pib, None, &key, None, None).unwrap(),
         &key,
         &pib,
         &Device::Refusing(pib.clone()),
@@ -399,7 +400,7 @@ async fn a_revocation_changes_only_the_namespace_of_the_name() {
 
     // No device runs: v2 of /a is kept for its next start; /c is untouched.
     let revoked = revoke::revoke(
-        revoke::plan(&pib, &key, None, None).unwrap(),
+        revoke::plan(&pib, None, &key, None, None).unwrap(),
         &key,
         &pib,
         &Device::NotRunning,
@@ -413,7 +414,7 @@ async fn a_revocation_changes_only_the_namespace_of_the_name() {
     assert!(matches!(revoked.handed_over, HandedOver::Stored { .. }));
     assert_eq!(versions(&pib), (2, 1));
 
-    let again = revoke::plan(&pib, &key, None, None).unwrap();
+    let again = revoke::plan(&pib, None, &key, None, None).unwrap();
     assert!(again.adding.is_empty());
     let nothing = revoke::revoke(again, &key, &pib, &Device::NotRunning, &secrets)
         .await
@@ -456,10 +457,12 @@ async fn a_revocation_with_a_cut_and_a_readmission_into_it() {
     let cut = given.file.cut.clone();
 
     let other = bounded(&n("/a/member/tablet/KEY/t"));
-    let refused = revoke::plan(&pib, &key, None, Some(other)).err().unwrap();
+    let refused = revoke::plan(&pib, None, &key, None, Some(other))
+        .err()
+        .unwrap();
     assert_code(&refused, code::CUT_REFUSED);
 
-    let planned = revoke::plan(&pib, &key, None, Some(given.clone())).unwrap();
+    let planned = revoke::plan(&pib, None, &key, None, Some(given.clone())).unwrap();
     let revoked = revoke::revoke(planned, &key, &pib, &Device::NotRunning, &secrets)
         .await
         .unwrap();
@@ -483,7 +486,7 @@ async fn a_revocation_with_a_cut_and_a_readmission_into_it() {
                 bytes::Bytes::from(vec![seq as u8; 32]),
             ))
     };
-    let planned = readmit::plan(&pib, &key, &[full(7)], None).unwrap();
+    let planned = readmit::plan(&pib, None, &key, &[full(7)], None).unwrap();
     assert_eq!(planned.adding, vec![full(7)]);
     let readmitted = readmit::readmit(planned, &pib, &Device::NotRunning, &secrets)
         .await
@@ -506,11 +509,13 @@ async fn a_revocation_with_a_cut_and_a_readmission_into_it() {
             code::READMIT_REFUSED,
         ),
     ] {
-        let refused = readmit::plan(&pib, &asked, &names, None).err().unwrap();
+        let refused = readmit::plan(&pib, None, &asked, &names, None)
+            .err()
+            .unwrap();
         assert_code(&refused, expected);
     }
     let nothing = readmit::readmit(
-        readmit::plan(&pib, &key, &[full(7), full(2)], None).unwrap(),
+        readmit::plan(&pib, None, &key, &[full(7), full(2)], None).unwrap(),
         &pib,
         &Device::NotRunning,
         &secrets,
@@ -540,7 +545,7 @@ async fn a_revocation_with_a_tip_cut_signs_without_a_manifest() {
     file.held_before = Some(1_000);
     let given = GivenCut { file, lost: 1_000 };
 
-    let planned = revoke::plan(&pib, &key, None, Some(given.clone())).unwrap();
+    let planned = revoke::plan(&pib, None, &key, None, Some(given.clone())).unwrap();
     let revoked = revoke::revoke(planned, &key, &pib, &Device::NotRunning, &secrets)
         .await
         .unwrap();
@@ -576,7 +581,8 @@ async fn readmit_adds_an_exact_entry_to_a_tip_cut() {
     cut.set_key_digest([3; 32]);
     let mut file = CutFile::new(cut);
     file.held_before = Some(1_000);
-    let planned = revoke::plan(&pib, &key, None, Some(GivenCut { file, lost: 1_000 })).unwrap();
+    let planned =
+        revoke::plan(&pib, None, &key, None, Some(GivenCut { file, lost: 1_000 })).unwrap();
     revoke::revoke(planned, &key, &pib, &Device::NotRunning, &secrets)
         .await
         .unwrap();
@@ -590,7 +596,7 @@ async fn readmit_adds_an_exact_entry_to_a_tip_cut() {
                 bytes::Bytes::from(vec![seq as u8; 32]),
             ))
     };
-    let planned = readmit::plan(&pib, &key, &[full(7)], None).unwrap();
+    let planned = readmit::plan(&pib, None, &key, &[full(7)], None).unwrap();
     assert_eq!(planned.adding, vec![full(7)]);
     let readmitted = readmit::readmit(planned, &pib, &Device::NotRunning, &secrets)
         .await
@@ -611,7 +617,7 @@ async fn readmit_adds_an_exact_entry_to_a_tip_cut() {
 
     // Listed already: nothing to sign.
     let nothing = readmit::readmit(
-        readmit::plan(&pib, &key, &[full(7)], None).unwrap(),
+        readmit::plan(&pib, None, &key, &[full(7)], None).unwrap(),
         &pib,
         &Device::NotRunning,
         &secrets,
@@ -641,7 +647,8 @@ async fn readmit_adds_an_exact_entry_below_a_tip() {
     cut.set_key_digest([3; 32]);
     let mut file = CutFile::new(cut);
     file.held_before = Some(1_000);
-    let planned = revoke::plan(&pib, &key, None, Some(GivenCut { file, lost: 1_000 })).unwrap();
+    let planned =
+        revoke::plan(&pib, None, &key, None, Some(GivenCut { file, lost: 1_000 })).unwrap();
     revoke::revoke(planned, &key, &pib, &Device::NotRunning, &secrets)
         .await
         .unwrap();
@@ -655,7 +662,7 @@ async fn readmit_adds_an_exact_entry_below_a_tip() {
                 bytes::Bytes::from(vec![seq as u8; 32]),
             ))
     };
-    let planned = readmit::plan(&pib, &key, &[full(2)], None).unwrap();
+    let planned = readmit::plan(&pib, None, &key, &[full(2)], None).unwrap();
     assert_eq!(planned.adding, vec![full(2)]);
     let readmitted = readmit::readmit(planned, &pib, &Device::NotRunning, &secrets)
         .await
@@ -668,7 +675,7 @@ async fn readmit_adds_an_exact_entry_below_a_tip() {
     assert_eq!(cut.tip_for(&notes).map(|t| t.seq), Some(4));
 
     let nothing = readmit::readmit(
-        readmit::plan(&pib, &key, &[full(2)], None).unwrap(),
+        readmit::plan(&pib, None, &key, &[full(2)], None).unwrap(),
         &pib,
         &Device::NotRunning,
         &secrets,
@@ -730,17 +737,17 @@ async fn a_recovery_kit_changes_only_its_namespace() {
     );
 
     // Revoking: in the namespace covering the key, or the one named.
-    let outside = kit::revoke(&pib, &n("/b/KEY/r00"), None, &device, &secrets)
+    let outside = kit::revoke(&pib, None, &n("/b/KEY/r00"), None, &device, &secrets)
         .await
         .unwrap_err();
     assert_code(&outside, code::REVOKE_OUTSIDE_NAMESPACE);
     assert_eq!(outside.param("namespace"), Some("/a,/c"));
-    let not_a_kit = kit::revoke(&pib, &created.key, Some(&n("/a")), &device, &secrets)
+    let not_a_kit = kit::revoke(&pib, None, &created.key, Some(&n("/a")), &device, &secrets)
         .await
         .unwrap_err();
     assert_code(&not_a_kit, code::NOT_A_RECOVERY_KIT);
     assert_eq!(not_a_kit.param("namespace"), Some("/a"));
-    let revoked = kit::revoke(&pib, &created.key, None, &device, &secrets)
+    let revoked = kit::revoke(&pib, None, &created.key, None, &device, &secrets)
         .await
         .unwrap();
     assert_eq!(revoked.namespace, n("/c"));
@@ -753,7 +760,7 @@ async fn a_recovery_kit_changes_only_its_namespace() {
 async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
     let (_dir, pib) = two_roots().await;
     let secrets = Secrets::new(b"correct horse");
-    let moved = key::open(&pib)
+    let moved = key::open(&pib, None)
         .unwrap()
         .move_to(Some(&n("/a")), RootStoreKind::SealedFile, &secrets)
         .await
@@ -770,7 +777,7 @@ async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
             confirm: true,
         }]
     );
-    let kinds: Vec<RootStoreKind> = key::open(&pib)
+    let kinds: Vec<RootStoreKind> = key::open(&pib, None)
         .unwrap()
         .status(None)
         .unwrap()
@@ -781,7 +788,7 @@ async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
 
     // Signing in /a now unlocks that root with its passphrase.
     let key = n("/a/member/phone/KEY/k");
-    let plan = revoke::plan(&pib, &key, None, None).unwrap();
+    let plan = revoke::plan(&pib, None, &key, None, None).unwrap();
     revoke::revoke(plan, &key, &pib, &Device::NotRunning, &secrets)
         .await
         .unwrap();
@@ -796,7 +803,7 @@ async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
     // A wrong passphrase signs nothing.
     let wrong = Secrets::new(b"wrong");
     let tablet = n("/a/member/tablet/KEY/k");
-    let plan = revoke::plan(&pib, &tablet, None, None).unwrap();
+    let plan = revoke::plan(&pib, None, &tablet, None, None).unwrap();
     let refused = revoke::revoke(plan, &tablet, &pib, &Device::NotRunning, &wrong)
         .await
         .unwrap_err();
@@ -809,7 +816,7 @@ async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
 async fn a_schema_update_without_change_signs_nothing() {
     let (_dir, pib) = two_roots().await;
     let secrets = Secrets::new(b"unused");
-    let root = schema::root_of(&pib, Some(&n("/c"))).unwrap();
+    let root = schema::root_of(&pib, None, Some(&n("/c"))).unwrap();
     assert_eq!(root.context.namespace(), &n("/c"));
     let update = schema::plan_update(root, &PolicyInput::default(), false).unwrap();
     assert!(update.plan.change.is_empty());
@@ -870,14 +877,14 @@ async fn the_root_devices_own_lapsed_key_is_listed_to_end() {
         .as_millis() as u64;
     let a = n("/a");
     assert!(
-        end_keys::pending(&pib, Some(&a), now)
+        end_keys::pending(&pib, None, Some(&a), now)
             .unwrap()
             .ending
             .is_empty()
     );
 
     let eleven_years = 11 * 365 * 24 * 3600 * 1000;
-    let later = end_keys::pending(&pib, Some(&a), now + eleven_years).unwrap();
+    let later = end_keys::pending(&pib, None, Some(&a), now + eleven_years).unwrap();
     let keys: Vec<String> = later.ending.iter().map(|e| e.key.to_string()).collect();
     assert_eq!(keys, ["/a/admin/desk/KEY/device"]);
     assert!(matches!(
@@ -905,7 +912,7 @@ async fn a_key_revoked_at_the_ca_only_is_listed_to_end() {
         &desk.name.to_string(),
     )
     .unwrap();
-    let pending = end_keys::pending(&pib, Some(&a), now).unwrap();
+    let pending = end_keys::pending(&pib, None, Some(&a), now).unwrap();
     assert_eq!(
         pending.ending,
         [ndn_cert::EndingKey {
@@ -913,5 +920,56 @@ async fn a_key_revoked_at_the_ca_only_is_listed_to_end() {
             why: ndn_cert::Ending::CaRevoked,
             held_before: desk.valid_from / 1_000_000,
         }]
+    );
+}
+
+/// An `os-keyring` root made by `init` opens in every later root operation
+/// given the process's keeper, and refuses `key-store-not-built` (never a
+/// fallback) without one.
+#[tokio::test]
+async fn an_os_keyring_root_opens_in_root_operations_with_the_process_keeper() {
+    let dir = tempfile::tempdir().unwrap();
+    let pib = dir.path().to_path_buf();
+    let keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>> = Some(std::sync::Arc::new(
+        ndn_security::keeper::MemoryKeeper::new(),
+    ));
+    let made = init::init(
+        InitRequest {
+            pib_dir: pib.clone(),
+            namespace: InitNamespace::Named(n("/k")),
+            device: "desk".into(),
+            force: false,
+            stated: PolicyInput::default(),
+            root: RootStoreChoice::OsKeyring,
+            keeper: keeper.clone(),
+            key_store: Some(ndn_security::KeyStore::OsKeyring),
+        },
+        &Secrets::new(b"unused"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(made.persisted.root_store.kind(), RootStoreKind::OsKeyring);
+
+    let roots = key::open(&pib, keeper.clone()).unwrap();
+    let store = roots.store(None, "a test signs").unwrap();
+    let signer = store.signer(None).await.unwrap();
+    assert_eq!(signer.key_name(), store.key_name());
+    let device = made.persisted.device_key.clone();
+    let planned = revoke::plan(&pib, keeper.clone(), &device, None, None).unwrap();
+    assert_eq!(planned.root.context.namespace(), &n("/k"));
+    schema::root_of(&pib, keeper.clone(), None).unwrap();
+    end_keys::pending(&pib, keeper.clone(), None, 0).unwrap();
+
+    let without = key::open(&pib, None).unwrap();
+    let refused = without
+        .store(None, "a test signs")
+        .unwrap()
+        .signer(None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(refused, ndn_cert::RootStoreError::NotBuilt { .. }),
+        "{refused:?}"
     );
 }

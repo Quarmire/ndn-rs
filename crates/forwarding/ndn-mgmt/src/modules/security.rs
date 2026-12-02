@@ -60,7 +60,14 @@ async fn handle_security(
         v if v == verb::SCHEMA_LIST => return security_schema_list(engine),
         v if v == verb::SCHEMA_SET => return security_schema_set(params, engine),
         v if v == verb::IDENTITY_STATUS => {
-            return security_identity_status(engine, config, is_ephemeral, signing, root_stores);
+            return security_identity_status(
+                engine,
+                config,
+                pib,
+                is_ephemeral,
+                signing,
+                root_stores,
+            );
         }
         v if v == verb::POLICY_GET => return security_policy_get(config, runtime_policy),
         v if v == verb::POLICY_SET => {

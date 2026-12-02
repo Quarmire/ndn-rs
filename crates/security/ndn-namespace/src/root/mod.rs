@@ -85,9 +85,13 @@ pub use device::{DeviceSession, Reach, RunningDevice};
 pub use error::{RootError, Source};
 pub use secret::{SecretKind, SecretPurpose, SecretRequest, SecretSource, VersionChange};
 
-/// The PIB at `pib_dir`, which must exist (`pib-unreadable`).
-pub(crate) fn open_pib(pib_dir: &Path) -> Result<FilePib, RootError> {
-    FilePib::open(pib_dir, None).map_err(|e| pib_unreadable(pib_dir, e))
+/// The PIB at `pib_dir`, which must exist (`pib-unreadable`), opened with
+/// the process's `keeper` (an `os-keyring` root or key opens through it).
+pub(crate) fn open_pib(
+    pib_dir: &Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+) -> Result<FilePib, RootError> {
+    FilePib::open(pib_dir, keeper).map_err(|e| pib_unreadable(pib_dir, e))
 }
 
 /// The PIB at `pib_dir`, created when missing (`pib-unreadable`), opened

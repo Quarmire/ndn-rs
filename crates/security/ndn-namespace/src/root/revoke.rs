@@ -61,11 +61,12 @@ use crate::admin::HandedOver;
 /// empty: the held version revokes them all already, nothing to sign.
 pub fn plan(
     pib_dir: &Path,
+    keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>>,
     name: &Name,
     namespace: Option<&Name>,
     cut: Option<GivenCut>,
 ) -> Result<RevocationPlan, RootError> {
-    let pib = open_pib(pib_dir)?;
+    let pib = open_pib(pib_dir, keeper)?;
     let plan = ndn_cert::plan_revocation(&pib, name, cut)?;
     let held = plan.root.context.namespace();
     if let Some(asked) = namespace
