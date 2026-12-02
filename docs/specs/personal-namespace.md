@@ -131,7 +131,13 @@ open does not serve and says why.
   secret goes to the keychain when one is reachable and is otherwise
   refused `no-default-key-store` before anything is written (as
   `no-default-root-store` for roots); scripted
-  and headless installs give `--key-store file`. `ndn-fwd key store
+  and headless installs give `--key-store file`. Whenever the store in
+  effect for `init`/`recover` (given or recorded) is `os-keyring`, the
+  keychain is probed first: no keychain in the process is
+  `key-store-not-built`, a locked one `keychain-locked`, before any
+  passphrase is asked, any PIB written, or `--force` deletes anything.
+  `SecurityManager::auto_init` refuses the same way before it creates a
+  PIB directory. `ndn-fwd key store
   os-keyring|file` changes the policy for keys made from now on (an
   `os-keyring` choice the process cannot reach is refused at once); keys
   made before stay where they are.
@@ -139,15 +145,36 @@ open does not serve and says why.
   never at start (`FilePib::protect`): (1) probe the keychain, refusing
   before anything is touched; (2) write `private.sealed` beside the
   plaintext and put its secret in the keychain; (3) write `custody.toml` by
-  rename, the commit point; (4) open the key through the keychain and
-  compare it with the plaintext's public key; (5) shred the plaintext. A
+  rename, the commit point — every rename is followed by an `fsync` of its
+  directory, so (2) and (3) are durable before (5); (4) open the key
+  through the keychain and compare it with the plaintext's public key; (5)
+  shred the plaintext: renamed to `<file>.shred` first, so a crash part
+  way leaves a tombstone that is never read as the key. A
   crash before (3) leaves the file key authoritative (the next `protect`
   overwrites the leftovers); after (3) the key is refused
   `key-store-inconsistent` until `protect` is run again, which finishes
-  (4) and (5). `--all` also seals every secret and sets `new_keys =
-  "os-keyring"`. A running daemon keeps the keys it opened; it opens them
+  (4) and (5) — and when the kept copy does not open (sealed file or entry
+  lost, or another seal) and the plaintext is the key the record names,
+  seals it again first. Every `protect` also shreds the item's leftovers
+  (tombstones, temp files of an unfinished write). An interrupted secret
+  move is finished by `--all`. `--all` walks every directory of `keys/`
+  and `secrets/`: it protects each item with plaintext on disk (a file
+  item or an interrupted move), skips an item that never committed
+  (removing its stale sealed file), refuses a directory holding plaintext
+  without a readable name, then sets `new_keys = "os-keyring"`. A running
+  daemon keeps the keys it opened; it opens them
   through the keychain at its next start. There is no reverse verb: moving
   keys to a headless host is a new enrolment, not a key copy.
+- **Deleting.** Deleting or replacing a kept key or secret (`key-delete`,
+  `init --force`, a re-made item under the `file` policy) and removing an
+  `os-keyring` root remove the keychain entry only when the record names
+  this PIB's own entry (kind and `<name> @ <canonical PIB path>`): a copied
+  PIB never deletes the entries of the PIB it was copied from.
+- **Status.** `ndn-fwd status` and `security/identity-status` list each key
+  and secret with its custody: `os-keyring`, `file`, `interrupted-move`
+  (record and plaintext both; the plaintext is still on disk), or
+  `unreadable` with its refusal (never left out). "Keys in files" is set
+  while any key or secret has its plaintext on disk.
 - **At run time.** Keys open at start; the signer holds the decrypted key,
   zeroed on drop. Locking the keychain later does not stop a running
   daemon; a restart while locked is refused `keychain-locked`.
@@ -155,6 +182,17 @@ open does not serve and says why.
 The root store's `os-keyring` root shares the mechanism: a SafeBag
 (`root-keychain.safebag`, PBES2 as `sealed-file`) whose random passphrase
 the same keeper keeps; a lost entry there is `root-keychain-entry-missing`.
+A keychain entry this PIB did not write (not a 32-octet secret in the
+expected form, or several matching entries) is `keychain-entry-malformed`,
+never read as another secret.
+
+**Dashboard keyguard migration (entries written before R8).** On
+Linux/Windows the keyguard formerly stored its SafeBag passphrase (64
+lowercase hex digits) as the keychain password. On release, an entry that
+reads Malformed and is exactly that shape is decoded, rewritten as base64
+in the same entry, read back and compared, and only then used; the rewrite
+replaces the hex. Any other malformed entry is refused
+`keychain-entry-malformed` and left alone. ndn-ext 7108e69.
 
 **What the key store does not protect** (stated, not hidden):
 - On Linux, malware running as the same user while the keychain is
@@ -173,7 +211,33 @@ the same keeper keeps; a lost entry there is `root-keychain-entry-missing`.
   unsigned or re-signed holder binary resets it, and the person is asked
   again after each upgrade. A prompt is a boundary only if read.
 - Shredding the plaintext in `key protect` does not remove copies in
-  backups or snapshots taken before; the verb says so.
+  backups or snapshots taken before; the verb says so. On copy-on-write
+  filesystems (btrfs, zfs) and SSDs the overwritten blocks may survive
+  too; full-disk encryption covers that.
+
+**Key-store residuals** (known, not fixed; Low/Info):
+- Replacing a kept item under the same name (re-import, regenerate) is not
+  atomic: the sealed file and entry are overwritten before the record, so a
+  crash between them leaves the old record with a new seal
+  (`key-store-wrong-key`); two concurrent `protect` runs on one item can
+  interleave. Per-seal generation ids and an item lock would close it (Low, R8 L4).
+- `MemoryKeeper` (test double, `memory-keeper` feature) records kind
+  `os-keyring`; nothing but `[dev-dependencies]` use and the forbidden-feature
+  checks keep it out of shipped builds (Low, R8 L6).
+- ndn-mobile `tools/check-forbidden-features.sh` does not yet list
+  `memory-keeper` (the ndn-ext and ndn-fwd copies do) (Low, R8 L6).
+- keyring `TooLong` (service/account longer than the keychain allows) is
+  reported `Unreachable`, not a precise reason (Low, R8 L7).
+- The AEAD associated data and the keychain account bind the name's URI
+  text; a change to `Name`'s URI formatting would refuse every kept item
+  (`key-store-wrong-key` / `keychain-entry-missing`). The TLV encoding
+  would be stabler (Info, R8 I2).
+- The Linux keeper talks to Secret Service with `EncryptionType::Plain`
+  and keyring/dbus copy the secret into buffers never zeroed: within the
+  same-uid non-boundary above (Info, R8 I4).
+- `key protect --all` also seals the key of a `file`-kind root (the root
+  store reads it through the PIB); the root descriptor still says `file`,
+  and `root status` does not show the key's custody (Info, R8 I5).
 
 ## 3. Wire objects (all exist today unless marked NEW)
 
