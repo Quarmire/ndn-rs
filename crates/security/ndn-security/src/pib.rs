@@ -195,36 +195,35 @@ impl FilePib {
     /// Where the private key of `key_name` is kept, decided from its
     /// directory (`None`: the PIB holds no private key of it). A record of a
     /// kind no keeper keeps is refused.
-    pub fn key_custody(&self, key_name: &Name) -> Result<Option<KeyStore>, PibError> {
-        let Some(dir) = self.existing_key_dir(key_name) else {
-            return Ok(None);
-        };
-        Ok(match custody_in(&dir, KEY_PLAIN)? {
-            Custody::Absent => None,
-            Custody::File => Some(KeyStore::File),
-            Custody::Record { record, .. } if record.kind == KeyStore::OsKeyring.as_str() => {
-                Some(KeyStore::OsKeyring)
-            }
-            Custody::Record { record, .. } => {
-                return Err(KeyStoreRefusal::Unknown {
-                    key: key_name.to_string(),
-                    kind: record.kind,
-                }
-                .into());
-            }
-        })
+    pub fn key_custody(&self, key_name: &Name) -> Result<Option<KeyCustody>, PibError> {
+        let item = self.key_item(key_name)?;
+        item_custody(&item)
+    }
+
+    /// [`key_custody`](Self::key_custody) for the secret kept under `name`.
+    pub fn secret_custody(&self, name: &Name) -> Result<Option<KeyCustody>, PibError> {
+        let item = self.secret_item(name)?;
+        item_custody(&item)
+    }
+
+    /// The names of the secrets the PIB keeps ([`store_secret`](Self::store_secret)).
+    pub fn list_secrets(&self) -> Result<Vec<Name>, PibError> {
+        list_names_in(&self.root.join(SECRETS_DIR))
     }
 
     /// Move the file key `key_name` into the keeper (SHAPES-R8 §3.5): probe
     /// the keeper (refusing before anything is touched), write
     /// `private.sealed` and put its secret, write `custody.toml` by rename
-    /// (the commit point), open the key through the keeper and compare its
-    /// public key, then shred the plaintext. A crash before the record
-    /// leaves the file key authoritative (this overwrites the leftovers);
-    /// after it, the key is refused `key-store-inconsistent` until this is
-    /// run again, which finishes the last two steps. A key kept already is
-    /// left as it is. Shredding does not reach copies in backups or
-    /// snapshots.
+    /// (the commit point, made durable with its directory), open the key
+    /// through the keeper and compare its public key, then shred the
+    /// plaintext. A crash before the record leaves the file key
+    /// authoritative (this overwrites the leftovers); after it, the key is
+    /// refused `key-store-inconsistent` until this is run again, which
+    /// finishes the last two steps (sealing the plaintext again when the
+    /// kept copy does not open and the plaintext is the key the record
+    /// names). A key kept already is left as it is, its leftovers
+    /// (shred tombstones, temp files) shredded. Shredding does not reach
+    /// copies in backups or snapshots.
     pub fn protect(&self, key_name: &Name) -> Result<(), PibError> {
         let item = self.key_item(key_name)?;
         self.protect_item(&item)
@@ -236,17 +235,58 @@ impl FilePib {
         self.protect_item(&item)
     }
 
-    /// Protect every file key and secret of the PIB, then record that new
-    /// ones go to the keeper (`protect --all`).
+    /// Protect every key and secret of the PIB that has plaintext on disk
+    /// (a file item, an interrupted move, a leftover), then record that new
+    /// ones go to the keeper (`protect --all`). Walks the item directories,
+    /// not the names: a directory holding plaintext without a readable name
+    /// is refused, never skipped; an item with nothing to open (a write
+    /// that never committed) is skipped and its stale sealed file removed.
     pub fn protect_all(&self) -> Result<(), PibError> {
-        self.keeper_probe(&self.root.display().to_string())?;
-        for key in self.list_keys()? {
-            if self.key_custody(&key)? == Some(KeyStore::File) {
-                self.protect(&key)?;
+        self.keeper_probe_pib()?;
+        for (sub, is_key) in [("keys", true), (SECRETS_DIR, false)] {
+            let base = self.root.join(sub);
+            let entries = match std::fs::read_dir(&base) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let dir = entry?.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let (plain, sealed) = if is_key {
+                    (KEY_PLAIN, KEY_SEALED)
+                } else {
+                    (SECRET_PLAIN, SECRET_SEALED)
+                };
+                let name = std::fs::read_to_string(dir.join("name.uri"))
+                    .ok()
+                    .and_then(|uri| name_from_uri(uri.trim()).ok())
+                    .filter(|name| dir.file_name() == Some(name_hash(name).as_ref()));
+                let Some(name) = name else {
+                    if holds_plaintext(&dir, plain)? {
+                        return Err(PibError::Corrupt(format!(
+                            "{} holds a private key or secret in plaintext but no readable \
+                             name: nothing was protected past it; move that directory out of \
+                             the PIB, then run `key protect --all` again",
+                            dir.display()
+                        )));
+                    }
+                    continue;
+                };
+                let item = if is_key {
+                    self.key_item(&name)?
+                } else {
+                    self.secret_item(&name)?
+                };
+                if let Custody::Absent = custody_in(&item.dir, item.plain)? {
+                    secure_fs::shred_file(&item.dir.join(sealed))?;
+                    shred_leftovers(&item.dir, plain)?;
+                    continue;
+                }
+                self.protect_item(&item)?;
             }
-        }
-        for name in list_names_in(&self.root.join(SECRETS_DIR))? {
-            self.protect_secret(&name)?;
         }
         self.set_new_keys(KeyStore::OsKeyring)
     }
@@ -311,7 +351,7 @@ impl FilePib {
     /// keeper; otherwise the entry stays, logged).
     pub fn delete_key(&self, key_name: &Name) -> Result<(), PibError> {
         if let Some(dir) = self.existing_key_dir(key_name) {
-            self.forget_record(&dir, KEY_SEALED, key_name);
+            self.forget_record(&dir, KEY_SERVICE, KEY_SEALED, key_name);
             for secret in KEY_PLAIN {
                 secure_fs::shred_file(&dir.join(secret))?;
             }
@@ -359,6 +399,7 @@ impl FilePib {
                 plaintext: true, ..
             } => Err(KeyStoreRefusal::Inconsistent {
                 key: name.to_string(),
+                secret: true,
             }
             .into()),
             Custody::Record { record, .. } => self.open_recorded(&item, &record).map(Some),
@@ -484,9 +525,10 @@ impl FilePib {
         use ndn_packet::Data;
         let bag = SafeBag::decode(safebag_wire)
             .map_err(|e| PibError::Corrupt(format!("SafeBag decode: {e}")))?;
-        let pkcs8 = bag
-            .decrypt_pkcs8(passphrase)
-            .map_err(|e| PibError::Corrupt(format!("SafeBag decrypt: {e}")))?;
+        let pkcs8 = Zeroizing::new(
+            bag.decrypt_pkcs8(passphrase)
+                .map_err(|e| PibError::Corrupt(format!("SafeBag decrypt: {e}")))?,
+        );
         let cert_data = Data::decode(Bytes::copy_from_slice(&bag.certificate))
             .map_err(|e| PibError::Corrupt(format!("cert Data decode: {e:?}")))?;
         let cert = Certificate::decode(&cert_data)
@@ -502,7 +544,6 @@ impl FilePib {
         }
         // Fail fast on unsupported algorithms before writing to disk.
         let signer = signer_from_pkcs8(&pkcs8, key_name)?;
-        let pkcs8 = Zeroizing::new(pkcs8);
         self.write_new_key(key_name, &pkcs8, &signer.public_key().unwrap_or_default())?;
         let dir = self.key_dir(key_name)?;
         self.store_cert_wire(&dir, &cert.name, &bag.certificate)?;
@@ -528,6 +569,7 @@ impl FilePib {
                 plaintext: true, ..
             } => Err(KeyStoreRefusal::Inconsistent {
                 key: key_name.to_string(),
+                secret: false,
             }
             .into()),
             Custody::Record { record, .. } => {
@@ -772,6 +814,19 @@ impl FilePib {
         }
     }
 
+    /// The keeper, reachable and unlocked, for what the whole PIB needs.
+    fn keeper_probe_pib(&self) -> Result<&Arc<dyn SecretKeeper>, PibError> {
+        let pib = self.root.display().to_string();
+        let keeper = self
+            .keeper
+            .as_ref()
+            .ok_or_else(|| KeyStoreRefusal::PibNotBuilt { pib: pib.clone() })?;
+        keeper
+            .probe()
+            .map_err(|error| KeyStoreRefusal::PibKeeper { pib, error })?;
+        Ok(keeper)
+    }
+
     /// The keeper, reachable and unlocked; `what` names what needs it.
     fn keeper_probe(&self, what: &str) -> Result<&Arc<dyn SecretKeeper>, PibError> {
         let keeper = self
@@ -796,25 +851,27 @@ impl FilePib {
                 self.keeper_probe(&name.to_string())?;
                 Ok(KeyStore::OsKeyring)
             }
-            None => {
-                let no_default = |reason: String| KeyStoreRefusal::NoDefault {
-                    pib: self.root.display().to_string(),
-                    reason,
-                };
-                let Some(keeper) = &self.keeper else {
-                    return Err(no_default("this build has no OS keychain support".into()).into());
-                };
-                match keeper.probe() {
-                    Ok(()) => Ok(KeyStore::OsKeyring),
-                    Err(KeeperError::Unreachable { reason }) => Err(no_default(reason).into()),
-                    Err(error) => Err(KeyStoreRefusal::Keeper {
-                        key: name.to_string(),
-                        error,
-                    }
-                    .into()),
-                }
-            }
+            None => Ok(keeper::default_store(
+                &self.root.display().to_string(),
+                self.keeper.as_deref(),
+            )?),
         }
+    }
+
+    /// Whether a new key `name` could be made in the PIB at `root`, decided
+    /// as making it decides ([`new_keys`](Self::new_keys), the keeper),
+    /// without creating the PIB: a caller about to create one refuses
+    /// before any directory is made.
+    pub fn check_new_key(
+        root: &Path,
+        keeper: Option<&Arc<dyn SecretKeeper>>,
+        name: &Name,
+    ) -> Result<(), PibError> {
+        let pib = FilePib {
+            root: root.to_path_buf(),
+            keeper: keeper.cloned(),
+        };
+        pib.new_item_store(name).map(|_| ())
     }
 
     /// Persist a new private key `pkcs8` (public half `public_key`) where
@@ -843,7 +900,7 @@ impl FilePib {
     ) -> Result<(), PibError> {
         match store {
             KeyStore::File => {
-                self.forget_record(&item.dir, item.sealed, item.name);
+                self.forget_record(&item.dir, item.service, item.sealed, item.name);
                 for extra in &item.plain[1..] {
                     secure_fs::shred_file(&item.dir.join(extra))?;
                 }
@@ -935,16 +992,24 @@ impl FilePib {
     }
 
     /// Remove `dir`'s record and sealed file (shredded), forgetting the
-    /// keeper entry when this process has the keeper. Best effort: what
-    /// cannot be removed is logged.
-    fn forget_record(&self, dir: &Path, sealed: &str, name: &Name) {
+    /// keeper entry when this process has the keeper and the record names
+    /// this PIB's own entry of `name` (kind and entry): a record copied
+    /// from another PIB names that PIB's entry, which stays. Best effort:
+    /// what cannot be removed is logged.
+    fn forget_record(&self, dir: &Path, service: &str, sealed: &str, name: &Name) {
         let path = dir.join(CUSTODY_FILE);
         if let Ok(text) = std::fs::read_to_string(&path) {
             match (CustodyRecord::decode(&text), &self.keeper) {
-                (Ok(record), Some(keeper)) => {
+                (Ok(record), Some(keeper))
+                    if record.kind == keeper.kind()
+                        && record.entry == self.entry_for(service, name) =>
+                {
                     if let Err(e) = keeper.delete(&record.entry) {
                         tracing::warn!(target: "security", %name, entry = %record.entry, error = %e, "could not remove the keychain entry");
                     }
+                }
+                (Ok(record), Some(_)) => {
+                    tracing::warn!(target: "security", %name, entry = %record.entry, kind = %record.kind, "the custody record names another PIB's entry (a copied PIB) or another kind: that entry stays");
                 }
                 (Ok(record), None) => {
                     tracing::warn!(target: "security", %name, entry = %record.entry, "no keychain in this process: its entry stays");
@@ -979,7 +1044,7 @@ impl FilePib {
             }
             Custody::Record {
                 plaintext: false, ..
-            } => return Ok(()),
+            } => return shred_leftovers(&item.dir, item.plain),
             Custody::Record { record, .. } => {
                 self.keeper_probe(&item.name.to_string())?;
                 record
@@ -1000,7 +1065,22 @@ impl FilePib {
         // Past the commit point: the kept item must open and be the
         // plaintext's before the plaintext goes.
         let plain = Self::read_plain(item)?;
-        let opened = self.open_recorded(item, &record)?;
+        let (record, opened) = match self.open_recorded(item, &record) {
+            Ok(opened) => (record, opened),
+            // The record committed but its sealed file or entry did not
+            // survive (or holds another seal): the plaintext is the only
+            // copy. Sealed again only when it is the key the record names.
+            Err(e) if kept_copy_lost(&e) => {
+                if item.is_key {
+                    check_recorded_key(&plain, item.name, &record)?;
+                }
+                let keeper = self.keeper_probe(&item.name.to_string())?;
+                let record = self.seal_item(item, keeper.as_ref(), &plain, &record.public_key)?;
+                let opened = self.open_recorded(item, &record)?;
+                (record, opened)
+            }
+            Err(e) => return Err(e),
+        };
         let same = if item.is_key {
             check_recorded_key(&opened, item.name, &record)?;
             let a = signer_from_pkcs8(&opened, item.name)?.public_key();
@@ -1020,7 +1100,7 @@ impl FilePib {
         for file in item.plain {
             secure_fs::shred_file(&item.dir.join(file))?;
         }
-        Ok(())
+        shred_leftovers(&item.dir, item.plain)
     }
 
     fn anchor_dir(&self, name: &Name) -> Result<PathBuf, PibError> {
@@ -1053,6 +1133,118 @@ struct Item<'a> {
     plain: &'static [&'static str],
     sealed: &'static str,
     is_key: bool,
+}
+
+/// Where one key or secret is kept, as status reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyCustody {
+    /// Plaintext in the PIB: readable by every program of the user.
+    File,
+    /// Sealed by the OS keychain; no plaintext on disk.
+    OsKeyring,
+    /// A move into the keychain that did not finish: a custody record and
+    /// a plaintext file both. Refused `key-store-inconsistent` until `key
+    /// protect` finishes it; the plaintext is still on disk.
+    Interrupted,
+}
+
+impl KeyCustody {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::OsKeyring => "os-keyring",
+            Self::Interrupted => "interrupted-move",
+        }
+    }
+
+    /// Whether the item's plaintext is on disk ("keys in files").
+    pub fn in_files(&self) -> bool {
+        matches!(self, Self::File | Self::Interrupted)
+    }
+}
+
+impl std::fmt::Display for KeyCustody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where `item` is kept (`None`: nothing is). A record of a kind no keeper
+/// keeps is refused.
+fn item_custody(item: &Item<'_>) -> Result<Option<KeyCustody>, PibError> {
+    if !item.dir.exists() {
+        return Ok(None);
+    }
+    Ok(match custody_in(&item.dir, item.plain)? {
+        Custody::Absent => None,
+        Custody::File => Some(KeyCustody::File),
+        Custody::Record { record, .. } if record.kind != KeyStore::OsKeyring.as_str() => {
+            return Err(KeyStoreRefusal::Unknown {
+                key: item.name.to_string(),
+                kind: record.kind,
+            }
+            .into());
+        }
+        Custody::Record {
+            plaintext: true, ..
+        } => Some(KeyCustody::Interrupted),
+        Custody::Record { .. } => Some(KeyCustody::OsKeyring),
+    })
+}
+
+/// The leftovers of `plain` in `dir`: a shred tombstone (`<file>.shred`,
+/// [`secure_fs::shred_file`]) or a temp file of a write that did not finish
+/// (`.<file>.<pid>.<n>.tmp`, [`secure_fs::write_private`]).
+fn leftovers(dir: &Path, plain: &[&str]) -> Result<Vec<PathBuf>, PibError> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        let hit = plain.iter().any(|p| {
+            let tombstone = file
+                .strip_prefix(p)
+                .is_some_and(|rest| !rest.is_empty() && rest.trim_end_matches(".shred").is_empty());
+            let temp = file
+                .strip_prefix('.')
+                .and_then(|f| f.strip_prefix(p))
+                .is_some_and(|f| f.starts_with('.') && f.ends_with(".tmp"));
+            tombstone || temp
+        });
+        if hit {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// Shred every leftover of `plain` in `dir` ([`leftovers`]).
+fn shred_leftovers(dir: &Path, plain: &[&str]) -> Result<(), PibError> {
+    for path in leftovers(dir, plain)? {
+        secure_fs::shred_file(&path)?;
+    }
+    Ok(())
+}
+
+/// Whether `dir` holds plaintext of `plain`: the files or their leftovers.
+fn holds_plaintext(dir: &Path, plain: &[&str]) -> Result<bool, PibError> {
+    Ok(plain.iter().any(|f| dir.join(f).is_file()) || !leftovers(dir, plain)?.is_empty())
+}
+
+/// Whether opening a recorded item failed because its kept copy is gone or
+/// is another seal (sealed file missing, entry missing, wrong secret), as a
+/// record that committed before its sealed file or entry leaves it.
+fn kept_copy_lost(e: &PibError) -> bool {
+    match e {
+        PibError::Io(e) => e.kind() == std::io::ErrorKind::NotFound,
+        PibError::KeyStore(KeyStoreRefusal::WrongKey { .. })
+        | PibError::KeyStore(KeyStoreRefusal::Keeper {
+            error: KeeperError::Missing { .. },
+            ..
+        }) => true,
+        _ => false,
+    }
 }
 
 /// What a key or secret directory holds, decided from the record.
@@ -1349,9 +1541,9 @@ fn list_names_in(dir: &Path) -> Result<Vec<Name>, PibError> {
     Ok(names)
 }
 
-fn random_seed() -> [u8; 32] {
-    let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).expect("system RNG unavailable");
+fn random_seed() -> Zeroizing<[u8; 32]> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut seed[..]).expect("system RNG unavailable");
     seed
 }
 

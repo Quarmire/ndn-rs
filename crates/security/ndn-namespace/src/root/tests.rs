@@ -973,3 +973,57 @@ async fn an_os_keyring_root_opens_in_root_operations_with_the_process_keeper() {
         "{refused:?}"
     );
 }
+
+/// `init` whose key store in effect is the OS keychain — given, or
+/// recorded in the PIB — refuses before anything is asked or written when
+/// the process has no keeper or it is locked.
+#[tokio::test]
+async fn init_with_key_store_os_keyring_and_no_keeper_refuses_before_any_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Secrets::new(b"correct horse");
+    let request = |pib_dir: std::path::PathBuf, keeper, key_store| InitRequest {
+        pib_dir,
+        namespace: InitNamespace::Named(n("/k")),
+        device: "desk".into(),
+        force: false,
+        stated: PolicyInput::default(),
+        root: RootStoreChoice::SealedFile,
+        keeper,
+        key_store,
+    };
+    // Given, no keeper in this process.
+    let fresh = dir.path().join("fresh");
+    let refused = init::init(
+        request(fresh.clone(), None, Some(ndn_security::KeyStore::OsKeyring)),
+        &secrets,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_code(&refused, code::KEY_STORE_NOT_BUILT);
+    assert!(!fresh.exists(), "no PIB made");
+    // Recorded, keeper locked.
+    let recorded = dir.path().join("recorded");
+    let locked = std::sync::Arc::new(ndn_security::keeper::MemoryKeeper::new());
+    ndn_security::FilePib::new(&recorded, None)
+        .unwrap()
+        .set_new_keys(ndn_security::KeyStore::OsKeyring)
+        .unwrap();
+    locked.lock();
+    let before: Vec<_> = std::fs::read_dir(&recorded)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>> = Some(locked);
+    let refused = init::init(request(recorded.clone(), keeper, None), &secrets)
+        .await
+        .err()
+        .unwrap();
+    assert_code(&refused, code::KEYCHAIN_LOCKED);
+    let after: Vec<_> = std::fs::read_dir(&recorded)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after, "nothing written");
+    assert!(secrets.asked().is_empty(), "nothing asked before a refusal");
+}

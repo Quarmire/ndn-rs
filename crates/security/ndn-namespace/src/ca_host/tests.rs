@@ -1279,7 +1279,7 @@ async fn the_root_device_admin_and_ca_keys_protect_together() {
     for key in &keys {
         assert_eq!(
             pib.key_custody(key).unwrap(),
-            Some(ndn_security::KeyStore::OsKeyring),
+            Some(ndn_security::KeyCustody::OsKeyring),
             "{key}"
         );
     }

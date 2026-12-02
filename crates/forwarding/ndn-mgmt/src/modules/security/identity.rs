@@ -16,8 +16,9 @@ use ndn_security::FilePib;
 /// identity the node signs Data as (each trusted prefix with its own key).
 /// Without one, the configured identity, else the first trust anchor's.
 /// `root_stores`: one per namespace this node is the root device of, where
-/// its root key lives. `keys`: where each key of the node's PIB is kept;
-/// `keys_in_files` while any of them is a file key.
+/// its root key lives. `keys` / `secrets`: where each key and secret of the
+/// node's PIB is kept (an unreadable one with its refusal); `keys_in_files`
+/// while any has its plaintext on disk (a file item or an interrupted move).
 pub(super) fn security_identity_status(
     engine: &ForwarderEngine,
     config: &dyn crate::MgmtConfig,
@@ -60,26 +61,30 @@ pub(super) fn security_identity_status(
             })
             .unwrap_or_default(),
         keys: Vec::new(),
+        secrets: Vec::new(),
         keys_in_files: false,
     };
     if let Some(pib) = pib {
-        let keys = match pib.list_keys() {
-            Ok(keys) => keys,
-            Err(e) => return ControlResponse::error(status::SERVER_ERROR, e.to_string()),
-        };
-        for key in keys {
-            // A key without a private half here (a certificate only) is
-            // kept nowhere; one whose record is unreadable is listed in
-            // `unavailable_keys` by the manager.
-            if let Ok(Some(store)) = pib.key_custody(&key) {
-                report.keys_in_files |= store == ndn_security::KeyStore::File;
-                report.keys.push(crate::KeyCustodyStatus {
-                    key: key.to_string(),
-                    custody: store.to_string(),
-                });
+        let (keys, secrets) = match (pib.list_keys(), pib.list_secrets()) {
+            (Ok(keys), Ok(secrets)) => (keys, secrets),
+            (Err(e), _) | (_, Err(e)) => {
+                return ControlResponse::error(status::SERVER_ERROR, e.to_string());
             }
-        }
+        };
+        // A key without a private half here (a certificate only) is kept
+        // nowhere; one whose custody cannot be read is listed with its
+        // refusal, never left out.
+        let in_files = &mut report.keys_in_files;
+        report.keys = keys
+            .iter()
+            .filter_map(|k| crate::KeyCustodyStatus::of(k, pib.key_custody(k), in_files))
+            .collect();
+        report.secrets = secrets
+            .iter()
+            .filter_map(|s| crate::KeyCustodyStatus::of(s, pib.secret_custody(s), in_files))
+            .collect();
         report.keys.sort_by(|a, b| a.key.cmp(&b.key));
+        report.secrets.sort_by(|a, b| a.key.cmp(&b.key));
     }
     if let Some(signing) = signing {
         let key = signing.key.to_string();

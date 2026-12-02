@@ -798,6 +798,11 @@ impl SecurityManager {
     ) -> Result<(Self, bool), TrustError> {
         use crate::pib::FilePib;
 
+        // A PIB not made yet gets a new key: refuse before creating any
+        // directory when there is nowhere to keep it.
+        if !pib_path.join("keys").is_dir() {
+            FilePib::check_new_key(pib_path, keeper.as_ref(), identity)?;
+        }
         // `new` is idempotent: it creates only the missing sub-directories,
         // so a PIB directory that holds e.g. only adopted contexts still opens.
         let pib = FilePib::new(pib_path, keeper)?;

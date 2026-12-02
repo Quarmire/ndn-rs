@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ndn_cert::report::{NextStep, code, key_store_refusal};
 use ndn_packet::Name;
 use ndn_security::keeper::{KeeperEntry, KeyStore, MemoryKeeper, SecretKeeper};
-use ndn_security::{Certificate, FilePib, PibError, SecurityManager, Signer};
+use ndn_security::{Certificate, FilePib, KeyCustody, PibError, SecurityManager, Signer};
 
 fn n(s: &str) -> Name {
     s.parse().unwrap()
@@ -115,7 +115,7 @@ async fn a_protected_key_has_no_plaintext_and_signs_as_before() {
     signs_and_verifies(signer.as_ref()).await;
     assert_eq!(
         reopened.key_custody(&key).unwrap(),
-        Some(KeyStore::OsKeyring)
+        Some(KeyCustody::OsKeyring)
     );
 }
 
@@ -229,7 +229,7 @@ fn protect_interrupted_before_the_record_leaves_the_file_key_authoritative() {
     };
     k.put(&entry, &zeroize::Zeroizing::new([7u8; 32])).unwrap();
     assert_eq!(pib.get_signer(&key).unwrap().public_key().unwrap(), pk);
-    assert_eq!(pib.key_custody(&key).unwrap(), Some(KeyStore::File));
+    assert_eq!(pib.key_custody(&key).unwrap(), Some(KeyCustody::File));
     // The next protect overwrites the leftovers.
     pib.protect(&key).unwrap();
     assert_eq!(pib.get_signer(&key).unwrap().public_key().unwrap(), pk);
@@ -274,7 +274,7 @@ fn new_keys_follow_the_pib_policy_and_unset_policy_without_keychain_refuses() {
     );
     assert!(r.is(code::NO_DEFAULT_KEY_STORE), "{r:?}");
     assert_eq!(r.next, NextStep::FixLocal);
-    assert!(r.reason.contains("--key-store file"), "{}", r.reason);
+    assert!(r.reason.contains("key store file"), "{}", r.reason);
     assert!(!bare.has_private_key(&n("/a/KEY/1")));
     let r = refusal_of(&bare.store_secret(&n("/a/s"), b"x").err().expect("refused"));
     assert!(r.is(code::NO_DEFAULT_KEY_STORE), "{r:?}");
@@ -289,14 +289,14 @@ fn new_keys_follow_the_pib_policy_and_unset_policy_without_keychain_refuses() {
     bare.generate_ecdsa_p256(&n("/a/KEY/2")).unwrap();
     assert_eq!(
         bare.key_custody(&n("/a/KEY/2")).unwrap(),
-        Some(KeyStore::File)
+        Some(KeyCustody::File)
     );
     // Recorded `os-keyring`: sealed, and refused without the keeper.
     let p = protected_pib(&dir.path().join("c"), &k);
     p.generate_ed25519(&n("/c/KEY/1")).unwrap();
     assert_eq!(
         p.key_custody(&n("/c/KEY/1")).unwrap(),
-        Some(KeyStore::OsKeyring)
+        Some(KeyCustody::OsKeyring)
     );
     let no_keeper = FilePib::open(dir.path().join("c"), None).unwrap();
     assert_eq!(no_keeper.new_keys().unwrap(), Some(KeyStore::OsKeyring));
@@ -364,4 +364,207 @@ async fn an_unopenable_identity_is_a_fact_in_status_not_an_info_log() {
     // The node key's refusal stops the start.
     k.lock();
     assert!(SecurityManager::from_pib(&pib, &n("/node")).is_err());
+}
+
+/// The PIB at `from` copied file by file to `to`.
+fn copy_pib(from: &Path, to: &Path) {
+    for (path, body) in files(from) {
+        let dest = to.join(path.strip_prefix(from).unwrap());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, body).unwrap();
+    }
+}
+
+#[test]
+fn deleting_a_key_in_a_copied_pib_leaves_the_original_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = keeper();
+    let key = n("/alice/laptop/KEY/1");
+    let secret = n("/localhost/ndn-heap/seal/laptop");
+    let pib = protected_pib(&dir.path().join("pib"), &k);
+    pib.generate_ed25519(&key).unwrap();
+    pib.store_secret(&secret, b"heap seal").unwrap();
+    copy_pib(&dir.path().join("pib"), &dir.path().join("copy"));
+    let copied = FilePib::open(dir.path().join("copy"), dynk(&k)).unwrap();
+    // Deleting, and replacing under the `file` policy, in the copy...
+    copied.delete_key(&key).unwrap();
+    copied.set_new_keys(KeyStore::File).unwrap();
+    copied.store_secret(&secret, b"replaced").unwrap();
+    // ...never touches the original's entries.
+    assert!(pib.get_signer(&key).is_ok(), "the original key opens");
+    assert_eq!(
+        pib.secret(&secret).unwrap().unwrap().as_slice(),
+        b"heap seal"
+    );
+}
+
+#[test]
+fn protect_all_finishes_an_interrupted_key_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = keeper();
+    let key = n("/alice/laptop/KEY/1");
+    let (pib, pkcs8) = file_key(dir.path(), &k, &key);
+    pib.protect(&key).unwrap();
+    // After the commit point, before the shred.
+    let kd = key_dir(dir.path(), &key);
+    std::fs::write(kd.join("private.pkcs8.der"), &pkcs8).unwrap();
+    // Status: not sealed, its plaintext still on disk.
+    let custody = pib.key_custody(&key).unwrap().unwrap();
+    assert_eq!(custody, KeyCustody::Interrupted);
+    assert!(custody.in_files());
+    pib.protect_all().unwrap();
+    assert_eq!(pib.key_custody(&key).unwrap(), Some(KeyCustody::OsKeyring));
+    assert!(!kd.join("private.pkcs8.der").exists(), "plaintext shredded");
+    assert!(pib.get_signer(&key).is_ok());
+}
+
+#[test]
+fn an_interrupted_secret_move_names_the_verb_that_finishes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = keeper();
+    let secret = n("/localhost/ndn-heap/seal/laptop");
+    let pib = protected_pib(dir.path(), &k);
+    pib.store_secret(&secret, b"heap seal").unwrap();
+    let sd = secret_dir(dir.path(), &secret);
+    std::fs::write(sd.join("secret"), b"heap seal").unwrap();
+    assert_eq!(pib.list_secrets().unwrap(), vec![secret.clone()]);
+    assert_eq!(
+        pib.secret_custody(&secret).unwrap(),
+        Some(KeyCustody::Interrupted)
+    );
+    let r = refusal_of(&pib.secret(&secret).err().expect("refused"));
+    assert!(r.is(code::KEY_STORE_INCONSISTENT), "{r:?}");
+    assert!(r.reason.contains("key protect --all"), "{}", r.reason);
+    pib.protect_all().unwrap();
+    assert_eq!(
+        pib.secret(&secret).unwrap().unwrap().as_slice(),
+        b"heap seal"
+    );
+}
+
+fn secret_dir(pib: &Path, name: &Name) -> PathBuf {
+    std::fs::read_dir(pib.join("secrets"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            std::fs::read_to_string(p.join("name.uri"))
+                .is_ok_and(|uri| uri.trim().parse::<Name>().ok().as_ref() == Some(name))
+        })
+        .expect("the secret's directory")
+}
+
+#[test]
+fn protect_all_walks_every_item_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = keeper();
+    let key = n("/alice/laptop/KEY/1");
+    let (pib, pkcs8) = file_key(dir.path(), &k, &key);
+    // A secret whose record was never written (the put was denied): absent,
+    // skipped, its stale sealed file removed.
+    let p = protected_pib(&dir.path().join("other"), &k);
+    let gone = n("/localhost/ndn-heap/seal/x");
+    p.store_secret(&gone, b"x").unwrap();
+    let gd = secret_dir(&dir.path().join("other"), &gone);
+    std::fs::remove_file(gd.join("custody.toml")).unwrap();
+    let into = dir.path().join("secrets").join(gd.file_name().unwrap());
+    std::fs::create_dir_all(&into).unwrap();
+    for f in ["name.uri", "secret.sealed"] {
+        std::fs::copy(gd.join(f), into.join(f)).unwrap();
+    }
+    // A plaintext temp file left by a crashed write.
+    let kd = key_dir(dir.path(), &key);
+    let tmp = kd.join(".private.pkcs8.der.4242.0.tmp");
+    std::fs::write(&tmp, &pkcs8).unwrap();
+    pib.protect_all().unwrap();
+    assert!(
+        !tmp.exists(),
+        "the leftover plaintext temp file is shredded"
+    );
+    assert!(
+        !into.join("secret.sealed").exists(),
+        "stale sealed file removed"
+    );
+    assert!(pib.get_signer(&key).is_ok());
+    // A key directory holding plaintext but no readable name is refused,
+    // never skipped.
+    let nameless = dir.path().join("keys").join("nameless");
+    std::fs::create_dir_all(&nameless).unwrap();
+    std::fs::write(nameless.join("private.pkcs8.der"), &pkcs8).unwrap();
+    assert!(pib.protect_all().is_err(), "nameless plaintext refused");
+    assert!(nameless.join("private.pkcs8.der").exists());
+}
+
+#[test]
+fn protect_finishes_a_move_whose_kept_copy_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = keeper();
+    let key = n("/alice/laptop/KEY/1");
+    let (pib, pkcs8) = file_key(dir.path(), &k, &key);
+    let pk = pib.get_signer(&key).unwrap().public_key().unwrap();
+    pib.protect(&key).unwrap();
+    // The record survived, the sealed file did not; the plaintext is good.
+    let kd = key_dir(dir.path(), &key);
+    std::fs::write(kd.join("private.pkcs8.der"), &pkcs8).unwrap();
+    std::fs::remove_file(kd.join("private.sealed")).unwrap();
+    pib.protect(&key).unwrap();
+    assert!(!kd.join("private.pkcs8.der").exists());
+    assert_eq!(pib.get_signer(&key).unwrap().public_key().unwrap(), pk);
+}
+
+#[test]
+fn a_crash_while_shredding_leaves_the_kept_key_usable_and_protect_finishes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = keeper();
+    let key = n("/alice/laptop/KEY/1");
+    let (pib, pkcs8) = file_key(dir.path(), &k, &key);
+    pib.protect(&key).unwrap();
+    // What a crash part way through overwriting the plaintext leaves.
+    let kd = key_dir(dir.path(), &key);
+    let mut half = pkcs8.clone();
+    half[..8].fill(0);
+    std::fs::write(kd.join("private.pkcs8.der.shred"), &half).unwrap();
+    assert!(pib.get_signer(&key).is_ok());
+    pib.protect_all().unwrap();
+    assert!(!kd.join("private.pkcs8.der.shred").exists());
+}
+
+#[test]
+fn status_lists_secrets_and_unreadable_records_and_counts_plaintext() {
+    use ndn_cert::report::KeyCustodyStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let k = keeper();
+    let (key, secret) = (
+        n("/alice/laptop/KEY/1"),
+        n("/localhost/ndn-heap/seal/laptop"),
+    );
+    let pib = protected_pib(dir.path(), &k);
+    pib.generate_ed25519(&key).unwrap();
+    pib.set_new_keys(KeyStore::File).unwrap();
+    pib.store_secret(&secret, b"heap seal").unwrap();
+    // A file secret is plaintext on disk.
+    let mut in_files = false;
+    let row = KeyCustodyStatus::of(&secret, pib.secret_custody(&secret), &mut in_files).unwrap();
+    assert_eq!(row.custody, "file");
+    assert!(in_files, "a file secret counts as keys in files");
+    // A key whose record is unreadable is a row with its refusal.
+    std::fs::write(key_dir(dir.path(), &key).join("custody.toml"), "kind = ").unwrap();
+    let mut in_files = false;
+    let row = KeyCustodyStatus::of(&key, pib.key_custody(&key), &mut in_files)
+        .expect("listed, not dropped");
+    assert_eq!(row.custody, "unreadable");
+    assert!(row.refusal.is_some());
+}
+
+#[test]
+fn auto_init_refuses_a_new_key_before_creating_the_pib() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pib");
+    let err = SecurityManager::auto_init(&n("/node"), &path, None)
+        .err()
+        .expect("no store for new keys: refused");
+    let ndn_security::TrustError::KeyStoreRefused(r) = &err else {
+        panic!("a typed key-store refusal: {err}");
+    };
+    assert!(key_store_refusal(r).is(code::NO_DEFAULT_KEY_STORE));
+    assert!(!path.exists(), "nothing created behind a refusal");
 }

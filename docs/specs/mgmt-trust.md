@@ -1146,14 +1146,15 @@ params too; a param shown `?` is set only when it applies.
 | `keychain-unreachable` | 500 | yes | fix-local | `reason`, `key`? | no OS keychain is reachable in this session (on Linux: no Secret Service on the session D-Bus); a host without a login session keeps its keys with `--key-store file` |
 | `no-default-root-store` | 400 | no | fix-request | `reason` | no root store chosen, and the default (the OS keychain) is not reachable: choose one |
 | `root-keychain-entry-missing` | 500 | no | fix-local | `service`, `account`, `path` | the OS keychain lost the entry that seals the root |
-| `keychain-locked` | 500 | yes | fix-local | `key`, `reason` | the OS keychain sealing the key (or root) is locked: unlock it (log in, or unlock the login keyring), then start again |
-| `keychain-denied` | 403 | no | fix-local | `key`, `reason` | the keychain refused this program the key: allow it in the keychain's access list |
+| `keychain-locked` | 500 | yes | fix-local | `key` or `pib`, `reason` | the OS keychain sealing the key (or root), or needed by the PIB, is locked: unlock it (log in, or unlock the login keyring), then start again |
+| `keychain-denied` | 403 | no | fix-local | `key` or `pib`, `reason` | the keychain refused this program the key: allow it in the keychain's access list |
 | `keychain-entry-missing` | 500 | no | enroll | `key`, `service`, `account` | the keychain holds no entry for the PIB key: the keychain was reset, or the PIB was moved or copied (entries are bound to the PIB's canonical path); enroll the device again and revoke the old key |
-| `key-store-inconsistent` | 500 | no | fix-local | `key` | the key has a custody record and a plaintext file: a move into the keychain did not finish; `key protect <key>` finishes it |
-| `key-store-not-built` | 500 | no | fix-local | `key` | the key is kept in the OS keychain and this build (process) has no keychain |
+| `keychain-entry-malformed` | 500 | no | fix-local | `key` (or `path` for a root), `service`, `account`, `reason` | the keychain holds an entry for the key or root that this PIB did not write (not a secret in the expected form, or several entries match): remove or repair that entry, or enroll again; it is never read as another secret |
+| `key-store-inconsistent` | 500 | no | fix-local | `key` | the key or secret has a custody record and a plaintext file: a move into the keychain did not finish; `key protect <key>` (a key) or `key protect --all` (a secret) finishes it |
+| `key-store-not-built` | 500 | no | fix-local | `key` or `pib` | the key (or the PIB's store for new keys) is the OS keychain and this program has no keychain |
 | `key-store-unknown` | 500 | no | fix-local | `key`, `kind` | the key's custody record names a key store this build does not know |
 | `key-store-wrong-key` | 500 | no | enroll | `key` | the key opened through the keychain is not the one its record names (the sealed file or the entry was replaced) |
-| `no-default-key-store` | 400 | no | fix-local | `pib`, `reason` | a new key or secret, with no store recorded for new keys (`<pib>/custody.toml new_keys`) and no keychain reachable: choose `--key-store file` or start a keychain |
+| `no-default-key-store` | 400 | no | fix-local | `pib`, `reason` | a new key or secret, with no store recorded for new keys (`<pib>/custody.toml new_keys`) and no keychain reachable: record one (`ndn-fwd key store file --pib <pib>`, or `--key-store file` on init/recover) or start a keychain |
 | `token-in-use` | 409 | no | fix-request | `serial`, `holds` | the token holds the key a new one must not share a token with (the root, or the kit used) |
 | `slot-in-use` | 409 | no | fix-request | `serial`, `slot`, `state` | generating in that slot would destroy the key it holds (or may hold) |
 | `root-store-not-built` | 500 | no | use-other-device | `store`, `feature` | this build has no support for that root store |
@@ -1212,20 +1213,25 @@ The key-custody codes (`keychain-locked` through `no-default-key-store`
 above, and `keychain-unreachable` for a PIB key) answer a PIB key or secret
 kept by the OS keychain that did not open (at start, at a CA host's start,
 or in a verb such as `security/identity-generate`, `safebag-import`,
-`key-delete`). Their words (`ndn_cert::report::key_store_refusal`) say why
-and what to do:
+`key-delete`), or a PIB whose store for new keys cannot be used (`pib`
+instead of `key`; the words then name "the PIB {pib}"). Their words are
+the refusal's own (`KeyStoreRefusal`'s Display, carried by
+`ndn_cert::report::key_store_refusal`), so a caller that keeps only the
+text still says why and what to do; {subject} is the key or secret, or
+"the PIB {pib}":
 
 | code | words |
 |---|---|
-| `keychain-locked` | the key {key} is sealed by the OS keychain, which is locked ({reason}): unlock it (log in to the desktop session, or unlock the login keyring), then start again |
-| `keychain-unreachable` | no OS keychain is reachable ({reason}) to open {key}; on Linux start a Secret Service (gnome-keyring, KeePassXC) on the session D-Bus. A device that runs without a login session keeps its keys with `--key-store file` |
-| `keychain-denied` | the keychain refused this program access to {key} ({reason}): allow this program in the keychain's access list |
-| `keychain-entry-missing` | the keychain holds no entry {service}/{account} for {key}: the keychain was reset, or this PIB was moved or copied from another user or machine. The key cannot be opened; enroll this device again (and revoke the old key from an admin device) |
-| `key-store-inconsistent` | {key} was being moved into the keychain and the move did not finish: run `key protect {key}` to finish it |
-| `key-store-not-built` | {key} is kept in the OS keychain, which this build cannot reach (build with the `os-keyring` feature) |
+| `keychain-locked` | {subject} needs the OS keychain, which is locked ({reason}): unlock it (log in to the desktop session, or unlock the login keyring), then start again |
+| `keychain-unreachable` | no OS keychain is reachable ({reason}) for {subject}; on Linux start a Secret Service (gnome-keyring, KeePassXC) on the session D-Bus. A device that runs without a login session keeps its keys in files (`ndn-fwd key store file --pib <dir>`) |
+| `keychain-denied` | the keychain refused this program access to {subject} ({reason}): allow this program in the keychain's access list |
+| `keychain-entry-missing` | the keychain holds no entry {service}/{account} for {subject}: the keychain was reset, or this PIB was moved or copied from another user or machine. It cannot be opened; enroll this device again (and revoke the old key from an admin device) |
+| `keychain-entry-malformed` | the keychain entry {service}/{account} for {subject} is not one this PIB wrote ({reason}): remove or repair that entry in the keychain, or enroll this device again |
+| `key-store-inconsistent` | {key} was being moved into the keychain and the move did not finish: run `key protect {key}` (a secret: `key protect --all`) to finish it |
+| `key-store-not-built` | {key} is kept in the OS keychain, which this program cannot reach: open this PIB with a program that can (ndn-fwd built with OS keychain support) — for a PIB: the PIB {pib} keeps its keys in the OS keychain, which this program cannot reach: open it with a program that can, or record `ndn-fwd key store file --pib {pib}` for new keys |
 | `key-store-unknown` | {key} is kept by a key store of kind {kind}, which this build does not know: open this PIB with the build that made it |
 | `key-store-wrong-key` | {key} opened through the keychain is not the key its record names: the sealed file or the keychain entry was replaced; enroll this device again |
-| `no-default-key-store` | the PIB {pib} records no store for new keys and no OS keychain is reachable ({reason}): choose `--key-store file` (keys readable by every program of this user) or start a keychain |
+| `no-default-key-store` | the PIB {pib} records no store for new keys and no OS keychain is reachable ({reason}): record one with `ndn-fwd key store file --pib {pib}` (or `--key-store file` on init/recover) — keys readable by every program of this user — or start a keychain |
 | `root-keychain-entry-missing` | the OS keychain holds no entry {service}/{account} for the sealed root key: the keychain was reset or this PIB was copied from another user or machine; nothing can open {path} without that entry |
 
 A keychain entry is bound to the PIB's canonical path, so moving or copying

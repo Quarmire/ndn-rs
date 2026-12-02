@@ -57,7 +57,9 @@ pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> 
 /// Atomically replace `path` with `contents`, the file carrying `mode` from
 /// creation: a temp file in the same directory is created with `mode`
 /// (`O_CREAT|O_EXCL`, so umask can only narrow it), written, synced and
-/// renamed over `path`. `mode` must not grant group/other access.
+/// renamed over `path`, and the directory synced so the rename is durable
+/// before this returns (a caller may destroy the old copy next). `mode`
+/// must not grant group/other access.
 pub fn write_private_with_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     debug_assert_eq!(mode & 0o077, 0, "secret file mode must be owner-only");
     let dir = path
@@ -97,12 +99,30 @@ pub fn write_private_with_mode(path: &Path, contents: &[u8], mode: u32) -> io::R
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    result
+    result?;
+    sync_dir(dir)
+}
+
+/// Make the entries of `dir` (renames, unlinks) durable. A file's own
+/// `fsync` does not cover its directory entry on every filesystem (btrfs
+/// logs only the synced inode). No-op on non-unix targets.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 /// Remove the secret file `path` after overwriting its contents with zeros
 /// and syncing, so the old bytes are not left in the freed blocks of a
-/// filesystem that rewrites in place (ext4, xfs). Copy-on-write and
+/// filesystem that rewrites in place (ext4, xfs). The file is first renamed
+/// to `<path>.shred`, so a crash part way through leaves a tombstone, never
+/// a half-zeroed file under the secret's own name. Copy-on-write and
 /// log-structured filesystems (btrfs, zfs, f2fs) and SSD wear levelling may
 /// still keep an old copy: keeping a secret off such a disk takes full-disk
 /// encryption. A missing `path` is not an error.
@@ -118,8 +138,12 @@ pub fn shred_file(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let mut tombstone = path.as_os_str().to_owned();
+    tombstone.push(".shred");
+    let tombstone = std::path::PathBuf::from(tombstone);
+    std::fs::rename(path, &tombstone)?;
     {
-        let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+        let mut file = std::fs::OpenOptions::new().write(true).open(&tombstone)?;
         let zeros = [0u8; 4096];
         let mut left = len;
         while left > 0 {
@@ -129,7 +153,7 @@ pub fn shred_file(path: &Path) -> io::Result<()> {
         }
         file.sync_all()?;
     }
-    std::fs::remove_file(path)
+    std::fs::remove_file(&tombstone)
 }
 
 /// Tighten `path` to owner-only if group/other has any access (`0700` for a

@@ -98,41 +98,32 @@ pub(crate) fn open_pib(
 /// is made or asked: `key_store` when given; else what the PIB records
 /// (`Ok(None)`: keep it); else, with nothing recorded, the OS keychain when
 /// `keeper` reaches one; else refused `no-default-key-store` (choose
-/// `--key-store`). Writes nothing; [`create_pib`] records the answer.
+/// `--key-store`). Whenever the store in effect (given or recorded) is the
+/// OS keychain, `keeper` must be there (`key-store-not-built`) and reachable
+/// and unlocked (its refusal) — before any prompt or write. Writes nothing;
+/// [`create_pib`] records the answer.
 pub(crate) fn new_keys_store(
     pib_dir: &Path,
     keeper: Option<&dyn ndn_security::SecretKeeper>,
     key_store: Option<ndn_security::KeyStore>,
 ) -> Result<Option<ndn_security::KeyStore>, RootError> {
-    use ndn_security::{KeeperError, KeyStore, KeyStoreRefusal, PibError};
+    use ndn_security::{KeyStore, KeyStoreRefusal, PibError};
     let recorded = match FilePib::open(pib_dir, None) {
         Ok(pib) => pib.new_keys().map_err(|e| pib_unreadable(pib_dir, e))?,
         Err(PibError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(pib_unreadable(pib_dir, e)),
     };
+    let pib = pib_dir.display().to_string();
+    if key_store.or(recorded) == Some(KeyStore::OsKeyring) {
+        let k = keeper.ok_or_else(|| KeyStoreRefusal::PibNotBuilt { pib: pib.clone() })?;
+        k.probe()
+            .map_err(|error| KeyStoreRefusal::PibKeeper { pib, error })?;
+        return Ok(key_store);
+    }
     Ok(match (key_store, recorded) {
         (Some(store), _) => Some(store),
         (None, Some(_)) => None,
-        (None, None) => {
-            let no_default = |reason: String| KeyStoreRefusal::NoDefault {
-                pib: pib_dir.display().to_string(),
-                reason,
-            };
-            let Some(k) = keeper else {
-                return Err(no_default("this build has no OS keychain support".into()).into());
-            };
-            match k.probe() {
-                Ok(()) => Some(KeyStore::OsKeyring),
-                Err(KeeperError::Unreachable { reason }) => return Err(no_default(reason).into()),
-                Err(error) => {
-                    return Err(KeyStoreRefusal::Keeper {
-                        key: pib_dir.display().to_string(),
-                        error,
-                    }
-                    .into());
-                }
-            }
-        }
+        (None, None) => Some(ndn_security::keeper::default_store(&pib, keeper)?),
     })
 }
 

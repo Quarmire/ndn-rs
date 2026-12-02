@@ -1138,105 +1138,55 @@ impl std::fmt::Display for TrustRefusal {
     }
 }
 
-/// The refusal for a key or secret its key store did not open or make
-/// (SHAPES-R8 §3.4): its code, retry, next step and words.
+/// The refusal for a key or secret (or a PIB) its key store did not open or
+/// make (SHAPES-R8 §3.4): its code, retry, next step and params; the words
+/// are the refusal's own (`KeyStoreRefusal`'s Display, which says what to
+/// do).
 pub fn key_store_refusal(r: &ndn_security::KeyStoreRefusal) -> TrustRefusal {
     use ndn_security::{KeeperError, KeyStoreRefusal as R};
+    let words = r.to_string();
+    let keeper = |subject: (&str, &str), error: &KeeperError| {
+        let refusal = match error {
+            KeeperError::Locked { reason } => {
+                TrustRefusal::new(code::KEYCHAIN_LOCKED, words.clone()).with("reason", reason)
+            }
+            KeeperError::Unreachable { reason } => {
+                TrustRefusal::new(code::KEYCHAIN_UNREACHABLE, words.clone()).with("reason", reason)
+            }
+            KeeperError::Denied { reason } => {
+                TrustRefusal::new(code::KEYCHAIN_DENIED, words.clone()).with("reason", reason)
+            }
+            KeeperError::Missing { at } => {
+                TrustRefusal::new(code::KEYCHAIN_ENTRY_MISSING, words.clone())
+                    .with("service", &at.service)
+                    .with("account", &at.account)
+            }
+            KeeperError::Malformed { at, reason } => {
+                TrustRefusal::new(code::KEYCHAIN_ENTRY_MALFORMED, words.clone())
+                    .with("service", &at.service)
+                    .with("account", &at.account)
+                    .with("reason", reason)
+            }
+        };
+        refusal.with(subject.0, subject.1)
+    };
     match r {
-        R::Inconsistent { key } => TrustRefusal::new(
-            code::KEY_STORE_INCONSISTENT,
-            format!(
-                "{key} was being moved into the keychain and the move did not finish: run \
-                 `key protect {key}` to finish it"
-            ),
-        )
-        .with("key", key),
-        R::NotBuilt { key } => TrustRefusal::new(
-            code::KEY_STORE_NOT_BUILT,
-            format!(
-                "{key} is kept in the OS keychain, which this build cannot reach (build with the \
-                 `os-keyring` feature)"
-            ),
-        )
-        .with("key", key),
-        R::Unknown { key, kind } => TrustRefusal::new(
-            code::KEY_STORE_UNKNOWN,
-            format!(
-                "{key} is kept by a key store of kind {kind:?}, which this build does not know: \
-                 open this PIB with the build that made it"
-            ),
-        )
-        .with("key", key)
-        .with("kind", kind),
-        R::WrongKey { key } => {
-            TrustRefusal::new(code::KEY_STORE_WRONG_KEY, r.to_string()).with("key", key)
+        R::Inconsistent { key, .. } => {
+            TrustRefusal::new(code::KEY_STORE_INCONSISTENT, words).with("key", key)
         }
-        R::NoDefault { pib, reason } => TrustRefusal::new(
-            code::NO_DEFAULT_KEY_STORE,
-            format!(
-                "the PIB {pib} records no store for new keys and no OS keychain is reachable \
-                 ({reason}): choose `--key-store file` (keys readable by every program of this \
-                 user) or start a keychain"
-            ),
-        )
-        .with("pib", pib)
-        .with("reason", reason),
-        R::Keeper { key, error } => match error {
-            KeeperError::Locked { reason } => TrustRefusal::new(
-                code::KEYCHAIN_LOCKED,
-                format!(
-                    "the key {key} is sealed by the OS keychain, which is locked ({reason}): \
-                     unlock it (log in to the desktop session, or unlock the login keyring), \
-                     then start again"
-                ),
-            )
+        R::NotBuilt { key } => TrustRefusal::new(code::KEY_STORE_NOT_BUILT, words).with("key", key),
+        R::PibNotBuilt { pib } => {
+            TrustRefusal::new(code::KEY_STORE_NOT_BUILT, words).with("pib", pib)
+        }
+        R::Unknown { key, kind } => TrustRefusal::new(code::KEY_STORE_UNKNOWN, words)
             .with("key", key)
+            .with("kind", kind),
+        R::WrongKey { key } => TrustRefusal::new(code::KEY_STORE_WRONG_KEY, words).with("key", key),
+        R::NoDefault { pib, reason } => TrustRefusal::new(code::NO_DEFAULT_KEY_STORE, words)
+            .with("pib", pib)
             .with("reason", reason),
-            KeeperError::Unreachable { reason } => TrustRefusal::new(
-                code::KEYCHAIN_UNREACHABLE,
-                format!(
-                    "no OS keychain is reachable ({reason}) to open {key}; on Linux start a \
-                     Secret Service (gnome-keyring, KeePassXC) on the session D-Bus. A device \
-                     that runs without a login session keeps its keys with `--key-store file`"
-                ),
-            )
-            .with("key", key)
-            .with("reason", reason),
-            KeeperError::Denied { reason } => TrustRefusal::new(
-                code::KEYCHAIN_DENIED,
-                format!(
-                    "the keychain refused this program access to {key} ({reason}): allow this \
-                     program in the keychain's access list"
-                ),
-            )
-            .with("key", key)
-            .with("reason", reason),
-            KeeperError::Missing { at } => TrustRefusal::new(
-                code::KEYCHAIN_ENTRY_MISSING,
-                format!(
-                    "the keychain holds no entry {}/{} for {key}: the keychain was reset, or \
-                     this PIB was moved or copied from another user or machine. The key cannot \
-                     be opened; enroll this device again (and revoke the old key from an admin \
-                     device)",
-                    at.service, at.account
-                ),
-            )
-            .with("key", key)
-            .with("service", &at.service)
-            .with("account", &at.account),
-            KeeperError::Malformed { at, reason } => TrustRefusal::new(
-                code::KEYCHAIN_ENTRY_MALFORMED,
-                format!(
-                    "the keychain entry {}/{} for {key} is not one this PIB wrote ({reason}): \
-                     remove or repair that entry in the keychain, or enroll this device again",
-                    at.service, at.account
-                ),
-            )
-            .with("key", key)
-            .with("service", &at.service)
-            .with("account", &at.account)
-            .with("reason", reason),
-        },
+        R::Keeper { key, error } => keeper(("key", key), error),
+        R::PibKeeper { pib, error } => keeper(("pib", pib), error),
     }
 }
 
@@ -1591,12 +1541,18 @@ pub struct IdentityStatus {
     /// interrupted move …), sorted by identity; each with its refusal.
     #[serde(default)]
     pub unavailable_keys: Vec<UnavailableKeyStatus>,
-    /// Where each key of the node's PIB is kept, sorted by key.
+    /// Where each key of the node's PIB is kept, sorted by key; a key whose
+    /// custody cannot be read is listed with its refusal.
     #[serde(default)]
     pub keys: Vec<KeyCustodyStatus>,
-    /// Some key of the PIB is kept in a file, readable by every program of
-    /// this user ("keys in files"), until `key protect --all` moves them
-    /// into the OS keychain.
+    /// Where each secret of the node's PIB (a heap seal secret, a
+    /// recipient secret) is kept, sorted by name, as [`keys`](Self::keys).
+    #[serde(default)]
+    pub secrets: Vec<KeyCustodyStatus>,
+    /// Some key or secret of the PIB has its plaintext in a file, readable
+    /// by every program of this user ("keys in files": kept in a file, or
+    /// an interrupted move), until `key protect --all` moves them into the
+    /// OS keychain.
     #[serde(default)]
     pub keys_in_files: bool,
 }
@@ -1629,12 +1585,56 @@ impl UnavailableKeyStatus {
     }
 }
 
-/// Where one key of the PIB is kept ([`IdentityStatus::keys`]).
+/// Where one key or secret of the PIB is kept ([`IdentityStatus::keys`],
+/// [`IdentityStatus::secrets`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KeyCustodyStatus {
     pub key: String,
-    /// `os-keyring` or `file` ([`ndn_security::KeyStore`]).
+    /// `os-keyring`, `file` or `interrupted-move`
+    /// ([`ndn_security::KeyCustody`]); `unreadable` with `refusal` when its
+    /// custody could not be read.
     pub custody: String,
+    /// Why its custody could not be read, with what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<TrustRefusal>,
+}
+
+impl KeyCustodyStatus {
+    /// The row for `name` from [`FilePib::key_custody`] /
+    /// [`FilePib::secret_custody`]; `None` when nothing is kept (a
+    /// certificate only). Plaintext on disk sets `in_files`.
+    ///
+    /// [`FilePib::key_custody`]: ndn_security::FilePib::key_custody
+    /// [`FilePib::secret_custody`]: ndn_security::FilePib::secret_custody
+    pub fn of(
+        name: &ndn_packet::Name,
+        custody: Result<Option<ndn_security::KeyCustody>, ndn_security::PibError>,
+        in_files: &mut bool,
+    ) -> Option<Self> {
+        match custody {
+            Ok(None) => None,
+            Ok(Some(c)) => {
+                *in_files |= c.in_files();
+                Some(Self {
+                    key: name.to_string(),
+                    custody: c.as_str().to_owned(),
+                    refusal: None,
+                })
+            }
+            Err(e) => Some(Self {
+                key: name.to_string(),
+                custody: "unreadable".to_owned(),
+                refusal: Some(match &e {
+                    ndn_security::PibError::KeyStore(r) => key_store_refusal(r),
+                    other => TrustRefusal::new(
+                        code::KEYS_UNREADABLE,
+                        format!("the custody of {name} cannot be read: {other}"),
+                    )
+                    .with("error", other),
+                }),
+            }),
+        }
+    }
 }
 
 /// An identity a node signs Data as ([`IdentityStatus::signing_identities`]).

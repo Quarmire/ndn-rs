@@ -1081,13 +1081,19 @@ impl RootStore {
 
     /// Best effort: the SafeBag (overwritten, then removed) and keychain
     /// entry of a sealed store.
-    fn remove_material(&self, _pib: &FilePib) {
+    fn remove_material(&self, pib: &FilePib) {
         if let Some(path) = self.safebag_path()
             && let Err(e) = ndn_security::secure_fs::shred_file(&path)
         {
             tracing::warn!(target: "security", path = %path.display(), error = %e, "could not remove the old sealed root");
         }
         if let Some(entry) = &self.keychain {
+            // Only this PIB's own entry: a descriptor copied from another
+            // PIB names that PIB's entry, which stays.
+            if *entry != keychain_entry(&self.key_name, pib) {
+                tracing::warn!(target: "security", service = %entry.service, account = %entry.account, "the root store names another PIB's keychain entry (a copied PIB): that entry stays");
+                return;
+            }
             let gone = self
                 .keeper
                 .get()
@@ -1347,10 +1353,7 @@ impl PendingRoot {
                 store.kind = *kind;
                 let (file, sealing) = match kind {
                     RootStoreKind::OsKeyring => {
-                        let entry = KeeperEntry {
-                            service: KEYCHAIN_SERVICE.to_string(),
-                            account: format!("{key} @ {}", canonical(pib.root()).display()),
-                        };
+                        let entry = keychain_entry(key, pib);
                         let mut raw = Zeroizing::new([0u8; 32]);
                         getrandom::getrandom(&mut raw[..])
                             .map_err(|_| RootStoreError::Secret("system RNG unavailable".into()))?;
@@ -1417,6 +1420,15 @@ impl PendingRoot {
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The keychain entry of the `os-keyring` root `key` of `pib`: bound to the
+/// PIB's canonical path.
+fn keychain_entry(key: &Name, pib: &FilePib) -> KeeperEntry {
+    KeeperEntry {
+        service: KEYCHAIN_SERVICE.to_string(),
+        account: format!("{key} @ {}", canonical(pib.root()).display()),
+    }
 }
 
 // ── OS keychain (through the process's keeper) ─────────────────────────────

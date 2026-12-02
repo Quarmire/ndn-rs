@@ -445,3 +445,41 @@ async fn the_root_store_over_a_keeper_opens_roots_made_before() {
         Err(RootStoreError::NotBuilt { .. })
     ));
 }
+
+/// Moving or replacing the root of a copied PIB never deletes the keychain
+/// entry of the PIB it was copied from: only an entry bound to this PIB's
+/// path is removed.
+#[tokio::test]
+async fn removing_the_root_of_a_copied_pib_leaves_the_original_entry() {
+    use ndn_security::keeper::{MemoryKeeper, SecretKeeper};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let keeper = Arc::new(MemoryKeeper::new());
+    let dynk = || Some(keeper.clone() as Arc<dyn SecretKeeper>);
+    let original = dir.path().join("pib");
+    let pib = FilePib::new(&original, dynk()).unwrap();
+    pib.set_new_keys(ndn_security::keeper::KeyStore::File)
+        .unwrap();
+    init(&pib, NewRootStore::OsKeyring).await;
+    let copy = dir.path().join("copy");
+    for (path, body) in files(&original) {
+        let to = copy.join(path.strip_prefix(&original).unwrap());
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(&to, body).unwrap();
+    }
+    let copied = FilePib::open(&copy, dynk()).unwrap();
+    let store = RootStore::open(&copied).unwrap().expect("the copied root");
+    // Whatever the copy does with its root store...
+    let _ = store
+        .move_to(
+            &copied,
+            RootStoreKind::SealedFile,
+            None,
+            Some(&secret("the copy's own")),
+        )
+        .await;
+    // ...the original's root still opens.
+    let store = RootStore::open(&pib).unwrap().expect("the original root");
+    assert!(store.signer(None).await.is_ok(), "the original entry stays");
+}

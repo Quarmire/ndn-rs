@@ -152,32 +152,43 @@ impl FromStr for KeyStore {
 /// to its refusal code.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyStoreRefusal {
-    /// A record and a plaintext file both: an interrupted move.
-    #[error(
-        "{key} was being moved into the keychain and the move did not finish: run \
-         `key protect {key}` to finish it"
-    )]
-    Inconsistent { key: String },
+    /// A record and a plaintext file both: an interrupted move. `secret`:
+    /// a secret (finished by `key protect --all`), not a key.
+    #[error("{}", inconsistent_text(key, *secret))]
+    Inconsistent { key: String, secret: bool },
     /// A record, and no keeper in this process.
     #[error(
-        "{key} is kept in the OS keychain, which this build cannot reach (build with the \
-         `os-keyring` feature)"
+        "{key} is kept in the OS keychain, which this program cannot reach: open this PIB with \
+         a program that can (ndn-fwd built with OS keychain support)"
     )]
     NotBuilt { key: String },
+    /// The PIB records `os-keyring` for new keys, and no keeper in this
+    /// process.
+    #[error(
+        "the PIB {pib} keeps its keys in the OS keychain, which this program cannot reach: open \
+         it with a program that can (ndn-fwd built with OS keychain support), or record \
+         `ndn-fwd key store file --pib {pib}` for new keys"
+    )]
+    PibNotBuilt { pib: String },
     /// A record of a kind this process's keeper does not keep.
     #[error(
         "{key} is kept by a key store of kind {kind:?}, which this build does not know: open \
          this PIB with the build that made it"
     )]
     Unknown { key: String, kind: String },
-    /// The keeper refused.
-    #[error("{key}: {error}")]
+    /// The keeper refused for the key or secret `key`.
+    #[error("{}", keeper_text(key, error))]
     Keeper { key: String, error: KeeperError },
+    /// The keeper refused what the whole PIB `pib` needs (its policy for
+    /// new keys, `protect --all`).
+    #[error("{}", keeper_text(&format!("the PIB {pib}"), error))]
+    PibKeeper { pib: String, error: KeeperError },
     /// No recorded policy for new keys and no reachable keychain.
     #[error(
         "the PIB {pib} records no store for new keys and no OS keychain is reachable \
-         ({reason}): choose `--key-store file` (keys readable by every program of this user) \
-         or start a keychain"
+         ({reason}): record one with `ndn-fwd key store file --pib {pib}` (or `--key-store \
+         file` on init/recover) — keys readable by every program of this user — or start a \
+         keychain"
     )]
     NoDefault { pib: String, reason: String },
     /// The opened key is not the one the record names.
@@ -186,6 +197,75 @@ pub enum KeyStoreRefusal {
          or the keychain entry was replaced; enroll this device again"
     )]
     WrongKey { key: String },
+}
+
+/// Where new keys of the PIB `pib` go when it records no store: the OS
+/// keychain when `keeper` reaches one; else refused `NoDefault` (no keeper,
+/// or none reachable), or the keeper's own refusal (locked, denied).
+pub fn default_store(
+    pib: &str,
+    keeper: Option<&dyn SecretKeeper>,
+) -> Result<KeyStore, KeyStoreRefusal> {
+    let no_default = |reason: String| KeyStoreRefusal::NoDefault {
+        pib: pib.to_owned(),
+        reason,
+    };
+    let Some(keeper) = keeper else {
+        return Err(no_default("this build has no OS keychain support".into()));
+    };
+    match keeper.probe() {
+        Ok(()) => Ok(KeyStore::OsKeyring),
+        Err(KeeperError::Unreachable { reason }) => Err(no_default(reason)),
+        Err(error) => Err(KeyStoreRefusal::PibKeeper {
+            pib: pib.to_owned(),
+            error,
+        }),
+    }
+}
+
+/// The words of [`KeyStoreRefusal::Inconsistent`], naming the verb that
+/// finishes the move.
+pub fn inconsistent_text(key: &str, secret: bool) -> String {
+    let verb = if secret {
+        "key protect --all".to_owned()
+    } else {
+        format!("key protect {key}")
+    };
+    format!(
+        "{key} was being moved into the keychain and the move did not finish: run `{verb}` to \
+         finish it"
+    )
+}
+
+/// The words of a keeper refusal for `subject` (a key or secret, or "the
+/// PIB …"), with what to do (SHAPES-R8 §3.4).
+pub fn keeper_text(subject: &str, error: &KeeperError) -> String {
+    match error {
+        KeeperError::Locked { reason } => format!(
+            "{subject} needs the OS keychain, which is locked ({reason}): unlock it (log in to \
+             the desktop session, or unlock the login keyring), then start again"
+        ),
+        KeeperError::Unreachable { reason } => format!(
+            "no OS keychain is reachable ({reason}) for {subject}; on Linux start a Secret \
+             Service (gnome-keyring, KeePassXC) on the session D-Bus. A device that runs without \
+             a login session keeps its keys in files (`ndn-fwd key store file --pib <dir>`)"
+        ),
+        KeeperError::Denied { reason } => format!(
+            "the keychain refused this program access to {subject} ({reason}): allow this \
+             program in the keychain's access list"
+        ),
+        KeeperError::Missing { at } => format!(
+            "the keychain holds no entry {}/{} for {subject}: the keychain was reset, or this \
+             PIB was moved or copied from another user or machine. It cannot be opened; enroll \
+             this device again (and revoke the old key from an admin device)",
+            at.service, at.account
+        ),
+        KeeperError::Malformed { at, reason } => format!(
+            "the keychain entry {}/{} for {subject} is not one this PIB wrote ({reason}): \
+             remove or repair that entry in the keychain, or enroll this device again",
+            at.service, at.account
+        ),
+    }
 }
 
 // ── custody.toml ───────────────────────────────────────────────────────────

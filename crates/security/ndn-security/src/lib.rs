@@ -84,7 +84,7 @@ pub use manager::{
     KeyUnavailable, SecurityManager, SigningIdentity, UnavailableKey, encode_cert_data,
     encode_cert_data_with_description,
 };
-pub use pib::{FilePib, PibError};
+pub use pib::{FilePib, KeyCustody, PibError};
 pub use profile::SecurityProfile;
 pub use replay_guard::{KeyFingerprint, ReplayCheck, ReplayGuard};
 pub use safe_data::SafeData;
