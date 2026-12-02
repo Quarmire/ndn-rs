@@ -2069,6 +2069,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// R17: a put then a `sync` on a fresh fjall store against the same on a store opened a
+    /// second time. A measurement, not a gate (it times the disk): run it with `cargo test
+    /// --release -p ndn-storage --features fjall --lib fjall_sync_fresh_against_reopened --
+    /// --ignored --nocapture`. A reopened store appends past its journal's end, so each
+    /// `fdatasync` also commits the file's size (heap.md §4.6, the known residual).
+    #[cfg(feature = "fjall")]
+    #[test]
+    #[ignore = "a measurement: run it with --release --ignored --nocapture"]
+    fn fjall_sync_fresh_against_reopened() {
+        fn p50_put_sync_us(store: &FjallBackend, dir: &std::path::Path, tag: &str) -> (f64, u64) {
+            let value = Bytes::from(vec![7u8; 1024]);
+            let mut us = Vec::new();
+            for i in 0..300 {
+                let key = format!("{tag}/{i}");
+                let start = std::time::Instant::now();
+                SyncBackend::put(store, key.as_bytes(), value.clone()).unwrap();
+                SyncBackend::sync(store).unwrap();
+                us.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            us.sort_by(f64::total_cmp);
+            let journal = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "jnl"))
+                .map(|p| p.metadata().unwrap().len())
+                .max()
+                .unwrap_or(0);
+            (us[us.len() / 2], journal)
+        }
+        let dir =
+            std::env::temp_dir().join(format!("ndn-storage-fjall-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = FjallBackend::open(&dir).unwrap();
+        let (fresh_us, fresh_len) = p50_put_sync_us(&fresh, &dir, "fresh");
+        drop(fresh);
+        for round in 2..=3 {
+            let reopened = FjallBackend::open(&dir).unwrap();
+            let (us, len) = p50_put_sync_us(&reopened, &dir, &format!("r{round}"));
+            println!(
+                "fjall put 1 KiB + sync p50: fresh {fresh_us:.0} us (journal {fresh_len} B), \
+                 opened #{round} {us:.0} us (journal {len} B), x{:.2}",
+                us / fresh_us
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "redb")]
     #[test]
     fn redb_sync_facet_conformance() {
