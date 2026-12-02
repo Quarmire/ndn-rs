@@ -449,6 +449,16 @@ A side MUST NOT just drop the connection. A QUIC stack then closes it with appli
 
 ndn-rs versions before this rule dropped the connection. A receiver therefore MUST NOT read 0x00 with an empty reason as proof of an orderly shutdown. ndn-rs treats it as transient (§13.1).
 
+### 6.4 Shutting the links down (ndn-rs)
+
+`Links::shutdown` writes the link memory (§17C), closes every link with 0x00 (Shutdown) and waits up to the shutdown grace (1 s) for the peers to be told, then stops every task of the links. On return:
+
+1. No task of the links runs.
+2. No face, route or namespace in transit of a link is left with the host's `FaceSink`, though the host's forwarder keeps running: a link that ends with the links (or that was still coming up when they stopped, its face already given) has its face removed (with its routes) and its transit ended when its task is dropped, not only when the link's own end is seen.
+3. The token the host gave `Links::start` is not cancelled. The links run under a child of it: the host's cancelling it still stops them, and their shutdown stops nothing else of the host's.
+
+`Links::shutdown` called from a task of the links (a callback or observer they run) would wait for itself. It is refused with `ShutdownRefused`, which says so and to call it from a task of the host's own; nothing is stopped. Each task the links spawn is marked as theirs, which is how the call is recognised.
+
 ## 7. Admission
 
 Admission is decided by each side independently, after the hello exchange. Inputs:
