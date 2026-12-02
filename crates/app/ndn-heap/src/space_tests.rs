@@ -796,6 +796,32 @@ async fn suspecting_a_reader_devices_key_makes_an_owner_device_sign_a_new_epoch_
     assert_eq!(heap.held().inner.log.lock().fold.epochs().len(), 2);
 }
 
+/// R20: the host's marks are bounded per person as the log's own are (`SUSPECTS_PER_PERSON`,
+/// one count over every durable mark of the person): past it `suspect` refuses, says to lift
+/// some first, and marks nothing, so the store holds the allowance and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspect_refuses_past_the_persons_allowance() {
+    use crate::revocation::SUSPECTS_PER_PERSON;
+    let devs = world(&["/alice/laptop", "/bob/phone"]).await;
+    let (node, _) = boot(&devs[0], cfg()).await;
+    let key = |i: usize| n(&format!("/bob/d{i}")).append("KEY").append("1");
+    for i in 0..SUSPECTS_PER_PERSON {
+        node.suspect(&key(i), crate::error::Timestamp(1)).unwrap();
+    }
+    let over = key(SUSPECTS_PER_PERSON);
+    let err = node
+        .suspect(&over, crate::error::Timestamp(1))
+        .expect_err("past the person's allowance the mark is refused");
+    assert_eq!(err.next(), crate::error::NextStep::FixRequest, "{err}");
+    assert!(err.to_string().contains("lift"), "{err}");
+    assert!(node.suspected(&over).is_none());
+    // Re-marking a marked key moves no count.
+    node.suspect(&key(0), crate::error::Timestamp(2)).unwrap();
+    node.close().await;
+    let (node, _) = boot(&devs[0], cfg()).await;
+    assert_eq!(node.inner.suspicion.keys().len(), SUSPECTS_PER_PERSON);
+}
+
 /// Stage-7 L6: lost keys of one person's devices (a burst of keys each marked suspected, as
 /// an insider who mints keys and forks each one makes) owe the space at most one epoch per
 /// `LOSS_EPOCH_INTERVAL_MS`: the first loss is rotated at once, the later ones inside the

@@ -2427,6 +2427,11 @@ it is taken while its person is a writer (`Suspected`); what is held stays.
 - **`suspected(key)`** is the earliest `since` among the open spaces' marks.
   **`unsuspect(key)`** clears it in every space; the host does this when the key
   is safe.
+- **Bounded per person.** `suspect` refuses past 16 marked keys of the key's
+  person (`SUSPECTS_PER_PERSON`, one count over every `suspected/<key>` record of
+  the person, this node's automatic marks and the host's alike): `BadRequest`,
+  `FixRequest`, saying to lift some first (`unsuspect`) or revoke them; nothing is
+  marked. Marking a marked key again only moves its `since` and is never refused.
 - **`lift_revoked`.** Whenever a trust context is adopted, a suspected key that
   the context now revokes is unmarked in every space: from then its **cut decides**
   (§9.5) and the mark would only refuse what the cut keeps.
@@ -2503,9 +2508,10 @@ it is taken while its person is a writer (`Suspected`); what is held stays.
     a change of members is not delayed by it, and takes the debts into account
     when it is signed. The time of the last such epoch is in memory: a restart
     allows one more.
-  - **16 automatic suspicions per person.** An equivocation of a key marks it
-    (§3.7) while fewer than 16 keys of its person are marked here, the host's own
-    marks counted (`SUSPECTS_PER_PERSON`); past that the equivocation is still told
+  - **16 suspicions per person.** An equivocation of a key marks it (§3.7) while
+    fewer than 16 keys of its person are marked here, the host's own marks counted
+    (`SUSPECTS_PER_PERSON`; the host's `suspect` is refused past the same count);
+    past that the equivocation is still told
     (`Equivocation`, both packets kept) and nothing more is marked, so neither the
     map nor the epochs it owes grow with her keys. A person who forks that many
     keys is removed by the owner, whose removal cut judges all her entries (§9.6);

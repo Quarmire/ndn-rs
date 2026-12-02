@@ -121,7 +121,7 @@ fn bad(why: String) -> HeapError {
 
 /// The key `name` names (a certificate name of it, or the key's own), if it
 /// is a key `<device>/KEY/<id>`.
-fn key_of(name: &Name) -> Result<Name, HeapError> {
+pub(crate) fn key_of(name: &Name) -> Result<Name, HeapError> {
     let key = key_name_of(name);
     if device_of(&key).is_none() {
         return Err(bad(format!(
@@ -488,34 +488,47 @@ impl Suspicion {
         self.marks.lock().keys().cloned().collect()
     }
 
-    /// Mark `key` suspected since `since`, by this node's clock: from now on
-    /// no new entry of it is taken in any space, and the entries held before
-    /// stay. Refused when `key` names no key.
-    pub(crate) fn mark(&self, key: &Name, since: Timestamp) -> Result<(), HeapError> {
-        self.set(key_of(key)?, since, true);
+    /// Mark `key` of `person` suspected since `since`, by this node's clock: from now on
+    /// no new entry of it is taken in any space, and the entries held before stay. A key
+    /// marked already takes the new `since`. Refused when `key` names no key, or when
+    /// `person`'s keys marked here, the log's own marks and the host's alike, are
+    /// [`SUSPECTS_PER_PERSON`] already: the host lifts some first.
+    pub(crate) fn mark(
+        &self,
+        key: &Name,
+        person: &Name,
+        since: Timestamp,
+    ) -> Result<(), HeapError> {
+        let key = key_of(key)?;
+        let mut marks = self.marks.lock();
+        if !marks.contains_key(&key) && Self::full(&marks, person) {
+            return Err(bad(format!(
+                "{person} has {SUSPECTS_PER_PERSON} keys marked suspected here already, as many \
+                 as one person may; lift some of them first (`unsuspect`), or revoke them"
+            )));
+        }
+        self.insert(&mut marks, key, since);
         Ok(())
     }
 
     /// [`Self::mark`] for a key the log verified of `person`, unless it is marked already
-    /// (the first mark is the one that counts) or `person`'s keys marked here, the host's
-    /// own included, are [`SUSPECTS_PER_PERSON`] already. Whether the key is marked now.
+    /// (the first mark is the one that counts) or `person`'s allowance is spent, as `mark`
+    /// counts it. Whether the key is marked now.
     pub(crate) fn mark_new(&self, key: &Name, person: &Name, since: Timestamp) -> bool {
         let mut marks = self.marks.lock();
         if marks.contains_key(key) {
             return true;
         }
-        if marks.keys().filter(|k| k.has_prefix(person)).count() >= SUSPECTS_PER_PERSON {
+        if Self::full(&marks, person) {
             return false;
         }
         self.insert(&mut marks, key.clone(), since);
         true
     }
 
-    fn set(&self, key: Name, since: Timestamp, replace: bool) {
-        let mut marks = self.marks.lock();
-        if replace || !marks.contains_key(&key) {
-            self.insert(&mut marks, key, since);
-        }
+    /// Whether `person`'s keys marked here are [`SUSPECTS_PER_PERSON`] already.
+    fn full(marks: &BTreeMap<Name, Timestamp>, person: &Name) -> bool {
+        marks.keys().filter(|k| k.has_prefix(person)).count() >= SUSPECTS_PER_PERSON
     }
 
     fn insert(&self, marks: &mut BTreeMap<Name, Timestamp>, key: Name, since: Timestamp) {

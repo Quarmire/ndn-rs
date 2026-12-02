@@ -320,14 +320,18 @@ async fn a_suspected_key_does_not_stand_until_unsuspected() {
         .await;
     alice.relay(one, &bob);
     let phone = bob.dev.key.clone();
+    let person = n("/bob");
     let tablet = key_of("/bob/tablet");
     for who in [Who::Writer, Who::Listed] {
         assert!(alice.stands(&phone, who).is_ok(), "{who:?} before the mark");
     }
     bob.gate(Who::Writer).expect("a writer before the mark");
 
-    alice.suspicion.mark(&phone, Timestamp(NOW)).unwrap();
-    bob.suspicion.mark(&phone, Timestamp(NOW)).unwrap();
+    alice
+        .suspicion
+        .mark(&phone, &person, Timestamp(NOW))
+        .unwrap();
+    bob.suspicion.mark(&phone, &person, Timestamp(NOW)).unwrap();
     for who in [Who::Writer, Who::Listed] {
         assert_eq!(
             alice.stands(&phone, who),
@@ -346,7 +350,10 @@ async fn a_suspected_key_does_not_stand_until_unsuspected() {
     assert!(alice.suspicion.lift(&phone));
     assert!(alice.stands(&phone, Who::Writer).is_ok(), "unsuspected");
 
-    alice.suspicion.mark(&phone, Timestamp(NOW)).unwrap();
+    alice
+        .suspicion
+        .mark(&phone, &person, Timestamp(NOW))
+        .unwrap();
     world
         .validator
         .keyring()

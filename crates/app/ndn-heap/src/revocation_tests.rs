@@ -678,7 +678,9 @@ async fn a_suspected_keys_new_entries_are_not_taken_until_its_revocation() {
     let two = chain.put("/b", "2");
     applied(&mut a, &one, 1_000);
 
-    suspicion.mark(&bob().key, Timestamp(2_000)).unwrap();
+    suspicion
+        .mark(&bob().key, &bob().person, Timestamp(2_000))
+        .unwrap();
     assert_eq!(suspicion.since(&bob().key), Some(Timestamp(2_000)));
     let refused = admit_as(&mut a, &two, None, 3_000);
     assert!(
@@ -731,20 +733,22 @@ async fn a_suspected_keys_new_entries_are_not_taken_until_its_revocation() {
 async fn unsuspect_lifts_the_mark_and_a_non_key_is_refused() {
     let suspicion = suspicion_of(&Arc::new(CrashStore::new()));
     assert!(matches!(
-        suspicion.mark(&n("/bob/phone"), Timestamp(1)),
+        suspicion.mark(&n("/bob/phone"), &n("/bob"), Timestamp(1)),
         Err(HeapError::BadRequest { .. })
     ));
     assert!(!suspicion.lift(&bob().key));
-    suspicion.mark(&bob().key, Timestamp(1)).unwrap();
+    suspicion
+        .mark(&bob().key, &bob().person, Timestamp(1))
+        .unwrap();
     assert!(suspicion.lift(&bob().key));
     assert!(suspicion.since(&bob().key).is_none());
     assert!(!suspicion.lift(&bob().key));
 }
 
-/// Equivocation marks keys on its own, so they are bounded per person
-/// (`SUSPECTS_PER_PERSON`): a person who mints keys and forks each one fills her
-/// own allowance and no more of the map, other persons' keys are still marked,
-/// the host's own `mark` is never refused, and lifting marks makes room again.
+/// Marks are bounded per person (`SUSPECTS_PER_PERSON`), the log's own (`mark_new`) and the
+/// host's (`mark`) in one count: a person who mints keys and forks each one fills her own
+/// allowance and no more of the map, other persons' keys are still marked, the host's `mark`
+/// past the allowance is refused, and lifting marks makes room again.
 #[tokio::test]
 async fn automatic_suspicions_are_bounded_per_person() {
     let store = Arc::new(CrashStore::new());
@@ -767,17 +771,28 @@ async fn automatic_suspicions_are_bounded_per_person() {
     suspicion.mark_new(&carol, &n("/carol"), Timestamp(3));
     assert!(suspicion.since(&carol).is_some(), "another person's key");
 
-    suspicion.mark(&over, Timestamp(4)).unwrap();
     assert!(
-        suspicion.since(&over).is_some(),
-        "the host marks past the allowance"
+        matches!(
+            suspicion.mark(&over, &bob, Timestamp(4)),
+            Err(HeapError::BadRequest { .. })
+        ),
+        "the host's mark counts against the same allowance"
     );
+    assert!(suspicion.since(&over).is_none());
 
-    // Two marks go (the host's own counts too): there is room for one more.
+    // Two marks go: there is room again, for the host and the log alike.
     assert!(suspicion.lift(&key(0)) && suspicion.lift(&key(1)));
     let fresh = n("/bob/tablet/KEY/1");
     suspicion.mark_new(&fresh, &bob, Timestamp(5));
     assert!(suspicion.since(&fresh).is_some(), "room after a lift");
+    suspicion.mark(&over, &bob, Timestamp(6)).unwrap();
+    assert!(
+        matches!(
+            suspicion.mark(&n("/bob/watch/KEY/1"), &bob, Timestamp(7)),
+            Err(HeapError::BadRequest { .. })
+        ),
+        "full again"
+    );
 }
 
 /// A person who mints keys and forks each one is told for every fork (`Evidence`, the

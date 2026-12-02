@@ -577,9 +577,15 @@ impl Node {
 
     /// Mark `key` suspected since `since`: no new entry of it is taken, no epoch key is
     /// granted to it, and an owner device of a sealed space it reads owes the space a new
-    /// epoch (spec §9.8).
+    /// epoch (spec §9.8). Refused past `SUSPECTS_PER_PERSON` (16) marked keys of the key's
+    /// person, this node's own marks of equivocating keys and the host's alike: lift some
+    /// first ([`Self::unsuspect`]). Marking a marked key again only moves its `since`.
     pub fn suspect(&self, key: &Name, since: Timestamp) -> Result<(), HeapError> {
-        self.inner.suspicion.mark(key, since)?;
+        let key = revocation::key_of(key)?;
+        let device = device_of(&key).expect("key_of names a device's key");
+        self.inner
+            .suspicion
+            .mark(&key, &self.inner.person_of(&device), since)?;
         for space in self.inner.sorted() {
             space.settle(&self.inner);
         }
