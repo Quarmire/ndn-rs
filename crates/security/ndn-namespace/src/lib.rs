@@ -72,7 +72,8 @@
 //!
 //! The host keeps its process lifecycle: it spawns the periodic tasks
 //! ([`refresh::spawn_periodic`], [`renewal::spawn_periodic`],
-//! [`approval_wait::spawn_status_watch`]) with a cancellation token.
+//! [`approval_wait::spawn_status_watch`]) with a cancellation token, on a
+//! `TaskTracker` it closes and waits on after the cancel.
 
 pub mod admin;
 pub mod approval_wait;

@@ -327,6 +327,6 @@ engine.denyRequest("482913", "not my device", adminIssuers)
 | Challenge | `ndn-cert` `challenge/device_approval.rs` |
 | Policy | `ndn-cert` `policy.rs` (`ApprovalPolicy`, `RolePolicy::with_approval`) |
 | Engine binding | `ndn_identity` `NdncertCa::approvals` (holds each status Interest in its own task), `request_status_via_engine`, `poll_approval_via_engine`, `fetch_pending_via_engine`, `push_decision_via_engine` |
-| Daemon | `ndn-fwd` `enroll.rs` (`spawn_status_watch`: one watch task per pending record) |
+| Daemon | `ndn-fwd` `enroll.rs` (`spawn_status_watch`: one watch task per pending record, all on the daemon's task tracker; a cancel abandons an approved request's issuance before its first write, or lets it finish) |
 | Shared requester/approver helpers | `ndn-cert` `approval.rs` (`ca_prefix_of`, `admin_chain`, `RequestStore::outstanding` / sealed keys, `OutgoingState::ended`), `ApprovalPolicy::of_context` — used by the daemon and the app |
 | Mobile | `ndn-boltffi` `identity_core/approval.rs`; `NdnEngine::{request_enrollment, poll_enrollment, enrollment_requests, list_pending_approvals, approve_request, deny_request}` |

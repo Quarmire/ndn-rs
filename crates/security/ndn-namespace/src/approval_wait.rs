@@ -37,6 +37,7 @@ use ndn_cert::{
 use ndn_packet::Name;
 use ndn_security::Signer;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::enroll::{Enrolling, Spent, discard, expire_overdue, install, request_store};
 use crate::words::detail;
@@ -71,13 +72,18 @@ pub enum Waited {
 /// Finish the device's requests for an admin's approval, until `cancel`:
 /// each pending record is waited on by its own task ([`wait_for_decision`]
 /// without a deadline) — at start (a request made before a restart
-/// resumes) and as soon as an enrollment records a new one.
+/// resumes) and as soon as an enrollment records a new one. The watch and
+/// every task of it run on `tasks`: a host that closes and waits on it after
+/// `cancel` knows no issuance is left half-written (an approved request's
+/// issuance is abandoned before its first write, or finished).
 pub fn spawn_status_watch(
     p: Arc<Participant>,
     vault: Arc<dyn KeyVault>,
     cancel: CancellationToken,
+    tasks: &TaskTracker,
 ) {
-    tokio::spawn(async move {
+    let spawner = tasks.clone();
+    tasks.spawn(async move {
         // Per request key: its watch task.
         let mut watching: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         loop {
@@ -100,7 +106,7 @@ pub fn spawn_status_watch(
                                 slot.key().clone(),
                                 cancel.child_token(),
                             );
-                            let task = tokio::spawn(async move {
+                            let task = spawner.spawn(async move {
                                 wait_for_decision(&p, vault.as_ref(), &key, None, &cancel).await;
                             });
                             slot.insert(task);
@@ -260,8 +266,9 @@ pub async fn wait_for_decision(
                 }
             }
             Ok(RequestStatus::Approved { .. }) => {
-                match issue(p, vault, &store, request.clone()).await {
+                match issue(p, vault, &store, request.clone(), cancel).await {
                     Issue::Ended(request) => return ended_here(*request),
+                    Issue::Abandoned => return still_pending(request, not_reached),
                     // The status said approved, the exchange says pending (the
                     // CA was replaced in between): wait, never loop fast.
                     Issue::Pending => Some(retry),
@@ -367,6 +374,8 @@ enum Issue {
     Pending,
     /// The CA could not be asked, or the key not read: ask again (why).
     Retry(String),
+    /// Cancelled before anything was written: the record stays pending.
+    Abandoned,
 }
 
 /// Run the issuance exchange for `request`, which the CA says is approved:
@@ -374,11 +383,17 @@ enum Issue {
 /// ([`ndn_identity::poll_approval_via_engine`]); the certificate is
 /// installed as an enrollment would ([`install`]) and the record says
 /// `issued`. A final refusal ends the record (the key is deleted).
+///
+/// **Invariant:** nothing is written before the CA's answer, and `cancel`
+/// is heard only until then ([`Issue::Abandoned`], nothing written); from
+/// the first write on the issuance runs to its record, so a host that waits
+/// on its tracker never leaves a certificate kept for a pending record.
 async fn issue(
     p: &Participant,
     vault: &dyn KeyVault,
     store: &RequestStore,
     mut request: OutgoingRequest,
+    cancel: &CancellationToken,
 ) -> Issue {
     let id = request.request_id.clone();
     let parsed = (
@@ -417,22 +432,29 @@ async fn issue(
     // watch's) may have ended it meanwhile, and the record as kept then
     // decides, so the CA is asked to issue once.
     let lock = p.enroll_lock(&namespace);
-    let _one_at_a_time = lock.lock().await;
+    let _one_at_a_time = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Issue::Abandoned,
+        guard = lock.lock() => guard,
+    };
     if let Ok((_, Some(kept))) = current(vault, &request.key_name)
         && kept.state != OutgoingState::Pending
     {
         return Issue::Ended(Box::new(kept));
     }
-    let poll = ndn_identity::poll_approval_via_engine(
-        p.engine(),
-        p.keyring(),
-        &namespace,
-        &ca_prefix,
-        Arc::clone(&signer),
-        Some(&id),
-        None,
-    )
-    .await;
+    let poll = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Issue::Abandoned,
+        poll = ndn_identity::poll_approval_via_engine(
+            p.engine(),
+            p.keyring(),
+            &namespace,
+            &ca_prefix,
+            Arc::clone(&signer),
+            Some(&id),
+            None,
+        ) => poll,
+    };
     match poll {
         Ok(ApprovalPoll::Pending(_)) => Issue::Pending,
         Ok(ApprovalPoll::Issued(issued)) => {
