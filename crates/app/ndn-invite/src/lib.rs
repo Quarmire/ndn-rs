@@ -68,6 +68,8 @@ mod join_kit;
 #[cfg(test)]
 mod join_tests;
 #[cfg(test)]
+mod lineage_link_tests;
+#[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod offer_tests;
