@@ -2247,6 +2247,24 @@ seconds; the default is **300**, and `0` means never. The first check runs
 as soon as every fetched namespace's FIB route has a nexthop face, or after
 `min(period, 30 s)`.
 
+**Background tasks (ndn-namespace).** Every task the library runs for a
+holder runs on the holder's `TaskTracker`, the last argument of each call
+that starts one: `refresh::spawn_periodic(p, period, cancel, &tasks)`,
+`renewal::spawn_periodic(p, vault, before, cancel, &tasks)`,
+`sync::Groups::spawn(self, p, cancel, &tasks)` (each group's SVS task is
+waited for through its outbound pump), `publish::OwnCertificates::spawn(engine,
+stored, signing_keys, keyring, cancel, &tasks)`,
+`publish::ContextPublisher::spawn(self, engine, cancel, &tasks)` (it takes a
+cancel token and stops at it) and `approval_wait::spawn_status_watch(p, vault,
+cancel, &tasks)` (the watch and each request's task). A holder that cancels,
+closes the tracker and waits for it knows every task has ended. None leaves
+a write half done: a refresh check in flight completes, and a renewal or an
+approved request's issuance still asking the CA at the cancel is abandoned
+before its first write (the held certificate stays as it was); one past its
+last await finishes. ndn-fwd runs them all, and its links (`Links::start`,
+[ndn-link.md](ndn-link.md) §6.4), on the daemon's one tracker, which it
+closes and waits for before the engine stops.
+
 ### 8.3 Local hand-over (informative)
 
 The root device's CLI signs a version offline. It hands the version to its

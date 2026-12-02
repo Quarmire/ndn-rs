@@ -110,7 +110,7 @@ from `<ns>/CA` find it there.
 | CA side: built-in `renewal` challenge (`CaState::verify_renewal`, `accept_earlier_ca_certificates`); issued cert name in the CHALLENGE response | `ndn-cert/src/ca.rs`; `ChallengeResponseTlv::issued_cert_name` in `ndn-cert/src/tlv.rs` |
 | Per-role lifetime and renewability: `RolePolicy::with_validity` / `with_renewable`, `RoleTerms` | `ndn-cert/src/policy.rs` |
 | Engine binding `renew_via_engine`, due time `RenewBefore`, `backoff_delay`, the one schedule `RenewalSchedule` (driven by both timers below); `start_renewal` + `NdncertRenewer` for a `SecurityManager`-held identity | `ndn-identity/src/renewal.rs` |
-| Library: `renew_now`, renewal timer `spawn_periodic` over a `Participant` and a `KeyVault` | `ndn-namespace/src/renewal.rs` |
+| Library: `renew_now`, renewal timer `spawn_periodic(p, vault, before, cancel, &TaskTracker)` over a `Participant` and a `KeyVault`, on the holder's tracker (a renewal still asking the CA at the cancel is abandoned before its first write) | `ndn-namespace/src/renewal.rs` |
 | Daemon: `security/renew` verb and `[security] renew_before` (glue over the library, PIB as the vault) | `ndn-fwd/binaries/ndn-fwd/src/renewal.rs` |
 | CA config → `RolePolicy` | `ndn-fwd/binaries/ndn-fwd/src/ca.rs` (`role_policy`) |
 | Config: `CertValidityDays`, `renewable_roles`, `RenewBeforeConfig` | `ndn-config/src/config.rs` |

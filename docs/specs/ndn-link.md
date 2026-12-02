@@ -451,10 +451,12 @@ ndn-rs versions before this rule dropped the connection. A receiver therefore MU
 
 ### 6.4 Shutting the links down (ndn-rs)
 
-`Links::shutdown` writes the link memory (§17C), closes every link with 0x00 (Shutdown) and waits up to the shutdown grace (1 s) for the peers to be told, then stops every task of the links. On return:
+`Links::start(setup, cancel, tasks: &TaskTracker)` runs every task of the links on the host's `TaskTracker` (and on a tracker of the links' own), each ending at a child of `cancel`. A host that stops without `shutdown` cancels `cancel`, closes its tracker and waits for it: then no task of the links runs.
+
+`Links::shutdown() -> Result<(), ShutdownRefused>` writes the link memory (§17C), closes every link with 0x00 (Shutdown) and waits up to the shutdown grace (1 s) for the peers to be told, then cancels the links' child token and waits for their own tasks. On `Ok(())`:
 
 1. No task of the links runs.
-2. No face, route or namespace in transit of a link is left with the host's `FaceSink`, though the host's forwarder keeps running: a link that ends with the links (or that was still coming up when they stopped, its face already given) has its face removed (with its routes) and its transit ended when its task is dropped, not only when the link's own end is seen.
+2. No face, route or namespace in transit of a link is left with the host's `FaceSink`, though the host's forwarder keeps running: once a link's face, routes and transit are given, a teardown guard holds them, and removes the face (with its routes) and ends the transit when the link ends or its task is dropped at the links' token, not only when the link's own end is seen; a link still coming up when they stopped, its face already given, included.
 3. The token the host gave `Links::start` is not cancelled. The links run under a child of it: the host's cancelling it still stops them, and their shutdown stops nothing else of the host's.
 
 `Links::shutdown` called from a task of the links (a callback or observer they run) would wait for itself. It is refused with `ShutdownRefused`, which says so and to call it from a task of the host's own; nothing is stopped. Each task the links spawn is marked as theirs, which is how the call is recognised.
