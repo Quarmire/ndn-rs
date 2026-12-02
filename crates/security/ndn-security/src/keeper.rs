@@ -56,7 +56,7 @@ pub const SECRET_SERVICE: &str = "ndn device secret";
 pub const CUSTODY_FILE: &str = "custody.toml";
 
 /// Keeps 32-octet secrets by entry: the OS keychain (`ndn-keychain`), a
-/// phone's keystore, or [`MemoryKeeper`] in tests.
+/// phone's keystore, or `MemoryKeeper` in tests (feature `memory-keeper`).
 pub trait SecretKeeper: Send + Sync {
     /// The kind recorded in `custody.toml` for what this keeper keeps
     /// (`"os-keyring"`).
