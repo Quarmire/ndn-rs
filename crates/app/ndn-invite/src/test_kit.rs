@@ -436,7 +436,25 @@ impl Host for TestHost {
     }
 
     fn adopt<'a>(&'a self, adoption: &'a Adoption) -> Adopting<'a> {
+        /// The test host's own refusal: its trouble, not the other side's.
+        const REFUSES: ndn_cert::report::RefusalCode = ndn_cert::report::RefusalCode::new(
+            "test-host-refuses",
+            500,
+            false,
+            ndn_cert::report::NextStep::FixLocal,
+        );
+        let adopting = self.adopt_or_why(adoption);
         Box::pin(async move {
+            adopting
+                .await
+                .map_err(|why| ndn_cert::report::TrustRefusal::new(REFUSES, why))
+        })
+    }
+}
+
+impl TestHost {
+    async fn adopt_or_why(&self, adoption: &Adoption) -> Result<(), String> {
+        {
             if let Some((started, gate)) = &self.hold {
                 started.notify_one();
                 gate.acquire().await.map_err(|e| e.to_string())?.forget();
@@ -474,7 +492,7 @@ impl Host for TestHost {
             }
             self.calls.adopted.store(true, Ordering::SeqCst);
             Ok(())
-        })
+        }
     }
 }
 

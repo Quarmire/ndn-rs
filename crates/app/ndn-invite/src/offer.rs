@@ -600,7 +600,9 @@ impl Inner {
         if let Some(r) = self.state.lock().answers.get(name) {
             return Some(r.clone());
         }
-        let answer = self.judge_ask(&body, &proof, &asker, &opened, by).await?;
+        let answer = self
+            .judge_ask(name, &body, &proof, &asker, &opened, by)
+            .await?;
         let reply = DataBuilder::new(name.clone(), &answer.encode()).sign_digest_sha256();
         self.state
             .lock()
@@ -620,6 +622,7 @@ impl Inner {
     /// lets the use go.
     async fn judge_ask(
         &self,
+        name: &Name,
         body: &AskBody,
         proof: &Data,
         asker: &Name,
@@ -716,6 +719,25 @@ impl Inner {
             tracing::info!(%offer, namespace = %theirs, "an ask refused as a conflict: its lineage does not reach the context it presents: {why}");
             return Some(refuse(by, IntroRefusal::Conflict));
         }
+        // An acceptance takes one packet every face carries whole, or it is refused as
+        // such before anything of the use is done (spec §16.4): measured on the largest
+        // acceptance this ask could be answered, the joiner's entry at its longest.
+        let largest = ndn_heap::EntryId {
+            device: self.node.name().clone(),
+            seq: u64::MAX,
+            digest: [0xFF; 32],
+        };
+        let octets = self
+            .acceptance(offer, &ob, &pk, by.clone(), Some(largest))
+            .map(|a| {
+                DataBuilder::new(name.clone(), &a.encode())
+                    .sign_digest_sha256()
+                    .len()
+            })?;
+        if octets > crate::wire::INTRO_PACKET_MAX {
+            tracing::warn!(%offer, octets, "an ask refused: this device's acceptance would take more than one packet (its credentials and its namespace's versions are too large to carry)");
+            return Some(refuse(by, IntroRefusal::TooLarge));
+        }
         // The use, noted before anything of it is done: a stop from here on leaves the
         // offer this key's, and its retry finishes the use.
         let using_note = store::using_key(&id);
@@ -728,9 +750,13 @@ impl Inner {
         )
         .await
         .ok()?;
-        if let Err(why) = self.host.adopt(&adoption).await {
-            tracing::warn!(%offer, namespace = %theirs, "the host did not adopt the asker's anchor: {why}; the offer is not spent and the asker's retry is judged again");
+        if let Err(refused) = self.host.adopt(&adoption).await {
             self.release(&id).await;
+            if crate::host::refusal_is_the_askers(&refused) {
+                tracing::info!(%offer, namespace = %theirs, code = %refused.code, "an ask refused as a conflict: the host refused the asker's anchor: {}", refused.reason);
+                return Some(refuse(by, IntroRefusal::Conflict));
+            }
+            tracing::warn!(%offer, namespace = %theirs, code = %refused.code, "the host did not adopt the asker's anchor: {}; the offer is not spent and the asker's retry is judged again", refused.reason);
             return None;
         }
         let keyring = self.node.validator().keyring();

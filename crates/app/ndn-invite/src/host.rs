@@ -391,12 +391,27 @@ pub type FirstDialing<'a> = futures::future::BoxFuture<'a, Result<[u8; 32], Stri
 #[cfg(target_arch = "wasm32")]
 pub type FirstDialing<'a> = futures::future::LocalBoxFuture<'a, Result<[u8; 32], String>>;
 
-/// The future of a [`Host::adopt`].
+/// The future of a [`Host::adopt`]: a refusal says why, with its code and
+/// next step.
 #[cfg(not(target_arch = "wasm32"))]
-pub type Adopting<'a> = futures::future::BoxFuture<'a, Result<(), String>>;
-/// The future of a [`Host::adopt`].
+pub type Adopting<'a> = futures::future::BoxFuture<'a, Result<(), ndn_cert::report::TrustRefusal>>;
+/// The future of a [`Host::adopt`]: a refusal says why, with its code and
+/// next step.
 #[cfg(target_arch = "wasm32")]
-pub type Adopting<'a> = futures::future::LocalBoxFuture<'a, Result<(), String>>;
+pub type Adopting<'a> =
+    futures::future::LocalBoxFuture<'a, Result<(), ndn_cert::report::TrustRefusal>>;
+
+/// Whether a host's refusal to adopt the other side's namespace is that
+/// side's to answer (its next step is to ask the owner, to adopt by link,
+/// or to fix what it presents), not this device's own trouble.
+pub(crate) fn refusal_is_the_askers(refused: &ndn_cert::report::TrustRefusal) -> bool {
+    use ndn_cert::report::NextStep;
+    !refused.retry
+        && matches!(
+            refused.next,
+            NextStep::AskOwner | NextStep::Adopt | NextStep::FixRequest
+        )
+}
 
 /// What this device presents of its namespace in an introduction (an offer's
 /// answer, an ask, a hint record): the signed trust-context Data the host
@@ -501,16 +516,28 @@ pub trait Host: Send + Sync {
     fn anchor(&self) -> Option<Anchor>;
 
     /// Adopt `adoption`, which the layer has already checked: `Ok` once this
-    /// device's validator trusts the namespace; an error says why not. A host
+    /// device's validator trusts the namespace; a refusal says why, with its
+    /// code and next step (a daemon's refusal as it answered;
+    /// `ndn_namespace::keep::adopt_refusal` for an adoption's error). A host
     /// on a forwarder adopts through it, so the forwarder also validates and
     /// routes the namespace.
     ///
     /// The host adopts with no network (`ndn_namespace::keep::adopt_introduced`):
     /// a self-certifying namespace (`/user/<0xA1: …>`) not held from the
-    /// lineage, checked against its name, marked durably as an offline genesis
-    /// and confirmed by name later (a different version 1 found then is a fork,
-    /// and the namespace is dropped); any other namespace, or one held, from
-    /// the link's context alone. The host never makes an `Adoption` itself.
+    /// lineage, checked against its name, marked durably (the digests of every
+    /// version taken) and confirmed by name later (another line found then is
+    /// a fork: the namespace is dropped, the fork recorded, and it is refused
+    /// offline, `genesis-fork`, until adopted by its link); any other
+    /// namespace, or one held, from the link's context alone. The host never
+    /// makes an `Adoption` itself.
+    ///
+    /// What a refusal does: an inviter answers a refusal whose next step is
+    /// the asker's (`ask-owner`, `adopt`, `fix-request`) with `Conflict`, and
+    /// stays silent on its own trouble (retryable, `fix-local`, `wait`: the
+    /// asker's retry is judged again); a joiner refuses an inviter's
+    /// namespace the host refused with `ask-owner` as `InviterConflict`, and
+    /// otherwise fails `Local`, saying the refusal and whether joining again
+    /// can help.
     fn adopt<'a>(&'a self, adoption: &'a Adoption) -> Adopting<'a>;
 
     /// This device's link hint for an offer's code (spec §19.2): its link key's

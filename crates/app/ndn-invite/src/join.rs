@@ -32,8 +32,8 @@ use crate::proofs::{SECRET_LEN, answer_proves, ask_proof, commitment, hint_token
 use crate::sealed::seal_ask;
 use crate::short::{Contact, ShortCode};
 use crate::wire::{
-    self, AnswerBody, AskBody, HINT_TOKEN_LEN, IntroAsk, IntroRecord, Outcome, hint_name,
-    intro_name, intro_prefix, parse_offer_name,
+    self, AnswerBody, AskBody, HINT_TOKEN_LEN, INTRO_PACKET_MAX, IntroAsk, IntroRecord, Outcome,
+    hint_name, intro_name, intro_prefix, parse_offer_name,
 };
 
 /// How often a join looks again at what it waits for (the data layer fetches and
@@ -556,6 +556,18 @@ impl Inner {
             .encode();
             let name = intro_name(&device, &params);
             let prefix = intro_prefix(&device);
+            // One packet every face carries whole, or it is not sent: a larger ask would be
+            // dropped on the way with no word of why (spec §16.4).
+            let octets = self.interest(prefix.clone(), &hints, Some(&params)).build().len();
+            if octets > INTRO_PACKET_MAX {
+                return Err(InviteError::local(format!(
+                    "the ask would take {octets} octets, more than the one packet of \
+                     {INTRO_PACKET_MAX} an introduction travels in (this device's credentials \
+                     and its namespace's versions are too large to carry): nothing was sent; \
+                     refresh the namespace's held versions or renew a shorter certificate chain, \
+                     then join again"
+                )));
+            }
             let mut answered = None;
             for _ in 0..ASK_TRIES {
                 answered = self.fetch(prefix.clone(), &hints, Some(&params)).await;
@@ -629,13 +641,24 @@ impl Inner {
                     why: format!("presents a lineage that does not reach its context: {why}"),
                 }));
             }
-            host.adopt(&adoption).await.map_err(|why| {
-                InviteError::local(format!(
-                    "this device's host did not adopt {inviter}'s anchor ({why}): fix that and \
-                     join again with the same code (the offer is yours: asking again is \
-                     answered again)"
-                ))
-            })?;
+            if let Err(refused) = host.adopt(&adoption).await {
+                if refused.next == ndn_cert::report::NextStep::AskOwner {
+                    return Err(InviteError::Refused(IntroRefusal::InviterConflict {
+                        inviter,
+                        why: refused.reason,
+                    }));
+                }
+                let then = if crate::host::refusal_is_the_askers(&refused) {
+                    "joining again with this code is refused the same way"
+                } else {
+                    "once that is fixed, join again with the same code (the offer is yours: \
+                     asking again is answered again)"
+                };
+                return Err(InviteError::local(format!(
+                    "this device's host did not adopt {inviter}'s anchor ({}: {}); {then}",
+                    refused.code, refused.reason
+                )));
+            }
             let keyring = self.node.validator().keyring();
             if !theirs.vouched_by(keyring) {
                 return Err(InviteError::Refused(IntroRefusal::InviterConflict {
