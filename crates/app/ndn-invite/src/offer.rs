@@ -709,6 +709,13 @@ impl Inner {
             tracing::info!(%offer, namespace = %theirs, "an ask refused as a conflict: the namespace {why}");
             return Some(refuse(by, IntroRefusal::Conflict));
         }
+        // A lineage that does not reach the presented context is the asker's to fix,
+        // so it is told, before anything of the use is done.
+        let adoption = crate::host::Adoption::new(opened.link(), body.lineage.clone());
+        if let Some(why) = adoption.unreached(self.node.validator().keyring()).await {
+            tracing::info!(%offer, namespace = %theirs, "an ask refused as a conflict: its lineage does not reach the context it presents: {why}");
+            return Some(refuse(by, IntroRefusal::Conflict));
+        }
         // The use, noted before anything of it is done: a stop from here on leaves the
         // offer this key's, and its retry finishes the use.
         let using_note = store::using_key(&id);
@@ -721,7 +728,6 @@ impl Inner {
         )
         .await
         .ok()?;
-        let adoption = crate::host::Adoption::new(opened.link(), body.lineage.clone());
         if let Err(why) = self.host.adopt(&adoption).await {
             tracing::warn!(%offer, namespace = %theirs, "the host did not adopt the asker's anchor: {why}; the offer is not spent and the asker's retry is judged again");
             self.release(&id).await;

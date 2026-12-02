@@ -574,6 +574,85 @@ async fn a_words_code_whose_inviter_overlaps_a_held_namespace_is_refused_after_t
     );
 }
 
+// ---- a lineage that does not reach the presented context is a conflict ---------------------------
+
+/// A self-certifying asker whose lineage does not reach the context it presents (version 2,
+/// no version 1 carried) is answered `Conflict` by the inviter, never left unanswered, and
+/// the joiner surfaces that refusal with what to do; nothing of the asker is adopted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_asker_whose_lineage_does_not_reach_its_context_is_answered_conflict() {
+    let net = Net::new().await;
+    let cancel = CancellationToken::new();
+    let alice = Person::new("/alice");
+    let inviter = Arc::new(Calls::default());
+    let laptop = Setup::new(&alice, "/alice/laptop")
+        .config(kit_config())
+        .calls(Arc::clone(&inviter))
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let offered = alice_offers(laptop, alice, Role::Writer).await;
+    let bob = Person::self_certifying([51u8; 32]);
+    let phone = Setup::new(&bob, &format!("{}/phone", bob.ctx.namespace()))
+        .presenting(bob.version_2())
+        .config(kit_config())
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let got = phone.invites.join(&offered.code.link).await;
+    let Err(e @ InviteError::Refused(IntroRefusal::Conflict)) = &got else {
+        panic!("the inviter did not answer the ask Conflict: {got:?}");
+    };
+    assert_eq!(e.next(), NextStep::FixLocal);
+    assert!(
+        !inviter.adopted(),
+        "the inviter adopted the asker's namespace"
+    );
+    cancel.cancel();
+}
+
+/// A self-certifying inviter whose answer's lineage does not reach the context it presents
+/// is refused by the joiner as an inviter in conflict (`AskOwner`), the reason naming the
+/// lineage, and nothing of it is adopted or opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inviter_whose_lineage_does_not_reach_its_context_is_refused_in_conflict() {
+    let net = Net::new().await;
+    let cancel = CancellationToken::new();
+    let alice = Person::self_certifying([52u8; 32]);
+    let ns = alice.ctx.namespace().clone();
+    let laptop = Setup::new(&alice, &format!("{ns}/laptop"))
+        .presenting(alice.version_2())
+        .config(kit_config())
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let offered = alice_offers(laptop, alice, Role::Writer).await;
+    let bob = Person::new("/bob");
+    let calls = Arc::new(Calls::default());
+    let phone = Setup::new(&bob, "/bob/phone")
+        .config(kit_config())
+        .calls(Arc::clone(&calls))
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let got = phone.invites.join(&offered.code.link).await;
+    let Err(e @ InviteError::Refused(IntroRefusal::InviterConflict { inviter, why })) = &got else {
+        panic!("not refused as an inviter in conflict: {got:?}");
+    };
+    assert_eq!(*inviter, ns);
+    assert!(why.contains("lineage"), "{why}");
+    assert_eq!(e.next(), NextStep::AskOwner);
+    assert!(!calls.adopted(), "the inviter's namespace was adopted");
+    assert!(
+        phone
+            .node
+            .space(&n(&format!("{ns}/32=data/notebook")))
+            .is_none(),
+        "the space was opened"
+    );
+    cancel.cancel();
+}
+
 // ---- a damaged offer must not be answered again from a cache -------------------------------------
 
 /// A link or words code carries nothing that verifies the offer before the answer does, so

@@ -151,6 +151,30 @@ impl Person {
         Person::rooted(ns, &mgr, &root)
     }
 
+    /// A self-certifying person `/user/<h>`: its genesis signed by the Ed25519 key of
+    /// `seed`, whose digest the name is.
+    pub(crate) fn self_certifying(seed: [u8; 32]) -> Person {
+        let public = ndn_security::Ed25519Signer::from_seed(&seed, Name::root()).public_key_bytes();
+        let ns = ndn_security::self_certifying::self_certifying_name(&public);
+        let mgr = SecurityManager::new();
+        let root = mgr
+            .generate_ed25519_from_seed(ns.clone().append("KEY").append("ns"), &seed)
+            .unwrap();
+        Person::rooted(&ns.to_string(), &mgr, &root)
+    }
+
+    /// Version 2 of its trust context, signed by its root: what a host presents with no
+    /// lineage when it has none to give.
+    pub(crate) fn version_2(&self) -> Bytes {
+        let data = Data::decode(self.signed.clone()).unwrap();
+        SignedTrustContext::decode_content(data.content().unwrap(), 2)
+            .unwrap()
+            .sign_into_data(self.root.as_ref())
+            .unwrap()
+            .raw()
+            .clone()
+    }
+
     /// `ns` rooted in the key `root` held by `mgr`.
     pub(crate) fn rooted(ns: &str, mgr: &SecurityManager, root: &Name) -> Person {
         Person::rooted_with(ns, mgr, root, Vec::new())
@@ -491,6 +515,7 @@ pub(crate) struct Setup<'a> {
     config: Option<Config>,
     invite: InviteConfig,
     wrap: Option<Wrap>,
+    presents: Option<Bytes>,
 }
 
 impl<'a> Setup<'a> {
@@ -510,6 +535,7 @@ impl<'a> Setup<'a> {
             config: None,
             invite: InviteConfig::new(),
             wrap: None,
+            presents: None,
         }
     }
 
@@ -517,6 +543,13 @@ impl<'a> Setup<'a> {
     /// its namespace's anchor).
     pub(crate) fn keys(mut self, keys: Arc<SecurityManager>) -> Self {
         self.keys = Some(keys);
+        self
+    }
+
+    /// The signed trust context the host presents in introductions, in place of the
+    /// person's version 1 (with no lineage, as every test host gives).
+    pub(crate) fn presenting(mut self, context: Bytes) -> Self {
+        self.presents = Some(context);
         self
     }
 
@@ -630,7 +663,7 @@ impl<'a> Setup<'a> {
             }
         };
         let host = Arc::new(TestHost {
-            anchor: person.signed.clone(),
+            anchor: self.presents.unwrap_or_else(|| person.signed.clone()),
             validator: Arc::clone(&validator),
             refuses: self.refuses,
             hold: self.hold,
@@ -735,14 +768,15 @@ impl Offered {
 /// Alice's laptop's notebook, shared with herself alone, and an offer of it as `role` that
 /// expires in an hour of the laptop's clock, with 3 tries.
 pub(crate) async fn alice_offers(laptop: Device, alice: Person, role: Role) -> Offered {
-    let space = notebook();
+    let ns = alice.ctx.namespace().clone();
+    let space = n(&format!("{ns}/32=data/notebook"));
     laptop
         .node
         .create(
             &space,
             Share {
-                readers: Readers::Persons(vec![n("/alice")]),
-                writers: vec![n("/alice")],
+                readers: Readers::Persons(vec![ns.clone()]),
+                writers: vec![ns],
             },
         )
         .await

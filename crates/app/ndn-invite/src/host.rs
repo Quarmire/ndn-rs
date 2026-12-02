@@ -444,6 +444,28 @@ impl Adoption {
     pub fn lineage(&self) -> &[Bytes] {
         &self.lineage
     }
+
+    /// Why its lineage does not reach the presented context, if it does not:
+    /// checked offline before the host adopts (`ndn_cert::lineage_reaches`), for
+    /// a self-certifying namespace `keyring` does not hold. Such a lineage is the
+    /// presenter's conflict (spec §17.1), told to it, not a refusal of the host's.
+    pub(crate) async fn unreached(&self, keyring: &ndn_security::Keyring) -> Option<String> {
+        let link = match ndn_cert::AnchorLink::from_envelope(&self.link) {
+            Ok(link) => link,
+            Err(e) => return Some(e.to_string()),
+        };
+        let mut lineage = Vec::with_capacity(self.lineage.len());
+        for wire in &self.lineage {
+            match ndn_packet::Data::decode(wire.clone()) {
+                Ok(data) => lineage.push(data),
+                Err(e) => return Some(format!("a version it carries is no Data ({e})")),
+            }
+        }
+        ndn_cert::lineage_reaches(keyring, &link, &lineage)
+            .await
+            .err()
+            .map(|e| e.to_string())
+    }
 }
 
 /// What the host does for introductions (`Invites::start`'s host): give this

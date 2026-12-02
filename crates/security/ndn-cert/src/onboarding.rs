@@ -663,7 +663,64 @@ pub async fn adopt_introduced(
         });
     }
 
-    let namespace = &link.namespace;
+    let (genesis, steps, newest) = walk_lineage(&link.namespace, &presented, data, lineage).await?;
+    let offline_genesis = match keyring.adopt_genesis(&genesis, Arc::clone(&newest.context)) {
+        Ok(()) => true,
+        Err(refusal) => {
+            // Taken meanwhile by another adoption: this one moves it on only
+            // by continuity from what is held.
+            refused(refusal, newest.context.version())?;
+            adopt_checked(keyring, Arc::clone(&newest.context), Some(&newest.data)).await?;
+            false
+        }
+    };
+    Ok(LinkAdoption {
+        context: newest.context,
+        data: newest.data,
+        fetched: false,
+        earlier: if offline_genesis { steps } else { Vec::new() },
+        offline_genesis,
+    })
+}
+
+/// Whether `lineage` reaches the context `link` carries inline, checked
+/// offline as [`adopt_introduced`] checks it, adopting nothing: `Ok` when it
+/// reaches, and when it is not read (a namespace `keyring` holds, or one not
+/// self-certifying). Its errors are [`adopt_introduced`]'s for the lineage:
+/// [`AdoptError::LineageTooLong`], [`AdoptError::LineageGap`],
+/// [`AdoptError::NotReached`], or a version 1 that is not the name's genesis.
+/// An introduction judges the presenter by it before its host adopts, so a
+/// lineage that does not reach is the presenter's conflict, told to it, not a
+/// refusal of the host's.
+pub async fn lineage_reaches(
+    keyring: &Keyring,
+    link: &AnchorLink,
+    lineage: &[Data],
+) -> Result<(), AdoptError> {
+    if !link.genesis_not_held(keyring) {
+        return Ok(());
+    }
+    let data = link
+        .context_data
+        .as_ref()
+        .ok_or(AdoptError::InlineContextRequired)?;
+    let presented = link.authenticate(data).await?;
+    walk_lineage(&link.namespace, &presented, data, lineage).await?;
+    Ok(())
+}
+
+/// The walk of [`adopt_introduced`]: version 1 checked as `namespace`'s
+/// genesis, then each next version by continuity up to `presented` (whose
+/// signed Data is `data`). The genesis, the versions before the presented
+/// one, and the presented one.
+async fn walk_lineage(
+    namespace: &Name,
+    presented: &SignedTrustContext,
+    data: &Data,
+    lineage: &[Data],
+) -> Result<(Genesis, Vec<ContextStep>, ContextStep), AdoptError> {
+    let copy =
+        |d: &Data| Data::decode(d.raw().clone()).map_err(|e| AdoptError::BadData(e.to_string()));
     let octets: usize = lineage.iter().map(|d| d.raw().len()).sum();
     if lineage.len() > ndn_security::self_certifying::LINEAGE_VERSIONS_MAX
         || octets > ndn_security::self_certifying::LINEAGE_OCTETS_MAX
@@ -736,23 +793,7 @@ pub async fn adopt_introduced(
             newest.context.version()
         )));
     }
-    let offline_genesis = match keyring.adopt_genesis(&genesis, Arc::clone(&newest.context)) {
-        Ok(()) => true,
-        Err(refusal) => {
-            // Taken meanwhile by another adoption: this one moves it on only
-            // by continuity from what is held.
-            refused(refusal, newest.context.version())?;
-            adopt_checked(keyring, Arc::clone(&newest.context), Some(&newest.data)).await?;
-            false
-        }
-    };
-    Ok(LinkAdoption {
-        context: newest.context,
-        data: newest.data,
-        fetched: false,
-        earlier: if offline_genesis { steps } else { Vec::new() },
-        offline_genesis,
-    })
+    Ok((genesis, steps, newest))
 }
 
 /// [`adopt_anchor_link`] of a link without its context inline: fetched by

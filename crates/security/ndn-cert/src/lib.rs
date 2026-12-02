@@ -111,8 +111,8 @@ pub use onboarding::{
     AdoptError, AdvertConfig, AnchorAdvert, AnchorLink, CONTEXT_EXPECTATION_TTL, FetchContextError,
     LinkAdoption, adopt_anchor_envelope, adopt_anchor_link, adopt_introduced,
     adopt_unsigned_legacy_with_tofu, adopt_with_tofu, anchor_fingerprint, context_pointer,
-    fetch_context, fetch_context_pointer, fetch_versioned_context, open_signed_context,
-    rdr_metadata_name, rdr_prefix,
+    fetch_context, fetch_context_pointer, fetch_versioned_context, lineage_reaches,
+    open_signed_context, rdr_metadata_name, rdr_prefix,
 };
 pub use policy::{
     AcceptAllIssuance, AllIssuance, ApprovalPolicy, DelegationPolicy, HierarchicalPolicy,

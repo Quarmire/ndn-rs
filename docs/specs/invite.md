@@ -891,10 +891,11 @@ offer's name is a `BadRequest` too (§6.2).
    carried (versions 1 to the presented one less one, oldest first; empty when the
    presented version is 1): version 1 checked against the name — its root key's
    digest is `<h>` and it signs itself — then each next version walked under the
-   continuity rule to the presented context (trust-context.md §4.5.3). A lineage that
-   does not reach the presented context adopts nothing: the host's refusal (its
-   reason names the gap or the fork), so the join fails `Local` as any refusal of the
-   host's does. The host marks such an adoption durably as an **offline genesis** before
+   continuity rule to the presented context (trust-context.md §4.5.3). The device checks
+   that walk itself, offline, before its host adopts (`ndn_cert::lineage_reaches`): a
+   lineage that does not reach the presented context is `InviterConflict { inviter, why }`
+   (`AskOwner`: do not use the code), `why` naming the gap or the fork, and nothing is
+   adopted. The host marks such an adoption durably as an **offline genesis** before
    it adopts (nothing is adopted when the mark cannot be stored) and confirms it by
    name at its first refresh: the same version 1 clears the mark (`genesis-confirmed`);
    a different one is a fork, and the namespace is dropped from the device
@@ -1192,9 +1193,11 @@ Then the use. The device, in this order:
    link of the presented context and the ask's `LINEAGE`, §12). A self-certifying asker
    namespace not held is adopted with no network from that lineage, checked against its name,
    marked as an offline genesis and confirmed by name later, as in §8.2 step 5 — the inviter
-   needs no route to the asker, whose devices it cannot reach before the answer; a lineage that
-   does not reach the presented context adopts nothing, so the host refuses and the device gives
-   no answer, as for any failed adoption (below). Then every anchor of
+   needs no route to the asker, whose devices it cannot reach before the answer. The device
+   checks that walk itself, offline, before its host adopts and before step 1's note
+   (`ndn_cert::lineage_reaches`): a lineage that does not reach the presented context is
+   answered `Conflict`, nothing adopted and the offer not spent — never left unanswered, so
+   the asker learns why. Then every anchor of
    the presented context MUST be an anchor of the context the host holds for it, by public key,
    else `Conflict`. A namespace held keeps its context (the lineage is not read); any other
    namespace is adopted from the presented context alone.
@@ -1887,7 +1890,10 @@ the offer's name and in `ADMITTED`'s shape (§20).
 6. Credentials are Data packets, whole, and at least one.
 7. A `LINEAGE` is Data packets, whole, at least one, at most `LINEAGE_VERSIONS_MAX` (16) of them in at most
    `LINEAGE_OCTETS_MAX` (24 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
-   the answer does not read. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`).
+   the answer does not read. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`). An ask
+   at these bounds is larger than one datagram of any link; it needs no segmentation of its own, as every link face's
+   link service fragments it to the link's MTU (NDNLPv2) and the receiving forwarder reassembles it: a maximal-lineage ask
+   crosses a UDP face and a QUIC link whole (`ndn-invite` `lineage_link_tests`, `ndn-face-quic` `tests/lineage.rs`).
 
 ## 17. Refusals and their next steps
 
@@ -1906,8 +1912,8 @@ in a class (`NextStep`, heap.md §10.5); `retry()` says the same call can succee
 | `Expired` | past its expiry by the offering device's clock | `AskOwner` | no |
 | `Closed` | closed to everyone but the key that used it: this key's wrong tries spent, all askers' at the device's cap, `close_offer`, or the member it brought removed by a members entry (the key the offer was used by is still answered, until the offer expires, §9.2 step 5) | `AskOwner` | no |
 | `WrongProof { left }` | the proof of the secret is wrong; counted against this key, `left` more allowed it | `FixRequest` (check the code) | no |
-| `Conflict` | the asker's namespace overlaps the inviter's or one the inviter trusts, is one it trusts under another anchor, or one the policy refuses (§9.2 step 10); or, for a self-certifying asker namespace adopted from its genesis, the presented credentials carry an anchor the held context does not; or the asker's proof does not verify under the context the inviter's device holds (a key it revokes, shown with an older version) (§9.3) | `FixLocal` (renew the device's certificate when it is the last) | no |
-| `InviterConflict { inviter, why }` | the joiner refuses the inviter's namespace (§8.2 step 4; never on the wire): `why` says what it overlaps; or, for a self-certifying inviter namespace adopted from its genesis, the answer's credentials carry an anchor the held context does not; or the inviter's proof or offer does not verify under the context the joiner holds (§8.2 step 5) | `AskOwner` (do not use the code) | no |
+| `Conflict` | the asker's namespace overlaps the inviter's or one the inviter trusts, is one it trusts under another anchor, or one the policy refuses (§9.2 step 10); or, for a self-certifying asker namespace not held, the ask's lineage does not reach the presented context (a gap, or a version that does not follow by continuity); or, for a self-certifying asker namespace adopted from its genesis, the presented credentials carry an anchor the held context does not; or the asker's proof does not verify under the context the inviter's device holds (a key it revokes, shown with an older version) (§9.3) | `FixLocal` (renew the device's certificate when it is the last; refresh the namespace's held versions when its lineage does not reach) | no |
+| `InviterConflict { inviter, why }` | the joiner refuses the inviter's namespace (§8.2 step 4; never on the wire): `why` says what it overlaps; or, for a self-certifying inviter namespace not held, the answer's lineage does not reach the presented context, `why` naming the gap or the fork; or, for a self-certifying inviter namespace adopted from its genesis, the answer's credentials carry an anchor the held context does not; or the inviter's proof or offer does not verify under the context the joiner holds (§8.2 step 5) | `AskOwner` (do not use the code) | no |
 | `Forged` | an acceptance fails a check of §8.2 step 3, or an offer fails S7 (never on the wire) | `RetryLater` | yes |
 | `Hint { why }` | what answered at a short code's first contact came damaged or does not prove itself (§8.3 S5, checks 1–4; never on the wire; its code, were it sent, is 6): `why` begins with the check that failed — `wrong name`, `wrong record`, `credentials`, `signer` (the signature is not good by a key the credentials chain to their anchor). Damage in flight fails these checks as an impostor's packet does, and the packet is intact the next time, as a corrupted answer is (`Forged`) | `RetryLater`: retry at most 3 times (`HINT_RETRIES_MAX`), then do not use this code's first contact: ask for a new code | yes, bounded |
 | `HintMismatch { why }` | a record that **verifies** (its signature is good by a key that credentials which open vouch for) but is not the inviter this code names (§8.3 S5, checks 5–7 and 9; S7; never on the wire; code 6): `why` begins with `namespace`, `anchor` (also: the code was made before the keyed fingerprint), `signer` (not a key of the code's device, or not one the schema lets sign this name) or `offer` (no offer of the device, or not made with the code's secret). No damage in flight does this | `AskOwner` (do not use this code's first contact: ask for a new code) | no |

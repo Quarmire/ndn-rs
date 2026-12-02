@@ -15,6 +15,8 @@ ndn-foundation-types = { workspace = true, features = ["std"] }
 ndn-tlv      = { workspace = true, features = ["std"] }
 ndn-app      = { workspace = true }
 ndn-security = { workspace = true }
+# A presented lineage is judged offline before the host adopts (`lineage_reaches`).
+ndn-cert     = { workspace = true }
 ndn-sync     = { workspace = true }
 # The code is an `ndn-trust://intro` link.
 ndn-trust-envelope = { workspace = true }
@@ -46,7 +48,11 @@ ndn-packet = { workspace = true, features = ["std-wasm"] }
 tokio      = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "test-util", "net"] }
+# A maximal-lineage ask through a real UDP face, reassembled by the forwarder's decode stage.
+ndn-face      = { workspace = true }
+ndn-transport = { workspace = true }
+dashmap       = { workspace = true }
 # The test kit: devices over one forwarder (as ndn-heap's cluster), a face that delivers nothing.
 async-trait   = { workspace = true }
 ndn-engine    = { workspace = true }

@@ -623,6 +623,12 @@ impl Inner {
                 }));
             }
             let adoption = crate::host::Adoption::new(theirs.link(), theirs_lineage.clone());
+            if let Some(why) = adoption.unreached(self.node.validator().keyring()).await {
+                return Err(InviteError::Refused(IntroRefusal::InviterConflict {
+                    inviter,
+                    why: format!("presents a lineage that does not reach its context: {why}"),
+                }));
+            }
             host.adopt(&adoption).await.map_err(|why| {
                 InviteError::local(format!(
                     "this device's host did not adopt {inviter}'s anchor ({why}): fix that and \
