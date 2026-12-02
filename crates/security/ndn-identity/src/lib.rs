@@ -29,7 +29,7 @@ pub mod signed_delegation;
 pub mod transition;
 
 pub use adopt::{
-    adopt_anchor_link_via_engine, adopt_scoped_via_engine, confirm_genesis_via_engine,
+    adopt_anchor_link_via_engine, adopt_scoped_via_engine, confirm_lineage_via_engine,
     refresh_context_via_engine,
 };
 pub use approval::{

@@ -8,5 +8,5 @@ mod contexts;
 pub use certificates::OwnCertificates;
 pub use contexts::{
     ContextPublisher, METADATA_FRESHNESS, PublishedContexts, PublisherBypass,
-    forget_cached_metadata, prepare,
+    forget_cached_contexts, forget_cached_metadata, prepare,
 };

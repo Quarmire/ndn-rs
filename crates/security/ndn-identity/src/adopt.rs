@@ -84,17 +84,20 @@ pub async fn refresh_context_via_engine(
     ndn_cert::refresh_context(keyring, validator.as_deref(), &mut exchange, namespace).await
 }
 
-/// Confirm by name, through `engine`, the version 1 `genesis` a node took
-/// offline from an introduction's lineage ([`ndn_cert::confirm_genesis`]):
-/// `Ok` when the namespace serves the same, [`AdoptError::GenesisFork`] when
-/// it serves another, and no evidence either way when nothing answers.
-pub async fn confirm_genesis_via_engine(
+/// Confirm by name, through `engine`, every version a node took offline
+/// from an introduction's lineage (`taken`, version 1 first;
+/// [`ndn_cert::confirm_lineage`]): `Ok` when the namespace serves the same
+/// ones, [`AdoptError::GenesisFork`] or [`AdoptError::LineageFork`] when it
+/// serves another line, and no evidence either way when something does not
+/// answer. The caller keeps this node's own publisher and Content Store out
+/// of the answer.
+pub async fn confirm_lineage_via_engine(
     engine: &ForwarderEngine,
-    genesis: &Data,
+    taken: &[Data],
 ) -> Result<(), AdoptError> {
     let validator = engine.validator();
     let mut exchange = EngineExchange::fetching(engine);
-    ndn_cert::confirm_genesis(validator.as_deref(), &mut exchange, genesis).await
+    ndn_cert::confirm_lineage(validator.as_deref(), &mut exchange, taken).await
 }
 
 /// The exchange for an inline link that fetches nothing

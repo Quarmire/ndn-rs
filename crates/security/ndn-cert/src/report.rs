@@ -163,6 +163,18 @@ pub mod code {
     /// trusted here. Params: `namespace`, `error`.
     pub const GENESIS_FORK: RefusalCode =
         RefusalCode::new("genesis-fork", 409, false, NextStep::AskOwner);
+    /// An introduction's lineage is longer than this device reads offline
+    /// (`LINEAGE_VERSIONS_MAX` versions, `LINEAGE_OCTETS_MAX` octets):
+    /// nothing adopted; adopt the namespace by its link on a node that
+    /// reaches its devices (by name). Params: `error`.
+    pub const LINEAGE_TOO_LONG: RefusalCode =
+        RefusalCode::new("lineage-too-long", 413, false, NextStep::Adopt);
+    /// An introduction's lineage does not reach the context it presents
+    /// from the namespace's genesis (a version missing): nothing adopted;
+    /// adopt the namespace by its link on a node that reaches its devices
+    /// (by name). Params: `error`.
+    pub const LINEAGE_GAP: RefusalCode =
+        RefusalCode::new("lineage-gap", 409, false, NextStep::Adopt);
     /// The held context of `namespace` is signed by another root than the
     /// link expects; the held one stays. Params: `namespace`, `held`,
     /// `expected` (fingerprints, hex).
@@ -1778,13 +1790,16 @@ pub mod detail_code {
     pub const REFRESH_UNREACHABLE: &str = "refresh-unreachable";
     /// The check failed or the update was refused. Params: `error`.
     pub const REFRESH_FAILED: &str = "refresh-failed";
-    /// The version 1 of a namespace adopted offline from an introduction's
-    /// lineage differs from the version 1 its network serves: two lines
-    /// exist (a fork), and the namespace was dropped from this device. Its
-    /// data no longer verifies here. Params: `namespace`, `error`, `dropped`
-    /// (what of it was forgotten, or why not), and `code` = `genesis-fork`.
+    /// A version of a namespace adopted offline from an introduction's
+    /// lineage differs from the one its network serves, and both follow
+    /// validly from the same version before (or are both versions 1 the
+    /// name's key signed): two lines exist (a fork), and the namespace was
+    /// dropped from this device; the fork is recorded, so it is refused
+    /// offline until adopted by name. Its data no longer verifies here.
+    /// Params: `namespace`, `error`, `dropped` (what of it was forgotten,
+    /// or why not), and `code` = `genesis-fork`.
     pub const REFRESH_GENESIS_FORK: &str = "refresh-genesis-fork";
-    /// The version 1 of a namespace adopted offline from an introduction's
+    /// Every version of a namespace adopted offline from an introduction's
     /// lineage is the one its network serves: its offline mark is gone.
     /// Params: `namespace`.
     pub const GENESIS_CONFIRMED: &str = "genesis-confirmed";
@@ -2088,6 +2103,17 @@ pub enum TrustEvent {
         key: String,
         state: RenewalFailure,
         /// The detail code `security/renew` reports for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// This node no longer trusts a namespace: forgotten
+    /// (`cause` = `forgotten`), or dropped as a fork found
+    /// (`cause` = `genesis-fork`; `code` the refusal code, whose next step
+    /// says what to do). A host that holds its own copy of the node's
+    /// trust contexts drops the namespace from it.
+    ContextForgotten {
+        namespace: String,
+        cause: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },

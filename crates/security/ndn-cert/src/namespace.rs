@@ -800,7 +800,7 @@ async fn init_in_pib(
         pib.remove_trust_anchor(&anchor_key)?;
         // The versions of the namespace being replaced are not the new
         // root's: none of them may be served beside its v1.
-        remove_stored_context(pib.root(), namespace)?;
+        remove_stored_context(pib.root(), namespace).map_err(ContextStoreError::from)?;
     }
 
     // Root: generated in its store (in memory for a sealed one, on the token

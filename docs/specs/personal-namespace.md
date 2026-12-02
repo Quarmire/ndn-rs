@@ -804,7 +804,9 @@ local segment (§9).
 ### F12 Stop trusting a namespace (forget) (**have**)
 A device stops trusting a namespace it adopted — a person, a friend's
 trusted prefix — for good with `ndn_namespace::keep::forget(participant,
-namespace, listed_by)`, the undo of every adoption (`keep`):
+namespace, listed_by).await`, the undo of every adoption (`keep`). It runs
+under the participant's one-change-at-a-time lock (`context_change`), so it
+never lands between an introduced adoption's mark and the adoption:
 
 1. **Refused, nothing changed,** for the device's own namespace — it holds
    the root key (owner) or signs the namespace's Data with a certificate in
@@ -813,10 +815,12 @@ namespace, listed_by)`, the undo of every adoption (`keep`):
    spaces (`listed_by`, which the host's data layer knows). Each refusal
    says what to do (mgmt-trust.md, "Forget").
 2. **Commit point:** the newest stored version (`<pib>/contexts/<hex>.tc`)
-   is removed and its directory synced. That file is what the next start
-   loads and what every other file of the namespace is read through, so
-   from here the namespace is untrusted at the next start, whatever an
-   interruption leaves. If it cannot be removed the forget is refused
+   is removed and its directory synced — synced also when the file was
+   gone already (an earlier forget may have unlinked it and failed to
+   sync). That file is what the next start loads and what every other file
+   of the namespace is read through, so from here the namespace is
+   untrusted at the next start, whatever an interruption leaves. If it
+   cannot be removed, or the sync fails, the forget is refused
    (`context-not-forgotten`) and the namespace is still trusted.
 3. Then, in this run: the keyring drops the namespace; the publisher stops
    answering its versions, metadata and cut manifests, and everything under
@@ -828,12 +832,24 @@ namespace, listed_by)`, the undo of every adoption (`keep`):
    releases it. Transit marks belong to the links that set them and are
    left alone. A version of the namespace being kept meanwhile (a refresh
    or sync group adoption in flight) is refused (`context-forgotten`),
-   never stored after the forget.
-4. The rest of the store goes: every version (`*.versions/`), the cut
-   manifest packets (`*.cuts/`) and the offline-genesis mark. An
-   interruption here leaves only files no one reads; the next start
-   (`Participant::new`) forgets them (`ContextStore::unfinished_forgets`).
-   Forgetting a namespace not held finishes the same way.
+   never stored after the forget. The host is told: trust event
+   `context-forgotten` (cause `forgotten`), on which a host keeping its own
+   keyring of the node's contexts (ndn-tools `DaemonHost`) drops it too.
+4. The rest of the store goes: every version (`*.versions/`) and the cut
+   manifest packets (`*.cuts/`). An interruption here leaves only files no
+   one reads; the next start (`Participant::new`) forgets them
+   (`ContextStore::unfinished_forgets`). Forgetting a namespace not held
+   finishes the same way, and so does the next adoption of the namespace
+   before it stores its first version (leftovers of a forgotten line never
+   reattach to it). The namespace's offline mark (trust-context.md §4.5.3)
+   goes too, unless it records a fork: that record stays, and the namespace
+   is refused offline from an introduction until it is adopted by its link
+   over the network.
+
+A fork found by a refresh drops the namespace the same way (cause
+`genesis-fork`), except that the keyring and the publisher drop it whatever
+the store says (fail closed); its fork record makes the next start drop it
+again if the store still holds it.
 
 Adopting the namespace again later starts from nothing: it is fetched and
 checked like a first adoption.

@@ -2092,26 +2092,40 @@ where
     })
 }
 
-/// Confirm by name the version 1 of a self-certifying namespace adopted
+/// Confirm by name every version of a self-certifying namespace taken
 /// offline from an introduction's lineage ([`crate::adopt_introduced`]):
-/// `genesis` is the version 1 this node took. `<ns>/32=trust-context/v=1` is
-/// fetched through `exchange` (a validating `forwarder` told to expect a
-/// context signed by the key the name hashes) and checked as the genesis.
+/// `taken` is what this node took, version 1 first, one version on each
+/// (the versions its [`crate::OfflineMark`] names). Each is fetched by its
+/// exact name through `exchange` — version 1 with a validating `forwarder`
+/// told to expect a context signed by the key the name hashes, each later
+/// one told to expect an update signed by an anchor of the version taken
+/// before it — and compared with the one taken.
 ///
-/// - The same version 1: `Ok`, and the namespace's offline mark may go.
-/// - Another version 1 the key the name hashes signed: two lines exist, a
-///   fork ([`AdoptError::GenesisFork`]); the caller drops the namespace.
-/// - Nothing answered ([`AdoptError::GenesisUnreachable`]) or a reply this
-///   node's forwarder refused ([`AdoptError::WrongContext`]): no evidence
-///   either way; the mark stays and nothing is refused.
-pub async fn confirm_genesis<E>(
+/// - Every one the same: `Ok`, and the mark may go.
+/// - Another version 1 the key the name hashes signed
+///   ([`AdoptError::GenesisFork`]), or another version N that follows
+///   validly from the version N-1 taken ([`AdoptError::LineageFork`]): two
+///   lines exist, a fork; the caller drops the namespace.
+/// - Nothing answered for some version, or a reply that is not a valid
+///   version there ([`AdoptError::GenesisUnreachable`],
+///   [`AdoptError::WrongContext`], [`AdoptError::Unconfirmed`]): no
+///   evidence either way; the mark stays and nothing is refused. A newest
+///   version the network does not serve (yet) leaves the adoption
+///   unconfirmed.
+///
+/// Where the reply comes from is the caller's: it must not be this node's
+/// own publisher or Content Store (an echo of what it took proves nothing).
+pub async fn confirm_lineage<E>(
     forwarder: Option<&Validator>,
     exchange: &mut E,
-    genesis: &Data,
+    taken: &[Data],
 ) -> Result<(), AdoptError>
 where
     E: CaExchange + Send + ?Sized,
 {
+    let (genesis, after) = taken
+        .split_first()
+        .ok_or_else(|| AdoptError::BadData("no version taken to confirm".into()))?;
     let held = Genesis::open_received(genesis).await?;
     let namespace = held.namespace().clone();
     let digest =
@@ -2152,6 +2166,43 @@ where
         return Err(AdoptError::GenesisFork {
             namespace: namespace.to_string(),
         });
+    }
+    let mut from = Arc::clone(held.context());
+    for mine in after {
+        let version = from.version() + 1;
+        let unconfirmed = |why: String| AdoptError::Unconfirmed {
+            namespace: namespace.to_string(),
+            version,
+            why,
+        };
+        let (taken_ctx, _) = open_context_update(&from, mine)
+            .await
+            .map_err(|e| unconfirmed(format!("the version taken does not follow: {e}")))?;
+        let name = rdr_prefix(&namespace).append_version(version);
+        let fetched = fetch_update(&mut *exchange, forwarder, &from, &name)
+            .await
+            .map_err(|e| {
+                unconfirmed(match e {
+                    UpdateFetchError::Fetch(source) => format!("nothing answered: {source}"),
+                    UpdateFetchError::Dropped(reason) => {
+                        format!("this node's forwarder refused the reply: {reason}")
+                    }
+                    UpdateFetchError::InProgress(e) => e.to_string(),
+                })
+            })?;
+        if fetched.content() != mine.content() {
+            // Evidence only when the other version follows validly from
+            // the same version before it.
+            return Err(match open_context_update(&from, &fetched).await {
+                Ok((other, _)) if other.version() == version => AdoptError::LineageFork {
+                    namespace: namespace.to_string(),
+                    version,
+                },
+                Ok((other, _)) => unconfirmed(format!("the reply is version {}", other.version())),
+                Err(e) => unconfirmed(format!("the reply does not follow: {e}")),
+            });
+        }
+        from = Arc::new(taken_ctx);
     }
     Ok(())
 }

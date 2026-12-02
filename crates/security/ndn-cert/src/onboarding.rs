@@ -256,6 +256,31 @@ pub enum AdoptError {
         presented: u64,
         why: String,
     },
+    #[error(
+        "refused: version {version} of {namespace} that its network serves differs from the \
+         one this node took offline from an introduction, and both follow validly from the \
+         same version {before}: two lines of {namespace} exist (a fork; a key that was an \
+         anchor of version {before} signed both). Ask {namespace}'s owner, by another channel \
+         than the one that brought it, which line is theirs",
+        before = .version - 1
+    )]
+    LineageFork { namespace: String, version: u64 },
+    #[error(
+        "version {version} of {namespace}, taken offline from an introduction, is not \
+         confirmed by name now ({why}): no evidence either way; it is checked again at the \
+         next refresh"
+    )]
+    Unconfirmed {
+        namespace: String,
+        version: u64,
+        why: String,
+    },
+    #[error(
+        "{namespace} would be adopted offline from an introduction's lineage, and its offline \
+         mark could not be kept ({error}): nothing was adopted. Fix this device's storage, \
+         then ask again"
+    )]
+    MarkNotStored { namespace: String, error: String },
 }
 
 impl From<OpenContextError> for AdoptError {
@@ -625,9 +650,16 @@ where
 ///   the name hashes ([`Genesis::open_received`]); each next version, one
 ///   version on, must follow from the one before by the continuity rule
 ///   ([`open_context_update`]), up to the presented context. Adopted with no
-///   network: [`LinkAdoption::offline_genesis`] says so, and the caller keeps
-///   a durable mark until a fetch by name confirms that version 1
-///   ([`crate::confirm_genesis`]) or finds a fork. At most
+///   network, and never without its mark: `mark` is called with the
+///   [`crate::OfflineMark`] of every version taken (their digests) right
+///   before the keyring takes the namespace, and must return only once that
+///   mark is durable; when it cannot, nothing is adopted
+///   ([`AdoptError::MarkNotStored`]). [`LinkAdoption::offline_genesis`]
+///   says the adoption is offline; a fetch by name later confirms every
+///   version taken ([`crate::confirm_lineage`]) or finds a fork. When
+///   another adoption took the namespace meanwhile, this one moves it on by
+///   continuity alone (`offline_genesis` false), and the mark it kept guards
+///   nothing: the caller removes it. At most
 ///   [`LINEAGE_VERSIONS_MAX`](ndn_security::self_certifying::LINEAGE_VERSIONS_MAX)
 ///   versions and
 ///   [`LINEAGE_OCTETS_MAX`](ndn_security::self_certifying::LINEAGE_OCTETS_MAX)
@@ -638,6 +670,7 @@ pub async fn adopt_introduced(
     keyring: &Keyring,
     link: &AnchorLink,
     lineage: &[Data],
+    mark: impl FnOnce(&crate::OfflineMark) -> Result<(), String>,
 ) -> Result<LinkAdoption, AdoptError> {
     let data = link
         .context_data
@@ -664,6 +697,17 @@ pub async fn adopt_introduced(
     }
 
     let (genesis, steps, newest) = walk_lineage(&link.namespace, &presented, data, lineage).await?;
+    let taken = crate::OfflineMark::taking(
+        &link.namespace,
+        steps
+            .iter()
+            .map(|s| &s.data)
+            .chain(std::iter::once(&newest.data)),
+    );
+    mark(&taken).map_err(|error| AdoptError::MarkNotStored {
+        namespace: link.namespace.to_string(),
+        error,
+    })?;
     let offline_genesis = match keyring.adopt_genesis(&genesis, Arc::clone(&newest.context)) {
         Ok(()) => true,
         Err(refusal) => {

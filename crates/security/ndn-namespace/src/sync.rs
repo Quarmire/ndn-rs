@@ -1111,7 +1111,9 @@ mod tests {
             .unwrap();
         holds(dev.keyring(), &ns, 2).await;
 
-        crate::keep::forget(&dev, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        crate::keep::forget(&dev, &ns, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.reason));
         let group = group::group_prefix(&ns);
         let runs = |e: &ForwarderEngine| {
             e.strategy_table()

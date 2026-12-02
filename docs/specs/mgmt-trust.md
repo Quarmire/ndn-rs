@@ -111,7 +111,7 @@ always signed.
 
 | verb | ControlParameters | answer (JSON in the status text) |
 |---|---|---|
-| `context-adopt` | Uri: an `ndn-trust://anchor` link; ContextLineage (0xB2, ndn-rs extension, in ApplicationParameters): present — even empty — only when an introduction asks for the adoption (invite.md §12 `adopt`), each version a ContextData (0xB4) inside it, oldest first: the link's inline context is then adopted with no network, a self-certifying namespace not held from that lineage checked against its name and marked as an offline genesis (`ndn_namespace::keep::adopt_introduced`); absent for a link from a QR code or a URI | `AdoptedContextInfo` |
+| `context-adopt` | Uri: an `ndn-trust://anchor` link; ContextLineage (0xB2, ndn-rs extension, in ApplicationParameters): present — even empty — only when an introduction asks for the adoption (invite.md §12 `adopt`), each version a ContextData (0xB4) inside it, oldest first: the link's inline context is then adopted with no network, a self-certifying namespace not held from that lineage checked against its name, under a durable offline mark later confirmed by name, and refused (`genesis-fork`) when this node recorded a fork of it (`ndn_namespace::keep::adopt_introduced`, trust-context.md §4.5.3); absent for a link from a QR code or a URI. The daemon takes a lineage from any peer its trust-admin gate admits, not only for introductions it ran itself: the gate is the guarantee (a trust-admin can make the node trust any namespace by an inline link anyway) | `AdoptedContextInfo` |
 | `enroll` | Uri: an `ndn-trust://invite` link, or an anchor link for a role certified on an admin's approval; Name: `/<ns>/<role>/<device>`; Flags `ENROLL_FORCE`: although already certified | `EnrollOutcome`, tagged `state`: `enrolled` (`EnrolledInfo`) or `pending` (`PendingEnrollInfo`) |
 | `enroll-status` | — | list of `ndn_cert::OutgoingRequest` (its `state`; an ended one's `reason` is a detail) |
 | `pair` | Uri: `ndn_cert::PairJoinRequest` `{code, device?}` | `ndn_cert::report::PairOutcome`, tagged `state`: `pending` (`PendingEnrollInfo`) once the CA's device shows the request (its six-digit `code`), or `enrolled` (`{namespace, identity, key, certificate, adopted_context?}`) when the join ended first; the node finishes a pending one itself once the person approves (`enroll-status` tells where it stands). A refusal is a pairing code's (`pair-*`) or an enrollment's |
@@ -192,10 +192,12 @@ YubiKey PIV support (`operation` = `yubikey`).
 | `context-unreachable` | 504 | yes | retry-later | `error`, `namespace`? | the trust context could not be fetched |
 | `trust-change-in-progress` | 409 | yes | wait | `error` | another adoption or update of the namespace runs |
 | `context-refused` | 403 | no | fix-request | `error`, `namespace`? | the context failed its checks (fingerprint, signature, version) |
-| `genesis-fork` | 409 | no | ask-owner | `namespace`, `error` | two versions 1 of a self-certifying namespace exist, both signed by the key its name hashes (the introduction's lineage and what its network serves): nothing of it is trusted here |
+| `genesis-fork` | 409 | no | ask-owner | `namespace`, `error` | two lines of a self-certifying namespace exist (two versions 1 signed by the key its name hashes, or two versions N both following validly from the same version N-1; the introduction's lineage and what its network serves), or this device recorded such a fork and refuses the namespace offline until it is adopted by its link on a network: nothing of it is trusted here |
+| `lineage-too-long` | 413 | no | adopt | `error` | an introduction's lineage is longer than this device reads offline (versions or octets): nothing adopted; adopt the namespace by its link on a node that reaches its devices |
+| `lineage-gap` | 409 | no | adopt | `error` | an introduction's lineage does not reach the context it presents from the namespace's genesis: nothing adopted; adopt the namespace by its link on a node that reaches its devices |
 | `different-root` | 403 | no | fix-request | `namespace`, `held`, `expected` (hex fingerprints) | the held context is signed by another root than the link expects; the held one stays |
 | `context-superseded` | 409 | no | none | `namespace`, `version`, `now` | a newer version (`now`) was adopted meanwhile and is kept |
-| `context-not-stored` | 500 | no | fix-local | `namespace`, `version`, `error`, `location` | the version holds for this run, storing it failed |
+| `context-not-stored` | 500 | no | fix-local | `namespace`, `version`, `error`, `location` | the version holds for this run, storing it failed; or (no `version`) an introduction's offline mark could not be kept or read, and nothing was adopted |
 | `update-invalid` | 400 | no | fix-request | `error` | the update is not a trust-context Data |
 | `update-refused` | 403 | no | fix-request | `namespace`, `held_version`, `error` | the update does not follow the held version |
 | `context-changed-meanwhile` | 409 | no | fix-request | `namespace`, `now` | the held version changed while the update was checked |
@@ -383,8 +385,8 @@ served it from this node.
 | `renewal-refused` | 〃 | `error` | the CA refused for good |
 | `renewal-failed` | 〃 | `error` | the attempt failed; it can be retried |
 | `renewal-not-stored` | 〃 | `certificate`, `location`, `error` | the new certificate could not be stored |
-| `refresh-genesis-fork` | `ContextRefreshInfo.detail` | `namespace`, `error`, `dropped`, `code` = `genesis-fork` | the version 1 of a namespace adopted offline from an introduction's lineage differs from the one its network serves: a fork; the namespace was dropped from this device node-wide (its data no longer verifies; next step ask-owner) |
-| `genesis-confirmed` | 〃 | `namespace` | the version 1 adopted offline from an introduction's lineage is the one its network serves: its offline-genesis mark is gone |
+| `refresh-genesis-fork` | `ContextRefreshInfo.detail` | `namespace`, `error`, `dropped`, `code` = `genesis-fork` | a version of a namespace adopted offline from an introduction's lineage differs from the one its network serves, both following validly from the same version before (or two versions 1 the name's key signed): a fork. The fork is recorded (the offline mark, kept, says forked) before the namespace is dropped from this device whatever its store says (its data no longer verifies; the host is told, `context-forgotten`; a start that still finds it stored drops it again; it is refused offline until adopted by its link; next step ask-owner) |
+| `genesis-confirmed` | 〃 | `namespace` | every version adopted offline from an introduction's lineage is the one its network serves (fetched by exact name past this node's own publisher and Content Store): its offline mark is gone |
 | `next-start-unsigned` | `EnrolledInfo.at_next_start` | `identity` | the device started unsigned: it signs as the identity after a restart |
 | `next-start-configured-identity` | 〃 | `configured`, `identity` | the configuration names the node identity; the new one is recorded as default |
 | `next-start-routing-key` | 〃 | `key` | routing keeps the startup key until a restart; neighbours must trust `key` |
@@ -1377,6 +1379,7 @@ Trust stream:
 | `membership-changed` | `namespace`, `relation`, `change`, `version`, `key`?, `revoked`?, `replaced_version`?, `valid_until`?, `request`? | this node's membership in the namespace changed |
 | `enrollment-ended` | `namespace`, `identity`, `request`, `state`: `denied` \| `expired` \| `failed` | this node's request for an admin's approval ended without a certificate |
 | `renewal-failed` | `key`, `state`: `refused` \| `failed`, `code`? | a renewal of this node's certificate failed; the current one stays in use until it expires |
+| `context-forgotten` | `namespace`, `cause`: `forgotten` \| `genesis-fork`, `code`? | this node no longer trusts the namespace: forgotten, or dropped as a fork (`code` = `genesis-fork`, next step ask-owner); a host keeping its own copy of the node's trust contexts drops it |
 
 Fields:
 

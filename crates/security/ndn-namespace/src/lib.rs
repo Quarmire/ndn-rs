@@ -192,7 +192,10 @@ impl Participant {
     /// and once adopted, gets its sync group run on the engine
     /// ([`sync_group`]). What a [`keep::forget`] interrupted after its
     /// commit point left in the store is forgotten now
-    /// ([`ContextStore::unfinished_forgets`]).
+    /// ([`ContextStore::unfinished_forgets`]); a namespace whose fork is
+    /// recorded and still held (its drop could not remove it from the store)
+    /// is dropped again, and an unforked offline mark of a namespace not
+    /// stored (guarding nothing) is removed.
     pub fn new(parts: ParticipantParts) -> Self {
         let ParticipantParts {
             engine,
@@ -205,6 +208,7 @@ impl Participant {
             words,
         } = parts;
         keep::finish_forgets(store.as_ref());
+        keep::settle_marks(store.as_ref(), &keyring, publisher.as_ref());
         let carried = sync_group::carry_held(&engine, &keyring);
         Self {
             engine,

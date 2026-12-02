@@ -70,11 +70,16 @@ pub fn adopt_refusal(e: &AdoptError) -> TrustRefusal {
                 ],
             );
         }
-        // Its own words: what two versions 1 mean, and to ask the owner.
-        AdoptError::GenesisFork { namespace } => {
+        // Its own words: what two lines mean, and to ask the owner.
+        AdoptError::GenesisFork { namespace } | AdoptError::LineageFork { namespace, .. } => {
             return TrustRefusal::new(code::GENESIS_FORK, e.to_string())
                 .with("namespace", namespace)
                 .with("error", e);
+        }
+        AdoptError::MarkNotStored { namespace, error } => {
+            return TrustRefusal::new(code::CONTEXT_NOT_STORED, e.to_string())
+                .with("namespace", namespace)
+                .with("error", error);
         }
         _ => {}
     }
@@ -84,11 +89,12 @@ pub fn adopt_refusal(e: &AdoptError) -> TrustRefusal {
         | AdoptError::LinkMissing(_)
         | AdoptError::BadNamespace(_)
         | AdoptError::BadData(_)
-        | AdoptError::UnsignedLegacyContext
-        | AdoptError::LineageTooLong { .. } => code::LINK_INVALID,
-        AdoptError::Fetch { .. } | AdoptError::GenesisUnreachable { .. } => {
-            code::CONTEXT_UNREACHABLE
-        }
+        | AdoptError::UnsignedLegacyContext => code::LINK_INVALID,
+        AdoptError::LineageTooLong { .. } => code::LINEAGE_TOO_LONG,
+        AdoptError::LineageGap { .. } => code::LINEAGE_GAP,
+        AdoptError::Fetch { .. }
+        | AdoptError::GenesisUnreachable { .. }
+        | AdoptError::Unconfirmed { .. } => code::CONTEXT_UNREACHABLE,
         AdoptError::InProgress(_) => code::TRUST_CHANGE_IN_PROGRESS,
         _ => code::CONTEXT_REFUSED,
     };
@@ -236,13 +242,15 @@ fn forgotten_meanwhile(ctx: &SignedTrustContext) -> TrustRefusal {
     .with("version", ctx.version())
 }
 
-/// Under `keeping`.
+/// Under `keeping`. The first version kept of a namespace with no newest
+/// version stored finishes what an earlier forget of it left first, so
+/// leftovers of a line forgotten never reattach to this adoption.
 fn store_and_publish(
     p: &Participant,
     ctx: &SignedTrustContext,
     data: &Data,
 ) -> Result<String, TrustRefusal> {
-    let stored = p.store().persist(ctx, data).map_err(|e| {
+    let not_stored = |e: String| {
         refuse(
             code::CONTEXT_NOT_STORED,
             [
@@ -252,7 +260,24 @@ fn store_and_publish(
                 ("location", p.store().location()),
             ],
         )
-    })?;
+    };
+    if matches!(p.store().newest_stored(ctx.namespace()), Ok(None))
+        && p.store()
+            .unfinished_forgets()
+            .map_err(&not_stored)?
+            .contains(ctx.namespace())
+    {
+        match p.store().forget(ctx.namespace()) {
+            Ok(None) => {}
+            Ok(Some(e)) | Err(e) => {
+                return Err(not_stored(format!(
+                    "what an earlier forget of {} left could not be removed first: {e}",
+                    ctx.namespace()
+                )));
+            }
+        }
+    }
+    let stored = p.store().persist(ctx, data).map_err(not_stored)?;
     if let Some(publisher) = p.publisher() {
         publisher.publish(ctx, data);
     }
@@ -322,10 +347,12 @@ pub async fn adopt_link(
     p: &Participant,
     link: &AnchorLink,
 ) -> Result<AdoptedContextInfo, TrustRefusal> {
+    let _one_change = p.context_change.lock().await;
     // A fetched context must come from the forwarders serving the
     // namespace, not from this device's own publisher (which holds only the
     // versions this device already has).
     let fetches = link.fetches(p.keyring());
+    let by_name = fetches && link.is_self_certifying();
     let bypass = p
         .publisher()
         .filter(|_| fetches)
@@ -345,7 +372,45 @@ pub async fn adopt_link(
             adopt_refusal(&e)
         })?;
     drop(bypass);
+    if by_name {
+        // Adopted by name from its network: a mark of an earlier offline
+        // adoption of it (a fork recorded included) is answered.
+        clear_marks_of(p, &link.namespace);
+    }
     keep_adopted(p, &adopted, &link.expected_fingerprint)
+}
+
+/// Remove every offline mark of `namespace` (under `context_change`); what
+/// fails is logged (the mark stays, and errs on the side of refusing).
+fn clear_marks_of(p: &Participant, namespace: &Name) {
+    let marks = match p.store().offline_marks() {
+        Ok(marks) => marks,
+        Err(e) => {
+            tracing::warn!(target: "security", %namespace, error = %e, "offline marks not read; any of the namespace stays");
+            return;
+        }
+    };
+    for mark in marks.iter().filter(|m| m.namespace == *namespace) {
+        if let Err(e) = p.store().clear_offline_mark(mark) {
+            tracing::warn!(target: "security", %namespace, error = %e, "offline mark not removed");
+        }
+    }
+}
+
+/// The refusal of adopting offline a namespace whose fork this device found
+/// (`mark`, recorded when it was dropped).
+fn forked_refusal(namespace: &Name) -> TrustRefusal {
+    TrustRefusal::new(
+        code::GENESIS_FORK,
+        format!(
+            "{namespace} was dropped from this device as a fork: its network serves another \
+             line than the one an introduction brought. It is not adopted offline again. Ask \
+             its owner, by another channel than the one that brought it, which line is theirs; \
+             then adopt it by its link on a node that reaches its devices (adopted by name, \
+             which answers the fork record)"
+        ),
+    )
+    .with("namespace", namespace)
 }
 
 /// Adopt the namespace an introduction presents — `link`, the inline anchor
@@ -355,14 +420,20 @@ pub async fn adopt_link(
 /// only by a host for an introduction (`ndn_invite::Host::adopt`), never for
 /// a link from a QR code or URI ([`adopt_link`]).
 ///
-/// A self-certifying namespace not held is taken from the lineage, checked
-/// against its name: its offline-genesis mark is stored first
-/// ([`ContextStore::mark_offline_genesis`](crate::ContextStore::mark_offline_genesis)),
-/// and nothing is adopted when it cannot be (fail closed), so every start
-/// until [`crate::refresh`] confirms that genesis by name, or refuses it as a
-/// fork, knows it was not checked against the network. Any other namespace,
-/// or one held, is adopted from the presented context alone, the lineage not
-/// read.
+/// The whole adoption runs under `context_change` (one change of trust at
+/// a time: a forget, a fork drop or another adoption never lands between
+/// its mark and its adoption). A self-certifying namespace not held is
+/// refused (`genesis-fork`) when this device recorded a fork of it;
+/// otherwise it is taken from the lineage, checked against its name, and
+/// its offline mark — the digests of every version taken — is stored
+/// durably by `ndn_cert` right before the keyring takes it
+/// ([`ContextStore::mark_offline`](crate::ContextStore::mark_offline));
+/// nothing is adopted when it cannot be (fail closed). Every start sees the
+/// mark until [`crate::refresh`] confirms those versions by name, or drops
+/// the namespace as a fork. A mark that ends up guarding nothing (the
+/// adoption failed, or moved a held namespace on) is removed, compared
+/// first. Any other namespace, or one held, is adopted from the presented
+/// context alone, the lineage not read.
 pub async fn adopt_introduced(
     p: &Participant,
     link: &AnchorLink,
@@ -373,36 +444,51 @@ pub async fn adopt_introduced(
         .map(|wire| Data::decode(wire.clone()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| adopt_refusal(&AdoptError::BadData(e.to_string())))?;
-    let offline = link.is_self_certifying() && p.keyring().held(&link.namespace).is_none();
-    if offline {
-        p.store()
-            .mark_offline_genesis(&link.namespace)
-            .map_err(|e| {
-                refuse(
-                    code::CONTEXT_NOT_STORED,
-                    [
-                        ("namespace", link.namespace.to_string()),
-                        ("error", e),
-                        ("location", p.store().location()),
-                    ],
-                )
-            })?;
+    let _one_change = p.context_change.lock().await;
+    let not_stored = |e: String| {
+        refuse(
+            code::CONTEXT_NOT_STORED,
+            [
+                ("namespace", link.namespace.to_string()),
+                ("error", e),
+                ("location", p.store().location()),
+            ],
+        )
+    };
+    if link.is_self_certifying() && p.keyring().held(&link.namespace).is_none() {
+        let marks = p.store().offline_marks().map_err(not_stored)?;
+        if marks
+            .iter()
+            .any(|m| m.namespace == link.namespace && m.forked)
+        {
+            return Err(forked_refusal(&link.namespace));
+        }
     }
-    let adopted = ndn_cert::adopt_introduced(p.keyring(), link, &lineage)
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                target: "security",
-                namespace = %link.namespace,
-                error = %e,
-                "introduced trust context not adopted"
-            );
-            if offline && p.keyring().held(&link.namespace).is_none() {
-                // Nothing of the namespace is held: its mark marks nothing.
-                let _ = p.store().clear_offline_genesis(&link.namespace);
-            }
-            adopt_refusal(&e)
-        })?;
+    let mut kept = None;
+    let adopted = ndn_cert::adopt_introduced(p.keyring(), link, &lineage, |mark| {
+        p.store().mark_offline(mark)?;
+        kept = Some(mark.clone());
+        Ok(())
+    })
+    .await;
+    let unguarded = match &adopted {
+        Ok(adopted) => !adopted.offline_genesis,
+        Err(_) => true,
+    };
+    if unguarded && let Some(mark) = &kept {
+        if let Err(e) = p.store().clear_offline_mark(mark) {
+            tracing::warn!(target: "security", namespace = %link.namespace, error = %e, "an offline mark that guards nothing was not removed");
+        }
+    }
+    let adopted = adopted.map_err(|e| {
+        tracing::warn!(
+            target: "security",
+            namespace = %link.namespace,
+            error = %e,
+            "introduced trust context not adopted"
+        );
+        adopt_refusal(&e)
+    })?;
     keep_adopted(p, &adopted, &link.expected_fingerprint)
 }
 
@@ -601,13 +687,17 @@ pub struct Forgotten {
 /// root key or signs the namespace's Data with a certificate in it:
 /// `forget-own-namespace`) and while a space lists it
 /// (`forget-space-member`, naming the spaces). Otherwise it is forgotten
-/// as [`drop_namespace`] does; forgetting a namespace not held finishes
-/// what an earlier forget left.
-pub fn forget(
+/// as [`drop_namespace`] does, under `context_change` (never between an
+/// adoption's mark and the adoption); forgetting a namespace not held
+/// finishes what an earlier forget left. Its offline mark goes with it,
+/// unless it records a fork (that stays: the namespace is still refused
+/// offline).
+pub async fn forget(
     p: &Participant,
     namespace: &Name,
     listed_by: &[Name],
 ) -> Result<Forgotten, TrustRefusal> {
+    let _one_change = p.context_change.lock().await;
     if let Some(held) = p.held_context(namespace) {
         let relation = crate::membership::relation_now(p, &held);
         if relation != ndn_cert::report::MembershipRelation::Following {
@@ -639,41 +729,84 @@ pub fn forget(
         .with("namespace", namespace)
         .with("spaces", spaces));
     }
-    drop_namespace(p, namespace)
+    let forgotten = drop_namespace(p, namespace, Dropped::Forgotten)?;
+    match p.store().offline_marks() {
+        Ok(marks) => {
+            for mark in marks
+                .iter()
+                .filter(|m| m.namespace == *namespace && !m.forked)
+            {
+                if let Err(e) = p.store().clear_offline_mark(mark) {
+                    tracing::warn!(target: "security", %namespace, error = %e, "the offline mark of a forgotten namespace was not removed; the next start removes it");
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(target: "security", %namespace, error = %e, "offline marks not read; the next start removes the forgotten namespace's")
+        }
+    }
+    Ok(forgotten)
 }
 
-/// Drop `namespace` from this device: whatever trusted it, for good.
+/// Why [`drop_namespace`] drops a namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dropped {
+    /// [`forget`]: refused, changing nothing, when the store cannot forget.
+    Forgotten,
+    /// A fork found ([`crate::refresh`]): dropped from this run whatever
+    /// the store says (fail closed); its forked mark, kept, drops it again
+    /// at the next start when the store still holds it.
+    Fork,
+}
+
+/// Drop `namespace` from this device: whatever trusted it, for good. The
+/// caller holds `context_change`.
 ///
 /// The commit point is the store's newest version going, durably
-/// ([`crate::ContextStore::forget`]): refused (`context-not-forgotten`)
-/// when it cannot, and then nothing changed. From then on the namespace is
-/// not held at the next start, whatever else an interruption leaves (the
-/// next [`Participant::new`] forgets that). Then, in this run: the keyring
-/// drops it, the publisher serves none of it (nor the Content Store), its
-/// trust-context sync group is left and its data-layer sync group no longer
-/// carried. A version of it being kept meanwhile is refused
-/// (`context-forgotten`), never stored after it.
-pub(crate) fn drop_namespace(p: &Participant, namespace: &Name) -> Result<Forgotten, TrustRefusal> {
+/// ([`crate::ContextStore::forget`]): for [`Dropped::Forgotten`], refused
+/// (`context-not-forgotten`) when it cannot, and then nothing changed; for
+/// [`Dropped::Fork`], what the store says is reported in
+/// [`Forgotten::leftover`] and the rest goes on. From then on the
+/// namespace is not held at the next start, whatever else an interruption
+/// leaves (the next [`Participant::new`] forgets that). Then, in this run:
+/// the keyring drops it, the publisher serves none of it (nor the Content
+/// Store), its trust-context sync group is left and its data-layer sync
+/// group no longer carried, and the host is told
+/// ([`ndn_cert::report::TrustEvent::ContextForgotten`]). A version of it
+/// being kept meanwhile is refused (`context-forgotten`), never stored
+/// after it.
+pub(crate) fn drop_namespace(
+    p: &Participant,
+    namespace: &Name,
+    why: Dropped,
+) -> Result<Forgotten, TrustRefusal> {
     let (version, leftover) = {
         let _keeping = p
             .keeping
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let version = p.keyring().version_of(namespace);
-        let leftover = p.store().forget(namespace).map_err(|e| {
-            TrustRefusal::new(
-                code::CONTEXT_NOT_FORGOTTEN,
-                format!(
-                    "could not remove {namespace}'s trust context from {}: {e}; nothing was \
-                     changed, and {namespace} is still trusted. Fix the store, then forget it \
-                     again",
-                    p.store().location()
-                ),
-            )
-            .with("namespace", namespace)
-            .with("error", e)
-            .with("location", p.store().location())
-        })?;
+        let leftover = match (p.store().forget(namespace), why) {
+            (Ok(leftover), _) => leftover,
+            (Err(e), Dropped::Fork) => Some(format!(
+                "not removed from {} ({e}): the fork record drops it again at the next start",
+                p.store().location()
+            )),
+            (Err(e), Dropped::Forgotten) => {
+                return Err(TrustRefusal::new(
+                    code::CONTEXT_NOT_FORGOTTEN,
+                    format!(
+                        "could not remove {namespace}'s trust context from {}: {e}; nothing \
+                         was changed, and {namespace} is still trusted. Fix the store, then \
+                         forget it again",
+                        p.store().location()
+                    ),
+                )
+                .with("namespace", namespace)
+                .with("error", e)
+                .with("location", p.store().location()));
+            }
+        };
         p.keyring().forget(namespace);
         if let Some(publisher) = p.publisher() {
             publisher.withdraw(namespace);
@@ -690,8 +823,18 @@ pub(crate) fn drop_namespace(p: &Participant, namespace: &Name) -> Result<Forgot
         %namespace,
         version = ?version,
         leftover = ?leftover,
+        why = ?why,
         "forgot trust context"
     );
+    p.emit(ndn_cert::report::TrustEvent::ContextForgotten {
+        namespace: namespace.to_string(),
+        cause: match why {
+            Dropped::Forgotten => "forgotten",
+            Dropped::Fork => "genesis-fork",
+        }
+        .to_owned(),
+        code: (why == Dropped::Fork).then(|| code::GENESIS_FORK.code.to_owned()),
+    });
     Ok(Forgotten {
         namespace: namespace.clone(),
         version,
@@ -730,6 +873,43 @@ pub(crate) fn finish_forgets(store: &dyn crate::ContextStore) {
                 error = %e,
                 "could not finish forgetting trust context; tried again at the next start"
             ),
+        }
+    }
+}
+
+/// At start, before anything is served: a namespace whose fork is recorded
+/// (a forked offline mark) and that `keyring` still holds — its fork drop
+/// could not remove it from the store — is dropped again (keyring,
+/// publisher, and the store tried once more); an unforked mark of a
+/// namespace with no newest version stored guards nothing (an adoption or
+/// forget interrupted) and is removed. What fails is logged.
+pub(crate) fn settle_marks(
+    store: &dyn crate::ContextStore,
+    keyring: &ndn_security::Keyring,
+    publisher: Option<&crate::publish::PublishedContexts>,
+) {
+    let marks = match store.offline_marks() {
+        Ok(marks) => marks,
+        Err(e) => {
+            tracing::warn!(target: "security", store = %store.location(), error = %e, "offline marks not read at start: none is confirmed, and an introduced namespace not held is refused offline, until they are");
+            return;
+        }
+    };
+    for mark in marks {
+        let namespace = &mark.namespace;
+        if mark.forked {
+            if keyring.held(namespace).is_some() {
+                keyring.forget(namespace);
+                if let Some(publisher) = publisher {
+                    publisher.withdraw(namespace);
+                }
+                let left = store.forget(namespace);
+                tracing::warn!(target: "security", %namespace, store = ?left, "a namespace recorded as a fork was still stored: dropped again");
+            }
+        } else if matches!(store.newest_stored(namespace), Ok(None)) {
+            if let Err(e) = store.clear_offline_mark(&mark) {
+                tracing::warn!(target: "security", %namespace, error = %e, "an offline mark guarding nothing was not removed");
+            }
         }
     }
 }
@@ -1022,7 +1202,9 @@ mod tests {
         adopt(&p, &ns, line.last().unwrap(), 4).await;
         assert!(group_strategy(&p, &ns).is_some());
 
-        let forgotten = forget(&p, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        let forgotten = forget(&p, &ns, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.reason));
         assert_eq!(forgotten.version, Some(4));
         assert!(p.held_context(&ns).is_none());
         assert_eq!(group_strategy(&p, &ns), None);
@@ -1037,7 +1219,9 @@ mod tests {
 
         adopt(&p, &ns, line.last().unwrap(), 4).await;
         assert!(group_strategy(&p, &ns).is_some(), "not carried again");
-        forget(&p, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        forget(&p, &ns, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.reason));
         shutdown.shutdown().await;
 
         let (p, shutdown) = device_on(device.path(), None).await;
@@ -1071,32 +1255,87 @@ mod tests {
         shutdown.shutdown().await;
     }
 
-    /// An offline-genesis mark goes with the namespace: forgotten with it,
-    /// and a mark an interrupted forget left alone is gone after the
-    /// restart (a later adoption by link starts unmarked).
+    /// A lineage too long or with a gap is refused with a code of its own,
+    /// whose next step is to adopt the namespace by its link on a network,
+    /// not "fix the request" (the asker cannot shorten its namespace).
+    #[test]
+    fn a_lineage_refusal_names_its_own_code_and_next_step() {
+        let long = adopt_refusal(&AdoptError::LineageTooLong {
+            namespace: "/n".into(),
+            versions: 99,
+            octets: 1,
+        });
+        assert_eq!(long.code, "lineage-too-long");
+        let gap = adopt_refusal(&AdoptError::LineageGap {
+            namespace: "/n".into(),
+            presented: 3,
+            why: "it carries no version 1".into(),
+        });
+        assert_eq!(gap.code, "lineage-gap");
+    }
+
+    /// What a forget left (the versions of a line forgotten, its newest file
+    /// gone) never reattaches to a later adoption of the namespace: before
+    /// the first version of a namespace not stored is kept, the removal is
+    /// finished, so only the versions of the new adoption are stored.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_forgotten_namespace_leaves_no_offline_genesis_mark() {
+    async fn leftovers_of_a_forget_do_not_reattach_to_a_later_adoption() {
+        let (ns, line, _) = recovered_line().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        store(upstream.path(), &line[..2]);
+        store(device.path(), &line);
+        // A forget interrupted after its commit point, in this run.
+        std::fs::remove_file(ndn_cert::context_file_path(device.path(), &ns)).unwrap();
+        let (p, shutdown) = device_on(device.path(), Some(upstream.path())).await;
+        // The start finished it; leave the same leftovers again, as an
+        // interruption in this run would.
+        store(device.path(), &line);
+        std::fs::remove_file(ndn_cert::context_file_path(device.path(), &ns)).unwrap();
+        adopt(&p, &ns, &line[1], 2).await;
+        let stored: Vec<u64> = p
+            .store()
+            .stored_versions(&ns)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.read.ok().map(|(c, _)| c.version()))
+            .collect();
+        assert_eq!(stored, vec![1, 2], "a forgotten line's versions reattached");
+        shutdown.shutdown().await;
+    }
+
+    /// An offline mark goes with the namespace: forgotten with it, and an
+    /// unforked mark of a namespace no longer stored (an interrupted forget
+    /// or adoption) is gone after the restart. A fork record stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forgotten_namespace_leaves_no_offline_mark_but_its_fork_record() {
         let (ns, line, _) = recovered_line().await;
         let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         store(upstream.path(), &line);
         let (p, shutdown) = device_on(device.path(), Some(upstream.path())).await;
         adopt(&p, &ns, line.last().unwrap(), 4).await;
-        p.store().mark_offline_genesis(&ns).unwrap();
-        forget(&p, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
-        assert_eq!(
-            p.store().offline_genesis_marks().unwrap(),
-            Vec::<Name>::new()
-        );
+        let mark = ndn_cert::OfflineMark::taking(&ns, &line);
+        p.store().mark_offline(&mark).unwrap();
+        forget(&p, &ns, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.reason));
+        assert!(p.store().offline_marks().unwrap().is_empty());
 
         // A mark left alone by a forget interrupted after its commit point.
-        p.store().mark_offline_genesis(&ns).unwrap();
+        p.store().mark_offline(&mark).unwrap();
         shutdown.shutdown().await;
         drop(p);
         let (p, shutdown) = device_on(device.path(), None).await;
-        assert_eq!(
-            p.store().offline_genesis_marks().unwrap(),
-            Vec::<Name>::new()
-        );
+        assert!(p.store().offline_marks().unwrap().is_empty());
+
+        // A fork record outlives a forget and a restart.
+        p.store().mark_offline(&mark.forked()).unwrap();
+        forget(&p, &ns, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.reason));
+        shutdown.shutdown().await;
+        drop(p);
+        let (p, shutdown) = device_on(device.path(), None).await;
+        assert_eq!(p.store().offline_marks().unwrap(), vec![mark.forked()]);
         shutdown.shutdown().await;
     }
 
@@ -1113,7 +1352,9 @@ mod tests {
             "/alice/32=space/a".parse().unwrap(),
             "/alice/32=space/b".parse().unwrap(),
         ];
-        let refused = forget(&p, &ns, &spaces).expect_err("forgotten while a space lists it");
+        let refused = forget(&p, &ns, &spaces)
+            .await
+            .expect_err("forgotten while a space lists it");
         assert!(refused.is(code::FORGET_SPACE_MEMBER), "{}", refused.code);
         let named = refused.param("spaces").unwrap_or_default();
         assert!(
@@ -1142,7 +1383,9 @@ mod tests {
             .unwrap();
         let (p, shutdown) = device_on(device.path(), None).await;
         assert!(p.held_context(&ns).is_some());
-        let refused = forget(&p, &ns, &[]).expect_err("forgot its own namespace");
+        let refused = forget(&p, &ns, &[])
+            .await
+            .expect_err("forgot its own namespace");
         assert!(refused.is(code::FORGET_OWN_NAMESPACE), "{}", refused.code);
         assert!(p.held_context(&ns).is_some());
         assert!(
@@ -1166,7 +1409,9 @@ mod tests {
         let engine = p.engine().clone();
         let transit = engine.transit();
         transit.add(&ns, || crate::sync_group::carry(&engine, &ns));
-        forget(&p, &ns, &[]).unwrap_or_else(|e| panic!("{}", e.reason));
+        forget(&p, &ns, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.reason));
         assert!(
             group_strategy(&p, &ns).is_some(),
             "dropped while in transit"

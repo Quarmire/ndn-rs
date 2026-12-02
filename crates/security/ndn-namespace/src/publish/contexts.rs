@@ -502,6 +502,23 @@ pub fn forget_cached_metadata(engine: &ForwarderEngine, namespace: &Name) {
     );
 }
 
+/// Evict everything under `namespace`'s trust-context prefix
+/// (`<ns>/32=trust-context`: metadata and every version) from this node's
+/// own Content Store, returning once it is gone. Done, under the
+/// publisher's bypass, before a confirmation by name of versions taken
+/// offline: a copy this node published or cached is no evidence of what
+/// the namespace's network serves.
+pub fn forget_cached_contexts(engine: &ForwarderEngine, namespace: &Name) {
+    let prefix = ndn_cert::rdr_prefix(namespace);
+    let evicted = evict_now(engine.cs().as_ref(), &prefix);
+    tracing::debug!(
+        target: "security",
+        prefix = %prefix,
+        evicted,
+        "trust-context versions dropped from the content store"
+    );
+}
+
 /// Evict everything under `prefix` from `cs` and return once it is gone.
 /// Every in-tree store (LRU, sharded, sqlite, fjall) does its work under a
 /// synchronous lock and completes on the first poll; a store that does

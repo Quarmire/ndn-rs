@@ -69,27 +69,32 @@ pub trait ContextStore: Send + Sync {
     /// Every cut manifest packet kept for `namespace` (Data wires).
     fn stored_cut_manifests(&self, namespace: &Name) -> Result<Vec<Bytes>, String>;
 
-    /// Mark `namespace`'s genesis as adopted offline from an introduction's
-    /// lineage, durably, before the adoption is kept: until a fetch by name
-    /// confirms it, or finds a fork, every start sees the mark
-    /// ([`crate::refresh`] confirms it). Marking again changes nothing.
-    /// Returns where the mark is kept. [`forget`](Self::forget) removes it
-    /// with the rest.
-    fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String>;
+    /// Keep `mark`, its namespace's offline mark ([`ndn_cert::OfflineMark`]:
+    /// the versions taken offline from an introduction's lineage, and
+    /// whether a fork was found), replacing the one kept, durably before
+    /// this returns: it is written before the adoption it guards, and every
+    /// start sees it until [`crate::refresh`] confirms those versions by
+    /// name. A host that cannot keep marks refuses (the offline adoption is
+    /// then refused: fail closed). Returns where it is kept.
+    /// [`forget`](Self::forget) does not touch it.
+    fn mark_offline(&self, mark: &ndn_cert::OfflineMark) -> Result<String, String>;
 
-    /// Every namespace whose genesis is marked as adopted offline.
-    fn offline_genesis_marks(&self) -> Result<Vec<Name>, String>;
+    /// Every offline mark kept. One that cannot be read is an error, never
+    /// taken as none.
+    fn offline_marks(&self) -> Result<Vec<ndn_cert::OfflineMark>, String>;
 
-    /// Remove `namespace`'s mark: its genesis was confirmed by name. No mark
-    /// is not an error.
-    fn clear_offline_genesis(&self, namespace: &Name) -> Result<(), String>;
+    /// Remove `mark`, only if the mark kept for its namespace is exactly it
+    /// (another, or none, is left alone); whether it was removed. The
+    /// caller serializes the changes of a namespace.
+    fn clear_offline_mark(&self, mark: &ndn_cert::OfflineMark) -> Result<bool, String>;
 
     /// Forget everything kept for `namespace` (every version, its cut
-    /// manifest packets, anything else kept beside them), durably, its
-    /// newest version first: once that is gone, the namespace is no longer
-    /// held at the next start, whatever is left. `Err`: nothing was
-    /// forgotten (why). `Ok(Some(why))`: the newest version is gone, but
-    /// some of the rest is left (why), for
+    /// manifest packets, anything else kept beside them but its offline
+    /// mark), durably, its newest version first: once that is durably gone,
+    /// the namespace is no longer held at the next start, whatever is left.
+    /// `Err`: nothing counts as forgotten (why; the newest version may be
+    /// loaded at the next start). `Ok(Some(why))`: the newest version is
+    /// durably gone, but some of the rest is left (why), for
     /// [`unfinished_forgets`](Self::unfinished_forgets) to name at the next
     /// start. Forgetting a namespace nothing is kept of changes nothing.
     fn forget(&self, namespace: &Name) -> Result<Option<String>, String>;
@@ -213,27 +218,25 @@ impl ContextStore for PibContextStore {
             .collect())
     }
 
-    fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String> {
-        ndn_cert::persist_offline_genesis_mark(&self.root, namespace)
+    fn mark_offline(&self, mark: &ndn_cert::OfflineMark) -> Result<String, String> {
+        ndn_cert::persist_offline_mark(&self.root, mark)
             .map(|path| path.display().to_string())
             .map_err(|e| e.to_string())
     }
 
-    fn offline_genesis_marks(&self) -> Result<Vec<Name>, String> {
-        ndn_cert::read_offline_genesis_marks(&self.root).map_err(|e| e.to_string())
+    fn offline_marks(&self) -> Result<Vec<ndn_cert::OfflineMark>, String> {
+        ndn_cert::read_offline_marks(&self.root).map_err(|e| e.to_string())
     }
 
-    fn clear_offline_genesis(&self, namespace: &Name) -> Result<(), String> {
-        ndn_cert::remove_offline_genesis_mark(&self.root, namespace).map_err(|e| e.to_string())
+    fn clear_offline_mark(&self, mark: &ndn_cert::OfflineMark) -> Result<bool, String> {
+        ndn_cert::remove_offline_mark(&self.root, mark).map_err(|e| e.to_string())
     }
 
     fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
         match ndn_cert::remove_stored_context(&self.root, namespace) {
             Ok(()) => Ok(None),
-            Err(e) if !ndn_cert::context_file_path(&self.root, namespace).exists() => {
-                Ok(Some(e.to_string()))
-            }
-            Err(e) => Err(e.to_string()),
+            Err(ndn_cert::RemoveError::Leftover(e)) => Ok(Some(e.to_string())),
+            Err(ndn_cert::RemoveError::NotCommitted(e)) => Err(e.to_string()),
         }
     }
 

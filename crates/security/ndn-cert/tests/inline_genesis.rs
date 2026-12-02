@@ -23,7 +23,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_cert::{
     AdoptError, AnchorLink, CaExchange, CertError, NewRootStore, OldRoot, RecoverySeed,
-    add_recovery_anchor, adopt_anchor_link, adopt_introduced, anchor_fingerprint, confirm_genesis,
+    add_recovery_anchor, adopt_anchor_link, adopt_introduced, anchor_fingerprint, confirm_lineage,
     rdr_metadata_name, recover_namespace_in_pib, recovery_anchor,
 };
 use ndn_packet::encode::DataBuilder;
@@ -255,9 +255,21 @@ async fn an_inline_genesis_is_taken_alone_only_with_no_network_and_says_so() {
 async fn a_lineage_that_reaches_the_presented_version_adopts_it_marked_offline() {
     let line = Line::new().await;
     let bob = Keyring::new();
-    let adopted = adopt_introduced(&bob, &line.presented(3), &line.versions[..3])
-        .await
-        .unwrap();
+    let mut marked = None;
+    let adopted = adopt_introduced(&bob, &line.presented(3), &line.versions[..3], |mark| {
+        marked = Some(mark.clone());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let marked = marked.expect("adopted offline with no mark");
+    let versions: Vec<u64> = marked.taken.iter().map(|(v, _)| *v).collect();
+    assert_eq!(
+        versions,
+        [1, 2, 3, 4],
+        "the mark does not name every version taken"
+    );
+    assert!(line.versions.iter().all(|v| marked.took(v)) && !marked.forked);
     assert!(adopted.offline_genesis && !adopted.fetched);
     assert_eq!(adopted.context.version(), 4);
     let earlier: Vec<u64> = adopted
@@ -267,6 +279,23 @@ async fn a_lineage_that_reaches_the_presented_version_adopts_it_marked_offline()
         .collect();
     assert_eq!(earlier, [1, 2, 3]);
     assert_eq!(bob.version_of(&line.ns), Some(4));
+}
+
+/// A mark that cannot be kept adopts nothing (fail closed).
+#[tokio::test]
+async fn no_mark_kept_adopts_nothing() {
+    let line = Line::new().await;
+    let bob = Keyring::new();
+    let refused = adopt_introduced(&bob, &line.presented(3), &line.versions[..3], |_| {
+        Err("the disk is full".into())
+    })
+    .await
+    .expect_err("adopted with no mark");
+    assert!(
+        matches!(refused, AdoptError::MarkNotStored { .. }),
+        "{refused}"
+    );
+    assert!(bob.held(&line.ns).is_none());
 }
 
 /// A lineage whose version 1 is not the genesis the name hashes (another
@@ -282,7 +311,7 @@ async fn a_lineage_that_does_not_reach_the_presented_version_from_the_name_adopt
         (vec![re(&line.versions[0])], "short of v4"),
         (Vec::new(), "none at all"),
     ] {
-        let refused = adopt_introduced(&bob, &line.presented(3), &lineage)
+        let refused = adopt_introduced(&bob, &line.presented(3), &lineage, |_| Ok(()))
             .await
             .expect_err(what);
         assert!(
@@ -301,7 +330,7 @@ async fn a_lineage_over_its_bounds_is_refused() {
     let lineage: Vec<Data> = (0..=ndn_security::self_certifying::LINEAGE_VERSIONS_MAX)
         .map(|_| re(&line.versions[0]))
         .collect();
-    let refused = adopt_introduced(&bob, &line.presented(3), &lineage)
+    let refused = adopt_introduced(&bob, &line.presented(3), &lineage, |_| Ok(()))
         .await
         .expect_err("an over-long lineage was read");
     assert!(
@@ -322,10 +351,10 @@ fn re(data: &Data) -> Data {
 async fn a_held_namespace_ignores_the_lineage_and_is_never_moved_back() {
     let line = Line::new().await;
     let bob = Keyring::new();
-    adopt_introduced(&bob, &line.presented(3), &line.versions[..3])
+    adopt_introduced(&bob, &line.presented(3), &line.versions[..3], |_| Ok(()))
         .await
         .unwrap();
-    let refused = adopt_introduced(&bob, &line.presented(1), &line.versions[..1])
+    let refused = adopt_introduced(&bob, &line.presented(1), &line.versions[..1], |_| Ok(()))
         .await
         .expect_err("an older version replaced the held one");
     assert!(matches!(refused, AdoptError::Rollback { .. }), "{refused}");
@@ -354,25 +383,29 @@ async fn a_namespace_of_another_kind_ignores_the_lineage() {
     })
     .unwrap();
     let bob = Keyring::new();
-    let adopted = adopt_introduced(&bob, &link, &line.versions).await.unwrap();
+    let adopted = adopt_introduced(&bob, &link, &line.versions, |_| {
+        Err("a namespace of another kind is never marked".into())
+    })
+    .await
+    .unwrap();
     assert!(!adopted.offline_genesis && adopted.earlier.is_empty());
     assert_eq!(bob.version_of(&"/alice".parse().unwrap()), Some(1));
 }
 
-/// An offline genesis is confirmed by name: the same version 1 served is
-/// confirmed, another one (the thief's) is a fork, and nothing answering is
-/// neither.
+/// An offline lineage is confirmed by name: the same versions served are
+/// confirmed, another version 1 (the thief's) is a fork, and nothing
+/// answering is neither.
 #[tokio::test]
-async fn an_offline_genesis_is_confirmed_by_name_or_refused_as_a_fork() {
+async fn an_offline_lineage_is_confirmed_by_name_or_refused_as_a_fork() {
     let line = Line::new().await;
-    confirm_genesis(None, &mut line.network(), &line.versions[0])
+    confirm_lineage(None, &mut line.network(), &line.versions)
         .await
         .unwrap();
     let mut thiefs = Upstream {
         ns: line.ns.clone(),
         versions: vec![line.thief_v1.raw().clone()],
     };
-    let fork = confirm_genesis(None, &mut thiefs, &line.versions[0])
+    let fork = confirm_lineage(None, &mut thiefs, &line.versions[..1])
         .await
         .expect_err("another version 1 confirmed the held one");
     assert!(matches!(fork, AdoptError::GenesisFork { .. }), "{fork}");
@@ -380,11 +413,23 @@ async fn an_offline_genesis_is_confirmed_by_name_or_refused_as_a_fork() {
         ns: line.ns.clone(),
         versions: Vec::new(),
     };
-    let unreached = confirm_genesis(None, &mut nobody, &line.versions[0])
+    let unreached = confirm_lineage(None, &mut nobody, &line.versions[..1])
         .await
         .expect_err("nothing answering confirmed it");
     assert!(
         matches!(unreached, AdoptError::GenesisUnreachable { .. }),
         "{unreached}"
+    );
+    // A newest version the network does not serve leaves it unconfirmed.
+    let mut short = Upstream {
+        ns: line.ns.clone(),
+        versions: line.versions[..2].iter().map(|d| d.raw().clone()).collect(),
+    };
+    let unconfirmed = confirm_lineage(None, &mut short, &line.versions)
+        .await
+        .expect_err("a version nothing serves confirmed it");
+    assert!(
+        matches!(unconfirmed, AdoptError::Unconfirmed { version: 3, .. }),
+        "{unconfirmed}"
     );
 }

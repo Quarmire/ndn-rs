@@ -1,0 +1,168 @@
+//! The durable record of a self-certifying namespace adopted offline from an
+//! introduction's lineage ([`crate::adopt_introduced`]): which versions were
+//! taken without the network (each by the SHA-256 of its signed Data's wire),
+//! and whether the confirmation by name ([`crate::confirm_lineage`]) found a
+//! fork.
+//!
+//! A mark is written, durably, right before the adoption it guards
+//! (`adopt_introduced` calls its sink before the keyring takes the
+//! namespace), so the namespace is never held offline without one. It is
+//! removed only by comparing it first ([`crate::remove_offline_mark`]): a
+//! confirmation of one adoption never clears the mark of a later one. A
+//! forked mark is kept after its namespace is dropped: the namespace is then
+//! refused offline until it is adopted by name over a network.
+
+use ndn_packet::{Data, Name};
+
+/// What one offline adoption took, and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineMark {
+    pub namespace: Name,
+    /// The versions taken offline, version 1 first, one version on each:
+    /// `(version, SHA-256 of the signed Data's wire)`. Never empty.
+    pub taken: Vec<(u64, [u8; 32])>,
+    /// A fork was found: another line of the namespace, signed validly
+    /// from the same versions before it, is what its network serves. The
+    /// namespace was dropped, and is refused offline until adopted by name.
+    pub forked: bool,
+}
+
+/// The first line of a mark file, naming its format.
+const HEADER: &str = "ndn-offline-mark 1";
+
+impl OfflineMark {
+    /// The mark of taking `versions` (version 1 first) of `namespace`
+    /// offline, unforked.
+    pub fn taking<'a>(namespace: &Name, versions: impl IntoIterator<Item = &'a Data>) -> Self {
+        Self {
+            namespace: namespace.clone(),
+            taken: versions
+                .into_iter()
+                .map(|d| (crate::context_update::version_of(d).unwrap_or(0), digest(d)))
+                .collect(),
+            forked: false,
+        }
+    }
+
+    /// Whether `data` is the version this mark took at its version.
+    pub fn took(&self, data: &Data) -> bool {
+        let version = crate::context_update::version_of(data);
+        self.taken
+            .iter()
+            .any(|(v, d)| Some(*v) == version && *d == digest(data))
+    }
+
+    /// This mark, recording that a fork was found.
+    pub fn forked(&self) -> Self {
+        Self {
+            forked: true,
+            ..self.clone()
+        }
+    }
+
+    /// The text kept on disk: a header, the namespace, the state, and one
+    /// `v <version> <hex digest>` line per version taken.
+    pub fn encode(&self) -> String {
+        let mut out = format!(
+            "{HEADER}\nnamespace {}\nstate {}\n",
+            self.namespace,
+            if self.forked { "forked" } else { "unconfirmed" }
+        );
+        for (version, digest) in &self.taken {
+            out.push_str(&format!("v {version} {}\n", hex(digest)));
+        }
+        out
+    }
+
+    /// Read [`encode`](Self::encode)'s text back; why not, when it is not
+    /// one (a damaged mark is never taken as none: the caller fails closed).
+    pub fn decode(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines();
+        if lines.next() != Some(HEADER) {
+            return Err(format!(
+                "not an offline mark (its first line is not {HEADER:?})"
+            ));
+        }
+        let namespace = lines
+            .next()
+            .and_then(|l| l.strip_prefix("namespace "))
+            .ok_or("no namespace line")?
+            .parse::<Name>()
+            .map_err(|e| format!("its namespace is no name: {e}"))?;
+        let forked = match lines.next().and_then(|l| l.strip_prefix("state ")) {
+            Some("unconfirmed") => false,
+            Some("forked") => true,
+            other => return Err(format!("unknown state {other:?}")),
+        };
+        let mut taken = Vec::new();
+        for line in lines {
+            let mut parts = line.split(' ');
+            let (Some("v"), Some(version), Some(digest), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(format!("unreadable version line {line:?}"));
+            };
+            let version: u64 = version
+                .parse()
+                .map_err(|e| format!("unreadable version in {line:?}: {e}"))?;
+            if version != taken.len() as u64 + 1 {
+                return Err(format!(
+                    "version {version} where version {} belongs",
+                    taken.len() + 1
+                ));
+            }
+            taken.push((
+                version,
+                unhex(digest).ok_or_else(|| format!("unreadable digest in {line:?}"))?,
+            ));
+        }
+        if taken.is_empty() {
+            return Err("it names no version taken".into());
+        }
+        Ok(Self {
+            namespace,
+            taken,
+            forked,
+        })
+    }
+}
+
+fn digest(data: &Data) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(data.raw()).into()
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mark_reads_back_as_written_and_a_damaged_one_is_refused() {
+        let mark = OfflineMark {
+            namespace: "/user/a".parse().unwrap(),
+            taken: vec![(1, [1; 32]), (2, [2; 32])],
+            forked: false,
+        };
+        assert_eq!(OfflineMark::decode(&mark.encode()).unwrap(), mark);
+        let forked = mark.forked();
+        assert_eq!(OfflineMark::decode(&forked.encode()).unwrap(), forked);
+        assert!(OfflineMark::decode("/user/a").is_err());
+        let gap = mark.encode().replace("v 2 ", "v 3 ");
+        assert!(OfflineMark::decode(&gap).is_err());
+    }
+}

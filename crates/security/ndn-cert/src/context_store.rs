@@ -161,43 +161,70 @@ pub fn persist_context(
 }
 
 /// Forget everything stored for `namespace` under `pib_root`: its newest
-/// file, every version, the cut manifest packets and the offline-genesis
-/// mark (`forget` on a running device; `ndn-fwd init --force` replacing a
-/// namespace with a new root). Nothing stored is not an error, so it
-/// finishes a removal an earlier one left half done.
+/// file, every version and the cut manifest packets (`forget` on a running
+/// device; `ndn-fwd init --force` replacing a namespace with a new root).
+/// Nothing stored is not an error, so it finishes a removal an earlier one
+/// left half done. An offline mark ([`crate::OfflineMark`]) is not touched:
+/// it is not trust, and its owner decides when it goes.
 ///
-/// The newest file goes first, durably (its directory is synced), before
-/// anything else: it is what a node loads at start
-/// ([`load_persisted_contexts`]) and what every other file of the namespace
-/// is read through, so once it is gone the namespace is no longer trusted
-/// whatever is left. An error after that point leaves only files no one
-/// reads; removing again finishes them ([`unfinished_removals`]).
-pub fn remove_stored_context(pib_root: &Path, namespace: &Name) -> Result<(), ContextStoreError> {
+/// The newest file goes first, durably, before anything else: it is what a
+/// node loads at start ([`load_persisted_contexts`]) and what every other
+/// file of the namespace is read through, so once it is gone the namespace
+/// is no longer trusted whatever is left. The commit point is the sync of
+/// its directory after the unlink, made also when the file was gone already
+/// (an earlier removal may have unlinked it and failed to sync): an error
+/// up to and including it is [`RemoveError::NotCommitted`], and the
+/// namespace may still be loaded at the next start. An error after it
+/// ([`RemoveError::Leftover`]) leaves only files no one reads; removing
+/// again finishes them ([`unfinished_removals`]).
+pub fn remove_stored_context(pib_root: &Path, namespace: &Name) -> Result<(), RemoveError> {
     let io = |path: PathBuf| move |source| ContextStoreError::Io { path, source };
     let newest = context_file_path(pib_root, namespace);
     match std::fs::remove_file(&newest) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(newest)(e)),
-        Err(_) => {}
-        Ok(()) => {
-            let dir = pib_root.join(CONTEXTS_DIR);
-            ndn_security::secure_fs::sync_dir(&dir).map_err(io(dir))?;
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(RemoveError::NotCommitted(io(newest)(e)));
         }
+        _ => {}
+    }
+    let dir = pib_root.join(CONTEXTS_DIR);
+    match ndn_security::secure_fs::sync_dir(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(RemoveError::NotCommitted(io(dir)(e)));
+        }
+        _ => {}
     }
     for dir in [
         context_versions_dir(pib_root, namespace),
         cut_manifests_dir(pib_root, namespace),
     ] {
         match std::fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(dir)(e)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(RemoveError::Leftover(io(dir)(e)));
+            }
             _ => {}
         }
     }
-    let mark = offline_genesis_mark_path(pib_root, namespace);
-    match std::fs::remove_file(&mark) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(mark)(e)),
-        _ => {}
-    }
     Ok(())
+}
+
+/// Why [`remove_stored_context`] did not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoveError {
+    /// The newest file is not durably gone: the namespace may be loaded
+    /// again at the next start. Nothing counts as forgotten.
+    #[error("{0}")]
+    NotCommitted(ContextStoreError),
+    /// The newest file is durably gone; something kept beside it is left.
+    #[error("{0}")]
+    Leftover(ContextStoreError),
+}
+
+impl From<RemoveError> for ContextStoreError {
+    fn from(e: RemoveError) -> Self {
+        match e {
+            RemoveError::NotCommitted(e) | RemoveError::Leftover(e) => e,
+        }
+    }
 }
 
 /// The namespaces with files stored under `pib_root` but no newest file:
@@ -210,11 +237,7 @@ pub fn unfinished_removals(pib_root: &Path) -> Result<Vec<Name>, ContextStoreErr
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => return Err(ContextStoreError::Io { path: dir, source }),
     };
-    let leftovers = [
-        VERSIONS_DIR_EXT,
-        CUT_MANIFESTS_DIR_EXT,
-        OFFLINE_GENESIS_MARK_EXT,
-    ];
+    let leftovers = [VERSIONS_DIR_EXT, CUT_MANIFESTS_DIR_EXT];
     let mut found = Vec::new();
     for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
         let (Some(stem), Some(ext)) = (
@@ -251,75 +274,88 @@ fn namespace_from_hex(stem: &str) -> Option<Name> {
     String::from_utf8(bytes).ok()?.parse().ok()
 }
 
-/// Extension of the file beside a namespace's newest file that marks its
-/// genesis as adopted offline.
-pub const OFFLINE_GENESIS_MARK_EXT: &str = "offline-genesis";
+/// Extension of the file beside a namespace's newest file that holds its
+/// offline mark ([`crate::OfflineMark`]).
+pub const OFFLINE_MARK_EXT: &str = "offline-mark";
 
-/// `<pib_root>/contexts/<hex of the namespace URI>.offline-genesis`.
-pub fn offline_genesis_mark_path(pib_root: &Path, namespace: &Name) -> PathBuf {
-    pib_root.join(CONTEXTS_DIR).join(format!(
-        "{}.{OFFLINE_GENESIS_MARK_EXT}",
-        namespace_hex(namespace)
-    ))
+/// `<pib_root>/contexts/<hex of the namespace URI>.offline-mark`.
+pub fn offline_mark_path(pib_root: &Path, namespace: &Name) -> PathBuf {
+    pib_root
+        .join(CONTEXTS_DIR)
+        .join(format!("{}.{OFFLINE_MARK_EXT}", namespace_hex(namespace)))
 }
 
-/// Mark `namespace`'s genesis as adopted offline from an introduction's
-/// lineage ([`crate::adopt_introduced`]), durably (atomic, owner-only), until
-/// a fetch by name confirms it ([`crate::confirm_genesis`]) or finds a fork.
-/// Marking again changes nothing. Returns where the mark is.
-pub fn persist_offline_genesis_mark(
+/// Keep `mark` as its namespace's offline mark, replacing the one kept,
+/// durably (atomic, owner-only, its directory synced) before this returns.
+/// Returns where it is.
+pub fn persist_offline_mark(
     pib_root: &Path,
-    namespace: &Name,
+    mark: &crate::OfflineMark,
 ) -> Result<PathBuf, ContextStoreError> {
     let io = |path: PathBuf| move |source| ContextStoreError::Io { path, source };
     let dir = pib_root.join(CONTEXTS_DIR);
     ndn_security::secure_fs::create_private_dir_all(&dir).map_err(io(dir.clone()))?;
-    let mark = offline_genesis_mark_path(pib_root, namespace);
-    ndn_security::secure_fs::write_private(&mark, namespace.to_string().as_bytes())
-        .map_err(io(mark.clone()))?;
-    Ok(mark)
+    let path = offline_mark_path(pib_root, &mark.namespace);
+    ndn_security::secure_fs::write_private(&path, mark.encode().as_bytes())
+        .map_err(io(path.clone()))?;
+    ndn_security::secure_fs::sync_dir(&dir).map_err(io(dir))?;
+    Ok(path)
 }
 
-/// Every namespace whose genesis is marked as adopted offline under
-/// `pib_root` ([`persist_offline_genesis_mark`]).
-pub fn read_offline_genesis_marks(pib_root: &Path) -> Result<Vec<Name>, ContextStoreError> {
+/// Every offline mark kept under `pib_root`. A mark that cannot be read is
+/// an error, never taken as none (fail closed).
+pub fn read_offline_marks(pib_root: &Path) -> Result<Vec<crate::OfflineMark>, ContextStoreError> {
     let dir = pib_root.join(CONTEXTS_DIR);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => return Err(ContextStoreError::Io { path: dir, source }),
     };
-    let mut marked = Vec::new();
+    let mut marks = Vec::new();
     for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
-        if path.extension().and_then(|x| x.to_str()) != Some(OFFLINE_GENESIS_MARK_EXT) {
+        if path.extension().and_then(|x| x.to_str()) != Some(OFFLINE_MARK_EXT) {
             continue;
         }
-        if let Some(namespace) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(namespace_from_hex)
-        {
-            marked.push(namespace);
-        }
+        marks.push(read_offline_mark_file(&path)?);
     }
-    marked.sort();
-    Ok(marked)
+    marks.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+    Ok(marks)
 }
 
-/// Remove `namespace`'s offline-genesis mark: its genesis was confirmed by
-/// name. No mark is not an error.
-pub fn remove_offline_genesis_mark(
+fn read_offline_mark_file(path: &Path) -> Result<crate::OfflineMark, ContextStoreError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ContextStoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    crate::OfflineMark::decode(&text).map_err(|why| ContextStoreError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, why),
+    })
+}
+
+/// Remove `mark` — only if the mark kept for its namespace is exactly it
+/// (compare, then delete: the caller serializes changes of the namespace).
+/// Returns whether it was removed; another mark, or none, is left as it is.
+pub fn remove_offline_mark(
     pib_root: &Path,
-    namespace: &Name,
-) -> Result<(), ContextStoreError> {
-    let mark = offline_genesis_mark_path(pib_root, namespace);
-    match std::fs::remove_file(&mark) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(ContextStoreError::Io {
-            path: mark,
-            source: e,
-        }),
-        _ => Ok(()),
+    mark: &crate::OfflineMark,
+) -> Result<bool, ContextStoreError> {
+    let path = offline_mark_path(pib_root, &mark.namespace);
+    match read_offline_mark_file(&path) {
+        Ok(kept) if kept == *mark => {}
+        Ok(_) => return Ok(false),
+        Err(ContextStoreError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
     }
+    let io = |path: PathBuf| move |source| ContextStoreError::Io { path, source };
+    std::fs::remove_file(&path).map_err(io(path.clone()))?;
+    let dir = pib_root.join(CONTEXTS_DIR);
+    ndn_security::secure_fs::sync_dir(&dir).map_err(io(dir))?;
+    Ok(true)
 }
 
 /// `<pib_root>/contexts/<hex of the namespace URI>.cuts`: the packets of
@@ -908,6 +944,31 @@ mod tests {
         remove_stored_context(dir.path(), &ns).unwrap();
         assert!(read_stored_context(dir.path(), &ns).unwrap().is_none());
         assert!(read_stored_versions(dir.path(), &ns).unwrap().is_empty());
+    }
+
+    /// A mark is removed only by comparing it first: the confirmation of
+    /// one adoption never clears the mark of a later one, nor a fork record;
+    /// a removal of the stored versions leaves the mark alone.
+    #[test]
+    fn a_mark_is_removed_only_when_it_is_the_one_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns: Name = "/user/a".parse().unwrap();
+        let old = crate::OfflineMark {
+            namespace: ns.clone(),
+            taken: vec![(1, [1; 32])],
+            forked: false,
+        };
+        let new = crate::OfflineMark {
+            taken: vec![(1, [1; 32]), (2, [2; 32])],
+            ..old.clone()
+        };
+        persist_offline_mark(dir.path(), &new).unwrap();
+        assert!(!remove_offline_mark(dir.path(), &old).unwrap());
+        assert!(!remove_offline_mark(dir.path(), &new.forked()).unwrap());
+        remove_stored_context(dir.path(), &ns).unwrap();
+        assert_eq!(read_offline_marks(dir.path()).unwrap(), vec![new.clone()]);
+        assert!(remove_offline_mark(dir.path(), &new).unwrap());
+        assert!(read_offline_marks(dir.path()).unwrap().is_empty());
     }
 }
 

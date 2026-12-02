@@ -28,6 +28,7 @@ pub mod issued;
 pub mod issuers;
 pub mod namespace;
 pub mod node_identity;
+pub mod offline_mark;
 pub mod onboarding;
 pub mod policy;
 pub mod protocol;
@@ -66,19 +67,19 @@ pub use challenge::yubikey::YubikeyHotpChallenge;
 pub use challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState};
 pub use client::{CaExchange, ChallengeExchange, ChallengeRound, EnrollmentSession};
 pub use context_store::{
-    ContextStoreError, StoredCutManifestPacket, adopt_envelope_into_store, adopt_stored_context,
-    context_file_path, context_version_path, context_versions_dir, cut_manifests_dir,
-    load_persisted_contexts, persist_adoption, persist_context, persist_cut_manifest_packet,
-    persist_offline_genesis_mark, read_cut_manifest_packets, read_offline_genesis_marks,
-    read_stored_context, read_stored_contexts, read_stored_versions, remove_offline_genesis_mark,
-    remove_stored_context, unfinished_removals,
+    ContextStoreError, RemoveError, StoredCutManifestPacket, adopt_envelope_into_store,
+    adopt_stored_context, context_file_path, context_version_path, context_versions_dir,
+    cut_manifests_dir, load_persisted_contexts, offline_mark_path, persist_adoption,
+    persist_context, persist_cut_manifest_packet, persist_offline_mark, read_cut_manifest_packets,
+    read_offline_marks, read_stored_context, read_stored_contexts, read_stored_versions,
+    remove_offline_mark, remove_stored_context, unfinished_removals,
 };
 pub use context_update::{
     BumpError, CatchUpStop, ContextBump, ContextRefresh, ContextStep, ContextUpdate,
     MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, RefreshError, SchemaBump,
     SchemaChange, Unfetched, UpdateRefusal, VersionSource, adopt_by_name, adopt_scoped,
     bump_context_data_requires_cut, bump_context_readmitting, bump_context_revoking,
-    bump_context_schema, check_cut, check_cuts, confirm_genesis, device_log_of, follow_versions,
+    bump_context_schema, check_cut, check_cuts, confirm_lineage, device_log_of, follow_versions,
     key_name_of, link_narrowing, open_context_update, orphan_cuts, readmissions_to_add,
     refresh_context, relay_narrowing, revocations_to_add, schema_change, split_full_name,
 };
@@ -107,6 +108,7 @@ pub use namespace::{
     init_self_certifying_in_pib, init_self_certifying_in_pib_with, root_key_name, sign_genesis,
 };
 pub use node_identity::{NodeIdentity, NodeIdentitySource, choose_node_identity};
+pub use offline_mark::OfflineMark;
 pub use onboarding::{
     AdoptError, AdvertConfig, AnchorAdvert, AnchorLink, CONTEXT_EXPECTATION_TTL, FetchContextError,
     LinkAdoption, adopt_anchor_envelope, adopt_anchor_link, adopt_introduced,

@@ -750,14 +750,14 @@ mod tests {
         fn stored_cut_manifests(&self, namespace: &Name) -> Result<Vec<bytes::Bytes>, String> {
             self.inner.stored_cut_manifests(namespace)
         }
-        fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String> {
-            self.inner.mark_offline_genesis(namespace)
+        fn mark_offline(&self, mark: &ndn_cert::OfflineMark) -> Result<String, String> {
+            self.inner.mark_offline(mark)
         }
-        fn offline_genesis_marks(&self) -> Result<Vec<Name>, String> {
-            self.inner.offline_genesis_marks()
+        fn offline_marks(&self) -> Result<Vec<ndn_cert::OfflineMark>, String> {
+            self.inner.offline_marks()
         }
-        fn clear_offline_genesis(&self, namespace: &Name) -> Result<(), String> {
-            self.inner.clear_offline_genesis(namespace)
+        fn clear_offline_mark(&self, mark: &ndn_cert::OfflineMark) -> Result<bool, String> {
+            self.inner.clear_offline_mark(mark)
         }
         fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
             self.inner.forget(namespace)
