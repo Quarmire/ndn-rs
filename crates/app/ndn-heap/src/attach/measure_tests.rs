@@ -309,6 +309,7 @@ async fn attached_durable_put_and_kept_against_held_on_a_reopened_store() {
             .unwrap();
     })
     .await;
+    let before = rig.dispatcher.stats();
     let kept_attached = per_call(2_000, |i| {
         let attached = attached.clone();
         async move {
@@ -320,6 +321,7 @@ async fn attached_durable_put_and_kept_against_held_on_a_reopened_store() {
         }
     })
     .await;
+    let after = rig.dispatcher.stats();
     let round_trip = loopback_round_trip(2_000).await;
     let kept_bound = 2.0 * round_trip + kept_held;
 
@@ -337,5 +339,10 @@ async fn attached_durable_put_and_kept_against_held_on_a_reopened_store() {
         } else {
             "OVER"
         }
+    );
+    println!(
+        "  holder replies over the kept loop: direct {}, queued {}",
+        after.records_sent_direct - before.records_sent_direct,
+        after.records_sent_queued - before.records_sent_queued
     );
 }
