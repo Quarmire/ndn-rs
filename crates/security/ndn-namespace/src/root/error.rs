@@ -294,6 +294,16 @@ impl From<ContextStoreError> for RootError {
     }
 }
 
+/// The key store's refusal, with its code and words (SHAPES-R8 §3.4).
+impl From<ndn_security::KeyStoreRefusal> for RootError {
+    fn from(e: ndn_security::KeyStoreRefusal) -> Self {
+        Self {
+            refusal: ndn_cert::report::key_store_refusal(&e),
+            source: Some(Box::new(e)),
+        }
+    }
+}
+
 impl From<RecoveryError> for RootError {
     fn from(e: RecoveryError) -> Self {
         use RecoveryError as E;

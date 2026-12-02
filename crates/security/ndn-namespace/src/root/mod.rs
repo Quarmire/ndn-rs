@@ -94,16 +94,58 @@ pub(crate) fn open_pib(
     FilePib::open(pib_dir, keeper).map_err(|e| pib_unreadable(pib_dir, e))
 }
 
+/// Where the PIB at `pib_dir` is to keep new keys, decided before anything
+/// is made or asked: `key_store` when given; else what the PIB records
+/// (`Ok(None)`: keep it); else, with nothing recorded, the OS keychain when
+/// `keeper` reaches one; else refused `no-default-key-store` (choose
+/// `--key-store`). Writes nothing; [`create_pib`] records the answer.
+pub(crate) fn new_keys_store(
+    pib_dir: &Path,
+    keeper: Option<&dyn ndn_security::SecretKeeper>,
+    key_store: Option<ndn_security::KeyStore>,
+) -> Result<Option<ndn_security::KeyStore>, RootError> {
+    use ndn_security::{KeeperError, KeyStore, KeyStoreRefusal, PibError};
+    let recorded = match FilePib::open(pib_dir, None) {
+        Ok(pib) => pib.new_keys().map_err(|e| pib_unreadable(pib_dir, e))?,
+        Err(PibError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(pib_unreadable(pib_dir, e)),
+    };
+    Ok(match (key_store, recorded) {
+        (Some(store), _) => Some(store),
+        (None, Some(_)) => None,
+        (None, None) => {
+            let no_default = |reason: String| KeyStoreRefusal::NoDefault {
+                pib: pib_dir.display().to_string(),
+                reason,
+            };
+            let Some(k) = keeper else {
+                return Err(no_default("this build has no OS keychain support".into()).into());
+            };
+            match k.probe() {
+                Ok(()) => Some(KeyStore::OsKeyring),
+                Err(KeeperError::Unreachable { reason }) => return Err(no_default(reason).into()),
+                Err(error) => {
+                    return Err(KeyStoreRefusal::Keeper {
+                        key: pib_dir.display().to_string(),
+                        error,
+                    }
+                    .into());
+                }
+            }
+        }
+    })
+}
+
 /// The PIB at `pib_dir`, created when missing (`pib-unreadable`), opened
-/// with `keeper`; `key_store`, when given, recorded as where it keeps new
-/// keys.
+/// with `keeper`; `record` ([`new_keys_store`]), when given, recorded as
+/// where it keeps new keys.
 pub(crate) fn create_pib(
     pib_dir: &Path,
     keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
-    key_store: Option<ndn_security::KeyStore>,
+    record: Option<ndn_security::KeyStore>,
 ) -> Result<FilePib, RootError> {
     let pib = FilePib::new(pib_dir, keeper).map_err(|e| pib_unreadable(pib_dir, e))?;
-    if let Some(store) = key_store {
+    if let Some(store) = record {
         pib.set_new_keys(store)
             .map_err(|e| pib_unreadable(pib_dir, e))?;
     }

@@ -24,7 +24,9 @@ use ndn_cert::{
 use ndn_packet::Name;
 use ndn_trust_envelope::TrustEnvelope;
 
-use super::{RootError, SecretKind, SecretPurpose, SecretRequest, SecretSource, create_pib};
+use super::{
+    RootError, SecretKind, SecretPurpose, SecretRequest, SecretSource, create_pib, new_keys_store,
+};
 
 /// Where a new root goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,8 +258,11 @@ pub async fn init(
         }
     };
     let policies = stated.new_namespace_policies(&namespace)?;
+    // Where new keys go is decided (or refused) before any secret is asked
+    // or anything is made.
+    let record = new_keys_store(&pib_dir, keeper.as_deref(), key_store)?;
     let root = new_root_store(&root, secrets, keeper.as_deref()).await?;
-    let pib = create_pib(&pib_dir, keeper.clone(), key_store)?;
+    let pib = create_pib(&pib_dir, keeper.clone(), record)?;
     let persisted = match &genesis {
         None => {
             init_namespace_in_pib_with(&pib, &namespace, &device, force, &root, &policies).await?

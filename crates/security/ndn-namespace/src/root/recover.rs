@@ -56,7 +56,7 @@ use ndn_trust_envelope::TrustEnvelope;
 use super::device::{Newest, hand_over, not_taken, session_on};
 use super::init::{RootStoreChoice, absolute, anchor_link, new_root_store};
 use super::kit::{KitSpec, kit_namespace, kit_public_key, open_kit};
-use super::{RootError, RunningDevice, SecretPurpose, SecretSource, create_pib};
+use super::{RootError, RunningDevice, SecretPurpose, SecretSource, create_pib, new_keys_store};
 use crate::admin::{HandedOver, NotTaken, fetch_newest};
 
 /// What [`recover`] does.
@@ -240,7 +240,8 @@ pub async fn recover(
         KitSpec::File(path) => ndn_cert::FileKit::read(path)?.fingerprint,
         _ => None,
     };
-    let pib = create_pib(&pib_dir, keeper.clone(), key_store)?;
+    let record = new_keys_store(&pib_dir, keeper.as_deref(), key_store)?;
+    let pib = create_pib(&pib_dir, keeper.clone(), record)?;
     no_root_here(&pib_dir, &namespace, RootStore::open_for(&pib, &namespace)?)?;
 
     // 1. The newest version, by name — from the running device that uses
