@@ -194,7 +194,7 @@ mod tests {
     /// A root device of `/home/bob` whose CA issued the admin device's
     /// certificate.
     fn root_device_pib(dir: &Path) -> (FilePib, PersistedNamespace) {
-        let pib = FilePib::new(dir).unwrap();
+        let pib = FilePib::create(dir, None, ndn_security::keeper::KeyStore::File).unwrap();
         let out = futures::executor::block_on(init_namespace_in_pib(
             &pib,
             &n("/home/bob"),
@@ -265,7 +265,8 @@ mod tests {
     fn only_on_the_root_device() {
         let (root_dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (_, out) = root_device_pib(root_dir.path());
-        let pib = FilePib::new(other.path()).unwrap();
+        let pib =
+            FilePib::create(other.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         crate::persist_context(other.path(), &out.init.context, &out.init.context_data).unwrap();
         assert!(matches!(
             plan_revocation(&pib, &out.device_identity, None),

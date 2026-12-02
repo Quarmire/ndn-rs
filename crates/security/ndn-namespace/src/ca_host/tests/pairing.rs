@@ -24,7 +24,7 @@ fn confirming() -> ApprovalPolicy {
 
 /// `/home/bob` in a PIB at `dir` whose context advertises `approval` and `relays`.
 async fn bob_with(dir: &Path, approval: ApprovalPolicy, relays: Vec<AdvertisedRelay>) {
-    let pib = FilePib::new(dir).unwrap();
+    let pib = FilePib::create(dir, None, ndn_security::keeper::KeyStore::File).unwrap();
     ndn_cert::init_namespace_in_pib_with(
         &pib,
         &n("/home/bob"),
@@ -453,7 +453,7 @@ async fn an_open_code_survives_a_ca_stop_and_start() {
 async fn revoke_in_store(dir: &Path, keys: &[Name]) -> Data {
     let ns = n("/home/bob");
     let (_, held) = ndn_cert::read_stored_context(dir, &ns).unwrap().unwrap();
-    let root = FilePib::open(dir)
+    let root = FilePib::open(dir, None)
         .unwrap()
         .get_signer(&ndn_cert::root_key_name(&ns))
         .unwrap();

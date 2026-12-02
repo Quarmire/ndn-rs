@@ -16,7 +16,8 @@ use super::*;
 use crate::pair::ca::{MadeCode, PairRequest, SystemResolver};
 use crate::pair::join::{Dialing, FirstDialing, JoinRequest, Joined, PairLinks, RelayDial, join};
 use crate::pair::wire::{PairRecord, PairRole};
-use crate::{Activation, KeyUnavailable, KeyVault, Participant, ParticipantParts};
+use crate::{Activation, KeyVault, Participant, ParticipantParts};
+use ndn_security::KeyUnavailable;
 
 const CONTACT: &str = "192.0.2.7:6363";
 const RELAY_KEY: [u8; 32] = [0x52; 32];
@@ -29,7 +30,7 @@ fn contact() -> SocketAddr {
 
 /// `/home/bob` in `dir`, confirming every member (§7 Q1), advertising its relay with its key.
 async fn bob(dir: &Path) {
-    let pib = FilePib::new(dir).unwrap();
+    let pib = FilePib::create(dir, None, ndn_security::keeper::KeyStore::File).unwrap();
     ndn_cert::init_namespace_in_pib_with(
         &pib,
         &n("/home/bob"),
@@ -61,7 +62,8 @@ pub(crate) struct TestVault {
 
 impl TestVault {
     fn pib(&self) -> Result<FilePib, String> {
-        FilePib::new(&self.root).map_err(|e| e.to_string())
+        FilePib::create(&self.root, None, ndn_security::keeper::KeyStore::File)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -114,14 +116,14 @@ impl KeyVault for TestVault {
         ndn_cert::issuers::stored_issuer_certs(&self.root)
     }
     fn keys(&self) -> Result<Vec<Name>, String> {
-        match FilePib::open(&self.root) {
+        match FilePib::open(&self.root, None) {
             Ok(pib) => pib.list_keys().map_err(|e| e.to_string()),
             Err(PibError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e.to_string()),
         }
     }
     fn certificate(&self, key: &Name) -> Option<Certificate> {
-        FilePib::open(&self.root).ok()?.get_cert(key).ok()
+        FilePib::open(&self.root, None).ok()?.get_cert(key).ok()
     }
     fn issued_certificate(&self, key: &Name) -> Result<Option<Bytes>, String> {
         self.pib()?.get_issued_cert(key).map_err(|e| e.to_string())
@@ -648,7 +650,7 @@ async fn forged_hint_adopts_nothing() {
 
 /// The CA key of the namespace in the PIB at `dir`.
 fn impostor_ca_signer(dir: &Path) -> Arc<dyn Signer> {
-    let pib = FilePib::open(dir).unwrap();
+    let pib = FilePib::open(dir, None).unwrap();
     let key = pib
         .list_keys()
         .unwrap()

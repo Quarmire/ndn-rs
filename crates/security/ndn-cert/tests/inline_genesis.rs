@@ -63,7 +63,7 @@ impl Line {
             .data;
         let dir = tempfile::tempdir().unwrap();
         let recovered = recover_namespace_in_pib(
-            &FilePib::new(dir.path()).unwrap(),
+            &FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap(),
             &v2,
             &recovery.signer(&ns),
             "phone",

@@ -71,7 +71,7 @@ struct RootDevice {
 impl RootDevice {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let out = init_namespace_in_pib(&pib, &n("/home/bob"), "desk", false, &NewRootStore::File)
             .await
             .unwrap();
@@ -607,7 +607,7 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
     let forged_tablet = root_dev.member_cert(&tablet(), 77).await;
     let tablet_cert = root_dev.member_cert(&tablet(), TABLET_SEED).await;
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     pib.store_cert(&phone(), &phone_cert).unwrap();
     pib.store_cert(&phone(), &forged_phone).unwrap();
     pib.store_cert(&laptop, &laptop_cert).unwrap();

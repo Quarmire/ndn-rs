@@ -671,17 +671,59 @@ pub mod code {
     /// Params: `error`.
     pub const BAD_RECOVERY_WORDS: RefusalCode =
         RefusalCode::new("bad-recovery-words", 400, false, NextStep::ProvideSecret);
-    /// No OS keychain is reachable. Params: `reason`.
-    pub const KEYCHAIN_UNAVAILABLE: RefusalCode =
-        RefusalCode::new("keychain-unavailable", 500, false, NextStep::FixLocal);
+    /// No OS keychain is reachable in this session. Params: `reason`, and
+    /// `key` for a PIB key.
+    pub const KEYCHAIN_UNREACHABLE: RefusalCode =
+        RefusalCode::new("keychain-unreachable", 500, true, NextStep::FixLocal);
     /// No root store was chosen and the default (the OS keychain) is not
     /// reachable: choose one. Params: `reason`.
     pub const NO_DEFAULT_ROOT_STORE: RefusalCode =
         RefusalCode::new("no-default-root-store", 400, false, NextStep::FixRequest);
     /// The OS keychain lost the entry that seals the root. Params:
     /// `service`, `account`, `path`.
+    pub const ROOT_KEYCHAIN_ENTRY_MISSING: RefusalCode = RefusalCode::new(
+        "root-keychain-entry-missing",
+        500,
+        false,
+        NextStep::FixLocal,
+    );
+
+    // --- key custody (SHAPES-R8 §3.4): a PIB key or secret kept by the OS
+    //     keychain, opened at start or made by a verb. Params: `key` (the
+    //     key or secret name), and as listed.
+
+    /// The keychain sealing the key is locked: unlock it, then start again.
+    /// Params: `key`, `reason`.
+    pub const KEYCHAIN_LOCKED: RefusalCode =
+        RefusalCode::new("keychain-locked", 500, true, NextStep::FixLocal);
+    /// The keychain refused this program the key. Params: `key`, `reason`.
+    pub const KEYCHAIN_DENIED: RefusalCode =
+        RefusalCode::new("keychain-denied", 403, false, NextStep::FixLocal);
+    /// The keychain holds no entry for the key: reset, or the PIB was moved
+    /// or copied. Params: `key`, `service`, `account`.
     pub const KEYCHAIN_ENTRY_MISSING: RefusalCode =
-        RefusalCode::new("keychain-entry-missing", 500, false, NextStep::FixLocal);
+        RefusalCode::new("keychain-entry-missing", 500, false, NextStep::Enroll);
+    /// A move into the keychain did not finish (a record and a plaintext
+    /// both). Params: `key`.
+    pub const KEY_STORE_INCONSISTENT: RefusalCode =
+        RefusalCode::new("key-store-inconsistent", 500, false, NextStep::FixLocal);
+    /// The key is kept in the OS keychain, which this build cannot reach.
+    /// Params: `key`.
+    pub const KEY_STORE_NOT_BUILT: RefusalCode =
+        RefusalCode::new("key-store-not-built", 500, false, NextStep::FixLocal);
+    /// The key is kept by a key store of a kind this build does not know.
+    /// Params: `key`, `kind`.
+    pub const KEY_STORE_UNKNOWN: RefusalCode =
+        RefusalCode::new("key-store-unknown", 500, false, NextStep::FixLocal);
+    /// The key opened through the keychain is not the one its record names.
+    /// Params: `key`.
+    pub const KEY_STORE_WRONG_KEY: RefusalCode =
+        RefusalCode::new("key-store-wrong-key", 500, false, NextStep::Enroll);
+    /// A new key or secret, with no store recorded for new keys and no
+    /// keychain reachable: choose one. Params: `pib`, `reason`.
+    pub const NO_DEFAULT_KEY_STORE: RefusalCode =
+        RefusalCode::new("no-default-key-store", 400, false, NextStep::FixLocal);
+
     /// The token holds the other key a new one must not share it with.
     /// Params: `serial`, `holds`.
     pub const TOKEN_IN_USE: RefusalCode =
@@ -1091,6 +1133,96 @@ impl std::fmt::Display for TrustRefusal {
     }
 }
 
+/// The refusal for a key or secret its key store did not open or make
+/// (SHAPES-R8 §3.4): its code, retry, next step and words.
+pub fn key_store_refusal(r: &ndn_security::KeyStoreRefusal) -> TrustRefusal {
+    use ndn_security::{KeeperError, KeyStoreRefusal as R};
+    match r {
+        R::Inconsistent { key } => TrustRefusal::new(
+            code::KEY_STORE_INCONSISTENT,
+            format!(
+                "{key} was being moved into the keychain and the move did not finish: run \
+                 `key protect {key}` to finish it"
+            ),
+        )
+        .with("key", key),
+        R::NotBuilt { key } => TrustRefusal::new(
+            code::KEY_STORE_NOT_BUILT,
+            format!(
+                "{key} is kept in the OS keychain, which this build cannot reach (build with the \
+                 `os-keyring` feature)"
+            ),
+        )
+        .with("key", key),
+        R::Unknown { key, kind } => TrustRefusal::new(
+            code::KEY_STORE_UNKNOWN,
+            format!(
+                "{key} is kept by a key store of kind {kind:?}, which this build does not know: \
+                 open this PIB with the build that made it"
+            ),
+        )
+        .with("key", key)
+        .with("kind", kind),
+        R::WrongKey { key } => {
+            TrustRefusal::new(code::KEY_STORE_WRONG_KEY, r.to_string()).with("key", key)
+        }
+        R::NoDefault { pib, reason } => TrustRefusal::new(
+            code::NO_DEFAULT_KEY_STORE,
+            format!(
+                "the PIB {pib} records no store for new keys and no OS keychain is reachable \
+                 ({reason}): choose `--key-store file` (keys readable by every program of this \
+                 user) or start a keychain"
+            ),
+        )
+        .with("pib", pib)
+        .with("reason", reason),
+        R::Keeper { key, error } => match error {
+            KeeperError::Locked { reason } => TrustRefusal::new(
+                code::KEYCHAIN_LOCKED,
+                format!(
+                    "the key {key} is sealed by the OS keychain, which is locked ({reason}): \
+                     unlock it (log in to the desktop session, or unlock the login keyring), \
+                     then start again"
+                ),
+            )
+            .with("key", key)
+            .with("reason", reason),
+            KeeperError::Unreachable { reason } => TrustRefusal::new(
+                code::KEYCHAIN_UNREACHABLE,
+                format!(
+                    "no OS keychain is reachable ({reason}) to open {key}; on Linux start a \
+                     Secret Service (gnome-keyring, KeePassXC) on the session D-Bus. A device \
+                     that runs without a login session keeps its keys with `--key-store file`"
+                ),
+            )
+            .with("key", key)
+            .with("reason", reason),
+            KeeperError::Denied { reason } => TrustRefusal::new(
+                code::KEYCHAIN_DENIED,
+                format!(
+                    "the keychain refused this program access to {key} ({reason}): allow this \
+                     program in the keychain's access list"
+                ),
+            )
+            .with("key", key)
+            .with("reason", reason),
+            KeeperError::Missing { at } => TrustRefusal::new(
+                code::KEYCHAIN_ENTRY_MISSING,
+                format!(
+                    "the keychain holds no entry {}/{} for {key}: the keychain was reset, or \
+                     this PIB was moved or copied from another user or machine. The key cannot \
+                     be opened; enroll this device again (and revoke the old key from an admin \
+                     device)",
+                    at.service, at.account
+                ),
+            )
+            .with("key", key)
+            .with("service", &at.service)
+            .with("account", &at.account),
+        },
+    }
+}
+
 /// A fact an outcome reports in words (why a refresh failed, what changes
 /// at the next start), as structured data: a stable code with parameters
 /// and a neutral default sentence. Codes are documented with the refusal
@@ -1437,6 +1569,39 @@ pub struct IdentityStatus {
     /// Where the root key of each namespace this node is the root device
     /// of is kept, sorted by namespace; empty on every other node.
     pub root_stores: Vec<RootStoreStatus>,
+    /// The PIB's certified identities the node does not sign as because
+    /// their key did not open at start (keychain locked, entry missing,
+    /// interrupted move …), sorted by identity; each with its refusal.
+    #[serde(default)]
+    pub unavailable_keys: Vec<UnavailableKeyStatus>,
+}
+
+/// An identity whose key did not open ([`IdentityStatus::unavailable_keys`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UnavailableKeyStatus {
+    pub identity: String,
+    pub key: String,
+    /// Why, with what to do: a key-store refusal ([`key_store_refusal`]),
+    /// else `keys-unreadable` with the error.
+    pub refusal: TrustRefusal,
+}
+
+impl UnavailableKeyStatus {
+    pub fn of(fact: &ndn_security::UnavailableKey) -> Self {
+        let refusal = match &fact.unavailable {
+            ndn_security::KeyUnavailable::KeyStore(r) => key_store_refusal(r),
+            other => TrustRefusal::new(
+                code::KEYS_UNREADABLE,
+                format!("the key {} cannot be read: {other}", fact.key),
+            )
+            .with("error", other),
+        };
+        Self {
+            identity: fact.identity.to_string(),
+            key: fact.key.to_string(),
+            refusal,
+        }
+    }
 }
 
 /// An identity a node signs Data as ([`IdentityStatus::signing_identities`]).

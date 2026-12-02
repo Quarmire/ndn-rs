@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn the_root_device_holds_an_anchor_of_the_held_context() {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let ns = n("/home/bob");
         let out = futures::executor::block_on(init_namespace_in_pib(
             &pib,
@@ -227,7 +227,8 @@ mod tests {
 
         // A device holding the context but no root store.
         let other = tempfile::tempdir().unwrap();
-        let other_pib = FilePib::new(other.path()).unwrap();
+        let other_pib =
+            FilePib::create(other.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         crate::persist_context(other.path(), &out.init.context, &out.init.context_data).unwrap();
         let refused = root_device(&other_pib, None, "devices are revoked")
             .err()

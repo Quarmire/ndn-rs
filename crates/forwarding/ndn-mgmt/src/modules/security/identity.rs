@@ -48,6 +48,15 @@ pub(super) fn security_identity_status(
                 key: r.key.to_string(),
             })
             .collect(),
+        unavailable_keys: engine
+            .security()
+            .map(|mgr| {
+                mgr.unavailable_keys()
+                    .iter()
+                    .map(crate::UnavailableKeyStatus::of)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     if let Some(signing) = signing {
         let key = signing.key.to_string();
@@ -191,7 +200,7 @@ pub(super) fn security_anchor_list(
         (config.localhop_trust_anchor_pib(), "localhop"),
     ] {
         if let Some(p) = path
-            && let Ok(other) = FilePib::open(p)
+            && let Ok(other) = FilePib::open(p, None)
             && let Ok(names) = other.list_anchors()
         {
             push(names, source);

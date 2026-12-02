@@ -91,7 +91,7 @@ pub(super) async fn security_ca_enroll(
 
         match result {
             Ok(cert_data) => {
-                match ndn_security::FilePib::open(&pib_path) {
+                match ndn_security::FilePib::open(&pib_path, None) {
                     // One more certificate of the key, stored as received;
                     // refused unless it certifies this key.
                     Ok(pib) => match pib.store_issued_cert(&identity_name, cert_data.raw()) {

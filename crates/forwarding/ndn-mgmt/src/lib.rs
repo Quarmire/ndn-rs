@@ -594,6 +594,7 @@ pub use ndn_cert::report::{
     EnrolledInfo, IdentityStatus, MembershipChange, MembershipEvent, MembershipInfo,
     MembershipRelation, PendingEnrollInfo, RefreshState, RenewalInfo, RenewalState,
     RootStoreStatus, SigningIdentityStatus, TransitInfo, TrustEvent, TrustRefusal,
+    UnavailableKeyStatus,
 };
 
 /// Where this node keeps the root key of a namespace it is the root device

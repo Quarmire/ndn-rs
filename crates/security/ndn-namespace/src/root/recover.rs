@@ -86,6 +86,10 @@ pub struct RecoverRequest {
     /// With the old root compromised: whether the keys `N+1` revokes with a
     /// cut are certified again by the new CA, asked once `N+1` is taken.
     pub recertify: Recertify,
+    /// The process's OS keychain (as [`super::init::InitRequest::keeper`]).
+    pub keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>>,
+    /// Where the PIB keeps new keys (as [`super::init::InitRequest::key_store`]).
+    pub key_store: Option<ndn_security::KeyStore>,
 }
 
 /// The question a compromised recovery asks before certifying the keys
@@ -217,6 +221,8 @@ pub async fn recover(
         from_held,
         root: root_choice,
         recertify: recertify_choice,
+        keeper,
+        key_store,
     } = request;
     // A cut file is checked before anything is asked: bounded at or before
     // the loss time, so it cannot accept what a thief wrote after it, and
@@ -234,7 +240,7 @@ pub async fn recover(
         KitSpec::File(path) => ndn_cert::FileKit::read(path)?.fingerprint,
         _ => None,
     };
-    let pib = create_pib(&pib_dir)?;
+    let pib = create_pib(&pib_dir, keeper.clone(), key_store)?;
     no_root_here(&pib_dir, &namespace, RootStore::open_for(&pib, &namespace)?)?;
 
     // 1. The newest version, by name — from the running device that uses
@@ -282,7 +288,7 @@ pub async fn recover(
 
     // 3. The new root device: never on the kit's token, which must sign
     //    N+1 after the new root exists.
-    let mut root = new_root_store(&root_choice, secrets).await?;
+    let mut root = new_root_store(&root_choice, secrets, keeper.as_deref()).await?;
     if let (NewRootStore::YubikeyPiv { guard, .. }, Some(serial)) = (&mut root, opened.token) {
         guard.not_on = Some((serial, "the recovery kit used here".to_string()));
     }

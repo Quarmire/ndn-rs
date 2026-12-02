@@ -33,12 +33,20 @@
 //! store for one operation; the decrypted key lives in the returned signer
 //! and is zeroed when it is dropped (as are [`RootSecret`]s).
 //!
-//! The namespace CA key and the root device's admin key stay in the FilePib:
-//! the daemon signs with them unattended (every issued certificate, every
-//! management response), so they cannot wait for an operator. What they can
-//! do is bounded — the CA issues what its policy allows, under a certificate
-//! the root signed and a context the root controls (revocation) — while the
-//! root is what every adopter trusts.
+//! The namespace CA key and the root device's admin key are PIB keys: the
+//! daemon signs with them unattended (every issued certificate, every
+//! management response). Where the PIB keeps them is its key-store choice
+//! ([`ndn_security::keeper`]): sealed by the OS keychain, they wait for the
+//! login session that unlocks it — not for an operator; a host without a
+//! login session keeps them in files by a recorded choice (`--key-store
+//! file`). What they can do is bounded — the CA issues what its policy
+//! allows, under a certificate the root signed and a context the root
+//! controls (revocation) — while the root is what every adopter trusts.
+//!
+//! An `os-keyring` root reaches the keychain through the process's
+//! [`SecretKeeper`], the one the PIB was opened with
+//! ([`FilePib::keeper`]); a process with none refuses it
+//! ([`RootStoreError::NotBuilt`]).
 //!
 //! Any anchor key of a held context can sign its next version
 //! ([`crate::bump_context_revoking`] takes the signer); a root store is the
@@ -53,7 +61,8 @@ use bytes::Bytes;
 use ndn_packet::Name;
 use ndn_security::safebag::SafeBag;
 use ndn_security::{
-    Certificate, Ed25519Signer, FilePib, PibError, SignedTrustContext, Signer, TrustError,
+    Certificate, Ed25519Signer, FilePib, KeeperEntry, KeeperError, PibError, SecretKeeper,
+    SignedTrustContext, Signer, TrustError,
 };
 use zeroize::Zeroizing;
 
@@ -320,6 +329,16 @@ pub enum RootStoreError {
     )]
     KeychainUnavailable { reason: String },
     #[error(
+        "the OS keychain sealing the root is locked ({reason}): unlock it (log in to the \
+         desktop session, or unlock the login keyring), then try again"
+    )]
+    KeychainLocked { reason: String },
+    #[error(
+        "the OS keychain refused this program the root's sealing secret ({reason}): allow this \
+         program in the keychain's access list"
+    )]
+    KeychainDenied { reason: String },
+    #[error(
         "the OS keychain holds no entry {service:?}/{account:?} for the sealed root key: the \
          keychain was reset or this PIB was copied from another user or machine; nothing can \
          open {path} without that entry"
@@ -412,16 +431,9 @@ struct Descriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     safebag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    keychain: Option<KeychainEntry>,
+    keychain: Option<KeeperEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     yubikey: Option<YubikeyRoot>,
-}
-
-/// The keychain entry holding an `os-keyring` root's sealing secret.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct KeychainEntry {
-    pub service: String,
-    pub account: String,
 }
 
 /// The token and slot of a `yubikey-piv` root.
@@ -453,7 +465,10 @@ pub struct RootStore {
     anchor_cert: Name,
     public_key: Bytes,
     safebag: Option<String>,
-    keychain: Option<KeychainEntry>,
+    keychain: Option<KeeperEntry>,
+    /// The process's keeper (from the PIB it was opened from): opens an
+    /// `os-keyring` root, and the PIB of a `file` root.
+    keeper: Keeper,
     yubikey: Option<YubikeyRoot>,
     /// No descriptor: a root kept in the FilePib by a release before root
     /// stores.
@@ -472,7 +487,7 @@ impl RootStore {
     pub fn open_all(pib: &FilePib) -> Result<Vec<RootStore>, RootStoreError> {
         let root_dir = pib.root().join(ROOT_STORE_DIR);
         let mut stores = Vec::new();
-        if let Some(store) = Self::read_descriptor(pib.root(), &root_dir)? {
+        if let Some(store) = Self::read_descriptor(pib, &root_dir)? {
             stores.push(store);
         }
         let entries = match std::fs::read_dir(&root_dir) {
@@ -487,7 +502,7 @@ impl RootStore {
             if !dir.is_dir() {
                 continue;
             }
-            let Some(store) = Self::read_descriptor(pib.root(), &dir)? else {
+            let Some(store) = Self::read_descriptor(pib, &dir)? else {
                 continue;
             };
             if entry.file_name().to_str() != Some(namespace_hex(&store.namespace).as_str()) {
@@ -566,16 +581,16 @@ impl RootStore {
     }
 
     /// The store whose descriptor is in `dir`, if there is one.
-    fn read_descriptor(pib_root: &Path, dir: &Path) -> Result<Option<RootStore>, RootStoreError> {
+    fn read_descriptor(pib: &FilePib, dir: &Path) -> Result<Option<RootStore>, RootStoreError> {
         let path = dir.join(ROOT_STORE_FILE);
         match std::fs::read_to_string(&path) {
-            Ok(text) => Self::parse(pib_root, dir, &text).map(Some),
+            Ok(text) => Self::parse(pib, dir, &text).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_err(&path)(e)),
         }
     }
 
-    fn parse(pib_root: &Path, dir: &Path, text: &str) -> Result<RootStore, RootStoreError> {
+    fn parse(pib: &FilePib, dir: &Path, text: &str) -> Result<RootStore, RootStoreError> {
         let bad = |reason: String| RootStoreError::Descriptor {
             path: dir.join(ROOT_STORE_FILE),
             reason,
@@ -590,7 +605,7 @@ impl RootStore {
             .decode(&d.public_key)
             .map_err(|e| bad(format!("public_key is not base64: {e}")))?;
         let store = RootStore {
-            pib_root: pib_root.to_path_buf(),
+            pib_root: pib.root().to_path_buf(),
             dir: dir.to_path_buf(),
             kind: d.kind,
             namespace: name("namespace", &d.namespace)?,
@@ -599,6 +614,7 @@ impl RootStore {
             public_key: Bytes::from(public_key),
             safebag: d.safebag,
             keychain: d.keychain,
+            keeper: Keeper(pib.keeper().cloned()),
             yubikey: d.yubikey,
             legacy: false,
         };
@@ -655,6 +671,7 @@ impl RootStore {
                 public_key: anchor.public_key.clone(),
                 safebag: None,
                 keychain: None,
+                keeper: Keeper(pib.keeper().cloned()),
                 yubikey: None,
                 legacy: true,
             });
@@ -702,7 +719,7 @@ impl RootStore {
     }
 
     /// The keychain entry of an `os-keyring` root.
-    pub fn keychain(&self) -> Option<&KeychainEntry> {
+    pub fn keychain(&self) -> Option<&KeeperEntry> {
         self.keychain.as_ref()
     }
 
@@ -772,7 +789,9 @@ impl RootStore {
         secret: Option<&RootSecret>,
     ) -> Result<Arc<dyn Signer>, RootStoreError> {
         let signer: Arc<dyn Signer> = match self.kind {
-            RootStoreKind::File => FilePib::open(&self.pib_root)?.get_signer(&self.key_name)?,
+            RootStoreKind::File => {
+                FilePib::open(&self.pib_root, self.keeper.0.clone())?.get_signer(&self.key_name)?
+            }
             RootStoreKind::SealedFile => {
                 let secret = secret.ok_or_else(|| self.unlock_needed())?;
                 Arc::new(self.open_safebag(secret.expose())?)
@@ -780,7 +799,7 @@ impl RootStore {
             RootStoreKind::OsKeyring => {
                 let entry = self.keychain.as_ref().ok_or_else(|| self.unlock_needed())?;
                 let path = self.safebag_path().unwrap_or_default();
-                let sealing = keychain::get(entry, &path)?;
+                let sealing = self.keeper.passphrase(entry, &path)?;
                 Arc::new(self.open_safebag(sealing.as_bytes())?)
             }
             RootStoreKind::YubikeyPiv => {
@@ -874,15 +893,15 @@ impl RootStore {
                 .map_err(|_| RootStoreError::WrongPassphrase { path })
         };
         match self.kind {
-            RootStoreKind::File => Ok(Zeroizing::new(
-                FilePib::open(&self.pib_root)?.export_pkcs8(&self.key_name)?,
-            )),
+            RootStoreKind::File => Ok(FilePib::open(&self.pib_root, self.keeper.0.clone())?
+                .export_pkcs8(&self.key_name)?),
             RootStoreKind::SealedFile => {
                 bag_pkcs8(secret.ok_or_else(|| self.unlock_needed())?.expose())
             }
             RootStoreKind::OsKeyring => {
                 let entry = self.keychain.as_ref().ok_or_else(|| self.unlock_needed())?;
-                let sealing = keychain::get(entry, &self.safebag_path().unwrap_or_default())?;
+                let path = self.safebag_path().unwrap_or_default();
+                let sealing = self.keeper.passphrase(entry, &path)?;
                 bag_pkcs8(sealing.as_bytes())
             }
             RootStoreKind::YubikeyPiv => Err(RootStoreError::Unmovable {
@@ -956,7 +975,7 @@ impl RootStore {
             return Err(refuse("a YubiKey PIV key cannot leave the token"));
         }
         if target == RootStoreKind::OsKeyring {
-            keychain::probe()?;
+            Keeper(pib.keeper().cloned()).probe()?;
         }
 
         let new_passphrase = match target {
@@ -1057,10 +1076,14 @@ impl RootStore {
         {
             tracing::warn!(target: "security", path = %path.display(), error = %e, "could not remove the old sealed root");
         }
-        if let Some(entry) = &self.keychain
-            && let Err(e) = keychain::delete(entry)
-        {
-            tracing::warn!(target: "security", service = %entry.service, account = %entry.account, error = %e, "could not remove the old keychain entry");
+        if let Some(entry) = &self.keychain {
+            let gone = self
+                .keeper
+                .get()
+                .and_then(|k| k.delete(entry).map_err(|e| keeper_error(e, Path::new(""))));
+            if let Err(e) = gone {
+                tracing::warn!(target: "security", service = %entry.service, account = %entry.account, error = %e, "could not remove the old keychain entry");
+            }
         }
     }
 
@@ -1171,7 +1194,7 @@ impl PendingRoot {
                 )
             }
             NewRootStore::OsKeyring => {
-                keychain::probe()?;
+                Keeper(pib.keeper().cloned()).probe()?;
                 Self::software(key, RootStoreKind::OsKeyring, None, seed)
             }
             NewRootStore::YubikeyPiv { .. } if seed.is_some() => Err(RootStoreError::Yubikey(
@@ -1295,6 +1318,7 @@ impl PendingRoot {
             public_key: Bytes::new(),
             safebag: None,
             keychain: None,
+            keeper: Keeper(pib.keeper().cloned()),
             yubikey: None,
             legacy: false,
         };
@@ -1312,16 +1336,22 @@ impl PendingRoot {
                 store.kind = *kind;
                 let (file, sealing) = match kind {
                     RootStoreKind::OsKeyring => {
-                        let entry = KeychainEntry {
+                        let entry = KeeperEntry {
                             service: KEYCHAIN_SERVICE.to_string(),
                             account: format!("{key} @ {}", canonical(pib.root()).display()),
                         };
-                        let secret = keychain::new_sealing_secret()?;
-                        keychain::set(&entry, &secret)?;
+                        let mut raw = Zeroizing::new([0u8; 32]);
+                        getrandom::getrandom(&mut raw[..])
+                            .map_err(|_| RootStoreError::Secret("system RNG unavailable".into()))?;
+                        store
+                            .keeper
+                            .probe()?
+                            .put(&entry, &raw)
+                            .map_err(|e| keeper_error(e, Path::new("")))?;
                         store.keychain = Some(entry);
                         (
                             KEYCHAIN_SAFEBAG_FILE,
-                            RootSecret::new(secret.as_bytes().to_vec()),
+                            RootSecret::new(sealing_passphrase(&raw).as_bytes().to_vec()),
                         )
                     }
                     _ => (
@@ -1378,189 +1408,69 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-// ── OS keychain ────────────────────────────────────────────────────────────
+// ── OS keychain (through the process's keeper) ─────────────────────────────
 
-/// The platform keychain through the `keyring` crate (feature `os-keyring`):
-/// Secret Service (D-Bus) on Linux and the BSDs, Keychain on macOS/iOS,
-/// Credential Manager on Windows. Anywhere else — and in builds without the
-/// feature — no keychain is reachable (`keyring`'s in-memory mock store would
-/// lose the secret at exit, so it is never used).
-mod keychain {
-    use std::path::Path;
+/// The process's keeper, as a root store holds it (`Debug` names its kind).
+#[derive(Clone, Default)]
+struct Keeper(Option<Arc<dyn SecretKeeper>>);
 
-    use zeroize::Zeroizing;
-
-    use super::{KeychainEntry, RootStoreError};
-
-    /// A fresh sealing secret: 32 random bytes, base64.
-    pub(super) fn new_sealing_secret() -> Result<Zeroizing<String>, RootStoreError> {
-        use base64::Engine as _;
-        let mut raw = Zeroizing::new([0u8; 32]);
-        getrandom::getrandom(&mut raw[..])
-            .map_err(|_| RootStoreError::Secret("system RNG unavailable".into()))?;
-        Ok(Zeroizing::new(
-            base64::engine::general_purpose::STANDARD.encode(&raw[..]),
-        ))
-    }
-
-    #[cfg(all(
-        feature = "os-keyring",
-        any(
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows"
-        )
-    ))]
-    mod imp {
-        use std::path::Path;
-
-        use zeroize::Zeroizing;
-
-        use super::super::{KEYCHAIN_SERVICE, KeychainEntry, RootStoreError};
-
-        fn unavailable(e: keyring::Error) -> RootStoreError {
-            RootStoreError::KeychainUnavailable {
-                reason: e.to_string(),
-            }
+impl fmt::Debug for Keeper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(k) => write!(f, "Keeper({})", k.kind()),
+            None => f.write_str("Keeper(none)"),
         }
-
-        fn entry(e: &KeychainEntry) -> Result<keyring::Entry, RootStoreError> {
-            keyring::Entry::new(&e.service, &e.account).map_err(unavailable)
-        }
-
-        pub(in super::super) fn probe() -> Result<(), RootStoreError> {
-            let probe =
-                keyring::Entry::new(KEYCHAIN_SERVICE, "reachability probe").map_err(unavailable)?;
-            match probe.get_password() {
-                Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(unavailable(e)),
-            }
-        }
-
-        pub(in super::super) fn set(
-            e: &KeychainEntry,
-            secret: &Zeroizing<String>,
-        ) -> Result<(), RootStoreError> {
-            let handle = entry(e)?;
-            handle.set_password(secret).map_err(unavailable)?;
-            // Read it back through a fresh handle: a keychain that accepts
-            // and forgets (no persistent collection) is not a store.
-            match entry(e)?.get_password() {
-                Ok(back) if back.as_str() == secret.as_str() => {
-                    drop(Zeroizing::new(back));
-                    Ok(())
-                }
-                Ok(back) => {
-                    drop(Zeroizing::new(back));
-                    Err(RootStoreError::KeychainUnavailable {
-                        reason: "the keychain returned a different secret than it was given".into(),
-                    })
-                }
-                Err(err) => Err(unavailable(err)),
-            }
-        }
-
-        pub(in super::super) fn get(
-            e: &KeychainEntry,
-            safebag: &Path,
-        ) -> Result<Zeroizing<String>, RootStoreError> {
-            match entry(e)?.get_password() {
-                Ok(secret) => Ok(Zeroizing::new(secret)),
-                Err(keyring::Error::NoEntry) => Err(RootStoreError::KeychainEntryMissing {
-                    service: e.service.clone(),
-                    account: e.account.clone(),
-                    path: safebag.to_path_buf(),
-                }),
-                Err(err) => Err(unavailable(err)),
-            }
-        }
-
-        pub(in super::super) fn delete(e: &KeychainEntry) -> Result<(), RootStoreError> {
-            match entry(e)?.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(err) => Err(unavailable(err)),
-            }
-        }
-    }
-
-    #[cfg(not(all(
-        feature = "os-keyring",
-        any(
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows"
-        )
-    )))]
-    mod imp {
-        use std::path::Path;
-
-        use zeroize::Zeroizing;
-
-        use super::super::{KeychainEntry, RootStoreError};
-
-        fn unavailable() -> RootStoreError {
-            RootStoreError::KeychainUnavailable {
-                reason: if cfg!(feature = "os-keyring") {
-                    "this platform has no supported OS keychain".into()
-                } else {
-                    "this build has no OS keychain support (cargo feature `os-keyring`)".into()
-                },
-            }
-        }
-
-        pub(in super::super) fn probe() -> Result<(), RootStoreError> {
-            Err(unavailable())
-        }
-
-        pub(in super::super) fn set(
-            _e: &KeychainEntry,
-            _secret: &Zeroizing<String>,
-        ) -> Result<(), RootStoreError> {
-            Err(unavailable())
-        }
-
-        pub(in super::super) fn get(
-            _e: &KeychainEntry,
-            _safebag: &Path,
-        ) -> Result<Zeroizing<String>, RootStoreError> {
-            Err(unavailable())
-        }
-
-        pub(in super::super) fn delete(_e: &KeychainEntry) -> Result<(), RootStoreError> {
-            Err(unavailable())
-        }
-    }
-
-    pub(super) fn probe() -> Result<(), RootStoreError> {
-        imp::probe()
-    }
-
-    pub(super) fn set(e: &KeychainEntry, secret: &Zeroizing<String>) -> Result<(), RootStoreError> {
-        imp::set(e, secret)
-    }
-
-    pub(super) fn get(
-        e: &KeychainEntry,
-        safebag: &Path,
-    ) -> Result<Zeroizing<String>, RootStoreError> {
-        imp::get(e, safebag)
-    }
-
-    pub(super) fn delete(e: &KeychainEntry) -> Result<(), RootStoreError> {
-        imp::delete(e)
     }
 }
 
-/// Whether an OS keychain is reachable for this user now (what `ndn-fwd
-/// init` defaults to); the error says why not and what to do instead.
-pub fn os_keychain_reachable() -> Result<(), RootStoreError> {
-    keychain::probe()
+impl Keeper {
+    /// The keeper, or `NotBuilt` when this process has none.
+    fn get(&self) -> Result<&Arc<dyn SecretKeeper>, RootStoreError> {
+        self.0.as_ref().ok_or(RootStoreError::NotBuilt {
+            kind: RootStoreKind::OsKeyring,
+            feature: "os-keyring",
+        })
+    }
+
+    /// The keeper, reachable and unlocked.
+    fn probe(&self) -> Result<&Arc<dyn SecretKeeper>, RootStoreError> {
+        let k = self.get()?;
+        k.probe().map_err(|e| keeper_error(e, Path::new("")))?;
+        Ok(k)
+    }
+
+    /// The SafeBag passphrase kept at `entry` for the bag at `safebag`: the
+    /// base64 text of the 32-octet secret, as `os-keyring` roots were always
+    /// sealed.
+    fn passphrase(
+        &self,
+        entry: &KeeperEntry,
+        safebag: &Path,
+    ) -> Result<Zeroizing<String>, RootStoreError> {
+        let raw = self
+            .get()?
+            .get(entry)
+            .map_err(|e| keeper_error(e, safebag))?;
+        Ok(sealing_passphrase(&raw))
+    }
+}
+
+fn sealing_passphrase(raw: &[u8; 32]) -> Zeroizing<String> {
+    use base64::Engine as _;
+    Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw))
+}
+
+fn keeper_error(e: KeeperError, safebag: &Path) -> RootStoreError {
+    match e {
+        KeeperError::Unreachable { reason } => RootStoreError::KeychainUnavailable { reason },
+        KeeperError::Locked { reason } => RootStoreError::KeychainLocked { reason },
+        KeeperError::Denied { reason } => RootStoreError::KeychainDenied { reason },
+        KeeperError::Missing { at } => RootStoreError::KeychainEntryMissing {
+            service: at.service,
+            account: at.account,
+            path: safebag.to_path_buf(),
+        },
+    }
 }
 
 // ── Asking the operator (CLIs) ─────────────────────────────────────────────
@@ -1710,6 +1620,7 @@ mod tests {
     #[test]
     fn descriptors_are_validated() {
         let dir = tempfile::tempdir().unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let path = root_store_dir(dir.path(), &"/home/bob".parse().unwrap());
         let ok = r#"
 kind = "yubikey-piv"
@@ -1723,13 +1634,13 @@ slot = "9c"
 pin_policy = "always"
 touch_policy = "always"
 "#;
-        let store = RootStore::parse(dir.path(), &path, ok).unwrap();
+        let store = RootStore::parse(&pib, &path, ok).unwrap();
         assert_eq!(store.kind(), RootStoreKind::YubikeyPiv);
         assert_eq!(store.unlock_kind(), RootUnlockKind::Pin);
         assert_eq!(store.yubikey().unwrap().serial, 1234);
 
         let no_fields = ok.split("[yubikey]").next().unwrap();
-        assert!(RootStore::parse(dir.path(), &path, no_fields).is_err());
+        assert!(RootStore::parse(&pib, &path, no_fields).is_err());
         let escaping = r#"
 kind = "sealed-file"
 namespace = "/home/bob"
@@ -1738,6 +1649,6 @@ anchor_cert = "/home/bob/KEY/root/self/v=1"
 public_key = "AAEC"
 safebag = "../keys/x"
 "#;
-        assert!(RootStore::parse(dir.path(), &path, escaping).is_err());
+        assert!(RootStore::parse(&pib, &path, escaping).is_err());
     }
 }

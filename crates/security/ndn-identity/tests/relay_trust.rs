@@ -84,7 +84,7 @@ struct Namespace {
 impl Namespace {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let ns = futures::executor::block_on(ndn_cert::init_namespace_in_pib(
             &pib,
             &n("/home/bob"),

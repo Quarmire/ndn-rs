@@ -61,7 +61,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[tokio::test]
 async fn a_sealed_root_never_touches_the_disk_in_plaintext() {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let out = init(
         &pib,
         NewRootStore::SealedFile {
@@ -101,7 +101,7 @@ async fn a_sealed_root_never_touches_the_disk_in_plaintext() {
 #[tokio::test]
 async fn a_root_operation_needs_the_unlock_and_a_wrong_one_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let out = init(
         &pib,
         NewRootStore::SealedFile {
@@ -141,7 +141,7 @@ async fn a_root_operation_needs_the_unlock_and_a_wrong_one_changes_nothing() {
 #[tokio::test]
 async fn the_root_device_is_known_without_the_private_key() {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let out = init(
         &pib,
         NewRootStore::SealedFile {
@@ -154,7 +154,8 @@ async fn the_root_device_is_known_without_the_private_key() {
 
     // Another namespace's context is not this root's.
     let other_dir = tempfile::tempdir().unwrap();
-    let other_pib = FilePib::new(other_dir.path()).unwrap();
+    let other_pib =
+        FilePib::create(other_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let other = init(&other_pib, NewRootStore::File).await;
     assert!(!store.holds_anchor_of(&other.init.context));
 }
@@ -162,7 +163,7 @@ async fn the_root_device_is_known_without_the_private_key() {
 #[tokio::test]
 async fn moving_a_file_root_seals_it_without_losing_it() {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let out = init(&pib, NewRootStore::File).await;
     let root = root_key_name(&n("/home/bob"));
     // A namespace made before root stores has no descriptor: it is found as
@@ -190,14 +191,13 @@ async fn moving_a_file_root_seals_it_without_losing_it() {
             .await
             .is_err()
     );
-    if ndn_cert::os_keychain_reachable().is_err() {
-        assert!(
-            store
-                .move_to(&pib, RootStoreKind::OsKeyring, None, None)
-                .await
-                .is_err()
-        );
-    }
+    // This PIB was opened with no keeper: a keychain target is refused.
+    assert!(matches!(
+        store
+            .move_to(&pib, RootStoreKind::OsKeyring, None, None)
+            .await,
+        Err(RootStoreError::NotBuilt { .. })
+    ));
     assert_eq!(files(dir.path()), before, "a refused move changes nothing");
 
     let moved = store
@@ -250,7 +250,7 @@ fn move_files(from: &Path, to: &Path) {
 #[tokio::test]
 async fn a_pib_holds_several_roots_beside_a_legacy_store() {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let (bob, alice) = (n("/home/bob"), n("/home/alice"));
     let bob_ns = init(
         &pib,
@@ -360,4 +360,88 @@ async fn a_pib_holds_several_roots_beside_a_legacy_store() {
             Err(BumpError::NotAnAnchor { .. })
         ));
     }
+}
+
+/// An `os-keyring` root as the code before the keeper wrote it: a SafeBag
+/// `root-keychain.safebag` sealed by the base64 text of a 32-octet secret
+/// kept in the keychain entry `("ndn-fwd namespace root", "<key> @ <canonical
+/// pib>")`, and a descriptor naming both. Over a keeper holding that secret
+/// it opens unchanged; with no keeper it is refused, never guessed.
+#[tokio::test]
+async fn the_root_store_over_a_keeper_opens_roots_made_before() {
+    use base64::Engine as _;
+    use ndn_security::keeper::{KeeperEntry, MemoryKeeper, SecretKeeper};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let keeper = Arc::new(MemoryKeeper::new());
+    let pib = FilePib::new(dir.path(), Some(keeper.clone() as Arc<dyn SecretKeeper>)).unwrap();
+    pib.set_new_keys(ndn_security::keeper::KeyStore::File)
+        .unwrap();
+    let raw = zeroize::Zeroizing::new([9u8; 32]);
+    let passphrase = base64::engine::general_purpose::STANDARD.encode(&raw[..]);
+    let out = init(
+        &pib,
+        NewRootStore::SealedFile {
+            passphrase: secret(&passphrase),
+        },
+    )
+    .await;
+    let store_dir = root_store_dir(dir.path(), &n("/home/bob"));
+    std::fs::rename(
+        store_dir.join("root.safebag"),
+        store_dir.join("root-keychain.safebag"),
+    )
+    .unwrap();
+    let root = root_key_name(&n("/home/bob"));
+    let account = format!(
+        "{root} @ {}",
+        std::fs::canonicalize(dir.path()).unwrap().display()
+    );
+    let descriptor = std::fs::read_to_string(store_dir.join("store.toml")).unwrap();
+    let descriptor = descriptor
+        .replace("kind = \"sealed-file\"", "kind = \"os-keyring\"")
+        .replace("\"root.safebag\"", "\"root-keychain.safebag\"")
+        + &format!("\n[keychain]\nservice = \"ndn-fwd namespace root\"\naccount = {account:?}\n");
+    std::fs::write(store_dir.join("store.toml"), descriptor).unwrap();
+    keeper
+        .put(
+            &KeeperEntry {
+                service: "ndn-fwd namespace root".into(),
+                account,
+            },
+            &raw,
+        )
+        .unwrap();
+
+    let store = RootStore::open(&pib).unwrap().expect("a root store");
+    assert_eq!(store.kind(), RootStoreKind::OsKeyring);
+    let signer = store.signer(None).await.unwrap();
+    assert!(
+        bump_context_revoking(
+            signer.as_ref(),
+            &out.init.context_data,
+            std::slice::from_ref(&out.device_key),
+            &[],
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "the root signs the next version"
+    );
+
+    // Locked: refused as locked, nothing signed.
+    keeper.lock();
+    assert!(matches!(
+        store.signer(None).await,
+        Err(RootStoreError::KeychainLocked { .. })
+    ));
+    keeper.unlock();
+    // No keeper in this process: refused as not built.
+    let without = FilePib::open(dir.path(), None).unwrap();
+    let store = RootStore::open(&without).unwrap().unwrap();
+    assert!(matches!(
+        store.signer(None).await,
+        Err(RootStoreError::NotBuilt { .. })
+    ));
 }

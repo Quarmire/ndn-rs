@@ -66,7 +66,7 @@ fn ephemeral_cfg(challenges: Vec<ChallengeSpec>) -> CaHostConfig {
 /// `/home/bob/admin/desk`), its context advertising members by invite alone
 /// (a namespace made before members were confirmed). Returns the root anchor.
 async fn write_namespace_pib(dir: &Path) -> Certificate {
-    let pib = FilePib::new(dir).unwrap();
+    let pib = FilePib::create(dir, None, ndn_security::keeper::KeyStore::File).unwrap();
     init_by_invite(&pib, &n("/home/bob")).await;
     identity::read_cert_wire(&bob_ca_dir(dir).join(ANCHOR_CERT_FILE))
         .unwrap()
@@ -406,7 +406,7 @@ async fn revoke_over_ndn_by_holder_or_ca_only() {
         "revocation persisted"
     );
 
-    let pib = FilePib::open(dir.path()).unwrap();
+    let pib = FilePib::open(dir.path(), None).unwrap();
     let ca_signer = pib
         .get_signer(&ndn_cert::ca_key_name(&n("/home/bob")))
         .unwrap();
@@ -542,7 +542,7 @@ async fn a_listed_device_approval_is_offered_or_refused_never_dropped() {
 
     // A namespace that confirms members: offered where it is listed.
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     ndn_cert::init_namespace_in_pib_with(
         &pib,
         &n("/home/bob"),
@@ -587,7 +587,7 @@ async fn prefix_ending_in_ca_is_rejected() {
 #[tokio::test]
 async fn pib_ca_without_namespace_identity_refuses_to_start() {
     let dir = tempfile::tempdir().unwrap();
-    FilePib::new(dir.path()).unwrap();
+    FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let err = prepare_at(&namespace_cfg(dir.path(), Vec::new()), dir.path())
         .await
         .err()
@@ -781,7 +781,7 @@ async fn the_context_carries_the_configured_link_policy_and_the_ca_checks_it() {
     cfg.approval.relays = Some(vec![relay.clone()]);
     let ns = n("/home/bob");
     let policies = cfg.approval.new_namespace_policies(&ns).unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     ndn_cert::init_namespace_in_pib_with(
         &pib,
         &ns,
@@ -830,7 +830,7 @@ async fn the_context_carries_the_configured_link_policy_and_the_ca_checks_it() {
 #[tokio::test]
 async fn a_root_of_two_namespaces_runs_both_cas() {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let bob = n("/home/bob");
     let acme = n("/work/acme");
     for ns in [&bob, &acme] {
@@ -1075,7 +1075,7 @@ async fn a_newer_context_policy_stops_new_requests() {
         roles: vec![Role::Admin, Role::Node, Role::Member],
         invite_also: true,
     };
-    let root = FilePib::open(dir.path())
+    let root = FilePib::open(dir.path(), None)
         .unwrap()
         .get_signer(&ndn_cert::root_key_name(&ns))
         .unwrap();

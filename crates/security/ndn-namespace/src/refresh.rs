@@ -346,7 +346,7 @@ mod tests {
         );
         let ns: Name = "/home/bob".parse().unwrap();
 
-        let pib = FilePib::new(root_dev).unwrap();
+        let pib = FilePib::create(root_dev, None, ndn_security::keeper::KeyStore::File).unwrap();
         let init = ndn_cert::init_namespace_in_pib(
             &pib,
             &ns,
@@ -370,7 +370,7 @@ mod tests {
             .await
             .unwrap();
         let recovered = ndn_cert::recover_namespace_in_pib(
-            &FilePib::new(replacement).unwrap(),
+            &FilePib::create(replacement, None, ndn_security::keeper::KeyStore::File).unwrap(),
             &v2.data,
             &seed.signer(&ns),
             "phone",
@@ -466,7 +466,7 @@ mod tests {
         let (root_dev, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ns: Name = "/home/bob".parse().unwrap();
         let init = ndn_cert::init_namespace_in_pib(
-            &FilePib::new(root_dev.path()).unwrap(),
+            &FilePib::create(root_dev.path(), None, ndn_security::keeper::KeyStore::File).unwrap(),
             &ns,
             "desk",
             false,
@@ -521,7 +521,7 @@ mod tests {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let (root_dev, upstream, device) = (dirs[0].path(), dirs[1].path(), dirs[2].path());
         let ns: Name = "/home/bob".parse().unwrap();
-        let pib = FilePib::new(root_dev).unwrap();
+        let pib = FilePib::create(root_dev, None, ndn_security::keeper::KeyStore::File).unwrap();
         let init = ndn_cert::init_namespace_in_pib(
             &pib,
             &ns,

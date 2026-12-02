@@ -199,12 +199,14 @@ The file-based PIB exports and imports the bundle directly:
 ```rust,ignore
 use ndn_security::pib::FilePib;
 # fn run(key_name: &ndn_packet::Name) -> Result<(), Box<dyn std::error::Error>> {
-let pib = FilePib::open("~/.ndn/pib")?;
+// `None`: no OS keychain in this process (a key kept by one is refused).
+let pib = FilePib::open("~/.ndn/pib", None)?;
 let bytes = pib.export_safebag(key_name, b"passphrase")?;
 std::fs::write("alice.safebag", &bytes)?;
 
-// Receiving side — the embedded cert names the key:
-let dst = FilePib::new("~/.ndn/pib")?;
+// Receiving side — the embedded cert names the key; it is kept where the
+// PIB keeps new keys (`<pib>/custody.toml new_keys`):
+let dst = FilePib::open("~/.ndn/pib", None)?;
 dst.store_safebag(key_name, &bytes, b"passphrase")?;
 # Ok(()) }
 ```

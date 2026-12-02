@@ -977,7 +977,7 @@ mod safebag_import_tests {
 
     fn pib() -> (tempfile::TempDir, FilePib) {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         (dir, pib)
     }
 

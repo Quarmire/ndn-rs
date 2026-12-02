@@ -118,7 +118,8 @@ async fn init_envelope_adopt_persists_and_validates_after_reload() {
     let node_dir = tempfile::tempdir().unwrap();
     let ns = n("/home/bob");
 
-    let root_pib = FilePib::new(root_dir.path()).unwrap();
+    let root_pib =
+        FilePib::create(root_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let root_dev = init_namespace_in_pib(
         &root_pib,
         &ns,

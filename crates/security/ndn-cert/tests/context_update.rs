@@ -27,7 +27,7 @@ fn n(s: &str) -> Name {
 /// A root device: namespace `/home/bob` initialized into a PIB at `dir`,
 /// its root in the PIB (`file` store).
 fn root_device(dir: &Path) -> (FilePib, PersistedNamespace) {
-    let pib = FilePib::new(dir).unwrap();
+    let pib = FilePib::create(dir, None, ndn_security::keeper::KeyStore::File).unwrap();
     let ns = futures::executor::block_on(ndn_cert::init_namespace_in_pib(
         &pib,
         &n("/home/bob"),
@@ -403,7 +403,8 @@ async fn only_the_root_key_bumps_and_never_against_the_root() {
     let held = &root.init.context_data;
 
     // A PIB without a namespace root (any other device) has no root store.
-    let other = FilePib::new(other_dir.path()).unwrap();
+    let other =
+        FilePib::create(other_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     assert!(RootStore::open(&other).unwrap().is_none());
     // A key that is not an anchor — the admin device's own, or another
     // root under the same name — does not sign this namespace.

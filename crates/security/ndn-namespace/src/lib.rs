@@ -100,9 +100,7 @@ use ndn_cert::CaState;
 use ndn_engine::ForwarderEngine;
 use ndn_security::{Keyring, SignedTrustContext};
 
-pub use host::{
-    Activation, ContextStore, KeyUnavailable, KeyVault, PibContextStore, StoredContext,
-};
+pub use host::{Activation, ContextStore, KeyVault, PibContextStore, StoredContext};
 pub use ndn_cert::report::{
     AdoptedContextInfo, ContextRefreshInfo, Detail, EnrollOutcome, EnrollRequest, EnrolledInfo,
     MembershipChange, MembershipEvent, MembershipInfo, MembershipRelation, PendingEnrollInfo,

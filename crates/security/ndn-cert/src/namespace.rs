@@ -1053,7 +1053,7 @@ mod tests {
     #[test]
     fn init_namespace_in_pib_persists_root_ca_and_context() {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let ns = n("/home/bob");
         let out = init_in_pib(&pib, &ns, "laptop", false).unwrap();
 
@@ -1129,7 +1129,7 @@ mod tests {
     #[test]
     fn init_namespace_in_pib_mints_loadable_admin_device_identity() {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let ns = n("/home/bob");
         let out = init_in_pib(&pib, &ns, "laptop", false).unwrap();
         let root = root_key_name(&ns);
@@ -1160,7 +1160,7 @@ mod tests {
 
         // A restarted forwarder with `[security] identity = /home/bob/admin/laptop`
         // loads exactly this key, its cert and the root anchor.
-        let reopened = FilePib::open(dir.path()).unwrap();
+        let reopened = FilePib::open(dir.path(), None).unwrap();
         let mgr = SecurityManager::from_pib(&reopened, &out.device_identity).unwrap();
         assert_eq!(
             mgr.identity_key_name(&out.device_identity),
@@ -1176,7 +1176,7 @@ mod tests {
     #[test]
     fn init_namespace_in_pib_rejects_invalid_device_names_and_namespaces() {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let ns = n("/home/bob");
         for bad in ["", "KEY", "CA", "admin", "guest", "a/b", "-x"] {
             let err = init_in_pib(&pib, &ns, bad, false)
@@ -1201,7 +1201,7 @@ mod tests {
     #[test]
     fn init_namespace_in_pib_refuses_to_replace_root_without_force() {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let ns = n("/home/bob");
         let first = init_in_pib(&pib, &ns, "laptop", false).unwrap();
         let root_before = root_public_key(&pib, &ns);
@@ -1255,7 +1255,7 @@ mod tests {
         use ndn_security::{CertCache, TrustSchema, ValidationResult, Validator};
 
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let ns = n("/home/bob");
         let out = init_namespace_in_pib(&pib, &ns, "laptop", false, &NewRootStore::File)
             .await

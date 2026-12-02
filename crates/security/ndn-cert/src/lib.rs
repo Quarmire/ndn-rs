@@ -137,6 +137,6 @@ pub use root_device::{
 };
 pub use root_store::{
     NewRootStore, RootSecret, RootStore, RootStoreError, RootStoreKind, RootUnlockKind, SlotGuard,
-    os_keychain_reachable, read_root_secret, read_secret, root_store_dir,
+    read_root_secret, read_secret, root_store_dir,
 };
 pub use store::{CaSnapshot, CaStore, FileCaStore};

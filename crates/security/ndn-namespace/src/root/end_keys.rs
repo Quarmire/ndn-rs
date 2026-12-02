@@ -98,7 +98,7 @@ pub struct OwnLapse {
 /// since the Unix epoch): every node refuses the Data they sign until they
 /// are enrolled again, and nothing but this says so on the device itself.
 pub fn lapsed_own_keys(pib_dir: &Path, now: u64) -> Result<Vec<OwnLapse>, RootError> {
-    let Ok(pib) = FilePib::open(pib_dir) else {
+    let Ok(pib) = FilePib::open(pib_dir, None) else {
         return Ok(Vec::new());
     };
     let local = |what: &'static str, e: &dyn std::fmt::Display| {
@@ -258,7 +258,7 @@ pub fn pending(pib_dir: &Path, namespace: Option<&Name>, now: u64) -> Result<Pen
 /// holds, at `now`: what a host lists after any root operation and in its
 /// status. A PIB holding no root lists none.
 pub fn pending_all(pib_dir: &Path, now: u64) -> Result<Vec<Pending>, RootError> {
-    let Ok(pib) = FilePib::open(pib_dir) else {
+    let Ok(pib) = FilePib::open(pib_dir, None) else {
         return Ok(Vec::new());
     };
     let stores = ndn_cert::RootStore::open_all(&pib).map_err(RootError::from)?;

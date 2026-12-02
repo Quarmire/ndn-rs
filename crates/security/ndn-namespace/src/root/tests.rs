@@ -127,7 +127,7 @@ impl DeviceSession for Session {
 /// A PIB holding the roots of `/a` and `/c` (plaintext roots: no secret).
 async fn two_roots() -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     for ns in ["/a", "/c"] {
         init_namespace_in_pib(&pib, &n(ns), "desk", false, &NewRootStore::File)
             .await
@@ -227,6 +227,8 @@ async fn init_adds_a_root_beside_the_others_and_never_replaces_one() {
         force: false,
         stated: PolicyInput::default(),
         root,
+        keeper: None,
+        key_store: Some(ndn_security::KeyStore::File),
     };
     let made = init::init(request("/b", RootStoreChoice::SealedFile), &secrets)
         .await
@@ -278,6 +280,8 @@ async fn init_names_a_self_certifying_namespace_from_its_new_root() {
         force: false,
         stated: PolicyInput::default(),
         root,
+        keeper: None,
+        key_store: Some(ndn_security::KeyStore::File),
     };
     let someone = ndn_security::self_certifying::self_certifying_name(&[5; 32]);
     for refused in [
@@ -832,6 +836,8 @@ async fn a_recovery_is_refused_only_where_the_namespace_root_is_held() {
         from_held: false,
         root: RootStoreChoice::File,
         recertify: recover::Recertify::No,
+        keeper: None,
+        key_store: Some(ndn_security::KeyStore::File),
     };
     let here = recover::recover(request("/a"), &Device::NotRunning, &secrets)
         .await

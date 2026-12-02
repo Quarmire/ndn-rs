@@ -170,9 +170,11 @@ pub fn configure_data_path(mut builder: EngineBuilder, cfg: &ForwarderConfig) ->
 /// [`ephemeral_identity`]. Where the PIB lives when `[security] pib_path` is
 /// unset is the caller's platform policy (`ndn-fwd`: `~/.ndn/pib`), hence the
 /// explicit `pib_path`.
+/// `keeper` (the process's OS keychain) opens the PIB's kept keys.
 pub fn load_identity(
     cfg: &ForwarderConfig,
     pib_path: &std::path::Path,
+    keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>>,
 ) -> Result<Option<(ndn_security::SecurityManager, bool)>, ndn_security::TrustError> {
     use ndn_security::{FilePib, SecurityManager, TrustError};
     let Some(uri) = &cfg.security.identity else {
@@ -182,9 +184,9 @@ pub fn load_identity(
         .parse()
         .map_err(|e| TrustError::KeyStore(format!("invalid [security] identity {uri:?}: {e}")))?;
     if cfg.security.auto_init {
-        return SecurityManager::auto_init(&identity, pib_path).map(Some);
+        return SecurityManager::auto_init(&identity, pib_path, keeper).map(Some);
     }
-    let pib = FilePib::open(pib_path)?;
+    let pib = FilePib::open(pib_path, keeper)?;
     Ok(Some((SecurityManager::from_pib(&pib, &identity)?, false)))
 }
 

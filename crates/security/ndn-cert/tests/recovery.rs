@@ -54,7 +54,7 @@ struct RootDevice {
 impl RootDevice {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let out = init_namespace_in_pib(&pib, &n("/home/bob"), "desk", false, &NewRootStore::File)
             .await
             .unwrap();
@@ -214,7 +214,12 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
     let stranger = RecoverySeed::generate().unwrap().signer(&n("/home/bob"));
 
     let replacement = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(replacement.path()).unwrap();
+    let pib = FilePib::create(
+        replacement.path(),
+        None,
+        ndn_security::keeper::KeyStore::File,
+    )
+    .unwrap();
     let keys_before = pib.list_keys().unwrap();
     let err = recover_namespace_in_pib(
         &pib,
@@ -307,7 +312,7 @@ async fn recover(
     old_root: OldRoot,
 ) -> (tempfile::TempDir, ndn_cert::RecoveredNamespace) {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let recovered = recover_namespace_in_pib(
         &pib,
         held,
@@ -432,7 +437,7 @@ async fn a_compromised_recovery_keeps_no_kit_nobody_vouched_for() {
     let spare = spare.signer(&ns);
 
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let recovered = recover_namespace_in_pib(
         &pib,
         &with_spare,
@@ -477,7 +482,12 @@ async fn a_kit_to_keep_that_is_no_recovery_anchor_is_refused_before_anything_is_
     let kit_key = seed.signer(&n("/home/bob")).key_name().clone();
 
     let replacement = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(replacement.path()).unwrap();
+    let pib = FilePib::create(
+        replacement.path(),
+        None,
+        ndn_security::keeper::KeyStore::File,
+    )
+    .unwrap();
     let keys_before = pib.list_keys().unwrap();
     for (old_root, kept) in [
         (OldRoot::Compromised, stranger.key_name().clone()),
@@ -519,7 +529,12 @@ async fn revoking_a_kit_removes_its_power() {
 
     // It cannot recover any more…
     let replacement = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(replacement.path()).unwrap();
+    let pib = FilePib::create(
+        replacement.path(),
+        None,
+        ndn_security::keeper::KeyStore::File,
+    )
+    .unwrap();
     let err = recover_namespace_in_pib(
         &pib,
         &removed.data,

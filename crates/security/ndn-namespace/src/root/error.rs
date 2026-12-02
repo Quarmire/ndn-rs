@@ -162,15 +162,25 @@ impl From<RootStoreError> for RootError {
             .with("slot", slot)
             .with("state", state),
             E::KeychainUnavailable { reason } => {
-                RootError::new(code::KEYCHAIN_UNAVAILABLE, "no OS keychain is reachable")
+                RootError::new(code::KEYCHAIN_UNREACHABLE, "no OS keychain is reachable")
                     .with("reason", reason)
             }
+            E::KeychainLocked { reason } => RootError::new(
+                code::KEYCHAIN_LOCKED,
+                "the OS keychain sealing the root is locked: unlock it",
+            )
+            .with("reason", reason),
+            E::KeychainDenied { reason } => RootError::new(
+                code::KEYCHAIN_DENIED,
+                "the OS keychain refused this program the root's sealing secret",
+            )
+            .with("reason", reason),
             E::KeychainEntryMissing {
                 service,
                 account,
                 path,
             } => RootError::new(
-                code::KEYCHAIN_ENTRY_MISSING,
+                code::ROOT_KEYCHAIN_ENTRY_MISSING,
                 "the OS keychain holds no entry for the sealed root",
             )
             .with("service", service)

@@ -73,10 +73,15 @@ impl Identity {
     }
 
     /// File-backed: generates a key + self-signed cert on first run, reloads it
-    /// afterwards.
-    pub fn open_or_create(path: &Path, name: impl AsRef<str>) -> Result<Self, IdentityError> {
+    /// afterwards. `keeper` opens the PIB's kept keys (the process's OS
+    /// keychain); a new key goes where the PIB keeps new keys.
+    pub fn open_or_create(
+        path: &Path,
+        name: impl AsRef<str>,
+        keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+    ) -> Result<Self, IdentityError> {
         Ok(Self::from_keychain(
-            KeyChain::open_or_create(path, name)?,
+            KeyChain::open_or_create(path, name, keeper)?,
             None,
         ))
     }

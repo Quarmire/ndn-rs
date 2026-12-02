@@ -790,7 +790,8 @@ mod tests {
     async fn a_revocation_pushed_over_sync_is_adopted_and_a_forged_version_refused() {
         let (root_dev, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ns: Name = "/home/bob".parse().unwrap();
-        let pib = FilePib::new(root_dev.path()).unwrap();
+        let pib =
+            FilePib::create(root_dev.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let init = ndn_cert::init_namespace_in_pib(
             &pib,
             &ns,
@@ -963,7 +964,8 @@ mod tests {
     async fn the_group_is_routed_upstream_without_a_sync_interest_of_its_own() {
         let (root_dev, relay) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ns: Name = "/home/bob".parse().unwrap();
-        let pib = FilePib::new(root_dev.path()).unwrap();
+        let pib =
+            FilePib::create(root_dev.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let init = ndn_cert::init_namespace_in_pib(
             &pib,
             &ns,
@@ -1057,7 +1059,8 @@ mod tests {
     async fn a_starting_member_is_announced_once_its_face_is_up() {
         let (root_dev, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ns: Name = "/home/bob".parse().unwrap();
-        let pib = FilePib::new(root_dev.path()).unwrap();
+        let pib =
+            FilePib::create(root_dev.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let init = ndn_cert::init_namespace_in_pib(
             &pib,
             &ns,
@@ -1153,7 +1156,8 @@ mod tests {
     async fn a_neighbours_fetch_of_group_data_does_not_hold_up_this_nodes_own() {
         let (root_dev, tab) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ns: Name = "/home/bob".parse().unwrap();
-        let pib = FilePib::new(root_dev.path()).unwrap();
+        let pib =
+            FilePib::create(root_dev.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let init = ndn_cert::init_namespace_in_pib(
             &pib,
             &ns,
@@ -1259,7 +1263,7 @@ mod tests {
         let (root_dev, upstream, device) = (dirs[0].path(), dirs[1].path(), dirs[2].path());
         let ns: Name = "/home/bob".parse().unwrap();
         let init = ndn_cert::init_namespace_in_pib(
-            &FilePib::new(root_dev).unwrap(),
+            &FilePib::create(root_dev, None, ndn_security::keeper::KeyStore::File).unwrap(),
             &ns,
             "desk",
             false,

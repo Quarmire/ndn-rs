@@ -11,6 +11,9 @@
 //! its version 2.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ndn_security::{KeyStore, SecretKeeper};
 
 use ndn_cert::report::code;
 use ndn_cert::{
@@ -68,6 +71,7 @@ impl Default for YubikeyRoot {
 pub async fn new_root_store(
     choice: &RootStoreChoice,
     secrets: &dyn SecretSource,
+    keeper: Option<&dyn SecretKeeper>,
 ) -> Result<NewRootStore, RootError> {
     let ask = |kind, confirm| {
         secrets.secret_for(SecretRequest {
@@ -78,14 +82,16 @@ pub async fn new_root_store(
     };
     Ok(match choice {
         RootStoreChoice::Default => {
-            if let Err(why) = ndn_cert::os_keychain_reachable() {
-                let reason = why.to_string();
+            let reachable = match keeper {
+                Some(k) => k.probe().map_err(|e| e.to_string()),
+                None => Err("this build has no OS keychain support".to_owned()),
+            };
+            if let Err(reason) = reachable {
                 return Err(RootError::new(
                     code::NO_DEFAULT_ROOT_STORE,
                     "no OS keychain is reachable: choose the root store",
                 )
-                .with("reason", reason)
-                .caused_by(why));
+                .with("reason", reason));
             }
             NewRootStore::OsKeyring
         }
@@ -154,6 +160,13 @@ pub struct InitRequest {
     /// context advertises them and the CA enforces exactly that.
     pub stated: PolicyInput,
     pub root: RootStoreChoice,
+    /// The process's OS keychain: opens the PIB's kept keys and an
+    /// `os-keyring` root. `None`: this process has none.
+    pub keeper: Option<Arc<dyn SecretKeeper>>,
+    /// Where the PIB keeps new keys (`--key-store`), recorded in it; `None`
+    /// keeps what it records (with nothing recorded, new keys go to a
+    /// reachable keychain, else are refused `no-default-key-store`).
+    pub key_store: Option<KeyStore>,
 }
 
 /// A namespace made on this device.
@@ -213,6 +226,8 @@ pub async fn init(
         force,
         stated,
         root,
+        keeper,
+        key_store,
     } = request;
     let (namespace, genesis) = match namespace {
         InitNamespace::Named(namespace) => {
@@ -241,8 +256,8 @@ pub async fn init(
         }
     };
     let policies = stated.new_namespace_policies(&namespace)?;
-    let root = new_root_store(&root, secrets).await?;
-    let pib = create_pib(&pib_dir)?;
+    let root = new_root_store(&root, secrets, keeper.as_deref()).await?;
+    let pib = create_pib(&pib_dir, keeper.clone(), key_store)?;
     let persisted = match &genesis {
         None => {
             init_namespace_in_pib_with(&pib, &namespace, &device, force, &root, &policies).await?

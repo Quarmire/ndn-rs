@@ -78,7 +78,7 @@ struct Namespace {
 /// test says otherwise).
 async fn namespace(policy: impl FnOnce(Name) -> Box<dyn ndn_cert::IssuancePolicy>) -> Namespace {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let root = init_namespace_in_pib(&pib, &ns(), "desk", false, &NewRootStore::File)
         .await
         .unwrap();

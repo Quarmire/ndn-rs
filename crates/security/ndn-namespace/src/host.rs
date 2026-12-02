@@ -13,7 +13,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_cert::{RequestStore, RootStore};
 use ndn_packet::{Data, Name};
-use ndn_security::{Certificate, FilePib, SignedTrustContext, Signer};
+use ndn_security::{Certificate, FilePib, KeyUnavailable, SignedTrustContext, Signer};
 
 /// One stored trust-context version, read back and re-verified, or why it
 /// could not be.
@@ -152,7 +152,7 @@ impl ContextStore for PibContextStore {
     }
 
     fn holds_root_key(&self, ctx: &SignedTrustContext) -> bool {
-        let Ok(pib) = FilePib::open(&self.root) else {
+        let Ok(pib) = FilePib::open(&self.root, None) else {
             return false;
         };
         RootStore::any_holds_anchor_of(&pib, ctx).unwrap_or(false)
@@ -182,23 +182,6 @@ impl ContextStore for PibContextStore {
                 }
             })
             .collect())
-    }
-}
-
-/// Why a key a request or a certificate was made with cannot sign.
-#[derive(Debug, Clone)]
-pub enum KeyUnavailable {
-    /// It is gone (deleted, never kept): nothing can be certified for it.
-    Gone(String),
-    /// It cannot be read now (storage unreadable, locked): try again later.
-    Unreadable(String),
-}
-
-impl std::fmt::Display for KeyUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Gone(why) | Self::Unreadable(why) => f.write_str(why),
-        }
     }
 }
 

@@ -124,7 +124,7 @@ struct RootDevice {
 impl RootDevice {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let out = init_namespace_in_pib(&pib, &ns(), "desk", false, &NewRootStore::File)
             .await
             .unwrap();
@@ -1100,7 +1100,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
     let admin = device(&rd, &ca, "admin", "laptop", 1).await;
     let member = device(&rd, &ca, "member", "phone", 2).await;
     let phone = ns().append("member").append("phone");
-    let root = RootStore::open(&FilePib::open(rd.dir.path()).unwrap())
+    let root = RootStore::open(&FilePib::open(rd.dir.path(), None).unwrap())
         .unwrap()
         .expect("the root device")
         .signer(None)
@@ -1211,7 +1211,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
 #[tokio::test]
 async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
     let rd = RootDevice::new().await;
-    let root = RootStore::open(&FilePib::open(rd.dir.path()).unwrap())
+    let root = RootStore::open(&FilePib::open(rd.dir.path(), None).unwrap())
         .unwrap()
         .expect("the root device")
         .signer(None)

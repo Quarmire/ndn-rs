@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn node_identity_follows_the_rules_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         assert_eq!(
             choose_node_identity(Some(&pib), None).source,
             NodeIdentitySource::Ephemeral
@@ -237,7 +237,7 @@ mod tests {
 
         // A default identity recorded in the PIB takes precedence…
         let other = n("/work/acme/member/desk");
-        ndn_security::SecurityManager::auto_init(&other, dir.path()).unwrap();
+        ndn_security::SecurityManager::auto_init(&other, dir.path(), None).unwrap();
         pib.set_default_identity(&other).unwrap();
         let chosen = choose_node_identity(Some(&pib), None);
         assert_eq!(chosen.source, NodeIdentitySource::PibDefault);

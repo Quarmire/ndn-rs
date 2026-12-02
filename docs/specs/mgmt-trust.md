@@ -1143,9 +1143,17 @@ params too; a param shown `?` is set only when it applies.
 | `secret-needed` | 400 | no | provide-secret | `secret`, `key`, `store`, `location` | the root store needs a secret that was not given |
 | `wrong-secret` | 403 | no | provide-secret | `secret`, `path` | the secret does not open the sealed root or kit |
 | `bad-recovery-words` | 400 | no | provide-secret | `error` | the recovery words are not text, have an unknown word or fail their checksum |
-| `keychain-unavailable` | 500 | no | fix-local | `reason` | no OS keychain is reachable |
+| `keychain-unreachable` | 500 | yes | fix-local | `reason`, `key`? | no OS keychain is reachable in this session (on Linux: no Secret Service on the session D-Bus); a host without a login session keeps its keys with `--key-store file` |
 | `no-default-root-store` | 400 | no | fix-request | `reason` | no root store chosen, and the default (the OS keychain) is not reachable: choose one |
-| `keychain-entry-missing` | 500 | no | fix-local | `service`, `account`, `path` | the OS keychain lost the entry that seals the root |
+| `root-keychain-entry-missing` | 500 | no | fix-local | `service`, `account`, `path` | the OS keychain lost the entry that seals the root |
+| `keychain-locked` | 500 | yes | fix-local | `key`, `reason` | the OS keychain sealing the key (or root) is locked: unlock it (log in, or unlock the login keyring), then start again |
+| `keychain-denied` | 403 | no | fix-local | `key`, `reason` | the keychain refused this program the key: allow it in the keychain's access list |
+| `keychain-entry-missing` | 500 | no | enroll | `key`, `service`, `account` | the keychain holds no entry for the PIB key: the keychain was reset, or the PIB was moved or copied (entries are bound to the PIB's canonical path); enroll the device again and revoke the old key |
+| `key-store-inconsistent` | 500 | no | fix-local | `key` | the key has a custody record and a plaintext file: a move into the keychain did not finish; `key protect <key>` finishes it |
+| `key-store-not-built` | 500 | no | fix-local | `key` | the key is kept in the OS keychain and this build (process) has no keychain |
+| `key-store-unknown` | 500 | no | fix-local | `key`, `kind` | the key's custody record names a key store this build does not know |
+| `key-store-wrong-key` | 500 | no | enroll | `key` | the key opened through the keychain is not the one its record names (the sealed file or the entry was replaced) |
+| `no-default-key-store` | 400 | no | fix-local | `pib`, `reason` | a new key or secret, with no store recorded for new keys (`<pib>/custody.toml new_keys`) and no keychain reachable: choose `--key-store file` or start a keychain |
 | `token-in-use` | 409 | no | fix-request | `serial`, `holds` | the token holds the key a new one must not share a token with (the root, or the kit used) |
 | `slot-in-use` | 409 | no | fix-request | `serial`, `slot`, `state` | generating in that slot would destroy the key it holds (or may hold) |
 | `root-store-not-built` | 500 | no | use-other-device | `store`, `feature` | this build has no support for that root store |

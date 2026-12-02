@@ -49,7 +49,7 @@ struct Root {
 impl Root {
     async fn new(key: &GenesisKey) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let out = init_self_certifying_in_pib_with(
             &pib,
             key,
@@ -229,7 +229,7 @@ async fn init_names_the_namespace_from_its_new_ed25519_root() {
 #[tokio::test]
 async fn init_refuses_a_self_certifying_name_its_new_root_does_not_hash_to() {
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let someone = self_certifying_name(&[1u8; 32]);
     let refused = init_namespace_in_pib_with(
         &pib,
@@ -435,7 +435,7 @@ async fn the_name_survives_a_recovery_after_a_compromise() {
     let follower = follower(&ns, &[alice.genesis(), alice.v2(), &v3]).await;
 
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let recovered = recover_namespace_in_pib(
         &pib,
         &v3,
@@ -509,7 +509,7 @@ async fn an_inline_later_version_of_a_namespace_not_held_is_reached_from_its_gen
         .data;
     let dir = tempfile::tempdir().unwrap();
     let recovered = recover_namespace_in_pib(
-        &FilePib::new(dir.path()).unwrap(),
+        &FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap(),
         &v3,
         &seed.signer(&ns),
         "phone",
@@ -628,7 +628,7 @@ async fn a_long_line_after_a_recovery_is_followed_whatever_its_length() {
     let follower = follower(&ns, &[alice.genesis(), alice.v2(), &v3]).await;
 
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let recovered = recover_namespace_in_pib(
         &pib,
         &v3,
@@ -767,7 +767,7 @@ async fn version_1_is_a_pure_function_of_the_seed() {
     let seed = [9u8; 32];
     let genesis_of = |device: &'static str| async move {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let out = init_self_certifying_in_pib_with(
             &pib,
             &GenesisKey::from_seed(seed).offline(),
@@ -840,7 +840,7 @@ async fn init_from_a_held_key_whose_genesis_answers_is_refused() {
 
     // Another device of the same person, holding the same key.
     let dir = tempfile::tempdir().unwrap();
-    let pib = FilePib::new(dir.path()).unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let refused = GenesisKey::from_seed(seed)
         .probe(&mut Upstream::serving(&ns, &[first.genesis(), first.v2()]))
         .await

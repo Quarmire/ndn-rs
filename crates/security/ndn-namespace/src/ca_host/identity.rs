@@ -51,7 +51,7 @@ pub(super) async fn load_pib(
     identity: &Name,
     pib_root: &Path,
 ) -> Result<(KeyChain, Certificate, Bytes), TrustRefusal> {
-    let pib = FilePib::open(pib_root).map_err(|e| {
+    let pib = FilePib::open(pib_root, None).map_err(|e| {
         missing(
             identity,
             pib_root,

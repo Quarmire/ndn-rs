@@ -87,12 +87,23 @@ pub use secret::{SecretKind, SecretPurpose, SecretRequest, SecretSource, Version
 
 /// The PIB at `pib_dir`, which must exist (`pib-unreadable`).
 pub(crate) fn open_pib(pib_dir: &Path) -> Result<FilePib, RootError> {
-    FilePib::open(pib_dir).map_err(|e| pib_unreadable(pib_dir, e))
+    FilePib::open(pib_dir, None).map_err(|e| pib_unreadable(pib_dir, e))
 }
 
-/// The PIB at `pib_dir`, created when missing (`pib-unreadable`).
-pub(crate) fn create_pib(pib_dir: &Path) -> Result<FilePib, RootError> {
-    FilePib::new(pib_dir).map_err(|e| pib_unreadable(pib_dir, e))
+/// The PIB at `pib_dir`, created when missing (`pib-unreadable`), opened
+/// with `keeper`; `key_store`, when given, recorded as where it keeps new
+/// keys.
+pub(crate) fn create_pib(
+    pib_dir: &Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+    key_store: Option<ndn_security::KeyStore>,
+) -> Result<FilePib, RootError> {
+    let pib = FilePib::new(pib_dir, keeper).map_err(|e| pib_unreadable(pib_dir, e))?;
+    if let Some(store) = key_store {
+        pib.set_new_keys(store)
+            .map_err(|e| pib_unreadable(pib_dir, e))?;
+    }
+    Ok(pib)
 }
 
 fn pib_unreadable(pib_dir: &Path, e: ndn_security::PibError) -> RootError {

@@ -42,6 +42,9 @@ pub struct DeviceConfig {
     pub namespace: Name,
     /// `None` keeps keys in memory only.
     pub storage: Option<PathBuf>,
+    /// Opens the kept keys of the PIB at `storage` (the process's OS
+    /// keychain); `None`: this process has none.
+    pub keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
     pub factory_credential: FactoryCredential,
     /// `None` derives `<namespace minus last>/CA`.
     pub ca_prefix: Option<Name>,
@@ -57,7 +60,7 @@ pub async fn run_provisioning(config: DeviceConfig) -> Result<Identity, Identity
         .unwrap_or_else(|| derive_ca_prefix(&config.namespace));
 
     let manager = if let Some(ref path) = config.storage {
-        let (mgr, _) = SecurityManager::auto_init(&config.namespace, path)?;
+        let (mgr, _) = SecurityManager::auto_init(&config.namespace, path, config.keeper.clone())?;
         mgr
     } else {
         SecurityManager::new()

@@ -46,7 +46,8 @@ struct Recovered {
 impl Recovered {
     async fn new() -> Self {
         let alice_dir = tempfile::tempdir().unwrap();
-        let alice = FilePib::new(alice_dir.path()).unwrap();
+        let alice =
+            FilePib::create(alice_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let out = init_self_certifying_in_pib_with(
             &alice,
             &GenesisKey::generate().unwrap(),
@@ -73,7 +74,8 @@ impl Recovered {
             .data;
 
         let phone_dir = tempfile::tempdir().unwrap();
-        let phone = FilePib::new(phone_dir.path()).unwrap();
+        let phone =
+            FilePib::create(phone_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
         let recovered = recover_namespace_in_pib(
             &phone,
             &with_kit,

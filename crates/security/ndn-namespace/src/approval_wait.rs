@@ -40,7 +40,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::enroll::{Enrolling, Spent, discard, expire_overdue, install, request_store};
 use crate::words::detail;
-use crate::{Detail, KeyUnavailable, KeyVault, Participant, detail_code};
+use crate::{Detail, KeyVault, Participant, detail_code};
+use ndn_security::KeyUnavailable;
 
 /// The first pause after the CA could not be asked (or answered a status
 /// early); it doubles up to [`RETRY_MAX`] while that goes on.
@@ -396,6 +397,9 @@ async fn issue(
     let signer: Arc<dyn Signer> = match vault.signer(&key) {
         Ok(signer) => signer,
         Err(KeyUnavailable::Unreadable(why)) => return Issue::Retry(why),
+        // The key store refused (locked keychain, entry missing …): kept
+        // pending until the device's keys open again.
+        Err(KeyUnavailable::KeyStore(why)) => return Issue::Retry(why.to_string()),
         Err(KeyUnavailable::Gone(why)) => {
             request.state = OutgoingState::Failed {
                 reason: detail(

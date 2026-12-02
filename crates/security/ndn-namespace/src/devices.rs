@@ -269,7 +269,8 @@ mod tests {
     use ndn_security::{Keyring, SecurityManager, Signer};
 
     use super::*;
-    use crate::{Activation, KeyUnavailable, ParticipantParts, PibContextStore, RenewalState};
+    use crate::{Activation, ParticipantParts, PibContextStore, RenewalState};
+    use ndn_security::KeyUnavailable;
 
     const DAY_MS: u64 = 86_400_000;
 
