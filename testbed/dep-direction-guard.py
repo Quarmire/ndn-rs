@@ -39,6 +39,21 @@ SPEC = "spec"
 # scheduled refactor; a stale entry fails the build.
 ALLOWLIST: dict[str, str] = {}
 
+# External crates that reach an OS keychain (Secret Service / D-Bus, macOS
+# Keychain, Windows Credential Manager). A spec crate may not depend on one,
+# optional or not: the keychain is a `SecretKeeper` implemented downstream
+# (ndn-ext `ndn-keychain`), and the spec library gains no OS dependencies.
+# `windows-sys` (sockets in ndn-face) is not in this list; the `windows` crate is.
+OS_KEYCHAIN_CRATES = {
+    "keyring",
+    "security-framework",
+    "security-framework-sys",
+    "secret-service",
+    "dbus-secret-service",
+    "dbus",
+    "windows",
+}
+
 
 def repo_root() -> Path:
     here = Path(__file__).resolve()
@@ -72,12 +87,13 @@ def parse_manifest(
         if header.startswith("[") and header.endswith("]"):
             sec = header[1:-1].strip()
             in_package = sec == "package"
-            last = sec.split(".")[-1]
-            in_runtime_deps = (
-                last == "dependencies"
-                and "dev-dependencies" not in sec
-                and "build-dependencies" not in sec
-            )
+            parts = sec.split(".")
+            last = parts[-1]
+            runtime = "dev-dependencies" not in sec and "build-dependencies" not in sec
+            in_runtime_deps = last == "dependencies" and runtime
+            # `[dependencies.foo]`: one dependency as its own table.
+            if len(parts) >= 2 and parts[-2] == "dependencies" and runtime:
+                deps.append((last.strip('"'), False))
             continue
         if in_package:
             m = re.match(r'name\s*=\s*"([^"]+)"', line.strip())
@@ -92,6 +108,9 @@ def parse_manifest(
             if key:
                 optional = bool(re.search(r"\boptional\s*=\s*true\b", line))
                 deps.append((key, optional))
+                renamed = re.search(r'\bpackage\s*=\s*"([^"]+)"', line)
+                if renamed and renamed.group(1) != key:
+                    deps.append((renamed.group(1), optional))
     return name, classification, deps
 
 
@@ -115,8 +134,14 @@ def main() -> int:
         if classification != SPEC:
             continue
         for dep, optional in deps:
+            if dep in OS_KEYCHAIN_CRATES:
+                new_violations.append(
+                    f"  {name} ({path}) [spec]  ->  {dep} [OS keychain crate"
+                    f"{', optional' if optional else ''}]"
+                )
+                continue
             if dep not in names:
-                continue  # external (crates.io) — not our concern
+                continue  # other external (crates.io) crates — not our concern
             dep_class = crates[dep][0] or "UNCLASSIFIED"
             if dep_class == SPEC:
                 continue
