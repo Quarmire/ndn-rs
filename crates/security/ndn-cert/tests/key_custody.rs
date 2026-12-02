@@ -276,7 +276,7 @@ fn new_keys_follow_the_pib_policy_and_unset_policy_without_keychain_refuses() {
     assert_eq!(r.next, NextStep::FixLocal);
     assert!(r.reason.contains("key store file"), "{}", r.reason);
     assert!(!bare.has_private_key(&n("/a/KEY/1")));
-    let r = refusal_of(&bare.store_secret(&n("/a/s"), b"x").err().expect("refused"));
+    let r = refusal_of(&bare.store_secret(&n("/a/s"), b"x").expect_err("refused"));
     assert!(r.is(code::NO_DEFAULT_KEY_STORE), "{r:?}");
     // Unset policy, keeper unreachable: the same.
     let gone = keeper();
@@ -432,7 +432,7 @@ fn an_interrupted_secret_move_names_the_verb_that_finishes_it() {
         pib.secret_custody(&secret).unwrap(),
         Some(KeyCustody::Interrupted)
     );
-    let r = refusal_of(&pib.secret(&secret).err().expect("refused"));
+    let r = refusal_of(&pib.secret(&secret).expect_err("refused"));
     assert!(r.is(code::KEY_STORE_INCONSISTENT), "{r:?}");
     assert!(r.reason.contains("key protect --all"), "{}", r.reason);
     pib.protect_all().unwrap();

@@ -46,9 +46,10 @@ pub enum TrustError {
     KeyStore(String),
     /// A key or secret its key store did not open or make, kept typed so
     /// the caller maps it to its refusal code, retry and next step
-    /// (`ndn_cert::report::key_store_refusal`).
+    /// (`ndn_cert::report::key_store_refusal`). Boxed: inline, it would grow
+    /// every `TrustError` and each error type that carries one.
     #[error(transparent)]
-    KeyStoreRefused(crate::keeper::KeyStoreRefusal),
+    KeyStoreRefused(Box<crate::keeper::KeyStoreRefusal>),
     /// No identity this device holds may sign `name`. `why` names the
     /// trusted prefix and what to do: the device only follows the prefix
     /// covering `name` (verify only; enroll in it to publish), or no identity
