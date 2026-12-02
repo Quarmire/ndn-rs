@@ -1,12 +1,9 @@
-//! A lineage at its bounds rides the links an ask takes (spec §16.4). Over a UDP face the
-//! link service fragments the ask to the link's MTU (NDNLPv2) and the receiving forwarder's
-//! decode stage reassembles it; but not every face fragments: an NFD peer takes at most
+//! An ask and an answer fit one packet (spec §16.4). Over a UDP face the link service
+//! fragments the ask to the link's MTU (NDNLPv2) and the receiving forwarder's decode stage
+//! reassembles it; but not every face fragments: an NFD peer takes at most
 //! `MAX_NDN_PACKET_SIZE` (8,800 octets) whole, and the shared-memory plane between an app and
 //! its forwarder a slot of 8,960. So an ask or an answer at the lineage's bounds fits one
-//! packet of 8,800 octets.
-
-/// The most octets any face in use carries as one packet: NDN's `MAX_NDN_PACKET_SIZE`.
-const PACKET_MAX: usize = 8800;
+//! packet of [`INTRO_PACKET_MAX`], and one that would not is refused before it is sent.
 
 /// What a lineage at its bounds adds to an ask or an answer beyond its own octets: the
 /// `LINEAGE` field's type and length (4), and each enclosing TLV's length growing by up to
@@ -29,9 +26,15 @@ use ndn_security::self_certifying::{LINEAGE_OCTETS_MAX, LINEAGE_VERSIONS_MAX};
 use ndn_transport::{Face, FaceId, FaceTable, LpLinkService, Transport};
 use tokio::net::UdpSocket;
 
+use crate::error::InviteError;
+use crate::host::Role;
+use crate::join_kit::kit_config;
 use crate::sealed::{open_ask, seal_ask};
-use crate::test_kit::{Person, alice, ask, start};
-use crate::wire::{AskBody, IntroAsk, NONCE_LEN, intro_prefix, offer_name};
+use crate::test_kit::{Calls, Net, Person, Setup, alice, alice_offers, ask, start};
+use crate::wire::{AskBody, INTRO_PACKET_MAX, IntroAsk, NONCE_LEN, intro_prefix, offer_name};
+use ndn_heap::NextStep;
+use ndn_security::SecurityManager;
+use tokio_util::sync::CancellationToken;
 
 fn n(s: &str) -> Name {
     s.parse().unwrap()
@@ -154,8 +157,8 @@ async fn an_ask_and_an_answer_at_the_lineage_bounds_fit_one_packet() {
         .build();
     let asked = interest.len() + LINEAGE_OCTETS_MAX + LINEAGE_FRAMING;
     assert!(
-        asked <= PACKET_MAX,
-        "an ask at the lineage's bounds takes {asked} octets, over {PACKET_MAX}"
+        asked <= INTRO_PACKET_MAX,
+        "an ask at the lineage's bounds takes {asked} octets, over {INTRO_PACKET_MAX}"
     );
     let answer = a
         .laptop
@@ -166,7 +169,117 @@ async fn an_ask_and_an_answer_at_the_lineage_bounds_fit_one_packet() {
         .expect("the ask is answered");
     let answered = answer.len() + LINEAGE_OCTETS_MAX + LINEAGE_FRAMING;
     assert!(
-        answered <= PACKET_MAX,
-        "an answer at the lineage's bounds takes {answered} octets, over {PACKET_MAX}"
+        answered <= INTRO_PACKET_MAX,
+        "an answer at the lineage's bounds takes {answered} octets, over {INTRO_PACKET_MAX}"
     );
+}
+
+/// A person whose signed trust context fits one packet by itself (it is fetched alone),
+/// but with little room to spare: it holds many anchors. An ask or an answer that carries
+/// it, with a certificate and the rest, is over one packet.
+fn bulky(ns: &str) -> Person {
+    const VALIDITY_MS: u64 = 365 * 24 * 3_600_000;
+    let mgr = SecurityManager::new();
+    let anchor = |key: &str| {
+        let name = mgr
+            .generate_ed25519(n(ns).append("KEY").append(key))
+            .unwrap();
+        let signer = mgr.get_signer_sync(&name).unwrap();
+        let cert = mgr
+            .issue_self_signed(&name, signer.public_key().unwrap(), VALIDITY_MS)
+            .unwrap();
+        (signer, cert)
+    };
+    let (root, root_cert) = anchor("ns");
+    let context = |extra: &[ndn_security::Certificate]| {
+        let ctx = ndn_security::SignedTrustContext::hierarchical(n(ns)).with_version(1);
+        for c in std::iter::once(&root_cert).chain(extra) {
+            assert!(ctx.add_anchor(c.clone()));
+        }
+        let signed = ctx.sign_into_data(root.as_ref()).unwrap().raw().clone();
+        (ctx, signed)
+    };
+    let mut extra = Vec::new();
+    loop {
+        extra.push(anchor(&format!("a{}", extra.len())).1);
+        if context(&extra).1.len() > INTRO_PACKET_MAX - 300 {
+            extra.pop();
+            break;
+        }
+    }
+    let (ctx, signed) = context(&extra);
+    Person {
+        root,
+        ctx: Arc::new(ctx),
+        signed,
+    }
+}
+
+/// An asker whose ask would take more than one packet is refused before it is sent, as
+/// its own to fix (`Local`), saying the bound; the inviter adopts nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ask_over_one_packet_is_refused_before_it_is_sent() {
+    let net = Net::new().await;
+    let cancel = CancellationToken::new();
+    let alice = Person::new("/alice");
+    let calls = Arc::new(Calls::default());
+    let laptop = Setup::new(&alice, "/alice/laptop")
+        .config(kit_config())
+        .calls(Arc::clone(&calls))
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let offered = alice_offers(laptop, alice, Role::Writer).await;
+    let bob = bulky("/bob");
+    let phone = Setup::new(&bob, "/bob/phone")
+        .config(kit_config())
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let got = phone.invites.join(&offered.code.link).await;
+    let Err(e @ InviteError::Local { reason }) = &got else {
+        panic!("an ask over one packet was not refused at the asker: {got:?}");
+    };
+    assert!(reason.contains(&INTRO_PACKET_MAX.to_string()), "{reason}");
+    assert_eq!(e.next(), NextStep::FixLocal);
+    assert!(
+        !calls.adopted(),
+        "the inviter adopted the asker's namespace"
+    );
+    cancel.cancel();
+}
+
+/// An inviter whose answer would take more than one packet answers a refusal that says so
+/// instead, before anything of the use is done: nothing of the asker is adopted, and the
+/// asker is told to ask the inviter (`AskOwner`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_over_one_packet_is_refused_before_anything_is_done() {
+    let net = Net::new().await;
+    let cancel = CancellationToken::new();
+    let alice = bulky("/alice");
+    let calls = Arc::new(Calls::default());
+    let laptop = Setup::new(&alice, "/alice/laptop")
+        .config(kit_config())
+        .calls(Arc::clone(&calls))
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let offered = alice_offers(laptop, alice, Role::Writer).await;
+    let bob = Person::new("/bob");
+    let phone = Setup::new(&bob, "/bob/phone")
+        .config(kit_config())
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let got = phone.invites.join(&offered.code.link).await;
+    let Err(e @ InviteError::Refused(why)) = &got else {
+        panic!("an answer over one packet was not refused: {got:?}");
+    };
+    assert!(
+        why.to_string().contains(&INTRO_PACKET_MAX.to_string()),
+        "{why}"
+    );
+    assert_eq!(e.next(), NextStep::AskOwner);
+    assert!(!calls.adopted(), "the asker's namespace was adopted");
+    cancel.cancel();
 }

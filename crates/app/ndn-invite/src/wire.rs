@@ -132,6 +132,11 @@ const ASK: &[u8] = b"ask";
 /// The octets of an ask's nonce.
 pub const NONCE_LEN: usize = 16;
 
+/// The most octets an ask (the Interest) or an answer (the Data) takes: NDN's
+/// `MAX_NDN_PACKET_SIZE`, one packet every face carries whole (an NFD peer reassembles no
+/// more; the shared-memory plane between an app and its forwarder has a slot of 8,960).
+pub const INTRO_PACKET_MAX: usize = 8800;
+
 /// The octets of an offer's id, the last component of its name.
 pub const OFFER_ID_LEN: usize = 16;
 
@@ -990,6 +995,7 @@ fn refusal(code: u64, left: Option<u64>) -> Result<IntroRefusal, WireError> {
                 .map_err(|_| bad("tries left fit 32 bits"))?,
         },
         6 => IntroRefusal::Conflict,
+        7 => IntroRefusal::TooLarge,
         other => return Err(bad(format!("{other} is no refusal of an introduction"))),
     })
 }

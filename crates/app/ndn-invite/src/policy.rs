@@ -205,6 +205,11 @@ pub enum IntroRefusal {
     /// the inviter's device trusts it (they carry anchors it does not hold, or a
     /// key the held version revokes).
     Conflict,
+    /// The inviter's acceptance would take more than one packet
+    /// ([`INTRO_PACKET_MAX`](crate::wire::INTRO_PACKET_MAX)): its credentials and
+    /// its namespace's versions are too large to carry, so it answers this instead,
+    /// before anything of the use is done. The inviter's to fix.
+    TooLarge,
     /// The inviter's namespace, judged by the joiner: it overlaps a namespace this
     /// device already trusts or is its own (equal under another anchor, under or
     /// over it), or is one no introduction brings. Nothing of it was adopted.
@@ -285,6 +290,14 @@ impl std::fmt::Display for IntroRefusal {
                  under your namespace as the inviter's device trusts it (an older version, or a \
                  key a newer version revokes): renew this device's certificate and join again",
             ),
+            IntroRefusal::TooLarge => write!(
+                f,
+                "the inviter's acceptance would take more than one packet of {} octets (its \
+                 credentials and its namespace's versions are too large to carry): nothing was \
+                 done; ask the inviter to refresh its namespace's held versions or renew a \
+                 shorter certificate chain, then for a new code",
+                crate::wire::INTRO_PACKET_MAX
+            ),
             IntroRefusal::InviterConflict { inviter, why } => write!(
                 f,
                 "the inviter's namespace {inviter} {why}, so adopting it would let one namespace \
@@ -330,6 +343,7 @@ impl IntroRefusal {
             | IntroRefusal::Hint { .. }
             | IntroRefusal::HintMismatch { .. }
             | IntroRefusal::GoneUnproven { .. } => 6,
+            IntroRefusal::TooLarge => 7,
             IntroRefusal::Forged => 0,
         }
     }

@@ -354,23 +354,33 @@ impl Inner {
             .ok()
     }
 
-    /// Fetch `name` with the forwarding hint `hints` (none: by name), and `params` as
-    /// its ApplicationParameters (`name` then gains their digest). `None` when nothing
-    /// answered within the node's Interest lifetime.
-    pub(crate) async fn fetch(
+    /// The Interest for `name` with the forwarding hint `hints` (none: by name), and
+    /// `params` as its ApplicationParameters (`name` then gains their digest).
+    pub(crate) fn interest(
         &self,
         name: Name,
         hints: &[Name],
         params: Option<&Bytes>,
-    ) -> Option<Data> {
-        let lifetime = self.node.config().lifetime;
-        let mut b = InterestBuilder::new(name).lifetime(lifetime);
+    ) -> InterestBuilder {
+        let mut b = InterestBuilder::new(name).lifetime(self.node.config().lifetime);
         if !hints.is_empty() {
             b = b.forwarding_hint(hints.to_vec());
         }
         if let Some(p) = params {
             b = b.app_parameters(p.to_vec());
         }
+        b
+    }
+
+    /// Fetch [`interest`](Self::interest) of `name`, `hints` and `params`. `None` when
+    /// nothing answered within the node's Interest lifetime.
+    pub(crate) async fn fetch(
+        &self,
+        name: Name,
+        hints: &[Name],
+        params: Option<&Bytes>,
+    ) -> Option<Data> {
+        let b = self.interest(name, hints, params);
         match self.node.consumer().fetch_with(b).await {
             Ok(d) => Some(d),
             Err(e) => {

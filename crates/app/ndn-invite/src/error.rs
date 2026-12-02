@@ -84,6 +84,7 @@ impl InviteError {
                 | IntroRefusal::Expired
                 | IntroRefusal::Closed
                 | IntroRefusal::HintMismatch { .. }
+                | IntroRefusal::TooLarge
                 | IntroRefusal::InviterConflict { .. } => NextStep::AskOwner,
             },
         }
