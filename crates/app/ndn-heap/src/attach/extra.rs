@@ -8,8 +8,14 @@
 //!   goes to the judge (holder) or the dispatch (node), whatever the handler says; a reply must be
 //!   a type the handler claims, never one of ndn-heap's.
 //! * **A record reaches the handler on the reader task, in ring order**, after the connection's
-//!   record rate (holder). [`ExtraRecords::record`] must not block: work that waits is the
-//!   handler's own task's.
+//!   record rate (holder), with the [`Peer`] of the connection it came on: a handler that
+//!   serves many connections tells one app from another by it. [`ExtraRecords::record`] must
+//!   not block: work that waits is the handler's own task's.
+//! * **A record is in flight until its [`ReplyTo`] drops** (holder): it counts against the
+//!   connection's `requests_in_flight`, the one bound ndn-heap's own requests are held to.
+//!   Over it the record is not handed: [`ExtraRecords::busy`] gets it, to refuse in the
+//!   block's own words with the delay after which to ask again. A handler keeps no bound of
+//!   its own.
 //! * **A reply is the connection's** ([`ReplyTo::urgent`]): it goes in that connection's urgent
 //!   queue (ahead of the bulk, with its bound and, on the holder, the `app_stall` rule), or
 //!   straight into the link when nothing is queued before it. Once the connection is over a
@@ -18,11 +24,12 @@
 
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 
-use super::link::RECORD_MAX;
+use super::link::{Peer, RECORD_MAX};
 use crate::error::HeapError;
 
 /// ndn-heap's own block of record and field numbers (heap.md §16): no [`ExtraBlock`] may claim
@@ -36,9 +43,17 @@ pub trait ExtraRecords: Send + Sync + 'static {
     fn handles(&self, ty: u64) -> bool;
 
     /// One record of a type this handler claims, whole (one TLV, at most `RECORD_MAX` octets),
-    /// in ring order, on the connection's reader task: do not block here. Answer through `reply`,
-    /// now or later.
-    fn record(&self, record: Bytes, reply: ReplyTo);
+    /// in ring order, on the connection's reader task: do not block here. `from` is the peer
+    /// of the connection it came on. Answer through `reply`, now or later; the record is in
+    /// flight on the holder until `reply` drops.
+    fn record(&self, record: Bytes, from: &Peer, reply: ReplyTo);
+
+    /// A record the holder did not hand to [`Self::record`]: the connection has
+    /// `requests_in_flight` requests and records in flight already. Refuse it through `reply`
+    /// in the block's own words (only the block knows its refusal), saying to ask again after
+    /// `retry`. Do not block here; `reply` counts against no bound. Never called on the
+    /// attached node.
+    fn busy(&self, record: Bytes, from: &Peer, retry: Duration, reply: ReplyTo);
 }
 
 /// An [`ExtraRecords`] handler checked against ndn-heap's block: what `Dispatcher::run` and
@@ -78,16 +93,27 @@ impl ExtraBlock {
         whole_type(record).is_some_and(|ty| self.claims(ty))
     }
 
-    /// Hand `record` (one the block [`owns`](Self::owns)) to the handler, with the connection
-    /// its replies go to.
-    pub(crate) fn hand(&self, record: Bytes, to: Weak<dyn Urgent>) {
-        self.handler.record(
-            record,
-            ReplyTo {
-                block: self.clone(),
-                to,
-            },
-        );
+    /// Hand `record` (one the block [`owns`](Self::owns)) from `from` to the handler, with the
+    /// connection its replies go to. `charged`: the connection counted the record in flight
+    /// (the holder's), and the reply's drop releases it ([`Urgent::release`]).
+    pub(crate) fn hand(&self, record: Bytes, from: &Peer, to: Weak<dyn Urgent>, charged: bool) {
+        let reply = ReplyTo {
+            block: self.clone(),
+            to,
+            charged,
+        };
+        self.handler.record(record, from, reply);
+    }
+
+    /// Give `record` (one the block owns) from `from` to the handler to refuse: the connection
+    /// is over its bound of requests in flight, and the peer asks again after `retry`.
+    pub(crate) fn busy(&self, record: Bytes, from: &Peer, retry: Duration, to: Weak<dyn Urgent>) {
+        let reply = ReplyTo {
+            block: self.clone(),
+            to,
+            charged: false,
+        };
+        self.handler.busy(record, from, retry, reply);
     }
 }
 
@@ -97,10 +123,23 @@ impl std::fmt::Debug for ExtraBlock {
     }
 }
 
-/// Where the replies to one record go: the connection it came on.
+/// Where the replies to one record go: the connection it came on. On the holder the record is
+/// in flight until this drops.
 pub struct ReplyTo {
     block: ExtraBlock,
     to: Weak<dyn Urgent>,
+    /// The connection counts the record in flight until this drops.
+    charged: bool,
+}
+
+impl Drop for ReplyTo {
+    fn drop(&mut self) {
+        if self.charged
+            && let Some(to) = self.to.upgrade()
+        {
+            to.release();
+        }
+    }
 }
 
 impl ReplyTo {
@@ -161,6 +200,10 @@ impl std::fmt::Debug for ReplyTo {
 pub(crate) trait Urgent: Send + Sync {
     /// Send `record` (checked already) urgent; [`connection_over`] once the connection is.
     fn urgent(&self, record: Bytes) -> Result<(), HeapError>;
+
+    /// The reply of a record this connection counted in flight dropped: count it no more. Only
+    /// the holder counts (`hand` with `charged`); the attached node never does.
+    fn release(&self);
 }
 
 /// The refusal of a reply whose connection is over.

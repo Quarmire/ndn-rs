@@ -5,25 +5,36 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::FutureExt;
 use parking_lot::Mutex;
 
 use super::auth::Right;
+use super::error_map::AttachReason;
 use super::extra::{ExtraBlock, ExtraRecords, ReplyTo};
-use super::holder_kit::{Bed, PATIENCE, eventually};
-use super::holder_tests::{octets, open, watch_all};
+use super::holder_kit::{Bed, PATIENCE, eventually, peer_of};
+use super::holder_tests::{octets, open, refused, watch_all};
+use super::limits::DispatcherLimits;
 use super::link::{
     AttachLink, CloseWhy, ClosedFuture, Peer, RING_SLOTS, RecvFuture, SendFuture, TrySend,
 };
 use super::node::{AttachedConfig, AttachedNode};
 use super::test_kit::{Loopback, pair};
-use super::wire::{self, Done, ItemRecord, NoticeBody, NoticeRecord, Record, Spaces, SpacesAre};
+use super::wire::{
+    self, Create, Done, ItemRecord, NoticeBody, NoticeRecord, Record, Spaces, SpacesAre,
+};
 use crate::error::{HeapError, NextStep};
 use crate::node::tests::space;
 use crate::space::PutOptions;
 use crate::test_kit::n;
+
+fn limited(f: impl FnOnce(&mut DispatcherLimits)) -> DispatcherLimits {
+    let mut limits = DispatcherLimits::default();
+    f(&mut limits);
+    limits
+}
 
 /// A record of the person's block `0x0800-0x083F`: type `0x08` `lo`, the body as given.
 fn person(lo: u8, body: &[u8]) -> Bytes {
@@ -58,6 +69,8 @@ impl Drop for Tracked {
 #[derive(Default)]
 struct PersonBlock {
     got: Mutex<Vec<Bytes>>,
+    /// The peer each record came from.
+    from: Mutex<Vec<Peer>>,
     replies: Mutex<Vec<ReplyTo>>,
     sent: Mutex<Vec<Result<(), HeapError>>>,
     /// When set, each reply's octets are counted alive here.
@@ -71,8 +84,9 @@ impl ExtraRecords for PersonBlock {
         (0x0800..=0x083F).contains(&ty)
     }
 
-    fn record(&self, record: Bytes, reply: ReplyTo) {
+    fn record(&self, record: Bytes, from: &Peer, reply: ReplyTo) {
         self.got.lock().push(record.clone());
+        self.from.lock().push(from.clone());
         let answer = match (&self.answer, &self.live) {
             (Some(answer), _) => answer.clone(),
             (None, Some(live)) => {
@@ -87,6 +101,10 @@ impl ExtraRecords for PersonBlock {
         self.sent.lock().push(reply.urgent(answer));
         self.replies.lock().push(reply);
     }
+
+    fn busy(&self, _record: Bytes, _from: &Peer, _retry: Duration, _reply: ReplyTo) {
+        panic!("these tests stay under the bound of requests in flight");
+    }
 }
 
 /// A handler that claims `ty` besides the person's block.
@@ -97,7 +115,9 @@ impl ExtraRecords for Claims {
         ty == self.0 || (0x0800..=0x083F).contains(&ty)
     }
 
-    fn record(&self, _record: Bytes, _reply: ReplyTo) {}
+    fn record(&self, _record: Bytes, _from: &Peer, _reply: ReplyTo) {}
+
+    fn busy(&self, _record: Bytes, _from: &Peer, _retry: Duration, _reply: ReplyTo) {}
 }
 
 fn block(handler: &Arc<PersonBlock>) -> ExtraBlock {
@@ -131,6 +151,11 @@ async fn a_record_of_another_block_reaches_its_handler_and_not_the_judge() {
     );
     assert_eq!(&answer[4..], b"hi");
     assert_eq!(handler.got.lock().as_slice(), &[person(0x01, b"hi")]);
+    assert_eq!(
+        handler.from.lock().as_slice(),
+        &[peer_of("app")],
+        "the handler is told which connection the record came on"
+    );
     assert!(handler.sent.lock().iter().all(Result::is_ok));
     let stats = bed.rig.dispatcher.stats();
     assert_eq!(stats.records_malformed, 0, "the judge never saw it");
@@ -280,6 +305,70 @@ async fn the_teardown_drops_the_extra_replies_not_yet_sent() {
     let late = handler.replies.lock()[0].urgent(person(0x03, b"late"));
     let e = late.expect_err("a reply after the teardown is refused");
     assert_eq!(e.next(), NextStep::RetryLater, "{e}");
+}
+
+/// A handler that answers nothing and holds every `ReplyTo`: each record stays in flight.
+#[derive(Default)]
+struct Holding {
+    got: Mutex<Vec<Bytes>>,
+    replies: Mutex<Vec<ReplyTo>>,
+    /// The retry delay of each record refused busy.
+    busy: Mutex<Vec<Duration>>,
+}
+
+impl ExtraRecords for Holding {
+    fn handles(&self, ty: u64) -> bool {
+        (0x0800..=0x083F).contains(&ty)
+    }
+
+    fn record(&self, record: Bytes, _from: &Peer, reply: ReplyTo) {
+        self.got.lock().push(record);
+        self.replies.lock().push(reply);
+    }
+
+    fn busy(&self, _record: Bytes, _from: &Peer, retry: Duration, _reply: ReplyTo) {
+        self.busy.lock().push(retry);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_records_count_against_the_requests_in_flight() {
+    let bed = Bed::with(limited(|l| l.requests_in_flight = 2)).await;
+    bed.rig.auth.set("app", &[]);
+    let handler = Arc::new(Holding::default());
+    let attached = bed.rig.attach_with(
+        "app",
+        Some(ExtraBlock::new(Arc::clone(&handler) as Arc<dyn ExtraRecords>).unwrap()),
+    );
+    let app = &attached.app;
+    // The handler holds each reply: each record is in flight until its `ReplyTo` drops.
+    for i in 0..3 {
+        app.link.send(person(0x01, &[i])).await.unwrap();
+    }
+    let req = app.req();
+    app.send(Record::Create(Create { req, sharing: 1 })).await;
+    let r = refused(app.answer_of(req).await.record);
+    assert_eq!(
+        r.reason,
+        AttachReason::Busy.number(),
+        "the two held records fill the bound the heap's requests share"
+    );
+    assert_eq!(
+        handler.got.lock().len(),
+        2,
+        "the third record is not handed"
+    );
+    assert_eq!(
+        handler.busy.lock().as_slice(),
+        &[Duration::from_millis(10)],
+        "the third is the handler's to refuse, with the delay to ask again after"
+    );
+    handler.replies.lock().clear();
+    app.link.send(person(0x01, b"again")).await.unwrap();
+    eventually("a released slot takes the next record", || {
+        handler.got.lock().len() == 3
+    })
+    .await;
 }
 
 // -- R19, the attached node -----------------------------------------------------------------------

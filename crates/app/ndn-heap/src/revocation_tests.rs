@@ -795,6 +795,28 @@ async fn automatic_suspicions_are_bounded_per_person() {
     );
 }
 
+/// A mark counts against the person it was made for, as kept with it, never against a name that
+/// happens to be a prefix of its key: another person's marks never fill the allowance of a
+/// shorter namespace (`/` above all), and the count survives a restart.
+#[tokio::test]
+async fn a_mark_counts_against_the_person_kept_with_it() {
+    let store = Arc::new(CrashStore::new());
+    let suspicion = suspicion_of(&store);
+    let bob = n("/bob");
+    let key = |i: usize| n(&format!("/bob/phone/KEY/{i}"));
+    for i in 0..SUSPECTS_PER_PERSON {
+        assert!(suspicion.mark_new(&key(i), &bob, Timestamp(1)));
+    }
+    suspicion
+        .mark(&n("/corp/laptop/KEY/1"), &Name::root(), Timestamp(2))
+        .expect("bob's marks are not the allowance of `/`");
+    let suspicion = suspicion_of(&store);
+    assert!(
+        !suspicion.mark_new(&key(SUSPECTS_PER_PERSON), &bob, Timestamp(3)),
+        "bob's allowance is still spent after a restart"
+    );
+}
+
 /// A person who mints keys and forks each one is told for every fork (`Evidence`, the
 /// equivocation alert), and has `SUSPECTS_PER_PERSON` of the keys marked, no more.
 #[tokio::test]

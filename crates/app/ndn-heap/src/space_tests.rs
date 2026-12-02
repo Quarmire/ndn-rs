@@ -822,6 +822,22 @@ async fn suspect_refuses_past_the_persons_allowance() {
     assert_eq!(node.inner.suspicion.keys().len(), SUSPECTS_PER_PERSON);
 }
 
+/// F4: a key no person's context governs (the ambient's, namespace `/`) has no person to count
+/// a mark against: `suspect` refuses it, says to adopt the person's context first, and marks
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspect_refuses_a_key_of_no_persons_context() {
+    let devs = world(&["/alice/laptop", "/bob/phone"]).await;
+    let (node, _) = boot(&devs[0], cfg()).await;
+    let key = n("/corp/laptop/KEY/1");
+    let err = node
+        .suspect(&key, crate::error::Timestamp(1))
+        .expect_err("a key of the ambient context is refused");
+    assert_eq!(err.next(), crate::error::NextStep::FixRequest, "{err}");
+    assert!(err.to_string().contains("adopt"), "{err}");
+    assert!(node.suspected(&key).is_none());
+}
+
 /// Stage-7 L6: lost keys of one person's devices (a burst of keys each marked suspected, as
 /// an insider who mints keys and forks each one makes) owe the space at most one epoch per
 /// `LOSS_EPOCH_INTERVAL_MS`: the first loss is rotated at once, the later ones inside the

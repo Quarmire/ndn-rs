@@ -33,8 +33,10 @@ pub struct SlowRate {
 /// The bounds of one holder and of each connection to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatcherLimits {
-    /// Requests of one connection awaiting an answer (`PUT`, `KEPT`, `CHANGE`, ...): over it
-    /// the request is refused `Busy` and the app asks again after [`Self::request_retry`].
+    /// Requests of one connection awaiting an answer (`PUT`, `KEPT`, `CHANGE`, ...) and records
+    /// of its extra block whose `ReplyTo` lives, in one count: over it a request is refused
+    /// `Busy` and an extra record goes to `ExtraRecords::busy`, and the app asks again after
+    /// [`Self::request_retry`].
     pub requests_in_flight: usize,
     /// What the `H_RETRY` of that refusal says.
     pub request_retry: Duration,

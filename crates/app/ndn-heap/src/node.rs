@@ -579,13 +579,23 @@ impl Node {
     /// granted to it, and an owner device of a sealed space it reads owes the space a new
     /// epoch (spec §9.8). Refused past `SUSPECTS_PER_PERSON` (16) marked keys of the key's
     /// person, this node's own marks of equivocating keys and the host's alike: lift some
-    /// first ([`Self::unsuspect`]). Marking a marked key again only moves its `since`.
+    /// first ([`Self::unsuspect`]). Refused for a key no person's context governs (its
+    /// person would be `/`, the ambient context's namespace): adopt the person's trust
+    /// context first. Marking a marked key again only moves its `since`.
     pub fn suspect(&self, key: &Name, since: Timestamp) -> Result<(), HeapError> {
         let key = revocation::key_of(key)?;
         let device = device_of(&key).expect("key_of names a device's key");
-        self.inner
-            .suspicion
-            .mark(&key, &self.inner.person_of(&device), since)?;
+        let person = self.inner.person_of(&device);
+        if person.is_empty() {
+            return Err(HeapError::BadRequest {
+                why: format!(
+                    "{key} is governed by no person's trust context here (only the ambient \
+                     one), so its mark has no person to count against: adopt the trust context \
+                     of the person whose device it is, then suspect the key"
+                ),
+            });
+        }
+        self.inner.suspicion.mark(&key, &person, since)?;
         for space in self.inner.sorted() {
             space.settle(&self.inner);
         }

@@ -444,13 +444,46 @@ pub(crate) const SUSPECTS_PER_PERSON: usize = 16;
 
 /// The keys this node marks suspected (see the module docs): one map for the
 /// device, shared by every space's log, and kept at `suspected/<key>` so it
-/// survives a restart.
+/// survives a restart. Each mark keeps the person it was made for: the
+/// allowance counts marks by that person, never by a name prefix of the key.
 pub(crate) struct Suspicion {
-    marks: Mutex<BTreeMap<Name, Timestamp>>,
+    marks: Mutex<BTreeMap<Name, Mark>>,
     store: Arc<dyn DataStore>,
     /// Moves after every mark made and every mark lifted: the trust generation counts it
     /// ([`Judge::generation`]), so what was judged by it is judged again.
     epoch: Arc<AtomicU64>,
+}
+
+/// One key's mark: since when, and the person whose allowance it counts against.
+struct Mark {
+    since: Timestamp,
+    person: Name,
+}
+
+impl Mark {
+    /// The stored value: `since` (ms, 8 octets big-endian), then the person's Name TLV.
+    fn value(&self) -> Bytes {
+        let mut v = self.since.0.to_be_bytes().to_vec();
+        v.extend_from_slice(&self.person.encode_to_tlv());
+        Bytes::from(v)
+    }
+
+    /// A stored value read back. A value whose person does not decode keeps its mark (a mark is
+    /// never dropped by a read) and counts against `/`, the allowance of keys of no person.
+    fn read(value: &Bytes) -> Mark {
+        let since = value
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u64::from_be_bytes);
+        let person = (value.len() > 8)
+            .then(|| Name::decode_from_tlv(value.slice(8..)).ok())
+            .flatten()
+            .unwrap_or_else(Name::root);
+        Mark {
+            since: Timestamp(since),
+            person,
+        }
+    }
 }
 
 impl Suspicion {
@@ -459,10 +492,7 @@ impl Suspicion {
         let marks = Kind::SUSPECTED
             .named(&*store)
             .into_iter()
-            .map(|(key, since)| {
-                let since = since.as_ref().try_into().map_or(0, u64::from_be_bytes);
-                (key, Timestamp(since))
-            })
+            .map(|(key, value)| (key, Mark::read(&value)))
             .collect();
         Arc::new(Suspicion {
             marks: Mutex::new(marks),
@@ -480,7 +510,7 @@ impl Suspicion {
     /// marked suspected. It is the default bound of the key's cut
     /// ([`CutBound::held_before`]).
     pub(crate) fn since(&self, key: &Name) -> Option<Timestamp> {
-        self.marks.lock().get(&key_name_of(key)).copied()
+        self.marks.lock().get(&key_name_of(key)).map(|m| m.since)
     }
 
     /// The keys marked suspected here, sorted.
@@ -490,9 +520,9 @@ impl Suspicion {
 
     /// Mark `key` of `person` suspected since `since`, by this node's clock: from now on
     /// no new entry of it is taken in any space, and the entries held before stay. A key
-    /// marked already takes the new `since`. Refused when `key` names no key, or when
-    /// `person`'s keys marked here, the log's own marks and the host's alike, are
-    /// [`SUSPECTS_PER_PERSON`] already: the host lifts some first.
+    /// marked already takes the new `since` and keeps the person it was first marked for.
+    /// Refused when `key` names no key, or when the marks kept for `person`, the log's own
+    /// and the host's alike, are [`SUSPECTS_PER_PERSON`] already: the host lifts some first.
     pub(crate) fn mark(
         &self,
         key: &Name,
@@ -501,13 +531,18 @@ impl Suspicion {
     ) -> Result<(), HeapError> {
         let key = key_of(key)?;
         let mut marks = self.marks.lock();
-        if !marks.contains_key(&key) && Self::full(&marks, person) {
-            return Err(bad(format!(
-                "{person} has {SUSPECTS_PER_PERSON} keys marked suspected here already, as many \
-                 as one person may; lift some of them first (`unsuspect`), or revoke them"
-            )));
-        }
-        self.insert(&mut marks, key, since);
+        let person = match marks.get(&key) {
+            Some(was) => was.person.clone(),
+            None if Self::full(&marks, person) => {
+                return Err(bad(format!(
+                    "{person} has {SUSPECTS_PER_PERSON} keys marked suspected here already, as \
+                     many as one person may; lift some of them first (`unsuspect`), or revoke \
+                     them"
+                )));
+            }
+            None => person.clone(),
+        };
+        self.insert(&mut marks, key, Mark { since, person });
         Ok(())
     }
 
@@ -522,21 +557,22 @@ impl Suspicion {
         if Self::full(&marks, person) {
             return false;
         }
-        self.insert(&mut marks, key.clone(), since);
+        let mark = Mark {
+            since,
+            person: person.clone(),
+        };
+        self.insert(&mut marks, key.clone(), mark);
         true
     }
 
-    /// Whether `person`'s keys marked here are [`SUSPECTS_PER_PERSON`] already.
-    fn full(marks: &BTreeMap<Name, Timestamp>, person: &Name) -> bool {
-        marks.keys().filter(|k| k.has_prefix(person)).count() >= SUSPECTS_PER_PERSON
+    /// Whether the marks kept for `person` are [`SUSPECTS_PER_PERSON`] already.
+    fn full(marks: &BTreeMap<Name, Mark>, person: &Name) -> bool {
+        marks.values().filter(|m| m.person == *person).count() >= SUSPECTS_PER_PERSON
     }
 
-    fn insert(&self, marks: &mut BTreeMap<Name, Timestamp>, key: Name, since: Timestamp) {
-        self.store.insert(
-            Kind::SUSPECTED.of(&key),
-            Bytes::copy_from_slice(&since.0.to_be_bytes()),
-        );
-        marks.insert(key, since);
+    fn insert(&self, marks: &mut BTreeMap<Name, Mark>, key: Name, mark: Mark) {
+        self.store.insert(Kind::SUSPECTED.of(&key), mark.value());
+        marks.insert(key, mark);
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 

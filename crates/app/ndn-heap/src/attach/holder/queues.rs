@@ -84,6 +84,14 @@ struct Queues {
     sending: bool,
 }
 
+/// Why [`Outbox::push_urgent`] did not take a record.
+pub(super) enum NotQueued {
+    /// The queues are closed: the connection is over.
+    Closed,
+    /// The urgent queue is over its bound, holding this many octets.
+    Over(usize),
+}
+
 pub(super) struct Outbox {
     queues: Mutex<Queues>,
     wake: Notify,
@@ -142,19 +150,21 @@ impl Outbox {
     }
 
     /// Send `out` urgent: straight into the link when nothing is queued and the writer is not
-    /// sending, else queued ahead of the bulk. `Err` with the octets already queued when the
-    /// queue is over its bound: the record is not queued and the caller closes the link.
-    pub(super) fn push_urgent(&self, out: Out) -> Result<(), usize> {
+    /// sending, else queued ahead of the bulk. [`NotQueued::Closed`] when the queues are closed
+    /// (the connection is over and the record is dropped); [`NotQueued::Over`] with the octets
+    /// already queued when the queue is over its bound: the record is not queued and the caller
+    /// closes the link.
+    pub(super) fn push_urgent(&self, out: Out) -> Result<(), NotQueued> {
         {
             let mut q = self.queues.lock();
             if q.closed {
-                return Ok(());
+                return Err(NotQueued::Closed);
             }
             let Err(out) = self.try_direct(&q, out) else {
                 return Ok(());
             };
             if q.urgent_bytes > self.urgent_bound {
-                return Err(q.urgent_bytes);
+                return Err(NotQueued::Over(q.urgent_bytes));
             }
             q.urgent_bytes += out.weight();
             self.counters

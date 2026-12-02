@@ -61,7 +61,8 @@ impl Kind {
     /// entry name it already signed another under.
     pub(crate) const EQUIVOCAL: Kind = Kind("equivocal");
     /// `suspected/<key name>`: since when a key is suspected here (ms, 8
-    /// octets big-endian).
+    /// octets big-endian), then the Name TLV of the person whose allowance
+    /// the mark counts against.
     pub(crate) const SUSPECTED: Kind = Kind("suspected");
     /// `scoped/<person>`: the scoped trust context kept for a person.
     pub(crate) const SCOPED: Kind = Kind("scoped");

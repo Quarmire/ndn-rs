@@ -24,7 +24,7 @@ use tokio::time::Instant;
 use super::Shared;
 use super::delegate::StateAsk;
 use super::judge::{self, Denial, Judgement, Pass};
-use super::queues::{Out, Outbox, Puts, StreamCtl, Tasks};
+use super::queues::{NotQueued, Out, Outbox, Puts, StreamCtl, Tasks};
 use super::read::Read;
 use super::serve::{ServeEntry, Ticket};
 use super::stats::Counters;
@@ -62,6 +62,9 @@ pub(super) struct State {
     pub(super) next_ticket: u64,
     /// The requests awaiting an answer.
     pub(super) requests: HashSet<u64>,
+    /// The extra block's records handed and not yet let go of (their `ReplyTo` lives): they
+    /// count against `requests_in_flight` with `requests`.
+    pub(super) extra_in_flight: usize,
     /// Blob octets of this connection's `put`s in flight.
     pub(super) blob_octets: u64,
     /// The last state pushed for each space: a push that says what the last said is not sent.
@@ -255,6 +258,7 @@ impl Conn {
                 tickets: HashMap::new(),
                 next_ticket: 1,
                 requests: HashSet::new(),
+                extra_in_flight: 0,
                 blob_octets: 0,
                 last_pushed: HashMap::new(),
                 channels: HashSet::new(),
@@ -330,18 +334,21 @@ impl Conn {
         self.push_octets(octets);
     }
 
-    /// Send `octets` urgent; `false` when the urgent queue was over its bound and the link is
-    /// being closed.
+    /// Send `octets` urgent; `false` when the connection is over (the record is dropped with
+    /// it) or the urgent queue was over its bound and the link is being closed.
     fn push_octets(&self, octets: Bytes) -> bool {
-        if let Err(queued) = self.out.push_urgent(Out::new(octets)) {
-            self.close(CloseWhy::Protocol(format!(
-                "the urgent queue holds {queued} octets, over its bound of {}: the app sends \
-                 requests and reads no answer",
-                self.shared.limits.urgent_queue
-            )));
-            return false;
+        match self.out.push_urgent(Out::new(octets)) {
+            Ok(()) => true,
+            Err(NotQueued::Closed) => false,
+            Err(NotQueued::Over(queued)) => {
+                self.close(CloseWhy::Protocol(format!(
+                    "the urgent queue holds {queued} octets, over its bound of {}: the app sends \
+                     requests and reads no answer",
+                    self.shared.limits.urgent_queue
+                )));
+                false
+            }
         }
-        true
     }
 
     pub(super) fn refuse(&self, refused: Refused) {
@@ -443,7 +450,7 @@ impl Conn {
     // -- Requests ------------------------------------------------------------------------------
 
     /// Admit a request: its id is not in use on this connection and the connection is under its
-    /// bound of requests awaiting an answer.
+    /// bound of requests awaiting an answer, the extra block's records in flight counted.
     pub(super) fn admit(self: &Arc<Conn>, req: u64) -> Result<InFlight, Flow> {
         let limit = self.shared.limits.requests_in_flight;
         let mut st = self.st.lock();
@@ -457,8 +464,8 @@ impl Conn {
                  an app uses a new id for every request"
             ))));
         }
-        if st.requests.len() >= limit {
-            let n = st.requests.len();
+        let n = st.requests.len() + st.extra_in_flight;
+        if n >= limit {
             drop(st);
             self.refuse_limit(
                 req,
@@ -477,6 +484,18 @@ impl Conn {
             conn: Arc::clone(self),
             req,
         })
+    }
+
+    /// Count a record of the extra block in flight, under the bound ndn-heap's requests share:
+    /// `true` when it is counted (its `ReplyTo`'s drop releases it), `false` when the
+    /// connection is at `requests_in_flight` already and the record is refused `busy`.
+    fn admit_extra(&self) -> bool {
+        let mut st = self.st.lock();
+        if st.requests.len() + st.extra_in_flight >= self.shared.limits.requests_in_flight {
+            return false;
+        }
+        st.extra_in_flight += 1;
+        true
     }
 
     /// Reserve `octets` of blob against this connection's budget and the holder's, for a value
@@ -1076,7 +1095,14 @@ impl Conn {
             gate.malformed = 0;
             counters.add(&counters.extra_records);
             let me: Weak<Conn> = Arc::downgrade(self);
-            extra.hand(octets, me);
+            // In flight until its `ReplyTo` drops, under the bound the heap's requests share:
+            // over it the handler refuses it in its own words, with the delay.
+            if self.admit_extra() {
+                extra.hand(octets, &self.peer, me, true);
+            } else {
+                counters.add(&counters.refused_busy);
+                extra.busy(octets, &self.peer, limits.request_retry, me);
+            }
             return Flow::Go;
         }
         let opened = match wire::open(received) {
@@ -1490,6 +1516,11 @@ impl Urgent for Conn {
         } else {
             Err(extra::connection_over())
         }
+    }
+
+    fn release(&self) {
+        let mut st = self.st.lock();
+        st.extra_in_flight = st.extra_in_flight.saturating_sub(1);
     }
 }
 

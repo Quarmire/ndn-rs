@@ -874,7 +874,7 @@ big-endian, so keys order numerically. Other names are appended as components.
 | `supers/<S as TLV component>/<device as TLV component>/<seq 8>/<digest 32>` | `ENTRY_REF`* of the applied entries that name the entry `<device>/<seq>` of that signed-region digest in their `after` (not recorded for a target held at another path than the namer's) | with the apply |
 | `epoch/<S as TLV component>/<creator as TLV component>/<seq 8>` | the epoch key wrapped to this device's own seal key: a `GRANT` TLV (§6.5), the wrap's AAD the `Name` TLV of this very store key | in the batch of the Epoch entry, ahead of it |
 | `equivocal/<entry name>` | the second packet | on equivocation |
-| `suspected/<key name>` | `since` 8 octets, big-endian, ms (`Config.clock`) | when a key is suspected; one record per key, for the whole node: one map shared by every space's log, read once at start |
+| `suspected/<key name>` | `since` 8 octets, big-endian, ms (`Config.clock`), then the `Name` TLV of the person the mark counts against (§9.8) | when a key is suspected; one record per key, for the whole node: one map shared by every space's log, read once at start |
 | `scoped/<person>` | the adopted trust context of a person (§9.4) | on adoption |
 | `ledger/<S as TLV component>/<device as TLV component>` | what the node holds of one device: the length (2 octets) and the `Name` TLV of its person ‖ the seqs held as a count (4 octets) then `(low 8, high 8)` ranges, ascending, disjoint, non-adjacent ‖ the **counting gap statements** (§3.6) as a count (4 octets) then `(seq 8, prev seq 8)`, ascending; the seqs declared void are derived from them ‖ one octet, the device's **standing**: 1 an owner device where its person owns the space, 0 not (§2.1; a record without it reads as 1 until the one judgement at start, §9.9). At most 1,024 ranges and 1,024 gap statements (§3.8) | with every entry taken, when a gap statement stops or starts counting, and when the judge says a device's standing changed |
 | `status/<S as TLV component>/<device as TLV component>/<seq 8>` | why a held entry is not applied, one octet, the kind and nothing more: 1 closed, 2 waiting, 3 not readable, 4 `NotMember`, 5 `OutsideCut`, 6 `Unsealed`, 7 `Sealed`, 8 `Untrusted`, 10 `Chain`, 11 any other (read back as `BadSignature`), 12 `NotOwnerDevice`; absent for an applied entry. What a refusal says besides its kind (the seq a cut keeps to, the judge's reason) is told to the host when the refusal is made, and is not stored: nothing reads it back | with the entry |
@@ -2425,8 +2425,9 @@ A node marks a key it fears is in a thief's hands **suspected**: no new entry of
 it is taken while its person is a writer (`Suspected`); what is held stays.
 
 - **Where it lives.** In memory, in each space's log (a map from key to
-  `since`), and as one shared store record `suspected/<key>` (8 octets, `since`
-  in ms by this node's clock; §4.3) that every space's log reads at open. The
+  `since` and the person the mark counts against), and as one shared store
+  record `suspected/<key>` (`since`, 8 octets in ms by this node's clock, then
+  the person's `Name` TLV; §4.3) that every space's log reads at open. The
   host marks a key in every open space at once (`suspect(key, since)`); an
   equivocation (§3.7) marks it in the space where it was found at once and,
   as soon as that call's effects are routed, in every other open space; a
@@ -2439,10 +2440,22 @@ it is taken while its person is a writer (`Suspected`); what is held stays.
   **`unsuspect(key)`** clears it in every space; the host does this when the key
   is safe.
 - **Bounded per person.** `suspect` refuses past 16 marked keys of the key's
-  person (`SUSPECTS_PER_PERSON`, one count over every `suspected/<key>` record of
-  the person, this node's automatic marks and the host's alike): `BadRequest`,
-  `FixRequest`, saying to lift some first (`unsuspect`) or revoke them; nothing is
-  marked. Marking a marked key again only moves its `since` and is never refused.
+  person (`SUSPECTS_PER_PERSON`, one count over every `suspected/<key>` record
+  **kept for** the person, this node's automatic marks and the host's alike):
+  `BadRequest`, `FixRequest`, saying to lift some first (`unsuspect`) or revoke
+  them; nothing is marked. The count is by the person stored with each mark,
+  never by a name prefix of the key, so another person's marks never fill a
+  shorter namespace's allowance. A record whose person does not decode stays a
+  mark and counts against `/`. Marking a marked key again only moves its
+  `since`, keeps its person and is never refused.
+- **A key of no person is refused.** `suspect` of a key whose person is `/` (no
+  held context governs it: the ambient context) is refused (`BadRequest`,
+  `FixRequest`): adopt the trust context of the person whose device it is
+  first. An automatic mark (§3.7) of such a key counts against `/`.
+- **Residual: no bound across persons.** `suspect` of keys under many invented
+  persons' namespaces (each held) grows the store through the host API by 16 a
+  person. The host API is the person's own agent, which suspects only the
+  person's own devices; a network peer cannot reach it.
 - **`lift_revoked`.** Whenever a trust context is adopted, a suspected key that
   the context now revokes is unmarked in every space: from then its **cut decides**
   (§9.5) and the mark would only refuse what the cut keeps.
@@ -4724,7 +4737,7 @@ The values are `DispatcherLimits::default()` (the design's first values, to be t
 
 | What (field) | Default | Over it |
 |---|---|---|
-| requests awaiting an answer (`requests_in_flight`) | 64 | `REFUSED` `Busy` (133, `RetryLater`), `H_RETRY` `request_retry` 10 ms |
+| requests awaiting an answer (`requests_in_flight`), the extra block's records whose `ReplyTo` lives counted (§16.8.8) | 64 | `REFUSED` `Busy` (133, `RetryLater`), `H_RETRY` `request_retry` 10 ms; an extra record goes to `ExtraRecords::busy` with that delay |
 | spaces held open (`open_interests`) | 256 | `TooMany` (132, `FixRequest`): `RELEASE` one first |
 | `WATCH` streams (`watches_per_connection`, `watches_per_holder`) | 256 a connection, 1,024 in the holder | `TooMany` (`RetryLater`); for the holder's bound `H_RETRY` 1 s |
 | `WATCH` streams that carry an `ask` (`asks_in_flight`) | 8 a connection | `TooMany` (`RetryLater`) |
@@ -4774,8 +4787,9 @@ A program may carry its own block on the link (ndn-agent's person's block, `0x08
 
 ```rust
 pub trait ExtraRecords: Send + Sync + 'static {
-    fn handles(&self, ty: u64) -> bool;              // the block's types
-    fn record(&self, record: Bytes, reply: ReplyTo); // on the reader task, in ring order: do not block
+    fn handles(&self, ty: u64) -> bool;                                          // the block's types
+    fn record(&self, record: Bytes, from: &Peer, reply: ReplyTo);                // on the reader task, in ring order: do not block
+    fn busy(&self, record: Bytes, from: &Peer, retry: Duration, reply: ReplyTo); // over requests_in_flight (holder): refuse in the block's words
 }
 impl ExtraBlock { pub fn new(handler: Arc<dyn ExtraRecords>) -> Result<ExtraBlock, HeapError> }
 impl ReplyTo { pub fn urgent(&self, record: Bytes) -> Result<(), HeapError> }
@@ -4784,10 +4798,12 @@ pub const HEAP_BLOCK: RangeInclusive<u64> = 0x0700..=0x07FF;
 
 - **ndn-heap's block is never another's.** `ExtraBlock::new` asks `handles` about every type of `HEAP_BLOCK` and refuses a handler that claims any (`BadRequest`, `FixRequest`, naming the type); a record of `HEAP_BLOCK` goes to the judge (holder) or the node's dispatch whatever `handles` says; a reply must be one whole TLV of a type the block claims and at most `RECORD_MAX` octets (`BadRequest` otherwise, nothing sent).
 - **On the holder** a record the block claims is handed over after the connection's record rate and flood rule and before the codec: it is not judged, not counted malformed, ends a malformed run as a handled record does, and is counted (`extra_records`). A blob with it closes the link (`Protocol`): the block carries none.
-- **Its replies are the connection's.** `ReplyTo::urgent` goes straight into the link when nothing is queued (the direct write, §16.2), else into the connection's urgent queue, ahead of every `ITEM` and `QUESTION` in the bulk queue, with the queue's bound (over it the link is closed) and the `app_stall` rule. The teardown (§16.8.7) drops what is queued and not sent; a `ReplyTo` keeps no connection alive, and once the connection is closing or gone it answers `NotReady` (`RetryLater`) and counts `answers_discarded` while closing.
+- **The handler is told the connection.** `record` and `busy` get the `Peer` of the link the record came on, so one handler built once and passed to every `run` tells one app from another; a per-app rule for the block's verbs is the handler's, by that `Peer`.
+- **One bound for both blocks (holder).** A handed record is **in flight until its `ReplyTo` drops** and counts against the connection's `requests_in_flight` (§16.8.4) with ndn-heap's own requests: a held record makes a heap request `Busy` and the reverse. At the bound the record is not handed: `busy(record, from, request_retry, reply)` gets it, and the handler refuses it in the block's own words (only the block knows its refusal) with that delay; `busy`'s `reply` counts against nothing, and `refused_busy` counts it. A handler keeps no bound of its own and spawns work only for what `record` hands it. The attached node counts nothing and never calls `busy`.
+- **Its replies are the connection's.** `ReplyTo::urgent` goes straight into the link when nothing is queued (the direct write, §16.2), else into the connection's urgent queue, ahead of every `ITEM` and `QUESTION` in the bulk queue, with the queue's bound (over it the link is closed) and the `app_stall` rule. The teardown (§16.8.7) drops what is queued and not sent; a `ReplyTo` keeps no connection alive, and once the connection is closing or gone, its output queues closed included (a teardown between the closing check and the push), it answers `NotReady` (`RetryLater`) and never reports a dropped reply as sent; it counts `answers_discarded` while closing.
 - **On the attached node** a record of the holder the block claims goes to the handler from the reader task, and its replies take that link's urgent queue (never a later link's after a rebind: `NotReady` once the link is over). Without a block such a record is the holder's fault, as any record the codec refuses.
 
-Tested by (`extra_tests`): `a_record_of_another_block_reaches_its_handler_and_not_the_judge`, `an_extra_reply_passes_the_items_already_in_the_bulk_queue`, `a_handler_that_claims_a_type_of_ndn_heap_is_refused`, `a_reply_of_a_type_of_ndn_heap_is_refused_and_never_sent`, `the_teardown_drops_the_extra_replies_not_yet_sent`, `a_record_of_another_block_from_the_holder_reaches_the_attached_nodes_handler`.
+Tested by (`extra_tests`): `a_record_of_another_block_reaches_its_handler_and_not_the_judge` (with the `Peer`), `an_extra_reply_passes_the_items_already_in_the_bulk_queue`, `a_handler_that_claims_a_type_of_ndn_heap_is_refused`, `a_reply_of_a_type_of_ndn_heap_is_refused_and_never_sent`, `the_teardown_drops_the_extra_replies_not_yet_sent`, `extra_records_count_against_the_requests_in_flight`, `a_record_of_another_block_from_the_holder_reaches_the_attached_nodes_handler`.
 
 ### 16.9 The state mirror
 
@@ -4969,6 +4985,8 @@ Each is a statement of what the code does not do, with whose it is. None is open
 - **Withdrawals that pass an attached `get` while its stream is being reopened are not counted (Low).** The reader task drops a record of an older generation without counting it, and the table entry of the old request id is removed when the stream is reopened; a withdrawal the old holder sent between the reopening and its processing of `UNWATCH`, and a refusal that happened while the link was down, are therefore not in `GetNotice::WithdrawalsMissed`. **Why accepted:** the reopening reads the heads again and the values the stream keeps by `Kept.id` are right; only the notice of how many refusals went untold is short. **What would close it:** the holder counting the withdrawals of a stream it ends, and telling the number in the `UNWATCH` answer.
 - **A refusal of many entries costs an AEAD open each (Low).** Telling a withdrawal now reads the path of the entry it names (`View::opened_put`: at most 6 KiB opened and decoded) once per withdrawn entry, under the log's lock; the cost is bounded by the entries withdrawn, which an owner's `Members` change or a revocation causes. **What would close it:** carrying the path in the log's record of the entry when it is applied.
 - **A held notice can be told after a reader is removed (Info).** A `WithdrawalsMissed` that `catch_up` held while the reader was a member is told before the feed ends for the reader's removal. It is a number of refusals of entries the reader was entitled to know; it names no path and no entry.
+- **`AttachLink::try_send` must not re-enter the output queues (Info, the link's).** The direct write (§16.2) calls `try_send` while it holds the connection's output lock (holder and attached node), and that lock is not reentrant: a link whose `try_send` calls back into the outbox synchronously (a close hook that queues, for example) deadlocks. **Why accepted:** taking the lock across the write is what keeps FIFO and urgent-before-bulk without an await. **What the link does:** finish `try_send` without touching the outbox; close hooks run on another task.
+- **A direct write that meets a lost link reports the record sent (Info).** When `try_send` answers `Lost`, the record is dropped and the push reports success (the urgent and stream lanes alike); the loss reaches the reader as `LinkLost` and the teardown follows. **Why accepted:** the teardown refuses what comes after and the peer asks again on its next connection; a reply of the extra block (§16.8.8) is the only caller that sees the result, and the connection is ending.
 
 ### 16.14 Security notes
 

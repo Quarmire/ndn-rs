@@ -1701,7 +1701,7 @@ pub(crate) async fn read_loop(shared: Weak<Shared>, conn: Arc<Conn>) {
                 continue;
             }
             let to: Weak<Conn> = Arc::downgrade(&conn);
-            extra.hand(received.record, to);
+            extra.hand(received.record, conn.link.peer(), to, false);
             continue;
         }
         match wire::open(received) {
@@ -1722,6 +1722,10 @@ impl Urgent for Conn {
             Err(connection_over())
         }
     }
+
+    /// The node counts no record of the extra block in flight (`hand` uncharged): nothing to
+    /// release.
+    fn release(&self) {}
 }
 
 /// The writer task of one connection: what calls and drops queued, urgent first, until the link
