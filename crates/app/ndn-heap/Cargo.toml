@@ -88,6 +88,8 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 ndn-sync = { workspace = true, features = ["store-fjall", "store-redb"] }
 tempfile = "3"
 proptest = { workspace = true }
+# `ndn_security::keeper::MemoryKeeper`: the sealed seal-key test's keeper.
+ndn-security = { workspace = true, features = ["memory-keeper"] }
 # Scoped adoption tests adopt as the hosts do, `ndn_cert::adopt_scoped`.
 ndn-cert = { workspace = true }
 # The cluster of nodes the API tests and the benchmark run over one forwarder.

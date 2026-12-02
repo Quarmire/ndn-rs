@@ -36,10 +36,12 @@ use bytes::Bytes;
 /// let kc = KeyChain::ephemeral("/com/example/alice")?;
 /// let signer = kc.signer()?;
 ///
-/// // Persistent identity
+/// // Persistent identity (no OS keychain in this process: its PIB keeps
+/// // keys where it records)
 /// let kc = KeyChain::open_or_create(
 ///     std::path::Path::new("/var/lib/ndn"),
 ///     "/com/example/alice",
+///     None,
 /// )?;
 /// # Ok::<(), ndn_security::TrustError>(())
 /// ```
@@ -120,14 +122,19 @@ impl KeyChain {
     /// first run and reloading it thereafter. The key is the identity's
     /// default key under `<name>/KEY/`
     /// ([`FilePib::default_key`](crate::FilePib::default_key)); other
-    /// identities in the same PIB are not touched.
-    pub fn open_or_create(path: &Path, name: impl AsRef<str>) -> Result<Self, TrustError> {
+    /// identities in the same PIB are not touched. `keeper` opens the PIB's
+    /// kept keys ([`FilePib::new`](crate::FilePib::new)).
+    pub fn open_or_create(
+        path: &Path,
+        name: impl AsRef<str>,
+        keeper: Option<Arc<dyn crate::keeper::SecretKeeper>>,
+    ) -> Result<Self, TrustError> {
         let name: Name = name
             .as_ref()
             .parse()
             .map_err(|_| TrustError::KeyStore(format!("invalid NDN name: {}", name.as_ref())))?;
 
-        let (mgr, _created) = SecurityManager::auto_init(&name, path)?;
+        let (mgr, _created) = SecurityManager::auto_init(&name, path, keeper)?;
 
         let key_name = mgr.identity_key_name(&name).ok_or_else(|| {
             TrustError::KeyStore(format!("PIB at {} holds no key for {name}", path.display()))
@@ -389,10 +396,14 @@ mod tests {
     fn open_or_create_generates_on_empty_pib() {
         let dir = tempfile::tempdir().unwrap();
         let pib_path = dir.path().join("pib");
-        let kc = KeyChain::open_or_create(&pib_path, "/test/router1").unwrap();
+        let kc =
+            KeyChain::open_or_create(crate::pib::file_keys_at(&pib_path), "/test/router1", None)
+                .unwrap();
         assert!(kc.signer().is_ok());
 
-        let kc2 = KeyChain::open_or_create(&pib_path, "/test/router1").unwrap();
+        let kc2 =
+            KeyChain::open_or_create(crate::pib::file_keys_at(&pib_path), "/test/router1", None)
+                .unwrap();
         assert_eq!(kc.key_name().to_string(), kc2.key_name().to_string(),);
     }
 
@@ -785,7 +796,8 @@ mod tests {
         use ndn_packet::{Data, encode::DataBuilder};
 
         let dir = tempfile::tempdir().unwrap();
-        let pib = crate::pib::FilePib::new(dir.path()).unwrap();
+        let pib =
+            crate::pib::FilePib::create(dir.path(), None, crate::keeper::KeyStore::File).unwrap();
         let legacy: Name = "/legacy/node/KEY/0001/self/v=0".parse().unwrap();
         let raw_pk = pib.generate_ed25519(&legacy).unwrap().public_key_bytes();
         let now = crate::validator::now_ns();
@@ -801,7 +813,9 @@ mod tests {
         };
         pib.store_cert(&legacy, &summary).unwrap();
 
-        let kc = KeyChain::open_or_create(dir.path(), "/legacy/node").unwrap();
+        let kc =
+            KeyChain::open_or_create(crate::pib::file_keys_at(dir.path()), "/legacy/node", None)
+                .unwrap();
         assert_eq!(kc.key_name(), &legacy, "legacy key reused, not replaced");
         let wire = kc
             .sign_data(DataBuilder::new(

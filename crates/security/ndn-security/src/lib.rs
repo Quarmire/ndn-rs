@@ -33,6 +33,7 @@ pub mod error;
 pub mod file_tpm;
 mod hmac_sha256;
 pub mod iso8601;
+pub mod keeper;
 pub mod keychain;
 pub mod keyring;
 pub mod lvs;
@@ -72,6 +73,7 @@ pub use confidentiality::{
 };
 pub use cut_manifest::{BuiltManifest, CutManifestError, CutManifests, ManifestLookup};
 pub use error::TrustError;
+pub use keeper::{KeeperEntry, KeeperError, KeyStore, KeyStoreRefusal, SecretKeeper};
 pub use keychain::{KeyAlgorithm, KeyChain};
 pub use keyring::{AdoptRefusal, Keyring, ScopedContext};
 pub use lvs::{LvsError, LvsModel, LvsUserFn, UserFnRegistry};
@@ -79,7 +81,8 @@ pub use lvs_compile::{
     LvsCompileError, compile as compile_lvs, compile_to_binary as compile_lvs_to_binary,
 };
 pub use manager::{
-    SecurityManager, SigningIdentity, encode_cert_data, encode_cert_data_with_description,
+    KeyUnavailable, SecurityManager, SigningIdentity, UnavailableKey, encode_cert_data,
+    encode_cert_data_with_description,
 };
 pub use pib::{FilePib, PibError};
 pub use profile::SecurityProfile;

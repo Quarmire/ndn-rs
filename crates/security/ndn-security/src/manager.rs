@@ -50,6 +50,51 @@ pub struct SecurityManager {
     /// The PIB this manager was loaded from, which keeps its secrets
     /// across runs.
     pib: Option<crate::pib::FilePib>,
+    /// Identities of the PIB whose key could not be opened at load, by
+    /// identity ([`unavailable_keys`](Self::unavailable_keys)).
+    unavailable: DashMap<Name, UnavailableKey>,
+}
+
+/// Why a key cannot sign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyUnavailable {
+    /// It is gone (deleted, never kept): nothing can be certified for it.
+    Gone(String),
+    /// It cannot be read now (storage unreadable): try again later.
+    Unreadable(String),
+    /// Its key store refused it (keychain locked, entry missing, record
+    /// without a keeper, interrupted move): the refusal says why and what
+    /// to do.
+    KeyStore(crate::keeper::KeyStoreRefusal),
+}
+
+impl KeyUnavailable {
+    /// The fact for a key the PIB did not open.
+    pub fn from_pib(e: crate::pib::PibError) -> Self {
+        match e {
+            crate::pib::PibError::KeyStore(r) => Self::KeyStore(r),
+            crate::pib::PibError::KeyNotFound(why) => Self::Gone(why),
+            other => Self::Unreadable(other.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gone(why) | Self::Unreadable(why) => f.write_str(why),
+            Self::KeyStore(r) => write!(f, "{r}"),
+        }
+    }
+}
+
+/// An identity of the PIB the manager does not sign as because its key did
+/// not open ([`SecurityManager::unavailable_keys`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableKey {
+    pub identity: Name,
+    pub key: Name,
+    pub unavailable: KeyUnavailable,
 }
 
 /// An identity's signing key and when the identity was first registered.
@@ -102,6 +147,7 @@ impl SecurityManager {
             keyring,
             secrets: DashMap::new(),
             pib: None,
+            unavailable: DashMap::new(),
         }
     }
 
@@ -143,20 +189,21 @@ impl SecurityManager {
     /// The secret kept under `name` ([`put_secret`](Self::put_secret)):
     /// key material that is not a signing key, such as a device's X25519
     /// recipient secret. Read from the PIB this manager was loaded from when
-    /// this run has not kept it; `None` when neither holds it.
-    pub fn secret(&self, name: &Name) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    /// this run has not kept it; `Ok(None)` when neither holds it. A secret
+    /// the PIB holds but cannot open now (a locked keychain) is an error,
+    /// never `None`: a caller must not replace it.
+    pub fn secret(&self, name: &Name) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, TrustError> {
         if let Some(s) = self.secrets.get(name) {
-            return Some(s.clone());
+            return Ok(Some(s.clone()));
         }
-        let stored = match self.pib.as_ref()?.secret(name) {
-            Ok(stored) => stored?,
-            Err(e) => {
-                tracing::warn!(target: "security", %name, error = %e, "a secret kept in the PIB cannot be read");
-                return None;
-            }
+        let Some(pib) = self.pib.as_ref() else {
+            return Ok(None);
+        };
+        let Some(stored) = pib.secret(name)? else {
+            return Ok(None);
         };
         self.secrets.insert(name.clone(), stored.clone());
-        Some(stored)
+        Ok(Some(stored))
     }
 
     /// Keep `secret` under `name` with the keys: in memory for this run,
@@ -650,8 +697,11 @@ impl SecurityManager {
     /// Register every identity of `pib` not registered yet whose default key
     /// ([`FilePib::default_key`](crate::pib::FilePib::default_key)) has a
     /// currently valid certificate: its signer and all its certificates.
-    /// Identities are taken in name order; each one skipped (no currently
-    /// valid certificate, private key unreadable) is logged with why.
+    /// Identities are taken in name order. One whose certified key does not
+    /// open (its key store refused, its file unreadable) is kept as a fact
+    /// ([`unavailable_keys`](Self::unavailable_keys)) for the node's status;
+    /// one with no currently valid certificate, or whose private key is not
+    /// in the PIB at all (a root key, held by its root store), is logged.
     /// Returns the identities registered.
     pub fn load_pib_identities(&self, pib: &crate::pib::FilePib) -> Result<Vec<Name>, TrustError> {
         let mut identities: Vec<Name> = pib
@@ -690,18 +740,29 @@ impl SecurityManager {
             }
             let signer = match pib.get_signer(&key) {
                 Ok(signer) => signer,
-                Err(e) => {
+                Err(crate::pib::PibError::KeyNotFound(_)) => {
                     tracing::info!(
                         target: "security",
                         identity = %identity,
                         key = %key,
-                        error = %e,
-                        "not signing as {identity}: its private key is not in the PIB or cannot \
-                         be read (a key held elsewhere, e.g. a root store, signs only through it)"
+                        "not signing as {identity}: its private key is not in the PIB (a key \
+                         held elsewhere, e.g. a root store, signs only through it)"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    self.unavailable.insert(
+                        identity.clone(),
+                        UnavailableKey {
+                            identity: identity.clone(),
+                            key: key.clone(),
+                            unavailable: KeyUnavailable::from_pib(e),
+                        },
                     );
                     continue;
                 }
             };
+            self.unavailable.remove(&identity);
             self.insert_key(key.clone(), signer, true);
             for cert in certs {
                 self.cert_cache.insert(cert);
@@ -711,6 +772,16 @@ impl SecurityManager {
         Ok(loaded)
     }
 
+    /// The PIB's certified identities this manager does not sign as because
+    /// their key did not open at load ([`load_pib_identities`](Self::load_pib_identities)),
+    /// by identity: what a node's status shows.
+    pub fn unavailable_keys(&self) -> Vec<UnavailableKey> {
+        let mut out: Vec<UnavailableKey> =
+            self.unavailable.iter().map(|e| e.value().clone()).collect();
+        out.sort_by(|a, b| a.identity.cmp(&b.identity));
+        out
+    }
+
     /// Auto-initialize `identity` from a PIB directory (created if absent).
     /// Loads the identity's key when the PIB holds one under
     /// `<identity>/KEY/`; otherwise generates `<identity>/KEY/<random key-id>`
@@ -718,15 +789,18 @@ impl SecurityManager {
     /// way `identity` is registered first, then the PIB's other identities
     /// with a currently valid certificate, as [`from_pib`](Self::from_pib)
     /// loads them. The returned `bool` is `true` when a new key was generated.
+    /// `keeper` opens the PIB's kept keys ([`FilePib::new`](crate::pib::FilePib::new));
+    /// a new key goes where the PIB keeps new keys.
     pub fn auto_init(
         identity: &Name,
         pib_path: &std::path::Path,
+        keeper: Option<Arc<dyn crate::keeper::SecretKeeper>>,
     ) -> Result<(Self, bool), TrustError> {
         use crate::pib::FilePib;
 
         // `new` is idempotent: it creates only the missing sub-directories,
         // so a PIB directory that holds e.g. only adopted contexts still opens.
-        let pib = FilePib::new(pib_path)?;
+        let pib = FilePib::new(pib_path, keeper)?;
 
         if let Some(key_name) = pib.default_key(identity)? {
             let mgr = SecurityManager::from_pib_key(&pib, &key_name)?;
@@ -1132,11 +1206,15 @@ mod tests {
         let pib_path = dir.path().join("pib");
         let identity = key_name("router1");
 
-        let (mgr, generated) = SecurityManager::auto_init(&identity, &pib_path).unwrap();
+        let (mgr, generated) =
+            SecurityManager::auto_init(&identity, crate::pib::file_keys_at(&pib_path), None)
+                .unwrap();
         assert!(generated);
         assert!(!mgr.trust_anchor_names().is_empty());
 
-        let (_mgr2, generated2) = SecurityManager::auto_init(&identity, &pib_path).unwrap();
+        let (_mgr2, generated2) =
+            SecurityManager::auto_init(&identity, crate::pib::file_keys_at(&pib_path), None)
+                .unwrap();
         assert!(!generated2);
     }
 
@@ -1158,7 +1236,9 @@ mod tests {
         let pib_path = dir.path().join("pib");
         let identity = n("/home/bob/phone");
 
-        let (first, generated) = SecurityManager::auto_init(&identity, &pib_path).unwrap();
+        let (first, generated) =
+            SecurityManager::auto_init(&identity, crate::pib::file_keys_at(&pib_path), None)
+                .unwrap();
         assert!(generated);
         let (key, pk) = identity_signer(&first, &identity);
         assert!(
@@ -1180,14 +1260,16 @@ mod tests {
         drop(first);
 
         // Simulated restart: fresh managers over the same directory.
-        let (again, generated) = SecurityManager::auto_init(&identity, &pib_path).unwrap();
+        let (again, generated) =
+            SecurityManager::auto_init(&identity, crate::pib::file_keys_at(&pib_path), None)
+                .unwrap();
         assert!(!generated);
         assert_eq!(
             identity_signer(&again, &identity),
             (key.clone(), pk.clone())
         );
 
-        let pib = crate::pib::FilePib::open(&pib_path).unwrap();
+        let pib = crate::pib::FilePib::open(&pib_path, None).unwrap();
         let loaded = SecurityManager::from_pib(&pib, &identity).unwrap();
         assert_eq!(identity_signer(&loaded, &identity), (key.clone(), pk));
         assert!(loaded.trust_anchor(&key).is_some(), "self anchor reloads");
@@ -1202,18 +1284,22 @@ mod tests {
         let pib_path = dir.path().join("pib");
         let identity = n("/alice/laptop");
         let name = n("/localhost/ndn-heap/seal/alice/laptop");
-        let (first, _) = SecurityManager::auto_init(&identity, &pib_path).unwrap();
-        assert_eq!(first.secret(&name), None);
+        let (first, _) =
+            SecurityManager::auto_init(&identity, crate::pib::file_keys_at(&pib_path), None)
+                .unwrap();
+        assert_eq!(first.secret(&name).unwrap(), None);
         first.put_secret(name.clone(), &[7; 32]).unwrap();
         assert_eq!(
-            first.secret(&name).as_deref().map(Vec::as_slice),
+            first.secret(&name).unwrap().as_deref().map(Vec::as_slice),
             Some(&[7u8; 32][..])
         );
         drop(first);
-        let (again, generated) = SecurityManager::auto_init(&identity, &pib_path).unwrap();
+        let (again, generated) =
+            SecurityManager::auto_init(&identity, crate::pib::file_keys_at(&pib_path), None)
+                .unwrap();
         assert!(!generated);
         assert_eq!(
-            again.secret(&name).as_deref().map(Vec::as_slice),
+            again.secret(&name).unwrap().as_deref().map(Vec::as_slice),
             Some(&[7u8; 32][..])
         );
         #[cfg(unix)]
@@ -1231,8 +1317,8 @@ mod tests {
         }
         let memory = SecurityManager::new();
         memory.put_secret(name.clone(), &[1; 32]).unwrap();
-        assert!(memory.secret(&name).is_some());
-        assert!(SecurityManager::new().secret(&name).is_none());
+        assert!(memory.secret(&name).unwrap().is_some());
+        assert!(SecurityManager::new().secret(&name).unwrap().is_none());
     }
 
     /// With two identities in one PIB, the requested one is loaded with its
@@ -1245,9 +1331,11 @@ mod tests {
         let alice = n("/home/bob/alice");
         let carol = n("/home/bob/carol");
 
-        let (a, _) = SecurityManager::auto_init(&alice, &pib_path).unwrap();
+        let (a, _) =
+            SecurityManager::auto_init(&alice, crate::pib::file_keys_at(&pib_path), None).unwrap();
         let alice_key = identity_signer(&a, &alice);
-        let (c, generated) = SecurityManager::auto_init(&carol, &pib_path).unwrap();
+        let (c, generated) =
+            SecurityManager::auto_init(&carol, crate::pib::file_keys_at(&pib_path), None).unwrap();
         assert!(
             generated,
             "carol has no key yet; alice's must not be reused"
@@ -1255,7 +1343,7 @@ mod tests {
         let carol_key = identity_signer(&c, &carol);
         assert_ne!(alice_key.0, carol_key.0);
 
-        let pib = crate::pib::FilePib::open(&pib_path).unwrap();
+        let pib = crate::pib::FilePib::open(&pib_path, None).unwrap();
         for (identity, expected) in [(&alice, &alice_key), (&carol, &carol_key)] {
             let mgr = SecurityManager::from_pib(&pib, identity).unwrap();
             assert_eq!(&identity_signer(&mgr, identity), expected);
@@ -1265,7 +1353,9 @@ mod tests {
                 .map(|s| s.identity)
                 .collect();
             assert_eq!(signing, vec![alice.clone(), carol.clone()]);
-            let (reloaded, generated) = SecurityManager::auto_init(identity, &pib_path).unwrap();
+            let (reloaded, generated) =
+                SecurityManager::auto_init(identity, crate::pib::file_keys_at(&pib_path), None)
+                    .unwrap();
             assert!(!generated);
             assert_eq!(&identity_signer(&reloaded, identity), expected);
         }
@@ -1277,9 +1367,10 @@ mod tests {
     #[test]
     fn identity_without_a_valid_certificate_is_not_loaded() {
         let dir = tempfile::tempdir().unwrap();
-        let pib = crate::pib::FilePib::new(dir.path()).unwrap();
+        let pib =
+            crate::pib::FilePib::create(dir.path(), None, crate::keeper::KeyStore::File).unwrap();
         let node = n("/home/bob/node");
-        SecurityManager::auto_init(&node, dir.path()).unwrap();
+        SecurityManager::auto_init(&node, crate::pib::file_keys_at(dir.path()), None).unwrap();
         let stale = n("/work/acme/member/node/KEY/k1");
         let signer = pib.generate_ed25519(&stale).unwrap();
         let cert = Certificate {
@@ -1314,7 +1405,8 @@ mod tests {
             ("/legacy/plain", "/legacy/plain/KEY/0123abcd"),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let pib = crate::pib::FilePib::new(dir.path()).unwrap();
+            let pib = crate::pib::FilePib::create(dir.path(), None, crate::keeper::KeyStore::File)
+                .unwrap();
             let identity = n(identity);
             let legacy_key = n(legacy_key);
             let signer = pib.generate_ecdsa_p256(&legacy_key).unwrap();
@@ -1339,7 +1431,9 @@ mod tests {
                 (legacy_key.clone(), pk.clone())
             );
 
-            let (mgr, generated) = SecurityManager::auto_init(&identity, dir.path()).unwrap();
+            let (mgr, generated) =
+                SecurityManager::auto_init(&identity, crate::pib::file_keys_at(dir.path()), None)
+                    .unwrap();
             assert!(!generated, "legacy key must be reused, not replaced");
             assert_eq!(identity_signer(&mgr, &identity), (legacy_key, pk));
         }

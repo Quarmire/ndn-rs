@@ -1,11 +1,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::Engine as _;
 use bytes::Bytes;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use ndn_packet::Name;
 
+use crate::keeper::{
+    self, CUSTODY_FILE, CustodyRecord, KEY_SERVICE, KeeperEntry, KeeperError, KeyStore,
+    KeyStoreRefusal, SECRET_SERVICE, SecretKeeper,
+};
 use crate::signer::{EcdsaP256Signer, Ed25519Signer};
 use crate::{Signer, TrustError, cert_cache::Certificate, secure_fs};
 
@@ -21,6 +27,10 @@ pub enum PibError {
     Corrupt(String),
     #[error("invalid name")]
     InvalidName,
+    /// A key or secret not opened or made, decided from its custody record
+    /// and the keeper ([`crate::keeper`]).
+    #[error(transparent)]
+    KeyStore(#[from] KeyStoreRefusal),
 }
 
 impl From<PibError> for TrustError {
@@ -36,10 +46,12 @@ impl From<PibError> for TrustError {
 /// <root>/
 ///   keys/<sha256>/
 ///     name.uri              # NDN name in URI form
-///     private.pkcs8.der     # PKCS#8 PrivateKeyInfo DER (algorithm OID
-///                           # carries Ed25519 / ECDSA-P256 / …)
+///     private.pkcs8.der     # a file key: PKCS#8 PrivateKeyInfo DER
+///                           # (algorithm OID carries Ed25519 / ECDSA-P256 / …)
 ///     private.key           # Legacy 32-byte raw Ed25519 seed — read
 ///                           # path kept for back-compat
+///     custody.toml          # a kept key: its record (crate::keeper), and
+///     private.sealed        # the PKCS#8 sealed by the keeper's secret
 ///     certs/<sha256>.data   # each certificate of the key as signed Data,
 ///                           # named `<key>/<issuer-id>/<version>`
 ///     cert.ndnc             # NDNC summary of a certificate that has no
@@ -54,9 +66,20 @@ impl From<PibError> for TrustError {
 ///     root.safebag          # lives, and its passphrase-sealed SafeBag
 ///   secrets/<sha256>/       # key material that is not a signing key
 ///     name.uri              # (e.g. a device's X25519 recipient secret),
-///     secret                # by name: the raw octets
+///     secret                # by name: the raw octets, or kept as
+///     custody.toml          # a record and
+///     secret.sealed         # the sealed octets
+///   custody.toml            # `new_keys`: where new keys and secrets go
 ///   default-identity        # the node's default identity, NDN URI (optional)
 /// ```
+///
+/// **Custody** ([`crate::keeper`]). A key or secret with a `custody.toml`
+/// is opened only through the process's [`SecretKeeper`], never from a
+/// file: a plaintext beside a record is refused (an interrupted
+/// [`protect`](Self::protect)), and a record with no keeper is refused —
+/// nothing falls back in either direction. New keys and secrets go where
+/// the PIB's policy ([`set_new_keys`](Self::set_new_keys)) says; with none
+/// recorded, into a reachable keeper, else they are refused.
 ///
 /// A key holds any number of certificates (NDN Certificate Format v2): a
 /// renewal adds one under a new name while the one it replaces stays valid.
@@ -81,18 +104,42 @@ impl From<PibError> for TrustError {
 #[derive(Clone)]
 pub struct FilePib {
     root: PathBuf,
+    keeper: Option<Arc<dyn SecretKeeper>>,
 }
 
 impl FilePib {
-    pub fn new(root: impl Into<PathBuf>) -> Result<Self, PibError> {
+    /// The PIB at `root`, created when missing. `keeper` keeps the secrets
+    /// of the keys and secrets recorded as kept (`None`: this process has
+    /// none, and such keys are refused).
+    pub fn new(
+        root: impl Into<PathBuf>,
+        keeper: Option<Arc<dyn SecretKeeper>>,
+    ) -> Result<Self, PibError> {
         let root = root.into();
         secure_fs::create_private_dir_all(&root.join("keys"))?;
         secure_fs::create_private_dir_all(&root.join("anchors"))?;
         secure_fs::repair_tree(&root)?;
-        Ok(Self { root })
+        Ok(Self { root, keeper })
     }
 
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self, PibError> {
+    /// [`new`](Self::new), recording the operator's choice of where new
+    /// keys and secrets go ([`set_new_keys`](Self::set_new_keys)): what
+    /// creating a PIB with `--key-store` does.
+    pub fn create(
+        root: impl Into<PathBuf>,
+        keeper: Option<Arc<dyn SecretKeeper>>,
+        new_keys: KeyStore,
+    ) -> Result<Self, PibError> {
+        let pib = Self::new(root, keeper)?;
+        pib.set_new_keys(new_keys)?;
+        Ok(pib)
+    }
+
+    /// The existing PIB at `root` (see [`new`](Self::new) for `keeper`).
+    pub fn open(
+        root: impl Into<PathBuf>,
+        keeper: Option<Arc<dyn SecretKeeper>>,
+    ) -> Result<Self, PibError> {
         let root = root.into();
         // NotFound only when there is no PIB: a PIB this user may not read
         // is reported as that, not as missing.
@@ -110,11 +157,95 @@ impl FilePib {
             }));
         }
         secure_fs::repair_tree(&root)?;
-        Ok(Self { root })
+        Ok(Self { root, keeper })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The keeper this PIB was opened with.
+    pub fn keeper(&self) -> Option<&Arc<dyn SecretKeeper>> {
+        self.keeper.as_ref()
+    }
+
+    /// Where new keys and secrets go (`<pib>/custody.toml` `new_keys`),
+    /// `None` when no choice is recorded.
+    pub fn new_keys(&self) -> Result<Option<KeyStore>, PibError> {
+        let path = self.root.join(CUSTODY_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => keeper::decode_policy(&text)
+                .map_err(|e| PibError::Corrupt(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(PibError::Io(e)),
+        }
+    }
+
+    /// Record where new keys and secrets go: an operator's choice
+    /// (`--key-store`). Keys already kept stay where they are
+    /// ([`protect`](Self::protect) moves a file key).
+    pub fn set_new_keys(&self, store: KeyStore) -> Result<(), PibError> {
+        secure_fs::write_private(&self.root.join(CUSTODY_FILE), keeper::encode_policy(store))?;
+        Ok(())
+    }
+
+    /// Where the private key of `key_name` is kept, decided from its
+    /// directory (`None`: the PIB holds no private key of it). A record of a
+    /// kind no keeper keeps is refused.
+    pub fn key_custody(&self, key_name: &Name) -> Result<Option<KeyStore>, PibError> {
+        let Some(dir) = self.existing_key_dir(key_name) else {
+            return Ok(None);
+        };
+        Ok(match custody_in(&dir, KEY_PLAIN)? {
+            Custody::Absent => None,
+            Custody::File => Some(KeyStore::File),
+            Custody::Record { record, .. } if record.kind == KeyStore::OsKeyring.as_str() => {
+                Some(KeyStore::OsKeyring)
+            }
+            Custody::Record { record, .. } => {
+                return Err(KeyStoreRefusal::Unknown {
+                    key: key_name.to_string(),
+                    kind: record.kind,
+                }
+                .into());
+            }
+        })
+    }
+
+    /// Move the file key `key_name` into the keeper (SHAPES-R8 §3.5): probe
+    /// the keeper (refusing before anything is touched), write
+    /// `private.sealed` and put its secret, write `custody.toml` by rename
+    /// (the commit point), open the key through the keeper and compare its
+    /// public key, then shred the plaintext. A crash before the record
+    /// leaves the file key authoritative (this overwrites the leftovers);
+    /// after it, the key is refused `key-store-inconsistent` until this is
+    /// run again, which finishes the last two steps. A key kept already is
+    /// left as it is. Shredding does not reach copies in backups or
+    /// snapshots.
+    pub fn protect(&self, key_name: &Name) -> Result<(), PibError> {
+        let item = self.key_item(key_name)?;
+        self.protect_item(&item)
+    }
+
+    /// [`protect`](Self::protect) for the secret kept under `name`.
+    pub fn protect_secret(&self, name: &Name) -> Result<(), PibError> {
+        let item = self.secret_item(name)?;
+        self.protect_item(&item)
+    }
+
+    /// Protect every file key and secret of the PIB, then record that new
+    /// ones go to the keeper (`protect --all`).
+    pub fn protect_all(&self) -> Result<(), PibError> {
+        self.keeper_probe(&self.root.display().to_string())?;
+        for key in self.list_keys()? {
+            if self.key_custody(&key)? == Some(KeyStore::File) {
+                self.protect(&key)?;
+            }
+        }
+        for name in list_names_in(&self.root.join(SECRETS_DIR))? {
+            self.protect_secret(&name)?;
+        }
+        self.set_new_keys(KeyStore::OsKeyring)
     }
 
     /// Generate a new Ed25519 key using a cryptographically random seed,
@@ -135,13 +266,11 @@ impl FilePib {
         seed: &[u8; 32],
     ) -> Result<Ed25519Signer, PibError> {
         let signer = Ed25519Signer::from_seed(seed, key_name.clone());
-        let pkcs8 = zeroize::Zeroizing::new(
+        let pkcs8 = Zeroizing::new(
             crate::safebag::ed25519_seed_to_pkcs8(seed)
                 .map_err(|e| PibError::Corrupt(format!("ed25519 → pkcs8: {e}")))?,
         );
-        let dir = self.key_dir(key_name)?;
-        secure_fs::write_private(&dir.join("private.pkcs8.der"), &pkcs8)?;
-        secure_fs::write_private(&dir.join("name.uri"), name_to_uri(key_name))?;
+        self.write_new_key(key_name, &pkcs8, &signer.public_key().unwrap_or_default())?;
         Ok(signer)
     }
 
@@ -152,53 +281,35 @@ impl FilePib {
         use p256_ecdsa::SecretKey;
         use p256_ecdsa::pkcs8::EncodePrivateKey;
         let sk = SecretKey::random(&mut rand_core::OsRng);
-        let pkcs8 = sk
-            .to_pkcs8_der()
-            .map_err(|e| PibError::Corrupt(format!("ecdsa → pkcs8: {e}")))?;
-        let signer = EcdsaP256Signer::from_pkcs8_der(pkcs8.as_bytes(), key_name.clone())
+        let pkcs8 = Zeroizing::new(
+            sk.to_pkcs8_der()
+                .map_err(|e| PibError::Corrupt(format!("ecdsa → pkcs8: {e}")))?
+                .as_bytes()
+                .to_vec(),
+        );
+        let signer = EcdsaP256Signer::from_pkcs8_der(&pkcs8, key_name.clone())
             .map_err(|e| PibError::Corrupt(format!("ecdsa from_pkcs8: {e}")))?;
-        let dir = self.key_dir(key_name)?;
-        secure_fs::write_private(&dir.join("private.pkcs8.der"), pkcs8.as_bytes())?;
-        secure_fs::write_private(&dir.join("name.uri"), name_to_uri(key_name))?;
+        self.write_new_key(key_name, &pkcs8, &signer.public_key().unwrap_or_default())?;
         Ok(signer)
     }
 
-    /// Load the persisted signing key. The algorithm is dispatched at
-    /// read time from the PKCS#8 OID, or for legacy keys from the raw
-    /// 32-byte seed shape (defaults to Ed25519).
+    /// Load the persisted signing key, as its directory records it: a file
+    /// key (algorithm dispatched from the PKCS#8 OID, or for legacy keys
+    /// from the raw 32-byte seed shape), or a kept key opened through the
+    /// keeper and checked against its recorded public key.
     pub fn get_signer(&self, key_name: &Name) -> Result<Arc<dyn Signer>, PibError> {
-        let dir = self
-            .existing_key_dir(key_name)
-            .ok_or_else(|| PibError::KeyNotFound(name_to_uri(key_name)))?;
-
-        if let Ok(pkcs8) = std::fs::read(dir.join("private.pkcs8.der")) {
-            return signer_from_pkcs8(&pkcs8, key_name);
-        }
-
-        // Legacy 32-byte raw-Ed25519-seed format.
-        match std::fs::read(dir.join("private.key")) {
-            Ok(seed_bytes) => {
-                if seed_bytes.len() != 32 {
-                    return Err(PibError::Corrupt(
-                        "private.key must be exactly 32 bytes (legacy Ed25519 seed)".into(),
-                    ));
-                }
-                let mut seed = [0u8; 32];
-                seed.copy_from_slice(&seed_bytes);
-                Ok(Arc::new(Ed25519Signer::from_seed(&seed, key_name.clone())))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(PibError::KeyNotFound(name_to_uri(key_name)))
-            }
-            Err(e) => Err(PibError::Io(e)),
-        }
+        let pkcs8 = self.export_pkcs8(key_name)?;
+        signer_from_pkcs8(&pkcs8, key_name)
     }
 
-    /// Delete `key_name` with its certificates. Its private key file is
-    /// overwritten before removal ([`secure_fs::shred_file`]).
+    /// Delete `key_name` with its certificates. A file key is overwritten
+    /// before removal ([`secure_fs::shred_file`]); a kept key's sealed file
+    /// too, and its keeper entry is forgotten (when this process has the
+    /// keeper; otherwise the entry stays, logged).
     pub fn delete_key(&self, key_name: &Name) -> Result<(), PibError> {
         if let Some(dir) = self.existing_key_dir(key_name) {
-            for secret in ["private.pkcs8.der", "private.key"] {
+            self.forget_record(&dir, KEY_SEALED, key_name);
+            for secret in KEY_PLAIN {
                 secure_fs::shred_file(&dir.join(secret))?;
             }
             std::fs::remove_dir_all(dir)?;
@@ -206,11 +317,11 @@ impl FilePib {
         Ok(())
     }
 
-    /// Whether the PIB holds the private key of `key_name` (without reading
-    /// it).
+    /// Whether the PIB holds the private key of `key_name`, in a file or
+    /// kept (without reading it).
     pub fn has_private_key(&self, key_name: &Name) -> bool {
         self.existing_key_dir(key_name).is_some_and(|dir| {
-            dir.join("private.pkcs8.der").is_file() || dir.join("private.key").is_file()
+            dir.join(CUSTODY_FILE).is_file() || KEY_PLAIN.iter().any(|f| dir.join(f).is_file())
         })
     }
 
@@ -219,29 +330,35 @@ impl FilePib {
     }
 
     /// Keep `secret` under `name`: key material that is not a signing key,
-    /// such as a device's X25519 recipient secret, stored owner-only like a
-    /// private key (`secrets/<sha256>/secret`). Replaces what was kept
+    /// such as a device's X25519 recipient secret, where the PIB keeps new
+    /// keys ([`new_keys`](Self::new_keys)): sealed by the keeper, or
+    /// owner-only in `secrets/<sha256>/secret`. Replaces what was kept
     /// under `name`.
     pub fn store_secret(&self, name: &Name, secret: &[u8]) -> Result<(), PibError> {
+        let store = self.new_item_store(name)?;
         let dir = self.root.join(SECRETS_DIR).join(name_hash(name));
         secure_fs::create_private_dir_all(&dir)?;
-        secure_fs::write_private(&dir.join(SECRET_FILE), secret)?;
         secure_fs::write_private(&dir.join("name.uri"), name_to_uri(name))?;
-        Ok(())
+        let item = self.secret_item(name)?;
+        self.write_item(&item, store, secret, "")
     }
 
     /// The secret kept under `name` ([`store_secret`](Self::store_secret)),
-    /// `None` if none is.
-    pub fn secret(&self, name: &Name) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, PibError> {
-        let path = self
-            .root
-            .join(SECRETS_DIR)
-            .join(name_hash(name))
-            .join(SECRET_FILE);
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(zeroize::Zeroizing::new(bytes))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(PibError::Io(e)),
+    /// `None` if none is. A kept secret is opened through the keeper only.
+    pub fn secret(&self, name: &Name) -> Result<Option<Zeroizing<Vec<u8>>>, PibError> {
+        let item = self.secret_item(name)?;
+        match custody_in(&item.dir, SECRET_PLAIN)? {
+            Custody::Absent => Ok(None),
+            Custody::File => Ok(Some(Zeroizing::new(std::fs::read(
+                item.dir.join(SECRET_FILE),
+            )?))),
+            Custody::Record {
+                plaintext: true, ..
+            } => Err(KeyStoreRefusal::Inconsistent {
+                key: name.to_string(),
+            }
+            .into()),
+            Custody::Record { record, .. } => self.open_recorded(&item, &record).map(Some),
         }
     }
 
@@ -381,38 +498,41 @@ impl FilePib {
             )));
         }
         // Fail fast on unsupported algorithms before writing to disk.
-        let _ = signer_from_pkcs8(&pkcs8, key_name)?;
+        let signer = signer_from_pkcs8(&pkcs8, key_name)?;
+        let pkcs8 = Zeroizing::new(pkcs8);
+        self.write_new_key(key_name, &pkcs8, &signer.public_key().unwrap_or_default())?;
         let dir = self.key_dir(key_name)?;
-        secure_fs::write_private(&dir.join("private.pkcs8.der"), &pkcs8)?;
-        secure_fs::write_private(&dir.join("name.uri"), name_to_uri(key_name))?;
         self.store_cert_wire(&dir, &cert.name, &bag.certificate)?;
         Ok(cert)
     }
 
-    /// Read the stored private key as PKCS#8 `PrivateKeyInfo` DER. Handles
-    /// both the current `private.pkcs8.der` format and the legacy 32-byte
-    /// raw Ed25519 seed (re-encoded to PKCS#8 on the fly). The returned
+    /// Read the stored private key as PKCS#8 `PrivateKeyInfo` DER, as the
+    /// key's directory records it: a file key (the current
+    /// `private.pkcs8.der`, or the legacy 32-byte raw Ed25519 seed
+    /// re-encoded to PKCS#8 on the fly), or a kept key opened through the
+    /// keeper and checked against its recorded public key. The returned
     /// bytes are the *unencrypted* secret — callers must not persist or log
     /// them; [`Self::export_safebag`] wraps them under a passphrase.
-    pub fn export_pkcs8(&self, key_name: &Name) -> Result<Vec<u8>, PibError> {
-        let dir = self
-            .existing_key_dir(key_name)
-            .ok_or_else(|| PibError::KeyNotFound(name_to_uri(key_name)))?;
-        if let Ok(pkcs8) = std::fs::read(dir.join("private.pkcs8.der")) {
-            return Ok(pkcs8);
+    pub fn export_pkcs8(&self, key_name: &Name) -> Result<Zeroizing<Vec<u8>>, PibError> {
+        let item = self.key_item(key_name)?;
+        if !item.dir.exists() {
+            return Err(PibError::KeyNotFound(name_to_uri(key_name)));
         }
-        // Legacy 32-byte raw-Ed25519-seed format.
-        let seed_bytes = std::fs::read(dir.join("private.key"))
-            .map_err(|_| PibError::KeyNotFound(name_to_uri(key_name)))?;
-        if seed_bytes.len() != 32 {
-            return Err(PibError::Corrupt(
-                "private.key must be exactly 32 bytes (legacy Ed25519 seed)".into(),
-            ));
+        match custody_in(&item.dir, KEY_PLAIN)? {
+            Custody::Absent => Err(PibError::KeyNotFound(name_to_uri(key_name))),
+            Custody::File => read_file_key(&item.dir),
+            Custody::Record {
+                plaintext: true, ..
+            } => Err(KeyStoreRefusal::Inconsistent {
+                key: key_name.to_string(),
+            }
+            .into()),
+            Custody::Record { record, .. } => {
+                let pkcs8 = self.open_recorded(&item, &record)?;
+                check_recorded_key(&pkcs8, key_name, &record)?;
+                Ok(pkcs8)
+            }
         }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&seed_bytes);
-        crate::safebag::ed25519_seed_to_pkcs8(&seed)
-            .map_err(|e| PibError::Corrupt(format!("legacy seed → pkcs8: {e}")))
     }
 
     /// Export a stored identity as an ndn-cxx-compatible `SafeBag` (TLV
@@ -617,6 +737,289 @@ impl FilePib {
         if dir.exists() { Some(dir) } else { None }
     }
 
+    fn key_item<'a>(&self, name: &'a Name) -> Result<Item<'a>, PibError> {
+        Ok(Item {
+            name,
+            dir: self.root.join("keys").join(name_hash(name)),
+            service: KEY_SERVICE,
+            plain: KEY_PLAIN,
+            sealed: KEY_SEALED,
+            is_key: true,
+        })
+    }
+
+    fn secret_item<'a>(&self, name: &'a Name) -> Result<Item<'a>, PibError> {
+        Ok(Item {
+            name,
+            dir: self.root.join(SECRETS_DIR).join(name_hash(name)),
+            service: SECRET_SERVICE,
+            plain: SECRET_PLAIN,
+            sealed: SECRET_SEALED,
+            is_key: false,
+        })
+    }
+
+    /// The keeper entry of `name`: bound to this PIB's canonical path, so a
+    /// PIB moved or copied elsewhere finds none.
+    fn entry_for(&self, service: &str, name: &Name) -> KeeperEntry {
+        let root = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        KeeperEntry {
+            service: service.to_owned(),
+            account: format!("{name} @ {}", root.display()),
+        }
+    }
+
+    /// The keeper, reachable and unlocked; `what` names what needs it.
+    fn keeper_probe(&self, what: &str) -> Result<&Arc<dyn SecretKeeper>, PibError> {
+        let keeper = self
+            .keeper
+            .as_ref()
+            .ok_or_else(|| KeyStoreRefusal::NotBuilt {
+                key: what.to_owned(),
+            })?;
+        keeper.probe().map_err(|error| KeyStoreRefusal::Keeper {
+            key: what.to_owned(),
+            error,
+        })?;
+        Ok(keeper)
+    }
+
+    /// Where a new key or secret `name` goes, decided before anything is
+    /// written: the recorded policy, else a reachable keeper, else refused.
+    fn new_item_store(&self, name: &Name) -> Result<KeyStore, PibError> {
+        match self.new_keys()? {
+            Some(KeyStore::File) => Ok(KeyStore::File),
+            Some(KeyStore::OsKeyring) => {
+                self.keeper_probe(&name.to_string())?;
+                Ok(KeyStore::OsKeyring)
+            }
+            None => {
+                let no_default = |reason: String| KeyStoreRefusal::NoDefault {
+                    pib: self.root.display().to_string(),
+                    reason,
+                };
+                let Some(keeper) = &self.keeper else {
+                    return Err(no_default("this build has no OS keychain support".into()).into());
+                };
+                match keeper.probe() {
+                    Ok(()) => Ok(KeyStore::OsKeyring),
+                    Err(KeeperError::Unreachable { reason }) => Err(no_default(reason).into()),
+                    Err(error) => Err(KeyStoreRefusal::Keeper {
+                        key: name.to_string(),
+                        error,
+                    }
+                    .into()),
+                }
+            }
+        }
+    }
+
+    /// Persist a new private key `pkcs8` (public half `public_key`) where
+    /// the PIB keeps new keys.
+    fn write_new_key(
+        &self,
+        key_name: &Name,
+        pkcs8: &[u8],
+        public_key: &[u8],
+    ) -> Result<(), PibError> {
+        let store = self.new_item_store(key_name)?;
+        let dir = self.key_dir(key_name)?;
+        secure_fs::write_private(&dir.join("name.uri"), name_to_uri(key_name))?;
+        let item = self.key_item(key_name)?;
+        let public_key = base64::engine::general_purpose::STANDARD.encode(public_key);
+        self.write_item(&item, store, pkcs8, &public_key)
+    }
+
+    /// Replace what `item` holds with `plain`, kept in `store`.
+    fn write_item(
+        &self,
+        item: &Item<'_>,
+        store: KeyStore,
+        plain: &[u8],
+        public_key: &str,
+    ) -> Result<(), PibError> {
+        match store {
+            KeyStore::File => {
+                self.forget_record(&item.dir, item.sealed, item.name);
+                for extra in &item.plain[1..] {
+                    secure_fs::shred_file(&item.dir.join(extra))?;
+                }
+                secure_fs::write_private(&item.dir.join(item.plain[0]), plain)?;
+            }
+            KeyStore::OsKeyring => {
+                let keeper = self.keeper_probe(&item.name.to_string())?;
+                self.seal_item(item, keeper.as_ref(), plain, public_key)?;
+                for file in item.plain {
+                    secure_fs::shred_file(&item.dir.join(file))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Seal `plain` under a fresh secret, put the secret in `keeper`, then
+    /// write the record (by rename: the commit point).
+    fn seal_item(
+        &self,
+        item: &Item<'_>,
+        keeper: &dyn SecretKeeper,
+        plain: &[u8],
+        public_key: &str,
+    ) -> Result<CustodyRecord, PibError> {
+        let secret = keeper::new_secret().map_err(PibError::Corrupt)?;
+        let sealed =
+            keeper::seal(&secret, &item.name.to_string(), plain).map_err(PibError::Corrupt)?;
+        secure_fs::write_private(&item.dir.join(item.sealed), sealed)?;
+        let entry = self.entry_for(item.service, item.name);
+        keeper
+            .put(&entry, &secret)
+            .map_err(|error| KeyStoreRefusal::Keeper {
+                key: item.name.to_string(),
+                error,
+            })?;
+        let record = CustodyRecord {
+            kind: keeper.kind().to_owned(),
+            entry,
+            public_key: public_key.to_owned(),
+        };
+        secure_fs::write_private(&item.dir.join(CUSTODY_FILE), record.encode())?;
+        Ok(record)
+    }
+
+    /// The plaintext of a kept item, through the keeper only.
+    fn open_recorded(
+        &self,
+        item: &Item<'_>,
+        record: &CustodyRecord,
+    ) -> Result<Zeroizing<Vec<u8>>, PibError> {
+        let key = item.name.to_string();
+        let Some(keeper) = &self.keeper else {
+            return Err(if record.kind == KeyStore::OsKeyring.as_str() {
+                KeyStoreRefusal::NotBuilt { key }
+            } else {
+                KeyStoreRefusal::Unknown {
+                    key,
+                    kind: record.kind.clone(),
+                }
+            }
+            .into());
+        };
+        if record.kind != keeper.kind() {
+            return Err(KeyStoreRefusal::Unknown {
+                key,
+                kind: record.kind.clone(),
+            }
+            .into());
+        }
+        // The entry of this PIB at its path now: a record carried from
+        // another path names an entry this PIB does not own.
+        let entry = self.entry_for(item.service, item.name);
+        if record.entry != entry {
+            return Err(KeyStoreRefusal::Keeper {
+                key,
+                error: KeeperError::Missing { at: entry },
+            }
+            .into());
+        }
+        let secret = keeper
+            .get(&entry)
+            .map_err(|error| KeyStoreRefusal::Keeper {
+                key: key.clone(),
+                error,
+            })?;
+        let sealed = std::fs::read(item.dir.join(item.sealed))?;
+        keeper::open(&secret, &key, &sealed).ok_or_else(|| KeyStoreRefusal::WrongKey { key }.into())
+    }
+
+    /// Remove `dir`'s record and sealed file (shredded), forgetting the
+    /// keeper entry when this process has the keeper. Best effort: what
+    /// cannot be removed is logged.
+    fn forget_record(&self, dir: &Path, sealed: &str, name: &Name) {
+        let path = dir.join(CUSTODY_FILE);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            match (CustodyRecord::decode(&text), &self.keeper) {
+                (Ok(record), Some(keeper)) => {
+                    if let Err(e) = keeper.delete(&record.entry) {
+                        tracing::warn!(target: "security", %name, entry = %record.entry, error = %e, "could not remove the keychain entry");
+                    }
+                }
+                (Ok(record), None) => {
+                    tracing::warn!(target: "security", %name, entry = %record.entry, "no keychain in this process: its entry stays");
+                }
+                (Err(e), _) => {
+                    tracing::warn!(target: "security", %name, error = %e, "unreadable custody record removed");
+                }
+            }
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!(target: "security", %name, error = %e, "could not remove the custody record");
+            }
+        }
+        if let Err(e) = secure_fs::shred_file(&dir.join(sealed)) {
+            tracing::warn!(target: "security", %name, error = %e, "could not remove the sealed file");
+        }
+    }
+
+    /// The plaintext of a file item.
+    fn read_plain(item: &Item<'_>) -> Result<Zeroizing<Vec<u8>>, PibError> {
+        if item.is_key {
+            read_file_key(&item.dir)
+        } else {
+            Ok(Zeroizing::new(std::fs::read(item.dir.join(SECRET_FILE))?))
+        }
+    }
+
+    /// SHAPES-R8 §3.5 over one key or secret (see [`protect`](Self::protect)).
+    fn protect_item(&self, item: &Item<'_>) -> Result<(), PibError> {
+        let record = match custody_in(&item.dir, item.plain)? {
+            Custody::Absent => {
+                return Err(PibError::KeyNotFound(name_to_uri(item.name)));
+            }
+            Custody::Record {
+                plaintext: false, ..
+            } => return Ok(()),
+            Custody::Record { record, .. } => {
+                self.keeper_probe(&item.name.to_string())?;
+                record
+            }
+            Custody::File => {
+                let keeper = self.keeper_probe(&item.name.to_string())?;
+                let plain = Self::read_plain(item)?;
+                let public_key = if item.is_key {
+                    let signer = signer_from_pkcs8(&plain, item.name)?;
+                    base64::engine::general_purpose::STANDARD
+                        .encode(signer.public_key().unwrap_or_default())
+                } else {
+                    String::new()
+                };
+                self.seal_item(item, keeper.as_ref(), &plain, &public_key)?
+            }
+        };
+        // Past the commit point: the kept item must open and be the
+        // plaintext's before the plaintext goes.
+        let plain = Self::read_plain(item)?;
+        let opened = self.open_recorded(item, &record)?;
+        let same = if item.is_key {
+            check_recorded_key(&opened, item.name, &record)?;
+            let a = signer_from_pkcs8(&opened, item.name)?.public_key();
+            let b = signer_from_pkcs8(&plain, item.name)?.public_key();
+            a.is_some() && a == b
+        } else {
+            opened.as_slice() == plain.as_slice()
+        };
+        if !same {
+            return Err(PibError::Corrupt(format!(
+                "the plaintext beside the custody record of {} is not the kept one: neither is \
+                 removed; inspect {} (the kept one is what the record names)",
+                item.name,
+                item.dir.display()
+            )));
+        }
+        for file in item.plain {
+            secure_fs::shred_file(&item.dir.join(file))?;
+        }
+        Ok(())
+    }
+
     fn anchor_dir(&self, name: &Name) -> Result<PathBuf, PibError> {
         let dir = self.root.join("anchors").join(name_hash(name));
         secure_fs::create_private_dir_all(&dir)?;
@@ -630,6 +1033,89 @@ const DEFAULT_IDENTITY_FILE: &str = "default-identity";
 const SECRETS_DIR: &str = "secrets";
 /// The secret's octets in its directory.
 const SECRET_FILE: &str = "secret";
+/// A file key's plaintext: PKCS#8 (written), then the legacy raw seed.
+const KEY_PLAIN: &[&str] = &["private.pkcs8.der", "private.key"];
+/// A kept key's sealed PKCS#8.
+const KEY_SEALED: &str = "private.sealed";
+const SECRET_PLAIN: &[&str] = &[SECRET_FILE];
+/// A kept secret's sealed octets.
+const SECRET_SEALED: &str = "secret.sealed";
+
+/// One key or secret directory and its file names.
+struct Item<'a> {
+    name: &'a Name,
+    dir: PathBuf,
+    service: &'static str,
+    /// Plaintext files; the first is the one written.
+    plain: &'static [&'static str],
+    sealed: &'static str,
+    is_key: bool,
+}
+
+/// What a key or secret directory holds, decided from the record.
+enum Custody {
+    Absent,
+    File,
+    Record {
+        record: CustodyRecord,
+        /// A plaintext file beside the record: an interrupted move.
+        plaintext: bool,
+    },
+}
+
+fn custody_in(dir: &Path, plain: &[&str]) -> Result<Custody, PibError> {
+    let has_plain = plain.iter().any(|f| dir.join(f).is_file());
+    let path = dir.join(CUSTODY_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Custody::Record {
+            record: CustodyRecord::decode(&text)
+                .map_err(|e| PibError::Corrupt(format!("{}: {e}", path.display())))?,
+            plaintext: has_plain,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(if has_plain {
+            Custody::File
+        } else {
+            Custody::Absent
+        }),
+        Err(e) => Err(PibError::Io(e)),
+    }
+}
+
+/// A file key's PKCS#8: `private.pkcs8.der`, else the legacy raw seed.
+fn read_file_key(dir: &Path) -> Result<Zeroizing<Vec<u8>>, PibError> {
+    match std::fs::read(dir.join(KEY_PLAIN[0])) {
+        Ok(pkcs8) => return Ok(Zeroizing::new(pkcs8)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(PibError::Io(e)),
+    }
+    let seed_bytes = Zeroizing::new(std::fs::read(dir.join(KEY_PLAIN[1]))?);
+    let seed: Zeroizing<[u8; 32]> =
+        Zeroizing::new(seed_bytes.as_slice().try_into().map_err(|_| {
+            PibError::Corrupt("private.key must be exactly 32 bytes (legacy Ed25519 seed)".into())
+        })?);
+    crate::safebag::ed25519_seed_to_pkcs8(&seed)
+        .map(Zeroizing::new)
+        .map_err(|e| PibError::Corrupt(format!("legacy seed → pkcs8: {e}")))
+}
+
+/// Refuse a kept key that is not the one its record names.
+fn check_recorded_key(
+    pkcs8: &[u8],
+    key_name: &Name,
+    record: &CustodyRecord,
+) -> Result<(), PibError> {
+    let recorded = base64::engine::general_purpose::STANDARD
+        .decode(&record.public_key)
+        .ok();
+    let opened = signer_from_pkcs8(pkcs8, key_name)?.public_key();
+    match (recorded, opened) {
+        (Some(r), Some(o)) if r == o.as_ref() => Ok(()),
+        _ => Err(KeyStoreRefusal::WrongKey {
+            key: key_name.to_string(),
+        }
+        .into()),
+    }
+}
 const NDNC_MAGIC: &[u8; 4] = b"NDNC";
 const NDNC_VERSION_V1: u8 = 1;
 const NDNC_VERSION_V2: u8 = 2;
@@ -866,6 +1352,14 @@ fn random_seed() -> [u8; 32] {
     seed
 }
 
+/// Tests: `path` made a PIB that keeps new keys in files (the operator's
+/// `--key-store file`), returned for a constructor that opens it.
+#[cfg(test)]
+pub(crate) fn file_keys_at(path: &Path) -> &Path {
+    FilePib::create(path, None, KeyStore::File).expect("a PIB keeping keys in files");
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,7 +1374,7 @@ mod tests {
 
     fn tmp_pib() -> (tempfile::TempDir, FilePib) {
         let dir = tempfile::tempdir().unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, crate::keeper::KeyStore::File).unwrap();
         (dir, pib)
     }
 
@@ -894,14 +1388,14 @@ mod tests {
     #[test]
     fn create_pib_creates_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        FilePib::new(dir.path()).unwrap();
+        FilePib::create(dir.path(), None, crate::keeper::KeyStore::File).unwrap();
         assert!(dir.path().join("keys").exists());
         assert!(dir.path().join("anchors").exists());
     }
 
     #[test]
     fn open_nonexistent_pib_errors() {
-        let r = FilePib::open("/tmp/ndn_pib_nonexistent_xyz_abc");
+        let r = FilePib::open("/tmp/ndn_pib_nonexistent_xyz_abc", None);
         assert!(r.is_err());
     }
 
@@ -925,7 +1419,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // A world-readable PIB root must not leak keys either.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let pib = FilePib::new(dir.path()).unwrap();
+        let pib = FilePib::create(dir.path(), None, crate::keeper::KeyStore::File).unwrap();
         pib.generate_ed25519(&key_name("a")).unwrap();
         pib.generate_ecdsa_p256(&key_name("b")).unwrap();
         assert_owner_only(dir.path());
@@ -945,7 +1439,7 @@ mod tests {
         set(&keydir, 0o755);
         set(&dir.path().join("keys"), 0o755);
         set(dir.path(), 0o755);
-        let pib = FilePib::open(dir.path()).unwrap();
+        let pib = FilePib::open(dir.path(), None).unwrap();
         assert_owner_only(dir.path());
         assert!(pib.get_signer(&key_name("a")).is_ok());
     }
@@ -1261,7 +1755,7 @@ mod tests {
             .unwrap();
         pib.set_default_identity(&n("/home/bob/guest/phone"))
             .unwrap();
-        let reopened = FilePib::open(dir.path()).unwrap();
+        let reopened = FilePib::open(dir.path(), None).unwrap();
         assert_eq!(
             reopened.get_default_identity().unwrap(),
             Some(n("/home/bob/guest/phone"))

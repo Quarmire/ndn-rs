@@ -226,13 +226,19 @@ pub(crate) fn recipient_secret_name(device: &Name) -> Name {
 }
 
 /// This device's recipient key: the one its key store keeps, else a new
-/// one, kept there. Made once; grants are wrapped to its public half.
+/// one, kept there. Made once; grants are wrapped to its public half. A
+/// kept key the store cannot open now (a locked keychain) is an error,
+/// never replaced.
 pub(crate) fn recipient_key(
     store: &SecurityManager,
     device: &Name,
 ) -> Result<RecipientKey, SealError> {
     let name = recipient_secret_name(device);
-    if let Some(kept) = store.secret(&name) {
+    let kept = store.secret(&name).map_err(|e| SealError::Store {
+        name: name.clone(),
+        reason: e.to_string(),
+    })?;
+    if let Some(kept) = kept {
         let mut secret =
             <[u8; 32]>::try_from(kept.as_slice()).map_err(|_| SealError::BadSecret {
                 name,
@@ -981,21 +987,74 @@ mod tests {
     #[test]
     fn the_recipient_key_is_made_once_and_stable_across_restarts() {
         let dir = tempfile::tempdir().unwrap();
+        ndn_security::FilePib::create(dir.path(), None, ndn_security::KeyStore::File).unwrap();
         let identity = n("/alice");
         let device = n("/alice/laptop");
         let (first, public) = {
-            let (sm, _) = SecurityManager::auto_init(&identity, dir.path()).unwrap();
+            let (sm, _) = SecurityManager::auto_init(&identity, dir.path(), None).unwrap();
             let key = recipient_key(&sm, &device).unwrap();
             let again = recipient_key(&sm, &device).unwrap();
             assert_eq!(key.public(), again.public(), "made once in a run");
             (key.expose().to_vec(), key.public())
         };
-        let (sm, _) = SecurityManager::auto_init(&identity, dir.path()).unwrap();
+        let (sm, _) = SecurityManager::auto_init(&identity, dir.path(), None).unwrap();
         let back = recipient_key(&sm, &device).unwrap();
         assert_eq!(back.expose().to_vec(), first, "kept across a restart");
         assert_eq!(back.public(), public);
         let other = recipient_key(&sm, &n("/alice/phone")).unwrap();
         assert_ne!(other.public(), public, "one per device");
+    }
+
+    #[test]
+    fn sealed_secrets_cover_the_heap_seal_key() {
+        use ndn_security::keeper::{KeyStore, MemoryKeeper, SecretKeeper};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = Arc::new(MemoryKeeper::new());
+        let dynk = || Some(keeper.clone() as Arc<dyn SecretKeeper>);
+        let pib = ndn_security::FilePib::new(dir.path(), dynk()).unwrap();
+        // The node key in a file (made before), then secrets kept sealed.
+        pib.set_new_keys(KeyStore::File).unwrap();
+        let identity = n("/alice");
+        let device = n("/alice/laptop");
+        drop(SecurityManager::auto_init(&identity, dir.path(), dynk()).unwrap());
+        pib.set_new_keys(KeyStore::OsKeyring).unwrap();
+        let first = {
+            let (sm, _) = SecurityManager::auto_init(&identity, dir.path(), dynk()).unwrap();
+            recipient_key(&sm, &device).unwrap().expose().to_vec()
+        };
+        // No file of the PIB holds the secret.
+        let mut stack = vec![dir.path().to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let body = std::fs::read(&path).unwrap();
+                    assert!(
+                        !body.windows(first.len()).any(|w| w == first.as_slice()),
+                        "{} holds the seal key",
+                        path.display()
+                    );
+                }
+            }
+        }
+        // A restart opens it through the keeper.
+        let (sm, _) = SecurityManager::auto_init(&identity, dir.path(), dynk()).unwrap();
+        assert_eq!(
+            recipient_key(&sm, &device).unwrap().expose().to_vec(),
+            first
+        );
+        // Locked: refused, never replaced by a new key.
+        let (sm, _) = SecurityManager::auto_init(&identity, dir.path(), dynk()).unwrap();
+        keeper.lock();
+        assert!(recipient_key(&sm, &device).is_err(), "not regenerated");
+        keeper.unlock();
+        assert_eq!(
+            recipient_key(&sm, &device).unwrap().expose().to_vec(),
+            first
+        );
     }
 
     #[test]
@@ -1009,7 +1068,10 @@ mod tests {
         };
         assert!(matches!(err, SealError::BadSecret { len: 31, .. }), "{err}");
         assert_eq!(
-            sm.secret(&recipient_secret_name(&device)).unwrap().len(),
+            sm.secret(&recipient_secret_name(&device))
+                .unwrap()
+                .unwrap()
+                .len(),
             31,
             "the stored bytes are left alone"
         );

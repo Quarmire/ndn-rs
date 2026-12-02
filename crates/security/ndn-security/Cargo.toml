@@ -93,6 +93,9 @@ ndnsec-compat = ["dep:rusqlite", "dep:pkcs1", "dep:sec1"]
 abe         = ["dep:rabe", "dep:bincode", "dep:ndn-foundation-types"]
 # Custodian trait + KeyId (was the ndn-custodian crate). Off by default.
 custodian   = ["dep:async-trait"]
+# `keeper::MemoryKeeper`: an in-process `SecretKeeper` test double (lockable,
+# emptiable) for downstream crates' tests. Never enabled by a shipped build.
+memory-keeper = []
 
 [dev-dependencies]
 tokio      = { workspace = true, features = ["rt", "macros", "sync", "time"] }
