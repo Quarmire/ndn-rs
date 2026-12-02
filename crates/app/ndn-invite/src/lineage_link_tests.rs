@@ -1,7 +1,17 @@
-//! A lineage at its bounds rides the links an ask takes (spec §16.4): the face's
-//! link service fragments the ask to the link's MTU (NDNLPv2) and the receiving
-//! forwarder's decode stage reassembles it, so the bounds of a lineage are not
-//! bounded by any one datagram.
+//! A lineage at its bounds rides the links an ask takes (spec §16.4). Over a UDP face the
+//! link service fragments the ask to the link's MTU (NDNLPv2) and the receiving forwarder's
+//! decode stage reassembles it; but not every face fragments: an NFD peer takes at most
+//! `MAX_NDN_PACKET_SIZE` (8,800 octets) whole, and the shared-memory plane between an app and
+//! its forwarder a slot of 8,960. So an ask or an answer at the lineage's bounds fits one
+//! packet of 8,800 octets.
+
+/// The most octets any face in use carries as one packet: NDN's `MAX_NDN_PACKET_SIZE`.
+const PACKET_MAX: usize = 8800;
+
+/// What a lineage at its bounds adds to an ask or an answer beyond its own octets: the
+/// `LINEAGE` field's type and length (4), and each enclosing TLV's length growing by up to
+/// 2 octets (the sealed field, the parameters, the packet).
+const LINEAGE_FRAMING: usize = 16;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,6 +30,7 @@ use ndn_transport::{Face, FaceId, FaceTable, LpLinkService, Transport};
 use tokio::net::UdpSocket;
 
 use crate::sealed::{open_ask, seal_ask};
+use crate::test_kit::{Person, alice, ask, start};
 use crate::wire::{AskBody, IntroAsk, NONCE_LEN, intro_prefix, offer_name};
 
 fn n(s: &str) -> Name {
@@ -43,7 +54,7 @@ fn data_of(tag: u8, octets: usize) -> Bytes {
 
 /// The largest lineage an ask carries: the most versions, the most octets in all.
 fn maximal_lineage() -> Vec<Bytes> {
-    let small = 300;
+    let small = 200;
     let mut lineage: Vec<Bytes> = (0..LINEAGE_VERSIONS_MAX as u8 - 1)
         .map(|tag| data_of(tag, small))
         .collect();
@@ -126,4 +137,36 @@ async fn a_maximal_lineage_ask_crosses_a_udp_face_whole() {
     let ask = IntroAsk::decode(got.app_parameters().unwrap().clone()).unwrap();
     let plain = open_ask(&seal, &aad, &ask.ephemeral, &ask.key, &ask.sealed).unwrap();
     assert_eq!(AskBody::decode(Bytes::from(plain)).unwrap(), body);
+}
+
+/// An ask and an answer at the lineage's bounds fit one packet every face carries whole:
+/// a real ask (an asker's credentials, sealed) and a real accepted answer (the inviter's
+/// credentials and its grant), each with `LINEAGE_OCTETS_MAX` more, are within 8,800 octets.
+#[tokio::test]
+async fn an_ask_and_an_answer_at_the_lineage_bounds_fit_one_packet() {
+    let a = alice().await;
+    let bob = Person::new("/bob");
+    let phone = start(&bob, "/bob/phone").await;
+    let (name, params) = ask(&phone, &a.laptop, &a.offer(), &a.secret, &[]);
+    let interest = InterestBuilder::new(intro_prefix(&a.laptop.name))
+        .lifetime(Duration::from_secs(4))
+        .app_parameters(params.to_vec())
+        .build();
+    let asked = interest.len() + LINEAGE_OCTETS_MAX + LINEAGE_FRAMING;
+    assert!(
+        asked <= PACKET_MAX,
+        "an ask at the lineage's bounds takes {asked} octets, over {PACKET_MAX}"
+    );
+    let answer = a
+        .laptop
+        .invites
+        .inner()
+        .answer_intro(&name, Some(params))
+        .await
+        .expect("the ask is answered");
+    let answered = answer.len() + LINEAGE_OCTETS_MAX + LINEAGE_FRAMING;
+    assert!(
+        answered <= PACKET_MAX,
+        "an answer at the lineage's bounds takes {answered} octets, over {PACKET_MAX}"
+    );
 }

@@ -1142,7 +1142,7 @@ checked by §4.5.2 alone, and the adoption says so
 An introduction never takes an inline version 1 alone either: it carries the
 namespace's **lineage** — the signed versions 1 to the presented one less
 one, oldest first ([invite.md](invite.md) §16.1 `LINEAGE`, at most 16
-versions in 24 KiB) — and the host adopts a `/user/<h>` it does not hold from
+versions in 4 KiB) — and the host adopts a `/user/<h>` it does not hold from
 it with no network (ndn-cert `adopt_introduced`, ndn-namespace
 `keep::adopt_introduced`; invite.md §8.2 step 5, §9.3 step 2): version 1
 checked by §4.5.2, then each next version by the continuity rule (§5.2) up

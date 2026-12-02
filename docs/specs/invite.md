@@ -1889,11 +1889,13 @@ the offer's name and in `ADMITTED`'s shape (§20).
    refused.
 6. Credentials are Data packets, whole, and at least one.
 7. A `LINEAGE` is Data packets, whole, at least one, at most `LINEAGE_VERSIONS_MAX` (16) of them in at most
-   `LINEAGE_OCTETS_MAX` (24 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
-   the answer does not read. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`). An ask
-   at these bounds is larger than one datagram of any link; it needs no segmentation of its own, as every link face's
-   link service fragments it to the link's MTU (NDNLPv2) and the receiving forwarder reassembles it: a maximal-lineage ask
-   crosses a UDP face and a QUIC link whole (`ndn-invite` `lineage_link_tests`, `ndn-face-quic` `tests/lineage.rs`).
+   `LINEAGE_OCTETS_MAX` (4 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
+   the answer does not read. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`), before
+   anything is sent: its next step is to refresh the namespace's held versions, or to have the person adopt it by name. The
+   bound is what keeps an ask or an answer within one packet of `MAX_NDN_PACKET_SIZE` (8,800 octets) with its credentials,
+   since not every face reassembles fragments: an NFD peer takes no more whole, and the shared-memory plane between an app
+   and its forwarder carries a slot of 8,960; a link that fragments (UDP, QUIC) carries it too
+   (`ndn-invite` `lineage_link_tests`, `ndn-face-quic` `tests/lineage.rs`).
 
 ## 17. Refusals and their next steps
 
