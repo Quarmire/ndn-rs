@@ -703,6 +703,11 @@ pub mod code {
     /// or copied. Params: `key`, `service`, `account`.
     pub const KEYCHAIN_ENTRY_MISSING: RefusalCode =
         RefusalCode::new("keychain-entry-missing", 500, false, NextStep::Enroll);
+    /// The keychain holds an entry for the key (or root) that this PIB did
+    /// not write (malformed, or several entries match). Params: `key`,
+    /// `service`, `account`, `reason`.
+    pub const KEYCHAIN_ENTRY_MALFORMED: RefusalCode =
+        RefusalCode::new("keychain-entry-malformed", 500, false, NextStep::FixLocal);
     /// A move into the keychain did not finish (a record and a plaintext
     /// both). Params: `key`.
     pub const KEY_STORE_INCONSISTENT: RefusalCode =
@@ -1219,6 +1224,18 @@ pub fn key_store_refusal(r: &ndn_security::KeyStoreRefusal) -> TrustRefusal {
             .with("key", key)
             .with("service", &at.service)
             .with("account", &at.account),
+            KeeperError::Malformed { at, reason } => TrustRefusal::new(
+                code::KEYCHAIN_ENTRY_MALFORMED,
+                format!(
+                    "the keychain entry {}/{} for {key} is not one this PIB wrote ({reason}): \
+                     remove or repair that entry in the keychain, or enroll this device again",
+                    at.service, at.account
+                ),
+            )
+            .with("key", key)
+            .with("service", &at.service)
+            .with("account", &at.account)
+            .with("reason", reason),
         },
     }
 }

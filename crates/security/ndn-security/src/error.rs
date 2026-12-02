@@ -44,6 +44,11 @@ pub enum TrustError {
     NoTrustAnchors { namespace: String },
     #[error("key store error: {0}")]
     KeyStore(String),
+    /// A key or secret its key store did not open or make, kept typed so
+    /// the caller maps it to its refusal code, retry and next step
+    /// (`ndn_cert::report::key_store_refusal`).
+    #[error(transparent)]
+    KeyStoreRefused(crate::keeper::KeyStoreRefusal),
     /// No identity this device holds may sign `name`. `why` names the
     /// trusted prefix and what to do: the device only follows the prefix
     /// covering `name` (verify only; enroll in it to publish), or no identity

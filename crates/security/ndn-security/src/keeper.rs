@@ -100,6 +100,14 @@ pub enum KeeperError {
     /// copied from elsewhere.
     #[error("the OS keychain holds no entry {at}")]
     Missing { at: KeeperEntry },
+    /// An entry is there but holds nothing this PIB wrote (not a 32-octet
+    /// secret in the expected form), or the keychain matched more than one
+    /// entry: refused, never read as another secret.
+    #[error(
+        "the OS keychain entry {at} is not one this PIB wrote ({reason}): remove or repair \
+         that entry in the keychain, or enroll this device again"
+    )]
+    Malformed { at: KeeperEntry, reason: String },
 }
 
 /// Where a PIB keeps its new keys and secrets (`<pib>/custody.toml`

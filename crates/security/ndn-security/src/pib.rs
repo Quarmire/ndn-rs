@@ -35,7 +35,10 @@ pub enum PibError {
 
 impl From<PibError> for TrustError {
     fn from(e: PibError) -> Self {
-        TrustError::KeyStore(e.to_string())
+        match e {
+            PibError::KeyStore(r) => TrustError::KeyStoreRefused(r),
+            other => TrustError::KeyStore(other.to_string()),
+        }
     }
 }
 

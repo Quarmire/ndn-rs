@@ -186,6 +186,19 @@ impl From<RootStoreError> for RootError {
             .with("service", service)
             .with("account", account)
             .with("path", path.display()),
+            E::KeychainEntryMalformed {
+                service,
+                account,
+                reason,
+                path,
+            } => RootError::new(
+                code::KEYCHAIN_ENTRY_MALFORMED,
+                "the OS keychain entry for the sealed root is not one this PIB wrote",
+            )
+            .with("service", service)
+            .with("account", account)
+            .with("reason", reason)
+            .with("path", path.display()),
             E::NotBuilt { kind, feature } => RootError::new(
                 code::ROOT_STORE_NOT_BUILT,
                 "this build has no support for that root store",

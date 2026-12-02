@@ -348,6 +348,17 @@ pub enum RootStoreError {
         account: String,
         path: PathBuf,
     },
+    #[error(
+        "the OS keychain entry {service:?}/{account:?} for the sealed root key is not one this \
+         PIB wrote ({reason}): remove or repair that entry; nothing can open {path} without \
+         the entry that sealed it"
+    )]
+    KeychainEntryMalformed {
+        service: String,
+        account: String,
+        reason: String,
+        path: PathBuf,
+    },
     #[error("this build has no {kind} root store support (cargo feature `{feature}`)")]
     NotBuilt {
         kind: RootStoreKind,
@@ -1468,6 +1479,12 @@ fn keeper_error(e: KeeperError, safebag: &Path) -> RootStoreError {
         KeeperError::Missing { at } => RootStoreError::KeychainEntryMissing {
             service: at.service,
             account: at.account,
+            path: safebag.to_path_buf(),
+        },
+        KeeperError::Malformed { at, reason } => RootStoreError::KeychainEntryMalformed {
+            service: at.service,
+            account: at.account,
+            reason,
             path: safebag.to_path_buf(),
         },
     }
