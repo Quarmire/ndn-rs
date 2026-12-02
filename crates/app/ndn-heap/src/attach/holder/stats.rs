@@ -139,6 +139,14 @@ counters! {
     /// Channels the holder ended because its witness read a frame from the app's ring inside a
     /// range it had signed (the app wrote what the checkpoint it had signed does not list).
     witness_lies,
+    /// Records written straight into the link by the task that made them (both queues empty and
+    /// the writer not sending): no hop through the writer task.
+    records_sent_direct,
+    /// Records the writer task sent from the queues.
+    records_sent_queued,
+    /// Records of the connection's extra block handed to its handler (`Dispatcher::run`'s
+    /// `extra`): never judged, never counted malformed.
+    extra_records,
 }
 
 impl Counters {

@@ -9,8 +9,8 @@
 //! and friends, which never wait.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ use super::stats::Counters;
 use super::watch::Stream;
 use crate::attach::auth::{AppGrant, Right};
 use crate::attach::error_map::AttachReason;
+use crate::attach::extra::{self, ExtraBlock, Urgent};
 use crate::attach::limits::{Bucket, retry_ms};
 use crate::attach::link::{AttachLink, CloseWhy, LinkLost, Peer, Received};
 use crate::attach::state_hub::{Interest, Listener};
@@ -102,6 +103,8 @@ pub(super) struct Conn {
     pub(super) pull: Arc<super::gate::PullGate>,
     /// Set once the connection has reached the node: a demotion of the node waits for it to end.
     link_guard: std::sync::OnceLock<crate::attach::demote::LinkGuard>,
+    /// The block of records this connection hands to another handler (R19), if any.
+    extra: Option<ExtraBlock>,
 }
 
 /// An admitted request: it is counted until it is answered.
@@ -212,7 +215,11 @@ enum Event {
 }
 
 impl Conn {
-    pub(super) fn new(shared: Arc<Shared>, link: Arc<dyn AttachLink>) -> Arc<Conn> {
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        link: Arc<dyn AttachLink>,
+        extra: Option<ExtraBlock>,
+    ) -> Arc<Conn> {
         let peer = link.peer().clone();
         let grant = shared.auth.grant(&peer);
         let limits = &shared.limits;
@@ -226,6 +233,7 @@ impl Conn {
                 limits.urgent_queue,
                 limits.bulk_queue,
                 Arc::clone(&shared.counters),
+                Arc::clone(&link),
             ),
             shared,
             link,
@@ -235,6 +243,7 @@ impl Conn {
             uncounted: AtomicBool::new(false),
             pull: super::gate::PullGate::new(pull_permits),
             link_guard: std::sync::OnceLock::new(),
+            extra,
             puts: Arc::new(Puts::default()),
             st: Mutex::new(State {
                 grant,
@@ -321,14 +330,18 @@ impl Conn {
         self.push_octets(octets);
     }
 
-    fn push_octets(&self, octets: Bytes) {
+    /// Send `octets` urgent; `false` when the urgent queue was over its bound and the link is
+    /// being closed.
+    fn push_octets(&self, octets: Bytes) -> bool {
         if let Err(queued) = self.out.push_urgent(Out::new(octets)) {
             self.close(CloseWhy::Protocol(format!(
                 "the urgent queue holds {queued} octets, over its bound of {}: the app sends \
                  requests and reads no answer",
                 self.shared.limits.urgent_queue
             )));
+            return false;
         }
+        true
     }
 
     pub(super) fn refuse(&self, refused: Refused) {
@@ -1050,6 +1063,22 @@ impl Conn {
                 )));
             }
         }
+        // Another block's record (R19): its handler's, never the judge's. A type of ndn-heap's
+        // own block never gets here (`ExtraBlock::claims`).
+        if let Some(extra) = &self.extra
+            && extra.owns(&octets)
+        {
+            if received.blob.is_some() {
+                return Flow::Close(CloseWhy::Protocol(
+                    "a blob came with a record of the extra block, which carries none".into(),
+                ));
+            }
+            gate.malformed = 0;
+            counters.add(&counters.extra_records);
+            let me: Weak<Conn> = Arc::downgrade(self);
+            extra.hand(octets, me);
+            return Flow::Go;
+        }
         let opened = match wire::open(received) {
             Ok(Some(opened)) => opened,
             Ok(None) => return Flow::Go,
@@ -1445,6 +1474,22 @@ impl Conn {
             .sub(&self.counters().questions, tickets.len() as u64);
         self.uncount();
         drop((streams, serves, interests, tickets));
+    }
+}
+
+/// The replies of the extra block's handler: the connection's urgent output, refused once the
+/// connection is ending.
+impl Urgent for Conn {
+    fn urgent(&self, record: Bytes) -> Result<(), HeapError> {
+        if self.st.lock().closing {
+            self.counters().add(&self.counters().answers_discarded);
+            return Err(extra::connection_over());
+        }
+        if self.push_octets(record) {
+            Ok(())
+        } else {
+            Err(extra::connection_over())
+        }
     }
 }
 

@@ -8,7 +8,7 @@ use futures::FutureExt;
 
 use super::link::{
     AttachLink, BLOB_WINDOW, CloseWhy, LinkLost, LostWhy, PAYLOAD_MAX, Peer, RECORD_MAX,
-    RING_SLOTS, Received,
+    RING_SLOTS, Received, TrySend,
 };
 use super::test_kit::{HostileBlob, Loopback, pair, pair_with};
 use crate::NextStep;
@@ -387,4 +387,40 @@ fn a_blob_is_read_in_place_and_turns_into_bytes_without_a_copy() {
     assert_eq!(blob.as_slice().as_ptr(), ptr);
     let bytes = blob.into_bytes();
     assert_eq!(bytes.as_ptr(), ptr);
+}
+
+#[tokio::test]
+async fn try_send_wrote_all_or_nothing() {
+    let (a, b) = pair();
+    for i in 0..RING_SLOTS {
+        a.try_send(rec(i)).expect("the ring has room");
+    }
+    match a.try_send(rec(99)) {
+        Err(TrySend::Full(back)) => assert_eq!(back, rec(99), "the record comes back whole"),
+        other => panic!("a full ring gives the record back: {other:?}"),
+    }
+    for i in 0..RING_SLOTS {
+        assert_eq!(next(&b).await.record, rec(i));
+    }
+    assert!(
+        b.recv().now_or_never().is_none(),
+        "the refused record is not in the ring"
+    );
+    a.try_send(rec(100)).expect("room again");
+    assert_eq!(next(&b).await.record, rec(100));
+
+    match a.try_send(Bytes::from(vec![0; RECORD_MAX + 1])) {
+        Err(TrySend::Lost(LinkLost {
+            why: LostWhy::Protocol(_),
+        })) => {}
+        other => panic!("a record over RECORD_MAX closes the link: {other:?}"),
+    }
+    let (a, b) = pair();
+    b.close(CloseWhy::Normal);
+    match a.try_send(rec(1)) {
+        Err(TrySend::Lost(LinkLost {
+            why: LostWhy::PeerClosed,
+        })) => {}
+        other => panic!("a lost link says so: {other:?}"),
+    }
 }

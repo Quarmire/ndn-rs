@@ -108,7 +108,7 @@ impl Shared {
         let conn = Arc::new(Conn {
             epoch,
             link: Arc::clone(&link),
-            outbox: Arc::new(Outbox::new()),
+            outbox: Arc::new(Outbox::new(Arc::clone(&link))),
         });
         table.epoch = epoch;
         table.phase = Phase::Staging;

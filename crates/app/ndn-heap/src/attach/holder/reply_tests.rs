@@ -29,7 +29,7 @@ async fn over() -> Over {
     let bed = Bed::new().await;
     let (holder_end, app_end) = pair_with(peer_of("app"), peer_of("holder"));
     let link: Arc<dyn AttachLink> = Arc::new(holder_end);
-    let conn = Conn::new(Arc::clone(&bed.rig.dispatcher.shared), link);
+    let conn = Conn::new(Arc::clone(&bed.rig.dispatcher.shared), link, None);
     let running = Arc::clone(&conn);
     let _run = tokio::spawn(async move { running.serve_link().await });
     Over {

@@ -727,10 +727,11 @@ impl Delegated {
             self.tx.end(&key);
         }
         let _ = rt::timeout(CLOSE_WAIT, self.tx.flushed()).await;
+        // This end is stopped before the holder hears, so that what it counts is final then.
+        self.stop(Ended::Closed);
         if let Some(node) = self.node.upgrade() {
             node.send_control(Record::ChanClose(ChanClose { id: self.id }));
         }
-        self.stop(Ended::Closed);
     }
 
     /// Close without waiting for anything the caller can await (a drop, a sequence limit): in the
@@ -752,10 +753,10 @@ impl Delegated {
         if self.ended.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.stop(Ended::Broken);
         if let Some(node) = self.node.upgrade() {
             node.send_control(Record::ChanClose(ChanClose { id: self.id }));
         }
-        self.stop(Ended::Broken);
     }
 }
 

@@ -1,0 +1,181 @@
+//! Another block's records on the attach link (R19): a program that puts its own records on the
+//! same connection as ndn-heap's (ndn-agent's person records, `0x0800-0x083F`) hands them to an
+//! [`ExtraRecords`] handler, on the holder (`Dispatcher::run`) and on the attached node
+//! (`AttachedConfig::extra`), so that neither side demultiplexes in `AttachLink::recv`.
+//!
+//! * **ndn-heap's block is never another's.** [`ExtraBlock::new`] asks the handler about every
+//!   type of [`HEAP_BLOCK`] and refuses one that claims any; a record of ndn-heap's block always
+//!   goes to the judge (holder) or the dispatch (node), whatever the handler says; a reply must be
+//!   a type the handler claims, never one of ndn-heap's.
+//! * **A record reaches the handler on the reader task, in ring order**, after the connection's
+//!   record rate (holder). [`ExtraRecords::record`] must not block: work that waits is the
+//!   handler's own task's.
+//! * **A reply is the connection's** ([`ReplyTo::urgent`]): it goes in that connection's urgent
+//!   queue (ahead of the bulk, with its bound and, on the holder, the `app_stall` rule), or
+//!   straight into the link when nothing is queued before it. Once the connection is over a
+//!   reply is refused ([`HeapError::NotReady`]) and what was queued and not sent is dropped with
+//!   the connection; a `ReplyTo` keeps no connection alive.
+
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Weak};
+
+use bytes::Bytes;
+use ndn_foundation_types::Name;
+
+use super::link::RECORD_MAX;
+use crate::error::HeapError;
+
+/// ndn-heap's own block of record and field numbers (heap.md §16): no [`ExtraBlock`] may claim
+/// any of it.
+pub const HEAP_BLOCK: RangeInclusive<u64> = 0x0700..=0x07FF;
+
+/// The handler of a block of records that ndn-heap does not serve.
+pub trait ExtraRecords: Send + Sync + 'static {
+    /// Whether records of type `ty` are this handler's. Asked for every type of [`HEAP_BLOCK`]
+    /// when the block is made (any `true` there refuses it), and for each record outside it.
+    fn handles(&self, ty: u64) -> bool;
+
+    /// One record of a type this handler claims, whole (one TLV, at most `RECORD_MAX` octets),
+    /// in ring order, on the connection's reader task: do not block here. Answer through `reply`,
+    /// now or later.
+    fn record(&self, record: Bytes, reply: ReplyTo);
+}
+
+/// An [`ExtraRecords`] handler checked against ndn-heap's block: what `Dispatcher::run` and
+/// `AttachedConfig::extra` take.
+#[derive(Clone)]
+pub struct ExtraBlock {
+    handler: Arc<dyn ExtraRecords>,
+}
+
+impl ExtraBlock {
+    /// The block `handler` serves.
+    ///
+    /// # Errors
+    ///
+    /// [`HeapError::BadRequest`] when `handler` claims a type of [`HEAP_BLOCK`]: those records
+    /// are judged by the holder and read by the attached node, never handed to another handler.
+    pub fn new(handler: Arc<dyn ExtraRecords>) -> Result<ExtraBlock, HeapError> {
+        if let Some(ty) = HEAP_BLOCK.clone().find(|ty| handler.handles(*ty)) {
+            return Err(HeapError::BadRequest {
+                why: format!(
+                    "the extra block claims the record type {ty:#06x}, which is in ndn-heap's own \
+                     block 0x0700-0x07FF (its records are judged by the holder and never handed \
+                     to another handler): make `handles` answer false for every type in it"
+                ),
+            });
+        }
+        Ok(ExtraBlock { handler })
+    }
+
+    /// Whether a record of type `ty` is the block's: never a type of ndn-heap's.
+    pub(crate) fn claims(&self, ty: u64) -> bool {
+        !HEAP_BLOCK.contains(&ty) && self.handler.handles(ty)
+    }
+
+    /// The block's record, if `record` is one: its type, read without decoding it.
+    pub(crate) fn owns(&self, record: &Bytes) -> bool {
+        whole_type(record).is_some_and(|ty| self.claims(ty))
+    }
+
+    /// Hand `record` (one the block [`owns`](Self::owns)) to the handler, with the connection
+    /// its replies go to.
+    pub(crate) fn hand(&self, record: Bytes, to: Weak<dyn Urgent>) {
+        self.handler.record(
+            record,
+            ReplyTo {
+                block: self.clone(),
+                to,
+            },
+        );
+    }
+}
+
+impl std::fmt::Debug for ExtraBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExtraBlock")
+    }
+}
+
+/// Where the replies to one record go: the connection it came on.
+pub struct ReplyTo {
+    block: ExtraBlock,
+    to: Weak<dyn Urgent>,
+}
+
+impl ReplyTo {
+    /// Send `record` to the peer, urgent: straight into the link when nothing is queued before
+    /// it, else in the connection's urgent queue, ahead of the bulk. On the holder an urgent
+    /// queue over its bound closes the link (an app that sends and reads nothing), and an app
+    /// that reads nothing for `app_stall` is closed.
+    ///
+    /// # Errors
+    ///
+    /// * [`HeapError::BadRequest`]: `record` is not one whole TLV of a type the block claims (a
+    ///   type of ndn-heap's never is), or is over `RECORD_MAX`. Nothing is sent.
+    /// * [`HeapError::NotReady`]: the connection is over (or its urgent queue was over its bound
+    ///   and the link is being closed); nothing is sent, and the peer asks again on its next
+    ///   connection.
+    pub fn urgent(&self, record: Bytes) -> Result<(), HeapError> {
+        if record.len() > RECORD_MAX {
+            return Err(HeapError::BadRequest {
+                why: format!(
+                    "a reply of {} octets is over the {RECORD_MAX} a record carries: send less in \
+                     one record",
+                    record.len()
+                ),
+            });
+        }
+        match whole_type(&record) {
+            Some(ty) if self.block.claims(ty) => {}
+            Some(ty) => {
+                return Err(HeapError::BadRequest {
+                    why: format!(
+                        "a reply of type {ty:#06x} is not the extra block's (the types of \
+                         ndn-heap's block 0x0700-0x07FF are the holder's alone): reply with a \
+                         type the block's `handles` claims"
+                    ),
+                });
+            }
+            None => {
+                return Err(HeapError::BadRequest {
+                    why: "a reply is one whole TLV record, and this is not: encode it as one"
+                        .into(),
+                });
+            }
+        }
+        match self.to.upgrade() {
+            Some(to) => to.urgent(record),
+            None => Err(connection_over()),
+        }
+    }
+}
+
+impl std::fmt::Debug for ReplyTo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplyTo")
+    }
+}
+
+/// A connection's urgent output, as a reply of an extra block reaches it.
+pub(crate) trait Urgent: Send + Sync {
+    /// Send `record` (checked already) urgent; [`connection_over`] once the connection is.
+    fn urgent(&self, record: Bytes) -> Result<(), HeapError>;
+}
+
+/// The refusal of a reply whose connection is over.
+pub(crate) fn connection_over() -> HeapError {
+    HeapError::NotReady {
+        name: Name::root(),
+        why: "the connection the record came on is over, and the replies to it are dropped with \
+              it; the peer asks again once it is attached again"
+            .into(),
+    }
+}
+
+/// The type of `record` when it is one whole TLV.
+fn whole_type(record: &Bytes) -> Option<u64> {
+    let mut r = ndn_tlv::TlvReader::new(record.clone());
+    let (ty, _) = r.read_tlv().ok()?;
+    r.is_empty().then_some(ty)
+}

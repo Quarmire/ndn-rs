@@ -27,7 +27,7 @@ pub(crate) fn relink(rig: &Rig, app: &str) -> Arc<dyn AttachLink> {
     let (holder_end, app_end) = pair_with(peer_of(app), peer_of("the-holder"));
     let dispatcher = Arc::clone(&rig.dispatcher);
     let link: Arc<dyn AttachLink> = Arc::new(holder_end);
-    tokio::spawn(async move { dispatcher.run(link).await });
+    tokio::spawn(async move { dispatcher.run(link, None).await });
     Arc::new(app_end)
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn link_node_with(
     let (holder_end, app_end) = pair_with(peer_of(app), peer_of("the-holder"));
     let dispatcher = Arc::clone(&rig.dispatcher);
     let link: Arc<dyn AttachLink> = Arc::new(holder_end);
-    tokio::spawn(async move { dispatcher.run(link).await });
+    tokio::spawn(async move { dispatcher.run(link, None).await });
     let mut config = AttachedConfig::new(app);
     tune(&mut config);
     let app_end: Arc<dyn AttachLink> = Arc::new(app_end);

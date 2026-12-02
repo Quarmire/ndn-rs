@@ -49,9 +49,11 @@ use tokio::sync::{oneshot, watch};
 
 use super::auth::OfferRequest;
 use super::error_map::Failure;
+use super::extra::{ExtraBlock, Urgent, connection_over};
 use super::feed::{AnswersRoute, KeptRoute};
 use super::link::{
     AttachLink, Blob, CloseWhy, ClosedFuture, LinkLost, LostWhy, Peer, RecvFuture, SendFuture,
+    TrySend,
 };
 use super::outbox::{Out, Outbox};
 use super::serve::ServeRoute;
@@ -191,6 +193,11 @@ pub struct AttachedConfig {
     pub person: Option<Name>,
     /// See [`Self::person`].
     pub device: Option<Name>,
+    /// The block of records this node carries besides ndn-heap's (R19, [`super::extra`]): a
+    /// record of the holder of a type it claims goes to its handler, never to the node's own
+    /// dispatch, and its replies take this link's urgent queue. `None`: such a record is the
+    /// holder's fault, as any record the codec refuses.
+    pub extra: Option<ExtraBlock>,
 }
 
 impl AttachedConfig {
@@ -202,6 +209,7 @@ impl AttachedConfig {
             watch_queue_bytes: 8 * 1024 * 1024,
             person: None,
             device: None,
+            extra: None,
         }
     }
 
@@ -543,6 +551,10 @@ impl AttachLink for NoLink {
 
     fn send(&self, _record: Bytes) -> SendFuture<'_> {
         futures::future::ready(Err(NoLink::gone())).boxed()
+    }
+
+    fn try_send(&self, _record: Bytes) -> Result<(), TrySend> {
+        Err(TrySend::Lost(NoLink::gone()))
     }
 
     fn send_with_blob(&self, _record: Bytes, _blob: Bytes) -> SendFuture<'_> {
@@ -1391,8 +1403,8 @@ impl AttachedNode {
     ) -> AttachedNode {
         let conn = Arc::new(Conn {
             epoch: 1,
+            outbox: Arc::new(Outbox::new(Arc::clone(&link))),
             link,
-            outbox: Arc::new(Outbox::new()),
         });
         let shared = Arc::new(Shared {
             config,
@@ -1677,10 +1689,37 @@ pub(crate) async fn read_loop(shared: Weak<Shared>, conn: Arc<Conn>) {
         if shared.conn.load().epoch != conn.epoch {
             return;
         }
+        // Another block's record (R19): its handler's, never the node's dispatch. A type of
+        // ndn-heap's own block never gets here (`ExtraBlock::claims`).
+        if let Some(extra) = &shared.config.extra
+            && extra.owns(&received.record)
+        {
+            if received.blob.is_some() {
+                shared.protocol_fault(
+                    "a blob came with a record of the extra block, which carries none",
+                );
+                continue;
+            }
+            let to: Weak<Conn> = Arc::downgrade(&conn);
+            extra.hand(received.record, to);
+            continue;
+        }
         match wire::open(received) {
             Ok(None) => {}
             Ok(Some(opened)) => shared.dispatch(opened.record, opened.blob),
             Err(e) => shared.fault(format!("a record of the holder does not decode: {e}")),
+        }
+    }
+}
+
+/// The replies of the extra block's handler: this link's urgent output, refused once the link is
+/// over (a rebind's new link never carries them).
+impl Urgent for Conn {
+    fn urgent(&self, record: Bytes) -> Result<(), HeapError> {
+        if self.outbox.push_urgent(Out { record, blob: None }) {
+            Ok(())
+        } else {
+            Err(connection_over())
         }
     }
 }

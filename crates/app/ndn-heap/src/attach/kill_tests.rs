@@ -36,6 +36,7 @@ use super::holder_kit::{Rig, peer_of};
 use super::limits::{DispatcherLimits, Rate};
 use super::link::{
     AttachLink, CloseWhy, ClosedFuture, LinkLost, LostWhy, Peer, Received, RecvFuture, SendFuture,
+    TrySend,
 };
 use super::node::{AttachedConfig, AttachedNode};
 use crate::error::HeapError;
@@ -169,6 +170,10 @@ impl AttachLink for SocketLink {
         Box::pin(async move { self.write(&record, None) })
     }
 
+    fn try_send(&self, record: Bytes) -> Result<(), TrySend> {
+        self.write(&record, None).map_err(TrySend::Lost)
+    }
+
     fn send_with_blob(&self, record: Bytes, blob: Bytes) -> SendFuture<'_> {
         Box::pin(async move { self.write(&record, Some(&blob)) })
     }
@@ -245,7 +250,7 @@ async fn attach_holder_child() {
     rig.auth.set("app", &[(space(), Right::Write)]);
     let stream = UnixStream::connect(std::path::Path::new(&dir).join("link.sock")).unwrap();
     let link: Arc<dyn AttachLink> = SocketLink::new(stream, peer_of("app"));
-    let _ = rig.dispatcher.run(link).await;
+    let _ = rig.dispatcher.run(link, None).await;
 }
 
 // -- The parent: the app, then the process that takes over --------------------------------------

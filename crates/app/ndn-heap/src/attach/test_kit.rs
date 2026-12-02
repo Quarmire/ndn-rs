@@ -28,11 +28,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, TryAcquireError, watch};
 
 use super::link::{
     AttachLink, BLOB_WINDOW, Blob, CloseWhy, ClosedFuture, LinkLost, LostWhy, PAYLOAD_MAX, Peer,
-    RECORD_MAX, RING_SLOTS, Received, RecvFuture, SendFuture,
+    RECORD_MAX, RING_SLOTS, Received, RecvFuture, SendFuture, TrySend,
 };
 
 /// What a hostile writer puts in a slot: what an honest link never makes.
@@ -225,7 +225,39 @@ impl Loopback {
             None
         };
         let room = ring.room.acquire().await.map_err(|_| self.gone())?;
-        // No await from here: the slot is written whole or not at all.
+        self.place(record, kind, room, window);
+        Ok(())
+    }
+
+    /// `try_send`: the checks of `deliver`, and a slot only if one is free now.
+    fn try_deliver(&self, record: Bytes) -> Result<(), TrySend> {
+        if let Some(lost) = self.lost_now() {
+            return Err(TrySend::Lost(lost));
+        }
+        if record.len() > RECORD_MAX {
+            return Err(TrySend::Lost(self.lose(LostWhy::Protocol(format!(
+                "a record of {} octets is over RECORD_MAX ({RECORD_MAX})",
+                record.len()
+            )))));
+        }
+        let room = match self.tx().room.try_acquire() {
+            Ok(room) => room,
+            Err(TryAcquireError::NoPermits) => return Err(TrySend::Full(record)),
+            Err(TryAcquireError::Closed) => return Err(TrySend::Lost(self.gone())),
+        };
+        self.place(record, Kind::Plain, room, None);
+        Ok(())
+    }
+
+    /// Write the slot whose places are taken. No await: the slot is written whole or not at all.
+    fn place(
+        &self,
+        record: Bytes,
+        kind: Kind,
+        room: SemaphorePermit<'_>,
+        window: Option<SemaphorePermit<'_>>,
+    ) {
+        let ring = self.tx();
         if self.end().drop_next.load(Ordering::Acquire) > 0
             && self
                 .end()
@@ -234,7 +266,7 @@ impl Loopback {
                 .is_ok()
         {
             // Accepted and lost: the places are returned, as no slot holds them.
-            return Ok(());
+            return;
         }
         let slot = match kind {
             Kind::Plain => Slot {
@@ -296,7 +328,6 @@ impl Loopback {
             window.forget();
         }
         ring.ready.notify_one();
-        Ok(())
     }
 
     async fn take(&self) -> Result<Received, LinkLost> {
@@ -388,6 +419,10 @@ impl AttachLink for Loopback {
 
     fn send(&self, record: Bytes) -> SendFuture<'_> {
         Box::pin(self.deliver(record, Kind::Plain))
+    }
+
+    fn try_send(&self, record: Bytes) -> Result<(), TrySend> {
+        self.try_deliver(record)
     }
 
     fn send_with_blob(&self, record: Bytes, blob: Bytes) -> SendFuture<'_> {

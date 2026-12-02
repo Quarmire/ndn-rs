@@ -14,6 +14,10 @@
 //!   whatever its size); it is cancel safe (a dropped future wrote nothing, and once there is room
 //!   the write has no await, so a record is never half written); a record over [`RECORD_MAX`] is
 //!   a protocol violation that closes the link.
+//! * [`AttachLink::try_send`] writes one record now or not at all, with no await: a ring with no
+//!   free slot gives the record back ([`TrySend::Full`]); a lost link says so
+//!   ([`TrySend::Lost`]). It is how a record that is ready goes straight into the link from the
+//!   task that made it, when nothing is queued before it (R17).
 //! * [`AttachLink::send_with_blob`] sends a record that names a blob and hands the blob over as
 //!   one step: the pair is made in one critical section after both have room, so two senders can
 //!   never exchange their blobs, and a dropped future leaves no blob without its record. At most
@@ -83,6 +87,14 @@ pub trait AttachLink: Send + Sync + 'static {
     /// ring. Cancel safe: a dropped future wrote nothing.
     fn send(&self, record: Bytes) -> SendFuture<'_>;
 
+    /// Write one record (at most [`RECORD_MAX`] octets) now, or write nothing: no await, so it is
+    /// trivially cancel safe and never half writes. [`TrySend::Full`] gives the record back,
+    /// unwritten, when the ring has no free slot; [`TrySend::Lost`] is the link's loss (a record
+    /// over [`RECORD_MAX`] closes the link, as with `send`). It keeps the order of every record
+    /// written before it by `send`, `send_with_blob` or `try_send`. It never waits for a lock
+    /// held across an await.
+    fn try_send(&self, record: Bytes) -> Result<(), TrySend>;
+
     /// Write one record that names a blob (`A_BLOB`) and hand over `blob`, as one step. The link
     /// makes the sealed, immutable blob (one copy at the sender, none at the receiver). Cancel
     /// safe.
@@ -119,6 +131,16 @@ pub struct Received {
     pub record: Bytes,
     /// The blob, present iff the sender used `send_with_blob`. The link has checked it.
     pub blob: Option<Blob>,
+}
+
+/// Why [`AttachLink::try_send`] wrote nothing.
+#[derive(Debug)]
+pub enum TrySend {
+    /// The ring has no free slot now: the record comes back, unwritten. Queue it, and let the
+    /// task that awaits `send` write it.
+    Full(Bytes),
+    /// The link is lost: nothing more is written.
+    Lost(LinkLost),
 }
 
 /// Octets that nobody can change any more: the value a record names with `A_BLOB`.

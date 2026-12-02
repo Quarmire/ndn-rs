@@ -44,6 +44,8 @@ pub(crate) mod channel;
 #[cfg(feature = "attach")]
 pub(crate) mod demote;
 #[cfg(feature = "attach")]
+pub mod extra;
+#[cfg(feature = "attach")]
 pub(crate) mod feed;
 #[cfg(feature = "attach")]
 pub mod holder;
@@ -80,6 +82,8 @@ mod emit_tests;
 mod equivalence_tests;
 #[cfg(test)]
 mod error_map_tests;
+#[cfg(all(test, feature = "attach"))]
+mod extra_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_delegate_flow_tests;
 #[cfg(all(test, feature = "attach"))]

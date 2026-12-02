@@ -2,16 +2,24 @@
 //! (`SHAPES-ATTACH.md` §5).
 //!
 //! ```text
-//! Dispatcher::run(link) ── reader ── judge(record, grant) ── handler ─┬─ HolderSpaces / the held HeldHeap
-//!                            │                                        └─ replies ─► urgent queue ─┐
-//!                            ├─ streams (WATCH) ─ pull only while the bulk queue has room ─► bulk ─┴─► writer ─► link
-//!                            └─ state hub (one get per open space) ─► SPACE_STATE, one per window
+//! Dispatcher::run(link, extra) ── reader ─┬─ judge(record, grant) ── handler ─┬─ HolderSpaces / the held HeldHeap
+//!                                │        │                                  └─ replies ─┐
+//!                                │        └─ another block's record ─► ExtraRecords ─ replies ─┴─► urgent queue ─┐
+//!                                │             (an urgent record with both queues empty goes straight into the link)
+//!                                ├─ streams (WATCH) ─ pull only while the bulk queue has room ─► bulk ──────────┴─► writer ─► link
+//!                                └─ state hub (one get per open space) ─► SPACE_STATE, one per window
 //! ```
 //!
 //! The connection code of the program (`HELLO`, `WELCOME`, `HOLDER_LEAVING`) is not here: it
 //! calls [`Dispatcher::run`] once the app is welcomed, and `run` serves the link from its next
 //! record until it is lost. Many connections run on one dispatcher, each on the task that
 //! called `run`, and share only the holder-wide limits and the state hub.
+//!
+//! * **Another block's records** (R19, [`super::extra`]): with an [`ExtraBlock`] a record of
+//!   a type it claims (never one of ndn-heap's `0x0700-0x07FF`) goes to its handler, after the
+//!   record rate and before the codec, so it is neither judged nor counted malformed; its
+//!   replies take the connection's urgent queue, its bound, the `app_stall` rule and the
+//!   teardown.
 //!
 //! * **Judged before any heap method** (`judge`): the grant is read for every record and a
 //!   record is judged before a handler exists. A space the grant does not name is answered as
@@ -58,6 +66,7 @@ pub(crate) use self::conn::state_body;
 pub(crate) use self::stats::Counters;
 pub use self::stats::DispatcherStats;
 use super::auth::{AttachAuth, HolderSpaces};
+use super::extra::ExtraBlock;
 use super::limits::{Bucket, DispatcherLimits};
 use super::link::{AttachLink, LinkLost};
 use super::state_hub::StateHub;
@@ -132,8 +141,12 @@ impl Dispatcher {
     /// completion, waited for up to [`DispatcherLimits::drain`]).
     ///
     /// Never panics on what an app sends, and never blocks another connection.
-    pub async fn run(&self, link: Arc<dyn AttachLink>) -> LinkLost {
-        let conn = Conn::new(Arc::clone(&self.shared), link);
+    ///
+    /// `extra`: the block of records this connection carries besides ndn-heap's, served by its
+    /// handler ([`super::extra`]); `None` refuses every record outside ndn-heap's block as the
+    /// codec does (an odd type is unknown critical, an even one is skipped).
+    pub async fn run(&self, link: Arc<dyn AttachLink>, extra: Option<ExtraBlock>) -> LinkLost {
+        let conn = Conn::new(Arc::clone(&self.shared), link, extra);
         // If this future is dropped before the teardown, the part of it that needs no await runs.
         let _abandon = Abandon(Arc::clone(&conn));
         let lost = conn.serve_link().await;

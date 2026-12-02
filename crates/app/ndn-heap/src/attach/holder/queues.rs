@@ -10,6 +10,12 @@
 //! The writer sends the urgent queue first. **No request task awaits `send`**: only the writer
 //! does, under the `app_stall` bound. The ring is FIFO, so an urgent record waits behind at most
 //! the records already in it.
+//!
+//! **The direct write** (R17): a record without a blob pushed while both queues are empty and
+//! the writer is not sending goes straight into the link ([`AttachLink::try_send`], no await)
+//! from the task that pushed it (an answer, urgent or bulk, an `ITEM`), under the queues' lock,
+//! which the writer also takes to pop. So the order is the queues' order whichever way a record
+//! goes, and a record that does not fit in the ring is queued as before.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -21,6 +27,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
+use super::super::link::{AttachLink, TrySend};
 use super::stats::Counters;
 
 /// One record to send, with its blob when it names one.
@@ -73,6 +80,8 @@ struct Queues {
     urgent_bytes: usize,
     bulk_bytes: usize,
     closed: bool,
+    /// The writer has popped a record and not yet asked for the next: it may be sending it.
+    sending: bool,
 }
 
 pub(super) struct Outbox {
@@ -82,10 +91,17 @@ pub(super) struct Outbox {
     urgent_bound: usize,
     bulk_bound: usize,
     counters: Arc<Counters>,
+    /// The link, for the direct write.
+    link: Arc<dyn AttachLink>,
 }
 
 impl Outbox {
-    pub(super) fn new(urgent_bound: usize, bulk_bound: usize, counters: Arc<Counters>) -> Outbox {
+    pub(super) fn new(
+        urgent_bound: usize,
+        bulk_bound: usize,
+        counters: Arc<Counters>,
+        link: Arc<dyn AttachLink>,
+    ) -> Outbox {
         Outbox {
             queues: Mutex::new(Queues {
                 urgent: VecDeque::new(),
@@ -93,23 +109,50 @@ impl Outbox {
                 urgent_bytes: 0,
                 bulk_bytes: 0,
                 closed: false,
+                sending: false,
             }),
             wake: Notify::new(),
             room: Notify::new(),
             urgent_bound,
             bulk_bound,
             counters,
+            link,
         }
     }
 
-    /// Queue `out` ahead of the bulk. `Err` with the octets already queued when the queue is
-    /// over its bound: the record is not queued and the caller closes the link.
+    /// The direct write, under the queues' lock `q`: `out` straight into the link when nothing
+    /// is queued, the writer is not sending and `out` has no blob. `Err(out)`: queue it (the
+    /// ring is full, or something goes before it). A lost link takes the record too: the reader
+    /// sees the loss and tears the connection down.
+    fn try_direct(&self, q: &Queues, mut out: Out) -> Result<(), Out> {
+        if out.blob.is_some() || q.sending || !q.urgent.is_empty() || !q.bulk.is_empty() {
+            return Err(out);
+        }
+        match self.link.try_send(std::mem::take(&mut out.record)) {
+            Ok(()) => {
+                self.counters.add(&self.counters.records_sent_direct);
+                Ok(())
+            }
+            Err(TrySend::Full(record)) => {
+                out.record = record;
+                Err(out)
+            }
+            Err(TrySend::Lost(_)) => Ok(()),
+        }
+    }
+
+    /// Send `out` urgent: straight into the link when nothing is queued and the writer is not
+    /// sending, else queued ahead of the bulk. `Err` with the octets already queued when the
+    /// queue is over its bound: the record is not queued and the caller closes the link.
     pub(super) fn push_urgent(&self, out: Out) -> Result<(), usize> {
         {
             let mut q = self.queues.lock();
             if q.closed {
                 return Ok(());
             }
+            let Err(out) = self.try_direct(&q, out) else {
+                return Ok(());
+            };
             if q.urgent_bytes > self.urgent_bound {
                 return Err(q.urgent_bytes);
             }
@@ -130,6 +173,9 @@ impl Outbox {
             if q.closed || ctl.ended() {
                 return false;
             }
+            let Err(out) = self.try_direct(&q, out) else {
+                return true;
+            };
             q.bulk_bytes += out.weight();
             self.counters
                 .bulk_high_water
@@ -255,6 +301,9 @@ impl Outbox {
                     return false;
                 }
                 if q.bulk_bytes == 0 || q.bulk_bytes + weight <= self.bulk_bound {
+                    let Err(out) = self.try_direct(&q, out) else {
+                        return true;
+                    };
                     q.bulk_bytes += weight;
                     self.counters
                         .bulk_high_water
@@ -269,7 +318,8 @@ impl Outbox {
         }
     }
 
-    /// The next record to send, urgent first; waits for one. `None` once closed and empty.
+    /// The next record to send, urgent first; waits for one. `None` once closed and empty. The
+    /// writer calls it once it has sent the record before, so the direct write waits meanwhile.
     pub(super) async fn next(&self) -> Option<Out> {
         loop {
             let notified = self.wake.notified();
@@ -279,10 +329,14 @@ impl Outbox {
                 let mut q = self.queues.lock();
                 if let Some(out) = q.urgent.pop_front() {
                     q.urgent_bytes -= out.weight();
+                    q.sending = true;
+                    self.counters.add(&self.counters.records_sent_queued);
                     return Some(out);
                 }
                 if let Some(out) = q.bulk.pop_front() {
                     q.bulk_bytes -= out.weight();
+                    q.sending = true;
+                    self.counters.add(&self.counters.records_sent_queued);
                     let room = q.bulk_bytes < self.bulk_bound;
                     drop(q);
                     if room {
@@ -290,6 +344,7 @@ impl Outbox {
                     }
                     return Some(out);
                 }
+                q.sending = false;
                 if q.closed {
                     return None;
                 }

@@ -15,6 +15,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use super::auth::{AppGrant, AttachAuth, AuthError, HolderSpaces, KnownBy, OfferRequest, Right};
+use super::extra::ExtraBlock;
 use super::holder::Dispatcher;
 use super::limits::DispatcherLimits;
 use super::link::{AttachLink, LinkLost, Peer};
@@ -425,11 +426,16 @@ impl Rig {
 
     /// `app` connects: the dispatcher runs on the holder's end of a new link.
     pub(crate) fn attach(&self, app: &str) -> Attached {
+        self.attach_with(app, None)
+    }
+
+    /// `app` connects, and the dispatcher serves the records of `extra` on its link.
+    pub(crate) fn attach_with(&self, app: &str, extra: Option<ExtraBlock>) -> Attached {
         let host = peer_of("the-holder");
         let (holder_end, app_end) = pair_with(peer_of(app), host);
         let dispatcher = Arc::clone(&self.dispatcher);
         let link: Arc<dyn AttachLink> = Arc::new(holder_end);
-        let run = tokio::spawn(async move { dispatcher.run(link).await });
+        let run = tokio::spawn(async move { dispatcher.run(link, extra).await });
         Attached {
             app: App::new(app_end),
             run: Some(run),
