@@ -587,7 +587,7 @@ impl RemoteFeed {
     /// Register the stream and send `WATCH`. [`HeapError::NotReady`] while the link is down.
     fn open(node: &Arc<Shared>, spec: Arc<WatchSpec>) -> Result<RemoteFeed, HeapError> {
         let space = spec.space.clone();
-        let down = move || node.down_failure().heap(&space);
+        let down = move || node.down_failure().heap_read(&space);
         let req = node.alloc_req();
         let queue = Arc::new(RemoteQueue::new(
             node.config.watch_queue,
@@ -1029,7 +1029,7 @@ pub(crate) fn get(
     if opts.ask.is_some() {
         query(1).encode().map_err(bad)?;
     }
-    let down = || node.down_failure().heap(name);
+    let down = || node.down_failure().heap_read(name);
     if node.down() {
         return Err(down());
     }

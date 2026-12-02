@@ -32,11 +32,11 @@ use ndn_foundation_types::Name;
 
 use super::link::{AttachLink, CloseWhy, LinkLost, LostWhy};
 use super::node::{
-    Access, Answer, AttachedNode, Bound, Conn, Expect, Failed, Lane, Pending, Phase, Shared,
+    Answer, AttachedNode, Bound, Caller, Conn, Expect, Failed, Lane, Pending, Phase, Shared,
 };
 use super::outbox::Outbox;
 use super::wire::{Open, Record};
-use crate::error::HeapError;
+use crate::error::{Access, HeapError};
 use crate::query::ServeError;
 use crate::space::SpaceCell;
 
@@ -304,7 +304,7 @@ impl AttachedNode {
         for (space, _) in &cells {
             let answer = shared
                 .call_as(
-                    Access::Rebind,
+                    Caller::Rebind,
                     |req| {
                         Record::Open(Open {
                             req,
@@ -329,11 +329,11 @@ impl AttachedNode {
                         why: REBIND_LOST.into(),
                     });
                 }
-                Err(failed @ Failed::Refused(_)) => match failed.heap(space) {
+                Err(failed @ Failed::Refused(_)) => match failed.heap(space, Access::Read) {
                     refusal @ HeapError::NotAllowed { .. } => denied.push((space.clone(), refusal)),
                     other => return Err(other),
                 },
-                Err(other) => return Err(other.heap(space)),
+                Err(other) => return Err(other.heap(space, Access::Read)),
             }
         }
         shared.commit_rebind(staging.epoch, &cells, &denied)?;

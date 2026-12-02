@@ -213,6 +213,7 @@ impl Denial {
                 req,
                 &HeapError::NotAllowed {
                     space: space.clone(),
+                    refused: self.needs.into(),
                     why,
                 },
             )

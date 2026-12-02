@@ -923,6 +923,7 @@ async fn a_space_the_new_holders_grant_no_longer_names_ends_its_feeds_and_refuse
             open_b.req,
             &HeapError::NotAllowed {
                 space: other_space(),
+                refused: crate::Access::Read,
                 why: why.into(),
             },
         )))

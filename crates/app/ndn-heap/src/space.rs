@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 #[cfg(doc)]
 use crate::chan::verbs::HEADS_MAX;
 use crate::chan::verbs::{Author, GetNotice, Got, Heads, Kept, Kind as GotKind, Select};
-use crate::error::{HeapError, Refusal};
+use crate::error::{Access, HeapError, Refusal};
 use crate::fold::Readers;
 use crate::log::{Alert, Blob, Change, Effects, Log, Members, Step};
 use crate::node::NodeInner;
@@ -1887,6 +1887,7 @@ impl SpaceInner {
             log.owner_whole()?;
             return Err(HeapError::NotAllowed {
                 space: self.name.clone(),
+                refused: Access::Write,
                 why: "the space is sealed and this device's person may write but is not in its \
                       audience, so nothing it writes could be sealed for the readers; ask the \
                       owner to add this person as a reader"

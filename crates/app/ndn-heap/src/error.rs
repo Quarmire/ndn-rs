@@ -195,6 +195,46 @@ impl Refusal {
     }
 }
 
+/// The right a [`HeapError::NotAllowed`] refused, so its words name what was asked: a read
+/// refused never says "write".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Access {
+    /// Reading: `get`, `kept`, `members`, a query, a read of a ring.
+    Read,
+    /// Writing: `put`, `emit`, `serve`, sealing, taking part in channels as a writer.
+    Write,
+    /// Owning: changing the members, inviting.
+    Own,
+}
+
+impl Access {
+    /// The word the wire carries for it (`what` of the detail).
+    pub fn word(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+            Access::Own => "own",
+        }
+    }
+
+    /// The access a wire word names; `None` for any other.
+    pub fn from_word(word: &str) -> Option<Access> {
+        [Access::Read, Access::Write, Access::Own]
+            .into_iter()
+            .find(|a| a.word() == word)
+    }
+}
+
+impl fmt::Display for Access {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Access::Read => "read",
+            Access::Write => "write into",
+            Access::Own => "own",
+        })
+    }
+}
+
 /// A failed call.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HeapError {
@@ -241,11 +281,14 @@ pub enum HeapError {
         /// The most it carries.
         limit: u64,
     },
-    /// This device's key may not write into the space.
-    #[error("this device may not write into {space}: {why}")]
+    /// This device (or app) may not do what was asked in the space: read it, write it or own it,
+    /// as `refused` names.
+    #[error("this device may not {refused} {space}: {why}")]
     NotAllowed {
         /// The space.
         space: Name,
+        /// The right that was refused.
+        refused: Access,
         /// Why, and what to do about it.
         why: String,
     },
@@ -404,6 +447,7 @@ mod tests {
             },
             HeapError::NotAllowed {
                 space: n(),
+                refused: Access::Write,
                 why: "its person is no writer; ask the owner to add it".into(),
             },
             HeapError::Sealed { space: n() },
@@ -625,6 +669,7 @@ mod tests {
         assert_eq!(
             of(HeapError::NotAllowed {
                 space: n(),
+                refused: Access::Read,
                 why: "x".into()
             }),
             (Code::NotMember, Next::AskOwner)

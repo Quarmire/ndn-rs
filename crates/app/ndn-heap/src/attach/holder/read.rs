@@ -81,7 +81,7 @@ use crate::chan::readers::{ReadHold, SessionEvents};
 use crate::chan::sessions::{EndReason as NodeEnd, RecvSession, SessionWatch};
 use crate::chan::verbs::Modes;
 use crate::chan::wire::{ChannelMode, RingOwner};
-use crate::error::{HeapError, NextStep};
+use crate::error::{Access, HeapError, NextStep};
 use crate::node::NodeInner;
 use crate::wire::ring_name;
 
@@ -239,6 +239,7 @@ impl Unserved {
                     req,
                     &HeapError::NotAllowed {
                         space: space.clone(),
+                        refused: Access::Read,
                         why: words,
                     },
                 ),
@@ -271,6 +272,7 @@ fn chan_refusal(req: u64, space: &Name, e: &ChanError) -> Refused {
     let heap = match e.next() {
         NextStep::AskOwner => HeapError::NotAllowed {
             space: space.clone(),
+            refused: Access::Read,
             why: e.to_string(),
         },
         NextStep::RetryLater => HeapError::NotReady {

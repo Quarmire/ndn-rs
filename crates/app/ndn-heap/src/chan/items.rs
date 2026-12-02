@@ -31,7 +31,7 @@ use super::local::ReaderWaker;
 use super::sessions::EndReason;
 use super::verbs::{Congestion, GetNotice, GetOptions, Got, Live, LiveEnd, Modes, Select, Trust};
 use super::wire::ChannelMode;
-use crate::error::HeapError;
+use crate::error::{Access, HeapError};
 use crate::node::NodeInner;
 use crate::query::AnswerSink;
 use crate::space::{HeldHeap, KeptFeed, KeptListing, KeptStep, StateFeed};
@@ -1274,6 +1274,7 @@ impl std::fmt::Debug for Items {
 pub(crate) fn follower_refusal(space: &Name) -> HeapError {
     HeapError::NotAllowed {
         space: space.clone(),
+        refused: Access::Read,
         why: "this device only follows the space and takes no part in its channels: open it as a \
               member, or read the kept values with `Live::Off`"
             .into(),

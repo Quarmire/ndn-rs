@@ -31,7 +31,7 @@ use super::wire::{self, INLINE_MAX, PROOF_MAX, Record, Value};
 use crate::chan::items::Items;
 use crate::chan::tx::{Refused, TxChannel};
 use crate::chan::verbs::{EmitError, EmitOptions, GetOptions, Live, Select, StateNotices};
-use crate::error::HeapError;
+use crate::error::{Access, HeapError};
 use crate::log::Members;
 use crate::query::{Handler, ProofError, SERVE_PREFIXES_MAX, ServeError, Serving, VerifiedAnswer};
 use crate::register::{EntryId, Item};
@@ -243,6 +243,7 @@ impl AttachedSpace {
         }
         Err(HeapError::NotAllowed {
             space: self.shared.name.clone(),
+            refused: needs.into(),
             why: refusal_words(
                 &self.shared.node.config.app,
                 &self.shared.name,
@@ -343,7 +344,7 @@ impl AttachedSpace {
                 bound,
             )
             .await
-            .map_err(|f| f.heap(&space))?;
+            .map_err(|f| f.heap(&space, Access::Write))?;
         let Answer::Done(done) = answer else {
             return Err(self.confused("PUT"));
         };
@@ -433,7 +434,7 @@ impl AttachedSpace {
                 Bound::Ordinary,
             )
             .await
-            .map_err(|f| f.heap(&space))?;
+            .map_err(|f| f.heap(&space, Access::Own))?;
         let Answer::Done(done) = answer else {
             return Err(self.confused("CHANGE"));
         };
@@ -465,7 +466,7 @@ impl AttachedSpace {
                 Bound::Ordinary,
             )
             .await
-            .map_err(|f| f.heap(&space))?;
+            .map_err(|f| f.heap(&space, Access::Own))?;
         match answer {
             Answer::CodeIs(code) => Ok(code),
             _ => Err(self.confused("INVITE")),

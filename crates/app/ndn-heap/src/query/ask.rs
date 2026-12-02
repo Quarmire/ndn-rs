@@ -48,7 +48,7 @@ use super::{answer_aad, open_answer, pair_context, query_aad, seal_query};
 use crate::chan::ask::is_reserved;
 use crate::chan::standing::{Unstanding, Who, gate, standing};
 use crate::chan::verbs::{Author, GetNotice, Got, Kind, Select};
-use crate::error::{HeapError, Timestamp};
+use crate::error::{Access, HeapError, Timestamp};
 use crate::node::NodeInner;
 use crate::rt::Instant;
 use crate::space::SpaceInner;
@@ -484,6 +484,7 @@ impl NodeInner {
         if held.follower {
             return Err(HeapError::NotAllowed {
                 space: space.clone(),
+                refused: Access::Read,
                 why: "this device only follows the space and takes no part in queries: open it \
                       as a member (a listed writer or reader asks)"
                     .into(),

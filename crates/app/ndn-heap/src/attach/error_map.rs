@@ -38,7 +38,7 @@ use ndn_tlv::writer::tlv_size;
 
 use super::wire::{Detail, NAME_MAX, NoticeBody, PATH_MAX, Refused, TEXT_MAX, Verdict, WireError};
 use crate::chan::error::ChanError;
-use crate::error::NextStep;
+use crate::error::{Access, NextStep};
 use crate::{
     Cut, EmitError, EntryId, GetNotice, HeapError, ProofError, QueryError, Refusal, ServeError,
     Timestamp,
@@ -577,8 +577,12 @@ fn heap_parts(e: &HeapError) -> (u16, Detail) {
             (d.name, d.limit) = (nm(name), Some(*limit));
             4
         }
-        HeapError::NotAllowed { space, why } => {
-            (d.space, d.text) = (nm(space), txt(why));
+        HeapError::NotAllowed {
+            space,
+            refused,
+            why,
+        } => {
+            (d.space, d.what, d.text) = (nm(space), txt(refused.word()), txt(why));
             5
         }
         HeapError::Sealed { space } => {
@@ -624,6 +628,7 @@ fn heap_from(reason: u16, d: &Detail) -> Option<HeapError> {
         },
         5 => HeapError::NotAllowed {
             space: d.space.clone()?,
+            refused: Access::from_word(d.what.as_deref()?)?,
             why: d.text.clone()?,
         },
         6 => HeapError::Sealed {

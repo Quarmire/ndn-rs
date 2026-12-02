@@ -878,6 +878,7 @@ async fn a_refused_read_open_ends_the_live_part_of_the_get_with_the_refusals_wor
             open.req,
             &HeapError::NotAllowed {
                 space: space(),
+                refused: crate::Access::Read,
                 why: "the person has not allowed this app to read the space".into(),
             },
         )))

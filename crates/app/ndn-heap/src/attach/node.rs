@@ -38,6 +38,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::error::Access;
+
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -286,8 +288,14 @@ pub(crate) enum Failed {
     Encode(WireError),
 }
 
-/// A refusal of a kind the call cannot return, by what it says to do.
-fn heap_by_next(next: crate::error::NextStep, text: String, space: &Name) -> HeapError {
+/// A refusal of a kind the call cannot return, by what it says to do; `asked` is the right the
+/// call needed, which a refusal that sends the app to the owner names.
+fn heap_by_next(
+    next: crate::error::NextStep,
+    text: String,
+    space: &Name,
+    asked: Access,
+) -> HeapError {
     use crate::error::NextStep;
     match next {
         NextStep::RetryLater => HeapError::NotReady {
@@ -296,6 +304,7 @@ fn heap_by_next(next: crate::error::NextStep, text: String, space: &Name) -> Hea
         },
         NextStep::AskOwner => HeapError::NotAllowed {
             space: space.clone(),
+            refused: asked,
             why: text,
         },
         NextStep::UseOwnerDevice => HeapError::NotOwner {
@@ -307,13 +316,13 @@ fn heap_by_next(next: crate::error::NextStep, text: String, space: &Name) -> Hea
 }
 
 impl Failed {
-    /// The call's failure as a [`HeapError`], for a call about `name`.
-    pub(crate) fn heap(self, name: &Name) -> HeapError {
+    /// The call's failure as a [`HeapError`], for a call about `name` that needed `asked`.
+    pub(crate) fn heap(self, name: &Name, asked: Access) -> HeapError {
         match self {
             Failed::Refused(failure) => match failure {
                 Failure::Heap(e) => e,
-                Failure::Attach(a) => heap_by_next(a.next, a.text, name),
-                Failure::Unknown(u) => heap_by_next(u.next, u.text, name),
+                Failure::Attach(a) => heap_by_next(a.next, a.text, name, asked),
+                Failure::Unknown(u) => heap_by_next(u.next, u.text, name, asked),
                 other @ (Failure::Emit(_)
                 | Failure::Serve(_)
                 | Failure::Query(_)
@@ -346,7 +355,7 @@ impl Failed {
                 name: name.clone(),
                 why: LOST_READ.into(),
             },
-            other => other.heap(name),
+            other => other.heap(name, Access::Read),
         }
     }
 
@@ -449,7 +458,7 @@ pub(crate) enum Phase {
 
 /// Who makes a call: an app's handle, or the node's own `rebind`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Access {
+pub(crate) enum Caller {
     User,
     Rebind,
 }
@@ -476,10 +485,10 @@ pub(crate) struct Hung {
 
 impl Table {
     /// Whether `access` may register a request now.
-    fn admits(&self, access: Access) -> bool {
+    fn admits(&self, access: Caller) -> bool {
         matches!(
             (access, &self.phase),
-            (Access::User, Phase::Live) | (Access::Rebind, Phase::Staging)
+            (Caller::User, Phase::Live) | (Caller::Rebind, Phase::Staging)
         )
     }
 }
@@ -617,11 +626,11 @@ impl Shared {
 
     /// Hold `pending` under `req`; `false` when the node is not live.
     pub(crate) fn register(&self, req: u64, pending: Pending) -> bool {
-        self.register_as(Access::User, req, pending)
+        self.register_as(Caller::User, req, pending)
     }
 
     /// Hold `pending` under `req` for `access`; `false` when `access` is not allowed now.
-    pub(crate) fn register_as(&self, access: Access, req: u64, pending: Pending) -> bool {
+    pub(crate) fn register_as(&self, access: Caller, req: u64, pending: Pending) -> bool {
         let mut table = self.table.lock();
         if !table.admits(access) {
             return false;
@@ -793,14 +802,14 @@ impl Shared {
         lane: Lane,
         bound: Bound,
     ) -> Result<Answer, Failed> {
-        self.call_as(Access::User, make, blob, expect, lane, bound)
+        self.call_as(Caller::User, make, blob, expect, lane, bound)
             .await
     }
 
     /// [`Self::call`] for `access`: the node's own `rebind` calls while it is staging.
     pub(crate) async fn call_as(
         &self,
-        access: Access,
+        access: Caller,
         make: impl FnOnce(u64) -> Record,
         blob: Option<Bytes>,
         expect: Expect,
@@ -1485,7 +1494,7 @@ impl AttachedNode {
                 Bound::Unbounded,
             )
             .await
-            .map_err(|f| f.heap(&Name::root()))?;
+            .map_err(|f| f.heap(&Name::root(), Access::Own))?;
         self.adopt(answer, "CREATE")
     }
 
@@ -1513,7 +1522,7 @@ impl AttachedNode {
                 Bound::Unbounded,
             )
             .await
-            .map_err(|f| f.heap(&Name::root()))?;
+            .map_err(|f| f.heap(&Name::root(), Access::Own))?;
         self.adopt(answer, "JOIN")
     }
 

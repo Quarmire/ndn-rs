@@ -125,6 +125,7 @@ pub(super) fn heap_errors() -> Vec<HeapError> {
         },
         HeapError::NotAllowed {
             space: n("/p/32=data/s"),
+            refused: crate::Access::Read,
             why: "the person has not allowed it".into(),
         },
         HeapError::Sealed {
@@ -494,6 +495,25 @@ fn every_heap_emit_serve_query_proof_error_round_trips_with_text_and_next() {
     }
     // 21 HeapError, 30 EmitError (6 + 2 for each of the 15 whats... see `WHATS`), 5, 41 and 9.
     assert!(count > 100, "{count}");
+}
+
+#[test]
+fn not_allowed_comes_back_naming_the_right_it_refused() {
+    for refused in [
+        crate::Access::Read,
+        crate::Access::Write,
+        crate::Access::Own,
+    ] {
+        let e = HeapError::NotAllowed {
+            space: n("/p/32=data/s"),
+            refused,
+            why: "the person has not allowed it".into(),
+        };
+        let Failure::Heap(back) = across(Refused::from_heap(1, &e)).failure() else {
+            panic!("not a heap error");
+        };
+        assert_eq!(back, e, "{refused:?} crosses as itself");
+    }
 }
 
 #[test]

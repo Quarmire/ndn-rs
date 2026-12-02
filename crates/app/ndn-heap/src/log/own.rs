@@ -272,6 +272,7 @@ impl Log {
         if self.person == *self.fold.owner() && !self.own_capable {
             return Err(HeapError::NotAllowed {
                 space: self.space.clone(),
+                refused: crate::error::Access::Write,
                 why: "this device belongs to the owner's namespace but is no owner device (its \
                       role is not `admin` or `member`: a `guest` or `node` device, or one with \
                       no role, writes nothing as the owner); write from an `admin` or `member` \
@@ -283,6 +284,7 @@ impl Log {
             self.owner_whole()?;
             return Err(HeapError::NotAllowed {
                 space: self.space.clone(),
+                refused: crate::error::Access::Write,
                 why: "this device's person is not a writer of the space; ask the owner to \
                       add it as a writer"
                     .into(),

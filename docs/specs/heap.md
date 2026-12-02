@@ -2897,7 +2897,9 @@ It refuses with: `BadName` (a path that is not 1 to 8 generic components of 200
 octets in all, counted with their TLV headers: the codec's one definition,
 §3.3), `TooLarge` (over `PAYLOAD_MAX`; the entry's own limits, §3.1), `NotReady`
 (the space's creation is not held yet; or, sealed, no epoch is in force or its
-key is not held, §6.4: ask again), `NotAllowed` (carrying `why`, `AskOwner`:
+key is not held, §6.4: ask again), `NotAllowed` (carrying `why` and `refused`,
+the right refused, here `Access::Write`; a refused read names `Access::Read` and
+its words never say "write"; `AskOwner`:
 this device's person is no writer, or, in a sealed space, a writer that is no
 reader and so can never hold the key, §10.7), `Refused` (`AskOwner`: this
 device's own key is revoked by a context held here, `Untrusted`, or marked

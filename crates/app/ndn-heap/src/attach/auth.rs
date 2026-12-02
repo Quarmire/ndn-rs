@@ -53,6 +53,16 @@ impl Right {
     }
 }
 
+impl From<Right> for crate::error::Access {
+    fn from(right: Right) -> Self {
+        match right {
+            Right::Read => crate::error::Access::Read,
+            Right::Write => crate::error::Access::Write,
+            Right::Own => crate::error::Access::Own,
+        }
+    }
+}
+
 /// The words of a refusal for a space the grant gives `has` on (`None`: it does not name it) when
 /// `needs` is asked. The holder says them to an app that asks for more than its grant gives, and
 /// an attached heap says the same to its caller when its own mirror of the grant already shows

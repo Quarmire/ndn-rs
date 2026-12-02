@@ -14,7 +14,7 @@ use ndn_foundation_types::Name;
 use ndn_security::cert_name::key_name_of;
 use ndn_security::{SignedTrustContext, Validator};
 
-use crate::error::HeapError;
+use crate::error::{Access, HeapError};
 use crate::log::Log;
 use crate::trust::{Judge, owner_capable};
 use crate::wire::device_of;
@@ -212,6 +212,10 @@ pub(crate) fn gate(
     tracing::debug!(space = %log.space, key = %log.key, "{use_for} refused: {why}");
     Err(HeapError::NotAllowed {
         space: log.space.clone(),
+        refused: match who {
+            Who::Writer => Access::Write,
+            Who::Listed => Access::Read,
+        },
         why: format!("{why}; {next}"),
     })
 }

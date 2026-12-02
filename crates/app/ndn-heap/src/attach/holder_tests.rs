@@ -496,6 +496,33 @@ async fn a_space_the_grant_does_not_name_is_refused_exactly_like_one_that_does_n
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_of_the_grant_names_the_right_it_refused() {
+    // R16: a read the grant refuses says nothing of writing; a refused write still says write.
+    let bed = Bed::new().await;
+    bed.rig.auth.set("reader", &[(space(), Right::Read)]);
+    let attached = bed.rig.attach("reader");
+    let app = &attached.app;
+    let x = other_space();
+    for (what, record) in [
+        ("KEPT", kept(app.req(), &x, "/a", false)),
+        ("WATCH", watch_all(app.req(), &x)),
+        ("OPEN", open(app.req(), &x)),
+    ] {
+        let r = refused(app.call(record).await);
+        assert_eq!(r.reason, 5, "{what}: {r:?}");
+        let text = r.failure().text();
+        assert!(!text.contains("write"), "{what} is a read: {text}");
+        assert!(text.contains("read"), "{what} names the read: {text}");
+    }
+    let r = refused(app.call(put(app.req(), &space(), "/a", b"x")).await);
+    let text = r.failure().text();
+    assert!(
+        text.contains("may not write"),
+        "a refused put says write: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asked_is_called_once_per_app_space_and_right() {
     let bed = Bed::new().await;
     bed.rig.auth.set("curious", &[(other_space(), Right::Read)]);
