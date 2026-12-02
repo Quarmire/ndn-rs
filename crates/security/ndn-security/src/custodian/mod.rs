@@ -21,8 +21,6 @@ mod signer;
 pub use key_id::KeyId;
 pub use signer::CustodianSigner;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use custodian::OsKeyringCustodian;
 pub use custodian::{
     ActionClass, ApprovalGate, BrowserExtensionCustodian, ChannelRemoteSigner, Custodian,
     CustodianError, CustodianRef, CustodianRegistry, Decision, EnclaveBackend, EnclaveCustodian,

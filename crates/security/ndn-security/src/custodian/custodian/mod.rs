@@ -1,9 +1,12 @@
 //! [`Custodian`] — the thing that holds private-key material for a surface.
 //!
-//! Four built-in implementations match the four surfaces an identity's key can
-//! be held on today: in-page wasm (browser tab), OS keyring (native desktop),
-//! external fob (remote signer over a face), and a browser extension. The
-//! extension impl is a Phase-1 stub; Phase 5 wires the Chrome MV3 backend.
+//! Built-in implementations match the surfaces an identity's key can be
+//! held on: in-page wasm (browser tab), a device enclave (through its
+//! platform backend), external fob or remote signer (over a face), and a
+//! browser extension. The extension impl is a Phase-1 stub; Phase 5 wires
+//! the Chrome MV3 backend. A key kept by the OS keychain is not a
+//! custodian: the keychain seals it at rest and the PIB opens it
+//! ([`crate::SecretKeeper`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,15 +20,12 @@ use crate::custodian::KeyId;
 pub mod browser_extension;
 pub mod enclave;
 pub mod in_page;
-pub mod os_keyring;
 pub mod remote_signer;
 pub mod scoped_signing;
 
 pub use browser_extension::BrowserExtensionCustodian;
 pub use enclave::{EnclaveBackend, EnclaveCustodian};
 pub use in_page::InPageCustodian;
-#[cfg(not(target_arch = "wasm32"))]
-pub use os_keyring::OsKeyringCustodian;
 pub use remote_signer::{
     ApprovalGate, ChannelRemoteSigner, PairingOffer, RemoteCustodian, RemoteSignRequest,
     RemoteSignerResponder, RemoteSignerTransport, SignerChannel, WireSignRequest, WireSignResponse,
@@ -56,7 +56,6 @@ pub enum CustodianError {
 pub enum CustodianRef {
     InPage,
     BrowserExtension,
-    OsKeyring,
     Fob { fob_id: String },
     Remote { reachable_via: Name },
     Tpm { device_id: String },
@@ -68,7 +67,6 @@ impl CustodianRef {
         match self {
             CustodianRef::InPage => "In-page (memory)",
             CustodianRef::BrowserExtension => "Browser extension",
-            CustodianRef::OsKeyring => "OS keyring",
             CustodianRef::Fob { .. } => "Hardware fob",
             CustodianRef::Remote { .. } => "Remote signer",
             CustodianRef::Tpm { .. } => "TPM",
@@ -96,8 +94,8 @@ impl CustodianRef {
 }
 
 /// Caller-provided unlock material. Custodians decide whether they need it.
-/// `InPageCustodian` ignores it; `OsKeyringCustodian` may use the secret as
-/// a passphrase; `RemoteCustodian` uses none — its unlock is the remote tap.
+/// `InPageCustodian` ignores it; `RemoteCustodian` uses none — its unlock
+/// is the remote tap.
 #[derive(Debug, Clone, Default)]
 pub struct UnlockContext {
     pub passphrase: Option<String>,
@@ -161,7 +159,6 @@ pub struct CustodianRegistry {
 enum CustodianKey {
     InPage,
     BrowserExtension,
-    OsKeyring,
     Fob(String),
     Remote(Name),
     Tpm(String),
@@ -172,7 +169,6 @@ impl From<&CustodianRef> for CustodianKey {
         match r {
             CustodianRef::InPage => Self::InPage,
             CustodianRef::BrowserExtension => Self::BrowserExtension,
-            CustodianRef::OsKeyring => Self::OsKeyring,
             CustodianRef::Fob { fob_id } => Self::Fob(fob_id.clone()),
             CustodianRef::Remote { reachable_via } => Self::Remote(reachable_via.clone()),
             CustodianRef::Tpm { device_id } => Self::Tpm(device_id.clone()),
@@ -224,9 +220,7 @@ mod ref_tests {
         assert!(CustodianRef::InPage.key_on_this_machine());
         assert!(!CustodianRef::InPage.prompts_per_action());
 
-        // OS keyring is on-machine and silent; extension is on-machine but prompts.
-        assert!(CustodianRef::OsKeyring.key_on_this_machine());
-        assert!(!CustodianRef::OsKeyring.prompts_per_action());
+        // An extension is on-machine but prompts.
         assert!(CustodianRef::BrowserExtension.prompts_per_action());
     }
 }

@@ -44,8 +44,6 @@ pub use error::IdentityError;
 pub use facade::Identity;
 pub use identity_ref::{CapabilitySet, IdentityLifetime, IdentityRef};
 pub use invite::{enroll_via_engine_budget, enroll_with_invite_via_engine};
-#[cfg(not(target_arch = "wasm32"))]
-pub use ndn_security::custodian::OsKeyringCustodian;
 pub use renewal::{RenewBefore, backoff_delay, renew_via_engine, renew_via_engine_budget};
 // The Custodian trait + KeyId live in `ndn_security::custodian` (wasm-safe).
 // Re-exported so `ndn_identity::Custodian` / `KeyId` paths resolve.
