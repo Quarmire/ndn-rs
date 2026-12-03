@@ -116,6 +116,7 @@ evolvability rule: a type is *critical* iff `type <= 31` or `type` is odd.
 | `0x042E` | CutExact | no | in RevocationCut | 0..n | a complete Name TLV whose last component is an ImplicitSha256DigestComponent |
 | `0x0430` | CutKeyDigest | no | in RevocationCut | 0..1 (REQUIRED in a new cut) | 32 octets: SHA-256 of the revoked key's public key (§3.3.12) |
 | `0x0432` | CutManifest | no | in RevocationCut | 0..1 (REQUIRED in a new cut with a CutRange) | a complete Name TLV ending in an ImplicitSha256DigestComponent: the cut manifest's root packet (§3.3.12) |
+| `0x040A` | CutLostAt | no | in RevocationCut | 0..1 | NonNegativeInteger: when the owner said the key was lost, ms since the Unix epoch; display data only (§3.3.12) |
 | `0x0404` | CutTip | no | in RevocationCut | 0..n (one per prefix) | a complete Name TLV (a log prefix), a SequenceNumNameComponent (the tip's seq) and a CutTipDigest (§3.3.12) |
 | `0x0406` | CutTipDigest | no | in CutTip | 1 | 32 octets: SHA-256 of the signed region of the tip's entry (§3.3.12) |
 | `0x0434` | DataRequiresCut | no | in TrustContext | 0..n | UTF-8 role name (§3.3.13) |
@@ -167,10 +168,11 @@ SchemaAuthoritative = 0x041C 0
 CaEndpoint     = 0x0414 TLV-LENGTH Name
 EnrollmentHint = 0x0416 TLV-LENGTH Flags *OCTET
 Revocation     = 0x0418 TLV-LENGTH Name
-RevocationCut  = 0x0428 TLV-LENGTH Name [CutKeyDigest] [CutManifest] *CutRange *CutExact *CutTip
+RevocationCut  = 0x0428 TLV-LENGTH Name [CutKeyDigest] [CutManifest] [CutLostAt] *CutRange *CutExact *CutTip
                                                               ; Name = the revoked key
 CutKeyDigest   = 0x0430 32 32OCTET                            ; SHA-256 of the key's public key
 CutManifest    = 0x0432 TLV-LENGTH Name                       ; ends in an ImplicitSha256DigestComponent
+CutLostAt      = 0x040A TLV-LENGTH NonNegativeInteger         ; ms since the Unix epoch; display only
 CutRange       = 0x042A TLV-LENGTH Name 1*CutRun              ; Name = a prefix
 CutRun         = 0x042C TLV-LENGTH SequenceNumNameComponent SequenceNumNameComponent
                                                               ; first, last; first <= last
@@ -522,9 +524,10 @@ encrypts it); see [ndn-link.md](ndn-link.md).
 #### 3.3.12 RevocationCut (`0x0428`)
 
 ```
-value        = Name [CutKeyDigest] [CutManifest] *CutRange *CutExact *CutTip
+value        = Name [CutKeyDigest] [CutManifest] [CutLostAt] *CutRange *CutExact *CutTip
 CutKeyDigest = 0x0430 32 32OCTET
 CutManifest  = 0x0432 TLV-LENGTH Name
+CutLostAt    = 0x040A TLV-LENGTH NonNegativeInteger
 CutRange     = 0x042A TLV-LENGTH Name 1*CutRun
 CutRun       = 0x042C TLV-LENGTH SequenceNumNameComponent SequenceNumNameComponent
 CutExact     = 0x042E TLV-LENGTH Name
@@ -551,6 +554,17 @@ most one entry per key.
   root packet of the cut's manifest, ending in its ImplicitSha256DigestComponent
   (TLV-TYPE `0x01`, 32 octets). The manifest lists the digest of every
   packet the ranges accept ([below](#cut-manifest)). At most one.
+- **CutLostAt** (`0x040A`): a NonNegativeInteger (1, 2, 4 or 8 octets,
+  §1), the time the owner said the key was lost, in ms since the Unix
+  epoch: the loss time the root checked the cut's bound against
+  (`revoke --lost <when>`, `recover --lost <when>`; personal-namespace.md
+  F4). Written after CutManifest, before the ranges. **Display data
+  only:** no rule of this spec reads it. What a cut accepts rests on its
+  key, key digest, manifest, ranges, exact entries and tips alone, and
+  continuity (§3.3.12 rules) does not compare it. It is in the context's
+  Content, so the context signature covers it like every field. A later
+  version carries it with the cut, verbatim. A cut without it (every cut
+  made before R29) reads as having no stated loss time. At most one.
 - **CutRange** (`0x042A`): a prefix `P` (a complete `0x07` TLV) and one or
   more runs. **CutRun** (`0x042C`): two SequenceNumNameComponent TLVs
   (TLV-TYPE `0x3A`, value a NonNegativeInteger, §1), the first and the last
@@ -739,6 +753,8 @@ when a RevocationCut is malformed:
 - a CutKeyDigest is not exactly 32 octets, or a cut has two;
 - a CutManifest is not one Name TLV ending in an ImplicitSha256DigestComponent
   of 32 octets, or a cut has two;
+- a CutLostAt is not a NonNegativeInteger of 1, 2, 4 or 8 octets, or a cut
+  has two;
 - a CutTip is not a Name TLV, a SequenceNumNameComponent in its shortest
   form and a CutTipDigest of exactly 32 octets, nothing else; or a cut has
   two CutTip entries for one prefix;
@@ -772,6 +788,9 @@ cut until it is updated; every updated node closes them. The two fields are
 even on purpose: an odd (critical) type would make that node reject the
 whole version, so it would miss the revocation itself and go on accepting
 everything the key signs.
+
+A decoder that predates CutLostAt skips it (even): it reads the same cut
+and only cannot show the loss time.
 
 A decoder that knows cuts but predates CutTip skips it (even) and reads the
 cut without its tips. For a cut that names logs only by tips, that is a cut
@@ -3012,6 +3031,29 @@ A cut without CutTip entries encodes as before (T8–T10 are unchanged).
 A node that does not know `0x0404` skips both tips and reads a cut that
 accepts the CutExact only.
 
+### T12 RevocationCut with a loss time (331 octets)
+
+The T11 cut with a CutLostAt of `1796220000000` (2026-12-02T14:00:00Z),
+eight octets, written right after the CutKeyDigest (the cut has no
+CutManifest); the rest is T11's and only the outer length changes:
+
+```
+fd0428fd014507230804686f6d650803626f6208066d656d626572080570686f
+6e6508034b455908026b31fd043020404142434445464748494a4b4c4d4e4f50
+5152535455565758595a5b5c5d5e5ffd040a08000001a2370e1700fd042e4d07
+4b0804686f6d650803626f6208066d656d626572080570686f6e6520036c6f67
+08056e6f7465733a01090120000102030405060708090a0b0c0d0e0f10111213
+1415161718191a1b1c1d1e1ffd040448071f0804686f6d650803626f6208066d
+656d626572080570686f6e6520036c6f673a0101fd0406202021222324252627
+28292a2b2c2d2e2f303132333435363738393a3b3c3d3e3ffd04044f07260804
+686f6d650803626f6208066d656d626572080570686f6e6520036c6f6708056e
+6f7465733a0107fd040620606162636465666768696a6b6c6d6e6f7071727374
+75767778797a7b7c7d7e7f
+```
+
+It accepts exactly what T11 accepts. A node that does not know `0x040A`
+skips it and reads T11.
+
 ### Generated namespace structure (not a byte vector)
 
 `ndn_cert::init_namespace(/home/bob)` gives a context Data of 1944 octets
@@ -3085,6 +3127,13 @@ the validator's tests, `a_cut_with_tips_accepts_below_the_tip_by_name` and
 `a_high_s_copy_of_the_tip_entry_is_accepted_by_a_tip_cut` the acceptance rule
 with real signatures, a manifest cut refusing the high-S copy that a tip
 cut accepts.
+
+T12 is `spec_vector_t12_cut_with_loss_time` in the same file (the T11 cut
+with `RevocationCut::set_lost_at`); `a_cut_carries_the_signed_loss_time_for_display_only`
+checks that a cut without CutLostAt reads as `None`, that the loss time
+changes nothing the cut accepts or covers, that the signed region of the
+context Data holds it, that later versions carry it, and that a malformed
+or repeated one is refused.
 
 ## 12. Decisions
 

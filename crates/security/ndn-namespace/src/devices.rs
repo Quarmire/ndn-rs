@@ -255,7 +255,7 @@ fn own_certificates(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use bytes::Bytes;
@@ -364,7 +364,7 @@ mod tests {
 
     /// A device's keys and their newest certificates, in memory.
     #[derive(Default)]
-    struct Vault(HashMap<Name, Bytes>);
+    pub(crate) struct Vault(HashMap<Name, Bytes>);
 
     impl Vault {
         fn holding(certs: &[&Certificate]) -> Self {
@@ -430,7 +430,7 @@ mod tests {
     }
 
     /// A device whose contexts are kept in `pib` and which holds `held`.
-    async fn device(
+    pub(crate) async fn device(
         pib: &std::path::Path,
         held: SignedTrustContext,
     ) -> (Participant, ShutdownHandle) {
@@ -552,7 +552,10 @@ mod tests {
                 assert_eq!(
                     revoked.state,
                     DeviceState::Revoked {
-                        by: RevokedBy::Version { version: 4 }
+                        by: RevokedBy::Version {
+                            version: 4,
+                            lost_at: None,
+                        }
                     }
                 );
                 assert_eq!(revoked.certified, None, "known by name only");
@@ -615,7 +618,10 @@ mod tests {
         assert_eq!(
             listed.entries[0].state,
             DeviceState::Revoked {
-                by: RevokedBy::Version { version: 5 }
+                by: RevokedBy::Version {
+                    version: 5,
+                    lost_at: None,
+                }
             }
         );
         shutdown.shutdown().await;
@@ -680,7 +686,10 @@ mod tests {
         assert_eq!(
             tv_entry.state,
             DeviceState::Revoked {
-                by: RevokedBy::Version { version: 2 }
+                by: RevokedBy::Version {
+                    version: 2,
+                    lost_at: None,
+                }
             }
         );
         shutdown.shutdown().await;

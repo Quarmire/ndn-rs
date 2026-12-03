@@ -527,6 +527,16 @@ On the root device: `ndn-fwd revoke /<ns>/<role>/<dev> [--cut <file>]
    tips cut, the entries below its tips, below), and
    everything else the key signed — later entries, backdated ones, other
    bytes at a listed name — is refused (heap.md §9.5).
+   **Loss time:** the root signs the answered loss time into the key's cut
+   (`CutLostAt`, trust-context.md §3.3.12; `RevocationCut::lost_at`),
+   so every device that holds the version, after a restart too, can show
+   when the key was said to be lost: the devices list's `revoked` state
+   carries it as `lost_at` (mgmt-trust.md), the TUI's Members view reads
+   "removed in version N, lost 2 Dec 2026, 14:00 UTC". It is display data
+   only: what the key's packets are judged by is the cut, never this time.
+   `--lost` takes RFC 3339, the same to the minute (`2026-12-02 14:00`,
+   UTC), `<n> <unit> ago` or `now`. `recover --lost` signs it into each
+   cut it is given the same way.
    **Tips cut** (`ndn-heap cut <key> <file> --held-before <ms> --tips`,
    then `ndn-fwd revoke <key> --cut <file> --lost <ms>`; `CutBound.tips`,
    `Node::revocation_cut`): per log of the key the cut names one tip, the

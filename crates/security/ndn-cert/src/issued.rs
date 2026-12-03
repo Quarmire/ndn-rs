@@ -447,7 +447,10 @@ mod tests {
             (
                 "tablet".to_owned(),
                 DeviceState::Revoked {
-                    by: RevokedBy::Version { version: 2 }
+                    by: RevokedBy::Version {
+                        version: 2,
+                        lost_at: None,
+                    }
                 }
             )
         );

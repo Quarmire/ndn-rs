@@ -454,7 +454,8 @@ async fn a_revocation_with_a_cut_and_a_readmission_into_it() {
         GivenCut { file, lost: 1_000 }
     };
     let given = bounded(&key);
-    let cut = given.file.cut.clone();
+    let signed = given.clone().into_signed_file();
+    let cut = signed.cut.clone();
 
     let other = bounded(&n("/a/member/tablet/KEY/t"));
     let refused = revoke::plan(&pib, None, &key, None, Some(other))
@@ -466,7 +467,7 @@ async fn a_revocation_with_a_cut_and_a_readmission_into_it() {
     let revoked = revoke::revoke(planned, &key, &pib, &Device::NotRunning, &secrets)
         .await
         .unwrap();
-    assert_eq!(revoked.cut.as_ref(), Some(&given.file));
+    assert_eq!(revoked.cut.as_ref(), Some(&signed));
     let (held, _) = read_stored_context(&pib, &n("/a")).unwrap().unwrap();
     assert_eq!(held.revocation_cut(&key), Some(&cut));
     let stored: Vec<_> = ndn_cert::read_cut_manifest_packets(&pib, &n("/a"))
@@ -549,10 +550,11 @@ async fn a_revocation_with_a_tip_cut_signs_without_a_manifest() {
     let revoked = revoke::revoke(planned, &key, &pib, &Device::NotRunning, &secrets)
         .await
         .unwrap();
-    assert_eq!(revoked.cut.as_ref(), Some(&given.file));
+    let signed = given.into_signed_file();
+    assert_eq!(revoked.cut.as_ref(), Some(&signed));
     let (held, _) = read_stored_context(&pib, &n("/a")).unwrap().unwrap();
     let held_cut = held.revocation_cut(&key).unwrap();
-    assert_eq!(held_cut, &cut);
+    assert_eq!(held_cut, &signed.cut);
     assert_eq!(held_cut.manifest(), None);
     assert_eq!(held_cut.tip_for(&notes).map(|t| t.seq), Some(4));
     assert!(
@@ -561,6 +563,77 @@ async fn a_revocation_with_a_tip_cut_signs_without_a_manifest() {
             .is_empty(),
         "a tip cut names no manifest: none is stored"
     );
+}
+
+/// R29: `revoke --lost "2026-12-02 14:00"` on a namespace from
+/// `root::init` signs that loss time into the key's cut. After a restart
+/// (a participant rebuilt from the same PIB), the held context's cut names
+/// it, and so does the devices list's `revoked` state.
+#[tokio::test]
+async fn the_stated_loss_time_is_signed_and_shown_after_a_restart() {
+    use ndn_cert::devices::{DeviceState, RevokedBy};
+    use ndn_cert::{CutFile, GivenCut};
+    use ndn_security::RevocationCut;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pib = dir.path().to_path_buf();
+    let secrets = Secrets::new(b"unused");
+    init::init(
+        InitRequest {
+            pib_dir: pib.clone(),
+            namespace: InitNamespace::Named(n("/home/bob")),
+            device: "desk".into(),
+            force: false,
+            stated: PolicyInput::default(),
+            root: RootStoreChoice::File,
+            keeper: None,
+            key_store: Some(ndn_security::KeyStore::File),
+        },
+        &secrets,
+    )
+    .await
+    .unwrap();
+
+    let now = 1_796_313_600_000; // 2026-12-03T16:00:00Z
+    let lost = revoke::parse_when("2026-12-02 14:00", now).unwrap();
+    assert_eq!(revoke::format_when(lost), "2026-12-02T14:00:00.000Z");
+    let key = n("/home/bob/member/phone/KEY/p");
+    let notes = ndn_cert::device_log_of(&key).append("notes");
+    let mut cut = RevocationCut::new(key.clone());
+    cut.add_tip(&notes, 4, [9; 32]);
+    cut.set_key_digest([3; 32]);
+    let mut file = CutFile::new(cut);
+    file.held_before = Some(lost);
+    let planned = revoke::plan(&pib, None, &key, None, Some(GivenCut { file, lost })).unwrap();
+    let revoked = revoke::revoke(planned, &key, &pib, &Device::NotRunning, &secrets)
+        .await
+        .unwrap();
+    assert_eq!(revoked.cut.unwrap().cut.lost_at(), Some(lost));
+
+    // The restart: everything read back from the PIB.
+    let (held, _) = read_stored_context(&pib, &n("/home/bob")).unwrap().unwrap();
+    assert_eq!(held.revocation_cut(&key).unwrap().lost_at(), Some(lost));
+    let (p, shutdown) = crate::devices::tests::device(&pib, held).await;
+    let listed = crate::devices::list(
+        &p,
+        &n("/home/bob"),
+        None,
+        &crate::devices::tests::Vault::default(),
+        now,
+    )
+    .await
+    .unwrap();
+    let entry = listed.entries.iter().find(|e| e.key == key).unwrap();
+    assert_eq!(
+        entry.state,
+        DeviceState::Revoked {
+            by: RevokedBy::Version {
+                version: 2,
+                lost_at: Some(lost),
+            }
+        }
+    );
+    shutdown.shutdown().await;
 }
 
 /// A re-admission adds one exact full name above a tip to the tip cut:

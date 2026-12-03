@@ -89,6 +89,17 @@ pub struct GivenCut {
     pub lost: u64,
 }
 
+impl GivenCut {
+    /// The cut file to sign, its cut recording the stated loss time
+    /// ([`RevocationCut::set_lost_at`]): display data the root signs with
+    /// the cut, replacing any the file carried. Check the bound first.
+    pub fn into_signed_file(self) -> CutFile {
+        let mut file = self.file;
+        file.cut.set_lost_at(self.lost);
+        file
+    }
+}
+
 /// The key names `name` designates: itself (or the key of a certificate
 /// name), else every key the CA of `namespace` on the PIB `pib_dir`
 /// certified for the device identity `name` — keys of exactly that
@@ -171,13 +182,14 @@ pub fn plan_revocation(
             .and_then(|()| given.file.check_manifest())
             .map_err(RevocationError::Refused)?;
     }
-    let cuts: Vec<RevocationCut> = cut.iter().map(|g| g.file.cut.clone()).collect();
+    let cut = cut.map(GivenCut::into_signed_file);
+    let cuts: Vec<RevocationCut> = cut.iter().map(|f| f.cut.clone()).collect();
     check_cuts(&root.context, &adding, &cuts).map_err(RevocationError::Refused)?;
     Ok(RevocationPlan {
         root,
         keys,
         adding,
-        cut: cut.map(|g| g.file),
+        cut,
     })
 }
 
@@ -309,7 +321,13 @@ mod tests {
         let notes = crate::device_log_of(&out.device_key).append("notes");
         let file = bounded(&out.device_key, &notes, &[1, 2, 3, 4]);
         let plan = plan_revocation(&pib, &out.device_identity, given(file.clone(), 1_000)).unwrap();
-        assert_eq!(plan.cut, Some(file.clone()));
+        let mut signed = file.clone();
+        signed.cut.set_lost_at(1_000);
+        assert_eq!(
+            plan.cut,
+            Some(signed),
+            "the cut records the stated loss time"
+        );
 
         let tablet = n("/home/bob/member/tablet/KEY/t");
         let other = bounded(

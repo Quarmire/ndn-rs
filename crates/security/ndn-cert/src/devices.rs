@@ -46,8 +46,30 @@ const NS_PER_MS: u64 = 1_000_000;
 pub enum RevokedBy {
     /// A Revocation entry of the held trust-context version `version`
     /// (signed by an anchor): of the key, its newest certificate, or a key
-    /// on that certificate's issuer chain.
-    Version { version: u64 },
+    /// on that certificate's issuer chain. `lost_at`: when the owner said
+    /// the key was lost (ms since the Unix epoch), as the version's cut of
+    /// the key records it ([`RevocationCut::lost_at`](ndn_security::RevocationCut::lost_at));
+    /// display data only.
+    Version {
+        version: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lost_at: Option<u64>,
+    },
+}
+
+impl RevokedBy {
+    /// `ctx` revoking `key` (directly or through its issuer chain), with
+    /// the loss time of its cut of `key` when a Revocation entry of `ctx`
+    /// names `key` (an orphan cut, which no entry names, says nothing).
+    pub fn version(ctx: &SignedTrustContext, key: &Name) -> Self {
+        RevokedBy::Version {
+            version: ctx.version(),
+            lost_at: ctx
+                .revocation_cut(key)
+                .filter(|_| ctx.revocations().contains(key))
+                .and_then(|c| c.lost_at()),
+        }
+    }
 }
 
 /// What revokes a key's newest certificate besides the held version's
@@ -178,13 +200,11 @@ impl DeviceEntry {
         DeviceEntry {
             role: device.as_ref().map(|d| d.role.as_str().to_owned()),
             device: device.map(|d| d.device),
+            state: DeviceState::Revoked {
+                by: RevokedBy::version(ctx, &key),
+            },
             key,
             certified: None,
-            state: DeviceState::Revoked {
-                by: RevokedBy::Version {
-                    version: ctx.version(),
-                },
-            },
         }
     }
 }
@@ -296,17 +316,13 @@ impl Judge<'_> {
     fn decide(&self, span: &KeySpan<'_>, spans: &[KeySpan<'_>], now: u64) -> DeviceState {
         if self.ctx.is_revoked(&span.key) || self.ctx.is_revoked(&span.newest.name) {
             return DeviceState::Revoked {
-                by: RevokedBy::Version {
-                    version: self.ctx.version(),
-                },
+                by: RevokedBy::version(self.ctx, &span.key),
             };
         }
         match (self.revoked_here)(span.newest) {
             Some(RevokedHere::IssuerChain) => {
                 return DeviceState::Revoked {
-                    by: RevokedBy::Version {
-                        version: self.ctx.version(),
-                    },
+                    by: RevokedBy::version(self.ctx, &span.key),
                 };
             }
             Some(RevokedHere::CaRecord) => {
@@ -578,7 +594,10 @@ mod tests {
             (
                 "/home/bob/admin/desk/KEY/d",
                 DeviceState::Revoked {
-                    by: RevokedBy::Version { version: 3 },
+                    by: RevokedBy::Version {
+                        version: 3,
+                        lost_at: None,
+                    },
                 },
             ),
             // The CA's record alone: its Data is still accepted, so it is
@@ -615,7 +634,10 @@ mod tests {
         assert_eq!(
             state_of(&got, "/home/bob/guest/ann/KEY/a"),
             &DeviceState::Revoked {
-                by: RevokedBy::Version { version: 2 }
+                by: RevokedBy::Version {
+                    version: 2,
+                    lost_at: None,
+                }
             }
         );
         // The CA's record wins over lapsed and replaced; an issuer revoked

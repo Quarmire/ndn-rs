@@ -756,11 +756,17 @@ pub struct CutTip {
 /// runs merged; exact entries in canonical order without duplicates; tips
 /// by prefix, one per prefix. The same cut therefore always encodes to the
 /// same bytes.
+///
+/// A cut may also carry when its key was said to be lost
+/// ([`tlv::CUT_LOST_AT`], [`lost_at`](Self::lost_at)): display data only,
+/// never read by [`accepts`](Self::accepts), [`covers`](Self::covers) or any
+/// other rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevocationCut {
     key: Name,
     key_digest: Option<[u8; 32]>,
     manifest: Option<Name>,
+    lost_at: Option<u64>,
     ranges: Vec<CutRange>,
     exact: Vec<Name>,
     tips: Vec<CutTip>,
@@ -792,6 +798,7 @@ impl RevocationCut {
             key,
             key_digest: None,
             manifest: None,
+            lost_at: None,
             ranges: Vec::new(),
             exact: Vec::new(),
             tips: Vec::new(),
@@ -830,6 +837,19 @@ impl RevocationCut {
     /// bound to bytes.
     pub fn manifest(&self) -> Option<&Name> {
         self.manifest.as_ref()
+    }
+
+    /// Record when the owner said the key was lost (ms since the Unix
+    /// epoch): the loss time the root checked the cut against. Display
+    /// data only, see [`tlv::CUT_LOST_AT`]. Replaces a time set before.
+    pub fn set_lost_at(&mut self, ms: u64) {
+        self.lost_at = Some(ms);
+    }
+
+    /// When the owner said the key was lost (ms since the Unix epoch), if
+    /// the root recorded it. For display only: never decide acceptance by it.
+    pub fn lost_at(&self) -> Option<u64> {
+        self.lost_at
     }
 
     /// Accept `prefix` + SequenceNum `seq`, merged into the runs of `prefix`.
@@ -1036,6 +1056,9 @@ impl RevocationCut {
         if let Some(manifest) = &self.manifest {
             w.write_tlv(tlv::CUT_MANIFEST, &manifest.encode_to_tlv());
         }
+        if let Some(ms) = self.lost_at {
+            w.write_tlv(tlv::CUT_LOST_AT, &nni(ms));
+        }
         for range in &self.ranges {
             w.write_nested(tlv::CUT_RANGE, |w| {
                 w.write_raw(&range.prefix.encode_to_tlv());
@@ -1069,7 +1092,8 @@ impl RevocationCut {
     /// ImplicitSha256DigestComponent, a tip that is not a Name, a
     /// SequenceNumNameComponent in shortest form and a 32-octet
     /// [`tlv::CUT_TIP_DIGEST`], a second tip for one prefix, a second key
-    /// digest or manifest, an unknown critical element. Unknown non-critical
+    /// digest, manifest or loss time, a loss time that is not a
+    /// NonNegativeInteger, an unknown critical element. Unknown non-critical
     /// elements are skipped.
     pub fn decode(wire: &[u8]) -> Result<Self, SignedTrustContextError> {
         let (t, value, rest) = read_tlv(wire)?;
@@ -1152,6 +1176,16 @@ impl RevocationCut {
                         return Err(SignedTrustContextError::DuplicateField("CutManifest"));
                     }
                     cut.set_manifest(decode_name(name)?)?;
+                }
+                tlv::CUT_LOST_AT => {
+                    let ms = ndn_packet::decode_nni(v).map_err(|_| {
+                        SignedTrustContextError::BadField(
+                            "CutLostAt (a NonNegativeInteger of 1, 2, 4 or 8 octets)",
+                        )
+                    })?;
+                    if cut.lost_at.replace(ms).is_some() {
+                        return Err(SignedTrustContextError::DuplicateField("CutLostAt"));
+                    }
                 }
                 tlv::CUT_TIP => {
                     let tip = decode_tip(v)?;
@@ -3516,6 +3550,92 @@ mod tests {
         assert_eq!(next.with_version(3).encode_content(), content);
     }
 
+    /// R29: a cut may carry the time its key was said to be lost
+    /// ([`tlv::CUT_LOST_AT`], ms since the Unix epoch), display data the
+    /// context signature covers. A cut without it encodes as before and
+    /// reads as `None`; later versions carry it; a node that does not
+    /// know the number skips it; a malformed or repeated one is refused.
+    #[test]
+    fn a_cut_carries_the_signed_loss_time_for_display_only() {
+        use crate::signer::Ed25519Signer;
+
+        let notes = log_prefix(&["notes"]);
+        let mut without = RevocationCut::new(n(PHONE_KEY));
+        without.set_key_digest(digest(0x40));
+        without.add_tip(&notes, 7, digest(0x60));
+        let old_wire = without.encode();
+        assert_eq!(RevocationCut::decode(&old_wire).unwrap().lost_at(), None);
+
+        let lost = 1_796_220_000_000; // 2026-12-02T14:00:00Z
+        let mut with = without.clone();
+        with.set_lost_at(lost);
+        assert_eq!(with.lost_at(), Some(lost));
+        assert_eq!(tlv::CUT_LOST_AT % 2, 0, "non-critical");
+        let field = tlv_bytes(tlv::CUT_LOST_AT, &nni(lost));
+        let wire = with.encode();
+        assert!(wire.windows(field.len()).any(|w| w == &field[..]));
+        assert_eq!(RevocationCut::decode(&wire).unwrap(), with);
+        // Never a rule: the loss time changes nothing the cut accepts.
+        assert!(with.covers(&without) && without.covers(&with));
+        let below = Name::from_components(
+            notes
+                .components()
+                .iter()
+                .cloned()
+                .chain([NameComponent::sequence_num(3)]),
+        );
+        assert!(with.accepts(&below, &digest(1)));
+        assert!(without.accepts(&below, &digest(1)));
+
+        // Signed and carried forward.
+        let ctx = SignedTrustContext::hierarchical(n("/home/bob"))
+            .with_revocation(n(PHONE_KEY))
+            .with_revocation_cut(with.clone())
+            .with_version(4);
+        let root = Ed25519Signer::from_seed(&[9u8; 32], n("/home/bob/KEY/k1"));
+        let data = ctx.sign_into_data(&root).unwrap();
+        assert!(
+            data.signed_region()
+                .windows(field.len())
+                .any(|w| w == &field[..]),
+            "the signature covers the loss time"
+        );
+        let held = SignedTrustContext::decode_content(data.content().unwrap(), 4).unwrap();
+        assert_eq!(
+            held.revocation_cut(&n(PHONE_KEY)).unwrap().lost_at(),
+            Some(lost)
+        );
+        let later =
+            SignedTrustContext::decode_content(&held.with_version(5).encode_content(), 5).unwrap();
+        assert_eq!(
+            later.revocation_cut(&n(PHONE_KEY)).unwrap().lost_at(),
+            Some(lost)
+        );
+
+        // Hostile values: not a NonNegativeInteger, or twice.
+        let key = n(PHONE_KEY).encode_to_tlv().to_vec();
+        for value in [&[][..], &[1, 2, 3][..], &[0; 9][..]] {
+            let bad = tlv_bytes(
+                tlv::REVOCATION_CUT,
+                &[key.clone(), tlv_bytes(tlv::CUT_LOST_AT, value).to_vec()].concat(),
+            );
+            assert!(RevocationCut::decode(&bad).is_err(), "{value:?}");
+        }
+        let twice = tlv_bytes(
+            tlv::REVOCATION_CUT,
+            &[key.clone(), field.to_vec(), field.to_vec()].concat(),
+        );
+        assert!(RevocationCut::decode(&twice).is_err());
+        let max = tlv_bytes(
+            tlv::REVOCATION_CUT,
+            &[key, tlv_bytes(tlv::CUT_LOST_AT, &[0xFF; 8]).to_vec()].concat(),
+        );
+        assert_eq!(
+            RevocationCut::decode(&max).unwrap().lost_at(),
+            Some(u64::MAX)
+        );
+    }
+
     /// A cut without tips encodes as before (T8–T10 pin the bytes), a
     /// cut with tips is the same bytes with the tips appended, and a node
     /// that does not know the tip number skips it and reads a cut that
@@ -3920,6 +4040,32 @@ mod tests {
         assert!(back.accepts(&log_prefix(&[]).append_sequence_num(0), &digest(5)));
         // An exact entry still re-admits one version above the tip.
         assert!(back.accepts(&notes.append_sequence_num(9), &digest(0)));
+    }
+
+    /// T12: the T11 cut with a CutLostAt of 2026-12-02T14:00:00Z, written
+    /// right after the key digest (no manifest); everything else is T11's.
+    #[test]
+    fn spec_vector_t12_cut_with_loss_time() {
+        let mut cut = t11_cut();
+        cut.set_lost_at(1_796_220_000_000);
+        let wire = cut.encode();
+        assert_eq!(
+            hex(&wire),
+            "fd0428fd014507230804686f6d650803626f6208066d656d626572080570686f\
+             6e6508034b455908026b31fd043020404142434445464748494a4b4c4d4e4f50\
+             5152535455565758595a5b5c5d5e5ffd040a08000001a2370e1700\
+             fd042e4d074b0804686f6d650803626f62\
+             08066d656d626572080570686f6e6520036c6f6708056e6f7465733a01090120\
+             000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+             fd040448071f0804686f6d650803626f6208066d656d626572080570686f6e65\
+             20036c6f673a0101fd040620202122232425262728292a2b2c2d2e2f30313233\
+             3435363738393a3b3c3d3e3ffd04044f07260804686f6d650803626f6208066d\
+             656d626572080570686f6e6520036c6f6708056e6f7465733a0107fd04062060\
+             6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+        );
+        assert_eq!(wire.len(), 331);
+        assert_eq!(RevocationCut::decode(&wire).unwrap(), cut);
+        assert_eq!(t11_cut().encode().len(), 319, "T11 is unchanged");
     }
 
     /// T9: the key digest and the manifest come right after the key Name,

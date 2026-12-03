@@ -89,9 +89,10 @@ pub const LOSS_QUESTION: &str = "When did you lose it?";
 /// When the owner says a key was lost (the answer to [`LOSS_QUESTION`]),
 /// in ms since the Unix epoch, read against `now` (ms since the epoch): a
 /// date and time in RFC 3339 (`2026-11-04T10:00:00Z`, with fractional
-/// seconds or an offset; a space for `T` and no zone are read as UTC), a
-/// span before now (`2h ago`, `90min ago`, `3days ago`), or `now`. A time
-/// after `now` is refused: a loss has happened.
+/// seconds or an offset; a space for `T` and no zone are read as UTC; the
+/// seconds may be left out, `2026-11-04 10:00`), a span before now (`2h
+/// ago`, `90min ago`, `3days ago`), or `now`. A time after `now` is
+/// refused: a loss has happened.
 pub fn parse_when(text: &str, now: u64) -> Result<u64, String> {
     let text = text.trim();
     let at = if text.eq_ignore_ascii_case("now") {
@@ -103,10 +104,18 @@ pub fn parse_when(text: &str, now: u64) -> Result<u64, String> {
         now.checked_sub(ms)
             .ok_or_else(|| format!("{text:?} is before 1970"))?
     } else {
-        let at = humantime::parse_rfc3339_weak(text).map_err(|e| {
+        // `YYYY-MM-DD HH:MM`: to the minute, the seconds left out.
+        let to_minute = text.len() == 16 && text.as_bytes()[13] == b':';
+        let full = if to_minute {
+            std::borrow::Cow::Owned(format!("{text}:00"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        let at = humantime::parse_rfc3339_weak(&full).map_err(|e| {
             format!(
                 "{text:?} is not a date and time ({e}): give it in RFC 3339 \
-                 (2026-11-04T10:00:00Z), as a span before now (2h ago), or now"
+                 (2026-11-04T10:00:00Z, or 2026-11-04 10:00), as a span before now (2h ago), \
+                 or now"
             )
         })?;
         let since = at

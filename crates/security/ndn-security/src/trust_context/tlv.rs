@@ -22,7 +22,7 @@
 //!   context is meaningless, so a node that can't parse them must reject it.
 //! - Additive → **even**: [`CA_ENDPOINT`], [`ENROLLMENT_HINT`],
 //!   [`REVOCATION`], [`KEY_ROLE`], [`LINK_POLICY`], [`ADVERTISED_RELAY`],
-//!   [`REVOCATION_CUT`] (with [`CUT_KEY_DIGEST`], [`CUT_MANIFEST`] and [`CUT_TIP`]),
+//!   [`REVOCATION_CUT`] (with [`CUT_KEY_DIGEST`], [`CUT_MANIFEST`], [`CUT_LOST_AT`] and [`CUT_TIP`]),
 //!   [`DATA_REQUIRES_CUT`]. An old node skips an unknown one and still
 //!   validates with the anchors + schema it does understand (an old node
 //!   that skips a [`REVOCATION_CUT`] keeps the all-or-nothing Revocation:
@@ -131,7 +131,7 @@ pub const RELAY_PREFERENCE: u64 = 0x0426;
 /// Where a revoked key's authority over Data stopped
 /// ([`RevocationCut`](super::RevocationCut)), repeatable, at most one per
 /// key: the revoked key's `Name` (`0x07`), then at most one
-/// [`CUT_KEY_DIGEST`], at most one [`CUT_MANIFEST`], then [`CUT_RANGE`],
+/// [`CUT_KEY_DIGEST`], at most one [`CUT_MANIFEST`], at most one [`CUT_LOST_AT`], then [`CUT_RANGE`],
 /// [`CUT_EXACT`] and [`CUT_TIP`] entries. Written right after the [`REVOCATION`] entries.
 /// Non-critical (even): an old node skips it and refuses everything the
 /// revoked key signed. A malformed one rejects the context.
@@ -185,6 +185,15 @@ pub const CUT_TIP: u64 = 0x0404;
 /// relay's high-S ECDSA copy) is the same object
 /// ([`signed_region_digest`](super::signed_region_digest)).
 pub const CUT_TIP_DIGEST: u64 = 0x0406;
+
+/// In [`REVOCATION_CUT`], at most one: a NonNegativeInteger, the time (ms
+/// since the Unix epoch) the owner said the revoked key was lost when the
+/// root revoked it (`revoke --lost <when>`, the loss time the cut was
+/// checked against). Display data only: no rule reads it, acceptance rests
+/// on the cut's key, ranges, tips and exact entries alone. Covered by the
+/// context's signature like every field. Non-critical (even), numbered
+/// below the trust-context block: an old node skips it.
+pub const CUT_LOST_AT: u64 = 0x040A;
 
 /// A device role whose keys' Data needs a cut once their certificate
 /// lapsed, repeatable: the UTF-8 role name (the name component right after

@@ -233,7 +233,10 @@ pub async fn recover(
             .check_bound(given.lost)
             .and_then(|()| given.file.check_manifest())?;
     }
-    let cut_files: Vec<CutFile> = cuts.into_iter().map(|given| given.file).collect();
+    let cut_files: Vec<CutFile> = cuts
+        .into_iter()
+        .map(ndn_cert::GivenCut::into_signed_file)
+        .collect();
     let cuts: Vec<RevocationCut> = cut_files.iter().map(|file| file.cut.clone()).collect();
     let namespace = kit_namespace(namespace.as_ref(), Some(&kit), &pib_dir)?;
     let kit_fingerprint = match &kit {
