@@ -140,6 +140,9 @@ pub(crate) struct InviteClaim<'r> {
     pub id: String,
     /// The device name the inviter suggested.
     pub suggested_device: Option<String>,
+    /// A pairing code's expiry `U` (Unix seconds) when the invite is one:
+    /// the request it opens is pending no longer than the code lives.
+    pub code_until: Option<u64>,
     /// Consumes the invite; `Err` says why and what to do.
     pub redeem: Box<dyn FnOnce() -> Result<(), String> + 'r>,
 }
@@ -192,9 +195,15 @@ pub struct ApprovalRecord {
     /// The verification code ([`verification_code`]), `"482 913"`.
     pub code: String,
     pub created_secs: u64,
-    /// Pending: when it expires undecided. Decided: until when the decision
-    /// is kept for the requester to learn.
+    /// Pending: when it expires undecided — the CA's request lifetime after
+    /// it was made, or the pairing code's expiry when it redeemed one and
+    /// that comes first. Decided: until when the decision is kept for the
+    /// requester to learn.
     pub expires_secs: u64,
+    /// Whether the invite it redeemed is a pairing code: its pending life
+    /// ended with the code's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_pairing_code: bool,
     /// The invite redeemed with this request (the CA requires one beside
     /// the approval for its role): its id, as `ca/invite-list` lists it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -409,11 +418,16 @@ struct StoreInner {
     changed: tokio::sync::watch::Sender<u64>,
     /// Told of every record opened or decided ([`ApprovalStore::set_observer`]).
     observer: parking_lot::RwLock<Option<ApprovalObserver>>,
+    /// What the store judges expiries by ([`ApprovalStore::set_clock`]).
+    clock: parking_lot::RwLock<Clock>,
 }
 
 /// Told of a request record the moment it is opened (pending) or decided
 /// (approved / denied), once it is durable.
 pub type ApprovalObserver = Arc<dyn Fn(&ApprovalRecord) + Send + Sync>;
+
+/// The time now, Unix seconds.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 impl ApprovalStore {
     /// Records in memory only: lost on restart (tests, ephemeral demo CAs).
@@ -455,6 +469,7 @@ impl ApprovalStore {
                 persist,
                 changed: tokio::sync::watch::Sender::new(0),
                 observer: parking_lot::RwLock::new(None),
+                clock: parking_lot::RwLock::new(Arc::new(now_secs)),
             }),
         }
     }
@@ -472,6 +487,18 @@ impl ApprovalStore {
     /// How long a request waits for a decision.
     pub fn ttl(&self) -> Duration {
         self.inner.ttl
+    }
+
+    /// Judge every expiry by `clock` from now on (the system clock until
+    /// then): a request's deadline is data in its record, and what is
+    /// pending, decidable or kept follows from it and this clock alone.
+    pub fn set_clock(&self, clock: Clock) {
+        *self.inner.clock.write() = clock;
+    }
+
+    /// The time now by the store's clock.
+    pub fn now(&self) -> u64 {
+        (self.inner.clock.read())()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, ApprovalRecord>> {
@@ -526,7 +553,7 @@ impl ApprovalStore {
         let request_id = record.request_id;
         let key_name = record.key_name;
         match record.state {
-            ApprovalState::Pending if now_secs() > record.expires_secs => RequestStatus::Expired {
+            ApprovalState::Pending if self.now() > record.expires_secs => RequestStatus::Expired {
                 reason: expired_reason(&request_id, record.expires_secs),
                 request_id,
             },
@@ -557,7 +584,7 @@ impl ApprovalStore {
 
     /// The pending records not yet expired, oldest first.
     pub fn pending(&self) -> Vec<ApprovalRecord> {
-        let now = now_secs();
+        let now = self.now();
         self.records()
             .into_iter()
             .filter(|r| r.is_pending() && now <= r.expires_secs)
@@ -569,15 +596,29 @@ impl ApprovalStore {
     }
 
     /// The pending request `target` names: its request id, or its
-    /// verification code (in any spacing).
+    /// verification code (in any spacing). A request that names `target`
+    /// but expired undecided is refused `approval-expired`, saying the
+    /// device must ask again (pair again, when it came from a pairing code).
     pub fn find_pending(&self, target: &str) -> Result<ApprovalRecord, ApprovalRefusal> {
-        find_in(&self.pending(), target)
+        let all = self.records();
+        let now = self.now();
+        let (live, ended): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .filter(ApprovalRecord::is_pending)
+            .partition(|r| now <= r.expires_secs);
+        match find_in(&live, target) {
+            Err(miss) if miss.kind == RefusalKind::NotFound => match find_in(&ended, target) {
+                Ok(record) => Err(expired_refusal(&record)),
+                Err(_) => Err(miss),
+            },
+            found => found,
+        }
     }
 
     /// Drop decided records past their keep time, and pending ones one TTL
     /// past their expiry (until then a poll is told the request expired).
     pub fn prune(&self) {
-        let now = now_secs();
+        let now = self.now();
         let grace = self.inner.ttl.as_secs();
         let mut records = self.lock();
         let stale: Vec<String> = records
@@ -613,7 +654,7 @@ impl ApprovalStore {
         invite: impl FnOnce() -> Result<Option<InviteClaim<'r>>, String>,
     ) -> Result<ApprovalRecord, OpenRefusal> {
         self.prune();
-        let now = now_secs();
+        let now = self.now();
         let digest = hex(&sha256(public_key));
         let key_uri = key_name.to_string();
         let mut records = self.lock();
@@ -711,7 +752,13 @@ impl ApprovalStore {
             role: device.as_ref().map(|d| d.role.to_string()),
             device: device.map(|d| d.device),
             created_secs: now,
-            expires_secs: now.saturating_add(self.inner.ttl.as_secs()),
+            expires_secs: claim
+                .as_ref()
+                .and_then(|c| c.code_until)
+                .map_or(now.saturating_add(self.inner.ttl.as_secs()), |until| {
+                    until.min(now.saturating_add(self.inner.ttl.as_secs()))
+                }),
+            from_pairing_code: claim.as_ref().is_some_and(|c| c.code_until.is_some()),
             invite_id: claim.as_ref().map(|c| c.id.clone()),
             suggested_device: claim.as_ref().and_then(|c| c.suggested_device.clone()),
             state: ApprovalState::Pending,
@@ -767,7 +814,7 @@ impl ApprovalStore {
         decision: Decision,
         by: Approver,
     ) -> Result<ApprovalRecord, ApprovalRefusal> {
-        let now = now_secs();
+        let now = self.now();
         let mut records = self.lock();
         let Some(current) = records.get(request_id) else {
             return Err(refuse(
@@ -789,14 +836,7 @@ impl ApprovalStore {
             .with("state", current.state.as_str()));
         }
         if now > current.expires_secs {
-            let expired = iso_secs(current.expires_secs);
-            return Err(refuse_as(
-                RefusalKind::Conflict,
-                crate::report::code::APPROVAL_EXPIRED,
-                format!("request {request_id} expired at {expired}; the device must ask again"),
-            )
-            .with("request", request_id)
-            .with("expired", expired));
+            return Err(expired_refusal(current));
         }
         let mut record = current.clone();
         record.state = match decision {
@@ -1017,6 +1057,26 @@ fn expired_reason(id: &str, expires_secs: u64) -> String {
          approve the new request",
         iso_secs(expires_secs)
     )
+}
+
+/// The refusal of deciding `record`, a request that expired undecided: the
+/// device must ask again — pair again with a new code, when it came from a
+/// pairing code (its pending life was the code's).
+fn expired_refusal(record: &ApprovalRecord) -> ApprovalRefusal {
+    let id = &record.request_id;
+    let expired = iso_secs(record.expires_secs);
+    let again = if record.from_pairing_code {
+        "its pairing code's life ended with it: ask them to pair again, with a new code"
+    } else {
+        "the device must ask again"
+    };
+    refuse_as(
+        RefusalKind::Conflict,
+        crate::report::code::APPROVAL_EXPIRED,
+        format!("request {id} expired at {expired} undecided; {again}"),
+    )
+    .with("request", id)
+    .with("expired", expired)
 }
 
 /// What the requester of request `id` is told when `by` denied it.
@@ -1490,7 +1550,8 @@ impl ApprovalService {
             // the request expires undecided (just after its expiry second).
             // The senders live as long as this service, so neither wait
             // ends early but on a change.
-            let until_expiry = Duration::from_secs(expires_secs.saturating_sub(now_secs()) + 1);
+            let until_expiry =
+                Duration::from_secs(expires_secs.saturating_sub(self.store.now()) + 1);
             let wake = deadline.min(now + until_expiry);
             let decided = std::pin::pin!(changes.changed());
             let stopped = std::pin::pin!(stopping.changed());

@@ -913,7 +913,10 @@ async fn an_expired_request_is_neither_listed_nor_decided_and_is_pruned() {
         .approvals
         .decide_locally(&late_code, Decision::Approve, "uid 0 (setup)")
         .unwrap_err();
-    assert_eq!(local.kind, RefusalKind::NotFound, "{local:?}");
+    // Named by its code past its expiry: refused as expired, saying the device must ask again.
+    assert_eq!(local.kind, RefusalKind::Conflict, "{local:?}");
+    assert_eq!(local.code, "approval-expired", "{local:?}");
+    assert!(local.reason.contains("ask again"), "{local:?}");
     assert_refused(
         push(&rd, &ca, &approved_late, &Decision::Approve, &admin).await,
         RefusalKind::Conflict,

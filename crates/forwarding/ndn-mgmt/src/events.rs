@@ -205,6 +205,7 @@ mod tests {
             code: "482 913".into(),
             created_secs: 1,
             expires_secs: 2,
+            from_pairing_code: false,
             invite_id: None,
             suggested_device: None,
             state,

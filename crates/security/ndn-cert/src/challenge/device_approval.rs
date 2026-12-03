@@ -139,6 +139,7 @@ impl DeviceApprovalChallenge {
         Ok(Some(InviteClaim {
             id: entry.id,
             suggested_device: entry.info.device,
+            code_until: entry.info.pairing.as_ref().and(entry.info.expires_secs),
             redeem: Box::new(move || match req.tokens.redeem_for(token, key) {
                 TokenCheck::Ok => Ok(()),
                 other => Err(refused(other)),

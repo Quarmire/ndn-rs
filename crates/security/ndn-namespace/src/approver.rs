@@ -423,6 +423,7 @@ mod tests {
             code: "482 913".into(),
             created_secs: 0,
             expires_secs: 0,
+            from_pairing_code: false,
             invite_id: None,
             suggested_device: None,
             state: ApprovalState::Pending,
