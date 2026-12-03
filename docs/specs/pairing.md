@@ -404,10 +404,11 @@ A relay carries the pairing without new link kinds or scopes:
   default): an advertised relay (`[[ca.relay]]`) is a device of the namespace.
   The CA device itself, when its role may not relay, admits them only while a
   code of `/<ns>` is open (`Pairing::code_open_for`, the CA's namespace compared for
-  equality), or for a peer whose link key is the one a request made from a code
-  recorded (§4), while that request is pending (until `U`) or decided and still kept
-  for its requester (`Pairing::code_request_for`, giving `CodeRequest { status, new,
-  challenge, key }`): such a link then reaches only `<ns>/CA/STATUS/<id>`, the NDNCERT
+  equality), or for a peer whose link key is the one requests made from a code
+  recorded (§4; a device that pairs again holds several, and the link carries what any
+  of them allows), while one is pending (until `U`) or decided and still kept
+  for its requester (`Pairing::code_requests_for`, giving a `CodeRequest { status, new,
+  challenge, key }` each): such a link then reaches only `<ns>/CA/STATUS/<id>`, the NDNCERT
   exchange each poll of the request runs (`<ns>/CA/NEW` and names under
   `<ns>/CA/CHALLENGE`: every poll is a fresh NEW, under an NDNCERT request id drawn then,
   so no fixed name covers it; the CA opens nothing for a NEW without a live code's token

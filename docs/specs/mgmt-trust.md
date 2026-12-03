@@ -960,10 +960,10 @@ is over 16 versions or 24 KiB. The CA device's links ask `Pairing::lists_hint`
 (whether a name is exactly the record of a code still listed, open or ended,
 within the 30 days ended invites are kept: first contacts reach only those, so
 an ended code's signed reason reaches the joiner), `Pairing::code_open_for`
-(a code of exactly this namespace is open) and `Pairing::code_request_for`
-(the link key a request made from a code recorded: its link stays admitted,
-to its status name and its key's names, while the request is pending or its
-decision is kept). A stored link hint that does not read is refused at the
+(a code of exactly this namespace is open) and `Pairing::code_requests_for`
+(every request made from a code that recorded the link key: its link stays
+admitted, to their status names and their keys' names, while one is pending
+or its decision is kept). A stored link hint that does not read is refused at the
 CA (`ca-store-unreadable`): the record is not answered without it.
 `[ca.pairing]` bounds it (`ttl_minutes` 1–60, default 5;
 `open_max` 4; `new_per_minute` 30; `sessions_per_code` 3).

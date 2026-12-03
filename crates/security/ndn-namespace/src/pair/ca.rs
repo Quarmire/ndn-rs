@@ -196,7 +196,7 @@ impl std::fmt::Debug for MadeCode {
 }
 
 /// What a request a pairing code made lets its requester's enrolment link reach at the CA's
-/// device once the code itself ended ([`Pairing::code_request_for`]): its status, the NDNCERT
+/// device once the code itself ended ([`Pairing::code_requests_for`]): its status, the NDNCERT
 /// exchange its polls run, and its own key's names.
 ///
 /// Every poll of a request (the one that opens it, each resume, the issuing one) is a fresh
@@ -475,40 +475,47 @@ impl Pairing {
             })
     }
 
-    /// Hold the CA's approval requests, so [`code_request_for`](Self::code_request_for) reads
+    /// Hold the CA's approval requests, so [`code_requests_for`](Self::code_requests_for) reads
     /// them. Set once, when the CA is assembled.
     pub(crate) fn hold_approvals(&self, approvals: ApprovalStore) {
         let _ = self.inner.approvals.set(approvals);
     }
 
-    /// The request a pairing code made at this CA whose requester's enrolment link proves the
-    /// key of fingerprint `link_fingerprint` — the fingerprint the requester sent in its signed
+    /// Every request a pairing code made at this CA whose requester's enrolment link proves the
+    /// key of fingerprint `link_fingerprint` — the fingerprint the requester sent in its
     /// CHALLENGE and the CA recorded, never the request's own key — for `namespace`, this CA's
     /// own (compared for equality): while it is pending (until the code's `U`) or decided and
     /// the CA still keeps the decision for it to learn (by the approval store's clock). What
-    /// keeps that link admitted after the code ended, to exactly the names it names (ndn-link
-    /// §8.1). `None` with no approval requests held.
-    pub fn code_request_for(
+    /// keeps that link admitted after the code ended, to exactly the names they name (ndn-link
+    /// §8.1): a device that paired again holds several, and the link carries what any allows.
+    /// Empty with no approval requests held.
+    pub fn code_requests_for(
         &self,
         namespace: &Name,
         link_fingerprint: &[u8; 32],
-    ) -> Option<CodeRequest> {
-        let ca = self.inner.ca.as_ref()?;
+    ) -> Vec<CodeRequest> {
+        let Some(ca) = self.inner.ca.as_ref() else {
+            return Vec::new();
+        };
         if ca.namespace != *namespace {
-            return None;
+            return Vec::new();
         }
-        let record = self
-            .inner
-            .approvals
-            .get()?
-            .code_request_by_link(link_fingerprint)?;
+        let Some(approvals) = self.inner.approvals.get() else {
+            return Vec::new();
+        };
         let ca = namespace.clone().append("CA");
-        Some(CodeRequest {
-            status: ndn_cert::approval::status_name(namespace, &record.request_id),
-            new: ca.clone().append("NEW"),
-            challenge: ca.append("CHALLENGE"),
-            key: record.key_name.parse().ok()?,
-        })
+        approvals
+            .code_requests_by_link(link_fingerprint)
+            .into_iter()
+            .filter_map(|record| {
+                Some(CodeRequest {
+                    status: ndn_cert::approval::status_name(namespace, &record.request_id),
+                    new: ca.clone().append("NEW"),
+                    challenge: ca.clone().append("CHALLENGE"),
+                    key: record.key_name.parse().ok()?,
+                })
+            })
+            .collect()
     }
 
     fn ca(&self) -> Result<&CaSide, TrustRefusal> {

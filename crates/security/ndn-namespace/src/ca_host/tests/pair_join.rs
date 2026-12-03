@@ -1141,7 +1141,7 @@ async fn a_pending_request_ends_with_its_code() {
     assert_eq!(record.code_until, Some(made.until));
     let ns = n("/home/bob");
     let pairing = laptop.host.pairing();
-    assert!(pairing.code_request_for(&ns, &JOINER_LINK).is_some());
+    assert_eq!(pairing.code_requests_for(&ns, &JOINER_LINK).len(), 1);
 
     let until = made.until;
     store.set_clock(Arc::new(move || until + 1));
@@ -1149,7 +1149,7 @@ async fn a_pending_request_ends_with_its_code() {
         store.pending().is_empty(),
         "past the code's life, not pending"
     );
-    assert_eq!(pairing.code_request_for(&ns, &JOINER_LINK), None);
+    assert_eq!(pairing.code_requests_for(&ns, &JOINER_LINK), Vec::new());
     let refused = crate::approver::decide(
         &laptop.p,
         std::slice::from_ref(&store),
@@ -1208,17 +1208,20 @@ async fn a_code_request_is_bound_to_the_link_key_and_outlives_its_decision() {
         key: key.clone(),
     };
     assert_eq!(
-        pairing.code_request_for(&ns, &JOINER_LINK),
-        Some(wanted.clone())
+        pairing.code_requests_for(&ns, &JOINER_LINK),
+        vec![wanted.clone()]
     );
     let public = phone.vault.signer(&key).unwrap().public_key().unwrap();
     let request_key: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&public).into();
     assert_eq!(
-        pairing.code_request_for(&ns, &request_key),
-        None,
+        pairing.code_requests_for(&ns, &request_key),
+        Vec::new(),
         "the request key is not the link key"
     );
-    assert_eq!(pairing.code_request_for(&n("/home"), &JOINER_LINK), None);
+    assert_eq!(
+        pairing.code_requests_for(&n("/home"), &JOINER_LINK),
+        Vec::new()
+    );
 
     let decided = crate::approver::decide(
         &laptop.p,
@@ -1231,13 +1234,13 @@ async fn a_code_request_is_bound_to_the_link_key_and_outlives_its_decision() {
     .await
     .unwrap();
     assert_eq!(
-        pairing.code_request_for(&ns, &JOINER_LINK),
-        Some(wanted),
+        pairing.code_requests_for(&ns, &JOINER_LINK),
+        vec![wanted],
         "decided, still kept: the joiner learns it"
     );
     let kept = decided.expires_secs;
     store.set_clock(Arc::new(move || kept + 1));
-    assert_eq!(pairing.code_request_for(&ns, &JOINER_LINK), None);
+    assert_eq!(pairing.code_requests_for(&ns, &JOINER_LINK), Vec::new());
     phone.shutdown.shutdown().await;
     laptop.stop().await;
 }

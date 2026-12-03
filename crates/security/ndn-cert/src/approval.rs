@@ -608,23 +608,24 @@ impl ApprovalStore {
         self.lock().get(request_id).cloned()
     }
 
-    /// The request a pairing code made whose requester's link proves the key
-    /// of fingerprint `link_fingerprint`, while it is pending (until the
-    /// code's `U`) or decided and still kept for its requester to learn (the
-    /// decision's keep time), by the store's clock: both are its
-    /// [`expires_secs`](ApprovalRecord::expires_secs). One pass under the
-    /// lock; nothing pruned, sorted or copied but the match.
-    pub fn code_request_by_link(&self, link_fingerprint: &[u8; 32]) -> Option<ApprovalRecord> {
+    /// Every request a pairing code made whose requester's link proves the key of fingerprint
+    /// `link_fingerprint`, while it is pending (until the code's `U`) or decided and still
+    /// kept for its requester to learn (the decision's keep time), by the store's clock: both
+    /// are its [`expires_secs`](ApprovalRecord::expires_secs). Several share one link when a
+    /// device pairs again (or a code holder names another's link): the link reaches what any
+    /// of them allows. One pass under the lock; nothing pruned, sorted or copied but matches.
+    pub fn code_requests_by_link(&self, link_fingerprint: &[u8; 32]) -> Vec<ApprovalRecord> {
         let now = self.now();
         let wanted = hex(link_fingerprint);
         self.lock()
             .values()
-            .find(|r| {
+            .filter(|r| {
                 r.code_until.is_some()
                     && r.link_fingerprint.as_deref() == Some(wanted.as_str())
                     && now <= r.expires_secs
             })
             .cloned()
+            .collect()
     }
 
     /// The pending request `target` names: its request id, or its
@@ -2391,4 +2392,56 @@ pub(crate) fn now_secs() -> u64 {
 pub fn iso_secs(secs: u64) -> String {
     let basic = ndn_security::iso8601::format_iso_basic(secs.saturating_mul(1_000_000_000));
     format!("{}Z", String::from_utf8_lossy(&basic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINK: [u8; 32] = [7; 32];
+
+    /// Open a request a pairing code made for `/home/node/d<i>`, its joiner's link proving
+    /// [`LINK`].
+    fn open_code_request(store: &ApprovalStore, i: usize) -> ApprovalRecord {
+        let key: Name = format!("/home/node/d{i}/KEY/k").parse().unwrap();
+        let until = store.now() + 3_600;
+        store
+            .open_request(&key, &[i as u8; 32], None, Some(hex(&LINK)), || {
+                Ok(Some(InviteClaim {
+                    id: format!("code-{i}"),
+                    suggested_device: None,
+                    code_until: Some(until),
+                    redeem: Box::new(|| Ok(())),
+                }))
+            })
+            .map_err(|_| "refused")
+            .unwrap()
+    }
+
+    /// M1: many decided requests and one pending share the joiner's link fingerprint (a
+    /// device paired again after a denial): the pending one is among what the link reaches.
+    #[test]
+    fn every_live_code_request_of_a_link_is_found() {
+        let ns: Name = "/home".parse().unwrap();
+        let store = ApprovalStore::new(ns.clone(), Some(ns), DEFAULT_REQUEST_TTL);
+        for i in 0..16 {
+            let record = open_code_request(&store, i);
+            store
+                .decide_locally(
+                    &record.request_id,
+                    Decision::Deny {
+                        reason: "not mine".into(),
+                    },
+                    "test",
+                )
+                .unwrap();
+        }
+        let pending = open_code_request(&store, 99);
+        let found = store.code_requests_by_link(&LINK);
+        assert_eq!(found.len(), 17, "every live request of the link");
+        assert!(
+            found.iter().any(|r| r.request_id == pending.request_id),
+            "the pending request is reached"
+        );
+    }
 }
