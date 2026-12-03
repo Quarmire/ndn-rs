@@ -381,6 +381,11 @@ pub mod code {
     /// `request`, `expired` (ISO 8601).
     pub const APPROVAL_EXPIRED: RefusalCode =
         RefusalCode::new("approval-expired", 409, false, NextStep::None);
+    /// A request made with a pairing code expired undecided: its pending
+    /// life ended with the code's. Make a new code; they pair again.
+    /// Params: `request`, `expired` (ISO 8601).
+    pub const PAIR_REQUEST_EXPIRED: RefusalCode =
+        RefusalCode::new("pair-request-expired", 409, false, NextStep::GetInvite);
     /// The signer may not decide or list (signature, chain, schema,
     /// revocation, freshness). Params: `error`.
     pub const APPROVAL_UNAUTHORIZED: RefusalCode = RefusalCode::new(
@@ -1304,6 +1309,7 @@ impl From<crate::approval::ApprovalRefusal> for TrustRefusal {
             code::APPROVAL_AMBIGUOUS,
             code::APPROVAL_DECIDED,
             code::APPROVAL_EXPIRED,
+            code::PAIR_REQUEST_EXPIRED,
         ];
         let kind = known
             .into_iter()

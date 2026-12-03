@@ -450,7 +450,8 @@ generic code of its kind.
 | `approval-ambiguous` | 409 | no | fix-request | `code`, or `target` and `matches` (`, `-separated `<id> (<CA>)`) | several pending requests show it: decide by request id |
 | `approval-conflict` | 409 | no | none | — | a conflicting decision (generic) |
 | `approval-decided` | 409 | no | none | `request`, `state` | decided already; a decision is final |
-| `approval-expired` | 409 | no | none | `request`, `expired` | expired undecided; the device must ask again. Also the answer to deciding a request, by id or code, that expired undecided (not `approval-no-code-match`); a request made by a pairing code expires with the code: "ask them to pair again, with a new code" |
+| `approval-expired` | 409 | no | none | `request`, `expired` | expired undecided; the device must ask again. Also the answer to deciding a request, by id or code, that expired undecided (not `approval-no-code-match`) |
+| `pair-request-expired` | 409 | no | get-invite | `request`, `expired` | a request made with a pairing code expired undecided: its life ended with the code's; make a new code and ask them to pair again |
 | `approval-unauthorized` | 403 | no | use-other-device | `error` | the signer may not decide or list |
 | `approval-bad-decision` | 400 | no | fix-request | `error` | the decision is malformed or names another request or key |
 | `approval-not-recorded` | 500 | yes | retry-later | `error` | the CA could not record the decision; nothing changed |
@@ -948,11 +949,12 @@ A code is made only when the namespace's trust context confirms every pairing
 opens a `device-approval` request redeeming the token, and the person approves
 on the CA's device. That request is pending until the code's expiry at the
 latest (recorded with it, `ApprovalRecord::from_pairing_code`): past it,
-`approve` refuses it `approval-expired` ("ask them to pair again, with a new
-code"). For a self-certifying namespace the record carries its shortest
+`approve` refuses it `pair-request-expired` (make a new code; they pair
+again). For a self-certifying namespace the record carries its shortest
 lineage (`PairLineage`), so the joiner adopts with no network, as an
-introduction does; `make` refuses `lineage-too-long` when it is over 16
-versions or 24 KiB. The CA device's links ask `Pairing::listed_hints` (the
+introduction does; `make` refuses `lineage-too-long` when that lineage (the
+versions carried before the presented one, not the namespace's version count)
+is over 16 versions or 24 KiB. The CA device's links ask `Pairing::listed_hints` (the
 exact record names of every code still listed, open or ended: first contacts
 reach only those, so an ended code's signed reason reaches the joiner) and
 `Pairing::has_pending_from_code` (a peer's enrolment link stays admitted

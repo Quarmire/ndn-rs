@@ -122,8 +122,8 @@ PIB, its record still naming its link (§6.2 check 6).
   when that ends first): `U` is recorded with the request as its deadline
   (`ApprovalRecord::expires_secs`, `from_pairing_code`), judged by the CA's
   clock against that data, never a timer. Past it the request is not pending,
-  `approve` refuses it `approval-expired` ("ask them to pair again, with a new
-  code"), and its requester is told it expired. A request without a code keeps
+  `approve` refuses it `pair-request-expired` (`GetInvite`: make a new code and
+  ask them to pair again), and its requester is told it expired. A request without a code keeps
   the CA's request lifetime.
 - **Rate.** The CA MUST bound the requests that present a pairing token: at most
   `PairingPolicy::new_per_minute` (default 30) per minute across the CA, and
@@ -375,7 +375,9 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 | `invite-out-of-scope` | CA, CHALLENGE | the key is not under the code's `/<ns>/<role>` (nothing spent) | `FixRequest` |
 | `single-key-identity` | CA, NEW / CHALLENGE | the device name is held by another key's valid certificate; no approval takes it over (nothing spent) | `FixRequest` (another device name, or revoke the old one) |
 | `invite-needs-approval` | CA, CHALLENGE `token` | the code runs token then approval; its token alone never issues (nothing spent) | `FixRequest` |
-| `approval-denied`, `approval-expired` | CA | denied at the panel (reason) / no decision in time; a request made by a code ends with the code (§2.5), and `approve` of it says "ask them to pair again" (request, expired) | `GetInvite` |
+| `request-denied`, `request-expired` | joiner, waiting | denied at the panel (reason) / no decision in time; a request made by a code ends with the code (§2.5) (request, error) | `Enroll` (pair again) |
+| `pair-request-expired` | CA device, `approve`/`deny` | the request was made by a code whose life ended (§2.5): it is no longer pending (request, expired) | `GetInvite` (make a new code; they pair again) |
+| `approval-expired` | CA device, `approve`/`deny` | a request made without a code expired undecided (request, expired) | `None` (the device must ask again) |
 | `lineage-too-long` | CA device, make; joiner, step 6 | the namespace's shortest lineage is over 16 versions or 24 KiB (namespace, error) | `Adopt` (adopt it by its link on the new device, then pair) |
 | `pair-busy` | CA, CHALLENGE with a code's token | per-minute or per-code bound of §2.5 (limit, max, retry after) | `RetryLater` |
 | `pair-too-many-open` | CA device, make | `open_max` codes open (open, max) | `FixRequest` (withdraw one or let it expire) |

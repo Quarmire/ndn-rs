@@ -1059,20 +1059,27 @@ fn expired_reason(id: &str, expires_secs: u64) -> String {
     )
 }
 
-/// The refusal of deciding `record`, a request that expired undecided: the
-/// device must ask again — pair again with a new code, when it came from a
-/// pairing code (its pending life was the code's).
+/// The refusal of deciding `record`, a request that expired undecided:
+/// `approval-expired` (the device must ask again), or `pair-request-expired`
+/// (make a new code; they pair again) when it came from a pairing code, whose
+/// life its pending life was.
 fn expired_refusal(record: &ApprovalRecord) -> ApprovalRefusal {
     let id = &record.request_id;
     let expired = iso_secs(record.expires_secs);
-    let again = if record.from_pairing_code {
-        "its pairing code's life ended with it: ask them to pair again, with a new code"
+    let (code, again) = if record.from_pairing_code {
+        (
+            crate::report::code::PAIR_REQUEST_EXPIRED,
+            "its pairing code's life ended with it: make a new code and ask them to pair again",
+        )
     } else {
-        "the device must ask again"
+        (
+            crate::report::code::APPROVAL_EXPIRED,
+            "the device must ask again",
+        )
     };
     refuse_as(
         RefusalKind::Conflict,
-        crate::report::code::APPROVAL_EXPIRED,
+        code,
         format!("request {id} expired at {expired} undecided; {again}"),
     )
     .with("request", id)
