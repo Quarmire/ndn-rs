@@ -438,10 +438,13 @@ async fn extra_records_never_end_a_run_of_malformed_records() {
 }
 
 /// A follower: each record's reply is released into notices, which hold no place in flight.
+/// A release over `notices_per_connection` is refused and its record answered as it stands.
 #[derive(Default)]
 struct Following {
     got: Mutex<Vec<Bytes>>,
     notices: Mutex<Vec<Notices>>,
+    /// Records whose release was refused.
+    refused: AtomicUsize,
 }
 
 impl ExtraRecords for Following {
@@ -451,7 +454,12 @@ impl ExtraRecords for Following {
 
     fn record(&self, record: Bytes, _from: &Peer, reply: ReplyTo) {
         self.got.lock().push(record);
-        self.notices.lock().push(reply.release());
+        match reply.release() {
+            Ok(notices) => self.notices.lock().push(notices),
+            Err(_reply) => {
+                self.refused.fetch_add(1, Ordering::AcqRel);
+            }
+        }
     }
 
     fn busy(&self, _record: Bytes, _from: &Peer, _retry: Duration, _reply: ReplyTo) {
@@ -487,6 +495,78 @@ async fn a_released_reply_frees_its_place_in_flight_and_still_sends_notices_unti
         .urgent(person(0x03, b"late"))
         .expect_err("the teardown ends the notices");
     assert_eq!(e.next(), NextStep::RetryLater, "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_over_the_notices_of_a_connection_is_refused_and_a_dropped_notices_frees_a_place()
+{
+    let bed = Bed::with(limited(|l| {
+        l.requests_in_flight = 8;
+        l.notices_per_connection = 2;
+    }))
+    .await;
+    bed.rig.auth.set("app", &[]);
+    let handler = Arc::new(Following::default());
+    let attached = bed.rig.attach_with(
+        "app",
+        Some(ExtraBlock::new(Arc::clone(&handler) as Arc<dyn ExtraRecords>).unwrap()),
+    );
+    for i in 0..3 {
+        attached.app.link.send(person(0x01, &[i])).await.unwrap();
+    }
+    eventually("every record is handed", || handler.got.lock().len() == 3).await;
+    assert_eq!(handler.notices.lock().len(), 2, "two notices, the most");
+    assert_eq!(
+        handler.refused.load(Ordering::Acquire),
+        1,
+        "the third is refused"
+    );
+    drop(handler.notices.lock().remove(0));
+    attached
+        .app
+        .link
+        .send(person(0x01, b"again"))
+        .await
+        .unwrap();
+    eventually("the next record is handed", || {
+        handler.got.lock().len() == 4
+    })
+    .await;
+    assert_eq!(
+        handler.notices.lock().len(),
+        2,
+        "the dropped one's place is taken"
+    );
+    assert_eq!(handler.refused.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blob_with_an_extra_record_closes_the_link_even_over_the_record_rate() {
+    let bed = Bed::with(limited(|l| {
+        l.record_rate = super::limits::Rate {
+            per_second: 1,
+            burst: 1,
+        };
+    }))
+    .await;
+    bed.rig.auth.set("app", &[]);
+    let handler = Arc::new(Holding::default());
+    let mut attached = bed.rig.attach_with(
+        "app",
+        Some(ExtraBlock::new(Arc::clone(&handler) as Arc<dyn ExtraRecords>).unwrap()),
+    );
+    attached.app.link.send(person(0x01, b"a")).await.unwrap();
+    let _ = attached
+        .app
+        .link
+        .send_with_blob(person(0x01, b"b"), octets(16, 1))
+        .await;
+    let lost = attached.lost().await;
+    assert!(
+        matches!(&lost.why, super::link::LostWhy::Protocol(w) if w.contains("blob")),
+        "{lost:?}"
+    );
+    assert!(handler.busy.lock().is_empty(), "busy never gets it");
 }
 
 // -- R19, the attached node -----------------------------------------------------------------------

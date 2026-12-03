@@ -40,6 +40,10 @@ pub struct DispatcherLimits {
     pub requests_in_flight: usize,
     /// What the `H_RETRY` of that refusal says.
     pub request_retry: Duration,
+    /// Released replies of one connection's extra block (`ReplyTo::release`'s `Notices`) alive
+    /// at once: over it `release` is refused and the handler answers through the `ReplyTo` it
+    /// keeps, which still holds its place in flight.
+    pub notices_per_connection: usize,
     /// Spaces one connection holds open (`OPEN`, `CREATE`, `JOIN`): over it, `TooMany`.
     pub open_interests: usize,
     /// `WATCH` streams of one connection.
@@ -220,6 +224,7 @@ impl Default for DispatcherLimits {
         DispatcherLimits {
             requests_in_flight: 64,
             request_retry: Duration::from_millis(10),
+            notices_per_connection: 64,
             open_interests: 256,
             watches_per_connection: 256,
             watches_per_holder: 1024,

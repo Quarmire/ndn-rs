@@ -1732,6 +1732,13 @@ impl Urgent for Conn {
     /// The node counts no record of the extra block in flight (`hand` uncharged): nothing to
     /// release.
     fn release(&self) {}
+
+    /// The node counts no notices: a release always holds.
+    fn take_notices(&self) -> bool {
+        true
+    }
+
+    fn drop_notices(&self) {}
 }
 
 /// The writer task of one connection: what calls and drops queued, urgent first, until the link

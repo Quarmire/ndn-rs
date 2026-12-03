@@ -65,6 +65,8 @@ pub(super) struct State {
     /// The extra block's records handed and not yet let go of (their `ReplyTo` lives): they
     /// count against `requests_in_flight` with `requests`.
     pub(super) extra_in_flight: usize,
+    /// The extra block's released replies alive (`Notices`): at most `notices_per_connection`.
+    pub(super) notices: usize,
     /// Blob octets of this connection's `put`s in flight.
     pub(super) blob_octets: u64,
     /// The last state pushed for each space: a push that says what the last said is not sent.
@@ -259,6 +261,7 @@ impl Conn {
                 next_ticket: 1,
                 requests: HashSet::new(),
                 extra_in_flight: 0,
+                notices: 0,
                 blob_octets: 0,
                 last_pushed: HashMap::new(),
                 channels: HashSet::new(),
@@ -1061,6 +1064,12 @@ impl Conn {
         // Another block's record (R19): its handler's, never the judge's. A type of ndn-heap's
         // own block never is (`ExtraBlock::claims`).
         let extra = self.extra.as_ref().filter(|extra| extra.owns(&octets));
+        // Before the gate: a blob with the block's record breaks the protocol whatever the rate.
+        if extra.is_some() && received.blob.is_some() {
+            return Flow::Close(CloseWhy::Protocol(
+                "a blob came with a record of the extra block, which carries none".into(),
+            ));
+        }
         match gate.admit(Instant::now(), limits.flood_for) {
             Admit::Go => {}
             Admit::Busy(wait) => {
@@ -1090,11 +1099,6 @@ impl Conn {
             }
         }
         if let Some(extra) = extra {
-            if received.blob.is_some() {
-                return Flow::Close(CloseWhy::Protocol(
-                    "a blob came with a record of the extra block, which carries none".into(),
-                ));
-            }
             // Neither counted malformed nor ending a malformed run: the run is ndn-heap's
             // block's alone, so an empty extra record between malformed ones never resets it.
             counters.add(&counters.extra_records);
@@ -1525,6 +1529,20 @@ impl Urgent for Conn {
     fn release(&self) {
         let mut st = self.st.lock();
         st.extra_in_flight = st.extra_in_flight.saturating_sub(1);
+    }
+
+    fn take_notices(&self) -> bool {
+        let mut st = self.st.lock();
+        if st.notices >= self.shared.limits.notices_per_connection {
+            return false;
+        }
+        st.notices += 1;
+        true
+    }
+
+    fn drop_notices(&self) {
+        let mut st = self.st.lock();
+        st.notices = st.notices.saturating_sub(1);
     }
 }
 

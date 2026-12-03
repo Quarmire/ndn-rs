@@ -15,9 +15,10 @@
 //!   connection's `requests_in_flight`, the one bound ndn-heap's own requests are held to.
 //!   Over it, or over the connection's record rate, the record is not handed:
 //!   [`ExtraRecords::busy`] gets it, to refuse in the block's own words with the delay after
-//!   which to ask again; the holder never writes its own `REFUSED` for it. A handler keeps no
-//!   bound of its own. A follower lets go of its place with [`ReplyTo::release`] and keeps
-//!   [`Notices`].
+//!   which to ask again; the holder never writes its own `REFUSED` for it. A follower lets go
+//!   of its place with [`ReplyTo::release`] and keeps [`Notices`], at most
+//!   `notices_per_connection` of them. The holder bounds both, so a handler keeps no bound of
+//!   its own.
 //! * **A reply is the connection's** ([`ReplyTo::urgent`]): it goes in that connection's urgent
 //!   queue (ahead of the bulk, with its bound and, on the holder, the `app_stall` rule), or
 //!   straight into the link when nothing is queued before it. Once the connection is over a
@@ -195,21 +196,50 @@ impl ReplyTo {
     /// connection (a follower's: a watch whose notices last as long as the connection).
     /// [`Notices::urgent`] takes the same urgent queue, its bound and the `app_stall` rule; the
     /// teardown of the connection ends it as it ends a `ReplyTo`.
-    pub fn release(mut self) -> Notices {
+    ///
+    /// # Errors
+    ///
+    /// `Err(self)`, unchanged and still in flight, when the connection holds
+    /// `notices_per_connection` notices already (holder): answer the record through it in the
+    /// block's own words, as [`ExtraRecords::busy`] does. A dropped [`Notices`] frees a place.
+    pub fn release(mut self) -> Result<Notices, ReplyTo> {
+        let to = self.to.upgrade();
+        let counted = match &to {
+            Some(to) if !to.take_notices() => return Err(self),
+            Some(_) => true,
+            // The connection is over: the notices are refused as they are sent.
+            None => false,
+        };
         if std::mem::take(&mut self.charged)
-            && let Some(to) = self.to.upgrade()
+            && let Some(to) = to
         {
             to.release();
         }
-        Notices { reply: self }
+        Ok(Notices {
+            reply: self,
+            counted,
+        })
     }
 }
 
 /// A [`ReplyTo`] let go of ([`ReplyTo::release`]): it sends urgent notices to the connection the
-/// record came on and counts against no bound of requests in flight.
+/// record came on and counts against no bound of requests in flight, only against
+/// `notices_per_connection` until it drops.
 pub struct Notices {
     /// Never charged.
     reply: ReplyTo,
+    /// The connection counts it among its notices until it drops.
+    counted: bool,
+}
+
+impl Drop for Notices {
+    fn drop(&mut self) {
+        if self.counted
+            && let Some(to) = self.reply.to.upgrade()
+        {
+            to.drop_notices();
+        }
+    }
 }
 
 impl Notices {
@@ -244,6 +274,13 @@ pub(crate) trait Urgent: Send + Sync {
     /// The reply of a record this connection counted in flight dropped: count it no more. Only
     /// the holder counts (`hand` with `charged`); the attached node never does.
     fn release(&self);
+
+    /// Count one more [`Notices`] of this connection: `false` when it holds
+    /// `notices_per_connection` already (the holder; the attached node counts none).
+    fn take_notices(&self) -> bool;
+
+    /// A [`Notices`] counted by [`Self::take_notices`] dropped: count it no more.
+    fn drop_notices(&self);
 }
 
 /// The refusal of a reply whose connection is over.
