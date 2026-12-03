@@ -2835,11 +2835,11 @@ impl Receivers {
     /// This process hands its node over: the sinks whose `Items` follow their cell are taken out
     /// of this receiver, so the node's stop does not close them and they are not told the live
     /// part ended; each goes on at the node its `Items` finds the cell at ([`Emission`'s]
-    /// `follow_cell`). Returns how many.
+    /// `follow_cell`). Returns them, for the handover to wake their readers.
     ///
     /// [`Emission`'s]: super::items::Emission
     #[cfg(feature = "attach")]
-    pub(crate) fn take_carried(&self) -> usize {
+    pub(crate) fn take_carried(&self) -> Vec<Arc<Sink>> {
         let carried: Vec<Arc<Sink>> = self
             .sinks
             .lock()
@@ -2850,7 +2850,7 @@ impl Receivers {
         for sink in &carried {
             self.remove_sink(sink);
         }
-        carried.len()
+        carried
     }
 
     /// Whether `sink` is one of this receiver's.

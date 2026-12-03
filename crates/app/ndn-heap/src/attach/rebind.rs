@@ -205,11 +205,17 @@ impl Shared {
             }
         }
         // A demotion left servings to register at this holder (each under the handler its
-        // serving was made with) and feeds that wait for it. The holder does not name a space
-        // for this app: its servings end like those a rebind found refused.
-        let handover = self.handed.lock().take();
-        if let Some(handover) = &handover {
-            for lease in handover.leases.iter().filter_map(std::sync::Weak::upgrade) {
+        // serving was made with, once) and feeds that wait for it (woken at every commit: a feed
+        // that polled while a later link was lost again parked once more). The holder does not
+        // name a space for this app: its servings end like those a rebind found refused.
+        let leases = self
+            .handed
+            .lock()
+            .as_mut()
+            .map(|handover| std::mem::take(&mut handover.leases))
+            .unwrap_or_default();
+        {
+            for lease in leases.iter().filter_map(std::sync::Weak::upgrade) {
                 let (space, _) = lease.names();
                 let attached = cells
                     .iter()
@@ -238,7 +244,7 @@ impl Shared {
         table.phase = Phase::Live;
         drop(table);
         // The feeds that waited for a holder poll again and find this one.
-        if let Some(handover) = handover {
+        if let Some(handover) = &*self.handed.lock() {
             handover.wake();
         }
         Ok(())

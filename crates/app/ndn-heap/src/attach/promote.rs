@@ -113,9 +113,14 @@ impl Shared {
             }
         }
         // The servings a demotion left, registered at the node under the same handler.
-        let handover = self.handed.lock().take();
-        if let Some(handover) = &handover {
-            for lease in handover.leases.iter().filter_map(std::sync::Weak::upgrade) {
+        let leases = self
+            .handed
+            .lock()
+            .as_mut()
+            .map(|handover| std::mem::take(&mut handover.leases))
+            .unwrap_or_default();
+        {
+            for lease in leases.iter().filter_map(std::sync::Weak::upgrade) {
                 let (space, _) = lease.names();
                 match opened.iter().find(|(name, ..)| name == space) {
                     Some((_, _, held)) => lease.adopt(held),
@@ -130,7 +135,7 @@ impl Shared {
             mirror.wake_feeds();
         }
         // The feeds of the node that was handed over find their cell's backend changed.
-        if let Some(handover) = handover {
+        if let Some(handover) = &*self.handed.lock() {
             handover.wake();
         }
         // The link and its tasks end.

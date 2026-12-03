@@ -59,6 +59,10 @@ pub(crate) struct SinkState {
     /// queued and before a session's end.
     notices: VecDeque<GetNotice>,
     closed: bool,
+    /// A fence is the last thing queued and nothing came since: another fence adds nothing, read
+    /// or not (a demotion and the promotion that ends its window are one change of holder).
+    #[cfg(feature = "attach")]
+    fenced: bool,
 }
 
 impl SinkState {
@@ -70,6 +74,8 @@ impl SinkState {
             ends: VecDeque::new(),
             notices: VecDeque::new(),
             closed: false,
+            #[cfg(feature = "attach")]
+            fenced: false,
         }
     }
 
@@ -117,14 +123,19 @@ impl SinkState {
     /// items join the FIFO, whose order they had never promised among themselves), then
     /// [`GetNotice::HolderChanged`], then whatever the new source brings. Nothing offered after
     /// this call can be given before the notice: the notice is in its place in the FIFO, which
-    /// every take drains before the newest-per-name queue.
+    /// every take drains before the newest-per-name queue. A second fence with nothing offered
+    /// since the first is nothing: it is the same change of holder.
     #[cfg(feature = "attach")]
     fn fence(&mut self) {
+        if self.fenced {
+            return;
+        }
         while let Some((_, _, got)) = self.latest.take() {
             let payload = got.bytes.len();
             self.fifo.push(got, payload);
         }
         self.fifo.fence();
+        self.fenced = true;
     }
 
     /// Queue one message of `mode` that this sink keeps: the one place the receiver's frames and
@@ -140,6 +151,10 @@ impl SinkState {
         weight: usize,
         got: Got,
     ) {
+        #[cfg(feature = "attach")]
+        {
+            self.fenced = false;
+        }
         match mode {
             // An `Ask` channel delivers no message (the receiver drops its frames); were one to
             // arrive it is held as the newest of its name, never queued.
@@ -226,10 +241,6 @@ pub(crate) struct Sink {
     /// stops, and its `Items` moves it to the new holder's node as it is next polled.
     #[cfg(feature = "attach")]
     carried: AtomicBool,
-    /// The `Items` of this sink has a kept part, which tells [`GetNotice::HolderChanged`] at each
-    /// change of holder: the sink is not fenced, so the notice is told once, by one producer.
-    #[cfg(feature = "attach")]
-    kept_tells: AtomicBool,
 }
 
 impl Sink {
@@ -254,8 +265,6 @@ impl Sink {
             waiting: AtomicUsize::new(0),
             #[cfg(feature = "attach")]
             carried: AtomicBool::new(false),
-            #[cfg(feature = "attach")]
-            kept_tells: AtomicBool::new(false),
         }
     }
 
@@ -284,12 +293,10 @@ impl Sink {
     }
 
     /// The source of this sink's frames is another holder's from here on: see
-    /// [`SinkState::fence`]. Nothing when the `Items` has a kept part ([`Self::kept_tells`]).
+    /// [`SinkState::fence`]. The `Items` tells the notice once per change of holder, whichever of
+    /// its parts reaches its marker first ([`Rounds`]).
     #[cfg(feature = "attach")]
     pub(crate) fn holder_changed(&self) {
-        if self.kept_tells.load(Ordering::Acquire) {
-            return;
-        }
         {
             let mut st = self.lock();
             if st.closed {
@@ -300,10 +307,10 @@ impl Sink {
         self.waker.wake();
     }
 
-    /// This sink's `Items` has a kept part, which tells [`GetNotice::HolderChanged`] itself.
+    /// Wake the reader of this sink: its `Items` polls again (a handover moved its cell).
     #[cfg(feature = "attach")]
-    pub(crate) fn kept_tells(&self) {
-        self.kept_tells.store(true, Ordering::Release);
+    pub(crate) fn wake_reader(&self) {
+        self.waker.wake();
     }
 
     /// Push `outs` of a channel of `mode` that this sink's path filter keeps. `last` says no other
@@ -665,6 +672,38 @@ pub struct Items {
     /// on it sends `RELEASE`) and the guard of its query's `WATCH`.
     #[cfg(feature = "attach")]
     _hold: Option<crate::attach::feed::Hold>,
+    /// How many `HolderChanged` each part reached and how many were told.
+    #[cfg(feature = "attach")]
+    notices: Rounds,
+}
+
+/// `GetNotice::HolderChanged` once per change of holder for an `Items` with several parts: each
+/// part (the kept feed, the emission sink) puts its own marker at each change of holder, and the
+/// first part to reach its `n`-th marker tells the `n`-th notice; the others' `n`-th is not told.
+#[cfg(feature = "attach")]
+#[derive(Default)]
+struct Rounds {
+    kept: u64,
+    live: u64,
+    told: u64,
+}
+
+#[cfg(feature = "attach")]
+impl Rounds {
+    /// Part `part` (0 kept, 1 emissions, as `Items::last`) reached a marker: whether to tell it.
+    fn admit(&mut self, part: u8) -> bool {
+        let reached = match part {
+            0 => &mut self.kept,
+            _ => &mut self.live,
+        };
+        *reached += 1;
+        if *reached > self.told {
+            self.told = *reached;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Where the emissions an `Items` reads are delivered: the receiver of the node that holds the
@@ -766,27 +805,43 @@ impl Emission {
 
     /// The cell this `Items` follows moved (a promotion, a demotion): the live part goes on from
     /// the source the cell's backend is now. What the sink queued stays and is given first; then
-    /// [`GetNotice::HolderChanged`] unless the kept part tells it ([`Sink::holder_changed`]); then
-    /// what the new source brings (the notice is told before the sink can be given anything of
-    /// the new source, whenever the new source starts). A source the sink is in already is left
-    /// alone.
+    /// its marker, [`GetNotice::HolderChanged`] (told once per change of holder by the `Items`,
+    /// [`Rounds`]); then what the new source brings (the marker is in place before the sink can
+    /// be given anything of the new source, whenever the new source starts). A source the sink
+    /// is in already is left alone.
     #[cfg(feature = "attach")]
     fn follow_cell(&mut self, backend: &crate::space::Backend) {
-        if let (crate::space::Backend::Held(held), Source::Attached(_)) = (backend, &self.node)
-            && held.node.chan.rx.holds(&self.sink)
-        {
-            // A promotion moved the sink at once: the `Items` takes the node as its source.
-            self.detach();
-            self._listen = Some(held.node.chan_listen(&self.sink.space));
-            self.node = Source::Held(Arc::clone(&held.node));
-            self.reading = None;
-            return;
-        }
         use crate::space::Backend;
         match (backend, &self.node) {
-            (Backend::Held(held), Source::Held(node)) if Arc::ptr_eq(&held.node, node) => {}
+            (Backend::Held(held), Source::Held(node)) if Arc::ptr_eq(&held.node, node) => return,
             (Backend::Attached(space), Source::Attached(shared))
-                if Arc::ptr_eq(space.node(), shared) => {}
+                if Arc::ptr_eq(space.node(), shared) =>
+            {
+                return;
+            }
+            (Backend::Held(held), _) if held.node.chan.rx.holds(&self.sink) => {
+                // A promotion moved the sink at once, fenced: the `Items` takes the node as its
+                // source.
+                self.detach();
+                self._listen = Some(held.node.chan_listen(&self.sink.space));
+                self.node = Source::Held(Arc::clone(&held.node));
+                self.reading = None;
+                return;
+            }
+            (Backend::Attached(space), _) if space.node().chan.rx().holds(&self.sink) => {
+                // The demotion put the sink in the attached node's receiver at once, fenced.
+                let shared = space.node();
+                self.detach();
+                self.reading = shared
+                    .reader
+                    .listen(shared, &self.sink.space, self.sink.modes());
+                self._listen = None;
+                self.node = Source::Attached(Arc::clone(shared));
+                return;
+            }
+            _ => {}
+        }
+        match (backend, &self.node) {
             (Backend::Held(held), _) => {
                 self.detach();
                 self.sink.holder_changed();
@@ -937,9 +992,6 @@ impl Items {
         state: Option<StateFeed>,
         hold: crate::attach::feed::Hold,
     ) -> Items {
-        if let (Some(live), Some(_)) = (&live, &kept) {
-            live.sink.kept_tells();
-        }
         Items {
             space,
             live,
@@ -948,6 +1000,7 @@ impl Items {
             state,
             ready: VecDeque::new(),
             last: 0,
+            notices: Rounds::default(),
             _hold: Some(hold),
         }
     }
@@ -959,9 +1012,6 @@ impl Items {
         self._hold = Some(crate::attach::feed::Hold::of(cell));
         if let Some(live) = &self.live {
             live.sink.carry();
-            if self.kept.is_some() {
-                live.sink.kept_tells();
-            }
         }
         self
     }
@@ -1070,6 +1120,13 @@ impl Stream for Items {
                 let polled = Items::poll_sources(this, cx);
                 // Pending with the old holder's last word given: the source may change now.
                 if polled.is_pending() && this.follow_promotion() {
+                    continue;
+                }
+                // One `HolderChanged` per change of holder: the part that reaches its marker
+                // second is not told again.
+                if let Poll::Ready(Some(Err(GetNotice::HolderChanged))) = &polled
+                    && !this.notices.admit(this.last)
+                {
                     continue;
                 }
                 return polled;
@@ -1214,17 +1271,21 @@ impl Items {
 /// told so, once. Returns whether the kept source changed, so the caller reads it again. A cell
 /// that never moved costs one atomic load.
 ///
-/// **[`GetNotice::HolderChanged`] is told exactly once per handover, by one producer:** the kept
-/// part when the `Items` has one (before the first thing the new source gives it, however many
-/// polls the new source takes to be reached), otherwise the live part (before the first thing
-/// of the new source's emissions). With a kept part, an emission of the new source may come
-/// before the notice: the notice orders the kept values, which are what a reader diffs.
+/// **[`GetNotice::HolderChanged`] is told exactly once per change of holder.** Each part keeps
+/// its own order: the kept feed's marker comes before the first thing the new source gives it,
+/// however many polls the new source takes to be reached; the sink's marker comes after every
+/// emission of the old source and before any of the new (a second marker with nothing between
+/// is no marker: a demotion and the promotion or rebind that ends its window are one change).
+/// The `Items` tells the marker of whichever part reaches it first and not the other's
+/// ([`Rounds`]).
 ///
 /// **No wakeup is lost across the handover.** A kept feed that cannot go on yet (its node is not
-/// live: between `demote` and `rebind`) returns `Waiting`; the caller polls the sources (which
-/// registers its waker on the feed's queue) and then calls this again, so a rebind or promotion
-/// that lands between the two is seen by the second call, and one that lands after it wakes the
-/// queue (`SpaceInner::wake_feeds` reaches the queues the demotion's close closed).
+/// live: between `demote` and `rebind`, or after a rebind whose link was lost again) returns
+/// `Waiting`; the caller polls the sources (which registers its waker on the feed's queue) and
+/// then calls this again, so a commit that lands between the two is seen by the second call,
+/// and one that lands after it wakes the queue: every rebind and promotion wakes the handover's
+/// spaces (`SpaceInner::wake_feeds` reaches the queues the demotion's close closed) and the
+/// carried sinks of live-only `get`s (`Handover::wake`).
 ///
 /// What the `Items` keeps of its cell stays (a later move is followed the same way); the guard of
 /// a query's `WATCH` at an attached node is let go once the kept part is not that node's.
@@ -1426,6 +1487,8 @@ impl HeldHeap {
             state,
             ready: VecDeque::new(),
             last: 0,
+            #[cfg(feature = "attach")]
+            notices: Rounds::default(),
             #[cfg(feature = "attach")]
             _hold: None,
         })
