@@ -196,12 +196,23 @@ impl std::fmt::Debug for MadeCode {
 }
 
 /// What a request a pairing code made lets its requester's enrolment link reach at the CA's
-/// device once the code itself ended ([`Pairing::code_request_for`]): exactly its status and
-/// its own key's names.
+/// device once the code itself ended ([`Pairing::code_request_for`]): its status, the NDNCERT
+/// exchange its polls run, and its own key's names.
+///
+/// Every poll of a request (the one that opens it, each resume, the issuing one) is a fresh
+/// NEW then CHALLENGE, under an NDNCERT request id the CA draws at that NEW: no name fixed by
+/// the approval record covers a later round, so the exchange is named by its two prefixes. What
+/// it lets through is judged by the CA: a NEW without a live code's token or an approval for
+/// its key opens nothing (the caps of `ApprovalStore`), and a resume names its own request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeRequest {
     /// `<ns>/CA/STATUS/<request id>`: the held status Interest that tells the outcome.
     pub status: Name,
+    /// `<ns>/CA/NEW`: where each poll of the request starts.
+    pub new: Name,
+    /// `<ns>/CA/CHALLENGE`: the prefix every CHALLENGE round of those polls is under
+    /// (`<ns>/CA/CHALLENGE/<NDNCERT request id>`).
+    pub challenge: Name,
     /// The key the request asks to have certified, `/<ns>/<role>/<device>/KEY/<id>`: its
     /// issued certificate's names are under it (fetched with a hint toward `/<ns>/CA`).
     pub key: Name,
@@ -491,8 +502,11 @@ impl Pairing {
             .approvals
             .get()?
             .code_request_by_link(link_fingerprint)?;
+        let ca = namespace.clone().append("CA");
         Some(CodeRequest {
             status: ndn_cert::approval::status_name(namespace, &record.request_id),
+            new: ca.clone().append("NEW"),
+            challenge: ca.append("CHALLENGE"),
             key: record.key_name.parse().ok()?,
         })
     }

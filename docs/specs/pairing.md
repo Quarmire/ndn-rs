@@ -406,10 +406,14 @@ A relay carries the pairing without new link kinds or scopes:
   code of `/<ns>` is open (`Pairing::code_open_for`, the CA's namespace compared for
   equality), or for a peer whose link key is the one a request made from a code
   recorded (§4), while that request is pending (until `U`) or decided and still kept
-  for its requester (`Pairing::code_request_for`, giving `CodeRequest { status, key }`):
-  such a link then reaches only `<ns>/CA/STATUS/<id>` and, hinted toward `/<ns>/CA`,
-  the names under its request's key (its issued certificate), so it learns its outcome
-  and fetches its certificate. It
+  for its requester (`Pairing::code_request_for`, giving `CodeRequest { status, new,
+  challenge, key }`): such a link then reaches only `<ns>/CA/STATUS/<id>`, the NDNCERT
+  exchange each poll of the request runs (`<ns>/CA/NEW` and names under
+  `<ns>/CA/CHALLENGE`: every poll is a fresh NEW, under an NDNCERT request id drawn then,
+  so no fixed name covers it; the CA opens nothing for a NEW without a live code's token
+  or an approval for its key) and, hinted toward `/<ns>/CA`, the names under its
+  request's key (its issued certificate), so it learns its outcome and fetches its
+  certificate. It
   checks that again for every packet on such a link and closes the link once
   neither holds, and delivers them only to its CA: Interests under `/<ns>/CA`,
   or hinted toward it (ndn-link §8.1, "Enrollment that ends at the CA");

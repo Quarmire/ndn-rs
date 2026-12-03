@@ -1203,6 +1203,8 @@ async fn a_code_request_is_bound_to_the_link_key_and_outlives_its_decision() {
     let key: Name = shown.key.parse().unwrap();
     let wanted = CodeRequest {
         status: ndn_cert::approval::status_name(&ns, &record.request_id),
+        new: n("/home/bob/CA/NEW"),
+        challenge: n("/home/bob/CA/CHALLENGE"),
         key: key.clone(),
     };
     assert_eq!(
