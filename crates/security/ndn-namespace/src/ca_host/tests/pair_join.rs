@@ -806,8 +806,11 @@ impl crate::root::SecretSource for NoSecrets {
 
 /// A person's namespace `/user/<hash>` made by `root::init` in `dir` (self-certifying, its root
 /// in a `file` store), confirming every member and advertising its relay with its key; then
-/// `versions - 1` more versions signed by the genesis root, kept beside the PIB. Its CA serves.
-async fn person_laptop(dir: &Path, versions: u64) -> (Laptop, Name) {
+/// `versions - 1` more versions, kept beside the PIB. Its CA serves. With `rotating`, each
+/// version adds a new root and the next is signed by it (an authority change every version:
+/// the shortest lineage keeps every version but the presented one); otherwise every version
+/// is signed by the genesis root (the shortest lineage is version 1 alone).
+async fn person_laptop(dir: &Path, versions: u64, rotating: bool) -> (Laptop, Name) {
     use crate::root::init::{InitNamespace, InitRequest, RootStoreChoice, init};
     let namespace = InitNamespace::self_certifying(None).unwrap();
     let InitNamespace::SelfCertifying { key, .. } = &namespace else {
@@ -848,14 +851,30 @@ async fn person_laptop(dir: &Path, versions: u64) -> (Laptop, Name) {
         .signer(None)
         .await
         .unwrap();
+    let mut signer = root;
     for version in 2..=versions {
         let (_, last) = store.newest_stored(&ns).unwrap().unwrap().read.unwrap();
         let ctx =
             ndn_security::SignedTrustContext::decode_content(last.content().unwrap(), version)
                 .unwrap();
-        let data = ctx.sign_into_data_async(root.as_ref()).await.unwrap();
+        let next: Option<Arc<dyn Signer>> = rotating.then(|| {
+            Arc::new(Ed25519Signer::from_seed(
+                &[version as u8; 32],
+                ns.clone().append("KEY").append(format!("r{version}")),
+            )) as Arc<dyn Signer>
+        });
+        if let Some(next) = &next {
+            let anchor = ndn_cert::recovery::recovery_anchor(Arc::clone(next))
+                .await
+                .unwrap();
+            assert!(ctx.add_anchor(anchor));
+        }
+        let data = ctx.sign_into_data_async(signer.as_ref()).await.unwrap();
         let (ctx, _) = ndn_cert::open_signed_context(&data).unwrap();
         store.persist(&ctx, &data).unwrap();
+        if let Some(next) = next {
+            signer = next;
+        }
     }
     let cfg = CaHostConfig {
         identity: ns.clone().append("CA"),
@@ -871,7 +890,7 @@ async fn person_laptop(dir: &Path, versions: u64) -> (Laptop, Name) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_self_certifying_namespace_pairs() {
     let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (laptop, ns) = person_laptop(user_dir.path(), 1).await;
+    let (laptop, ns) = person_laptop(user_dir.path(), 1, false).await;
     let made = laptop.make().await;
     let phone = phone(phone_dir.path()).await;
 
@@ -893,13 +912,42 @@ async fn a_self_certifying_namespace_pairs() {
     laptop.stop().await;
 }
 
+/// The bound applies to what a record carries, the shortest lineage (the versions before the
+/// presented one that its signers need), never to how many versions the namespace has: 17
+/// versions all signed by the genesis root carry version 1 alone and pair (below); 18
+/// versions changing authority at every version carry 17, over the 16 a joiner reads offline,
+/// and `make` refuses with `lineage-too-long` (adopt by link first), recording no code.
+#[tokio::test]
+async fn make_refuses_a_lineage_over_its_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (laptop, ns) = person_laptop(dir.path(), 18, true).await;
+    let refused = laptop
+        .host
+        .pairing()
+        .make(
+            &PairRequest {
+                role: Some(Role::Member),
+                created_by: "uid 1000 (bob)".into(),
+                ..Default::default()
+            },
+            &SystemResolver,
+        )
+        .await
+        .expect_err("a code whose record could not be checked against the name");
+    assert_eq!(refused.code, code::LINEAGE_TOO_LONG.code, "{refused:?}");
+    assert_eq!(refused.next, ndn_cert::report::NextStep::Adopt);
+    assert_eq!(refused.param("namespace"), Some(ns.to_string().as_str()));
+    assert!(laptop.host.invites().list().is_empty(), "no code recorded");
+    laptop.stop().await;
+}
+
 /// R24 with a long history: a person at version 17, every version signed by the genesis root.
 /// The record carries the shortest lineage (version 1 alone); the phone adopts version 17
 /// offline, its offline mark taking {1, 17} for the first fetch by name to confirm, and enrols.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_with_seventeen_versions_pairs() {
     let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (laptop, ns) = person_laptop(user_dir.path(), 17).await;
+    let (laptop, ns) = person_laptop(user_dir.path(), 17, false).await;
     let made = laptop.make().await;
     let PairRecord::Hint(hint) = PairRecord::decode(
         Data::decode(laptop.host.pairing().answer(&made.hint_name).await.unwrap())
@@ -1100,7 +1148,12 @@ async fn a_pending_request_ends_with_its_code() {
     )
     .await
     .expect_err("an ended request is not approved");
-    assert_eq!(refused.code, code::APPROVAL_EXPIRED.code, "{refused:?}");
+    assert_eq!(refused.code, "pair-request-expired", "{refused:?}");
+    assert_eq!(
+        refused.next,
+        ndn_cert::report::NextStep::GetInvite,
+        "make a new code: they pair again"
+    );
     assert!(refused.reason.contains("pair again"), "{}", refused.reason);
     phone.shutdown.shutdown().await;
     laptop.stop().await;
