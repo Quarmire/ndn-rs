@@ -519,6 +519,15 @@ A relay carries the pairing without new link kinds or scopes:
   challenge name cannot be pinned to the paired key. The CA issues nothing
   without a live token or an approval. A denied request keeps only its status
   name reachable, for 240 s.
+- **Uninvited requests over a kept request's link** (residual). That NEW and
+  CHALLENGE reach the CA as from any requester, so they may open
+  `device-approval` requests for any role the CA's policy does not require an
+  invite for (`redeem_invite` needs none there): such requests land on the
+  person's panel like any uninvited request, bounded by
+  `MAX_UNINVITED_PENDING` and `MAX_PENDING_PER_PREFIX`, and are issued only on
+  the person's approval after comparing six digits. The link adds reach (the
+  CA's device directly) only for the request's link life: pending, or 240 s
+  after an approval; never after a denial.
 - **The link fingerprint is the code holder's claim** (residual). The CA checks
   no request-key signature on NEW or CHALLENGE (no proof of possession), so
   `link-fingerprint` is authenticated only to the NDNCERT session that redeemed
