@@ -32,8 +32,8 @@ use ndn_cert::challenge::{ChallengeOutcome, ChallengeState};
 use ndn_cert::protocol::CertRequest;
 use ndn_cert::roles::token_expired;
 use ndn_cert::{
-    ApprovalPolicy, ApprovalStore, CaInvites, CertError, ChallengeHandler, InviteEntry,
-    InvitePairing, InviteState, Role,
+    ApprovalPolicy, ApprovalState, ApprovalStore, CaInvites, CertError, ChallengeHandler,
+    InviteEntry, InvitePairing, InviteState, Role,
 };
 use ndn_invite::{Contact, HintKind, LinkHint, SECRET_LEN};
 use ndn_packet::{Name, NameComponent};
@@ -196,18 +196,27 @@ impl std::fmt::Debug for MadeCode {
 }
 
 /// What a request a pairing code made lets its requester's enrolment link reach at the CA's
-/// device once the code itself ended ([`Pairing::code_requests_for`]): its status, the NDNCERT
-/// exchange its polls run, and its own key's names.
-///
-/// Every poll of a request (the one that opens it, each resume, the issuing one) is a fresh
-/// NEW then CHALLENGE, under an NDNCERT request id the CA draws at that NEW: no name fixed by
-/// the approval record covers a later round, so the exchange is named by its two prefixes. What
-/// it lets through is judged by the CA: a NEW without a live code's token or an approval for
-/// its key opens nothing (the caps of `ApprovalStore`), and a resume names its own request.
+/// device once the code itself ended ([`Pairing::code_requests_for`]): its status, and unless
+/// it was denied the NDNCERT exchange its polls run and its own key's names ([`CodePoll`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeRequest {
     /// `<ns>/CA/STATUS/<request id>`: the held status Interest that tells the outcome.
     pub status: Name,
+    /// What its polls and its certificate fetch reach: `None` once it is denied (its status
+    /// alone tells the joiner; nothing is issued).
+    pub poll: Option<CodePoll>,
+}
+
+/// The names a pending or approved code request's polls and certificate fetch use.
+///
+/// Every poll of a request (the one that opens it, each resume, the issuing one) is a fresh
+/// NEW then CHALLENGE, under an NDNCERT request id the CA draws at that NEW: no name fixed by
+/// the approval record covers a later round, so the exchange is named by its two prefixes. What
+/// it lets through is judged by the CA: a NEW opens a request only with a live code's token,
+/// an approval for its key, or for a role the CA's policy takes uninvited requests for
+/// (`docs/specs/pairing.md` §9), and a resume names its own request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodePoll {
     /// `<ns>/CA/NEW`: where each poll of the request starts.
     pub new: Name,
     /// `<ns>/CA/CHALLENGE`: the prefix every CHALLENGE round of those polls is under
@@ -507,13 +516,16 @@ impl Pairing {
         approvals
             .code_requests_by_link(link_fingerprint)
             .into_iter()
-            .filter_map(|record| {
-                Some(CodeRequest {
-                    status: ndn_cert::approval::status_name(namespace, &record.request_id),
-                    new: ca.clone().append("NEW"),
-                    challenge: ca.clone().append("CHALLENGE"),
-                    key: record.key_name.parse().ok()?,
-                })
+            .map(|record| CodeRequest {
+                status: ndn_cert::approval::status_name(namespace, &record.request_id),
+                poll: match record.state {
+                    ApprovalState::Denied { .. } => None,
+                    _ => record.key_name.parse().ok().map(|key| CodePoll {
+                        new: ca.clone().append("NEW"),
+                        challenge: ca.clone().append("CHALLENGE"),
+                        key,
+                    }),
+                },
             })
             .collect()
     }

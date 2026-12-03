@@ -13,7 +13,7 @@ use ndn_packet::Data;
 use ndn_security::{AdvertisedRelay, Keyring, PibError};
 
 use super::*;
-use crate::pair::ca::{CodeRequest, MadeCode, PairRequest, SystemResolver};
+use crate::pair::ca::{CodePoll, CodeRequest, MadeCode, PairRequest, SystemResolver};
 use crate::pair::join::{Dialing, FirstDialing, JoinRequest, Joined, PairLinks, RelayDial, join};
 use crate::pair::wire::{PairRecord, PairRole};
 use crate::{Activation, KeyVault, Participant, ParticipantParts};
@@ -1203,9 +1203,11 @@ async fn a_code_request_is_bound_to_the_link_key_and_outlives_its_decision() {
     let key: Name = shown.key.parse().unwrap();
     let wanted = CodeRequest {
         status: ndn_cert::approval::status_name(&ns, &record.request_id),
-        new: n("/home/bob/CA/NEW"),
-        challenge: n("/home/bob/CA/CHALLENGE"),
-        key: key.clone(),
+        poll: Some(CodePoll {
+            new: n("/home/bob/CA/NEW"),
+            challenge: n("/home/bob/CA/CHALLENGE"),
+            key: key.clone(),
+        }),
     };
     assert_eq!(
         pairing.code_requests_for(&ns, &JOINER_LINK),
@@ -1241,6 +1243,56 @@ async fn a_code_request_is_bound_to_the_link_key_and_outlives_its_decision() {
     let kept = decided.expires_secs;
     store.set_clock(Arc::new(move || kept + 1));
     assert_eq!(pairing.code_requests_for(&ns, &JOINER_LINK), Vec::new());
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// M2: a decided request keeps its joiner's link only for a short time after the decision
+/// (`DECIDED_LINK_SECS`), recorded with the decision — long enough to learn the outcome and
+/// fetch the certificate, not the 7 days the decision is kept — and a denied one reaches only
+/// its status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decided_request_keeps_its_link_briefly() {
+    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop.make().await;
+    let phone = phone(phone_dir.path()).await;
+    let shown = pend(&laptop, &phone, &made).await;
+    let store = laptop.host.approvals().unwrap().clone();
+    let ns = n("/home/bob");
+    let pairing = laptop.host.pairing();
+    let denied = crate::approver::decide(
+        &laptop.p,
+        std::slice::from_ref(&store),
+        || Ok(Vec::new()),
+        &shown.code,
+        Decision::Deny {
+            reason: "not mine".into(),
+        },
+        "uid 1000 (bob)",
+    )
+    .await
+    .unwrap();
+    let ndn_cert::approval::ApprovalState::Denied { at_secs, .. } = denied.state.clone() else {
+        panic!("denied: {denied:?}")
+    };
+    assert_eq!(
+        pairing.code_requests_for(&ns, &JOINER_LINK),
+        vec![CodeRequest {
+            status: ndn_cert::approval::status_name(&ns, &denied.request_id),
+            poll: None,
+        }],
+        "just denied: the joiner learns it from its status alone"
+    );
+    let last = at_secs + ndn_cert::approval::DECIDED_LINK_SECS;
+    store.set_clock(Arc::new(move || last));
+    assert_eq!(pairing.code_requests_for(&ns, &JOINER_LINK).len(), 1);
+    store.set_clock(Arc::new(move || last + 1));
+    assert_eq!(
+        pairing.code_requests_for(&ns, &JOINER_LINK),
+        Vec::new(),
+        "past the decided link's time the link is not kept"
+    );
     phone.shutdown.shutdown().await;
     laptop.stop().await;
 }

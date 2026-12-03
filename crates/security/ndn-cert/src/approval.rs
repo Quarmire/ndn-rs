@@ -102,6 +102,12 @@ pub const STATUS_PROBE_LIFETIME: Duration = Duration::from_secs(4);
 pub const STATUS_ANSWER_MARGIN: Duration = Duration::from_secs(2);
 /// The longest the CA holds one status Interest, whatever its lifetime.
 pub const MAX_STATUS_HOLD: Duration = Duration::from_secs(60);
+/// How long after its decision a request a pairing code made keeps its requester's link to
+/// the CA's device: 4 × [`MAX_STATUS_HOLD`], two of ndn-link's enrolment idle windows (120 s).
+/// The joiner's held status Interest is answered at the decision; this leaves one more idle
+/// window for a redial, the issuing poll and the certificate fetch. Counted from the
+/// decision's own recorded time ([`ApprovalRecord::link_until`]), never from when it is asked.
+pub const DECIDED_LINK_SECS: u64 = 4 * MAX_STATUS_HOLD.as_secs();
 /// Status Interests the CA holds at once for one request (a requester keeps
 /// one; a restarted requester's earlier one may still be held, and devices
 /// behind different relays are not aggregated).
@@ -287,6 +293,22 @@ impl Approver {
 impl ApprovalRecord {
     pub fn is_pending(&self) -> bool {
         self.state == ApprovalState::Pending
+    }
+
+    /// Until when (Unix s) the requester's link to the CA's device is kept for this request
+    /// (ndn-link §8.1): `None` unless a pairing code made it; pending, until its deadline (the
+    /// code's `U`); decided, [`DECIDED_LINK_SECS`] past the decision's recorded time, and no
+    /// longer than the decision is kept.
+    pub fn link_until(&self) -> Option<u64> {
+        self.code_until?;
+        Some(match &self.state {
+            ApprovalState::Pending => self.expires_secs,
+            ApprovalState::Approved { at_secs, .. } | ApprovalState::Denied { at_secs, .. } => {
+                at_secs
+                    .saturating_add(DECIDED_LINK_SECS)
+                    .min(self.expires_secs)
+            }
+        })
     }
 
     /// `<role> device <device>` or the key name, for messages.
@@ -609,20 +631,19 @@ impl ApprovalStore {
     }
 
     /// Every request a pairing code made whose requester's link proves the key of fingerprint
-    /// `link_fingerprint`, while it is pending (until the code's `U`) or decided and still
-    /// kept for its requester to learn (the decision's keep time), by the store's clock: both
-    /// are its [`expires_secs`](ApprovalRecord::expires_secs). Several share one link when a
-    /// device pairs again (or a code holder names another's link): the link reaches what any
-    /// of them allows. One pass under the lock; nothing pruned, sorted or copied but matches.
+    /// `link_fingerprint`, while its link is kept ([`ApprovalRecord::link_until`]: pending
+    /// until the code's `U`, decided for [`DECIDED_LINK_SECS`] after the decision), by the
+    /// store's clock. Several share one link when a device pairs again (or a code holder names
+    /// another's link): the link reaches what any of them allows. One pass under the lock;
+    /// nothing pruned, sorted or copied but matches.
     pub fn code_requests_by_link(&self, link_fingerprint: &[u8; 32]) -> Vec<ApprovalRecord> {
         let now = self.now();
         let wanted = hex(link_fingerprint);
         self.lock()
             .values()
             .filter(|r| {
-                r.code_until.is_some()
-                    && r.link_fingerprint.as_deref() == Some(wanted.as_str())
-                    && now <= r.expires_secs
+                r.link_fingerprint.as_deref() == Some(wanted.as_str())
+                    && r.link_until().is_some_and(|until| now <= until)
             })
             .cloned()
             .collect()

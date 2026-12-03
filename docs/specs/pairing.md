@@ -406,13 +406,17 @@ A relay carries the pairing without new link kinds or scopes:
   code of `/<ns>` is open (`Pairing::code_open_for`, the CA's namespace compared for
   equality), or for a peer whose link key is the one requests made from a code
   recorded (§4; a device that pairs again holds several, and the link carries what any
-  of them allows), while one is pending (until `U`) or decided and still kept
-  for its requester (`Pairing::code_requests_for`, giving a `CodeRequest { status, new,
-  challenge, key }` each): such a link then reaches only `<ns>/CA/STATUS/<id>`, the NDNCERT
+  of them allows), while one is pending (until `U`) or for
+  `ndn_cert::approval::DECIDED_LINK_SECS` (240 s, two enrolment idle windows) after its
+  recorded decision (`ApprovalRecord::link_until`), not the days the decision is kept
+  (`Pairing::code_requests_for`, giving a `CodeRequest { status, poll }` each): such a link
+  then reaches only `<ns>/CA/STATUS/<id>` and, unless the request is denied (`poll` is
+  `None`: its status alone tells the joiner), the NDNCERT
   exchange each poll of the request runs (`<ns>/CA/NEW` and names under
   `<ns>/CA/CHALLENGE`: every poll is a fresh NEW, under an NDNCERT request id drawn then,
-  so no fixed name covers it; the CA opens nothing for a NEW without a live code's token
-  or an approval for its key) and, hinted toward `/<ns>/CA`, the names under its
+  so no fixed name covers it; the CA judges each NEW as from any requester: it opens a
+  request only with a live code's token, an approval for its key, or for a role its policy
+  takes uninvited requests for, §9) and, hinted toward `/<ns>/CA`, the names under its
   request's key (its issued certificate), so it learns its outcome and fetches its
   certificate. It
   checks that again for every packet on such a link and closes the link once
@@ -507,9 +511,11 @@ A relay carries the pairing without new link kinds or scopes:
   code's life breaks the code (fail closed; make a new one). A LAN-only code
   needs the CA device's introduction surface open while it is open.
 - **Other keys under a kept request** (residual). A peer whose code request is
-  kept may send NEW and CHALLENGE for keys other than the one it paired with:
-  session ids are fresh per NEW, so the challenge name cannot be pinned to the
-  paired key. The CA issues nothing without a live token or an approval.
+  kept (pending, or for 240 s after an approval) may send NEW and CHALLENGE for
+  keys other than the one it paired with: session ids are fresh per NEW, so the
+  challenge name cannot be pinned to the paired key. The CA issues nothing
+  without a live token or an approval. A denied request keeps only its status
+  name reachable, for 240 s.
 - **The durable link hint at rest** (residual). The LinkHint (CA link public
   key and candidate addresses, including the reflexive public IP) sits in
   owner-only store files for up to 30 days and is shown in `ca/invite-list`
