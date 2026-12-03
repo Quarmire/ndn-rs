@@ -475,10 +475,11 @@ pub async fn adopt_introduced(
         Ok(adopted) => !adopted.offline_genesis,
         Err(_) => true,
     };
-    if unguarded && let Some(mark) = &kept {
-        if let Err(e) = p.store().clear_offline_mark(mark) {
-            tracing::warn!(target: "security", namespace = %link.namespace, error = %e, "an offline mark that guards nothing was not removed");
-        }
+    if unguarded
+        && let Some(mark) = &kept
+        && let Err(e) = p.store().clear_offline_mark(mark)
+    {
+        tracing::warn!(target: "security", namespace = %link.namespace, error = %e, "an offline mark that guards nothing was not removed");
     }
     let adopted = adopted.map_err(|e| {
         tracing::warn!(
@@ -687,7 +688,7 @@ pub struct Forgotten {
 /// root key or signs the namespace's Data with a certificate in it:
 /// `forget-own-namespace`) and while a space lists it
 /// (`forget-space-member`, naming the spaces). Otherwise it is forgotten
-/// as [`drop_namespace`] does, under `context_change` (never between an
+/// as a namespace dropped as a fork is, under `context_change` (never between an
 /// adoption's mark and the adoption); forgetting a namespace not held
 /// finishes what an earlier forget left. Its offline mark goes with it,
 /// unless it records a fork (that stays: the namespace is still refused
@@ -906,10 +907,10 @@ pub(crate) fn settle_marks(
                 let left = store.forget(namespace);
                 tracing::warn!(target: "security", %namespace, store = ?left, "a namespace recorded as a fork was still stored: dropped again");
             }
-        } else if matches!(store.newest_stored(namespace), Ok(None)) {
-            if let Err(e) = store.clear_offline_mark(&mark) {
-                tracing::warn!(target: "security", %namespace, error = %e, "an offline mark guarding nothing was not removed");
-            }
+        } else if matches!(store.newest_stored(namespace), Ok(None))
+            && let Err(e) = store.clear_offline_mark(&mark)
+        {
+            tracing::warn!(target: "security", %namespace, error = %e, "an offline mark guarding nothing was not removed");
         }
     }
 }
