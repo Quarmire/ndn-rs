@@ -556,8 +556,8 @@ impl Inner {
             .encode();
             let name = intro_name(&device, &params);
             let prefix = intro_prefix(&device);
-            // One packet every face carries whole, or it is not sent: a larger ask would be
-            // dropped on the way with no word of why (spec §16.4).
+            // One packet the local path carries (INTRO_PACKET_MAX), or it is not sent: a larger
+            // ask would be refused on the way with no word of why to the joiner (spec §16.4).
             let octets = self.interest(prefix.clone(), &hints, Some(&params)).build().len();
             if octets > INTRO_PACKET_MAX {
                 return Err(InviteError::local(format!(

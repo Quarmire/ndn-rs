@@ -132,10 +132,13 @@ const ASK: &[u8] = b"ask";
 /// The octets of an ask's nonce.
 pub const NONCE_LEN: usize = 16;
 
-/// The most octets an ask (the Interest) or an answer (the Data) takes: NDN's
-/// `MAX_NDN_PACKET_SIZE`, one packet every face carries whole (an NFD peer reassembles no
-/// more; the shared-memory plane between an app and its forwarder has a slot of 8,960).
-pub const INTRO_PACKET_MAX: usize = 8800;
+/// The most octets an ask (the Interest) or an answer (the Data) takes: the longest packet the
+/// local path between an app and its forwarder carries (`tlv_codec::MAX_FRAME_SIZE`, 64 KiB: the
+/// unix socket's frame, which the shared-memory plane's slot holds too). A link with a smaller
+/// MTU fragments it (NDNLPv2) and its far forwarder reassembles. An NFD peer takes at most
+/// `MAX_NDN_PACKET_SIZE` (8,800) whole, so an introduction past that does not cross one
+/// (invite.md §16.4 rule 8).
+pub const INTRO_PACKET_MAX: usize = 64 * 1024;
 
 /// The octets of an offer's id, the last component of its name.
 pub const OFFER_ID_LEN: usize = 16;

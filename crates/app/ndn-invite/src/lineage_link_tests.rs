@@ -1,14 +1,19 @@
-//! An ask and an answer fit one packet (spec §16.4). Over a UDP face the link service
-//! fragments the ask to the link's MTU (NDNLPv2) and the receiving forwarder's decode stage
-//! reassembles it; but not every face fragments: an NFD peer takes at most
-//! `MAX_NDN_PACKET_SIZE` (8,800 octets) whole, and the shared-memory plane between an app and
-//! its forwarder a slot of 8,960. So an ask or an answer at the lineage's bounds fits one
-//! packet of [`INTRO_PACKET_MAX`], and one that would not is refused before it is sent.
+//! An ask and an answer fit one packet (spec §16.4) of [`INTRO_PACKET_MAX`]: the longest
+//! packet the local path between an app and its forwarder carries
+//! (`tlv_codec::MAX_FRAME_SIZE`, the unix socket's frame, which the shared-memory plane's slot
+//! holds too). Over a UDP or QUIC face the link service fragments it to the link's MTU
+//! (NDNLPv2) and the receiving forwarder's decode stage reassembles it. An ask or an answer at
+//! the lineage's bounds, with the longest chain of certificates, fits; one that would not is
+//! refused before it is sent.
 
 /// What a lineage at its bounds adds to an ask or an answer beyond its own octets: the
 /// `LINEAGE` field's type and length (4), and each enclosing TLV's length growing by up to
 /// 2 octets (the sealed field, the parameters, the packet).
 const LINEAGE_FRAMING: usize = 16;
+
+/// The octets one certificate of a chain is counted at: an RSA-4096 certificate's, the
+/// longest key a certificate of this stack names, with its name and validity.
+const CERT_OCTETS: usize = 2048;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -142,11 +147,20 @@ async fn a_maximal_lineage_ask_crosses_a_udp_face_whole() {
     assert_eq!(AskBody::decode(Bytes::from(plain)).unwrap(), body);
 }
 
-/// An ask and an answer at the lineage's bounds fit one packet every face carries whole:
-/// a real ask (an asker's credentials, sealed) and a real accepted answer (the inviter's
-/// credentials and its grant), each with `LINEAGE_OCTETS_MAX` more, are within 8,800 octets.
+/// The bound is what the local path carries: the unix socket's frame, which the
+/// shared-memory plane's slot holds as well.
+#[test]
+fn the_intro_bound_is_the_frame_the_local_path_carries() {
+    assert_eq!(INTRO_PACKET_MAX, ndn_transport::tlv_codec::MAX_FRAME_SIZE);
+}
+
+/// An ask and an answer at the lineage's bounds fit one packet: a real ask (an asker's
+/// credentials, sealed) and a real accepted answer (the inviter's credentials and its grant),
+/// each with `LINEAGE_OCTETS_MAX` more and a chain of `CHAIN_MAX` certificates more, are
+/// within [`INTRO_PACKET_MAX`].
 #[tokio::test]
 async fn an_ask_and_an_answer_at_the_lineage_bounds_fit_one_packet() {
+    let most = LINEAGE_OCTETS_MAX + LINEAGE_FRAMING + crate::credentials::CHAIN_MAX * CERT_OCTETS;
     let a = alice().await;
     let bob = Person::new("/bob");
     let phone = start(&bob, "/bob/phone").await;
@@ -155,7 +169,7 @@ async fn an_ask_and_an_answer_at_the_lineage_bounds_fit_one_packet() {
         .lifetime(Duration::from_secs(4))
         .app_parameters(params.to_vec())
         .build();
-    let asked = interest.len() + LINEAGE_OCTETS_MAX + LINEAGE_FRAMING;
+    let asked = interest.len() + most;
     assert!(
         asked <= INTRO_PACKET_MAX,
         "an ask at the lineage's bounds takes {asked} octets, over {INTRO_PACKET_MAX}"
@@ -167,7 +181,7 @@ async fn an_ask_and_an_answer_at_the_lineage_bounds_fit_one_packet() {
         .answer_intro(&name, Some(params))
         .await
         .expect("the ask is answered");
-    let answered = answer.len() + LINEAGE_OCTETS_MAX + LINEAGE_FRAMING;
+    let answered = answer.len() + most;
     assert!(
         answered <= INTRO_PACKET_MAX,
         "an answer at the lineage's bounds takes {answered} octets, over {INTRO_PACKET_MAX}"

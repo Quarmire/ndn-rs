@@ -719,7 +719,7 @@ impl Inner {
             tracing::info!(%offer, namespace = %theirs, "an ask refused as a conflict: its lineage does not reach the context it presents: {why}");
             return Some(refuse(by, IntroRefusal::Conflict));
         }
-        // An acceptance takes one packet every face carries whole, or it is refused as
+        // An acceptance takes one packet of at most INTRO_PACKET_MAX, or it is refused as
         // such before anything of the use is done (spec §16.4): measured on the largest
         // acceptance this ask could be answered, the joiner's entry at its longest.
         let largest = ndn_heap::EntryId {

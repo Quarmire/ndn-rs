@@ -43,11 +43,11 @@ pub fn personal_prefix() -> Name {
 pub const LINEAGE_VERSIONS_MAX: usize = 16;
 
 /// The most octets the versions of a lineage take in all (whole Data
-/// packets): invite.md §16.4. Small enough that an ask or an answer carrying
-/// it, with its credentials, fits one packet of `MAX_NDN_PACKET_SIZE` (8,800
-/// octets), which every face carries whole (an NFD peer does not reassemble
-/// more; the shared-memory plane's slot is 8,960).
-pub const LINEAGE_OCTETS_MAX: usize = 4 * 1024;
+/// packets): invite.md §16.4. Room for 16 versions of about 1.5 KB, or 8 of
+/// the ~3 KB a real trust context takes; an ask or an answer carrying it,
+/// with the longest chain of credentials, fits one introduction packet
+/// (`ndn_invite::wire::INTRO_PACKET_MAX`, the local path's 64 KiB frame).
+pub const LINEAGE_OCTETS_MAX: usize = 24 * 1024;
 
 /// SHA-256 of a raw 32-byte Ed25519 public key: the value of its
 /// self-certifying component.

@@ -1902,19 +1902,28 @@ the offer's name and in `ADMITTED`'s shape (§20).
    refused.
 6. Credentials are Data packets, whole, and at least one.
 7. A `LINEAGE` is Data packets, whole, at least one, at most `LINEAGE_VERSIONS_MAX` (16) of them in at most
-   `LINEAGE_OCTETS_MAX` (4 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
-   the answer does not read. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`), before
-   anything is sent: its next step is to refresh the namespace's held versions, or to have the person adopt it by name. The
-   lineage bound leaves an ask or an answer room within one packet with its credentials (rule 8).
-8. An ask (its Interest) and an answer (its Data) each take at most `INTRO_PACKET_MAX` (8,800 octets, NDN's
-   `MAX_NDN_PACKET_SIZE`), since not every face reassembles fragments: an NFD peer takes no more whole, and the
-   shared-memory plane between an app and its forwarder carries a slot of 8,960 (a link that fragments, UDP or QUIC, carries
-   it too). The bound holds whatever makes a packet large — the lineage, a long certificate chain, a large trust context.
-   The asker measures its ask before sending it and, over the bound, sends nothing and refuses with `Local` (`FixLocal`:
-   refresh the namespace's held versions or renew a shorter certificate chain). The inviter measures the largest acceptance
-   it could give the ask (the joiner's entry at its longest) after judging the ask and before anything of the use is done
-   (no use noted, nothing adopted, no member added) and, over the bound, answers `TooLarge` (code 7) instead (§17.1)
-   (`ndn-invite` `lineage_link_tests`, `ndn-face-quic` `tests/lineage.rs`).
+   `LINEAGE_OCTETS_MAX` (24 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
+   the answer does not read. 24 KiB holds 16 versions of about 1.5 KB, or 8 of the ~3 KB a real trust context takes, so a
+   namespace stays offerable offline through several rotations. A presenter whose lineage is longer gives none and refuses
+   with `Local` (§12 `anchor`), before anything is sent: its next step is to refresh the namespace's held versions, or to
+   have the person adopt it by name. An ask or an answer at the lineage bound, with a chain of `CHAIN_MAX` (8) certificates
+   of 2 KiB each, fits one packet (rule 8).
+8. An ask (its Interest) and an answer (its Data) each take at most `INTRO_PACKET_MAX` (64 KiB, `ndn-transport`'s
+   `tlv_codec::MAX_FRAME_SIZE`): the longest packet the local path between an app and its forwarder carries, the unix
+   socket's frame, which the shared-memory plane's slot (`ndn-face-shm` `DEFAULT_SLOT_SIZE`) holds too; a packet past it
+   is refused there (`PacketTooLarge`), never silently dropped. A link with a smaller MTU, UDP or QUIC, fragments it
+   (NDNLPv2) and the far forwarder reassembles it. The bound holds whatever makes a packet large — the lineage, a long
+   certificate chain, a large trust context. The asker measures its ask before sending it and, over the bound, sends
+   nothing and refuses with `Local` (`FixLocal`: refresh the namespace's held versions or renew a shorter certificate
+   chain). The inviter measures the largest acceptance it could give the ask (the joiner's entry at its longest) after
+   judging the ask and before anything of the use is done (no use noted, nothing adopted, no member added) and, over the
+   bound, answers `TooLarge` (code 7) instead (§17.1) (`ndn-invite` `lineage_link_tests`, `ndn-face-quic`
+   `tests/lineage.rs`, `ndn-face-shm` `tests/frame_bound.rs`).
+
+   **Residual: NFD interop.** An NFD peer takes at most `MAX_NDN_PACKET_SIZE` (8,800 octets) whole and reassembles no
+   more. An ask or an answer over 8,800 octets — a self-certifying namespace with a long lineage, or a long chain —
+   does not cross a link to NFD; one within it does. Carrying a larger introduction to NFD would take segmentation,
+   which this protocol does not do.
 
 ## 17. Refusals and their next steps
 

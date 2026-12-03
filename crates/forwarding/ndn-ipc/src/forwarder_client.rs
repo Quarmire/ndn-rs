@@ -195,7 +195,7 @@ impl ForwarderClient {
     /// `mtu` is passed to the router's `faces/create` so the SHM ring
     /// is sized to carry Data packets whose content body can be up
     /// to `mtu` bytes. Pass `None` to use the default slot size
-    /// (enough for ~256 KiB content bodies). Producers that plan to
+    /// (packets up to 64 KiB, the unix socket's frame). Producers that plan to
     /// emit larger segments — e.g. chunked transfers at 1 MiB per
     /// segment — should pass `Some(chunk_size)` here.
     pub async fn connect_with_mtu(
