@@ -413,8 +413,9 @@ A relay carries the pairing without new link kinds or scopes:
   `ndn_cert::approval::DECIDED_LINK_SECS` (240 s, two enrolment idle windows) after its
   recorded decision (`ApprovalRecord::link_until`), not the days the decision is kept
   (`Pairing::code_requests_for`, giving a `CodeRequest { status, poll }` each): such a link
-  then reaches only `<ns>/CA/STATUS/<id>` and, unless the request is denied (`poll` is
-  `None`: its status alone tells the joiner), the NDNCERT
+  then reaches only `<ns>/CA/STATUS/<id>`, the CA's own key and certificates
+  (`/<ns>/CA/KEY/…`, what validates the status answer, approved or denied), and, unless the
+  request is denied (`poll` is `None`: its status alone tells the joiner), the NDNCERT
   exchange each poll of the request runs (`<ns>/CA/NEW` and names under
   `<ns>/CA/CHALLENGE`: every poll is a fresh NEW, under an NDNCERT request id drawn then,
   so no fixed name covers it; the CA judges each NEW as from any requester: it opens a
@@ -518,7 +519,10 @@ A relay carries the pairing without new link kinds or scopes:
   keys other than the one it paired with: session ids are fresh per NEW, so the
   challenge name cannot be pinned to the paired key. The CA issues nothing
   without a live token or an approval. A denied request keeps only its status
-  name reachable, for 240 s.
+  name and the CA's own key and certificates (`/<ns>/CA/KEY/…`, public, what
+  validates that status answer) reachable, for 240 s: its NEW and CHALLENGE
+  are dropped, so the denied joiner hears its denial and its reason and opens
+  no new request over that link.
 - **Uninvited requests over a kept request's link** (residual). That NEW and
   CHALLENGE reach the CA as from any requester, so they may open
   `device-approval` requests for any role the CA's policy does not require an
@@ -536,7 +540,8 @@ A relay carries the pairing without new link kinds or scopes:
   proving `F` only if one of the requests naming `F` allows it, and a link
   reaches what any of them allows (`code_requests_for` is the union), so a false
   claim never hides `F`'s own request; the link of `F` gains only the claimant's
-  request's status and, unless denied, its NDNCERT exchange and key names.
+  request's status, the CA's public certificates and, unless denied, its NDNCERT
+  exchange and key names.
 - **The durable link hint at rest** (residual). The LinkHint (CA link public
   key and candidate addresses, including the reflexive public IP) sits in
   owner-only store files for up to 30 days and is shown in `ca/invite-list`
