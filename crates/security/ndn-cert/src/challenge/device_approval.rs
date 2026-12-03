@@ -14,7 +14,8 @@ use ndn_packet::Name;
 use crate::{
     approval::{
         ApprovalRecord, ApprovalState, ApprovalStore, Approver, CODE_PARAM, DEVICE_APPROVAL,
-        EXPIRES_PARAM, InviteClaim, OpenRefusal, POLL_SESSION_SECS, REQUEST_PARAM, TOKEN_PARAM,
+        EXPIRES_PARAM, InviteClaim, LINK_PARAM, OpenRefusal, POLL_SESSION_SECS, REQUEST_PARAM,
+        TOKEN_PARAM,
     },
     attestation::{AttestationSet, ChallengeAttestation},
     challenge::{
@@ -214,9 +215,29 @@ impl ChallengeHandler for DeviceApprovalChallenge {
                 .get(REQUEST_PARAM)
                 .and_then(|v| v.as_str())
                 .or_else(|| field("request"));
-            let record = match self.store.open_request(&key, &public_key, resume, || {
-                self.redeem_invite(&key, parameters)
-            }) {
+            let link = match parameters.get(LINK_PARAM) {
+                None => None,
+                Some(v) => match v.as_str() {
+                    Some(s)
+                        if s.len() == 64
+                            && s.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+                    {
+                        Some(s.to_owned())
+                    }
+                    _ => {
+                        return Ok(ChallengeOutcome::Denied(format!(
+                            "the {LINK_PARAM} parameter is not 64 lowercase hex digits (a key \
+                             fingerprint): nothing is pending and no invite was used; ask again"
+                        )));
+                    }
+                },
+            };
+            let record = match self
+                .store
+                .open_request(&key, &public_key, resume, link, || {
+                    self.redeem_invite(&key, parameters)
+                }) {
                 Ok(record) => record,
                 Err(OpenRefusal::Expired(reason)) => return Ok(ChallengeOutcome::Expired(reason)),
                 Err(OpenRefusal::Refused(reason)) => return Ok(ChallengeOutcome::Denied(reason)),

@@ -53,6 +53,7 @@ zeroize       = "1"
 tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util"] }
 tempfile      = "3"
 ndn-security  = { workspace = true, features = ["custodian", "memory-keeper"] }
+ndn-cert      = { workspace = true, features = ["test-clock"] }
 
 [lints]
 workspace = true

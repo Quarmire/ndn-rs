@@ -13,7 +13,7 @@ use ndn_packet::Data;
 use ndn_security::{AdvertisedRelay, Keyring, PibError};
 
 use super::*;
-use crate::pair::ca::{MadeCode, PairRequest, SystemResolver};
+use crate::pair::ca::{CodeRequest, MadeCode, PairRequest, SystemResolver};
 use crate::pair::join::{Dialing, FirstDialing, JoinRequest, Joined, PairLinks, RelayDial, join};
 use crate::pair::wire::{PairRecord, PairRole};
 use crate::{Activation, KeyVault, Participant, ParticipantParts};
@@ -23,6 +23,8 @@ const CONTACT: &str = "192.0.2.7:6363";
 const RELAY_KEY: [u8; 32] = [0x52; 32];
 /// The key whoever answers at the first contact proves: not the relay's.
 const FIRST_KEY: [u8; 32] = [0xF1; 32];
+/// The key the phone's enrolment link proves: not the key it asks to have certified.
+const JOINER_LINK: [u8; 32] = [0x4A; 32];
 
 fn contact() -> SocketAddr {
     CONTACT.parse().unwrap()
@@ -243,6 +245,10 @@ impl PairLinks for Bridge {
         self.engine
             .fib()
             .remove_nexthop(&relay.namespace, self.face);
+    }
+
+    fn link_fingerprint(&self) -> Option<[u8; 32]> {
+        Some(JOINER_LINK)
     }
 }
 
@@ -985,7 +991,8 @@ async fn an_ended_code_is_refused_with_its_reason() {
     laptop.host.invites().withdraw(&made.id).unwrap();
     let pairing = laptop.host.pairing();
     assert_eq!(pairing.open_hint_prefix(), None, "no code open");
-    assert_eq!(pairing.listed_hints(), vec![made.hint_name.clone()]);
+    assert!(pairing.any_listed());
+    assert!(pairing.lists_hint(&made.hint_name));
     let phone = phone(phone_dir.path()).await;
     let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
 
@@ -1076,22 +1083,9 @@ async fn an_open_code_survives_a_ca_restart() {
     after.stop().await;
 }
 
-/// R27: a request made with a 60-second code ends with the code. The joiner stops before the
-/// decision; the request records the code's expiry as its deadline; past it (the CA's clock
-/// moved, no sleep) it is no longer pending, `approve <digits>` is refused with what to do, and
-/// the joiner's link key no longer has a pending request from a code (what ndn-link's
-/// enrolment admission asks, R28).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pending_request_ends_with_its_code() {
-    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let laptop = laptop(bob_dir.path()).await;
-    let made = laptop
-        .make_with(PairRequest {
-            ttl: Some(Duration::from_secs(60)),
-            ..Default::default()
-        })
-        .await;
-    let phone = phone(phone_dir.path()).await;
+/// Join `laptop`'s code `made` from `phone` until the request is pending, then stop the joiner
+/// (as a Ctrl-C would): the pending request it showed.
+async fn pend(laptop: &Laptop, phone: &Phone, made: &MadeCode) -> crate::PendingEnrollInfo {
     let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
@@ -1114,11 +1108,29 @@ async fn a_pending_request_ends_with_its_code() {
     .await
     .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
     assert!(matches!(joined, Joined::Pending(_)), "{joined:?}");
-    let shown = shown
+    shown
         .lock()
         .unwrap()
         .clone()
-        .expect("the phone showed a code");
+        .expect("the phone showed a code")
+}
+
+/// R27: a request made with a 60-second code ends with the code. The joiner stops before the
+/// decision; the request records the code's expiry as its deadline; past it (the CA's clock
+/// moved, no sleep) it is no longer pending, `approve <digits>` is refused with what to do, and
+/// the joiner's link key no longer has a request from a code (ndn-link's enrolment admission).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_request_ends_with_its_code() {
+    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop
+        .make_with(PairRequest {
+            ttl: Some(Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .await;
+    let phone = phone(phone_dir.path()).await;
+    let shown = pend(&laptop, &phone, &made).await;
 
     let store = laptop.host.approvals().unwrap().clone();
     let [record] = store.pending().try_into().expect("one pending request");
@@ -1126,10 +1138,10 @@ async fn a_pending_request_ends_with_its_code() {
         record.expires_secs, made.until,
         "the code's expiry, recorded"
     );
-    let key: Name = shown.key.parse().unwrap();
-    let public = phone.vault.signer(&key).unwrap().public_key().unwrap();
-    let fingerprint: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&public).into();
-    assert!(laptop.host.pairing().has_pending_from_code(&fingerprint));
+    assert_eq!(record.code_until, Some(made.until));
+    let ns = n("/home/bob");
+    let pairing = laptop.host.pairing();
+    assert!(pairing.code_request_for(&ns, &JOINER_LINK).is_some());
 
     let until = made.until;
     store.set_clock(Arc::new(move || until + 1));
@@ -1137,7 +1149,7 @@ async fn a_pending_request_ends_with_its_code() {
         store.pending().is_empty(),
         "past the code's life, not pending"
     );
-    assert!(!laptop.host.pairing().has_pending_from_code(&fingerprint));
+    assert_eq!(pairing.code_request_for(&ns, &JOINER_LINK), None);
     let refused = crate::approver::decide(
         &laptop.p,
         std::slice::from_ref(&store),
@@ -1157,4 +1169,128 @@ async fn a_pending_request_ends_with_its_code() {
     assert!(refused.reason.contains("pair again"), "{}", refused.reason);
     phone.shutdown.shutdown().await;
     laptop.stop().await;
+}
+
+/// R28, H1 and H2: the request a code made is bound to the key the joiner's enrolment link
+/// proves — the fingerprint the joiner sent in its signed CHALLENGE and the CA recorded — never
+/// to the request's own key (a different key). It names exactly its status name and its key,
+/// only for the CA's own namespace, and holds once decided, while the CA keeps the decision,
+/// so the joiner learns its outcome and fetches its certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_request_is_bound_to_the_link_key_and_outlives_its_decision() {
+    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop.make().await;
+    let ns = n("/home/bob");
+    let pairing = laptop.host.pairing();
+    assert!(pairing.code_open_for(&ns));
+    assert!(
+        !pairing.code_open_for(&n("/home")),
+        "equality, not a prefix"
+    );
+    let phone = phone(phone_dir.path()).await;
+    let shown = pend(&laptop, &phone, &made).await;
+    assert!(!pairing.code_open_for(&ns), "the request spent the code");
+
+    let store = laptop.host.approvals().unwrap().clone();
+    let [record] = store.pending().try_into().expect("one pending request");
+    assert_eq!(
+        record.link_fingerprint.as_deref(),
+        Some(&*crate::hex(&JOINER_LINK))
+    );
+    let ns = n("/home/bob");
+    let pairing = laptop.host.pairing();
+    let key: Name = shown.key.parse().unwrap();
+    let wanted = CodeRequest {
+        status: ndn_cert::approval::status_name(&ns, &record.request_id),
+        key: key.clone(),
+    };
+    assert_eq!(
+        pairing.code_request_for(&ns, &JOINER_LINK),
+        Some(wanted.clone())
+    );
+    let public = phone.vault.signer(&key).unwrap().public_key().unwrap();
+    let request_key: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&public).into();
+    assert_eq!(
+        pairing.code_request_for(&ns, &request_key),
+        None,
+        "the request key is not the link key"
+    );
+    assert_eq!(pairing.code_request_for(&n("/home"), &JOINER_LINK), None);
+
+    let decided = crate::approver::decide(
+        &laptop.p,
+        std::slice::from_ref(&store),
+        || Ok(Vec::new()),
+        &shown.code,
+        Decision::Approve,
+        "uid 1000 (bob)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pairing.code_request_for(&ns, &JOINER_LINK),
+        Some(wanted),
+        "decided, still kept: the joiner learns it"
+    );
+    let kept = decided.expires_secs;
+    store.set_clock(Arc::new(move || kept + 1));
+    assert_eq!(pairing.code_request_for(&ns, &JOINER_LINK), None);
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// L1: an ended code's record name stays listed only while the invite store keeps the ended
+/// invite (30 days), judged at every ask, not only at a start.
+#[tokio::test]
+async fn an_ended_code_is_listed_only_within_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(dir.path()).await;
+    let made = laptop.make().await;
+    laptop.host.invites().withdraw(&made.id).unwrap();
+    let pairing = laptop.host.pairing();
+    let now = crate::now_secs();
+    assert!(pairing.any_listed_at(now));
+    assert!(pairing.lists_hint_at(&made.hint_name, now));
+    assert!(!pairing.lists_hint_at(&made.hint_name.clone().append("x"), now));
+    let later = now + ndn_cert::invites::ENDED_INVITE_RETENTION_SECS + 60;
+    assert!(!pairing.lists_hint_at(&made.hint_name, later));
+    assert!(!pairing.any_listed_at(later));
+    laptop.stop().await;
+}
+
+/// A code whose stored link hint does not read is refused at the CA with its code and what to
+/// do (`ca-store-unreadable`), never answered as a record without its link.
+#[tokio::test]
+async fn an_unreadable_stored_link_is_refused_at_the_ca() {
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(dir.path()).await;
+    let t = [7u8; 16];
+    laptop
+        .host
+        .invites()
+        .create_pairing(
+            "member-x",
+            Role::Member,
+            crate::now_secs() + 300,
+            None,
+            "test",
+            ndn_cert::InvitePairing {
+                hint: crate::hex(&t),
+                mode: "token-then-approval".into(),
+                link: Some("zz".into()),
+            },
+        )
+        .unwrap();
+    laptop.stop().await;
+    let restarted = start_laptop(dir.path(), &namespace_cfg(dir.path(), vec![])).await;
+    let name = ndn_invite::hint_name(&n("/home/bob/CA"), &t);
+    let refused = restarted
+        .host
+        .pairing()
+        .record_at(&name, crate::now_secs())
+        .expect_err("refused");
+    assert_eq!(refused.code, code::CA_STORE_UNREADABLE.code, "{refused:?}");
+    assert_eq!(restarted.host.pairing().answer(&name).await, None);
+    restarted.stop().await;
 }

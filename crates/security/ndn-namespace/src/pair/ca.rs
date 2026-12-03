@@ -195,6 +195,18 @@ impl std::fmt::Debug for MadeCode {
     }
 }
 
+/// What a request a pairing code made lets its requester's enrolment link reach at the CA's
+/// device once the code itself ended ([`Pairing::code_request_for`]): exactly its status and
+/// its own key's names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeRequest {
+    /// `<ns>/CA/STATUS/<request id>`: the held status Interest that tells the outcome.
+    pub status: Name,
+    /// The key the request asks to have certified, `/<ns>/<role>/<device>/KEY/<id>`: its
+    /// issued certificate's names are under it (fetched with a hint toward `/<ns>/CA`).
+    pub key: Name,
+}
+
 /// What the CA signs pairing records with.
 pub(crate) struct CaSide {
     pub(crate) namespace: Name,
@@ -388,47 +400,101 @@ impl Pairing {
         any.then(|| self.hint_prefix()).flatten()
     }
 
-    /// The exact record names `<ns>/CA/32=hint/<T>` of every code the CA still lists, open or
-    /// ended (used, withdrawn, expired; until the invite store forgets it): the first contacts
-    /// this device admits ask only these (`docs/specs/pairing.md` §5, ndn-link §8.6), so the
-    /// signed record saying a code ended reaches the joiner. `T` derives one-way from the code's
-    /// secret: only who holds the code can name its record. Empty on a demo CA.
-    pub fn listed_hints(&self) -> Vec<Name> {
-        let Some(ca) = self.inner.ca.as_ref() else {
-            return Vec::new();
-        };
+    /// Whether a code of `namespace` — this CA's own namespace, compared for equality, never a
+    /// prefix — is open now (the codes [`open_hint_prefix`](Self::open_hint_prefix) looks at):
+    /// what admits an enrolment link to this CA's device on a code's strength (ndn-link §8.1).
+    pub fn code_open_for(&self, namespace: &Name) -> bool {
         self.inner
-            .codes
-            .lock()
-            .keys()
-            .filter_map(|hint| {
-                let t = unhex(hint)?.try_into().ok()?;
-                Some(ndn_invite::hint_name(&ca.ca_prefix, &t))
-            })
-            .collect()
+            .ca
+            .as_ref()
+            .is_some_and(|ca| ca.namespace == *namespace)
+            && self.open_hint_prefix().is_some()
     }
 
-    /// Hold the CA's approval requests, so [`has_pending_from_code`](Self::has_pending_from_code)
-    /// reads them. Set once, when the CA is assembled.
+    /// Whether `name` is exactly the record name `<ns>/CA/32=hint/<T>` of a code the CA still
+    /// lists, open or ended (used, withdrawn, expired), within the invite store's retention of
+    /// ended invites ([`ENDED_INVITE_RETENTION_SECS`](ndn_cert::invites::ENDED_INVITE_RETENTION_SECS)),
+    /// judged now: the only names a first contact to this device may ask (`docs/specs/pairing.md`
+    /// §5, ndn-link §8.6), so the signed record saying a code ended reaches the joiner. `T`
+    /// derives one-way from the code's secret: only who holds the code can name its record.
+    pub fn lists_hint(&self, name: &Name) -> bool {
+        self.lists_hint_at(name, now_secs())
+    }
+
+    pub(crate) fn lists_hint_at(&self, name: &Name, now: u64) -> bool {
+        let Some(ca) = self.inner.ca.as_ref() else {
+            return false;
+        };
+        let Some((device, t)) = ndn_invite::parse_hint_name(name) else {
+            return false;
+        };
+        if device != ca.ca_prefix || ndn_invite::hint_name(&ca.ca_prefix, &t) != *name {
+            return false;
+        }
+        let id = self.inner.codes.lock().get(&hex(&t)).cloned();
+        id.is_some_and(|id| self.listed(&id, now))
+    }
+
+    /// Whether any code is listed now ([`lists_hint`](Self::lists_hint)): whether the
+    /// first-contact surface for listed codes is open at all.
+    pub fn any_listed(&self) -> bool {
+        self.any_listed_at(now_secs())
+    }
+
+    pub(crate) fn any_listed_at(&self, now: u64) -> bool {
+        if self.inner.ca.is_none() {
+            return false;
+        }
+        let ids: Vec<String> = self.inner.codes.lock().values().cloned().collect();
+        ids.iter().any(|id| self.listed(id, now))
+    }
+
+    /// Whether the code `id` is listed at `now`: outstanding and not past `U`, or ended (its
+    /// `U`, or when it was used or withdrawn) within the retention of ended invites.
+    fn listed(&self, id: &str, now: u64) -> bool {
+        self.inner
+            .invites
+            .tokens()
+            .find(|r| r.id == id)
+            .is_some_and(|e| {
+                let ended = e.info.ended_secs.or(e.info.expires_secs);
+                ended.is_none_or(|at| {
+                    now <= at.saturating_add(ndn_cert::invites::ENDED_INVITE_RETENTION_SECS)
+                })
+            })
+    }
+
+    /// Hold the CA's approval requests, so [`code_request_for`](Self::code_request_for) reads
+    /// them. Set once, when the CA is assembled.
     pub(crate) fn hold_approvals(&self, approvals: ApprovalStore) {
         let _ = self.inner.approvals.set(approvals);
     }
 
-    /// Whether the key whose fingerprint (SHA-256 of its public key, as the request carried it)
-    /// is `peer_fingerprint` has a request pending at this CA that redeemed a pairing code and
-    /// is still within its deadline, the code's expiry (by the approval store's clock): what
-    /// keeps that peer's enrolment link to this CA's device admitted after the code itself is
-    /// spent or ended, so it still learns its outcome (ndn-link §8.1). `false` with no approval
-    /// requests held.
-    pub fn has_pending_from_code(&self, peer_fingerprint: &[u8; 32]) -> bool {
-        let Some(approvals) = self.inner.approvals.get() else {
-            return false;
-        };
-        let fingerprint = hex(peer_fingerprint);
-        approvals
-            .pending()
-            .iter()
-            .any(|r| r.from_pairing_code && r.public_key_sha256 == fingerprint)
+    /// The request a pairing code made at this CA whose requester's enrolment link proves the
+    /// key of fingerprint `link_fingerprint` — the fingerprint the requester sent in its signed
+    /// CHALLENGE and the CA recorded, never the request's own key — for `namespace`, this CA's
+    /// own (compared for equality): while it is pending (until the code's `U`) or decided and
+    /// the CA still keeps the decision for it to learn (by the approval store's clock). What
+    /// keeps that link admitted after the code ended, to exactly the names it names (ndn-link
+    /// §8.1). `None` with no approval requests held.
+    pub fn code_request_for(
+        &self,
+        namespace: &Name,
+        link_fingerprint: &[u8; 32],
+    ) -> Option<CodeRequest> {
+        let ca = self.inner.ca.as_ref()?;
+        if ca.namespace != *namespace {
+            return None;
+        }
+        let record = self
+            .inner
+            .approvals
+            .get()?
+            .code_request_by_link(link_fingerprint)?;
+        Some(CodeRequest {
+            status: ndn_cert::approval::status_name(namespace, &record.request_id),
+            key: record.key_name.parse().ok()?,
+        })
     }
 
     fn ca(&self) -> Result<&CaSide, TrustRefusal> {
@@ -653,14 +719,14 @@ impl Pairing {
 
     pub(crate) async fn answer_at(&self, name: &Name, now: u64) -> Option<Bytes> {
         let ca = self.inner.ca.as_ref()?;
-        let (device, t) = ndn_invite::parse_hint_name(name)?;
-        if device != ca.ca_prefix || &ndn_invite::hint_name(&ca.ca_prefix, &t) != name {
-            return None;
-        }
-        let hint = hex(&t);
-        // A `T` the CA holds no code of costs one map lookup: no store is read.
-        let id = self.inner.codes.lock().get(&hint).cloned()?;
-        let record = self.record_of(&hint, &id, now)?;
+        let record = match self.record_at(name, now) {
+            Ok(record) => record?,
+            Err(refusal) => {
+                tracing::warn!(target: "ca", code = refusal.code, reason = %refusal.reason, "pairing: no record answered");
+                return None;
+            }
+        };
+        let hint = name.components().last().map(|c| hex(&c.value))?;
         if let Some((at, served, wire)) = self.inner.served.lock().get(&hint)
             && *served == record
             && at.elapsed() < HINT_CACHE
@@ -680,32 +746,63 @@ impl Pairing {
         Some(wire)
     }
 
+    /// The record `name` (`<ns>/CA/32=hint/<T>`) would be answered with at `now`: `Ok(None)` for
+    /// any other name or a `T` the CA holds no code of (one map lookup, no store read); refused
+    /// (`ca-store-unreadable`, with what to do) when the stored code or context cannot be read
+    /// into a record — answered with nothing then, never a record missing what it carries.
+    pub(crate) fn record_at(
+        &self,
+        name: &Name,
+        now: u64,
+    ) -> Result<Option<PairRecord>, TrustRefusal> {
+        let Some(ca) = self.inner.ca.as_ref() else {
+            return Ok(None);
+        };
+        let Some((device, t)) = ndn_invite::parse_hint_name(name) else {
+            return Ok(None);
+        };
+        if device != ca.ca_prefix || &ndn_invite::hint_name(&ca.ca_prefix, &t) != name {
+            return Ok(None);
+        }
+        let hint = hex(&t);
+        let Some(id) = self.inner.codes.lock().get(&hint).cloned() else {
+            return Ok(None);
+        };
+        self.record_of(&hint, &id, now)
+    }
+
     /// The record of the code `id` whose hint token is `hint` (hex), at `now`: its invite found
     /// without listing the store, and the namespace's newest context read alone.
-    fn record_of(&self, hint: &str, id: &str, now: u64) -> Option<PairRecord> {
-        let ca = self.inner.ca.as_ref()?;
+    fn record_of(
+        &self,
+        hint: &str,
+        id: &str,
+        now: u64,
+    ) -> Result<Option<PairRecord>, TrustRefusal> {
+        let Some(ca) = self.inner.ca.as_ref() else {
+            return Ok(None);
+        };
         let Some(entry) = self.inner.invites.tokens().find(|r| r.id == id) else {
             // Forgotten (ended long ago): no longer held.
             self.inner.codes.lock().remove(hint);
-            return None;
+            return Ok(None);
         };
         let info = &entry.info;
-        let until = info.expires_secs?;
-        let (version, newest) = match newest_context(self.inner.contexts.as_ref(), &ca.namespace) {
-            Ok(Some((ctx, data))) => (ctx.version(), data),
-            Ok(None) => return None,
-            Err(refusal) => {
-                tracing::warn!(target: "ca", ?refusal, "pairing: no trust context to answer with");
-                return None;
-            }
+        let Some(until) = info.expires_secs else {
+            return Ok(None);
         };
+        let Some((ctx, newest)) = newest_context(self.inner.contexts.as_ref(), &ca.namespace)?
+        else {
+            return Ok(None);
+        };
+        let version = ctx.version();
         let context = newest.raw().clone();
         let gone = |reason| {
-            Some(PairRecord::Gone(PairGone {
+            Ok(Some(PairRecord::Gone(PairGone {
                 reason,
                 context: context.clone(),
                 ca_cert: ca.ca_cert.clone(),
-            }))
+            })))
         };
         match info.state {
             InviteState::Redeemed => return gone(PairGoneReason::Used),
@@ -715,31 +812,44 @@ impl Pairing {
         if token_expired(until, now) {
             return gone(PairGoneReason::Expired);
         }
-        let role = info
+        let Some(role) = info
             .role
             .as_deref()
             .and_then(|r| r.parse::<Role>().ok())
-            .and_then(PairRole::from_role)?;
-        let mode = info
+            .and_then(PairRole::from_role)
+        else {
+            return Ok(None);
+        };
+        let Some(mode) = info
             .pairing
             .as_ref()
-            .and_then(|p| PairMode::from_name(&p.mode))?;
+            .and_then(|p| PairMode::from_name(&p.mode))
+        else {
+            return Ok(None);
+        };
         // Over its bounds it is carried still: the joiner refuses it with its own code and what
         // to do (`lineage-too-long`), not as a CA that did not answer.
-        let lineage = match self.lineage(&ca.namespace, &newest, version) {
-            Ok(lineage) => lineage,
-            Err(refusal) => {
-                tracing::warn!(target: "ca", ?refusal, "pairing: no lineage to answer with");
-                return None;
-            }
+        let lineage = self.lineage(&ca.namespace, &newest, version)?;
+        let link = match info.pairing.as_ref().and_then(|p| p.link.as_deref()) {
+            None => None,
+            Some(stored) => Some(
+                unhex(stored)
+                    .and_then(|value| LinkHint::decode(&value, true).ok())
+                    .ok_or_else(|| {
+                        TrustRefusal::new(
+                            code::CA_STORE_UNREADABLE,
+                            format!(
+                                "the pairing code {id}'s stored link hint does not read, so its \
+                                 record could not name the CA device's own address: withdraw \
+                                 the code (ca/invite-withdraw) and make a new one"
+                            ),
+                        )
+                        .with("what", "invites")
+                        .with("error", format!("code {id}: link hint unreadable"))
+                    })?,
+            ),
         };
-        let link = info
-            .pairing
-            .as_ref()
-            .and_then(|p| p.link.as_deref())
-            .and_then(unhex)
-            .and_then(|value| LinkHint::decode(&value, true).ok());
-        Some(PairRecord::Hint(PairHint {
+        Ok(Some(PairRecord::Hint(PairHint {
             until,
             role,
             mode,
@@ -751,7 +861,7 @@ impl Pairing {
             ca_cert: ca.ca_cert.clone(),
             link,
             lineage,
-        }))
+        })))
     }
 
     /// The shortest lineage of `namespace` up to `newest`, its newest stored context (at

@@ -166,6 +166,11 @@ pub const EXPIRES_PARAM: &str = "expires";
 /// CHALLENGE parameter: an invite token, when the CA requires one beside
 /// the approval.
 pub const TOKEN_PARAM: &str = "token";
+/// CHALLENGE parameter: lowercase hex of the fingerprint of the key the
+/// requester's link to the CA's device proves (a pairing joiner's enrolment
+/// link), recorded with a new request ([`ApprovalRecord::link_fingerprint`]).
+/// Carried inside the CHALLENGE, encrypted and signed by the request key.
+pub const LINK_PARAM: &str = "link-fingerprint";
 /// How long the CA keeps one poll's NDNCERT session: the requester never
 /// reuses it — the next poll is a new exchange — so it is short.
 pub const POLL_SESSION_SECS: u32 = 60;
@@ -200,10 +205,17 @@ pub struct ApprovalRecord {
     /// that comes first. Decided: until when the decision is kept for the
     /// requester to learn.
     pub expires_secs: u64,
-    /// Whether the invite it redeemed is a pairing code: its pending life
-    /// ended with the code's.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub from_pairing_code: bool,
+    /// The expiry `U` of the pairing code it redeemed, when it redeemed one:
+    /// its pending life ended at `U`, and a decision (which moves
+    /// [`expires_secs`](Self::expires_secs)) leaves this as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_until: Option<u64>,
+    /// Lowercase hex of the fingerprint (SHA-256 of the public key) of the
+    /// key the requester's enrolment link proves, as its signed CHALLENGE
+    /// said ([`LINK_PARAM`]): what binds a link to this request at the CA's
+    /// device (ndn-link §8.1). Absent when the requester sent none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_fingerprint: Option<String>,
     /// The invite redeemed with this request (the CA requires one beside
     /// the approval for its role): its id, as `ca/invite-list` lists it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +504,7 @@ impl ApprovalStore {
     /// Judge every expiry by `clock` from now on (the system clock until
     /// then): a request's deadline is data in its record, and what is
     /// pending, decidable or kept follows from it and this clock alone.
+    #[cfg(any(test, feature = "test-clock"))]
     pub fn set_clock(&self, clock: Clock) {
         *self.inner.clock.write() = clock;
     }
@@ -595,6 +608,25 @@ impl ApprovalStore {
         self.lock().get(request_id).cloned()
     }
 
+    /// The request a pairing code made whose requester's link proves the key
+    /// of fingerprint `link_fingerprint`, while it is pending (until the
+    /// code's `U`) or decided and still kept for its requester to learn (the
+    /// decision's keep time), by the store's clock: both are its
+    /// [`expires_secs`](ApprovalRecord::expires_secs). One pass under the
+    /// lock; nothing pruned, sorted or copied but the match.
+    pub fn code_request_by_link(&self, link_fingerprint: &[u8; 32]) -> Option<ApprovalRecord> {
+        let now = self.now();
+        let wanted = hex(link_fingerprint);
+        self.lock()
+            .values()
+            .find(|r| {
+                r.code_until.is_some()
+                    && r.link_fingerprint.as_deref() == Some(wanted.as_str())
+                    && now <= r.expires_secs
+            })
+            .cloned()
+    }
+
     /// The pending request `target` names: its request id, or its
     /// verification code (in any spacing). A request that names `target`
     /// but expired undecided is refused `approval-expired`, saying the
@@ -646,11 +678,13 @@ impl ApprovalStore {
     /// when no invite is needed, `Ok(Some(claim))` when one is, and the
     /// claim's `redeem` consumes it — called only once the new record is
     /// saved, so a storage failure never burns the one-time invite.
+    /// `link_fingerprint` (hex) is recorded with a new record only.
     pub(crate) fn open_request<'r>(
         &self,
         key_name: &Name,
         public_key: &[u8],
         resume: Option<&str>,
+        link_fingerprint: Option<String>,
         invite: impl FnOnce() -> Result<Option<InviteClaim<'r>>, String>,
     ) -> Result<ApprovalRecord, OpenRefusal> {
         self.prune();
@@ -758,7 +792,8 @@ impl ApprovalStore {
                 .map_or(now.saturating_add(self.inner.ttl.as_secs()), |until| {
                     until.min(now.saturating_add(self.inner.ttl.as_secs()))
                 }),
-            from_pairing_code: claim.as_ref().is_some_and(|c| c.code_until.is_some()),
+            code_until: claim.as_ref().and_then(|c| c.code_until),
+            link_fingerprint,
             invite_id: claim.as_ref().map(|c| c.id.clone()),
             suggested_device: claim.as_ref().and_then(|c| c.suggested_device.clone()),
             state: ApprovalState::Pending,
@@ -1066,7 +1101,7 @@ fn expired_reason(id: &str, expires_secs: u64) -> String {
 fn expired_refusal(record: &ApprovalRecord) -> ApprovalRefusal {
     let id = &record.request_id;
     let expired = iso_secs(record.expires_secs);
-    let (code, again) = if record.from_pairing_code {
+    let (code, again) = if record.code_until.is_some() {
         (
             crate::report::code::PAIR_REQUEST_EXPIRED,
             "its pairing code's life ended with it: make a new code and ask them to pair again",
@@ -1930,9 +1965,13 @@ impl ApprovalEnrollError {
 /// fresh NEW → CHALLENGE(`device-approval`) exchange. `resume`: the request
 /// this poll continues (`None` opens one, or finds the key's current one);
 /// `token`: an invite token, when the CA requires one beside the approval
-/// (redeemed only when the request is opened). Approved: the certificate is
+/// (redeemed only when the request is opened); `link_fingerprint`: the
+/// fingerprint of the key this device's link to the CA's device proves (a
+/// pairing joiner's enrolment link, [`LINK_PARAM`]), recorded with a request
+/// opened. Approved: the certificate is
 /// fetched and checked (it certifies `device_key`, is valid now, chains to
 /// the namespace root under its schema). Nothing is stored.
+#[allow(clippy::too_many_arguments)]
 pub async fn poll_approval<E>(
     exchange: &mut E,
     keyring: &Arc<Keyring>,
@@ -1941,6 +1980,7 @@ pub async fn poll_approval<E>(
     device_key: Arc<dyn Signer>,
     resume: Option<&str>,
     token: Option<&str>,
+    link_fingerprint: Option<&[u8; 32]>,
 ) -> Result<ApprovalPoll, ApprovalEnrollError>
 where
     E: CaExchange + ?Sized,
@@ -1951,6 +1991,9 @@ where
     }
     if let Some(token) = token {
         params.insert(TOKEN_PARAM.into(), token.into());
+    }
+    if let Some(fingerprint) = link_fingerprint {
+        params.insert(LINK_PARAM.into(), hex(fingerprint).into());
     }
     let public_key = device_key
         .public_key()

@@ -96,6 +96,14 @@ pub trait PairLinks: Send + Sync {
 
     /// The join failed after [`dial_enrollment`](Self::dial_enrollment): take that link down.
     fn undial_enrollment(&self, relay: &RelayDial);
+
+    /// The fingerprint (SHA-256 of the public key) of the key this device's links prove — the
+    /// key [`dial_enrollment`](Self::dial_enrollment)'s link proves (ndn-link
+    /// `Links::key_fingerprint`). Sent in the signed `device-approval` CHALLENGE so the CA's
+    /// device binds the enrolment link to the request (`ndn_cert::approval::LINK_PARAM`).
+    /// `None` while this device links with no key (then nothing binds a link, and the join is
+    /// refused `pair-unreachable` before any request).
+    fn link_fingerprint(&self) -> Option<[u8; 32]>;
 }
 
 /// A pairing code as read (§6.1 step 1).
@@ -778,6 +786,15 @@ pub async fn join(
             .with("contact", contact)
             .with("error", e)
         })?;
+    let Some(link_fingerprint) = links.link_fingerprint() else {
+        links.undial_enrollment(&relay);
+        return Err(TrustRefusal::new(
+            code::PAIR_UNREACHABLE,
+            "this device's links have no key yet, so the CA's device could not tell its \
+             enrolment link from a stranger's: try again once this device's links are up",
+        )
+        .with("contact", contact));
+    };
     let enrolled = enrol(
         p,
         vault,
@@ -786,6 +803,7 @@ pub async fn join(
             anchor,
             ca_cert,
             hint,
+            link_fingerprint,
         },
         adopted_context,
         identity,
@@ -835,12 +853,14 @@ async fn adopt(
 }
 
 /// What a verified record grants the enrolment: the namespace, its anchor's fingerprint, the
-/// CA's certificate and the hint.
+/// CA's certificate and the hint; and the key this device's enrolment link proves, which the
+/// request names so the CA's device binds that link to it.
 struct Granted {
     namespace: Name,
     anchor: [u8; 32],
     ca_cert: Certificate,
     hint: PairHint,
+    link_fingerprint: [u8; 32],
 }
 
 /// Step 8 of §6.1: enrol `identity` as the record's mode says, letting `one_at_a_time` go once a
@@ -862,6 +882,7 @@ async fn enrol(
         anchor,
         ca_cert,
         hint,
+        link_fingerprint,
     } = granted;
     // The CA's certificate, verified under the anchor: its answers validate without a fetch.
     if let Some(mgr) = p.engine().security() {
@@ -899,7 +920,16 @@ async fn enrol(
             enroll_by_invite(p, vault, &invite, enrolling).await
         }
         PairMode::TokenThenApproval => {
-            enroll_by_approval(p, vault, &ca, role.role(), Some(token), enrolling).await
+            enroll_by_approval(
+                p,
+                vault,
+                &ca,
+                role.role(),
+                Some(token),
+                Some(link_fingerprint),
+                enrolling,
+            )
+            .await
         }
     }
     .map_err(as_pairing)?;

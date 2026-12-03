@@ -120,7 +120,7 @@ PIB, its record still naming its link (§6.2 check 6).
 - **A request's life is the code's.** A `device-approval` request that redeemed
   a code's token is pending until `U` at the latest (the CA's request lifetime
   when that ends first): `U` is recorded with the request as its deadline
-  (`ApprovalRecord::expires_secs`, `from_pairing_code`), judged by the CA's
+  (`ApprovalRecord::expires_secs`; `code_until` keeps `U` itself, which a decision does not move), judged by the CA's
   clock against that data, never a timer. Past it the request is not pending,
   `approve` refuses it `pair-request-expired` (`GetInvite`: make a new code and
   ask them to pair again), and its requester is told it expired. A request without a code keeps
@@ -238,8 +238,12 @@ opened (`DeviceApprovalChallenge::requiring_invite`). The CA MUST redeem it only
 for a key under the code's own `/<ns>/<role>` (the invite's scope): a member
 code never opens an admin, node or guest request; the refusal is
 `invite-out-of-scope` and spends nothing. The request records the code's invite
-id, its `PairDevice` and, as its deadline, the code's `U` (§2.5)
-(`ApprovalRecord::{invite_id, suggested_device, expires_secs, from_pairing_code}`). Both
+id, its `PairDevice`, as its deadline the code's `U` (§2.5), and the fingerprint of the key
+the joiner's enrolment link proves, which the joiner sends inside its signed CHALLENGE
+(`ndn_cert::approval::LINK_PARAM`, from `PairLinks::link_fingerprint`): the request key is
+another key, so the link is bound to the request by this signed data, never by the request
+key's fingerprint
+(`ApprovalRecord::{invite_id, suggested_device, expires_secs, code_until, link_fingerprint}`). Both
 screens MUST show the
 six-digit verification code bound to the requesting key and request
 (ndncert-extensions §7); the CA device's panel lists the request with
@@ -275,8 +279,8 @@ relay. With no candidate, `make` MUST refuse with `pair-no-contact` (`FixLocal`)
 On one network the contact reaches the CA device itself. Its first-contact
 admission MUST carry exactly the record names `/<ns>/CA/32=hint/<T>` of the
 codes the CA still lists, open or ended (used, withdrawn, expired; until the
-invite store forgets them), and nothing else of the CA
-(`Pairing::listed_hints`), so a joiner with an ended code reads the signed
+invite store forgets them, 30 days after they ended, judged at every ask), and nothing else of the CA
+(`Pairing::lists_hint`, `Pairing::any_listed`), so a joiner with an ended code reads the signed
 `PairGone` and is told why and to make a new code, never "did not answer".
 `T` derives one-way from the code's secret `S` (§2.3): only who holds the code
 can name its record, and an unknown `T` answers nothing (§3.1). ndn-link §8.6's
@@ -399,9 +403,13 @@ A relay carries the pairing without new link kinds or scopes:
   (ndn-link §8.1: a certificate of its link key or a membership; `node` by
   default): an advertised relay (`[[ca.relay]]`) is a device of the namespace.
   The CA device itself, when its role may not relay, admits them only while a
-  code of `/<ns>` is open, or for a peer whose link key has a request pending
-  at the CA made from a code (within its deadline, §2.5: so it still learns its
-  outcome; `Pairing::has_pending_from_code`, by the key's fingerprint). It
+  code of `/<ns>` is open (`Pairing::code_open_for`, the CA's namespace compared for
+  equality), or for a peer whose link key is the one a request made from a code
+  recorded (§4), while that request is pending (until `U`) or decided and still kept
+  for its requester (`Pairing::code_request_for`, giving `CodeRequest { status, key }`):
+  such a link then reaches only `<ns>/CA/STATUS/<id>` and, hinted toward `/<ns>/CA`,
+  the names under its request's key (its issued certificate), so it learns its outcome
+  and fetches its certificate. It
   checks that again for every packet on such a link and closes the link once
   neither holds, and delivers them only to its CA: Interests under `/<ns>/CA`,
   or hinted toward it (ndn-link §8.1, "Enrollment that ends at the CA");

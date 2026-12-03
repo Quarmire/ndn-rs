@@ -948,17 +948,23 @@ A code is made only when the namespace's trust context confirms every pairing
 (the role in the approval roles, with an invite required): the joiner then
 opens a `device-approval` request redeeming the token, and the person approves
 on the CA's device. That request is pending until the code's expiry at the
-latest (recorded with it, `ApprovalRecord::from_pairing_code`): past it,
+latest (recorded with it, `ApprovalRecord::code_until`), together with the
+fingerprint of the joiner's link key its signed CHALLENGE carried
+(`link-fingerprint`, `ApprovalRecord::link_fingerprint`): past it,
 `approve` refuses it `pair-request-expired` (make a new code; they pair
 again). For a self-certifying namespace the record carries its shortest
 lineage (`PairLineage`), so the joiner adopts with no network, as an
 introduction does; `make` refuses `lineage-too-long` when that lineage (the
 versions carried before the presented one, not the namespace's version count)
-is over 16 versions or 24 KiB. The CA device's links ask `Pairing::listed_hints` (the
-exact record names of every code still listed, open or ended: first contacts
-reach only those, so an ended code's signed reason reaches the joiner) and
-`Pairing::has_pending_from_code` (a peer's enrolment link stays admitted
-while its link key has a request pending made from a code).
+is over 16 versions or 24 KiB. The CA device's links ask `Pairing::lists_hint`
+(whether a name is exactly the record of a code still listed, open or ended,
+within the 30 days ended invites are kept: first contacts reach only those, so
+an ended code's signed reason reaches the joiner), `Pairing::code_open_for`
+(a code of exactly this namespace is open) and `Pairing::code_request_for`
+(the link key a request made from a code recorded: its link stays admitted,
+to its status name and its key's names, while the request is pending or its
+decision is kept). A stored link hint that does not read is refused at the
+CA (`ca-store-unreadable`): the record is not answered without it.
 `[ca.pairing]` bounds it (`ttl_minutes` 1–60, default 5;
 `open_max` 4; `new_per_minute` 30; `sessions_per_code` 3).
 

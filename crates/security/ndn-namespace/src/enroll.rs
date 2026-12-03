@@ -587,7 +587,7 @@ pub async fn enroll(
             enroll_by_invite(p, vault, invite, enrolling).await
         }
         (Route::Approval { ca_prefix, token }, _) => {
-            enroll_by_approval(p, vault, &ca_prefix, device.role, token, enrolling).await
+            enroll_by_approval(p, vault, &ca_prefix, device.role, token, None, enrolling).await
         }
         (Route::Invite, EnrollLink::Anchor(_)) => {
             unreachable!("an anchor link never routes by invite")
@@ -717,13 +717,16 @@ pub fn pending_info(
 /// vault's request store, the key kept first, and
 /// [`crate::approval_wait`] finishes it), or `enrolled` if the CA issued at
 /// once. A request for this identity still pending is answered as it
-/// stands: no second key, no second request.
+/// stands: no second key, no second request. `link_fingerprint`: the key
+/// this device's link to the CA's device proves, sent with the request
+/// (a pairing joiner's enrolment link: the CA binds that link to it).
 pub async fn enroll_by_approval(
     p: &Participant,
     vault: &dyn KeyVault,
     ca_prefix: &Name,
     role: Role,
     token: Option<String>,
+    link_fingerprint: Option<[u8; 32]>,
     enrolling: Enrolling,
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let requests = request_store(vault)?;
@@ -759,6 +762,7 @@ pub async fn enroll_by_approval(
         Arc::clone(&signer),
         None,
         token.as_deref(),
+        link_fingerprint.as_ref(),
     )
     .await;
     match poll {

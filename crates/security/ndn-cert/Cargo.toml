@@ -16,6 +16,9 @@ default = ["yubikey-challenge"]
 yubikey-challenge = ["dep:ring"]
 # Browser/wasm enrollment client — minimal surface, no native challenges.
 wasm-client = []
+# `ApprovalStore::set_clock`: tests drive request expiry by the store's
+# clock. Never enabled by a shipped build (dev-dependencies only).
+test-clock = []
 # A namespace root generated on a YubiKey PIV slot (`root_store`, kind
 # `yubikey-piv`). Needs pcscd at run time.
 yubikey-piv = ["ndn-security/yubikey-piv"]

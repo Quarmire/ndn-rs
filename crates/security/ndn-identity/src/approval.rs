@@ -36,6 +36,7 @@ pub fn poll_via_engine_budget() -> std::time::Duration {
 /// One poll of the CA at `ca_prefix` (of `namespace`, whose trust context
 /// `keyring` holds) for `device_key`, through `engine`: see
 /// [`ndn_cert::poll_approval`].
+#[allow(clippy::too_many_arguments)]
 pub async fn poll_approval_via_engine(
     engine: &ForwarderEngine,
     keyring: &Arc<Keyring>,
@@ -44,6 +45,7 @@ pub async fn poll_approval_via_engine(
     device_key: Arc<dyn Signer>,
     resume: Option<&str>,
     token: Option<&str>,
+    link_fingerprint: Option<&[u8; 32]>,
 ) -> Result<ApprovalPoll, ApprovalEnrollError> {
     let mut exchange = EngineExchange::new(engine);
     ndn_cert::poll_approval(
@@ -54,6 +56,7 @@ pub async fn poll_approval_via_engine(
         device_key,
         resume,
         token,
+        link_fingerprint,
     )
     .await
 }
