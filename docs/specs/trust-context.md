@@ -564,7 +564,10 @@ most one entry per key.
   continuity (§3.3.12 rules) does not compare it. It is in the context's
   Content, so the context signature covers it like every field. A later
   version carries it with the cut, verbatim. A cut without it (every cut
-  made before R29) reads as having no stated loss time. At most one.
+  made before R29) reads as having no stated loss time. At most one. Only
+  the root writes it: a cut file that carries one is refused when it is
+  read (`ndn_cert::CutFileError::LossTimeInFile`), so no path, `end-keys`
+  included, signs a loss time nobody gave.
 - **CutRange** (`0x042A`): a prefix `P` (a complete `0x07` TLV) and one or
   more runs. **CutRun** (`0x042C`): two SequenceNumNameComponent TLVs
   (TLV-TYPE `0x3A`, value a NonNegativeInteger, §1), the first and the last

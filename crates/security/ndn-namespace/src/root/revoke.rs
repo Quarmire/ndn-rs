@@ -186,8 +186,9 @@ pub(crate) fn store_manifest(
 /// all), the running device's (`device-*`, before the root is unlocked),
 /// `cut-refused` (its manifest packets cannot be stored), the secret's and
 /// `root-not-unlocked`, `version-not-taken` (nothing changed) and
-/// `hand-over-unknown` (params `keys`, `name`: asking again once the device
-/// is idle settles it).
+/// `hand-over-unknown` (params `keys`, `name`, and with a cut `lost`, the
+/// loss time signed into it in RFC 3339: asking again once the device is
+/// idle, with exactly that `--lost`, settles it).
 pub async fn revoke(
     planned: RevocationPlan,
     name: &Name,
@@ -230,11 +231,15 @@ pub async fn revoke(
     let bump = bump?.ok_or_else(nothing)?;
     let version = bump.context.version();
     let added: Vec<String> = bump.added.iter().map(Name::to_string).collect();
+    let mut params = vec![("keys", added.join(", ")), ("name", name.to_string())];
+    if let Some(ms) = cut.as_ref().and_then(|c| c.cut.lost_at()) {
+        params.push(("lost", format_when(ms)));
+    }
     let handed_over = settle(
         hand_over(device, pib_dir, &bump).await,
         version,
         held_version,
-        &[("keys", added.join(", ")), ("name", name.to_string())],
+        &params,
     )?;
     Ok(Revoked {
         namespace: root.context.namespace().clone(),

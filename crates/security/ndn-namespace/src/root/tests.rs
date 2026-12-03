@@ -636,6 +636,37 @@ async fn the_stated_loss_time_is_signed_and_shown_after_a_restart() {
     shutdown.shutdown().await;
 }
 
+/// A revocation with a cut that the running device did not take (or may
+/// not have) names the loss time it signed (`lost`, RFC 3339): asking
+/// again with exactly that time signs the same version, which a device
+/// that took the first one accepts as the same.
+#[tokio::test]
+async fn a_revocation_not_taken_names_the_signed_loss_time() {
+    use ndn_cert::{CutFile, GivenCut};
+    use ndn_security::RevocationCut;
+
+    let (_dir, pib) = two_roots().await;
+    let key = n("/a/member/phone/KEY/k");
+    let mut cut = RevocationCut::new(key.clone());
+    cut.add_tip(&ndn_cert::device_log_of(&key).append("notes"), 4, [9; 32]);
+    cut.set_key_digest([3; 32]);
+    let mut file = CutFile::new(cut);
+    file.held_before = Some(1_000);
+    let planned =
+        revoke::plan(&pib, None, &key, None, Some(GivenCut { file, lost: 1_500 })).unwrap();
+    let refused = revoke::revoke(
+        planned,
+        &key,
+        &pib,
+        &Device::Refusing(pib.clone()),
+        &Secrets::new(b"unused"),
+    )
+    .await
+    .unwrap_err();
+    assert_code(&refused, code::VERSION_NOT_TAKEN);
+    assert_eq!(refused.param("lost"), Some("1970-01-01T00:00:01.500Z"));
+}
+
 /// A re-admission adds one exact full name above a tip to the tip cut:
 /// that packet only, and the cut keeps its tip; asking for it again signs
 /// nothing (`nothing-to-sign`).

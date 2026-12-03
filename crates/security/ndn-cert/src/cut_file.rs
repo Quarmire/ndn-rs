@@ -102,6 +102,12 @@ pub enum CutFileError {
     Duplicate(&'static str),
     #[error("{0} bytes follow the cut file")]
     Trailing(usize),
+    #[error(
+        "its revocation cut carries a loss time (CutLostAt), which only the root writes: the \
+         root signs the time you give as when the device was lost. Make the cut again with \
+         the device's tool"
+    )]
+    LossTimeInFile,
 }
 
 impl CutFile {
@@ -255,7 +261,11 @@ impl CutFile {
 }
 
 fn decode_cut(wire: &[u8]) -> Result<RevocationCut, CutFileError> {
-    RevocationCut::decode(wire).map_err(|e| CutFileError::BadCut(e.to_string()))
+    let cut = RevocationCut::decode(wire).map_err(|e| CutFileError::BadCut(e.to_string()))?;
+    if cut.lost_at().is_some() {
+        return Err(CutFileError::LossTimeInFile);
+    }
+    Ok(cut)
 }
 
 fn decode_name(value: &[u8]) -> Result<Name, CutFileError> {
@@ -344,6 +354,20 @@ mod tests {
             CutFile::decode(&file.encode()),
             Err(CutFileError::LeftOutNotFullName(_))
         ));
+    }
+
+    /// A cut file never carries a loss time: only the root writes one, the
+    /// time the owner answers (`GivenCut::into_signed_file`). One that does
+    /// is refused, bare or in a file, so no path signs a time nobody gave.
+    #[test]
+    fn a_cut_file_carrying_a_loss_time_is_refused() {
+        let mut cut = RevocationCut::new(n("/a/member/p/KEY/k"));
+        cut.set_lost_at(1_000);
+        for wire in [cut.encode(), CutFile::new(cut.clone()).encode()] {
+            let refused = CutFile::decode(&wire).unwrap_err();
+            assert!(matches!(refused, CutFileError::LossTimeInFile), "{refused}");
+            assert!(refused.to_string().contains("when"), "{refused}");
+        }
     }
 
     /// A cut of tips travels inside the RevocationCut TLV: a file reads
