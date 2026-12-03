@@ -333,6 +333,15 @@ pub struct Pairing {
     inner: Arc<Inner>,
 }
 
+/// Whether the code `entry` is still kept at `now`: outstanding and not past `U`, or ended (its
+/// `U`, or when it was used or withdrawn) within the retention of ended invites
+/// ([`ENDED_INVITE_RETENTION_SECS`](ndn_cert::invites::ENDED_INVITE_RETENTION_SECS)): its record
+/// name is listed and its record answered for exactly as long.
+fn kept_at(entry: &InviteEntry, now: u64) -> bool {
+    let ended = entry.info.ended_secs.or(entry.info.expires_secs);
+    ended.is_none_or(|at| now <= at.saturating_add(ndn_cert::invites::ENDED_INVITE_RETENTION_SECS))
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut s, b| {
@@ -469,19 +478,13 @@ impl Pairing {
         ids.iter().any(|id| self.listed(id, now))
     }
 
-    /// Whether the code `id` is listed at `now`: outstanding and not past `U`, or ended (its
-    /// `U`, or when it was used or withdrawn) within the retention of ended invites.
+    /// Whether the code `id` is listed at `now` ([`kept_at`]).
     fn listed(&self, id: &str, now: u64) -> bool {
         self.inner
             .invites
             .tokens()
             .find(|r| r.id == id)
-            .is_some_and(|e| {
-                let ended = e.info.ended_secs.or(e.info.expires_secs);
-                ended.is_none_or(|at| {
-                    now <= at.saturating_add(ndn_cert::invites::ENDED_INVITE_RETENTION_SECS)
-                })
-            })
+            .is_some_and(|e| kept_at(&e, now))
     }
 
     /// Hold the CA's approval requests, so [`code_requests_for`](Self::code_requests_for) reads
@@ -744,7 +747,8 @@ impl Pairing {
     }
 
     /// The CA-signed answer to `name` (`<ns>/CA/32=hint/<T>`); `None` for a `T` the CA holds no
-    /// code of, or any other name, and while the namespace's newest stored context cannot be
+    /// code of or whose code ended past the retention of ended invites, or any other name, and
+    /// while the namespace's newest stored context cannot be
     /// read (never an older one in its place).
     pub async fn answer(&self, name: &Name) -> Option<Bytes> {
         self.answer_at(name, now_secs()).await
@@ -820,6 +824,10 @@ impl Pairing {
             self.inner.codes.lock().remove(hint);
             return Ok(None);
         };
+        if !kept_at(&entry, now) {
+            // Ended past the retention: neither listed nor answered.
+            return Ok(None);
+        }
         let info = &entry.info;
         let Some(until) = info.expires_secs else {
             return Ok(None);

@@ -1316,6 +1316,25 @@ async fn an_ended_code_is_listed_only_within_retention() {
     laptop.stop().await;
 }
 
+/// L1b: an ended code's signed Gone record is answered only within the same retention its
+/// name is listed for, judged at every ask.
+#[tokio::test]
+async fn an_ended_code_is_answered_only_within_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(dir.path()).await;
+    let made = laptop.make().await;
+    laptop.host.invites().withdraw(&made.id).unwrap();
+    let pairing = laptop.host.pairing();
+    let now = crate::now_secs();
+    assert!(pairing.answer_at(&made.hint_name, now).await.is_some());
+    let later = now + ndn_cert::invites::ENDED_INVITE_RETENTION_SECS + 60;
+    assert!(
+        pairing.answer_at(&made.hint_name, later).await.is_none(),
+        "past retention, no record is answered"
+    );
+    laptop.stop().await;
+}
+
 /// A code whose stored link hint does not read is refused at the CA with its code and what to
 /// do (`ca-store-unreadable`), never answered as a record without its link.
 #[tokio::test]
