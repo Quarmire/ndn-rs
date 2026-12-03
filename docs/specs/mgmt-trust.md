@@ -949,7 +949,8 @@ A code is made only when the namespace's trust context confirms every pairing
 opens a `device-approval` request redeeming the token, and the person approves
 on the CA's device. That request is pending until the code's expiry at the
 latest (recorded with it, `ApprovalRecord::code_until`), together with the
-fingerprint of the joiner's link key its signed CHALLENGE carried
+fingerprint of the joiner's link key its CHALLENGE carried (authenticated to
+the session that redeemed the code, not signed by the request key)
 (`link-fingerprint`, `ApprovalRecord::link_fingerprint`): past it,
 `approve` refuses it `pair-request-expired` (make a new code; they pair
 again). For a self-certifying namespace the record carries its shortest

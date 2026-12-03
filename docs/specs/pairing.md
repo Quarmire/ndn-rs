@@ -239,10 +239,13 @@ for a key under the code's own `/<ns>/<role>` (the invite's scope): a member
 code never opens an admin, node or guest request; the refusal is
 `invite-out-of-scope` and spends nothing. The request records the code's invite
 id, its `PairDevice`, as its deadline the code's `U` (§2.5), and the fingerprint of the key
-the joiner's enrolment link proves, which the joiner sends inside its signed CHALLENGE
+the joiner's enrolment link proves, which the joiner sends inside its CHALLENGE
 (`ndn_cert::approval::LINK_PARAM`, from `PairLinks::link_fingerprint`): the request key is
-another key, so the link is bound to the request by this signed data, never by the request
-key's fingerprint
+another key, so the link is bound to the request by this recorded value, never by the request
+key's fingerprint. The value is encrypted under the NDNCERT session key, so it is
+authenticated only to the session that redeemed the code — to whoever holds the code — not
+signed by the request key; the CA's device compares it with the handshake-proven key of the
+link that carries each packet (ndn-link §8.1), and §9 states what a code holder can claim
 (`ApprovalRecord::{invite_id, suggested_device, expires_secs, code_until, link_fingerprint}`). Both
 screens MUST show the
 six-digit verification code bound to the requesting key and request
@@ -516,6 +519,15 @@ A relay carries the pairing without new link kinds or scopes:
   challenge name cannot be pinned to the paired key. The CA issues nothing
   without a live token or an approval. A denied request keeps only its status
   name reachable, for 240 s.
+- **The link fingerprint is the code holder's claim** (residual). The CA checks
+  no request-key signature on NEW or CHALLENGE (no proof of possession), so
+  `link-fingerprint` is authenticated only to the NDNCERT session that redeemed
+  the code, and nothing ties it to the link that carried the CHALLENGE: a code
+  holder can name any link key `F`. The CA's device carries a packet on the link
+  proving `F` only if one of the requests naming `F` allows it, and a link
+  reaches what any of them allows (`code_requests_for` is the union), so a false
+  claim never hides `F`'s own request; the link of `F` gains only the claimant's
+  request's status and, unless denied, its NDNCERT exchange and key names.
 - **The durable link hint at rest** (residual). The LinkHint (CA link public
   key and candidate addresses, including the reflexive public IP) sits in
   owner-only store files for up to 30 days and is shown in `ca/invite-list`

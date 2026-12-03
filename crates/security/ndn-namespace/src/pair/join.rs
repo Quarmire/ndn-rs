@@ -99,7 +99,8 @@ pub trait PairLinks: Send + Sync {
 
     /// The fingerprint (SHA-256 of the public key) of the key this device's links prove — the
     /// key [`dial_enrollment`](Self::dial_enrollment)'s link proves (ndn-link
-    /// `Links::key_fingerprint`). Sent in the signed `device-approval` CHALLENGE so the CA's
+    /// `Links::key_fingerprint`). Sent in the `device-approval` CHALLENGE (encrypted to the
+    /// NDNCERT session that redeems the code, not signed by the request key) so the CA's
     /// device binds the enrolment link to the request (`ndn_cert::approval::LINK_PARAM`).
     /// `None` while this device links with no key (then nothing binds a link, and the join is
     /// refused `pair-unreachable` before any request).

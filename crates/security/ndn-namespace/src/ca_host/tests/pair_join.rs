@@ -1172,10 +1172,10 @@ async fn a_pending_request_ends_with_its_code() {
 }
 
 /// R28, H1 and H2: the request a code made is bound to the key the joiner's enrolment link
-/// proves — the fingerprint the joiner sent in its signed CHALLENGE and the CA recorded — never
+/// proves — the fingerprint the joiner sent in its CHALLENGE and the CA recorded — never
 /// to the request's own key (a different key). It names exactly its status name and its key,
-/// only for the CA's own namespace, and holds once decided, while the CA keeps the decision,
-/// so the joiner learns its outcome and fetches its certificate.
+/// only for the CA's own namespace, and holds once decided, for `DECIDED_LINK_SECS`, so the
+/// joiner learns its outcome and fetches its certificate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_request_is_bound_to_the_link_key_and_outlives_its_decision() {
     let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

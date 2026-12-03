@@ -175,7 +175,9 @@ pub const TOKEN_PARAM: &str = "token";
 /// CHALLENGE parameter: lowercase hex of the fingerprint of the key the
 /// requester's link to the CA's device proves (a pairing joiner's enrolment
 /// link), recorded with a new request ([`ApprovalRecord::link_fingerprint`]).
-/// Carried inside the CHALLENGE, encrypted and signed by the request key.
+/// Carried inside the CHALLENGE, encrypted under the NDNCERT session key: it is
+/// authenticated only to the session that redeemed the code (whoever holds the
+/// code), not signed by the request key and not proven by the link it names.
 pub const LINK_PARAM: &str = "link-fingerprint";
 /// How long the CA keeps one poll's NDNCERT session: the requester never
 /// reuses it — the next poll is a new exchange — so it is short.
@@ -217,9 +219,11 @@ pub struct ApprovalRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_until: Option<u64>,
     /// Lowercase hex of the fingerprint (SHA-256 of the public key) of the
-    /// key the requester's enrolment link proves, as its signed CHALLENGE
-    /// said ([`LINK_PARAM`]): what binds a link to this request at the CA's
-    /// device (ndn-link §8.1). Absent when the requester sent none.
+    /// key the requester's enrolment link proves, as its CHALLENGE said
+    /// ([`LINK_PARAM`]): what binds a link to this request at the CA's device
+    /// (ndn-link §8.1). A claim of the session that redeemed the code, checked
+    /// against the carrying link's handshake-proven key, never signed by the
+    /// request key. Absent when the requester sent none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_fingerprint: Option<String>,
     /// The invite redeemed with this request (the CA requires one beside
