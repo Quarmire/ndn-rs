@@ -1160,6 +1160,11 @@ pub(crate) struct SpaceInner {
     pub(crate) publisher: Publisher,
     pub(crate) group: Arc<Group>,
     watchers: Mutex<Vec<Arc<Queue>>>,
+    /// The queues [`Self::close_watchers`] closed, weakly: a feed parked on one (its cell moved to
+    /// another holder by a demotion) is still reached by [`Self::wake_feeds`] at the rebind or
+    /// the promotion that follows, which is its only way on.
+    #[cfg(feature = "attach")]
+    closed_watchers: Mutex<Vec<std::sync::Weak<Queue>>>,
     /// A carrier signs nothing and keeps no read key.
     pub(crate) follower: bool,
     pub(crate) closing: AtomicBool,
@@ -1271,6 +1276,8 @@ impl SpaceInner {
             publisher,
             group,
             watchers: Mutex::new(Vec::new()),
+            #[cfg(feature = "attach")]
+            closed_watchers: Mutex::new(Vec::new()),
             follower,
             closing: AtomicBool::new(false),
             owed: Mutex::new(HashMap::new()),
@@ -1313,12 +1320,19 @@ impl SpaceInner {
 
     /// Wake the readers of the kept feeds and the state feeds: after a demotion, a promotion or a
     /// rebind a parked feed finds its cell's backend changed when it is polled, and only a wake
-    /// makes its reader poll.
+    /// makes its reader poll. The feeds parked on a queue the space's close closed are woken too.
     #[cfg(feature = "attach")]
     pub(crate) fn wake_feeds(&self) {
         for q in self.watchers.lock().iter() {
             q.waker.wake();
         }
+        self.closed_watchers.lock().retain(|q| match q.upgrade() {
+            Some(q) => {
+                q.waker.wake();
+                true
+            }
+            None => false,
+        });
         for q in self.state_feeds.lock().iter() {
             q.wake();
         }
@@ -1326,9 +1340,14 @@ impl SpaceInner {
 
     /// The space is over: the feeds end.
     pub(crate) fn close_watchers(&self) {
-        for q in self.watchers.lock().drain(..) {
+        let closed: Vec<Arc<Queue>> = self.watchers.lock().drain(..).collect();
+        for q in &closed {
             q.close();
         }
+        #[cfg(feature = "attach")]
+        self.closed_watchers
+            .lock()
+            .extend(closed.iter().map(Arc::downgrade));
         self.close_state_feeds();
     }
 

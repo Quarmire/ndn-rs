@@ -226,6 +226,10 @@ pub(crate) struct Sink {
     /// stops, and its `Items` moves it to the new holder's node as it is next polled.
     #[cfg(feature = "attach")]
     carried: AtomicBool,
+    /// The `Items` of this sink has a kept part, which tells [`GetNotice::HolderChanged`] at each
+    /// change of holder: the sink is not fenced, so the notice is told once, by one producer.
+    #[cfg(feature = "attach")]
+    kept_tells: AtomicBool,
 }
 
 impl Sink {
@@ -250,6 +254,8 @@ impl Sink {
             waiting: AtomicUsize::new(0),
             #[cfg(feature = "attach")]
             carried: AtomicBool::new(false),
+            #[cfg(feature = "attach")]
+            kept_tells: AtomicBool::new(false),
         }
     }
 
@@ -278,9 +284,12 @@ impl Sink {
     }
 
     /// The source of this sink's frames is another holder's from here on: see
-    /// [`SinkState::fence`].
+    /// [`SinkState::fence`]. Nothing when the `Items` has a kept part ([`Self::kept_tells`]).
     #[cfg(feature = "attach")]
     pub(crate) fn holder_changed(&self) {
+        if self.kept_tells.load(Ordering::Acquire) {
+            return;
+        }
         {
             let mut st = self.lock();
             if st.closed {
@@ -289,6 +298,12 @@ impl Sink {
             st.fence();
         }
         self.waker.wake();
+    }
+
+    /// This sink's `Items` has a kept part, which tells [`GetNotice::HolderChanged`] itself.
+    #[cfg(feature = "attach")]
+    pub(crate) fn kept_tells(&self) {
+        self.kept_tells.store(true, Ordering::Release);
     }
 
     /// Push `outs` of a channel of `mode` that this sink's path filter keeps. `last` says no other
@@ -751,9 +766,10 @@ impl Emission {
 
     /// The cell this `Items` follows moved (a promotion, a demotion): the live part goes on from
     /// the source the cell's backend is now. What the sink queued stays and is given first; then
-    /// [`GetNotice::HolderChanged`]; then what the new source brings (the notice is told before
-    /// the sink can be given anything of the new source, whenever the new source starts). A
-    /// source the sink is in already is left alone.
+    /// [`GetNotice::HolderChanged`] unless the kept part tells it ([`Sink::holder_changed`]); then
+    /// what the new source brings (the notice is told before the sink can be given anything of
+    /// the new source, whenever the new source starts). A source the sink is in already is left
+    /// alone.
     #[cfg(feature = "attach")]
     fn follow_cell(&mut self, backend: &crate::space::Backend) {
         if let (crate::space::Backend::Held(held), Source::Attached(_)) = (backend, &self.node)
@@ -921,6 +937,9 @@ impl Items {
         state: Option<StateFeed>,
         hold: crate::attach::feed::Hold,
     ) -> Items {
+        if let (Some(live), Some(_)) = (&live, &kept) {
+            live.sink.kept_tells();
+        }
         Items {
             space,
             live,
@@ -940,6 +959,9 @@ impl Items {
         self._hold = Some(crate::attach::feed::Hold::of(cell));
         if let Some(live) = &self.live {
             live.sink.carry();
+            if self.kept.is_some() {
+                live.sink.kept_tells();
+            }
         }
         self
     }
@@ -1186,10 +1208,23 @@ impl Items {
 /// An `Items` whose cell moved (`AttachedNode::promote` swapped it to the held space, `Node::demote`
 /// to an attached one) goes on from the backend the cell has now: its kept feed from the register
 /// or the holder's `WATCH` ([`KeptFeed::follow_cell`]: after the old source's last word is given,
-/// with the same memory of what it told, and [`GetNotice::HolderChanged`] first), its state feed
-/// from the space or the mirror ([`StateFeed::follow_cell`]). A query that ran at the node the cell
-/// left ended with it: it is told so, once. Returns whether the kept source changed, so the
-/// caller reads it again. A cell that never moved costs one atomic load.
+/// with the same memory of what it told), its live part at the new source
+/// ([`Emission::follow_cell`]), its state feed from the space or the mirror
+/// ([`StateFeed::follow_cell`]). A query that ran at the node the cell left ended with it: it is
+/// told so, once. Returns whether the kept source changed, so the caller reads it again. A cell
+/// that never moved costs one atomic load.
+///
+/// **[`GetNotice::HolderChanged`] is told exactly once per handover, by one producer:** the kept
+/// part when the `Items` has one (before the first thing the new source gives it, however many
+/// polls the new source takes to be reached), otherwise the live part (before the first thing
+/// of the new source's emissions). With a kept part, an emission of the new source may come
+/// before the notice: the notice orders the kept values, which are what a reader diffs.
+///
+/// **No wakeup is lost across the handover.** A kept feed that cannot go on yet (its node is not
+/// live: between `demote` and `rebind`) returns `Waiting`; the caller polls the sources (which
+/// registers its waker on the feed's queue) and then calls this again, so a rebind or promotion
+/// that lands between the two is seen by the second call, and one that lands after it wakes the
+/// queue (`SpaceInner::wake_feeds` reaches the queues the demotion's close closed).
 ///
 /// What the `Items` keeps of its cell stays (a later move is followed the same way); the guard of
 /// a query's `WATCH` at an attached node is let go once the kept part is not that node's.

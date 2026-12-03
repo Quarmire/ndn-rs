@@ -278,6 +278,118 @@ async fn demote_keeps_handles_items_and_servings_alive() {
     );
 }
 
+/// What a reader of `items` is told until it reads `/new` (within 2 s), and for 300 ms after.
+fn read_until_new(mut items: Items) -> tokio::task::JoinHandle<Vec<String>> {
+    tokio::spawn(async move {
+        let mut told = Vec::new();
+        let mut new_at: Option<std::time::Instant> = None;
+        loop {
+            let wait = match new_at {
+                Some(at) => Duration::from_millis(300).saturating_sub(at.elapsed()),
+                None => Duration::from_secs(3600),
+            };
+            let Ok(Some(next)) = tokio::time::timeout(wait, items.next()).await else {
+                return told;
+            };
+            match next {
+                Err(GetNotice::HolderChanged) => told.push("HolderChanged".to_owned()),
+                Ok(got) => {
+                    told.push(got.path.to_string());
+                    if got.path == n("/new") && new_at.is_none() {
+                        new_at = Some(std::time::Instant::now());
+                    }
+                }
+                Err(other) => told.push(format!("{other:?}")),
+            }
+        }
+    })
+}
+
+/// The reader resumed within the bound, was told `HolderChanged` exactly once, and read `/new`.
+async fn assert_resumed_once(reader: tokio::task::JoinHandle<Vec<String>>) {
+    let told = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("the reader resumed after the handover and read /new")
+        .unwrap();
+    let changed = told.iter().filter(|t| *t == "HolderChanged").count();
+    assert_eq!(changed, 1, "HolderChanged is told exactly once: {told:?}");
+    let at = told.iter().position(|t| t == "HolderChanged").unwrap();
+    let new = told.iter().position(|t| t == "/new").expect("/new is read");
+    assert!(at < new, "HolderChanged comes before /new: {told:?}");
+}
+
+/// R22: an `Items` its reader parks in `next()` from before `demote`, so it is polled in the
+/// window, resumes after `rebind` (or `promote`) and is told `HolderChanged` exactly once.
+async fn a_reader_parked_across_the_handover_resumes(get: GetOptions, promote: bool) {
+    let mut d = duo().await;
+    let heap = d.alice.clone();
+    let items = heap.get(Select::Prefix(Name::root()), get).unwrap();
+    let reader = read_until_new(items);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let attached = d._nodes.nodes[0].demote(config()).await.unwrap();
+    // The window: the reader is woken by the demotion and polls while no holder is reached.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let own = if promote {
+        d._nodes.kill_and_replace(0).await;
+        let own = d._nodes.nodes[0].open(&space()).await.unwrap();
+        attached
+            .promote(&d._nodes.nodes[0])
+            .await
+            .expect("promoted");
+        own
+    } else {
+        let agent = the_agent_starts(&mut d).await;
+        attached.rebind(relink(&agent, "editor")).await.unwrap();
+        d._nodes.nodes[0].space(&space()).unwrap()
+    };
+    own.put(&n("/new"), Bytes::from("n"), opts()).await.unwrap();
+    assert_resumed_once(reader).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_parked_across_demote_and_rebind_resumes_told_holder_changed_once() {
+    a_reader_parked_across_the_handover_resumes(GetOptions::default(), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_parked_across_demote_and_rebind_without_live_resumes_told_holder_changed_once() {
+    let get = GetOptions {
+        live: Live::Off,
+        ..GetOptions::default()
+    };
+    a_reader_parked_across_the_handover_resumes(get, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_parked_across_demote_and_promote_resumes_told_holder_changed_once() {
+    a_reader_parked_across_the_handover_resumes(GetOptions::default(), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_parked_across_demote_and_promote_without_live_resumes_told_holder_changed_once() {
+    let get = GetOptions {
+        live: Live::Off,
+        ..GetOptions::default()
+    };
+    a_reader_parked_across_the_handover_resumes(get, true).await;
+}
+
+/// R22: an `Items` first polled after the rebind is told `HolderChanged` exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_polled_only_after_the_rebind_is_told_holder_changed_once() {
+    let mut d = duo().await;
+    let heap = d.alice.clone();
+    let items = heap
+        .get(Select::Prefix(Name::root()), GetOptions::default())
+        .unwrap();
+    let attached = d._nodes.nodes[0].demote(config()).await.unwrap();
+    let agent = the_agent_starts(&mut d).await;
+    attached.rebind(relink(&agent, "editor")).await.unwrap();
+    let own = d._nodes.nodes[0].space(&space()).unwrap();
+    own.put(&n("/new"), Bytes::from("n"), opts()).await.unwrap();
+    assert_resumed_once(read_until_new(items)).await;
+}
+
 // -- Part 1 -------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
