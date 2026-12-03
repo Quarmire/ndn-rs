@@ -521,8 +521,8 @@ A relay carries the pairing without new link kinds or scopes:
   without a live token or an approval. A denied request keeps only its status
   name and the CA's own key and certificates (`/<ns>/CA/KEY/…`, public, what
   validates that status answer) reachable, for 240 s: its NEW and CHALLENGE
-  are dropped, so the denied joiner hears its denial and its reason and opens
-  no new request over that link.
+  are dropped, so the denied joiner hears its denial and its reason and, while
+  no other code of the namespace is open, opens no new request over that link.
 - **Uninvited requests over a kept request's link** (residual). That NEW and
   CHALLENGE reach the CA as from any requester, so they may open
   `device-approval` requests for any role the CA's policy does not require an

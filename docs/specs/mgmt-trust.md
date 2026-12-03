@@ -963,7 +963,8 @@ within the 30 days ended invites are kept: first contacts reach only those, so
 an ended code's signed reason reaches the joiner), `Pairing::code_open_for`
 (a code of exactly this namespace is open) and `Pairing::code_requests_for`
 (every request made from a code that recorded the link key: its link stays
-admitted, to their status names and, unless denied, their polls and keys' names,
+admitted, to their status names and the CA's own key and certificates (what validates
+them), and, unless denied, their polls and keys' names,
 while one is pending or for 240 s after its decision). A stored link hint that does not read is refused at the
 CA (`ca-store-unreadable`): the record is not answered without it.
 `[ca.pairing]` bounds it (`ttl_minutes` 1–60, default 5;
