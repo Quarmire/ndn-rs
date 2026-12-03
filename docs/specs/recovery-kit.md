@@ -556,6 +556,16 @@ Then:
   the recovery key is an anchor of `N`, and with both choices it stays an
   anchor of `N+1`.
 
+In an introduction's lineage, the shortest lineage
+([trust-context.md](trust-context.md) §1, [invite.md](invite.md) §12
+`anchor`), `N+1` stays in every later lineage: `N+2` is the first version
+the new root signs, and `N+1` is the first to list it. So does `N` when the
+version kept before it does not list the signing kit (a kit added after
+version 1). A removed old root or kit may be an anchor again in a later
+version: nothing refuses it, and confirmation then cannot prove a fork of a
+line signed by such a key past the network's newest (trust-context.md §4.5.3,
+the removed key's skip-ahead line).
+
 ### 6.5 Version `N+2` (signed by the new root)
 
 `N+2` has exactly the content of `N+1`, version `N+2`, signed by the new

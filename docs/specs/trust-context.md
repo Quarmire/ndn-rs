@@ -46,6 +46,7 @@ recorded with the decision taken under §12 "Decisions".
 | held version | The version of a namespace's context this node currently has adopted. |
 | continuity rule | Version `M > N` is accepted on top of held version `N` only if a key that is an anchor of `N` signed `M` (§5.2). |
 | walk / catch-up | Following versions `N+1 … M` one by one, each under the continuity rule from the one before it (§5.4). |
+| shortest lineage | Of versions 1 … N of a self-certifying namespace, N presented: version 1 and each version `v(x−1)` whose successor `vx` is signed by a key that is not an anchor of the version kept before it (ndn-cert `shortest_lineage`). Each kept version follows the one kept before it under the continuity rule, and N follows the last. A person whose versions are all signed by the genesis root has version 1 alone (§4.5.3). |
 | keep | Persist a version and publish it (§7). |
 | enroll, invite, link, relay, route, approval, recovery kit | As in the "Terms used throughout" table of [personal-namespace.md](personal-namespace.md). |
 
@@ -1140,14 +1141,19 @@ checked by §4.5.2 alone, and the adoption says so
 (`LinkAdoption::offline_genesis`, `LinkAdoption::OFFLINE_GENESIS_NOTE`:
 "adopted from the link's own version 1 without checking the network; …").
 An introduction never takes an inline version 1 alone either: it carries the
-namespace's **lineage** — the signed versions 1 to the presented one less
-one, oldest first ([invite.md](invite.md) §16.1 `LINEAGE`, at most 16
-versions in 24 KiB) — and the host adopts a `/user/<h>` it does not hold from
-it with no network (ndn-cert `adopt_introduced`, ndn-namespace
-`keep::adopt_introduced`; invite.md §8.2 step 5, §9.3 step 2): version 1
-checked by §4.5.2, then each next version by the continuity rule (§5.2) up
-to the presented one; a lineage with a gap (`AdoptError::LineageGap`), one
-that does not reach it (`NotReached`) or one over its bounds
+namespace's **lineage** — its shortest lineage (§1: version 1 and each
+version the next one's signer needs, oldest first; ndn-cert
+`shortest_lineage`) before the presented one ([invite.md](invite.md) §16.1
+`LINEAGE`, at most 16 versions in 24 KiB, counting the versions carried) —
+and the host adopts a `/user/<h>` it does not hold from it with no network
+(ndn-cert `adopt_introduced`, ndn-namespace `keep::adopt_introduced`;
+invite.md §8.2 step 5, §9.3 step 2): version 1 checked by §4.5.2, then each
+next version **carried**, strictly newer, by the continuity rule (§5.2) from
+the one carried before it, up to the presented one; versions between may be
+absent. A lineage out of order or repeating a version
+(`AdoptError::LineageGap`), one that does not reach the presented version
+(`NotReached`: a carried version, or the presented one, signed by a key the
+version carried before it does not list) or one over its bounds
 (`LineageTooLong`) adopts nothing (refusal codes `lineage-gap`,
 `lineage-too-long`, next step `adopt`: adopt the namespace by its link on a
 node that reaches its devices). The whole introduced adoption runs under the
@@ -1156,7 +1162,8 @@ fork drops, link adoptions and updates take too, so nothing lands between
 its mark and its adoption. Right before the keyring takes the namespace,
 ndn-cert calls the adoption's **mark sink** with the **offline mark**
 (`ndn_cert::OfflineMark`: the namespace and the SHA-256 of the signed Data
-of every version taken, version 1 to the presented one); the host keeps it
+of every version taken — the versions carried and the presented one, strictly
+increasing); the host keeps it
 durably (`ContextStore::mark_offline`, written and directory-synced before
 it returns) and nothing is adopted when it cannot (`MarkNotStored`,
 `context-not-stored`). `adopt_introduced` takes the sink as a required
@@ -1171,10 +1178,13 @@ names** by exact name (ndn-cert `confirm_lineage`), each fetched past this
 node's own publisher (bypassed) and Content Store (everything under
 `<h>/32=trust-context` is evicted first: a copy this node published or
 cached is no evidence), version 1 checked as the genesis and each later one
-as an update of the version taken before it. All the same: the mark goes
-(detail `genesis-confirmed`). Another version 1 the name's key signed, or
-another version N that follows validly from the version N-1 taken (a key
-that was an anchor of N-1 signed both, `AdoptError::LineageFork`): a fork.
+as an update of the version taken before it; only the taken versions are
+fetched, not the versions between them. Versions taken out of order or
+repeated are refused (`AdoptError::BadData`) and the mark stays. All the
+same: the mark goes (detail `genesis-confirmed`). Another version 1 the
+name's key signed, or another version at a taken number b that follows
+validly from the version taken before it (a key that was an anchor of that
+version signed both, `AdoptError::LineageFork`): a fork.
 The fork is **recorded** first (the mark is rewritten `forked`), then the
 namespace is dropped from the node — keyring and publisher whatever the
 store says (fail closed), the store as far as it can — and the host is told
@@ -1200,7 +1210,19 @@ presenter's line. The confirmation is evidence only as good as the routes
 the namespace is fetched over; a device that wants more adopts by link on a
 network it trusts (§4.5.3). A lineage is read only for a
 self-certifying namespace not held; any other is adopted from the
-presented context, and a held one ignores it.
+presented context, and a held one ignores it. **A removed key's skip-ahead
+line** (accepted by the owner): an anchor key the owner removed (a
+rotated-out root, a root a compromise recovery removed, a removed recovery
+anchor) may become an anchor again in a later version, and no producer rule
+forbids it, so a removal is no evidence. A thief holding such a key can
+present version 1 and a version of his own numbered past the network's
+newest, signed by that key: offline adoption accepts this skip-ahead line
+(the version carried before it lists the key), and confirmation, which
+fetches only the taken versions, finds nothing at that number and leaves it
+unconfirmed, not proven a fork, until a fetch by name shows a conflicting
+version at a taken number. This is bounded by needing both the removed key
+and an invite code (an introduction is the only path that reads a lineage).
+A full chain gave no more offline: a presenter can always stop a chain short.
 A namespace already held moves on only by the continuity rule, from a link
 as from anywhere (§5.1).
 Adopting a held `/user/<h>` by name again is a refresh of it (§8.2): the
@@ -3273,7 +3295,7 @@ may move.
 - `ndn-rs/crates/security/ndn-security/src/self_certifying.rs`: `key_digest`, `self_certifying_name`, `self_certifying_digest` (`SelfCertifyingNameError::{Misplaced, Under}`), `in_personal_namespace`, `Genesis::{open_received, open_stored}` (`GenesisError::{NotSelfCertifying, NotVersionOne, NotEd25519, Mismatch}`).
 - `ndn-rs/crates/security/ndn-security/src/keyring.rs`: `Keyring::adopt` (`AdoptRefusal::{GenesisRequired, Name}`), `Keyring::adopt_genesis` (`AdoptRefusal::NotFromGenesis`), `Keyring::of_claim`, `Keyring::context_for` (the `/user/<h>` floor).
 - `ndn-rs/crates/security/ndn-cert/src/context_update.rs`: `adopt_by_name`, `adopt_by_name_checking` (an inline version 1 compared with the fetched one), `reach_newest`, `follow_versions`.
-- `ndn-rs/crates/security/ndn-cert/src/onboarding.rs`: `AnchorLink::{by_name, from_envelope, is_self_certifying, fetches}`, `adopt_anchor_link`, `adopt_anchor_envelope` (offline), `adopt_introduced` (its required mark sink), `lineage_reaches`, `adopt_checked`, `LinkAdoption::{earlier, offline_genesis, OFFLINE_GENESIS_NOTE}`, `AdoptError::{GenesisRequired, GenesisFork, LineageFork, Unconfirmed, MarkNotStored, GenesisUnreachable, NotReached, LineageTooLong, LineageGap}`; `offline_mark.rs`: `OfflineMark`; `context_update.rs`: `confirm_lineage`.
+- `ndn-rs/crates/security/ndn-cert/src/onboarding.rs`: `AnchorLink::{by_name, from_envelope, is_self_certifying, fetches}`, `adopt_anchor_link`, `adopt_anchor_envelope` (offline), `adopt_introduced` (its required mark sink), `lineage_reaches`, `shortest_lineage`, `adopt_checked`, `LinkAdoption::{earlier, offline_genesis, OFFLINE_GENESIS_NOTE}`, `AdoptError::{GenesisRequired, GenesisFork, LineageFork, Unconfirmed, MarkNotStored, GenesisUnreachable, NotReached, LineageTooLong, LineageGap}`; `offline_mark.rs`: `OfflineMark`; `context_update.rs`: `confirm_lineage`.
 - `ndn-rs/crates/security/ndn-namespace/src/keep.rs`: `adopt_link` (the publisher bypass and cached-metadata eviction for every link that fetches); `ndn-rs/crates/security/ndn-identity/src/adopt.rs` `adopt_anchor_link_via_engine`.
 - `ndn-rs/crates/security/ndn-cert/src/context_store.rs`: `adopt_stored_context`, `adopt_stored_genesis` (`ContextStoreError::GenesisMissing`), `persist_adoption`, `remove_stored_context` (`RemoveError::{NotCommitted, Leftover}`), `persist_offline_mark`, `read_offline_marks`, `remove_offline_mark` (compare-then-delete); ndn-namespace `refresh.rs` `confirm_offline`, `keep.rs` `adopt_introduced`, `drop_namespace` (`Dropped::{Forgotten, Fork}`), `settle_marks`.
 - `ndn-rs/crates/security/ndn-cert/src/namespace.rs`: `GenesisKey::{generate, from_seed, check}`, `ExistingGenesisKey::{probe, offline}`, `GenesisCheck::{NewKey, NoneReachable, Unchecked}`, `sign_genesis` (`GENESIS_ROOT_CERT_VERSION`, `GENESIS_ROOT_VALID_FROM_NS`, `GENESIS_ROOT_VALID_UNTIL_NS`), `init_self_certifying`, `init_self_certifying_in_pib`, `init_self_certifying_in_pib_with`, `NamespaceInit::{genesis, genesis_check}`, `NamespaceInitError::{SelfCertifying, GenesisOnToken, GenesisExists, GenesisReachable, GenesisKeyNotEd25519}`; `invite.rs` `ensure_invite_context`.
