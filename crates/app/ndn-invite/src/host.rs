@@ -416,9 +416,11 @@ pub(crate) fn refusal_is_the_askers(refused: &ndn_cert::report::TrustRefusal) ->
 /// What this device presents of its namespace in an introduction (an offer's
 /// answer, an ask, a hint record): the signed trust-context Data the host
 /// adopted, whole, and — for a self-certifying namespace — its lineage, the
-/// signed versions before it from version 1, oldest first, as the host keeps
-/// them, so a device that holds nothing of the namespace and has no route to
-/// it checks it against the name (spec §9.3 step 2, §8.2 step 5). Empty for a
+/// shortest lineage of the versions the host keeps
+/// ([`ndn_cert::shortest_lineage`]: version 1 and each version the next
+/// one's signer needs, oldest first), so a device that holds nothing of the
+/// namespace and has no route to it checks it against the name (spec §9.3
+/// step 2, §8.2 step 5, §12 `anchor`). Empty for a
 /// namespace of another kind. At most
 /// [`LINEAGE_VERSIONS_MAX`](ndn_security::self_certifying::LINEAGE_VERSIONS_MAX)
 /// versions and
@@ -428,7 +430,7 @@ pub(crate) fn refusal_is_the_askers(refused: &ndn_cert::report::TrustRefusal) ->
 pub struct Anchor {
     /// The signed trust-context Data, whole.
     pub context: Bytes,
-    /// The signed versions before it from version 1, oldest first.
+    /// Its shortest lineage, oldest first ([`ndn_cert::shortest_lineage`]).
     pub lineage: Vec<Bytes>,
 }
 

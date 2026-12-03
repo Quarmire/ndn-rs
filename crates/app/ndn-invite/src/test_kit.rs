@@ -175,6 +175,36 @@ impl Person {
             .clone()
     }
 
+    /// Versions 1 to `count` of its trust context, oldest first: ordinary changes (one
+    /// more CA endpoint each), signed by its root — or, from `rotated_at` + 1 on, by a new
+    /// root that version `rotated_at` adds as an anchor (signed by the old root, which
+    /// stays an anchor and keeps certifying its devices).
+    pub(crate) fn history(&self, count: u64, rotated_at: Option<u64>) -> Vec<Bytes> {
+        let ns = self.ctx.namespace().clone();
+        let mgr = SecurityManager::new();
+        let new_root = mgr
+            .generate_ed25519(ns.clone().append("KEY").append("rotated"))
+            .unwrap();
+        let new_signer = mgr.get_signer_sync(&new_root).unwrap();
+        let new_anchor = mgr
+            .issue_self_signed(&new_root, new_signer.public_key().unwrap(), VALIDITY_MS)
+            .unwrap();
+        let mut versions = vec![self.signed.clone()];
+        for version in 2..=count {
+            let prev = Data::decode(versions.last().unwrap().clone()).unwrap();
+            let ctx = SignedTrustContext::decode_content(prev.content().unwrap(), version)
+                .unwrap()
+                .with_ca_endpoint(ns.clone().append("CA").append(format!("v{version}")));
+            let rotated = rotated_at.is_some_and(|at| version > at);
+            if rotated_at == Some(version) {
+                assert!(ctx.add_anchor(new_anchor.clone()));
+            }
+            let by = if rotated { &new_signer } else { &self.root };
+            versions.push(ctx.sign_into_data(by.as_ref()).unwrap().raw().clone());
+        }
+        versions
+    }
+
     /// `ns` rooted in the key `root` held by `mgr`.
     pub(crate) fn rooted(ns: &str, mgr: &SecurityManager, root: &Name) -> Person {
         Person::rooted_with(ns, mgr, root, Vec::new())
@@ -279,6 +309,9 @@ pub(crate) struct Calls {
     linked: AtomicBool,
     /// Whether this host adopted a namespace.
     adopted: AtomicBool,
+    /// Every self-certifying namespace this host adopted offline from an introduction's
+    /// lineage: the versions the lineage carried, and the versions its mark took.
+    introduced: std::sync::Mutex<Vec<(Vec<u64>, Vec<u64>)>>,
     granted: std::sync::Mutex<Vec<Grant>>,
     revoked: std::sync::Mutex<Vec<([u8; 32], Name)>>,
     departed: std::sync::Mutex<Vec<Departure>>,
@@ -320,6 +353,11 @@ impl Calls {
         self.adopted.load(Ordering::SeqCst)
     }
 
+    /// What [`Calls::introduced`] records, in order.
+    pub(crate) fn introduced(&self) -> Vec<(Vec<u64>, Vec<u64>)> {
+        self.introduced.lock().unwrap().clone()
+    }
+
     pub(crate) fn granted(&self) -> Vec<Grant> {
         self.granted.lock().unwrap().clone()
     }
@@ -347,6 +385,8 @@ impl Calls {
 /// asked to dial.
 pub(crate) struct TestHost {
     anchor: Bytes,
+    /// The lineage it gives beside `anchor`.
+    lineage: Vec<Bytes>,
     validator: Arc<Validator>,
     /// Namespaces it does not adopt.
     refuses: Vec<Name>,
@@ -359,7 +399,7 @@ impl Host for TestHost {
     fn anchor(&self) -> Option<Anchor> {
         Some(Anchor {
             context: self.anchor.clone(),
-            lineage: Vec::new(),
+            lineage: self.lineage.clone(),
         })
     }
 
@@ -485,7 +525,33 @@ impl TestHost {
                         .iter()
                         .any(|a| Some(ndn_security::anchor_fingerprint(a.value())) == *fingerprint)
             });
-            if !held {
+            let self_certifying = matches!(
+                ndn_security::self_certifying::self_certifying_digest(&ns),
+                Ok(Some(_))
+            );
+            if !held && self_certifying {
+                // A self-certifying namespace: as the daemon's host takes it
+                // (`ndn_namespace::keep::adopt_introduced`), from the lineage when not held.
+                let link = ndn_cert::AnchorLink::from_envelope(adoption.link())
+                    .map_err(|e| e.to_string())?;
+                let lineage = adoption
+                    .lineage()
+                    .iter()
+                    .map(|wire| Data::decode(wire.clone()).map_err(|e| format!("{e:?}")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut taken = Vec::new();
+                let adopted =
+                    ndn_cert::adopt_introduced(self.validator.keyring(), &link, &lineage, |mark| {
+                        taken = mark.taken.iter().map(|(v, _)| *v).collect();
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if adopted.offline_genesis {
+                    let carried = lineage.iter().map(version_of).collect();
+                    self.calls.introduced.lock().unwrap().push((carried, taken));
+                }
+            } else if !held {
                 self.validator
                     .adopt_context(Arc::new(ctx))
                     .map_err(|refused| refused.to_string())?;
@@ -494,6 +560,15 @@ impl TestHost {
             Ok(())
         }
     }
+}
+
+/// The version a trust-context Data is named at.
+fn version_of(data: &Data) -> u64 {
+    data.name
+        .components()
+        .last()
+        .and_then(ndn_packet::NameComponent::as_version)
+        .expect("a trust context is named at its version")
 }
 
 /// The forwarder the devices of one case share, when they must reach each other: every
@@ -534,6 +609,7 @@ pub(crate) struct Setup<'a> {
     invite: InviteConfig,
     wrap: Option<Wrap>,
     presents: Option<Bytes>,
+    lineage: Vec<Bytes>,
 }
 
 impl<'a> Setup<'a> {
@@ -554,6 +630,7 @@ impl<'a> Setup<'a> {
             invite: InviteConfig::new(),
             wrap: None,
             presents: None,
+            lineage: Vec::new(),
         }
     }
 
@@ -565,9 +642,24 @@ impl<'a> Setup<'a> {
     }
 
     /// The signed trust context the host presents in introductions, in place of the
-    /// person's version 1 (with no lineage, as every test host gives).
+    /// person's version 1, with no lineage.
     pub(crate) fn presenting(mut self, context: Bytes) -> Self {
         self.presents = Some(context);
+        self
+    }
+
+    /// The newest of `history` (the person's versions, oldest first) presented, with the
+    /// lineage a host gives of it: its shortest lineage (`ndn_cert::shortest_lineage`).
+    pub(crate) fn presenting_history(mut self, history: &[Bytes]) -> Self {
+        let versions: Vec<Data> = history
+            .iter()
+            .map(|wire| Data::decode(wire.clone()).unwrap())
+            .collect();
+        self.presents = Some(history.last().expect("a history holds version 1").clone());
+        self.lineage = ndn_cert::shortest_lineage(&versions)
+            .iter()
+            .map(|d| d.raw().clone())
+            .collect();
         self
     }
 
@@ -682,6 +774,7 @@ impl<'a> Setup<'a> {
         };
         let host = Arc::new(TestHost {
             anchor: self.presents.unwrap_or_else(|| person.signed.clone()),
+            lineage: self.lineage,
             validator: Arc::clone(&validator),
             refuses: self.refuses,
             hold: self.hold,

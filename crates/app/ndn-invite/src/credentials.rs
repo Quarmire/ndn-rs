@@ -299,8 +299,9 @@ pub(crate) fn credentials(node: &NodeHandle, host: &dyn Host) -> Result<Shown, I
         return Err(InviteError::local(format!(
             "the host gives a lineage of {} versions and {octets} octets, over the {} versions \
              and {} octets an introduction carries: a person met by an introduction could not \
-             check this device's namespace against its name; refresh the namespace's held \
-             versions, or have the person adopt it by name",
+             check this device's namespace against its name; the host must give the shortest \
+             lineage (ndn_cert::shortest_lineage), and when that is still over (more than about \
+             6 rotations or recoveries), have the person adopt it by name",
             anchor.lineage.len(),
             LINEAGE_VERSIONS_MAX,
             LINEAGE_OCTETS_MAX

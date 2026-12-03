@@ -653,6 +653,83 @@ async fn an_inviter_whose_lineage_does_not_reach_its_context_is_refused_in_confl
     cancel.cancel();
 }
 
+// ---- self-certifying persons with long histories join with no route --------------------------
+
+/// Alice and Bob, self-certifying, presenting `alice_history` and `bob_history` (their
+/// versions, oldest first); no device serves either's versions. Bob's phone joins Alice's
+/// notebook. What each host recorded of the other's lineage, and the version each holds.
+async fn joined_with_histories(
+    alice: Person,
+    alice_history: &[bytes::Bytes],
+    bob: &Person,
+    bob_history: &[bytes::Bytes],
+) -> (Arc<Calls>, Arc<Calls>, Option<u64>, Option<u64>) {
+    let net = Net::new().await;
+    let cancel = CancellationToken::new();
+    let (alices, bobs) = (alice.ctx.namespace().clone(), bob.ctx.namespace().clone());
+    let inviter = Arc::new(Calls::default());
+    let laptop = Setup::new(&alice, &format!("{alices}/laptop"))
+        .presenting_history(alice_history)
+        .config(kit_config())
+        .calls(Arc::clone(&inviter))
+        .on(&net, &cancel)
+        .start()
+        .await;
+    let alice_keyring = laptop.validator.clone();
+    let offered = alice_offers(laptop, alice, Role::Writer).await;
+    let joiner = Arc::new(Calls::default());
+    let phone = Setup::new(bob, &format!("{bobs}/phone"))
+        .presenting_history(bob_history)
+        .config(kit_config())
+        .calls(Arc::clone(&joiner))
+        .on(&net, &cancel)
+        .start()
+        .await;
+    join_until_admitted(|| phone.invites.join(&offered.code.link))
+        .await
+        .expect("the self-certifying persons join with no route");
+    let held_by_bob = phone.validator.keyring().version_of(&alices);
+    let held_by_alice = alice_keyring.keyring().version_of(&bobs);
+    cancel.cancel();
+    (inviter, joiner, held_by_alice, held_by_bob)
+}
+
+/// Self-certifying persons whose histories are ordinary changes signed by their genesis
+/// root, 10 versions and then 17, join with no route between them: each lineage carries
+/// version 1 alone, each side holds the other's newest, and each mark takes {1, N}.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_self_certifying_persons_with_long_histories_join_with_no_route() {
+    for (count, seed) in [(10u64, 71u8), (17, 73)] {
+        let alice = Person::self_certifying([seed; 32]);
+        let bob = Person::self_certifying([seed + 1; 32]);
+        let (alice_history, bob_history) = (alice.history(count, None), bob.history(count, None));
+        let (inviter, joiner, held_by_alice, held_by_bob) =
+            joined_with_histories(alice, &alice_history, &bob, &bob_history).await;
+        assert_eq!(held_by_alice, Some(count), "{count}: Alice's hold of Bob");
+        assert_eq!(held_by_bob, Some(count), "{count}: Bob's hold of Alice");
+        for (calls, who) in [(&inviter, "the inviter"), (&joiner, "the joiner")] {
+            assert_eq!(
+                calls.introduced(),
+                [(vec![1], vec![1, count])],
+                "{count}: what {who} took"
+            );
+        }
+    }
+}
+
+/// A person past a root rotation (version 5 adds a new root, which signs every version
+/// after it) carries version 1 and the version that added the root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_past_a_rotation_carries_two_versions() {
+    let alice = Person::self_certifying([75u8; 32]);
+    let bob = Person::self_certifying([76u8; 32]);
+    let (alice_history, bob_history) = (alice.history(12, Some(5)), bob.history(3, None));
+    let (_, joiner, _, held_by_bob) =
+        joined_with_histories(alice, &alice_history, &bob, &bob_history).await;
+    assert_eq!(held_by_bob, Some(12));
+    assert_eq!(joiner.introduced(), [(vec![1, 5], vec![1, 5, 12])]);
+}
+
 // ---- a damaged offer must not be answered again from a cache -------------------------------------
 
 /// A link or words code carries nothing that verifies the offer before the answer does, so
