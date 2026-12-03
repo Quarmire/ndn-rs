@@ -16,7 +16,10 @@ ndn-tlv      = { workspace = true, features = ["std"] }
 ndn-app      = { workspace = true }
 ndn-security = { workspace = true }
 # A presented lineage is judged offline before the host adopts (`lineage_reaches`).
-ndn-cert     = { workspace = true }
+# Inline path dep so `default-features = false` holds (workspace inheritance can
+# only add features): ndn-cert's native-only `yubikey-challenge` (ring) stays off
+# for wasm.
+ndn-cert     = { path = "../../security/ndn-cert", default-features = false }
 ndn-sync     = { workspace = true }
 # The code is an `ndn-trust://intro` link.
 ndn-trust-envelope = { workspace = true }
