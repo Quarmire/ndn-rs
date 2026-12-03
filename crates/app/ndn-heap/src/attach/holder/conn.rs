@@ -1058,10 +1058,17 @@ impl Conn {
         counters.add(&counters.records);
         let limits = &self.shared.limits;
         let octets = received.record.clone();
+        // Another block's record (R19): its handler's, never the judge's. A type of ndn-heap's
+        // own block never is (`ExtraBlock::claims`).
+        let extra = self.extra.as_ref().filter(|extra| extra.owns(&octets));
         match gate.admit(Instant::now(), limits.flood_for) {
             Admit::Go => {}
             Admit::Busy(wait) => {
-                if let Some(req) = peek_req(&octets) {
+                if let Some(extra) = extra {
+                    // The block's refusal is the handler's: the peer's handler never sees ours.
+                    counters.add(&counters.refused_busy);
+                    extra.busy(octets, &self.peer, wait, Arc::downgrade(self) as Weak<Conn>);
+                } else if let Some(req) = peek_req(&octets) {
                     self.refuse_limit(
                         req,
                         AttachReason::Busy,
@@ -1082,17 +1089,14 @@ impl Conn {
                 )));
             }
         }
-        // Another block's record (R19): its handler's, never the judge's. A type of ndn-heap's
-        // own block never gets here (`ExtraBlock::claims`).
-        if let Some(extra) = &self.extra
-            && extra.owns(&octets)
-        {
+        if let Some(extra) = extra {
             if received.blob.is_some() {
                 return Flow::Close(CloseWhy::Protocol(
                     "a blob came with a record of the extra block, which carries none".into(),
                 ));
             }
-            gate.malformed = 0;
+            // Neither counted malformed nor ending a malformed run: the run is ndn-heap's
+            // block's alone, so an empty extra record between malformed ones never resets it.
             counters.add(&counters.extra_records);
             let me: Weak<Conn> = Arc::downgrade(self);
             // In flight until its `ReplyTo` drops, under the bound the heap's requests share:

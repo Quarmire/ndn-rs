@@ -13,9 +13,11 @@
 //!   not block: work that waits is the handler's own task's.
 //! * **A record is in flight until its [`ReplyTo`] drops** (holder): it counts against the
 //!   connection's `requests_in_flight`, the one bound ndn-heap's own requests are held to.
-//!   Over it the record is not handed: [`ExtraRecords::busy`] gets it, to refuse in the
-//!   block's own words with the delay after which to ask again. A handler keeps no bound of
-//!   its own.
+//!   Over it, or over the connection's record rate, the record is not handed:
+//!   [`ExtraRecords::busy`] gets it, to refuse in the block's own words with the delay after
+//!   which to ask again; the holder never writes its own `REFUSED` for it. A handler keeps no
+//!   bound of its own. A follower lets go of its place with [`ReplyTo::release`] and keeps
+//!   [`Notices`].
 //! * **A reply is the connection's** ([`ReplyTo::urgent`]): it goes in that connection's urgent
 //!   queue (ahead of the bulk, with its bound and, on the holder, the `app_stall` rule), or
 //!   straight into the link when nothing is queued before it. Once the connection is over a
@@ -48,11 +50,11 @@ pub trait ExtraRecords: Send + Sync + 'static {
     /// flight on the holder until `reply` drops.
     fn record(&self, record: Bytes, from: &Peer, reply: ReplyTo);
 
-    /// A record the holder did not hand to [`Self::record`]: the connection has
-    /// `requests_in_flight` requests and records in flight already. Refuse it through `reply`
-    /// in the block's own words (only the block knows its refusal), saying to ask again after
-    /// `retry`. Do not block here; `reply` counts against no bound. Never called on the
-    /// attached node.
+    /// A record the holder did not hand to [`Self::record`]: the connection is over its record
+    /// rate, or has `requests_in_flight` requests and records in flight already. Refuse it
+    /// through `reply` in the block's own words (only the block knows its refusal; the holder
+    /// writes none), saying to ask again after `retry`. Do not block here; `reply` counts
+    /// against no bound. Never called on the attached node.
     fn busy(&self, record: Bytes, from: &Peer, retry: Duration, reply: ReplyTo);
 }
 
@@ -187,6 +189,44 @@ impl ReplyTo {
             Some(to) => to.urgent(record),
             None => Err(connection_over()),
         }
+    }
+
+    /// Let go of the record's place in flight and keep a handle that sends notices to the
+    /// connection (a follower's: a watch whose notices last as long as the connection).
+    /// [`Notices::urgent`] takes the same urgent queue, its bound and the `app_stall` rule; the
+    /// teardown of the connection ends it as it ends a `ReplyTo`.
+    pub fn release(mut self) -> Notices {
+        if std::mem::take(&mut self.charged)
+            && let Some(to) = self.to.upgrade()
+        {
+            to.release();
+        }
+        Notices { reply: self }
+    }
+}
+
+/// A [`ReplyTo`] let go of ([`ReplyTo::release`]): it sends urgent notices to the connection the
+/// record came on and counts against no bound of requests in flight.
+pub struct Notices {
+    /// Never charged.
+    reply: ReplyTo,
+}
+
+impl Notices {
+    /// Send `record` to the peer as [`ReplyTo::urgent`] does, with the same checks, urgent
+    /// queue, bound, stall rule and errors.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReplyTo::urgent`].
+    pub fn urgent(&self, record: Bytes) -> Result<(), HeapError> {
+        self.reply.urgent(record)
+    }
+}
+
+impl std::fmt::Debug for Notices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Notices")
     }
 }
 

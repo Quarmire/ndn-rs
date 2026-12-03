@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 
 use super::auth::Right;
 use super::error_map::AttachReason;
-use super::extra::{ExtraBlock, ExtraRecords, ReplyTo};
+use super::extra::{ExtraBlock, ExtraRecords, Notices, ReplyTo};
 use super::holder_kit::{Bed, PATIENCE, eventually, peer_of};
 use super::holder_tests::{octets, open, refused, watch_all};
 use super::limits::DispatcherLimits;
@@ -369,6 +369,124 @@ async fn extra_records_count_against_the_requests_in_flight() {
         handler.got.lock().len() == 3
     })
     .await;
+}
+
+/// A person's record that carries an `H_REQ` field, as ndn-heap's requests do: the holder must
+/// never answer it with its own `REFUSED`.
+fn person_with_req(lo: u8, req: u8) -> Bytes {
+    let mut w = ndn_tlv::TlvWriter::new();
+    w.write_nested(0x0800 | u64::from(lo), |w| w.write_tlv(wire::H_REQ, &[req]));
+    w.finish()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extra_record_over_the_record_rate_goes_to_busy_and_is_never_refused_by_the_heap() {
+    let bed = Bed::with(limited(|l| {
+        l.record_rate = super::limits::Rate {
+            per_second: 1,
+            burst: 1,
+        };
+    }))
+    .await;
+    bed.rig.auth.set("app", &[]);
+    let handler = Arc::new(Holding::default());
+    let attached = bed.rig.attach_with(
+        "app",
+        Some(ExtraBlock::new(Arc::clone(&handler) as Arc<dyn ExtraRecords>).unwrap()),
+    );
+    let app = &attached.app;
+    app.link.send(person_with_req(0x01, 1)).await.unwrap();
+    app.link.send(person_with_req(0x01, 2)).await.unwrap();
+    eventually("the second record reaches busy", || {
+        handler.busy.lock().len() == 1
+    })
+    .await;
+    assert_eq!(handler.got.lock().len(), 1, "the first is handed");
+    let wait = handler.busy.lock()[0];
+    assert!(
+        wait > Duration::ZERO && wait <= Duration::from_secs(1),
+        "busy gets the record rate's delay: {wait:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), app.link.recv())
+            .await
+            .is_err(),
+        "the holder writes no REFUSED of its own for the block's record"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_records_never_end_a_run_of_malformed_records() {
+    let bed = Bed::new().await;
+    bed.rig.auth.set("app", &[]);
+    let handler = Arc::new(Holding::default());
+    let mut attached = bed.rig.attach_with(
+        "app",
+        Some(ExtraBlock::new(Arc::clone(&handler) as Arc<dyn ExtraRecords>).unwrap()),
+    );
+    for i in 1..=8u8 {
+        let mut w = ndn_tlv::TlvWriter::new();
+        w.write_nested(wire::RETIRED_RECORDS[0], |w| w.write_tlv(wire::H_REQ, &[i]));
+        let _ = attached.app.link.send(w.finish()).await;
+        let _ = attached.app.link.send(person(0x02, b"")).await;
+    }
+    let lost = attached.lost().await;
+    assert!(
+        matches!(&lost.why, super::link::LostWhy::Protocol(w) if w.contains("malformed")),
+        "eight malformed records close the link, whatever extra records come between: {lost:?}"
+    );
+}
+
+/// A follower: each record's reply is released into notices, which hold no place in flight.
+#[derive(Default)]
+struct Following {
+    got: Mutex<Vec<Bytes>>,
+    notices: Mutex<Vec<Notices>>,
+}
+
+impl ExtraRecords for Following {
+    fn handles(&self, ty: u64) -> bool {
+        (0x0800..=0x083F).contains(&ty)
+    }
+
+    fn record(&self, record: Bytes, _from: &Peer, reply: ReplyTo) {
+        self.got.lock().push(record);
+        self.notices.lock().push(reply.release());
+    }
+
+    fn busy(&self, _record: Bytes, _from: &Peer, _retry: Duration, _reply: ReplyTo) {
+        panic!("a released reply holds no place in flight");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_reply_frees_its_place_in_flight_and_still_sends_notices_until_the_teardown() {
+    let bed = Bed::with(limited(|l| l.requests_in_flight = 1)).await;
+    bed.rig.auth.set("app", &[]);
+    let handler = Arc::new(Following::default());
+    let mut attached = bed.rig.attach_with(
+        "app",
+        Some(ExtraBlock::new(Arc::clone(&handler) as Arc<dyn ExtraRecords>).unwrap()),
+    );
+    for i in 0..3 {
+        attached.app.link.send(person(0x01, &[i])).await.unwrap();
+    }
+    eventually("every record is handed: none holds the one place", || {
+        handler.got.lock().len() == 3
+    })
+    .await;
+    handler.notices.lock()[0]
+        .urgent(person(0x03, b"n"))
+        .expect("the notice is sent");
+    let notice = raw(&attached.app.link).await;
+    assert!(is_person(&notice, 0x03));
+    assert_eq!(&notice[4..], b"n");
+    attached.app.link.close(CloseWhy::Normal);
+    attached.lost().await;
+    let e = handler.notices.lock()[0]
+        .urgent(person(0x03, b"late"))
+        .expect_err("the teardown ends the notices");
+    assert_eq!(e.next(), NextStep::RetryLater, "{e}");
 }
 
 // -- R19, the attached node -----------------------------------------------------------------------
