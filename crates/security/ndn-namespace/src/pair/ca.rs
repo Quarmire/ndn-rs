@@ -143,7 +143,8 @@ impl Resolver for SystemResolver {
 /// What [`Pairing::make`] is asked for.
 #[derive(Clone, Debug, Default)]
 pub struct PairRequest {
-    /// `member` or `guest`; admin and node are never paired by code.
+    /// `member`, `guest` or `node` (a node only where the context confirms node, like every
+    /// code); admin is never paired by code.
     pub role: Option<Role>,
     /// The device name to suggest (`phone`).
     pub device: Option<String>,
@@ -552,7 +553,7 @@ impl Pairing {
     /// name with `resolver`.
     ///
     /// Refusals: `pair-no-namespace`, `ca-needs-trust-contexts`, `ca-store-unreadable`,
-    /// `invite-role-needs-approval` (admin, node), `invite-role-unknown`,
+    /// `invite-role-needs-approval` (admin), `invite-role-unknown`,
     /// `pair-needs-confirmation`, `invite-expiry-invalid`, `invite-device-invalid`,
     /// `pair-too-many-open`, `pair-no-contact`, `invite-not-recorded`, `invite-not-made`.
     pub async fn make(
@@ -567,9 +568,9 @@ impl Pairing {
             return Err(TrustRefusal::new(
                 code::INVITE_ROLE_NEEDS_APPROVAL,
                 format!(
-                    "{namespace} certifies {role} devices only on an admin's approval, never by \
-                     a pairing code: have the device ask for the {role} role, and approve it on \
-                     an admin device"
+                    "a pairing code never enrols an admin of {namespace}: an admin can decide \
+                     every request, so make an admin invite instead, have the device ask for \
+                     the admin role with it, and approve it on an admin device"
                 ),
             )
             .with("role", role)

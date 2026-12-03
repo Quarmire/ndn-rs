@@ -69,14 +69,16 @@ fn bad(what: impl Into<String>) -> PairWireError {
     PairWireError(what.into())
 }
 
-/// The role a code enrols. A code never offers admin or node (SHAPES-R2R3 §2.4): those have no
-/// number here.
+/// The role a code enrols. A code never offers admin: it has no number here. A node code is
+/// made only where the context confirms node like every code (pairing.md §4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PairRole {
     /// One of the person's own devices.
     Member,
     /// A friend's device, short-lived.
     Guest,
+    /// The person's own always-on box, which relays for their devices once approved.
+    Node,
 }
 
 impl PairRole {
@@ -85,6 +87,7 @@ impl PairRole {
         match self {
             PairRole::Member => 1,
             PairRole::Guest => 2,
+            PairRole::Node => 3,
         }
     }
 
@@ -93,6 +96,7 @@ impl PairRole {
         match code {
             1 => Some(PairRole::Member),
             2 => Some(PairRole::Guest),
+            3 => Some(PairRole::Node),
             _ => None,
         }
     }
@@ -102,15 +106,17 @@ impl PairRole {
         match self {
             PairRole::Member => Role::Member,
             PairRole::Guest => Role::Guest,
+            PairRole::Node => Role::Node,
         }
     }
 
-    /// The pairing role of a namespace role; `None` for admin and node, which no code offers.
+    /// The pairing role of a namespace role; `None` for admin, which no code offers.
     pub fn from_role(role: Role) -> Option<Self> {
         match role {
             Role::Member => Some(PairRole::Member),
             Role::Guest => Some(PairRole::Guest),
-            Role::Admin | Role::Node => None,
+            Role::Node => Some(PairRole::Node),
+            Role::Admin => None,
         }
     }
 }

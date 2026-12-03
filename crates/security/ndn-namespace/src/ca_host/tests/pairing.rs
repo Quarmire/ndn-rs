@@ -362,15 +362,58 @@ async fn relay_dns_resolved_at_make() {
 async fn admin_role_refused() {
     let dir = tempfile::tempdir().unwrap();
     let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
-    for role in [Role::Admin, Role::Node] {
+    let request = PairRequest {
+        role: Some(Role::Admin),
+        ..phone()
+    };
+    let refused = make(&ca, &request).await.unwrap_err();
+    assert_eq!(refused.code, code::INVITE_ROLE_NEEDS_APPROVAL.code);
+    assert!(refused.reason.contains("admin"), "{}", refused.reason);
+    assert!(!refused.reason.contains("node"), "{}", refused.reason);
+    assert!(ca.invites().list().is_empty());
+}
+
+/// A node code is made where the context confirms node (approval roles, invite required),
+/// and is `TokenThenApproval` scoped to `/<ns>/node`.
+#[tokio::test]
+async fn a_node_code_is_made_where_node_is_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
+    let request = PairRequest {
+        role: Some(Role::Node),
+        ..phone()
+    };
+    let made = make(&ca, &request).await.unwrap();
+    assert_eq!(made.role, Role::Node);
+    assert_eq!(made.mode, PairMode::TokenThenApproval);
+    assert_eq!(made.entry.info.role.as_deref(), Some("node"));
+}
+
+/// Where node is not confirmed (not an approval role, or no invite required), no node code is
+/// made: `pair-needs-confirmation`, naming node.
+#[tokio::test]
+async fn a_node_code_is_refused_where_node_is_not_confirmed() {
+    for policy in [
+        ApprovalPolicy {
+            roles: vec![Role::Admin, Role::Member],
+            invite_also: true,
+        },
+        ApprovalPolicy {
+            roles: vec![Role::Admin, Role::Node, Role::Member],
+            invite_also: false,
+        },
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = prepared(dir.path(), policy, vec![relay("192.0.2.7:6363")]).await;
         let request = PairRequest {
-            role: Some(role),
+            role: Some(Role::Node),
             ..phone()
         };
         let refused = make(&ca, &request).await.unwrap_err();
-        assert_eq!(refused.code, code::INVITE_ROLE_NEEDS_APPROVAL.code);
+        assert_eq!(refused.code, code::PAIR_NEEDS_CONFIRMATION.code);
+        assert!(refused.reason.contains("node"), "{}", refused.reason);
+        assert!(ca.invites().list().is_empty());
     }
-    assert!(ca.invites().list().is_empty());
 }
 
 #[tokio::test]

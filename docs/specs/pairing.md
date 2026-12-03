@@ -134,10 +134,13 @@ PIB, its record still naming its link (§6.2 check 6).
   never made (a guess). The per-code sets of codes that ended are dropped. The CA
   also holds at most 1024 NDNCERT sessions (`ca-busy`). These bound denial of
   service, not guessing (§9).
-- **Roles.** A code MUST enrol only `member` or `guest`. Making a code for admin
-  or node MUST be refused with `invite-role-needs-approval` (`FixRequest`): those
-  roles enrol by the approval flow, with an approval-only invite of that role
-  where the namespace requires an invite (mgmt-trust.md, Invites).
+- **Roles.** A code MAY enrol `member`, `guest` or `node`, each only where §4
+  confirms that role (approval roles with an invite required). Making a code for
+  admin MUST be refused with `invite-role-needs-approval` (`FixRequest`): an
+  admin can decide every request, so it enrols only by an approval-only admin
+  invite (mgmt-trust.md, Invites). A `node` code enrols the person's own
+  always-on box as `/<ns>/node/<device>`; once approved it holds exactly a
+  node's powers, relaying included (§9).
 - **Namespace CA only.** A CA whose key is not `/<ns>/CA` certified by the
   namespace's root (a demo CA) makes no codes: `pair-no-namespace`.
 
@@ -173,7 +176,7 @@ PairGone = PAIR_GONE { PairGoneReason PairContext PairCaCert }
 | `PAIR_HINT` | 0x0841 | the open code's record |
 | `PAIR_GONE` | 0x0843 | the spent code's record |
 | `PairUntil` | 0x0845 | NonNegativeInteger: `U`, Unix seconds |
-| `PairRole` | 0x0847 | NonNegativeInteger: 1 member, 2 guest |
+| `PairRole` | 0x0847 | NonNegativeInteger: 1 member, 2 guest, 3 node (admin has no number) |
 | `PairMode` | 0x0849 | NonNegativeInteger: 1 token, 2 token then approval |
 | `PairContext` | 0x084B | the namespace's newest trust-context Data, byte for byte |
 | `PairCaCert` | 0x084D | the CA's certificate Data |
@@ -392,7 +395,7 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 | `pair-needs-confirmation` | CA device, make | the context does not put the role in the approval roles with an invite required (namespace, version, advertised) | `FixLocal` |
 | `pair-no-namespace` | CA device, make | the CA is not a namespace's `/<ns>/CA` (prefix) | `FixLocal` |
 | `invite-unknown` | CA device, withdraw (`ca/invite-withdraw`) | no invite, so no code, with that id (id) | `FixRequest` |
-| `invite-role-needs-approval` | CA device, make | admin or node asked | `FixRequest` |
+| `invite-role-needs-approval` | CA device, make | admin asked | `FixRequest` |
 
 `pair-lan-only` is a warning on a made code, not a refusal (§5).
 
@@ -458,8 +461,18 @@ A relay carries the pairing without new link kinds or scopes:
   under a device name another key holds (the single-key rule binds approvals
   too: nothing expresses a re-key), so a wrong tap admits at most a device of
   the code's role under a free name. Further bounds: 5-minute default life, one use (the loser of a
-  race sees `pair-used`), the panel shows the key and the invite that used it, revocation is the
-  remedy.
+  race sees `pair-used`), the panel shows the key, the requested role and the invite that used
+  it, revocation is the remedy.
+- **A node code grants relay power once approved** (residual). A `node` code enrols a device
+  that, under the default link policy, may relay for the namespace's devices (`relay_roles`)
+  and make direct paths (personal-namespace.md, link policy). It is made only where the context
+  confirms node (§4), so the same bounds hold: six digits compared and an explicit approval at
+  the CA device, whose panel names the role `node`; one use; a 5-minute default life; the
+  request ends with its code; and the enrolment link carries only what the R28/R30 rules let a
+  pending or decided request reach. A wrong tap on a node request therefore admits a relay, not
+  just a device: approve a `node` request only for one's own box. The node holds exactly a
+  node's powers (nothing records how it enrolled), and revocation is the remedy. Admin is never
+  offered by code.
 - **Guessed code.** `S` is 128 bits; `T` is an HMAC output and reveals nothing of
   `S`; `K` carries 128 bits. The checksum is no authenticator and MUST NOT be
   relied on as one.

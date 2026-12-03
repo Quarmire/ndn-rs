@@ -812,7 +812,7 @@ Params are strings. Lists are `, `-separated.
 | `invite-request-invalid` | 400 | no | fix-request | `error` | the `Uri` of `invite-create` is not an invite request |
 | `missing-parameter` | 400 | no | fix-request | `operation`, `parameter` (`Uri`), `expects` | `invite-create` without a request, or `invite-withdraw` without an id |
 | `invite-role-unknown` | 400 | no | fix-request | `role` | not a role of the namespace layout |
-| `invite-role-needs-approval` | 400 | no | fix-request | `role`, `namespace` | `ca/pair-make` only: a pairing code enrols only a member or a guest; for an admin or node, make an (approval-only) invite |
+| `invite-role-needs-approval` | 400 | no | fix-request | `role`, `namespace` | `ca/pair-make` only: a pairing code never enrols an admin; make an (approval-only) admin invite |
 | `invite-expiry-invalid` | 400 | no | fix-request | `ttl_secs` | the lifetime is zero, or beyond what a time can hold |
 | `invite-device-invalid` | 400 | no | fix-request | `device`, `error` | the suggested device name is not a device name |
 | `invite-unknown` | 404 | no | fix-request | `id` | this CA holds no invite with this id |
@@ -973,7 +973,7 @@ CA (`ca-store-unreadable`): the record is not answered without it.
 `pair-lan-only` is a warning carried beside a made code, never a refusal. The
 joiner's codes are reported by the device that reads a code. When the CA
 refuses a request over a limit, its NDNCERT denial text starts with
-`pair-busy: `. The CA also answers `invite-role-needs-approval` (admin, node),
+`pair-busy: `. The CA also answers `invite-role-needs-approval` (admin),
 `invite-expiry-invalid`, `invite-device-invalid`, `invite-not-recorded`,
 `invite-not-made`, `ca-needs-trust-contexts` (no stored context) and
 `ca-store-unreadable` (the newest context, or a version its lineage needs) and
@@ -984,7 +984,7 @@ local operator on the management socket, recorded as the code's maker):
 
 | verb | ControlParameters | success (status text, JSON) |
 |---|---|---|
-| `ca/pair-make` | `Uri`?: `ndn_cert::PairCodeRequest` `{role?, device?, ttl_secs?}` (absent: a member, the CA's lifetime); `Name`?: the CA's namespace or prefix | `ndn_cert::MadePairCode` `{id, ca, namespace, code, contact, until_secs, role, mode, warnings}`; `warnings` holds `pair-lan-only` refusals as JSON. This is the only time the code is shown. |
+| `ca/pair-make` | `Uri`?: `ndn_cert::PairCodeRequest` `{role?, device?, ttl_secs?}` (`role`: `member`, `guest` or `node`, each only where the trust context confirms it, else `pair-needs-confirmation`; `admin` is `invite-role-needs-approval`; absent: a member, the CA's lifetime); `Name`?: the CA's namespace or prefix | `ndn_cert::MadePairCode` `{id, ca, namespace, code, contact, until_secs, role, mode, warnings}`; `warnings` holds `pair-lan-only` refusals as JSON. This is the only time the code is shown. The request the code opens is listed by `ca/list-approvals` with its `role`, so the person approving sees `node` for a node code. |
 
 A made code is a CA invite with `pairing` set (`{hint, mode, link?}`), so it is listed
 by `ca/invite-list` and withdrawn by `ca/invite-withdraw` (an unknown id is

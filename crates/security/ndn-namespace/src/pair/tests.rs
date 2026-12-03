@@ -390,8 +390,8 @@ fn a_record_missing_a_field_repeating_one_or_of_another_type_is_refused() {
     let mut trailing = unhex(HINT);
     trailing.push(0);
     assert!(PairRecord::decode(Bytes::from(trailing)).is_err());
-    // A role a code never offers (admin is 0, node 3: neither has a number here).
-    for role in [0u8, 3] {
+    // A role a code never offers (admin, here 0) and a number no role has (4).
+    for role in [0u8, 4] {
         let golden = unhex(HINT);
         let mut bad = golden.clone();
         let at = golden
@@ -404,9 +404,33 @@ fn a_record_missing_a_field_repeating_one_or_of_another_type_is_refused() {
 }
 
 #[test]
-fn a_pair_role_is_member_or_guest_only() {
+fn a_pair_role_is_member_guest_or_node_never_admin() {
     assert_eq!(PairRole::Member.role(), ndn_cert::Role::Member);
     assert_eq!(PairRole::Guest.role(), ndn_cert::Role::Guest);
+    assert_eq!(PairRole::Node.role(), ndn_cert::Role::Node);
+    assert_eq!(
+        PairRole::from_role(ndn_cert::Role::Node),
+        Some(PairRole::Node)
+    );
     assert_eq!(PairRole::from_role(ndn_cert::Role::Admin), None);
-    assert_eq!(PairRole::from_role(ndn_cert::Role::Node), None);
+    assert_eq!(PairRole::Node.code(), 3);
+    assert_eq!(PairRole::from_code(3), Some(PairRole::Node));
+    assert_eq!(PairRole::from_code(0), None);
+    assert!(enrolment_token(&S, PairRole::Node, UNTIL).starts_with("node-4356126173d77cdb"));
+}
+
+/// A node code's hint carries role 3 and reads back as node.
+#[test]
+fn a_node_hint_reads_back_as_node() {
+    let golden = unhex(HINT);
+    let mut node = golden.clone();
+    let at = golden
+        .windows(4)
+        .position(|w| w == [0xfd, 0x08, 0x47, 0x01])
+        .unwrap();
+    node[at + 4] = 3;
+    let PairRecord::Hint(hint) = PairRecord::decode(Bytes::from(node)).unwrap() else {
+        panic!("a hint")
+    };
+    assert_eq!(hint.role, PairRole::Node);
 }

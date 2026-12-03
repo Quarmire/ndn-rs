@@ -446,9 +446,9 @@ pub mod code {
     /// The role asked is not a role of the namespace layout. Params: `role`.
     pub const INVITE_ROLE_UNKNOWN: RefusalCode =
         RefusalCode::new("invite-role-unknown", 400, false, NextStep::FixRequest);
-    /// A pairing code enrols only a member or a guest: for an admin or a
-    /// node, make an invite of that role (approval-only: an admin approves
-    /// the device's request). Params: `role`, `namespace`.
+    /// A pairing code never enrols an admin: make an admin invite
+    /// (approval-only: an admin approves the device's request). Params:
+    /// `role`, `namespace`.
     pub const INVITE_ROLE_NEEDS_APPROVAL: RefusalCode = RefusalCode::new(
         "invite-role-needs-approval",
         400,

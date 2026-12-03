@@ -512,6 +512,61 @@ async fn token_then_approval_end_to_end() {
     laptop.stop().await;
 }
 
+/// R32: a node code enrols the person's relay box as `/home/bob/node/<device>`, the request the
+/// person approves says node, and the issued certificate is a node's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_code_enrols_a_node() {
+    let (bob_dir, box_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop
+        .host
+        .pairing()
+        .make(
+            &PairRequest {
+                role: Some(Role::Node),
+                device: Some("phone".into()),
+                created_by: "uid 1000 (bob)".into(),
+                ..Default::default()
+            },
+            &SystemResolver,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
+    assert_eq!(made.role, Role::Node);
+    let relay_box = phone(box_dir.path()).await;
+
+    let paired = pair_by_code(&laptop, &relay_box, &made.code).await;
+    let joined = paired
+        .joined
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
+    let Joined::Enrolled {
+        identity,
+        key,
+        certificate,
+        ..
+    } = joined
+    else {
+        panic!("enrolled, not {joined:?}")
+    };
+    assert_eq!(identity, n("/home/bob/node/phone"));
+    assert!(key.has_prefix(&n("/home/bob/node/phone/KEY")), "{key}");
+    assert!(certificate.has_prefix(&key), "{certificate}");
+    let decided = laptop.host.approvals().expect("approvals").records();
+    let record = decided
+        .iter()
+        .find(|r| r.key_name == key.to_string())
+        .expect("the approved request is on record");
+    assert_eq!(
+        record.role.as_deref(),
+        Some("node"),
+        "the approver saw node"
+    );
+    let device = ndn_cert::roles::parse_device_key(&n("/home/bob"), &key).expect("a device key");
+    assert_eq!(device.role, Role::Node);
+    relay_box.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
 /// ndn-agent's requirement: a join into an empty PIB — no identity, no held context — with the
 /// caller's engine and a vault over a fresh `<dir>/pib/`; the paired identity becomes its first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

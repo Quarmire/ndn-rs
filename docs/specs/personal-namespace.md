@@ -434,6 +434,16 @@ same as ndf-rs's `record::personal_root` gives for that key.
   gets the `#deny`/`#pending` rules with `ndn-fwd schema update` on its root
   device, a root-signed trust-context update (**have**; see
   `docs/wiki/src/reference/enrollment-by-approval.md`).
+- **By pairing code** ([pairing.md](pairing.md)): a short code made at the
+  CA's device (`ndn-fwd pair --role member|guest|node`) enrols a member, a
+  guest or a node, each only where the trust context confirms that role
+  (approval roles with an invite required; the default confirms admin,
+  node and member). Every code is token then approval: the device opens a
+  `device-approval` request that redeems the code's token, the person
+  compares six digits and approves at the CA's device, whose panel shows
+  the requested role. One use, 5-minute default life, and the request ends
+  with its code. A node code is how the person's own always-on box becomes
+  `/<ns>/node/<box>` and so a relay; an admin is never enrolled by code.
 - Role: the device enrolls as `/<ns>/<role>/<dev>`; issuing an admin (or
   relay) cert requires an admin approval, never a token alone; tokens
   admit members, and guests only when guest-scoped (**have**:

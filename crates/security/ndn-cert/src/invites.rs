@@ -531,7 +531,7 @@ impl CaInvites {
 
     /// Record the invite of a pairing code: `token` is the code's enrolment
     /// token (derived from its secret by the maker, which keeps neither),
-    /// for a `member` or `guest`, redeemable once until `expires_secs`, with
+    /// for a `member`, `guest` or `node`, redeemable once until `expires_secs`, with
     /// the suggested `device` and the code's `pairing` fields. Only the
     /// token's hash is kept; recorded before it is returned.
     pub fn create_pairing(
@@ -555,19 +555,19 @@ impl CaInvites {
         )
     }
 
-    /// Refuses a role a pairing code never enrols (admin, node: those need
-    /// an approval-only invite).
+    /// Refuses admin, the one role a pairing code never enrols: an admin
+    /// device enrols by an admin invite (approval-only).
     fn pairable(&self, role: Role) -> Result<(), TrustRefusal> {
-        if matches!(role, Role::Member | Role::Guest) {
+        if role != Role::Admin {
             return Ok(());
         }
         let namespace = &self.issuer.namespace;
         Err(TrustRefusal::new(
             code::INVITE_ROLE_NEEDS_APPROVAL,
             format!(
-                "a pairing code enrols only a member or a guest of {namespace}, never a \
-                 {role}: make a {role} invite instead (it is approval-only: an admin approves \
-                 the device's request at the CA's device)"
+                "a pairing code never enrols an admin of {namespace}: an admin can decide \
+                 every request, so make an admin invite instead (it is approval-only: an \
+                 admin approves the device's request at the CA's device)"
             ),
         )
         .with("role", role)
