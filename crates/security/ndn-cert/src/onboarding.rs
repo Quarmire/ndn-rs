@@ -851,7 +851,7 @@ async fn walk_lineage(
         .chain(std::iter::once(data).filter(|_| !lineage.is_empty()));
     for next in after {
         let from = Arc::clone(&steps.last().expect("the genesis is the first step").context);
-        if !crate::context_update::version_of(next).is_some_and(|v| v > from.version()) {
+        if crate::context_update::version_of(next).is_none_or(|v| v <= from.version()) {
             return Err(gap(format!(
                 "{} follows version {}: the versions carried must be strictly increasing",
                 next.name,
