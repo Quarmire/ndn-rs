@@ -658,6 +658,7 @@ mod tests {
                 Some(InvitePairing {
                     hint: "00".repeat(16),
                     mode: "token-then-approval".into(),
+                    link: None,
                 }),
             )
             .unwrap();

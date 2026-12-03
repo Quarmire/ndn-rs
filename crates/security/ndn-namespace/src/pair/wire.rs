@@ -2,7 +2,8 @@
 //! `/<ns>/CA/32=hint/<T>`, signed by the CA key ([`sign_record`]).
 //!
 //! ```text
-//! PairHint = PAIR_HINT { PairUntil PairRole PairMode [PairDevice] PairContext PairCaCert [LinkHint] }
+//! PairHint = PAIR_HINT { PairUntil PairRole PairMode [PairDevice] PairContext PairCaCert [LinkHint]
+//!                        [PairLineage] }
 //! PairGone = PAIR_GONE { PairGoneReason PairContext PairCaCert }
 //! ```
 //!
@@ -46,6 +47,10 @@ pub mod tlv {
     /// The CA device's own link hint: the value of invite.md's `LinkHint` 0x0478 (`LinkKey`
     /// 0x05B0, `LinkCandidate` 0x05B2) (even: skippable).
     pub const LINK_HINT: u64 = 0x0852;
+    /// The shortest lineage of a self-certifying namespace up to `PairContext`
+    /// (`ndn_cert::shortest_lineage`): trust-context Data, whole, oldest first, version 1
+    /// first; absent for a namespace of another kind, or at version 1 (even: skippable).
+    pub const PAIR_LINEAGE: u64 = 0x0854;
 }
 
 /// Why a record was refused, in words for a log.
@@ -206,8 +211,14 @@ pub struct PairHint {
     pub context: Bytes,
     /// The CA's certificate Data.
     pub ca_cert: Bytes,
-    /// The CA device's own candidates for a later direct path; it only helps reach.
+    /// The CA device's own candidates for a later direct path, and the key a first contact at
+    /// its own address is judged by (a code made on its own network).
     pub link: Option<LinkHint>,
+    /// The shortest lineage of a self-certifying namespace up to `context` (trust-context
+    /// Data, whole, oldest first, version 1 first): what checks `context` against the
+    /// namespace's name with no network (`ndn_cert::adopt_introduced`). Empty for a namespace
+    /// of another kind, or at version 1.
+    pub lineage: Vec<Bytes>,
 }
 
 /// A spent code's record, signed as the hint is. It carries the same context a hint would, so
@@ -251,6 +262,22 @@ fn read_nni(v: &[u8], what: &str) -> Result<u64, PairWireError> {
 fn read_data(v: Bytes, what: &str) -> Result<Bytes, PairWireError> {
     Data::decode(v.clone()).map_err(|e| bad(format!("{what} is not a Data: {e}")))?;
     Ok(v)
+}
+
+/// `PairLineage`'s value: one or more Data, whole.
+fn read_lineage(v: Bytes) -> Result<Vec<Bytes>, PairWireError> {
+    if v.is_empty() {
+        return Err(bad("PairLineage is empty"));
+    }
+    let mut r = TlvReader::new(v.clone());
+    let mut lineage = Vec::new();
+    while !r.is_empty() {
+        let start = r.position();
+        r.read_tlv()
+            .map_err(|e| bad(format!("PairLineage: bad TLV: {e:?}")))?;
+        lineage.push(read_data(v.slice(start..r.position()), "PairLineage")?);
+    }
+    Ok(lineage)
 }
 
 /// Keep `value` in `slot`, refusing a second one.
@@ -302,6 +329,9 @@ impl PairRecord {
                 if let Some(link) = &h.link {
                     w.write_tlv(tlv::LINK_HINT, &link.encode());
                 }
+                if !h.lineage.is_empty() {
+                    w.write_tlv(tlv::PAIR_LINEAGE, &h.lineage.concat());
+                }
             }),
             PairRecord::Gone(g) => w.write_nested(tlv::PAIR_GONE, |w| {
                 write_nni(w, tlv::PAIR_GONE_REASON, g.reason.code());
@@ -324,7 +354,7 @@ impl PairRecord {
         match typ {
             tlv::PAIR_HINT => {
                 let (mut until, mut role, mut mode, mut device) = (None, None, None, None);
-                let (mut context, mut ca_cert, mut link) = (None, None, None);
+                let (mut context, mut ca_cert, mut link, mut lineage) = (None, None, None, None);
                 each(value, |t, v| {
                     match t {
                         tlv::PAIR_UNTIL => {
@@ -357,6 +387,7 @@ impl PairRecord {
                         tlv::LINK_HINT => {
                             once(&mut link, LinkHint::decode(&v, true).ok(), "LinkHint")?
                         }
+                        tlv::PAIR_LINEAGE => once(&mut lineage, read_lineage(v)?, "PairLineage")?,
                         _ => return Ok(false),
                     }
                     Ok(true)
@@ -369,6 +400,7 @@ impl PairRecord {
                     context: context.ok_or_else(|| bad("a PairHint carries the trust context"))?,
                     ca_cert: ca_cert.ok_or_else(|| bad("a PairHint carries the CA certificate"))?,
                     link: link.flatten(),
+                    lineage: lineage.unwrap_or_default(),
                 }))
             }
             tlv::PAIR_GONE => {

@@ -32,8 +32,8 @@ use ndn_cert::challenge::{ChallengeOutcome, ChallengeState};
 use ndn_cert::protocol::CertRequest;
 use ndn_cert::roles::token_expired;
 use ndn_cert::{
-    ApprovalPolicy, CaInvites, CertError, ChallengeHandler, InviteEntry, InvitePairing,
-    InviteState, Role,
+    ApprovalPolicy, ApprovalStore, CaInvites, CertError, ChallengeHandler, InviteEntry,
+    InvitePairing, InviteState, Role,
 };
 use ndn_invite::{Contact, HintKind, LinkHint, SECRET_LEN};
 use ndn_packet::{Name, NameComponent};
@@ -276,15 +276,18 @@ struct Inner {
     /// Where the namespace's trust contexts are kept: [`Pairing::make`] and every answer read
     /// its newest version there.
     contexts: Arc<dyn ContextStore>,
-    /// Each open code's own link hint, by hint token (in memory: it only helps reach); dropped
-    /// when the code ends.
-    links: Mutex<HashMap<String, LinkHint>>,
     /// Every code the CA holds (open, and ended ones still listed), by hint token: its invite
     /// id. An answer for a `T` not here reads nothing.
     codes: Mutex<HashMap<String, String>>,
-    /// The codes that may still be open, by invite id: their `U` and hint token. One that is
-    /// found ended leaves.
-    open: Mutex<HashMap<String, (u64, String)>>,
+    /// The codes that may still be open, by invite id: their `U`. One that is found ended
+    /// leaves.
+    open: Mutex<HashMap<String, u64>>,
+    /// The approval requests, once the CA holds them ([`Pairing::hold_approvals`]): which keys
+    /// have a pending request made from a code.
+    approvals: std::sync::OnceLock<ApprovalStore>,
+    /// The shortest lineage last given, by the newest context's Data it reaches: a record is
+    /// answered with it until the namespace moves on.
+    lineage: Mutex<Option<(Bytes, Vec<Bytes>)>>,
     limits: Mutex<Limits>,
     /// One make at a time, so the open-code bound holds.
     making: tokio::sync::Mutex<()>,
@@ -304,6 +307,17 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
+}
+
+/// The octets lowercase hex `s` spells; `None` when it spells none.
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 fn now_secs() -> u64 {
@@ -328,7 +342,7 @@ impl Pairing {
             if let (InviteState::Outstanding, Some(until)) =
                 (entry.info.state, entry.info.expires_secs)
             {
-                open.insert(entry.id.clone(), (until, pairing.hint.clone()));
+                open.insert(entry.id.clone(), until);
             }
         }
         Self {
@@ -337,9 +351,10 @@ impl Pairing {
                 invites,
                 ca,
                 contexts,
-                links: Mutex::default(),
                 codes: Mutex::new(codes),
                 open: Mutex::new(open),
+                approvals: std::sync::OnceLock::new(),
+                lineage: Mutex::default(),
                 limits: Mutex::default(),
                 making: tokio::sync::Mutex::new(()),
                 served: Mutex::default(),
@@ -367,23 +382,53 @@ impl Pairing {
     pub fn open_hint_prefix(&self) -> Option<Name> {
         let now = now_secs();
         let mut open = self.inner.open.lock();
-        let mut ended = Vec::new();
-        open.retain(|id, (until, hint)| {
-            let still = !token_expired(*until, now) && self.is_open(id, now);
-            if !still {
-                ended.push(std::mem::take(hint));
-            }
-            still
-        });
+        open.retain(|id, until| !token_expired(*until, now) && self.is_open(id, now));
         let any = !open.is_empty();
         drop(open);
-        if !ended.is_empty() {
-            let mut links = self.inner.links.lock();
-            for hint in &ended {
-                links.remove(hint);
-            }
-        }
         any.then(|| self.hint_prefix()).flatten()
+    }
+
+    /// The exact record names `<ns>/CA/32=hint/<T>` of every code the CA still lists, open or
+    /// ended (used, withdrawn, expired; until the invite store forgets it): the first contacts
+    /// this device admits ask only these (`docs/specs/pairing.md` §5, ndn-link §8.6), so the
+    /// signed record saying a code ended reaches the joiner. `T` derives one-way from the code's
+    /// secret: only who holds the code can name its record. Empty on a demo CA.
+    pub fn listed_hints(&self) -> Vec<Name> {
+        let Some(ca) = self.inner.ca.as_ref() else {
+            return Vec::new();
+        };
+        self.inner
+            .codes
+            .lock()
+            .keys()
+            .filter_map(|hint| {
+                let t = unhex(hint)?.try_into().ok()?;
+                Some(ndn_invite::hint_name(&ca.ca_prefix, &t))
+            })
+            .collect()
+    }
+
+    /// Hold the CA's approval requests, so [`has_pending_from_code`](Self::has_pending_from_code)
+    /// reads them. Set once, when the CA is assembled.
+    pub(crate) fn hold_approvals(&self, approvals: ApprovalStore) {
+        let _ = self.inner.approvals.set(approvals);
+    }
+
+    /// Whether the key whose fingerprint (SHA-256 of its public key, as the request carried it)
+    /// is `peer_fingerprint` has a request pending at this CA that redeemed a pairing code and
+    /// is still within its deadline, the code's expiry (by the approval store's clock): what
+    /// keeps that peer's enrolment link to this CA's device admitted after the code itself is
+    /// spent or ended, so it still learns its outcome (ndn-link §8.1). `false` with no approval
+    /// requests held.
+    pub fn has_pending_from_code(&self, peer_fingerprint: &[u8; 32]) -> bool {
+        let Some(approvals) = self.inner.approvals.get() else {
+            return false;
+        };
+        let fingerprint = hex(peer_fingerprint);
+        approvals
+            .pending()
+            .iter()
+            .any(|r| r.from_pairing_code && r.public_key_sha256 == fingerprint)
     }
 
     fn ca(&self) -> Result<&CaSide, TrustRefusal> {
@@ -437,7 +482,7 @@ impl Pairing {
             .with("ttl_secs", ttl.as_secs()));
         }
 
-        let (ctx, _) =
+        let (ctx, newest) =
             newest_context(self.inner.contexts.as_ref(), namespace)?.ok_or_else(|| {
                 TrustRefusal::new(
                     code::CA_NEEDS_TRUST_CONTEXTS,
@@ -449,6 +494,10 @@ impl Pairing {
                 .with("prefix", &ca.ca_prefix)
             })?;
         let mode = confirmed_mode(&ctx, role)?;
+        // A joiner of a self-certifying namespace checks its context against the name with what
+        // the record carries: a code that could not carry it is not made.
+        let lineage = self.lineage(namespace, &newest, ctx.version())?;
+        lineage_within_bounds(namespace, &lineage)?;
 
         let _making = self.inner.making.lock().await;
         let open = self
@@ -496,19 +545,11 @@ impl Pairing {
             InvitePairing {
                 hint: hint.clone(),
                 mode: mode.as_str().to_owned(),
+                link: request.own.as_ref().map(|own| hex(&own.encode())),
             },
         )?;
-        self.inner
-            .codes
-            .lock()
-            .insert(hint.clone(), entry.id.clone());
-        self.inner
-            .open
-            .lock()
-            .insert(entry.id.clone(), (until, hint.clone()));
-        if let Some(own) = &request.own {
-            self.inner.links.lock().insert(hint, own.clone());
-        }
+        self.inner.codes.lock().insert(hint, entry.id.clone());
+        self.inner.open.lock().insert(entry.id.clone(), until);
         Ok(MadeCode {
             id: entry.id.clone(),
             code: code_text,
@@ -650,14 +691,15 @@ impl Pairing {
         };
         let info = &entry.info;
         let until = info.expires_secs?;
-        let context = match newest_context(self.inner.contexts.as_ref(), &ca.namespace) {
-            Ok(Some((_, data))) => data.raw().clone(),
+        let (version, newest) = match newest_context(self.inner.contexts.as_ref(), &ca.namespace) {
+            Ok(Some((ctx, data))) => (ctx.version(), data),
             Ok(None) => return None,
             Err(refusal) => {
                 tracing::warn!(target: "ca", ?refusal, "pairing: no trust context to answer with");
                 return None;
             }
         };
+        let context = newest.raw().clone();
         let gone = |reason| {
             Some(PairRecord::Gone(PairGone {
                 reason,
@@ -682,6 +724,21 @@ impl Pairing {
             .pairing
             .as_ref()
             .and_then(|p| PairMode::from_name(&p.mode))?;
+        // Over its bounds it is carried still: the joiner refuses it with its own code and what
+        // to do (`lineage-too-long`), not as a CA that did not answer.
+        let lineage = match self.lineage(&ca.namespace, &newest, version) {
+            Ok(lineage) => lineage,
+            Err(refusal) => {
+                tracing::warn!(target: "ca", ?refusal, "pairing: no lineage to answer with");
+                return None;
+            }
+        };
+        let link = info
+            .pairing
+            .as_ref()
+            .and_then(|p| p.link.as_deref())
+            .and_then(unhex)
+            .and_then(|value| LinkHint::decode(&value, true).ok());
         Some(PairRecord::Hint(PairHint {
             until,
             role,
@@ -692,8 +749,81 @@ impl Pairing {
                 .map(|d| NameComponent::generic(Bytes::copy_from_slice(d.as_bytes()))),
             context,
             ca_cert: ca.ca_cert.clone(),
-            link: self.inner.links.lock().get(hint).cloned(),
+            link,
+            lineage,
         }))
+    }
+
+    /// The shortest lineage of `namespace` up to `newest`, its newest stored context (at
+    /// `version`), when the namespace is self-certifying ([`ndn_cert::shortest_lineage`] of the
+    /// versions stored before it, version 1 first, then `newest`); empty for any other
+    /// namespace, or at version 1. Read once per newest version. Refused
+    /// (`ca-store-unreadable`) when a stored version does not read or version 1 is not stored:
+    /// the record could not be checked against the name.
+    fn lineage(
+        &self,
+        namespace: &Name,
+        newest: &ndn_packet::Data,
+        version: u64,
+    ) -> Result<Vec<Bytes>, TrustRefusal> {
+        if version <= 1
+            || !matches!(
+                ndn_security::self_certifying::self_certifying_digest(namespace),
+                Ok(Some(_))
+            )
+        {
+            return Ok(Vec::new());
+        }
+        if let Some((at, lineage)) = &*self.inner.lineage.lock()
+            && at == newest.raw()
+        {
+            return Ok(lineage.clone());
+        }
+        let contexts = self.inner.contexts.as_ref();
+        let unreadable = |location: String, error: String| {
+            TrustRefusal::new(
+                code::CA_STORE_UNREADABLE,
+                format!(
+                    "the stored versions of {namespace}'s trust context cannot be read ({error}), \
+                     so a pairing record could not carry the lineage that checks it against its \
+                     name: restore them from the root device"
+                ),
+            )
+            .with("what", "contexts")
+            .with("location", location)
+            .with("error", error)
+        };
+        let stored = contexts
+            .stored_versions(namespace)
+            .map_err(|e| unreadable(contexts.location(), e))?;
+        let mut versions = Vec::with_capacity(stored.len());
+        for s in stored {
+            match s.read {
+                Ok((ctx, data)) if ctx.version() < version => versions.push(data),
+                Ok(_) => {}
+                Err(e) => return Err(unreadable(s.location, e)),
+            }
+        }
+        if versions
+            .first()
+            .and_then(|v| v.name.components().last()?.as_version())
+            != Some(1)
+        {
+            return Err(unreadable(
+                contexts.location(),
+                format!("version 1 of {namespace} is not stored"),
+            ));
+        }
+        versions.push(
+            ndn_packet::Data::decode(newest.raw().clone())
+                .map_err(|e| unreadable(contexts.location(), e.to_string()))?,
+        );
+        let lineage: Vec<Bytes> = ndn_cert::shortest_lineage(&versions)
+            .into_iter()
+            .map(|d| d.raw().clone())
+            .collect();
+        *self.inner.lineage.lock() = Some((newest.raw().clone(), lineage.clone()));
+        Ok(lineage)
     }
 
     /// Whether the code `id` is open now (neither used, withdrawn nor past its `U`).
@@ -718,6 +848,33 @@ impl Pairing {
                 self.is_open(id, secs)
             })
     }
+}
+
+/// Refuses (`lineage-too-long`) a lineage over what a joiner reads offline
+/// ([`LINEAGE_VERSIONS_MAX`](ndn_security::self_certifying::LINEAGE_VERSIONS_MAX) versions,
+/// [`LINEAGE_OCTETS_MAX`](ndn_security::self_certifying::LINEAGE_OCTETS_MAX) octets): no
+/// code is made whose record could not be checked against the namespace's name.
+fn lineage_within_bounds(namespace: &Name, lineage: &[Bytes]) -> Result<(), TrustRefusal> {
+    use ndn_security::self_certifying::{LINEAGE_OCTETS_MAX, LINEAGE_VERSIONS_MAX};
+    let octets: usize = lineage.iter().map(Bytes::len).sum();
+    if lineage.len() <= LINEAGE_VERSIONS_MAX && octets <= LINEAGE_OCTETS_MAX {
+        return Ok(());
+    }
+    let error = format!(
+        "its shortest lineage is {} versions and {octets} octets, over the {LINEAGE_VERSIONS_MAX} \
+         versions and {LINEAGE_OCTETS_MAX} octets a joiner reads offline",
+        lineage.len()
+    );
+    Err(TrustRefusal::new(
+        code::LINEAGE_TOO_LONG,
+        format!(
+            "{namespace} has changed authority too many times for a pairing code to carry its \
+             history ({error}): adopt {namespace} by its link on the new device, on a network \
+             that reaches its devices, then pair it with a code"
+        ),
+    )
+    .with("namespace", namespace)
+    .with("error", error))
 }
 
 /// The mode the context dictates for a code of `role`: confirmed at the CA's device

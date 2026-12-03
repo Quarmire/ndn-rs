@@ -3,7 +3,8 @@
 //!
 //! [`join`] composes what exists: [`ShortCode::parse`] ([`read_code`]), the host's first contact
 //! ([`PairLinks::dial_first`]), the record's checks 1–7 in order ([`verify`]),
-//! [`crate::keep::adopt_link`] with the verified fingerprint, the redial of the relay **by the
+//! [`crate::keep::adopt_introduced`] with the verified fingerprint and the record's lineage (no
+//! network: a self-certifying namespace is checked against its name offline), the redial of the relay **by the
 //! key the verified context lists** as an enrollment link (never trust on first use; made
 //! holding the namespace, so the relay is identified on it at once and the link is not made
 //! again while NDNCERT runs), then NDNCERT as the record's mode says:
@@ -762,7 +763,7 @@ pub async fn join(
         relay,
         ..
     } = verified;
-    let adopted_context = adopt(p, &namespace, anchor, context).await?;
+    let adopted_context = adopt(p, &namespace, anchor, context, &hint.lineage).await?;
     links
         .dial_enrollment(&relay, RELAY_WITHIN)
         .await
@@ -803,17 +804,23 @@ pub async fn join(
 }
 
 /// Step 6 of §6.1: adopt `context`, the verified context of `namespace` whose anchor's
-/// fingerprint is `anchor`, unless the namespace is held already (`None` then).
+/// fingerprint is `anchor`, unless the namespace is held already (`None` then), with no
+/// network: R11's path for what an introduction presents ([`crate::keep::adopt_introduced`]).
+/// A self-certifying namespace is checked against its name by `lineage`, the record's
+/// shortest lineage, and marked offline durably until its first fetch by name confirms every
+/// version taken or finds a fork ([`crate::refresh`]); any other is adopted from `context`
+/// alone. Nothing routes `/<ns>` yet: the enrolment link is dialled after.
 async fn adopt(
     p: &Participant,
     namespace: &Name,
     anchor: [u8; 32],
     context: Data,
+    lineage: &[bytes::Bytes],
 ) -> Result<Option<AdoptedContextInfo>, TrustRefusal> {
     if p.held_context(namespace).is_some() {
         return Ok(None);
     }
-    crate::keep::adopt_link(
+    crate::keep::adopt_introduced(
         p,
         &AnchorLink {
             namespace: namespace.clone(),
@@ -821,6 +828,7 @@ async fn adopt(
             min_version: None,
             context_data: Some(context),
         },
+        lineage,
     )
     .await
     .map(Some)

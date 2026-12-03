@@ -621,6 +621,9 @@ impl PreparedCa {
             gate.as_ref(),
             pairing.hint_prefix().is_some().then_some(&pairing),
         )?;
+        if let Some(approvals) = &approvals {
+            pairing.hold_approvals(approvals.clone());
+        }
 
         Ok(Self {
             prefix: cfg.prefix,

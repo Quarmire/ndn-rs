@@ -92,9 +92,13 @@ In particular the record carries no token: it crosses a relay unencrypted.
 ### 2.4 What the CA keeps
 
 On making a code the CA MUST record an ordinary invite (`CaInvites`) whose stored
-value is the hash of `K`, together with `T`, the role, the mode (§4) and `U`, and
-MUST then forget `S` and `K`. A read of the CA's store yields neither the code
-nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
+value is the hash of `K`, together with `T`, the role, the mode (§4), `U` and,
+when the code was made with one, the CA device's own `LinkHint` (its value, hex),
+and MUST then forget `S` and `K`. A read of the CA's store yields neither the code
+nor the token (`Pairing::make`, `ndn_cert::InvitePairing`). Everything a record
+carries is read from that store and the context store when it is answered, so an
+open code survives the CA's restart or its move to another process on the same
+PIB, its record still naming its link (§6.2 check 6).
 
 ### 2.5 Lifetime, one use, limits
 
@@ -113,6 +117,14 @@ nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
   `pairing` set: it is listed and withdrawn as an invite (`CaInvites::{list,
   withdraw}`, mgmt `ca/invite-list` and `ca/invite-withdraw`); there is no
   pairing-only list or withdraw.
+- **A request's life is the code's.** A `device-approval` request that redeemed
+  a code's token is pending until `U` at the latest (the CA's request lifetime
+  when that ends first): `U` is recorded with the request as its deadline
+  (`ApprovalRecord::expires_secs`, `from_pairing_code`), judged by the CA's
+  clock against that data, never a timer. Past it the request is not pending,
+  `approve` refuses it `approval-expired` ("ask them to pair again, with a new
+  code"), and its requester is told it expired. A request without a code keeps
+  the CA's request lifetime.
 - **Rate.** The CA MUST bound the requests that present a pairing token: at most
   `PairingPolicy::new_per_minute` (default 30) per minute across the CA, and
   at most `PairingPolicy::sessions_per_code` (default 3) distinct requesting
@@ -139,8 +151,8 @@ nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
 - `FreshnessPeriod` 0, `NoCache`: no cache answers for the CA. The CA makes the
   record on request and MAY reuse the signed Data for `HINT_CACHE` seconds, as
   invite.md's hint, only while the record it would make now is the same, octet
-  for octet: the record is rebuilt (the code's state from memory, the newest
-  context read alone) on every answer, so a newer context is carried at once;
+  for octet: the record is rebuilt (the code's invite read from the store, the
+  newest context and its lineage read alone) on every answer, so a newer context is carried at once;
   the cache saves only the signature.
 - An Interest for a `T` the CA does not know MUST answer nothing: the producer is
   no oracle (`Pairing::answer`, served under `<prefix>/CA/32=hint`). The CA keeps
@@ -151,7 +163,8 @@ nor the token (`Pairing::make`, `ndn_cert::InvitePairing`).
 The Content is exactly one of:
 
 ```text
-PairHint = PAIR_HINT { PairUntil PairRole PairMode [PairDevice] PairContext PairCaCert [LinkHint] }
+PairHint = PAIR_HINT { PairUntil PairRole PairMode [PairDevice] PairContext PairCaCert [LinkHint]
+                       [PairLineage] }
 PairGone = PAIR_GONE { PairGoneReason PairContext PairCaCert }
 ```
 
@@ -166,17 +179,19 @@ PairGone = PAIR_GONE { PairGoneReason PairContext PairCaCert }
 | `PairCaCert` | 0x084D | the CA's certificate Data |
 | `PairGoneReason` | 0x084F | NonNegativeInteger: 1 used, 2 withdrawn, 3 expired |
 | `PairDevice` | 0x0850 | the suggested device name: a generic NameComponent's value, not empty |
-| `LinkHint` | 0x0852 | the CA device's candidates for a later direct path: the value of invite.md §6.1's `LinkHint` (`LinkKey` 0x05B0, `LinkCandidate` 0x05B2) |
+| `LinkHint` | 0x0852 | the CA device's own link hint: the value of invite.md §6.1's `LinkHint` (`LinkKey` 0x05B0, `LinkCandidate` 0x05B2); a first contact at the CA device's own address is judged by it (§6.2 check 6) |
+| `PairLineage` | 0x0854 | the shortest lineage of a self-certifying namespace up to `PairContext` (`ndn_cert::shortest_lineage`): trust-context Data, whole, oldest first, version 1 first; absent for any other namespace and at version 1 |
 
 The numbers are ndn-namespace's block 0x0840–0x085F ([README.md](README.md));
-0x0840 and 0x0853–0x085F are free. Odd types are critical, even ones skippable.
+0x0840, 0x0853 and 0x0855–0x085F are free. Odd types are critical, even ones skippable.
 A reader MUST refuse:
 
 - a record of another type, or octets after the record;
 - an unknown odd field inside a record (an unknown even field is passed over);
 - a field that appears twice, or a missing required field;
 - a `PairRole`, `PairMode` or `PairGoneReason` outside its table; an empty
-  `PairDevice`; a `PairContext` or `PairCaCert` that is not one Data.
+  `PairDevice`; a `PairContext` or `PairCaCert` that is not one Data; an empty
+  `PairLineage`, or one holding anything but whole Data.
 
 A `LinkHint` that does not read is passed over: it only helps reach. A writer
 MUST write the fields in the order of the grammar; the canonical form drops an
@@ -193,6 +208,18 @@ With no stored context of the namespace the CA answers nothing; when the newest
 stored version cannot be read it answers nothing, never an older version in its
 place, and `make` and the CA's start refuse `ca-store-unreadable` (fail closed).
 `PairCaCert` makes the chain to the anchor one step.
+
+`PairLineage` is R11's lineage (invite.md §12 `anchor`, trust-context.md §4.5):
+for a self-certifying namespace (every person's `/user/<hash>`) it is what lets
+the joiner check `PairContext` against the namespace's name with nothing routed
+to `/<ns>` (§6.1 step 6). The CA builds it from the versions its context store
+keeps before the newest, version 1 first; a stored version that does not read,
+or no version 1, answers nothing (`ca-store-unreadable` at `make`). It travels
+within invite.md §16.4's bounds (16 versions, 24 KiB): `make` refuses a code
+whose lineage is over them with `lineage-too-long` (adopt the namespace by its
+link on the new device first, then pair: a joiner holding the namespace adopts
+nothing). A record answered after the namespace moved past the bound still
+carries it, and the joiner refuses it with that code.
 
 ## 4. Approval: every pairing is token then approval
 
@@ -211,7 +238,8 @@ opened (`DeviceApprovalChallenge::requiring_invite`). The CA MUST redeem it only
 for a key under the code's own `/<ns>/<role>` (the invite's scope): a member
 code never opens an admin, node or guest request; the refusal is
 `invite-out-of-scope` and spends nothing. The request records the code's invite
-id and its `PairDevice` (`ApprovalRecord::{invite_id, suggested_device}`). Both
+id, its `PairDevice` and, as its deadline, the code's `U` (§2.5)
+(`ApprovalRecord::{invite_id, suggested_device, expires_secs, from_pairing_code}`). Both
 screens MUST show the
 six-digit verification code bound to the requesting key and request
 (ndncert-extensions §7); the CA device's panel lists the request with
@@ -244,10 +272,16 @@ There is no default relay: an implementation MUST NOT build in a third party's
 relay. With no candidate, `make` MUST refuse with `pair-no-contact` (`FixLocal`)
 (`Pairing::make`).
 
-On one network the contact reaches the CA device itself, whose first-contact
-admission MUST carry `/<ns>/CA/32=hint` while a pairing code is open: ndn-link
-§8.6's introduction surface is open while "an offer or a pairing code is open"
-(`Pairing::open_hint_prefix` gives the host the prefix to open).
+On one network the contact reaches the CA device itself. Its first-contact
+admission MUST carry exactly the record names `/<ns>/CA/32=hint/<T>` of the
+codes the CA still lists, open or ended (used, withdrawn, expired; until the
+invite store forgets them), and nothing else of the CA
+(`Pairing::listed_hints`), so a joiner with an ended code reads the signed
+`PairGone` and is told why and to make a new code, never "did not answer".
+`T` derives one-way from the code's secret `S` (§2.3): only who holds the code
+can name its record, and an unknown `T` answers nothing (§3.1). ndn-link §8.6's
+introduction surface is open while "an offer or a pairing code is open"
+(`Pairing::open_hint_prefix`) or a listed code's exact name is asked.
 
 ## 6. The joiner
 
@@ -264,7 +298,14 @@ admission MUST carry `/<ns>/CA/32=hint` while a pairing code is open: ndn-link
 4. Verify the record (§6.2). On any failure nothing more is dialled, adopted or
    asked.
 5. Take the first-contact link down, whatever the record said: it proved nothing.
-6. Adopt `PairContext` with the verified fingerprint (`keep::adopt_link`).
+6. Adopt `PairContext` with the verified fingerprint and the record's
+   `PairLineage`, with no network (`keep::adopt_introduced`, R11's one path): a
+   self-certifying namespace is checked against its name by the lineage, its
+   offline mark (the digests of every version taken) is stored durably before
+   the keyring takes it, and the first fetch of it by name confirms those
+   versions or drops it as a fork (`refresh`); any other namespace is adopted
+   from `PairContext` alone. Refusals are the adoption's: `lineage-too-long`,
+   `lineage-gap`, `genesis-fork`, `context-not-stored`.
 7. Dial the relay check 6 chose **by its key from the verified context** (or the
    CA device by the key its record names) as an enrollment link for `/<ns>`
    (ndn-link §8.2): the expected fingerprint, never trust on first use. The
@@ -334,7 +375,8 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 | `invite-out-of-scope` | CA, CHALLENGE | the key is not under the code's `/<ns>/<role>` (nothing spent) | `FixRequest` |
 | `single-key-identity` | CA, NEW / CHALLENGE | the device name is held by another key's valid certificate; no approval takes it over (nothing spent) | `FixRequest` (another device name, or revoke the old one) |
 | `invite-needs-approval` | CA, CHALLENGE `token` | the code runs token then approval; its token alone never issues (nothing spent) | `FixRequest` |
-| `approval-denied`, `approval-expired` | CA | denied at the panel (reason) / no decision in time | `GetInvite` |
+| `approval-denied`, `approval-expired` | CA | denied at the panel (reason) / no decision in time; a request made by a code ends with the code (§2.5), and `approve` of it says "ask them to pair again" (request, expired) | `GetInvite` |
+| `lineage-too-long` | CA device, make; joiner, step 6 | the namespace's shortest lineage is over 16 versions or 24 KiB (namespace, error) | `Adopt` (adopt it by its link on the new device, then pair) |
 | `pair-busy` | CA, CHALLENGE with a code's token | per-minute or per-code bound of §2.5 (limit, max, retry after) | `RetryLater` |
 | `pair-too-many-open` | CA device, make | `open_max` codes open (open, max) | `FixRequest` (withdraw one or let it expire) |
 | `pair-no-contact` | CA device, make | §5: no relay and no reachable candidate | `FixLocal` (add a relay, or pair on the same network) |
@@ -355,9 +397,13 @@ A relay carries the pairing without new link kinds or scopes:
   (ndn-link §8.1: a certificate of its link key or a membership; `node` by
   default): an advertised relay (`[[ca.relay]]`) is a device of the namespace.
   The CA device itself, when its role may not relay, admits them only while a
-  code of `/<ns>` is open, and delivers them only to its CA: Interests under
-  `/<ns>/CA`, or hinted toward it (ndn-link §8.1, "Enrollment that ends at the
-  CA"); otherwise it refuses with `enrollment-ca-no-open-code`.
+  code of `/<ns>` is open, or for a peer whose link key has a request pending
+  at the CA made from a code (within its deadline, §2.5: so it still learns its
+  outcome; `Pairing::has_pending_from_code`, by the key's fingerprint). It
+  checks that again for every packet on such a link and closes the link once
+  neither holds, and delivers them only to its CA: Interests under `/<ns>/CA`,
+  or hinted toward it (ndn-link §8.1, "Enrollment that ends at the CA");
+  otherwise it refuses with `enrollment-ca-no-open-code`.
 - The joiner fetches its issued certificate (`<identity>/KEY/…`, outside the CA
   endpoint) with a ForwardingHint naming the CA endpoint `/<ns>/CA`
   (`ndn_cert::client::fetch_issued_cert_via`): the relay routes the endpoint, not

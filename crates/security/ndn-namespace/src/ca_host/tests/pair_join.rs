@@ -291,9 +291,13 @@ struct Laptop {
 
 async fn laptop(dir: &Path) -> Laptop {
     bob(dir).await;
-    let prepared = prepare_at(&namespace_cfg(dir, vec![]), dir)
-        .await
-        .expect("CA prepares");
+    start_laptop(dir, &namespace_cfg(dir, vec![])).await
+}
+
+/// The CA `cfg` names, its keys and contexts in the PIB at `dir`, serving on an engine of its
+/// own (a new process object each time: what a restart or a move to another process makes).
+async fn start_laptop(dir: &Path, cfg: &CaHostConfig) -> Laptop {
+    let prepared = prepare_at(cfg, dir).await.expect("CA prepares");
     let (engine, shutdown, _) = super::engine(0).await;
     let host = prepared
         .start(&engine, CancellationToken::new())
@@ -318,6 +322,11 @@ async fn laptop(dir: &Path) -> Laptop {
 
 impl Laptop {
     async fn make(&self) -> MadeCode {
+        self.make_with(PairRequest::default()).await
+    }
+
+    /// A member code for `phone`, with what `request` sets beside (its life, its own link).
+    async fn make_with(&self, request: PairRequest) -> MadeCode {
         self.host
             .pairing()
             .make(
@@ -325,7 +334,7 @@ impl Laptop {
                     role: Some(Role::Member),
                     device: Some("phone".into()),
                     created_by: "uid 1000 (bob)".into(),
-                    ..Default::default()
+                    ..request
                 },
                 &SystemResolver,
             )
@@ -775,6 +784,324 @@ async fn two_waits_on_one_approved_request_issue_one_certificate() {
         .filter(|(cert, _)| cert.starts_with(&key.to_string()))
         .collect();
     assert_eq!(for_key.len(), 1, "{for_key:?}");
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// Asks no secret: the roots these tests make are `file` stores.
+struct NoSecrets;
+
+#[async_trait::async_trait]
+impl crate::root::SecretSource for NoSecrets {
+    async fn secret(
+        &self,
+        _: &crate::root::SecretRequest,
+    ) -> Result<ndn_cert::RootSecret, crate::root::RootError> {
+        Err(crate::root::RootError::new(
+            code::SECRET_UNAVAILABLE,
+            "no secret in this test",
+        ))
+    }
+}
+
+/// A person's namespace `/user/<hash>` made by `root::init` in `dir` (self-certifying, its root
+/// in a `file` store), confirming every member and advertising its relay with its key; then
+/// `versions - 1` more versions signed by the genesis root, kept beside the PIB. Its CA serves.
+async fn person_laptop(dir: &Path, versions: u64) -> (Laptop, Name) {
+    use crate::root::init::{InitNamespace, InitRequest, RootStoreChoice, init};
+    let namespace = InitNamespace::self_certifying(None).unwrap();
+    let InitNamespace::SelfCertifying { key, .. } = &namespace else {
+        unreachable!()
+    };
+    let ns = key.namespace();
+    let made = init(
+        InitRequest {
+            pib_dir: dir.to_path_buf(),
+            namespace,
+            device: "desk".into(),
+            force: false,
+            stated: PolicyInput {
+                approval_roles: Some(vec!["admin".into(), "node".into(), "member".into()]),
+                approval_requires_invite: Some(true),
+                relays: Some(vec![AdvertisedRelay {
+                    device: ns.clone().append("node").append("vps"),
+                    key: Some(RELAY_KEY),
+                    endpoints: vec![CONTACT.into()],
+                    preference: 0,
+                }]),
+                ..Default::default()
+            },
+            root: RootStoreChoice::File,
+            keeper: None,
+            key_store: Some(ndn_security::KeyStore::File),
+        },
+        &NoSecrets,
+    )
+    .await
+    .expect("root::init makes the person's namespace");
+    assert!(made.self_certifying);
+    let store = PibContextStore::new(dir);
+    let roots = crate::root::key::open(dir, None).unwrap();
+    let root = roots
+        .store(Some(&ns), "a test publishes versions")
+        .unwrap()
+        .signer(None)
+        .await
+        .unwrap();
+    for version in 2..=versions {
+        let (_, last) = store.newest_stored(&ns).unwrap().unwrap().read.unwrap();
+        let ctx =
+            ndn_security::SignedTrustContext::decode_content(last.content().unwrap(), version)
+                .unwrap();
+        let data = ctx.sign_into_data_async(root.as_ref()).await.unwrap();
+        let (ctx, _) = ndn_cert::open_signed_context(&data).unwrap();
+        store.persist(&ctx, &data).unwrap();
+    }
+    let cfg = CaHostConfig {
+        identity: ns.clone().append("CA"),
+        prefix: ns.clone(),
+        ..namespace_cfg(dir, vec![])
+    };
+    (start_laptop(dir, &cfg).await, ns)
+}
+
+/// R24: every person is `/user/<hash>`. A phone with an empty PIB pairs into a namespace made by
+/// `root::init`: the record carries what checks the context against the name offline, so step
+/// 6 adopts with nothing routed to the namespace, and the join ends enrolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_certifying_namespace_pairs() {
+    let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (laptop, ns) = person_laptop(user_dir.path(), 1).await;
+    let made = laptop.make().await;
+    let phone = phone(phone_dir.path()).await;
+
+    let paired = pair_by_code(&laptop, &phone, &made.code).await;
+    let Joined::Enrolled {
+        namespace,
+        identity,
+        ..
+    } = paired
+        .joined
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason))
+    else {
+        panic!("enrolled")
+    };
+    assert_eq!(namespace, ns);
+    assert_eq!(identity, ns.clone().append("member").append("phone"));
+    assert!(phone.p.held_context(&ns).is_some(), "adopted");
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// R24 with a long history: a person at version 17, every version signed by the genesis root.
+/// The record carries the shortest lineage (version 1 alone); the phone adopts version 17
+/// offline, its offline mark taking {1, 17} for the first fetch by name to confirm, and enrols.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_with_seventeen_versions_pairs() {
+    let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (laptop, ns) = person_laptop(user_dir.path(), 17).await;
+    let made = laptop.make().await;
+    let PairRecord::Hint(hint) = PairRecord::decode(
+        Data::decode(laptop.host.pairing().answer(&made.hint_name).await.unwrap())
+            .unwrap()
+            .content()
+            .cloned()
+            .unwrap(),
+    )
+    .unwrap() else {
+        panic!("open")
+    };
+    assert_eq!(hint.lineage.len(), 1, "version 1 alone");
+    let phone = phone(phone_dir.path()).await;
+
+    let paired = pair_by_code(&laptop, &phone, &made.code).await;
+    paired
+        .joined
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
+    assert_eq!(phone.p.keyring().version_of(&ns), Some(17));
+    let marks = phone.p.store().offline_marks().unwrap();
+    let taken: Vec<u64> = marks[0].taken.iter().map(|(v, _)| *v).collect();
+    assert_eq!(taken, [1, 17], "the offline adoption is marked durably");
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// R25 (ndn-rs side): a code that ended is still listed — its exact record name is what a CA's
+/// device keeps admitting first contacts for — and a joiner reaching it is refused with the
+/// reason the CA signed and what to do, never "did not answer".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_code_is_refused_with_its_reason() {
+    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop.make().await;
+    laptop.host.invites().withdraw(&made.id).unwrap();
+    let pairing = laptop.host.pairing();
+    assert_eq!(pairing.open_hint_prefix(), None, "no code open");
+    assert_eq!(pairing.listed_hints(), vec![made.hint_name.clone()]);
+    let phone = phone(phone_dir.path()).await;
+    let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
+
+    let refused = join(
+        &phone.p,
+        &phone.vault,
+        bridge.as_ref(),
+        &SystemResolver,
+        &JoinRequest {
+            code: made.code.clone(),
+            device: None,
+        },
+        &|_: &crate::PendingEnrollInfo| panic!("no code is shown"),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("an ended code is refused");
+    assert_eq!(refused.code, code::PAIR_WITHDRAWN.code, "{refused:?}");
+    assert!(
+        refused.reason.contains("make a new code"),
+        "{}",
+        refused.reason
+    );
+    assert!(phone.vault.keys().unwrap().is_empty(), "no key generated");
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// R26: a home-network code (no relay advertised: its first contact is the CA device's own
+/// address) made before the CA stops is answered with its link after the CA is prepared and
+/// started again from the same PIB, a new process object, and the phone pairs by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_code_survives_a_ca_restart() {
+    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let pib = FilePib::create(bob_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+    ndn_cert::init_namespace_in_pib_with(
+        &pib,
+        &n("/home/bob"),
+        "desk",
+        false,
+        &ndn_cert::NewRootStore::File,
+        &NamespacePolicies {
+            approval: ApprovalPolicy {
+                roles: vec![Role::Admin, Role::Node, Role::Member],
+                invite_also: true,
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("namespace init");
+    let cfg = namespace_cfg(bob_dir.path(), vec![]);
+    let own = ndn_invite::LinkHint {
+        key: RELAY_KEY,
+        candidates: vec![ndn_invite::HintCandidate {
+            kind: ndn_invite::HintKind::Host,
+            addr: contact(),
+        }],
+    };
+    let before = start_laptop(bob_dir.path(), &cfg).await;
+    let made = before
+        .make_with(PairRequest {
+            own: Some(own.clone()),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(made.contact, contact());
+    before.stop().await;
+
+    let after = start_laptop(bob_dir.path(), &cfg).await;
+    let PairRecord::Hint(hint) = PairRecord::decode(
+        Data::decode(after.host.pairing().answer(&made.hint_name).await.unwrap())
+            .unwrap()
+            .content()
+            .cloned()
+            .unwrap(),
+    )
+    .unwrap() else {
+        panic!("open")
+    };
+    assert_eq!(hint.link, Some(own), "the code's link is kept with it");
+    let phone = phone(phone_dir.path()).await;
+    let paired = pair_by_code(&after, &phone, &made.code).await;
+    paired
+        .joined
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
+    phone.shutdown.shutdown().await;
+    after.stop().await;
+}
+
+/// R27: a request made with a 60-second code ends with the code. The joiner stops before the
+/// decision; the request records the code's expiry as its deadline; past it (the CA's clock
+/// moved, no sleep) it is no longer pending, `approve <digits>` is refused with what to do, and
+/// the joiner's link key no longer has a pending request from a code (what ndn-link's
+/// enrolment admission asks, R28).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_request_ends_with_its_code() {
+    let (bob_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop
+        .make_with(PairRequest {
+            ttl: Some(Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .await;
+    let phone = phone(phone_dir.path()).await;
+    let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let shown = StdMutex::new(None);
+    let joined = join(
+        &phone.p,
+        &phone.vault,
+        bridge.as_ref(),
+        &SystemResolver,
+        &JoinRequest {
+            code: made.code.clone(),
+            device: None,
+        },
+        &|pending: &crate::PendingEnrollInfo| {
+            *shown.lock().unwrap() = Some(pending.clone());
+            stop.cancel();
+        },
+        &cancel,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
+    assert!(matches!(joined, Joined::Pending(_)), "{joined:?}");
+    let shown = shown
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the phone showed a code");
+
+    let store = laptop.host.approvals().unwrap().clone();
+    let [record] = store.pending().try_into().expect("one pending request");
+    assert_eq!(
+        record.expires_secs, made.until,
+        "the code's expiry, recorded"
+    );
+    let key: Name = shown.key.parse().unwrap();
+    let public = phone.vault.signer(&key).unwrap().public_key().unwrap();
+    let fingerprint: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&public).into();
+    assert!(laptop.host.pairing().has_pending_from_code(&fingerprint));
+
+    let until = made.until;
+    store.set_clock(Arc::new(move || until + 1));
+    assert!(
+        store.pending().is_empty(),
+        "past the code's life, not pending"
+    );
+    assert!(!laptop.host.pairing().has_pending_from_code(&fingerprint));
+    let refused = crate::approver::decide(
+        &laptop.p,
+        std::slice::from_ref(&store),
+        || Ok(Vec::new()),
+        &shown.code,
+        Decision::Approve,
+        "uid 1000 (bob)",
+    )
+    .await
+    .expect_err("an ended request is not approved");
+    assert_eq!(refused.code, code::APPROVAL_EXPIRED.code, "{refused:?}");
+    assert!(refused.reason.contains("pair again"), "{}", refused.reason);
     phone.shutdown.shutdown().await;
     laptop.stop().await;
 }

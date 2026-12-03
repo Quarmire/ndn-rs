@@ -417,8 +417,10 @@ fn forked_refusal(namespace: &Name) -> TrustRefusal {
 /// link of the context its credentials carry, and `lineage`, the versions
 /// before it the introduction carried (invite.md §9.3 step 2, §8.2 step 5) —
 /// with no network ([`ndn_cert::adopt_introduced`]), then keep it. Called
-/// only by a host for an introduction (`ndn_invite::Host::adopt`), never for
-/// a link from a QR code or URI ([`adopt_link`]).
+/// only for what proved a secret's holder presented it: by a host for an
+/// introduction (`ndn_invite::Host::adopt`), and by a pairing joiner for the
+/// CA-signed record its code named (`pair::join`, the record's
+/// `PairLineage`); never for a link from a QR code or URI ([`adopt_link`]).
 ///
 /// The whole adoption runs under `context_change` (one change of trust at
 /// a time: a forget, a fork drop or another adoption never lands between

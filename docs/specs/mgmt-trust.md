@@ -450,7 +450,7 @@ generic code of its kind.
 | `approval-ambiguous` | 409 | no | fix-request | `code`, or `target` and `matches` (`, `-separated `<id> (<CA>)`) | several pending requests show it: decide by request id |
 | `approval-conflict` | 409 | no | none | — | a conflicting decision (generic) |
 | `approval-decided` | 409 | no | none | `request`, `state` | decided already; a decision is final |
-| `approval-expired` | 409 | no | none | `request`, `expired` | expired undecided; the device must ask again |
+| `approval-expired` | 409 | no | none | `request`, `expired` | expired undecided; the device must ask again. Also the answer to deciding a request, by id or code, that expired undecided (not `approval-no-code-match`); a request made by a pairing code expires with the code: "ask them to pair again, with a new code" |
 | `approval-unauthorized` | 403 | no | use-other-device | `error` | the signer may not decide or list |
 | `approval-bad-decision` | 400 | no | fix-request | `error` | the decision is malformed or names another request or key |
 | `approval-not-recorded` | 500 | yes | retry-later | `error` | the CA could not record the decision; nothing changed |
@@ -669,7 +669,7 @@ A punch refused for an admission reason carries that refusal's detail
 | `enrollment-links-off` | — | — | — | `namespace` | the namespace's link policy turns enrollment links off |
 | `enrollment-no-ca` | — | — | — | `namespace` | its trust context names no CA to enroll at |
 | `enrollment-role-may-not-relay` | — | — | — | `namespace`, `role` | its link policy does not let this relay's role relay |
-| `enrollment-ca-no-open-code` | — | — | — | `namespace` | this device runs its CA but its role may not relay and no pairing code of it is open (make a code, or enroll over a relay) |
+| `enrollment-ca-no-open-code` | — | — | — | `namespace` | this device runs its CA but its role may not relay, no pairing code of it is open, and the peer's link key has no request pending made from a code (make a code, or enroll over a relay); checked for each packet of such an enrolment link, which is closed when it fails |
 | `enrollment-no-certificate` | — | — | — | `namespace` | this relay holds no certificate in it |
 | `enrollment-no-namespace` | — | — | — | — | this relay holds no namespace |
 
@@ -940,11 +940,24 @@ A device running a namespace's CA makes pairing codes through
 `/<ns>/CA/32=hint/<T>` is answered CA-signed while it is open and with a
 signed gone mark once used, withdrawn or past its expiry. The CA keeps the
 code as an invite (`pairing` set): the hash of its enrolment token, the hint
-token, the expiry, the mode and the suggested device, never the code's secret.
+token, the expiry, the mode, the suggested device and the CA device's own link
+hint (so an open code survives the CA's restart or move on the same PIB, its
+record still naming the link), never the code's secret.
 A code is made only when the namespace's trust context confirms every pairing
 (the role in the approval roles, with an invite required): the joiner then
 opens a `device-approval` request redeeming the token, and the person approves
-on the CA's device. `[ca.pairing]` bounds it (`ttl_minutes` 1–60, default 5;
+on the CA's device. That request is pending until the code's expiry at the
+latest (recorded with it, `ApprovalRecord::from_pairing_code`): past it,
+`approve` refuses it `approval-expired` ("ask them to pair again, with a new
+code"). For a self-certifying namespace the record carries its shortest
+lineage (`PairLineage`), so the joiner adopts with no network, as an
+introduction does; `make` refuses `lineage-too-long` when it is over 16
+versions or 24 KiB. The CA device's links ask `Pairing::listed_hints` (the
+exact record names of every code still listed, open or ended: first contacts
+reach only those, so an ended code's signed reason reaches the joiner) and
+`Pairing::has_pending_from_code` (a peer's enrolment link stays admitted
+while its link key has a request pending made from a code).
+`[ca.pairing]` bounds it (`ttl_minutes` 1–60, default 5;
 `open_max` 4; `new_per_minute` 30; `sessions_per_code` 3).
 
 `pair-lan-only` is a warning carried beside a made code, never a refusal. The
@@ -953,7 +966,8 @@ refuses a request over a limit, its NDNCERT denial text starts with
 `pair-busy: `. The CA also answers `invite-role-needs-approval` (admin, node),
 `invite-expiry-invalid`, `invite-device-invalid`, `invite-not-recorded`,
 `invite-not-made`, `ca-needs-trust-contexts` (no stored context) and
-`ca-store-unreadable` at `make`.
+`ca-store-unreadable` (the newest context, or a version its lineage needs) and
+`lineage-too-long` at `make`.
 
 The CA side's one pairing verb is a trust-admin verb like the invite verbs (a
 local operator on the management socket, recorded as the code's maker):
@@ -962,7 +976,7 @@ local operator on the management socket, recorded as the code's maker):
 |---|---|---|
 | `ca/pair-make` | `Uri`?: `ndn_cert::PairCodeRequest` `{role?, device?, ttl_secs?}` (absent: a member, the CA's lifetime); `Name`?: the CA's namespace or prefix | `ndn_cert::MadePairCode` `{id, ca, namespace, code, contact, until_secs, role, mode, warnings}`; `warnings` holds `pair-lan-only` refusals as JSON. This is the only time the code is shown. |
 
-A made code is a CA invite with `pairing` set (`{hint, mode}`), so it is listed
+A made code is a CA invite with `pairing` set (`{hint, mode, link?}`), so it is listed
 by `ca/invite-list` and withdrawn by `ca/invite-withdraw` (an unknown id is
 `invite-unknown`); there is no pairing-only list or withdraw verb, and
 `ca/pair-list` and `ca/pair-withdraw` are unknown verbs. A request to
@@ -980,7 +994,7 @@ CA answers `invite-no-ca`.
 | `pair-not-a-pairing-code` | 400 | no | fix-request | `device` | the code names a device, not `/<ns>/CA`: an invitation to a space, for joining |
 | `pair-code-unreadable` | 400 | no | fix-request | `error` | the code does not read (a mistyped word, address or name, or words missing), or its first contact is no address: nothing was dialled |
 | `pair-contact-unknown` | 403 | no | get-invite | `contact`, `namespace` | the code's first contact is neither a relay the trust context lists with its key nor the CA device's address the record names: nothing to dial by an expected key |
-| `pair-unreachable` | 504 | yes | retry-later | `contact`, `tries`? | the first contact did not answer, or no record came back |
+| `pair-unreachable` | 504 | yes | retry-later | `contact`, `tries`? | the first contact did not answer, or no record came back (a code that ended still answers its signed reason while the CA lists it: `pair-used`, `pair-withdrawn`, `pair-expired`) |
 | `pair-hint-damaged` | 403 | yes | retry-later | `check` (`name`, `parse`, `signature`), `error`? | the record's name, content or signature failed: damage or an impostor |
 | `pair-anchor-mismatch` | 403 | no | fix-request | `namespace` | the anchor's keyed fingerprint differs from the code's: a wrong code, or not the device that made it |
 | `pair-ca-not-certified` | 403 | no | use-other-device | `certificate`, `why` (`issuer`, `expired`, `revoked`, `name`) | the CA certificate in the record is not issued by the anchor, expired or revoked |

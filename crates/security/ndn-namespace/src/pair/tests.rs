@@ -230,6 +230,30 @@ fn golden_hint() -> PairHint {
                 addr: "198.51.100.4:6363".parse().unwrap(),
             }],
         }),
+        lineage: Vec::new(),
+    }
+}
+
+/// A hint carrying a lineage reads back as written, each Data whole, oldest first; an empty
+/// `PairLineage` or one holding a non-Data is refused.
+#[test]
+fn a_pair_lineage_reads_back_whole() {
+    let record = PairRecord::Hint(PairHint {
+        lineage: vec![ctx(), cert()],
+        ..golden_hint()
+    });
+    assert_eq!(PairRecord::decode(record.encode()).unwrap(), record);
+    for value in [&[][..], &[0x07, 0x00][..]] {
+        let mut w = ndn_tlv::TlvWriter::new();
+        w.write_nested(tlv::PAIR_HINT, |w| {
+            w.write_tlv(tlv::PAIR_UNTIL, &[1]);
+            w.write_tlv(tlv::PAIR_ROLE, &[1]);
+            w.write_tlv(tlv::PAIR_MODE, &[2]);
+            w.write_tlv(tlv::PAIR_CONTEXT, &ctx());
+            w.write_tlv(tlv::PAIR_CA_CERT, &cert());
+            w.write_tlv(tlv::PAIR_LINEAGE, value);
+        });
+        assert!(PairRecord::decode(w.finish()).is_err());
     }
 }
 
@@ -322,7 +346,7 @@ fn with_field(record: &str, typ: u64, value: &[u8]) -> Bytes {
 #[test]
 fn an_unknown_odd_field_is_refused_and_an_unknown_even_one_skipped() {
     let hint = PairRecord::Hint(golden_hint());
-    let skipped = PairRecord::decode(with_field(HINT, 0x0854, b"later")).unwrap();
+    let skipped = PairRecord::decode(with_field(HINT, 0x0856, b"later")).unwrap();
     assert_eq!(skipped, hint);
     assert_eq!(
         hex(&skipped.encode()),

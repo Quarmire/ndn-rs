@@ -138,8 +138,10 @@ impl InviteInfo {
 
 /// What a pairing code's invite keeps besides an invite's fields (its
 /// expiry `U` is [`InviteInfo::expires_secs`], its device the suggested
-/// device): the hint token naming the CA's record, and what the joiner
-/// runs. Never the code's secret nor the token.
+/// device): the hint token naming the CA's record, what the joiner runs,
+/// and the CA device's own link hint the code was made with, so the record
+/// carries it after the CA restarts or moves to another process (same PIB).
+/// Never the code's secret nor the token.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InvitePairing {
     /// Lowercase hex of the hint token `T`: the record is
@@ -148,6 +150,11 @@ pub struct InvitePairing {
     /// What the joiner runs, as `ndn_namespace::pair::wire::PairMode`
     /// names it (`token`, `token-then-approval`).
     pub mode: String,
+    /// Lowercase hex of the value of the CA device's own `LinkHint`
+    /// (invite.md 0x0478) when the code was made with one: the record's
+    /// `LinkHint`, a first contact at the CA's own address is judged by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 /// An invite with its id, as listed by [`CaInvites::list`].

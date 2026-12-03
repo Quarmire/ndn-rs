@@ -163,6 +163,7 @@ impl Ns {
             context: self.context.clone(),
             ca_cert: self.ca_cert.clone(),
             link: None,
+            lineage: Vec::new(),
         }
     }
 
