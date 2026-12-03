@@ -1219,10 +1219,24 @@ present version 1 and a version of his own numbered past the network's
 newest, signed by that key: offline adoption accepts this skip-ahead line
 (the version carried before it lists the key), and confirmation, which
 fetches only the taken versions, finds nothing at that number and leaves it
-unconfirmed, not proven a fork, until a fetch by name shows a conflicting
-version at a taken number. This is bounded by needing both the removed key
-and an invite code (an introduction is the only path that reads a lineage).
-A full chain gave no more offline: a presenter can always stop a chain short.
+unconfirmed, not proven a fork. Nothing ends this on its own: the thief
+picks the number, so the owner's network may never serve one as high, and a
+refresh answers that the network is older than what is held
+(`UpstreamOlder`) for as long as it is. The way out is by hand: forget the
+namespace and adopt it by its link by name over a network. **The second
+consequence**, the other way round: an honest skipping lineage taken
+{1, N} is confirmed by fetching version N and checking it against version
+1, the version taken before it. So a holder of a key the owner later
+removed, which version 1 still lists, who answers the confirmation with his
+own version N signed by that key, makes the honest adoption a
+`LineageFork`, and the namespace is dropped (the fork recorded; adopting
+by link by name over a network removes it). The owner decided to keep
+fetching the taken versions only, so both stand. Both are bounded by
+needing the removed key and either an invite code or the trust-admin gate
+(`security/context-adopt` takes a lineage from a trust-admin, mgmt-trust.md)
+for the first, and a route the confirmation is answered over for the
+second. A full chain gave no more offline: a presenter can always stop a
+chain short.
 A namespace already held moves on only by the continuity rule, from a link
 as from anywhere (§5.1).
 Adopting a held `/user/<h>` by name again is a refresh of it (§8.2): the

@@ -2092,8 +2092,14 @@ first, and the ones that changed say so.
   anchor may be an anchor again later (no producer rule forbids it), so a thief holding a key the owner later removed (a
   rotated-out root, a root a recovery removed, a removed recovery anchor) can present version 1 and a version of his own numbered
   past the network's newest, signed by that key. Offline adoption accepts it; confirmation, which fetches only the taken
-  versions, leaves it unconfirmed, not proven a fork, until a fetch by name shows a conflicting version at a taken number
-  (trust-context.md §4.5.3). It is bounded by needing both the removed key and the invite code.
+  versions, leaves it unconfirmed, not proven a fork, and nothing ends that on its own: the thief picks the number, so a refresh
+  answers `UpstreamOlder` for as long as the network serves nothing as high. The way out is by hand: forget the namespace and
+  adopt it by its link by name. The other way round, an honest skipping lineage taken {1, N} is confirmed by checking the
+  network's version N against version 1: a holder of a key the owner later removed, still listed by version 1, who answers
+  with his own version N signed by it, makes the honest adoption a `LineageFork` and the namespace is dropped (adopting by link
+  by name removes the record). Both stand by the owner's decision to fetch the taken versions only (trust-context.md
+  §4.5.3). The first needs the removed key and an invite code, or the trust-admin gate (`security/context-adopt`, below); the
+  second needs the removed key and a route the confirmation is answered over.
 - **What a lineage shows a code holder.** Whoever completes an introduction receives the presenter's lineage: version 1 and
   each version the next one's signer needs, its shortest lineage (§12 `anchor`). Each carried version shows that time's
   anchors, KeyRole entries, relays and schema, its revocations (with their cuts) and when it was made. A person whose versions
