@@ -1594,9 +1594,18 @@ pub(super) fn ctl() -> Arc<StreamCtl> {
 const STATE_LIST_MAX: usize = 1024;
 
 /// A node whose demotion has begun reaches no app: its channels are being ended and it opens
-/// none (`Node::demote`, part 1). One a failed demotion left half handed over says so.
+/// none (`Node::demote`, part 1). One a failed demotion left half handed over tells the app what
+/// it can do, which is not the holder's "open it again from its store": reattach to the next
+/// holder.
 fn handing_over(node: &NodeHandle, space: &Name) -> Result<(), HeapError> {
-    node.inner.half_handed_over()?;
+    if node.inner.half_handed_over().is_err() {
+        return Err(HeapError::NotReady {
+            name: space.clone(),
+            why: "this holder failed to hand the node over and must be restarted: reattach to \
+                  the next holder, then ask again"
+                .into(),
+        });
+    }
     if node.inner.is_demoting() {
         return Err(HeapError::NotReady {
             name: space.clone(),

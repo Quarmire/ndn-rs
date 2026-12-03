@@ -344,10 +344,11 @@ pub enum HeapError {
     },
     /// A demotion (`Node::demote`, feature `attach`) failed partway and left the node half
     /// handed over: its handles' cells are swapped, its channels may be open, and nothing undoes
-    /// that. The node can never be served again: every later call on it that would serve it
-    /// (`demote`, `open`, `create`, an attached app's request through its dispatcher) returns
-    /// this. Close the holding (drop the `Node` and its handles, or end the process) and open
-    /// the node again from its store.
+    /// that. The node is stopped and can never be served again: `demote`, `open`, `create` and
+    /// every call of a handle whose cell was swapped return this (an attached app reaching it
+    /// through its dispatcher is told to reattach to the next holder instead). Close the holding
+    /// (drop the `Node` and its handles, or end the process) and open the node again from its
+    /// store.
     #[error(
         "this node was half handed over: {reason}; close what holds it and open it again from \
          its store"

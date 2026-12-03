@@ -42,8 +42,8 @@
 //! passed to `Node::start` is the caller's to drop.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ndn_foundation_types::Name;
@@ -53,6 +53,7 @@ use super::holder::state_body;
 use super::node::{AttachedConfig, AttachedNode};
 use super::serve::Lease;
 use super::space::AttachedSpace;
+use crate::chan::items::Sink;
 use crate::chan::verbs::LiveEnd;
 use crate::error::HeapError;
 use crate::host::NodeHandle;
@@ -63,22 +64,30 @@ use crate::space::{Backend, SpaceCell, SpaceInner};
 /// running past it is refused by the closing node with its own words.
 const DRAIN: Duration = Duration::from_secs(2);
 
-/// What a demotion leaves for the `rebind` (or the `promote`) that follows: the held spaces whose
-/// feeds are waiting for a holder, and the servings to register there.
+/// What a demotion leaves for the `rebind`s (or the `promote`) that follow: the held spaces whose
+/// feeds and the carried sinks whose readers wait for a holder, and the servings to register
+/// there.
 pub(crate) struct Handover {
-    /// The spaces of the node that was closed: woken when a holder is reached, so a parked feed
-    /// finds its cell's backend changed.
-    pub(crate) spaces: Vec<Arc<SpaceInner>>,
+    /// The spaces of the node that was closed, weakly: woken at every rebind and promotion, so a
+    /// parked feed finds its cell's backend changed, however many links were lost meanwhile.
+    pub(crate) spaces: Vec<Weak<SpaceInner>>,
+    /// The emission sinks of the `get`s made through a handle (taken out of the stopped node,
+    /// in no receiver until their `Items` polls), weakly: their readers are woken with the feeds.
+    pub(crate) sinks: Vec<Weak<Sink>>,
     /// The prefixes handles served, as they stood at the demotion (weak: a serving owns its lease,
-    /// and a serving dropped meanwhile is registered nowhere).
-    pub(crate) leases: Vec<std::sync::Weak<Lease>>,
+    /// and a serving dropped meanwhile is registered nowhere). Taken by the first commit.
+    pub(crate) leases: Vec<Weak<Lease>>,
 }
 
 impl Handover {
-    /// Wake every feed of the spaces: each polls again and goes on from the holder it finds.
+    /// Wake every feed of the spaces and every carried sink's reader: each polls again and goes
+    /// on from the holder it finds.
     pub(crate) fn wake(&self) {
-        for space in &self.spaces {
+        for space in self.spaces.iter().filter_map(Weak::upgrade) {
             space.wake_feeds();
+        }
+        for sink in self.sinks.iter().filter_map(Weak::upgrade) {
+            sink.wake_reader();
         }
     }
 }
@@ -101,10 +110,13 @@ impl Drop for Under<'_> {
 /// Armed in the handover's task: if the task ends without finishing (a panic, or a runtime that
 /// shut down), the demotion is **failed for good** (`demotion` 3), not under way for ever. The
 /// node is then half handed over (its cells are swapped, its channels may be open); nothing
-/// here undoes that, and every later call that would serve the node returns
-/// [`HeapError::HalfHandedOver`] ([`NodeInner::half_handed_over`]).
+/// here undoes that. The node is stopped at once (no space of it is served, its store is let
+/// go), every later call that would serve it returns [`HeapError::HalfHandedOver`]
+/// ([`NodeInner::half_handed_over`]), and so does every call of a handle whose cell was swapped
+/// (the attached node's table is marked).
 struct Failing {
     node: Arc<NodeInner>,
+    shared: Arc<super::node::Shared>,
     armed: bool,
 }
 
@@ -112,6 +124,9 @@ impl Drop for Failing {
     fn drop(&mut self) {
         if self.armed {
             self.node.demotion.store(3, Ordering::Release);
+            self.shared.table.lock().half_handed = true;
+            self.node.shutdown();
+            self.node.gate.release();
         }
     }
 }
@@ -128,9 +143,9 @@ impl NodeInner {
         self.demotion.load(Ordering::Acquire) != 0
     }
 
-    /// [`HeapError::HalfHandedOver`] once a demotion of this node failed partway: the node can
-    /// never be served again (`demote`, `open`, `create` and an attached app's request through
-    /// its dispatcher are refused with it).
+    /// [`HeapError::HalfHandedOver`] once a demotion of this node failed partway: the node is
+    /// stopped and can never be served again (`demote`, `open` and `create` are refused with
+    /// it; an attached app is told to reattach to the next holder instead).
     pub(crate) fn half_handed_over(&self) -> Result<(), HeapError> {
         if self.demotion.load(Ordering::Acquire) == 3 {
             return Err(failed_inside());
@@ -290,10 +305,10 @@ impl Node {
     /// move; [`HeapError::NotReady`] while an attached app's connection is served;
     /// [`HeapError::Local`] for a node that was stopped. Each of these leaves the node as it was.
     /// **The exception:** [`HeapError::HalfHandedOver`] when the handover failed partway (its
-    /// task panicked, or the runtime shut down under it). The node is then half handed over and
-    /// can never be served again: this call and every later `demote`, `open`, `create` and
-    /// attached app's request on the node return it. Close the holding and open the node again
-    /// from its store.
+    /// task panicked, or the runtime shut down under it). The node is then half handed over:
+    /// it is stopped and can never be served again, and this call, every later `demote`,
+    /// `open` and `create`, and every call of a handle whose cell was swapped return it. Close
+    /// the holding and open the node again from its store.
     pub async fn demote(&self, config: AttachedConfig) -> Result<AttachedNode, HeapError> {
         let inner = &self.inner;
         inner.half_handed_over()?;
@@ -390,6 +405,7 @@ impl Node {
             async move {
                 let mut failing = Failing {
                     node: Arc::clone(&node),
+                    shared: Arc::clone(&shared),
                     armed: true,
                 };
                 hand_over(node, attached, shared, spaces, retired, leases).await;
@@ -428,7 +444,7 @@ fn links_served(links: usize) -> HeapError {
 }
 
 /// What a demotion says once its handover failed partway: the node is half handed over.
-fn failed_inside() -> HeapError {
+pub(crate) fn failed_inside() -> HeapError {
     HeapError::HalfHandedOver {
         reason: "the demotion of this node failed partway (see the log): its handles were \
                  moved off it and nothing moves them back"
@@ -465,7 +481,13 @@ async fn hand_over(
     // before the node closes the sinks, and its `Items` moves it to the new holder's node
     // as it is next polled (a listener there asks the holder again once `rebind` has
     // reached it). The live part of any other `get` is told it ended.
-    inner.chan.rx.take_carried();
+    let sinks = inner.chan.rx.take_carried();
+    // Each goes into the attached node's receiver at once, fenced: a promotion moves it to the
+    // node it is promoted over before its `Items` is polled, so no emission there is missed.
+    for sink in &sinks {
+        sink.holder_changed();
+        shared.chan.add_sink(Arc::clone(sink));
+    }
     inner.chan.rx.tell_live_ended(&LiveEnd::NoPath {
         why: LIVE_ENDED.into(),
     });
@@ -476,7 +498,11 @@ async fn hand_over(
     inner.gate.release();
 
     let handover = Handover {
-        spaces: spaces.into_values().map(|(_, held)| held).collect(),
+        spaces: spaces
+            .into_values()
+            .map(|(_, held)| Arc::downgrade(&held))
+            .collect(),
+        sinks: sinks.iter().map(Arc::downgrade).collect(),
         leases: leases.iter().map(Arc::downgrade).collect(),
     };
     // The feeds that waited on the node find their cell's backend changed.

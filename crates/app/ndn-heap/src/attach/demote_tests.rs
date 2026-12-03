@@ -825,6 +825,160 @@ async fn a_handover_that_panics_leaves_the_demotion_failed_for_good_and_says_so(
     assert!(matches!(e, HeapError::HalfHandedOver { .. }), "{e:?}");
 }
 
+/// Review 3 and 7: a node a failed demotion left half handed over serves nothing more: it is
+/// stopped (no space of it is given out), and the handles whose cells were swapped say
+/// `HalfHandedOver`, not "retry" for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_half_handed_over_node_serves_nothing_and_its_handles_say_so() {
+    let bed = Bed::new().await;
+    bed.node
+        .inner
+        .fail_handover
+        .store(true, std::sync::atomic::Ordering::Release);
+    let e = bed.node.demote(config()).await.unwrap_err();
+    assert!(matches!(e, HeapError::HalfHandedOver { .. }), "{e:?}");
+    assert!(bed.node.inner.is_stopped(), "the node is stopped");
+    assert!(bed.node.space(&space()).is_none(), "no space is served");
+    assert!(bed.node.handle().space(&space()).is_none());
+    let e = bed
+        .heap
+        .put(&n("/a"), Bytes::from("x"), opts())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, HeapError::HalfHandedOver { .. }), "{e:?}");
+}
+
+/// Review 6: an attached app that reaches a half-handed-over node is told to reattach to the
+/// next holder (`RetryLater`), not the holder's own "open it from its store".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_reaching_a_half_handed_over_node_is_told_to_reattach() {
+    let bed = Bed::new().await;
+    bed.rig.auth.set("app", &[(space(), Right::Write)]);
+    bed.node
+        .inner
+        .fail_handover
+        .store(true, std::sync::atomic::Ordering::Release);
+    bed.node.demote(config()).await.unwrap_err();
+    let app = bed.rig.attach("app");
+    app.app
+        .send(super::holder_tests::open(app.app.req(), &space()))
+        .await;
+    let refused = loop {
+        match app.app.recv().await {
+            Record::Refused(r) => break r,
+            _ => continue,
+        }
+    };
+    assert_eq!(refused.next, NextStep::RetryLater, "{refused:?}");
+    assert_ne!(
+        refused.reason, 11,
+        "not the holder's own variant: {refused:?}"
+    );
+    assert!(
+        refused.text.as_deref().unwrap_or("").contains("reattach"),
+        "{refused:?}"
+    );
+}
+
+/// Review 1 and 4: a live-only `get` parked in `next()` from before `demote` is woken, follows
+/// the cell to the node it is promoted over, is told `HolderChanged` once, and reads the new
+/// node's emission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_only_reader_parked_across_demote_and_promote_resumes_told_holder_changed_once() {
+    let mut d = duo().await;
+    let heap = d.alice.clone();
+    let get = GetOptions {
+        kept: false,
+        ..GetOptions::default()
+    };
+    let reader = read_until_new(heap.get(Select::Prefix(Name::root()), get).unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let attached = d._nodes.nodes[0].demote(config()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    d._nodes.kill_and_replace(0).await;
+    let own = d._nodes.nodes[0].open(&space()).await.unwrap();
+    attached
+        .promote(&d._nodes.nodes[0])
+        .await
+        .expect("promoted");
+    let emitting = tokio::spawn(async move {
+        for _ in 0..40 {
+            let _ = own
+                .emit(&n("/new"), Bytes::from("n"), EmitOptions::latest())
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert_resumed_once(reader).await;
+    emitting.abort();
+}
+
+/// Review 1: a live-only `get` parked from before `demote` is woken by the handover (it would
+/// otherwise sleep for ever: its sink is in no receiver and it has no kept queue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_only_reader_parked_across_demote_is_woken_and_told_holder_changed() {
+    let d = duo().await;
+    let heap = d.alice.clone();
+    let get = GetOptions {
+        kept: false,
+        ..GetOptions::default()
+    };
+    let mut items = heap.get(Select::Prefix(Name::root()), get).unwrap();
+    let reader = tokio::spawn(async move { items.next().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _attached = d._nodes.nodes[0].demote(config()).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("the parked reader is woken by the handover")
+        .unwrap();
+    assert_eq!(first, Some(Err(GetNotice::HolderChanged)));
+}
+
+/// Review 5: an emission the old holder queued and the reader had not read is given before
+/// `HolderChanged`, and the new holder's after it, for a `get` with both parts: the boundary is
+/// kept and the two values of `/e` are not merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_with_both_parts_keeps_the_emission_boundary_across_demote_and_promote() {
+    let dev = solo().await;
+    let (node, _) = boot(&dev, cfg()).await;
+    let heap = node.create(&space(), public()).await.unwrap();
+    let mut items = heap
+        .get(Select::Prefix(Name::root()), GetOptions::default())
+        .unwrap();
+    items.caught_up().await;
+    heap.emit(&n("/e"), Bytes::from("old"), EmitOptions::latest())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let attached = node.demote(config()).await.unwrap();
+    let (second, _) = boot(&dev, cfg()).await;
+    let own = second.open(&space()).await.unwrap();
+    attached.promote(&second).await.expect("promoted");
+    own.emit(&n("/e"), Bytes::from("new"), EmitOptions::latest())
+        .await
+        .unwrap();
+    let mut told = Vec::new();
+    while let Some(next) = next_within(&mut items, 700).await {
+        match next.unwrap() {
+            Ok(got) => told.push(String::from_utf8_lossy(&got.bytes).into_owned()),
+            Err(GetNotice::HolderChanged) => told.push("HolderChanged".into()),
+            Err(other) => told.push(format!("{other:?}")),
+        }
+    }
+    let at = |w: &str| told.iter().position(|t| t == w);
+    let (old, changed, new) = (at("old"), at("HolderChanged"), at("new"));
+    assert!(
+        old.is_some() && changed.is_some() && new.is_some(),
+        "{told:?}"
+    );
+    assert!(old < changed && changed < new, "{told:?}");
+    assert_eq!(
+        told.iter().filter(|t| *t == "HolderChanged").count(),
+        1,
+        "{told:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn demote_refuses_a_serving_that_cannot_move_and_changes_nothing() {
     let bed = Bed::new().await;
@@ -979,6 +1133,71 @@ async fn a_failed_part_two_leaves_the_process_lost_and_a_later_rebind_succeeds()
     let (_items, first) = polling.await.unwrap();
     assert_eq!(first, Some(Err(GetNotice::HolderChanged)));
     drop(b.serving);
+}
+
+/// One holder answers a rebind: the `OPEN`, the state and `SPACE_IS`; then the carried `SERVE`.
+async fn answer_rebind(attached: &AttachedNode) -> super::holder_kit::App {
+    let (holder, link) = new_link("editor");
+    let rebinding = {
+        let attached = attached.clone();
+        tokio::spawn(async move { attached.rebind(link).await })
+    };
+    let Record::Open(open) = holder.recv().await else {
+        panic!("OPEN");
+    };
+    holder
+        .send(state_record(
+            &space(),
+            super::node_kit::state_body(Right::Own),
+        ))
+        .await;
+    holder
+        .send(Record::SpaceIs(SpaceIs {
+            req: open.req,
+            space: space(),
+        }))
+        .await;
+    rebinding.await.unwrap().expect("the rebind succeeds");
+    let Record::Serve(_) = holder.recv().await else {
+        panic!("SERVE of the carried prefix");
+    };
+    holder
+}
+
+/// Review 2: a feed that polls only after a rebind whose link was lost again (so it cannot
+/// reopen, and parks) is woken by the next rebind, not left asleep because the handover's one
+/// wake was spent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_parked_after_a_lost_rebind_resumes_at_the_next_rebind() {
+    let b = between().await;
+    let Between {
+        attached,
+        mut items,
+        serving: _serving,
+        ..
+    } = b;
+    let first_holder = answer_rebind(&attached).await;
+    drop(first_holder);
+    tokio::time::timeout(Duration::from_secs(5), attached.lost())
+        .await
+        .expect("the first link is lost");
+    // The reader polls now: the node is not live, the feed parks.
+    let polling = tokio::spawn(async move {
+        let first = items.next().await;
+        (items, first)
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let holder = answer_rebind(&attached).await;
+    let req = tokio::time::timeout(Duration::from_secs(2), watch_req(&holder))
+        .await
+        .expect("the parked feed is woken by the second rebind and reopens its WATCH");
+    holder.send(kept_item(req, "/a", "one", 1, true)).await;
+    holder.send(caught_up(req)).await;
+    let (_items, first) = tokio::time::timeout(Duration::from_secs(2), polling)
+        .await
+        .expect("the reader resumes")
+        .unwrap();
+    assert_eq!(first, Some(Err(GetNotice::HolderChanged)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

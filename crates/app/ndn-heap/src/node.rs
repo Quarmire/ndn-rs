@@ -763,7 +763,7 @@ impl NodeInner {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }

@@ -482,6 +482,9 @@ pub(crate) struct Table {
     /// This process handed its node over and has had no holder since: calls say the holder is
     /// being handed over, and not reattached.
     pub(crate) handover: bool,
+    /// The demotion that made this node failed partway (`Node::demote`): the node will never be
+    /// rebound, and every call says [`HeapError::HalfHandedOver`] instead of "retry".
+    pub(crate) half_handed: bool,
 }
 
 /// A holder that did not answer in time: the connection the rule closed and the words naming the
@@ -786,6 +789,9 @@ impl Shared {
     /// advice and the person is told which process to close), otherwise [`Failed::Down`].
     pub(crate) fn down_failure(&self) -> Failed {
         let table = self.table.lock();
+        if table.half_handed {
+            return Failed::Refused(Failure::Heap(super::demote::failed_inside()));
+        }
         match (&table.phase, &table.hung) {
             (Phase::Lost, Some(hung)) => Failed::Hung(hung.text.clone()),
             _ => Failed::Down(if table.handover {
