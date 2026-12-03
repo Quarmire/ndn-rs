@@ -32,7 +32,7 @@ pub mod tlv {
     pub const PAIR_GONE: u64 = 0x0843;
     /// The code's expiry `U`, Unix seconds (NonNegativeInteger).
     pub const PAIR_UNTIL: u64 = 0x0845;
-    /// The role the code enrols: 1 member, 2 guest.
+    /// The role the code enrols: 1 member, 2 guest, 3 node.
     pub const PAIR_ROLE: u64 = 0x0847;
     /// What the joiner runs: 1 token, 2 token then approval.
     pub const PAIR_MODE: u64 = 0x0849;
@@ -368,7 +368,7 @@ impl PairRecord {
                         }
                         tlv::PAIR_ROLE => {
                             let r = PairRole::from_code(read_nni(&v, "PairRole")?).ok_or_else(
-                                || bad("PairRole is neither member (1) nor guest (2)"),
+                                || bad("PairRole is not member (1), guest (2) or node (3)"),
                             )?;
                             once(&mut role, r, "PairRole")?;
                         }

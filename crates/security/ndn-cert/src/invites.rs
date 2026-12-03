@@ -245,7 +245,8 @@ pub struct CaInviteListing {
 /// a member, the CA's `[ca.pairing]` lifetime, no suggested device name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PairCodeRequest {
-    /// `member` or `guest`; absent: `member`.
+    /// `member`, `guest` or `node` (each where the trust context confirms it;
+    /// `admin` is refused); absent: `member`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// The device name to suggest to the joining device.

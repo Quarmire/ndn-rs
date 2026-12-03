@@ -819,6 +819,77 @@ async fn c50_a_code_redeems_once() {
     ca.shutdown.shutdown().await;
 }
 
+/// R32 review F3: a node code's token opens nothing but a node request on approval: for an
+/// admin or member key it is `invite-out-of-scope`, by the token challenge alone it is
+/// `invite-needs-approval`, and neither spends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_code_opens_only_a_node_request_on_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    bob(dir.path()).await;
+    let ca = run_ca(&namespace_cfg(dir.path(), vec![]), dir.path()).await;
+    let made = ca
+        .host
+        .pairing()
+        .make(
+            &PairRequest {
+                role: Some(Role::Node),
+                device: Some("box".into()),
+                created_by: "uid 1000 (bob)".into(),
+                ..Default::default()
+            },
+            &SystemResolver,
+        )
+        .await
+        .unwrap();
+    let secret = ndn_invite::ShortCode::parse(&made.code, true)
+        .unwrap()
+        .secret;
+    let k = crate::pair::enrolment_token(&secret, PairRole::Node, made.until);
+    let mut client = ca.client;
+    for (seed, key) in [
+        (3u8, "/home/bob/admin/box/KEY/k3"),
+        (4, "/home/bob/member/box/KEY/k4"),
+    ] {
+        let refused = enroll_with(
+            &mut client,
+            Arc::new(Ed25519Signer::from_seed(&[seed; 32], n(key))),
+            DEVICE_APPROVAL,
+            token(&k),
+        )
+        .await
+        .expect_err("a node code opens no other role's request");
+        assert!(
+            refused.to_string().contains("invite-out-of-scope"),
+            "{key}: {refused}"
+        );
+    }
+    let alone = enroll_with(
+        &mut client,
+        Arc::new(Ed25519Signer::from_seed(
+            &[5; 32],
+            n("/home/bob/node/box/KEY/k5"),
+        )),
+        "token",
+        token(&k),
+    )
+    .await
+    .expect_err("a node code never enrols by its token alone");
+    assert!(
+        alone.to_string().contains("invite-needs-approval"),
+        "{alone}"
+    );
+    let info = ca.host.invites().list();
+    assert_eq!(
+        info[0].info.state,
+        ndn_cert::InviteState::Outstanding,
+        "nothing spent"
+    );
+    ca.host.stop().await;
+    drop(client);
+    drop(ca.engine);
+    ca.shutdown.shutdown().await;
+}
+
 /// Two waits on one approved request (the join's and the daemon's status watch) end it once:
 /// the CA issues one certificate and the phone installs it, never a second for the same key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
