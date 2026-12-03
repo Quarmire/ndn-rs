@@ -867,6 +867,9 @@ impl NodeInner {
         space: &Name,
         follower: bool,
     ) -> Result<Arc<SpaceInner>, HeapError> {
+        // A node a failed demotion left half handed over is never served again.
+        #[cfg(feature = "attach")]
+        self.half_handed_over()?;
         if let Some(held) = self.space_of(space) {
             let why = if held.follower == follower {
                 return Ok(held);

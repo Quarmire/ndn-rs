@@ -799,8 +799,10 @@ async fn a_demote_refused_for_a_served_connection_never_shows_the_node_as_demoti
         .expect("no connection is live");
 }
 
-/// A handover that panics inside leaves the demotion failed for good, said so, not "under way"
-/// for ever: the node is half handed over and the process is to be restarted.
+/// R23: a handover that panics inside leaves the demotion failed for good, and says so with its
+/// own variant, not "under way" for ever and not a stopped node's `Local`: the node is half
+/// handed over, can never be served again, and every later call on it that would serve it is
+/// refused with the same variant (close the holding and reopen).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_that_panics_leaves_the_demotion_failed_for_good_and_says_so() {
     let bed = Bed::new().await;
@@ -810,12 +812,17 @@ async fn a_handover_that_panics_leaves_the_demotion_failed_for_good_and_says_so(
         .store(true, std::sync::atomic::Ordering::Release);
     for attempt in 0..2 {
         let e = bed.node.demote(config()).await.unwrap_err();
-        let HeapError::Local { reason } = &e else {
-            panic!("attempt {attempt}: {e:?}");
-        };
-        assert!(reason.contains("restart the process"), "{reason}");
+        assert!(
+            matches!(e, HeapError::HalfHandedOver { .. }),
+            "attempt {attempt}: {e:?}"
+        );
         assert_eq!(e.next(), NextStep::FixLocal);
     }
+    let e = bed.node.open(&space()).await.unwrap_err();
+    assert!(matches!(e, HeapError::HalfHandedOver { .. }), "{e:?}");
+    let other = n("/alice/32=data/other");
+    let e = bed.node.create(&other, public()).await.unwrap_err();
+    assert!(matches!(e, HeapError::HalfHandedOver { .. }), "{e:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

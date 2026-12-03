@@ -390,6 +390,7 @@ fn heap_kind(e: &HeapError) -> &'static str {
         HeapError::Refused { .. } => "Refused",
         HeapError::BadRequest { .. } => "BadRequest",
         HeapError::Local { .. } => "Local",
+        HeapError::HalfHandedOver { .. } => "HalfHandedOver",
     }
 }
 
@@ -450,7 +451,7 @@ async fn an_error_of_every_variant_reaches_the_attached_caller_as_the_same_varia
             kinds.insert(heap_kind(&got));
         }
     }
-    assert_eq!(kinds.len(), 10, "every variant of HeapError was seen");
+    assert_eq!(kinds.len(), 11, "every variant of HeapError was seen");
 
     // `serve`: a ServeError.
     let mut kinds = BTreeSet::new();

@@ -105,6 +105,7 @@ pub(super) fn heap_errors() -> Vec<HeapError> {
             HeapError::Refused { .. } => 7,
             HeapError::BadRequest { .. } => 8,
             HeapError::Local { .. } => 9,
+            HeapError::HalfHandedOver { .. } => 10,
         }
     }
     let mut all = vec![
@@ -140,6 +141,9 @@ pub(super) fn heap_errors() -> Vec<HeapError> {
         HeapError::Local {
             reason: "the store failed: disk full".into(),
         },
+        HeapError::HalfHandedOver {
+            reason: "the handover's task panicked".into(),
+        },
     ];
     for why in refusals() {
         all.push(HeapError::Refused {
@@ -150,7 +154,7 @@ pub(super) fn heap_errors() -> Vec<HeapError> {
     let seen: BTreeSet<usize> = all.iter().map(index).collect();
     assert_eq!(
         seen,
-        (0..10).collect::<BTreeSet<_>>(),
+        (0..11).collect::<BTreeSet<_>>(),
         "a HeapError variant has no sample"
     );
     all
@@ -527,9 +531,10 @@ fn the_reason_numbers_are_the_registry_of_7_5() {
     assert_eq!(by(&heap[4]), 5);
     assert_eq!(by(&heap[5]), 6);
     assert_eq!(by(&heap[6]), 7);
-    assert_eq!(by(&heap[9]), 8, "Refused");
+    assert_eq!(by(&heap[10]), 8, "Refused");
     assert_eq!(by(&heap[7]), 9);
     assert_eq!(by(&heap[8]), 10);
+    assert_eq!(by(&heap[9]), 11, "HalfHandedOver");
     let emit = |e: EmitError| Refused::from_emit(1, &e).reason;
     assert_eq!(
         emit(EmitError::NotWriter {

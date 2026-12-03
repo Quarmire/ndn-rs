@@ -5,7 +5,8 @@
 //!
 //! `REFUSED { H_REQ, H_REASON, A_NEXT, H_TEXT?, H_RETRY?, A_DETAIL? }`:
 //!
-//! * `H_REASON` is one registry: **1-15 [`HeapError`]** (1 `Unavailable` ... 10 `Local`),
+//! * `H_REASON` is one registry: **1-15 [`HeapError`]** (1 `Unavailable` ... 10 `Local`, 11
+//!   `HalfHandedOver`),
 //!   **16-31 [`EmitError`]**, **32-47 [`ServeError`]**, **48-63 [`QueryError`]** (48 to 61, in
 //!   declared order), **64-79 [`ProofError`]**, and **128 and up the attach layer's own**
 //!   ([`AttachReason`], 128 to 144; a checkpoint refusal, [`CkptReason`], and the end of a
@@ -605,6 +606,10 @@ fn heap_parts(e: &HeapError) -> (u16, Detail) {
             d.text = txt(reason);
             10
         }
+        HeapError::HalfHandedOver { reason } => {
+            d.text = txt(reason);
+            11
+        }
     };
     (reason, d)
 }
@@ -645,6 +650,9 @@ fn heap_from(reason: u16, d: &Detail) -> Option<HeapError> {
             why: d.text.clone()?,
         },
         10 => HeapError::Local {
+            reason: d.text.clone()?,
+        },
+        11 => HeapError::HalfHandedOver {
             reason: d.text.clone()?,
         },
         _ => return None,

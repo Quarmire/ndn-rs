@@ -342,6 +342,20 @@ pub enum HeapError {
         /// What failed.
         reason: String,
     },
+    /// A demotion (`Node::demote`, feature `attach`) failed partway and left the node half
+    /// handed over: its handles' cells are swapped, its channels may be open, and nothing undoes
+    /// that. The node can never be served again: every later call on it that would serve it
+    /// (`demote`, `open`, `create`, an attached app's request through its dispatcher) returns
+    /// this. Close the holding (drop the `Node` and its handles, or end the process) and open
+    /// the node again from its store.
+    #[error(
+        "this node was half handed over: {reason}; close what holds it and open it again from \
+         its store"
+    )]
+    HalfHandedOver {
+        /// What failed.
+        reason: String,
+    },
 }
 
 impl HeapError {
@@ -374,7 +388,7 @@ impl HeapError {
             HeapError::NotAllowed { .. } | HeapError::Sealed { .. } => NextStep::AskOwner,
             HeapError::NotOwner { .. } => NextStep::UseOwnerDevice,
             HeapError::BadRequest { .. } => NextStep::FixRequest,
-            HeapError::Local { .. } => NextStep::FixLocal,
+            HeapError::Local { .. } | HeapError::HalfHandedOver { .. } => NextStep::FixLocal,
         }
     }
 }

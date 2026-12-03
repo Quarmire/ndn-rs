@@ -101,7 +101,8 @@ impl Drop for Under<'_> {
 /// Armed in the handover's task: if the task ends without finishing (a panic, or a runtime that
 /// shut down), the demotion is **failed for good** (`demotion` 3), not under way for ever. The
 /// node is then half handed over (its cells are swapped, its channels may be open); nothing
-/// here undoes that, and every later `demote` says so.
+/// here undoes that, and every later call that would serve the node returns
+/// [`HeapError::HalfHandedOver`] ([`NodeInner::half_handed_over`]).
 struct Failing {
     node: Arc<NodeInner>,
     armed: bool,
@@ -125,6 +126,16 @@ impl NodeInner {
     /// channel and reaches no app from then on.
     pub(crate) fn is_demoting(&self) -> bool {
         self.demotion.load(Ordering::Acquire) != 0
+    }
+
+    /// [`HeapError::HalfHandedOver`] once a demotion of this node failed partway: the node can
+    /// never be served again (`demote`, `open`, `create` and an attached app's request through
+    /// its dispatcher are refused with it).
+    pub(crate) fn half_handed_over(&self) -> Result<(), HeapError> {
+        if self.demotion.load(Ordering::Acquire) == 3 {
+            return Err(failed_inside());
+        }
+        Ok(())
     }
 
     /// A dispatcher run ended.
@@ -277,9 +288,15 @@ impl Node {
     ///
     /// [`HeapError::BadRequest`] for a second or a racing demotion, and for a serving that cannot
     /// move; [`HeapError::NotReady`] while an attached app's connection is served;
-    /// [`HeapError::Local`] for a node that was stopped. Every error leaves the node as it was.
+    /// [`HeapError::Local`] for a node that was stopped. Each of these leaves the node as it was.
+    /// **The exception:** [`HeapError::HalfHandedOver`] when the handover failed partway (its
+    /// task panicked, or the runtime shut down under it). The node is then half handed over and
+    /// can never be served again: this call and every later `demote`, `open`, `create` and
+    /// attached app's request on the node return it. Close the holding and open the node again
+    /// from its store.
     pub async fn demote(&self, config: AttachedConfig) -> Result<AttachedNode, HeapError> {
         let inner = &self.inner;
+        inner.half_handed_over()?;
         // A served connection refuses before anything is claimed: a refused attempt never shows
         // the node as demoting, so no request of an app is refused for it, not even for a
         // moment. It is asked again below, once the claim stops a new connection from
@@ -410,11 +427,11 @@ fn links_served(links: usize) -> HeapError {
     }
 }
 
-/// What a demotion says once its handover failed inside: the node is half handed over.
+/// What a demotion says once its handover failed partway: the node is half handed over.
 fn failed_inside() -> HeapError {
-    HeapError::Local {
-        reason: "the demotion of this node failed inside (see the log) and left it half handed \
-                 over: restart the process"
+    HeapError::HalfHandedOver {
+        reason: "the demotion of this node failed partway (see the log): its handles were \
+                 moved off it and nothing moves them back"
             .into(),
     }
 }
