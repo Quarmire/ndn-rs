@@ -863,6 +863,18 @@ mod tests {
         upstream: &std::path::Path,
         store: Arc<dyn crate::ContextStore>,
     ) -> (Participant, ndn_engine::ShutdownHandle) {
+        introduced_at(lines, presented, 2, served, upstream, store).await
+    }
+
+    /// [`introduced_with`], presenting `presented` at `version`.
+    async fn introduced_at(
+        lines: &Lines,
+        presented: &ndn_packet::Data,
+        version: u64,
+        served: &[&ndn_packet::Data],
+        upstream: &std::path::Path,
+        store: Arc<dyn crate::ContextStore>,
+    ) -> (Participant, ndn_engine::ShutdownHandle) {
         use ndn_engine::{EngineBuilder, EngineConfig};
         use ndn_security::{Keyring, SecurityManager};
         for data in served {
@@ -897,7 +909,7 @@ mod tests {
         });
         let adopted = crate::keep::adopt_introduced(
             &p,
-            &link_of(lines, presented),
+            &link_at(lines, presented, version),
             &[lines.v1.raw().clone()],
         )
         .await
@@ -910,10 +922,15 @@ mod tests {
     /// The inline link of `presented`, as an introduction's credentials
     /// carry it.
     fn link_of(lines: &Lines, presented: &ndn_packet::Data) -> ndn_cert::AnchorLink {
+        link_at(lines, presented, 2)
+    }
+
+    /// [`link_of`] at `version`.
+    fn link_at(lines: &Lines, presented: &ndn_packet::Data, version: u64) -> ndn_cert::AnchorLink {
         ndn_cert::AnchorLink::from_envelope(&ndn_trust_envelope::TrustEnvelope::Anchor {
             namespace: Some(lines.ns.to_string()),
             fingerprint: None,
-            version: Some(2),
+            version: Some(version),
             context_data: Some(presented.raw().clone()),
             context_content: None,
         })
@@ -944,6 +961,55 @@ mod tests {
             "confirmed by this node's own cached copy"
         );
         shutdown.shutdown().await;
+    }
+
+    /// A shortest lineage of version 1 alone, presenting version 17 (all
+    /// signed by the genesis key), leaves a mark taking {1, 17}: it is kept
+    /// and read back, the refresh confirms both versions against a network
+    /// serving 1…17, and the mark is cleared.
+    #[tokio::test]
+    async fn an_offline_lineage_with_gaps_is_marked_confirmed_and_cleared() {
+        use ndn_security::{Ed25519Signer, Signer};
+        let lines = lines().await;
+        let key: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(
+            &[77u8; 32],
+            lines.ns.clone().append("KEY").append("genesis"),
+        ));
+        let mut versions = vec![copy(&lines.v1)];
+        for version in 2..=17u64 {
+            let ctx = SignedTrustContext::decode_content(
+                versions.last().unwrap().content().unwrap(),
+                version,
+            )
+            .unwrap()
+            .with_ca_endpoint(lines.ns.clone().append("CA").append(format!("v{version}")));
+            versions.push(ctx.sign_into_data_async(key.as_ref()).await.unwrap());
+        }
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let served: Vec<&ndn_packet::Data> = versions.iter().collect();
+        let (p, shutdown) = introduced_at(
+            &lines,
+            &versions[16],
+            17,
+            &served,
+            upstream.path(),
+            Arc::new(crate::PibContextStore::new(device.path())),
+        )
+        .await;
+        let marks = p.store().offline_marks().unwrap();
+        let taken: Vec<u64> = marks[0].taken.iter().map(|(v, _)| *v).collect();
+        assert_eq!(taken, [1, 17]);
+        refresh_contexts(&p, Some(lines.ns.clone())).await.unwrap();
+        assert!(
+            p.store().offline_marks().unwrap().is_empty(),
+            "the confirmed mark was not cleared"
+        );
+        assert_eq!(p.keyring().version_of(&lines.ns), Some(17));
+        shutdown.shutdown().await;
+    }
+
+    fn copy(data: &ndn_packet::Data) -> ndn_packet::Data {
+        ndn_packet::Data::decode(data.raw().clone()).unwrap()
     }
 
     /// A lineage forked after its genesis (the genesis key signed another

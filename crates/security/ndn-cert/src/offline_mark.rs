@@ -106,10 +106,14 @@ impl OfflineMark {
             let version: u64 = version
                 .parse()
                 .map_err(|e| format!("unreadable version in {line:?}: {e}"))?;
-            if version != taken.len() as u64 + 1 {
+            let ordered = match taken.last() {
+                None => version == 1,
+                Some((before, _)) => version > *before,
+            };
+            if !ordered {
                 return Err(format!(
-                    "version {version} where version {} belongs",
-                    taken.len() + 1
+                    "version {version} out of order: the versions taken are version 1 first, \
+                     then strictly increasing"
                 ));
             }
             taken.push((
@@ -163,7 +167,22 @@ mod tests {
         let forked = mark.forked();
         assert_eq!(OfflineMark::decode(&forked.encode()).unwrap(), forked);
         assert!(OfflineMark::decode("/user/a").is_err());
-        let gap = mark.encode().replace("v 2 ", "v 3 ");
-        assert!(OfflineMark::decode(&gap).is_err());
+        let gap = mark.encode().replace("v 2 ", "v 17 ");
+        let read = OfflineMark::decode(&gap).unwrap();
+        assert_eq!(read.taken.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 17]);
+        for (damaged, what) in [
+            (mark.encode().replace("v 2 ", "v 1 "), "repeated"),
+            (
+                OfflineMark {
+                    taken: vec![(1, [1; 32]), (17, [2; 32]), (5, [3; 32])],
+                    ..mark.clone()
+                }
+                .encode(),
+                "out of order",
+            ),
+            (mark.encode().replace("v 1 ", "v 0 "), "first not 1"),
+        ] {
+            assert!(OfflineMark::decode(&damaged).is_err(), "{what}");
+        }
     }
 }
