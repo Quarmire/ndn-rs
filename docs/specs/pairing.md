@@ -505,6 +505,18 @@ A relay carries the pairing without new link kinds or scopes:
   relay's (already published) address. A relay address that changes within a
   code's life breaks the code (fail closed; make a new one). A LAN-only code
   needs the CA device's introduction surface open while it is open.
+- **Other keys under a kept request** (residual). A peer whose code request is
+  kept may send NEW and CHALLENGE for keys other than the one it paired with:
+  session ids are fresh per NEW, so the challenge name cannot be pinned to the
+  paired key. The CA issues nothing without a live token or an approval.
+- **The durable link hint at rest** (residual). The LinkHint (CA link public
+  key and candidate addresses, including the reflexive public IP) sits in
+  owner-only store files for up to 30 days and is shown in `ca/invite-list`
+  with `T`. It is never refreshed: a link key or address change after make is
+  not reflected in it.
+- **Ended codes still listed** (residual). A listed ended code keeps a
+  first-contact surface open, for its exact 128-bit names only, for the
+  30-day retention.
 
 ## 10. Golden vectors
 
