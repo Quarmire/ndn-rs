@@ -299,7 +299,8 @@ async fn no_mark_kept_adopts_nothing() {
 }
 
 /// A lineage whose version 1 is not the genesis the name hashes (another
-/// person's), one with a gap, and one that stops short each adopt nothing.
+/// person's), one skipping the version that lists the next one's signer, and
+/// one that stops short each adopt nothing.
 #[tokio::test]
 async fn a_lineage_that_does_not_reach_the_presented_version_from_the_name_adopts_nothing() {
     let line = Line::new().await;
@@ -307,7 +308,10 @@ async fn a_lineage_that_does_not_reach_the_presented_version_from_the_name_adopt
     let bob = Keyring::new();
     for (lineage, what) in [
         (vec![re(&other.versions[0])], "another name's genesis"),
-        (vec![re(&line.versions[0]), re(&line.versions[2])], "a gap"),
+        (
+            vec![re(&line.versions[0]), re(&line.versions[2])],
+            "v3 signed by R, which v1 does not list",
+        ),
         (vec![re(&line.versions[0])], "short of v4"),
         (Vec::new(), "none at all"),
     ] {
@@ -430,6 +434,280 @@ async fn an_offline_lineage_is_confirmed_by_name_or_refused_as_a_fork() {
         .expect_err("a version nothing serves confirmed it");
     assert!(
         matches!(unconfirmed, AdoptError::Unconfirmed { version: 3, .. }),
+        "{unconfirmed}"
+    );
+}
+
+/// A history of a self-certifying namespace built version by version: its
+/// genesis key A, its recovery kit K (an anchor from version 1), and the
+/// versions so far, oldest first.
+struct History {
+    ns: Name,
+    genesis_fingerprint: [u8; 32],
+    a: Arc<dyn Signer>,
+    kit: Arc<dyn Signer>,
+    versions: Vec<Data>,
+}
+
+impl History {
+    /// Version 1, listing A and the kit K as anchors, signed by A.
+    async fn new(seed: [u8; 32]) -> Self {
+        let public = Ed25519Signer::from_seed(&seed, Name::root()).public_key_bytes();
+        let ns = self_certifying_name(&public);
+        let a: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(
+            &seed,
+            ns.clone().append("KEY").append("genesis"),
+        ));
+        let kit: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(
+            &[seed[0] ^ 0xff; 32],
+            ns.clone().append("KEY").append("kit"),
+        ));
+        let anchor = recovery_anchor(Arc::clone(&a)).await.unwrap();
+        let genesis_fingerprint = anchor_fingerprint(&anchor);
+        let ctx = SignedTrustContext::hierarchical(ns.clone()).with_version(1);
+        assert!(ctx.add_anchor(anchor));
+        assert!(ctx.add_anchor(recovery_anchor(Arc::clone(&kit)).await.unwrap()));
+        let v1 = ctx.sign_into_data_async(a.as_ref()).await.unwrap();
+        Self {
+            ns,
+            genesis_fingerprint,
+            a,
+            kit,
+            versions: vec![v1],
+        }
+    }
+
+    /// A new root key of this namespace, from `seed`.
+    fn root(&self, seed: u8, label: &str) -> Arc<dyn Signer> {
+        Arc::new(Ed25519Signer::from_seed(
+            &[seed; 32],
+            self.ns.clone().append("KEY").append(label),
+        ))
+    }
+
+    /// The next version, an ordinary change (one more CA endpoint), signed by
+    /// `by`, listing `add` as a new anchor and no longer listing `remove`.
+    async fn change(
+        &mut self,
+        by: &dyn Signer,
+        add: Option<&Arc<dyn Signer>>,
+        remove: Option<&Arc<dyn Signer>>,
+    ) {
+        let prev = self.versions.last().unwrap();
+        let version = self.versions.len() as u64 + 1;
+        let ctx = SignedTrustContext::decode_content(prev.content().unwrap(), version)
+            .unwrap()
+            .with_ca_endpoint(self.ns.clone().append("CA").append(format!("v{version}")));
+        if let Some(add) = add {
+            assert!(ctx.add_anchor(recovery_anchor(Arc::clone(add)).await.unwrap()));
+        }
+        if let Some(remove) = remove {
+            let key = remove.public_key().unwrap();
+            let before = ctx.anchors().len();
+            ctx.anchors().retain(|_, c| c.public_key[..] != key[..]);
+            assert_eq!(ctx.anchors().len(), before - 1);
+        }
+        self.versions
+            .push(ctx.sign_into_data_async(by).await.unwrap());
+    }
+
+    /// `count` ordinary changes signed by `by`.
+    async fn changes(&mut self, by: &dyn Signer, count: usize) {
+        for _ in 0..count {
+            self.change(by, None, None).await;
+        }
+    }
+
+    /// The anchor link an introduction's credentials make of `data`.
+    fn presented(&self, data: &Data) -> AnchorLink {
+        AnchorLink::from_envelope(&TrustEnvelope::Anchor {
+            namespace: Some(self.ns.to_string()),
+            fingerprint: Some(self.genesis_fingerprint),
+            version: Some(version(data)),
+            context_data: Some(data.raw().clone()),
+            context_content: None,
+        })
+        .unwrap()
+    }
+
+    /// A network serving `versions`.
+    fn serving(&self, versions: &[Data]) -> Upstream {
+        Upstream {
+            ns: self.ns.clone(),
+            versions: versions.iter().map(|d| d.raw().clone()).collect(),
+        }
+    }
+}
+
+/// The version numbers of `versions`.
+fn numbers(versions: &[Data]) -> Vec<u64> {
+    versions.iter().map(version).collect()
+}
+
+/// The version a trust-context Data is named at.
+fn version(data: &Data) -> u64 {
+    data.name.components().last().unwrap().as_version().unwrap()
+}
+
+/// 17 versions all signed by the genesis root: the shortest lineage is
+/// version 1 alone, and with it version 17 is adopted offline, the mark
+/// taking versions 1 and 17.
+#[tokio::test]
+async fn a_lineage_skipping_versions_signed_by_a_held_anchor_reaches_the_newest() {
+    let mut h = History::new([61u8; 32]).await;
+    let a = Arc::clone(&h.a);
+    h.changes(a.as_ref(), 16).await;
+    let lineage = ndn_cert::shortest_lineage(&h.versions);
+    assert_eq!(numbers(&lineage), [1]);
+    let bob = Keyring::new();
+    let mut marked = None;
+    let adopted = adopt_introduced(&bob, &h.presented(&h.versions[16]), &lineage, |mark| {
+        marked = Some(mark.clone());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let taken: Vec<u64> = marked.unwrap().taken.iter().map(|(v, _)| *v).collect();
+    assert_eq!(taken, [1, 17]);
+    assert!(adopted.offline_genesis);
+    assert_eq!(bob.version_of(&h.ns), Some(17));
+}
+
+/// Version 9 signed by a root that version 5 added: a lineage of version 1
+/// alone skips the version that lists it, and does not reach.
+#[tokio::test]
+async fn a_lineage_skipping_past_a_root_rotation_is_refused() {
+    let mut h = History::new([62u8; 32]).await;
+    let (a, r2) = (Arc::clone(&h.a), h.root(2, "r2"));
+    h.changes(a.as_ref(), 3).await;
+    h.change(a.as_ref(), Some(&r2), None).await;
+    h.changes(r2.as_ref(), 4).await;
+    let bob = Keyring::new();
+    let refused = adopt_introduced(&bob, &h.presented(&h.versions[8]), &h.versions[..1], |_| {
+        Ok(())
+    })
+    .await
+    .expect_err("a lineage skipping the version listing its signer reached");
+    assert!(
+        matches!(refused, AdoptError::NotReached { .. }),
+        "{refused}"
+    );
+    assert!(bob.held(&h.ns).is_none());
+}
+
+/// 20 versions: v5 adds root R2 (signed by A), v6 is the first R2 signs,
+/// v12 is signed by the kit K of version 1 and adds root R3, v13 on are R3's.
+/// The shortest lineage is exactly v1, v5 and v12, and it reaches v20.
+#[tokio::test]
+async fn the_shortest_lineage_keeps_the_versions_a_signer_needs() {
+    let mut h = History::new([63u8; 32]).await;
+    let (a, kit, r2, r3) = (
+        Arc::clone(&h.a),
+        Arc::clone(&h.kit),
+        h.root(2, "r2"),
+        h.root(3, "r3"),
+    );
+    h.changes(a.as_ref(), 3).await;
+    h.change(a.as_ref(), Some(&r2), None).await;
+    h.changes(r2.as_ref(), 6).await;
+    h.change(kit.as_ref(), Some(&r3), None).await;
+    h.changes(r3.as_ref(), 8).await;
+    assert_eq!(h.versions.len(), 20);
+    let lineage = ndn_cert::shortest_lineage(&h.versions);
+    assert_eq!(numbers(&lineage), [1, 5, 12]);
+    let bob = Keyring::new();
+    adopt_introduced(&bob, &h.presented(&h.versions[19]), &lineage, |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(bob.version_of(&h.ns), Some(20));
+}
+
+/// Versions carried out of order, or one carried twice, are a gap.
+#[tokio::test]
+async fn a_lineage_out_of_order_or_repeating_a_version_is_a_gap() {
+    let mut h = History::new([64u8; 32]).await;
+    let a = Arc::clone(&h.a);
+    h.changes(a.as_ref(), 3).await;
+    let v = &h.versions;
+    let bob = Keyring::new();
+    for (lineage, what) in [
+        (vec![re(&v[0]), re(&v[2]), re(&v[1])], "out of order"),
+        (vec![re(&v[0]), re(&v[1]), re(&v[1])], "repeated"),
+    ] {
+        let refused = adopt_introduced(&bob, &h.presented(&v[3]), &lineage, |_| Ok(()))
+            .await
+            .expect_err(what);
+        assert!(
+            matches!(refused, AdoptError::LineageGap { .. }),
+            "{what}: {refused}"
+        );
+        assert!(bob.held(&h.ns).is_none(), "{what}: adopted");
+    }
+}
+
+/// Taken {1, 17} from a lineage that skipped, confirmed against a network
+/// that serves every version: each taken version is fetched by its number.
+#[tokio::test]
+async fn confirmation_of_a_skipping_lineage_fetches_the_taken_versions() {
+    let mut h = History::new([65u8; 32]).await;
+    let a = Arc::clone(&h.a);
+    h.changes(a.as_ref(), 16).await;
+    let taken = [re(&h.versions[0]), re(&h.versions[16])];
+    confirm_lineage(None, &mut h.serving(&h.versions), &taken)
+        .await
+        .unwrap();
+    let out_of_order = [re(&h.versions[0]), re(&h.versions[16]), re(&h.versions[3])];
+    let refused = confirm_lineage(None, &mut h.serving(&h.versions), &out_of_order)
+        .await
+        .expect_err("versions taken out of order were confirmed");
+    assert!(matches!(refused, AdoptError::BadData(_)), "{refused}");
+}
+
+/// Taken {1, 17}, and the network serves only up to version 10: no evidence
+/// either way, the adoption stays unconfirmed at version 17.
+#[tokio::test]
+async fn a_taken_version_the_network_does_not_serve_leaves_the_adoption_unconfirmed() {
+    let mut h = History::new([66u8; 32]).await;
+    let a = Arc::clone(&h.a);
+    h.changes(a.as_ref(), 16).await;
+    let taken = [re(&h.versions[0]), re(&h.versions[16])];
+    let unconfirmed = confirm_lineage(None, &mut h.serving(&h.versions[..10]), &taken)
+        .await
+        .expect_err("a version nothing serves confirmed it");
+    assert!(
+        matches!(unconfirmed, AdoptError::Unconfirmed { version: 17, .. }),
+        "{unconfirmed}"
+    );
+}
+
+/// The residual the owner accepted (trust-context.md §4.5.3, invite.md
+/// §18.1): the owner removed the kit K at v8 and the network serves up to
+/// v12; a thief holding K signs a version 100 past it. Offline, v1 alone
+/// reaches it; confirmation fetches only the taken versions and finds none
+/// at 100, so the adoption stays unconfirmed, not proven a fork.
+#[tokio::test]
+async fn a_skip_ahead_signed_by_a_removed_key_stays_unconfirmed() {
+    let mut h = History::new([67u8; 32]).await;
+    let (a, kit) = (Arc::clone(&h.a), Arc::clone(&h.kit));
+    h.changes(a.as_ref(), 6).await;
+    h.change(a.as_ref(), None, Some(&kit)).await;
+    h.changes(a.as_ref(), 4).await;
+    let thiefs = SignedTrustContext::decode_content(h.versions[0].content().unwrap(), 100)
+        .unwrap()
+        .with_ca_endpoint(h.ns.clone().append("thief").append("CA"))
+        .sign_into_data_async(kit.as_ref())
+        .await
+        .unwrap();
+    let bob = Keyring::new();
+    adopt_introduced(&bob, &h.presented(&thiefs), &h.versions[..1], |_| Ok(()))
+        .await
+        .unwrap();
+    let taken = [re(&h.versions[0]), re(&thiefs)];
+    let unconfirmed = confirm_lineage(None, &mut h.serving(&h.versions), &taken)
+        .await
+        .expect_err("a version nothing serves confirmed it");
+    assert!(
+        matches!(unconfirmed, AdoptError::Unconfirmed { version: 100, .. }),
         "{unconfirmed}"
     );
 }

@@ -18,7 +18,8 @@ use ndn_packet::{Data, Name};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflineMark {
     pub namespace: Name,
-    /// The versions taken offline, version 1 first, one version on each:
+    /// The versions taken offline, version 1 first, strictly increasing
+    /// (versions between may be absent, as a shortest lineage skips them):
     /// `(version, SHA-256 of the signed Data's wire)`. Never empty.
     pub taken: Vec<(u64, [u8; 32])>,
     /// A fork was found: another line of the namespace, signed validly

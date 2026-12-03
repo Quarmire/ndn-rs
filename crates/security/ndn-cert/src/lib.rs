@@ -114,7 +114,7 @@ pub use onboarding::{
     LinkAdoption, adopt_anchor_envelope, adopt_anchor_link, adopt_introduced,
     adopt_unsigned_legacy_with_tofu, adopt_with_tofu, anchor_fingerprint, context_pointer,
     fetch_context, fetch_context_pointer, fetch_versioned_context, lineage_reaches,
-    open_signed_context, rdr_metadata_name, rdr_prefix,
+    open_signed_context, rdr_metadata_name, rdr_prefix, shortest_lineage,
 };
 pub use policy::{
     AcceptAllIssuance, AllIssuance, ApprovalPolicy, DelegationPolicy, HierarchicalPolicy,

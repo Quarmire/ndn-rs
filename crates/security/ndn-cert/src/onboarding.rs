@@ -647,9 +647,11 @@ where
 ///   never back); the lineage is not read.
 /// - A self-certifying namespace not held: its version 1 is the lineage's
 ///   first (or the presented context, at version 1), checked as the genesis
-///   the name hashes ([`Genesis::open_received`]); each next version, one
-///   version on, must follow from the one before by the continuity rule
-///   ([`open_context_update`]), up to the presented context. Adopted with no
+///   the name hashes ([`Genesis::open_received`]); each version carried
+///   after it, strictly newer, must follow from the one carried before it by
+///   the continuity rule ([`open_context_update`]), and the presented
+///   context from the last; versions between may be absent (the presenter
+///   carries its [`shortest_lineage`]). Adopted with no
 ///   network, and never without its mark: `mark` is called with the
 ///   [`crate::OfflineMark`] of every version taken (their digests) right
 ///   before the keyring takes the namespace, and must return only once that
@@ -753,10 +755,51 @@ pub async fn lineage_reaches(
     Ok(())
 }
 
+/// The shortest lineage of a self-certifying namespace (invite.md §12
+/// `anchor`, trust-context.md §1): from `versions`, the versions held
+/// oldest first ending with the one presented, version 1 and each version
+/// whose successor is signed by a key that is not an anchor of the version
+/// kept before it. Every kept version follows the one kept before it by the
+/// continuity rule (§5.2), and the presented version follows the last one
+/// kept, so the result reaches it ([`adopt_introduced`]). A person whose
+/// versions are all signed by the genesis root gets version 1 alone; each
+/// authority change (a rotation, a recovery) keeps one or two more. Empty
+/// when only version 1 is held (it is presented with no lineage). A
+/// version that does not open as a signed context counts as signed by no
+/// anchor, so the version before it is kept.
+pub fn shortest_lineage(versions: &[Data]) -> Vec<Data> {
+    if versions.len() < 2 {
+        return Vec::new();
+    }
+    let opened: Vec<_> = versions
+        .iter()
+        .map(|d| open_signed_context(d).ok())
+        .collect();
+    let copy = |d: &Data| Data::decode(d.raw().clone()).expect("a Data decodes from its own wire");
+    let mut kept = vec![copy(&versions[0])];
+    let mut last = 0;
+    for x in 1..versions.len() {
+        let signed_by_kept = match (&opened[last], &opened[x]) {
+            (Some((held, _)), Some((_, signer))) => held
+                .anchors()
+                .iter()
+                .any(|a| a.value().public_key == signer.public_key),
+            _ => false,
+        };
+        if !signed_by_kept && x - 1 != last {
+            last = x - 1;
+            kept.push(copy(&versions[last]));
+        }
+    }
+    kept
+}
+
 /// The walk of [`adopt_introduced`]: version 1 checked as `namespace`'s
-/// genesis, then each next version by continuity up to `presented` (whose
-/// signed Data is `data`). The genesis, the versions before the presented
-/// one, and the presented one.
+/// genesis, then each version carried, strictly newer than the one carried
+/// before it, by continuity from that one, up to `presented` (whose signed
+/// Data is `data`); versions between may be absent ([`shortest_lineage`]).
+/// The genesis, the versions before the presented one, and the presented
+/// one.
 async fn walk_lineage(
     namespace: &Name,
     presented: &SignedTrustContext,
@@ -808,12 +851,11 @@ async fn walk_lineage(
         .chain(std::iter::once(data).filter(|_| !lineage.is_empty()));
     for next in after {
         let from = Arc::clone(&steps.last().expect("the genesis is the first step").context);
-        let expected = from.version() + 1;
-        if crate::context_update::version_of(next) != Some(expected) {
+        if !crate::context_update::version_of(next).is_some_and(|v| v > from.version()) {
             return Err(gap(format!(
-                "version {expected} is missing after version {}: {} follows",
+                "{} follows version {}: the versions carried must be strictly increasing",
+                next.name,
                 from.version(),
-                next.name
             )));
         }
         let (context, signer) =

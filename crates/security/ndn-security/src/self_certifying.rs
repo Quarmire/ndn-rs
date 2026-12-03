@@ -38,15 +38,20 @@ pub fn personal_prefix() -> Name {
 }
 
 /// The most versions an introduction carries before the context it presents
-/// (its lineage: versions 1 to N−1 of a self-certifying namespace, oldest
-/// first): invite.md §16.4. A lineage longer is refused, not truncated.
+/// (its lineage: the shortest lineage of a self-certifying namespace, version
+/// 1 and each version the next one's signer needs, oldest first): invite.md
+/// §16.4. A person whose versions are all signed by the genesis root carries
+/// version 1 alone; each authority change (a rotation, a recovery) adds one
+/// or two versions. A lineage longer is refused, not truncated.
 pub const LINEAGE_VERSIONS_MAX: usize = 16;
 
 /// The most octets the versions of a lineage take in all (whole Data
-/// packets): invite.md §16.4. Room for 16 versions of about 1.5 KB, or 8 of
-/// the ~3 KB a real trust context takes; an ask or an answer carrying it,
-/// with the longest chain of credentials, fits one introduction packet
-/// (`ndn_invite::wire::INTRO_PACKET_MAX`, the local path's 64 KiB frame).
+/// packets): invite.md §16.4. The kept versions count, so this holds version
+/// 1 and about 7 more of the ~3.4 KB a real trust context takes, about 6
+/// authority changes; beyond that a person is adopted by name. An ask or an
+/// answer carrying it, with the longest chain of credentials, fits one
+/// introduction packet (`ndn_invite::wire::INTRO_PACKET_MAX`, the local
+/// path's 64 KiB frame).
 pub const LINEAGE_OCTETS_MAX: usize = 24 * 1024;
 
 /// SHA-256 of a raw 32-byte Ed25519 public key: the value of its

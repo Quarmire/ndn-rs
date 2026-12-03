@@ -2094,24 +2094,30 @@ where
 
 /// Confirm by name every version of a self-certifying namespace taken
 /// offline from an introduction's lineage ([`crate::adopt_introduced`]):
-/// `taken` is what this node took, version 1 first, one version on each
-/// (the versions its [`crate::OfflineMark`] names). Each is fetched by its
-/// exact name through `exchange` — version 1 with a validating `forwarder`
-/// told to expect a context signed by the key the name hashes, each later
-/// one told to expect an update signed by an anchor of the version taken
-/// before it — and compared with the one taken.
+/// `taken` is what this node took, version 1 first, strictly increasing,
+/// with versions between possibly absent (the versions its
+/// [`crate::OfflineMark`] names); versions out of order or repeated are
+/// refused ([`AdoptError::BadData`]). Each is fetched by its exact name
+/// through `exchange` — version 1 with a validating `forwarder` told to
+/// expect a context signed by the key the name hashes, each later one told
+/// to expect an update signed by an anchor of the version taken before it —
+/// and compared with the one taken. Only the taken versions are fetched,
+/// not the versions between them.
 ///
 /// - Every one the same: `Ok`, and the mark may go.
 /// - Another version 1 the key the name hashes signed
-///   ([`AdoptError::GenesisFork`]), or another version N that follows
-///   validly from the version N-1 taken ([`AdoptError::LineageFork`]): two
-///   lines exist, a fork; the caller drops the namespace.
+///   ([`AdoptError::GenesisFork`]), or another version at a taken number
+///   that follows validly from the version taken before it
+///   ([`AdoptError::LineageFork`]): two lines exist, a fork; the caller
+///   drops the namespace.
 /// - Nothing answered for some version, or a reply that is not a valid
 ///   version there ([`AdoptError::GenesisUnreachable`],
 ///   [`AdoptError::WrongContext`], [`AdoptError::Unconfirmed`]): no
-///   evidence either way; the mark stays and nothing is refused. A newest
+///   evidence either way; the mark stays and nothing is refused. A taken
 ///   version the network does not serve (yet) leaves the adoption
-///   unconfirmed.
+///   unconfirmed. So does a version past the network's newest signed by a
+///   key the owner later removed as an anchor (trust-context.md §4.5.3): it
+///   is proven a fork only once a version at a taken number conflicts.
 ///
 /// Where the reply comes from is the caller's: it must not be this node's
 /// own publisher or Content Store (an echo of what it took proves nothing).
@@ -2169,7 +2175,17 @@ where
     }
     let mut from = Arc::clone(held.context());
     for mine in after {
-        let version = from.version() + 1;
+        let version = match version_of(mine) {
+            Some(v) if v > from.version() => v,
+            _ => {
+                return Err(AdoptError::BadData(format!(
+                    "{} is taken after version {}: the versions taken must be strictly \
+                     increasing; adopt {namespace} by name over a network",
+                    mine.name,
+                    from.version()
+                )));
+            }
+        };
         let unconfirmed = |why: String| AdoptError::Unconfirmed {
             namespace: namespace.to_string(),
             version,
