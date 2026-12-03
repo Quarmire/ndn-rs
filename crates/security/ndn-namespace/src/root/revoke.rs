@@ -133,8 +133,14 @@ pub fn parse_when(text: &str, now: u64) -> Result<u64, String> {
 
 /// `ms` since the Unix epoch in RFC 3339 with milliseconds
 /// (`2026-11-04T10:00:00.000Z`): how a host shows a cut's bound or a loss
-/// time, and what [`parse_when`] reads back.
+/// time, and what [`parse_when`] reads back. Past the last millisecond
+/// RFC 3339 can write (9999-12-31T23:59:59.999Z) it is `after 9999-12-31`.
 pub fn format_when(ms: u64) -> String {
+    /// 10000-01-01T00:00:00Z, the first millisecond RFC 3339 cannot write.
+    const YEAR_10000_MS: u64 = 253_402_300_800_000;
+    if ms >= YEAR_10000_MS {
+        return "after 9999-12-31".to_owned();
+    }
     let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
     humantime::format_rfc3339_millis(at).to_string()
 }

@@ -1131,3 +1131,16 @@ async fn init_with_key_store_os_keyring_and_no_keeper_refuses_before_any_write()
     assert_eq!(before, after, "nothing written");
     assert!(secrets.asked().is_empty(), "nothing asked before a refusal");
 }
+
+/// A loss time is any `u64` a cut file holds: past the last millisecond RFC 3339 can write
+/// (9999-12-31T23:59:59.999Z) it reads as a fixed text, never a panic.
+#[test]
+fn format_when_writes_every_time_a_cut_can_hold() {
+    assert_eq!(revoke::format_when(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(
+        revoke::format_when(253_402_300_799_999),
+        "9999-12-31T23:59:59.999Z"
+    );
+    assert_eq!(revoke::format_when(253_402_300_800_000), "after 9999-12-31");
+    assert_eq!(revoke::format_when(u64::MAX), "after 9999-12-31");
+}
