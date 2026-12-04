@@ -250,6 +250,69 @@ impl fmt::Display for Access {
     }
 }
 
+/// Why an introduction (a join by an invitation code) was refused for good: only the code's giver
+/// can mend it, by giving a new code ([`NextStep::AskOwner`]). ndn-invite's `IntroRefusal`s of
+/// that class, each by its own name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntroRefused {
+    /// The inviter's device holds no such offer.
+    Unknown,
+    /// Another key joined with this offer.
+    Used,
+    /// It expired by the inviter's clock.
+    Expired,
+    /// Closed to this asker for good (too many wrong tries, or closed by its maker).
+    Closed,
+    /// The first contact proves itself, but not as the inviter the code names.
+    HintMismatch,
+    /// The inviter's acceptance would take more than one packet.
+    TooLarge,
+    /// The inviter's namespace overlaps one this device trusts, or is one no introduction brings.
+    InviterConflict,
+}
+
+impl IntroRefused {
+    /// Every refusal, in declared order.
+    pub const ALL: [IntroRefused; 7] = [
+        IntroRefused::Unknown,
+        IntroRefused::Used,
+        IntroRefused::Expired,
+        IntroRefused::Closed,
+        IntroRefused::HintMismatch,
+        IntroRefused::TooLarge,
+        IntroRefused::InviterConflict,
+    ];
+
+    /// The word the wire carries for it (`what` of the detail).
+    pub fn word(self) -> &'static str {
+        match self {
+            IntroRefused::Unknown => "unknown",
+            IntroRefused::Used => "used",
+            IntroRefused::Expired => "expired",
+            IntroRefused::Closed => "closed",
+            IntroRefused::HintMismatch => "hint-mismatch",
+            IntroRefused::TooLarge => "too-large",
+            IntroRefused::InviterConflict => "inviter-conflict",
+        }
+    }
+
+    /// The refusal a wire word names; `None` for any other.
+    pub fn from_word(word: &str) -> Option<IntroRefused> {
+        IntroRefused::ALL.into_iter().find(|r| r.word() == word)
+    }
+
+    /// What to do about it: ask the code's giver for a new code.
+    pub fn next(self) -> NextStep {
+        NextStep::AskOwner
+    }
+}
+
+impl fmt::Display for IntroRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.word())
+    }
+}
+
 /// A failed call.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HeapError {
@@ -357,6 +420,15 @@ pub enum HeapError {
         /// What failed.
         reason: String,
     },
+    /// A join by an invitation code was refused for good by the introduction: `code` names why,
+    /// `why` says it in words with what to do (ask the code's giver for a new code).
+    #[error("the introduction is refused ({code}): {why}")]
+    Introduction {
+        /// Why, by name.
+        code: IntroRefused,
+        /// Why, and what to do about it.
+        why: String,
+    },
 }
 
 impl HeapError {
@@ -387,6 +459,7 @@ impl HeapError {
             HeapError::BadName { .. } | HeapError::TooLarge { .. } => NextStep::FixName,
             HeapError::Refused { why, .. } => why.next(),
             HeapError::NotAllowed { .. } | HeapError::Sealed { .. } => NextStep::AskOwner,
+            HeapError::Introduction { code, .. } => code.next(),
             HeapError::NotOwner { .. } => NextStep::UseOwnerDevice,
             HeapError::BadRequest { .. } => NextStep::FixRequest,
             HeapError::Local { .. } | HeapError::HalfHandedOver { .. } => NextStep::FixLocal,

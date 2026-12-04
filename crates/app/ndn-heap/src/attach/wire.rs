@@ -4434,14 +4434,19 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
                     Some(Box::new(detail))
                 }
             };
+            let reason = nni_max(
+                f.must(H_REASON)?,
+                u64::from(u16::MAX),
+                "H_REASON is at most 65,535",
+            )? as u16;
+            let next = next_of(f.must(A_NEXT)?)?;
+            if reason == super::error_map::INTRODUCTION {
+                super::error_map::check_introduction(next, detail.as_deref())?;
+            }
             Record::Refused(Refused {
                 req: req_of(&f)?,
-                reason: nni_max(
-                    f.must(H_REASON)?,
-                    u64::from(u16::MAX),
-                    "H_REASON is at most 65,535",
-                )? as u16,
-                next: next_of(f.must(A_NEXT)?)?,
+                reason,
+                next,
                 text: f
                     .one(H_TEXT)
                     .map(|v| text(v, 0, TEXT_MAX, "H_TEXT").map(|s| crate::text::words(&s)))

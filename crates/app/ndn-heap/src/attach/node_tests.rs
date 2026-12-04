@@ -391,6 +391,7 @@ fn heap_kind(e: &HeapError) -> &'static str {
         HeapError::BadRequest { .. } => "BadRequest",
         HeapError::Local { .. } => "Local",
         HeapError::HalfHandedOver { .. } => "HalfHandedOver",
+        HeapError::Introduction { .. } => "Introduction",
     }
 }
 

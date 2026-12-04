@@ -72,7 +72,7 @@ pub use crate::chan::verbs::{
 };
 pub use crate::chan::verify::UNVERIFIED_MAX;
 pub use crate::chan::wire::{ChannelMode, RefusalCode};
-pub use crate::error::{Access, Cut, HeapError, NextStep, Refusal, Timestamp};
+pub use crate::error::{Access, Cut, HeapError, IntroRefused, NextStep, Refusal, Timestamp};
 pub use crate::fold::Readers;
 pub use crate::log::{Alert, Members};
 pub use crate::node::{Clock, Config, Node, Transport};

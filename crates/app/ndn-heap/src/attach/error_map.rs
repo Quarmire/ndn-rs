@@ -6,7 +6,7 @@
 //! `REFUSED { H_REQ, H_REASON, A_NEXT, H_TEXT?, H_RETRY?, A_DETAIL? }`:
 //!
 //! * `H_REASON` is one registry: **1-15 [`HeapError`]** (1 `Unavailable` ... 10 `Local`, 11
-//!   `HalfHandedOver`),
+//!   `HalfHandedOver`, 12 `Introduction`),
 //!   **16-31 [`EmitError`]**, **32-47 [`ServeError`]**, **48-63 [`QueryError`]** (48 to 61, in
 //!   declared order), **64-79 [`ProofError`]**, and **128 and up the attach layer's own**
 //!   ([`AttachReason`], 128 to 144; a checkpoint refusal, [`CkptReason`], and the end of a
@@ -39,7 +39,7 @@ use ndn_tlv::writer::tlv_size;
 
 use super::wire::{Detail, NAME_MAX, NoticeBody, PATH_MAX, Refused, TEXT_MAX, Verdict, WireError};
 use crate::chan::error::ChanError;
-use crate::error::{Access, NextStep};
+use crate::error::{Access, IntroRefused, NextStep};
 use crate::{
     Cut, EmitError, EntryId, GetNotice, HeapError, ProofError, QueryError, Refusal, ServeError,
     Timestamp,
@@ -559,6 +559,41 @@ pub fn refusal_from_verdict(v: &Verdict) -> Result<Refusal, WireError> {
 
 // -- The five enums, to parts and back ---------------------------------------------------------
 
+/// `H_REASON` of [`HeapError::Introduction`].
+pub const INTRODUCTION: u16 = 12;
+
+/// Whether an error the wire carries as [`INTRODUCTION`] is one this version rebuilds, checked as
+/// it is decoded (the refusal is fail-closed, never [`Failure::Unknown`]): its detail names a
+/// refusal by its word and carries the words, and its next step is that refusal's.
+pub(crate) fn check_introduction(next: NextStep, d: Option<&Detail>) -> Result<(), WireError> {
+    let d = d.ok_or(WireError::Malformed {
+        what: "an introduction's refusal (H_REASON 12) lacks the detail with its code and words: \
+               the holder breaks the schema; discard the record",
+    })?;
+    let code = d
+        .what
+        .as_deref()
+        .and_then(IntroRefused::from_word)
+        .ok_or(WireError::Malformed {
+            what: "an introduction's refusal (H_REASON 12) names none of unknown, used, expired, \
+                   closed, hint-mismatch, too-large, inviter-conflict: the holder is newer or \
+                   breaks the schema; discard the record (upgrade ndn-heap if the holder is newer)",
+        })?;
+    if d.text.is_none() {
+        return Err(WireError::Malformed {
+            what: "an introduction's refusal (H_REASON 12) lacks its words: the holder breaks \
+                   the schema; discard the record",
+        });
+    }
+    if next != code.next() {
+        return Err(WireError::Malformed {
+            what: "an introduction's refusal (H_REASON 12) is of the class AskOwner and says \
+                   another: the holder breaks the schema; discard the record",
+        });
+    }
+    Ok(())
+}
+
 fn heap_parts(e: &HeapError) -> (u16, Detail) {
     let mut d = Detail::default();
     let reason = match e {
@@ -610,6 +645,10 @@ fn heap_parts(e: &HeapError) -> (u16, Detail) {
             d.text = txt(reason);
             11
         }
+        HeapError::Introduction { code, why } => {
+            (d.what, d.text) = (txt(code.word()), txt(why));
+            INTRODUCTION
+        }
     };
     (reason, d)
 }
@@ -654,6 +693,10 @@ fn heap_from(reason: u16, d: &Detail) -> Option<HeapError> {
         },
         11 => HeapError::HalfHandedOver {
             reason: d.text.clone()?,
+        },
+        INTRODUCTION => HeapError::Introduction {
+            code: IntroRefused::from_word(d.what.as_deref()?)?,
+            why: d.text.clone()?,
         },
         _ => return None,
     })

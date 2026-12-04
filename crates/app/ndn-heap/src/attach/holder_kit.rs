@@ -2,7 +2,7 @@
 //! a log of what was asked, a fake [`HolderSpaces`] over a real [`Node`], an app that speaks the
 //! records over a loopback link, and the rig that joins them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -21,7 +21,7 @@ use super::limits::DispatcherLimits;
 use super::link::{AttachLink, LinkLost, Peer};
 use super::test_kit::{Loopback, pair_with};
 use super::wire::{self, Opened, Record};
-use crate::error::HeapError;
+use crate::error::{HeapError, IntroRefused};
 use crate::host::NodeHandle;
 use crate::node::Node;
 use crate::node::tests::{Dev, boot, cfg, public, solo, space};
@@ -197,8 +197,10 @@ pub(crate) struct Spaces {
     /// `create` takes a permit before it makes the space, when set.
     pub(crate) gate: Mutex<Option<Arc<Semaphore>>>,
     made: AtomicU64,
-    /// Codes `join` accepts, and the space each opens.
+    /// Codes `join` accepts, and the space each opens. A join uses its code up.
     pub(crate) codes: Mutex<HashMap<String, Name>>,
+    /// Codes a join used up: a join with one is refused as `IntroRefused::Used`.
+    pub(crate) used: Mutex<HashSet<String>>,
     /// Every offer `invite` was given.
     pub(crate) offers: Mutex<Vec<OfferRequest>>,
     /// `create` fails with `HeapError::Local` with this text, when set.
@@ -217,6 +219,7 @@ impl Spaces {
             gate: Mutex::new(None),
             made: AtomicU64::new(0),
             codes: Mutex::new(HashMap::new()),
+            used: Mutex::new(HashSet::new()),
             offers: Mutex::new(Vec::new()),
             local_text: Mutex::new(None),
         })
@@ -267,9 +270,16 @@ impl HolderSpaces for Spaces {
 
     async fn join(&self, code: &str) -> Result<HeldHeap, HeapError> {
         self.joins.fetch_add(1, Ordering::SeqCst);
-        let space = self.codes.lock().get(code).cloned();
+        let space = self.codes.lock().remove(code);
         match space {
-            Some(space) => self.handle.open_held(&space).await,
+            Some(space) => {
+                self.used.lock().insert(code.to_owned());
+                self.handle.open_held(&space).await
+            }
+            None if self.used.lock().contains(code) => Err(HeapError::Introduction {
+                code: IntroRefused::Used,
+                why: "the offer was used by someone else: ask the inviter for a new code".into(),
+            }),
             None => Err(HeapError::BadRequest {
                 why: format!("{code} is no invitation here: ask for a new one"),
             }),

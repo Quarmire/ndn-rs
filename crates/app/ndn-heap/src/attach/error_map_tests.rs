@@ -106,6 +106,7 @@ pub(super) fn heap_errors() -> Vec<HeapError> {
             HeapError::BadRequest { .. } => 8,
             HeapError::Local { .. } => 9,
             HeapError::HalfHandedOver { .. } => 10,
+            HeapError::Introduction { .. } => 11,
         }
     }
     let mut all = vec![
@@ -151,10 +152,16 @@ pub(super) fn heap_errors() -> Vec<HeapError> {
             why,
         });
     }
+    for code in crate::IntroRefused::ALL {
+        all.push(HeapError::Introduction {
+            code,
+            why: "the offer was used by someone else: ask the inviter for a new code".into(),
+        });
+    }
     let seen: BTreeSet<usize> = all.iter().map(index).collect();
     assert_eq!(
         seen,
-        (0..11).collect::<BTreeSet<_>>(),
+        (0..12).collect::<BTreeSet<_>>(),
         "a HeapError variant has no sample"
     );
     all
@@ -535,6 +542,11 @@ fn the_reason_numbers_are_the_registry_of_7_5() {
     assert_eq!(by(&heap[7]), 9);
     assert_eq!(by(&heap[8]), 10);
     assert_eq!(by(&heap[9]), 11, "HalfHandedOver");
+    let intro = heap
+        .iter()
+        .find(|e| matches!(e, HeapError::Introduction { .. }))
+        .unwrap();
+    assert_eq!(by(intro), 12, "Introduction");
     let emit = |e: EmitError| Refused::from_emit(1, &e).reason;
     assert_eq!(
         emit(EmitError::NotWriter {
@@ -1235,4 +1247,88 @@ fn the_registry_of_128_to_144_is_the_documents_and_r9s_end_reasons_sit_above_it(
         EndReason::GrantWithdrawn.number(),
         AttachReason::GrantWithdrawn.number()
     );
+}
+
+// -- R34: an introduction refused for good -------------------------------------------------------
+
+#[test]
+fn every_introduction_refusal_crosses_as_itself_with_ask_owner() {
+    for code in crate::IntroRefused::ALL {
+        let e = HeapError::Introduction {
+            code,
+            why: "ask the inviter for a new code".into(),
+        };
+        let r = across(Refused::from_heap(4, &e));
+        assert_eq!(r.reason, super::error_map::INTRODUCTION);
+        assert_eq!(r.next, NextStep::AskOwner);
+        let Failure::Heap(back) = r.failure() else {
+            panic!("{code:?} comes back as a HeapError");
+        };
+        assert_eq!(back, e, "{code:?} crosses as itself");
+        assert_eq!(back.to_string(), e.to_string());
+        assert_eq!(crate::IntroRefused::from_word(code.word()), Some(code));
+    }
+}
+
+/// What a hostile holder could send as an introduction's refusal; `None` when it cannot even be
+/// encoded.
+fn decoded(r: Refused) -> Option<Result<Record, wire::WireError>> {
+    let octets = Record::Refused(r).encode().ok()?;
+    Some(wire::decode(octets).map(|r| r.expect("not skipped")))
+}
+
+fn intro_refused(next: NextStep, what: Option<&str>, text: Option<String>) -> Refused {
+    let detail = wire::Detail {
+        what: what.map(str::to_owned),
+        text,
+        ..wire::Detail::default()
+    };
+    Refused {
+        req: 1,
+        reason: super::error_map::INTRODUCTION,
+        next,
+        text: Some("the introduction is refused".into()),
+        retry_ms: None,
+        detail: (detail != wire::Detail::default()).then(|| Box::new(detail)),
+    }
+}
+
+#[test]
+fn a_hostile_introduction_refusal_is_a_decode_error_never_an_unknown_failure() {
+    let words = || Some("ask the inviter for a new code".to_owned());
+    let refused_to_decode = |r: Refused, what: &str| match decoded(r) {
+        Some(Err(e)) => {
+            let said = e.to_string();
+            assert!(said.contains("introduction"), "{what}: {said}");
+        }
+        other => panic!("{what} must not decode: {other:?}"),
+    };
+    refused_to_decode(
+        intro_refused(NextStep::AskOwner, Some("stolen"), words()),
+        "an unknown code",
+    );
+    refused_to_decode(intro_refused(NextStep::AskOwner, None, words()), "no code");
+    refused_to_decode(
+        intro_refused(NextStep::RetryLater, Some("used"), words()),
+        "another class",
+    );
+    refused_to_decode(
+        intro_refused(NextStep::AskOwner, Some("used"), None),
+        "no words",
+    );
+    refused_to_decode(intro_refused(NextStep::AskOwner, None, None), "no detail");
+    // Words over the bound do not cross: refused as they are written or as they are read.
+    let long = "w".repeat(super::wire::TEXT_MAX + 1);
+    assert!(
+        !matches!(
+            decoded(intro_refused(NextStep::AskOwner, Some("used"), Some(long))),
+            Some(Ok(_))
+        ),
+        "words over TEXT_MAX are refused"
+    );
+    // The well-formed one decodes.
+    assert!(matches!(
+        decoded(intro_refused(NextStep::AskOwner, Some("used"), words())),
+        Some(Ok(Record::Refused(_)))
+    ));
 }

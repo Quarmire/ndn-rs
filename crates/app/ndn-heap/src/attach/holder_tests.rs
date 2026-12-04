@@ -1312,3 +1312,54 @@ async fn a_watch_the_held_get_refuses_starts_nothing_and_gives_its_slot_back() {
     ));
     assert_eq!(bed.rig.dispatcher.stats().watches, 1);
 }
+
+/// R34: a join refused for good by the introduction crosses as what it is: the code was used, and
+/// only its giver can mend that (`AskOwner`), not "this device may not make a space".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_with_a_used_code_is_refused_as_used_with_ask_owner() {
+    let bed = Bed::new().await;
+    bed.rig.auth.set("maker", &[(space(), Right::Own)]);
+    let maker = bed.rig.attach("maker");
+    let Record::CodeIs(code) = maker.app.call(invite(maker.app.req(), &space())).await else {
+        panic!("CODE_IS");
+    };
+    let join = |app: &super::holder_kit::App| {
+        Record::Join(Join {
+            req: app.req(),
+            code: code.code.clone(),
+        })
+    };
+    bed.rig.auth.set("first", &[]);
+    let first = bed.rig.attach("first");
+    let req = first.app.req();
+    first
+        .app
+        .send(Record::Join(Join {
+            req,
+            code: code.code.clone(),
+        }))
+        .await;
+    assert!(matches!(
+        first.app.answer_of(req).await.record,
+        Record::SpaceIs(_)
+    ));
+
+    bed.rig.auth.set("second", &[]);
+    let second = bed.rig.attach("second");
+    let r = refused(second.app.call(join(&second.app)).await);
+    assert_eq!(r.next, NextStep::AskOwner);
+    assert_eq!(r.reason, 12, "HeapError::Introduction");
+    let failure = r.failure();
+    assert!(
+        matches!(
+            &failure,
+            super::error_map::Failure::Heap(crate::HeapError::Introduction {
+                code: crate::IntroRefused::Used,
+                ..
+            })
+        ),
+        "the refusal names Used, not NotAllowed/Make: {failure:?}"
+    );
+    assert_eq!(failure.next(), NextStep::AskOwner);
+    assert!(failure.text().contains("used"), "{}", failure.text());
+}
