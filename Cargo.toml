@@ -152,26 +152,26 @@ ndn-mgmt     = { path = "crates/forwarding/ndn-mgmt" }
 ndn-observability = { path = "crates/platform/ndn-observability" }
 
 # Core async runtime — individual crates enable only the features they need
-tokio      = { version = "1", default-features = false }
-tokio-util = { version = "0.7.10", default-features = false }
+tokio      = { version = "1.44", default-features = false }
+tokio-util = { version = "0.7.17", default-features = false }
 
 # Zero-copy byte buffers (no default features — crates opt in to bytes/std explicitly)
-bytes = { version = "1.9", default-features = false }
+bytes = { version = "1.10", default-features = false }
 
 # Concurrent data structures
-dashmap  = "6"
-smallvec = { version = "1", features = ["union"] }
+dashmap  = "6.1"
+smallvec = { version = "1.10", features = ["union"] }
 arc-swap = "1"
 
 # LRU cache
 lru = "0.12"
 
 # Structured logging
-tracing = "0.1"
+tracing = "0.1.40"
 
 # Async combinators and stream/sink extension traits
 futures = "0.3"
-async-trait = "0.1"
+async-trait = "0.1.43"
 
 # Distributed slice for cross-crate static registration. Pure-Rust,
 # works on wasm32-unknown-unknown and bare-metal (per linkme README).
@@ -180,13 +180,13 @@ async-trait = "0.1"
 linkme = "0.3"
 
 # Error handling
-anyhow    = "1"
+anyhow    = "1.0.4"
 thiserror = "2"
-libc = "0.2"
+libc = "0.2.174"
 
 # Serialization
-serde      = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde      = { version = "1.0.145", features = ["derive"] }
+serde_json = "1.0.25"
 # Compact binary (de)serialization for the rabe ABE crypto types behind
 # `ndn-abe`'s TLV ciphertext container. Pinned to the 1.x line.
 bincode    = "1"
@@ -200,7 +200,7 @@ ed25519-dalek = "2"
 # update at smaller sizes); ndn-rs uses it for bulk content publication
 # in producer apps and gates per-call on input size. Per-packet signing
 # never reaches the threshold and is unaffected.
-blake3        = { version = "1", features = ["rayon"] }
+blake3        = { version = "1.4", features = ["rayon"] }
 # NDNCERT 0.3: ECDH (P-256), HKDF-SHA256, and AES-GCM-128.
 # Note: p256 and aes-gcm stay on the rustcrypto 0.10/0.13 release wave
 # until their 0.11/0.14 lines exit RC. sha2 + hkdf are on the newer wave
@@ -209,7 +209,7 @@ blake3        = { version = "1", features = ["rayon"] }
 # digest 0.10 transitively (the duplication is a few KB of code, not a
 # correctness issue, and p256 has no public API that touches digest).
 p256          = { version = "0.13", default-features = false, features = ["ecdh"] }
-aes-gcm       = { version = "0.10", features = ["alloc", "getrandom"] }
+aes-gcm       = { version = "0.10.3", features = ["alloc", "getrandom"] }
 hkdf          = "0.13"
 sha2          = "0.11"
 # RNG sourcing. `getrandom` 0.2 is what `aes-gcm`, `p256`, and most
@@ -217,7 +217,7 @@ sha2          = "0.11"
 # keeps a single resolution and lets us enable the `js` feature for
 # wasm32 in one place. The `js` feature is only meaningful on
 # wasm32-unknown-unknown — on every other target it's a no-op.
-getrandom     = { version = "0.2", default-features = false, features = ["std"] }
+getrandom     = { version = "0.2.8", default-features = false, features = ["std"] }
 # Drop-in `std::time::{SystemTime, Instant}` shim that works on
 # wasm32-unknown-unknown (reads `Date.now()` / `performance.now()`).
 # Native targets get the real `std::time` re-exported.

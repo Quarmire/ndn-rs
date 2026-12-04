@@ -36,7 +36,7 @@ ndn-tlv    = { workspace = true, features = ["std"] }
 bytes         = { workspace = true, features = ["std"] }
 tokio-util = { workspace = true }
 thiserror  = { workspace = true }
-fastrand   = "2"
+fastrand   = "2.1.1"
 # zlib compression for PSync IBLT wire encoding (PSync/detail/util.cpp CompressionScheme::ZLIB).
 # Default `miniz_oxide` backend is pure-Rust → wasm-safe.
 flate2     = "1"
@@ -72,7 +72,7 @@ proptest = { workspace = true }
 # crate's own store features plus the engines they bridge to.
 ndn-sync = { path = ".", features = ["store-fjall", "store-redb"] }
 ndn-storage = { workspace = true, features = ["sync", "named", "fjall", "redb"] }
-tempfile = "3"
+tempfile = "3.20"
 # The power-loss case mirrors renames through an LD_PRELOAD shim, which sees
 # only calls made through libc; rustix (under tempfile, which fjall uses to
 # replace its metadata files) otherwise makes raw syscalls.

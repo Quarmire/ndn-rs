@@ -54,7 +54,7 @@ ndn-packet = { workspace = true, features = ["std-wasm"] }
 ndn-tlv       = { workspace = true, features = ["std"] }
 tokio    = { workspace = true, features = ["rt", "macros"] }
 fjall    = { workspace = true }
-tempfile = "3"
+tempfile = "3.20"
 criterion = { workspace = true }
 ndn-packet = { workspace = true, features = ["std"] }
 

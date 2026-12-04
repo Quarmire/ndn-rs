@@ -21,7 +21,7 @@ bytes   = { workspace = true }
 # no_std (thiserror 2 supports no_std without its std feature).
 thiserror = { version = "2", default-features = false }
 # The JSON event types of the notification streams (`events`); no_std + alloc.
-serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde = { version = "1.0.145", default-features = false, features = ["derive", "alloc"] }
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -32,9 +32,9 @@ hkdf         = { workspace = true }
 # An ask's and an answer's proof of the offer's secret.
 hmac         = "0.13"
 # A code's fingerprint is compared in constant time.
-subtle       = "2"
+subtle       = "2.4"
 # The offer's secret and the code's words are zeroed when dropped.
-zeroize      = "1"
+zeroize      = "1.5"
 getrandom    = { workspace = true }
 tracing      = { workspace = true }
 web-time     = { workspace = true }

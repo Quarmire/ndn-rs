@@ -54,7 +54,7 @@ tokio            = { workspace = true, features = ["rt", "macros", "time", "sync
 tokio-util       = { workspace = true, features = ["rt"] }
 tracing          = { workspace = true }
 async-trait      = { workspace = true }
-zeroize          = "1"
+zeroize          = "1.5"
 getrandom        = { workspace = true }
 serde            = { workspace = true, features = ["derive"] }
 serde_json       = { workspace = true }
@@ -72,7 +72,7 @@ ndn-app          = { workspace = true }
 tokio            = { workspace = true, features = ["net", "io-util", "time"] }
 
 [dev-dependencies]
-tempfile         = "3"
+tempfile         = "3.20"
 # ndn-config is a dev-only dep now: ndn-mgmt`s handlers read it through the
 # `MgmtConfig` trait, and ndn-config (extension) implements that downstream.
 # Tests construct a real `ForwarderConfig`, so they enable its `mgmt` impl.

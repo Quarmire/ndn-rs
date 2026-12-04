@@ -28,30 +28,30 @@ ed25519-dalek = { workspace = true, features = ["pkcs8", "batch"] }
 # SafeBag PKCS#8 round-trip helpers (the `safebag` module) back FilePib's
 # algorithm-aware on-disk format.
 # `rand_core::OsRng` for ECDSA keygen — same RNG the safebag module uses.
-rand_core     = { version = "0.6", default-features = false, features = ["getrandom"] }
+rand_core     = { version = "0.6.4", default-features = false, features = ["getrandom"] }
 blake3        = { workspace = true }
 # rustcrypto crates for ECDSA-P256 / RSA signing+verification and SafeBag.
 # Versions matched to the existing workspace `p256 = 0.13` (rustcrypto
 # 0.13-era release cycle) so all rustcrypto crates share traits cleanly.
 # Pure-Rust, no system libs — keeps mobile/embedded/wasm targets clean.
-rsa           = { version = "0.9",  default-features = false, features = ["std", "sha2"] }
+rsa           = { version = "0.9.2",  default-features = false, features = ["std", "sha2"] }
 p256-ecdsa    = { package = "p256", version = "0.13", default-features = false, features = ["std", "ecdsa", "pkcs8"] }
-pkcs8         = { version = "0.10", default-features = false, features = ["std", "alloc", "encryption", "pem"] }
+pkcs8         = { version = "0.10.2", default-features = false, features = ["std", "alloc", "encryption", "pem"] }
 pkcs5         = { version = "0.7",  default-features = false, features = ["alloc", "pbes2"] }
 sha2          = { workspace = true }
 # HKDF-SHA256 for key derivation (`confidentiality::wrap_ck_to`'s KEK).
 hkdf          = { workspace = true }
 # Zeroize content-key material on drop (the `confidentiality` module).
-zeroize       = { version = "1", features = ["derive"] }
+zeroize       = { version = "1.5", features = ["derive"] }
 # X25519 for per-recipient content-key wrap (`confidentiality::wrap_ck_to`);
 # already in the tree under ed25519-dalek. Pure Rust, wasm-safe.
 curve25519-dalek = { version = "4", default-features = false, features = ["zeroize"] }
 # Symmetric crypto for SafeBag's PKCS#8-encrypted private key wrapping
 # (PBES2 / PBKDF2-HMAC-SHA256 / AES-256-CBC, matching what OpenSSL's
 # PKCS8_encrypt produces by default on modern releases).
-aes           = { version = "0.8",  default-features = false }
-cbc           = { version = "0.1",  default-features = false }
-pbkdf2        = { version = "0.12", default-features = false, features = ["hmac"] }
+aes           = { version = "0.8.2",  default-features = false }
+cbc           = { version = "0.1.2",  default-features = false }
+pbkdf2        = { version = "0.12.1", default-features = false, features = ["hmac"] }
 # DID support (formerly ndn-did)
 serde         = { workspace = true }
 serde_json    = { workspace = true }
@@ -76,7 +76,7 @@ async-trait = { workspace = true, optional = true }
 # source so no system libsqlite3 is required (cross-compiles to Android,
 # iOS, musl). pkcs1 / sec1 carry the tpm-file on-disk key formats.
 rusqlite      = { version = "0.32", features = ["bundled"], optional = true }
-pkcs1         = { version = "0.7",  features = ["std", "alloc"], optional = true }
+pkcs1         = { version = "0.7.5",  features = ["std", "alloc"], optional = true }
 sec1          = { version = "0.7",  default-features = false, features = ["std", "alloc", "der", "pem", "pkcs8"], optional = true }
 
 # `secure_fs`: euid for the key-store ownership check.
@@ -101,10 +101,10 @@ memory-keeper = []
 tokio      = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 ndn-packet = { workspace = true, features = ["std"] }
 bytes      = { workspace = true, features = ["std"] }
-tempfile   = "3"
+tempfile   = "3.20"
 criterion  = { workspace = true }
 ndn-tlv    = { workspace = true, features = ["std"] }
-rand       = "0.8"
+rand       = "0.8.5"
 
 [[bench]]
 name    = "security"

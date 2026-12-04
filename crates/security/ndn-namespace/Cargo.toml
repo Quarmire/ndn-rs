@@ -47,11 +47,11 @@ ndn-tlv       = { workspace = true, features = ["std"] }
 hmac          = "0.13"
 sha2          = { workspace = true }
 # The code's secret `S` and enrolment token `K` are overwritten when dropped.
-zeroize       = "1"
+zeroize       = "1.5"
 
 [dev-dependencies]
 tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util"] }
-tempfile      = "3"
+tempfile      = "3.20"
 ndn-security  = { workspace = true, features = ["custodian", "memory-keeper"] }
 ndn-cert      = { workspace = true, features = ["test-clock"] }
 

@@ -32,7 +32,7 @@ hkdf         = { workspace = true }
 # The checkpoint hash of a sent frame above 2,048 octets (channel.md).
 blake3       = { workspace = true }
 # Channel keys and seal keys are zeroed when dropped.
-zeroize      = "1"
+zeroize      = "1.5"
 # The seeded fast hash of the channel's per-message maps (names, ids): SipHash was a fifth of the
 # sender's CPU per message (channel.md, Measured). No unsafe, no_std, builds for wasm32.
 foldhash     = "0.1"
@@ -55,7 +55,7 @@ ring       = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ndn-packet = { workspace = true, features = ["std-wasm"] }
 # The same two AEADs, same wire format, from RustCrypto where `ring` is absent.
-aes-gcm           = { version = "0.10", default-features = false, features = ["aes"] }
+aes-gcm           = { version = "0.10.3", default-features = false, features = ["aes"] }
 chacha20poly1305  = { version = "0.10", default-features = false }
 tokio      = { workspace = true, features = ["sync"] }
 
@@ -66,7 +66,7 @@ rustix     = { version = "1", default-features = false, features = ["time"] }
 
 # Native tests check `ring`'s frames against RustCrypto's: the wasm32 seal.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-aes-gcm           = { version = "0.10", default-features = false, features = ["aes"] }
+aes-gcm           = { version = "0.10.3", default-features = false, features = ["aes"] }
 chacha20poly1305  = { version = "0.10", default-features = false }
 
 [features]
@@ -86,7 +86,7 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 # The durability cases restart a node on both on-disk engines after a
 # simulated power loss.
 ndn-sync = { workspace = true, features = ["store-fjall", "store-redb"] }
-tempfile = "3"
+tempfile = "3.20"
 proptest = { workspace = true }
 # `ndn_security::keeper::MemoryKeeper`: the sealed seal-key test's keeper.
 ndn-security = { workspace = true, features = ["memory-keeper"] }
