@@ -37,6 +37,9 @@ pub struct Log {
     pub side: Mutex<Vec<SideRecord>>,
     /// `forward_side` answers `Full` while set.
     pub full: AtomicBool,
+    /// `side_room` answers no room for this many more looks (then as `full` says): a sink whose
+    /// room returns after a known number of looks, whatever the clock.
+    pub no_room_looks: std::sync::atomic::AtomicU32,
     /// `forward_side` answers `Unsupported` while set.
     pub unsupported: AtomicBool,
     /// The face reports that it carries the datagram class only.
@@ -262,6 +265,11 @@ impl Transport for TestFace {
     /// Room is what `forward_side_from` would not refuse `Full` for.
     fn side_room(&self, _class: SideClass) -> bool {
         !self.log.full.load(Ordering::Relaxed)
+            && self
+                .log
+                .no_room_looks
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err()
     }
     fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
         self.forward_side_from(frame, class, FaceId::INVALID)
@@ -375,6 +383,9 @@ pub enum Warp {
     /// The 1 s sleeps (the side sweep among them) do not end within the test,
     /// so a face's routes can only have gone with the face itself.
     Frozen,
+    /// No sleep of the engine's ends within the test: its periodic tasks and its waits that
+    /// sleep (the side table's hold waker among them) never look.
+    Stopped,
 }
 
 /// A runtime whose clocks are the test's, so the engine's periodic tasks (the 1 s sweep, the
@@ -427,6 +438,7 @@ impl Sleep for WarpRuntime {
             Warp::ReaperOnly if dur == one_second => Duration::from_secs(3600),
             Warp::Frozen if dur == one_second => Duration::from_secs(3600),
             Warp::ReaperOnly | Warp::Frozen => dur,
+            Warp::Stopped => Duration::from_secs(3600),
         };
         Box::pin(async move { tokio::time::sleep(dur).await })
     }

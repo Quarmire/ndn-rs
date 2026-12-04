@@ -417,6 +417,12 @@ pub enum SideOutcome {
     Queried,
     /// An `ANSWER`: its breadcrumb was consumed and the face that asked was handed the frame.
     Answered,
+    /// A datagram from a ring that **no** live sink has room for: not routed and not lost. The
+    /// ring face is told `hold` (its writer stops), and the face's reader keeps the frame, reads
+    /// nothing more of the ring, waits for room ([`SideTable::ring_room`]) and offers it again
+    /// ([`SideTable::offer_held`]), or gives it up after [`RING_HOLD_WAIT`]
+    /// ([`SideTable::give_up_held`]). Counted `held_back`.
+    Held,
 }
 
 /// What a ring binding is ([`SideTable::bind_ring`]): the face that will answer the session
@@ -493,8 +499,9 @@ pub struct SideStats {
     /// gone from the face table).
     pub sink_full: u64,
     /// Frames a sender that hands them over itself ([`SideTable::send_local`]) was told `Full`
-    /// for, because no live sink had room: not lost, the sender keeps them and offers them
-    /// again, so not in `sink_full`.
+    /// for, and datagrams a ring's reader held ([`SideOutcome::Held`]), because no live sink had
+    /// room: not lost, the sender or the reader keeps them and offers them again, so not in
+    /// `sink_full`.
     pub held_back: u64,
     /// Stream frames the link's stream lane had to wait for room for before routing them
     /// ([`SideTable::stream_room`]): not lost, the face stopped taking the stream meanwhile, so
@@ -809,6 +816,10 @@ struct RingRoute {
     wait: AtomicBool,
     /// The datagram limit of the sinks at the last install or `Keep`; 0: not known.
     limit: AtomicUsize,
+    /// Given by the hold waker when it clears the hold: what the ring face's reader, holding a
+    /// datagram no sink had room for, waits on ([`SideTable::ring_room`]). One reader per ring,
+    /// so a notice given before it waits is kept for it.
+    room: tokio::sync::Notify,
 }
 
 impl RingRoute {
@@ -818,6 +829,7 @@ impl RingRoute {
             hold: AtomicBool::new(false),
             wait: AtomicBool::new(false),
             limit: AtomicUsize::new(0),
+            room: tokio::sync::Notify::new(),
         }
     }
 
@@ -1425,6 +1437,13 @@ impl SideTable {
         let c = &self.counters;
         bump(&c.frames_in);
         c.bytes_in.fetch_add(frame.len() as u64, Ordering::Relaxed);
+        self.offer_held(from, frame, faces)
+    }
+
+    /// Route `frame` as [`on_frame`](Self::on_frame) does, without counting it in: a ring
+    /// datagram that was [`Held`](SideOutcome::Held), offered again by the reader that holds it
+    /// once room returned ([`ring_room`](Self::ring_room)). It may be held again.
+    pub fn offer_held(&self, from: FaceId, frame: Bytes, faces: &FaceTable) -> SideOutcome {
         let Ok(header) = SideHeader::parse(&frame) else {
             return self.dropped(SideDrop::Malformed);
         };
@@ -1484,8 +1503,13 @@ impl SideTable {
                             r.hold.swap(!room, Ordering::Relaxed) == room
                         });
                         if !room {
+                            // No sink can take it: the reader keeps it and reads no more of the
+                            // ring until the hold waker finds room (one frame in hand, the rest
+                            // stays in the ring), so the link is fed from the ring's backlog as
+                            // fast as it drains, as a local sender told `Full` feeds it.
+                            bump(&self.counters.held_back);
                             self.held.notify_one();
-                            return self.dropped(SideDrop::SinkFull);
+                            return SideOutcome::Held;
                         }
                     }
                 }
@@ -2694,6 +2718,31 @@ impl SideTable {
         }
     }
 
+    /// The reader of ring face `from` holds a datagram no sink had room for
+    /// ([`SideOutcome::Held`]): wait until the hold waker finds room for its route (`true`: offer
+    /// it again, [`offer_held`](Self::offer_held)), or for at most [`RING_HOLD_WAIT`] (`false`:
+    /// give it up, [`give_up_held`](Self::give_up_held)). `true` at once for a face whose route
+    /// is gone, which the frame offered again then says.
+    pub async fn ring_room(&self, from: FaceId, runtime: &dyn Runtime) -> bool {
+        let Some(route) = self.ring_route(from) else {
+            return true;
+        };
+        let Some(ring) = &route.ring else {
+            return true;
+        };
+        tokio::select! {
+            _ = ring.room.notified() => true,
+            _ = runtime.sleep(RING_HOLD_WAIT) => false,
+        }
+    }
+
+    /// A held ring datagram waited [`RING_HOLD_WAIT`] for room: it is lost to the full sinks as
+    /// any datagram they had no room for, counted `sink_full`, and the reader reads on (the next
+    /// frame that finds no room is held, and the hold told again, so the writer stays stopped).
+    pub fn give_up_held(&self) -> SideOutcome {
+        self.dropped(SideDrop::SinkFull)
+    }
+
     /// A pass of frames from ring face `from` is over (its reader found nothing more to take, or
     /// is about to wait for a sink): every sink of its route that was handed frames since is told
     /// ([`Face::forward_side_flush`](ndn_transport::Face::forward_side_flush)), so a sink that
@@ -2735,6 +2784,7 @@ impl SideTable {
                 ring.tell(route, faces, false, |r| {
                     r.hold.swap(false, Ordering::Relaxed)
                 });
+                ring.room.notify_one();
                 cleared += 1;
             } else {
                 held += 1;
@@ -2762,6 +2812,17 @@ impl SideTable {
         !live
     }
 }
+
+/// The longest a ring face's reader holds a datagram no sink has room for
+/// ([`SideOutcome::Held`]) before giving it up: a sink that stays full this long costs the ring
+/// one frame for each wait, and the hold, told again at the next frame held, stays fresh for the
+/// writer (which ignores a hold older than 2 s).
+pub const RING_HOLD_WAIT: Duration = Duration::from_secs(1);
+
+/// Looks for room a waiter makes, yielding between them, before it sleeps ([`room_backoff`]):
+/// a local sender told `Full`, a stream lane, and a ring reader holding a datagram (then parked
+/// on the hold waker). A link's datagram buffer drains in well under one sleep.
+pub const ROOM_YIELDS: u32 = 256;
 
 /// The first sleep between two looks for room at a sink, by a sender held back for want of it
 /// ([`SideTable::room`]) and by the hold waker ([`run_hold_waker`]).

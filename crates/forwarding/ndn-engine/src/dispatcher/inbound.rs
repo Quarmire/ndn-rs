@@ -38,9 +38,9 @@ pub(crate) fn inbound_meta_from_face_addr(
 /// that still waits for Data keeps its sending end open while it waits.
 pub const APP_FACE_DRAIN: Duration = Duration::from_secs(1);
 
-/// Yields a stream lane makes, looking for room each time, before it sleeps between looks
-/// (the first hop's wait does the same: `ndn-app`'s `EngineConnection::send_side`).
-const LANE_YIELDS: u32 = 256;
+/// Yields a stream lane makes, looking for room each time, before it sleeps between looks: the
+/// one schedule of every wait for room at a sink ([`crate::side::ROOM_YIELDS`]).
+const LANE_YIELDS: u32 = crate::side::ROOM_YIELDS;
 /// The first sleep between looks; it doubles after each [`LANE_BACKOFF_EVERY`] looks, to 16 times
 /// this.
 const LANE_RECHECK: Duration = Duration::from_millis(1);
@@ -308,7 +308,42 @@ pub(crate) async fn run_face_reader(
                                 .store(runtime.unix_nanos(), Ordering::Relaxed);
                         }
                     }
-                    let outcome = side.on_frame(face_id, raw, &face_table);
+                    // A ring's datagram that no sink has room for is held: the reader keeps it,
+                    // reads nothing more of the ring, and offers it again when the hold waker
+                    // finds room (`SideOutcome::Held`). Only a ring's face can be told so, and
+                    // only while some ring is bound is the frame kept for it.
+                    let kept = side.reads_rings().then(|| raw.clone());
+                    let mut outcome = side.on_frame(face_id, raw, &face_table);
+                    if let (crate::side::SideOutcome::Held, Some(frame)) = (outcome, kept) {
+                        // What this pass handed the sinks is theirs to publish before the
+                        // reader waits on them.
+                        if flush_due {
+                            side.flush_sinks(face_id, &face_table);
+                            (flush_due, pass) = (false, 0);
+                        }
+                        // The reader's own looks first, yielding between them (a link's buffer
+                        // drains in well under the waker's first sleep), then the hold waker.
+                        let mut looks = 0u32;
+                        while looks < crate::side::ROOM_YIELDS && !side.room(&frame, &face_table) {
+                            looks += 1;
+                            tokio::task::yield_now().await;
+                        }
+                        if looks < crate::side::ROOM_YIELDS {
+                            outcome = side.offer_held(face_id, frame.clone(), &face_table);
+                        }
+                        while outcome == crate::side::SideOutcome::Held {
+                            let room = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                room = side.ring_room(face_id, runtime.as_ref()) => room,
+                            };
+                            outcome = if room {
+                                side.offer_held(face_id, frame.clone(), &face_table)
+                            } else {
+                                side.give_up_held()
+                            };
+                        }
+                    }
                     trace!(target: t::FACE_SYSTEM, face=%face_id, ?outcome, "face-reader: side frame");
                     // A sink that refused the frame (a link whose send buffer this reader has
                     // filled without letting the link's own task run) gets its turn before the

@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use ndn_engine::ForwarderEngine;
 use ndn_engine::rib::RibRoute;
-use ndn_engine::side::room_backoff;
+use ndn_engine::side::{ROOM_YIELDS, room_backoff};
 // Same `InProcFace` type on both targets; the wasm path imports it straight
 // from `ndn-face-local` to avoid `ndn-face`'s OS-socket transports.
 #[cfg(not(target_arch = "wasm32"))]
@@ -52,9 +52,6 @@ use crate::node::ConnectionProvider;
 use crate::{Consumer, Node, Producer};
 use ndn_transport::side_header::SideHeader;
 
-/// Yields before a sender that was refused `Full` sleeps between looks for room; the sleeps are
-/// the side table's one schedule ([`room_backoff`]).
-const ROOM_YIELDS: u32 = 256;
 /// The longest `side_ready` waits for room on the routes it was refused for.
 const ROOM_WAIT_MAX: Duration = Duration::from_secs(1);
 

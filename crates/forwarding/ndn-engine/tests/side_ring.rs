@@ -437,10 +437,11 @@ fn the_ring_face_is_told_the_datagram_limit_after_an_install_and_each_keep() {
 }
 
 #[test]
-fn a_sink_without_room_sets_hold_and_the_senders_latest_queue_coalesces() {
-    // The engine's half: a datagram from the ring that no sink has room for is dropped
-    // `sink_full` and the ring face is told `hold`; room again clears it. (The sender's
-    // `Latest` queue coalescing while it is held is the heap and the host's tests.)
+fn a_ring_datagram_no_sink_has_room_for_is_held_with_the_ring_told_and_offered_again() {
+    // The engine's half: a datagram from the ring that no sink has room for is **held**, not
+    // dropped (the reader keeps it and reads nothing more of the ring until room returns), and the
+    // ring face is told `hold`, so the writer stops and its `Latest` queue coalesces (the heap and
+    // the host's tests). Offered again with room, it is routed, counted in once.
     let fx = Fx::new();
     let _registrant = fx.app(1);
     let receiver = fx.app(2);
@@ -450,51 +451,104 @@ fn a_sink_without_room_sets_hold_and_the_senders_latest_queue_coalesces() {
     let told = ring.feedback().len();
 
     receiver.log.full.store(true, Ordering::Relaxed);
-    assert_eq!(
-        fx.on_frame(3, datagram(ID, 1)),
-        SideOutcome::Dropped(SideDrop::SinkFull)
-    );
-    assert_eq!(
-        fx.on_frame(3, datagram(ID, 2)),
-        SideOutcome::Dropped(SideDrop::SinkFull)
-    );
+    assert_eq!(fx.on_frame(3, datagram(ID, 1)), SideOutcome::Held);
     let stats = fx.table.stats();
-    assert_eq!((stats.sink_full, stats.frames_out), (2, 0), "{stats:?}");
+    assert_eq!(
+        (
+            stats.held_back,
+            stats.sink_full,
+            stats.frames_in,
+            stats.frames_out
+        ),
+        (1, 0, 1, 0),
+        "{stats:?}"
+    );
     let fb = ring.feedback();
     assert!(
         fb.len() > told && fb[told..].iter().all(|f| f.hold),
         "{fb:?}"
     );
+    // Still no room: held again, the hold told again (it stays fresh for the writer).
+    let notes = ring.feedback().len();
+    assert_eq!(
+        fx.table.offer_held(FaceId(3), datagram(ID, 1), &fx.faces),
+        SideOutcome::Held
+    );
+    assert_eq!(ring.feedback().len(), notes + 1);
+    assert_eq!(ring.feedback().last().map(|f| f.hold), Some(true));
 
-    // Room returns: the next frame is routed and the hold is cleared, once.
+    // The hold waker's look clears the hold when room is back; the frame offered again is
+    // routed and not counted in a second time.
+    assert_eq!(fx.table.release_holds(&fx.faces), (0, 1), "still no room");
     receiver.log.full.store(false, Ordering::Relaxed);
+    assert_eq!(fx.table.release_holds(&fx.faces), (1, 0));
+    assert_eq!(ring.feedback().last().map(|f| f.hold), Some(false));
     assert!(matches!(
-        fx.on_frame(3, datagram(ID, 3)),
+        fx.table.offer_held(FaceId(3), datagram(ID, 1), &fx.faces),
         SideOutcome::Routed { delivered: 1, .. }
     ));
-    assert_eq!(ring.feedback().last().map(|f| f.hold), Some(false));
+    assert_eq!(
+        receiver.side().last().map(|r| r.frame.clone()),
+        Some(datagram(ID, 1))
+    );
+    let stats = fx.table.stats();
+    assert_eq!(
+        (stats.frames_in, stats.frames_out, stats.sink_full),
+        (1, 1, 0),
+        "{stats:?}"
+    );
     let cleared = ring.feedback().len();
-    fx.on_frame(3, datagram(ID, 4));
+    fx.on_frame(3, datagram(ID, 2));
     assert_eq!(
         ring.feedback().len(),
         cleared,
         "no note while nothing changes"
     );
 
-    // Held, and the sender stops (a held sender sends nothing): the hold waker's look clears
-    // the hold when room is back (the engine's waker is whole-engine tested below).
-    receiver.log.full.store(true, Ordering::Relaxed);
-    fx.on_frame(3, datagram(ID, 5));
-    assert_eq!(ring.feedback().last().map(|f| f.hold), Some(true));
-    assert_eq!(fx.table.release_holds(&fx.faces), (0, 1), "still no room");
+    // A frame held past the bound is given up, counted `sink_full` as a drop at a full sink.
     assert_eq!(
-        ring.feedback().last().map(|f| f.hold),
-        Some(true),
-        "still no room: still held"
+        fx.table.give_up_held(),
+        SideOutcome::Dropped(SideDrop::SinkFull)
     );
-    receiver.log.full.store(false, Ordering::Relaxed);
-    assert_eq!(fx.table.release_holds(&fx.faces), (1, 0));
-    assert_eq!(ring.feedback().last().map(|f| f.hold), Some(false));
+    assert_eq!(fx.table.stats().sink_full, 1);
+}
+
+#[test]
+fn one_full_sink_does_not_hold_a_ring_datagram_a_second_sink_has_room_for() {
+    // Only a datagram that **no** sink has room for is held: one full sink costs only its own
+    // copy (`sink_full`), and the others, a local reader or another link, go on being given it.
+    let fx = Fx::new();
+    let _registrant = fx.app(1);
+    let slow = fx.app(2);
+    let fast = fx.app(4);
+    let ring = fx.ring(3);
+    fx.bind(ID, 1, 3, b"ring-a").unwrap();
+    fx.install(ID, 1, 2).unwrap();
+    fx.install(ID, 1, 4).unwrap();
+    slow.log.full.store(true, Ordering::Relaxed);
+    for tag in 0..3 {
+        assert_eq!(
+            fx.on_frame(3, datagram(ID, tag)),
+            SideOutcome::Routed {
+                sinks: 2,
+                delivered: 1,
+                dropped: 1
+            }
+        );
+    }
+    let got: Vec<u8> = fast
+        .side()
+        .iter()
+        .map(|r| *r.frame.last().unwrap())
+        .collect();
+    assert_eq!(got, [0, 1, 2], "the sink with room got every frame");
+    let stats = fx.table.stats();
+    assert_eq!((stats.sink_full, stats.held_back), (3, 0), "{stats:?}");
+    assert!(
+        ring.feedback().iter().all(|f| !f.hold),
+        "no hold while a sink has room: {:?}",
+        ring.feedback()
+    );
 }
 
 #[test]
@@ -999,10 +1053,12 @@ async fn the_stream_lane_declares_its_wait_to_the_ring_refreshes_it_and_clears_i
     assert_eq!(hring.feedback().last().unwrap().sink_limit, 1_300);
 }
 
-/// A datagram from the ring that no sink has room for sets the hold, and the ring's author then
-/// sends nothing (the carrier refuses its datagrams `Full` while the hold is set): so the hold
-/// must be cleared **when room returns**, by the table's hold waker, with no further frame from
-/// the ring and not by the 1 s sweep (frozen here: its sleep never ends within the test).
+/// A datagram from the ring that no sink has room for is held by the ring's reader (which reads
+/// nothing more of the ring meanwhile) and sets the hold, and the ring's author then sends nothing
+/// (the carrier refuses its datagrams `Full` while the hold is set): so the hold must be cleared,
+/// and the reader resumed, **when room returns**, by the table's hold waker, with no further
+/// frame from the ring and not by the 1 s sweep (frozen here: its sleep never ends within the
+/// test). The held frame is the next one the sink gets, then what the ring holds behind it.
 #[tokio::test]
 async fn the_hold_clears_within_milliseconds_of_room_returning_with_no_further_frame() {
     let rt = WarpRuntime::new(1_000_000_000_000_000_000, Warp::Frozen);
@@ -1027,16 +1083,24 @@ async fn the_hold_clears_within_milliseconds_of_room_returning_with_no_further_f
 
     hr.log.full.store(true, Ordering::Relaxed);
     hring.inject(datagram(ID, 1));
-    eventually("the datagram is dropped and the hold set", || {
-        e.side().stats().sink_full == 1 && held(&hring)
+    eventually("the datagram is held and the hold set", || {
+        e.side().stats().held_back == 1 && held(&hring)
     })
     .await;
-    // Still no room: still held, and the waker does not tell the face again and again.
+    // A writer that ignored the hold: its frame stays in the ring, unread, behind the held one.
+    hring.inject(datagram(ID, 2));
+    // Still no room: still held, the waker does not tell the face again and again, and the
+    // reader takes nothing more from the ring.
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(held(&hring), "no room yet: still held");
     let notes = hring.feedback().len();
+    let stats = e.side().stats();
+    assert_eq!(
+        (stats.frames_in, stats.sink_full, hr.side().len()),
+        (1, 0, 0),
+        "the reader holds the first frame and reads no other: {stats:?}"
+    );
 
-    let frames_in = e.side().stats().frames_in;
     hr.log.full.store(false, Ordering::Relaxed);
     let back = std::time::Instant::now();
     while held(&hring) {
@@ -1049,10 +1113,58 @@ async fn the_hold_clears_within_milliseconds_of_room_returning_with_no_further_f
     }
     let fb = hring.feedback();
     assert_eq!(fb.len(), notes + 1, "one note clears it: {fb:?}");
+    let got: Vec<u8> = hr
+        .wait_side(2)
+        .await
+        .iter()
+        .map(|r| *r.frame.last().unwrap())
+        .collect();
+    assert_eq!(got, [1, 2], "the held frame first, then the ring's next");
+    let stats = e.side().stats();
     assert_eq!(
-        e.side().stats().frames_in,
-        frames_in,
-        "no further frame was needed"
+        (stats.frames_in, stats.sink_full),
+        (2, 0),
+        "the held frame counted in once, nothing lost: {stats:?}"
+    );
+}
+
+/// The reader that holds a ring datagram looks for room itself first, yielding between looks
+/// (the schedule of a local sender told `Full`, `ROOM_YIELDS`), and only then parks on the hold
+/// waker: a link's datagram buffer drains in well under the waker's first sleep (1 ms), and a
+/// reader that waited for it left the link idle most of each round (R33: 1 KiB `Latest` over the
+/// ring at 23 % of a node with no ring host). Here no sleep of the engine ever ends, so the waker
+/// never looks: the sink has room again at the look after the one that held the frame, and the
+/// frame goes on the reader's own looks.
+#[tokio::test]
+async fn a_held_ring_datagram_goes_on_the_readers_own_looks_before_the_wakers_first_sleep() {
+    let rt = WarpRuntime::new(1_000_000_000_000_000_000, Warp::Stopped);
+    let (s, hs) = face(1, FaceKind::App);
+    let (r, hr) = face(2, FaceKind::App);
+    let (ring, hring) = ring_face(3);
+    let (e, _sd) = EngineBuilder::new(EngineConfig::default())
+        .runtime(rt.clone())
+        .face(s)
+        .face(r)
+        .face(ring)
+        .build()
+        .await
+        .expect("engine build");
+    e.fib().add_nexthop(&"/chan".parse().unwrap(), FaceId(1), 0);
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    session(&hr, &hs, "one", ID).await;
+    eventually("the sink is installed", || e.side().sinks(SideId(ID)) == 1).await;
+
+    hr.log.no_room_looks.store(1, Ordering::Relaxed);
+    hring.inject(datagram(ID, 1));
+    let got = hr.wait_side(1).await;
+    assert_eq!(got[0].frame, datagram(ID, 1));
+    let stats = e.side().stats();
+    assert_eq!(
+        (stats.held_back, stats.frames_in, stats.sink_full),
+        (1, 1, 0),
+        "held once, then sent on the reader's next look: {stats:?}"
     );
 }
 
