@@ -26,6 +26,10 @@ pub(crate) const FRAGMENT_SIZE: usize = 256 << 10;
 
 /// The fragment octets after which the sender queues a checkpoint between fragments: 1 MiB.
 pub(crate) const FRAGMENT_CHECKPOINT_OCTETS: usize = 1 << 20;
+// A run's first checkpoint comes after at least two fragments, so none sits between its first
+// fragment and its second: `Fifo::evict_oldest_data` takes the first fragment before
+// `remove_run` takes the rest with the checkpoints between them.
+const _: () = assert!(FRAGMENT_CHECKPOINT_OCTETS / FRAGMENT_SIZE >= 2);
 
 /// The octets of the frames of one checkpoint group of a run: the fragments between two
 /// checkpoints, each a frame of its payload and at most [`MESSAGE_FRAME_SLACK`] more (the frame's

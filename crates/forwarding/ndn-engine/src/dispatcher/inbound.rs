@@ -331,16 +331,25 @@ pub(crate) async fn run_face_reader(
                         if looks < crate::side::ROOM_YIELDS {
                             outcome = side.offer_held(face_id, frame.clone(), &face_table);
                         }
+                        // One deadline for the frame, however often it is held again: a sink
+                        // whose hint says room and whose answer for this frame does not must
+                        // not keep it forever.
+                        let deadline = runtime.now() + crate::side::RING_HOLD_WAIT;
                         while outcome == crate::side::SideOutcome::Held {
+                            let left = deadline.saturating_duration_since(runtime.now());
                             let room = tokio::select! {
                                 biased;
-                                _ = cancel.cancelled() => break,
-                                room = side.ring_room(face_id, runtime.as_ref()) => room,
+                                _ = cancel.cancelled() => {
+                                    // The reader ends with the frame in hand: lost, and said.
+                                    outcome = side.give_up_held(face_id);
+                                    break;
+                                }
+                                room = side.ring_room(face_id, runtime.as_ref(), left) => room,
                             };
-                            outcome = if room {
+                            outcome = if room && !left.is_zero() {
                                 side.offer_held(face_id, frame.clone(), &face_table)
                             } else {
-                                side.give_up_held()
+                                side.give_up_held(face_id)
                             };
                         }
                     }

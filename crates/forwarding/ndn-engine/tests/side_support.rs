@@ -40,6 +40,10 @@ pub struct Log {
     /// `side_room` answers no room for this many more looks (then as `full` says): a sink whose
     /// room returns after a known number of looks, whatever the clock.
     pub no_room_looks: std::sync::atomic::AtomicU32,
+    /// `side_room_for` answers no room while set, whatever `side_room` (the class hint) says: a
+    /// face whose hint and per-frame answer differ (a local face's `queued < cap` against
+    /// `queued + len <= cap`, a link's quota).
+    pub no_room_for_frames: AtomicBool,
     /// `forward_side` answers `Unsupported` while set.
     pub unsupported: AtomicBool,
     /// The face reports that it carries the datagram class only.
@@ -270,6 +274,9 @@ impl Transport for TestFace {
                 .no_room_looks
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                 .is_err()
+    }
+    fn side_room_for(&self, _frame: &[u8], class: SideClass) -> bool {
+        !self.log.no_room_for_frames.load(Ordering::Relaxed) && self.side_room(class)
     }
     fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
         self.forward_side_from(frame, class, FaceId::INVALID)

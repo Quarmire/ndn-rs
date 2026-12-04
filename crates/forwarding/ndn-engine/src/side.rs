@@ -820,6 +820,9 @@ struct RingRoute {
     /// datagram no sink had room for, waits on ([`SideTable::ring_room`]). One reader per ring,
     /// so a notice given before it waits is kept for it.
     room: tokio::sync::Notify,
+    /// The datagram the ring face's reader holds ([`SideOutcome::Held`]), so the hold waker
+    /// judges its room as the reader does (`side_room_for` this frame), never by the class hint.
+    held: Mutex<Option<Bytes>>,
 }
 
 impl RingRoute {
@@ -830,6 +833,7 @@ impl RingRoute {
             wait: AtomicBool::new(false),
             limit: AtomicUsize::new(0),
             room: tokio::sync::Notify::new(),
+            held: Mutex::new(None),
         }
     }
 
@@ -1437,13 +1441,26 @@ impl SideTable {
         let c = &self.counters;
         bump(&c.frames_in);
         c.bytes_in.fetch_add(frame.len() as u64, Ordering::Relaxed);
-        self.offer_held(from, frame, faces)
+        self.route_frame(from, frame, faces, true)
     }
 
-    /// Route `frame` as [`on_frame`](Self::on_frame) does, without counting it in: a ring
-    /// datagram that was [`Held`](SideOutcome::Held), offered again by the reader that holds it
-    /// once room returned ([`ring_room`](Self::ring_room)). It may be held again.
+    /// Route `frame` as [`on_frame`](Self::on_frame) does, without counting it in or charging it
+    /// to the source's rate again: a ring datagram that was [`Held`](SideOutcome::Held), offered
+    /// again by the reader that holds it once room returned ([`ring_room`](Self::ring_room)). It
+    /// may be held again.
     pub fn offer_held(&self, from: FaceId, frame: Bytes, faces: &FaceTable) -> SideOutcome {
+        self.route_frame(from, frame, faces, false)
+    }
+
+    /// The routing of [`on_frame`](Self::on_frame) (`fresh`: a frame just read, charged to its
+    /// source's rate) and of [`offer_held`](Self::offer_held).
+    fn route_frame(
+        &self,
+        from: FaceId,
+        frame: Bytes,
+        faces: &FaceTable,
+        fresh: bool,
+    ) -> SideOutcome {
         let Ok(header) = SideHeader::parse(&frame) else {
             return self.dropped(SideDrop::Malformed);
         };
@@ -1492,7 +1509,8 @@ impl SideTable {
                     // (a stream frame has waited for it, `stream_room`), and a datagram that
                     // no sink has room for is dropped here with the ring face told, as the
                     // writer cannot be refused a write into a lossy lane.
-                    if route.source_entry.rate_on.load(Ordering::Relaxed)
+                    if fresh
+                        && route.source_entry.rate_on.load(Ordering::Relaxed)
                         && !route.source_entry.admit(now, frame.len())
                     {
                         return self.dropped(SideDrop::SrcQuota);
@@ -1502,15 +1520,20 @@ impl SideTable {
                         ring.tell(&route, faces, !room, |r| {
                             r.hold.swap(!room, Ordering::Relaxed) == room
                         });
+                        let mut held = ring.held.lock().unwrap();
                         if !room {
                             // No sink can take it: the reader keeps it and reads no more of the
-                            // ring until the hold waker finds room (one frame in hand, the rest
-                            // stays in the ring), so the link is fed from the ring's backlog as
-                            // fast as it drains, as a local sender told `Full` feeds it.
-                            bump(&self.counters.held_back);
+                            // ring until it or the hold waker finds room (one frame in hand, the
+                            // rest stays in the ring), so the link is fed from the ring's backlog
+                            // as fast as it drains, as a local sender told `Full` feeds it. The
+                            // waker judges its room by this frame, as this does.
+                            if held.replace(frame).is_none() {
+                                bump(&self.counters.held_back);
+                            }
                             self.held.notify_one();
                             return SideOutcome::Held;
                         }
+                        *held = None;
                     }
                 }
                 route.frames.fetch_add(1, Ordering::Relaxed);
@@ -2720,10 +2743,11 @@ impl SideTable {
 
     /// The reader of ring face `from` holds a datagram no sink had room for
     /// ([`SideOutcome::Held`]): wait until the hold waker finds room for its route (`true`: offer
-    /// it again, [`offer_held`](Self::offer_held)), or for at most [`RING_HOLD_WAIT`] (`false`:
-    /// give it up, [`give_up_held`](Self::give_up_held)). `true` at once for a face whose route
+    /// it again, [`offer_held`](Self::offer_held)), or for at most `wait`, what is left of
+    /// [`RING_HOLD_WAIT`] since the frame was first held (`false`: give it up,
+    /// [`give_up_held`](Self::give_up_held)). `true` at once for a face whose route
     /// is gone, which the frame offered again then says.
-    pub async fn ring_room(&self, from: FaceId, runtime: &dyn Runtime) -> bool {
+    pub async fn ring_room(&self, from: FaceId, runtime: &dyn Runtime, wait: Duration) -> bool {
         let Some(route) = self.ring_route(from) else {
             return true;
         };
@@ -2732,14 +2756,19 @@ impl SideTable {
         };
         tokio::select! {
             _ = ring.room.notified() => true,
-            _ = runtime.sleep(RING_HOLD_WAIT) => false,
+            _ = runtime.sleep(wait) => false,
         }
     }
 
     /// A held ring datagram waited [`RING_HOLD_WAIT`] for room: it is lost to the full sinks as
     /// any datagram they had no room for, counted `sink_full`, and the reader reads on (the next
     /// frame that finds no room is held, and the hold told again, so the writer stays stopped).
-    pub fn give_up_held(&self) -> SideOutcome {
+    pub fn give_up_held(&self, from: FaceId) -> SideOutcome {
+        if let Some(route) = self.ring_route(from)
+            && let Some(ring) = &route.ring
+        {
+            ring.held.lock().unwrap().take();
+        }
         self.dropped(SideDrop::SinkFull)
     }
 
@@ -2780,7 +2809,11 @@ impl SideTable {
             if !ring.hold.load(Ordering::Relaxed) {
                 continue;
             }
-            if Self::has_datagram_room(route, faces, now) {
+            let room = match ring.held.lock().unwrap().as_ref() {
+                Some(frame) => self.has_room(route, frame, SideClass::Datagram, faces, now),
+                None => Self::has_datagram_room(route, faces, now),
+            };
+            if room {
                 ring.tell(route, faces, false, |r| {
                     r.hold.swap(false, Ordering::Relaxed)
                 });
