@@ -481,19 +481,19 @@ fn a_sink_without_room_sets_hold_and_the_senders_latest_queue_coalesces() {
         "no note while nothing changes"
     );
 
-    // Held, and the sender stops (a held sender sends nothing): the sweep clears the hold
-    // when room is back, so the author is not left to the two-second staleness.
+    // Held, and the sender stops (a held sender sends nothing): the hold waker's look clears
+    // the hold when room is back (the engine's waker is whole-engine tested below).
     receiver.log.full.store(true, Ordering::Relaxed);
     fx.on_frame(3, datagram(ID, 5));
     assert_eq!(ring.feedback().last().map(|f| f.hold), Some(true));
-    fx.table.release_holds(&fx.faces);
+    assert_eq!(fx.table.release_holds(&fx.faces), (0, 1), "still no room");
     assert_eq!(
         ring.feedback().last().map(|f| f.hold),
         Some(true),
         "still no room: still held"
     );
     receiver.log.full.store(false, Ordering::Relaxed);
-    fx.table.release_holds(&fx.faces);
+    assert_eq!(fx.table.release_holds(&fx.faces), (1, 0));
     assert_eq!(ring.feedback().last().map(|f| f.hold), Some(false));
 }
 
@@ -997,6 +997,63 @@ async fn the_stream_lane_declares_its_wait_to_the_ring_refreshes_it_and_clears_i
     .await;
     assert_eq!(waiting(&hring), 3, "no note while nothing waits");
     assert_eq!(hring.feedback().last().unwrap().sink_limit, 1_300);
+}
+
+/// A datagram from the ring that no sink has room for sets the hold, and the ring's author then
+/// sends nothing (the carrier refuses its datagrams `Full` while the hold is set): so the hold
+/// must be cleared **when room returns**, by the table's hold waker, with no further frame from
+/// the ring and not by the 1 s sweep (frozen here: its sleep never ends within the test).
+#[tokio::test]
+async fn the_hold_clears_within_milliseconds_of_room_returning_with_no_further_frame() {
+    let rt = WarpRuntime::new(1_000_000_000_000_000_000, Warp::Frozen);
+    let (s, hs) = face(1, FaceKind::App);
+    let (r, hr) = face(2, FaceKind::App);
+    let (ring, hring) = ring_face(3);
+    let (e, _sd) = EngineBuilder::new(EngineConfig::default())
+        .runtime(rt.clone())
+        .face(s)
+        .face(r)
+        .face(ring)
+        .build()
+        .await
+        .expect("engine build");
+    e.fib().add_nexthop(&"/chan".parse().unwrap(), FaceId(1), 0);
+    e.side()
+        .bind_ring(SideId(ID), FaceId(1), FaceId(3), b"ring-a", None)
+        .unwrap();
+    session(&hr, &hs, "one", ID).await;
+    eventually("the sink is installed", || e.side().sinks(SideId(ID)) == 1).await;
+    let held = |h: &Handle| h.feedback().last().is_some_and(|f| f.hold);
+
+    hr.log.full.store(true, Ordering::Relaxed);
+    hring.inject(datagram(ID, 1));
+    eventually("the datagram is dropped and the hold set", || {
+        e.side().stats().sink_full == 1 && held(&hring)
+    })
+    .await;
+    // Still no room: still held, and the waker does not tell the face again and again.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(held(&hring), "no room yet: still held");
+    let notes = hring.feedback().len();
+
+    let frames_in = e.side().stats().frames_in;
+    hr.log.full.store(false, Ordering::Relaxed);
+    let back = std::time::Instant::now();
+    while held(&hring) {
+        assert!(
+            back.elapsed() < Duration::from_millis(100),
+            "the hold was not cleared within 100 ms of room returning: {:?}",
+            hring.feedback()
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let fb = hring.feedback();
+    assert_eq!(fb.len(), notes + 1, "one note clears it: {fb:?}");
+    assert_eq!(
+        e.side().stats().frames_in,
+        frames_in,
+        "no further frame was needed"
+    );
 }
 
 // ---- review fixes ----

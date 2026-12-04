@@ -140,8 +140,6 @@ pub async fn run_rib_expiry_task(
                     face_table.remove(ring);
                     side.remove_face(ring);
                 }
-                // A held ring author sends nothing, so nothing else would clear its hold.
-                side.release_holds(&face_table);
             }
         }
     }

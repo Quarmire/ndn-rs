@@ -1094,6 +1094,9 @@ pub struct SideTable {
     ring_count: AtomicUsize,
     /// Ring faces whose registrant left, for the engine to remove ([`take_orphan_rings`]).
     orphans: Mutex<Vec<FaceId>>,
+    /// Notified when a ring route's datagram hold is set: what the hold waker
+    /// ([`run_hold_waker`]) parks on.
+    held: tokio::sync::Notify,
 }
 
 impl SideTable {
@@ -1125,6 +1128,7 @@ impl SideTable {
             rings: Mutex::new(Rings::default()),
             ring_count: AtomicUsize::new(0),
             orphans: Mutex::new(Vec::new()),
+            held: tokio::sync::Notify::new(),
         }
     }
 
@@ -1480,6 +1484,7 @@ impl SideTable {
                             r.hold.swap(!room, Ordering::Relaxed) == room
                         });
                         if !room {
+                            self.held.notify_one();
                             return self.dropped(SideDrop::SinkFull);
                         }
                     }
@@ -2706,25 +2711,36 @@ impl SideTable {
         }
     }
 
-    /// Clear the hold of each ring route whose sinks have room for a datagram again. A held
-    /// author sends nothing, so no frame would come to clear it: the engine calls this every
-    /// second, and the hold is then never left to the two seconds after which the author
-    /// ignores it.
-    pub fn release_holds(&self, faces: &FaceTable) {
+    /// One look of the hold waker ([`run_hold_waker`]): clear the hold of each ring route whose
+    /// sinks have room for a datagram again, telling its ring face `hold: false` (one note each).
+    /// A held author sends nothing (its carrier refuses its datagrams while the hold is set), so
+    /// no frame of its would clear it. Every held route is looked at on every look, so one route
+    /// whose sink stays full holds back no other. Returns how many holds this look cleared and
+    /// how many are still set. Never blocks, allocates nothing.
+    pub fn release_holds(&self, faces: &FaceTable) -> (usize, usize) {
+        let (mut cleared, mut held) = (0, 0);
         if self.ring_count.load(Ordering::Relaxed) == 0 {
-            return;
+            return (cleared, held);
         }
         let now = self.now();
-        for (_, route) in self.snapshot() {
+        for entry in self.routes.iter() {
+            let route = entry.value();
             let Some(ring) = &route.ring else {
                 continue;
             };
-            if ring.hold.load(Ordering::Relaxed) && Self::has_datagram_room(&route, faces, now) {
-                ring.tell(&route, faces, false, |r| {
+            if !ring.hold.load(Ordering::Relaxed) {
+                continue;
+            }
+            if Self::has_datagram_room(route, faces, now) {
+                ring.tell(route, faces, false, |r| {
                     r.hold.swap(false, Ordering::Relaxed)
                 });
+                cleared += 1;
+            } else {
+                held += 1;
             }
         }
+        (cleared, held)
     }
 
     /// Whether some live sink of `route` takes a datagram now, by the class hint alone (there
@@ -2744,6 +2760,55 @@ impl SideTable {
             }
         }
         !live
+    }
+}
+
+/// The first sleep between two looks for room at a sink, by a sender held back for want of it
+/// ([`SideTable::room`]) and by the hold waker ([`run_hold_waker`]).
+pub const ROOM_RECHECK: Duration = Duration::from_millis(1);
+/// The sleep between looks doubles, to 16 times [`ROOM_RECHECK`], after each this many looks
+/// that found no room.
+pub const ROOM_BACKOFF_EVERY: u32 = 32;
+
+/// The sleep before look number `looks` (from 0) of a wait for room: [`ROOM_RECHECK`] for the
+/// first [`ROOM_BACKOFF_EVERY`], then 2, 4, 8 and at most 16 ms, so a sink that stays full is
+/// looked at 60 times a second, not 1,000. The one schedule of every wait for room at a sink.
+pub fn room_backoff(looks: u32) -> Duration {
+    ROOM_RECHECK * (1 << (looks / ROOM_BACKOFF_EVERY).min(4))
+}
+
+/// The table's **hold waker**: clears a ring route's datagram hold as soon as a sink has room
+/// again ([`SideTable::release_holds`]), so the ring's author is told `hold: false` within
+/// milliseconds and with no frame of its own (it sends none while held). Parked on the table's
+/// `held` notice while no hold is set: setting one notifies it, and a notice given while it
+/// looks is kept for its next wait, so no hold is missed. While any hold is set it looks every
+/// [`room_backoff`] (1 ms, backing off to 16 ms while no hold clears, back to 1 ms when one
+/// does): never a spin. Ends with `cancel`.
+pub async fn run_hold_waker(
+    side: Arc<SideTable>,
+    faces: Arc<FaceTable>,
+    cancel: tokio_util::sync::CancellationToken,
+    runtime: Arc<dyn Runtime>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = side.held.notified() => {}
+        }
+        let mut looks = 0u32;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = runtime.sleep(room_backoff(looks)) => {}
+            }
+            match side.release_holds(&faces) {
+                (_, 0) => break,
+                (0, _) => looks = looks.saturating_add(1),
+                _ => looks = 0,
+            }
+        }
     }
 }
 

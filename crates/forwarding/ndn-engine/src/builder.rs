@@ -588,6 +588,14 @@ impl EngineBuilder {
             });
         }
 
+        // A ring route's datagram hold is cleared the moment a sink has room again.
+        tasks.spawn(crate::side::run_hold_waker(
+            Arc::clone(&side),
+            Arc::clone(&face_table),
+            cancel.clone(),
+            Arc::clone(&runtime),
+        ));
+
         // G1: build the congestion-feedback bridge (opt-in). The source is driven by
         // the signal driver below; the feedback handle is given to the dispatcher.
         let congestion_fb = if let Some(cfg) = self.congestion_feedback {

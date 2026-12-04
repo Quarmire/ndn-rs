@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use ndn_engine::ForwarderEngine;
 use ndn_engine::rib::RibRoute;
+use ndn_engine::side::room_backoff;
 // Same `InProcFace` type on both targets; the wasm path imports it straight
 // from `ndn-face-local` to avoid `ndn-face`'s OS-socket transports.
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,11 +52,9 @@ use crate::node::ConnectionProvider;
 use crate::{Consumer, Node, Producer};
 use ndn_transport::side_header::SideHeader;
 
-/// Yields before a sender that was refused `Full` sleeps between looks for room, and the sleep.
+/// Yields before a sender that was refused `Full` sleeps between looks for room; the sleeps are
+/// the side table's one schedule ([`room_backoff`]).
 const ROOM_YIELDS: u32 = 256;
-const ROOM_RECHECK: Duration = Duration::from_millis(1);
-/// The sleep doubles (to 16 times `ROOM_RECHECK`) after each this many looks.
-const ROOM_BACKOFF_EVERY: u32 = 32;
 /// The longest `side_ready` waits for room on the routes it was refused for.
 const ROOM_WAIT_MAX: Duration = Duration::from_secs(1);
 
@@ -277,7 +276,7 @@ impl Connection for EngineConnection {
                     yields += 1;
                     tokio::task::yield_now().await;
                 } else {
-                    let step = ROOM_RECHECK * (1 << (sleeps / ROOM_BACKOFF_EVERY).min(4));
+                    let step = room_backoff(sleeps);
                     sleeps += 1;
                     pause(step).await;
                 }
@@ -328,7 +327,7 @@ impl Connection for EngineConnection {
                 yields += 1;
                 tokio::task::yield_now().await;
             } else {
-                let step = ROOM_RECHECK * (1 << (sleeps / ROOM_BACKOFF_EVERY).min(4));
+                let step = room_backoff(sleeps);
                 sleeps += 1;
                 waited += step;
                 pause(step).await;
