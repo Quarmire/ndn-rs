@@ -360,6 +360,8 @@ pub(crate) struct Fifo {
     inflight: usize,
     /// Items that are fragments (so a queue with none skips the scans below).
     frags: usize,
+    /// Items that are checkpoints, the one in a frame being written included.
+    checkpoints: u32,
     /// Frames the items pushed since the last checkpoint item will take (see
     /// [`Self::frames_since_checkpoint`]), and the messages in the one still open to the next.
     cut_frames: usize,
@@ -416,6 +418,11 @@ impl Fifo {
         self.frags > 0
     }
 
+    /// How many checkpoints wait, the one in a frame being written included.
+    pub(crate) fn checkpoints(&self) -> u32 {
+        self.checkpoints
+    }
+
     fn forget(&mut self, p: &Pending) {
         self.data_bytes -= weight(p.payload.len());
         if p.frag.is_some() {
@@ -452,6 +459,7 @@ impl Fifo {
                 self.cut_octets += limits::FRAME_OVERHEAD + body.len();
             }
             Item::Checkpoint { .. } => {
+                self.checkpoints += 1;
                 self.cut_frames = 0;
                 self.cut_run = 0;
                 self.cut_octets = 0;
@@ -493,8 +501,10 @@ impl Fifo {
     pub(crate) fn finish(&mut self, mut each: impl FnMut(Item)) {
         for _ in 0..self.inflight {
             if let Some(item) = self.items.pop_front() {
-                if let Item::Data(p) = &item {
-                    self.forget(p);
+                match &item {
+                    Item::Data(p) => self.forget(p),
+                    Item::Checkpoint { .. } => self.checkpoints -= 1,
+                    Item::Control { .. } => {}
                 }
                 each(item);
             }
@@ -543,20 +553,39 @@ impl Fifo {
         Some(first)
     }
 
-    /// Remove every fragment of the run that began at `first_seq` (checkpoints and control
-    /// items between them stay).
+    /// Remove every fragment of the run that began at `first_seq`, and the checkpoints between
+    /// them: they were queued with the run (channel.md §19.4 item 3), cut nothing once it is gone,
+    /// and left behind they are written, each signed, before what was queued after them (control
+    /// items between the fragments stay). The run has not begun: all its fragments are queued.
     fn remove_run(&mut self, first_seq: u64) {
-        let (mut bytes, mut n) = (0usize, 0usize);
-        self.items.retain(|item| match item {
-            Item::Data(p) if p.frag.as_ref().is_some_and(|f| f.first_seq == first_seq) => {
-                bytes += weight(p.payload.len());
-                n += 1;
-                false
+        let of_run = |item: &Item| match item {
+            Item::Data(p) => p.frag.as_ref().is_some_and(|f| f.first_seq == first_seq),
+            _ => false,
+        };
+        let Some(lo) = self.items.iter().position(of_run) else {
+            return;
+        };
+        let hi = self.items.iter().rposition(of_run).unwrap_or(lo);
+        let (mut bytes, mut n, mut checkpoints, mut at) = (0usize, 0usize, 0u32, 0usize);
+        self.items.retain(|item| {
+            let i = at;
+            at += 1;
+            match item {
+                Item::Data(p) if of_run(item) => {
+                    bytes += weight(p.payload.len());
+                    n += 1;
+                    false
+                }
+                Item::Checkpoint { .. } if lo < i && i < hi => {
+                    checkpoints += 1;
+                    false
+                }
+                _ => true,
             }
-            _ => true,
         });
         self.data_bytes -= bytes;
         self.frags -= n;
+        self.checkpoints -= checkpoints;
     }
 
     /// A newer message of name `id` replaces the older ones that have not begun to be written:
@@ -589,7 +618,7 @@ impl Fifo {
         self.inflight = 0;
         self.data_bytes = 0;
         self.frags = 0;
-        self.cut_frames = 0;
+        self.checkpoints = 0;
         self.cut_run = 0;
         self.cut_octets = 0;
         self.items.drain(..).collect()

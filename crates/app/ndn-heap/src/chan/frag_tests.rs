@@ -1346,6 +1346,59 @@ async fn a_latest_datagram_emitted_during_a_run_that_takes_seconds_does_not_end_
     );
 }
 
+/// A flood of 1 MiB `Latest` messages over a stream whose frames are the ring's (128 KiB: nine
+/// fragments a message, and one checkpoint between the eighth and the ninth, channel.md §19.4):
+/// a newer message replaces the older runs that have not begun (of its name, and of the others to
+/// make room in the queue), **and the checkpoint queued between a replaced run's fragments goes
+/// with it**. Left in the FIFO, every replaced run's checkpoint stayed: the writer signed and wrote
+/// one orphan checkpoint after another, the runs queued behind them were replaced before it
+/// reached them, and nothing of the flood arrived (R33: 1 MiB `Latest` over the origin ring
+/// delivered nothing in 3 of 3 runs). Bob emits without the writer running between emissions.
+#[tokio::test(flavor = "current_thread")]
+async fn a_replaced_run_takes_its_checkpoint_with_it_and_the_newest_of_a_flood_arrives() {
+    let ring_frames = LinkConfig {
+        stream_frame_max: 128 * 1024,
+        ..LinkConfig::default()
+    };
+    let mut ck = ck(ChannelMode::Latest, latest(), ring_frames).await;
+    ck.pause_tick();
+    let bob = ck.bob().space(&space()).expect("bob holds the space");
+    let tx = ck
+        .bob()
+        .inner
+        .chan
+        .tx
+        .get(&space(), ChannelMode::Latest, 0)
+        .expect("bob's channel");
+    let (names, count) = (4u32, 200u32);
+    let mut newest = None;
+    for i in 0..count {
+        let at = path((i % names) as u8);
+        let bytes = pattern(MIB, (i % 251) as u8);
+        bob.emit(&at, bytes.clone(), EmitOptions::latest())
+            .now_or_never()
+            .expect("a Latest emission never waits")
+            .expect("bob emits");
+        newest = Some((at, bytes));
+    }
+    let queued = tx.checkpoints_queued();
+    assert!(
+        queued <= 2 * names,
+        "{count} emissions over {names} names left {queued} checkpoints queued: the replaced \
+         runs' checkpoints stayed behind"
+    );
+    let carol = Arc::clone(&ck.carol().inner);
+    let _pump = Pump::start(&ck.link, ck.carol());
+    latest_values(
+        &mut ck.items,
+        &[newest.expect("emitted")],
+        "the newest emission",
+        true,
+        || rx_report(&carol.chan.stats.rx),
+    )
+    .await;
+}
+
 /// The frames a channel queues are cut by checkpoints by what is queued, control frames included
 /// (security review 3, M-2). Each fresh name queues a `BIND` and then its message, two frames, and
 /// a megabyte-weighted FIFO bound (64 octets a message) does not limit frames that weigh nothing:

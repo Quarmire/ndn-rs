@@ -404,9 +404,6 @@ pub(crate) struct ClaimRefused {
 struct Ckpt {
     /// One past the last sequence the last checkpoint covered: the next begins here.
     hi: u64,
-    /// Checkpoint items queued on the stream and not yet written. A new one is not queued while
-    /// one waits: it lists everything sent by the time it is written.
-    queued: u32,
     /// The period timer is running: it was armed by the first frame sent since the last
     /// checkpoint and fires one period after it.
     armed: bool,
@@ -635,7 +632,6 @@ impl State {
         {
             let seq = self.take_seq();
             self.fifo.push(Item::Checkpoint { seq });
-            self.ckpt.queued += 1;
             self.ckpt.last = Some(Instant::now());
         }
     }
@@ -708,7 +704,6 @@ impl State {
         for _ in 0..lost {
             stats.lost_closed.bump();
         }
-        self.ckpt.queued = 0;
     }
 }
 
@@ -1165,7 +1160,7 @@ impl TxChannel {
     /// How many checkpoints wait in the stream's FIFO.
     #[cfg(test)]
     pub(crate) fn checkpoints_queued(&self) -> u32 {
-        self.state.lock().ckpt.queued
+        self.state.lock().fifo.checkpoints()
     }
 
     /// Reserve a sequence for a checkpoint and queue it on the stream's FIFO, in the order of the
@@ -1188,7 +1183,7 @@ impl TxChannel {
             return Err(NotQueued::Never);
         }
         if why != Why::End && why != Why::Fragment {
-            if st.ckpt.queued > 0 {
+            if st.fifo.checkpoints() > 0 {
                 return Err(NotQueued::Waiting);
             }
             if why != Why::Octets {
@@ -1203,7 +1198,6 @@ impl TxChannel {
         }
         let seq = st.take_seq();
         st.fifo.push(Item::Checkpoint { seq });
-        st.ckpt.queued += 1;
         st.ckpt.last = Some(now);
         Ok(())
     }
@@ -1227,7 +1221,7 @@ impl TxChannel {
             return;
         }
         if st.ended
-            || st.ckpt.queued > 0
+            || st.fifo.checkpoints() > 0
             || Self::watermark(st) <= st.ckpt.hi
             || !self.slot.get().is_some_and(|c| c.has_stream())
         {
@@ -1294,7 +1288,7 @@ impl TxChannel {
         let Some(cp) = &self.checkpointing else {
             return;
         };
-        if st.ckpt.armed || st.ckpt.queued > 0 || st.ended {
+        if st.ckpt.armed || st.fifo.checkpoints() > 0 || st.ended {
             return;
         }
         self.arm_timer(st, cp.period);
@@ -2614,7 +2608,6 @@ impl TxChannel {
             Done::Control => st.fifo.finish(|_| {}),
             Done::Checkpoint { hi, empty } => {
                 st.fifo.finish(|_| {});
-                st.ckpt.queued = st.ckpt.queued.saturating_sub(1);
                 let rose = sent.is_some() && hi > st.ckpt.hi;
                 if sent.is_some() {
                     st.ckpt.hi = st.ckpt.hi.max(hi);
@@ -2669,7 +2662,6 @@ impl TxChannel {
                 // The signer gave the range up and will not sign it again: the next checkpoint
                 // begins at its end, and what the ring holds now was sent after it.
                 st.fifo.finish(|_| {});
-                st.ckpt.queued = st.ckpt.queued.saturating_sub(1);
                 st.ckpt.hi = st.ckpt.hi.max(hi);
                 st.ckpt.octets = st.sent.bytes();
                 st.ckpt.frames = st.sent.len();
@@ -2821,7 +2813,6 @@ impl TxChannel {
                 let Some(signer) = self.checkpointing.as_ref().map(|c| c.signer.clone()) else {
                     // Queued only by a channel that signs: nothing to write.
                     st.fifo.finish(|_| {});
-                    st.ckpt.queued = st.ckpt.queued.saturating_sub(1);
                     drop(st);
                     return self.pack_stream(carrier);
                 };
