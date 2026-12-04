@@ -128,3 +128,27 @@ fn every_error_says_why_and_what_to_do() {
         "{bad}"
     );
 }
+
+/// R34: every refusal for good — and only those — is a `HeapError::Introduction` naming it, with
+/// the class it has here (`AskOwner`) and its words; the others are no introduction refused.
+#[test]
+fn a_refusal_for_good_is_a_heap_introduction_with_its_words_and_class() {
+    let mut all = refusals();
+    all.push(IntroRefusal::TooLarge);
+    let mut named = std::collections::BTreeSet::new();
+    for why in all {
+        let e = InviteError::Refused(why.clone());
+        match e.introduction() {
+            Some(HeapError::Introduction { code, why: words }) => {
+                assert_eq!(e.next(), NextStep::AskOwner, "{why:?}");
+                assert_eq!(code.next(), e.next(), "{why:?}");
+                assert_eq!(words, why.to_string());
+                named.insert(code.word());
+            }
+            Some(other) => panic!("{why:?} becomes {other:?}"),
+            None => assert_ne!(e.next(), NextStep::AskOwner, "{why:?} is one for good"),
+        }
+    }
+    assert_eq!(named.len(), ndn_heap::IntroRefused::ALL.len());
+    assert!(InviteError::local("disk").introduction().is_none());
+}

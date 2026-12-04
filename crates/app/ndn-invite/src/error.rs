@@ -61,6 +61,18 @@ impl InviteError {
         }
     }
 
+    /// The [`HeapError::Introduction`] this error is when it is a join refused for good (used,
+    /// expired, closed, unknown, a hint of another, too large, the inviter's namespace taken),
+    /// with its words: how a `HolderSpaces::join` says it to an attached app. `None` for any
+    /// other error.
+    pub fn introduction(&self) -> Option<HeapError> {
+        let why = self.refusal()?;
+        Some(HeapError::Introduction {
+            code: why.for_good()?,
+            why: why.to_string(),
+        })
+    }
+
     /// Whether the same call, unchanged, can succeed later.
     pub fn retry(&self) -> bool {
         self.next() == NextStep::RetryLater

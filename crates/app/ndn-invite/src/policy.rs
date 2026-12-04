@@ -347,4 +347,25 @@ impl IntroRefusal {
             IntroRefusal::Forged => 0,
         }
     }
+
+    /// The heap's name for this refusal when it is one for good, which only the code's giver
+    /// mends with a new code ([`NextStep::AskOwner`](ndn_heap::NextStep::AskOwner)); `None` for
+    /// any other.
+    pub fn for_good(&self) -> Option<ndn_heap::IntroRefused> {
+        use ndn_heap::IntroRefused as R;
+        Some(match self {
+            IntroRefusal::Unknown => R::Unknown,
+            IntroRefusal::Used => R::Used,
+            IntroRefusal::Expired => R::Expired,
+            IntroRefusal::Closed => R::Closed,
+            IntroRefusal::HintMismatch { .. } => R::HintMismatch,
+            IntroRefusal::TooLarge => R::TooLarge,
+            IntroRefusal::InviterConflict { .. } => R::InviterConflict,
+            IntroRefusal::WrongProof { .. }
+            | IntroRefusal::Forged
+            | IntroRefusal::Conflict
+            | IntroRefusal::Hint { .. }
+            | IntroRefusal::GoneUnproven { .. } => return None,
+        })
+    }
 }
