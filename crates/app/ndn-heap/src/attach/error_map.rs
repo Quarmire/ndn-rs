@@ -564,11 +564,14 @@ pub const INTRODUCTION: u16 = 12;
 
 /// Whether an error the wire carries as [`INTRODUCTION`] is one this version rebuilds, checked as
 /// it is decoded (the refusal is fail-closed, never [`Failure::Unknown`]): its detail names a
-/// refusal by its word and carries the words, and its next step is that refusal's.
+/// refusal by its word and carries words that are not empty, and its next step is that
+/// refusal's. A record that fails is a decode error, which closes the whole attach link (the
+/// attached node's read loop faults on it); a new word needs a new attach `A_VERSION`.
 pub(crate) fn check_introduction(next: NextStep, d: Option<&Detail>) -> Result<(), WireError> {
     let d = d.ok_or(WireError::Malformed {
         what: "an introduction's refusal (H_REASON 12) lacks the detail with its code and words: \
-               the holder breaks the schema; discard the record",
+               the holder breaks the schema, so the link is closed; update the holder (or the \
+               app) so both speak the same attach version",
     })?;
     let code = d
         .what
@@ -576,19 +579,22 @@ pub(crate) fn check_introduction(next: NextStep, d: Option<&Detail>) -> Result<(
         .and_then(IntroRefused::from_word)
         .ok_or(WireError::Malformed {
             what: "an introduction's refusal (H_REASON 12) names none of unknown, used, expired, \
-                   closed, hint-mismatch, too-large, inviter-conflict: the holder is newer or \
-                   breaks the schema; discard the record (upgrade ndn-heap if the holder is newer)",
+                   closed, hint-mismatch, too-large, inviter-conflict, so the link is closed; \
+                   update the app to a version that knows the word (a holder must not send a \
+                   new word without a new attach A_VERSION)",
         })?;
-    if d.text.is_none() {
+    if d.text.as_deref().is_none_or(str::is_empty) {
         return Err(WireError::Malformed {
             what: "an introduction's refusal (H_REASON 12) lacks its words: the holder breaks \
-                   the schema; discard the record",
+                   the schema, so the link is closed; update the holder (or the app) so both \
+                   speak the same attach version",
         });
     }
     if next != code.next() {
         return Err(WireError::Malformed {
             what: "an introduction's refusal (H_REASON 12) is of the class AskOwner and says \
-                   another: the holder breaks the schema; discard the record",
+                   another: the holder breaks the schema, so the link is closed; update the \
+                   holder (or the app) so both speak the same attach version",
         });
     }
     Ok(())

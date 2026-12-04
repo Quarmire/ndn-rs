@@ -1300,6 +1300,9 @@ fn a_hostile_introduction_refusal_is_a_decode_error_never_an_unknown_failure() {
         Some(Err(e)) => {
             let said = e.to_string();
             assert!(said.contains("introduction"), "{what}: {said}");
+            // The words are true: a bad record of the holder's closes the whole link.
+            assert!(said.contains("the link is closed"), "{what}: {said}");
+            assert!(said.contains("update"), "{what} says what to do: {said}");
         }
         other => panic!("{what} must not decode: {other:?}"),
     };
@@ -1315,6 +1318,14 @@ fn a_hostile_introduction_refusal_is_a_decode_error_never_an_unknown_failure() {
     refused_to_decode(
         intro_refused(NextStep::AskOwner, Some("used"), None),
         "no words",
+    );
+    refused_to_decode(
+        intro_refused(NextStep::AskOwner, Some("used"), Some(String::new())),
+        "empty words",
+    );
+    refused_to_decode(
+        intro_refused(NextStep::AskOwner, Some("used"), Some(" \u{7}\t ".into())),
+        "words that are only blanks and controls",
     );
     refused_to_decode(intro_refused(NextStep::AskOwner, None, None), "no detail");
     // Words over the bound do not cross: refused as they are written or as they are read.
