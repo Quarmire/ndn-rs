@@ -1265,9 +1265,18 @@ pub struct NdrFaceConfig {
     /// Frame NACKs and repair (NDR-MAC-027 to -030); on unless set false.
     #[serde(default)]
     pub repair: Option<bool>,
-    /// NACKs by name (decision 014); off unless set true.
+    /// NACKs by name (decision 014); on unless set false.
     #[serde(default)]
     pub name_nack: Option<bool>,
+    /// A node that never heard a name NACK's Interest hands it up; on unless set false.
+    #[serde(default)]
+    pub name_nack_up: Option<bool>,
+    /// K in the name timeout SRTT + K·RTTVAR.
+    #[serde(default)]
+    pub name_k: Option<f64>,
+    /// The shortest name timeout, ms.
+    #[serde(default)]
+    pub name_floor_ms: Option<f64>,
     /// The most NACKs a node sends for one packet (N_nack).
     #[serde(default)]
     pub n_nack: Option<u8>,
@@ -1313,6 +1322,9 @@ impl NdrFaceConfig {
             ("radio-filter", self.radio_filter.map(on_off)),
             ("repair", self.repair.map(on_off)),
             ("name-nack", self.name_nack.map(on_off)),
+            ("name-nack-up", self.name_nack_up.map(on_off)),
+            ("name-k", n(self.name_k)),
+            ("name-floor-ms", n(self.name_floor_ms)),
             ("n-nack", self.n_nack.map(|v| v.to_string())),
             ("tx-power-index", self.tx_power_index.map(|v| v.to_string())),
             ("seed", self.seed.map(|v| v.to_string())),
