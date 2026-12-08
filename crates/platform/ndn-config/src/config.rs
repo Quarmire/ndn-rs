@@ -1204,7 +1204,7 @@ pub enum FaceConfig {
     /// **NDR (Named Data Radio)**: the NDR link run in the forwarder's process
     /// over broadcast radios (the `ndr-face` crate). Requires `ndn-fwd` built
     /// with the `ndr` feature.
-    Ndr(NdrFaceConfig),
+    Ndr(Box<NdrFaceConfig>),
 }
 
 /// The settings of a [`FaceConfig::Ndr`] face: `ndr_bridge`'s command-line
@@ -1230,6 +1230,9 @@ pub struct NdrFaceConfig {
     pub coverage: Option<String>,
     #[serde(default)]
     pub d_ms: Option<f64>,
+    /// Silence after a partial packet's last fragment before a NACK is considered (decision 014).
+    #[serde(default)]
+    pub tail_ms: Option<f64>,
     #[serde(default)]
     pub theta: Option<f64>,
     /// The name filter.
@@ -1291,6 +1294,7 @@ impl NdrFaceConfig {
             ("frame-bytes", self.frame_bytes.map(|v| v.to_string())),
             ("coverage", s(&self.coverage)),
             ("d-ms", n(self.d_ms)),
+            ("tail-ms", n(self.tail_ms)),
             ("theta", n(self.theta)),
             ("filter", self.filter.map(on_off)),
             ("filter-counters", self.filter_counters.map(|v| v.to_string())),

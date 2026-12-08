@@ -413,13 +413,25 @@ impl StrategyStage {
                     // (ephemeral local port) delivers its packets on a separate
                     // on-demand face, so the same node appears twice in the
                     // face table and the FIB nexthop survives that exclusion.
+                    // An ad hoc face is a shared medium, not one node: sending an Interest
+                    // back out it reaches the other listeners (NFD's isNextHopEligible
+                    // allows the ingress face when it is ad hoc).
+                    let ingress_ad_hoc = self
+                        .face_table
+                        .get(ctx.face_id)
+                        .is_some_and(|f| f.link_type() == ndn_transport::LinkType::AdHoc);
                     let surviving_faces: SmallVec<[ndn_transport::FaceId; 4]> =
                         match peer_host(&self.face_table, ctx.face_id) {
                             Some(ingress_host) => surviving_faces
                                 .into_iter()
                                 .filter(|fid| {
-                                    peer_host(&self.face_table, *fid)
-                                        .is_none_or(|h| h != ingress_host)
+                                    keeps_out_face(
+                                        ctx.face_id,
+                                        &ingress_host,
+                                        ingress_ad_hoc,
+                                        *fid,
+                                        peer_host(&self.face_table, *fid).as_deref(),
+                                    )
                                 })
                                 .collect(),
                             None => surviving_faces,
@@ -485,6 +497,19 @@ impl StrategyStage {
     }
 }
 
+/// Whether an Interest that arrived on `ingress` (whose peer is `ingress_host`)
+/// may leave on `out`: not to the node it came from, unless `out` is the
+/// ingress face itself and that face is ad hoc.
+fn keeps_out_face(
+    ingress: ndn_transport::FaceId,
+    ingress_host: &str,
+    ingress_ad_hoc: bool,
+    out: ndn_transport::FaceId,
+    out_host: Option<&str>,
+) -> bool {
+    (ingress_ad_hoc && out == ingress) || out_host.is_none_or(|h| h != ingress_host)
+}
+
 /// Host extraction, factored out of `peer_host` so it is testable without a
 /// FaceTable.
 fn host_of_remote_uri(uri: &str) -> &str {
@@ -514,6 +539,20 @@ mod tests {
             persistent, on_demand,
             "an ephemeral source port must not make a peer look like a different node"
         );
+    }
+
+    /// An Interest heard on an ad hoc face may go back out that face, to the
+    /// medium's other listeners; another face to the same host is still
+    /// excluded, and a non-ad-hoc ingress face is never used.
+    #[test]
+    fn an_ad_hoc_ingress_face_may_send_back_but_not_to_the_same_node() {
+        use super::keeps_out_face;
+        use ndn_transport::FaceId;
+        let (radio, other) = (FaceId(1), FaceId(2));
+        assert!(keeps_out_face(radio, "medium", true, radio, Some("medium")));
+        assert!(!keeps_out_face(radio, "medium", false, radio, Some("medium")));
+        assert!(!keeps_out_face(radio, "medium", true, other, Some("medium")));
+        assert!(keeps_out_face(radio, "medium", true, other, Some("elsewhere")));
     }
 
     #[test]
