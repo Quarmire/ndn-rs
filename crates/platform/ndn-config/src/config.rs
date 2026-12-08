@@ -1277,6 +1277,9 @@ pub struct NdrFaceConfig {
     /// The shortest name timeout, ms.
     #[serde(default)]
     pub name_floor_ms: Option<f64>,
+    /// Coded repair (decision 015); on unless set false.
+    #[serde(default)]
+    pub coded: Option<bool>,
     /// The most NACKs a node sends for one packet (N_nack).
     #[serde(default)]
     pub n_nack: Option<u8>,
@@ -1325,6 +1328,7 @@ impl NdrFaceConfig {
             ("name-nack-up", self.name_nack_up.map(on_off)),
             ("name-k", n(self.name_k)),
             ("name-floor-ms", n(self.name_floor_ms)),
+            ("coded", self.coded.map(on_off)),
             ("n-nack", self.n_nack.map(|v| v.to_string())),
             ("tx-power-index", self.tx_power_index.map(|v| v.to_string())),
             ("seed", self.seed.map(|v| v.to_string())),
