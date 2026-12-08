@@ -60,6 +60,7 @@ pub(super) fn faces_list_dataset(engine: &ForwarderEngine) -> bytes::Bytes {
             };
         let link_type = match info.kind {
             FaceKind::EtherMulticast | FaceKind::Multicast => 1,
+            FaceKind::Ndr => 2,
             _ => 0,
         };
         let uri = info

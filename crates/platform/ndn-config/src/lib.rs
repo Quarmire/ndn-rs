@@ -32,7 +32,7 @@ pub use ndn_mgmt_wire::{control_parameters, control_response, nfd_command, nfd_d
 pub use config::{
     AcmeTomlConfig, CertSourceConfig, ChallengeConfig, CsConfig, DemoCaConfig, DiscoveryTomlConfig,
     EngineConfig, FaceConfig, FaceKind, ForwarderConfig, ListenersConfig, LoggingConfig,
-    ManagementConfig, MgmtSecurityConfig, NlsrNeighborConfig, NlsrTomlConfig,
+    ManagementConfig, MgmtSecurityConfig, NdrFaceConfig, NlsrNeighborConfig, NlsrTomlConfig,
     ObservabilityTomlConfig, QuicListenerConfig, RadioDeviceConfig, ReflexiveTomlConfig,
     RequireAttestationConfig, RouteConfig, RoutingTomlConfig, SecurityConfig, SelfSignedDevConfig,
     SmtpConfig, StrategyConfig, TrustRuleConfig, WebRtcListenerConfig, WebTransportListenerConfig,

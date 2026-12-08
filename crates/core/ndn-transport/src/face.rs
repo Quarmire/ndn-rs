@@ -104,6 +104,11 @@ pub enum FaceKind {
     /// socket (`0600`, router user) gate operator-level access without
     /// requiring signed Interests.
     Management,
+    /// NDR (Named Data Radio): the NDR link run in the forwarder's process over
+    /// broadcast radios (the `ndr-face` crate). The transport takes and returns
+    /// bare Interests and Data; NDR's own frame header replaces NDNLPv2 on the
+    /// air. `link_type() == AdHoc`.
+    Ndr,
 }
 
 impl FaceKind {
@@ -123,7 +128,8 @@ impl FaceKind {
             | FaceKind::Wfb
             | FaceKind::WifiAware
             | FaceKind::WifiDirect
-            | FaceKind::Multicast => ScopePolicy::AlwaysNonLocal,
+            | FaceKind::Multicast
+            | FaceKind::Ndr => ScopePolicy::AlwaysNonLocal,
             FaceKind::Udp
             | FaceKind::Tcp
             | FaceKind::WebSocket
@@ -137,7 +143,8 @@ impl FaceKind {
     /// Whether this kind frames packets with NDNLPv2 on the wire (the LP
     /// link-service) versus passing bare TLV (in-process / IPC kinds). This is
     /// the *transport-type* axis, independent of `FaceScope`: a loopback UDP
-    /// face is `Local` scope but still LP-framed.
+    /// face is `Local` scope but still LP-framed. `Ndr` passes bare TLV too:
+    /// its link frames packets itself.
     pub fn uses_lp_framing(&self) -> bool {
         match self {
             FaceKind::Unix
@@ -145,7 +152,8 @@ impl FaceKind {
             | FaceKind::Shm
             | FaceKind::Internal
             | FaceKind::Compute
-            | FaceKind::Management => false,
+            | FaceKind::Management
+            | FaceKind::Ndr => false,
             FaceKind::Udp
             | FaceKind::Tcp
             | FaceKind::Ethernet
@@ -193,6 +201,7 @@ impl core::fmt::Display for FaceKind {
             Self::WebRtc => "web-rtc",
             Self::Quic => "quic",
             Self::Management => "management",
+            Self::Ndr => "ndr",
         })
     }
 }
@@ -221,6 +230,7 @@ impl core::str::FromStr for FaceKind {
             "web-transport" => Ok(Self::WebTransport),
             "quic" => Ok(Self::Quic),
             "management" => Ok(Self::Management),
+            "ndr" => Ok(Self::Ndr),
             _ => Err(()),
         }
     }

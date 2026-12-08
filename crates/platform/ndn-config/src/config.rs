@@ -949,6 +949,14 @@ fn validate_face_config(face: &FaceConfig) -> Result<(), ConfigError> {
                 }
             }
         }
+        FaceConfig::Ndr(c) => {
+            let media = [c.radio.is_some(), c.medium.is_some(), c.monitor.is_some()];
+            if media.iter().filter(|&&m| m).count() != 1 || c.radio.is_some() != c.ch.is_some() {
+                return Err(ConfigError::Invalid(
+                    "ndr face needs exactly one medium: radio with ch, medium, or monitor".into(),
+                ));
+            }
+        }
         FaceConfig::Unix { .. } | FaceConfig::EtherMulticast { .. } => {}
     }
     Ok(())
@@ -1193,6 +1201,119 @@ pub enum FaceConfig {
         /// The radio capabilities bound into this medium (≥1).
         radios: Vec<RadioDeviceConfig>,
     },
+    /// **NDR (Named Data Radio)**: the NDR link run in the forwarder's process
+    /// over broadcast radios (the `ndr-face` crate). Requires `ndn-fwd` built
+    /// with the `ndr` feature.
+    Ndr(NdrFaceConfig),
+}
+
+/// The settings of a [`FaceConfig::Ndr`] face: `ndr_bridge`'s command-line
+/// options, under the same names. Exactly one medium: `radio` (USB product IDs
+/// in hex, comma-separated) with `ch`, `medium` (`udp:GROUP:PORT`, the test
+/// medium) or `monitor` (a monitor-mode interface). Unset ⇒ the link's default.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct NdrFaceConfig {
+    #[serde(default)]
+    pub radio: Option<String>,
+    #[serde(default)]
+    pub ch: Option<u8>,
+    #[serde(default)]
+    pub medium: Option<String>,
+    #[serde(default)]
+    pub monitor: Option<String>,
+    /// Largest NDR payload per frame, 64–2268 bytes.
+    #[serde(default)]
+    pub frame_bytes: Option<u32>,
+    /// Suppression: `ndr`, `name` or `off`.
+    #[serde(default)]
+    pub coverage: Option<String>,
+    #[serde(default)]
+    pub d_ms: Option<f64>,
+    #[serde(default)]
+    pub theta: Option<f64>,
+    /// The name filter.
+    #[serde(default)]
+    pub filter: Option<bool>,
+    #[serde(default)]
+    pub filter_counters: Option<u64>,
+    #[serde(default)]
+    pub filter_hashes: Option<u32>,
+    /// Rate control, its ladder (`legacy` or `ht`) and tunables.
+    #[serde(default)]
+    pub rate: Option<bool>,
+    #[serde(default)]
+    pub ladder: Option<String>,
+    #[serde(default)]
+    pub ramp_ms: Option<f64>,
+    #[serde(default)]
+    pub margin_db: Option<f64>,
+    #[serde(default)]
+    pub window_ms: Option<f64>,
+    #[serde(default)]
+    pub hold_ms: Option<f64>,
+    #[serde(default)]
+    pub loss_pct: Option<f64>,
+    #[serde(default)]
+    pub loss_min_sends: Option<u32>,
+    /// The radio's own name filter (with `monitor` only).
+    #[serde(default)]
+    pub radio_filter: Option<bool>,
+    /// Frame NACKs and repair (NDR-MAC-027 to -030); on unless set false.
+    #[serde(default)]
+    pub repair: Option<bool>,
+    /// The most NACKs a node sends for one packet (N_nack).
+    #[serde(default)]
+    pub n_nack: Option<u8>,
+    #[serde(default)]
+    pub tx_power_index: Option<u8>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Seconds between stats log lines (0: only at exit).
+    #[serde(default)]
+    pub stats_secs: Option<u64>,
+}
+
+impl NdrFaceConfig {
+    /// The settings as `key → value` options for the NDR face factory
+    /// (`FaceParams::opts`), switches as `on`/`off`.
+    pub fn opts(&self) -> Vec<(String, String)> {
+        fn on_off(b: bool) -> String {
+            if b { "on" } else { "off" }.to_string()
+        }
+        let s = |v: &Option<String>| v.clone();
+        let n = |v: Option<f64>| v.map(|x| x.to_string());
+        [
+            ("radio", s(&self.radio)),
+            ("ch", self.ch.map(|v| v.to_string())),
+            ("medium", s(&self.medium)),
+            ("monitor", s(&self.monitor)),
+            ("frame-bytes", self.frame_bytes.map(|v| v.to_string())),
+            ("coverage", s(&self.coverage)),
+            ("d-ms", n(self.d_ms)),
+            ("theta", n(self.theta)),
+            ("filter", self.filter.map(on_off)),
+            ("filter-counters", self.filter_counters.map(|v| v.to_string())),
+            ("filter-hashes", self.filter_hashes.map(|v| v.to_string())),
+            ("rate", self.rate.map(on_off)),
+            ("ladder", s(&self.ladder)),
+            ("ramp-ms", n(self.ramp_ms)),
+            ("margin-db", n(self.margin_db)),
+            ("window-ms", n(self.window_ms)),
+            ("hold-ms", n(self.hold_ms)),
+            ("loss-pct", n(self.loss_pct)),
+            ("loss-min-sends", self.loss_min_sends.map(|v| v.to_string())),
+            ("radio-filter", self.radio_filter.map(on_off)),
+            ("repair", self.repair.map(on_off)),
+            ("n-nack", self.n_nack.map(|v| v.to_string())),
+            ("tx-power-index", self.tx_power_index.map(|v| v.to_string())),
+            ("seed", self.seed.map(|v| v.to_string())),
+            ("stats-secs", self.stats_secs.map(|v| v.to_string())),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k.to_string(), v)))
+        .collect()
+    }
 }
 
 /// One radio capability bound into a [`FaceConfig::Radio`] medium.
@@ -1760,6 +1881,34 @@ channel = 161
             }],
         };
         assert!(validate_face_config(&usb).is_ok());
+    }
+
+    #[test]
+    fn ndr_face_settings_become_the_face_options() {
+        let toml = r#"
+[[face]]
+kind = "ndr"
+monitor = "mon0"
+frame-bytes = 1600
+d-ms = 20
+filter = false
+radio-filter = true
+"#;
+        let cfg = ForwarderConfig::from_str(toml).unwrap();
+        let FaceConfig::Ndr(ndr) = &cfg.faces[0] else { panic!("expected an ndr face, got {:?}", cfg.faces[0]) };
+        let mut opts = ndr.opts();
+        opts.sort();
+        let want: Vec<(String, String)> =
+            [("d-ms", "20"), ("filter", "off"), ("frame-bytes", "1600"), ("monitor", "mon0"), ("radio-filter", "on")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        assert_eq!(opts, want, "only the settings given, under ndr_bridge's names");
+        // No medium, two media, and a radio without its channel are refused.
+        assert!(ForwarderConfig::from_str("[[face]]\nkind = \"ndr\"\n").is_err());
+        assert!(ForwarderConfig::from_str("[[face]]\nkind = \"ndr\"\nmonitor = \"mon0\"\nmedium = \"udp:239.77.0.1:7777\"\n").is_err());
+        assert!(ForwarderConfig::from_str("[[face]]\nkind = \"ndr\"\nradio = \"8812\"\n").is_err());
+        assert!(ForwarderConfig::from_str("[[face]]\nkind = \"ndr\"\nradio = \"8812\"\nch = 48\n").is_ok());
     }
 
     #[test]
