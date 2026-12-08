@@ -1265,6 +1265,9 @@ pub struct NdrFaceConfig {
     /// Frame NACKs and repair (NDR-MAC-027 to -030); on unless set false.
     #[serde(default)]
     pub repair: Option<bool>,
+    /// NACKs by name (decision 014); off unless set true.
+    #[serde(default)]
+    pub name_nack: Option<bool>,
     /// The most NACKs a node sends for one packet (N_nack).
     #[serde(default)]
     pub n_nack: Option<u8>,
@@ -1309,6 +1312,7 @@ impl NdrFaceConfig {
             ("loss-min-sends", self.loss_min_sends.map(|v| v.to_string())),
             ("radio-filter", self.radio_filter.map(on_off)),
             ("repair", self.repair.map(on_off)),
+            ("name-nack", self.name_nack.map(on_off)),
             ("n-nack", self.n_nack.map(|v| v.to_string())),
             ("tx-power-index", self.tx_power_index.map(|v| v.to_string())),
             ("seed", self.seed.map(|v| v.to_string())),
