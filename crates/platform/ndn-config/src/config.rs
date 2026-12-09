@@ -1292,6 +1292,27 @@ pub struct NdrFaceConfig {
     /// The most NACKs a node sends for one packet (N_nack).
     #[serde(default)]
     pub n_nack: Option<u8>,
+    /// Interest rate control (decision 022); off unless set true.
+    #[serde(default)]
+    pub interest_rate: Option<bool>,
+    /// Which Data signal sets an Interest's rate: "weakest" (default) or "strongest" (decision 022).
+    #[serde(default)]
+    pub interest_target: Option<String>,
+    /// Interest back-pressure: the most Interests per prefix on air awaiting Data (decision 022; 0 or unset: no limit).
+    #[serde(default)]
+    pub interest_window: Option<u32>,
+    /// Riders (decision 025): the most Interests carried in one frame's header (0 or unset: off).
+    #[serde(default)]
+    pub riders: Option<u8>,
+    /// With riders: how long a due Interest may wait for a carrier, ms.
+    #[serde(default)]
+    pub rider_hold_ms: Option<f64>,
+    /// With riders: an Interest may ride a frame sent at a faster rate than its own.
+    #[serde(default)]
+    pub riders_faster: Option<bool>,
+    /// A-MSDU batching on transmit (decision 025): at most this many bytes of NDR frames per A-MSDU (0 or unset: off).
+    #[serde(default)]
+    pub amsdu_bytes: Option<u16>,
     #[serde(default)]
     pub tx_power_index: Option<u8>,
     #[serde(default)]
@@ -1342,6 +1363,13 @@ impl NdrFaceConfig {
             ("drop-first-data", self.drop_first_data.map(|v| v.to_string())),
             ("coded", self.coded.map(on_off)),
             ("n-nack", self.n_nack.map(|v| v.to_string())),
+            ("interest-rate", self.interest_rate.map(on_off)),
+            ("interest-target", s(&self.interest_target)),
+            ("interest-window", self.interest_window.map(|v| v.to_string())),
+            ("riders", self.riders.map(|v| v.to_string())),
+            ("rider-hold-ms", n(self.rider_hold_ms)),
+            ("riders-faster", self.riders_faster.map(on_off)),
+            ("amsdu-bytes", self.amsdu_bytes.map(|v| v.to_string())),
             ("tx-power-index", self.tx_power_index.map(|v| v.to_string())),
             ("seed", self.seed.map(|v| v.to_string())),
             ("stats-secs", self.stats_secs.map(|v| v.to_string())),
@@ -1929,16 +1957,35 @@ frame-bytes = 1600
 d-ms = 20
 filter = false
 radio-filter = true
+interest-rate = true
+interest-target = "strongest"
+interest-window = 8
+riders = 4
+rider-hold-ms = 2
+riders-faster = true
+amsdu-bytes = 4000
 "#;
         let cfg = ForwarderConfig::from_str(toml).unwrap();
         let FaceConfig::Ndr(ndr) = &cfg.faces[0] else { panic!("expected an ndr face, got {:?}", cfg.faces[0]) };
         let mut opts = ndr.opts();
         opts.sort();
-        let want: Vec<(String, String)> =
-            [("d-ms", "20"), ("filter", "off"), ("frame-bytes", "1600"), ("monitor", "mon0"), ("radio-filter", "on")]
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+        let want: Vec<(String, String)> = [
+            ("amsdu-bytes", "4000"),
+            ("d-ms", "20"),
+            ("filter", "off"),
+            ("frame-bytes", "1600"),
+            ("interest-rate", "on"),
+            ("interest-target", "strongest"),
+            ("interest-window", "8"),
+            ("monitor", "mon0"),
+            ("radio-filter", "on"),
+            ("rider-hold-ms", "2"),
+            ("riders", "4"),
+            ("riders-faster", "on"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
         assert_eq!(opts, want, "only the settings given, under ndr_bridge's names");
         // No medium, two media, and a radio without its channel are refused.
         assert!(ForwarderConfig::from_str("[[face]]\nkind = \"ndr\"\n").is_err());
