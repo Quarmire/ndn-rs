@@ -739,15 +739,24 @@ fn now_ns() -> u64 {
 /// so a genuine retransmission always clears this and a packet burst does not.
 const RETX_SUPPRESS_NS: u64 = 10_000_000;
 
-/// Whether a fresh-nonce Interest aggregating onto an existing entry should
-/// be re-forwarded: only if the entry was already forwarded upstream
-/// (`out_records` non-empty) and the suppression window since the most recent
-/// upstream send has elapsed.
+/// Whether a fresh-nonce Interest arriving at an existing entry goes on to the
+/// strategy instead of aggregating.
+///
+/// - Forwarded upstream (`out_records` non-empty): aggregate inside the
+///   suppression window since the most recent upstream send, re-forward after
+///   it (retransmission, lets the strategy fail over).
+/// - Nothing pending upstream (no out-record, no scheduled forward): go to the
+///   strategy. NFD calls the strategy on every arrival; aggregation only saves
+///   a send when a request is already outstanding. An entry can hold no
+///   out-record for its whole lifetime: the strategy saw the first Interest
+///   and sent it nowhere (e.g. multicast never sends an Interest heard on a
+///   radio face back out that face). Aggregating a local Interest onto such
+///   an entry would leave it unforwarded until it times out.
 fn should_retx_reforward(entry: &PitEntry, now_ns: u64) -> bool {
     let last_out = entry.out_records.iter().map(|r| r.sent_at).max();
     match last_out {
         Some(sent_at) => now_ns >= sent_at.saturating_add(RETX_SUPPRESS_NS),
-        None => false,
+        None => !entry.forward_scheduled,
     }
 }
 
@@ -1930,26 +1939,53 @@ mod d09_retx_tests {
         );
     }
 
-    /// A fresh entry with no upstream out-record (never forwarded) must
-    /// aggregate a second arrival, not re-forward — the original is still in
-    /// flight through the strategy.
+    /// An entry whose first Interest the strategy sent nowhere (no
+    /// out-record, no scheduled forward) has nothing pending upstream: a
+    /// second arrival must reach the strategy, not aggregate. This is the
+    /// radio case: an Interest heard on the NDR face, never forwarded, then
+    /// the same Name asked locally.
     #[tokio::test]
-    async fn second_arrival_before_any_forward_aggregates() {
+    async fn second_arrival_with_nothing_pending_upstream_reforwards() {
         let pit = Arc::new(Pit::new());
         let check = check_stage(Arc::clone(&pit));
-        let name: Name = "/d09/retx/inflight".parse().unwrap();
+        let name: Name = "/d09/retx/unforwarded".parse().unwrap();
         let token = PitToken::from_interest(&name);
         let now = now_ns();
         let mut entry = PitEntry::new(Arc::new(name.clone()), now, 4000);
         entry.add_in_record(1, 7, now + 4_000_000_000, None, Selector::default());
-        // No out-record: not yet forwarded.
+        pit.insert(token, entry);
+
+        let wire = InterestBuilder::new(name.clone()).build();
+        let action = check.process(interest_ctx(wire, FaceId(2))).await;
+        assert!(
+            matches!(action, Action::Continue(_)),
+            "with no out-record and no scheduled forward, a second arrival must reach the strategy"
+        );
+        let in_faces = pit
+            .with_entry(&token, |e| e.in_records.iter().map(|r| r.face_id).collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(in_faces, vec![1, 2], "both downstreams stay recorded for the Data");
+    }
+
+    /// A scheduled forward (`ForwardAfter`) is pending upstream even with no
+    /// out-record yet: a second arrival aggregates onto it.
+    #[tokio::test]
+    async fn second_arrival_while_forward_scheduled_aggregates() {
+        let pit = Arc::new(Pit::new());
+        let check = check_stage(Arc::clone(&pit));
+        let name: Name = "/d09/retx/scheduled".parse().unwrap();
+        let token = PitToken::from_interest(&name);
+        let now = now_ns();
+        let mut entry = PitEntry::new(Arc::new(name.clone()), now, 4000);
+        entry.add_in_record(1, 7, now + 4_000_000_000, None, Selector::default());
+        entry.forward_scheduled = true;
         pit.insert(token, entry);
 
         let wire = InterestBuilder::new(name.clone()).build();
         let action = check.process(interest_ctx(wire, FaceId(2))).await;
         assert!(
             matches!(action, Action::Drop(DropReason::Suppressed)),
-            "with no upstream out-record yet, a second arrival must aggregate"
+            "with a forward scheduled, a second arrival must aggregate"
         );
     }
 }

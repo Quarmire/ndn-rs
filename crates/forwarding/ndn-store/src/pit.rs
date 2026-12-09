@@ -226,6 +226,11 @@ pub struct PitEntry {
     /// suppressing; cleared on that re-forward. Distinguishes a *lost* upstream
     /// leg from one that simply hasn't forwarded yet.
     pub upstream_lost: bool,
+    /// Set when the strategy scheduled a forward (`ForwardAfter`) for this
+    /// entry. Until it fires there is no out-record, yet a request is pending
+    /// upstream, so a second arrival aggregates instead of reaching the
+    /// strategy again.
+    pub forward_scheduled: bool,
 }
 
 impl PitEntry {
@@ -242,6 +247,7 @@ impl PitEntry {
             persistent: None,
             forward_cancelled: false,
             upstream_lost: false,
+            forward_scheduled: false,
         }
     }
 

@@ -457,6 +457,9 @@ impl StrategyStage {
                     let face_table = Arc::clone(&self.face_table);
                     let raw_bytes = ctx.raw_bytes.clone();
                     let pit_token = ctx.pit_token;
+                    if let Some(token) = pit_token {
+                        self.pit.with_entry_mut(&token, |e| e.forward_scheduled = true);
+                    }
                     let runtime = Arc::clone(&self.runtime);
                     let sleep = runtime.sleep(delay);
                     self.runtime.spawn(Box::pin(async move {
