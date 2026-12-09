@@ -1280,6 +1280,9 @@ pub struct NdrFaceConfig {
     /// The name timeout before a prefix's first delay sample, ms (decision 017; 0: none).
     #[serde(default)]
     pub name_initial_ms: Option<f64>,
+    /// The name answer age for a Data of several frames, ms (decision 020; default 144, 0: none).
+    #[serde(default)]
+    pub name_answer_ms: Option<f64>,
     /// Evaluation only: discard the first N received first-of-prefix Data (decision 017).
     #[serde(default)]
     pub drop_first_data: Option<u32>,
@@ -1335,6 +1338,7 @@ impl NdrFaceConfig {
             ("name-k", n(self.name_k)),
             ("name-floor-ms", n(self.name_floor_ms)),
             ("name-initial-ms", n(self.name_initial_ms)),
+            ("name-answer-ms", n(self.name_answer_ms)),
             ("drop-first-data", self.drop_first_data.map(|v| v.to_string())),
             ("coded", self.coded.map(on_off)),
             ("n-nack", self.n_nack.map(|v| v.to_string())),
