@@ -12,7 +12,8 @@
 //! pre-fix event did not carry (it logged the queried name as "prefix", which can never
 //! reveal a shadow because it is always equal to what you asked for).
 
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+use std::sync::Once;
 use std::time::Duration;
 
 use ndn_engine::{EngineBuilder, EngineConfig};
@@ -31,26 +32,59 @@ async fn recv_timeout(h: &InProcHandle) -> Option<bytes::Bytes> {
         .flatten()
 }
 
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+// Log capture must be the GLOBAL default subscriber, not a per-test `set_default`.
+// This file runs inside the `suite` binary beside ~40 other tests on parallel threads.
+// tracing caches each callsite's Interest process-wide; with a thread-local
+// `set_default` subscriber, a callsite first registered (or re-registered) by another
+// test thread can race the registration of this test's dispatcher and cache "never",
+// so the `fwd.fib` event is silently skipped (observed: 6 of 15 suite runs failed at the
+// "no diagnostic event" panic; 20 of 20 passed with the file run alone). A single global
+// subscriber set once makes the Interest deterministic; the writer routes each event to
+// the emitting thread's capture buffer (the engine runs on the test's current-thread
+// runtime, so its events arrive on the test thread).
+thread_local! {
+    static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+struct Capture;
 impl Capture {
+    /// Installs the global subscriber (once) and starts capturing on this thread.
+    fn start() -> Capture {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new("fwd.fib=trace"))
+                .with_ansi(false)
+                .with_writer(|| ThreadWriter)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in the suite binary");
+        });
+        CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        Capture
+    }
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        CAPTURE.with(|c| String::from_utf8_lossy(c.borrow().as_deref().unwrap_or(&[])).into_owned())
     }
 }
-impl std::io::Write for Capture {
+impl Drop for Capture {
+    fn drop(&mut self) {
+        CAPTURE.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+struct ThreadWriter;
+impl std::io::Write for ThreadWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        CAPTURE.with(|c| {
+            if let Some(v) = c.borrow_mut().as_mut() {
+                v.extend_from_slice(buf);
+            }
+        });
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-    type Writer = Capture;
-    fn make_writer(&'a self) -> Capture {
-        self.clone()
     }
 }
 
@@ -61,13 +95,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 /// diagnostic names exactly which entry won and which faces it carries.
 #[tokio::test]
 async fn a_shadowed_route_is_named_by_the_diagnostic() {
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("fwd.fib=trace"))
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let capture = Capture::start();
 
     let (fc, hc) = InProcFace::new(FaceId(CONSUMER), 128);
     let (fa, ha) = InProcFace::new(FaceId(APP), 128);
@@ -134,16 +162,10 @@ async fn a_shadowed_route_is_named_by_the_diagnostic() {
 /// length = shadowed" is directly observable from the two events.
 #[tokio::test]
 async fn same_prefix_routes_merge_and_the_diagnostic_shows_both_faces() {
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("fwd.fib=trace"))
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let capture = Capture::start();
 
     let (fc, hc) = InProcFace::new(FaceId(CONSUMER), 128);
-    let (fa, _ha) = InProcFace::new(FaceId(APP), 128);
+    let (fa, ha) = InProcFace::new(FaceId(APP), 128);
     let (fp, _hp) = InProcFace::new(FaceId(PEER), 128);
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
         .face(fc)
@@ -164,7 +186,9 @@ async fn same_prefix_routes_merge_and_the_diagnostic_shows_both_faces() {
         .lifetime(Duration::from_secs(2))
         .build();
     hc.send(interest).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Deterministic wait: the diagnostic is emitted in the strategy stage before the
+    // Interest is sent to a nexthop, so once the app face has it the line is captured.
+    assert!(recv_timeout(&ha).await.is_some(), "the merged entry forwards the Interest");
 
     let text = capture.text();
     let line = text

@@ -1259,6 +1259,9 @@ pub struct NdrFaceConfig {
     pub loss_pct: Option<f64>,
     #[serde(default)]
     pub loss_min_sends: Option<u32>,
+    /// Rate control: the most frames one loss report counts (0: no cap; decision 030).
+    #[serde(default)]
+    pub loss_cap: Option<u32>,
     /// The radio's own name filter (with `monitor` only).
     #[serde(default)]
     pub radio_filter: Option<bool>,
@@ -1313,6 +1316,16 @@ pub struct NdrFaceConfig {
     /// A-MSDU batching on transmit (decision 025): at most this many bytes of NDR frames per A-MSDU (0 or unset: off).
     #[serde(default)]
     pub amsdu_bytes: Option<u16>,
+    /// Relays of Interests (decision 029): "off" (default), "fast" or "any".
+    #[serde(default)]
+    pub relay_rule: Option<String>,
+    /// Large frames (decision 032): the largest frame, bytes, a Data sent at an HT/VHT step is cut
+    /// into (0 or unset: off).
+    #[serde(default)]
+    pub large_frames: Option<u16>,
+    /// With large frames: the slowest ladder step a Data goes at to be cut large.
+    #[serde(default)]
+    pub large_from_step: Option<u8>,
     #[serde(default)]
     pub tx_power_index: Option<u8>,
     #[serde(default)]
@@ -1352,6 +1365,7 @@ impl NdrFaceConfig {
             ("hold-ms", n(self.hold_ms)),
             ("loss-pct", n(self.loss_pct)),
             ("loss-min-sends", self.loss_min_sends.map(|v| v.to_string())),
+            ("loss-cap", self.loss_cap.map(|v| v.to_string())),
             ("radio-filter", self.radio_filter.map(on_off)),
             ("repair", self.repair.map(on_off)),
             ("name-nack", self.name_nack.map(on_off)),
@@ -1370,6 +1384,9 @@ impl NdrFaceConfig {
             ("rider-hold-ms", n(self.rider_hold_ms)),
             ("riders-faster", self.riders_faster.map(on_off)),
             ("amsdu-bytes", self.amsdu_bytes.map(|v| v.to_string())),
+            ("relay-rule", s(&self.relay_rule)),
+            ("large-frames", self.large_frames.map(|v| v.to_string())),
+            ("large-from-step", self.large_from_step.map(|v| v.to_string())),
             ("tx-power-index", self.tx_power_index.map(|v| v.to_string())),
             ("seed", self.seed.map(|v| v.to_string())),
             ("stats-secs", self.stats_secs.map(|v| v.to_string())),
@@ -1964,6 +1981,9 @@ riders = 4
 rider-hold-ms = 2
 riders-faster = true
 amsdu-bytes = 4000
+relay-rule = "fast"
+large-frames = 7935
+large-from-step = 5
 "#;
         let cfg = ForwarderConfig::from_str(toml).unwrap();
         let FaceConfig::Ndr(ndr) = &cfg.faces[0] else { panic!("expected an ndr face, got {:?}", cfg.faces[0]) };
@@ -1977,8 +1997,11 @@ amsdu-bytes = 4000
             ("interest-rate", "on"),
             ("interest-target", "strongest"),
             ("interest-window", "8"),
+            ("large-frames", "7935"),
+            ("large-from-step", "5"),
             ("monitor", "mon0"),
             ("radio-filter", "on"),
+            ("relay-rule", "fast"),
             ("rider-hold-ms", "2"),
             ("riders", "4"),
             ("riders-faster", "on"),
