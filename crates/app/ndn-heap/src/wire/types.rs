@@ -15,6 +15,8 @@ pub enum Kind {
     Members = 1,
     /// A new epoch: who may open what is sealed from here on.
     Epoch = 2,
+    /// Writes at 2 to 32 distinct paths in one signed act (plain or sealed).
+    Puts = 3,
 }
 
 /// The Content of every log packet.
@@ -24,7 +26,8 @@ pub struct Entry {
     /// seq 1.
     pub prev: Option<Prev>,
     /// Put: the heads of the entry's path this write supersedes. Epoch: the
-    /// epochs this one replaces. Members: none. At most 8.
+    /// epochs this one replaces. Members and Puts: none (a Puts entry's refs are
+    /// each put's own). At most 8.
     pub after: Vec<EntryRef>,
     /// What the entry says.
     pub body: Body,
@@ -37,6 +40,7 @@ impl Entry {
             Body::Put(_) | Body::Sealed(_) => Kind::Put,
             Body::Members(_) => Kind::Members,
             Body::Epoch(_) => Kind::Epoch,
+            Body::Puts(_) | Body::SealedPuts(_) => Kind::Puts,
         }
     }
 }
@@ -75,6 +79,10 @@ pub enum Body {
     Members(MembersBody),
     /// A new epoch.
     Epoch(EpochBody),
+    /// Writes at several paths.
+    Puts(PutsBody),
+    /// Writes at several paths sealed in an epoch (the `PUTS` is inside).
+    SealedPuts(SealedBody),
 }
 
 /// A plain write: one path, one payload. An empty inline payload is a
@@ -85,6 +93,26 @@ pub struct PutBody {
     pub path: Name,
     /// The value.
     pub payload: Payload,
+}
+
+/// The body of a Puts entry: 2 to 32 puts at distinct paths, inline values
+/// only, at most 64 refs over all of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutsBody {
+    /// The puts, in the writer's order.
+    pub puts: Vec<PutAt>,
+}
+
+/// One put of a Puts entry: what a plain Put of the same entry at `path`
+/// would be to the register.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutAt {
+    /// Relative to the space, as a Put's.
+    pub path: Name,
+    /// The value, at most `INLINE_MAX` octets; empty is a removal.
+    pub value: Bytes,
+    /// The heads of `path` this put supersedes, at most 8.
+    pub after: Vec<EntryRef>,
 }
 
 /// A payload: in the entry, or in pieces under it.

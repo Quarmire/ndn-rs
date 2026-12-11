@@ -1,11 +1,11 @@
-//! TLV-TYPE numbers, the block 0x0600–0x063F (`docs/specs/heap.md`, §3).
-//! Odd is critical: a decoder refuses a type it does not know. Even is
-//! skippable and reserved for additive fields. 0x063D–0x063F and every even
+//! TLV-TYPE numbers, the blocks 0x0600–0x063F and 0x0860–0x087F (`docs/specs/heap.md`,
+//! §3, §15). Odd is critical: a decoder refuses a type it does not know. Even is
+//! skippable and reserved for additive fields. 0x063F, 0x0865–0x087F and every even
 //! number stay free.
 
 /// The Content of every log packet.
 pub(crate) const ENTRY: u64 = 0x0601;
-/// NonNegativeInteger: 0 Put, 1 Members, 2 Epoch.
+/// NonNegativeInteger: 0 Put, 1 Members, 2 Epoch, 3 Puts.
 pub(crate) const KIND: u64 = 0x0603;
 /// 32 octets: the signed-region digest of the entry at `PREV_SEQ` (or at
 /// `seq − 1`); absent only at seq 1; 32 zero octets with `PREV_SEQ` 0 say
@@ -74,3 +74,7 @@ pub(crate) const SEAL_KEY_PACKET: u64 = 0x063B;
 /// seal key packet (at most `ASKER_CHAIN_MAX`, leaf first) so a granter that fetches nothing
 /// can judge the packet.
 pub(crate) const ASKER_CERT: u64 = 0x063D;
+/// `{ PUT{2..32} }`: the body of a Puts entry (plain, or the sealed plaintext of one).
+pub(crate) const PUTS: u64 = 0x0861;
+/// `{ PATH, INLINE, ENTRY_REF{0..8} }`: one put of a Puts entry.
+pub(crate) const PUT: u64 = 0x0863;

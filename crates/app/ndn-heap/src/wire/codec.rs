@@ -21,8 +21,8 @@ use super::prim::{
 };
 use super::tlv;
 use super::types::{
-    Body, Entry, EntryRef, EpochBody, Kind, MembersBody, Op, Payload, Prev, PutBody, Role,
-    SealedBody,
+    Body, Entry, EntryRef, EpochBody, Kind, MembersBody, Op, Payload, Prev, PutAt, PutBody,
+    PutsBody, Role, SealedBody,
 };
 
 /// The most payload octets an entry carries in its own packet; a larger
@@ -46,6 +46,12 @@ pub(crate) const TIPS_MAX: usize = 64;
 
 /// The most persons an Epoch entry's audience lists.
 pub(crate) const AUDIENCE_MAX: usize = 256;
+
+/// The most puts of one Puts entry (and 2 the fewest).
+pub(crate) const PUTS_MAX: usize = 32;
+
+/// The most refs over all the puts of one Puts entry.
+pub(crate) const PUT_REFS_MAX: usize = 64;
 
 /// The largest single NDN packet (ndn-cxx `MAX_NDN_PACKET_SIZE`); a Data over
 /// it cannot cross a bare face.
@@ -87,10 +93,13 @@ impl Entry {
             }
             match &self.body {
                 Body::Put(put) => write_put(w, put),
-                Body::Sealed(sealed) => w.write_nested(tlv::SEALED, |w| {
-                    write_epoch_id(w, &sealed.epoch);
-                    w.write_tlv(tlv::CIPHERTEXT, &sealed.sealed);
-                }),
+                Body::Sealed(sealed) | Body::SealedPuts(sealed) => {
+                    w.write_nested(tlv::SEALED, |w| {
+                        write_epoch_id(w, &sealed.epoch);
+                        w.write_tlv(tlv::CIPHERTEXT, &sealed.sealed);
+                    })
+                }
+                Body::Puts(puts) => write_puts(w, puts),
                 Body::Members(members) => w.write_nested(tlv::MEMBERS, |w| {
                     if let Some(anyone) = members.create {
                         w.write_nested(tlv::CREATE, |w| {
@@ -131,7 +140,7 @@ impl Entry {
         let mut prev_seq = None;
         let mut after = Vec::new();
         let (mut path, mut inline, mut blob) = (None, None, None);
-        let (mut sealed, mut members, mut epoch) = (None, None, None);
+        let (mut sealed, mut members, mut epoch, mut puts) = (None, None, None, None);
         fields!(value, |v| {
             tlv::KIND => once(&mut kind, read_nni(&v)?, "KIND")?,
             tlv::PREV => once(&mut prev, read_digest(&v)?, "PREV")?,
@@ -143,32 +152,49 @@ impl Entry {
             tlv::SEALED => once(&mut sealed, read_sealed(v)?, "SEALED")?,
             tlv::MEMBERS => once(&mut members, read_members(v)?, "MEMBERS")?,
             tlv::EPOCH_BODY => once(&mut epoch, read_epoch_body(v)?, "EPOCH_BODY")?,
+            tlv::PUTS => once(&mut puts, read_puts(v)?, "PUTS")?,
         });
 
         let plain = path.is_some() || inline.is_some() || blob.is_some();
-        let named = [plain, sealed.is_some(), members.is_some(), epoch.is_some()];
-        if named.iter().filter(|b| **b).count() > 1 {
-            return Err(WireError::Malformed(
-                "an entry carries one body (a write, a sealed write, members or an epoch) and \
-                 this one carries several; discard it",
-            ));
+        let named = [
+            plain,
+            sealed.is_some(),
+            members.is_some(),
+            epoch.is_some(),
+            puts.is_some(),
+        ];
+        match named.iter().filter(|b| **b).count() {
+            0 => return Err(WireError::Missing("the entry's body")),
+            1 => {}
+            _ => {
+                return Err(WireError::Malformed(
+                    "an entry carries one body (a write, writes at several paths, a sealed \
+                     write, members or an epoch) and this one carries several; discard it",
+                ));
+            }
         }
+        let kind = kind.ok_or(WireError::Missing("KIND"))?;
+        if kind > Kind::Puts as u64 {
+            return Err(WireError::UnknownKind(kind));
+        }
+        // A sealed body is either kind's: `KIND` says which plaintext it holds.
         let (body, body_kind, body_what) = if plain {
             (Body::Put(put_of(path, inline, blob)?), Kind::Put, "a write")
         } else if let Some(s) = sealed {
-            (Body::Sealed(s), Kind::Put, "a sealed write")
+            if kind == Kind::Puts as u64 {
+                (Body::SealedPuts(s), Kind::Puts, "sealed writes")
+            } else {
+                (Body::Sealed(s), Kind::Put, "a sealed write")
+            }
         } else if let Some(m) = members {
             (Body::Members(m), Kind::Members, "members operations")
         } else if let Some(e) = epoch {
             (Body::Epoch(e), Kind::Epoch, "an epoch")
+        } else if let Some(p) = puts {
+            (Body::Puts(p), Kind::Puts, "writes at several paths")
         } else {
             return Err(WireError::Missing("the entry's body"));
         };
-
-        let kind = kind.ok_or(WireError::Missing("KIND"))?;
-        if kind > Kind::Epoch as u64 {
-            return Err(WireError::UnknownKind(kind));
-        }
         if kind != body_kind as u64 {
             return Err(WireError::KindMismatch {
                 kind,
@@ -219,16 +245,17 @@ impl Entry {
             "the superseded heads of an entry, or the epochs an epoch replaces",
         )?;
         require(
-            self.after.is_empty() || self.kind() != Kind::Members,
+            self.after.is_empty() || matches!(self.kind(), Kind::Put | Kind::Epoch),
             "only a write names the heads it supersedes and only an epoch the epochs it \
-             replaces; a members entry carries none",
+             replaces; a members entry carries none, and a Puts entry carries its refs in each \
+             PUT, none at the entry",
         )?;
         self.after
             .iter()
             .try_for_each(|r| check_device(&r.device))?;
         match &self.body {
             Body::Put(put) => check_put(put)?,
-            Body::Sealed(sealed) => {
+            Body::Sealed(sealed) | Body::SealedPuts(sealed) => {
                 check_device(&sealed.epoch.creator)?;
                 too_large(sealed.sealed.len(), SEALED_MAX, "a sealed payload")?;
                 require(
@@ -244,6 +271,7 @@ impl Entry {
                 too_many(epoch.audience.len(), AUDIENCE_MAX, "an epoch's audience")?;
                 epoch.audience.iter().try_for_each(check_person)?;
             }
+            Body::Puts(puts) => check_puts(puts)?,
         }
         Ok(())
     }
@@ -361,6 +389,22 @@ fn write_put(w: &mut TlvWriter, put: &PutBody) {
     }
 }
 
+/// A Puts entry's `PUTS` TLV: what its `ENTRY` carries, and what a sealed one
+/// seals.
+pub(crate) fn write_puts(w: &mut TlvWriter, puts: &PutsBody) {
+    w.write_nested(tlv::PUTS, |w| {
+        for put in &puts.puts {
+            w.write_nested(tlv::PUT, |w| {
+                write_path(w, &put.path);
+                w.write_tlv(tlv::INLINE, &put.value);
+                for r in &put.after {
+                    write_ref(w, r);
+                }
+            });
+        }
+    });
+}
+
 /// The limits of a write: the path and the payload.
 fn check_put(put: &PutBody) -> Result<(), WireError> {
     check_path(&put.path)?;
@@ -373,6 +417,65 @@ fn check_put(put: &PutBody) -> Result<(), WireError> {
         }),
         Payload::Blob { .. } => Ok(()),
     }
+}
+
+/// The limits of a Puts body: 2 to 32 puts at distinct paths, each a write's path and an
+/// inline value with at most 8 refs, at most 64 refs over all of them.
+fn check_puts(body: &PutsBody) -> Result<(), WireError> {
+    too_many(body.puts.len(), PUTS_MAX, "the puts of an entry")?;
+    require(
+        body.puts.len() >= 2,
+        "a Puts entry writes 2 to 32 paths; write one path with a plain Put",
+    )?;
+    let mut refs = 0;
+    for put in &body.puts {
+        check_path(&put.path)?;
+        too_large(put.value.len(), INLINE_MAX, "an inline payload")?;
+        too_many(put.after.len(), AFTER_MAX, "the superseded heads of a put")?;
+        put.after.iter().try_for_each(|r| check_device(&r.device))?;
+        refs += put.after.len();
+    }
+    too_many(
+        refs,
+        PUT_REFS_MAX,
+        "the superseded heads of a Puts entry in all",
+    )?;
+    let mut paths: Vec<&Name> = body.puts.iter().map(|p| &p.path).collect();
+    paths.sort();
+    if paths.windows(2).any(|w| w[0] == w[1]) {
+        return Err(WireError::Duplicate("a path of a Puts entry"));
+    }
+    Ok(())
+}
+
+/// A `PUTS` TLV's puts, at most [`PUTS_MAX`] read.
+fn read_puts(value: Bytes) -> Result<PutsBody, WireError> {
+    let mut puts = Vec::new();
+    fields!(value, |v| {
+        tlv::PUT => {
+            puts.push(read_put_at(v)?);
+            too_many(puts.len(), PUTS_MAX, "the puts of an entry")?;
+        }
+    });
+    Ok(PutsBody { puts })
+}
+
+/// One `PUT`: a path, an inline value and the refs it supersedes.
+fn read_put_at(value: Bytes) -> Result<PutAt, WireError> {
+    let (mut path, mut inline, mut after) = (None, None, Vec::new());
+    fields!(value, |v| {
+        tlv::PATH => once(&mut path, read_name(v)?, "PATH")?,
+        tlv::INLINE => once(&mut inline, v, "INLINE")?,
+        tlv::ENTRY_REF => {
+            after.push(read_ref(v)?);
+            too_many(after.len(), AFTER_MAX, "the superseded heads of a put")?;
+        }
+    });
+    Ok(PutAt {
+        path: path.ok_or(WireError::Missing("a put's PATH"))?,
+        value: inline.ok_or(WireError::Missing("a put's INLINE"))?,
+        after,
+    })
 }
 
 /// A write from the fields a decoder found: a path and exactly one payload.
@@ -419,6 +522,33 @@ pub(crate) fn decode_sealed_plain(plain: &[u8]) -> Result<PutBody, WireError> {
     let put = put_of(path, inline, blob)?;
     check_put(&put)?;
     Ok(put)
+}
+
+/// The most octets of a sealed plaintext: what `SEALED_MAX` leaves after the nonce and tag.
+const SEALED_PLAIN_MAX: usize = SEALED_MAX - NONCE_LEN - TAG_LEN;
+
+/// The plaintext a sealed Puts entry seals: one `PUTS` TLV, held to the limits of a plain
+/// one and to what a sealed body carries.
+pub(crate) fn encode_sealed_puts(puts: &PutsBody) -> Result<Bytes, WireError> {
+    check_puts(puts)?;
+    let mut w = TlvWriter::new();
+    write_puts(&mut w, puts);
+    let plain = w.finish();
+    too_large(plain.len(), SEALED_PLAIN_MAX, "a sealed Puts plaintext")?;
+    Ok(plain)
+}
+
+/// Decode what [`encode_sealed_puts`] wrote: exactly one `PUTS`. An unknown even TLV is
+/// skipped, an unknown odd one refuses.
+pub(crate) fn decode_sealed_puts(plain: &[u8]) -> Result<PutsBody, WireError> {
+    too_large(plain.len(), SEALED_PLAIN_MAX, "a sealed Puts plaintext")?;
+    let mut puts = None;
+    fields!(Bytes::copy_from_slice(plain), |v| {
+        tlv::PUTS => once(&mut puts, read_puts(v)?, "PUTS")?,
+    });
+    let puts = puts.ok_or(WireError::Missing("PUTS"))?;
+    check_puts(&puts)?;
+    Ok(puts)
 }
 
 pub(crate) fn write_ref(w: &mut TlvWriter, r: &EntryRef) {

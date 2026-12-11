@@ -86,7 +86,10 @@ pub enum WireError {
     )]
     Tlv(String),
     /// A `KIND` that this version does not define.
-    #[error("entry KIND {0} is not one this version defines (0 Put, 1 Members, 2 Epoch)")]
+    #[error(
+        "entry KIND {0} is not one this version defines (0 Put, 1 Members, 2 Epoch, 3 Puts); \
+         the writer is newer than this node: upgrade it"
+    )]
     UnknownKind(u64),
     /// A `KIND` that disagrees with the body the entry carries.
     #[error(

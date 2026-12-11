@@ -119,7 +119,40 @@ fn every_kind() -> Vec<Entry> {
                 audience: vec![n("/alice"), n("/bob"), n("/home/carol")],
             }),
         },
+        puts(&["/a", "/b/c", "/d"]),
+        Entry {
+            prev: dense(),
+            after: vec![],
+            body: Body::SealedPuts(SealedBody {
+                epoch: epoch_id(),
+                sealed: Bytes::from(vec![0xCD; 400]),
+            }),
+        },
     ]
+}
+
+/// A Puts entry writing `paths`, the first put a removal, each put naming one
+/// head of its path.
+fn puts(paths: &[&str]) -> Entry {
+    Entry {
+        prev: dense(),
+        after: vec![],
+        body: Body::Puts(PutsBody {
+            puts: paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| PutAt {
+                    path: n(p),
+                    value: if i == 0 {
+                        Bytes::new()
+                    } else {
+                        Bytes::from(format!("value {i}"))
+                    },
+                    after: vec![eref(i as u8)],
+                })
+                .collect(),
+        }),
+    }
 }
 
 /// TLVs as `(type, value)`.
@@ -188,7 +221,7 @@ fn every_kind_round_trips() {
         assert_eq!(Entry::decode(&wire), Ok(entry.clone()), "{entry:?}");
         kinds.insert(entry.kind() as u8);
     }
-    assert_eq!(kinds.len(), 3, "the table has every KIND");
+    assert_eq!(kinds.len(), 4, "the table has every KIND");
 }
 
 #[test]
@@ -241,6 +274,10 @@ fn an_unknown_even_tlv_is_skipped_and_an_unknown_odd_one_refuses() {
         (members, vec![tlv::MEMBERS, tlv::CREATE]),
         (&all[7], vec![tlv::EPOCH_BODY]),
         (&all[7], vec![tlv::EPOCH_BODY, tlv::AUDIENCE]),
+        (&all[8], vec![tlv::PUTS]),
+        (&all[8], vec![tlv::PUTS, tlv::PUT]),
+        (&all[8], vec![tlv::PUTS, tlv::PUT, tlv::ENTRY_REF]),
+        (&all[9], vec![tlv::SEALED]),
     ];
     for (entry, path) in cases {
         // An even type the format does not use (and 0x0640 is outside the
@@ -311,11 +348,23 @@ fn an_entry_whose_kind_and_body_disagree_is_refused() {
         })
     };
     let all = every_kind();
+    let sealed = |e: &Entry| matches!(e.body, Body::Sealed(_) | Body::SealedPuts(_));
     for entry in &all {
-        for kind in 0..=2u8 {
+        for kind in 0..=3u8 {
             let wire = set_kind(entry, kind);
             if kind == entry.kind() as u8 {
                 assert_eq!(Entry::decode(&wire).as_ref(), Ok(entry));
+            } else if sealed(entry) && matches!(kind, 0 | 3) {
+                // A sealed body is either kind's: KIND says which plaintext it holds. A
+                // sealed Put's entry-level refs are no Puts entry's.
+                let decoded = Entry::decode(&wire);
+                match (kind, entry.after.is_empty()) {
+                    (3, false) => assert!(
+                        matches!(decoded, Err(WireError::Malformed(_))),
+                        "{decoded:?}"
+                    ),
+                    _ => assert_eq!(decoded.map(|e| e.kind() as u8), Ok(kind)),
+                }
             } else {
                 assert!(
                     matches!(Entry::decode(&wire), Err(WireError::KindMismatch { .. })),
@@ -324,8 +373,8 @@ fn an_entry_whose_kind_and_body_disagree_is_refused() {
             }
         }
         assert_eq!(
-            Entry::decode(&set_kind(entry, 3)),
-            Err(WireError::UnknownKind(3))
+            Entry::decode(&set_kind(entry, 4)),
+            Err(WireError::UnknownKind(4))
         );
     }
     let no_kind = edit(&all[0], &[], &|list| {
@@ -353,7 +402,11 @@ fn only_a_put_or_an_epoch_names_what_it_supersedes() {
             Kind::Put | Kind::Epoch => {
                 assert_eq!(decoded.unwrap().after.len(), entry.after.len() + 1)
             }
-            Kind::Members => assert!(decoded.is_err(), "{entry:?}"),
+            // A Puts entry's refs are each put's own: one at the entry is refused.
+            Kind::Members | Kind::Puts => assert!(
+                matches!(decoded, Err(WireError::Malformed(_))),
+                "{entry:?}: {decoded:?}"
+            ),
         }
     }
     let mut e = every_kind()[5].clone();
@@ -368,6 +421,189 @@ fn only_a_put_or_an_epoch_names_what_it_supersedes() {
         .encode()
         .expect("an Epoch entry names the epochs it replaces");
     assert_eq!(Entry::decode(&wire).unwrap(), e);
+}
+
+#[test]
+fn a_puts_entry_refuses_what_its_limits_refuse_on_both_sides() {
+    let paths = |k: usize| -> Vec<String> { (0..k).map(|i| format!("/p{i}")).collect() };
+    let of = |paths: &[String]| puts(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+    // 32 puts is the most, 2 the fewest.
+    for k in [2, 32] {
+        let e = of(&paths(k));
+        assert_eq!(Entry::decode(&e.encode().unwrap()), Ok(e));
+    }
+    let refuse = |e: &Entry, wire: &[u8], want: &dyn Fn(&WireError) -> bool, what: &str| {
+        let enc = e.encode();
+        assert!(
+            matches!(&enc, Err(err) if want(err)),
+            "encode {what}: {enc:?}"
+        );
+        let dec = Entry::decode(wire);
+        assert!(
+            matches!(&dec, Err(err) if want(err)),
+            "decode {what}: {dec:?}"
+        );
+    };
+    // The wire of `e` as a writer that skipped the checks would send it.
+    let raw = |e: &Entry| -> Vec<u8> {
+        let Body::Puts(body) = &e.body else {
+            unreachable!()
+        };
+        let mut w = TlvWriter::new();
+        w.write_nested(tlv::ENTRY, |w| {
+            prim::write_nni(w, tlv::KIND, 3);
+            w.write_tlv(tlv::PREV, &[7; 32]);
+            for r in &e.after {
+                write_ref(w, r);
+            }
+            write_puts(w, body);
+        });
+        w.finish().to_vec()
+    };
+    // 33 puts.
+    let e = of(&paths(33));
+    refuse(
+        &e,
+        &raw(&e),
+        &|e| matches!(e, WireError::TooMany { max: 32, .. }),
+        "33 puts",
+    );
+    // One put: a Puts entry writes 2 to 32 paths.
+    let e = of(&paths(1));
+    refuse(
+        &e,
+        &raw(&e),
+        &|e| matches!(e, WireError::Malformed(_)),
+        "one put",
+    );
+    // Two puts at one path.
+    let e = puts(&["/a", "/b", "/a"]);
+    refuse(
+        &e,
+        &raw(&e),
+        &|e| matches!(e, WireError::Duplicate(_)),
+        "a path twice",
+    );
+    // An entry-level ref in a Puts entry.
+    let mut e = of(&paths(2));
+    e.after = vec![eref(9)];
+    refuse(
+        &e,
+        &raw(&e),
+        &|e| matches!(e, WireError::Malformed(_)),
+        "an entry ref",
+    );
+    // Nine refs in one put, and 65 over all the puts.
+    let mut e = of(&paths(2));
+    let Body::Puts(body) = &mut e.body else {
+        unreachable!()
+    };
+    body.puts[1].after = (0..9).map(eref).collect();
+    refuse(
+        &e,
+        &raw(&e),
+        &|e| matches!(e, WireError::TooMany { max: 8, .. }),
+        "nine refs",
+    );
+    let mut e = of(&paths(9));
+    let Body::Puts(body) = &mut e.body else {
+        unreachable!()
+    };
+    for (i, put) in body.puts.iter_mut().enumerate() {
+        put.after = (0..8).map(|k| eref((i * 8 + k) as u8)).collect();
+    }
+    body.puts[8].after.truncate(1);
+    refuse(
+        &e,
+        &raw(&e),
+        &|e| matches!(e, WireError::TooMany { max: 64, .. }),
+        "65 refs",
+    );
+    // A value over the inline limit, and an entry over ENTRY_MAX of values under it.
+    let mut e = of(&paths(2));
+    let Body::Puts(body) = &mut e.body else {
+        unreachable!()
+    };
+    body.puts[1].value = Bytes::from(vec![1; INLINE_MAX + 1]);
+    refuse(
+        &e,
+        &raw(&e),
+        &|e| matches!(e, WireError::TooLarge { .. }),
+        "an inline over 6,144",
+    );
+    let mut e = of(&paths(2));
+    let Body::Puts(body) = &mut e.body else {
+        unreachable!()
+    };
+    body.puts[0].value = Bytes::from(vec![1; INLINE_MAX]);
+    body.puts[1].value = Bytes::from(vec![2; INLINE_MAX]);
+    refuse(
+        &e,
+        &raw(&e),
+        &|e| matches!(e, WireError::TooLarge { max: ENTRY_MAX, .. }),
+        "two full values",
+    );
+    // A BLOB inside a PUT: no field of a put (decode only: the type has no place for it).
+    let e = of(&paths(2));
+    let wire = edit(&e, &[tlv::PUTS, tlv::PUT], &|mut list| {
+        let mut blob = TlvWriter::new();
+        blob.write_tlv(tlv::SIZE, &[9]);
+        blob.write_tlv(tlv::ROOT, &[2; 32]);
+        list.retain(|(t, _)| *t != tlv::INLINE);
+        list.push((tlv::BLOB, blob.finish()));
+        list
+    });
+    assert_eq!(
+        Entry::decode(&wire),
+        Err(WireError::UnknownCritical(tlv::BLOB))
+    );
+    // A PUT with no value, and a PUT with two.
+    let wire = edit(&e, &[tlv::PUTS, tlv::PUT], &|mut list| {
+        list.retain(|(t, _)| *t != tlv::INLINE);
+        list
+    });
+    assert!(matches!(Entry::decode(&wire), Err(WireError::Missing(_))));
+    let wire = edit(&e, &[tlv::PUTS, tlv::PUT], &|mut list| {
+        list.push((tlv::INLINE, Bytes::from_static(b"again")));
+        list
+    });
+    assert!(matches!(Entry::decode(&wire), Err(WireError::Duplicate(_))));
+}
+
+#[test]
+fn a_sealed_puts_plaintext_is_one_puts_under_the_same_limits() {
+    let Body::Puts(body) = puts(&["/a", "/b"]).body else {
+        unreachable!()
+    };
+    let plain = encode_sealed_puts(&body).unwrap();
+    assert_eq!(
+        children(&plain)[0].0,
+        tlv::PUTS,
+        "the plaintext is one PUTS"
+    );
+    assert_eq!(decode_sealed_puts(&plain), Ok(body.clone()));
+    let mut dup = body.clone();
+    dup.puts[1].path = dup.puts[0].path.clone();
+    assert!(matches!(
+        encode_sealed_puts(&dup),
+        Err(WireError::Duplicate(_))
+    ));
+    // A plaintext over what a sealed body carries.
+    let mut big = body;
+    big.puts[0].value = Bytes::from(vec![1; INLINE_MAX]);
+    big.puts[1].value = Bytes::from(vec![2; 300]);
+    assert!(matches!(
+        encode_sealed_puts(&big),
+        Err(WireError::TooLarge { .. })
+    ));
+    // A Put's plaintext is no Puts' and the other way round.
+    assert!(decode_sealed_plain(&plain).is_err());
+    let one = encode_sealed_plain(&PutBody {
+        path: n("/a"),
+        payload: Payload::Inline(Bytes::from_static(b"x")),
+    })
+    .unwrap();
+    assert!(decode_sealed_puts(&one).is_err());
 }
 
 /// A device name of about a hundred octets, five components.
