@@ -109,8 +109,11 @@ Every implementation MUST hold all of these.
 6. **Authority is in the data.** Writing follows the members entries and the
    trust context; reading follows the seal; a removal ends writing from a tip
    on (§3.8, §5).
-7. **Retention is forever.** No node drops an entry for its age. There is no
-   compaction.
+7. **Retention is forever.** No node drops an entry, its marker or any record of
+   §4.3 but those named here. A node MAY drop the **pieces** of a value that is
+   not the value of any head it holds (§8.8). It then serves none of them,
+   never says it holds them, and asks for them again only when the value is a
+   head again or a caller asks for it.
 8. **Nothing is lost by not understanding it.** An entry carrying fields a
    node does not know is stored and served exactly as received (a packet is
    never re-encoded), and a writer MUST keep every field it does not know when
@@ -186,7 +189,8 @@ Comparing whole packets would let any relay frame an honest key.
   path (§10); a value a host merges is a value a host writes.
 - **No time ordering.** No last-writer-wins by date, no expiry, no
   retention classes, no streams.
-- **No compaction.** Every entry is kept forever (invariant 7). The cost is the
+- **No compaction of entries.** Every entry is kept forever (invariant 7); only
+  the pieces of a superseded value may be forgotten (§8.8). The cost is the
   size of the history; it is accepted (§4.10).
 - **No custody, no answers.** No node holds data for another against its will;
   no request/response exchange is part of the layer.
@@ -910,6 +914,7 @@ big-endian, so keys order numerically. Other names are appended as components.
 |---|---|---|
 | `verified/<entry name>` | the **marker**, 112 octets: signed-region digest 32 ‖ key digest 32 ‖ `PREV` 32 (zero when none) ‖ previous seq 8 (absolute; 0 with a zero `PREV`) ‖ `at` 8 (first-seen time, `Config.clock` in milliseconds; display and cut bounds only) | with the entry |
 | `assembled/<entry name>` | 1 octet: every piece of the entry's value in pieces is held and proved (§8.5); a value not marked is not read | after the last piece arrives; in the entry's batch for a value this device wrote |
+| `forgotten/<entry name>` | 1 octet: the pieces of the entry's value were forgotten here (§8.8). While the value is not owed (§8.5), a piece of it that arrives is dropped and the value is not marked whole | in the batch of `forget` that removes the pieces and `assembled/<entry name>`; removed in the batch that writes `assembled/<entry name>` again |
 | `head/<S>` | own `seq` 8 ‖ its signed-region digest 32 (40 octets) | with every own entry |
 | `reserve/<S>` | `R` 8 (big-endian) ‖ clean 1 (0 or 1): 9 octets | at open, at each extension, at clean close |
 | `revoked/<S>` | 32 octets: the digest of the revocations of the readers' devices (§5.3 rule 8) and the keys of them this node suspects (§9.8) that the last `Epoch` entry this device signed accounted for | after each Epoch entry this device signs |
@@ -2264,6 +2269,50 @@ their entry (§7.6).
   than `PAYLOAD_MAX` is refused. A device with many large values of its own
   starts reading no entry and no piece (§4.5).
 
+### 8.8 Forgetting pieces
+
+A node MAY forget the **pieces** of a value that is the value of **no head it
+holds** (a superseded value: neither the winner nor any other head of its path).
+It never forgets an entry, its marker or any other record of §4.3:
+re-judgement, withdrawal, equivocation, the chain walks and other readers'
+completeness all read the entry (invariant 7). An `INLINE` value is inside the
+signed entry and is never forgotten; a writer that wants a value forgettable
+writes it in pieces (§3.5, `PutOptions::pieces`).
+
+`forget` (§10.3) forgets in **one store batch**: it removes every piece of the
+value the store holds (`<entry name>/32=piece/…`), removes `assembled/<entry
+name>` and writes `forgotten/<entry name>` (§4.3). Then:
+
+1. **Serving.** A piece Interest for it is answered as for anything not held:
+   Nacked (`NoRoute`, §7.6). That is the node saying it no longer holds them; a
+   Nack decides nothing for the asker, which moves on to the relays and holders
+   (§7.4). The entry itself is still served.
+2. **Fetching.** The value is owed its pieces again exactly when §8.5 says a
+   value is owed: when it is a head again (a withdrawal restores it, §10.1: a
+   pure function of what is held) or a caller reads it (`kept_entry` puts it in
+   the `asked` set). While it is owed, pieces that arrive are kept and the value
+   is marked whole as before; `forgotten/<entry name>` is removed in the batch
+   that writes `assembled/<entry name>`. While it is not owed, a piece of it that
+   arrives (one in flight when it was forgotten) is dropped and the value is not
+   marked whole; the record is what tells the two apart, restart or not.
+3. **Reading.** A read of it (`kept_entry`) answers `Unavailable`
+   (`RetryLater`) until it is whole again, never another value (invariant 5).
+4. **Forged pieces.** A piece is accepted only against the `ROOT` of the
+   still-held signed entry (§8.5 rule 2): a node that forgot a value refuses a
+   forged piece of it as before.
+5. **Sealed spaces.** Unchanged: the pieces are ciphertext and the entry stays.
+   A device that cannot open the entry (no reader, or its epoch key not held)
+   cannot tell what it wrote and forgets nothing of it (`Sealed`, as
+   `kept_entry`).
+6. **Own values.** A device may forget the pieces of a value it wrote; then no
+   node may hold a copy. `Forgotten::last_copy_risk` is true when the node
+   forgot an own value and names no holder (`Config::holders`): a warning, not
+   a refusal, since no node can know who else holds a copy.
+
+Nothing else changes: the chain, the register, the `supers/` and `named/`
+records and every marker are untouched, so a removal's or a revocation's walk,
+a withdrawal and `earlier` answer as before.
+
 ## 9. Trust, revocation and suspicion
 
 ### 9.1 The judge
@@ -2926,6 +2975,7 @@ impl Heap {
     pub async fn kept_all(&self, path: &Name) -> Result<Vec<Item>, HeapError>;
     pub async fn kept_entry(&self, id: &EntryId, path: &Name) -> Result<Item, HeapError>;
     pub async fn earlier(&self, id: &EntryId, path: &Name) -> Result<Vec<EntryId>, HeapError>;
+    pub async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError>;
     pub fn get(&self, what: Select, opts: GetOptions) -> Result<Items, HeapError>;
     pub async fn emit(&self, path: &Name, bytes: Bytes, opts: EmitOptions)
                       -> Result<(), EmitError>;
@@ -2940,6 +2990,9 @@ impl Heap {
 }
 pub struct PutOptions { pub durable: Option<bool>, pub pieces: bool }
 pub const ASKED_MAX: usize = 16;    // the superseded values `kept_entry` keeps owed at once (§8.5)
+pub enum Forget { Entries(Vec<EntryId>), Below { path_prefix: Name, keep_last: u32 } }
+pub struct Forgotten { pub entries: Vec<EntryId>, pub pieces: u64, pub last_copy_risk: bool }
+pub const FORGET_MAX: usize = 64;   // the most values one `forget` names or forgets
 pub struct Merged { pub id: EntryId, pub open: Vec<EntryId> }   // `open`: the heads of the path other than `id`, as of the put
 pub const MERGED_MAX: usize = 8;    // the most heads one entry names (`AFTER_MAX`, §3.5)
 pub struct Item { pub path: Name, pub bytes: Bytes, pub by: Name, pub writer: Name,
@@ -3145,6 +3198,24 @@ the held entry with no network. A caller walks back by calling it on each ref it
 and reads each value with `kept_entry`; how far back and when is the caller's policy.
 A ref names an entry that may not be held or applied here (then `kept_entry` answers
 `NotReady`). Its refusals are `kept_entry`'s.
+
+**`forget(which)`** forgets the pieces of superseded values (§8.8), in one store batch,
+and answers what it dropped: the entries whose pieces it forgot, how many pieces it
+removed, and `last_copy_risk` (§8.8 rule 6).
+`Forget::Entries(ids)` names 1 to `FORGET_MAX` (64) applied write entries, each written
+in pieces; all are forgotten or none: `BadRequest` (`FixRequest`) for an entry whose value
+is the value of a head held here (**"this is a current value"**: write over it first), for
+an `INLINE` value (it is inside the entry), for a Members or Epoch entry, and for no ids or
+more than 64; `NotReady` and `Sealed` as `kept_entry`. An entry forgotten already is listed
+again with nothing removed.
+`Forget::Below { path_prefix, keep_last }` walks back from the heads of every path under
+`path_prefix` (the empty name: every path) by each entry's signed `after` at the path (as
+`earlier`), keeps the nearest `keep_last` superseded versions of each path (an inline one
+counts) and forgets the pieces of the older ones written in pieces, at most `FORGET_MAX`
+of them per call, skipping the ones forgotten already: the caller calls again until
+`entries` is empty. A ref the walk cannot read (not held, not applied, closed) ends that
+branch. Refusals: `BadName` for a prefix the codec refuses, `Sealed` for a person outside
+a sealed space's audience.
 
 **`get(what, opts)`** is the one stream of the space: its kept values and their
 changes merged with the emissions of its channels ([channel.md](channel.md)
@@ -4083,6 +4154,7 @@ dropped, a start from the image), `image`, `restore` and `block_flush`.
 | q7 | A reader added after the creation and removed again leaves its epoch out of force though the epoch's audience never changed: a new epoch is signed and the removed reader opens nothing written after | `a_reader_added_to_an_epoch_and_removed_leaves_it_out_of_force`, `holders_keep_every_reader_ever_named_to_an_epoch_and_the_audience_only_the_standing`, `holders_never_shrink_and_bound_the_epoch_in_force`, `a_reader_added_by_change_and_removed_again_cannot_open_the_next_put`, `a_reader_added_by_an_add_and_removed_reads_nothing_written_after` |
 | q8 | An epoch a held epoch replaces is never in force, whatever the order of the creators' names, and returns when the replacing entry is withdrawn | `an_epoch_a_held_epoch_replaces_is_never_in_force_whatever_their_order`, `withdrawing_an_epoch_equals_never_having_seen_it`, `only_a_put_or_an_epoch_names_what_it_supersedes` |
 | q9 | A reader's device whose key is revoked is granted no key and the epoch it held goes out of force: an owner device signs one new epoch that replaces it, a restart none more; a granter's kept seal key and grant never outlive a revocation | `may_grant_refuses_each_condition_and_names_which`, `an_asker_with_a_revoked_key_gets_no_grant`, `a_reader_device_with_a_revoked_key_is_refused_every_grant`, `a_kept_seal_key_and_grant_are_not_served_after_the_judge_moves`, `revoking_a_reader_devices_key_makes_an_owner_device_sign_a_new_epoch_once` |
+| q10 | Forgetting pieces: a device forgets the pieces of a superseded value; a piece Interest for it is Nacked and the asker gets it from the writer; a read of it fetches it again; a forged piece is still refused; a current value is never forgotten | `forgetting_a_head_is_refused_as_a_current_value`, `a_forgotten_blob_drops_its_pieces_and_keeps_its_entry_and_marker`, `forgotten_survives_a_restart`, `a_forgotten_piece_is_not_served`, `a_withdrawal_owes_a_forgotten_value_again_and_a_peer_refills_it`, `kept_entry_refetches_a_forgotten_value`, `a_forged_piece_of_a_forgotten_value_is_refused` |
 
 ### 13.4 Channels (with the channel suite)
 
@@ -4446,7 +4518,9 @@ The block **0x0700–0x07FF** is this section's, registered to heap.md in the [s
 | 0x075B | **`PUT_MANY`**, a record of R6's kind numbered in R9's block (R6's records end at 0x07C5 and the block has no odd record number left above it) | built (§16.4) |
 | 0x075D | **`KEPT_ENTRY`**, a record of R6's kind numbered in R9's block, as `PUT_MANY` | built (§16.4) |
 | 0x075F | **`EARLIER`**, a record of R6's kind numbered in R9's block, as `PUT_MANY` | built (§16.4) |
-| 0x0761–0x077F | the rest of R9's block | free: an odd one is `UnknownCritical`, an even one is skipped (as is every unlisted number) |
+| 0x0761 | **`FORGET`**, a record of R6's kind numbered in R9's block, as `PUT_MANY` | built (§16.4) |
+| 0x0763 | **`FORGOTTEN`**, its answer, numbered as `FORGET` | built (§16.4) |
+| 0x0765–0x077F | the rest of R9's block | free: an odd one is `UnknownCritical`, an even one is skipped (as is every unlisted number) |
 | 0x0781–0x07C5 | **R6's records**: 31 numbers in use, all odd (§16.4) | built |
 | 0x0791, 0x07AF, 0x07B1, 0x07B3 | retired records (the dropped `REMOVE`, `MEMBERS`, `MEMBERS_ARE`, `LET_GO`) | **never reused**; they decode as unknown critical (`wire::RETIRED_RECORDS`) |
 | 0x07C7–0x07FF | **R6's fields**: 22 numbers in use (§16.5.1) | built |
@@ -4499,6 +4573,8 @@ All odd, all critical. `?` is optional and `*` repeated; **A→H** is sent by an
 | 0x0793 | `KEPT` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{all?}` | `KEPT_IS` |
 | 0x075D | `KEPT_ENTRY` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_ENTRY` | `KEPT_IS` with exactly one item (a blob as `KEPT_IS` carries one), not marked the winner |
 | 0x075F | `EARLIER` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_ENTRY` | `DONE` with no `A_ENTRY` and `A_BODY{open}` listing the refs (at most 8), present even when empty |
+| 0x0761 | `FORGET` | A→H | `H_REQ`, `H_SPACE`, then `A_ENTRY{1..64}` (`Forget::Entries`), or `A_PATH?` (absent: every path) and `A_BODY{below, keep_last?}` (`Forget::Below`); exactly one form | `FORGOTTEN` |
+| 0x0763 | `FORGOTTEN` | H→A | `H_REQ`, `A_ENTRY{0..64}` (the entries forgotten), `A_BODY{pieces?, risk?}` | answers `FORGET` |
 | 0x0795 | `KEPT_IS` | H→A | `H_REQ`, `A_ITEM*`, `A_MORE?` | |
 | 0x0797 | `WATCH` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{below?, heads?, ask?, no_kept?}` | a stream of `ITEM` and `NOTICE`, ended by `DONE` (the holder), `REFUSED` (the holder) or `UNWATCH` (the app) |
 | 0x0799 | `ITEM` | H→A, stream | `H_REQ`, `A_ITEM` or `A_ANSWER` (one of them) | |
@@ -4568,6 +4644,8 @@ The inner types are local to the record or group named; each is decoded against 
 | `PUT` body | `0x81 durable` (1 true, 2 false; absent `None`), `0x83 merged` (a list of `A_ENTRY`, at most 8; **present, even when empty, means `put_merged`**), `0x87 pieces` (flag: `PutOptions::pieces`; absent false; `0x85`, the retired `resent`, is never reused) |
 | `PUT_MANY` body | `0x81 put`, repeated 2 to 32 times, in the caller's order: a group `{ A_PATH, A_VALUE (at most 6,144 octets: a put's value is carried in the entry, never as a blob), 0x81 merged?, A_ENTRY* }`, where `merged` is a flag and the `A_ENTRY`s beside it (at most 8) are the heads the put names: **the flag present, even with no `A_ENTRY`, means that put names exactly those heads** (`PutOne::merged` `Some`); an `A_ENTRY` without the flag is malformed. (Not a list group as `PUT`'s `merged`: one level deeper than the put group would pass the nesting limit of 4.) |
 | `KEPT` body | `0x81 all` (flag) |
+| `FORGET` body | `0x81 below` (flag: the `Forget::Below` form), `0x83 keep_last` (absent 0) |
+| `FORGOTTEN` body | `0x81 pieces` (the pieces removed; absent 0), `0x83 risk` (flag: `last_copy_risk`) |
 | `WATCH` body | `0x81 below` (flag: `Select::Prefix`), `0x83 heads` (1 winner, 2 all; absent winner), `0x85 ask` (a group, below), `0x87 no_kept` (flag) |
 | the `ask` group | `0x81 targets` (1 serving, 2 devices, 3 person), `0x83 target`* (names: none for serving, 1 to 16 for devices, exactly one for person), `0x85 via` (1 auto, 2 signed, 3 channel), `0x87 deadline_ms` (1 to 10,000), `0x89 answer_max` (at most 65,536), `0x8B proof` (flag), and the query octets as `A_VALUE` (at most 2,048). `targets`, `via`, `deadline_ms` and `answer_max` are always written: no default is hidden |
 | `QUESTION` body | `0x81 id` (number: the asker's `QueryId`), `0x83 via` (1 signed, 2 sealed), `0x85 deadline_ms` (a number below 2³²: what the asker still waits) |
@@ -4848,6 +4926,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 |---|---|---|---|
 | `OPEN`, `KEPT`, `KEPT_ENTRY`, `EARLIER`, `WATCH` (the kept part and an `ask`), `VERIFY` | read | refused; `asked(.., Read)` | `OPEN` opens the space at the holder (`open_held`: idempotent, never waits for the network); the others need it open there (`Unavailable` otherwise) |
 | `PUT`, `PUT_MANY`, `SERVE` | write | refused (a `SERVE` as `ServeError::NotWriter`); `asked(.., Write)` | the held call's own refusals: this device is no writer (`NotAllowed`, `NotWriter`), `Overlap`, `TooMany`, `NotReady` |
+| `FORGET` | write | refused; `asked(.., Write)` | the held call's own refusals (§10.3); the device need not be a writer of the space |
 | `CHANGE`, `INVITE` | own | refused; `asked` is **not** called: the person grants own by making or joining a space with the app, never in the panel | `owner_device()` first: `NotOwner` from a device that is none |
 | `CREATE`, `JOIN` | none | — | the create bucket (§16.8.4), then `AttachAuth::may_make` (a refusal makes nothing), then `HolderSpaces::create` or `join`, then `AttachAuth::own` (§16.8.2); the caps are `AttachAuth`'s |
 | `SPACES` | none | the answer lists only the grant's spaces that are open at the holder | |
@@ -4873,6 +4952,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | `KEPT` | **reserves the octets of what it will read before it reads** (§16.8.3), then `kept` or `kept_all`, winner first, split across records with `A_MORE` (at most one blob to a record) | `KEPT_IS` |
 | `KEPT_ENTRY` | `kept_entry`; the octets read are reserved before the answer is sent (as `KEPT`'s growth past its estimate); a value over 112 KiB crosses as a blob | `KEPT_IS` |
 | `EARLIER` | `earlier` | `DONE` with `A_BODY{open}` |
+| `FORGET` | `forget` | `FORGOTTEN` |
 | `WATCH` | below | a stream |
 | `UNWATCH`, `UNSERVE` | ends the stream or the serving at once; one for an id that is gone (it crossed the holder's `DONE`) is ignored | none |
 | `SERVE`, `REPLY` | below | `DONE`, `REFUSED`; `QUESTION` |
@@ -5031,6 +5111,7 @@ impl AttachedNode {
 | `put_many` | `PUT_MANY`, answered `DONE` with `A_ENTRY` | needs write (mirror); `BadName` for a path the codec refuses; `BadRequest` for fewer than 2 or more than 32 puts, two at one path, or a merge naming over 8 distinct ids; `TooLarge` for a value over 6,144 octets; all before anything is sent. The rest (the entry's size, refs in all, a sealed space's limit) is the holder's `put_many`'s |
 | `kept`, `kept_all` | `KEPT`, answered `KEPT_IS`: **a round trip, not a local read** | a path the codec refuses has no value (`None`, an empty list), as held |
 | `kept_entry`, `earlier` | `KEPT_ENTRY` answered `KEPT_IS` (one item), `EARLIER` answered `DONE{open}`: round trips | needs read (mirror); `BadName` for a path the codec refuses, before anything is sent; the rest is the holder's call's |
+| `forget` | `FORGET`, answered `FORGOTTEN`: a round trip | needs write (mirror); `BadRequest` for no ids or over 64, `BadName` for a prefix the codec refuses, before anything is sent; the rest is the holder's call's |
 | `change(c)` | `CHANGE`, answered `DONE` with `A_ENTRY` | needs own (mirror) |
 | `verify_answer_proof(proof)` | `VERIFY`, answered `VERIFIED` | a proof over 32 KiB is `ProofError::Malformed` |
 | `members`, `members_known`, `ready`, `holds_epoch_key`, `epoch`, `owner_device`, `started_unclean`, `rolled_back`, `rollbacks` | nothing | the mirror (§16.9) |
