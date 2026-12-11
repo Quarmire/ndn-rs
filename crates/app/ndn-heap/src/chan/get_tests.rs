@@ -906,7 +906,7 @@ async fn a_feed_ending_for_its_removed_reader_first_tells_the_withdrawals_of_wha
         carol.tell(Change::Withdrawn {
             id: id.clone(),
             why: Refusal::NotMember,
-            path: None,
+            paths: Vec::new(),
         });
     }
     let owner = w.rig.nodes[0].space(&space()).unwrap();

@@ -354,7 +354,7 @@ async fn withdrawing_a_head_restores_the_entry_it_superseded() {
     assert!(
         fx.changes
             .iter()
-            .any(|c| matches!(c, Change::Withdrawn { id, why: Refusal::NotMember, path: Some(p) } if id.seq == 2 && *p == n("/a")))
+            .any(|c| matches!(c, Change::Withdrawn { id, why: Refusal::NotMember, paths } if id.seq == 2 && *paths == [n("/a")]))
     );
     assert!(
         fx.changes
@@ -381,7 +381,7 @@ async fn a_late_cut_withdraws_what_it_does_not_keep() {
     assert_eq!(r.value("/p2").as_deref(), Some("2"));
     assert_eq!(r.value("/p3"), None, "the cut does not keep seq 3");
     assert!(a.effects.changes.iter().any(
-        |c| matches!(c, Change::Withdrawn { id, why: Refusal::OutsideCut(Cut { keeps_to: 2, .. }), path: Some(p) } if id.seq == 3 && *p == n("/p3"))
+        |c| matches!(c, Change::Withdrawn { id, why: Refusal::OutsideCut(Cut { keeps_to: 2, .. }), paths } if id.seq == 3 && *paths == [n("/p3")])
     ));
 }
 
@@ -3121,4 +3121,266 @@ async fn the_tip_a_cut_names_is_wanted_by_its_signed_digest_until_held() {
         r.log.missing().contains(&pinned(&f.p4)),
         "what the tip chains to is wanted by the walk, as a removal cut's chain is"
     );
+}
+
+// -- Puts entries ----------------------------------------------------------------------
+
+/// A Puts body: one put per `(path, value, after)`.
+fn puts_body(puts: &[(&str, &str, Vec<EntryRef>)]) -> wire::PutsBody {
+    wire::PutsBody {
+        puts: puts
+            .iter()
+            .map(|(path, value, after)| wire::PutAt {
+                path: n(path),
+                value: Bytes::from(value.to_string()),
+                after: after.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Every head of `path`, the winner first.
+fn heads_at(r: &Rig, path: &str) -> Vec<EntryRef> {
+    r.log
+        .register
+        .heads_of(&n(path))
+        .iter()
+        .map(|h| h.entry.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_puts_entry_applies_every_path_as_one_entry_and_a_restart_reads_the_same_heads() {
+    let me = laptop();
+    let mut r = rig(&me);
+    r.members(members(Some(true), vec![add(1, "/bob", Role::Writer)]))
+        .await;
+    let mut b = Chain::new(&bob());
+    let p1 = b.put("/a", "one");
+    r.applied(&p1);
+    let burst = b.entry(
+        Body::Puts(puts_body(&[
+            ("/a", "two", vec![p1.entry_ref()]),
+            ("/b", "bee", vec![]),
+            ("/c", "", vec![]),
+        ])),
+        vec![],
+    );
+    let a = r.applied(&burst);
+    let put_paths: Vec<Name> = a
+        .effects
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::Put(i) | Change::Removed(i) => Some(i.path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        put_paths,
+        vec![n("/a"), n("/b"), n("/c")],
+        "every path, one admission"
+    );
+    assert_eq!(r.value("/a").as_deref(), Some("two"));
+    assert_eq!(r.value("/b").as_deref(), Some("bee"));
+    assert_eq!(r.value("/c"), None, "an empty put removes its path");
+    for path in ["/a", "/b", "/c"] {
+        assert_eq!(heads_at(&r, path), vec![burst.entry_ref()], "{path}");
+    }
+    // This device's own: one signature, one entry, three paths.
+    let own = r
+        .signed(|log| {
+            log.put_many(
+                &[
+                    (n("/b"), Bytes::from_static(b"mine"), None),
+                    (n("/d"), Bytes::from_static(b"dee"), None),
+                ],
+                NOW,
+            )
+        })
+        .await;
+    assert_eq!(
+        heads_at(&r, "/b"),
+        vec![own.id.clone()],
+        "it superseded the burst at /b"
+    );
+    assert_eq!(
+        heads_at(&r, "/a"),
+        vec![burst.entry_ref()],
+        "and nowhere else"
+    );
+    assert_eq!(r.value("/d").as_deref(), Some("dee"));
+
+    r.flusher.flush().await.unwrap();
+    let again = open_on(&r.crash(), &me);
+    for path in ["/a", "/b", "/c", "/d"] {
+        assert_eq!(
+            heads_at(&again, path),
+            heads_at(&r, path),
+            "{path} after a restart"
+        );
+        assert_eq!(again.value(path), r.value(path));
+    }
+}
+
+#[tokio::test]
+async fn withdrawing_a_puts_entry_restores_every_path() {
+    let mut r = rig(&carol());
+    let mut owner = Chain::new(&phone());
+    let mut b = Chain::new(&bob());
+    r.applied(&creation(&mut owner));
+    let (p1, p2) = (b.put("/a", "one"), b.put("/b", "uno"));
+    r.applied(&p1);
+    r.applied(&p2);
+    let burst = b.entry(
+        Body::Puts(puts_body(&[
+            ("/a", "two", vec![p1.entry_ref()]),
+            ("/b", "", vec![p2.entry_ref()]),
+            ("/c", "new", vec![]),
+        ])),
+        vec![],
+    );
+    r.applied(&burst);
+    assert_eq!(r.value("/b"), None);
+    let fx = r.log.withdraw(&bob().name, burst.seq, Refusal::NotMember);
+    assert_eq!(r.value("/a").as_deref(), Some("one"));
+    assert_eq!(r.value("/b").as_deref(), Some("uno"));
+    assert_eq!(r.value("/c"), None);
+    assert!(
+        fx.changes.iter().any(|c| matches!(
+            c,
+            Change::Withdrawn { id, paths, .. }
+                if *id == burst.entry_ref() && *paths == [n("/a"), n("/b"), n("/c")]
+        )),
+        "the withdrawal names every path it wrote: {:?}",
+        fx.changes
+    );
+    assert!(
+        !r.store
+            .contains(&store::named_key(&space(), &burst.entry_ref())),
+        "what the burst superseded is undone and its record gone"
+    );
+}
+
+#[tokio::test]
+async fn a_sealed_puts_entry_opens_applies_and_withdraws_whole() {
+    let s = sealed_space();
+    let mut r = rig(&carol());
+    r.applied(&s.created);
+    r.applied(&s.epoch_entry);
+    r.log
+        .key_arrived(s.epoch.clone(), ContentKey::from_bytes(s.key));
+    let name = log_name(&bob().name, &space(), 1);
+    let plain =
+        wire::encode_sealed_puts(&puts_body(&[("/x", "ex", vec![]), ("/y", "why", vec![])]))
+            .unwrap();
+    let sealed = seal::seal_payload(&ContentKey::from_bytes(s.key), &name, &plain);
+    let body = Body::SealedPuts(SealedBody {
+        epoch: s.epoch.clone(),
+        sealed,
+    });
+    let p = sign_entry(
+        &bob(),
+        1,
+        &Entry {
+            prev: None,
+            after: vec![],
+            body,
+        },
+    );
+    assert_eq!(
+        Entry::decode(Data::decode(p.wire.clone()).unwrap().content().unwrap())
+            .unwrap()
+            .kind(),
+        wire::Kind::Puts,
+        "a sealed Puts entry says KIND 3 and shows no path"
+    );
+    r.applied(&p);
+    assert_eq!(r.value("/x").as_deref(), Some("ex"));
+    assert_eq!(r.value("/y").as_deref(), Some("why"));
+    // A plain Puts entry in a sealed space is refused, as a plain Put is.
+    let mut b2 = Chain::new(&bob());
+    b2.seq = 1;
+    b2.last = Some(p.digest);
+    let plain_puts = b2.entry(
+        Body::Puts(puts_body(&[("/x", "1", vec![]), ("/y", "2", vec![])])),
+        vec![],
+    );
+    assert_eq!(
+        r.admit(&plain_puts).outcome,
+        Outcome::Refused(Refusal::Unsealed)
+    );
+    r.log.withdraw(&bob().name, 1, Refusal::NotMember);
+    assert_eq!((r.value("/x"), r.value("/y")), (None, None));
+}
+
+#[tokio::test]
+async fn an_entry_of_a_kind_this_node_does_not_know_keeps_the_chain_whole() {
+    // What a node older than Puts entries makes of one (KIND 3 was unknown to it), shown with
+    // a kind this node does not know: stored, its marker written with the link it states, never
+    // applied, and the writer's chain goes on through it.
+    use ndn_tlv::TlvWriter;
+    let mut r = rig(&carol());
+    let mut owner = Chain::new(&phone());
+    r.applied(&creation(&mut owner));
+    let mut b = Chain::new(&bob());
+    let p1 = b.put("/a", "one");
+    r.applied(&p1);
+    let mut content = TlvWriter::new();
+    content.write_nested(wire::tlv::ENTRY, |w| {
+        w.write_tlv(wire::tlv::KIND, &[4]);
+        w.write_tlv(wire::tlv::PREV, &p1.digest);
+        w.write_tlv(0x0865, b"a body of a later kind");
+    });
+    let later = sign_raw(&bob(), 2, &content.finish());
+    assert_eq!(r.admit(&later).outcome, Outcome::Unreadable);
+    let marker = Marker::decode(&r.store.get(&Kind::VERIFIED.of(&later.name())).unwrap()).unwrap();
+    assert_eq!(
+        marker.prev, p1.digest,
+        "the marker keeps the link it states"
+    );
+    b.seq = 2;
+    b.last = Some(later.digest);
+    let p3 = b.put("/a", "three");
+    r.applied(&p3);
+    assert_eq!(r.value("/a").as_deref(), Some("three"));
+    assert_eq!(
+        r.log.held_prefix(&bob().name),
+        3,
+        "the chain is whole through it"
+    );
+}
+
+#[tokio::test]
+async fn an_old_stores_supers_rows_are_read_in_the_current_form() {
+    let me = carol();
+    let mut r = rig(&me);
+    let mut owner = Chain::new(&phone());
+    let mut b = Chain::new(&bob());
+    r.applied(&creation(&mut owner));
+    let p1 = b.put("/a", "one");
+    let p2 = b.put_after("/a", "two", vec![p1.entry_ref()]);
+    r.applied(&p1);
+    r.applied(&p2);
+    r.flusher.flush().await.unwrap();
+    // The store as a node before Puts entries left it: one row per target, no path, no
+    // `named/` record and no `form/`.
+    let old = r.crash();
+    old.remove(&store::supers_key(&space(), &p1.entry_ref(), &n("/a")));
+    old.remove(&store::named_key(&space(), &p2.entry_ref()));
+    old.remove(&Kind::FORM.of(&space()));
+    old.insert(
+        store::supers_target(&space(), &p1.entry_ref()),
+        crate::register::encode_refs([&p2.entry_ref()]),
+    );
+    let mut again = open_on(&old, &me);
+    assert_eq!(again.value("/a").as_deref(), Some("two"));
+    assert!(
+        old.contains(&Kind::FORM.of(&space())),
+        "the space is in the current form"
+    );
+    assert!(!old.contains(&store::supers_target(&space(), &p1.entry_ref())));
+    // The migrated rows undo as written ones do.
+    again.log.withdraw(&bob().name, p2.seq, Refusal::NotMember);
+    assert_eq!(again.value("/a").as_deref(), Some("one"));
 }

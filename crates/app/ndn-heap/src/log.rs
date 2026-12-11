@@ -83,15 +83,17 @@ use ndn_foundation_types::Name;
 use ndn_packet::Data;
 use ndn_security::confidentiality::ContentKey;
 use ndn_security::{Signer, public_key_digest};
-use ndn_sync::DataStore;
+use ndn_sync::{DataStore, StoreOp};
 
 use crate::error::{Cut, HeapError, NextStep, Refusal};
 use crate::fold::{Fold, Readers};
-use crate::register::{EntryId, Head, HeadsChange, Item, Register};
+use crate::register::{
+    EntryId, Head, HeadsChange, Item, Register, decode_refs, encode_named, encode_refs,
+};
 use crate::reserve::{Flusher, Reservation, Ticket};
 use crate::revocation::Suspicion;
 use crate::seal::{self, Keys};
-use crate::store::{self, Batch, Kind, Link, Marker};
+use crate::store::{self, Batch, Kind, Link, Marker, SUPERS_FORM, named_key, supers_key};
 use crate::trust::Verified;
 use crate::wire::{
     self, Body, Entry, EntryRef, EpochId, Payload, PutBody, implicit_digest, log_name,
@@ -261,11 +263,12 @@ pub(crate) enum Change {
         id: EntryId,
         /// Why.
         why: Refusal,
-        /// The path the entry wrote, when this device can say: the entry is a write that is
-        /// open here. `None` for a members or epoch entry (it writes no path) and for a sealed
-        /// write whose epoch key is no longer held (its path is sealed with it): a feed that
-        /// cannot tell whether the path is one it selects is told the withdrawal.
-        path: Option<Name>,
+        /// The paths the entry wrote (one for a Put, up to 32 for a Puts entry), when this
+        /// device can say: the entry is a write that is open here. Empty for a members or
+        /// epoch entry (it writes no path) and for a sealed write whose epoch key is no
+        /// longer held (its paths are sealed with it): a feed that cannot tell whether a path
+        /// is one it selects is told the withdrawal.
+        paths: Vec<Name>,
     },
     /// Something the host should know: the space keeps it (the standing and refused ones) and
     /// tells the state feeds of `get`; no kept feed is told it.
@@ -518,6 +521,7 @@ impl Log {
         log.restore_devices();
         log.replay_structural();
         log.restore_keys();
+        log.migrate_supers();
         log.restore_register()?;
         log.sync_kept(&mut Effects::default());
         // The own tip is the newest own entry held.
@@ -602,6 +606,63 @@ impl Log {
         }
     }
 
+    /// The `supers/` rows of a space stored before Puts entries (no `form/<S>`, or an older
+    /// form) rewritten in the current form, in one batch with `form/<S>` (spec §4.3): each
+    /// namer of an old row is filed under the path it writes (a namer that cannot be read,
+    /// under the target's path; neither readable, it is dropped: it named across paths,
+    /// which supersedes nothing), and each namer gets its `named/` record. Run after the keys
+    /// are restored, so a sealed namer opens.
+    fn migrate_supers(&mut self) {
+        let form = Kind::FORM.of(&self.space);
+        if self.store.get(&form).as_deref() == Some(&[SUPERS_FORM][..]) {
+            return;
+        }
+        let rows = self.store.scan_under(&Kind::SUPERS.listing(&self.space), 0);
+        let view = View::of(self);
+        let mut named: BTreeMap<EntryRef, Vec<(EntryRef, Name)>> = BTreeMap::new();
+        let mut ops = Vec::new();
+        for (key, value) in rows {
+            let Some(x) = store::parse_old_supers(&self.space, &key) else {
+                continue;
+            };
+            ops.push(StoreOp::Remove(key.clone()));
+            let Ok(namers) = decode_refs(&value) else {
+                tracing::warn!(%key, "a supers record that cannot be read is dropped; what it named is judged again when its namers are");
+                continue;
+            };
+            let at_target = view.paths_written(&x).and_then(|p| p.into_iter().next());
+            let mut by_path: BTreeMap<Name, Vec<EntryRef>> = BTreeMap::new();
+            for n in namers {
+                let path = view
+                    .paths_written(&n)
+                    .and_then(|p| p.into_iter().next())
+                    .or_else(|| at_target.clone());
+                let Some(path) = path else {
+                    tracing::warn!(namer = %n.name(&self.space), target = %x.name(&self.space), "a ref whose namer and target cannot be read is dropped");
+                    continue;
+                };
+                by_path.entry(path.clone()).or_default().push(n.clone());
+                named.entry(n).or_default().push((x.clone(), path));
+            }
+            for (path, namers) in by_path {
+                ops.push(StoreOp::Insert(
+                    supers_key(&self.space, &x, &path),
+                    encode_refs(&namers),
+                ));
+            }
+        }
+        for (n, mut pairs) in named {
+            pairs.sort();
+            ops.push(StoreOp::Insert(
+                named_key(&self.space, &n),
+                encode_named(&pairs),
+            ));
+        }
+        ops.push(StoreOp::Insert(form, Bytes::from_static(&[SUPERS_FORM])));
+        self.store.apply(ops);
+        self.store.commit();
+    }
+
     fn restore_register(&mut self) -> Result<(), HeapError> {
         let records = self.store.scan_under(&Kind::HEADS.listing(&self.space), 0);
         let view = View::of(self);
@@ -682,7 +743,7 @@ impl Log {
             .filter_map(|(key, _)| Kind::STATUS.parse_seq(&self.space, &key))
             .filter_map(|(device, seq)| decode_wire(&view.wire_at(&device, seq)?))
             .filter_map(|(entry, _)| match entry.body {
-                Body::Sealed(sealed) => Some(sealed.epoch),
+                Body::Sealed(sealed) | Body::SealedPuts(sealed) => Some(sealed.epoch),
                 _ => None,
             })
             .collect();
@@ -734,7 +795,7 @@ impl Log {
     /// What a head is to the API: an inline value, or a blob head the pieces
     /// layer assembles; `None` when its payload is not held.
     pub(super) fn shown(&self, head: &Head) -> Option<Result<Item, Blob>> {
-        Some(match self.view().payload_of(&head.entry)? {
+        Some(match self.view().payload_of(&head.entry, &head.path)? {
             Payload::Inline(bytes) => Ok(head.item(bytes)),
             Payload::Blob { size, root } => Err(Blob {
                 id: head.entry.clone(),
@@ -788,8 +849,8 @@ impl Log {
             return None;
         }
         match decode_wire(&wire)?.0.body {
-            Body::Put(_) => Some(None),
-            Body::Sealed(sealed) => self
+            Body::Put(_) | Body::Puts(_) => Some(None),
+            Body::Sealed(sealed) | Body::SealedPuts(sealed) => self
                 .keys
                 .key(&self.space, &sealed.epoch)
                 .map(|key| Some(key.clone())),

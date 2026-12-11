@@ -9,7 +9,8 @@ use super::admit::{Fresh, link_of};
 use super::chain::Status;
 use super::*;
 use crate::wire::{
-    AFTER_MAX, Body, Entry, EntryRef, MembersBody, Op, Prev, Role, SealedBody, SignError, WireError,
+    AFTER_MAX, Body, Entry, EntryRef, MembersBody, Op, Prev, PutAt, PutsBody, Role, SealedBody,
+    SignError, WireError,
 };
 
 impl Log {
@@ -63,6 +64,54 @@ impl Log {
         self.sign_next(Some(path), body, after, extra, now)
     }
 
+    /// Sign, store and apply an own Puts entry: each of `puts` is a path, its value (inline,
+    /// empty for a removal) and the heads it merged (`None`: every head of the path held
+    /// now, as [`Log::put`]; `Some(ids)`: exactly `ids`, checked as [`Log::merged_after`]
+    /// checks them). The entry is refused before anything is signed when the format cannot
+    /// carry it ([`HeapError::TooLarge`] past `ENTRY_MAX` or, sealed, `SEALED_MAX`: split
+    /// the puts over several calls).
+    pub(crate) fn put_many(
+        &mut self,
+        puts: &[(Name, Bytes, Option<Vec<EntryRef>>)],
+        now: u64,
+    ) -> Result<Step, HeapError> {
+        let epoch = self.judge_own()?;
+        if let Some(ticket) = self.gate()? {
+            return Ok(Step::Wait(ticket));
+        }
+        let mut body = PutsBody {
+            puts: Vec::with_capacity(puts.len()),
+        };
+        for (path, bytes, merged) in puts {
+            let after = match merged {
+                None => self.register.after_for_put(path),
+                Some(ids) => self.merged_after(path, ids)?,
+            };
+            body.puts.push(PutAt {
+                path: path.clone(),
+                value: bytes.clone(),
+                after,
+            });
+        }
+        let space = self.space.clone();
+        let body = match epoch {
+            None => Body::Puts(body),
+            Some(epoch) => {
+                let name = log_name(&self.device, &self.space, self.next_seq);
+                let key = self
+                    .keys
+                    .key(&self.space, &epoch)
+                    .expect("judge_own found the key of the epoch in force");
+                let plain = wire::encode_sealed_puts(&body).map_err(|e| wire_error(&space, e))?;
+                Body::SealedPuts(SealedBody {
+                    sealed: seal::seal_payload(key, &name, &plain),
+                    epoch,
+                })
+            }
+        };
+        self.sign_next(None, body, vec![], vec![], now)
+    }
+
     /// The `after` of a write that merged exactly `ids` at `path`: sorted and without repeats,
     /// and refused (before anything is signed) when it names more than an entry can, or an
     /// entry that is not applied here as a write at `path` (an entry of another path or a
@@ -93,9 +142,14 @@ impl Log {
                         .into(),
                 });
             }
-            match self.view().path_written(id) {
-                Some(at) if at == *path => {}
+            match self.view().paths_written(id) {
+                Some(at) if at.contains(path) => {}
                 Some(at) => {
+                    let at = at
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     return Err(HeapError::BadRequest {
                         why: format!(
                             "{name} is an entry at {at}, not at {path}, so it cannot be named \

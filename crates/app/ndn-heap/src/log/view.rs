@@ -11,10 +11,21 @@ use ndn_sync::DataStore;
 use super::chain::{Dev, Status};
 use super::{Log, decode_wire};
 use crate::error::Refusal;
-use crate::register::{Head, decode_refs};
+use crate::register::{Head, Write, decode_named, decode_refs};
 use crate::seal::{self, Keys};
-use crate::store::{Kind, Marker, supers_key};
-use crate::wire::{self, Body, Entry, EntryRef, Payload, PutBody, log_name, signed_digest};
+use crate::store::{Kind, Marker, named_key, supers_key};
+use crate::wire::{self, Body, Entry, EntryRef, Payload, log_name, signed_digest};
+
+/// One write of an entry at one path: what a Put entry writes, or one put of a Puts entry.
+#[derive(Clone, Debug)]
+pub(super) struct Wrote {
+    /// The path, relative to the space.
+    pub path: Name,
+    /// The value: inline, or (a Put entry's only) in pieces.
+    pub payload: Payload,
+    /// The heads of `path` it supersedes.
+    pub after: Vec<EntryRef>,
+}
 
 pub(super) struct View<'a> {
     pub store: &'a dyn DataStore,
@@ -60,77 +71,118 @@ impl<'a> View<'a> {
             .collect()
     }
 
-    /// The entries that name `x`, digest included, in their `after` (applied
-    /// ones): a ref to other bytes at `x`'s name is another record.
-    pub(super) fn namers(&self, x: &EntryRef) -> Vec<EntryRef> {
+    /// The entries that name `x`, digest included, in the `after` of their write at `path`
+    /// (applied ones): a ref to other bytes at `x`'s name is another record.
+    pub(super) fn namers(&self, x: &EntryRef, path: &Name) -> Vec<EntryRef> {
         self.store
-            .get(&supers_key(self.space, &x.device, x.seq, &x.digest))
+            .get(&supers_key(self.space, x, path))
             .and_then(|record| decode_refs(&record).ok())
             .unwrap_or_default()
     }
 
-    /// The path and payload an entry writes, a sealed one opened under the key
-    /// held; `None` if it is not a write or cannot be opened.
-    pub(super) fn opened_put(&self, entry: &Entry, name: &Name) -> Option<PutBody> {
+    /// Every `(target, path)` whose `supers/` record lists the applied entry `x`.
+    pub(super) fn named(&self, x: &EntryRef) -> Vec<(EntryRef, Name)> {
+        self.store
+            .get(&named_key(self.space, x))
+            .and_then(|record| decode_named(&record).ok())
+            .unwrap_or_default()
+    }
+
+    /// The writes an entry makes, one per path, a sealed one opened under the key held;
+    /// `None` if it is not a write or cannot be opened.
+    pub(super) fn opened_writes(&self, entry: &Entry, name: &Name) -> Option<Vec<Wrote>> {
+        let one = |put: wire::PutBody| {
+            vec![Wrote {
+                path: put.path,
+                payload: put.payload,
+                after: entry.after.clone(),
+            }]
+        };
+        let many = |puts: wire::PutsBody| {
+            puts.puts
+                .into_iter()
+                .map(|p| Wrote {
+                    path: p.path,
+                    payload: Payload::Inline(p.value),
+                    after: p.after,
+                })
+                .collect()
+        };
         match &entry.body {
-            Body::Put(put) => Some(put.clone()),
+            Body::Put(put) => Some(one(put.clone())),
+            Body::Puts(puts) => Some(many(puts.clone())),
             Body::Sealed(sealed) => {
                 let key = self.keys.key(self.space, &sealed.epoch)?;
                 let plain = seal::open_payload(key, name, &sealed.sealed)?;
-                wire::decode_sealed_plain(&plain).ok()
+                wire::decode_sealed_plain(&plain).ok().map(one)
+            }
+            Body::SealedPuts(sealed) => {
+                let key = self.keys.key(self.space, &sealed.epoch)?;
+                let plain = seal::open_payload(key, name, &sealed.sealed)?;
+                wire::decode_sealed_puts(&plain).ok().map(many)
             }
             Body::Members(_) | Body::Epoch(_) => None,
         }
     }
 
-    /// The write the entry `r` carries, opened if sealed and under the key
+    /// The writes the entry `r` carries, opened if sealed and under the key
     /// held; `None` when its packet is not held as those bytes, or is no
     /// write, or cannot be opened.
-    fn put_of(&self, r: &EntryRef) -> Option<PutBody> {
+    fn writes_of(&self, r: &EntryRef) -> Option<Vec<Wrote>> {
         let (entry, digest) = decode_wire(&self.wire_at(&r.device, r.seq)?)?;
         if digest != r.digest {
             return None;
         }
-        self.opened_put(&entry, &log_name(&r.device, self.space, r.seq))
+        self.opened_writes(&entry, &log_name(&r.device, self.space, r.seq))
     }
 
-    /// The path the entry `r` writes, whether or not it is a head now; `None` when it is no
+    /// The paths the entry `r` writes, whether or not it is a head now; `None` when it is no
     /// write (a Members or Epoch entry) or is not held as those bytes or cannot be opened.
-    pub(super) fn path_written(&self, r: &EntryRef) -> Option<Name> {
-        Some(self.put_of(r)?.path)
+    pub(super) fn paths_written(&self, r: &EntryRef) -> Option<Vec<Name>> {
+        Some(self.writes_of(r)?.into_iter().map(|w| w.path).collect())
     }
 
-    /// The head the applied entry `r` makes; `None` when it is not held, not
-    /// applied, or not a write. The register asks for it when an entry it
-    /// superseded returns.
-    pub(super) fn head_of(&self, r: &EntryRef) -> Option<Head> {
+    /// The heads the applied entry `r` makes, one per path; `None` when it is not held, not
+    /// applied, or not a write. The register asks for them when an entry it superseded
+    /// returns.
+    pub(super) fn head_of(&self, r: &EntryRef) -> Option<Vec<Head>> {
         if self.status(&r.device, r.seq).is_some() {
             return None;
         }
-        let put = self.put_of(r)?;
-        let person = self.devices.get(&r.device)?.person.clone();
-        Some(head_for(r, &put, person))
+        let writes = self.writes_of(r)?;
+        let person = &self.devices.get(&r.device)?.person;
+        Some(
+            writes
+                .iter()
+                .map(|w| head_for(r, w, person.clone()).0)
+                .collect(),
+        )
     }
 
-    /// The payload the applied entry `r` wrote.
-    pub(super) fn payload_of(&self, r: &EntryRef) -> Option<Payload> {
-        Some(self.put_of(r)?.payload)
+    /// The payload the applied entry `r` wrote at `path`.
+    pub(super) fn payload_of(&self, r: &EntryRef, path: &Name) -> Option<Payload> {
+        let writes = self.writes_of(r)?;
+        writes
+            .into_iter()
+            .find(|w| w.path == *path)
+            .map(|w| w.payload)
     }
 }
 
-/// The head the entry `r`, a write by `person`, makes.
-pub(super) fn head_for(r: &EntryRef, put: &PutBody, person: Name) -> Head {
-    let (removal, size) = match &put.payload {
+/// The head the write `w` of the entry `r`, by `person`, makes, with the refs it supersedes.
+pub(super) fn head_for(r: &EntryRef, w: &Wrote, person: Name) -> Write {
+    let (removal, size) = match &w.payload {
         Payload::Inline(bytes) => (bytes.is_empty(), bytes.len() as u64),
         Payload::Blob { size, .. } => (false, *size),
     };
-    Head {
+    let head = Head {
         entry: r.clone(),
-        path: put.path.clone(),
+        path: w.path.clone(),
         person,
         removal,
         size,
-    }
+    };
+    (head, w.after.clone())
 }
 
 // -- What a revocation cut reads ---------------------------------------------------

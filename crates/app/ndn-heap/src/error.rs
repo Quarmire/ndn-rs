@@ -348,13 +348,16 @@ pub enum HeapError {
         /// Why not.
         why: String,
     },
-    /// A value is larger than one entry carries, even in pieces.
+    /// A value is larger than one entry carries, even in pieces, or the puts of a `put_many`
+    /// do not fit one entry.
     #[error(
-        "a value at {name} is larger than the {limit} octets the heap carries for one path; \
-         fix the name: put the parts under several names and refer to them by name"
+        "what is written at {name} is larger than the {limit} octets the heap carries there; \
+         fix the name: split it, putting the parts under several names (a put_many's puts over \
+         several calls) and referring to them by name"
     )]
     TooLarge {
-        /// The path written.
+        /// The path written (the space, for the puts of a `put_many` that do not fit an
+        /// entry).
         name: Name,
         /// The most it carries.
         limit: u64,

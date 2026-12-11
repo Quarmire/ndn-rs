@@ -2130,7 +2130,7 @@ async fn a_removal_between_the_reader_check_and_the_take_tells_no_stranger_withd
     feed.queue.push(Change::Withdrawn {
         id: stranger,
         why: crate::error::Refusal::NotMember,
-        path: None,
+        paths: Vec::new(),
     });
     heap.change(changed(&[], &[], &["/bob"])).await.unwrap();
     deliver(&devs[0], &bob).await;
@@ -2224,7 +2224,7 @@ async fn a_withdrawal_is_queued_only_to_the_feeds_whose_selector_covers_its_path
             digest: [seq as u8; 32],
         },
         why: crate::error::Refusal::NotMember,
-        path,
+        paths: path.into_iter().collect(),
     };
     let inner = &heap.held().inner;
     for seq in 0..12 {
@@ -2276,7 +2276,7 @@ async fn a_kept_feed_that_dropped_withdrawals_says_how_many_after_it_reads_the_h
                 digest: [seq as u8; 32],
             },
             why: crate::error::Refusal::NotMember,
-            path: None,
+            paths: Vec::new(),
         });
     }
     for want in 0..2 {

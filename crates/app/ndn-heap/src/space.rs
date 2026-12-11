@@ -120,6 +120,68 @@ pub struct Merged {
     pub open: Vec<EntryId>,
 }
 
+/// The most puts of one [`Heap::put_many`] (one Puts entry); 2 are the fewest.
+pub const PUTS_MAX: usize = crate::wire::PUTS_MAX;
+
+/// One put of a [`Heap::put_many`]: a path, its value (empty removes the path) and the heads
+/// it merged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutOne {
+    /// The path, relative to the space.
+    pub path: Name,
+    /// The value, at most 6,144 octets (it is carried in the entry; a larger one is written
+    /// with [`Heap::put`]); empty removes the path.
+    pub bytes: Bytes,
+    /// `None`: the put supersedes every head of `path` held when the entry is signed, as
+    /// [`Heap::put`]. `Some(ids)`: exactly `ids`, as [`Heap::put_merged`].
+    pub merged: Option<Vec<EntryId>>,
+}
+
+/// What [`Heap::put_many`] refuses before anything is signed or sent, the same for a held and
+/// an attached space: the number of puts, a path twice or one the codec refuses, a value over
+/// the inline limit, a merge naming more than [`MERGED_MAX`] distinct ids. The entry's size and
+/// the refs over all the puts are the signer's to judge.
+pub(crate) fn check_puts(puts: &[PutOne]) -> Result<(), HeapError> {
+    if !(2..=PUTS_MAX).contains(&puts.len()) {
+        return Err(HeapError::BadRequest {
+            why: format!(
+                "put_many writes 2 to {PUTS_MAX} paths in one entry and this names {}: write \
+                 one path with put, and split more over several calls",
+                puts.len()
+            ),
+        });
+    }
+    let mut seen = BTreeSet::new();
+    for put in puts {
+        check_path(&put.path)?;
+        if !seen.insert(&put.path) {
+            return Err(HeapError::BadRequest {
+                why: format!(
+                    "{} is named twice: one entry writes a path once; put each path once",
+                    put.path
+                ),
+            });
+        }
+        if put.bytes.len() > INLINE_MAX {
+            return Err(HeapError::TooLarge {
+                name: put.path.clone(),
+                limit: INLINE_MAX as u64,
+            });
+        }
+        let distinct = put.merged.iter().flatten().collect::<BTreeSet<_>>().len();
+        if distinct > MERGED_MAX {
+            return Err(HeapError::BadRequest {
+                why: format!(
+                    "the put at {} merges {distinct} distinct heads, more than the \
+                     {MERGED_MAX} an entry can name; merge in rounds with put_merged",
+                    put.path
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// What a write signed: the entry, the ticket after its writes and, for a merge, the heads
 /// beside it.
 struct Written {
@@ -244,10 +306,12 @@ impl Queue {
     pub(crate) fn push(&self, change: Change) {
         let wanted = match &change {
             Change::Put(item) | Change::Removed(item) => !self.heads && self.wants(&item.path),
-            // The entry's path decides, as for a value: a feed that selects another path could
+            // The entry's paths decide, as for a value: a feed that selects none of them could
             // not have held it. Unknown (a members entry, a sealed write whose key is gone), it
             // is told to every feed.
-            Change::Withdrawn { path, .. } => path.as_ref().is_none_or(|path| self.wants(path)),
+            Change::Withdrawn { paths, .. } => {
+                paths.is_empty() || paths.iter().any(|path| self.wants(path))
+            }
             // Not a value of a path: told to the state feeds, never queued here.
             Change::Alert(_) => false,
         };
@@ -2201,6 +2265,42 @@ impl HeldHeap {
     ) -> Result<Merged, HeapError> {
         let (id, open) = self.write(path, bytes, opts, Some(merged)).await?;
         Ok(Merged { id, open })
+    }
+
+    /// Write 2 to [`PUTS_MAX`] distinct paths as **one** Puts entry: one signature, one batch,
+    /// applied, withdrawn and refused whole (atomic within this space; an act over two spaces
+    /// is two calls, ordered by the caller). Each put is [`Self::put`]'s (`merged: None`) or
+    /// [`Self::put_merged`]'s (`Some`, with its refusals), at its own path; an empty value
+    /// removes its path. Returns as [`Self::put`] with [`PutOptions::default`].
+    ///
+    /// # Errors
+    ///
+    /// Before anything is signed: [`HeapError::BadRequest`] for fewer than 2 or more than
+    /// [`PUTS_MAX`] puts, a path named twice, a merge of more than [`MERGED_MAX`] ids, or more
+    /// than 64 superseded heads in all; [`HeapError::BadName`] for a path the codec refuses;
+    /// [`HeapError::TooLarge`] for a value over 6,144 octets (write it with [`Self::put`]) and
+    /// for puts that do not fit one entry (8,000 octets, less in a sealed space): split them
+    /// over several calls. Then whatever [`Self::put`] answers.
+    pub async fn put_many(&self, puts: &[PutOne]) -> Result<EntryId, HeapError> {
+        check_puts(puts)?;
+        let puts: Vec<(Name, Bytes, Option<Vec<EntryId>>)> = puts
+            .iter()
+            .map(|p| (p.path.clone(), p.bytes.clone(), p.merged.clone()))
+            .collect();
+        let now = self.node.now();
+        let (id, ticket) = self
+            .inner
+            .sign_with(&self.node, |log| {
+                self.inner.may_seal(log)?;
+                log.put_many(&puts, now)
+            })
+            .await?;
+        let durable = !self.inner.log.lock().has_peers();
+        if durable {
+            self.node.flusher.wait_durable(ticket).await?;
+        }
+        tracing::trace!(target: TIMELINE, seq = id.seq, durable, "put_returns");
+        Ok(id)
     }
 
     /// [`Self::put`] and [`Self::put_merged`]: `merged` is `None` for the heads held at signing

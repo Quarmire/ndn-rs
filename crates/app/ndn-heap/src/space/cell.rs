@@ -31,7 +31,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 
-use super::{HeldHeap, MembersChange, Merged, PutOptions};
+use super::{HeldHeap, MembersChange, Merged, PutOne, PutOptions};
 #[cfg(feature = "attach")]
 use crate::attach::space::AttachedSpace;
 use crate::chan::items::Items;
@@ -288,6 +288,17 @@ impl Heap {
             Backend::Held(held) => held.put_merged(path, bytes, merged, opts).await,
             #[cfg(feature = "attach")]
             Backend::Attached(space) => space.put_merged(path, bytes, merged, opts).await,
+        }
+    }
+
+    /// Write 2 to [`PUTS_MAX`](crate::PUTS_MAX) distinct paths as one Puts entry, applied,
+    /// withdrawn and refused whole. See [`HeldHeap::put_many`].
+    pub async fn put_many(&self, puts: &[PutOne]) -> Result<EntryId, HeapError> {
+        let backend = self.cell.backend.load_full();
+        match &*backend {
+            Backend::Held(held) => held.put_many(puts).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.put_many(puts).await,
         }
     }
 

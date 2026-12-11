@@ -532,9 +532,11 @@ impl Log {
         // 5. Sealing.
         let create = self.fold.create();
         match &entry.body {
-            Body::Put(_) if create == Some(false) => refuse(Refusal::Unsealed),
-            Body::Sealed(_) if create == Some(true) => refuse(Refusal::Sealed),
-            Body::Sealed(sealed) => {
+            Body::Put(_) | Body::Puts(_) if create == Some(false) => refuse(Refusal::Unsealed),
+            Body::Sealed(_) | Body::SealedPuts(_) if create == Some(true) => {
+                refuse(Refusal::Sealed)
+            }
+            Body::Sealed(sealed) | Body::SealedPuts(sealed) => {
                 // An epoch no owner device made has no Epoch entry that can ever name it:
                 // holding the entry closed would have every reader wait for its key for good.
                 if !self.may_make_epochs(&sealed.epoch.creator) {
@@ -543,12 +545,12 @@ impl Log {
                 if self.keys.key(&self.space, &sealed.epoch).is_none() {
                     return Err(Status::Closed);
                 }
-                let opened = self.view().opened_put(entry, &id.name(&self.space));
+                let opened = self.view().opened_writes(entry, &id.name(&self.space));
                 opened
                     .map(drop)
                     .ok_or(Status::Refused(Refusal::BadSignature))
             }
-            Body::Put(_) | Body::Members(_) | Body::Epoch(_) => Ok(()),
+            Body::Put(_) | Body::Puts(_) | Body::Members(_) | Body::Epoch(_) => Ok(()),
         }
     }
 
@@ -791,7 +793,7 @@ impl Log {
         fx: &mut Effects,
     ) {
         match &entry.body {
-            Body::Put(_) | Body::Sealed(_) => {
+            Body::Put(_) | Body::Sealed(_) | Body::Puts(_) | Body::SealedPuts(_) => {
                 let changes = self.register_step(id, person, entry, on, fx);
                 self.value_changes(changes, fx);
             }
@@ -818,9 +820,10 @@ impl Log {
         }
     }
 
-    /// The register takes in (`on`) or gives back an entry, and the writes it
-    /// makes go in the batch. The changes of the winners are returned and those of the
-    /// heads go in `fx`.
+    /// The register takes in (`on`) or gives back an entry, every write of it together, and
+    /// the writes it makes go in the batch. The changes of the winners are returned and those
+    /// of the heads go in `fx`. Giving back opens nothing: what to undo is the register's own
+    /// record of the entry.
     fn register_step(
         &mut self,
         id: &EntryRef,
@@ -835,17 +838,19 @@ impl Log {
             keys: &self.keys,
             devices: &self.devices,
         };
-        let (namers, load) = (&|x: &EntryRef| view.namers(x), &|x: &EntryRef| {
-            view.head_of(x)
-        });
+        let namers = &|x: &EntryRef, path: &Name| view.namers(x, path);
+        let named = &|x: &EntryRef| view.named(x);
+        let load = &|x: &EntryRef| view.head_of(x);
         let eff = if on {
-            let put = view
-                .opened_put(entry, &id.name(&self.space))
-                .expect("a write that is applied is opened");
-            let head = head_for(id, &put, person.clone());
-            self.register.apply(&head, &entry.after, namers, load)
+            let writes: Vec<_> = view
+                .opened_writes(entry, &id.name(&self.space))
+                .expect("a write that is applied is opened")
+                .iter()
+                .map(|w| head_for(id, w, person.clone()))
+                .collect();
+            self.register.apply(id, &writes, namers, named, load)
         } else {
-            self.register.withdraw(id, &entry.after, namers, load)
+            self.register.withdraw(id, namers, named, load)
         };
         self.store.apply(eff.writes);
         fx.heads.extend(eff.heads);
@@ -872,13 +877,14 @@ impl Log {
             keys: &self.keys,
             devices: &self.devices,
         };
-        let path = view
-            .opened_put(&l.entry, &l.id.name(&self.space))
-            .map(|put| put.path);
+        let paths = view
+            .opened_writes(&l.entry, &l.id.name(&self.space))
+            .map(|writes| writes.into_iter().map(|w| w.path).collect())
+            .unwrap_or_default();
         fx.changes.push(Change::Withdrawn {
             id: l.id.clone(),
             why,
-            path,
+            paths,
         });
         self.set_applied(&l.id, &l.person, &l.entry, false, fx);
     }
