@@ -62,6 +62,10 @@ impl Kind {
     /// pieces is held and proved (one octet), written after the last piece,
     /// and in the batch of the entry for a value this device wrote.
     pub(crate) const ASSEMBLED: Kind = Kind("assembled");
+    /// `forgotten/<entry name>`: that the pieces of an entry's value were forgotten here (one
+    /// octet, spec §8.8): while the value is not owed, a piece of it that arrives is dropped and
+    /// the value is not marked whole. Removed in the batch that marks it whole again.
+    pub(crate) const FORGOTTEN: Kind = Kind("forgotten");
     /// `equivocal/<entry name>`: the second packet a device signed under an
     /// entry name it already signed another under.
     pub(crate) const EQUIVOCAL: Kind = Kind("equivocal");

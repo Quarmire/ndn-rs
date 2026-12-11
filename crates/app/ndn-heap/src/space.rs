@@ -30,7 +30,7 @@ use bytes::Bytes;
 use futures::task::AtomicWaker;
 use ndn_foundation_types::Name;
 use ndn_packet::Data;
-use ndn_sync::StoreOp;
+use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
@@ -51,7 +51,8 @@ use crate::sync::{Group, TIMELINE};
 use crate::trust::{Judged, Listing};
 use crate::wire::{
     AUDIENCE_MAX, BLOB_FLOOR, ChunksBody, EpochId, GrantAsk, INLINE_MAX, MembersBody, Op,
-    PAYLOAD_MAX, Payload, Role, device_of, log_name, parse_log_name, signed_digest_of,
+    PAYLOAD_MAX, Payload, Role, device_of, log_name, parse_log_name, parse_piece_name, pieces_of,
+    signed_digest_of,
 };
 
 mod alerts;
@@ -115,6 +116,40 @@ pub struct PutOptions {
 /// ask drops the oldest (spec §8.5, the `asked` set).
 pub const ASKED_MAX: usize = 16;
 
+/// The most values one [`HeldHeap::forget`] names, or forgets by [`Forget::Below`] (spec
+/// §10.3).
+pub const FORGET_MAX: usize = 64;
+
+/// Which superseded values [`HeldHeap::forget`] forgets the pieces of (spec §8.8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Forget {
+    /// These applied write entries, each written in pieces and the value of no head held here:
+    /// 1 to [`FORGET_MAX`], all or none.
+    Entries(Vec<EntryId>),
+    /// The values in pieces of every path under `path_prefix` (the empty name: every path)
+    /// older than its nearest `keep_last` superseded versions, walked back from the path's heads
+    /// by each entry's signed `after`: at most [`FORGET_MAX`] per call, the ones forgotten
+    /// already skipped (call again until [`Forgotten::entries`] is empty).
+    Below {
+        /// The paths walked: those under it.
+        path_prefix: Name,
+        /// How many superseded versions of each path nearest its heads are kept.
+        keep_last: u32,
+    },
+}
+
+/// What a [`HeldHeap::forget`] dropped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    /// The entries whose pieces are forgotten here now.
+    pub entries: Vec<EntryId>,
+    /// The pieces removed from the store.
+    pub pieces: u64,
+    /// A warning, not a refusal: a value this device wrote is among them and the node names no
+    /// holder (`Config::holders`), so no other copy may be held anywhere (spec §8.8 rule 6).
+    pub last_copy_risk: bool,
+}
+
 /// The most heads one entry can supersede: what [`Heap::put_merged`] names at most, and what
 /// [`Heap::put`] names of the heads it holds (the rest remain heads until a later write names
 /// them).
@@ -145,6 +180,24 @@ pub struct PutOne {
     /// `None`: the put supersedes every head of `path` held when the entry is signed, as
     /// [`Heap::put`]. `Some(ids)`: exactly `ids`, as [`Heap::put_merged`].
     pub merged: Option<Vec<EntryId>>,
+}
+
+/// What [`Heap::forget`] refuses before anything is read or sent, the same for a held and an
+/// attached space: no ids or more than [`FORGET_MAX`], a prefix the codec refuses.
+pub(crate) fn check_forget(which: &Forget) -> Result<(), HeapError> {
+    match which {
+        Forget::Entries(ids) if ids.is_empty() || ids.len() > FORGET_MAX => {
+            Err(HeapError::BadRequest {
+                why: format!("forget names {} entries; name 1 to {FORGET_MAX}", ids.len()),
+            })
+        }
+        Forget::Below { path_prefix, .. } if !path_prefix.is_empty() => check_path(path_prefix)
+            .map_err(|e| HeapError::BadName {
+                name: path_prefix.clone(),
+                why: e.to_string(),
+            }),
+        _ => Ok(()),
+    }
 }
 
 /// What [`Heap::put_many`] refuses before anything is signed or sent, the same for a held and
@@ -2138,16 +2191,164 @@ impl SpaceInner {
     }
 
     /// The last piece of `blob` is held: record the value whole (after its
-    /// pieces, in write order) and tell.
+    /// pieces, in write order) and tell. A value whose pieces were forgotten here is recorded
+    /// whole only while it is owed again, and its `forgotten/` record goes in the same batch
+    /// (spec §8.8).
     pub(crate) fn assembled(self: &Arc<Self>, node: &Arc<NodeInner>, blob: &Blob) {
-        node.store.insert(
-            Kind::ASSEMBLED.of(&blob.id.name(&self.name)),
-            Bytes::from_static(&[1]),
-        );
+        let entry = blob.id.name(&self.name);
+        let forgotten = Kind::FORGOTTEN.of(&entry);
+        let whole = Kind::ASSEMBLED.of(&entry);
+        let one = Bytes::from_static(&[1]);
+        if node.store.contains(&forgotten) {
+            if !self.owes(&blob.id) {
+                return;
+            }
+            node.store.apply(vec![
+                StoreOp::Insert(whole, one),
+                StoreOp::Remove(forgotten),
+            ]);
+        } else {
+            node.store.insert(whole, one);
+        }
         node.flusher.note_write();
         self.owed.lock().remove(&blob.id);
         self.asked.lock().retain(|(b, _)| b.id != blob.id);
         self.tell_blob(blob);
+    }
+
+    /// Whether `id`'s value is owed its pieces now ([`Self::unassembled`]).
+    fn owes(&self, id: &EntryId) -> bool {
+        self.unassembled().iter().any(|b| b.id == *id)
+    }
+
+    /// Drop from `ops` the pieces of values forgotten here and not owed again (spec §8.8): a
+    /// piece in flight when its value was forgotten is not kept.
+    pub(crate) fn drop_forgotten(&self, store: &dyn DataStore, ops: &mut Vec<StoreOp>) {
+        let mut owed: Option<HashSet<Name>> = None;
+        let mut keep: HashMap<Name, bool> = HashMap::new();
+        ops.retain(|op| {
+            let StoreOp::Insert(name, _) = op else {
+                return true;
+            };
+            let Some(piece) = parse_piece_name(name) else {
+                return true;
+            };
+            *keep.entry(piece.entry).or_insert_with_key(|entry| {
+                !store.contains(&Kind::FORGOTTEN.of(entry))
+                    || owed
+                        .get_or_insert_with(|| {
+                            let owed = self.unassembled().into_iter();
+                            owed.map(|b| b.id.name(&self.name)).collect()
+                        })
+                        .contains(entry)
+            })
+        });
+    }
+
+    /// The value in pieces the applied write entry `id` wrote, if it may be forgotten: the
+    /// value of no head held here (spec §8.8).
+    fn forgettable(&self, log: &Log, id: &EntryId) -> Result<Blob, HeapError> {
+        let writes = match log.written(id) {
+            Err(HeapError::Sealed { .. }) => return Err(self.sealed_error(log)),
+            other => other?,
+        };
+        let name = id.name(&self.name);
+        if log.register.head(id).is_some() {
+            return Err(HeapError::BadRequest {
+                why: format!(
+                    "{name} is the head of a path here: this is a current value, never \
+                     forgotten; write over it first, or forget a superseded value"
+                ),
+            });
+        }
+        writes
+            .into_iter()
+            .find_map(|w| w.value.err())
+            .ok_or_else(|| HeapError::BadRequest {
+                why: format!(
+                    "{name} carries its value inside the entry (INLINE), which is never \
+                     forgotten; only a value written in pieces is"
+                ),
+            })
+    }
+
+    /// [`Forget::Below`]: the values in pieces of the paths under `prefix` older than the
+    /// nearest `keep_last` superseded versions of each, walked back from the path's heads by
+    /// each entry's signed `after`, not forgotten already: at most [`FORGET_MAX`]. A ref the
+    /// walk cannot read ends that branch.
+    fn older(&self, node: &NodeInner, log: &Log, prefix: &Name, keep_last: u32) -> Vec<Blob> {
+        let mut chosen = Vec::new();
+        for (path, heads) in log.register.paths_with_heads() {
+            if !path.has_prefix(prefix) {
+                continue;
+            }
+            let mut seen: HashSet<EntryId> = heads.iter().map(|h| h.entry.clone()).collect();
+            let mut queue: VecDeque<EntryId> = heads
+                .iter()
+                .filter_map(|h| log.write_at(&h.entry, path).ok())
+                .flat_map(|at| at.after)
+                .collect();
+            let mut superseded = 0u64;
+            while let Some(id) = queue.pop_front() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let Ok(at) = log.write_at(&id, path) else {
+                    continue;
+                };
+                queue.extend(at.after);
+                superseded += 1;
+                if superseded <= u64::from(keep_last) || log.register.head(&id).is_some() {
+                    continue;
+                }
+                let Err(blob) = at.value else {
+                    continue;
+                };
+                if !node
+                    .store
+                    .contains(&Kind::FORGOTTEN.of(&id.name(&self.name)))
+                {
+                    chosen.push(blob);
+                    if chosen.len() == FORGET_MAX {
+                        return chosen;
+                    }
+                }
+            }
+        }
+        chosen
+    }
+
+    /// Forget the pieces of `chosen` in one store batch: every piece held, `assembled/` out,
+    /// `forgotten/` in; and no more asks for them.
+    fn drop_pieces(&self, node: &NodeInner, chosen: Vec<Blob>) -> Forgotten {
+        let mut ops = Vec::new();
+        let mut pieces = 0u64;
+        for blob in &chosen {
+            let entry = blob.id.name(&self.name);
+            for (piece, _) in node.store.scan_under(&pieces_of(&entry), 0) {
+                ops.push(StoreOp::Remove(piece));
+                pieces += 1;
+            }
+            ops.push(StoreOp::Remove(Kind::ASSEMBLED.of(&entry)));
+            ops.push(StoreOp::Insert(
+                Kind::FORGOTTEN.of(&entry),
+                Bytes::from_static(&[1]),
+            ));
+        }
+        if !ops.is_empty() {
+            self.asked
+                .lock()
+                .retain(|(b, _)| chosen.iter().all(|c| c.id != b.id));
+            node.store.apply(ops);
+            node.flusher.note_write();
+        }
+        let holders = node.config.holders.iter().any(|h| *h != node.device);
+        let own = chosen.iter().any(|b| b.id.device == node.device);
+        Forgotten {
+            last_copy_risk: own && !holders,
+            pieces,
+            entries: chosen.into_iter().map(|b| b.id).collect(),
+        }
     }
 
     /// The blob heads of the log, as they stand at start, whose pieces are
@@ -2603,6 +2804,47 @@ impl HeldHeap {
     /// As [`Self::kept_entry`].
     pub async fn earlier(&self, id: &EntryId, path: &Name) -> Result<Vec<EntryId>, HeapError> {
         Ok(self.write_at(id, path)?.after)
+    }
+
+    /// Forget the pieces of superseded values (spec §8.8) in one store batch: for each value
+    /// chosen it removes every piece held and `assembled/<entry>` and writes
+    /// `forgotten/<entry>`. The entries, their markers and the register are untouched, so the
+    /// value is owed again when it is a head again or a caller reads it ([`Self::kept_entry`]).
+    /// [`Forgotten::last_copy_risk`] warns that a value this device wrote is among them and the
+    /// node names no holder.
+    ///
+    /// # Errors
+    ///
+    /// For [`Forget::Entries`], all or none: [`HeapError::BadRequest`] for no ids or more than
+    /// [`FORGET_MAX`], an entry whose value is the value of a head held here ("this is a current
+    /// value"), an `INLINE` value and a Members or Epoch entry; [`HeapError::NotReady`] and
+    /// [`HeapError::Sealed`] as [`Self::kept_entry`]. For [`Forget::Below`],
+    /// [`HeapError::BadName`] for a prefix the codec refuses and [`HeapError::Sealed`] for a
+    /// person outside a sealed space's audience.
+    pub async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError> {
+        let inner = &self.inner;
+        check_forget(&which)?;
+        let chosen = {
+            let log = inner.log.lock();
+            inner.check_reader(&log)?;
+            match which {
+                Forget::Entries(ids) => {
+                    let mut chosen: Vec<Blob> = Vec::with_capacity(ids.len());
+                    for id in &ids {
+                        let blob = inner.forgettable(&log, id)?;
+                        if chosen.iter().all(|b| b.id != blob.id) {
+                            chosen.push(blob);
+                        }
+                    }
+                    chosen
+                }
+                Forget::Below {
+                    path_prefix,
+                    keep_last,
+                } => inner.older(&self.node, &log, &path_prefix, keep_last),
+            }
+        };
+        Ok(inner.drop_pieces(&self.node, chosen))
     }
 
     /// [`Log::write_at`] for a reader: a person outside a sealed space's audience, or an entry

@@ -92,6 +92,7 @@ pub use names::{
     parse_seal_key_name, parse_space_name, query_ask_name, query_prefix, ring_name, seal_key_name,
     seal_prefix, sync_group_of,
 };
+pub(crate) use pieces::pieces_of;
 pub use pieces::{PieceKind, PieceName, parse_piece_name, piece_name};
 pub use types::*;
 

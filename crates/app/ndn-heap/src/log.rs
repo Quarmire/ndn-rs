@@ -878,6 +878,19 @@ impl Log {
     /// inside the ciphertext); `NotReady` for an id that is not applied here; `BadRequest` for an
     /// applied entry that writes nothing at `path`.
     pub(crate) fn write_at(&self, id: &EntryId, path: &Name) -> Result<WriteAt, HeapError> {
+        let name = log_name(&id.device, &self.space, id.seq);
+        let mut writes = self.written(id)?;
+        let Some(at) = writes.iter().position(|w| w.head.path == *path) else {
+            return Err(HeapError::BadRequest {
+                why: format!("{name} writes nothing at {path}; name a path it wrote"),
+            });
+        };
+        Ok(writes.swap_remove(at))
+    }
+
+    /// What the applied write entry `id` wrote, one [`WriteAt`] per path, in the entry's
+    /// order; the refusals of [`Self::write_at`] but the one for a path it did not write.
+    pub(crate) fn written(&self, id: &EntryId) -> Result<Vec<WriteAt>, HeapError> {
         let view = self.view();
         let name = log_name(&id.device, &self.space, id.seq);
         if view.status(&id.device, id.seq) == Some(Status::Closed) {
@@ -911,21 +924,21 @@ impl Log {
                 why: format!("{name} is a Members or Epoch entry: it writes no path"),
             });
         };
-        let Some(wrote) = writes.into_iter().find(|w| w.path == *path) else {
-            return Err(HeapError::BadRequest {
-                why: format!("{name} writes nothing at {path}; name a path it wrote"),
-            });
-        };
-        let (head, after) = view::head_for(id, &wrote, person);
-        let value = match wrote.payload {
-            Payload::Inline(bytes) => Ok(bytes),
-            Payload::Blob { size, root } => Err(Blob {
-                id: id.clone(),
-                size,
-                root,
-            }),
-        };
-        Ok(WriteAt { head, value, after })
+        Ok(writes
+            .into_iter()
+            .map(|wrote| {
+                let (head, after) = view::head_for(id, &wrote, person.clone());
+                let value = match wrote.payload {
+                    Payload::Inline(bytes) => Ok(bytes),
+                    Payload::Blob { size, root } => Err(Blob {
+                        id: id.clone(),
+                        size,
+                        root,
+                    }),
+                };
+                WriteAt { head, value, after }
+            })
+            .collect())
     }
 
     /// The entry's packet, for serving: held, verified and not refused.

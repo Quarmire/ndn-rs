@@ -34,6 +34,9 @@ mod host;
 #[path = "mesh_durable_tests.rs"]
 mod durable_default;
 
+#[path = "mesh_forget_tests.rs"]
+mod forget;
+
 /// Devices on one forwarder; the sync group of every namespace is carried.
 struct Mesh {
     engine: ForwarderEngine,

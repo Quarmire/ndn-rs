@@ -56,11 +56,16 @@ pub struct PieceName {
 ///
 /// Public: a sibling crate's cases name a piece as the layer does.
 pub fn piece_name(entry: &Name, kind: PieceKind) -> Name {
-    let base = entry.clone().append_component(kw(PIECE));
+    let base = pieces_of(entry);
     match kind {
         PieceKind::Chunk(i) => base.append_segment(i),
         PieceKind::Manifest(k) => base.append_component(kw(MANIFEST)).append_segment(k),
     }
+}
+
+/// `<E>/32=piece`: the prefix of every piece of the entry named `entry`.
+pub(crate) fn pieces_of(entry: &Name) -> Name {
+    entry.clone().append_component(kw(PIECE))
 }
 
 /// Parse `<E>/32=piece/seg=<i>` or `<E>/32=piece/32=manifest/seg=<k>`, `E` an

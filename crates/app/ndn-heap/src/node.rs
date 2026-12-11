@@ -1414,8 +1414,12 @@ impl NodeInner {
         self.store.get(name)
     }
 
-    pub(crate) fn keep_pieces(&self, space: &Name, ops: Vec<StoreOp>) {
-        if self.space_of(space).is_some() {
+    pub(crate) fn keep_pieces(&self, space: &Name, mut ops: Vec<StoreOp>) {
+        let Some(held) = self.space_of(space) else {
+            return;
+        };
+        held.drop_forgotten(&*self.store, &mut ops);
+        if !ops.is_empty() {
             self.store.apply(ops);
             self.flusher.note_write();
         }

@@ -31,7 +31,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 
-use super::{HeldHeap, MembersChange, Merged, PutOne, PutOptions};
+use super::{Forget, Forgotten, HeldHeap, MembersChange, Merged, PutOne, PutOptions};
 #[cfg(feature = "attach")]
 use crate::attach::space::AttachedSpace;
 use crate::chan::items::Items;
@@ -342,6 +342,16 @@ impl Heap {
             Backend::Held(held) => held.earlier(id, path).await,
             #[cfg(feature = "attach")]
             Backend::Attached(space) => space.earlier(id, path).await,
+        }
+    }
+
+    /// Forget the pieces of superseded values (spec §8.8). See [`HeldHeap::forget`].
+    pub async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError> {
+        let backend = self.cell.backend.load_full();
+        match &*backend {
+            Backend::Held(held) => held.forget(which).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.forget(which).await,
         }
     }
 
