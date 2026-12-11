@@ -1647,7 +1647,7 @@ impl Group {
                 }
             }
             rt::sleep(retry_pause(idle)).await;
-            if !host.blobs(&self.space).iter().any(|b| b.id == blob.id) {
+            if !host.still_owed(&self.space, &blob.id) {
                 break;
             }
         }

@@ -361,6 +361,7 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn served_piece(&self, space: &Name, device: &Name, seq: u64, piece: &Name) -> Option<Bytes>;
     fn seal_key_packet(&self, name: &Name) -> Option<Bytes>;
     fn blobs(&self, space: &Name) -> Vec<Blob>;
+    fn still_owed(&self, space: &Name, id: &EntryId) -> bool;
     fn held_piece(&self, space: &Name, name: &Name) -> Option<Bytes>;
     fn keep_pieces(&self, space: &Name, ops: Vec<StoreOp>);
     fn assembled(&self, space: &Name, blob: &Blob);
@@ -647,6 +648,10 @@ impl Host for Toyhost {
 
     fn blobs(&self, _space: &Name) -> Vec<Blob> {
         self.st.lock().blobs_owed.clone()
+    }
+
+    fn still_owed(&self, _space: &Name, id: &EntryId) -> bool {
+        self.st.lock().blobs_owed.iter().any(|b| b.id == *id)
     }
 
     fn held_piece(&self, _space: &Name, name: &Name) -> Option<Bytes> {

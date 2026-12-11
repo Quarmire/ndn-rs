@@ -672,6 +672,7 @@ async fn cold_open(dir: &Path, entries: usize, paths: usize) -> String {
             .expect("the space is created");
         let opts = PutOptions {
             durable: Some(false),
+            pieces: false,
         };
         let t_build = Instant::now();
         for i in 0..entries {

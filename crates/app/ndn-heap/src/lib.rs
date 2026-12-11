@@ -25,6 +25,8 @@ mod heads_tests;
 mod heard;
 mod herald;
 pub mod host;
+#[cfg(test)]
+mod lazy_tests;
 mod limit;
 mod log;
 mod node;
@@ -85,8 +87,8 @@ pub use crate::query::{
 pub use crate::register::{EntryId, Item};
 pub use crate::revocation::{CutBound, CutProposal};
 pub use crate::space::{
-    Follower, Heap, HeldHeap, MERGED_MAX, MembersChange, Merged, PUTS_MAX, PutOne, PutOptions,
-    Share,
+    ASKED_MAX, Follower, Heap, HeldHeap, MERGED_MAX, MembersChange, Merged, PUTS_MAX, PutOne,
+    PutOptions, Share,
 };
 pub use crate::trust::{Adopter, Scoping};
 // The API takes and returns names; a caller needs no `ndn-packet` dependency for them.

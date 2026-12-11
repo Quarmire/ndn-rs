@@ -39,7 +39,7 @@ use crate::chan::verbs::HEADS_MAX;
 use crate::chan::verbs::{Author, GetNotice, Got, Heads, Kept, Kind as GotKind, Select};
 use crate::error::{Access, HeapError, Refusal};
 use crate::fold::Readers;
-use crate::log::{Alert, Blob, Change, Effects, Log, Members, Step};
+use crate::log::{Alert, Blob, Change, Effects, Log, Members, Step, WriteAt};
 use crate::node::NodeInner;
 use crate::pieces;
 use crate::register::{EntryId, Head, HeadsChange, Item, highest};
@@ -50,8 +50,8 @@ use crate::store::Kind;
 use crate::sync::{Group, TIMELINE};
 use crate::trust::{Judged, Listing};
 use crate::wire::{
-    AUDIENCE_MAX, ChunksBody, EpochId, GrantAsk, INLINE_MAX, MembersBody, Op, PAYLOAD_MAX, Payload,
-    Role, device_of, log_name, parse_log_name, signed_digest_of,
+    AUDIENCE_MAX, BLOB_FLOOR, ChunksBody, EpochId, GrantAsk, INLINE_MAX, MembersBody, Op,
+    PAYLOAD_MAX, Payload, Role, device_of, log_name, parse_log_name, signed_digest_of,
 };
 
 mod alerts;
@@ -96,14 +96,24 @@ pub struct MembersChange {
     pub remove: Vec<Name>,
 }
 
-/// How a put returns.
+/// How a put writes and returns.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PutOptions {
     /// Whether `put` returns only after a flush covering the entry. `None`:
     /// yes when no peer is known in the space (nobody else holds the entry
     /// yet), no otherwise.
     pub durable: Option<bool>,
+    /// Write a value of 1,025 to 6,144 octets in pieces rather than `INLINE` (spec §3.5, the
+    /// writer's choice of the band): for a value the caller may later forget, or does not want
+    /// copied while it is superseded (a superseded value in pieces is fetched only when read,
+    /// [`HeldHeap::kept_entry`]). It changes nothing for a value of 1,024 octets or fewer
+    /// (always `INLINE`) or over 6,144 (always in pieces).
+    pub pieces: bool,
 }
+
+/// The most superseded values [`HeldHeap::kept_entry`] keeps owed their pieces at once: a newer
+/// ask drops the oldest (spec §8.5, the `asked` set).
+pub const ASKED_MAX: usize = 16;
 
 /// The most heads one entry can supersede: what [`Heap::put_merged`] names at most, and what
 /// [`Heap::put`] names of the heads it holds (the rest remain heads until a later write names
@@ -1236,6 +1246,10 @@ pub(crate) struct SpaceInner {
     /// [`Self::unassembled`] lists. The pieces' own marker (`assembled/`)
     /// says when one is whole; nothing is read to know it.
     owed: Mutex<HashMap<EntryId, Blob>>,
+    /// The superseded values [`HeldHeap::kept_entry`] asked for, oldest first, at most
+    /// [`ASKED_MAX`]: each with whether it was asked again since its gathering's last turn
+    /// (spec §8.5). In memory only.
+    asked: Mutex<VecDeque<(Blob, bool)>>,
     /// The alerts kept for a state feed that begins later: the standing and the refused ones.
     alerts: Mutex<Alerts>,
     /// The [`Alert::RolledBack`] raised since the space was opened, standing or not
@@ -1345,6 +1359,7 @@ impl SpaceInner {
             follower,
             closing: AtomicBool::new(false),
             owed: Mutex::new(HashMap::new()),
+            asked: Mutex::new(VecDeque::new()),
             alerts: Mutex::new(Alerts::default()),
             rollbacks: AtomicU64::new(0),
             state_feeds: Mutex::new(Vec::new()),
@@ -2131,6 +2146,7 @@ impl SpaceInner {
         );
         node.flusher.note_write();
         self.owed.lock().remove(&blob.id);
+        self.asked.lock().retain(|(b, _)| b.id != blob.id);
         self.tell_blob(blob);
     }
 
@@ -2144,8 +2160,9 @@ impl SpaceInner {
     }
 
     /// The values owed their pieces that are still the head of their path (the winner, or any
-    /// head while a feed of every head is open): what is fetched, and asked again while owed.
-    /// One superseded is dropped (it comes back if a removal makes it the head again).
+    /// head while a feed of every head is open), then the superseded ones a caller asked for
+    /// ([`Self::ask`]): what is fetched, and asked again while owed. One superseded and not
+    /// asked for is dropped (it comes back if a removal makes it the head again).
     pub(crate) fn unassembled(&self) -> Vec<Blob> {
         let every = self
             .watchers
@@ -2153,21 +2170,62 @@ impl SpaceInner {
             .iter()
             .any(|q| q.heads && !q.is_closed());
         let mut owed = self.owed.lock();
-        if owed.is_empty() {
-            return Vec::new();
+        if !owed.is_empty() {
+            let heads: HashSet<EntryId> = {
+                let log = self.log.lock();
+                if every {
+                    let all = log.register.paths_with_heads();
+                    all.flat_map(|(_, heads)| heads.iter().map(|h| h.entry.clone()))
+                        .collect()
+                } else {
+                    log.register.values().map(|h| h.entry.clone()).collect()
+                }
+            };
+            owed.retain(|id, _| heads.contains(id));
         }
-        let heads: HashSet<EntryId> = {
-            let log = self.log.lock();
-            if every {
-                let all = log.register.paths_with_heads();
-                all.flat_map(|(_, heads)| heads.iter().map(|h| h.entry.clone()))
-                    .collect()
-            } else {
-                log.register.values().map(|h| h.entry.clone()).collect()
+        let mut blobs: Vec<Blob> = owed.values().cloned().collect();
+        let asked = self.asked.lock();
+        let more = asked.iter().filter(|(b, _)| !owed.contains_key(&b.id));
+        blobs.extend(more.map(|(b, _)| b.clone()));
+        blobs
+    }
+
+    /// A caller read the superseded value `blob` and found it not whole: it is owed its pieces
+    /// in the `asked` set, as the newest ask (the oldest dropped past [`ASKED_MAX`]), and marked
+    /// asked again for its gathering's next turn.
+    fn ask(&self, node: &NodeInner, blob: Blob) {
+        {
+            let mut asked = self.asked.lock();
+            if let Some(at) = asked.iter().position(|(b, _)| b.id == blob.id) {
+                asked.remove(at);
             }
+            asked.push_back((blob, true));
+            while asked.len() > ASKED_MAX {
+                asked.pop_front();
+            }
+        }
+        node.nudge(&self.name);
+    }
+
+    /// Whether the gathering of `id` takes another turn: a value owed as a head always does;
+    /// an asked one only if a caller asked again since the last turn, which this takes (so a
+    /// caller that stops asking costs one turn more at most, and no clock decides it).
+    pub(crate) fn still_owed(&self, id: &EntryId) -> bool {
+        if self.unassembled().iter().all(|b| b.id != *id) {
+            return false;
+        }
+        if self.owed.lock().contains_key(id) {
+            return true;
+        }
+        let mut asked = self.asked.lock();
+        let Some(at) = asked.iter().position(|(b, _)| b.id == *id) else {
+            return false;
         };
-        owed.retain(|id, _| heads.contains(id));
-        owed.values().cloned().collect()
+        if std::mem::take(&mut asked[at].1) {
+            return true;
+        }
+        asked.remove(at);
+        false
     }
 }
 
@@ -2319,7 +2377,11 @@ impl HeldHeap {
                 limit: PAYLOAD_MAX,
             });
         }
-        let written = if bytes.len() <= INLINE_MAX {
+        // The band (spec §3.5): INLINE up to the floor, pieces over the inline limit, the
+        // caller's choice between.
+        let inline =
+            bytes.len() as u64 <= BLOB_FLOOR || (!opts.pieces && bytes.len() <= INLINE_MAX);
+        let written = if inline {
             self.put_inline(path, bytes, merged).await?
         } else {
             self.put_blob(path, bytes, merged).await?
@@ -2498,6 +2560,62 @@ impl HeldHeap {
             return Err(HeapError::Unavailable { name });
         }
         Ok(items)
+    }
+
+    /// The value the applied write entry `id` wrote at `path`, whether or not it is still a
+    /// head (a superseded value: history), from what this node holds; for a Puts entry `path`
+    /// picks the put. An inline value answers at once from the held entry, with no network; a
+    /// removal is an item with empty bytes. A value in pieces answers once it is whole here;
+    /// until then [`HeapError::Unavailable`] (retry later), and the ask owes its pieces while the
+    /// caller keeps asking (at most [`ASKED_MAX`] such values at once, the oldest ask dropped).
+    ///
+    /// # Errors
+    ///
+    /// [`HeapError::Sealed`] for a person outside a sealed space's audience, and for an entry
+    /// held closed or whose epoch key is not held (as [`Self::kept`]: `NotReady` while a reader's
+    /// keys are on their way); [`HeapError::NotReady`] for an id that is not an applied entry
+    /// here; [`HeapError::BadName`] for a path the codec refuses; [`HeapError::BadRequest`] for an
+    /// entry that writes nothing at `path`.
+    pub async fn kept_entry(&self, id: &EntryId, path: &Name) -> Result<Item, HeapError> {
+        let inner = &self.inner;
+        let at = self.write_at(id, path)?;
+        let blob = match at.value {
+            Ok(bytes) => return Ok(at.head.item(bytes)),
+            Err(blob) => blob,
+        };
+        if !inner.is_whole(&self.node, &blob) {
+            let name = blob.id.name(&inner.name);
+            inner.ask(&self.node, blob);
+            return Err(HeapError::Unavailable { name });
+        }
+        let bytes = inner.read_blob(&self.node, &blob)?;
+        Ok(at.head.item(bytes))
+    }
+
+    /// The heads of `path` the applied write entry `id` superseded when it was signed (its
+    /// `after` there; for a Puts entry, the put's at `path`), at most [`MERGED_MAX`], read from
+    /// the held entry with no network: one step back in the path's history. A caller walks back
+    /// by asking again of each, and reads each value with [`Self::kept_entry`]; how far is its
+    /// own policy. A ref may name an entry not held or not applied here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::kept_entry`].
+    pub async fn earlier(&self, id: &EntryId, path: &Name) -> Result<Vec<EntryId>, HeapError> {
+        Ok(self.write_at(id, path)?.after)
+    }
+
+    /// [`Log::write_at`] for a reader: a person outside a sealed space's audience, or an entry
+    /// that cannot be opened, answers as [`Self::kept`] does.
+    fn write_at(&self, id: &EntryId, path: &Name) -> Result<WriteAt, HeapError> {
+        check_path(path)?;
+        let inner = &self.inner;
+        let log = inner.log.lock();
+        inner.check_reader(&log)?;
+        match log.write_at(id, path) {
+            Err(HeapError::Sealed { .. }) => Err(inner.sealed_error(&log)),
+            other => other,
+        }
     }
 
     /// Who the space lists, the owner first.

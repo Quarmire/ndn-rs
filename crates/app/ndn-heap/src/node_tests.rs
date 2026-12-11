@@ -69,6 +69,9 @@ impl crate::sync::net_kit::Host for NodeInner {
     fn blobs(&self, space: &Name) -> Vec<Blob> {
         NodeInner::blobs(self, space)
     }
+    fn still_owed(&self, space: &Name, id: &crate::register::EntryId) -> bool {
+        NodeInner::still_owed(self, space, id)
+    }
     fn held_piece(&self, space: &Name, name: &Name) -> Option<Bytes> {
         NodeInner::held_piece(self, space, name)
     }
@@ -401,7 +404,10 @@ pub(crate) fn private(readers: &[&str]) -> Share {
 }
 
 pub(crate) fn durable(d: bool) -> PutOptions {
-    PutOptions { durable: Some(d) }
+    PutOptions {
+        durable: Some(d),
+        pieces: false,
+    }
 }
 
 /// The kept values of the space and the changes of them, as one `get` tells them: the winner of

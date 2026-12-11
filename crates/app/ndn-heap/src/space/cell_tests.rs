@@ -69,6 +69,7 @@ async fn the_cell_costs_a_held_call_no_more_than_the_measured_noise() {
     let value = Bytes::from_static(b"the value the calls read and write");
     let opts = PutOptions {
         durable: Some(false),
+        pieces: false,
     };
     held.put(&path, value.clone(), opts.clone()).await.unwrap();
 

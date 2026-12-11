@@ -323,6 +323,28 @@ impl Heap {
         }
     }
 
+    /// The value the applied write entry `id` wrote at `path`, head or not (history). See
+    /// [`HeldHeap::kept_entry`].
+    pub async fn kept_entry(&self, id: &EntryId, path: &Name) -> Result<Item, HeapError> {
+        let backend = self.cell.backend.load_full();
+        match &*backend {
+            Backend::Held(held) => held.kept_entry(id, path).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.kept_entry(id, path).await,
+        }
+    }
+
+    /// The heads of `path` the entry `id` superseded: one step back. See
+    /// [`HeldHeap::earlier`].
+    pub async fn earlier(&self, id: &EntryId, path: &Name) -> Result<Vec<EntryId>, HeapError> {
+        let backend = self.cell.backend.load_full();
+        match &*backend {
+            Backend::Held(held) => held.earlier(id, path).await,
+            #[cfg(feature = "attach")]
+            Backend::Attached(space) => space.earlier(id, path).await,
+        }
+    }
+
     /// Who the space lists, the owner first.
     pub fn members(&self) -> Members {
         match &**self.cell.backend.load() {

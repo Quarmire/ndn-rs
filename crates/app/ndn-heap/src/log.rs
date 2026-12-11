@@ -195,6 +195,17 @@ pub(crate) struct Blob {
     pub root: [u8; 32],
 }
 
+/// What an applied write entry wrote at one path ([`Log::write_at`]): a read of history.
+#[derive(Clone, Debug)]
+pub(crate) struct WriteAt {
+    /// The head it made there (or makes again, if it is no head now).
+    pub head: Head,
+    /// Its value: the octets (empty for a removal), or a value in pieces to assemble.
+    pub value: Result<Bytes, Blob>,
+    /// The heads of the path it superseded: its `after` there, as signed.
+    pub after: Vec<EntryRef>,
+}
+
 /// What a call asks of the node beyond the writes it already made.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Effects {
@@ -856,6 +867,65 @@ impl Log {
                 .map(|key| Some(key.clone())),
             Body::Members(_) | Body::Epoch(_) => None,
         }
+    }
+
+    /// What the applied write entry `id` wrote at `path`, whether or not it is a head now: the
+    /// head it made, its value (inline) or the value in pieces to assemble, and the heads of
+    /// `path` it superseded (its `after` there), read from the held entry (spec §10.3
+    /// `kept_entry`, `earlier`).
+    ///
+    /// `Sealed` for an entry held closed or one whose epoch key is not held (its path is
+    /// inside the ciphertext); `NotReady` for an id that is not applied here; `BadRequest` for an
+    /// applied entry that writes nothing at `path`.
+    pub(crate) fn write_at(&self, id: &EntryId, path: &Name) -> Result<WriteAt, HeapError> {
+        let view = self.view();
+        let name = log_name(&id.device, &self.space, id.seq);
+        if view.status(&id.device, id.seq) == Some(Status::Closed) {
+            return Err(HeapError::Sealed {
+                space: self.space.clone(),
+            });
+        }
+        let wire = view.wire_at(&id.device, id.seq);
+        let decoded = wire.as_ref().and_then(decode_wire);
+        let (entry, person) = match (decoded, self.devices.get(&id.device)) {
+            (Some((entry, digest)), Some(dev)) if digest == id.digest && self.applied(id) => {
+                (entry, dev.person.clone())
+            }
+            _ => {
+                return Err(HeapError::NotReady {
+                    name,
+                    why: "it is no entry applied here (not held yet, refused, or waiting on \
+                          its chain or the space's creation); read it again once it is"
+                        .into(),
+                });
+            }
+        };
+        let sealed = matches!(entry.body, Body::Sealed(_) | Body::SealedPuts(_));
+        let Some(writes) = view.opened_writes(&entry, &name) else {
+            if sealed {
+                return Err(HeapError::Sealed {
+                    space: self.space.clone(),
+                });
+            }
+            return Err(HeapError::BadRequest {
+                why: format!("{name} is a Members or Epoch entry: it writes no path"),
+            });
+        };
+        let Some(wrote) = writes.into_iter().find(|w| w.path == *path) else {
+            return Err(HeapError::BadRequest {
+                why: format!("{name} writes nothing at {path}; name a path it wrote"),
+            });
+        };
+        let (head, after) = view::head_for(id, &wrote, person);
+        let value = match wrote.payload {
+            Payload::Inline(bytes) => Ok(bytes),
+            Payload::Blob { size, root } => Err(Blob {
+                id: id.clone(),
+                size,
+                root,
+            }),
+        };
+        Ok(WriteAt { head, value, after })
     }
 
     /// The entry's packet, for serving: held, verified and not refused.

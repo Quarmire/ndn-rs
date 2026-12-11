@@ -1404,6 +1404,11 @@ impl NodeInner {
             .map_or_else(Vec::new, |s| s.unassembled())
     }
 
+    /// Whether the gathering of `id`'s pieces takes another turn ([`SpaceInner::still_owed`]).
+    pub(crate) fn still_owed(&self, space: &Name, id: &crate::register::EntryId) -> bool {
+        self.space_of(space).is_some_and(|s| s.still_owed(id))
+    }
+
     pub(crate) fn held_piece(&self, space: &Name, name: &Name) -> Option<Bytes> {
         self.space_of(space)?;
         self.store.get(name)
