@@ -383,23 +383,31 @@ that it does not. What does not fit in an entry travels in pieces under it (§8)
 ```
 ENTRY      = 0x0601 { KIND [PREV [PREV_SEQ]] ENTRY_REF{0..8} body }
 body       = PATH (INLINE | BLOB)         ; Put, plain
-           | SEALED                       ; Put, sealed
+           | SEALED                       ; Put or Puts, sealed
            | MEMBERS                      ; Members
            | EPOCH_BODY                   ; Epoch
+           | PUTS                         ; Puts, plain
+PUTS       = 0x0861 { PUT{2..32} }
+PUT        = 0x0863 { PATH INLINE ENTRY_REF{0..8} }
 ```
 
 A writer emits the fields in the order shown; a reader accepts them in any
 order (the packet is never re-encoded, so order does not affect identity).
-`KIND` is NonNegativeInteger 0 (**Put**), 1 (**Members**) or 2 (**Epoch**) and
-is derived from the body, never chosen: a plain or sealed Put is 0, `MEMBERS`
-is 1, `EPOCH_BODY` is 2. A decoder refuses an entry whose `KIND` disagrees with
-its body (`KindMismatch`), a `KIND` above 2 (`UnknownKind`), an entry with no
+`KIND` is NonNegativeInteger 0 (**Put**), 1 (**Members**), 2 (**Epoch**) or
+3 (**Puts**) and is derived from the body, never chosen: a plain or sealed Put
+is 0, `MEMBERS` is 1, `EPOCH_BODY` is 2, `PUTS` and a sealed Puts are 3. A
+`SEALED` body is the one body whose kind the packet states and does not show:
+with `KIND` 0 its plaintext is a Put's, with `KIND` 3 a Puts' (§6.4). A decoder
+refuses an entry whose `KIND` disagrees with
+its body (`KindMismatch`), a `KIND` above 3 (`UnknownKind`), an entry with no
 `KIND` and an entry with no body. Exactly one body is present: two bodies, or
 both `INLINE` and `BLOB`, refuse the entry. `ENTRY_REF` appears only in a Put
 (it lists the heads that the write supersedes, §3.5) and in an Epoch (the
-epochs it replaces, §3.5): in a Members entry it refuses the entry. One path
-per Put entry. A **removal** is a Put with
-an `INLINE` of zero octets.
+epochs it replaces, §3.5): in a Members entry it refuses the entry, and in a
+Puts entry, whose refs are each `PUT`'s own, it refuses the entry too
+(`Malformed`: one meaning per place). One path per Put entry; a Puts entry
+writes 2 to 32 distinct paths in one signed act. A **removal** is a Put (or
+a `PUT`) with an `INLINE` of zero octets.
 
 ### 3.3 The TLVs
 
@@ -414,18 +422,18 @@ class.
 | TLV | # | In | Content | Count and limits |
 |---|---|---|---|---|
 | `ENTRY` | 0x0601 | Content | the fields of §3.2 | exactly one; ≤ 8,000 octets |
-| `KIND` | 0x0603 | `ENTRY` | NNI 0, 1 or 2 | exactly one |
+| `KIND` | 0x0603 | `ENTRY` | NNI 0, 1, 2 or 3 | exactly one |
 | `PREV` | 0x0605 | `ENTRY` | 32 octets: the signed-region digest of the previous entry (§3.6) | at most one; absent exactly at seq 1 |
 | `PREV_SEQ` | 0x0607 | `ENTRY` | NNI: the previous entry's seq (§3.6) | at most one; only with `PREV`; present iff the previous entry's seq is not `seq − 1` |
-| `ENTRY_REF` | 0x0609 | `ENTRY`, `REMOVE` | `Name` (a device name), `SEQ`, `DIGEST` | in `ENTRY`: 0 to 8, Put (heads superseded) or Epoch (epochs replaced) only; in `REMOVE`: 0 to 64 |
+| `ENTRY_REF` | 0x0609 | `ENTRY`, `PUT`, `REMOVE` | `Name` (a device name), `SEQ`, `DIGEST` | in `ENTRY`: 0 to 8, Put (heads superseded) or Epoch (epochs replaced) only; in `PUT`: 0 to 8, the heads of that put's path it supersedes, at most 64 over all the `PUT`s of one entry; in `REMOVE`: 0 to 64 |
 | `SEQ` | 0x060B | `ENTRY_REF`, `EPOCH_ID` | NNI: a seq | exactly one per container |
 | `DIGEST` | 0x060D | `ENTRY_REF`; manifest node | 32 octets: a signed-region digest (in an `ENTRY_REF`); an implicit digest (in a manifest node, §8) | exactly one in an `ENTRY_REF` |
-| `PATH` | 0x060F | `ENTRY` (plain Put); sealed plaintext (§6.4) | the components of a path, each TLV directly | exactly one; 1 to 8 GenericNameComponents, ≤ 200 octets in all (each component counted with its TLV header) |
-| `INLINE` | 0x0611 | `ENTRY` (plain Put); sealed plaintext | the value's octets; empty is a removal | at most one; ≤ 6,144 octets (`INLINE_MAX`) |
-| `BLOB` | 0x0613 | `ENTRY` (plain Put); sealed plaintext | `SIZE`, `ROOT` | at most one; instead of `INLINE` |
+| `PATH` | 0x060F | `ENTRY` (plain Put); `PUT`; sealed plaintext (§6.4) | the components of a path, each TLV directly | exactly one; 1 to 8 GenericNameComponents, ≤ 200 octets in all (each component counted with its TLV header) |
+| `INLINE` | 0x0611 | `ENTRY` (plain Put); `PUT`; sealed plaintext | the value's octets; empty is a removal | at most one, exactly one in a `PUT`; ≤ 6,144 octets (`INLINE_MAX`) |
+| `BLOB` | 0x0613 | `ENTRY` (plain Put); sealed plaintext of a Put | `SIZE`, `ROOT` | at most one; instead of `INLINE`; never in a `PUT` (pieces are named under the entry, so two values in pieces of one entry would share names) |
 | `SIZE` | 0x0615 | `BLOB` | NNI: the octets of the payload as carried | exactly one; ≤ 67,108,864 (`PAYLOAD_MAX`, 64 MiB) |
 | `ROOT` | 0x0617 | `BLOB` | 32 octets: the implicit digest of the root manifest node packet (§8) | exactly one |
-| `SEALED` | 0x0619 | `ENTRY` | `EPOCH_ID`, `CIPHERTEXT`; replaces `PATH` and the payload | at most one |
+| `SEALED` | 0x0619 | `ENTRY` | `EPOCH_ID`, `CIPHERTEXT`; replaces `PATH` and the payload (`KIND` 0) or `PUTS` (`KIND` 3) | at most one |
 | `EPOCH_ID` | 0x061B | `SEALED`, `ADD`, `GRANT_ASK` | `Name` (the creator, a device name), `SEQ` | exactly one `Name` and one `SEQ` |
 | `CIPHERTEXT` | 0x061D | `SEALED`, `GRANT` | `nonce (12) ‖ tag (16) ‖ ciphertext` | exactly one; in `SEALED` 28 to 6,400 octets (`SEALED_MAX`) |
 | `EPHEMERAL_KEY` | 0x061F | `GRANT` | 32 octets: the granter's X25519 public key | exactly one |
@@ -444,10 +452,12 @@ class.
 | `GRANT` | 0x0639 | Content of a grant packet | `EPHEMERAL_KEY`, `CIPHERTEXT` | exactly one of each |
 | `SEAL_KEY_PACKET` | 0x063B | `GRANT_ASK` | the wire of the asker's seal key packet, a whole Data | exactly one; ≤ 2,048 octets (`SEAL_KEY_PACKET_MAX`) |
 | `ASKER_CERT` | 0x063D | `GRANT_ASK` | the wire of one certificate of the asker's signer chain, a whole Data | at most 4 (`ASKER_CHAIN_MAX`), each ≤ 4,096 octets, ≤ 6,144 in all |
+| `PUTS` | 0x0861 | `ENTRY` (plain Puts); sealed plaintext of a Puts | `PUT`{2..32} | at most one; 2 to 32 `PUT`s (`PUTS_MAX`), their paths distinct, their `ENTRY_REF`s 64 at most in all (`PUT_REFS_MAX`) |
+| `PUT` | 0x0863 | `PUTS` | `PATH`, `INLINE`, `ENTRY_REF`* | `PATH` and `INLINE` exactly one each; 0 to 8 `ENTRY_REF` |
 
 `SEAL_KEY` and `GRANT` are packet Contents, not parts of an entry; `GRANT_ASK`
 and `SEAL_KEY_PACKET` live in a name, as does `ASKER_CERT`. 0x063F and every even number of the
-block are free (§15).
+block are free (§15). `PUTS` and `PUT` are the first numbers of the second block, 0x0860–0x087F.
 
 ### 3.4 Decoding
 
@@ -462,8 +472,9 @@ fails to decode and nothing that decodes fails to encode.
   never re-encoded, a skipped field stays in the stored and served packet.
   A node MUST keep every packet exactly as received (invariant 8).
 - **Duplicates.** A field that may appear once and appears again refuses the
-  record (`Duplicate`). `ENTRY_REF`, `ADD`, `REMOVE` and the `Name`s of an
-  `AUDIENCE` repeat, within their limits. Operations keep their order.
+  record (`Duplicate`). `ENTRY_REF`, `ADD`, `REMOVE`, `PUT` and the `Name`s of an
+  `AUDIENCE` repeat, within their limits. Operations and puts keep their order.
+  Two `PUT`s of one entry at the same path refuse the entry (`Duplicate`).
 - **Required fields.** An absent required field refuses the record
   (`Missing`). A `PREV_SEQ` without a `PREV` refuses the entry.
 - **Sizes.** A `Name` that does not decode into well-formed components, a
@@ -490,6 +501,26 @@ space.
 **Sealed Put.** `SEALED { EPOCH_ID, CIPHERTEXT }`. The path and the value are
 inside the ciphertext (§6.4); `ENTRY_REF*` stay plain. No path appears in the
 packet.
+
+**Puts.** `PUTS { PUT{2..32} }`, `KIND` 3: one signed act that writes 2 to 32
+**distinct** paths, each `PUT { PATH, INLINE, ENTRY_REF{0..8} }` with its own
+`after`, at most 64 refs over all the puts (`PUT_REFS_MAX`), so that the
+register's work for one entry stays bounded. Each `PUT` is to the register what a
+plain Put of the same entry at that path would be (§10.1): its `after` lists the
+heads **of that put's path** it supersedes, chosen as a Put's are. The values
+are `INLINE` only: pieces are named under the entry (§8.2), so two values in
+pieces of one entry would share names; a value over 6,144 octets keeps its own
+Put entry. A `BLOB` inside a `PUT` refuses the entry (`UnknownCritical`, a
+field the record does not define), and so does an entry-level `ENTRY_REF` in a
+Puts entry (`Malformed`). The whole entry stays within `ENTRY_MAX`. A `PUT`
+whose `INLINE` is empty removes its path. A Puts entry is atomic within its
+space: it is applied, withdrawn and refused whole. An act over two spaces is
+two entries, ordered by the writer.
+
+**Sealed Puts.** `SEALED { EPOCH_ID, CIPHERTEXT }` with `KIND` 3: the
+plaintext is one `PUTS` TLV (§6.4) under the same limits, the whole
+`CIPHERTEXT` within `SEALED_MAX`. The `PUT`s' refs are inside it, like their
+paths.
 
 **Members.** `MEMBERS { CREATE?, (ADD | REMOVE)* }`, at most 32 operations
 (§5). An `ADD` is `{ ID, Name(person), ROLE, EPOCH_ID? }`; the `EPOCH_ID` of an
@@ -617,7 +648,13 @@ only through these steps in order. Each refusal says why and what to do
    states (`PREV` / `PREV_SEQ` are read even when the body fails; zero and 0
    only if it states none that can be read) and a status record says so, so a
    chain walk through it follows its real link, completes, nobody fetches it
-   again, and it is never applied.
+   again, and it is never applied. This is how a node older than a kind reads
+   it: a node that predates Puts entries decodes `KIND` 3 as `UnknownKind`, so it
+   keeps the entry and its marker (status 3, not readable), the writer's chain
+   stays whole through it, and the node is stale for those paths, never wrong
+   (invariant 5). **Rollout:** a writer should not write Puts entries in a space
+   that nodes older than the release that reads them still read; nothing in the
+   data negotiates it.
 5. **Chain.** A fork (§3.7) refuses the entry (`Chain`) and raises the alert.
    Entries inside a declared gap are valid orphans and are kept and applied.
 6. **Carrier.** A `Members` or `Epoch` entry MUST be signed by a key whose
@@ -866,12 +903,13 @@ big-endian, so keys order numerically. Other names are appended as components.
 | `reserve/<S>` | `R` 8 (big-endian) ‖ clean 1 (0 or 1): 9 octets | at open, at each extension, at clean close |
 | `revoked/<S>` | 32 octets: the digest of the revocations of the readers' devices (§5.3 rule 8) and the keys of them this node suspects (§9.8) that the last `Epoch` entry this device signed accounted for | after each Epoch entry this device signs |
 | `rule/<S>` | 1 octet: the version of the owner rule (§2.1, §9.9) the space's entries were last judged by here; 2 is the current rule (1: the role rule alone, before the stage-7 grant rules) | at the first open of a space with no entries, and after the one judgement at start (and the fresh epoch an owner device of a sealed space signs) of a space stored under an earlier rule |
+| `form/<S>` | 1 octet: the form of the space's `supers/` records; 2 is the current form (keyed by the path the namer wrote, since Puts entries); no record, the form before it (`supers/<S>/<device>/<seq 8>/<digest 32>`, no path) | at every open of a space whose record is not 2, after its `supers/` rows are rewritten in the current form, in one batch with them: each namer of an old row is filed under the path it wrote (a namer that cannot be read, under the target's path; neither readable, the namer is dropped with a warning: it was a ref across paths, which supersedes nothing) |
 | `granted/<S>/<person>/<key>` (each as a TLV component) | the grant ask (§6.5: the seal key packet and the certificate chain it carried, at most 2,048 + 6,144 octets) of a device of `<person>` this owner device granted an epoch key of the sealed space to, by the key that signed the packet; at most 32 a person | before the grant is answered, and again only if the ask differs; removed when the epoch signed for the device's lapse is, when `<person>` no longer reads the space (at the change and at each sweep), and when the key is revoked (at each sweep) |
 | `space/<S>` | 1 octet: 1 a space this node is a member of, 2 a space it only follows (§10) | when the space is created, opened or followed |
 | `joined/<S>` | 1 octet, 3 (the form), the admission the answer told: 1 octet writer flag, the 32-octet digest of the inviter's public key, the inviter's namespace as verified at join (u16 length, Name TLV), the inviter's key name (u16 length, Name TLV), the admitting entry (0, or 1 then its device's Name TLV u16-length-prefixed, its 8-octet seq and 32-octet digest); then the 32-octet signed-region digest of each `Members` entry held that removes the device's person: an offer's answer admitted this device to the space and the fold does not list its person yet (§10.9); while it stands, a refusal for want of a listing is a wait. A note of another form (form 2 included) is removed with a warning (join again) | at `note_joined`, when the fold does not list the person; removed when it does, and when a removal of her arrives that it does not name |
 | `structural/<S as TLV component>/<device as TLV component>/<seq 8>` | empty | with a `Members` or `Epoch` entry (start replays only these) |
 | `heads/<S as TLV component>/<SHA-256 of the PATH TLV>` | the `PATH` TLV ‖ `ENTRY_REF`* | with the apply |
-| `supers/<S as TLV component>/<device as TLV component>/<seq 8>/<digest 32>` | `ENTRY_REF`* of the applied entries that name the entry `<device>/<seq>` of that signed-region digest in their `after` (not recorded for a target held at another path than the namer's) | with the apply |
+| `supers/<S as TLV component>/<device as TLV component>/<seq 8>/<digest 32>/<SHA-256 of the PATH TLV>` | `ENTRY_REF`* of the applied entries that name the entry `<device>/<seq>` of that signed-region digest in the `after` of their write **at that path** (a Put's entry-level `after`, a `PUT`'s own); not recorded for a target held applied that writes nothing at the namer's path | with the apply |
 | `epoch/<S as TLV component>/<creator as TLV component>/<seq 8>` | the epoch key wrapped to this device's own seal key: a `GRANT` TLV (§6.5), the wrap's AAD the `Name` TLV of this very store key | in the batch of the Epoch entry, ahead of it |
 | `equivocal/<entry name>` | the second packet | on equivocation |
 | `suspected/<key name>` | `since` 8 octets, big-endian, ms (`Config.clock`), then the `Name` TLV of the person the mark counts against (§9.8) | when a key is suspected; one record per key, for the whole node: one map shared by every space's log, read once at start |
@@ -1404,6 +1442,14 @@ blob's root are inside the ciphertext. The entry is
 6,144 octets travels in pieces (§8); a sealed payload is sealed whole before it
 is cut, so holders of the pieces see only its size.
 
+A **Puts** entry (§3.5) seals the same way: its plaintext is the TLV bytes of
+one `PUTS` (each `PUT` with its `PATH`, `INLINE` and `ENTRY_REF`s), and the entry
+is `KIND` 3, `SEALED { EPOCH_ID, CIPHERTEXT }` with no `ENTRY_REF` of its own;
+the plaintext holds 2 to 32 puts under the limits of a plain `PUTS` and the
+`CIPHERTEXT` at most `SEALED_MAX` (6,400 octets), so a sealed Puts carries less
+than a plain one. A writer whose puts do not fit is refused `TooLarge` before
+anything is signed, and splits them over several entries.
+
 A reader opens a sealed entry with the key of the epoch it names; without the
 key the entry is **held closed**: kept, chained, its path unknown. `kept` on a
 space with any entry held closed answers `NotReady` (`RetryLater`) to a reader
@@ -1565,9 +1611,12 @@ rule 5).
 ### 6.7 What a relay sees, and threat notes
 
 A relay (a forwarder cache, a repository) of a sealed space sees names, kinds,
-writers, seqs, chain links, epoch ids, the digests an entry supersedes and the
+writers, seqs, chain links, epoch ids, the digests a Put entry supersedes and the
 size of the ciphertext. It does **not** see the path or the value: the path is
-inside the sealed body.
+inside the sealed body. Of a **Puts** entry it sees that it is one (`KIND` 3) and,
+from the ciphertext's size, roughly how many puts it carries: the number of puts
+is **not** hidden. Its paths, values and the digests each put supersedes are
+inside the ciphertext.
 
 - **Outgrown epoch.** A writer that sealed in an epoch whose audience still held
   a removed reader would give that reader the new data; hence §6.4.
@@ -1652,6 +1701,20 @@ own routes carry the Sync Interests (§7.9).
   grow (§7.4).
 - **A notice is unauthenticated.** A Sync Interest names no sender and its
   validator is insecure by default.
+- **Idle back-off (local, not on the wire).** The node's `SvsConfig` MAY set
+  `idle_backoff` (`ndn-sync` `IdleBackoff`, off by default and in every preset):
+  a group that sent `after_periods` periodic Sync Interests (default 3) with no
+  local publication, no newer counter and no newly heard device doubles its
+  period at each further idle period, up to `max_factor` (default 8) times the
+  base period. A local publication or a received vector with a newer counter or
+  a new device returns it to the base period at once. The join announcement, the
+  announcement of each publication and the reply-to-stale path are unchanged, so
+  a write is still heard at once; only the time to notice a lost notice in an
+  idle group grows, to at most `max_factor` periods. Nothing on the wire changes,
+  peers cannot tell, and no rule of this document depends on the period: a
+  notice decides nothing (§7.2) and what is wanted is asked again from what is
+  held (§7.4). Measured on one node with only idle groups, the steady rate falls
+  from one Sync Interest per group per period to about one per eight periods.
 
 ### 7.2 The notice decides nothing
 
@@ -2676,6 +2739,16 @@ only make the order total (§1.5).
   a value. A value is read from the store by its head's entry name when a call
   needs it. It is kept as the `heads/` and `supers/` records of every apply
   (§4.3, §4.4), read back at open.
+- **Puts entries.** A head is an applied write **at a path**: `(entry, path)`.
+  Each `PUT` of a Puts entry is applied as the Put of that entry at that path,
+  with its own `after`, so one entry can be a head of up to 32 paths, and its puts
+  never compete with one another (their paths differ). A ref of a `PUT`
+  supersedes the named entry **at that put's path only**: a Put whose `after`
+  names a Puts entry ends it there and leaves its other paths as they are. Rank
+  is the entry's, as for any head. Withdrawing a Puts entry (§3.8) withdraws
+  every put of it together, in one batch: each of its paths gets back what never
+  having applied it would have left. `get` tells the puts of one entry as up to
+  32 `Kept` items, in path order like any listing.
 - **What the host is told.** Whenever the head that decides a path changes, a
   `get` stream over it is told it: a `Kept` item with the new value, or a `Kept`
   item with `removed: true` and empty bytes when the deciding head is a removal or
@@ -2817,6 +2890,7 @@ impl Heap {
                      -> Result<EntryId, HeapError>;
     pub async fn put_merged(&self, path: &Name, bytes: Bytes, merged: &[EntryId], opts: PutOptions)
                             -> Result<Merged, HeapError>;
+    pub async fn put_many(&self, puts: &[PutOne]) -> Result<EntryId, HeapError>;
     pub async fn kept(&self, path: &Name) -> Result<Option<Item>, HeapError>;
     pub async fn kept_all(&self, path: &Name) -> Result<Vec<Item>, HeapError>;
     pub fn get(&self, what: Select, opts: GetOptions) -> Result<Items, HeapError>;
@@ -2965,6 +3039,20 @@ superseded it stays a head, concurrent with the new entry, and the library sees 
 cannot name an entry of another path or one that is no write, so it cannot supersede
 unrelated data, and naming
 fewer heads leaves more heads, never fewer: it cannot hide another writer's edit.
+
+**`put_many(puts)`** writes 2 to 32 distinct paths as **one** Puts entry (§3.5): one
+signature, one batch, applied, withdrawn and refused whole. Each
+`PutOne { path, bytes, merged }` is one put: `merged: None` supersedes every head of that
+path held when it signs (as `put`), `Some(ids)` exactly `ids` (as `put_merged`, with its
+refusals, judged per path). An empty `bytes` removes that path. It returns the entry, which
+each path's `Item::id` then names. It refuses before it signs anything: `BadRequest`
+(`FixRequest`) for fewer than 2 or more than 32 puts, for two puts at one path and for more
+than 64 refs in all; `BadName` for a path the codec refuses; and `TooLarge` (`FixName`) for a
+value over 6,144 octets (each value is carried in the entry: write a larger one with `put`)
+and for puts that do not fit one entry (`ENTRY_MAX`, and `SEALED_MAX` in a sealed space):
+**split them over several calls**. Durability is `put`'s with `PutOptions::default()`: it
+waits for the flush only when the space has no peer. Atomic within the space only: an act
+over two spaces is two calls, and the caller orders them.
 
 *More than eight heads.* An entry names at most `MERGED_MAX`, so a fork of `N` heads is
 merged in `⌈(N-1)/7⌉` rounds: the library merges eight heads, then the `open` ones and
@@ -3905,6 +3993,7 @@ has is said so.
 | n1 | A person named by her genesis key is adopted by name alone, version 1 fetched and checked as signed by the key the name hashes, and another key's version 1 for that name is refused and left held nowhere; once adopted, a space shared with her is read and written both ways | `a_person_listed_by_a_members_entry_is_adopted_for_that_space_only`, `an_unheld_person_is_judged_pending_until_adopted`, `adoption_survives_a_restart` |
 | n2 | Members of one space named by their keys read each other with no gesture beyond the owner's listing: a device adopts, for that space's data alone, every self-certifying writer an owner-signed entry lists, and drops her when the listing does, her old entries kept by the cut | `a_person_listed_by_a_members_entry_is_adopted_for_that_space_only`, `a_person_no_fold_lists_is_released`, `a_listed_writers_own_device_packets_verify_and_nothing_else_of_hers_does`, `a_listing_past_the_caps_adopts_the_first_and_reports_the_rest` |
 | d8 | The writes of a put reach the store as one batch without changing what a peer sees: sixty back-to-back puts take consecutive seqs and all arrive in order; after `close` and a start on the store the next put signs the next seq | `batches_reach_the_store_as_one_apply`, `an_own_put_is_signed_chained_stored_in_one_batch_and_applied`, `a_clean_close_leaves_no_hole_and_no_gap_statement`, `start_restores_held_spaces`, `each_structural_entry_holds_everything_after_it_until_its_own_flush` |
+| m1 | A Puts entry is one act within its space: two devices each write a burst of 32 paths offline as one `put_many` entry, and every device converges on the same value at each path (per path, the put of highest rank; one entry is a head of many paths); a later single put supersedes one path of a burst and leaves the others; withdrawing a burst's writer ends every put of the entry together | `put_many_applies_every_path_as_one_entry`, `a_later_put_supersedes_one_path_of_a_puts_entry`, `withdrawing_a_puts_entry_restores_every_path`, `register_heads_are_entry_and_path` (the two devices offline: suite only) |
 
 ### 13.2 Durability (this layer only)
 
@@ -4182,7 +4271,7 @@ registry; the numbers it uses are listed in the table below as they are defined.
 | TLV-TYPE | Name | Value | § |
 |---|---|---|---|
 | 0x0601 | `ENTRY` | the Content of every log packet | 3.2 |
-| 0x0603 | `KIND` | NNI: 0 Put, 1 Members, 2 Epoch | 3.2 |
+| 0x0603 | `KIND` | NNI: 0 Put, 1 Members, 2 Epoch, 3 Puts | 3.2 |
 | 0x0605 | `PREV` | 32 octets: signed-region digest of the previous entry; 32 zero octets with `PREV_SEQ` 0: "lost everything before" | 3.6 |
 | 0x0607 | `PREV_SEQ` | NNI: the previous entry's seq; present iff it is not `seq − 1` | 3.6 |
 | 0x0609 | `ENTRY_REF` | `Name` (device), `SEQ`, `DIGEST` | 3.3 |
@@ -4212,6 +4301,8 @@ registry; the numbers it uses are listed in the table below as they are defined.
 | 0x0639 | `GRANT` | `EPHEMERAL_KEY`, `CIPHERTEXT`: the Content of a grant packet | 6.2, 6.5 |
 | 0x063B | `SEAL_KEY_PACKET` | the wire of the asker's seal key packet (a whole Data), at most 2,048 octets | 2.3, 3.3, 6.5 |
 | 0x063D | `ASKER_CERT` | the wire of one certificate of the asker's signer chain (a whole Data), at most 4 in a `GRANT_ASK`, each at most 4,096 octets, 6,144 in all | 2.3, 3.3, 6.5 |
+| 0x0861 | `PUTS` | `PUT`{2..32}, distinct paths, at most 64 `ENTRY_REF` in all: the body of a Puts entry, plain or as the sealed plaintext | 3.2, 3.5, 6.4 |
+| 0x0863 | `PUT` | `PATH`, `INLINE`, `ENTRY_REF`{0..8}: one put of a Puts entry | 3.2, 3.5 |
 
 Name keywords this specification owns (KeywordNameComponent, TLV-TYPE 0x20): `data`,
 `log`, `piece`, `manifest`, `seal`, `grant`, `held`, `sync` (§2); `chan` is channel.md's and `query` is query.md's. The numbers
@@ -4293,7 +4384,8 @@ The block **0x0700–0x07FF** is this section's, registered to heap.md in the [s
 | 0x0701–0x071F | R9, the records of delegated channels: `CHAN_OPEN` 0x0701, `CHAN_OPENED` 0x0703, `CHAN_STATE_ASK` 0x0705, `CHAN_STATE` 0x0707, `CKPT_SIGN` 0x0709, `CKPT_SIGNED` 0x070B, `CKPT_REFUSED` 0x070D, `RECEIVER_ADDED` 0x070F, `REKEY` 0x0711, `CHAN_CLOSE` 0x0713, `CHAN_END` 0x0715, `READ_OPEN` 0x0717, `READ_OPENED` 0x0719, `READ_REKEY` 0x071B, `READ_END` 0x071D, `EVIDENCE` 0x071F | built: **decoded and encoded** by the codec (§16.5.3); the numbers are `wire::R9_RECORDS` (with `READ_CLOSE` 0x0755, below); a dispatcher whose `DispatcherLimits::delegate` is `Some` serves the writing half (§16.5.4) and the reading half (§16.5.5), and one with `None` (the default) refuses every one as not enabled (§16.8.1) |
 | 0x0721–0x0759 | R9's fields, 36 numbers. Ten are shared with R6 and defined in §16.5.1: `H_REQ` 0x0721, `H_ID` 0x0723, `H_SPACE` 0x0727, `H_SENDER` 0x0729, `H_PREFIX` 0x072B, `H_MODE` 0x072D, `H_REASON` 0x0749, `H_TEXT` 0x0728, `H_RETRY` 0x072A, `H_TRUST` 0x072E | built; the other 26 are `wire::R9_FIELDS`, in §16.5.3 (the highest two, `H_EVIDENCE` 0x0757 and `H_PERSON` 0x0759, came with the holder's and the app's reading halves) |
 | 0x0755 | R9's `READ_CLOSE`, a record among the field numbers | built (§16.5.3) |
-| 0x075B–0x077F | the rest of R9's block | free: an odd one is `UnknownCritical`, an even one is skipped (as is every unlisted number) |
+| 0x075B | **`PUT_MANY`**, a record of R6's kind numbered in R9's block (R6's records end at 0x07C5 and the block has no odd record number left above it) | built (§16.4) |
+| 0x075D–0x077F | the rest of R9's block | free: an odd one is `UnknownCritical`, an even one is skipped (as is every unlisted number) |
 | 0x0781–0x07C5 | **R6's records**: 31 numbers in use, all odd (§16.4) | built |
 | 0x0791, 0x07AF, 0x07B1, 0x07B3 | retired records (the dropped `REMOVE`, `MEMBERS`, `MEMBERS_ARE`, `LET_GO`) | **never reused**; they decode as unknown critical (`wire::RETIRED_RECORDS`) |
 | 0x07C7–0x07FF | **R6's fields**: 22 numbers in use (§16.5.1) | built |
@@ -4342,6 +4434,7 @@ All odd, all critical. `?` is optional and `*` repeated; **A→H** is sent by an
 | 0x078B | `HOLDER_LEAVING` | H→A, notice | none | the app starts no new call and reattaches (§16.11) |
 | 0x078D | `BYE` | A→H | none | none; `run` closes the link with `Normal` |
 | 0x078F | `PUT` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_VALUE` or `A_BLOB`, `A_BODY{durable?, merged?}` | `DONE` with `A_ENTRY` (with `merged`, also `A_BODY{open}`). Empty bytes is the removal |
+| 0x075B | `PUT_MANY` | A→H | `H_REQ`, `H_SPACE`, `A_BODY{put{2..32}}` | `DONE` with `A_ENTRY` (the one Puts entry). Each put's empty value is that path's removal |
 | 0x0793 | `KEPT` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{all?}` | `KEPT_IS` |
 | 0x0795 | `KEPT_IS` | H→A | `H_REQ`, `A_ITEM*`, `A_MORE?` | |
 | 0x0797 | `WATCH` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{below?, heads?, ask?, no_kept?}` | a stream of `ITEM` and `NOTICE`, ended by `DONE` (the holder), `REFUSED` (the holder) or `UNWATCH` (the app) |
@@ -4410,6 +4503,7 @@ The inner types are local to the record or group named; each is decoded against 
 | `HELLO` body | `0x81 holder_kind` (1: the sender is the agent program; any other value is malformed) |
 | `DONE` body | `0x81 open` (a list of `A_ENTRY`, at most 64: `Merged.open`) |
 | `PUT` body | `0x81 durable` (1 true, 2 false; absent `None`), `0x83 merged` (a list of `A_ENTRY`, at most 8; **present, even when empty, means `put_merged`**) |
+| `PUT_MANY` body | `0x81 put`, repeated 2 to 32 times, in the caller's order: a group `{ A_PATH, A_VALUE (at most 6,144 octets: a put's value is carried in the entry, never as a blob), 0x81 merged? }`, where `merged` is a list of `A_ENTRY`, at most 8, and **present, even when empty, means that put names exactly those heads** (`PutOne::merged` `Some`) |
 | `KEPT` body | `0x81 all` (flag) |
 | `WATCH` body | `0x81 below` (flag: `Select::Prefix`), `0x83 heads` (1 winner, 2 all; absent winner), `0x85 ask` (a group, below), `0x87 no_kept` (flag) |
 | the `ask` group | `0x81 targets` (1 serving, 2 devices, 3 person), `0x83 target`* (names: none for serving, 1 to 16 for devices, exactly one for person), `0x85 via` (1 auto, 2 signed, 3 channel), `0x87 deadline_ms` (1 to 10,000), `0x89 answer_max` (at most 65,536), `0x8B proof` (flag), and the query octets as `A_VALUE` (at most 2,048). `targets`, `via`, `deadline_ms` and `answer_max` are always written: no default is hidden |
@@ -4690,7 +4784,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | Records | Needs | If the grant does not give it | Also |
 |---|---|---|---|
 | `OPEN`, `KEPT`, `WATCH` (the kept part and an `ask`), `VERIFY` | read | refused; `asked(.., Read)` | `OPEN` opens the space at the holder (`open_held`: idempotent, never waits for the network); the others need it open there (`Unavailable` otherwise) |
-| `PUT`, `SERVE` | write | refused (a `SERVE` as `ServeError::NotWriter`); `asked(.., Write)` | the held call's own refusals: this device is no writer (`NotAllowed`, `NotWriter`), `Overlap`, `TooMany`, `NotReady` |
+| `PUT`, `PUT_MANY`, `SERVE` | write | refused (a `SERVE` as `ServeError::NotWriter`); `asked(.., Write)` | the held call's own refusals: this device is no writer (`NotAllowed`, `NotWriter`), `Overlap`, `TooMany`, `NotReady` |
 | `CHANGE`, `INVITE` | own | refused; `asked` is **not** called: the person grants own by making or joining a space with the app, never in the panel | `owner_device()` first: `NotOwner` from a device that is none |
 | `CREATE`, `JOIN` | none | — | the create bucket (§16.8.4), then `AttachAuth::may_make` (a refusal makes nothing), then `HolderSpaces::create` or `join`, then `AttachAuth::own` (§16.8.2); the caps are `AttachAuth`'s |
 | `SPACES` | none | the answer lists only the grant's spaces that are open at the holder | |
@@ -4712,6 +4806,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | `SPACES` | the grant's spaces open at the holder (`NodeHandle::space_held`), split across records with `A_MORE` | `SPACES_ARE` |
 | `RELEASE` | ends the connection's interest in the space; the streams it counted are ended already | none |
 | `PUT` | rated in count and in octets (§16.8.4); `put` or `put_merged`; a blob goes to `put` as the mapping's `Bytes` with no copy; the entry is stored and applied before `DONE`; a `PUT` already read **runs to completion** after the link is lost (§16.8.7) | `DONE` with `A_ENTRY` (`open` for a merge) |
+| `PUT_MANY` | rated as one `PUT` of the sum of its values' octets (§16.8.4); `put_many`; the entry is stored and applied before `DONE`; runs to completion after the link is lost, as a `PUT` | `DONE` with `A_ENTRY` |
 | `KEPT` | **reserves the octets of what it will read before it reads** (§16.8.3), then `kept` or `kept_all`, winner first, split across records with `A_MORE` (at most one blob to a record) | `KEPT_IS` |
 | `WATCH` | below | a stream |
 | `UNWATCH`, `UNSERVE` | ends the stream or the serving at once; one for an id that is gone (it crossed the holder's `DONE`) is ignored | none |
@@ -4868,6 +4963,7 @@ impl AttachedNode {
 | `invite(space, offer)` | `INVITE`, answered `CODE_IS` | needs own (mirror); a `Heap` not attached through this node is `BadRequest` |
 | `spaces()`, `space(name)` | `SPACES` (the grant's spaces open at the holder) / none | `space` answers for the handles this process holds |
 | `put`, `put_merged` | `PUT` (a blob over 112 KiB), answered `DONE` with `A_ENTRY` (`open` for a merge); an empty value is the removal | needs write (mirror); `BadName` for a path the codec refuses; **`TooLarge` for a value over 64 MiB before any octet is copied**; `BadRequest` for a merge naming over 8 distinct ids (the ids are sent distinct and sorted) |
+| `put_many` | `PUT_MANY`, answered `DONE` with `A_ENTRY` | needs write (mirror); `BadName` for a path the codec refuses; `BadRequest` for fewer than 2 or more than 32 puts, two at one path, or a merge naming over 8 distinct ids; `TooLarge` for a value over 6,144 octets; all before anything is sent. The rest (the entry's size, refs in all, a sealed space's limit) is the holder's `put_many`'s |
 | `kept`, `kept_all` | `KEPT`, answered `KEPT_IS`: **a round trip, not a local read** | a path the codec refuses has no value (`None`, an empty list), as held |
 | `change(c)` | `CHANGE`, answered `DONE` with `A_ENTRY` | needs own (mirror) |
 | `verify_answer_proof(proof)` | `VERIFY`, answered `VERIFIED` | a proof over 32 KiB is `ProofError::Malformed` |
