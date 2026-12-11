@@ -429,9 +429,9 @@ class.
 | `SEQ` | 0x060B | `ENTRY_REF`, `EPOCH_ID` | NNI: a seq | exactly one per container |
 | `DIGEST` | 0x060D | `ENTRY_REF`; manifest node | 32 octets: a signed-region digest (in an `ENTRY_REF`); an implicit digest (in a manifest node, §8) | exactly one in an `ENTRY_REF` |
 | `PATH` | 0x060F | `ENTRY` (plain Put); `PUT`; sealed plaintext (§6.4) | the components of a path, each TLV directly | exactly one; 1 to 8 GenericNameComponents, ≤ 200 octets in all (each component counted with its TLV header) |
-| `INLINE` | 0x0611 | `ENTRY` (plain Put); `PUT`; sealed plaintext | the value's octets; empty is a removal | at most one, exactly one in a `PUT`; ≤ 6,144 octets (`INLINE_MAX`) |
+| `INLINE` | 0x0611 | `ENTRY` (plain Put); `PUT`; sealed plaintext | the value's octets; empty is a removal | at most one, exactly one in a `PUT`; ≤ 6,144 octets (`INLINE_MAX`); every payload of ≤ 1,024 octets is `INLINE` (§3.5) |
 | `BLOB` | 0x0613 | `ENTRY` (plain Put); sealed plaintext of a Put | `SIZE`, `ROOT` | at most one; instead of `INLINE`; never in a `PUT` (pieces are named under the entry, so two values in pieces of one entry would share names) |
-| `SIZE` | 0x0615 | `BLOB` | NNI: the octets of the payload as carried | exactly one; ≤ 67,108,864 (`PAYLOAD_MAX`, 64 MiB) |
+| `SIZE` | 0x0615 | `BLOB` | NNI: the octets of the payload as carried | exactly one; 1,025 to 67,108,864 (over `BLOB_FLOOR`, at most `PAYLOAD_MAX`, 64 MiB; §3.5) |
 | `ROOT` | 0x0617 | `BLOB` | 32 octets: the implicit digest of the root manifest node packet (§8) | exactly one |
 | `SEALED` | 0x0619 | `ENTRY` | `EPOCH_ID`, `CIPHERTEXT`; replaces `PATH` and the payload (`KIND` 0) or `PUTS` (`KIND` 3) | at most one |
 | `EPOCH_ID` | 0x061B | `SEALED`, `ADD`, `GRANT_ASK` | `Name` (the creator, a device name), `SEQ` | exactly one `Name` and one `SEQ` |
@@ -489,10 +489,21 @@ fails to decode and nothing that decodes fails to encode.
 
 ### 3.5 Bodies
 
-**Plain Put.** `PATH` and `INLINE` or `BLOB`. A payload of 6,144 octets or
-fewer MUST be written `INLINE`; a larger one is cut into pieces (§8) and the
-entry holds `BLOB { SIZE, ROOT }`. A `SIZE` over `PAYLOAD_MAX` refuses the
-entry. `ENTRY_REF*` (the entry's `after`) lists the current heads of this
+**Plain Put.** `PATH` and `INLINE` or `BLOB`. **The band:** a payload of at
+most 1,024 octets (`BLOB_FLOOR`) MUST be written `INLINE`; a payload over
+6,144 octets (`INLINE_MAX`) MUST be cut into pieces (§8) and the entry holds
+`BLOB { SIZE, ROOT }`; between the two the writer chooses (`PutOptions::pieces`,
+§10.3: false, the default, writes `INLINE`). A decoder enforces both ends: a
+`BLOB` whose `SIZE` is 1,024 or less refuses the entry (`Malformed`: "write a
+payload of at most 1,024 octets INLINE"; this also closes `SIZE` 0, a
+non-removal that would look empty), an `INLINE` over 6,144 octets refuses it
+(`TooLarge`: "a larger value travels in pieces"), and a `SIZE` over
+`PAYLOAD_MAX` refuses it (`TooLarge`). The same holds inside a sealed
+plaintext (§6.4), where `SIZE` counts the ciphertext's octets (always more than
+the value's, so a writer that keeps the band keeps the floor). Why a floor:
+below about 1 KiB a blob costs a manifest and a chunk, two more Interests and
+some 300 octets, for nothing, and one encoding per tiny value keeps one way to
+do each thing where the choice carries no information. `ENTRY_REF*` (the entry's `after`) lists the current heads of this
 entry's path that the write supersedes, at most 8: a writer that sees more
 lists the 8 with the highest digests, and the others remain heads (§10). Each
 reference is `(device, seq, signed-region digest)` of an entry in the same
@@ -1045,7 +1056,7 @@ entry's key check (§6.2); otherwise it is dropped.
   entry is served and announced at once (rule 2) — except a structural entry
   (rule 3). A `put` MUST NOT wait for the network; it waits for the disk only
   when its seq is above `R_durable`.
-- **`PutOptions { durable: Option<bool> }`.** With `durable` true, `put` returns
+- **`PutOptions::durable: Option<bool>`** (its other field, `pieces`, is §10.3's). With `durable` true, `put` returns
   after the flush covering the entry. The default is `durable = structural ||
   no_peers`, where `no_peers` holds when no device other than this one is
   vouched for (an admitted entry of it is held in the log): the group's
@@ -1702,8 +1713,9 @@ own routes carry the Sync Interests (§7.9).
   grow (§7.4).
 - **A notice is unauthenticated.** A Sync Interest names no sender and its
   validator is insecure by default.
-- **Idle back-off (local, not on the wire).** The node's `SvsConfig` MAY set
-  `idle_backoff` (`ndn-sync` `IdleBackoff`, off by default and in every preset):
+- **Idle back-off (local, not on the wire).** The node's `SvsConfig` sets
+  `idle_backoff` (`ndn-sync` `IdleBackoff`, on by default and in every preset;
+  `None` turns it off):
   a group that sent `after_periods` periodic Sync Interests (default 3) with no
   local publication, no newer counter and no newly heard device doubles its
   period at each further idle period, up to `max_factor` (default 8) times the
@@ -2128,7 +2140,8 @@ nothing a node does; the `put_watch` example records them (§13.8).
 
 ## 8. Large payloads: pieces
 
-A value over 6,144 octets is **cut into pieces** under its entry's name; the
+A value over 6,144 octets is **cut into pieces** under its entry's name, and
+one of 1,025 to 6,144 octets may be, at the writer's choice (§3.5); the
 entry holds only the value's size and the digest of the root of the pieces'
 manifest tree. Each piece verifies alone, from whichever holder it came from.
 
@@ -2170,7 +2183,10 @@ it is about to sign, and writes **all the pieces and the `assembled/<entry
 name>` record in the one batch of the entry** (§4.4), the pieces ahead of the entry's records. Because the seq and the epoch
 are fixed before the work is done, a writer that finds either moved before it
 signs does the work again. A value over `PAYLOAD_MAX` is refused (`TooLarge`,
-limit `PAYLOAD_MAX`).
+limit `PAYLOAD_MAX`). A value of 1,025 to 6,144 octets is cut only when the
+caller asks (`PutOptions::pieces`, §10.3), as a value it may later forget
+or does not want copied while superseded; it is written and assembled locally
+in the entry's batch like any other.
 
 ### 8.5 Reading
 
@@ -2201,6 +2217,20 @@ A reader gathers the pieces of one value with these rules:
 
 Pieces still owed are asked for again while the node lists the value as owed
 (§7.4) and the entry is still wanted.
+
+**What is owed, and the `asked` set.** By default only the values that are
+the head of their path are owed their pieces (the winner, or every head while a
+feed of every head is open, §10.4): a superseded value is never fetched, and
+one that a later entry supersedes while it gathers stops being owed. A read of
+a superseded value (`kept_entry`, §10.3) adds it to a second set, **`asked`**,
+of at most 16 values (`ASKED_MAX`; a seventeenth drops the oldest ask). An
+asked value gathers as an owed one does, under the same `ASSEMBLIES_MAX` and
+the writer's window, and leaves the set when it is whole, or **when the caller
+stops asking**: each turn of its gathering that ends with the value not whole
+takes the ask, and the next turn is taken only if `kept_entry` asked for it
+again meanwhile. No clock decides it; a caller that keeps reading keeps it
+fetched, and one that stops costs one more turn at most. The set is in memory
+only: a restart forgets it.
 
 ### 8.6 Reading a blob head
 
@@ -2894,6 +2924,8 @@ impl Heap {
     pub async fn put_many(&self, puts: &[PutOne]) -> Result<EntryId, HeapError>;
     pub async fn kept(&self, path: &Name) -> Result<Option<Item>, HeapError>;
     pub async fn kept_all(&self, path: &Name) -> Result<Vec<Item>, HeapError>;
+    pub async fn kept_entry(&self, id: &EntryId, path: &Name) -> Result<Item, HeapError>;
+    pub async fn earlier(&self, id: &EntryId, path: &Name) -> Result<Vec<EntryId>, HeapError>;
     pub fn get(&self, what: Select, opts: GetOptions) -> Result<Items, HeapError>;
     pub async fn emit(&self, path: &Name, bytes: Bytes, opts: EmitOptions)
                       -> Result<(), EmitError>;
@@ -2906,7 +2938,8 @@ impl Heap {
     pub fn applied(&self, id: &EntryId) -> bool;
     pub async fn change(&self, c: MembersChange) -> Result<EntryId, HeapError>;
 }
-pub struct PutOptions { pub durable: Option<bool> }
+pub struct PutOptions { pub durable: Option<bool>, pub pieces: bool }
+pub const ASKED_MAX: usize = 16;    // the superseded values `kept_entry` keeps owed at once (§8.5)
 pub struct Merged { pub id: EntryId, pub open: Vec<EntryId> }   // `open`: the heads of the path other than `id`, as of the put
 pub const MERGED_MAX: usize = 8;    // the most heads one entry names (`AFTER_MAX`, §3.5)
 pub struct Item { pub path: Name, pub bytes: Bytes, pub by: Name, pub writer: Name,
@@ -2991,10 +3024,13 @@ the owner first and the rest in NDN canonical order.
    `durable` put waits for (`Local`, the disk's reason, §4.6) comes **after**
    the entry was signed, stored, applied and announced: it is not retracted, the
    caller simply has no `EntryId`, and a put again writes a second entry.
-5. *Empty `bytes` removes the path* (§3.2). A value of 6,144 octets or fewer
-   travels inline; a larger one up to `PAYLOAD_MAX` (64 MiB) is sealed whole if
+5. *Empty `bytes` removes the path* (§3.2). A value of 1,024 octets or fewer
+   travels inline; one of 1,025 to 6,144 inline too, unless `pieces` is true;
+   a larger one up to `PAYLOAD_MAX` (64 MiB), or a `pieces` one, is sealed whole if
    the space is sealed, cut into pieces and written with its entry (§8.4); a
    put that moves the seq or the epoch in force while it cuts does it again.
+   `pieces` changes nothing for a value of 1,024 octets or fewer (the band of
+   §3.5 makes it `INLINE`) or over 6,144 (always in pieces).
    `Local` after `Node::close` began.
 6. *A sealed space seals* in the epoch in force and in no other (§6.4).
 
@@ -3088,6 +3124,27 @@ returns every head, also past the `HEADS_MAX` a stream tells. `Unavailable` (`Re
 answers for a head whose value in pieces is not whole here: a head that does not win is
 gathered only while a `Heads::All` stream is open (the others are fetched as winners), so a
 library that merges large values opens one.
+
+**`kept_entry(id, path)`** reads the value that the applied write entry `id` wrote at
+`path`, whether or not it is still a head: a superseded value, from what this node holds.
+An inline value answers at once from the held entry, with no network; a removal is an
+`Item` with empty `bytes`. A value in pieces answers once it is whole here (§8.6);
+until then `Unavailable` (`RetryLater`), and the ask owes its pieces in the `asked`
+set (§8.5: at most `ASKED_MAX`, 16, the oldest dropped; gathered while the caller keeps
+asking). Refusals: `Sealed` (`AskOwner`) for a person outside a sealed space's audience;
+for an entry held closed or whose epoch key is not held (its path is inside the
+ciphertext, §10.7) what `kept` answers then: `NotReady` (`RetryLater`) to a reader entitled
+to the keys it lacks, `Sealed` otherwise; `NotReady` (`RetryLater`) for an id that is not
+an applied entry here (not held yet, refused, waiting); `BadName` (`FixName`) for a path
+the codec refuses; `BadRequest` (`FixRequest`) for an applied entry that writes nothing at
+`path` (a Members or Epoch entry, or another path). For a Puts entry `path` picks the put.
+
+**`earlier(id, path)`** is the history step: the `after` refs of `id`'s write at `path`
+(an entry's own, or for a Puts entry the put's at `path`), at most 8, as signed, read from
+the held entry with no network. A caller walks back by calling it on each ref it gets
+and reads each value with `kept_entry`; how far back and when is the caller's policy.
+A ref names an entry that may not be held or applied here (then `kept_entry` answers
+`NotReady`). Its refusals are `kept_entry`'s.
 
 **`get(what, opts)`** is the one stream of the space: its kept values and their
 changes merged with the emissions of its channels ([channel.md](channel.md)
@@ -3995,6 +4052,7 @@ has is said so.
 | n2 | Members of one space named by their keys read each other with no gesture beyond the owner's listing: a device adopts, for that space's data alone, every self-certifying writer an owner-signed entry lists, and drops her when the listing does, her old entries kept by the cut | `a_person_listed_by_a_members_entry_is_adopted_for_that_space_only`, `a_person_no_fold_lists_is_released`, `a_listed_writers_own_device_packets_verify_and_nothing_else_of_hers_does`, `a_listing_past_the_caps_adopts_the_first_and_reports_the_rest` |
 | d8 | The writes of a put reach the store as one batch without changing what a peer sees: sixty back-to-back puts take consecutive seqs and all arrive in order; after `close` and a start on the store the next put signs the next seq | `batches_reach_the_store_as_one_apply`, `an_own_put_is_signed_chained_stored_in_one_batch_and_applied`, `a_clean_close_leaves_no_hole_and_no_gap_statement`, `start_restores_held_spaces`, `each_structural_entry_holds_everything_after_it_until_its_own_flush` |
 | m1 | A Puts entry is one act within its space: two devices each write a burst of 32 paths offline as one `put_many` entry, and every device converges on the same value at each path (per path, the put of highest rank; one entry is a head of many paths); a later single put supersedes one path of a burst and leaves the others; withdrawing a burst's writer ends every put of the entry together | `a_puts_entry_applies_every_path_as_one_entry_and_a_restart_reads_the_same_heads`, `a_later_put_supersedes_one_path_of_a_puts_entry`, `withdrawing_a_puts_entry_restores_every_path`, `a_sealed_puts_entry_opens_applies_and_withdraws_whole`, `register_heads_are_entry_and_path`, `put_many_writes_every_path_as_one_entry_and_refuses_what_does_not_fit` (held and attached); the two devices offline and the removal's withdrawal: the suite's `m1` |
+| l1 | Lazy values: a path written four times (the first, 2,048 octets, in pieces) is walked back from its head by each entry's signed `after` (`earlier`) on the writer and on a reader, every version reads as written (`kept_entry`), and the superseded value in pieces is fetched only when asked for; the band is enforced at both ends by the decoder | `the_band_is_held_at_both_ends_on_both_sides`, `a_hostile_blob_is_refused_whatever_it_claims`, `a_band_value_written_with_pieces_is_a_blob_assembled_locally`, `a_superseded_blob_is_not_fetched_by_default`, `kept_entry_fetches_a_superseded_blob_while_asked_and_stops_when_the_caller_does`, `the_asked_set_is_bounded_and_drops_the_oldest_ask`, `inline_history_is_read_with_no_network_and_earlier_walks_back`, `earlier_of_a_puts_entry_is_the_put_at_the_given_path`, `a_sealed_non_reader_gets_sealed`, `history_reads_superseded_values_and_walks_back_alike` (held and attached) |
 
 ### 13.2 Durability (this layer only)
 
@@ -4279,9 +4337,9 @@ registry; the numbers it uses are listed in the table below as they are defined.
 | 0x060B | `SEQ` | NNI | 3.3 |
 | 0x060D | `DIGEST` | 32 octets | 3.3 |
 | 0x060F | `PATH` | a name relative to the space: 1 to 8 generic components, ≤ 200 octets | 3.3 |
-| 0x0611 | `INLINE` | the value's octets, ≤ 6,144; empty is a removal | 3.3 |
+| 0x0611 | `INLINE` | the value's octets, ≤ 6,144; empty is a removal; every payload of ≤ 1,024 octets | 3.3, 3.5 |
 | 0x0613 | `BLOB` | `SIZE`, `ROOT` | 3.3, 8 |
-| 0x0615 | `SIZE` | NNI ≤ 67,108,864 | 3.3 |
+| 0x0615 | `SIZE` | NNI, 1,025 to 67,108,864 | 3.3, 3.5 |
 | 0x0617 | `ROOT` | 32 octets | 3.3 |
 | 0x0619 | `SEALED` | `EPOCH_ID`, `CIPHERTEXT` | 3.5, 6.4 |
 | 0x061B | `EPOCH_ID` | `Name` (creator device), `SEQ` | 3.3 |
@@ -4386,7 +4444,9 @@ The block **0x0700–0x07FF** is this section's, registered to heap.md in the [s
 | 0x0721–0x0759 | R9's fields, 36 numbers. Ten are shared with R6 and defined in §16.5.1: `H_REQ` 0x0721, `H_ID` 0x0723, `H_SPACE` 0x0727, `H_SENDER` 0x0729, `H_PREFIX` 0x072B, `H_MODE` 0x072D, `H_REASON` 0x0749, `H_TEXT` 0x0728, `H_RETRY` 0x072A, `H_TRUST` 0x072E | built; the other 26 are `wire::R9_FIELDS`, in §16.5.3 (the highest two, `H_EVIDENCE` 0x0757 and `H_PERSON` 0x0759, came with the holder's and the app's reading halves) |
 | 0x0755 | R9's `READ_CLOSE`, a record among the field numbers | built (§16.5.3) |
 | 0x075B | **`PUT_MANY`**, a record of R6's kind numbered in R9's block (R6's records end at 0x07C5 and the block has no odd record number left above it) | built (§16.4) |
-| 0x075D–0x077F | the rest of R9's block | free: an odd one is `UnknownCritical`, an even one is skipped (as is every unlisted number) |
+| 0x075D | **`KEPT_ENTRY`**, a record of R6's kind numbered in R9's block, as `PUT_MANY` | built (§16.4) |
+| 0x075F | **`EARLIER`**, a record of R6's kind numbered in R9's block, as `PUT_MANY` | built (§16.4) |
+| 0x0761–0x077F | the rest of R9's block | free: an odd one is `UnknownCritical`, an even one is skipped (as is every unlisted number) |
 | 0x0781–0x07C5 | **R6's records**: 31 numbers in use, all odd (§16.4) | built |
 | 0x0791, 0x07AF, 0x07B1, 0x07B3 | retired records (the dropped `REMOVE`, `MEMBERS`, `MEMBERS_ARE`, `LET_GO`) | **never reused**; they decode as unknown critical (`wire::RETIRED_RECORDS`) |
 | 0x07C7–0x07FF | **R6's fields**: 22 numbers in use (§16.5.1) | built |
@@ -4437,6 +4497,8 @@ All odd, all critical. `?` is optional and `*` repeated; **A→H** is sent by an
 | 0x078F | `PUT` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_VALUE` or `A_BLOB`, `A_BODY{durable?, merged?}` | `DONE` with `A_ENTRY` (with `merged`, also `A_BODY{open}`). Empty bytes is the removal |
 | 0x075B | `PUT_MANY` | A→H | `H_REQ`, `H_SPACE`, `A_BODY{put{2..32}}` | `DONE` with `A_ENTRY` (the one Puts entry). Each put's empty value is that path's removal |
 | 0x0793 | `KEPT` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{all?}` | `KEPT_IS` |
+| 0x075D | `KEPT_ENTRY` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_ENTRY` | `KEPT_IS` with exactly one item (a blob as `KEPT_IS` carries one), not marked the winner |
+| 0x075F | `EARLIER` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_ENTRY` | `DONE` with no `A_ENTRY` and `A_BODY{open}` listing the refs (at most 8), present even when empty |
 | 0x0795 | `KEPT_IS` | H→A | `H_REQ`, `A_ITEM*`, `A_MORE?` | |
 | 0x0797 | `WATCH` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{below?, heads?, ask?, no_kept?}` | a stream of `ITEM` and `NOTICE`, ended by `DONE` (the holder), `REFUSED` (the holder) or `UNWATCH` (the app) |
 | 0x0799 | `ITEM` | H→A, stream | `H_REQ`, `A_ITEM` or `A_ANSWER` (one of them) | |
@@ -4503,7 +4565,7 @@ The inner types are local to the record or group named; each is decoded against 
 |---|---|
 | `HELLO` body | `0x81 holder_kind` (1: the sender is the agent program; any other value is malformed) |
 | `DONE` body | `0x81 open` (a list of `A_ENTRY`, at most 64: `Merged.open`) |
-| `PUT` body | `0x81 durable` (1 true, 2 false; absent `None`), `0x83 merged` (a list of `A_ENTRY`, at most 8; **present, even when empty, means `put_merged`**) |
+| `PUT` body | `0x81 durable` (1 true, 2 false; absent `None`), `0x83 merged` (a list of `A_ENTRY`, at most 8; **present, even when empty, means `put_merged`**), `0x87 pieces` (flag: `PutOptions::pieces`; absent false; `0x85`, the retired `resent`, is never reused) |
 | `PUT_MANY` body | `0x81 put`, repeated 2 to 32 times, in the caller's order: a group `{ A_PATH, A_VALUE (at most 6,144 octets: a put's value is carried in the entry, never as a blob), 0x81 merged?, A_ENTRY* }`, where `merged` is a flag and the `A_ENTRY`s beside it (at most 8) are the heads the put names: **the flag present, even with no `A_ENTRY`, means that put names exactly those heads** (`PutOne::merged` `Some`); an `A_ENTRY` without the flag is malformed. (Not a list group as `PUT`'s `merged`: one level deeper than the put group would pass the nesting limit of 4.) |
 | `KEPT` body | `0x81 all` (flag) |
 | `WATCH` body | `0x81 below` (flag: `Select::Prefix`), `0x83 heads` (1 winner, 2 all; absent winner), `0x85 ask` (a group, below), `0x87 no_kept` (flag) |
@@ -4784,7 +4846,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 
 | Records | Needs | If the grant does not give it | Also |
 |---|---|---|---|
-| `OPEN`, `KEPT`, `WATCH` (the kept part and an `ask`), `VERIFY` | read | refused; `asked(.., Read)` | `OPEN` opens the space at the holder (`open_held`: idempotent, never waits for the network); the others need it open there (`Unavailable` otherwise) |
+| `OPEN`, `KEPT`, `KEPT_ENTRY`, `EARLIER`, `WATCH` (the kept part and an `ask`), `VERIFY` | read | refused; `asked(.., Read)` | `OPEN` opens the space at the holder (`open_held`: idempotent, never waits for the network); the others need it open there (`Unavailable` otherwise) |
 | `PUT`, `PUT_MANY`, `SERVE` | write | refused (a `SERVE` as `ServeError::NotWriter`); `asked(.., Write)` | the held call's own refusals: this device is no writer (`NotAllowed`, `NotWriter`), `Overlap`, `TooMany`, `NotReady` |
 | `CHANGE`, `INVITE` | own | refused; `asked` is **not** called: the person grants own by making or joining a space with the app, never in the panel | `owner_device()` first: `NotOwner` from a device that is none |
 | `CREATE`, `JOIN` | none | — | the create bucket (§16.8.4), then `AttachAuth::may_make` (a refusal makes nothing), then `HolderSpaces::create` or `join`, then `AttachAuth::own` (§16.8.2); the caps are `AttachAuth`'s |
@@ -4809,6 +4871,8 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | `PUT` | rated in count and in octets (§16.8.4); `put` or `put_merged`; a blob goes to `put` as the mapping's `Bytes` with no copy; the entry is stored and applied before `DONE`; a `PUT` already read **runs to completion** after the link is lost (§16.8.7) | `DONE` with `A_ENTRY` (`open` for a merge) |
 | `PUT_MANY` | rated as one `PUT` of the sum of its values' octets (§16.8.4); `put_many`; the entry is stored and applied before `DONE`; runs to completion after the link is lost, as a `PUT` | `DONE` with `A_ENTRY` |
 | `KEPT` | **reserves the octets of what it will read before it reads** (§16.8.3), then `kept` or `kept_all`, winner first, split across records with `A_MORE` (at most one blob to a record) | `KEPT_IS` |
+| `KEPT_ENTRY` | `kept_entry`; the octets read are reserved before the answer is sent (as `KEPT`'s growth past its estimate); a value over 112 KiB crosses as a blob | `KEPT_IS` |
+| `EARLIER` | `earlier` | `DONE` with `A_BODY{open}` |
 | `WATCH` | below | a stream |
 | `UNWATCH`, `UNSERVE` | ends the stream or the serving at once; one for an id that is gone (it crossed the holder's `DONE`) is ignored | none |
 | `SERVE`, `REPLY` | below | `DONE`, `REFUSED`; `QUESTION` |
@@ -4966,6 +5030,7 @@ impl AttachedNode {
 | `put`, `put_merged` | `PUT` (a blob over 112 KiB), answered `DONE` with `A_ENTRY` (`open` for a merge); an empty value is the removal | needs write (mirror); `BadName` for a path the codec refuses; **`TooLarge` for a value over 64 MiB before any octet is copied**; `BadRequest` for a merge naming over 8 distinct ids (the ids are sent distinct and sorted) |
 | `put_many` | `PUT_MANY`, answered `DONE` with `A_ENTRY` | needs write (mirror); `BadName` for a path the codec refuses; `BadRequest` for fewer than 2 or more than 32 puts, two at one path, or a merge naming over 8 distinct ids; `TooLarge` for a value over 6,144 octets; all before anything is sent. The rest (the entry's size, refs in all, a sealed space's limit) is the holder's `put_many`'s |
 | `kept`, `kept_all` | `KEPT`, answered `KEPT_IS`: **a round trip, not a local read** | a path the codec refuses has no value (`None`, an empty list), as held |
+| `kept_entry`, `earlier` | `KEPT_ENTRY` answered `KEPT_IS` (one item), `EARLIER` answered `DONE{open}`: round trips | needs read (mirror); `BadName` for a path the codec refuses, before anything is sent; the rest is the holder's call's |
 | `change(c)` | `CHANGE`, answered `DONE` with `A_ENTRY` | needs own (mirror) |
 | `verify_answer_proof(proof)` | `VERIFY`, answered `VERIFIED` | a proof over 32 KiB is `ProofError::Malformed` |
 | `members`, `members_known`, `ready`, `holds_epoch_key`, `epoch`, `owner_device`, `started_unclean`, `rolled_back`, `rollbacks` | nothing | the mirror (§16.9) |
