@@ -257,6 +257,7 @@ async fn a_put_whose_flush_takes_seconds_does_not_close_the_link_but_a_non_durab
                 Bytes::from_static(b"x"),
                 PutOptions {
                     durable: Some(false),
+                    pieces: false,
                 },
             )
             .await

@@ -215,6 +215,7 @@ async fn put_unanswered(
                 Bytes::from_static(b"x"),
                 PutOptions {
                     durable: Some(false),
+                    pieces: false,
                 },
             )
             .await

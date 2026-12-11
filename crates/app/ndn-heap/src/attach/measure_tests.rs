@@ -35,6 +35,7 @@ fn median(mut samples: Vec<f64>) -> f64 {
 fn nosync() -> PutOptions {
     PutOptions {
         durable: Some(false),
+        pieces: false,
     }
 }
 
@@ -271,6 +272,7 @@ async fn attached_durable_put_and_kept_against_held_on_a_reopened_store() {
 
     let durable = PutOptions {
         durable: Some(true),
+        pieces: false,
     };
     let value = Bytes::from_static(&[7u8; 64]);
     let (mut put_held, mut put_attached) = (Vec::new(), Vec::new());

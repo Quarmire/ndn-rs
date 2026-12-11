@@ -530,6 +530,7 @@ async fn part_one_flushes_what_a_put_did_not_wait_for_and_a_second_node_opens_th
         Bytes::from("kept"),
         PutOptions {
             durable: Some(false),
+            pieces: false,
         },
     )
     .await

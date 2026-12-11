@@ -385,6 +385,7 @@ impl AttachedSpace {
                         value,
                         durable: opts.durable,
                         merged,
+                        pieces: opts.pieces,
                     })
                 },
                 blob,
@@ -410,6 +411,100 @@ impl AttachedSpace {
 
     pub(crate) async fn kept_all(&self, path: &Name) -> Result<Vec<Item>, HeapError> {
         self.read(path, true).await
+    }
+
+    /// `KEPT_ENTRY`, answered `KEPT_IS` with exactly one item: the held `kept_entry`.
+    pub(crate) async fn kept_entry(&self, id: &EntryId, path: &Name) -> Result<Item, HeapError> {
+        self.allowed()?;
+        self.history_path(path)?;
+        let space = self.shared.name.clone();
+        let answer = self
+            .shared
+            .node
+            .call(
+                |req| {
+                    Record::KeptEntry(wire::KeptEntry {
+                        req,
+                        space: space.clone(),
+                        path: path.clone(),
+                        id: id.clone(),
+                    })
+                },
+                None,
+                Expect::Kept,
+                Lane::Urgent,
+                Bound::Ordinary,
+            )
+            .await
+            .map_err(|f| f.heap_read(&space))?;
+        let Answer::Kept(mut items) = answer else {
+            return Err(self.confused("KEPT_ENTRY"));
+        };
+        if items.len() != 1 {
+            return Err(self.protocol("KEPT_IS answered a KEPT_ENTRY with other than one item"));
+        }
+        let (item, blob) = items.remove(0);
+        let bytes = match (item.value, blob) {
+            (Value::Inline(bytes), _) => bytes,
+            (Value::Blob(_), Some(blob)) => blob.into_bytes(),
+            (Value::Blob(_), None) => {
+                return Err(self.protocol("KEPT_IS names a blob and none came with it"));
+            }
+        };
+        self.shared.applied.note(&item.id);
+        Ok(Item {
+            path: item.path,
+            bytes,
+            by: item.by,
+            writer: item.writer,
+            id: item.id,
+            as_of: None,
+        })
+    }
+
+    /// `EARLIER`, answered `DONE` whose body lists the refs: the held `earlier`.
+    pub(crate) async fn earlier(
+        &self,
+        id: &EntryId,
+        path: &Name,
+    ) -> Result<Vec<EntryId>, HeapError> {
+        self.allowed()?;
+        self.history_path(path)?;
+        let space = self.shared.name.clone();
+        let answer = self
+            .shared
+            .node
+            .call(
+                |req| {
+                    Record::Earlier(wire::Earlier {
+                        req,
+                        space: space.clone(),
+                        path: path.clone(),
+                        id: id.clone(),
+                    })
+                },
+                None,
+                Expect::Done,
+                Lane::Urgent,
+                Bound::Ordinary,
+            )
+            .await
+            .map_err(|f| f.heap_read(&space))?;
+        let Answer::Done(done) = answer else {
+            return Err(self.confused("EARLIER"));
+        };
+        match done.open {
+            Some(refs) if done.entry.is_none() => Ok(refs),
+            _ => Err(self.protocol("DONE answered an EARLIER without the list of refs alone")),
+        }
+    }
+
+    /// A path the codec refuses names no write: `BadName` before anything is sent, as held.
+    fn history_path(&self, path: &Name) -> Result<(), HeapError> {
+        check_path(path).map_err(|e| HeapError::BadName {
+            name: path.clone(),
+            why: e.to_string(),
+        })
     }
 
     async fn read(&self, path: &Name, all: bool) -> Result<Vec<Item>, HeapError> {

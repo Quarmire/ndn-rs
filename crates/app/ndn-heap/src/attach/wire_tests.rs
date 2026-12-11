@@ -412,6 +412,7 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 value: Value::Inline(Bytes::from_static(b"hi")),
                 durable: None,
                 merged: None,
+                pieces: false,
             }),
             format!("FD078F 19 {REQ1} {SPACE} {PATH} {VAL_HI}"),
         ),
@@ -424,6 +425,7 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 value: Value::Inline(Bytes::new()),
                 durable: None,
                 merged: None,
+                pieces: false,
             }),
             format!("FD078F 17 {REQ1} {SPACE} {PATH} FD07E1 00"),
         ),
@@ -436,6 +438,7 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 value: Value::Blob(200_000),
                 durable: None,
                 merged: None,
+                pieces: false,
             }),
             format!("FD078F 1B {REQ1} {SPACE} {PATH} FD07E3 04 00 03 0D 40"),
         ),
@@ -448,6 +451,7 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 value: Value::Inline(Bytes::from_static(b"hi")),
                 durable: Some(false),
                 merged: Some(vec![entry()]),
+                pieces: false,
             }),
             format!(
                 "FD078F 54 {REQ1} {SPACE} {PATH} {VAL_HI} FD07D5 37 81 01 02 83 32 {}",
@@ -463,6 +467,7 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 value: Value::Inline(Bytes::from_static(b"hi")),
                 durable: Some(true),
                 merged: Some(vec![]),
+                pieces: false,
             }),
             format!("FD078F 22 {REQ1} {SPACE} {PATH} {VAL_HI} FD07D5 05 81 01 01 83 00"),
         ),
@@ -509,6 +514,39 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 all: true,
             }),
             format!("FD0793 19 {REQ1} {SPACE} {PATH} FD07D5 02 81 00"),
+        ),
+        (
+            "kept entry",
+            Record::KeptEntry(KeptEntry {
+                req: 1,
+                space: n("/s"),
+                path: n("/k"),
+                id: entry(),
+            }),
+            format!("FD075D 45 {REQ1} {SPACE} {PATH} {}", e()),
+        ),
+        (
+            "earlier",
+            Record::Earlier(Earlier {
+                req: 1,
+                space: n("/s"),
+                path: n("/k"),
+                id: entry(),
+            }),
+            format!("FD075F 45 {REQ1} {SPACE} {PATH} {}", e()),
+        ),
+        (
+            "put in pieces",
+            Record::Put(Put {
+                req: 1,
+                space: n("/s"),
+                path: n("/k"),
+                value: Value::Inline(Bytes::from_static(b"hi")),
+                durable: None,
+                merged: None,
+                pieces: true,
+            }),
+            format!("FD078F 1F {REQ1} {SPACE} {PATH} {VAL_HI} FD07D5 02 87 00"),
         ),
         (
             "kept is, a winner that supersedes a head, more follow",
@@ -1133,9 +1171,11 @@ fn the_golden_table_names_each_record_variant_once_at_least() {
             Record::Evidence(_) => 46,
             Record::ReadClose(_) => 47,
             Record::PutMany(_) => 48,
+            Record::KeptEntry(_) => 49,
+            Record::Earlier(_) => 50,
         }
     }
-    let mut seen = [false; 49];
+    let mut seen = [false; 51];
     for (_, record, _) in goldens().into_iter().chain(r9_goldens()) {
         seen[index(&record)] = true;
     }
@@ -1371,6 +1411,7 @@ async fn a_blob_record_without_a_blob_and_a_blob_without_a_record_are_protocol_e
             value,
             durable: None,
             merged: None,
+            pieces: false,
         })
         .encode()
         .unwrap()
@@ -1491,7 +1532,7 @@ fn a_record_type_is_decoded_by_the_table_it_is_in_and_the_rest_is_unknown() {
     // R9's 17 records, R6's 31 and R6's one late record (PUT_MANY) are all there is.
     assert_eq!(R9_RECORDS.len(), 17);
     assert_eq!(R6_RECORDS.len(), 31);
-    assert_eq!(R6_LATE_RECORDS, [PUT_MANY]);
+    assert_eq!(R6_LATE_RECORDS, [PUT_MANY, KEPT_ENTRY, EARLIER]);
 }
 
 #[test]
@@ -1545,6 +1586,7 @@ fn every_length_is_bounded_before_anything_is_allocated_or_mapped() {
         value: Value::Inline(Bytes::from(vec![0u8; INLINE_MAX + 1])),
         durable: None,
         merged: None,
+        pieces: false,
     });
     assert!(matches!(big.encode(), Err(WireError::TooLarge { max, .. }) if max == INLINE_MAX));
     let mut c = base.clone();
@@ -1684,8 +1726,8 @@ fn the_registry_has_no_collision_and_the_right_parity() {
         (0..16).map(|i| 0x0701 + 2 * i).collect::<Vec<u64>>()[..]
     );
     assert_eq!(r9[16], 0x0755);
-    // R6's late record: in R9's block, between R9's last field and the block's free end.
-    assert_eq!(PUT_MANY, 0x075B);
+    // R6's late records: in R9's block, between R9's last field and the block's free end.
+    assert_eq!([PUT_MANY, KEPT_ENTRY, EARLIER], [0x075B, 0x075D, 0x075F]);
     for ty in &r9 {
         assert_eq!(ty % 2, 1, "records are odd, critical: {ty:#06x}");
     }
@@ -1813,6 +1855,7 @@ fn a_value_over_the_limits_of_its_field_is_refused_by_the_encoder() {
             value: Value::Inline(Bytes::new()),
             durable: None,
             merged: None,
+            pieces: false,
         })),
         WireError::Malformed { .. }
     ));

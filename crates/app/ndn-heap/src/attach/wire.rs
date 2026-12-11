@@ -3,7 +3,8 @@
 //! it before anything is allocated.
 //!
 //! **Numbers.** The block `0x0700-0x07FF` is heap.md's. R6's (the attached `Heap`) records are
-//! `0x0781-0x07C5` (and `PUT_MANY` at `0x075B`, in R9's block: R6's had no odd number left) and
+//! `0x0781-0x07C5` (and `PUT_MANY`, `KEPT_ENTRY`, `EARLIER` at `0x075B`, `0x075D`, `0x075F`, in
+//! R9's block: R6's had no odd number left) and
 //! its fields `0x07C7-0x07FF`; R9's (delegated channels) records are `0x0701-0x071F` and
 //! `READ_CLOSE` `0x0755`, its fields `0x0721-0x0753`. The person's verbs are
 //! ndn-agent's, `0x0800-0x083F`. Odd is critical, even skippable. Of the numbers the design left
@@ -91,6 +92,12 @@ pub const PUT: u64 = 0x078F;
 /// Record `PUT_MANY` (A to H): R6's kind, numbered in R9's block (`0x075B`), since R6's block
 /// has no odd record number left.
 pub const PUT_MANY: u64 = 0x075B;
+/// Record `KEPT_ENTRY` (A to H): `kept_entry`, a read of history; R6's kind, in R9's block as
+/// `PUT_MANY`. Answered `KEPT_IS` with one item.
+pub const KEPT_ENTRY: u64 = 0x075D;
+/// Record `EARLIER` (A to H): `earlier`, one step back in a path's history; R6's kind, in R9's
+/// block as `PUT_MANY`. Answered `DONE` whose body lists the refs.
+pub const EARLIER: u64 = 0x075F;
 /// Record `KEPT` (A to H).
 pub const KEPT: u64 = 0x0793;
 /// Record `KEPT_IS` (H to A).
@@ -298,8 +305,9 @@ pub const H_SINCE: u64 = 0x072C;
 /// Field `H_SLOTS` (even): the live slots of a session's space and mode, `u16` big-endian each.
 pub const H_SLOTS: u64 = 0x0730;
 
-/// R6's records numbered outside its block: `PUT_MANY` at `0x075B`.
-pub const R6_LATE_RECORDS: [u64; 1] = [PUT_MANY];
+/// R6's records numbered outside its block: `PUT_MANY` at `0x075B`, `KEPT_ENTRY` at `0x075D`,
+/// `EARLIER` at `0x075F`.
+pub const R6_LATE_RECORDS: [u64; 3] = [PUT_MANY, KEPT_ENTRY, EARLIER];
 
 /// The records of R6, in number order: the attach block `0x0781-0x07C5`.
 pub const R6_RECORDS: [u64; 31] = [
@@ -740,6 +748,8 @@ pub struct Put {
     pub durable: Option<bool>,
     /// The heads a `put_merged` names: present, possibly empty, for a merge.
     pub merged: Option<Vec<EntryId>>,
+    /// `PutOptions::pieces`: a value of the band written in pieces.
+    pub pieces: bool,
 }
 
 /// `PUT_MANY`: 2 to 32 distinct paths written as one Puts entry, in the caller's order. Each
@@ -765,6 +775,32 @@ pub struct Kept {
     pub path: Name,
     /// Every head, not only the winner (`kept_all`).
     pub all: bool,
+}
+
+/// `KEPT_ENTRY`: read the value an applied write entry wrote at one path, head or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptEntry {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The path (for a Puts entry, the put's).
+    pub path: Name,
+    /// The entry.
+    pub id: EntryId,
+}
+
+/// `EARLIER`: the heads of one path an applied write entry superseded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Earlier {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The path (for a Puts entry, the put's).
+    pub path: Name,
+    /// The entry.
+    pub id: EntryId,
 }
 
 /// One kept value (`A_ITEM`): a `Got` of kind `Kept`.
@@ -1477,6 +1513,10 @@ pub enum Record {
     PutMany(PutMany),
     /// `KEPT`.
     Kept(Kept),
+    /// `KEPT_ENTRY`.
+    KeptEntry(KeptEntry),
+    /// `EARLIER`.
+    Earlier(Earlier),
     /// `KEPT_IS`.
     KeptIs(KeptIs),
     /// `WATCH`.
@@ -1571,6 +1611,8 @@ impl Record {
             Record::Put(_) => PUT,
             Record::PutMany(_) => PUT_MANY,
             Record::Kept(_) => KEPT,
+            Record::KeptEntry(_) => KEPT_ENTRY,
+            Record::Earlier(_) => EARLIER,
             Record::KeptIs(_) => KEPT_IS,
             Record::Watch(_) => WATCH,
             Record::Item(_) => ITEM,
@@ -1623,6 +1665,8 @@ impl Record {
             Record::Put(r) => Some(r.req),
             Record::PutMany(r) => Some(r.req),
             Record::Kept(r) => Some(r.req),
+            Record::KeptEntry(r) => Some(r.req),
+            Record::Earlier(r) => Some(r.req),
             Record::KeptIs(r) => Some(r.req),
             Record::Watch(r) => Some(r.req),
             Record::Item(r) => Some(r.req),
@@ -1845,7 +1889,12 @@ static S_PUT: Schema = Schema {
 };
 static S_PUT_BODY: Schema = Schema {
     what: "PUT's body",
-    fields: &[opt(0x81, "durable"), opt(0x83, "merged")],
+    // 0x85 was `resent`, retired with the idempotence record: never reused.
+    fields: &[
+        opt(0x81, "durable"),
+        opt(0x83, "merged"),
+        opt(0x87, "pieces"),
+    ],
 };
 static S_PUT_MANY: Schema = Schema {
     what: "PUT_MANY",
@@ -1867,6 +1916,10 @@ static S_PUT_MANY_PUT: Schema = Schema {
 static S_KEPT: Schema = Schema {
     what: "KEPT",
     fields: &[F_REQ, F_SPACE, F_PATH, F_BODY],
+};
+static S_KEPT_ENTRY: Schema = Schema {
+    what: "KEPT_ENTRY or EARLIER",
+    fields: &[F_REQ, F_SPACE, F_PATH, one(A_ENTRY, "A_ENTRY")],
 };
 static S_KEPT_BODY: Schema = Schema {
     what: "KEPT's body",
@@ -2310,6 +2363,7 @@ fn schema_of(ty: u64) -> Option<&'static Schema> {
         PUT => &S_PUT,
         PUT_MANY => &S_PUT_MANY,
         KEPT => &S_KEPT,
+        KEPT_ENTRY | EARLIER => &S_KEPT_ENTRY,
         KEPT_IS => &S_KEPT_IS,
         WATCH => &S_WATCH,
         ITEM => &S_ITEM,
@@ -3758,7 +3812,7 @@ impl Record {
                 put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
                 put_name(w, A_PATH, &r.path, PATH_MAX, "A_PATH")?;
                 put_value(w, &r.value, INLINE_MAX)?;
-                if r.durable.is_some() || r.merged.is_some() {
+                if r.durable.is_some() || r.merged.is_some() || r.pieces {
                     group(w, A_BODY, |w| {
                         if let Some(durable) = r.durable {
                             put_nni(w, 0x81, if durable { 1 } else { 2 });
@@ -3771,6 +3825,9 @@ impl Record {
                                 crate::MERGED_MAX,
                                 "the heads a merge names",
                             )?;
+                        }
+                        if r.pieces {
+                            put_flag(w, 0x87);
                         }
                         Ok(())
                     })?;
@@ -3819,6 +3876,23 @@ impl Record {
                         Ok(())
                     })?;
                 }
+            }
+            Record::KeptEntry(KeptEntry {
+                req,
+                space,
+                path,
+                id,
+            })
+            | Record::Earlier(Earlier {
+                req,
+                space,
+                path,
+                id,
+            }) => {
+                put_req(w, *req)?;
+                put_name(w, H_SPACE, space, NAME_MAX, "a space name")?;
+                put_name(w, A_PATH, path, PATH_MAX, "A_PATH")?;
+                put_entry(w, A_ENTRY, id)?;
             }
             Record::KeptIs(r) => {
                 put_req(w, r.req)?;
@@ -4574,6 +4648,10 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
                 value: value_of(&f, INLINE_MAX)?,
                 durable,
                 merged,
+                pieces: match b.as_ref().and_then(|b| b.one(0x87)) {
+                    Some(v) => flag(v).map(|()| true)?,
+                    None => false,
+                },
             })
         }
         PUT_MANY => {
@@ -4628,6 +4706,18 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
                 Some(v) => flag(v).map(|()| true)?,
                 None => false,
             },
+        }),
+        KEPT_ENTRY => Record::KeptEntry(KeptEntry {
+            req: req_of(&f)?,
+            space: space_of(&f)?,
+            path: path_of(&f)?,
+            id: entry_of(f.must(A_ENTRY)?, 2)?,
+        }),
+        EARLIER => Record::Earlier(Earlier {
+            req: req_of(&f)?,
+            space: space_of(&f)?,
+            path: path_of(&f)?,
+            id: entry_of(f.must(A_ENTRY)?, 2)?,
         }),
         KEPT_IS => {
             let items = list_of(&f, A_ITEM, 1, LIST_MAX, "the items of a KEPT_IS", item_of)?;

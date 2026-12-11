@@ -1015,6 +1015,8 @@ impl Shared {
             | Record::Put(_)
             | Record::PutMany(_)
             | Record::Kept(_)
+            | Record::KeptEntry(_)
+            | Record::Earlier(_)
             | Record::Watch(_)
             | Record::Unwatch(_)
             | Record::Serve(_)

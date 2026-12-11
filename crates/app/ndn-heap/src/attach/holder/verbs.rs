@@ -20,8 +20,8 @@ use crate::attach::auth::{AuthError, OfferRequest, Right};
 use crate::attach::error_map::AttachReason;
 use crate::attach::link::Blob;
 use crate::attach::wire::{
-    self, Change, Create, Done, INLINE_MAX, Invite, Join, Kept, KeptIs, Open, Put, PutMany, Record,
-    Refused, SpaceIs, Spaces, SpacesAre, Value, Verified, Verify, WireItem,
+    self, Change, Create, Done, Earlier, INLINE_MAX, Invite, Join, Kept, KeptEntry, KeptIs, Open,
+    Put, PutMany, Record, Refused, SpaceIs, Spaces, SpacesAre, Value, Verified, Verify, WireItem,
 };
 use crate::error::{HeapError, NextStep};
 use crate::space::{HeldHeap, PutOptions};
@@ -297,7 +297,10 @@ impl Conn {
                     );
                 }
             };
-            let opts = PutOptions { durable: r.durable };
+            let opts = PutOptions {
+                durable: r.durable,
+                pieces: r.pieces,
+            };
             let done = match r.merged {
                 None => heap.put(&r.path, bytes, opts).await.map(|id| (id, None)),
                 Some(merged) => heap
@@ -426,6 +429,84 @@ impl Conn {
                 let held = if at == last { hold.take() } else { None };
                 self.reply_bulk(record, blob, 0, held, Some((&space, Right::Read)))
                     .await;
+            }
+        }
+        .boxed()
+    }
+
+    /// `KEPT_ENTRY`: the held `kept_entry`; the octets read are reserved before the one item is
+    /// sent (a value over the link's inline limit crosses as a blob).
+    pub(super) fn verb_kept_entry(
+        self: Arc<Self>,
+        r: KeptEntry,
+        pass: Pass,
+        flight: InFlight,
+    ) -> BoxFuture<'static, ()> {
+        async move {
+            let _flight = flight;
+            let heap = match self.reach(&pass) {
+                Ok(heap) => heap,
+                Err(e) => return self.refuse_heap(r.req, &e),
+            };
+            let Some(space) = pass.space().cloned() else {
+                return;
+            };
+            let item = match heap.kept_entry(&r.id, &r.path).await {
+                Ok(item) => item,
+                Err(e) => return self.refuse_heap(r.req, &e),
+            };
+            let budget = match self.try_reserve(item.bytes.len() as u64 + 4096) {
+                Ok(budget) => budget,
+                Err(text) => {
+                    return self.refuse_limit(
+                        r.req,
+                        AttachReason::Busy,
+                        text,
+                        Some(self.shared.limits.request_retry * 10),
+                    );
+                }
+            };
+            let (value, blob) = value_of(&item.bytes);
+            let record = Record::KeptIs(KeptIs {
+                req: r.req,
+                items: vec![WireItem {
+                    path: item.path,
+                    value,
+                    by: item.by,
+                    writer: item.writer,
+                    id: item.id,
+                    winner: false,
+                    supersedes: Vec::new(),
+                }],
+                more: false,
+            });
+            let held: Option<Box<dyn Send + Sync>> = Some(Box::new(budget));
+            self.reply_bulk(record, blob, 0, held, Some((&space, Right::Read)))
+                .await;
+        }
+        .boxed()
+    }
+
+    /// `EARLIER`: the held `earlier`, answered `DONE` whose body lists the refs.
+    pub(super) fn verb_earlier(
+        self: Arc<Self>,
+        r: Earlier,
+        pass: Pass,
+        flight: InFlight,
+    ) -> BoxFuture<'static, ()> {
+        async move {
+            let _flight = flight;
+            let heap = match self.reach(&pass) {
+                Ok(heap) => heap,
+                Err(e) => return self.refuse_heap(r.req, &e),
+            };
+            match heap.earlier(&r.id, &r.path).await {
+                Ok(refs) => self.reply(Record::Done(Done {
+                    req: r.req,
+                    entry: None,
+                    open: Some(refs),
+                })),
+                Err(e) => self.refuse_heap(r.req, &e),
             }
         }
         .boxed()

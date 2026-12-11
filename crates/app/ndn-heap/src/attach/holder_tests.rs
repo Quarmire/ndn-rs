@@ -59,6 +59,7 @@ pub(crate) fn put(req: u64, space: &Name, path: &str, value: &[u8]) -> Record {
         value: Value::Inline(Bytes::copy_from_slice(value)),
         durable: None,
         merged: None,
+        pieces: false,
     })
 }
 
@@ -70,6 +71,7 @@ pub(crate) fn put_blob(req: u64, space: &Name, path: &str, len: usize) -> Record
         value: Value::Blob(len as u64),
         durable: None,
         merged: None,
+        pieces: false,
     })
 }
 
@@ -312,6 +314,26 @@ fn one_of_each() -> Vec<Record> {
             space: space(),
             puts: vec![],
         }),
+        Record::KeptEntry(wire::KeptEntry {
+            req: 1,
+            space: space(),
+            path: n("/a"),
+            id: crate::wire::EntryRef {
+                device: n("/alice/laptop"),
+                seq: 1,
+                digest: [1; 32],
+            },
+        }),
+        Record::Earlier(wire::Earlier {
+            req: 1,
+            space: space(),
+            path: n("/a"),
+            id: crate::wire::EntryRef {
+                device: n("/alice/laptop"),
+                seq: 1,
+                digest: [1; 32],
+            },
+        }),
     ];
     // One record of each R9 type, from the codec's own vectors.
     let mut seen = BTreeSet::new();
@@ -336,7 +358,12 @@ fn every_record_type_has_a_row_in_the_judgment_table() {
     let expected = |ty: u64| -> Expect {
         match ty {
             wire::PUT | wire::PUT_MANY | wire::SERVE => Expect::Needs(Right::Write),
-            wire::KEPT | wire::WATCH | wire::OPEN | wire::VERIFY => Expect::Needs(Right::Read),
+            wire::KEPT
+            | wire::KEPT_ENTRY
+            | wire::EARLIER
+            | wire::WATCH
+            | wire::OPEN
+            | wire::VERIFY => Expect::Needs(Right::Read),
             wire::CHANGE | wire::INVITE => Expect::Needs(Right::Own),
             wire::CREATE
             | wire::JOIN

@@ -385,6 +385,59 @@ both!(
     4096
 );
 
+async fn history_reads_superseded_values_and_walks_back_alike(fx: Fx) {
+    let heap = &fx.heap;
+    let path = n("/h");
+    let v1 = keep(heap, "/h", "one").await;
+    let v2 = keep(heap, "/h", "two").await;
+    let v3 = keep(heap, "/h", "three").await;
+    assert_eq!(heap.earlier(&v3, &path).await.unwrap(), vec![v2.clone()]);
+    assert_eq!(heap.earlier(&v2, &path).await.unwrap(), vec![v1.clone()]);
+    assert!(heap.earlier(&v1, &path).await.unwrap().is_empty());
+    let item = heap.kept_entry(&v1, &path).await.unwrap();
+    assert_eq!(
+        (item.path, item.bytes, item.id),
+        (path.clone(), Bytes::from("one"), v1.clone())
+    );
+
+    // A value of the band written in pieces, and one over the link's inline limit, read back
+    // once superseded.
+    let pieces = PutOptions {
+        pieces: true,
+        ..PutOptions::default()
+    };
+    for (at, value) in [("/b", vec![5u8; 2048]), ("/big", vec![6u8; 200 * 1024])] {
+        let value = Bytes::from(value);
+        let old = heap
+            .put(&n(at), value.clone(), pieces.clone())
+            .await
+            .unwrap();
+        keep(heap, at, "newer").await;
+        let item = heap.kept_entry(&old, &n(at)).await.unwrap();
+        assert_eq!(item.bytes, value, "{at}");
+    }
+
+    let err = heap.kept_entry(&v1, &n("/other")).await.unwrap_err();
+    assert!(matches!(err, HeapError::BadRequest { .. }), "{err:?}");
+    let err = heap.earlier(&v1, &n("/other")).await.unwrap_err();
+    assert!(matches!(err, HeapError::BadRequest { .. }), "{err:?}");
+    let unknown = EntryId {
+        seq: 999,
+        ..v1.clone()
+    };
+    let err = heap.kept_entry(&unknown, &path).await.unwrap_err();
+    assert!(matches!(err, HeapError::NotReady { .. }), "{err:?}");
+    let err = heap.earlier(&unknown, &path).await.unwrap_err();
+    assert!(matches!(err, HeapError::NotReady { .. }), "{err:?}");
+    let deep = n("/a/b/c/d/e/f/g/h/i");
+    let err = heap.kept_entry(&v1, &deep).await.unwrap_err();
+    assert!(matches!(err, HeapError::BadName { .. }), "{err:?}");
+    let err = heap.earlier(&v1, &deep).await.unwrap_err();
+    assert!(matches!(err, HeapError::BadName { .. }), "{err:?}");
+}
+
+both!(history_reads_superseded_values_and_walks_back_alike, 4096);
+
 async fn members_list_the_owner_first_and_a_change_shows_at_once(fx: Fx) {
     let heap = &fx.heap;
     let members = heap.members();

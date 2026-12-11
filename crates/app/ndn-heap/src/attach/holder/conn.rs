@@ -1270,6 +1270,12 @@ impl Conn {
             Record::Kept(r) => self
                 .admit(r.req)
                 .map(|f| (conn.verb_kept(r, pass, f), false)),
+            Record::KeptEntry(r) => self
+                .admit(r.req)
+                .map(|f| (conn.verb_kept_entry(r, pass, f), false)),
+            Record::Earlier(r) => self
+                .admit(r.req)
+                .map(|f| (conn.verb_earlier(r, pass, f), false)),
             Record::Verify(r) => self
                 .admit(r.req)
                 .map(|f| (conn.verb_verify(r, pass, f), false)),

@@ -337,6 +337,7 @@ fn no_acknowledged_put_is_lost_across_a_holder_kill() {
                     Bytes::from(format!("v{k}")),
                     PutOptions {
                         durable: Some(false),
+                        pieces: false,
                     },
                 )
                 .await;
