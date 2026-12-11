@@ -587,8 +587,9 @@ fn the_numbers_are_the_documents() {
 
 #[test]
 fn the_free_numbers_of_r9s_block_are_unknown() {
-    // 0x0759 is a field (H_PERSON), 0x075B-0x0777 are free: odd is critical, even skipped.
-    for ty in [0x0757, 0x0759, 0x0777] {
+    // 0x0759 is a field (H_PERSON), 0x075B is R6's PUT_MANY, 0x075D-0x0777 are free: odd is
+    // critical, even skipped.
+    for ty in [0x0757, 0x0759, 0x075D, 0x0777] {
         assert_eq!(
             wire::decode(Bytes::from(tlv(ty, &hx(REQ1)))),
             Err(WireError::UnknownCritical(ty)),
@@ -602,6 +603,11 @@ fn the_free_numbers_of_r9s_block_are_unknown() {
             "{ty:#06x}"
         );
     }
+    // PUT_MANY is a record: a request with no space is malformed, not unknown.
+    assert!(matches!(
+        wire::decode(Bytes::from(tlv(0x075B, &hx(REQ1)))),
+        Err(WireError::Missing { .. })
+    ));
     // A field number as a record is no record either.
     assert_eq!(
         wire::decode(Bytes::from(tlv(H_ID, &hx(REQ1)))),
@@ -669,8 +675,8 @@ fn an_unknown_odd_field_is_malformed_and_an_unknown_even_one_is_skipped_in_every
             .unwrap_or_else(|e| panic!("{name}: an unknown even field is skipped: {e}"));
         assert_eq!(skipped, record, "{name}");
         assert_eq!(
-            decoded(plus(&octets, 0x075B, b"")),
-            Err(WireError::UnknownCritical(0x075B)),
+            decoded(plus(&octets, 0x075D, b"")),
+            Err(WireError::UnknownCritical(0x075D)),
             "{name}: an odd number nobody defines"
         );
         // A field of R6, and a field of R9 that the record does not list.

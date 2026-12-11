@@ -1013,6 +1013,7 @@ impl Shared {
             | Record::Welcome(_)
             | Record::Bye
             | Record::Put(_)
+            | Record::PutMany(_)
             | Record::Kept(_)
             | Record::Watch(_)
             | Record::Unwatch(_)

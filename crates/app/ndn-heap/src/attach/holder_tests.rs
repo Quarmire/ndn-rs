@@ -307,6 +307,11 @@ fn one_of_each() -> Vec<Record> {
                 answer: ProvenAnswer::NotServed,
             },
         }),
+        Record::PutMany(wire::PutMany {
+            req: 1,
+            space: space(),
+            puts: vec![],
+        }),
     ];
     // One record of each R9 type, from the codec's own vectors.
     let mut seen = BTreeSet::new();
@@ -330,7 +335,7 @@ enum Expect {
 fn every_record_type_has_a_row_in_the_judgment_table() {
     let expected = |ty: u64| -> Expect {
         match ty {
-            wire::PUT | wire::SERVE => Expect::Needs(Right::Write),
+            wire::PUT | wire::PUT_MANY | wire::SERVE => Expect::Needs(Right::Write),
             wire::KEPT | wire::WATCH | wire::OPEN | wire::VERIFY => Expect::Needs(Right::Read),
             wire::CHANGE | wire::INVITE => Expect::Needs(Right::Own),
             wire::CREATE
@@ -352,6 +357,7 @@ fn every_record_type_has_a_row_in_the_judgment_table() {
     let types: BTreeSet<u64> = samples.iter().map(Record::record_type).collect();
     let mut every: BTreeSet<u64> = R6_RECORDS.iter().copied().collect();
     every.extend(wire::R9_RECORDS);
+    every.extend(wire::R6_LATE_RECORDS);
     assert_eq!(
         types, every,
         "the sample has one record of every type of the codec: add the new one here and a row to \

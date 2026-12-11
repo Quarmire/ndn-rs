@@ -20,8 +20,8 @@ use crate::attach::auth::{AuthError, OfferRequest, Right};
 use crate::attach::error_map::AttachReason;
 use crate::attach::link::Blob;
 use crate::attach::wire::{
-    self, Change, Create, Done, INLINE_MAX, Invite, Join, Kept, KeptIs, Open, Put, Record, Refused,
-    SpaceIs, Spaces, SpacesAre, Value, Verified, Verify, WireItem,
+    self, Change, Create, Done, INLINE_MAX, Invite, Join, Kept, KeptIs, Open, Put, PutMany, Record,
+    Refused, SpaceIs, Spaces, SpacesAre, Value, Verified, Verify, WireItem,
 };
 use crate::error::{HeapError, NextStep};
 use crate::space::{HeldHeap, PutOptions};
@@ -310,6 +310,32 @@ impl Conn {
                     req: r.req,
                     entry: Some(id),
                     open,
+                })),
+                Err(e) => self.refuse_heap(r.req, &e),
+            }
+        }
+        .boxed()
+    }
+
+    /// `PUT_MANY`: the held `put_many`, the entry stored and applied before `DONE`; it runs to
+    /// completion after the link is lost, as a `PUT`.
+    pub(super) fn verb_put_many(
+        self: Arc<Self>,
+        r: PutMany,
+        pass: Pass,
+        flight: InFlight,
+    ) -> BoxFuture<'static, ()> {
+        async move {
+            let _flight = flight;
+            let heap = match self.reach(&pass) {
+                Ok(heap) => heap,
+                Err(e) => return self.refuse_heap(r.req, &e),
+            };
+            match heap.put_many(&r.puts).await {
+                Ok(id) => self.reply(Record::Done(Done {
+                    req: r.req,
+                    entry: Some(id),
+                    open: None,
                 })),
                 Err(e) => self.refuse_heap(r.req, &e),
             }

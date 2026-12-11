@@ -3,8 +3,9 @@
 //! it before anything is allocated.
 //!
 //! **Numbers.** The block `0x0700-0x07FF` is heap.md's. R6's (the attached `Heap`) records are
-//! `0x0781-0x07C5` and its fields `0x07C7-0x07FF`; R9's (delegated channels) records are
-//! `0x0701-0x071F` and `READ_CLOSE` `0x0755`, its fields `0x0721-0x0753`. The person's verbs are
+//! `0x0781-0x07C5` (and `PUT_MANY` at `0x075B`, in R9's block: R6's had no odd number left) and
+//! its fields `0x07C7-0x07FF`; R9's (delegated channels) records are `0x0701-0x071F` and
+//! `READ_CLOSE` `0x0755`, its fields `0x0721-0x0753`. The person's verbs are
 //! ndn-agent's, `0x0800-0x083F`. Odd is critical, even skippable. Of the numbers the design left
 //! unused, `0x0791`, `0x07AF`, `0x07B1`, `0x07B3` (the dropped `REMOVE`, `MEMBERS`,
 //! `MEMBERS_ARE`, `LET_GO`) and `0x07D1` (`A_INSTANCE`, gone with the idempotence record of §11
@@ -65,8 +66,8 @@ use crate::error::NextStep;
 use crate::wire::EpochId;
 use crate::{
     ANSWER_MAX_CHANNEL, AppRefusal, Ask, DEADLINE_MAX, EntryId, Heads, Members, MembersChange,
-    ProvenAnswer, QUERY_MAX, QueryId, QueryPath, REFUSAL_TEXT_MAX, Readers, Reply as AppReply,
-    TARGETS_MAX, Targets, Timestamp, VerifiedAnswer, Via,
+    ProvenAnswer, PutOne, QUERY_MAX, QueryId, QueryPath, REFUSAL_TEXT_MAX, Readers,
+    Reply as AppReply, TARGETS_MAX, Targets, Timestamp, VerifiedAnswer, Via,
 };
 
 // -- The registry ------------------------------------------------------------------------------
@@ -87,6 +88,9 @@ pub const HOLDER_LEAVING: u64 = 0x078B;
 pub const BYE: u64 = 0x078D;
 /// Record `PUT` (A to H).
 pub const PUT: u64 = 0x078F;
+/// Record `PUT_MANY` (A to H): R6's kind, numbered in R9's block (`0x075B`), since R6's block
+/// has no odd record number left.
+pub const PUT_MANY: u64 = 0x075B;
 /// Record `KEPT` (A to H).
 pub const KEPT: u64 = 0x0793;
 /// Record `KEPT_IS` (H to A).
@@ -294,6 +298,9 @@ pub const H_SINCE: u64 = 0x072C;
 /// Field `H_SLOTS` (even): the live slots of a session's space and mode, `u16` big-endian each.
 pub const H_SLOTS: u64 = 0x0730;
 
+/// R6's records numbered outside its block: `PUT_MANY` at `0x075B`.
+pub const R6_LATE_RECORDS: [u64; 1] = [PUT_MANY];
+
 /// The records of R6, in number order: the attach block `0x0781-0x07C5`.
 pub const R6_RECORDS: [u64; 31] = [
     HELLO,
@@ -425,11 +432,14 @@ fn is_assigned(ty: u64) -> bool {
         || R9_FIELDS.contains(&ty)
         || SHARED_FIELDS.contains(&ty)
         || R6_RECORDS.contains(&ty)
+        || R6_LATE_RECORDS.contains(&ty)
         || R9_RECORDS.contains(&ty)
 }
 
 // -- Limits ------------------------------------------------------------------------------------
 
+/// The most octets of a `PUT_MANY` put's `A_VALUE`: the entry's inline limit (never a blob).
+pub const PUT_MANY_VALUE_MAX: usize = crate::wire::INLINE_MAX;
 /// The most octets of an inline `A_VALUE`: 112 KiB. A larger value crosses as a blob.
 pub const INLINE_MAX: usize = 114_688;
 /// The most octets of an `A_PATH` (the value of its name).
@@ -730,6 +740,18 @@ pub struct Put {
     pub durable: Option<bool>,
     /// The heads a `put_merged` names: present, possibly empty, for a merge.
     pub merged: Option<Vec<EntryId>>,
+}
+
+/// `PUT_MANY`: 2 to 32 distinct paths written as one Puts entry, in the caller's order. Each
+/// value is carried in the entry (at most 6,144 octets, never a blob); empty removes its path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutMany {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// The puts; `merged` present, even empty, names exactly those heads.
+    pub puts: Vec<PutOne>,
 }
 
 /// `KEPT`: read one path.
@@ -1451,6 +1473,8 @@ pub enum Record {
     Bye,
     /// `PUT`.
     Put(Put),
+    /// `PUT_MANY`.
+    PutMany(PutMany),
     /// `KEPT`.
     Kept(Kept),
     /// `KEPT_IS`.
@@ -1545,6 +1569,7 @@ impl Record {
             Record::HolderLeaving => HOLDER_LEAVING,
             Record::Bye => BYE,
             Record::Put(_) => PUT,
+            Record::PutMany(_) => PUT_MANY,
             Record::Kept(_) => KEPT,
             Record::KeptIs(_) => KEPT_IS,
             Record::Watch(_) => WATCH,
@@ -1596,6 +1621,7 @@ impl Record {
             Record::Refused(r) => Some(r.req),
             Record::Done(r) => Some(r.req),
             Record::Put(r) => Some(r.req),
+            Record::PutMany(r) => Some(r.req),
             Record::Kept(r) => Some(r.req),
             Record::KeptIs(r) => Some(r.req),
             Record::Watch(r) => Some(r.req),
@@ -1820,6 +1846,23 @@ static S_PUT: Schema = Schema {
 static S_PUT_BODY: Schema = Schema {
     what: "PUT's body",
     fields: &[opt(0x81, "durable"), opt(0x83, "merged")],
+};
+static S_PUT_MANY: Schema = Schema {
+    what: "PUT_MANY",
+    fields: &[F_REQ, F_SPACE, F_BODY1],
+};
+static S_PUT_MANY_BODY: Schema = Schema {
+    what: "PUT_MANY's body",
+    fields: &[many(0x81, "put")],
+};
+static S_PUT_MANY_PUT: Schema = Schema {
+    what: "a put of a PUT_MANY",
+    fields: &[
+        F_PATH,
+        one(A_VALUE, "A_VALUE"),
+        opt(0x81, "merged"),
+        many(A_ENTRY, "A_ENTRY"),
+    ],
 };
 static S_KEPT: Schema = Schema {
     what: "KEPT",
@@ -2265,6 +2308,7 @@ fn schema_of(ty: u64) -> Option<&'static Schema> {
         GRANT_CHANGED => &S_GRANT_CHANGED,
         HOLDER_LEAVING | BYE => &S_NONE,
         PUT => &S_PUT,
+        PUT_MANY => &S_PUT_MANY,
         KEPT => &S_KEPT,
         KEPT_IS => &S_KEPT_IS,
         WATCH => &S_WATCH,
@@ -3732,6 +3776,39 @@ impl Record {
                     })?;
                 }
             }
+            Record::PutMany(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                if !(2..=crate::PUTS_MAX).contains(&r.puts.len()) {
+                    return Err(WireError::TooMany {
+                        what: "the puts of a PUT_MANY (2 at least)",
+                        count: r.puts.len(),
+                        max: crate::PUTS_MAX,
+                    });
+                }
+                group(w, A_BODY, |w| {
+                    r.puts.iter().try_for_each(|p| {
+                        group(w, 0x81, |w| {
+                            put_name(w, A_PATH, &p.path, PATH_MAX, "A_PATH")?;
+                            put_bytes(w, A_VALUE, &p.bytes, PUT_MANY_VALUE_MAX, "A_VALUE")?;
+                            // A flag, then the heads as `A_ENTRY`s beside it: a list group here
+                            // would nest one deeper than `NESTING_MAX`.
+                            if let Some(merged) = &p.merged {
+                                if merged.len() > crate::MERGED_MAX {
+                                    return Err(WireError::TooMany {
+                                        what: "the heads a merge names",
+                                        count: merged.len(),
+                                        max: crate::MERGED_MAX,
+                                    });
+                                }
+                                put_flag(w, 0x81);
+                                merged.iter().try_for_each(|id| put_entry(w, A_ENTRY, id))?;
+                            }
+                            Ok(())
+                        })
+                    })
+                })?;
+            }
             Record::Kept(r) => {
                 put_req(w, r.req)?;
                 put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
@@ -4371,7 +4448,7 @@ pub fn decode(octets: Bytes) -> Result<Option<Record>, WireError> {
     if !r.is_empty() {
         return Err(bad("octets follow the record: one record is one TLV"));
     }
-    if R6_RECORDS.contains(&ty) || R9_RECORDS.contains(&ty) {
+    if R6_RECORDS.contains(&ty) || R6_LATE_RECORDS.contains(&ty) || R9_RECORDS.contains(&ty) {
         decode_attach(ty, value).map(Some)
     } else if ty % 2 == 0 {
         Ok(None)
@@ -4497,6 +4574,50 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
                 value: value_of(&f, INLINE_MAX)?,
                 durable,
                 merged,
+            })
+        }
+        PUT_MANY => {
+            let b = scan(f.must(A_BODY)?.clone(), &S_PUT_MANY_BODY, 2)?;
+            let count = b.all(0x81).count();
+            if !(2..=crate::PUTS_MAX).contains(&count) {
+                return Err(WireError::TooMany {
+                    what: "the puts of a PUT_MANY (2 at least)",
+                    count,
+                    max: crate::PUTS_MAX,
+                });
+            }
+            let puts = b
+                .all(0x81)
+                .map(|v| {
+                    let p = scan(v.clone(), &S_PUT_MANY_PUT, 3)?;
+                    let merged = match p.one(0x81) {
+                        Some(v) => {
+                            flag(v)?;
+                            Some(list_of(
+                                &p,
+                                A_ENTRY,
+                                3,
+                                crate::MERGED_MAX,
+                                "the heads a merge names",
+                                entry_of,
+                            )?)
+                        }
+                        None if p.all(A_ENTRY).next().is_some() => {
+                            return Err(bad("a put names heads (A_ENTRY) with no merged flag"));
+                        }
+                        None => None,
+                    };
+                    Ok(PutOne {
+                        path: path_of(&p)?,
+                        bytes: bytes_of(p.must(A_VALUE)?, PUT_MANY_VALUE_MAX, "A_VALUE")?,
+                        merged,
+                    })
+                })
+                .collect::<Result<Vec<_>, WireError>>()?;
+            Record::PutMany(PutMany {
+                req: req_of(&f)?,
+                space: space_of(&f)?,
+                puts,
             })
         }
         KEPT => Record::Kept(Kept {

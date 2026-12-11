@@ -4,8 +4,9 @@
 //! * **Reads that need no round trip** (`members`, `ready`, `epoch`, `holds_epoch_key`,
 //!   `owner_device`, `started_unclean`, `rolled_back`, `rollbacks`) answer from the state mirror
 //!   ([`Mirror`]): the last `SPACE_STATE` the holder pushed.
-//! * **Calls** (`put`, `put_merged`, `kept`, `kept_all`, `change`, `verify_answer_proof`) cross as
-//!   `PUT`, `KEPT`, `CHANGE`, `VERIFY` and rebuild the exact error variant the holder refused
+//! * **Calls** (`put`, `put_merged`, `put_many`, `kept`, `kept_all`, `change`,
+//!   `verify_answer_proof`) cross as `PUT`, `PUT_MANY`, `KEPT`, `CHANGE`, `VERIFY` and rebuild
+//!   the exact error variant the holder refused
 //!   with. A write the mirror's right shows is refused (a read-only grant) is refused here, with
 //!   the holder's own words, and nothing is sent. A value over 64 MiB is `TooLarge` before any
 //!   octet is copied; one over 112 KiB goes by `send_with_blob`.
@@ -35,7 +36,7 @@ use crate::error::{Access, HeapError};
 use crate::log::Members;
 use crate::query::{Handler, ProofError, SERVE_PREFIXES_MAX, ServeError, Serving, VerifiedAnswer};
 use crate::register::{EntryId, Item};
-use crate::space::{MERGED_MAX, MembersChange, Merged, PutOptions, SpaceCell};
+use crate::space::{MERGED_MAX, MembersChange, Merged, PutOne, PutOptions, SpaceCell, check_puts};
 use crate::wire::{EpochId, PAYLOAD_MAX, check_path};
 
 /// What the handles on one attached space share.
@@ -273,6 +274,54 @@ impl AttachedSpace {
     ) -> Result<Merged, HeapError> {
         let (id, open) = self.write(path, bytes, opts, Some(merged)).await?;
         Ok(Merged { id, open })
+    }
+
+    /// `PUT_MANY`: refused here as the held `put_many` refuses before signing (the same
+    /// [`check_puts`]), then the holder's `put_many`, answered `DONE` with the one entry.
+    pub(crate) async fn put_many(&self, puts: &[PutOne]) -> Result<EntryId, HeapError> {
+        self.need(Right::Write)?;
+        check_puts(puts)?;
+        let puts: Vec<PutOne> = puts
+            .iter()
+            .map(|p| PutOne {
+                merged: p.merged.as_ref().map(|ids| {
+                    ids.iter()
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                }),
+                ..p.clone()
+            })
+            .collect();
+        let space = self.shared.name.clone();
+        // Flushed at the holder as a held `put_many` is: never bounded by the one-second rule.
+        let answer = self
+            .shared
+            .node
+            .call(
+                |req| {
+                    Record::PutMany(wire::PutMany {
+                        req,
+                        space: space.clone(),
+                        puts: puts.clone(),
+                    })
+                },
+                None,
+                Expect::Done,
+                Lane::Bulk,
+                Bound::Unbounded,
+            )
+            .await
+            .map_err(|f| f.heap(&space, Access::Write))?;
+        let Answer::Done(done) = answer else {
+            return Err(self.confused("PUT_MANY"));
+        };
+        let Some(id) = done.entry else {
+            return Err(self.protocol("DONE answered a PUT_MANY with no entry"));
+        };
+        self.shared.applied.note(&id);
+        Ok(id)
     }
 
     async fn write(

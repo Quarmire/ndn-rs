@@ -14,8 +14,8 @@ use super::wire::{self, *};
 use crate::chan::alloc_probe::count_large_allocations;
 use crate::wire::EpochId;
 use crate::{
-    AppRefusal, Ask, EntryId, Heads, Members, MembersChange, NextStep, ProvenAnswer, QueryId,
-    QueryPath, Readers, Reply as AppReply, Targets, Timestamp, VerifiedAnswer, Via,
+    AppRefusal, Ask, EntryId, Heads, Members, MembersChange, NextStep, ProvenAnswer, PutOne,
+    QueryId, QueryPath, Readers, Reply as AppReply, Targets, Timestamp, VerifiedAnswer, Via,
 };
 
 pub(super) fn n(uri: &str) -> Name {
@@ -465,6 +465,30 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 merged: Some(vec![]),
             }),
             format!("FD078F 22 {REQ1} {SPACE} {PATH} {VAL_HI} FD07D5 05 81 01 01 83 00"),
+        ),
+        (
+            "put many, a merge and a removal",
+            Record::PutMany(PutMany {
+                req: 1,
+                space: n("/s"),
+                puts: vec![
+                    PutOne {
+                        path: n("/k"),
+                        bytes: Bytes::from_static(b"hi"),
+                        merged: Some(vec![entry()]),
+                    },
+                    PutOne {
+                        path: n("/l"),
+                        bytes: Bytes::new(),
+                        merged: None,
+                    },
+                ],
+            }),
+            format!(
+                "FD075B 60 {REQ1} {SPACE} FD07D5 50 81 41 {PATH} {VAL_HI} 81 00 {} \
+                 81 0B FD07DF 03 08 01 6C FD07E1 00",
+                e()
+            ),
         ),
         (
             "kept",
@@ -1108,9 +1132,10 @@ fn the_golden_table_names_each_record_variant_once_at_least() {
             Record::ReadEnd(_) => 45,
             Record::Evidence(_) => 46,
             Record::ReadClose(_) => 47,
+            Record::PutMany(_) => 48,
         }
     }
-    let mut seen = [false; 48];
+    let mut seen = [false; 49];
     for (_, record, _) in goldens().into_iter().chain(r9_goldens()) {
         seen[index(&record)] = true;
     }
@@ -1463,9 +1488,10 @@ fn a_record_type_is_decoded_by_the_table_it_is_in_and_the_rest_is_unknown() {
     // A record of either table whose body is not well-formed TLV is malformed.
     assert!(wire::decode(Bytes::from(tlv(0x0701, &[0x05, 0x09]))).is_err());
     assert!(wire::decode(Bytes::from(tlv(HELLO, &[0x05, 0x09]))).is_err());
-    // R9's 17 records and R6's 31 are all there is.
+    // R9's 17 records, R6's 31 and R6's one late record (PUT_MANY) are all there is.
     assert_eq!(R9_RECORDS.len(), 17);
     assert_eq!(R6_RECORDS.len(), 31);
+    assert_eq!(R6_LATE_RECORDS, [PUT_MANY]);
 }
 
 #[test]
@@ -1610,6 +1636,7 @@ fn the_registry_has_no_collision_and_the_right_parity() {
     all.extend(R6_FIELDS.iter().map(|ty| (*ty, "an R6 field")));
     all.extend(SHARED_FIELDS.iter().map(|ty| (*ty, "a shared field")));
     all.extend(R9_RECORDS.iter().map(|ty| (*ty, "an R9 record")));
+    all.extend(R6_LATE_RECORDS.iter().map(|ty| (*ty, "a late R6 record")));
     all.extend(R9_FIELDS.iter().map(|ty| (*ty, "an R9 field")));
     all.sort_unstable();
     for pair in all.windows(2) {
@@ -1657,6 +1684,8 @@ fn the_registry_has_no_collision_and_the_right_parity() {
         (0..16).map(|i| 0x0701 + 2 * i).collect::<Vec<u64>>()[..]
     );
     assert_eq!(r9[16], 0x0755);
+    // R6's late record: in R9's block, between R9's last field and the block's free end.
+    assert_eq!(PUT_MANY, 0x075B);
     for ty in &r9 {
         assert_eq!(ty % 2, 1, "records are odd, critical: {ty:#06x}");
     }
@@ -1710,6 +1739,7 @@ fn no_number_of_the_attach_block_collides_with_another_or_with_a_readme_block() 
         .chain(SHARED_FIELDS.iter())
         .copied()
         .chain(R9_RECORDS)
+        .chain(R6_LATE_RECORDS)
         .chain(R9_FIELDS)
         .chain(RETIRED_RECORDS)
         .chain(RETIRED_FIELDS)

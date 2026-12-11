@@ -1323,6 +1323,16 @@ impl Conn {
                     }
                 }
             }
+            Record::PutMany(r) => match self.admit(r.req) {
+                Err(flow) => Err(flow),
+                Ok(flight) => {
+                    let octets = r.puts.iter().map(|p| p.bytes.len() as u64).sum();
+                    if !self.put_rate(gate, r.req, octets) {
+                        return Flow::Go;
+                    }
+                    Ok((conn.verb_put_many(r, pass, flight), true))
+                }
+            },
             Record::Serve(r) => match self.admit(r.req) {
                 Err(flow) => Err(flow),
                 Ok(flight) => {

@@ -60,6 +60,10 @@ pub(crate) fn row(record: &Record) -> Row<'_> {
             space: &r.space,
             needs: Right::Write,
         },
+        Record::PutMany(r) => Row::Space {
+            space: &r.space,
+            needs: Right::Write,
+        },
         Record::Serve(r) => Row::Space {
             space: &r.space,
             needs: Right::Write,

@@ -32,7 +32,7 @@ use crate::error::HeapError;
 use crate::node::tests::{boot, cfg, public, solo, space};
 use crate::query::{Query, Reply, ServeError};
 use crate::register::EntryId;
-use crate::space::{Heap, MembersChange, PutOptions};
+use crate::space::{Heap, MembersChange, PUTS_MAX, PutOne, PutOptions};
 use crate::test_kit::n;
 
 /// What a body runs against: the heap under test, a heap that writes the same space where the
@@ -271,6 +271,117 @@ async fn kept_all_gives_the_winner_first_and_put_merged_joins_heads(fx: Fx) {
 
 both!(
     kept_all_gives_the_winner_first_and_put_merged_joins_heads,
+    4096
+);
+
+fn one(path: &str, value: &[u8], merged: Option<Vec<EntryId>>) -> PutOne {
+    PutOne {
+        path: n(path),
+        bytes: Bytes::copy_from_slice(value),
+        merged,
+    }
+}
+
+async fn put_many_writes_every_path_as_one_entry_and_refuses_what_does_not_fit(fx: Fx) {
+    let heap = &fx.heap;
+    let first = keep(heap, "/p/a", "old").await;
+    let mut items = heap.get(everything(), kept_only()).unwrap();
+    fx.settle().await;
+    assert_eq!(drain(&mut items), vec![item("/p/a", "old", "kept")]);
+    let id = heap
+        .put_many(&[
+            one("/p/a", b"new", Some(vec![first.clone()])),
+            one("/p/b", b"bee", None),
+            one("/p/c", b"", None),
+        ])
+        .await
+        .unwrap();
+    for (path, value) in [("/p/a", &b"new"[..]), ("/p/b", b"bee")] {
+        let kept = heap.kept(&n(path)).await.unwrap().expect("a value");
+        assert_eq!((kept.bytes.as_ref(), &kept.id), (value, &id), "{path}");
+    }
+    assert_eq!(
+        heap.kept(&n("/p/c")).await.unwrap(),
+        None,
+        "an empty put removes"
+    );
+    assert_eq!(
+        heap.kept_all(&n("/p/a")).await.unwrap().len(),
+        1,
+        "it merged the old head"
+    );
+    assert!(heap.applied(&id));
+    assert_eq!(
+        collect(&fx, &mut items).await,
+        vec![item("/p/a", "new", "kept"), item("/p/b", "bee", "kept")],
+        "one entry, its paths told in order"
+    );
+    // Refused before anything is signed, held or attached alike.
+    let refused = |err: HeapError| err;
+    let many: Vec<PutOne> = (0..=PUTS_MAX)
+        .map(|i| one(&format!("/q/{i}"), b"v", None))
+        .collect();
+    let err = refused(heap.put_many(&many).await.unwrap_err());
+    assert!(
+        matches!(err, HeapError::BadRequest { .. }),
+        "33 puts: {err:?}"
+    );
+    let err = refused(heap.put_many(&many[..1]).await.unwrap_err());
+    assert!(
+        matches!(err, HeapError::BadRequest { .. }),
+        "one put: {err:?}"
+    );
+    let err = refused(
+        heap.put_many(&[one("/q", b"1", None), one("/q", b"2", None)])
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(err, HeapError::BadRequest { .. }),
+        "a path twice: {err:?}"
+    );
+    let err = refused(
+        heap.put_many(&[one("/q", &[1; 6145], None), one("/r", b"2", None)])
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(err, HeapError::TooLarge { .. }),
+        "a value over 6,144: {err:?}"
+    );
+    let err = refused(
+        heap.put_many(&[one("/q", &[1; 6144], None), one("/r", &[2; 6144], None)])
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(err, HeapError::TooLarge { .. }),
+        "over one entry: {err:?}"
+    );
+    assert!(err.to_string().contains("split"), "it says to split: {err}");
+    let unknown = EntryId {
+        device: n("/nobody"),
+        seq: 99,
+        digest: [3; 32],
+    };
+    let err = refused(
+        heap.put_many(&[one("/q", b"1", Some(vec![unknown])), one("/r", b"2", None)])
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(err, HeapError::NotReady { .. }),
+        "an unknown merge: {err:?}"
+    );
+    assert_eq!(
+        heap.kept(&n("/q")).await.unwrap(),
+        None,
+        "nothing was written"
+    );
+}
+
+both!(
+    put_many_writes_every_path_as_one_entry_and_refuses_what_does_not_fit,
     4096
 );
 
