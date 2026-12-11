@@ -2999,8 +2999,10 @@ impl Heap {
 pub struct PutOptions { pub durable: Option<bool>, pub pieces: bool }
 pub const ASKED_MAX: usize = 16;    // the superseded values `kept_entry` keeps owed at once (§8.5)
 pub enum Forget { Entries(Vec<EntryId>), Below { path_prefix: Name, keep_last: u32 } }
-pub struct Forgotten { pub entries: Vec<EntryId>, pub pieces: u64, pub last_copy_risk: bool }
+pub struct Forgotten { pub entries: Vec<EntryId>, pub pieces: u64, pub last_copy_risk: bool,
+                       pub more: bool }
 pub const FORGET_MAX: usize = 64;   // the most values one `forget` names or forgets
+pub const FORGET_VISIT_MAX: usize = 256;   // the most entries one `Forget::Below` call reads
 pub struct Merged { pub id: EntryId, pub open: Vec<EntryId> }   // `open`: the heads of the path other than `id`, as of the put
 pub const MERGED_MAX: usize = 8;    // the most heads one entry names (`AFTER_MAX`, §3.5)
 pub struct Item { pub path: Name, pub bytes: Bytes, pub by: Name, pub writer: Name,
@@ -3217,13 +3219,21 @@ an `INLINE` value (it is inside the entry), for a Members or Epoch entry, and fo
 more than 64; `NotReady` and `Sealed` as `kept_entry`. An entry forgotten already is listed
 again with nothing removed.
 `Forget::Below { path_prefix, keep_last }` walks back from the heads of every path under
-`path_prefix` (the empty name: every path) by each entry's signed `after` at the path (as
-`earlier`), keeps the nearest `keep_last` superseded versions of each path (an inline one
-counts) and forgets the pieces of the older ones written in pieces, at most `FORGET_MAX`
-of them per call, skipping the ones forgotten already: the caller calls again until
-`entries` is empty. A ref the walk cannot read (not held, not applied, closed) ends that
-branch. Refusals: `BadName` for a prefix the codec refuses, `Sealed` for a person outside
-a sealed space's audience.
+`path_prefix` (the empty name: every path), in name order, by each entry's signed `after`
+at the path (as `earlier`), keeps the nearest `keep_last` superseded versions of each path
+(an inline one counts) and forgets the pieces of the older ones written in pieces, skipping
+the ones forgotten already. **Its work is bounded per call:** it forgets at most
+`FORGET_MAX` values and reads at most `FORGET_VISIT_MAX` (256) entries (a path looked at
+counts as one), taking the log's lock for one entry at a time (an entry never changes), so
+no call holds the lock for long whatever the history. When it stops at the bound it
+answers `more`, keeps where it stopped (in memory, one walk per space) and the next call
+with the same `path_prefix` and `keep_last` goes on from there; a call with others starts
+again. The caller calls again while `more` (a walk that reaches its end answers `more`
+false and the next call starts from the heads again). What the walk chose is checked
+against the heads again as the batch is applied (§8.8). The walk keeps the ids it met on
+the path it is walking (memory proportional to that path's history). A ref the walk cannot
+read (not held, not applied, closed) ends that branch. Refusals: `BadName` for a prefix the
+codec refuses, `Sealed` for a person outside a sealed space's audience.
 
 **`get(what, opts)`** is the one stream of the space: its kept values and their
 changes merged with the emissions of its channels ([channel.md](channel.md)
@@ -4582,7 +4592,7 @@ All odd, all critical. `?` is optional and `*` repeated; **A→H** is sent by an
 | 0x075D | `KEPT_ENTRY` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_ENTRY` | `KEPT_IS` with exactly one item (a blob as `KEPT_IS` carries one), not marked the winner |
 | 0x075F | `EARLIER` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_ENTRY` | `DONE` with no `A_ENTRY` and `A_BODY{open}` listing the refs (at most 8), present even when empty |
 | 0x0761 | `FORGET` | A→H | `H_REQ`, `H_SPACE`, then `A_ENTRY{1..64}` (`Forget::Entries`), or `A_PATH?` (absent: every path) and `A_BODY{below, keep_last?}` (`Forget::Below`); exactly one form | `FORGOTTEN` |
-| 0x0763 | `FORGOTTEN` | H→A | `H_REQ`, `A_ENTRY{0..64}` (the entries forgotten), `A_BODY{pieces?, risk?}` | answers `FORGET` |
+| 0x0763 | `FORGOTTEN` | H→A | `H_REQ`, `A_ENTRY{0..64}` (the entries forgotten), `A_BODY{pieces?, risk?, more?}` | answers `FORGET` |
 | 0x0795 | `KEPT_IS` | H→A | `H_REQ`, `A_ITEM*`, `A_MORE?` | |
 | 0x0797 | `WATCH` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{below?, heads?, ask?, no_kept?}` | a stream of `ITEM` and `NOTICE`, ended by `DONE` (the holder), `REFUSED` (the holder) or `UNWATCH` (the app) |
 | 0x0799 | `ITEM` | H→A, stream | `H_REQ`, `A_ITEM` or `A_ANSWER` (one of them) | |
@@ -4653,7 +4663,7 @@ The inner types are local to the record or group named; each is decoded against 
 | `PUT_MANY` body | `0x81 put`, repeated 2 to 32 times, in the caller's order: a group `{ A_PATH, A_VALUE (at most 6,144 octets: a put's value is carried in the entry, never as a blob), 0x81 merged?, A_ENTRY* }`, where `merged` is a flag and the `A_ENTRY`s beside it (at most 8) are the heads the put names: **the flag present, even with no `A_ENTRY`, means that put names exactly those heads** (`PutOne::merged` `Some`); an `A_ENTRY` without the flag is malformed. (Not a list group as `PUT`'s `merged`: one level deeper than the put group would pass the nesting limit of 4.) |
 | `KEPT` body | `0x81 all` (flag) |
 | `FORGET` body | `0x81 below` (flag: the `Forget::Below` form), `0x83 keep_last` (absent 0) |
-| `FORGOTTEN` body | `0x81 pieces` (the pieces removed; absent 0), `0x83 risk` (flag: `last_copy_risk`) |
+| `FORGOTTEN` body | `0x81 pieces` (the pieces removed; absent 0), `0x83 risk` (flag: `last_copy_risk`), `0x85 more` (flag: `Forgotten::more`) |
 | `WATCH` body | `0x81 below` (flag: `Select::Prefix`), `0x83 heads` (1 winner, 2 all; absent winner), `0x85 ask` (a group, below), `0x87 no_kept` (flag) |
 | the `ask` group | `0x81 targets` (1 serving, 2 devices, 3 person), `0x83 target`* (names: none for serving, 1 to 16 for devices, exactly one for person), `0x85 via` (1 auto, 2 signed, 3 channel), `0x87 deadline_ms` (1 to 10,000), `0x89 answer_max` (at most 65,536), `0x8B proof` (flag), and the query octets as `A_VALUE` (at most 2,048). `targets`, `via`, `deadline_ms` and `answer_max` are always written: no default is hidden |
 | `QUESTION` body | `0x81 id` (number: the asker's `QueryId`), `0x83 via` (1 signed, 2 sealed), `0x85 deadline_ms` (a number below 2³²: what the asker still waits) |
@@ -4960,7 +4970,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | `KEPT` | **reserves the octets of what it will read before it reads** (§16.8.3), then `kept` or `kept_all`, winner first, split across records with `A_MORE` (at most one blob to a record) | `KEPT_IS` |
 | `KEPT_ENTRY` | `kept_entry`; the octets read are reserved before the answer is sent (as `KEPT`'s growth past its estimate); a value over 112 KiB crosses as a blob | `KEPT_IS` |
 | `EARLIER` | `earlier` | `DONE` with `A_BODY{open}` |
-| `FORGET` | `forget` | `FORGOTTEN` |
+| `FORGET` | `forget`, rated (`forget_rate`, §16.8.4) | `FORGOTTEN` |
 | `WATCH` | below | a stream |
 | `UNWATCH`, `UNSERVE` | ends the stream or the serving at once; one for an id that is gone (it crossed the holder's `DONE`) is ignored | none |
 | `SERVE`, `REPLY` | below | `DONE`, `REFUSED`; `QUESTION` |
@@ -4999,6 +5009,7 @@ The values are `DispatcherLimits::default()` (the design's first values, to be t
 | items read and not yet reserved (`pull_permits_per_connection`, `pull_permits_per_holder`) | 1 a connection, 8 in the holder | the stream waits for a permit |
 | serving prefixes (`serves_per_connection`) | 16 (of the space's 64, shared by all apps) | `ServeError::TooMany { max: 16 }` |
 | `SERVE` rate (`serve_rate`) | 20 a second, burst 32, a connection | `Busy`, `H_RETRY` the bucket's wait |
+| `FORGET` rate (`forget_rate`) | 4 a second, burst 8, a connection (each reads up to `FORGET_VISIT_MAX`, 256, entries) | `Busy`, `H_RETRY` the bucket's wait |
 | `CREATE` and `JOIN` rate (`create_rate`, `create_rate_holder`) | 10 a second, burst 4, a connection; 20 a second, burst 8, all connections | `Busy`, `H_RETRY` the bucket's wait |
 | `QUESTION`s outstanding (`questions_per_connection`, `questions_per_serve`) | 32 a connection, 8 a `SERVE` | the proxy passes, counted |
 | `PUT` rate in count (`put_rate`, `put_rate_holder`, `put_reserve`) | 2,000 a second, burst 256, a connection; 4,000 a second, burst 512, all connections, of which each connection keeps a **reserve** of 50 a second, burst 8 (a `PUT` the shared bucket refuses still goes through while the connection is within it, so connections that use the bucket up cannot starve another) | `Busy`, `H_RETRY` the bucket's wait |

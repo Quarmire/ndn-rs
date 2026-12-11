@@ -826,7 +826,7 @@ pub struct Forget {
 pub struct Forgotten {
     /// The request it answers.
     pub req: u64,
-    /// What was dropped: the entries (`A_ENTRY{0..64}`), and `A_BODY{pieces?, risk?}`.
+    /// What was dropped: the entries (`A_ENTRY{0..64}`), and `A_BODY{pieces?, risk?, more?}`.
     pub forgotten: crate::space::Forgotten,
 }
 
@@ -1976,7 +1976,7 @@ static S_FORGOTTEN: Schema = Schema {
 };
 static S_FORGOTTEN_BODY: Schema = Schema {
     what: "FORGOTTEN's body",
-    fields: &[opt(0x81, "pieces"), opt(0x83, "risk")],
+    fields: &[opt(0x81, "pieces"), opt(0x83, "risk"), opt(0x85, "more")],
 };
 static S_KEPT_BODY: Schema = Schema {
     what: "KEPT's body",
@@ -3997,13 +3997,16 @@ impl Record {
                 f.entries
                     .iter()
                     .try_for_each(|id| put_entry(w, A_ENTRY, id))?;
-                if f.pieces > 0 || f.last_copy_risk {
+                if f.pieces > 0 || f.last_copy_risk || f.more {
                     group(w, A_BODY, |w| {
                         if f.pieces > 0 {
                             put_nni(w, 0x81, f.pieces);
                         }
                         if f.last_copy_risk {
                             put_flag(w, 0x83);
+                        }
+                        if f.more {
+                            put_flag(w, 0x85);
                         }
                         Ok(())
                     })?;
@@ -4895,6 +4898,10 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
                         .transpose()?
                         .unwrap_or(0),
                     last_copy_risk: match b.as_ref().and_then(|b| b.one(0x83)) {
+                        Some(v) => flag(v).map(|()| true)?,
+                        None => false,
+                    },
+                    more: match b.as_ref().and_then(|b| b.one(0x85)) {
                         Some(v) => flag(v).map(|()| true)?,
                         None => false,
                     },

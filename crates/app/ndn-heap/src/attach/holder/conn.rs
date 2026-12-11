@@ -163,6 +163,7 @@ struct Gate {
     put_reserve: Bucket,
     creates: Bucket,
     serves: Bucket,
+    forgets: Bucket,
 }
 
 enum Admit {
@@ -189,6 +190,7 @@ impl Gate {
             put_reserve: Bucket::new(l.put_reserve, now),
             creates: Bucket::new(l.create_rate, now),
             serves: Bucket::new(l.serve_rate, now),
+            forgets: Bucket::new(l.forget_rate, now),
         }
     }
 
@@ -661,6 +663,18 @@ impl Conn {
                 "this connection starts more than {} serves a second (bucket of {}): ask again \
                  after the delay",
                 limits.serve_rate.per_second, limits.serve_rate.burst
+            )
+        })
+    }
+
+    /// Whether a `FORGET` may start now: each reads up to `FORGET_VISIT_MAX` entries.
+    fn forget_rate(self: &Arc<Conn>, gate: &mut Gate, req: u64) -> bool {
+        let limits = &self.shared.limits;
+        self.bucket(req, gate.forgets.take(Instant::now()), || {
+            format!(
+                "this connection starts more than {} forgets a second (bucket of {}): ask \
+                 again after the delay",
+                limits.forget_rate.per_second, limits.forget_rate.burst
             )
         })
     }
@@ -1276,9 +1290,15 @@ impl Conn {
             Record::Earlier(r) => self
                 .admit(r.req)
                 .map(|f| (conn.verb_earlier(r, pass, f), false)),
-            Record::Forget(r) => self
-                .admit(r.req)
-                .map(|f| (conn.verb_forget(r, pass, f), false)),
+            Record::Forget(r) => match self.admit(r.req) {
+                Err(flow) => Err(flow),
+                Ok(flight) => {
+                    if !self.forget_rate(gate, r.req) {
+                        return Flow::Go;
+                    }
+                    Ok((conn.verb_forget(r, pass, flight), false))
+                }
+            },
             Record::Verify(r) => self
                 .admit(r.req)
                 .map(|f| (conn.verb_verify(r, pass, f), false)),

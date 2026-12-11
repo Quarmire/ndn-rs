@@ -120,6 +120,11 @@ pub const ASKED_MAX: usize = 16;
 /// §10.3).
 pub const FORGET_MAX: usize = 64;
 
+/// The most entries one [`Forget::Below`] call reads on its walk (spec §10.3): the bound on its
+/// work, whatever the history. The walk goes on where it stopped at the next call with the same
+/// prefix and `keep_last` ([`Forgotten::more`]).
+pub const FORGET_VISIT_MAX: usize = 256;
+
 /// Which superseded values [`HeldHeap::forget`] forgets the pieces of (spec §8.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Forget {
@@ -128,8 +133,9 @@ pub enum Forget {
     Entries(Vec<EntryId>),
     /// The values in pieces of every path under `path_prefix` (the empty name: every path)
     /// older than its nearest `keep_last` superseded versions, walked back from the path's heads
-    /// by each entry's signed `after`: at most [`FORGET_MAX`] per call, the ones forgotten
-    /// already skipped (call again until [`Forgotten::entries`] is empty).
+    /// by each entry's signed `after`: at most [`FORGET_MAX`] forgotten and
+    /// [`FORGET_VISIT_MAX`] entries read per call, the ones forgotten already skipped (call
+    /// again while [`Forgotten::more`]).
     Below {
         /// The paths walked: those under it.
         path_prefix: Name,
@@ -148,6 +154,29 @@ pub struct Forgotten {
     /// A warning, not a refusal: a value this device wrote is among them and the node names no
     /// holder (`Config::holders`), so no other copy may be held anywhere (spec §8.8 rule 6).
     pub last_copy_risk: bool,
+    /// [`Forget::Below`] stopped at its bound ([`FORGET_MAX`] values or [`FORGET_VISIT_MAX`]
+    /// entries read) before the end of its walk: call again with the same prefix and
+    /// `keep_last` and it goes on from there. Always `false` for [`Forget::Entries`].
+    pub more: bool,
+}
+
+/// A [`Forget::Below`] walk that stopped at its bound, kept for the next call (spec §10.3).
+struct BelowWalk {
+    prefix: Name,
+    keep_last: u32,
+    /// The path being walked, or the last one walked: the next is the first after it.
+    path: Option<Name>,
+    /// The walk of `path`, while it has entries left.
+    at: Option<PathWalk>,
+}
+
+/// The walk back of one path from its heads.
+struct PathWalk {
+    seen: HashSet<EntryId>,
+    /// The entries to read, each with whether it is a head (a head is not superseded).
+    queue: VecDeque<(EntryId, bool)>,
+    /// The superseded versions met so far.
+    superseded: u64,
 }
 
 /// The most heads one entry can supersede: what [`Heap::put_merged`] names at most, and what
@@ -1303,6 +1332,9 @@ pub(crate) struct SpaceInner {
     /// [`ASKED_MAX`]: each with whether it was asked again since its gathering's last turn
     /// (spec §8.5). In memory only.
     asked: Mutex<VecDeque<(Blob, bool)>>,
+    /// Where the last [`Forget::Below`] that stopped at its bound stopped: the next call with
+    /// the same prefix and `keep_last` goes on from there (spec §10.3). In memory only.
+    below: Mutex<Option<BelowWalk>>,
     /// Test seam: run once by the next `forget`, after it chose and named what it forgets and
     /// before it applies its batch, so a case can interleave a change there.
     #[cfg(test)]
@@ -1417,6 +1449,7 @@ impl SpaceInner {
             closing: AtomicBool::new(false),
             owed: Mutex::new(HashMap::new()),
             asked: Mutex::new(VecDeque::new()),
+            below: Mutex::new(None),
             #[cfg(test)]
             forget_seam: Mutex::new(None),
             alerts: Mutex::new(Alerts::default()),
@@ -2300,48 +2333,82 @@ impl SpaceInner {
 
     /// [`Forget::Below`]: the values in pieces of the paths under `prefix` older than the
     /// nearest `keep_last` superseded versions of each, walked back from the path's heads by
-    /// each entry's signed `after`, not forgotten already: at most [`FORGET_MAX`]. A ref the
-    /// walk cannot read ends that branch.
-    fn older(&self, node: &NodeInner, log: &Log, prefix: &Name, keep_last: u32) -> Vec<Blob> {
+    /// each entry's signed `after`, not forgotten already: at most [`FORGET_MAX`], and at most
+    /// [`FORGET_VISIT_MAX`] entries read and paths looked at. The walk takes the log's lock
+    /// for one entry at a time (an entry never changes), so no call holds it for long; where
+    /// it stopped is kept, and the next call with the same prefix and `keep_last` goes on from
+    /// there. A ref the walk cannot read ends that branch. Whether it stopped before its end.
+    fn older(&self, node: &NodeInner, prefix: &Name, keep_last: u32) -> (Vec<Blob>, bool) {
+        let mut walk = self
+            .below
+            .lock()
+            .take()
+            .filter(|w| w.prefix == *prefix && w.keep_last == keep_last)
+            .unwrap_or_else(|| BelowWalk {
+                prefix: prefix.clone(),
+                keep_last,
+                path: None,
+                at: None,
+            });
         let mut chosen = Vec::new();
-        for (path, heads) in log.register.paths_with_heads() {
-            if !path.has_prefix(prefix) {
+        let mut visits = 0usize;
+        let more = loop {
+            if chosen.len() == FORGET_MAX || visits >= FORGET_VISIT_MAX {
+                break true;
+            }
+            let Some(at) = walk.at.as_mut() else {
+                visits += 1;
+                let log = self.log.lock();
+                let Some((path, heads)) = log.register.path_after(prefix, walk.path.as_ref())
+                else {
+                    break false;
+                };
+                walk.at = Some(PathWalk {
+                    seen: HashSet::new(),
+                    queue: heads.iter().map(|h| (h.entry.clone(), true)).collect(),
+                    superseded: 0,
+                });
+                walk.path = Some(path.clone());
+                continue;
+            };
+            let Some((id, is_head)) = at.queue.pop_front() else {
+                walk.at = None;
+                continue;
+            };
+            if !at.seen.insert(id.clone()) {
                 continue;
             }
-            let mut seen: HashSet<EntryId> = heads.iter().map(|h| h.entry.clone()).collect();
-            let mut queue: VecDeque<EntryId> = heads
-                .iter()
-                .filter_map(|h| log.write_at(&h.entry, path).ok())
-                .flat_map(|at| at.after)
-                .collect();
-            let mut superseded = 0u64;
-            while let Some(id) = queue.pop_front() {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                let Ok(at) = log.write_at(&id, path) else {
-                    continue;
-                };
-                queue.extend(at.after);
-                superseded += 1;
-                if superseded <= u64::from(keep_last) || log.register.head(&id).is_some() {
-                    continue;
-                }
-                let Err(blob) = at.value else {
-                    continue;
-                };
-                if !node
-                    .store
-                    .contains(&Kind::FORGOTTEN.of(&id.name(&self.name)))
-                {
-                    chosen.push(blob);
-                    if chosen.len() == FORGET_MAX {
-                        return chosen;
-                    }
-                }
+            visits += 1;
+            let path = walk.path.as_ref().expect("a path's walk has its path");
+            let (write, head) = {
+                let log = self.log.lock();
+                (log.write_at(&id, path), log.register.head(&id).is_some())
+            };
+            let Ok(write) = write else {
+                continue;
+            };
+            at.queue.extend(write.after.into_iter().map(|r| (r, false)));
+            if is_head {
+                continue;
             }
+            at.superseded += 1;
+            if at.superseded <= u64::from(keep_last) || head {
+                continue;
+            }
+            let Err(blob) = write.value else {
+                continue;
+            };
+            if !node
+                .store
+                .contains(&Kind::FORGOTTEN.of(&id.name(&self.name)))
+            {
+                chosen.push(blob);
+            }
+        };
+        if more {
+            *self.below.lock() = Some(walk);
         }
-        chosen
+        (chosen, more)
     }
 
     /// Forget the pieces of `chosen` in one store batch: every piece held, `assembled/` out,
@@ -2411,6 +2478,7 @@ impl SpaceInner {
             last_copy_risk: own && !holders,
             pieces,
             entries,
+            more: false,
         })
     }
 
@@ -2889,30 +2957,31 @@ impl HeldHeap {
     pub async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError> {
         let inner = &self.inner;
         check_forget(&which)?;
-        let (chosen, all_or_none) = {
-            let log = inner.log.lock();
-            inner.check_reader(&log)?;
-            match which {
-                Forget::Entries(ids) => {
-                    let mut chosen: Vec<Blob> = Vec::with_capacity(ids.len());
-                    for id in &ids {
-                        let blob = inner.forgettable(&log, id)?;
-                        if chosen.iter().all(|b| b.id != blob.id) {
-                            chosen.push(blob);
-                        }
+        let (chosen, all_or_none, more) = match which {
+            Forget::Entries(ids) => {
+                let log = inner.log.lock();
+                inner.check_reader(&log)?;
+                let mut chosen: Vec<Blob> = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    let blob = inner.forgettable(&log, id)?;
+                    if chosen.iter().all(|b| b.id != blob.id) {
+                        chosen.push(blob);
                     }
-                    (chosen, true)
                 }
-                Forget::Below {
-                    path_prefix,
-                    keep_last,
-                } => (
-                    inner.older(&self.node, &log, &path_prefix, keep_last),
-                    false,
-                ),
+                (chosen, true, false)
+            }
+            Forget::Below {
+                path_prefix,
+                keep_last,
+            } => {
+                inner.check_reader(&inner.log.lock())?;
+                let (chosen, more) = inner.older(&self.node, &path_prefix, keep_last);
+                (chosen, false, more)
             }
         };
-        inner.drop_pieces(&self.node, chosen, all_or_none)
+        let mut forgotten = inner.drop_pieces(&self.node, chosen, all_or_none)?;
+        forgotten.more = more;
+        Ok(forgotten)
     }
 
     /// [`Log::write_at`] for a reader: a person outside a sealed space's audience, or an entry

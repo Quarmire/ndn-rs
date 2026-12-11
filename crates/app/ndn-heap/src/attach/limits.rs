@@ -97,6 +97,9 @@ pub struct DispatcherLimits {
     pub create_rate_holder: Rate,
     /// `SERVE`s of one connection (a serve and its `UNSERVE` each announce to the peers).
     pub serve_rate: Rate,
+    /// `FORGET`s of one connection: each reads up to `FORGET_VISIT_MAX` entries and applies one
+    /// store batch (spec §10.3).
+    pub forget_rate: Rate,
     /// `WATCH` streams with an `ask` that one connection holds open: an ask takes slots of the
     /// node's small pool of outstanding queries, shared by every app.
     pub asks_in_flight: usize,
@@ -266,6 +269,10 @@ impl Default for DispatcherLimits {
             serve_rate: Rate {
                 per_second: 20,
                 burst: 32,
+            },
+            forget_rate: Rate {
+                per_second: 4,
+                burst: 8,
             },
             asks_in_flight: 8,
             watch_listing_per_holder: 1_000_000,

@@ -392,6 +392,20 @@ impl Register {
         self.paths.iter().map(|(p, hs)| (p, hs.as_slice()))
     }
 
+    /// The first path with heads under `prefix` after `after` in name order (the first under
+    /// it for `None`), with them: a walk of the paths that resumes where it stopped. Names
+    /// order component by component, so the paths under a prefix are one run of the map.
+    pub(crate) fn path_after(
+        &self,
+        prefix: &Name,
+        after: Option<&Name>,
+    ) -> Option<(&Name, &[Head])> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let lo = after.map_or(Included(prefix), Excluded);
+        let (path, heads) = self.paths.range::<Name, _>((lo, Unbounded)).next()?;
+        path.has_prefix(prefix).then_some((path, heads.as_slice()))
+    }
+
     /// How many heads the register holds in all, one per `(entry, path)`: what its memory
     /// is proportional to.
     #[cfg(test)]

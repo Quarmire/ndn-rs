@@ -576,9 +576,10 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                     entries: vec![entry()],
                     pieces: 4,
                     last_copy_risk: true,
+                    more: true,
                 },
             }),
-            format!("FD0763 40 {REQ1} {} FD07D5 05 81 01 04 83 00", e()),
+            format!("FD0763 42 {REQ1} {} FD07D5 07 81 01 04 83 00 85 00", e()),
         ),
         (
             "put in pieces",

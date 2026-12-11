@@ -14,7 +14,7 @@ use crate::node::Node;
 use crate::node::tests::{Dev, boot, cfg, private, public, space, world};
 use crate::pieces::{Assembler, PieceError};
 use crate::register::EntryId;
-use crate::space::{FORGET_MAX, Forget, Heap, PutOptions};
+use crate::space::{FORGET_MAX, FORGET_VISIT_MAX, Forget, Heap, PutOptions};
 use crate::store::Kind;
 use crate::surface_tests::{forge, put_body, take};
 use crate::test_kit::n;
@@ -638,4 +638,57 @@ async fn forgetting_reads_no_piece() {
     );
     assert_eq!(gone.pieces, before as u64, "every piece held is counted");
     assert_eq!(held_pieces(&devs[0], &v1), 0);
+}
+
+/// `Below` reads at most `FORGET_VISIT_MAX` entries per call, whatever the history (review M3):
+/// a path with four times as many inline versions over its oldest value in pieces takes
+/// several calls, each told `more`, and the walk goes on where it stopped until it reaches
+/// that value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn below_reads_a_bounded_number_of_entries_per_call_and_goes_on() {
+    use std::sync::Arc;
+
+    use ndn_sync::{DataStore, MemoryStore};
+
+    use crate::test_kit::Metered;
+
+    let mut devs = world(&["/alice/laptop"]).await;
+    let metered = Arc::new(Metered::new(Arc::new(MemoryStore::new())));
+    devs[0].store = Arc::clone(&metered) as Arc<dyn DataStore>;
+    let (_node, _) = boot(&devs[0], cfg()).await;
+    let heap = _node.create(&space(), public()).await.unwrap();
+    let oldest = heap.put(&n("/p"), value(1), pieces()).await.unwrap();
+    for k in 0..4 * FORGET_VISIT_MAX {
+        heap.put(
+            &n("/p"),
+            Bytes::from(format!("v{k}")),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let below = || Forget::Below {
+        path_prefix: n("/p"),
+        keep_last: 0,
+    };
+
+    let mut reads = Vec::new();
+    let mut got = Vec::new();
+    loop {
+        metered.reset();
+        let gone = heap.forget(below()).await.unwrap();
+        reads.push(metered.octets_read());
+        got.extend(gone.entries);
+        if !gone.more {
+            break;
+        }
+        assert!(reads.len() < 10, "the walk ends: {reads:?}");
+    }
+    let total: usize = reads.iter().sum();
+    assert!(
+        reads.len() >= 4 && reads[0] * 3 < total,
+        "each call reads a bounded part of the history: {reads:?}"
+    );
+    assert_eq!(got, vec![oldest.clone()], "{reads:?}");
+    assert_eq!(held_pieces(&devs[0], &oldest), 0);
 }

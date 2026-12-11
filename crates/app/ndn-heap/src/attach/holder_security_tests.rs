@@ -645,3 +645,47 @@ async fn many_stopped_watches_of_a_large_value_never_hold_more_than_the_gate_all
         "the gate lets the streams through, one at a time"
     );
 }
+
+// -- ndn-heap review M3: FORGET is rated ------------------------------------------------------
+
+/// A `FORGET` reads up to `FORGET_VISIT_MAX` entries and applies a batch: one connection's are
+/// rated, and over the bucket refused `Busy` with a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forget_churn_is_refused_busy_over_the_bucket() {
+    let bed = Bed::with(limited(|l| {
+        l.forget_rate = Rate {
+            per_second: 1,
+            burst: 3,
+        };
+    }))
+    .await;
+    bed.rig.auth.set("cleaner", &[(space(), Right::Write)]);
+    let attached = bed.rig.attach("cleaner");
+    let app = &attached.app;
+    let (mut ok, mut busy) = (0, 0);
+    for _ in 0..20 {
+        let req = app.req();
+        let forget = Record::Forget(wire::Forget {
+            req,
+            space: space(),
+            which: crate::space::Forget::Below {
+                path_prefix: ndn_foundation_types::Name::root(),
+                keep_last: 0,
+            },
+        });
+        match app.call(forget).await {
+            Record::Forgotten(_) => ok += 1,
+            Record::Refused(r) => {
+                assert_eq!(r.reason, AttachReason::Busy.number());
+                assert!(r.retry_ms.is_some());
+                assert!(text(&r).contains("forgets a second"), "{}", text(&r));
+                busy += 1;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        ok <= 5 && busy >= 15,
+        "twenty forgets cost a few: {ok} answered, {busy} refused"
+    );
+}
