@@ -807,4 +807,27 @@ mod tests {
             "a newer vector did not return the group to its base period"
         );
     }
+
+    /// An announce (a face came up, a member asks again) puts the group back on its base
+    /// period: the periodic Sync Interests after it come one base period apart, not at the
+    /// backed-off period.
+    #[tokio::test(start_paused = true)]
+    async fn an_announce_resets_the_back_off() {
+        let (send, log) = logged_face(None);
+        let (_in, recv) = mpsc::channel::<Bytes>(16);
+        let driver = spawn_multi_svs("/node/a".parse().unwrap(), send, recv);
+        let g: Name = "/g".parse().unwrap();
+        let _h = driver.join(g.clone(), backoff_cfg()).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let t0 = Instant::now();
+        driver.announce(g).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let ms = Duration::from_millis(1);
+        assert_eq!(count_in(&log, t0, t0 + 10 * ms), 1, "not sent at once");
+        assert_eq!(
+            count_in(&log, t0 + 10 * ms, t0 + 2100 * ms),
+            2,
+            "the periodic ones after an announce are not back on the base period"
+        );
+    }
 }

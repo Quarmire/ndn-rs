@@ -1724,8 +1724,9 @@ own routes carry the Sync Interests (§7.9).
   a group that sent `after_periods` periodic Sync Interests (default 3) with no
   local publication, no newer counter and no newly heard device doubles its
   period at each further idle period, up to `max_factor` (default 8) times the
-  base period. A local publication or a received vector with a newer counter or
-  a new device returns it to the base period at once. The join announcement, the
+  base period. A local publication, an announcement (the join's, or a face up's,
+  §7.7) or a received vector with a newer counter or a new device returns it to
+  the base period at once. The join announcement, the
   announcement of each publication and the reply-to-stale path are unchanged, so
   a write is still heard at once; only the time to notice a lost notice in an
   idle group grows, to at most `max_factor` periods. Nothing on the wire changes,

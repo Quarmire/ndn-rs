@@ -35,7 +35,7 @@
 //!   ≈ one Interest per interval rather than one per member.
 //!   With [`SvsConfig::idle_backoff`] set ([`IdleBackoff`], on by default), a
 //!   group idle for some periods stretches its period by doubling up to
-//!   a cap; a local publication or a received vector bringing anything
+//!   a cap; a local publication, an announce (a face up) or a received vector bringing anything
 //!   new returns it to the base period at once. Local only: no wire
 //!   change, and correctness never depends on the period.
 //! * **Suppression (reply-to-stale).** When an incoming Interest is
@@ -428,8 +428,11 @@ impl GroupCore {
     /// periodic timer. Both reference implementations send a Sync Interest when
     /// a node starts (ndn-svs `SVSyncCore::sendInitialInterest`, 100 ms after
     /// its prefix registration; ndnd `SvSync.main`, immediately) instead of
-    /// waiting a period; a driver calls this once per group, as it starts it.
+    /// waiting a period; a driver calls this once per group, as it starts it,
+    /// and again when someone can hear it anew (a face up). It ends idleness:
+    /// the periods after it are the base period again ([`IdleBackoff`]).
     pub(crate) async fn announce(&mut self, send: &mpsc::Sender<Bytes>) {
+        self.idle_periods = 0;
         self.emit(send).await;
         self.next_send = Instant::now() + jitter_interval(&self.config);
     }
