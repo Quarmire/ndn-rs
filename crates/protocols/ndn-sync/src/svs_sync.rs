@@ -33,7 +33,7 @@
 //!   peer's Interest *covers* the local vector, this timer is reset to a
 //!   fresh window — Interest-storm suppression, so a large group emits
 //!   ≈ one Interest per interval rather than one per member.
-//!   With [`SvsConfig::idle_backoff`] set ([`IdleBackoff`], opt-in), a
+//!   With [`SvsConfig::idle_backoff`] set ([`IdleBackoff`], on by default), a
 //!   group idle for some periods stretches its period by doubling up to
 //!   a cap; a local publication or a received vector bringing anything
 //!   new returns it to the base period at once. Local only: no wire
@@ -238,8 +238,9 @@ pub struct SvsConfig {
     /// The producers the application vouches for (from signed data it
     /// holds): never displaced by one it does not ([`Self::max_producers`]).
     pub vouch: Option<ProducerVouch>,
-    /// Opt-in idle back-off of the periodic Sync Interest ([`IdleBackoff`]).
-    /// `None` (default, every preset): the period never stretches.
+    /// Idle back-off of the periodic Sync Interest ([`IdleBackoff`]). On by
+    /// default and in every preset; `None` turns it off (the period never
+    /// stretches).
     pub idle_backoff: Option<IdleBackoff>,
 }
 
@@ -259,7 +260,7 @@ impl Default for SvsConfig {
             auto_ack: true,
             max_producers: MAX_TRACKED_PRODUCERS,
             vouch: None,
-            idle_backoff: None,
+            idle_backoff: Some(IdleBackoff::default()),
         }
     }
 }

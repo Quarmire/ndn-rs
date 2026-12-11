@@ -700,15 +700,15 @@ mod tests {
     async fn measure_idle_sync_interests_per_second() {
         for (tag, base) in [("lan", SvsConfig::lan()), ("wan", SvsConfig::wan())] {
             for n in [1usize, 10, 100] {
-                let before = idle_rate(n, base.clone()).await;
-                let after = idle_rate(
+                let before = idle_rate(
                     n,
                     SvsConfig {
-                        idle_backoff: Some(crate::IdleBackoff::default()),
+                        idle_backoff: None,
                         ..base.clone()
                     },
                 )
                 .await;
+                let after = idle_rate(n, base.clone()).await;
                 println!("idle-sync {tag} n={n}: before {before:.3}/s after {after:.3}/s");
                 assert!(
                     after * 4.0 <= before,
