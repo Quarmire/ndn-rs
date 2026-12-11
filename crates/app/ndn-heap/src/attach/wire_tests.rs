@@ -541,8 +541,19 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                 req: 1,
                 space: n("/s"),
                 which: crate::space::Forget::Entries(vec![entry()]),
+                allow_last_copy: false,
             }),
             format!("FD0761 3E {REQ1} {SPACE} {}", e()),
+        ),
+        (
+            "forget entries, the last copy allowed",
+            Record::Forget(Forget {
+                req: 1,
+                space: n("/s"),
+                which: crate::space::Forget::Entries(vec![entry()]),
+                allow_last_copy: true,
+            }),
+            format!("FD0761 44 {REQ1} {SPACE} {} FD07D5 02 85 00", e()),
         ),
         (
             "forget below a prefix",
@@ -553,8 +564,9 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                     path_prefix: n("/k"),
                     keep_last: 2,
                 },
+                allow_last_copy: true,
             }),
-            format!("FD0761 1C {REQ1} {SPACE} {PATH} FD07D5 05 81 00 83 01 02"),
+            format!("FD0761 1E {REQ1} {SPACE} {PATH} FD07D5 07 81 00 83 01 02 85 00"),
         ),
         (
             "forget below every path",
@@ -565,6 +577,7 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
                     path_prefix: Name::root(),
                     keep_last: 0,
                 },
+                allow_last_copy: false,
             }),
             format!("FD0761 12 {REQ1} {SPACE} FD07D5 02 81 00"),
         ),

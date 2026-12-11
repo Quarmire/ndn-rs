@@ -819,6 +819,9 @@ pub struct Forget {
     /// Which values: the entries named (`A_ENTRY{1..64}`), or the paths under a prefix
     /// (`A_PATH?`, absent for every path, and `A_BODY{below, keep_last?}`).
     pub which: crate::space::Forget,
+    /// The caller accepts forgetting what may be the last copy of a value this device wrote
+    /// (`A_BODY{allow_last_copy}`, a flag).
+    pub allow_last_copy: bool,
 }
 
 /// `FORGOTTEN`: what a `FORGET` dropped.
@@ -1968,7 +1971,11 @@ static S_FORGET: Schema = Schema {
 };
 static S_FORGET_BODY: Schema = Schema {
     what: "FORGET's body",
-    fields: &[opt(0x81, "below"), opt(0x83, "keep_last")],
+    fields: &[
+        opt(0x81, "below"),
+        opt(0x83, "keep_last"),
+        opt(0x85, "allow_last_copy"),
+    ],
 };
 static S_FORGOTTEN: Schema = Schema {
     what: "FORGOTTEN",
@@ -3956,7 +3963,7 @@ impl Record {
             Record::Forget(r) => {
                 put_req(w, r.req)?;
                 put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
-                match &r.which {
+                let below = match &r.which {
                     crate::space::Forget::Entries(ids) => {
                         if ids.is_empty() || ids.len() > FORGET_MAX {
                             return Err(WireError::TooMany {
@@ -3966,6 +3973,7 @@ impl Record {
                             });
                         }
                         ids.iter().try_for_each(|id| put_entry(w, A_ENTRY, id))?;
+                        None
                     }
                     crate::space::Forget::Below {
                         path_prefix,
@@ -3974,14 +3982,22 @@ impl Record {
                         if !path_prefix.is_empty() {
                             put_name(w, A_PATH, path_prefix, PATH_MAX, "A_PATH")?;
                         }
-                        group(w, A_BODY, |w| {
-                            put_flag(w, 0x81);
-                            if *keep_last > 0 {
-                                put_nni(w, 0x83, u64::from(*keep_last));
-                            }
-                            Ok(())
-                        })?;
+                        Some(*keep_last)
                     }
+                };
+                if below.is_some() || r.allow_last_copy {
+                    group(w, A_BODY, |w| {
+                        if let Some(keep_last) = below {
+                            put_flag(w, 0x81);
+                            if keep_last > 0 {
+                                put_nni(w, 0x83, u64::from(keep_last));
+                            }
+                        }
+                        if r.allow_last_copy {
+                            put_flag(w, 0x85);
+                        }
+                        Ok(())
+                    })?;
                 }
             }
             Record::Forgotten(r) => {
@@ -4875,6 +4891,10 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
                 req: req_of(&f)?,
                 space: space_of(&f)?,
                 which,
+                allow_last_copy: match b.as_ref().and_then(|b| b.one(0x85)) {
+                    Some(v) => flag(v).map(|()| true)?,
+                    None => false,
+                },
             })
         }
         FORGOTTEN => {

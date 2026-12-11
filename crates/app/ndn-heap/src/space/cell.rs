@@ -346,12 +346,16 @@ impl Heap {
     }
 
     /// Forget the pieces of superseded values (spec §8.8). See [`HeldHeap::forget`].
-    pub async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError> {
+    pub async fn forget(
+        &self,
+        which: Forget,
+        allow_last_copy: bool,
+    ) -> Result<Forgotten, HeapError> {
         let backend = self.cell.backend.load_full();
         match &*backend {
-            Backend::Held(held) => held.forget(which).await,
+            Backend::Held(held) => held.forget(which, allow_last_copy).await,
             #[cfg(feature = "attach")]
-            Backend::Attached(space) => space.forget(which).await,
+            Backend::Attached(space) => space.forget(which, allow_last_copy).await,
         }
     }
 

@@ -118,7 +118,7 @@ async fn forgetting_a_head_is_refused_as_a_current_value() {
     let before = held_pieces(&devs[0], &head);
     assert!(before > 0);
     let refused = heap
-        .forget(Forget::Entries(vec![head.clone()]))
+        .forget(Forget::Entries(vec![head.clone()]), true)
         .await
         .unwrap_err();
     assert!(
@@ -132,7 +132,7 @@ async fn forgetting_a_head_is_refused_as_a_current_value() {
     // All or none: a head among superseded values refuses the call whole.
     let (v1, _) = superseded(&heap).await;
     let refused = heap
-        .forget(Forget::Entries(vec![v1.clone(), head.clone()]))
+        .forget(Forget::Entries(vec![v1.clone(), head.clone()]), true)
         .await;
     assert!(refused.is_err(), "{refused:?}");
     assert!(held_pieces(&devs[0], &v1) > 0, "nothing removed");
@@ -150,7 +150,7 @@ async fn only_values_in_pieces_are_forgotten_and_the_call_is_bounded() {
     )
     .await
     .unwrap();
-    let inline = heap.forget(Forget::Entries(vec![v2.clone()])).await;
+    let inline = heap.forget(Forget::Entries(vec![v2.clone()]), true).await;
     assert!(
         matches!(&inline, Err(HeapError::BadRequest { .. })),
         "{inline:?}"
@@ -162,18 +162,18 @@ async fn only_values_in_pieces_are_forgotten_and_the_call_is_bounded() {
         })
         .await
         .unwrap();
-    let members = heap.forget(Forget::Entries(vec![members])).await;
+    let members = heap.forget(Forget::Entries(vec![members]), true).await;
     assert!(
         matches!(&members, Err(HeapError::BadRequest { .. })),
         "{members:?}"
     );
-    let none = heap.forget(Forget::Entries(Vec::new())).await;
+    let none = heap.forget(Forget::Entries(Vec::new()), true).await;
     assert!(
         matches!(&none, Err(HeapError::BadRequest { .. })),
         "{none:?}"
     );
     let many = heap
-        .forget(Forget::Entries(vec![v2.clone(); FORGET_MAX + 1]))
+        .forget(Forget::Entries(vec![v2.clone(); FORGET_MAX + 1]), true)
         .await;
     assert!(
         matches!(&many, Err(HeapError::BadRequest { .. })),
@@ -183,7 +183,7 @@ async fn only_values_in_pieces_are_forgotten_and_the_call_is_bounded() {
         seq: 999,
         ..v2.clone()
     };
-    let unknown = heap.forget(Forget::Entries(vec![unknown])).await;
+    let unknown = heap.forget(Forget::Entries(vec![unknown]), true).await;
     assert!(
         matches!(&unknown, Err(HeapError::NotReady { .. })),
         "{unknown:?}"
@@ -203,7 +203,7 @@ async fn a_forgotten_blob_drops_its_pieces_and_keeps_its_entry_and_marker() {
     assert!(had > 0 && whole_marker(dev, &v1));
 
     let gone = heap
-        .forget(Forget::Entries(vec![v1.clone()]))
+        .forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     assert_eq!(gone.entries, vec![v1.clone()]);
@@ -232,7 +232,7 @@ async fn a_forgotten_blob_drops_its_pieces_and_keeps_its_entry_and_marker() {
 
     // Again: no change, nothing removed.
     let again = heap
-        .forget(Forget::Entries(vec![v1.clone()]))
+        .forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     assert_eq!((again.entries, again.pieces), (vec![v1.clone()], 0));
@@ -244,7 +244,7 @@ async fn a_forgotten_blob_drops_its_pieces_and_keeps_its_entry_and_marker() {
 async fn forgotten_survives_a_restart() {
     let (devs, node, heap) = alone().await;
     let (v1, _) = superseded(&heap).await;
-    heap.forget(Forget::Entries(vec![v1.clone()]))
+    heap.forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     node.flush().await.unwrap();
@@ -272,7 +272,7 @@ async fn a_forgotten_piece_is_not_served() {
             .served_piece(&space(), &v1.device, v1.seq, &piece)
     };
     assert!(served(&node).is_some(), "served while held");
-    heap.forget(Forget::Entries(vec![v1.clone()]))
+    heap.forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     assert!(served(&node).is_none(), "not served once forgotten");
@@ -298,7 +298,7 @@ async fn a_withdrawal_owes_a_forgotten_value_again() {
         put_body("/doc", "newer"),
     );
     assert_eq!(take(&node, packet).await, Outcome::Applied);
-    heap.forget(Forget::Entries(vec![v1.clone()]))
+    heap.forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     assert!(owed(&heap).is_empty());
@@ -314,7 +314,7 @@ async fn a_withdrawal_owes_a_forgotten_value_again() {
 async fn kept_entry_asks_for_a_forgotten_value_again() {
     let (_devs, _node, heap) = alone().await;
     let (v1, _) = superseded(&heap).await;
-    heap.forget(Forget::Entries(vec![v1.clone()]))
+    heap.forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     assert!(owed(&heap).is_empty());
@@ -338,7 +338,7 @@ async fn a_piece_for_a_forgotten_value_is_kept_only_while_it_is_owed() {
         .into_iter()
         .filter(|(name, _)| parse_piece_name(name).is_some())
         .collect();
-    heap.forget(Forget::Entries(vec![v1.clone()]))
+    heap.forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
 
@@ -379,7 +379,7 @@ async fn a_forgotten_value_is_marked_whole_only_with_every_piece_held() {
         .filter(|(name, _)| parse_piece_name(name).is_some())
         .collect();
     assert!(kept.len() > 1);
-    heap.forget(Forget::Entries(vec![v1.clone()]))
+    heap.forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
 
@@ -437,7 +437,7 @@ async fn a_value_that_is_a_head_again_before_the_batch_keeps_its_pieces() {
         } else {
             Forget::Entries(vec![v1.clone()])
         };
-        let got = heap.forget(which).await;
+        let got = heap.forget(which, true).await;
         if below {
             assert!(got.unwrap().entries.is_empty(), "a head again: left out");
         } else {
@@ -464,7 +464,7 @@ async fn a_forged_piece_of_a_forgotten_value_is_refused() {
     let (v1, _) = superseded(&heap).await;
     let root = piece_name(&entry_name(&v1), PieceKind::Manifest(0));
     let genuine = devs[0].store.get(&root).expect("held");
-    heap.forget(Forget::Entries(vec![v1.clone()]))
+    heap.forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
 
@@ -512,10 +512,13 @@ async fn below_keeps_the_last_versions_of_each_path_under_the_prefix() {
     .unwrap();
 
     let gone = heap
-        .forget(Forget::Below {
-            path_prefix: n("/tiles"),
-            keep_last: 1,
-        })
+        .forget(
+            Forget::Below {
+                path_prefix: n("/tiles"),
+                keep_last: 1,
+            },
+            true,
+        )
         .await
         .unwrap();
     let mut got = gone.entries.clone();
@@ -528,20 +531,26 @@ async fn below_keeps_the_last_versions_of_each_path_under_the_prefix() {
         assert_eq!(held_pieces(&devs[0], id), 0);
     }
     let again = heap
-        .forget(Forget::Below {
-            path_prefix: n("/tiles"),
-            keep_last: 1,
-        })
+        .forget(
+            Forget::Below {
+                path_prefix: n("/tiles"),
+                keep_last: 1,
+            },
+            true,
+        )
         .await
         .unwrap();
     assert!(again.entries.is_empty(), "{again:?}");
 
     // The empty prefix is every path; keep_last 0 keeps no superseded version.
     let all = heap
-        .forget(Forget::Below {
-            path_prefix: ndn_foundation_types::Name::root(),
-            keep_last: 0,
-        })
+        .forget(
+            Forget::Below {
+                path_prefix: ndn_foundation_types::Name::root(),
+                keep_last: 0,
+            },
+            true,
+        )
         .await
         .unwrap();
     let mut got = all.entries.clone();
@@ -549,17 +558,43 @@ async fn below_keeps_the_last_versions_of_each_path_under_the_prefix() {
     assert_eq!(got, vec![a[2].clone(), b1.clone(), o1.clone()], "{all:?}");
 }
 
-/// Forgetting a value this device wrote warns when the node names no holder; with a holder
-/// named, or for another device's value, it does not.
+/// Forgetting a value this device wrote while the node names no holder may lose its last copy:
+/// refused unless the caller opts in (review L4), saying why and what to do, with nothing
+/// removed, for `Entries` and `Below` alike; with the opt-in it is forgotten and warned of.
+/// With a holder named no opt-in is needed and nothing warns (another device's value:
+/// `mesh_forget_tests`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forgetting_an_own_value_warns_of_the_last_copy() {
+async fn forgetting_an_own_value_without_a_holder_needs_the_opt_in() {
     let (devs, node, heap) = alone().await;
     let (v1, _) = superseded(&heap).await;
+    let before = held_pieces(&devs[0], &v1);
+    for which in [
+        Forget::Entries(vec![v1.clone()]),
+        Forget::Below {
+            path_prefix: n("/doc"),
+            keep_last: 0,
+        },
+    ] {
+        let refused = heap.forget(which.clone(), false).await;
+        assert!(
+            matches!(&refused, Err(HeapError::BadRequest { why })
+                if why.contains("last copy") && why.contains("allow_last_copy")
+                    && why.contains("holder")),
+            "{which:?}: {refused:?}"
+        );
+        assert_eq!(
+            held_pieces(&devs[0], &v1),
+            before,
+            "{which:?}: nothing removed"
+        );
+        assert!(whole_marker(&devs[0], &v1));
+    }
     let gone = heap
-        .forget(Forget::Entries(vec![v1.clone()]))
+        .forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     assert!(gone.last_copy_risk, "own, and no holder named");
+    assert_eq!(held_pieces(&devs[0], &v1), 0);
     drop(heap);
     node.close().await;
 
@@ -567,12 +602,12 @@ async fn forgetting_an_own_value_warns_of_the_last_copy() {
     config.holders = vec![n("/alice/nas")];
     let (node, _) = boot(&devs[0], config).await;
     let heap = node.open(&space()).await.unwrap();
-    let w1 = heap.put(&n("/doc2"), value(2), pieces()).await.unwrap();
+    let w2 = heap.put(&n("/doc2"), value(2), pieces()).await.unwrap();
     heap.put(&n("/doc2"), Bytes::from_static(b"z"), PutOptions::default())
         .await
         .unwrap();
     let gone = heap
-        .forget(Forget::Entries(vec![w1.clone()]))
+        .forget(Forget::Entries(vec![w2.clone()]), false)
         .await
         .unwrap();
     assert!(!gone.last_copy_risk, "a holder is named");
@@ -587,7 +622,7 @@ async fn a_sealed_value_is_forgotten_as_a_public_one() {
     let (v1, _) = superseded(&heap).await;
     assert!(held_pieces(&devs[0], &v1) > 0);
     let gone = heap
-        .forget(Forget::Entries(vec![v1.clone()]))
+        .forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     assert_eq!(gone.entries, vec![v1.clone()]);
@@ -628,7 +663,7 @@ async fn forgetting_reads_no_piece() {
 
     metered.reset();
     let gone = heap
-        .forget(Forget::Entries(vec![v1.clone()]))
+        .forget(Forget::Entries(vec![v1.clone()]), true)
         .await
         .unwrap();
     let read = metered.octets_read();
@@ -676,7 +711,7 @@ async fn below_reads_a_bounded_number_of_entries_per_call_and_goes_on() {
     let mut got = Vec::new();
     loop {
         metered.reset();
-        let gone = heap.forget(below()).await.unwrap();
+        let gone = heap.forget(below(), true).await.unwrap();
         reads.push(metered.octets_read());
         got.extend(gone.entries);
         if !gone.more {

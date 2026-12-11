@@ -89,8 +89,8 @@ pub use crate::query::{
 pub use crate::register::{EntryId, Item};
 pub use crate::revocation::{CutBound, CutProposal};
 pub use crate::space::{
-    ASKED_MAX, FORGET_MAX, Follower, Forget, Forgotten, Heap, HeldHeap, MERGED_MAX, MembersChange,
-    Merged, PUTS_MAX, PutOne, PutOptions, Share,
+    ASKED_MAX, FORGET_MAX, FORGET_VISIT_MAX, Follower, Forget, Forgotten, Heap, HeldHeap,
+    MERGED_MAX, MembersChange, Merged, PUTS_MAX, PutOne, PutOptions, Share,
 };
 pub use crate::trust::{Adopter, Scoping};
 // The API takes and returns names; a caller needs no `ndn-packet` dependency for them.

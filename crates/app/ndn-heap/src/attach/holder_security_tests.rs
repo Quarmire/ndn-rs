@@ -672,6 +672,7 @@ async fn forget_churn_is_refused_busy_over_the_bucket() {
                 path_prefix: ndn_foundation_types::Name::root(),
                 keep_last: 0,
             },
+            allow_last_copy: false,
         });
         match app.call(forget).await {
             Record::Forgotten(_) => ok += 1,

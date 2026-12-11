@@ -2313,9 +2313,13 @@ current value, `Forget::Below` leaves it out), so no head loses its pieces. Then
    cannot tell what it wrote and forgets nothing of it (`Sealed`, as
    `kept_entry`).
 6. **Own values.** A device may forget the pieces of a value it wrote; then no
-   node may hold a copy. `Forgotten::last_copy_risk` is true when the node
-   forgot an own value and names no holder (`Config::holders`): a warning, not
-   a refusal, since no node can know who else holds a copy.
+   node may hold a copy. While the node names no holder (`Config::holders`)
+   its pieces here may be the last copy anywhere, so `forget` **refuses** such a
+   value (`BadRequest`, all or none, for both forms: "may be its last copy …;
+   name a holder first, or call forget with allow_last_copy") unless the caller
+   passes `allow_last_copy`; then it forgets it and `Forgotten::last_copy_risk`
+   says so. No node can know who else holds a copy, so a named holder is taken
+   as enough, and the opt-in is the caller's word that the value may go.
 
 Nothing else changes: the chain, the register, the `supers/` and `named/`
 records and every marker are untouched, so a removal's or a revocation's walk,
@@ -2983,7 +2987,8 @@ impl Heap {
     pub async fn kept_all(&self, path: &Name) -> Result<Vec<Item>, HeapError>;
     pub async fn kept_entry(&self, id: &EntryId, path: &Name) -> Result<Item, HeapError>;
     pub async fn earlier(&self, id: &EntryId, path: &Name) -> Result<Vec<EntryId>, HeapError>;
-    pub async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError>;
+    pub async fn forget(&self, which: Forget, allow_last_copy: bool)
+                        -> Result<Forgotten, HeapError>;
     pub fn get(&self, what: Select, opts: GetOptions) -> Result<Items, HeapError>;
     pub async fn emit(&self, path: &Name, bytes: Bytes, opts: EmitOptions)
                       -> Result<(), EmitError>;
@@ -3209,9 +3214,10 @@ and reads each value with `kept_entry`; how far back and when is the caller's po
 A ref names an entry that may not be held or applied here (then `kept_entry` answers
 `NotReady`). Its refusals are `kept_entry`'s.
 
-**`forget(which)`** forgets the pieces of superseded values (§8.8), in one store batch,
-and answers what it dropped: the entries whose pieces it forgot, how many pieces it
-removed, and `last_copy_risk` (§8.8 rule 6).
+**`forget(which, allow_last_copy)`** forgets the pieces of superseded values (§8.8), in one
+store batch, and answers what it dropped: the entries whose pieces it forgot, how many pieces
+it removed, `last_copy_risk` and `more`. A value this device wrote while the node names no
+holder refuses the call unless `allow_last_copy` (§8.8 rule 6).
 `Forget::Entries(ids)` names 1 to `FORGET_MAX` (64) applied write entries, each written
 in pieces; all are forgotten or none: `BadRequest` (`FixRequest`) for an entry whose value
 is the value of a head held here (**"this is a current value"**: write over it first), for
@@ -4591,7 +4597,7 @@ All odd, all critical. `?` is optional and `*` repeated; **A→H** is sent by an
 | 0x0793 | `KEPT` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{all?}` | `KEPT_IS` |
 | 0x075D | `KEPT_ENTRY` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_ENTRY` | `KEPT_IS` with exactly one item (a blob as `KEPT_IS` carries one), not marked the winner |
 | 0x075F | `EARLIER` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_ENTRY` | `DONE` with no `A_ENTRY` and `A_BODY{open}` listing the refs (at most 8), present even when empty |
-| 0x0761 | `FORGET` | A→H | `H_REQ`, `H_SPACE`, then `A_ENTRY{1..64}` (`Forget::Entries`), or `A_PATH?` (absent: every path) and `A_BODY{below, keep_last?}` (`Forget::Below`); exactly one form | `FORGOTTEN` |
+| 0x0761 | `FORGET` | A→H | `H_REQ`, `H_SPACE`, then `A_ENTRY{1..64}` (`Forget::Entries`), or `A_PATH?` (absent: every path) and `A_BODY{below, keep_last?}` (`Forget::Below`); exactly one form; `A_BODY{allow_last_copy}` in either | `FORGOTTEN` |
 | 0x0763 | `FORGOTTEN` | H→A | `H_REQ`, `A_ENTRY{0..64}` (the entries forgotten), `A_BODY{pieces?, risk?, more?}` | answers `FORGET` |
 | 0x0795 | `KEPT_IS` | H→A | `H_REQ`, `A_ITEM*`, `A_MORE?` | |
 | 0x0797 | `WATCH` | A→H | `H_REQ`, `H_SPACE`, `A_PATH`, `A_BODY{below?, heads?, ask?, no_kept?}` | a stream of `ITEM` and `NOTICE`, ended by `DONE` (the holder), `REFUSED` (the holder) or `UNWATCH` (the app) |
@@ -4662,7 +4668,7 @@ The inner types are local to the record or group named; each is decoded against 
 | `PUT` body | `0x81 durable` (1 true, 2 false; absent `None`), `0x83 merged` (a list of `A_ENTRY`, at most 8; **present, even when empty, means `put_merged`**), `0x87 pieces` (flag: `PutOptions::pieces`; absent false; `0x85`, the retired `resent`, is never reused) |
 | `PUT_MANY` body | `0x81 put`, repeated 2 to 32 times, in the caller's order: a group `{ A_PATH, A_VALUE (at most 6,144 octets: a put's value is carried in the entry, never as a blob), 0x81 merged?, A_ENTRY* }`, where `merged` is a flag and the `A_ENTRY`s beside it (at most 8) are the heads the put names: **the flag present, even with no `A_ENTRY`, means that put names exactly those heads** (`PutOne::merged` `Some`); an `A_ENTRY` without the flag is malformed. (Not a list group as `PUT`'s `merged`: one level deeper than the put group would pass the nesting limit of 4.) |
 | `KEPT` body | `0x81 all` (flag) |
-| `FORGET` body | `0x81 below` (flag: the `Forget::Below` form), `0x83 keep_last` (absent 0) |
+| `FORGET` body | `0x81 below` (flag: the `Forget::Below` form), `0x83 keep_last` (absent 0), `0x85 allow_last_copy` (flag: the caller's opt-in of §8.8 rule 6) |
 | `FORGOTTEN` body | `0x81 pieces` (the pieces removed; absent 0), `0x83 risk` (flag: `last_copy_risk`), `0x85 more` (flag: `Forgotten::more`) |
 | `WATCH` body | `0x81 below` (flag: `Select::Prefix`), `0x83 heads` (1 winner, 2 all; absent winner), `0x85 ask` (a group, below), `0x87 no_kept` (flag) |
 | the `ask` group | `0x81 targets` (1 serving, 2 devices, 3 person), `0x83 target`* (names: none for serving, 1 to 16 for devices, exactly one for person), `0x85 via` (1 auto, 2 signed, 3 channel), `0x87 deadline_ms` (1 to 10,000), `0x89 answer_max` (at most 65,536), `0x8B proof` (flag), and the query octets as `A_VALUE` (at most 2,048). `targets`, `via`, `deadline_ms` and `answer_max` are always written: no default is hidden |

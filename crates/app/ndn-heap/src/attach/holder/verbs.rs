@@ -525,7 +525,7 @@ impl Conn {
                 Ok(heap) => heap,
                 Err(e) => return self.refuse_heap(r.req, &e),
             };
-            match heap.forget(r.which).await {
+            match heap.forget(r.which, r.allow_last_copy).await {
                 Ok(forgotten) => self.reply(Record::Forgotten(wire::Forgotten {
                     req: r.req,
                     forgotten,

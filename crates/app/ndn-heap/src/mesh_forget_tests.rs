@@ -38,8 +38,9 @@ async fn forgotten_on_the_phone(m: &Mesh) -> (Node, Node, Heap, EntryId, EntryId
         matches!(theirs.kept_entry(&v1, &n("/doc")).await, Ok(item) if item.bytes == first())
     })
     .await;
+    // Not the phone's own value: no opt-in is needed, and nothing warns.
     let gone = theirs
-        .forget(Forget::Entries(vec![v1.clone()]))
+        .forget(Forget::Entries(vec![v1.clone()]), false)
         .await
         .unwrap();
     assert_eq!(gone.entries, vec![v1.clone()]);

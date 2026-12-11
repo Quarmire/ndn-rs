@@ -452,26 +452,32 @@ async fn forgetting_pieces_answers_alike(fx: Fx) {
     assert_eq!(heap.kept_entry(&old, &n("/f")).await.unwrap().bytes, value);
 
     let err = heap
-        .forget(Forget::Entries(vec![head.clone()]))
+        .forget(Forget::Entries(vec![head.clone()]), true)
         .await
         .unwrap_err();
     assert!(
         matches!(&err, HeapError::BadRequest { why } if why.contains("this is a current value")),
         "{err:?}"
     );
-    let err = heap.forget(Forget::Entries(Vec::new())).await.unwrap_err();
+    let err = heap
+        .forget(Forget::Entries(Vec::new()), true)
+        .await
+        .unwrap_err();
     assert!(matches!(err, HeapError::BadRequest { .. }), "{err:?}");
     let err = heap
-        .forget(Forget::Below {
-            path_prefix: n("/a/b/c/d/e/f/g/h/i"),
-            keep_last: 0,
-        })
+        .forget(
+            Forget::Below {
+                path_prefix: n("/a/b/c/d/e/f/g/h/i"),
+                keep_last: 0,
+            },
+            true,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, HeapError::BadName { .. }), "{err:?}");
 
     let gone = heap
-        .forget(Forget::Entries(vec![old.clone()]))
+        .forget(Forget::Entries(vec![old.clone()]), true)
         .await
         .unwrap();
     assert_eq!(gone.entries, vec![old.clone()]);
@@ -483,10 +489,13 @@ async fn forgetting_pieces_answers_alike(fx: Fx) {
     let err = heap.kept_entry(&old, &n("/f")).await.unwrap_err();
     assert!(matches!(err, HeapError::Unavailable { .. }), "{err:?}");
     let none = heap
-        .forget(Forget::Below {
-            path_prefix: Name::root(),
-            keep_last: 0,
-        })
+        .forget(
+            Forget::Below {
+                path_prefix: Name::root(),
+                keep_last: 0,
+            },
+            true,
+        )
         .await
         .unwrap();
     assert!(none.entries.is_empty(), "{none:?}");

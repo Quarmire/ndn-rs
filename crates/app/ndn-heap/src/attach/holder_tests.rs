@@ -342,6 +342,7 @@ fn one_of_each() -> Vec<Record> {
                 seq: 1,
                 digest: [1; 32],
             }]),
+            allow_last_copy: false,
         }),
         Record::Forgotten(wire::Forgotten {
             req: 1,

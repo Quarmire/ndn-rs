@@ -504,7 +504,11 @@ impl AttachedSpace {
 
     /// `FORGET`, answered `FORGOTTEN`: the held `forget` at the holder. Its bounds are refused
     /// before anything is sent, as held.
-    pub(crate) async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError> {
+    pub(crate) async fn forget(
+        &self,
+        which: Forget,
+        allow_last_copy: bool,
+    ) -> Result<Forgotten, HeapError> {
         self.need(Right::Write)?;
         check_forget(&which)?;
         let space = self.shared.name.clone();
@@ -517,6 +521,7 @@ impl AttachedSpace {
                         req,
                         space: space.clone(),
                         which: which.clone(),
+                        allow_last_copy,
                     })
                 },
                 None,

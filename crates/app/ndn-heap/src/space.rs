@@ -151,8 +151,9 @@ pub struct Forgotten {
     pub entries: Vec<EntryId>,
     /// The pieces removed from the store.
     pub pieces: u64,
-    /// A warning, not a refusal: a value this device wrote is among them and the node names no
-    /// holder (`Config::holders`), so no other copy may be held anywhere (spec §8.8 rule 6).
+    /// A value this device wrote is among them and the node names no holder
+    /// (`Config::holders`), so no other copy may be held anywhere (spec §8.8 rule 6): done only
+    /// with the caller's `allow_last_copy`.
     pub last_copy_risk: bool,
     /// [`Forget::Below`] stopped at its bound ([`FORGET_MAX`] values or [`FORGET_VISIT_MAX`]
     /// entries read) before the end of its walk: call again with the same prefix and
@@ -2417,13 +2418,30 @@ impl SpaceInner {
     /// piece is read. The batch is decided and applied under the log's lock: a value that is
     /// the value of a head again by then (a withdrawal restored it) is not forgotten, so no
     /// head loses its pieces (spec §8.8). With `all_or_none` ([`Forget::Entries`]) such a value
-    /// refuses the call and nothing is forgotten; otherwise it is left out.
+    /// refuses the call and nothing is forgotten; otherwise it is left out. A value this device
+    /// wrote, while the node names no holder, refuses the call unless `allow_last_copy`: its
+    /// pieces here may be its last copy (spec §8.8 rule 6).
     fn drop_pieces(
         &self,
         node: &NodeInner,
         chosen: Vec<Blob>,
         all_or_none: bool,
+        allow_last_copy: bool,
     ) -> Result<Forgotten, HeapError> {
+        let holders = node.config.holders.iter().any(|h| *h != node.device);
+        if !allow_last_copy && !holders {
+            if let Some(own) = chosen.iter().find(|b| b.id.device == node.device) {
+                return Err(HeapError::BadRequest {
+                    why: format!(
+                        "{} is a value this device wrote and the node names no holder \
+                         (Config::holders): its pieces here may be its last copy anywhere, \
+                         and forgetting them may lose it for good; name a holder first, or \
+                         call forget with allow_last_copy to forget it anyway",
+                        own.id.name(&self.name)
+                    ),
+                });
+            }
+        }
         let named: Vec<(Blob, Vec<Name>)> = chosen
             .into_iter()
             .map(|blob| {
@@ -2472,7 +2490,6 @@ impl SpaceInner {
                 .retain(|(b, _)| entries.iter().all(|id| *id != b.id));
             node.flusher.note_write();
         }
-        let holders = node.config.holders.iter().any(|h| *h != node.device);
         let own = entries.iter().any(|id| id.device == node.device);
         Ok(Forgotten {
             last_copy_risk: own && !holders,
@@ -2943,18 +2960,25 @@ impl HeldHeap {
     /// value is owed again when it is a head again or a caller reads it ([`Self::kept_entry`]).
     /// Whether a value is the value of a head is decided again as the batch is applied: one
     /// that became a head again since it was chosen keeps its pieces.
-    /// [`Forgotten::last_copy_risk`] warns that a value this device wrote is among them and the
-    /// node names no holder.
+    /// A value this device wrote, while the node names no holder (`Config::holders`), may have
+    /// its last copy here: forgetting it is refused unless `allow_last_copy`, and then
+    /// [`Forgotten::last_copy_risk`] says it was done.
     ///
     /// # Errors
     ///
-    /// For [`Forget::Entries`], all or none: [`HeapError::BadRequest`] for no ids or more than
+    /// For both forms, all or none: [`HeapError::BadRequest`] for a value this device wrote
+    /// while the node names no holder and `allow_last_copy` is false ("may be its last copy").
+    /// For [`Forget::Entries`]: [`HeapError::BadRequest`] for no ids or more than
     /// [`FORGET_MAX`], an entry whose value is the value of a head held here ("this is a current
     /// value"), an `INLINE` value and a Members or Epoch entry; [`HeapError::NotReady`] and
     /// [`HeapError::Sealed`] as [`Self::kept_entry`]. For [`Forget::Below`],
     /// [`HeapError::BadName`] for a prefix the codec refuses and [`HeapError::Sealed`] for a
     /// person outside a sealed space's audience.
-    pub async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError> {
+    pub async fn forget(
+        &self,
+        which: Forget,
+        allow_last_copy: bool,
+    ) -> Result<Forgotten, HeapError> {
         let inner = &self.inner;
         check_forget(&which)?;
         let (chosen, all_or_none, more) = match which {
@@ -2979,9 +3003,19 @@ impl HeldHeap {
                 (chosen, false, more)
             }
         };
-        let mut forgotten = inner.drop_pieces(&self.node, chosen, all_or_none)?;
-        forgotten.more = more;
-        Ok(forgotten)
+        match inner.drop_pieces(&self.node, chosen, all_or_none, allow_last_copy) {
+            Ok(mut forgotten) => {
+                forgotten.more = more;
+                Ok(forgotten)
+            }
+            Err(e) => {
+                // What the walk chose was not forgotten: the next call walks it again.
+                if !all_or_none {
+                    *inner.below.lock() = None;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// [`Log::write_at`] for a reader: a person outside a sealed space's audience, or an entry
