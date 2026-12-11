@@ -4175,7 +4175,9 @@ The data layer owns **0x0600–0x063F** (64 numbers), registered in
 [README.md](README.md#tlv-type-numbers). **Odd** numbers are critical: a decoder
 refuses a record holding one it does not know. **Even** numbers are skippable
 and reserved for additive fields (§3.4). Every number in use is odd; 0x063F
-and every even number of the block are free.
+and every even number of the block are free. Its **second block, 0x0860–0x087F**
+(entry extensions, the same parity rule), is reserved to this specification in the
+registry; the numbers it uses are listed in the table below as they are defined.
 
 | TLV-TYPE | Name | Value | § |
 |---|---|---|---|
