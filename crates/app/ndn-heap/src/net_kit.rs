@@ -364,7 +364,7 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn still_owed(&self, space: &Name, id: &EntryId) -> bool;
     fn held_piece(&self, space: &Name, name: &Name) -> Option<Bytes>;
     fn keep_pieces(&self, space: &Name, ops: Vec<StoreOp>);
-    fn assembled(&self, space: &Name, blob: &Blob);
+    fn assembled(&self, space: &Name, blob: &Blob) -> bool;
     fn owed_keys(&self, space: &Name) -> Vec<EpochId>;
     fn seal_public(&self) -> [u8; 32];
     async fn validate_device_packet(&self, space: &Name, data: &Data, device: &Name) -> Judged;
@@ -668,10 +668,11 @@ impl Host for Toyhost {
         }
     }
 
-    fn assembled(&self, _space: &Name, blob: &Blob) {
+    fn assembled(&self, _space: &Name, blob: &Blob) -> bool {
         let mut st = self.st.lock();
         st.blobs_owed.retain(|b| b.id != blob.id);
         st.assembled.push(blob.id.clone());
+        true
     }
 
     fn owed_keys(&self, _space: &Name) -> Vec<EpochId> {

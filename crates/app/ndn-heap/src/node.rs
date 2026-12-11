@@ -1425,10 +1425,10 @@ impl NodeInner {
         }
     }
 
-    pub(crate) fn assembled(&self, space: &Name, blob: &Blob) {
-        if let Some(held) = self.space_of(space) {
-            held.assembled(&self.arc(), blob);
-        }
+    /// Whether `blob` was recorded whole ([`SpaceInner::assembled`]).
+    pub(crate) fn assembled(&self, space: &Name, blob: &Blob) -> bool {
+        self.space_of(space)
+            .is_some_and(|held| held.assembled(&self.arc(), blob))
     }
 
     pub(crate) fn owed_keys(&self, space: &Name) -> Vec<EpochId> {

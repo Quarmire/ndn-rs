@@ -2282,7 +2282,11 @@ writes it in pieces (§3.5, `PutOptions::pieces`).
 `forget` (§10.3) forgets in **one store batch**: it removes every piece of the
 value the store holds (`<entry name>/32=piece/…`, named from the value's `SIZE`
 by the shape of §8.1 and looked up by name: no piece is read), removes
-`assembled/<entry name>` and writes `forgotten/<entry name>` (§4.3). Then:
+`assembled/<entry name>` and writes `forgotten/<entry name>` (§4.3). Whether each
+value is the value of a head is decided **again as the batch is applied, under the
+log's lock** (where a withdrawal changes the register): a value that became a head
+again since it was chosen keeps its pieces (`Forget::Entries` is then refused as a
+current value, `Forget::Below` leaves it out), so no head loses its pieces. Then:
 
 1. **Serving.** A piece Interest for it is answered as for anything not held:
    Nacked (`NoRoute`, §7.6). That is the node saying it no longer holds them; a
@@ -2292,7 +2296,10 @@ by the shape of §8.1 and looked up by name: no piece is read), removes
    value is owed: when it is a head again (a withdrawal restores it, §10.1: a
    pure function of what is held) or a caller reads it (`kept_entry` puts it in
    the `asked` set). While it is owed, pieces that arrive are kept and the value
-   is marked whole as before; `forgotten/<entry name>` is removed in the batch
+   is marked whole as before, **once every piece of it is held** (one dropped in
+   flight while it was not owed is asked for again; the record is decided under
+   the log's lock, so no forget lands between the look and it);
+   `forgotten/<entry name>` is removed in the batch
    that writes `assembled/<entry name>`. While it is not owed, a piece of it that
    arrives (one in flight when it was forgotten) is dropped and the value is not
    marked whole; the record is what tells the two apart, restart or not.

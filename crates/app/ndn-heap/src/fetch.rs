@@ -1680,7 +1680,11 @@ impl Group {
                 return Gathered::Refused;
             }
             if assembler.is_complete() {
-                host.assembled(&self.space, blob);
+                // Not recorded whole: a piece went while it was gathered (forgotten, §8.8);
+                // the next turn reads what is held and asks for the rest.
+                if !host.assembled(&self.space, blob) {
+                    return Gathered::Stuck { progressed: true };
+                }
                 return Gathered::Whole;
             }
             let (mut held, mut absent) = (false, Vec::new());

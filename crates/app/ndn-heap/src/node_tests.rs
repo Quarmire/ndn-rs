@@ -78,8 +78,8 @@ impl crate::sync::net_kit::Host for NodeInner {
     fn keep_pieces(&self, space: &Name, ops: Vec<StoreOp>) {
         NodeInner::keep_pieces(self, space, ops);
     }
-    fn assembled(&self, space: &Name, blob: &Blob) {
-        NodeInner::assembled(self, space, blob);
+    fn assembled(&self, space: &Name, blob: &Blob) -> bool {
+        NodeInner::assembled(self, space, blob)
     }
     fn owed_keys(&self, space: &Name) -> Vec<EpochId> {
         NodeInner::owed_keys(self, space)

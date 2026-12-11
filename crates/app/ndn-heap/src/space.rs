@@ -1303,6 +1303,10 @@ pub(crate) struct SpaceInner {
     /// [`ASKED_MAX`]: each with whether it was asked again since its gathering's last turn
     /// (spec §8.5). In memory only.
     asked: Mutex<VecDeque<(Blob, bool)>>,
+    /// Test seam: run once by the next `forget`, after it chose and named what it forgets and
+    /// before it applies its batch, so a case can interleave a change there.
+    #[cfg(test)]
+    pub(crate) forget_seam: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The alerts kept for a state feed that begins later: the standing and the refused ones.
     alerts: Mutex<Alerts>,
     /// The [`Alert::RolledBack`] raised since the space was opened, standing or not
@@ -1413,6 +1417,8 @@ impl SpaceInner {
             closing: AtomicBool::new(false),
             owed: Mutex::new(HashMap::new()),
             asked: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            forget_seam: Mutex::new(None),
             alerts: Mutex::new(Alerts::default()),
             rollbacks: AtomicU64::new(0),
             state_feeds: Mutex::new(Vec::new()),
@@ -2192,28 +2198,42 @@ impl SpaceInner {
 
     /// The last piece of `blob` is held: record the value whole (after its
     /// pieces, in write order) and tell. A value whose pieces were forgotten here is recorded
-    /// whole only while it is owed again, and its `forgotten/` record goes in the same batch
-    /// (spec §8.8).
-    pub(crate) fn assembled(self: &Arc<Self>, node: &Arc<NodeInner>, blob: &Blob) {
+    /// whole only while it is owed again and every piece of it is held (one may have been
+    /// dropped in flight while it was not owed), and its `forgotten/` record goes in the same
+    /// batch (spec §8.8). It decides under the log's lock, where [`HeldHeap::forget`] applies
+    /// its batch, so a forget never lands between the look and the record. Whether it was
+    /// recorded whole: `false` tells the gathering to go on.
+    pub(crate) fn assembled(self: &Arc<Self>, node: &Arc<NodeInner>, blob: &Blob) -> bool {
         let entry = blob.id.name(&self.name);
         let forgotten = Kind::FORGOTTEN.of(&entry);
         let whole = Kind::ASSEMBLED.of(&entry);
         let one = Bytes::from_static(&[1]);
-        if node.store.contains(&forgotten) {
-            if !self.owes(&blob.id) {
-                return;
+        // Read before the log's lock (it takes it); a forget after this look leaves it false.
+        let owes = node.store.contains(&forgotten) && self.owes(&blob.id);
+        {
+            let _log = self.log.lock();
+            if node.store.contains(&forgotten) {
+                let held = || {
+                    Shape::of(blob.size)
+                        .kinds()
+                        .all(|kind| node.store.contains(&piece_name(&entry, kind)))
+                };
+                if !owes || !held() {
+                    return false;
+                }
+                node.store.apply(vec![
+                    StoreOp::Insert(whole, one),
+                    StoreOp::Remove(forgotten),
+                ]);
+            } else {
+                node.store.insert(whole, one);
             }
-            node.store.apply(vec![
-                StoreOp::Insert(whole, one),
-                StoreOp::Remove(forgotten),
-            ]);
-        } else {
-            node.store.insert(whole, one);
         }
         node.flusher.note_write();
         self.owed.lock().remove(&blob.id);
         self.asked.lock().retain(|(b, _)| b.id != blob.id);
         self.tell_blob(blob);
+        true
     }
 
     /// Whether `id`'s value is owed its pieces now ([`Self::unassembled`]).
@@ -2252,15 +2272,10 @@ impl SpaceInner {
             Err(HeapError::Sealed { .. }) => return Err(self.sealed_error(log)),
             other => other?,
         };
-        let name = id.name(&self.name);
         if log.register.head(id).is_some() {
-            return Err(HeapError::BadRequest {
-                why: format!(
-                    "{name} is the head of a path here: this is a current value, never \
-                     forgotten; write over it first, or forget a superseded value"
-                ),
-            });
+            return Err(self.current_value(id));
         }
+        let name = id.name(&self.name);
         writes
             .into_iter()
             .find_map(|w| w.value.err())
@@ -2270,6 +2285,17 @@ impl SpaceInner {
                      forgotten; only a value written in pieces is"
                 ),
             })
+    }
+
+    /// The refusal of forgetting `id`'s value: it is the value of a head held here.
+    fn current_value(&self, id: &EntryId) -> HeapError {
+        let name = id.name(&self.name);
+        HeapError::BadRequest {
+            why: format!(
+                "{name} is the head of a path here: this is a current value, never \
+                 forgotten; write over it first, or forget a superseded value"
+            ),
+        }
     }
 
     /// [`Forget::Below`]: the values in pieces of the paths under `prefix` older than the
@@ -2320,39 +2346,72 @@ impl SpaceInner {
 
     /// Forget the pieces of `chosen` in one store batch: every piece held, `assembled/` out,
     /// `forgotten/` in; and no more asks for them. The piece names follow from each value's
-    /// size ([`Shape`]): what is held is looked up by name, no piece is read.
-    fn drop_pieces(&self, node: &NodeInner, chosen: Vec<Blob>) -> Forgotten {
+    /// size ([`Shape`]): what is held is looked up by name, outside the log's lock, and no
+    /// piece is read. The batch is decided and applied under the log's lock: a value that is
+    /// the value of a head again by then (a withdrawal restored it) is not forgotten, so no
+    /// head loses its pieces (spec §8.8). With `all_or_none` ([`Forget::Entries`]) such a value
+    /// refuses the call and nothing is forgotten; otherwise it is left out.
+    fn drop_pieces(
+        &self,
+        node: &NodeInner,
+        chosen: Vec<Blob>,
+        all_or_none: bool,
+    ) -> Result<Forgotten, HeapError> {
+        let named: Vec<(Blob, Vec<Name>)> = chosen
+            .into_iter()
+            .map(|blob| {
+                let entry = blob.id.name(&self.name);
+                let held = Shape::of(blob.size)
+                    .kinds()
+                    .map(|kind| piece_name(&entry, kind))
+                    .filter(|piece| node.store.contains(piece))
+                    .collect();
+                (blob, held)
+            })
+            .collect();
+        #[cfg(test)]
+        if let Some(seam) = self.forget_seam.lock().take() {
+            seam();
+        }
         let mut ops = Vec::new();
         let mut pieces = 0u64;
-        for blob in &chosen {
-            let entry = blob.id.name(&self.name);
-            for kind in Shape::of(blob.size).kinds() {
-                let piece = piece_name(&entry, kind);
-                if node.store.contains(&piece) {
-                    ops.push(StoreOp::Remove(piece));
-                    pieces += 1;
+        let mut entries = Vec::with_capacity(named.len());
+        {
+            let log = self.log.lock();
+            for (blob, held) in named {
+                if log.register.head(&blob.id).is_some() {
+                    if all_or_none {
+                        return Err(self.current_value(&blob.id));
+                    }
+                    continue;
                 }
+                let entry = blob.id.name(&self.name);
+                pieces += held.len() as u64;
+                ops.extend(held.into_iter().map(StoreOp::Remove));
+                ops.push(StoreOp::Remove(Kind::ASSEMBLED.of(&entry)));
+                ops.push(StoreOp::Insert(
+                    Kind::FORGOTTEN.of(&entry),
+                    Bytes::from_static(&[1]),
+                ));
+                entries.push(blob.id);
             }
-            ops.push(StoreOp::Remove(Kind::ASSEMBLED.of(&entry)));
-            ops.push(StoreOp::Insert(
-                Kind::FORGOTTEN.of(&entry),
-                Bytes::from_static(&[1]),
-            ));
+            if !ops.is_empty() {
+                node.store.apply(ops);
+            }
         }
-        if !ops.is_empty() {
+        if !entries.is_empty() {
             self.asked
                 .lock()
-                .retain(|(b, _)| chosen.iter().all(|c| c.id != b.id));
-            node.store.apply(ops);
+                .retain(|(b, _)| entries.iter().all(|id| *id != b.id));
             node.flusher.note_write();
         }
         let holders = node.config.holders.iter().any(|h| *h != node.device);
-        let own = chosen.iter().any(|b| b.id.device == node.device);
-        Forgotten {
+        let own = entries.iter().any(|id| id.device == node.device);
+        Ok(Forgotten {
             last_copy_risk: own && !holders,
             pieces,
-            entries: chosen.into_iter().map(|b| b.id).collect(),
-        }
+            entries,
+        })
     }
 
     /// The blob heads of the log, as they stand at start, whose pieces are
@@ -2814,6 +2873,8 @@ impl HeldHeap {
     /// chosen it removes every piece held and `assembled/<entry>` and writes
     /// `forgotten/<entry>`. The entries, their markers and the register are untouched, so the
     /// value is owed again when it is a head again or a caller reads it ([`Self::kept_entry`]).
+    /// Whether a value is the value of a head is decided again as the batch is applied: one
+    /// that became a head again since it was chosen keeps its pieces.
     /// [`Forgotten::last_copy_risk`] warns that a value this device wrote is among them and the
     /// node names no holder.
     ///
@@ -2828,7 +2889,7 @@ impl HeldHeap {
     pub async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError> {
         let inner = &self.inner;
         check_forget(&which)?;
-        let chosen = {
+        let (chosen, all_or_none) = {
             let log = inner.log.lock();
             inner.check_reader(&log)?;
             match which {
@@ -2840,15 +2901,18 @@ impl HeldHeap {
                             chosen.push(blob);
                         }
                     }
-                    chosen
+                    (chosen, true)
                 }
                 Forget::Below {
                     path_prefix,
                     keep_last,
-                } => inner.older(&self.node, &log, &path_prefix, keep_last),
+                } => (
+                    inner.older(&self.node, &log, &path_prefix, keep_last),
+                    false,
+                ),
             }
         };
-        Ok(inner.drop_pieces(&self.node, chosen))
+        inner.drop_pieces(&self.node, chosen, all_or_none)
     }
 
     /// [`Log::write_at`] for a reader: a person outside a sealed space's audience, or an entry

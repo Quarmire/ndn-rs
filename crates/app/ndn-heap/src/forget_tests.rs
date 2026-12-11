@@ -363,6 +363,99 @@ async fn a_piece_for_a_forgotten_value_is_kept_only_while_it_is_owed() {
     );
 }
 
+/// The last piece of a forgotten value owed again arrives while an earlier piece of it is
+/// missing (dropped in flight while it was not owed): the value is not marked whole, stays
+/// owed, and the gathering is told to go on (review M1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forgotten_value_is_marked_whole_only_with_every_piece_held() {
+    let (devs, node, heap) = alone().await;
+    let dev = &devs[0];
+    let (v1, _) = superseded(&heap).await;
+    let blob = blob_of(&heap, &v1, "/doc");
+    let kept: Vec<(ndn_foundation_types::Name, Bytes)> = dev
+        .store
+        .scan_under(&entry_name(&v1), 0)
+        .into_iter()
+        .filter(|(name, _)| parse_piece_name(name).is_some())
+        .collect();
+    assert!(kept.len() > 1);
+    heap.forget(Forget::Entries(vec![v1.clone()]))
+        .await
+        .unwrap();
+
+    heap.kept_entry(&v1, &n("/doc")).await.unwrap_err();
+    let some: Vec<StoreOp> = kept[1..]
+        .iter()
+        .map(|(name, wire)| StoreOp::Insert(name.clone(), wire.clone()))
+        .collect();
+    node.inner.keep_pieces(&space(), some);
+    assert!(
+        !node.inner.assembled(&space(), &blob),
+        "a piece is missing: not whole"
+    );
+    assert!(!whole_marker(dev, &v1) && forgotten_marker(dev, &v1));
+    assert_eq!(owed(&heap), vec![v1.clone()], "still owed");
+    let read = heap.kept_entry(&v1, &n("/doc")).await.unwrap_err();
+    assert!(matches!(read, HeapError::Unavailable { .. }), "{read:?}");
+}
+
+/// A value that becomes a head again between the choice of what to forget and its batch (a
+/// withdrawal of what superseded it lands there) keeps its pieces: `forget` decides under the
+/// log's lock as it applies (review M1). `Entries` refuses it as a current value, `Below`
+/// leaves it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_that_is_a_head_again_before_the_batch_keeps_its_pieces() {
+    for below in [false, true] {
+        let (devs, node, heap) = alone().await;
+        let v1 = heap.put(&n("/doc"), value(1), pieces()).await.unwrap();
+        let (over, packet) = forge(
+            &devs[1],
+            1,
+            None,
+            vec![v1.clone()],
+            put_body("/doc", "newer"),
+        );
+        assert_eq!(take(&node, packet).await, Outcome::Applied);
+        let before = held_pieces(&devs[0], &v1);
+        assert!(before > 0);
+
+        let held = heap.held();
+        let (space_inner, node_inner) = (std::sync::Arc::clone(&held.inner), node.inner.clone());
+        *held.inner.forget_seam.lock() = Some(Box::new(move || {
+            let routed = {
+                let mut log = space_inner.log.lock();
+                let fx = log.withdraw(&over.device, over.seq, Refusal::NotMember);
+                space_inner.route(&node_inner, &log, fx, false)
+            };
+            space_inner.finish(&node_inner, routed);
+        }));
+        let which = if below {
+            Forget::Below {
+                path_prefix: n("/doc"),
+                keep_last: 0,
+            }
+        } else {
+            Forget::Entries(vec![v1.clone()])
+        };
+        let got = heap.forget(which).await;
+        if below {
+            assert!(got.unwrap().entries.is_empty(), "a head again: left out");
+        } else {
+            assert!(
+                matches!(&got, Err(HeapError::BadRequest { why }) if why.contains("current value")),
+                "{got:?}"
+            );
+        }
+        assert_eq!(held_pieces(&devs[0], &v1), before, "below={below}: kept");
+        assert!(whole_marker(&devs[0], &v1) && !forgotten_marker(&devs[0], &v1));
+        assert_eq!(
+            heap.kept(&n("/doc")).await.unwrap().unwrap().bytes,
+            value(1),
+            "the head again is read"
+        );
+    }
+}
+
 /// A piece is proved against the `ROOT` of the entry the node still holds: after a forget a
 /// forged piece is refused and the genuine one accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
