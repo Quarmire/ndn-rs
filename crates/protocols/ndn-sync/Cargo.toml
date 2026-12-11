@@ -65,7 +65,7 @@ gloo-timers          = { version = "0.3", features = ["futures"] }
 wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 proptest = { workspace = true }
 # The durability conformance test (tests/durability.rs) runs `BackendStore`
 # over both on-disk engines in every `cargo test`, without feature flags: the

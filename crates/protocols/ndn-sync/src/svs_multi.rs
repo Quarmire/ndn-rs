@@ -637,4 +637,174 @@ mod tests {
         assert!(left.is_none(), "every sender is gone");
         assert!(inboxes.rx.is_empty());
     }
+
+    /// A face whose every outgoing Sync Interest is logged with its
+    /// (virtual) send time; `peer_in` forwards it to a peer when given.
+    fn logged_face(
+        peer_in: Option<mpsc::Sender<Bytes>>,
+    ) -> (mpsc::Sender<Bytes>, Arc<std::sync::Mutex<Vec<Instant>>>) {
+        let (send, mut send_rx) = mpsc::channel::<Bytes>(4096);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log2 = Arc::clone(&log);
+        tokio::spawn(async move {
+            while let Some(p) = send_rx.recv().await {
+                log2.lock().unwrap().push(Instant::now());
+                if let Some(peer) = &peer_in {
+                    let _ = peer.send(p).await;
+                }
+            }
+        });
+        (send, log)
+    }
+
+    fn count_in(log: &std::sync::Mutex<Vec<Instant>>, from: Instant, to: Instant) -> usize {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|t| **t >= from && **t < to)
+            .count()
+    }
+
+    fn backoff_cfg() -> SvsConfig {
+        SvsConfig {
+            sync_interval: Duration::from_secs(1),
+            jitter_ms: 0,
+            idle_backoff: Some(crate::IdleBackoff::default()),
+            ..Default::default()
+        }
+    }
+
+    /// The measurement harness: one node, `n` idle groups of one owner on
+    /// one driver, twenty minutes of virtual time; returns Sync Interests per
+    /// second over the last ten (the steady state).
+    async fn idle_rate(n: usize, config: SvsConfig) -> f64 {
+        fastrand::seed(7);
+        let (send, log) = logged_face(None);
+        let (_in, recv) = mpsc::channel::<Bytes>(16);
+        let driver = spawn_multi_svs("/owner/dev".parse().unwrap(), send, recv);
+        let start = Instant::now();
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let g: Name = format!("/owner/32=sync/s{i}").parse().unwrap();
+            handles.push(driver.join(g, config.clone()).await.expect("join"));
+        }
+        let half = Duration::from_secs(600);
+        tokio::time::sleep(half * 2).await;
+        count_in(&log, start + half, start + half * 2) as f64 / half.as_secs_f64()
+    }
+
+    /// Before/after table (`--nocapture` prints it): for every count of
+    /// idle spaces on the LAN and WAN presets, the back-off sends fewer
+    /// Sync Interests than the plain period.
+    #[tokio::test(start_paused = true)]
+    async fn measure_idle_sync_interests_per_second() {
+        for (tag, base) in [("lan", SvsConfig::lan()), ("wan", SvsConfig::wan())] {
+            for n in [1usize, 10, 100] {
+                let before = idle_rate(n, base.clone()).await;
+                let after = idle_rate(
+                    n,
+                    SvsConfig {
+                        idle_backoff: Some(crate::IdleBackoff::default()),
+                        ..base.clone()
+                    },
+                )
+                .await;
+                println!("idle-sync {tag} n={n}: before {before:.3}/s after {after:.3}/s");
+                assert!(
+                    after * 4.0 <= before,
+                    "{tag} n={n}: back-off {after}/s is not well under {before}/s"
+                );
+            }
+        }
+    }
+
+    /// An idle group stretches its period: far fewer Sync Interests in its
+    /// second minute than in its first ten seconds.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_group_backs_off() {
+        let (send, log) = logged_face(None);
+        let (_in, recv) = mpsc::channel::<Bytes>(16);
+        let driver = spawn_multi_svs("/node/a".parse().unwrap(), send, recv);
+        let start = Instant::now();
+        let _h = driver.join("/g".parse().unwrap(), backoff_cfg()).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let s = Duration::from_secs(1);
+        let early = count_in(&log, start, start + 10 * s) as f64 / 10.0;
+        let late = count_in(&log, start + 60 * s, start + 120 * s) as f64 / 60.0;
+        assert!(
+            late * 4.0 <= early,
+            "idle group did not back off: {early}/s early, {late}/s late"
+        );
+    }
+
+    /// After a local write the Sync Interest goes out at once and the
+    /// group is back on its base period.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_write_resets_the_back_off() {
+        let (send, log) = logged_face(None);
+        let (_in, recv) = mpsc::channel::<Bytes>(16);
+        let driver = spawn_multi_svs("/node/a".parse().unwrap(), send, recv);
+        let g: Name = "/g".parse().unwrap();
+        let _h = driver.join(g.clone(), backoff_cfg()).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let t0 = Instant::now();
+        driver.publish_at(g, 1).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let ms = Duration::from_millis(1);
+        assert_eq!(count_in(&log, t0, t0 + 10 * ms), 1, "not sent at once");
+        assert_eq!(
+            count_in(&log, t0 + 10 * ms, t0 + 1100 * ms),
+            1,
+            "next periodic not back on the base period"
+        );
+    }
+
+    /// A peer that backed off sees a write within the normal bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_backed_off_peer_sees_a_write_at_once() {
+        let (b_in, b_recv) = mpsc::channel::<Bytes>(4096);
+        let (a_in, a_recv) = mpsc::channel::<Bytes>(4096);
+        let (a_send, _) = logged_face(Some(b_in));
+        let (b_send, _) = logged_face(Some(a_in));
+        let a = spawn_multi_svs("/node/a".parse().unwrap(), a_send, a_recv);
+        let b = spawn_multi_svs("/node/b".parse().unwrap(), b_send, b_recv);
+        let g: Name = "/g".parse().unwrap();
+        let ha = a.join(g.clone(), backoff_cfg()).await.unwrap();
+        let mut hb = b.join(g.clone(), backoff_cfg()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        ha.publish("/node/a".parse().unwrap()).await.unwrap();
+        let upd = tokio::time::timeout(Duration::from_millis(100), hb.recv())
+            .await
+            .expect("peer did not see the write at once")
+            .expect("update");
+        assert_eq!((upd.publisher.as_str(), upd.high_seq), ("/node/a", 1));
+    }
+
+    /// A received vector with a newer counter returns the group to its base
+    /// period at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_vector_resets_the_back_off() {
+        let g: Name = "/g".parse().unwrap();
+        // The peer's Sync Interest carrying a newer counter, captured off its face.
+        let (b_send, mut b_out) = mpsc::channel::<Bytes>(16);
+        let (_b_in, b_recv) = mpsc::channel::<Bytes>(16);
+        let b = spawn_multi_svs("/node/b".parse().unwrap(), b_send, b_recv);
+        let _hb = b.join(g.clone(), backoff_cfg()).await.unwrap();
+        let _announce = b_out.recv().await.unwrap();
+        b.publish_at(g.clone(), 1).await;
+        let newer = b_out.recv().await.unwrap();
+
+        let (send, log) = logged_face(None);
+        let (a_in, recv) = mpsc::channel::<Bytes>(16);
+        let a = spawn_multi_svs("/node/a".parse().unwrap(), send, recv);
+        let _ha = a.join(g.clone(), backoff_cfg()).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let t0 = Instant::now();
+        a_in.send(newer).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            count_in(&log, t0, t0 + Duration::from_millis(1100)) >= 1,
+            "a newer vector did not return the group to its base period"
+        );
+    }
 }

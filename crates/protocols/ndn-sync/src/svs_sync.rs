@@ -33,6 +33,11 @@
 //!   peer's Interest *covers* the local vector, this timer is reset to a
 //!   fresh window — Interest-storm suppression, so a large group emits
 //!   ≈ one Interest per interval rather than one per member.
+//!   With [`SvsConfig::idle_backoff`] set ([`IdleBackoff`], opt-in), a
+//!   group idle for some periods stretches its period by doubling up to
+//!   a cap; a local publication or a received vector bringing anything
+//!   new returns it to the base period at once. Local only: no wire
+//!   change, and correctness never depends on the period.
 //! * **Suppression (reply-to-stale).** When an incoming Interest is
 //!   *behind* local state (a peer is missing data we hold), the node
 //!   does **not** wait for the next periodic tick. It schedules a
@@ -141,6 +146,36 @@ where
     unreachable!()
 }
 
+/// Idle back-off of a group's periodic Sync Interest: a local behaviour of
+/// this driver, never on the wire (a peer sees only a longer gap between
+/// one node's periodic Interests, which SVS already tolerates).
+///
+/// A group that has gone [`Self::after_periods`] periods with no new
+/// counter (local or heard) and no newly heard producer doubles its period
+/// at each further idle period, up to [`Self::max_factor`] ×
+/// [`SvsConfig::sync_interval`]. A local publication or a received vector
+/// that brings anything new returns it to the base period at once. The join
+/// announcement and the reply-to-stale path are untouched, so a node that
+/// speaks is still heard at once; only the time to notice a *silent* loss
+/// grows, to at most `max_factor` periods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleBackoff {
+    /// Idle periods at the base period before the period starts doubling.
+    pub after_periods: u32,
+    /// The longest period, as a multiple of the base period (at least 1).
+    pub max_factor: u32,
+}
+
+impl Default for IdleBackoff {
+    /// Three idle periods, then doubling up to 8× the base period.
+    fn default() -> Self {
+        Self {
+            after_periods: 3,
+            max_factor: 8,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SvsConfig {
     /// Default 30 s (ndnSVS reference).
@@ -203,6 +238,9 @@ pub struct SvsConfig {
     /// The producers the application vouches for (from signed data it
     /// holds): never displaced by one it does not ([`Self::max_producers`]).
     pub vouch: Option<ProducerVouch>,
+    /// Opt-in idle back-off of the periodic Sync Interest ([`IdleBackoff`]).
+    /// `None` (default, every preset): the period never stretches.
+    pub idle_backoff: Option<IdleBackoff>,
 }
 
 impl Default for SvsConfig {
@@ -221,6 +259,7 @@ impl Default for SvsConfig {
             auto_ack: true,
             max_producers: MAX_TRACKED_PRODUCERS,
             vouch: None,
+            idle_backoff: None,
         }
     }
 }
@@ -337,6 +376,10 @@ pub(crate) struct GroupCore {
     pub(crate) recorded: HashMap<String, (u64, u64)>,
     /// When this group next wants to emit a Sync Interest (periodic or suppressed).
     pub(crate) next_send: Instant,
+    /// Periodic Interests sent since the group last saw anything new (a local
+    /// publication, a newer counter or a newly heard producer); drives
+    /// [`SvsConfig::idle_backoff`].
+    pub(crate) idle_periods: u32,
     /// Gap updates awaiting delivery, coalesced per publisher (N-11 / NS-7): a
     /// re-advertised range widens the buffered `[low, high]` rather than queueing
     /// a second entry, and delivery never blocks the driver. Ordered by
@@ -373,6 +416,7 @@ impl GroupCore {
             suppressing: false,
             recorded: HashMap::new(),
             next_send,
+            idle_periods: 0,
             pending: BTreeMap::new(),
             update_tx,
             observed,
@@ -414,8 +458,31 @@ impl GroupCore {
             }
         } else {
             self.emit(send).await;
+            self.idle_periods = self.idle_periods.saturating_add(1);
         }
-        self.next_send = Instant::now() + jitter_interval(&self.config);
+        self.next_send = Instant::now() + self.period();
+    }
+
+    /// The next periodic delay: the jittered base period, stretched by the
+    /// idle back-off ([`IdleBackoff`]) when the group has been idle long
+    /// enough. Local only; nothing on the wire changes.
+    fn period(&self) -> Duration {
+        let base = jitter_interval(&self.config);
+        let Some(b) = self.config.idle_backoff else {
+            return base;
+        };
+        let doublings = self.idle_periods.saturating_sub(b.after_periods).min(31);
+        let factor = (1u32 << doublings).min(b.max_factor.max(1));
+        self.config.sync_interval * (factor - 1) + base
+    }
+
+    /// Something new reached the group: back to the base period at once.
+    fn wake_from_idle(&mut self) {
+        self.idle_periods = 0;
+        let base = Instant::now() + jitter_interval(&self.config);
+        if !self.suppressing && self.next_send > base {
+            self.next_send = base;
+        }
     }
 
     async fn emit(&self, send: &mpsc::Sender<Bytes>) {
@@ -455,6 +522,12 @@ impl GroupCore {
         } else {
             self.node.merge_deferred(&remote_sv).await
         };
+        // Anything new (a newer counter, a producer not heard before) ends idleness.
+        let fresh = !gaps.is_empty()
+            || remote_sv.iter().any(|e| {
+                e.name != *self.node.local_name()
+                    && !snapshot.iter().any(|s| s.node == e.name.to_string())
+            });
         // N-9: record the observed per-name high-water of each authenticated
         // entry naming this node (which the merge drops) or a producer the
         // vector tracks — strictly observational; and forget the producers
@@ -491,6 +564,9 @@ impl GroupCore {
             };
             coalesce_pending(&mut self.pending, update);
         }
+        if fresh {
+            self.wake_from_idle();
+        }
         if local_ahead {
             record_vector(&mut self.recorded, &remote_sv);
             if !self.suppressing {
@@ -500,7 +576,7 @@ impl GroupCore {
         } else if covers_local {
             self.suppressing = false;
             self.recorded.clear();
-            self.next_send = Instant::now() + jitter_interval(&self.config);
+            self.next_send = Instant::now() + self.period();
         }
     }
 
@@ -510,8 +586,9 @@ impl GroupCore {
         self.node.advance().await;
         self.suppressing = false;
         self.recorded.clear();
+        self.idle_periods = 0;
         self.emit(send).await;
-        self.next_send = Instant::now() + jitter_interval(&self.config);
+        self.next_send = Instant::now() + self.period();
     }
 
     /// A local publication whose seq the application numbers itself: the
@@ -521,8 +598,9 @@ impl GroupCore {
         self.node.advance_to(seq).await;
         self.suppressing = false;
         self.recorded.clear();
+        self.idle_periods = 0;
         self.emit(send).await;
-        self.next_send = Instant::now() + jitter_interval(&self.config);
+        self.next_send = Instant::now() + self.period();
     }
 
     /// Two-phase commit (D-44 / N-3): advance the deferred vector for a

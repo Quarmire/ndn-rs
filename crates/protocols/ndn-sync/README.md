@@ -15,6 +15,7 @@ to actual Interest/Data exchange.
 | `SyncError` | Error type for sync operations |
 | `join_svs_group()` | Start an SVS session; returns `SyncHandle` |
 | `SvsConfig` | SVS tuning: sync interval, group prefix, identity |
+| `IdleBackoff` | Opt-in, local-only idle back-off of a group's periodic Sync Interest (doubles up to a cap; reset at once by a local publication or anything new heard); no wire change |
 | `join_psync_group()` | Start a PSync session; returns `SyncHandle` |
 | `PSyncConfig` | PSync tuning: IBF size, sync prefix, IBLT parameters |
 
