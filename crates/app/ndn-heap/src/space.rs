@@ -2431,18 +2431,19 @@ impl SpaceInner {
         allow_last_copy: bool,
     ) -> Result<Forgotten, HeapError> {
         let holders = node.config.holders.iter().any(|h| *h != node.device);
-        if !allow_last_copy && !holders {
-            if let Some(own) = chosen.iter().find(|b| b.id.device == node.device) {
-                return Err(HeapError::BadRequest {
-                    why: format!(
-                        "{} is a value this device wrote and the node names no holder \
-                         (Config::holders): its pieces here may be its last copy anywhere, \
-                         and forgetting them may lose it for good; name a holder first, or \
-                         call forget with allow_last_copy to forget it anyway",
-                        own.id.name(&self.name)
-                    ),
-                });
-            }
+        if !allow_last_copy
+            && !holders
+            && let Some(own) = chosen.iter().find(|b| b.id.device == node.device)
+        {
+            return Err(HeapError::BadRequest {
+                why: format!(
+                    "{} is a value this device wrote and the node names no holder \
+                     (Config::holders): its pieces here may be its last copy anywhere, \
+                     and forgetting them may lose it for good; name a holder first, or \
+                     call forget with allow_last_copy to forget it anyway",
+                    own.id.name(&self.name)
+                ),
+            });
         }
         let named: Vec<(Blob, Vec<Name>)> = chosen
             .into_iter()
