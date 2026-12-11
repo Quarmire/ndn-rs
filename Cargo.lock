@@ -1760,6 +1760,7 @@ dependencies = [
  "rustix",
  "serde",
  "sha2 0.11.0",
+ "smallvec",
  "tempfile",
  "thiserror",
  "tokio",

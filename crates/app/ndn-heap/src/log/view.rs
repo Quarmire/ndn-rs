@@ -13,7 +13,7 @@ use super::{Log, decode_wire};
 use crate::error::Refusal;
 use crate::register::{Head, Write, decode_named, decode_refs};
 use crate::seal::{self, Keys};
-use crate::store::{Kind, Marker, named_key, supers_key};
+use crate::store::{Kind, Marker};
 use crate::wire::{self, Body, Entry, EntryRef, Payload, log_name, signed_digest};
 
 /// One write of an entry at one path: what a Put entry writes, or one put of a Puts entry.
@@ -72,18 +72,20 @@ impl<'a> View<'a> {
     }
 
     /// The entries that name `x`, digest included, in the `after` of their write at `path`
-    /// (applied ones): a ref to other bytes at `x`'s name is another record.
-    pub(super) fn namers(&self, x: &EntryRef, path: &Name) -> Vec<EntryRef> {
+    /// (applied ones), by the [`supers_key`](crate::store::supers_key) of the two: a ref to
+    /// other bytes at `x`'s name is another record.
+    pub(super) fn namers(&self, key: &Name) -> Vec<EntryRef> {
         self.store
-            .get(&supers_key(self.space, x, path))
+            .get(key)
             .and_then(|record| decode_refs(&record).ok())
             .unwrap_or_default()
     }
 
-    /// Every `(target, path)` whose `supers/` record lists the applied entry `x`.
-    pub(super) fn named(&self, x: &EntryRef) -> Vec<(EntryRef, Name)> {
+    /// Every `(target, path)` whose `supers/` record lists the applied entry whose
+    /// [`named_key`](crate::store::named_key) is `key`.
+    pub(super) fn named(&self, key: &Name) -> Vec<(EntryRef, Name)> {
         self.store
-            .get(&named_key(self.space, x))
+            .get(key)
             .and_then(|record| decode_named(&record).ok())
             .unwrap_or_default()
     }

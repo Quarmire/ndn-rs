@@ -21,15 +21,19 @@
 //! of what each path's winner is. What it must ask the store it asks through
 //! closures:
 //!
-//! - `namers(x, path)`: the entries that name `x` (its signed-region digest
+//! - `namers(key)`: the entries that name `x` (its signed-region digest
 //!   included) in the `after` of their write at `path`, read from the
-//!   `supers/` record of `x` at `path` ([`decode_refs`]). That record lists
+//!   `supers/` record at `key`, the [`supers_key`] of `x` at `path`
+//!   ([`decode_refs`]). That record lists
 //!   *applied* namers only, and lists namers of entries not held yet: an
 //!   entry whose write at a path names one that arrives later makes it no
 //!   head there. A ref across paths (a target that is known and writes
 //!   nothing at the namer's path) supersedes nothing and is not recorded.
-//! - `named(id)`: every `(x, path)` whose `supers/` record lists `id`, read
-//!   from `id`'s own `named/` record ([`decode_named`]): what a withdrawal of
+//!   A head at a path is a write no applied write there names, so its record
+//!   at that path is empty and is not read.
+//! - `named(key)`: every `(x, path)` whose `supers/` record lists `id`, read
+//!   from `id`'s own `named/` record at `key`, its [`named_key`]
+//!   ([`decode_named`]): what a withdrawal of
 //!   `id` undoes, known without opening `id` (a sealed entry whose key is gone
 //!   is withdrawn all the same).
 //! - `load(x)`: the heads the applied entry `x` makes, one per path it writes,
@@ -39,16 +43,20 @@
 //!
 //! [`restore`]: Register::restore
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_sync::StoreOp;
 use ndn_tlv::TlvWriter;
+use smallvec::SmallVec;
 
 use crate::HEADS_MAX;
-use crate::store::{Corrupt, heads_key, named_key, path_tlv, supers_key};
+use crate::chan::FastMap;
+use crate::store::{
+    Corrupt, heads_key, named_key, path_digest, path_tlv, supers_key, supers_key_at,
+};
 use crate::wire::{
     AFTER_MAX, EntryRef, WireError, each, fields, once, read_name, read_ref, tlv, write_path,
     write_ref,
@@ -181,8 +189,8 @@ pub(crate) struct Register {
     space: Name,
     /// Each path's heads, the winner first.
     paths: BTreeMap<Name, Vec<Head>>,
-    /// Which paths each entry is a head at.
-    at: HashMap<EntryRef, Vec<Name>>,
+    /// Which paths each entry is a head at: one for a Put entry, held inline.
+    at: FastMap<EntryRef, SmallVec<[Name; 1]>>,
 }
 
 /// The heads of each path a call touches as they were before it: the [`HEADS_MAX`] of highest
@@ -197,11 +205,15 @@ pub(crate) fn highest(heads: &[Head]) -> &[Head] {
 }
 
 /// The entries that name an entry in the `after` of their write at a path (read from the
-/// store).
-type Namers<'a> = &'a dyn Fn(&EntryRef, &Name) -> Vec<EntryRef>;
+/// store), by the [`supers_key`] of the two.
+type Namers<'a> = &'a dyn Fn(&Name) -> Vec<EntryRef>;
 
-/// Every `(target, path)` whose `supers/` record lists an entry (its `named/` record).
-type Named<'a> = &'a dyn Fn(&EntryRef) -> Vec<(EntryRef, Name)>;
+/// The `(target, path)` pairs of a `named/` record.
+type Pairs = Vec<(EntryRef, Name)>;
+
+/// Every `(target, path)` whose `supers/` record lists an entry (its `named/` record), by
+/// the entry's [`named_key`].
+type Named<'a> = &'a dyn Fn(&Name) -> Pairs;
 
 /// What the log knows of an applied entry: the heads it makes, one per path it writes,
 /// `None` when it is not held or not applied (derived from the entry, a sealed one after
@@ -217,7 +229,7 @@ impl Register {
         Register {
             space,
             paths: BTreeMap::new(),
-            at: HashMap::new(),
+            at: FastMap::default(),
         }
     }
 
@@ -244,26 +256,36 @@ impl Register {
         let mut out = Vec::new();
         // `id`'s own `named/` record, read only once a write names something: a write that
         // supersedes nothing (a first value at its path) adds no pair and reads nothing.
-        let mut recorded: Option<(Vec<(EntryRef, Name)>, usize)> = None;
+        let mut recorded: Option<(Name, Pairs, usize)> = None;
         for (head, after) in writes {
             let path = &head.path;
+            // The path is hashed once for every `supers/` key of this write.
+            let at = path_digest(path);
             for x in distinct(after, id) {
-                if self.writes_elsewhere(&x, path, load) {
+                // A ref to an entry that is known (a head, or held applied) and writes nothing
+                // at `path` supersedes nothing.
+                let head_here = self.is_head(&x, path);
+                if !head_here && load(&x).is_some_and(|hs| !hs.iter().any(|h| h.path == *path)) {
                     continue;
                 }
-                let mut namers_x = namers(&x, path);
+                let key = supers_key_at(&self.space, &x, at.clone());
+                // A head at `path` is one no applied write there names: its record is empty.
+                debug_assert!(!head_here || namers(&key).is_empty());
+                let mut namers_x = if head_here { Vec::new() } else { namers(&key) };
                 if !namers_x.contains(id) {
                     namers_x.push(id.clone());
                     namers_x.sort();
-                    out.push(StoreOp::Insert(
-                        self.supers_key(&x, path),
-                        encode_refs(&namers_x),
-                    ));
+                    out.push(StoreOp::Insert(key, encode_refs(&namers_x)));
                 }
-                let (recorded, _) = recorded.get_or_insert_with(|| {
-                    let held = named(id);
+                // An applied `id` lists every target of its writes in the `supers/` record of
+                // that target at that path, so a target that is still a head there means `id`
+                // is not applied, and an entry not applied has no `named/` record.
+                let (_, recorded, _) = recorded.get_or_insert_with(|| {
+                    let key = named_key(&self.space, id);
+                    debug_assert!(!head_here || named(&key).is_empty());
+                    let held = if head_here { Vec::new() } else { named(&key) };
                     let len = held.len();
-                    (held, len)
+                    (key, held, len)
                 });
                 let pair = (x.clone(), path.clone());
                 if !recorded.contains(&pair) {
@@ -273,18 +295,15 @@ impl Register {
             }
             // A write some applied write at its path already names, one that arrived first,
             // is not a head.
-            if !self.is_head(id, path) && namers(id, path).is_empty() {
+            if !self.is_head(id, path) && namers(&supers_key_at(&self.space, id, at)).is_empty() {
                 self.add_head(&mut touched, head.clone());
             }
         }
-        if let Some((mut recorded, held)) = recorded
+        if let Some((key, mut recorded, held)) = recorded
             && recorded.len() != held
         {
             recorded.sort();
-            out.push(StoreOp::Insert(
-                named_key(&self.space, id),
-                encode_named(&recorded),
-            ));
+            out.push(StoreOp::Insert(key, encode_named(&recorded)));
         }
         self.finish(touched, out)
     }
@@ -307,15 +326,17 @@ impl Register {
         for path in self.at.get(id).cloned().unwrap_or_default() {
             self.take_head(&mut touched, id, &path);
         }
-        let recorded = named(id);
+        let named_at = named_key(&self.space, id);
+        let recorded = named(&named_at);
         for (x, path) in &recorded {
-            let all = namers(x, path);
+            let key = supers_key(&self.space, x, path);
+            let all = namers(&key);
             let rest: Vec<EntryRef> = all.iter().filter(|r| *r != id).cloned().collect();
             if rest.len() != all.len() {
                 out.push(if rest.is_empty() {
-                    StoreOp::Remove(self.supers_key(x, path))
+                    StoreOp::Remove(key)
                 } else {
-                    StoreOp::Insert(self.supers_key(x, path), encode_refs(&rest))
+                    StoreOp::Insert(key, encode_refs(&rest))
                 });
             }
             if rest.is_empty()
@@ -326,7 +347,7 @@ impl Register {
             }
         }
         if !recorded.is_empty() {
-            out.push(StoreOp::Remove(named_key(&self.space, id)));
+            out.push(StoreOp::Remove(named_at));
         }
         self.finish(touched, out)
     }
@@ -418,7 +439,7 @@ impl Register {
     /// is proportional to.
     #[cfg(test)]
     pub(crate) fn head_count(&self) -> usize {
-        self.at.values().map(Vec::len).sum()
+        self.at.values().map(|paths| paths.len()).sum()
     }
 
     /// The `after` of a Put at `path` made now: its current heads, the
@@ -432,22 +453,9 @@ impl Register {
             .collect()
     }
 
-    fn supers_key(&self, x: &EntryRef, path: &Name) -> Name {
-        supers_key(&self.space, x, path)
-    }
-
     /// Whether `entry` is a head at `path`.
     fn is_head(&self, entry: &EntryRef, path: &Name) -> bool {
         self.at.get(entry).is_some_and(|paths| paths.contains(path))
-    }
-
-    /// Whether `x` is known (a head, or held applied) and writes nothing at `path`: a ref
-    /// to it from a write at `path` supersedes nothing.
-    fn writes_elsewhere(&self, x: &EntryRef, path: &Name, load: Load) -> bool {
-        if self.is_head(x, path) {
-            return false;
-        }
-        load(x).is_some_and(|heads| !heads.iter().any(|h| h.path == *path))
     }
 
     /// Put `head` at its path in rank order.

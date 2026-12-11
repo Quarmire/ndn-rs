@@ -838,8 +838,8 @@ impl Log {
             keys: &self.keys,
             devices: &self.devices,
         };
-        let namers = &|x: &EntryRef, path: &Name| view.namers(x, path);
-        let named = &|x: &EntryRef| view.named(x);
+        let namers = &|key: &Name| view.namers(key);
+        let named = &|key: &Name| view.named(key);
         let load = &|x: &EntryRef| view.head_of(x);
         let eff = if on {
             let writes: Vec<_> = view

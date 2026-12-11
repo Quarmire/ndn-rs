@@ -132,17 +132,29 @@ impl Kind {
     /// key is revoked. Per person, so that her records are counted and dropped by one prefix.
     pub(crate) const GRANTED: Kind = Kind("granted");
 
-    /// `/localhost/ndn-heap/<kind>`: the prefix of every key of the kind.
-    fn root(self) -> Name {
+    /// `/localhost/ndn-heap/<kind>/<rest>`: every key is built here, in one pass over its
+    /// components rather than one copy of the name per component.
+    fn key(self, rest: impl IntoIterator<Item = NameComponent>) -> Name {
         static ROOT: LazyLock<Name> =
             LazyLock::new(|| "/localhost/ndn-heap".parse().expect("a valid name"));
-        ROOT.clone().append(self.0)
+        let kind = NameComponent::generic(Bytes::from_static(self.0.as_bytes()));
+        Name::from_components(
+            ROOT.components()
+                .iter()
+                .cloned()
+                .chain(std::iter::once(kind))
+                .chain(rest),
+        )
+    }
+
+    /// `/localhost/ndn-heap/<kind>`: the prefix of every key of the kind.
+    fn root(self) -> Name {
+        self.key([])
     }
 
     /// `<kind>/<name>`: the components of `name` follow the kind.
     pub(crate) fn of(self, name: &Name) -> Name {
-        let root = self.root();
-        Name::from_components(root.components().iter().chain(name.components()).cloned())
+        self.key(name.components().iter().cloned())
     }
 
     /// Every `<kind>/<name>` the store holds, with the name and the value, in
@@ -166,20 +178,35 @@ impl Kind {
     /// name is a prefix of the names of spaces that extend it, so spelled as
     /// components a scan of one space's keys would list another's.
     pub(crate) fn listing(self, space: &Name) -> Name {
-        self.root().append_component(tlv_component(space))
+        self.key([tlv_component(space)])
     }
 
     /// `<kind>/<S>/<device>`, the device as one component too.
     pub(crate) fn device(self, space: &Name, device: &Name) -> Name {
-        self.listing(space).append_component(tlv_component(device))
+        self.key([tlv_component(space), tlv_component(device)])
     }
 
     /// `<kind>/<S>/<device>/<seq 8>`: the seq one component of 8 octets,
     /// big-endian, so names, which order by length and then bytes, order
     /// numerically.
     pub(crate) fn seq(self, space: &Name, device: &Name, seq: u64) -> Name {
+        self.seq_then(space, device, seq, None)
+    }
+
+    /// [`Self::seq`], then `last` if any: one pass for the keys that extend it.
+    fn seq_then(
+        self,
+        space: &Name,
+        device: &Name,
+        seq: u64,
+        last: impl IntoIterator<Item = NameComponent>,
+    ) -> Name {
         let seq = NameComponent::generic(Bytes::copy_from_slice(&seq.to_be_bytes()));
-        self.device(space, device).append_component(seq)
+        self.key(
+            [tlv_component(space), tlv_component(device), seq]
+                .into_iter()
+                .chain(last),
+        )
     }
 
     /// What follows [`Self::listing`] in `key` (nothing when `key` is not one
@@ -215,13 +242,16 @@ impl Kind {
 
     /// `<kind>/<S>/<person>`: the prefix of every [`Self::pair`] key of one person.
     pub(crate) fn person(self, space: &Name, person: &Name) -> Name {
-        self.listing(space).append_component(tlv_component(person))
+        self.key([tlv_component(space), tlv_component(person)])
     }
 
     /// `<kind>/<S>/<person>/<key>`, each as one component.
     pub(crate) fn pair(self, space: &Name, person: &Name, key: &Name) -> Name {
-        self.person(space, person)
-            .append_component(tlv_component(key))
+        self.key([
+            tlv_component(space),
+            tlv_component(person),
+            tlv_component(key),
+        ])
     }
 
     /// The person and key a [`Self::pair`] key of `space` names.
@@ -246,24 +276,35 @@ fn tlv_component(name: &Name) -> NameComponent {
 /// same name hides nothing, and the path so that a Puts entry's heads at its several paths
 /// are superseded one path at a time.
 pub(crate) fn supers_key(space: &Name, x: &EntryRef, path: &Name) -> Name {
-    supers_target(space, x).append_component(NameComponent::generic(Bytes::copy_from_slice(
-        &Sha256::digest(path_tlv(path)),
-    )))
+    supers_key_at(space, x, path_digest(path))
+}
+
+/// [`supers_key`] of `x` at the path whose [`path_digest`] is `at`: a write that names
+/// several entries hashes its path once.
+pub(crate) fn supers_key_at(space: &Name, x: &EntryRef, at: NameComponent) -> Name {
+    Kind::SUPERS.seq_then(space, &x.device, x.seq, [digest_component(x), at])
+}
+
+/// The last component of a [`supers_key`] at `path`: the SHA-256 of its `PATH` TLV.
+pub(crate) fn path_digest(path: &Name) -> NameComponent {
+    NameComponent::generic(Bytes::copy_from_slice(&Sha256::digest(path_tlv(path))))
 }
 
 /// `supers/<S>/<device>/<seq 8>/<digest>`: the prefix of every [`supers_key`] of `x`, and
-/// the whole key of a row of the form before paths ([`SUPERS_FORM`] 1).
+/// the whole key of a row of the form before paths ([`SUPERS_FORM`] 1), as the tests plant one.
+#[cfg(test)]
 pub(crate) fn supers_target(space: &Name, x: &EntryRef) -> Name {
-    Kind::SUPERS
-        .seq(space, &x.device, x.seq)
-        .append_component(NameComponent::generic(Bytes::copy_from_slice(&x.digest)))
+    Kind::SUPERS.seq_then(space, &x.device, x.seq, [digest_component(x)])
 }
 
 /// `named/<S>/<device>/<seq 8>/<digest>`: the `supers/` records that list the entry `x`.
 pub(crate) fn named_key(space: &Name, x: &EntryRef) -> Name {
-    Kind::NAMED
-        .seq(space, &x.device, x.seq)
-        .append_component(NameComponent::generic(Bytes::copy_from_slice(&x.digest)))
+    Kind::NAMED.seq_then(space, &x.device, x.seq, [digest_component(x)])
+}
+
+/// The signed-region digest of `x` as one component.
+fn digest_component(x: &EntryRef) -> NameComponent {
+    NameComponent::generic(Bytes::copy_from_slice(&x.digest))
 }
 
 /// The target of a `supers/` row of `space` in the form before paths
@@ -290,11 +331,10 @@ pub(crate) fn path_tlv(path: &Name) -> Bytes {
 /// The heads of one path: `heads/<S>/<sha256 of the path TLV>` (the path
 /// TLV, then `ENTRY_REF*`).
 pub(crate) fn heads_key(space: &Name, path_tlv: &[u8]) -> Name {
-    Kind::HEADS
-        .listing(space)
-        .append_component(NameComponent::generic(Bytes::copy_from_slice(
-            &Sha256::digest(path_tlv),
-        )))
+    Kind::HEADS.key([
+        tlv_component(space),
+        NameComponent::generic(Bytes::copy_from_slice(&Sha256::digest(path_tlv))),
+    ])
 }
 
 // -- Records ---------------------------------------------------------------------

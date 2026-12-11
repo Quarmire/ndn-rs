@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::store::{Kind, named_key, supers_key};
+use crate::store::Kind;
 use crate::test_kit::n;
 
 /// An entry as the log hands it over: its first write and, for a Puts entry,
@@ -123,20 +123,20 @@ impl Replica {
     }
 
     /// The log's `supers/` lookup over this replica's store.
-    fn lookup(store: &BTreeMap<Name, Bytes>) -> impl Fn(&EntryRef, &Name) -> Vec<EntryRef> + '_ {
-        |x, path| {
+    fn lookup(store: &BTreeMap<Name, Bytes>) -> impl Fn(&Name) -> Vec<EntryRef> + '_ {
+        |key| {
             store
-                .get(&supers_key(&space(), x, path))
+                .get(key)
                 .map(|b| decode_refs(b).expect("the register's own record decodes"))
                 .unwrap_or_default()
         }
     }
 
     /// The log's `named/` lookup over this replica's store.
-    fn named(store: &BTreeMap<Name, Bytes>) -> impl Fn(&EntryRef) -> Vec<(EntryRef, Name)> + '_ {
-        |x| {
+    fn named(store: &BTreeMap<Name, Bytes>) -> impl Fn(&Name) -> Vec<(EntryRef, Name)> + '_ {
+        |key| {
             store
-                .get(&named_key(&space(), x))
+                .get(key)
                 .map(|b| decode_named(b).expect("the register's own record decodes"))
                 .unwrap_or_default()
         }
