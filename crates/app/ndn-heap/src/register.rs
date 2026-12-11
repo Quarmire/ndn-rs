@@ -242,8 +242,9 @@ impl Register {
     ) -> Effects {
         let mut touched = Touched::new();
         let mut out = Vec::new();
-        let mut recorded = named(id);
-        let held = recorded.len();
+        // `id`'s own `named/` record, read only once a write names something: a write that
+        // supersedes nothing (a first value at its path) adds no pair and reads nothing.
+        let mut recorded: Option<(Vec<(EntryRef, Name)>, usize)> = None;
         for (head, after) in writes {
             let path = &head.path;
             for x in distinct(after, id) {
@@ -259,6 +260,11 @@ impl Register {
                         encode_refs(&namers_x),
                     ));
                 }
+                let (recorded, _) = recorded.get_or_insert_with(|| {
+                    let held = named(id);
+                    let len = held.len();
+                    (held, len)
+                });
                 let pair = (x.clone(), path.clone());
                 if !recorded.contains(&pair) {
                     recorded.push(pair);
@@ -271,7 +277,9 @@ impl Register {
                 self.add_head(&mut touched, head.clone());
             }
         }
-        if recorded.len() != held {
+        if let Some((mut recorded, held)) = recorded
+            && recorded.len() != held
+        {
             recorded.sort();
             out.push(StoreOp::Insert(
                 named_key(&self.space, id),
