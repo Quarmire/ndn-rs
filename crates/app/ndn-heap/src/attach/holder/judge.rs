@@ -72,6 +72,11 @@ pub(crate) fn row(record: &Record) -> Row<'_> {
             space: &r.space,
             needs: Right::Write,
         },
+        // Write: what the holder keeps of the space's values is the person's to drop.
+        Record::Forget(r) => Row::Space {
+            space: &r.space,
+            needs: Right::Write,
+        },
         Record::Serve(r) => Row::Space {
             space: &r.space,
             needs: Right::Write,
@@ -137,7 +142,8 @@ pub(crate) fn row(record: &Record) -> Row<'_> {
         | Record::CodeIs(_)
         | Record::SpacesAre(_)
         | Record::SpaceState(_)
-        | Record::Verified(_) => Row::Misdirected,
+        | Record::Verified(_)
+        | Record::Forgotten(_) => Row::Misdirected,
     }
 }
 

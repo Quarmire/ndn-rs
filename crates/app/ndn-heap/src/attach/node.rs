@@ -247,6 +247,8 @@ pub(crate) enum Expect {
     Kept,
     Spaces,
     Verified,
+    /// A `FORGET`'s `FORGOTTEN`.
+    Forgotten,
     /// A `CHAN_OPEN`'s `CHAN_OPENED`.
     Opened,
     /// A `CKPT_SIGN`'s `CKPT_SIGNED` or `CKPT_REFUSED`.
@@ -262,6 +264,7 @@ pub(crate) enum Answer {
     Kept(Vec<(WireItem, Option<Blob>)>),
     Spaces(Vec<Name>),
     Verified(Box<VerifiedAnswer>),
+    Forgotten(crate::space::Forgotten),
     Opened(Box<wire::ChanOpened>),
     Signed([u8; 64]),
     CkptRefused(wire::CkptRefused),
@@ -276,6 +279,7 @@ impl Answer {
             Answer::Kept(_) => Expect::Kept,
             Answer::Spaces(_) => Expect::Spaces,
             Answer::Verified(_) => Expect::Verified,
+            Answer::Forgotten(_) => Expect::Forgotten,
             Answer::Opened(_) => Expect::Opened,
             Answer::Signed(_) | Answer::CkptRefused(_) => Expect::Signed,
         }
@@ -982,6 +986,7 @@ impl Shared {
             Record::SpaceIs(r) => self.answer(r.req, Answer::SpaceIs(r.space)),
             Record::CodeIs(r) => self.answer(r.req, Answer::CodeIs(r.code)),
             Record::Verified(r) => self.answer(r.req, Answer::Verified(Box::new(r.answer))),
+            Record::Forgotten(r) => self.answer(r.req, Answer::Forgotten(r.forgotten)),
             Record::KeptIs(r) => self.on_kept_is(r, blob),
             Record::SpacesAre(r) => self.on_spaces_are(r),
             Record::Item(r) => self.on_item(r, blob),
@@ -1017,6 +1022,7 @@ impl Shared {
             | Record::Kept(_)
             | Record::KeptEntry(_)
             | Record::Earlier(_)
+            | Record::Forget(_)
             | Record::Watch(_)
             | Record::Unwatch(_)
             | Record::Serve(_)

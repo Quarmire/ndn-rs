@@ -1276,6 +1276,9 @@ impl Conn {
             Record::Earlier(r) => self
                 .admit(r.req)
                 .map(|f| (conn.verb_earlier(r, pass, f), false)),
+            Record::Forget(r) => self
+                .admit(r.req)
+                .map(|f| (conn.verb_forget(r, pass, f), false)),
             Record::Verify(r) => self
                 .admit(r.req)
                 .map(|f| (conn.verb_verify(r, pass, f), false)),
@@ -1407,6 +1410,7 @@ impl Conn {
             | Record::GrantChanged(_)
             | Record::HolderLeaving
             | Record::KeptIs(_)
+            | Record::Forgotten(_)
             | Record::Item(_)
             | Record::Notice(_)
             | Record::Question(_)

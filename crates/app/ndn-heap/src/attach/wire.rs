@@ -3,8 +3,8 @@
 //! it before anything is allocated.
 //!
 //! **Numbers.** The block `0x0700-0x07FF` is heap.md's. R6's (the attached `Heap`) records are
-//! `0x0781-0x07C5` (and `PUT_MANY`, `KEPT_ENTRY`, `EARLIER` at `0x075B`, `0x075D`, `0x075F`, in
-//! R9's block: R6's had no odd number left) and
+//! `0x0781-0x07C5` (and `PUT_MANY`, `KEPT_ENTRY`, `EARLIER`, `FORGET`, `FORGOTTEN` at `0x075B`,
+//! `0x075D`, `0x075F`, `0x0761`, `0x0763`, in R9's block: R6's had no odd number left) and
 //! its fields `0x07C7-0x07FF`; R9's (delegated channels) records are `0x0701-0x071F` and
 //! `READ_CLOSE` `0x0755`, its fields `0x0721-0x0753`. The person's verbs are
 //! ndn-agent's, `0x0800-0x083F`. Odd is critical, even skippable. Of the numbers the design left
@@ -64,6 +64,7 @@ use crate::chan::evidence::ChannelEvidence;
 use crate::chan::verbs::{Modes, Trust};
 use crate::chan::wire::{self as chan_wire, Bind, ChannelMode, RingOwner, Window};
 use crate::error::NextStep;
+use crate::space::FORGET_MAX;
 use crate::wire::EpochId;
 use crate::{
     ANSWER_MAX_CHANNEL, AppRefusal, Ask, DEADLINE_MAX, EntryId, Heads, Members, MembersChange,
@@ -98,6 +99,11 @@ pub const KEPT_ENTRY: u64 = 0x075D;
 /// Record `EARLIER` (A to H): `earlier`, one step back in a path's history; R6's kind, in R9's
 /// block as `PUT_MANY`. Answered `DONE` whose body lists the refs.
 pub const EARLIER: u64 = 0x075F;
+/// Record `FORGET` (A to H): `forget`, the pieces of superseded values dropped at the holder;
+/// R6's kind, in R9's block as `PUT_MANY`. Answered `FORGOTTEN`.
+pub const FORGET: u64 = 0x0761;
+/// Record `FORGOTTEN` (H to A): what a `FORGET` dropped; numbered as `FORGET`.
+pub const FORGOTTEN: u64 = 0x0763;
 /// Record `KEPT` (A to H).
 pub const KEPT: u64 = 0x0793;
 /// Record `KEPT_IS` (H to A).
@@ -306,8 +312,8 @@ pub const H_SINCE: u64 = 0x072C;
 pub const H_SLOTS: u64 = 0x0730;
 
 /// R6's records numbered outside its block: `PUT_MANY` at `0x075B`, `KEPT_ENTRY` at `0x075D`,
-/// `EARLIER` at `0x075F`.
-pub const R6_LATE_RECORDS: [u64; 3] = [PUT_MANY, KEPT_ENTRY, EARLIER];
+/// `EARLIER` at `0x075F`, `FORGET` at `0x0761` and `FORGOTTEN` at `0x0763`.
+pub const R6_LATE_RECORDS: [u64; 5] = [PUT_MANY, KEPT_ENTRY, EARLIER, FORGET, FORGOTTEN];
 
 /// The records of R6, in number order: the attach block `0x0781-0x07C5`.
 pub const R6_RECORDS: [u64; 31] = [
@@ -801,6 +807,27 @@ pub struct Earlier {
     pub path: Name,
     /// The entry.
     pub id: EntryId,
+}
+
+/// `FORGET`: forget the pieces of superseded values at the holder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forget {
+    /// The request id.
+    pub req: u64,
+    /// The space.
+    pub space: Name,
+    /// Which values: the entries named (`A_ENTRY{1..64}`), or the paths under a prefix
+    /// (`A_PATH?`, absent for every path, and `A_BODY{below, keep_last?}`).
+    pub which: crate::space::Forget,
+}
+
+/// `FORGOTTEN`: what a `FORGET` dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forgotten {
+    /// The request it answers.
+    pub req: u64,
+    /// What was dropped: the entries (`A_ENTRY{0..64}`), and `A_BODY{pieces?, risk?}`.
+    pub forgotten: crate::space::Forgotten,
 }
 
 /// One kept value (`A_ITEM`): a `Got` of kind `Kept`.
@@ -1517,6 +1544,10 @@ pub enum Record {
     KeptEntry(KeptEntry),
     /// `EARLIER`.
     Earlier(Earlier),
+    /// `FORGET`.
+    Forget(Forget),
+    /// `FORGOTTEN`.
+    Forgotten(Forgotten),
     /// `KEPT_IS`.
     KeptIs(KeptIs),
     /// `WATCH`.
@@ -1613,6 +1644,8 @@ impl Record {
             Record::Kept(_) => KEPT,
             Record::KeptEntry(_) => KEPT_ENTRY,
             Record::Earlier(_) => EARLIER,
+            Record::Forget(_) => FORGET,
+            Record::Forgotten(_) => FORGOTTEN,
             Record::KeptIs(_) => KEPT_IS,
             Record::Watch(_) => WATCH,
             Record::Item(_) => ITEM,
@@ -1667,6 +1700,8 @@ impl Record {
             Record::Kept(r) => Some(r.req),
             Record::KeptEntry(r) => Some(r.req),
             Record::Earlier(r) => Some(r.req),
+            Record::Forget(r) => Some(r.req),
+            Record::Forgotten(r) => Some(r.req),
             Record::KeptIs(r) => Some(r.req),
             Record::Watch(r) => Some(r.req),
             Record::Item(r) => Some(r.req),
@@ -1920,6 +1955,28 @@ static S_KEPT: Schema = Schema {
 static S_KEPT_ENTRY: Schema = Schema {
     what: "KEPT_ENTRY or EARLIER",
     fields: &[F_REQ, F_SPACE, F_PATH, one(A_ENTRY, "A_ENTRY")],
+};
+static S_FORGET: Schema = Schema {
+    what: "FORGET",
+    fields: &[
+        F_REQ,
+        F_SPACE,
+        many(A_ENTRY, "A_ENTRY"),
+        opt(A_PATH, "A_PATH"),
+        F_BODY,
+    ],
+};
+static S_FORGET_BODY: Schema = Schema {
+    what: "FORGET's body",
+    fields: &[opt(0x81, "below"), opt(0x83, "keep_last")],
+};
+static S_FORGOTTEN: Schema = Schema {
+    what: "FORGOTTEN",
+    fields: &[F_REQ, many(A_ENTRY, "A_ENTRY"), F_BODY],
+};
+static S_FORGOTTEN_BODY: Schema = Schema {
+    what: "FORGOTTEN's body",
+    fields: &[opt(0x81, "pieces"), opt(0x83, "risk")],
 };
 static S_KEPT_BODY: Schema = Schema {
     what: "KEPT's body",
@@ -2364,6 +2421,8 @@ fn schema_of(ty: u64) -> Option<&'static Schema> {
         PUT_MANY => &S_PUT_MANY,
         KEPT => &S_KEPT,
         KEPT_ENTRY | EARLIER => &S_KEPT_ENTRY,
+        FORGET => &S_FORGET,
+        FORGOTTEN => &S_FORGOTTEN,
         KEPT_IS => &S_KEPT_IS,
         WATCH => &S_WATCH,
         ITEM => &S_ITEM,
@@ -3894,6 +3953,62 @@ impl Record {
                 put_name(w, A_PATH, path, PATH_MAX, "A_PATH")?;
                 put_entry(w, A_ENTRY, id)?;
             }
+            Record::Forget(r) => {
+                put_req(w, r.req)?;
+                put_name(w, H_SPACE, &r.space, NAME_MAX, "a space name")?;
+                match &r.which {
+                    crate::space::Forget::Entries(ids) => {
+                        if ids.is_empty() || ids.len() > FORGET_MAX {
+                            return Err(WireError::TooMany {
+                                what: "the entries a FORGET names (1 to 64)",
+                                count: ids.len(),
+                                max: FORGET_MAX,
+                            });
+                        }
+                        ids.iter().try_for_each(|id| put_entry(w, A_ENTRY, id))?;
+                    }
+                    crate::space::Forget::Below {
+                        path_prefix,
+                        keep_last,
+                    } => {
+                        if !path_prefix.is_empty() {
+                            put_name(w, A_PATH, path_prefix, PATH_MAX, "A_PATH")?;
+                        }
+                        group(w, A_BODY, |w| {
+                            put_flag(w, 0x81);
+                            if *keep_last > 0 {
+                                put_nni(w, 0x83, u64::from(*keep_last));
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+            Record::Forgotten(r) => {
+                put_req(w, r.req)?;
+                let f = &r.forgotten;
+                if f.entries.len() > FORGET_MAX {
+                    return Err(WireError::TooMany {
+                        what: "the entries a FORGOTTEN lists",
+                        count: f.entries.len(),
+                        max: FORGET_MAX,
+                    });
+                }
+                f.entries
+                    .iter()
+                    .try_for_each(|id| put_entry(w, A_ENTRY, id))?;
+                if f.pieces > 0 || f.last_copy_risk {
+                    group(w, A_BODY, |w| {
+                        if f.pieces > 0 {
+                            put_nni(w, 0x81, f.pieces);
+                        }
+                        if f.last_copy_risk {
+                            put_flag(w, 0x83);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
             Record::KeptIs(r) => {
                 put_req(w, r.req)?;
                 if r.items.len() > LIST_MAX {
@@ -4719,6 +4834,73 @@ fn decode_attach(ty: u64, value: Bytes) -> Result<Record, WireError> {
             path: path_of(&f)?,
             id: entry_of(f.must(A_ENTRY)?, 2)?,
         }),
+        FORGET => {
+            let entries = list_of(
+                &f,
+                A_ENTRY,
+                1,
+                FORGET_MAX,
+                "the entries of a FORGET",
+                entry_of,
+            )?;
+            let b = body(&S_FORGET_BODY)?;
+            let below = match b.as_ref().and_then(|b| b.one(0x81)) {
+                Some(v) => flag(v).map(|()| true)?,
+                None => false,
+            };
+            let keep_last = b.as_ref().and_then(|b| b.one(0x83));
+            let path = f.one(A_PATH);
+            let which = match (below, entries.is_empty()) {
+                (true, true) => crate::space::Forget::Below {
+                    path_prefix: path
+                        .map(|v| name_of(v, PATH_MAX, "A_PATH"))
+                        .transpose()?
+                        .unwrap_or_else(Name::root),
+                    keep_last: keep_last.map(nni_u32).transpose()?.unwrap_or(0),
+                },
+                (false, false) if path.is_none() && keep_last.is_none() => {
+                    crate::space::Forget::Entries(entries)
+                }
+                _ => {
+                    return Err(bad(
+                        "a FORGET names 1 to 64 entries, or (with its body's below) a prefix \
+                         and keep_last: exactly one form",
+                    ));
+                }
+            };
+            Record::Forget(Forget {
+                req: req_of(&f)?,
+                space: space_of(&f)?,
+                which,
+            })
+        }
+        FORGOTTEN => {
+            let entries = list_of(
+                &f,
+                A_ENTRY,
+                1,
+                FORGET_MAX,
+                "the entries of a FORGOTTEN",
+                entry_of,
+            )?;
+            let b = body(&S_FORGOTTEN_BODY)?;
+            Record::Forgotten(Forgotten {
+                req: req_of(&f)?,
+                forgotten: crate::space::Forgotten {
+                    entries,
+                    pieces: b
+                        .as_ref()
+                        .and_then(|b| b.one(0x81))
+                        .map(nni)
+                        .transpose()?
+                        .unwrap_or(0),
+                    last_copy_risk: match b.as_ref().and_then(|b| b.one(0x83)) {
+                        Some(v) => flag(v).map(|()| true)?,
+                        None => false,
+                    },
+                },
+            })
+        }
         KEPT_IS => {
             let items = list_of(&f, A_ITEM, 1, LIST_MAX, "the items of a KEPT_IS", item_of)?;
             one_blob(

@@ -334,6 +334,19 @@ fn one_of_each() -> Vec<Record> {
                 digest: [1; 32],
             },
         }),
+        Record::Forget(wire::Forget {
+            req: 1,
+            space: space(),
+            which: crate::space::Forget::Entries(vec![crate::wire::EntryRef {
+                device: n("/alice/laptop"),
+                seq: 1,
+                digest: [1; 32],
+            }]),
+        }),
+        Record::Forgotten(wire::Forgotten {
+            req: 1,
+            forgotten: crate::space::Forgotten::default(),
+        }),
     ];
     // One record of each R9 type, from the codec's own vectors.
     let mut seen = BTreeSet::new();
@@ -357,7 +370,7 @@ enum Expect {
 fn every_record_type_has_a_row_in_the_judgment_table() {
     let expected = |ty: u64| -> Expect {
         match ty {
-            wire::PUT | wire::PUT_MANY | wire::SERVE => Expect::Needs(Right::Write),
+            wire::PUT | wire::PUT_MANY | wire::FORGET | wire::SERVE => Expect::Needs(Right::Write),
             wire::KEPT
             | wire::KEPT_ENTRY
             | wire::EARLIER

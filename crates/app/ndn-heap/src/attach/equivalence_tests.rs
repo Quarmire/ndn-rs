@@ -32,7 +32,7 @@ use crate::error::HeapError;
 use crate::node::tests::{boot, cfg, public, solo, space};
 use crate::query::{Query, Reply, ServeError};
 use crate::register::EntryId;
-use crate::space::{Heap, MembersChange, PUTS_MAX, PutOne, PutOptions};
+use crate::space::{Forget, Heap, MembersChange, PUTS_MAX, PutOne, PutOptions};
 use crate::test_kit::n;
 
 /// What a body runs against: the heap under test, a heap that writes the same space where the
@@ -437,6 +437,62 @@ async fn history_reads_superseded_values_and_walks_back_alike(fx: Fx) {
 }
 
 both!(history_reads_superseded_values_and_walks_back_alike, 4096);
+
+/// `forget` (spec §8.8): the same answers held and attached, the forgotten value unreadable on
+/// both, a head refused as a current value, the bounds refused before anything is sent.
+async fn forgetting_pieces_answers_alike(fx: Fx) {
+    let heap = &fx.heap;
+    let pieces = PutOptions {
+        pieces: true,
+        ..PutOptions::default()
+    };
+    let value = Bytes::from(vec![5u8; 2048]);
+    let old = heap.put(&n("/f"), value.clone(), pieces).await.unwrap();
+    let head = keep(heap, "/f", "newer").await;
+    assert_eq!(heap.kept_entry(&old, &n("/f")).await.unwrap().bytes, value);
+
+    let err = heap
+        .forget(Forget::Entries(vec![head.clone()]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, HeapError::BadRequest { why } if why.contains("this is a current value")),
+        "{err:?}"
+    );
+    let err = heap.forget(Forget::Entries(Vec::new())).await.unwrap_err();
+    assert!(matches!(err, HeapError::BadRequest { .. }), "{err:?}");
+    let err = heap
+        .forget(Forget::Below {
+            path_prefix: n("/a/b/c/d/e/f/g/h/i"),
+            keep_last: 0,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HeapError::BadName { .. }), "{err:?}");
+
+    let gone = heap
+        .forget(Forget::Entries(vec![old.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(gone.entries, vec![old.clone()]);
+    assert!(gone.pieces > 0);
+    assert!(
+        gone.last_copy_risk,
+        "the holder's own value, no holder named"
+    );
+    let err = heap.kept_entry(&old, &n("/f")).await.unwrap_err();
+    assert!(matches!(err, HeapError::Unavailable { .. }), "{err:?}");
+    let none = heap
+        .forget(Forget::Below {
+            path_prefix: Name::root(),
+            keep_last: 0,
+        })
+        .await
+        .unwrap();
+    assert!(none.entries.is_empty(), "{none:?}");
+}
+
+both!(forgetting_pieces_answers_alike, 4096);
 
 async fn members_list_the_owner_first_and_a_change_shows_at_once(fx: Fx) {
     let heap = &fx.heap;

@@ -536,6 +536,51 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
             format!("FD075F 45 {REQ1} {SPACE} {PATH} {}", e()),
         ),
         (
+            "forget entries",
+            Record::Forget(Forget {
+                req: 1,
+                space: n("/s"),
+                which: crate::space::Forget::Entries(vec![entry()]),
+            }),
+            format!("FD0761 3E {REQ1} {SPACE} {}", e()),
+        ),
+        (
+            "forget below a prefix",
+            Record::Forget(Forget {
+                req: 1,
+                space: n("/s"),
+                which: crate::space::Forget::Below {
+                    path_prefix: n("/k"),
+                    keep_last: 2,
+                },
+            }),
+            format!("FD0761 1C {REQ1} {SPACE} {PATH} FD07D5 05 81 00 83 01 02"),
+        ),
+        (
+            "forget below every path",
+            Record::Forget(Forget {
+                req: 1,
+                space: n("/s"),
+                which: crate::space::Forget::Below {
+                    path_prefix: Name::root(),
+                    keep_last: 0,
+                },
+            }),
+            format!("FD0761 12 {REQ1} {SPACE} FD07D5 02 81 00"),
+        ),
+        (
+            "forgotten",
+            Record::Forgotten(Forgotten {
+                req: 1,
+                forgotten: crate::space::Forgotten {
+                    entries: vec![entry()],
+                    pieces: 4,
+                    last_copy_risk: true,
+                },
+            }),
+            format!("FD0763 40 {REQ1} {} FD07D5 05 81 01 04 83 00", e()),
+        ),
+        (
             "put in pieces",
             Record::Put(Put {
                 req: 1,
@@ -1173,9 +1218,11 @@ fn the_golden_table_names_each_record_variant_once_at_least() {
             Record::PutMany(_) => 48,
             Record::KeptEntry(_) => 49,
             Record::Earlier(_) => 50,
+            Record::Forget(_) => 51,
+            Record::Forgotten(_) => 52,
         }
     }
-    let mut seen = [false; 51];
+    let mut seen = [false; 53];
     for (_, record, _) in goldens().into_iter().chain(r9_goldens()) {
         seen[index(&record)] = true;
     }
@@ -1532,7 +1579,10 @@ fn a_record_type_is_decoded_by_the_table_it_is_in_and_the_rest_is_unknown() {
     // R9's 17 records, R6's 31 and R6's one late record (PUT_MANY) are all there is.
     assert_eq!(R9_RECORDS.len(), 17);
     assert_eq!(R6_RECORDS.len(), 31);
-    assert_eq!(R6_LATE_RECORDS, [PUT_MANY, KEPT_ENTRY, EARLIER]);
+    assert_eq!(
+        R6_LATE_RECORDS,
+        [PUT_MANY, KEPT_ENTRY, EARLIER, FORGET, FORGOTTEN]
+    );
 }
 
 #[test]
@@ -1727,7 +1777,10 @@ fn the_registry_has_no_collision_and_the_right_parity() {
     );
     assert_eq!(r9[16], 0x0755);
     // R6's late records: in R9's block, between R9's last field and the block's free end.
-    assert_eq!([PUT_MANY, KEPT_ENTRY, EARLIER], [0x075B, 0x075D, 0x075F]);
+    assert_eq!(
+        [PUT_MANY, KEPT_ENTRY, EARLIER, FORGET, FORGOTTEN],
+        [0x075B, 0x075D, 0x075F, 0x0761, 0x0763]
+    );
     for ty in &r9 {
         assert_eq!(ty % 2, 1, "records are odd, critical: {ty:#06x}");
     }

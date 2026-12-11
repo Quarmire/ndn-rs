@@ -36,7 +36,10 @@ use crate::error::{Access, HeapError};
 use crate::log::Members;
 use crate::query::{Handler, ProofError, SERVE_PREFIXES_MAX, ServeError, Serving, VerifiedAnswer};
 use crate::register::{EntryId, Item};
-use crate::space::{MERGED_MAX, MembersChange, Merged, PutOne, PutOptions, SpaceCell, check_puts};
+use crate::space::{
+    Forget, Forgotten, MERGED_MAX, MembersChange, Merged, PutOne, PutOptions, SpaceCell,
+    check_forget, check_puts,
+};
 use crate::wire::{EpochId, PAYLOAD_MAX, check_path};
 
 /// What the handles on one attached space share.
@@ -497,6 +500,36 @@ impl AttachedSpace {
             Some(refs) if done.entry.is_none() => Ok(refs),
             _ => Err(self.protocol("DONE answered an EARLIER without the list of refs alone")),
         }
+    }
+
+    /// `FORGET`, answered `FORGOTTEN`: the held `forget` at the holder. Its bounds are refused
+    /// before anything is sent, as held.
+    pub(crate) async fn forget(&self, which: Forget) -> Result<Forgotten, HeapError> {
+        self.need(Right::Write)?;
+        check_forget(&which)?;
+        let space = self.shared.name.clone();
+        let answer = self
+            .shared
+            .node
+            .call(
+                |req| {
+                    Record::Forget(wire::Forget {
+                        req,
+                        space: space.clone(),
+                        which: which.clone(),
+                    })
+                },
+                None,
+                Expect::Forgotten,
+                Lane::Urgent,
+                Bound::Ordinary,
+            )
+            .await
+            .map_err(|f| f.heap(&space, Access::Write))?;
+        let Answer::Forgotten(forgotten) = answer else {
+            return Err(self.confused("FORGET"));
+        };
+        Ok(forgotten)
     }
 
     /// A path the codec refuses names no write: `BadName` before anything is sent, as held.

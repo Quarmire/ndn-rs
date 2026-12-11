@@ -512,6 +512,30 @@ impl Conn {
         .boxed()
     }
 
+    /// `FORGET`: the held `forget`, answered `FORGOTTEN`.
+    pub(super) fn verb_forget(
+        self: Arc<Self>,
+        r: wire::Forget,
+        pass: Pass,
+        flight: InFlight,
+    ) -> BoxFuture<'static, ()> {
+        async move {
+            let _flight = flight;
+            let heap = match self.reach(&pass) {
+                Ok(heap) => heap,
+                Err(e) => return self.refuse_heap(r.req, &e),
+            };
+            match heap.forget(r.which).await {
+                Ok(forgotten) => self.reply(Record::Forgotten(wire::Forgotten {
+                    req: r.req,
+                    forgotten,
+                })),
+                Err(e) => self.refuse_heap(r.req, &e),
+            }
+        }
+        .boxed()
+    }
+
     pub(super) fn verb_verify(
         self: Arc<Self>,
         r: Verify,
