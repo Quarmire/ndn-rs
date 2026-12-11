@@ -29,6 +29,11 @@ use super::types::{
 /// payload travels in pieces.
 pub(crate) const INLINE_MAX: usize = 6144;
 
+/// The most octets of a payload that MUST be written `INLINE`: a `BLOB` whose `SIZE` is this
+/// or less refuses the entry (§3.5, the band). Between this and [`INLINE_MAX`] the writer
+/// chooses.
+pub(crate) const BLOB_FLOOR: u64 = 1024;
+
 /// The most heads of its path a Put entry supersedes.
 pub(crate) const AFTER_MAX: usize = 8;
 
@@ -415,6 +420,10 @@ fn check_put(put: &PutBody) -> Result<(), WireError> {
             size: usize::try_from(*size).unwrap_or(usize::MAX),
             max: PAYLOAD_MAX as usize,
         }),
+        Payload::Blob { size, .. } if *size <= BLOB_FLOOR => Err(WireError::Malformed(
+            "a BLOB whose SIZE is 1,024 octets or fewer: a payload that small MUST be written \
+             INLINE (heap.md §3.5); the writer is broken, discard the entry",
+        )),
         Payload::Blob { .. } => Ok(()),
     }
 }

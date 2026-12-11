@@ -850,6 +850,198 @@ fn a_blob_entry_names_its_payload_by_size_and_root_and_refuses_an_absurd_size() 
     assert!(Entry::decode(&wire).is_err(), "a root is 32 octets");
 }
 
+/// The wire of a Put entry whose `BLOB`'s `SIZE` value is `size` as given (any width, so a
+/// decoder meets what an encoder would refuse), its `ROOT` kept.
+fn blob_with_size(size: &[u8]) -> Vec<u8> {
+    let carried = put(Payload::Blob {
+        size: 5000,
+        root: [4; 32],
+    });
+    let size = Bytes::copy_from_slice(size);
+    edit(&carried, &[tlv::BLOB], &|list| {
+        list.into_iter()
+            .map(|(t, v)| {
+                if t == tlv::SIZE {
+                    (t, size.clone())
+                } else {
+                    (t, v)
+                }
+            })
+            .collect()
+    })
+}
+
+/// What the band's floor refuses with: `Malformed`, saying to write the value `INLINE`.
+fn refused_by_the_floor(got: Result<impl std::fmt::Debug, WireError>) {
+    match got {
+        Err(WireError::Malformed(why)) => assert!(
+            why.contains("INLINE") && why.contains("1,024"),
+            "the refusal says what to do: {why}"
+        ),
+        other => panic!("a BLOB of 1,024 octets or fewer is refused as malformed: {other:?}"),
+    }
+}
+
+#[test]
+fn the_band_is_held_at_both_ends_on_both_sides() {
+    let blob = |size: u64| {
+        put(Payload::Blob {
+            size,
+            root: [4; 32],
+        })
+    };
+    let inline = |len: usize| put(Payload::Inline(Bytes::from(vec![1; len])));
+    // The floor: a BLOB of SIZE 0 or 1,024 is neither written nor read.
+    for size in [0, 1, BLOB_FLOOR] {
+        refused_by_the_floor(blob(size).encode());
+    }
+    for octets in [
+        &[0u8][..],
+        &[0, 0, 0, 0, 0, 0, 0, 0],
+        &[0x04, 0x00],
+        &[0, 0, 0x04, 0x00],
+    ] {
+        refused_by_the_floor(Entry::decode(&blob_with_size(octets)));
+    }
+    // 1,025 is in the writer's choice: both encodings are taken.
+    for entry in [blob(BLOB_FLOOR + 1), inline(BLOB_FLOOR as usize + 1)] {
+        let wire = entry.encode().unwrap();
+        assert_eq!(Entry::decode(&wire).unwrap(), entry);
+    }
+    assert!(Entry::decode(&blob_with_size(&[0x04, 0x01])).is_ok());
+    // The ceiling: an INLINE over 6,144 octets, written or read.
+    assert!(matches!(
+        inline(INLINE_MAX + 1).encode(),
+        Err(WireError::TooLarge { .. })
+    ));
+    let over = Bytes::from(vec![1; INLINE_MAX + 1]);
+    let wire = edit(&inline(1), &[], &|list| {
+        list.into_iter()
+            .map(|(t, v)| {
+                if t == tlv::INLINE {
+                    (t, over.clone())
+                } else {
+                    (t, v)
+                }
+            })
+            .collect()
+    });
+    assert!(matches!(
+        Entry::decode(&wire),
+        Err(WireError::TooLarge { .. })
+    ));
+    // Inside a sealed plaintext, the same band.
+    let sealed = |payload| PutBody {
+        path: n("/a"),
+        payload,
+    };
+    refused_by_the_floor(encode_sealed_plain(&sealed(Payload::Blob {
+        size: BLOB_FLOOR,
+        root: [4; 32],
+    })));
+    let plain = |size: &[u8]| {
+        serialize(&[
+            (tlv::PATH, Bytes::from_static(b"\x08\x01a")),
+            (
+                tlv::BLOB,
+                serialize(&[
+                    (tlv::SIZE, Bytes::copy_from_slice(size)),
+                    (tlv::ROOT, Bytes::from(vec![0; 32])),
+                ]),
+            ),
+        ])
+    };
+    refused_by_the_floor(decode_sealed_plain(&plain(&[0])));
+    refused_by_the_floor(decode_sealed_plain(&plain(&[0x04, 0x00])));
+    assert!(decode_sealed_plain(&plain(&[0x04, 0x01])).is_ok());
+    let at_choice = sealed(Payload::Inline(Bytes::from(vec![
+        1;
+        BLOB_FLOOR as usize + 1
+    ])));
+    let wire = encode_sealed_plain(&at_choice).unwrap();
+    assert_eq!(decode_sealed_plain(&wire).unwrap(), at_choice);
+    assert!(matches!(
+        encode_sealed_plain(&sealed(Payload::Inline(over.clone()))),
+        Err(WireError::TooLarge { .. })
+    ));
+    let over_plain = serialize(&[
+        (tlv::PATH, Bytes::from_static(b"\x08\x01a")),
+        (tlv::INLINE, over.clone()),
+    ]);
+    assert!(matches!(
+        decode_sealed_plain(&over_plain),
+        Err(WireError::TooLarge { .. })
+    ));
+    // A put of a Puts entry: INLINE only, at most 6,144, written or read.
+    let mut many = puts(&["/a", "/b"]);
+    let Body::Puts(body) = &mut many.body else {
+        unreachable!()
+    };
+    body.puts[0].value = over.clone();
+    assert!(matches!(many.encode(), Err(WireError::TooLarge { .. })));
+    let Body::Puts(body) = &many.body else {
+        unreachable!()
+    };
+    assert!(matches!(
+        encode_sealed_puts(body),
+        Err(WireError::TooLarge { .. })
+    ));
+}
+
+#[test]
+fn a_hostile_blob_is_refused_whatever_it_claims() {
+    // SIZE stated twice (the second says more than the first), ROOT missing, ROOT short, SIZE
+    // as no number, SIZE past PAYLOAD_MAX in eight octets, BLOB beside an INLINE.
+    let carried = put(Payload::Blob {
+        size: 5000,
+        root: [4; 32],
+    });
+    let twice = edit(&carried, &[tlv::BLOB], &|mut list| {
+        list.push((tlv::SIZE, Bytes::from_static(&[0x40, 0x00])));
+        list
+    });
+    assert!(matches!(
+        Entry::decode(&twice),
+        Err(WireError::Duplicate(_))
+    ));
+    let rootless = edit(&carried, &[tlv::BLOB], &|list| {
+        list.into_iter().filter(|(t, _)| *t != tlv::ROOT).collect()
+    });
+    assert!(matches!(
+        Entry::decode(&rootless),
+        Err(WireError::Missing(_))
+    ));
+    let short = edit(&carried, &[tlv::BLOB], &|list| {
+        list.into_iter()
+            .map(|(t, v)| {
+                if t == tlv::ROOT {
+                    (t, v.slice(..31))
+                } else {
+                    (t, v)
+                }
+            })
+            .collect()
+    });
+    assert!(Entry::decode(&short).is_err());
+    assert!(
+        Entry::decode(&blob_with_size(&[1, 2, 3])).is_err(),
+        "an NNI is 1, 2, 4 or 8 octets"
+    );
+    assert!(Entry::decode(&blob_with_size(&[])).is_err());
+    assert!(matches!(
+        Entry::decode(&blob_with_size(&(PAYLOAD_MAX + 1).to_be_bytes())),
+        Err(WireError::TooLarge { .. })
+    ));
+    let both = edit(&carried, &[], &|mut list| {
+        list.push((tlv::INLINE, Bytes::from_static(b"x")));
+        list
+    });
+    assert!(
+        Entry::decode(&both).is_err(),
+        "INLINE and BLOB: one payload"
+    );
+}
+
 #[test]
 fn grant_ask_seal_key_and_manifest_content_round_trip() {
     let grant = Grant {
