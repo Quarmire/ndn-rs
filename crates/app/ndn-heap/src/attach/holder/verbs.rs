@@ -434,8 +434,9 @@ impl Conn {
         .boxed()
     }
 
-    /// `KEPT_ENTRY`: the held `kept_entry`; the octets read are reserved before the one item is
-    /// sent (a value over the link's inline limit crosses as a blob).
+    /// `KEPT_ENTRY`: the held `kept_entry`; the octets of the value are reserved from the size
+    /// the held entry declares **before** it is read, and held until the one item is sent (a
+    /// value over the link's inline limit crosses as a blob).
     pub(super) fn verb_kept_entry(
         self: Arc<Self>,
         r: KeptEntry,
@@ -451,11 +452,7 @@ impl Conn {
             let Some(space) = pass.space().cloned() else {
                 return;
             };
-            let item = match heap.kept_entry(&r.id, &r.path).await {
-                Ok(item) => item,
-                Err(e) => return self.refuse_heap(r.req, &e),
-            };
-            let budget = match self.try_reserve(item.bytes.len() as u64 + 4096) {
+            let budget = match self.try_reserve(entry_cost(&heap, &r.id, &r.path)) {
                 Ok(budget) => budget,
                 Err(text) => {
                     return self.refuse_limit(
@@ -465,6 +462,10 @@ impl Conn {
                         Some(self.shared.limits.request_retry * 10),
                     );
                 }
+            };
+            let item = match heap.kept_entry(&r.id, &r.path).await {
+                Ok(item) => item,
+                Err(e) => return self.refuse_heap(r.req, &e),
             };
             let (value, blob) = value_of(&item.bytes);
             let record = Record::KeptIs(KeptIs {
@@ -637,4 +638,20 @@ fn read_cost(heap: &HeldHeap, path: &Name, all: bool) -> u64 {
             }
         })
         .sum()
+}
+
+/// What `KEPT_ENTRY` of `id` at `path` costs in octets, from the held entry before the value
+/// is read: the size of a value in pieces or the length of an inline one, and 4 KiB of fields.
+/// An entry this person may not read, or that cannot be read, costs the fields alone: the call
+/// refuses it.
+fn entry_cost(heap: &HeldHeap, id: &crate::register::EntryId, path: &Name) -> u64 {
+    let log = heap.inner.log.lock();
+    if heap.inner.check_reader(&log).is_err() {
+        return 4096;
+    }
+    4096 + match log.write_at(id, path).map(|at| at.value) {
+        Ok(Ok(bytes)) => bytes.len() as u64,
+        Ok(Err(blob)) => blob.size,
+        Err(_) => 0,
+    }
 }

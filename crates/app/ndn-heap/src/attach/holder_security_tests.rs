@@ -690,3 +690,61 @@ async fn forget_churn_is_refused_busy_over_the_bucket() {
         "twenty forgets cost a few: {ok} answered, {busy} refused"
     );
 }
+
+// -- ndn-heap review M2: KEPT_ENTRY reserves before it reads ----------------------------------
+
+/// A `KEPT_ENTRY` of a superseded value larger than the connection's budget is refused `Busy`
+/// before the value is read: the octets are reserved from the size the held entry declares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_entry_reserves_the_value_before_it_reads_it() {
+    use crate::test_kit::Metered;
+    let mut dev = crate::node::tests::solo().await;
+    let metered = Arc::new(Metered::new(Arc::clone(&dev.store)));
+    dev.store = Arc::clone(&metered) as Arc<dyn ndn_sync::DataStore>;
+    let budget = 1024 * 1024;
+    let bed = Bed::on(
+        dev,
+        limited(|l| {
+            l.blob_octets_per_connection = budget;
+        }),
+    )
+    .await;
+    bed.rig.auth.set("reader", &[(space(), Right::Read)]);
+    let size = 3 * 1024 * 1024;
+    let old = bed
+        .heap
+        .put(&n("/big"), octets(size, 7), PutOptions::default())
+        .await
+        .unwrap();
+    bed.heap
+        .put(
+            &n("/big"),
+            Bytes::from_static(b"small"),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let attached = bed.rig.attach("reader");
+    let app = &attached.app;
+
+    metered.reset();
+    let req = app.req();
+    let answer = app
+        .call(Record::KeptEntry(wire::KeptEntry {
+            req,
+            space: space(),
+            path: n("/big"),
+            id: old,
+        }))
+        .await;
+    let Record::Refused(r) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(r.reason, AttachReason::Busy.number());
+    assert!(text(&r).contains("blob octets"), "{}", text(&r));
+    let read = metered.octets_read();
+    assert!(
+        read < 64 * 1024,
+        "a value of {size} octets over the budget is refused before it is read ({read} read)"
+    );
+}

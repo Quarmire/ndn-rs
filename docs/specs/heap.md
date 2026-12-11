@@ -4974,7 +4974,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | `PUT` | rated in count and in octets (§16.8.4); `put` or `put_merged`; a blob goes to `put` as the mapping's `Bytes` with no copy; the entry is stored and applied before `DONE`; a `PUT` already read **runs to completion** after the link is lost (§16.8.7) | `DONE` with `A_ENTRY` (`open` for a merge) |
 | `PUT_MANY` | rated as one `PUT` of the sum of its values' octets (§16.8.4); `put_many`; the entry is stored and applied before `DONE`; runs to completion after the link is lost, as a `PUT` | `DONE` with `A_ENTRY` |
 | `KEPT` | **reserves the octets of what it will read before it reads** (§16.8.3), then `kept` or `kept_all`, winner first, split across records with `A_MORE` (at most one blob to a record) | `KEPT_IS` |
-| `KEPT_ENTRY` | `kept_entry`; the octets read are reserved before the answer is sent (as `KEPT`'s growth past its estimate); a value over 112 KiB crosses as a blob | `KEPT_IS` |
+| `KEPT_ENTRY` | **reserves the octets of the value before it reads it**, from the size the held entry declares (a value in pieces) or the length of its inline value, and 4 KiB of fields (an entry the person may not read, or that cannot be read, reserves the fields and is refused by the call), then `kept_entry`; over the budget, `Busy` with nothing read; a value over 112 KiB crosses as a blob | `KEPT_IS` |
 | `EARLIER` | `earlier` | `DONE` with `A_BODY{open}` |
 | `FORGET` | `forget`, rated (`forget_rate`, §16.8.4) | `FORGOTTEN` |
 | `WATCH` | below | a stream |

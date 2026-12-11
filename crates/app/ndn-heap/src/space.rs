@@ -2137,7 +2137,7 @@ impl SpaceInner {
 
     /// The reader check of `get`: a sealed space shows nothing
     /// to a person outside its audience.
-    fn check_reader(&self, log: &Log) -> Result<(), HeapError> {
+    pub(crate) fn check_reader(&self, log: &Log) -> Result<(), HeapError> {
         if log.sealed() && !log.fold.is_reader(&log.person) {
             return Err(HeapError::Sealed {
                 space: self.name.clone(),
