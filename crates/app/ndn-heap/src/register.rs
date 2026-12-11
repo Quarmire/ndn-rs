@@ -29,8 +29,6 @@
 //!   entry whose write at a path names one that arrives later makes it no
 //!   head there. A ref across paths (a target that is known and writes
 //!   nothing at the namer's path) supersedes nothing and is not recorded.
-//!   A head at a path is a write no applied write there names, so its record
-//!   at that path is empty and is not read.
 //! - `named(key)`: every `(x, path)` whose `supers/` record lists `id`, read
 //!   from `id`'s own `named/` record at `key`, its [`named_key`]
 //!   ([`decode_named`]): what a withdrawal of
@@ -264,26 +262,23 @@ impl Register {
             for x in distinct(after, id) {
                 // A ref to an entry that is known (a head, or held applied) and writes nothing
                 // at `path` supersedes nothing.
-                let head_here = self.is_head(&x, path);
-                if !head_here && load(&x).is_some_and(|hs| !hs.iter().any(|h| h.path == *path)) {
+                if !self.is_head(&x, path)
+                    && load(&x).is_some_and(|hs| !hs.iter().any(|h| h.path == *path))
+                {
                     continue;
                 }
+                // The record is read even for a head here: a `supers/` row migrated from the
+                // form before paths may name a head (spec §4.3).
                 let key = supers_key_at(&self.space, &x, at.clone());
-                // A head at `path` is one no applied write there names: its record is empty.
-                debug_assert!(!head_here || namers(&key).is_empty());
-                let mut namers_x = if head_here { Vec::new() } else { namers(&key) };
+                let mut namers_x = namers(&key);
                 if !namers_x.contains(id) {
                     namers_x.push(id.clone());
                     namers_x.sort();
                     out.push(StoreOp::Insert(key, encode_refs(&namers_x)));
                 }
-                // An applied `id` lists every target of its writes in the `supers/` record of
-                // that target at that path, so a target that is still a head there means `id`
-                // is not applied, and an entry not applied has no `named/` record.
                 let (_, recorded, _) = recorded.get_or_insert_with(|| {
                     let key = named_key(&self.space, id);
-                    debug_assert!(!head_here || named(&key).is_empty());
-                    let held = if head_here { Vec::new() } else { named(&key) };
+                    let held = named(&key);
                     let len = held.len();
                     (key, held, len)
                 });
