@@ -88,7 +88,8 @@ use ndn_sync::{DataStore, StoreOp};
 use crate::error::{Cut, HeapError, NextStep, Refusal};
 use crate::fold::{Fold, Readers};
 use crate::register::{
-    EntryId, Head, HeadsChange, Item, Register, decode_refs, encode_named, encode_refs,
+    EntryId, Head, HeadsChange, Item, Register, decode_named, decode_refs, encode_named,
+    encode_refs,
 };
 use crate::reserve::{Flusher, Reservation, Ticket};
 use crate::revocation::Suspicion;
@@ -618,11 +619,14 @@ impl Log {
     }
 
     /// The `supers/` rows of a space stored before Puts entries (no `form/<S>`, or an older
-    /// form) rewritten in the current form, in one batch with `form/<S>` (spec §4.3): each
-    /// namer of an old row is filed under the path it writes (a namer that cannot be read,
-    /// under the target's path; neither readable, it is dropped: it named across paths,
-    /// which supersedes nothing), and each namer gets its `named/` record. Run after the keys
-    /// are restored, so a sealed namer opens.
+    /// form) rewritten in the current form, in one batch (spec §4.3): each namer of an old row
+    /// is filed under the path it writes (a namer that cannot be read, under the target's
+    /// path), merged with what the current form holds for it, and each namer's `named/` record
+    /// gets its pairs. A namer neither it nor its target can be read of yet (not held, or
+    /// sealed under a key not held) stays in its old row, and `form/<S>` is written only once
+    /// no old row is left: the open after its entries can be read, or the key that opens them
+    /// ([`Self::key_arrived`]), migrates it. Run after the keys are restored, so a sealed namer
+    /// opens.
     fn migrate_supers(&mut self) {
         let form = Kind::FORM.of(&self.space);
         if self.store.get(&form).as_deref() == Some(&[SUPERS_FORM][..]) {
@@ -631,45 +635,68 @@ impl Log {
         let rows = self.store.scan_under(&Kind::SUPERS.listing(&self.space), 0);
         let view = View::of(self);
         let mut named: BTreeMap<EntryRef, Vec<(EntryRef, Name)>> = BTreeMap::new();
+        let mut filed: BTreeMap<Name, Vec<EntryRef>> = BTreeMap::new();
         let mut ops = Vec::new();
+        let mut left_rows = 0usize;
         for (key, value) in rows {
             let Some(x) = store::parse_old_supers(&self.space, &key) else {
                 continue;
             };
-            ops.push(StoreOp::Remove(key.clone()));
             let Ok(namers) = decode_refs(&value) else {
                 tracing::warn!(%key, "a supers record that cannot be read is dropped; what it named is judged again when its namers are");
+                ops.push(StoreOp::Remove(key.clone()));
                 continue;
             };
             let at_target = view.paths_written(&x).and_then(|p| p.into_iter().next());
-            let mut by_path: BTreeMap<Name, Vec<EntryRef>> = BTreeMap::new();
+            let (count, mut left) = (namers.len(), Vec::new());
             for n in namers {
                 let path = view
                     .paths_written(&n)
                     .and_then(|p| p.into_iter().next())
                     .or_else(|| at_target.clone());
                 let Some(path) = path else {
-                    tracing::warn!(namer = %n.name(&self.space), target = %x.name(&self.space), "a ref whose namer and target cannot be read is dropped");
+                    left.push(n);
                     continue;
                 };
-                by_path.entry(path.clone()).or_default().push(n.clone());
+                filed
+                    .entry(supers_key(&self.space, &x, &path))
+                    .or_default()
+                    .push(n.clone());
                 named.entry(n).or_default().push((x.clone(), path));
             }
-            for (path, namers) in by_path {
-                ops.push(StoreOp::Insert(
-                    supers_key(&self.space, &x, &path),
-                    encode_refs(&namers),
-                ));
+            if left.is_empty() {
+                ops.push(StoreOp::Remove(key.clone()));
+            } else {
+                tracing::info!(%key, kept = left.len(), "a supers row whose namer and target cannot be read yet is kept; it is migrated once they can be");
+                left_rows += 1;
+                if left.len() < count {
+                    ops.push(StoreOp::Insert(key.clone(), encode_refs(&left)));
+                }
             }
         }
-        for (n, mut pairs) in named {
-            pairs.sort();
-            ops.push(StoreOp::Insert(
-                named_key(&self.space, &n),
-                encode_named(&pairs),
-            ));
+        for (key, mut namers) in filed {
+            if let Some(held) = self.store.get(&key) {
+                namers.extend(decode_refs(&held).unwrap_or_default());
+            }
+            namers.sort();
+            namers.dedup();
+            ops.push(StoreOp::Insert(key, encode_refs(&namers)));
         }
-        ops.push(StoreOp::Insert(form, Bytes::from_static(&[SUPERS_FORM])));
+        for (n, mut pairs) in named {
+            let key = named_key(&self.space, &n);
+            if let Some(held) = self.store.get(&key) {
+                pairs.extend(decode_named(&held).unwrap_or_default());
+            }
+            pairs.sort();
+            pairs.dedup();
+            ops.push(StoreOp::Insert(key, encode_named(&pairs)));
+        }
+        if left_rows == 0 {
+            ops.push(StoreOp::Insert(form, Bytes::from_static(&[SUPERS_FORM])));
+        }
+        if ops.is_empty() {
+            return;
+        }
         self.store.apply(ops);
         self.store.commit();
     }
@@ -1168,6 +1195,9 @@ impl Log {
         if let Some(Ok((name, stored))) = self.keys.record(&self.space, &epoch) {
             self.store.insert(name, stored);
         }
+        // An old `supers/` row the key opens is in the current form before what it opens is
+        // applied.
+        self.migrate_supers();
         self.queue.push(Scope::Closed);
         self.settle(&mut fx);
         (true, fx)

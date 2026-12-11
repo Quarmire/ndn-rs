@@ -3423,3 +3423,43 @@ async fn an_old_stores_supers_rows_are_read_in_the_current_form() {
     again.log.withdraw(&bob().name, p2.seq, Refusal::NotMember);
     assert_eq!(again.value("/a").as_deref(), Some("one"));
 }
+
+/// An old `supers/` row whose namer and target cannot be read at open (not held, or sealed
+/// under a key not held) is kept and the space is not marked in the current form (review L2):
+/// once they can be read, a later open migrates it, and the target is no head.
+#[tokio::test]
+async fn an_old_supers_row_that_cannot_be_read_yet_is_kept_until_it_can() {
+    let me = carol();
+    let mut r = rig(&me);
+    let mut owner = Chain::new(&phone());
+    let mut b = Chain::new(&bob());
+    r.applied(&creation(&mut owner));
+    let p1 = b.put("/a", "one");
+    let p2 = b.put_after("/a", "two", vec![p1.entry_ref()]);
+    r.flusher.flush().await.unwrap();
+    // An old store's row naming p2 over p1, neither of which this store holds.
+    let old = r.crash();
+    old.remove(&Kind::FORM.of(&space()));
+    let row = store::supers_target(&space(), &p1.entry_ref());
+    old.insert(row.clone(), crate::register::encode_refs([&p2.entry_ref()]));
+    let mut again = open_on(&old, &me);
+    assert!(
+        old.contains(&row),
+        "the row is kept while it cannot be read"
+    );
+    assert!(
+        !old.contains(&Kind::FORM.of(&space())),
+        "the space is not marked migrated while a row is left"
+    );
+
+    // The target arrives first, then the namer: p1 is superseded however they come.
+    again.applied(&p1);
+    again.applied(&p2);
+    again.flusher.flush().await.unwrap();
+    let store = again.crash();
+    let last = open_on(&store, &me);
+    assert!(store.contains(&Kind::FORM.of(&space())), "migrated now");
+    assert!(!store.contains(&row));
+    assert_eq!(last.value("/a").as_deref(), Some("two"));
+    assert_eq!(heads_at(&last, "/a"), vec![p2.entry_ref()]);
+}
