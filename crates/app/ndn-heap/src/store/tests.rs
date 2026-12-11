@@ -199,7 +199,16 @@ fn keys_live_under_the_local_prefix_and_never_confuse_a_space_with_one_that_exte
         Kind::SPACE.of(&s),
         Kind::STRUCTURAL.seq(&s, &device(), 1),
         heads_key(&s, b"path"),
-        supers_key(&s, &device(), 1, &[0; 32]),
+        supers_key(
+            &s,
+            &EntryRef {
+                device: device(),
+                seq: 1,
+                digest: [0; 32],
+            },
+            &n("/path"),
+        ),
+        Kind::FORM.of(&s),
         Kind::EPOCH.seq(&s, &device(), 1),
         Kind::EQUIVOCAL.of(&entry),
         Kind::SUSPECTED.of(&n("/alice/laptop/KEY/1")),

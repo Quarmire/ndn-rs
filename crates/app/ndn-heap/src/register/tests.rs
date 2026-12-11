@@ -14,15 +14,30 @@ use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::store::{Kind, supers_key};
+use crate::store::{Kind, named_key, supers_key};
 use crate::test_kit::n;
 
-/// An entry as the log hands it over.
+/// An entry as the log hands it over: its first write and, for a Puts entry,
+/// the writes of its other puts.
 #[derive(Clone, Debug)]
 struct Ent {
     id: EntryRef,
     write: Head,
     after: Vec<EntryRef>,
+    also: Vec<(Head, Vec<EntryRef>)>,
+}
+
+impl Ent {
+    /// Every write of the entry with the refs it carries: one per path.
+    fn writes(&self) -> impl Iterator<Item = (&Head, &[EntryRef])> {
+        std::iter::once((&self.write, self.after.as_slice()))
+            .chain(self.also.iter().map(|(h, a)| (h, a.as_slice())))
+    }
+
+    /// The heads the entry makes, as the log's `load` answers.
+    fn heads(&self) -> Vec<Head> {
+        self.writes().map(|(h, _)| h.clone()).collect()
+    }
 }
 
 fn space() -> Name {
@@ -55,6 +70,20 @@ fn ent(
         },
         id,
         after: after.iter().map(|e| e.id.clone()).collect(),
+        also: Vec::new(),
+    }
+}
+
+/// A Puts entry of device `/p<person>/d<device>`: one put per `(path, bytes,
+/// after)`.
+fn ents(person: u8, device: u8, seq: u64, digest: u8, puts: &[(&str, &str, &[&Ent])]) -> Ent {
+    let mut writes = puts
+        .iter()
+        .map(|(path, bytes, after)| ent(person, device, seq, digest, path, bytes, after));
+    let first = writes.next().expect("a put");
+    Ent {
+        also: writes.map(|e| (e.write, e.after)).collect(),
+        ..first
     }
 }
 
@@ -63,7 +92,7 @@ fn ent(
 struct Replica {
     reg: Register,
     store: BTreeMap<Name, Bytes>,
-    applied: BTreeMap<EntryRef, Head>,
+    applied: BTreeMap<EntryRef, Vec<Head>>,
     /// The head-set changes the register reported, in order.
     moved: Vec<HeadsChange>,
 }
@@ -94,34 +123,48 @@ impl Replica {
     }
 
     /// The log's `supers/` lookup over this replica's store.
-    fn lookup(store: &BTreeMap<Name, Bytes>) -> impl Fn(&EntryRef) -> Vec<EntryRef> + '_ {
-        |x| {
+    fn lookup(store: &BTreeMap<Name, Bytes>) -> impl Fn(&EntryRef, &Name) -> Vec<EntryRef> + '_ {
+        |x, path| {
             store
-                .get(&supers_key(&space(), &x.device, x.seq, &x.digest))
+                .get(&supers_key(&space(), x, path))
                 .map(|b| decode_refs(b).expect("the register's own record decodes"))
                 .unwrap_or_default()
         }
     }
 
+    /// The log's `named/` lookup over this replica's store.
+    fn named(store: &BTreeMap<Name, Bytes>) -> impl Fn(&EntryRef) -> Vec<(EntryRef, Name)> + '_ {
+        |x| {
+            store
+                .get(&named_key(&space(), x))
+                .map(|b| decode_named(b).expect("the register's own record decodes"))
+                .unwrap_or_default()
+        }
+    }
+
     fn take(&mut self, e: &Ent) -> Vec<ValueChange> {
-        self.applied.insert(e.id.clone(), e.write.clone());
+        self.applied.insert(e.id.clone(), e.heads());
+        let writes: Vec<Write> = e.writes().map(|(h, a)| (h.clone(), a.to_vec())).collect();
         let applied = &self.applied;
-        let fx = self
-            .reg
-            .apply(&e.write, &e.after, &Self::lookup(&self.store), &|x| {
-                applied.get(x).cloned()
-            });
+        let fx = self.reg.apply(
+            &e.id,
+            &writes,
+            &Self::lookup(&self.store),
+            &Self::named(&self.store),
+            &|x| applied.get(x).cloned(),
+        );
         self.run(fx)
     }
 
     fn refuse(&mut self, e: &Ent) -> Vec<ValueChange> {
         self.applied.remove(&e.id);
         let applied = &self.applied;
-        let fx = self
-            .reg
-            .withdraw(&e.id, &e.after, &Self::lookup(&self.store), &|x| {
-                applied.get(x).cloned()
-            });
+        let fx = self.reg.withdraw(
+            &e.id,
+            &Self::lookup(&self.store),
+            &Self::named(&self.store),
+            &|x| applied.get(x).cloned(),
+        );
         self.run(fx)
     }
 
@@ -173,23 +216,32 @@ impl Replica {
     }
 }
 
-/// The heads of every path by the definition: the applied entries no applied
-/// entry at their path names in its `after`.
+/// The heads of every path by the definition: the applied writes no applied
+/// write at their path names in its `after`.
 fn expected_heads(applied: &[&Ent]) -> BTreeMap<Name, BTreeSet<EntryRef>> {
-    let named: BTreeSet<&EntryRef> = applied
+    let at = |id: &EntryRef, path: &Name| {
+        applied
+            .iter()
+            .any(|t| t.id == *id && t.writes().any(|(h, _)| h.path == *path))
+    };
+    let named: BTreeSet<(EntryRef, Name)> = applied
         .iter()
-        .flat_map(|e| {
-            let at = &e.write.path;
-            e.after
+        .flat_map(|e| e.writes())
+        .flat_map(|(h, after)| {
+            after
                 .iter()
-                .filter(move |x| applied.iter().any(|t| t.id == **x && t.write.path == *at))
+                .filter(|x| at(x, &h.path))
+                .map(|x| (x.clone(), h.path.clone()))
+                .collect::<Vec<_>>()
         })
         .collect();
     let mut out: BTreeMap<Name, BTreeSet<EntryRef>> = BTreeMap::new();
-    for e in applied.iter().filter(|e| !named.contains(&e.id)) {
-        out.entry(e.write.path.clone())
-            .or_default()
-            .insert(e.id.clone());
+    for e in applied {
+        for (h, _) in e.writes() {
+            if !named.contains(&(e.id.clone(), h.path.clone())) {
+                out.entry(h.path.clone()).or_default().insert(e.id.clone());
+            }
+        }
     }
     out
 }
@@ -349,6 +401,7 @@ fn two_offline_writers_converge_on_the_highest_digest() {
         },
         id,
         after,
+        also: Vec::new(),
     };
     a.take(&c);
     b.take(&c);
@@ -586,6 +639,7 @@ fn memory_is_o_heads_not_o_entries() {
             },
             id,
             after: last.iter().map(|l| l.id.clone()).collect(),
+            also: Vec::new(),
         };
         r.take(&e);
         last = Some(e);
@@ -641,14 +695,19 @@ fn a_duplicate_changes_nothing_and_writes_nothing() {
     let b = ent(1, 1, 2, 9, "/f", "b", &[&a]);
     let mut r = Replica::new();
     r.take_all([&a, &b]);
+    let burst = ents(1, 2, 1, 3, &[("/f", "c", &[&b]), ("/g", "d", &[])]);
+    r.take(&burst);
     let before = (r.heads(), r.store.clone());
-    for e in [&a, &b, &a] {
+    for e in [&a, &b, &burst, &a] {
         let applied = &r.applied;
-        let fx = r
-            .reg
-            .apply(&e.write, &e.after, &Replica::lookup(&r.store), &|x| {
-                applied.get(x).cloned()
-            });
+        let writes: Vec<Write> = e.writes().map(|(h, a)| (h.clone(), a.to_vec())).collect();
+        let fx = r.reg.apply(
+            &e.id,
+            &writes,
+            &Replica::lookup(&r.store),
+            &Replica::named(&r.store),
+            &|x| applied.get(x).cloned(),
+        );
         assert!(
             fx.writes.is_empty() && fx.changes.is_empty(),
             "{:?} again",
@@ -688,7 +747,8 @@ fn a_persisted_head_whose_entry_is_gone_is_reported_not_dropped_silently() {
 
 // -- Arrival order ---------------------------------------------------------------------
 
-/// A generated history: `entries[i]` supersedes some of the entries before it.
+/// A generated history: `entries[i]` supersedes some of the entries before it. An entry
+/// with `also` is a Puts entry: it writes those paths too, each with its own refs.
 #[derive(Clone, Debug)]
 struct Shape {
     path: u8,
@@ -696,6 +756,7 @@ struct Shape {
     person: u8,
     digest: u8,
     after: Vec<usize>,
+    also: Vec<(u8, bool, Vec<usize>)>,
 }
 
 fn shapes() -> impl Strategy<Value = Vec<Shape>> {
@@ -706,26 +767,46 @@ fn shapes() -> impl Strategy<Value = Vec<Shape>> {
             0u8..3,
             0u8..6,
             prop::collection::vec(any::<usize>(), 0..4),
+            prop::collection::vec(
+                (
+                    0u8..3,
+                    any::<bool>(),
+                    prop::collection::vec(any::<usize>(), 0..3),
+                ),
+                0..3,
+            ),
         ),
         1..14,
     )
     .prop_map(|v| {
+        let picked = |i: usize, picks: Vec<usize>| -> Vec<usize> {
+            let mut after: Vec<usize> = if i == 0 {
+                Vec::new()
+            } else {
+                picks.into_iter().map(|p| p % i).collect()
+            };
+            after.sort_unstable();
+            after.dedup();
+            after
+        };
         v.into_iter()
             .enumerate()
-            .map(|(i, (path, removal, person, digest, picks))| {
-                let mut after: Vec<usize> = if i == 0 {
-                    Vec::new()
-                } else {
-                    picks.into_iter().map(|p| p % i).collect()
-                };
-                after.sort_unstable();
-                after.dedup();
+            .map(|(i, (path, removal, person, digest, picks, more))| {
+                // The other puts of a Puts entry, at paths distinct from each other's and
+                // from the first's.
+                let mut paths = BTreeSet::from([path]);
+                let also = more
+                    .into_iter()
+                    .filter(|(p, _, _)| paths.insert(*p))
+                    .map(|(p, removal, picks)| (p, removal, picked(i, picks)))
+                    .collect();
                 Shape {
                     path,
                     removal,
                     person,
                     digest,
-                    after,
+                    after: picked(i, picks),
+                    also,
                 }
             })
             .collect()
@@ -737,17 +818,19 @@ fn shapes() -> impl Strategy<Value = Vec<Shape>> {
 fn build(shapes: &[Shape]) -> Vec<Ent> {
     let mut out: Vec<Ent> = Vec::new();
     for (i, s) in shapes.iter().enumerate() {
-        let after: Vec<&Ent> = s.after.iter().map(|&j| &out[j]).collect();
-        let bytes = if s.removal { "" } else { "v" };
-        let e = ent(
-            s.person,
-            i as u8,
-            1,
-            s.digest,
-            &format!("/path{}", s.path),
-            bytes,
-            &after,
-        );
+        let value = |removal: bool| if removal { "" } else { "v" };
+        let path = |p: u8| format!("/path{p}");
+        let mut puts = vec![(path(s.path), value(s.removal), &s.after)];
+        puts.extend(s.also.iter().map(|(p, r, a)| (path(*p), value(*r), a)));
+        let puts: Vec<(String, &str, Vec<&Ent>)> = puts
+            .into_iter()
+            .map(|(p, v, after)| (p, v, after.iter().map(|&j| &out[j]).collect()))
+            .collect();
+        let puts: Vec<(&str, &str, &[&Ent])> = puts
+            .iter()
+            .map(|(p, v, a)| (p.as_str(), *v, a.as_slice()))
+            .collect();
+        let e = ents(s.person, i as u8, 1, s.digest, &puts);
         out.push(e);
     }
     out
@@ -864,5 +947,130 @@ fn a_heads_change_holds_the_heads_of_highest_rank_and_how_many_there_are() {
         r.reg.heads_of(&n("/f")).len(),
         max + 6,
         "the register keeps every head"
+    );
+}
+
+// -- Puts entries ----------------------------------------------------------------------
+
+/// The heads of `path` in rank order.
+fn heads_at(r: &Replica, path: &str) -> Vec<EntryRef> {
+    r.reg
+        .heads_of(&n(path))
+        .iter()
+        .map(|h| h.entry.clone())
+        .collect()
+}
+
+#[test]
+fn register_heads_are_entry_and_path() {
+    // One entry writes three paths: it is the head of each, three heads in all.
+    let burst = ents(
+        1,
+        1,
+        1,
+        7,
+        &[("/a", "1", &[]), ("/b", "2", &[]), ("/c", "", &[])],
+    );
+    let mut r = Replica::new();
+    r.take(&burst);
+    for path in ["/a", "/b", "/c"] {
+        assert_eq!(heads_at(&r, path), vec![burst.id.clone()], "{path}");
+    }
+    assert_eq!(r.reg.head_count(), 3, "one head per (entry, path)");
+    assert_eq!(r.value("/a"), Some(burst.id.clone()));
+    assert_eq!(r.value("/c"), None, "the put at /c removes it");
+    assert_eq!(
+        r.reg.winner(&n("/b")).map(|h| h.path.clone()),
+        Some(n("/b")),
+        "the head at /b is the put at /b"
+    );
+    let all = [&burst];
+    assert_eq!(
+        r.persisted(),
+        expected_heads(&all),
+        "a restart reads the same heads"
+    );
+}
+
+#[test]
+fn a_later_put_supersedes_one_path_of_a_puts_entry() {
+    let burst = ents(
+        1,
+        1,
+        1,
+        7,
+        &[("/a", "1", &[]), ("/b", "2", &[]), ("/c", "3", &[])],
+    );
+    let later = ent(2, 2, 1, 1, "/b", "two", &[&burst]);
+    // A ref to the burst from a path it does not write supersedes nothing.
+    let elsewhere = ent(2, 3, 1, 2, "/d", "x", &[&burst]);
+    for order in [[&burst, &later, &elsewhere], [&elsewhere, &later, &burst]] {
+        let mut r = Replica::new();
+        r.take_all(order);
+        assert_eq!(heads_at(&r, "/a"), vec![burst.id.clone()]);
+        assert_eq!(
+            heads_at(&r, "/b"),
+            vec![later.id.clone()],
+            "superseded at /b only"
+        );
+        assert_eq!(heads_at(&r, "/c"), vec![burst.id.clone()]);
+        assert_eq!(heads_at(&r, "/d"), vec![elsewhere.id.clone()]);
+        let all = [&burst, &later, &elsewhere];
+        assert_eq!(r.persisted(), expected_heads(&all));
+    }
+    // And a burst whose put at a path names that path's head supersedes it there only.
+    let one = ent(1, 1, 1, 9, "/a", "first", &[]);
+    let two = ent(1, 1, 2, 9, "/b", "first", &[]);
+    let burst = ents(2, 2, 1, 1, &[("/a", "next", &[&one]), ("/b", "next", &[])]);
+    let mut r = Replica::new();
+    r.take_all([&one, &two, &burst]);
+    assert_eq!(heads_at(&r, "/a"), vec![burst.id.clone()]);
+    assert_eq!(
+        heads_at(&r, "/b"),
+        vec![two.id.clone(), burst.id.clone()],
+        "the put at /b names nothing: two heads, the higher digest first"
+    );
+}
+
+#[test]
+fn withdrawing_a_puts_entry_restores_every_path() {
+    let a = ent(1, 1, 1, 5, "/a", "a", &[]);
+    let b = ent(1, 1, 2, 5, "/b", "b", &[]);
+    let c = ent(1, 1, 3, 5, "/c", "c", &[]);
+    let burst = ents(
+        2,
+        2,
+        1,
+        9,
+        &[
+            ("/a", "A", &[&a]),
+            ("/b", "B", &[&b]),
+            ("/c", "", &[&c]),
+            ("/d", "D", &[]),
+        ],
+    );
+    let mut r = Replica::new();
+    r.take_all([&a, &b, &c, &burst]);
+    assert_eq!(r.value("/b"), Some(burst.id.clone()));
+    assert_eq!(r.value("/c"), None);
+    let changes = r.refuse(&burst);
+    // Every path at once: each gets back what never having applied the burst leaves.
+    assert_eq!(r.value("/a"), Some(a.id.clone()));
+    assert_eq!(r.value("/b"), Some(b.id.clone()));
+    assert_eq!(r.value("/c"), Some(c.id.clone()));
+    assert_eq!(r.value("/d"), None);
+    assert_eq!(
+        changes.len(),
+        4,
+        "one change per path the burst wrote: {changes:?}"
+    );
+    assert_eq!(r.reg.head_count(), 3);
+    let kept = [&a, &b, &c];
+    assert_eq!(r.persisted(), expected_heads(&kept));
+    assert!(
+        !r.store
+            .keys()
+            .any(|k| k.has_prefix(&Kind::SUPERS.listing(&space()))),
+        "the burst's supers records are gone with it"
     );
 }

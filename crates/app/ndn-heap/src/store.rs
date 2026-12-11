@@ -19,11 +19,12 @@ use std::sync::{Arc, LazyLock};
 use bytes::Bytes;
 use ndn_foundation_types::{Name, NameComponent};
 use ndn_sync::{DataStore, StoreOp};
+use ndn_tlv::TlvWriter;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use crate::error::HeapError;
-use crate::wire::log_name;
+use crate::wire::{EntryRef, log_name, write_path};
 
 #[cfg(test)]
 mod tests;
@@ -48,6 +49,10 @@ pub(crate) struct Kind(&'static str);
 /// owner device tracks, so it gets a fresh epoch at start); 1 is the first half alone; 0
 /// (no record) judged every device of the owner's namespace as an owner device.
 pub(crate) const OWNER_RULE: u8 = 2;
+
+/// The form of the `supers/` records (spec §4.3, `form/<S>`): 2 is "keyed by the path the
+/// namer wrote" (since Puts entries); 1 (no record) had no path in the key.
+pub(crate) const SUPERS_FORM: u8 = 2;
 
 impl Kind {
     /// `verified/<entry name>`: that an entry's signature was verified
@@ -96,9 +101,15 @@ impl Kind {
     /// `heads/<S>/<sha256 of the path TLV>` ([`heads_key`]): the heads of one
     /// path.
     pub(crate) const HEADS: Kind = Kind("heads");
-    /// `supers/<S>/<device>/<seq 8>/<digest>` ([`supers_key`]): the entries
-    /// that name an entry in their `after`.
+    /// `supers/<S>/<device>/<seq 8>/<digest>/<sha256 of the path TLV>` ([`supers_key`]): the
+    /// entries that name an entry in the `after` of their write at that path.
     pub(crate) const SUPERS: Kind = Kind("supers");
+    /// `form/<S>`: the form of the space's `supers/` records (one octet, [`SUPERS_FORM`]).
+    /// A space with no such record, or an older one, has its rows rewritten at open.
+    pub(crate) const FORM: Kind = Kind("form");
+    /// `named/<S>/<device>/<seq 8>/<digest>` ([`named_key`]): every `(target, path)` whose
+    /// `supers/` record lists the entry: what its withdrawal undoes, without opening it.
+    pub(crate) const NAMED: Kind = Kind("named");
     /// `joined/<S>`: that an offer's answer admitted this device to the space
     /// `S` and the space's members do not list its person yet
     /// ([`crate::Node::note_joined`]): the admission the answer told
@@ -226,13 +237,50 @@ fn tlv_component(name: &Name) -> NameComponent {
     NameComponent::generic(name.encode_to_tlv())
 }
 
-/// The entries that name the entry `<device>/<seq>` with signed-region digest
-/// `digest` in their `after` (`ENTRY_REF*`). The digest is in the key so that
-/// a ref naming another packet at the same name hides nothing.
-pub(crate) fn supers_key(space: &Name, device: &Name, seq: u64, digest: &[u8; 32]) -> Name {
+/// The entries that name the entry `x` in the `after` of their write at `path`
+/// (`ENTRY_REF*`). The digest is in the key so that a ref naming another packet at the
+/// same name hides nothing, and the path so that a Puts entry's heads at its several paths
+/// are superseded one path at a time.
+pub(crate) fn supers_key(space: &Name, x: &EntryRef, path: &Name) -> Name {
+    supers_target(space, x).append_component(NameComponent::generic(Bytes::copy_from_slice(
+        &Sha256::digest(path_tlv(path)),
+    )))
+}
+
+/// `supers/<S>/<device>/<seq 8>/<digest>`: the prefix of every [`supers_key`] of `x`, and
+/// the whole key of a row of the form before paths ([`SUPERS_FORM`] 1).
+pub(crate) fn supers_target(space: &Name, x: &EntryRef) -> Name {
     Kind::SUPERS
-        .seq(space, device, seq)
-        .append_component(NameComponent::generic(Bytes::copy_from_slice(digest)))
+        .seq(space, &x.device, x.seq)
+        .append_component(NameComponent::generic(Bytes::copy_from_slice(&x.digest)))
+}
+
+/// `named/<S>/<device>/<seq 8>/<digest>`: the `supers/` records that list the entry `x`.
+pub(crate) fn named_key(space: &Name, x: &EntryRef) -> Name {
+    Kind::NAMED
+        .seq(space, &x.device, x.seq)
+        .append_component(NameComponent::generic(Bytes::copy_from_slice(&x.digest)))
+}
+
+/// The target of a `supers/` row of `space` in the form before paths
+/// (`supers/<S>/<device>/<seq 8>/<digest>`, no path component); `None` for a row in the
+/// current form or a key that is no such row.
+pub(crate) fn parse_old_supers(space: &Name, key: &Name) -> Option<EntryRef> {
+    let [device, seq, digest] = Kind::SUPERS.tail(space, key) else {
+        return None;
+    };
+    Some(EntryRef {
+        device: Name::decode_from_tlv(device.value.clone()).ok()?,
+        seq: u64::from_be_bytes(seq.value.as_ref().try_into().ok()?),
+        digest: digest.value.as_ref().try_into().ok()?,
+    })
+}
+
+/// The `PATH` TLV of `path`: what `heads/` and `supers/` keys hash.
+pub(crate) fn path_tlv(path: &Name) -> Bytes {
+    let mut w = TlvWriter::new();
+    write_path(&mut w, path);
+    w.finish()
 }
 
 /// The heads of one path: `heads/<S>/<sha256 of the path TLV>` (the path

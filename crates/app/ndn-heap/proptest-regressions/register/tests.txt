@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b88d7a41d38db2e51bbd0b5134bc9e65d4d76fb45beeb12d4ab3417c2247b154 # shrinks to shapes = [Shape { path: 0, removal: false, person: 0, digest: 0, after: [], also: [(1, false, [])] }], order_a = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], order_b = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+cc 877564f17a58f8873aa8da151ae90cea235ca90d4989a7698b4c9d4b0ac1075a # shrinks to shapes = [Shape { path: 0, removal: false, person: 0, digest: 0, after: [], also: [] }, Shape { path: 0, removal: false, person: 0, digest: 0, after: [], also: [] }, Shape { path: 0, removal: false, person: 0, digest: 0, after: [], also: [] }, Shape { path: 0, removal: false, person: 0, digest: 0, after: [], also: [(1, false, [])] }], order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], refused = [false, false, false, false, false, false, false, false, false, false, false, false, false, false], refusals = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], after_order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
