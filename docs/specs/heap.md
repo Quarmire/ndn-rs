@@ -3720,6 +3720,34 @@ decided show what they decided before.
 - **`Item.by` is the namespace of the held context governing the writer's
   device name** (§9.1), not a claim in the entry: a host that shows who wrote a
   value shows `by` and `writer`, and not the entry's bytes.
+- **Residuals of the review of lazy values, Puts entries and forgetting** (none open as a
+  defect; each is what the code does not do):
+  - *Band slack of a sealed `BLOB` (I1).* `SIZE` counts the ciphertext, so a sealed `BLOB`
+    of `SIZE` 1,025 to 1,052 may carry a plaintext of 1,024 octets or fewer, which §3.5
+    would have written `INLINE`. Accepted: the decoder judges what it can see, and the
+    plaintext's length is the writer's.
+  - *One `asked` set per space (I3).* `kept_entry` asks of every caller of a space share the
+    16 places of §8.5, oldest out: one caller's asks can push out another's. It costs the
+    pushed-out caller another turn (its next `kept_entry` asks again), never data.
+  - *A Puts entry is 32 heads for one signature (I4).* One Puts entry adds a head at up to 32
+    paths and rewrites their `heads/` records (the residual above, times 32), and the holder
+    rates `PUT_MANY` as one `PUT` of its octets. Accepted with the residual above: paid per
+    signature of a listed writer.
+  - *`forget` and a piece in flight.* `forget` looks up which pieces are held before it
+    takes the log's lock; a piece of an owed value that lands between the look and the batch
+    stays in the store, unnamed by the batch. It is a proved piece (served as any held piece)
+    and the next `forget` of the value removes it.
+  - *`Forget::Below`'s walk.* It keeps, per space and in memory, where it stopped, with the ids
+    met on the path it walks (memory proportional to that path's history) and the heads of the
+    path it is at (read under the lock once per path: proportional to that path's heads, the
+    residual above). A walk that reaches its end starts again from the heads at the next call,
+    so a host that calls it periodically reads up to `FORGET_VISIT_MAX` entries a call even
+    when nothing is left to forget.
+  - *Own means this device.* `forget`'s last-copy refusal (§8.8 rule 6) counts a value as own
+    when this device signed it; a value of another device of the same person is not refused.
+  - *An old `supers/` row waits for its entries.* A row whose namer and target cannot be read
+    at open is migrated at the next open, or when the epoch key that opens them is taken (§4.3
+    `form/<S>`); until then nothing reads it.
 
 ### 10.9 The sibling surface
 
