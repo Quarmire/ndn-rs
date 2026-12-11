@@ -64,7 +64,7 @@ pub fn piece_name(entry: &Name, kind: PieceKind) -> Name {
 }
 
 /// `<E>/32=piece`: the prefix of every piece of the entry named `entry`.
-pub(crate) fn pieces_of(entry: &Name) -> Name {
+fn pieces_of(entry: &Name) -> Name {
     entry.clone().append_component(kw(PIECE))
 }
 
@@ -137,6 +137,16 @@ impl Shape {
             let off = Self::offset(l);
             (0..self.width(l)).map(move |j| off + j)
         })
+    }
+
+    /// Every piece: the chunks in order, then the manifest nodes in heap order.
+    pub(crate) fn kinds(self) -> impl Iterator<Item = PieceKind> {
+        (0..self.chunks)
+            .map(PieceKind::Chunk)
+            .chain((1..=self.depth).flat_map(move |l| {
+                let off = Self::offset(l);
+                (0..self.width(l)).map(move |j| PieceKind::Manifest(off + j))
+            }))
     }
 
     /// How many pieces: chunks and manifest nodes.

@@ -2280,8 +2280,9 @@ signed entry and is never forgotten; a writer that wants a value forgettable
 writes it in pieces (§3.5, `PutOptions::pieces`).
 
 `forget` (§10.3) forgets in **one store batch**: it removes every piece of the
-value the store holds (`<entry name>/32=piece/…`), removes `assembled/<entry
-name>` and writes `forgotten/<entry name>` (§4.3). Then:
+value the store holds (`<entry name>/32=piece/…`, named from the value's `SIZE`
+by the shape of §8.1 and looked up by name: no piece is read), removes
+`assembled/<entry name>` and writes `forgotten/<entry name>` (§4.3). Then:
 
 1. **Serving.** A piece Interest for it is answered as for anything not held:
    Nacked (`NoRoute`, §7.6). That is the node saying it no longer holds them; a

@@ -177,6 +177,11 @@ impl<S: SyncBackend> DataStore for BackendStore<S> {
         self.backend.get(&name_key(name)).ok().flatten()
     }
 
+    /// The engine's key lookup: the value is not read.
+    fn contains(&self, name: &Name) -> bool {
+        self.backend.contains(&name_key(name)).unwrap_or(false)
+    }
+
     fn find_under(&self, prefix: &Name) -> Option<Bytes> {
         self.backend
             .first_under(&name_key(prefix))

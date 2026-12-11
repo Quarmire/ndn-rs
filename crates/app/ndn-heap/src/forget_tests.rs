@@ -502,3 +502,47 @@ async fn a_sealed_value_is_forgotten_as_a_public_one() {
     let read = heap.kept_entry(&v1, &n("/doc")).await.unwrap_err();
     assert!(matches!(read, HeapError::Unavailable { .. }), "{read:?}");
 }
+
+/// Forgetting names the pieces from the value's size: it reads no piece (review L3), so a
+/// forget of 64 values of 64 MiB costs their names, not their octets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forgetting_reads_no_piece() {
+    use std::sync::Arc;
+
+    use ndn_sync::{DataStore, MemoryStore};
+
+    use crate::test_kit::Metered;
+
+    let mut devs = world(&["/alice/laptop"]).await;
+    let metered = Arc::new(Metered::new(Arc::new(MemoryStore::new())));
+    devs[0].store = Arc::clone(&metered) as Arc<dyn DataStore>;
+    let (_node, _) = boot(&devs[0], cfg()).await;
+    let heap = _node.create(&space(), public()).await.unwrap();
+    let size = 300_000;
+    let v1 = heap
+        .put(&n("/doc"), Bytes::from(vec![3u8; size]), pieces())
+        .await
+        .unwrap();
+    heap.put(
+        &n("/doc"),
+        Bytes::from_static(b"two"),
+        PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let before = held_pieces(&devs[0], &v1);
+    assert!(before > 70, "{before} pieces");
+
+    metered.reset();
+    let gone = heap
+        .forget(Forget::Entries(vec![v1.clone()]))
+        .await
+        .unwrap();
+    let read = metered.octets_read();
+    assert!(
+        read < size / 10,
+        "forget read {read} octets from the store for a value of {size} in pieces"
+    );
+    assert_eq!(gone.pieces, before as u64, "every piece held is counted");
+    assert_eq!(held_pieces(&devs[0], &v1), 0);
+}

@@ -51,8 +51,8 @@ use crate::sync::{Group, TIMELINE};
 use crate::trust::{Judged, Listing};
 use crate::wire::{
     AUDIENCE_MAX, BLOB_FLOOR, ChunksBody, EpochId, GrantAsk, INLINE_MAX, MembersBody, Op,
-    PAYLOAD_MAX, Payload, Role, device_of, log_name, parse_log_name, parse_piece_name, pieces_of,
-    signed_digest_of,
+    PAYLOAD_MAX, Payload, Role, Shape, device_of, log_name, parse_log_name, parse_piece_name,
+    piece_name, signed_digest_of,
 };
 
 mod alerts;
@@ -2319,15 +2319,19 @@ impl SpaceInner {
     }
 
     /// Forget the pieces of `chosen` in one store batch: every piece held, `assembled/` out,
-    /// `forgotten/` in; and no more asks for them.
+    /// `forgotten/` in; and no more asks for them. The piece names follow from each value's
+    /// size ([`Shape`]): what is held is looked up by name, no piece is read.
     fn drop_pieces(&self, node: &NodeInner, chosen: Vec<Blob>) -> Forgotten {
         let mut ops = Vec::new();
         let mut pieces = 0u64;
         for blob in &chosen {
             let entry = blob.id.name(&self.name);
-            for (piece, _) in node.store.scan_under(&pieces_of(&entry), 0) {
-                ops.push(StoreOp::Remove(piece));
-                pieces += 1;
+            for kind in Shape::of(blob.size).kinds() {
+                let piece = piece_name(&entry, kind);
+                if node.store.contains(&piece) {
+                    ops.push(StoreOp::Remove(piece));
+                    pieces += 1;
+                }
             }
             ops.push(StoreOp::Remove(Kind::ASSEMBLED.of(&entry)));
             ops.push(StoreOp::Insert(
