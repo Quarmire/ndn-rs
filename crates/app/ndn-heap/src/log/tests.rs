@@ -3223,6 +3223,45 @@ async fn a_puts_entry_applies_every_path_as_one_entry_and_a_restart_reads_the_sa
     }
 }
 
+/// `put_many` with `merged: None` over paths that hold more heads together than one Puts entry
+/// can name (64) is not refused (review L1): the 64 refs go to the heads of highest rank, the
+/// winner of every path first, and the rest stay heads.
+#[tokio::test]
+async fn put_many_spreads_the_refs_of_one_entry_over_its_puts() {
+    let me = laptop();
+    let mut r = rig(&me);
+    r.members(members(Some(true), vec![add(1, "/bob", Role::Writer)]))
+        .await;
+    let mut b = Chain::new(&bob());
+    let paths: Vec<String> = (0..32).map(|i| format!("/p/{i}")).collect();
+    for path in &paths {
+        for k in 0..3 {
+            let p = b.put(path, &format!("bob {k}"));
+            r.applied(&p);
+        }
+        assert_eq!(heads_at(&r, path).len(), 3);
+    }
+    let winners: Vec<EntryRef> = paths.iter().map(|p| heads_at(&r, p)[0].clone()).collect();
+    let puts: Vec<(Name, Bytes, Option<Vec<EntryRef>>)> = paths
+        .iter()
+        .map(|p| (n(p), Bytes::from_static(b"mine"), None))
+        .collect();
+    let own = r.signed(|log| log.put_many(&puts, NOW)).await;
+    for (path, winner) in paths.iter().zip(&winners) {
+        let heads = heads_at(&r, path);
+        assert_eq!(
+            heads.len(),
+            2,
+            "{path}: own and one of bob's left: {heads:?}"
+        );
+        assert!(heads.contains(&own.id), "{path}");
+        assert!(
+            !heads.contains(winner),
+            "{path}: the winner was superseded first"
+        );
+    }
+}
+
 #[tokio::test]
 async fn withdrawing_a_puts_entry_restores_every_path() {
     let mut r = rig(&carol());

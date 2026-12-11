@@ -65,11 +65,15 @@ impl Log {
     }
 
     /// Sign, store and apply an own Puts entry: each of `puts` is a path, its value (inline,
-    /// empty for a removal) and the heads it merged (`None`: every head of the path held
-    /// now, as [`Log::put`]; `Some(ids)`: exactly `ids`, checked as [`Log::merged_after`]
-    /// checks them). The entry is refused before anything is signed when the format cannot
-    /// carry it ([`HeapError::TooLarge`] past `ENTRY_MAX` or, sealed, `SEALED_MAX`: split
-    /// the puts over several calls).
+    /// empty for a removal) and the heads it merged (`None`: the heads of the path held now,
+    /// as [`Log::put`]; `Some(ids)`: exactly `ids`, checked as [`Log::merged_after`] checks
+    /// them). One entry names at most `PUT_REFS_MAX` (64) heads in all: what the `Some` puts
+    /// name is taken first, and what is left is spread over the `None` puts by rank, the
+    /// winner of each path first, then the second head of each, and so on; a head it leaves
+    /// out stays a head, as for a plain Put with more heads than it can name. The entry is
+    /// refused before anything is signed when the format cannot carry it
+    /// ([`HeapError::TooLarge`] past `ENTRY_MAX` or, sealed, `SEALED_MAX`: split the puts over
+    /// several calls).
     pub(crate) fn put_many(
         &mut self,
         puts: &[(Name, Bytes, Option<Vec<EntryRef>>)],
@@ -79,14 +83,34 @@ impl Log {
         if let Some(ticket) = self.gate()? {
             return Ok(Step::Wait(ticket));
         }
+        let mut afters: Vec<Vec<EntryRef>> = Vec::with_capacity(puts.len());
+        for (path, _, merged) in puts {
+            afters.push(match merged {
+                None => Vec::new(),
+                Some(ids) => self.merged_after(path, ids)?,
+            });
+        }
+        let named: usize = afters.iter().map(Vec::len).sum();
+        let mut left = wire::PUT_REFS_MAX.saturating_sub(named);
+        let heads: Vec<Option<Vec<EntryRef>>> = puts
+            .iter()
+            .map(|(path, _, merged)| merged.is_none().then(|| self.register.after_for_put(path)))
+            .collect();
+        for rank in 0..AFTER_MAX {
+            for (after, heads) in afters.iter_mut().zip(&heads) {
+                if left == 0 {
+                    break;
+                }
+                if let Some(head) = heads.as_ref().and_then(|h| h.get(rank)) {
+                    after.push(head.clone());
+                    left -= 1;
+                }
+            }
+        }
         let mut body = PutsBody {
             puts: Vec::with_capacity(puts.len()),
         };
-        for (path, bytes, merged) in puts {
-            let after = match merged {
-                None => self.register.after_for_put(path),
-                Some(ids) => self.merged_after(path, ids)?,
-            };
+        for ((path, bytes, _), after) in puts.iter().zip(afters) {
             body.puts.push(PutAt {
                 path: path.clone(),
                 value: bytes.clone(),

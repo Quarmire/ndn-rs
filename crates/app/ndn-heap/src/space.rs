@@ -207,8 +207,10 @@ pub struct PutOne {
     /// The value, at most 6,144 octets (it is carried in the entry; a larger one is written
     /// with [`Heap::put`]); empty removes the path.
     pub bytes: Bytes,
-    /// `None`: the put supersedes every head of `path` held when the entry is signed, as
-    /// [`Heap::put`]. `Some(ids)`: exactly `ids`, as [`Heap::put_merged`].
+    /// `None`: the put supersedes the heads of `path` held when the entry is signed, as
+    /// [`Heap::put`], within what the entry can name: the 64 refs of one entry left by the
+    /// `Some` puts are spread over the `None` ones by rank, every path's winner first (the
+    /// rest stay heads). `Some(ids)`: exactly `ids`, as [`Heap::put_merged`].
     pub merged: Option<Vec<EntryId>>,
 }
 
@@ -2683,8 +2685,8 @@ impl HeldHeap {
     /// # Errors
     ///
     /// Before anything is signed: [`HeapError::BadRequest`] for fewer than 2 or more than
-    /// [`PUTS_MAX`] puts, a path named twice, a merge of more than [`MERGED_MAX`] ids, or more
-    /// than 64 superseded heads in all; [`HeapError::BadName`] for a path the codec refuses;
+    /// [`PUTS_MAX`] puts, a path named twice, a merge of more than [`MERGED_MAX`] ids, or
+    /// `Some` merges naming more than 64 heads in all; [`HeapError::BadName`] for a path the codec refuses;
     /// [`HeapError::TooLarge`] for a value over 6,144 octets (write it with [`Self::put`]) and
     /// for puts that do not fit one entry (8,000 octets, less in a sealed space): split them
     /// over several calls. Then whatever [`Self::put`] answers.

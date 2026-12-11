@@ -3147,12 +3147,16 @@ fewer heads leaves more heads, never fewer: it cannot hide another writer's edit
 
 **`put_many(puts)`** writes 2 to 32 distinct paths as **one** Puts entry (§3.5): one
 signature, one batch, applied, withdrawn and refused whole. Each
-`PutOne { path, bytes, merged }` is one put: `merged: None` supersedes every head of that
+`PutOne { path, bytes, merged }` is one put: `merged: None` supersedes the heads of that
 path held when it signs (as `put`), `Some(ids)` exactly `ids` (as `put_merged`, with its
-refusals, judged per path). An empty `bytes` removes that path. It returns the entry, which
+refusals, judged per path). One entry names at most 64 refs (`PUT_REFS_MAX`): the `Some`
+puts' are taken first, and what is left is **spread over the `None` puts by rank** (the
+winner of every path, then the second head of every path, and so on); a head left out
+stays a head, as for a `put` over more heads than it names. An empty `bytes` removes that
+path. It returns the entry, which
 each path's `Item::id` then names. It refuses before it signs anything: `BadRequest`
-(`FixRequest`) for fewer than 2 or more than 32 puts, for two puts at one path and for more
-than 64 refs in all; `BadName` for a path the codec refuses; and `TooLarge` (`FixName`) for a
+(`FixRequest`) for fewer than 2 or more than 32 puts, for two puts at one path and for
+`Some` merges naming more than 64 refs in all; `BadName` for a path the codec refuses; and `TooLarge` (`FixName`) for a
 value over 6,144 octets (each value is carried in the entry: write a larger one with `put`)
 and for puts that do not fit one entry (`ENTRY_MAX`, and `SEALED_MAX` in a sealed space):
 **split them over several calls**. Durability is `put`'s with `PutOptions::default()`: it
