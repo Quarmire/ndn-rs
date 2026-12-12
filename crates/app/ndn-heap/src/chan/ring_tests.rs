@@ -463,9 +463,10 @@ async fn the_welcome_is_written_after_the_receiver_attached_and_a_late_attach_mi
     let at = space();
     let ask = carol.ask_channel(&at, bob.name());
     let watching = async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The answer makes the ring; the receiver's attach then takes 400 ms, so once the ring is
+        // there nobody has attached yet and nothing is written.
+        eventually("the answer made the ring", || host.all().len() == 1).await;
         let rings = host.all();
-        assert_eq!(rings.len(), 1, "the answer made the ring");
         assert_eq!(rings[0].attaches(), 0, "nobody attached yet");
         assert_eq!(
             rings[0].published().1,
