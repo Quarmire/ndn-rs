@@ -144,14 +144,20 @@ impl<'a> View<'a> {
         Some(self.writes_of(r)?.into_iter().map(|w| w.path).collect())
     }
 
+    /// The writes of the applied entry `r`, opened; `None` when it is not held, not applied,
+    /// or not a write.
+    pub(super) fn applied_writes(&self, r: &EntryRef) -> Option<Vec<Wrote>> {
+        if self.status(&r.device, r.seq).is_some() {
+            return None;
+        }
+        self.writes_of(r)
+    }
+
     /// The heads the applied entry `r` makes, one per path; `None` when it is not held, not
     /// applied, or not a write. The register asks for them when an entry it superseded
     /// returns.
     pub(super) fn head_of(&self, r: &EntryRef) -> Option<Vec<Head>> {
-        if self.status(&r.device, r.seq).is_some() {
-            return None;
-        }
-        let writes = self.writes_of(r)?;
+        let writes = self.applied_writes(r)?;
         let person = &self.devices.get(&r.device)?.person;
         Some(
             writes

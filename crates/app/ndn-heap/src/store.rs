@@ -50,9 +50,11 @@ pub(crate) struct Kind(&'static str);
 /// (no record) judged every device of the owner's namespace as an owner device.
 pub(crate) const OWNER_RULE: u8 = 2;
 
-/// The form of the `supers/` records (spec §4.3, `form/<S>`): 2 is "keyed by the path the
-/// namer wrote" (since Puts entries); 1 (no record) had no path in the key.
-pub(crate) const SUPERS_FORM: u8 = 2;
+/// The form of the `supers/` records (spec §4.3, `form/<S>`): 3 is "every row lists only
+/// applied namers, as their applies file them, and the heads agree"; 2 was keyed by the path
+/// the namer wrote (since Puts entries), and its migration could file a namer that was not
+/// applied; 1 (no record) had no path in the key.
+pub(crate) const SUPERS_FORM: u8 = 3;
 
 impl Kind {
     /// `verified/<entry name>`: that an entry's signature was verified
@@ -307,11 +309,11 @@ fn digest_component(x: &EntryRef) -> NameComponent {
     NameComponent::generic(Bytes::copy_from_slice(&x.digest))
 }
 
-/// The target of a `supers/` row of `space` in the form before paths
-/// (`supers/<S>/<device>/<seq 8>/<digest>`, no path component); `None` for a row in the
-/// current form or a key that is no such row.
-pub(crate) fn parse_old_supers(space: &Name, key: &Name) -> Option<EntryRef> {
-    let [device, seq, digest] = Kind::SUPERS.tail(space, key) else {
+/// The target of a `supers/` row of `space`, in the current form
+/// (`supers/<S>/<device>/<seq 8>/<digest>/<path digest>`) or the form before paths (no path
+/// component); `None` for a key that is no such row.
+pub(crate) fn parse_supers(space: &Name, key: &Name) -> Option<EntryRef> {
+    let ([device, seq, digest] | [device, seq, digest, _]) = Kind::SUPERS.tail(space, key) else {
         return None;
     };
     Some(EntryRef {

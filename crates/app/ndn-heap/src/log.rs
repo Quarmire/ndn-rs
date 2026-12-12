@@ -88,8 +88,7 @@ use ndn_sync::{DataStore, StoreOp};
 use crate::error::{Cut, HeapError, NextStep, Refusal};
 use crate::fold::{Fold, Readers};
 use crate::register::{
-    EntryId, Head, HeadsChange, Item, Register, decode_named, decode_refs, encode_named,
-    encode_refs,
+    EntryId, Head, HeadsChange, Item, Register, decode_refs, encode_named, encode_refs,
 };
 use crate::reserve::{Flusher, Reservation, Ticket};
 use crate::revocation::Suspicion;
@@ -533,8 +532,8 @@ impl Log {
         log.restore_devices();
         log.replay_structural();
         log.restore_keys();
-        log.migrate_supers();
         log.restore_register()?;
+        log.migrate_supers();
         log.sync_kept(&mut Effects::default());
         // The own tip is the newest own entry held.
         let head = log.head();
@@ -618,86 +617,84 @@ impl Log {
         }
     }
 
-    /// The `supers/` rows of a space stored before Puts entries (no `form/<S>`, or an older
-    /// form) rewritten in the current form, in one batch (spec §4.3): each namer of an old row
-    /// is filed under the path it writes (a namer that cannot be read, under the target's
-    /// path), merged with what the current form holds for it, and each namer's `named/` record
-    /// gets its pairs. A namer neither it nor its target can be read of yet (not held, or
-    /// sealed under a key not held) stays in its old row, and `form/<S>` is written only once
-    /// no old row is left: the open after its entries can be read, or the key that opens them
-    /// ([`Self::key_arrived`]), migrates it. Run after the keys are restored, so a sealed namer
-    /// opens.
+    /// The `supers/` and `named/` records of a space stored in an earlier form (no `form/<S>`,
+    /// or an older one) made what the applies of the entries held make, in one batch (spec
+    /// §4.3), whatever order the entries came in: every row, old or current form, is dropped,
+    /// and each namer it lists that is applied now is filed again as its apply files it, at the
+    /// path of each write naming the target, unless the target is applied and writes nothing
+    /// there. A namer not applied (not held, held closed, or withdrawn) is filed by its own
+    /// apply if it ever is. Then every target's heads agree with the rows: an applied target
+    /// is a head at a path it writes exactly when no row there lists a namer. Run after the
+    /// keys and the register are restored, so a sealed namer opens and the heads are known.
     fn migrate_supers(&mut self) {
         let form = Kind::FORM.of(&self.space);
         if self.store.get(&form).as_deref() == Some(&[SUPERS_FORM][..]) {
             return;
         }
-        let rows = self.store.scan_under(&Kind::SUPERS.listing(&self.space), 0);
         let view = View::of(self);
-        let mut named: BTreeMap<EntryRef, Vec<(EntryRef, Name)>> = BTreeMap::new();
-        let mut filed: BTreeMap<Name, Vec<EntryRef>> = BTreeMap::new();
         let mut ops = Vec::new();
-        let mut left_rows = 0usize;
-        for (key, value) in rows {
-            let Some(x) = store::parse_old_supers(&self.space, &key) else {
+        let mut targets = BTreeSet::new();
+        let mut namers = BTreeSet::new();
+        for (key, value) in self.store.scan_under(&Kind::SUPERS.listing(&self.space), 0) {
+            let Some(x) = store::parse_supers(&self.space, &key) else {
                 continue;
             };
-            let Ok(namers) = decode_refs(&value) else {
-                tracing::warn!(%key, "a supers record that cannot be read is dropped; what it named is judged again when its namers are");
-                ops.push(StoreOp::Remove(key.clone()));
-                continue;
-            };
-            let at_target = view.paths_written(&x).and_then(|p| p.into_iter().next());
-            let (count, mut left) = (namers.len(), Vec::new());
-            for n in namers {
-                let path = view
-                    .paths_written(&n)
-                    .and_then(|p| p.into_iter().next())
-                    .or_else(|| at_target.clone());
-                let Some(path) = path else {
-                    left.push(n);
-                    continue;
-                };
-                filed
-                    .entry(supers_key(&self.space, &x, &path))
-                    .or_default()
-                    .push(n.clone());
-                named.entry(n).or_default().push((x.clone(), path));
-            }
-            if left.is_empty() {
-                ops.push(StoreOp::Remove(key.clone()));
-            } else {
-                tracing::info!(%key, kept = left.len(), "a supers row whose namer and target cannot be read yet is kept; it is migrated once they can be");
-                left_rows += 1;
-                if left.len() < count {
-                    ops.push(StoreOp::Insert(key.clone(), encode_refs(&left)));
+            match decode_refs(&value) {
+                Ok(refs) => namers.extend(refs),
+                Err(_) => {
+                    tracing::warn!(%key, "a supers record that cannot be read is dropped; what it named is judged again when its namers are")
                 }
+            }
+            targets.insert(x);
+            ops.push(StoreOp::Remove(key));
+        }
+        let mut filed: BTreeMap<Name, Vec<EntryRef>> = BTreeMap::new();
+        for n in namers {
+            let mut pairs = Vec::new();
+            for w in view.applied_writes(&n).unwrap_or_default() {
+                for x in w.after.iter().filter(|x| **x != n) {
+                    if view
+                        .head_of(x)
+                        .is_some_and(|hs| !hs.iter().any(|h| h.path == w.path))
+                    {
+                        continue;
+                    }
+                    filed
+                        .entry(supers_key(&self.space, x, &w.path))
+                        .or_default()
+                        .push(n.clone());
+                    pairs.push((x.clone(), w.path.clone()));
+                    targets.insert(x.clone());
+                }
+            }
+            let key = named_key(&self.space, &n);
+            if pairs.is_empty() {
+                ops.push(StoreOp::Remove(key));
+            } else {
+                pairs.sort();
+                pairs.dedup();
+                ops.push(StoreOp::Insert(key, encode_named(&pairs)));
             }
         }
         for (key, mut namers) in filed {
-            if let Some(held) = self.store.get(&key) {
-                namers.extend(decode_refs(&held).unwrap_or_default());
-            }
             namers.sort();
             namers.dedup();
             ops.push(StoreOp::Insert(key, encode_refs(&namers)));
         }
-        for (n, mut pairs) in named {
-            let key = named_key(&self.space, &n);
-            if let Some(held) = self.store.get(&key) {
-                pairs.extend(decode_named(&held).unwrap_or_default());
-            }
-            pairs.sort();
-            pairs.dedup();
-            ops.push(StoreOp::Insert(key, encode_named(&pairs)));
-        }
-        if left_rows == 0 {
-            ops.push(StoreOp::Insert(form, Bytes::from_static(&[SUPERS_FORM])));
-        }
-        if ops.is_empty() {
-            return;
-        }
+        ops.push(StoreOp::Insert(form, Bytes::from_static(&[SUPERS_FORM])));
         self.store.apply(ops);
+        let view = View {
+            store: &self.store,
+            space: &self.space,
+            keys: &self.keys,
+            devices: &self.devices,
+        };
+        let eff =
+            self.register
+                .recheck(&targets, &|key: &Name| view.namers(key), &|x: &EntryRef| {
+                    view.head_of(x)
+                });
+        self.store.apply(eff.writes);
         self.store.commit();
     }
 
@@ -1195,9 +1192,6 @@ impl Log {
         if let Some(Ok((name, stored))) = self.keys.record(&self.space, &epoch) {
             self.store.insert(name, stored);
         }
-        // An old `supers/` row the key opens is in the current form before what it opens is
-        // applied.
-        self.migrate_supers();
         self.queue.push(Scope::Closed);
         self.settle(&mut fx);
         (true, fx)

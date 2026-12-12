@@ -3424,11 +3424,11 @@ async fn an_old_stores_supers_rows_are_read_in_the_current_form() {
     assert_eq!(again.value("/a").as_deref(), Some("one"));
 }
 
-/// An old `supers/` row whose namer and target cannot be read at open (not held, or sealed
-/// under a key not held) is kept and the space is not marked in the current form (review L2):
-/// once they can be read, a later open migrates it, and the target is no head.
+/// An old `supers/` row whose namer is not applied at open (not held, or sealed under a key
+/// not held) is dropped and the space is in the current form at once (review L2, LOW-1b):
+/// the namer's own apply files it when it comes, and the target is no head.
 #[tokio::test]
-async fn an_old_supers_row_that_cannot_be_read_yet_is_kept_until_it_can() {
+async fn an_old_supers_row_whose_namer_is_not_applied_is_filed_by_its_apply() {
     let me = carol();
     let mut r = rig(&me);
     let mut owner = Chain::new(&phone());
@@ -3443,13 +3443,10 @@ async fn an_old_supers_row_that_cannot_be_read_yet_is_kept_until_it_can() {
     let row = store::supers_target(&space(), &p1.entry_ref());
     old.insert(row.clone(), crate::register::encode_refs([&p2.entry_ref()]));
     let mut again = open_on(&old, &me);
+    assert!(!old.contains(&row), "a namer not applied is not filed");
     assert!(
-        old.contains(&row),
-        "the row is kept while it cannot be read"
-    );
-    assert!(
-        !old.contains(&Kind::FORM.of(&space())),
-        "the space is not marked migrated while a row is left"
+        old.contains(&Kind::FORM.of(&space())),
+        "the space is in the current form"
     );
 
     // The target arrives first, then the namer: p1 is superseded however they come.
@@ -3458,8 +3455,112 @@ async fn an_old_supers_row_that_cannot_be_read_yet_is_kept_until_it_can() {
     again.flusher.flush().await.unwrap();
     let store = again.crash();
     let last = open_on(&store, &me);
-    assert!(store.contains(&Kind::FORM.of(&space())), "migrated now");
+    assert!(store.contains(&store::supers_key(&space(), &p1.entry_ref(), &n("/a"))));
     assert!(!store.contains(&row));
     assert_eq!(last.value("/a").as_deref(), Some("two"));
     assert_eq!(heads_at(&last, "/a"), vec![p2.entry_ref()]);
+}
+
+/// The register a migration leaves is a function of the entries held, never of the order they
+/// came in (review LOW-1b): a target `x` and an old row's namer `n` arriving in every order
+/// around the open that migrates the row, `n` kept applied or withdrawn, leave the same
+/// `heads/`, `supers/` and `named/` records.
+#[tokio::test]
+async fn a_migration_leaves_the_same_register_whatever_order_the_entries_came_in() {
+    let me = carol();
+    let mut owner = Chain::new(&phone());
+    let mut b = Chain::new(&bob());
+    let made = creation(&mut owner);
+    let x = b.put("/a", "one");
+    let nm = b.put_after("/a", "two", vec![x.entry_ref()]);
+    let records = |store: &Arc<CrashStore>| -> Vec<(Name, Bytes)> {
+        [Kind::HEADS, Kind::SUPERS, Kind::NAMED]
+            .into_iter()
+            .flat_map(|k| store.scan_under(&k.listing(&space()), 0))
+            .collect()
+    };
+    for withdrawn in [false, true] {
+        let mut seen: Vec<(String, Vec<(Name, Bytes)>)> = Vec::new();
+        for order in [[&x, &nm], [&nm, &x]] {
+            // The open that migrates comes before, between or after the two.
+            for migrate_at in 0..=2 {
+                let arrive = |r: &mut Rig, p: &Packet| {
+                    r.applied(p);
+                    if withdrawn && p.seq == nm.seq {
+                        r.log.withdraw(&bob().name, nm.seq, Refusal::NotMember);
+                    }
+                };
+                let mut r = rig(&me);
+                r.applied(&made);
+                for p in &order[..migrate_at] {
+                    arrive(&mut r, p);
+                }
+                r.flusher.flush().await.unwrap();
+                // The store as a node before Puts entries left it: the row in the old form.
+                let old = r.crash();
+                old.remove(&store::supers_key(&space(), &x.entry_ref(), &n("/a")));
+                old.remove(&store::named_key(&space(), &nm.entry_ref()));
+                old.remove(&Kind::FORM.of(&space()));
+                old.insert(
+                    store::supers_target(&space(), &x.entry_ref()),
+                    crate::register::encode_refs([&nm.entry_ref()]),
+                );
+                let mut again = open_on(&old, &me);
+                for p in &order[migrate_at..] {
+                    arrive(&mut again, p);
+                }
+                again.flusher.flush().await.unwrap();
+                let last = again.crash();
+                drop(open_on(&last, &me));
+                let label = format!(
+                    "withdrawn {withdrawn}, {} first, migrated after {migrate_at}",
+                    if order[0].seq == x.seq { "x" } else { "n" }
+                );
+                seen.push((label, records(&last)));
+            }
+        }
+        for (label, got) in &seen[1..] {
+            assert_eq!(got, &seen[0].1, "{label} differs from {}", seen[0].0);
+        }
+    }
+}
+
+/// A node an earlier migration left filing a namer that is not applied (review LOW-1b) is
+/// brought, at its next open, to what the entries it holds make.
+#[tokio::test]
+async fn a_space_an_earlier_migration_left_comes_to_what_its_entries_make() {
+    let me = carol();
+    let mut r = rig(&me);
+    let mut owner = Chain::new(&phone());
+    let mut b = Chain::new(&bob());
+    r.applied(&creation(&mut owner));
+    let x = b.put("/a", "one");
+    let nm = b.put_after("/a", "two", vec![x.entry_ref()]);
+    r.applied(&x);
+    r.applied(&nm);
+    r.log.withdraw(&bob().name, nm.seq, Refusal::NotMember);
+    r.flusher.flush().await.unwrap();
+    let records = |store: &Arc<CrashStore>| -> Vec<(Name, Bytes)> {
+        [Kind::HEADS, Kind::SUPERS, Kind::NAMED]
+            .into_iter()
+            .flat_map(|k| store.scan_under(&k.listing(&space()), 0))
+            .collect()
+    };
+    let clean = r.crash();
+    drop(open_on(&clean, &me));
+    let want = records(&clean);
+    // What the migration to form 2 wrote for an old row naming the withdrawn entry.
+    let left = r.crash();
+    left.insert(
+        store::supers_key(&space(), &x.entry_ref(), &n("/a")),
+        crate::register::encode_refs([&nm.entry_ref()]),
+    );
+    left.insert(
+        store::named_key(&space(), &nm.entry_ref()),
+        crate::register::encode_named(&[(x.entry_ref(), n("/a"))]),
+    );
+    left.insert(Kind::FORM.of(&space()), Bytes::from_static(&[2]));
+    let again = open_on(&left, &me);
+    assert_eq!(again.value("/a").as_deref(), Some("one"));
+    assert_eq!(records(&left), want);
 }

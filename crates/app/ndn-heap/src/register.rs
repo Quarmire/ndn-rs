@@ -41,7 +41,7 @@
 //!
 //! [`restore`]: Register::restore
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -267,8 +267,6 @@ impl Register {
                 {
                     continue;
                 }
-                // The record is read even for a head here: a `supers/` row migrated from the
-                // form before paths may name a head (spec §4.3).
                 let key = supers_key_at(&self.space, &x, at.clone());
                 let mut namers_x = namers(&key);
                 if !namers_x.contains(id) {
@@ -345,6 +343,30 @@ impl Register {
             out.push(StoreOp::Remove(named_at));
         }
         self.finish(touched, out)
+    }
+
+    /// Each applied entry of `targets` is a head at a path it writes exactly when no
+    /// `supers/` record of it at that path lists a namer (`namers`, read from the store), as
+    /// its apply decides: a migration that rewrote those records (spec §4.3) brings the heads
+    /// to agree. Entries not applied (`load`) are left as they are.
+    pub(crate) fn recheck(
+        &mut self,
+        targets: &BTreeSet<EntryRef>,
+        namers: Namers,
+        load: Load,
+    ) -> Effects {
+        let mut touched = Touched::new();
+        for x in targets {
+            for head in load(x).unwrap_or_default() {
+                let named = !namers(&supers_key(&self.space, x, &head.path)).is_empty();
+                match (named, self.is_head(x, &head.path)) {
+                    (true, true) => self.take_head(&mut touched, x, &head.path),
+                    (false, false) => self.add_head(&mut touched, head),
+                    _ => {}
+                }
+            }
+        }
+        self.finish(touched, Vec::new())
     }
 
     /// The register as persisted: `records` are the `heads/<S>/…` rows of
