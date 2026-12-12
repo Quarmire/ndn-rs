@@ -347,12 +347,18 @@ impl App {
         self.recv_opened().await.record
     }
 
-    /// The next record that answers `req`; the others wait for [`Self::recv`].
+    /// The next record that answers `req`; the others wait for [`Self::recv`]. A `QUESTION` or a
+    /// `CHAN_STATE_ASK` is the holder's own request: its id is from the holder's side of the
+    /// numbering, so it never answers one of the app's, whatever its number.
     pub(crate) async fn answer_of(&self, req: u64) -> Opened {
+        let answers = |o: &Opened| {
+            !matches!(o.record, Record::Question(_) | Record::ChanStateAsk(_))
+                && o.record.req() == Some(req)
+        };
         loop {
             {
                 let mut inbox = self.inbox.lock().await;
-                if let Some(at) = inbox.iter().position(|o| o.record.req() == Some(req)) {
+                if let Some(at) = inbox.iter().position(answers) {
                     return inbox.remove(at).expect("the position is in the inbox");
                 }
             }
