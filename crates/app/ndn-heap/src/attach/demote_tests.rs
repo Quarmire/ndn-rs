@@ -1613,18 +1613,22 @@ async fn a_carried_serving_the_new_holder_refuses_ends_with_the_exact_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_record_a_connection_can_send_demotes_the_node() {
     // The dispatcher serves apps with a `NodeHandle`, which has no `demote` (only the `Node`
-    // the program started has): the invariant is also held on the wire. Records only a holder
-    // sends (HOLDER_LEAVING and the rest the judgement refuses) break the link; BYE ends it. None
-    // of them, nor any of a flood, changes the node's state.
+    // the program started has): the invariant is also held on the wire. A record only a holder
+    // sends (HOLDER_LEAVING and the rest the judgement refuses) counts as malformed, and a run of
+    // `malformed_in_a_row` of them breaks the link; BYE ends it. None of them changes the node's
+    // state.
     let bed = Bed::new().await;
     bed.rig.auth.set("stranger", &[(space(), Right::Own)]);
-    for record in [Record::HolderLeaving, Record::Bye] {
-        let app = bed.rig.attach("stranger");
+    let run = DispatcherLimits::default().malformed_in_a_row;
+    for (record, times) in [(Record::HolderLeaving, run), (Record::Bye, 1)] {
+        let mut app = bed.rig.attach("stranger");
         app.app
             .send(super::holder_tests::open(app.app.req(), &space()))
             .await;
-        app.app.send(record).await;
-        eventually("the connection ends", || bed.node.inner.links() == 0).await;
+        for _ in 0..times {
+            app.app.send(record.clone()).await;
+        }
+        app.lost().await;
         assert_eq!(
             bed.node
                 .inner
