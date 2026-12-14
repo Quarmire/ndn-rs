@@ -1,0 +1,114 @@
+# next-step: one taxonomy for refusals
+
+Crate: `ndn-refusal` (`crates/core/ndn-refusal`). `no_std` with `alloc`, no dependencies.
+Status: stage 1 of the data-layer refounding. New crates use it; old crates move at pin 9.
+
+## 1. Purpose
+
+Every refusal tells its reader two things: **why**, and **what to do next**. The "what to do"
+part is one of ten classes, the same in every module, so an app, a CLI and an agent can show
+one fixed text and offer one action per class without knowing which module refused.
+
+## 2. Classes
+
+`NextStep` is `#[repr(u8)]` and deliberately **not** `#[non_exhaustive]`: ten classes are the
+contract, and an eleventh is a breaking change at a pin.
+
+The texts are normative. A user interface shows them as written.
+
+| # | Class | Text |
+|---|---|---|
+| 0 | `None` | "nothing to do" |
+| 1 | `RetryLater` | "try again later" |
+| 2 | `FixRequest` | "correct the request and try again" |
+| 3 | `FixLocal` | "repair this device's setup (storage, configuration, permissions)" |
+| 4 | `AskOwner` | "ask the owner to allow it" |
+| 5 | `AskInviter` | "contact the person who invited you, by another channel" |
+| 6 | `UseOtherDevice` | "do this on a device that holds the right key" |
+| 7 | `Enroll` | "enroll or renew this device" |
+| 8 | `ProvideSecret` | "give the secret (passphrase, PIN, recovery words)" |
+| 9 | `Upgrade` | "update this software; the other side is newer" |
+
+Meaning of the less obvious classes:
+
+- `AskOwner`: the owner of the data or namespace decides.
+- `AskInviter`: contact the person who invited you, or the namespace owner, by another channel.
+- `Upgrade`: also the reading of any class number this software does not know.
+
+## 3. Reasons on the wire
+
+A `Reason` is a `u16`, big-endian on the wire:
+
+```text
+reason = class * 256 + n
+```
+
+- `class` is the high octet, `n` the low octet. `n` is defined by the refusing module and is
+  documented in that module's spec.
+- Any `u16` is accepted (`Reason::from_wire`). A class octet of 10 or more reads as `Upgrade`
+  (`NextStep::from_class`): the other side is newer.
+- `to_wire` returns the value unchanged, so an unknown class is forwarded as received.
+
+## 4. `Refused`
+
+```rust
+pub struct Refused { pub reason: Reason, pub why: String, pub retry_after_ms: Option<u32> }
+```
+
+- `why` is for a person: what was refused and the cause. It never carries key material.
+- `retry_after_ms` is set only when a retry after that delay can succeed.
+- `Display` is `<why> — <class text>`.
+- `Refused` implements `core::error::Error`.
+
+## 5. API
+
+```rust
+impl NextStep {
+    pub const fn from_class(c: u8) -> Self;   // 0..=9 exact; >= 10 -> Upgrade
+    pub const fn class(self) -> u8;
+    pub const fn text(self) -> &'static str;
+}
+impl Reason {
+    pub const fn new(class: NextStep, n: u8) -> Self;
+    pub const fn from_wire(v: u16) -> Self;
+    pub const fn to_wire(self) -> u16;
+    pub const fn next(self) -> NextStep;      // from_class((v >> 8) as u8)
+    pub const fn n(self) -> u8;
+}
+impl Refused { pub fn next(&self) -> NextStep; }
+```
+
+## 6. Reasons defined so far
+
+| Module | Reason | Meaning |
+|---|---|---|
+| `ndn-signer` `LocalSigner` | `FixLocal` 1 | the key store failed (`TrustError::KeyStore`) |
+| `ndn-signer` `LocalSigner` | `FixLocal` 2 | any other signing error |
+
+## 7. Mapping from the old taxonomies (documentation only)
+
+Two older enums exist until pin 9: ndn-heap's (`error.rs`, `A_NEXT` 0–6) and ndn-cert's
+(`report.rs`). No code maps them in stage 1. At pin 9 both enums, and heap's `heap_next()`,
+migrate to `ndn-refusal` or disappear. Until then two taxonomies exist, bounded by the freeze.
+
+| # | Class | Heap | ndn-cert |
+|---|---|---|---|
+| 0 | `None` | None | None |
+| 1 | `RetryLater` | RetryLater | RetryLater, Wait |
+| 2 | `FixRequest` | FixRequest, FixName | FixRequest |
+| 3 | `FixLocal` | FixLocal | FixLocal |
+| 4 | `AskOwner` | AskOwner | AskAdmin |
+| 5 | `AskInviter` | — | GetInvite; AskOwner (fork check out-of-band) |
+| 6 | `UseOtherDevice` | UseOwnerDevice | UseOtherDevice |
+| 7 | `Enroll` | — | Enroll, Adopt, Refresh |
+| 8 | `ProvideSecret` | — | ProvideSecret |
+| 9 | `Upgrade` | — | Other |
+
+## 8. Tests
+
+| Id | Test |
+|---|---|
+| r1 | `from_class(c).class() == c` for c ≤ 9; `from_class(10..=255) == Upgrade` |
+| r2 | `Reason::from_wire(0x0403).next() == AskOwner`, `.n() == 3`; `from_wire(0xFF01).next() == Upgrade` |
+| r3 | every class has its non-empty text; `Display` of `Refused` contains `why` and the class text |
+| c1 | the wire `u16` of each class's `n = 0` reason is frozen in `ndn-signer/tests/corpus/reasons.hex` |

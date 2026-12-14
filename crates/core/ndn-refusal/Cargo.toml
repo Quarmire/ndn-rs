@@ -1,0 +1,16 @@
+[package]
+name = "ndn-refusal"
+description = "One NextStep taxonomy for refusals: ten classes, a wire reason and fixed user texts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+# No dependencies: `no_std` with `alloc`.
+[dependencies]
+
+[lints]
+workspace = true
