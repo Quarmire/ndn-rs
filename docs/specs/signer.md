@@ -11,8 +11,15 @@ stage 7.
 - **Region primitive, unchanged:** `ndn_security::Signer` (`sig_type`, `key_name`,
   `cert_name`, `sign(region) -> Bytes`). It is the key primitive. It is **never exposed over the
   agent face**, because region signing is "sign anything".
-- **`PacketSigner`:** signs whole packets its caller built. A holder of `&dyn PacketSigner`
-  can make well-formed packets under one key, and nothing else.
+- **`PacketSigner`:** signs whole packets its caller built, never a bare region. A signed
+  Interest's region is the name's component TLVs (of any types the caller chose), then
+  AppParameters and InterestSignatureInfo. If the first component is a Name TLV (type 7), that
+  region also reads as a Data value (Name, then whatever MetaInfo, Content and SignatureInfo the
+  caller put in later components; a Data decoder skips the trailing Interest TLVs), and its
+  signature verifies as a forged Data under the key. Every `PacketSigner` refuses such an
+  Interest with `FixRequest` 1 before the key is asked. A Data's region always ends with its
+  SignatureInfo (type 0x16), never with an InterestSignatureInfo, so a Data cannot be read as an
+  Interest.
 
 ## 2. `PacketSigner`
 
@@ -44,6 +51,8 @@ A `PacketSigner` over a key this process holds (`Arc<S>`). It builds packets wit
   - `TrustError::KeyStore` → `Reason::new(FixLocal, 1)`;
   - any other `TrustError` → `Reason::new(FixLocal, 2)`;
   - `why` carries the error text; `retry_after_ms` is `None`.
+- It refuses an Interest whose first name component has TLV type 7 with
+  `Reason::new(FixRequest, 1)` (§1), and asks the key nothing.
 - `LocalSigner` never refuses on scope. Scope is the agent's job (§5).
 - Its `Debug` shows the KeyLocator name only.
 
@@ -74,6 +83,15 @@ signs for an app only within that app's grants:
 
 "§2.0" is the reserved-keyword plan of the data-layer refounding (SHAPES-DATA-CORE §2.0).
 
+Notes for the agent's implementation of §5 (normative with it):
+
+- Rule 3 is checked on component TLV types, not on the URI text: the first component is a
+  GenericNameComponent under a prefix the agent holds, and a name with any component of type
+  0x05–0x07, 0x14–0x17, 0x24, 0x2C or 0x2E is refused with `FixRequest`.
+- `why` may name local keys, certificates, paths and keychain entries (`next-step.md` §4). The
+  agent answers a remote app with the class and `n` and a fixed `why`, and logs the detail
+  locally.
+
 ## 6. Least privilege
 
 A module receives only the trait it needs:
@@ -98,6 +116,7 @@ Run at stage 1:
 | s6 | `sign_many` of 3 builders returns 3 packets in input order, each verifying, names matching |
 | s7 | `sign_many` whose 2nd builder the key refuses returns `Err`; no packet is returned and the 3rd is not signed |
 | s8 | a key store failure is `FixLocal` 1 with the store's text; another trust error is `FixLocal` 2 |
+| s9 | `sign_interest` of `/7=<Name>/20=<MetaInfo>/21=<Content>/22=<SignatureInfo>` is `FixRequest` 1 and the key is not asked; a type-7 component after the first is signed |
 | c1 | frozen corpus `tests/corpus/`: one signed Data (fixed key, compared byte for byte), one signed Interest (fixed key and SignatureTime; compared byte for byte except the Nonce, SignatureNonce, ParametersSha256Digest and SignatureValue values, which `InterestBuilder` draws at random), and the 10 classes' `n = 0` reasons |
 
 Specified here, run at stage 7 against the agent's signer (each must be refused, with the class
@@ -108,4 +127,5 @@ given, and the key must sign nothing):
 | s2 | Data under a name with a reserved keyword, from an app with `publish` but not `own` (any content) | `AskOwner` |
 | s3 | Data with `ContentType KEY`, from an app with `own` | `FixRequest` |
 | s4 | `sign_interest` for a name that is neither a channel setup ask in scope nor a hold proof `/<H>/32=held/<Name>/<nonce>` for a Name in scope | `FixRequest` |
+| s4b | `sign_interest` for `/7=…/20=…/21=…/22=…`, or any name with a component of type 0x05–0x07, 0x14–0x17, 0x24, 0x2C or 0x2E | `FixRequest` |
 | s5 | an `OBJECT` whose name keyword and `O_KIND` disagree | `FixRequest` |

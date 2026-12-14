@@ -257,6 +257,57 @@ async fn s8_trust_errors_map_to_fix_local() {
     assert!(refused.why.contains(&TrustError::InvalidKey.to_string()));
 }
 
+/// s9 (review M1): a signed Interest whose first name component has TLV type 7 (Name) has a
+/// signed region that reads as a Data value (Name, MetaInfo, Content, SignatureInfo, then the
+/// Interest's AppParameters and SignatureInfo, which a Data decoder skips). Its signature would
+/// verify as a Data under this key, so it is refused before the key is asked.
+#[tokio::test(flavor = "current_thread")]
+async fn s9_interest_that_reads_as_data_is_refused() {
+    use ndn_packet::NameComponent;
+    let victim = name("/victim/KEY/k1");
+    let mut victim_value = Vec::new();
+    for c in victim.components() {
+        victim_value.extend_from_slice(&[c.typ as u8, c.value.len() as u8]);
+        victim_value.extend_from_slice(&c.value);
+    }
+    let forged = Name::from_components([
+        NameComponent::new(0x07, Bytes::from(victim_value)),
+        NameComponent::new(0x14, Bytes::from_static(&[0x18, 0x01, 0x02])),
+        NameComponent::new(0x15, Bytes::from_static(b"a key the owner never made")),
+        NameComponent::new(0x16, Bytes::from_static(&[0x1b, 0x01, 0x05])),
+    ]);
+    let marked = Arc::new(Marked::new(|| TrustError::InvalidKey));
+    let signer = LocalSigner::new(Arc::clone(&marked));
+    let refused = signer
+        .sign_interest(InterestBuilder::new(forged).app_parameters(b"p".to_vec()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason, Reason::new(NextStep::FixRequest, 1));
+    assert!(
+        refused.why.contains("would also verify as a Data"),
+        "{refused}"
+    );
+    assert_eq!(
+        marked.calls.load(Ordering::SeqCst),
+        0,
+        "the key is never asked"
+    );
+
+    let ok = signer
+        .sign_interest(
+            InterestBuilder::new(
+                name("/alice/ask")
+                    .append_component(NameComponent::new(0x07, Bytes::from_static(b"x"))),
+            )
+            .app_parameters(b"p".to_vec()),
+        )
+        .await;
+    assert!(
+        ok.is_ok(),
+        "a type-7 component after the first is not a Data name"
+    );
+}
+
 /// §16: the builders a `PacketSigner` takes by value are `Send` and small.
 #[test]
 fn builders_are_send_and_small() {

@@ -1,10 +1,12 @@
 //! Packet signing as a capability (`docs/specs/signer.md`).
 //!
 //! [`PacketSigner`] signs whole packets a caller built: a Data, several Data in order, or an
-//! Interest. It never signs a bare byte region, so a holder of `&dyn PacketSigner` can only make
-//! well-formed packets. The region primitive stays [`ndn_security::Signer`]; [`LocalSigner`]
-//! wraps one. An agent-side signer (stage 7) implements the same trait and adds the scope rules
-//! of signer.md.
+//! Interest. It never signs a bare byte region. A signed Interest's region is the name's
+//! component TLVs (any types the caller chose), then AppParameters and InterestSignatureInfo;
+//! [`LocalSigner`] refuses one whose first component is a Name TLV, since that region would
+//! verify as a Data. The region primitive stays [`ndn_security::Signer`]; [`LocalSigner`] wraps
+//! one. An agent-side signer (stage 7) implements the same trait and adds the scope rules of
+//! signer.md.
 
 use std::pin::Pin;
 

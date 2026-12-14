@@ -68,6 +68,9 @@ impl<S: Signer> PacketSigner for LocalSigner<S> {
         })
     }
 
+    /// Refuses (`FixRequest` 1) an Interest whose first name component has TLV type 7: its
+    /// signed region starts with a Name TLV, so it reads as a Data value and its signature would
+    /// verify as a Data under this key. The key is not asked.
     fn sign_interest<'a>(
         &'a self,
         interest: InterestBuilder,
@@ -77,11 +80,28 @@ impl<S: Signer> PacketSigner for LocalSigner<S> {
             interest
                 .sign_fallible(signer.sig_type(), Some(self.key()), |region| {
                     let region = region.to_vec();
-                    async move { signer.sign(&region).await }
+                    async move {
+                        if region.first() == Some(&NAME_TLV) {
+                            return Err(reads_as_data());
+                        }
+                        signer.sign(&region).await.map_err(refused)
+                    }
                 })
                 .await
-                .map_err(refused)
         })
+    }
+}
+
+/// TLV type of a Name; the first TLV of every Data value.
+const NAME_TLV: u8 = 0x07;
+
+fn reads_as_data() -> Refused {
+    Refused {
+        reason: Reason::new(NextStep::FixRequest, 1),
+        why: "this Interest's first name component has TLV type 7 (Name), so its signature \
+              would also verify as a Data packet; begin its name with an ordinary component"
+            .into(),
+        retry_after_ms: None,
     }
 }
 

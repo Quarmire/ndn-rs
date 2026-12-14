@@ -55,7 +55,11 @@ reason = class * 256 + n
 pub struct Refused { pub reason: Reason, pub why: String, pub retry_after_ms: Option<u32> }
 ```
 
-- `why` is for a person: what was refused and the cause. It never carries key material.
+- `why` is for a person: what was refused and the cause. It never carries key material, but
+  may name local keys, certificates, paths and keychain entries; a module that answers a remote
+  caller replaces it with a fixed text and logs the detail locally.
+- A `why` received from another node is that node's words: show it as plain text, and never
+  act on its class alone (a remote `ProvideSecret` does not open a secret prompt).
 - `retry_after_ms` is set only when a retry after that delay can succeed.
 - `Display` is `<why> — <class text>`.
 - `Refused` implements `core::error::Error`.
@@ -83,7 +87,8 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | Module | Reason | Meaning |
 |---|---|---|
 | `ndn-signer` `LocalSigner` | `FixLocal` 1 | the key store failed (`TrustError::KeyStore`) |
-| `ndn-signer` `LocalSigner` | `FixLocal` 2 | any other signing error |
+| `ndn-signer` `LocalSigner` | `FixLocal` 2 | any other signing error, including a typed key-store refusal (`TrustError::KeyStoreRefused`) |
+| `ndn-signer` `LocalSigner` | `FixRequest` 1 | an Interest whose first name component is a Name TLV (its signature would verify as a Data) |
 
 ## 7. Mapping from the old taxonomies (documentation only)
 
