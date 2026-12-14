@@ -1454,6 +1454,37 @@ async fn a_prefix_grant_opens_a_space_made_on_another_device_of_the_person() {
     );
 }
 
+/// An `OPEN` that makes the holder hold a space it does not, on the strength of a prefix alone,
+/// writes the space's records and joins its sync group: it is charged as a `JOIN` is
+/// (`create_rate`), so an app cannot make the holder hold names without bound. A space the
+/// holder holds, or one the grant names exactly, is not charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_by_prefix_of_a_space_not_held_here_is_charged_as_a_join() {
+    let mut limits = DispatcherLimits::default();
+    limits.create_rate = super::limits::Rate {
+        per_second: 1,
+        burst: 1,
+    };
+    let bed = Bed::with(limits).await;
+    bed.rig
+        .auth
+        .set_prefixes("notes", &[(n("/alice"), Right::Read)], &[]);
+    let attached = bed.rig.attach("notes");
+    let app = &attached.app;
+    for _ in 0..3 {
+        let held = app.call(open(app.req(), &space())).await;
+        assert!(!matches!(held, Record::Refused(_)), "{held:?}");
+    }
+    let first = app.call(open(app.req(), &n("/alice/32=data/r1"))).await;
+    assert!(!matches!(first, Record::Refused(_)), "{first:?}");
+    let r = refused(app.call(open(app.req(), &n("/alice/32=data/r2"))).await);
+    assert!(
+        r.failure().text().contains("makes or joins"),
+        "{}",
+        r.failure().text()
+    );
+}
+
 #[test]
 fn a_prefix_grant_reaches_whole_components_of_the_owner_namespace_only() {
     let grant = |spaces: &[(Name, Right)], prefixes: &[(Name, Right)]| super::auth::AppGrant {

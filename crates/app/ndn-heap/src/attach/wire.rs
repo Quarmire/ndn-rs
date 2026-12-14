@@ -850,7 +850,7 @@ pub struct WireItem {
     pub winner: bool,
     /// The heads it supersedes (`Heads::All`).
     pub supersedes: Vec<EntryId>,
-    /// How many heads the path had when this was read (`0x87`, absent 1): more than 1 says
+    /// How many heads the path had when this was read (`0x88`, absent 1): more than 1 says
     /// writers wrote concurrently and this value is one of them (`Item::heads`).
     pub heads: usize,
 }
@@ -1868,7 +1868,7 @@ static S_GRANT: Schema = Schema {
         many(0x85, "space_right"),
         opt(0x87, "witness"),
         one(0x89, "generation"),
-        many(0x8B, "prefix_right"),
+        many(0x8C, "prefix_right"),
     ],
 };
 static S_SPACE_RIGHT: Schema = Schema {
@@ -2013,7 +2013,7 @@ static S_ITEM_GROUP: Schema = Schema {
         opt(0x81, "removed"),
         opt(0x83, "winner"),
         opt(0x85, "supersedes"),
-        opt(0x87, "heads"),
+        opt(0x88, "heads"),
     ],
 };
 static S_WATCH: Schema = Schema {
@@ -2781,7 +2781,7 @@ fn grant_of(v: &Bytes, depth: usize) -> Result<AppGrant, WireError> {
     )?;
     let prefixes = list_of(
         &f,
-        0x8B,
+        0x8C,
         depth,
         LIST_MAX,
         "the prefixes of a grant",
@@ -2828,7 +2828,7 @@ fn item_of(v: &Bytes, depth: usize) -> Result<WireItem, WireError> {
             Some(v) => entries_of(v, depth + 1, SUPERSEDES_MAX, "the heads an item supersedes")?,
             None => Vec::new(),
         },
-        heads: match f.one(0x87) {
+        heads: match f.one(0x88) {
             Some(v) => {
                 usize::try_from(nni(v)?).map_err(|_| bad("an item's heads is a count of heads"))?
             }
@@ -3673,7 +3673,7 @@ fn put_grant(w: &mut W, grant: &AppGrant) -> Result<(), WireError> {
             })?;
         }
         for (prefix, right) in &grant.prefixes {
-            group(w, 0x8B, |w| {
+            group(w, 0x8C, |w| {
                 put_nni(w, 0x81, u64::from(right.number()));
                 put_name(w, 0x83, prefix, NAME_MAX, "a prefix of a grant")?;
                 Ok(())
@@ -3710,7 +3710,7 @@ fn put_item(w: &mut W, item: &WireItem) -> Result<(), WireError> {
             )?;
         }
         if item.heads != 1 {
-            put_nni(w, 0x87, item.heads as u64);
+            put_nni(w, 0x88, item.heads as u64);
         }
         Ok(())
     })

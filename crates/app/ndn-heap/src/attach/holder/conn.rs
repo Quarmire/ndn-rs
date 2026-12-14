@@ -636,6 +636,14 @@ impl Conn {
         )
     }
 
+    /// Whether an `OPEN` of `space` would make the holder hold a space it does not hold, on the
+    /// strength of a prefix alone: it writes the space's records and joins its sync group, so it
+    /// is charged as a `JOIN` is ([`Self::create_rate`]).
+    fn opens_new_by_prefix(&self, space: &Name) -> bool {
+        let named = (self.st.lock().grant.spaces.iter()).any(|(name, _)| name == space);
+        !named && self.shared.spaces.node().space_held(space).is_none()
+    }
+
     /// Whether a `CREATE` or `JOIN` may start now: this connection's rate and the holder's.
     fn create_rate(self: &Arc<Conn>, gate: &mut Gate, req: u64) -> bool {
         let limits = &self.shared.limits;
@@ -1279,9 +1287,15 @@ impl Conn {
     ) -> Flow {
         let conn = Arc::clone(self);
         let started: Result<(BoxFuture<'static, ()>, bool), Flow> = match record {
-            Record::Open(r) => self
-                .admit(r.req)
-                .map(|f| (conn.verb_open(r, pass, f), false)),
+            Record::Open(r) => match self.admit(r.req) {
+                Err(flow) => Err(flow),
+                Ok(flight) => {
+                    if self.opens_new_by_prefix(&r.space) && !self.create_rate(gate, r.req) {
+                        return Flow::Go;
+                    }
+                    Ok((conn.verb_open(r, pass, flight), false))
+                }
+            },
             Record::Kept(r) => self
                 .admit(r.req)
                 .map(|f| (conn.verb_kept(r, pass, f), false)),
