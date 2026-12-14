@@ -119,12 +119,15 @@ fn purge(
     }
 }
 
-/// Judge a cached `entry` stamped before the keyring's revocation epoch moved
-/// to `epoch` (loaded before this call, so before the context is read)
-/// against the revocations held now. Known clear: restamped with `epoch` and
-/// servable. Covered, not known clear, in a person's namespace no longer
-/// held (judged by no context), or no longer decodable: evicted unless
-/// replaced meanwhile, and not servable. Returns whether it may be served.
+/// Judge a cached `entry` stamped before the validator's
+/// [trust epoch](Validator::trust_epoch) moved to `epoch` (loaded before
+/// this call, so before the context is read) against the revocations held
+/// now and, with suspect marks attached, through the validator's gate again
+/// (a cache-only durable validation). Known clear: restamped with `epoch` and
+/// servable. Covered, not known clear, refused by the gate, in a person's
+/// namespace no longer held (judged by no context), or no longer decodable:
+/// evicted unless replaced meanwhile, and not servable. Returns whether it
+/// may be served.
 pub(crate) async fn recheck(
     cs: &dyn ErasedContentStore,
     validator: &Validator,
@@ -137,7 +140,8 @@ pub(crate) async fn recheck(
             &keyring.context_for(&entry.name),
             validator.cert_cache(),
             &entry.data,
-        );
+        )
+        && suspect_clear(validator, &entry.data).await;
     if servable {
         cs.restamp_erased(&entry.name, &entry.data, epoch).await;
     } else {
@@ -146,6 +150,22 @@ pub(crate) async fn recheck(
             .await;
     }
     servable
+}
+
+/// Whether the Data in `wire` passes the validator's suspect gate: always,
+/// with no marks attached; else it validates anew, from the cache only
+/// ([`Validator::validate_durable_cached`]), as `Valid`.
+async fn suspect_clear(validator: &Validator, wire: &Bytes) -> bool {
+    if validator.suspect_marks().is_none() {
+        return true;
+    }
+    match Data::decode(wire.clone()) {
+        Ok(data) => matches!(
+            validator.validate_durable_cached(&data).await.0,
+            ndn_security::ValidationResult::Valid(_)
+        ),
+        Err(_) => false,
+    }
 }
 
 /// Whether the Data in `wire` decodes and the durable re-check
@@ -573,6 +593,63 @@ mod tests {
             node.serves(B_PHOTO).await,
             "persisted Data of an anchor not revoked is still served"
         );
+    }
+
+    /// e1 (stage 1c): a suspect mark moves the validator's trust epoch, so a
+    /// CS entry stamped before the mark is judged through the mark's gate at
+    /// its next hit: the marked key's Data not first verified before the mark
+    /// (an unwatched key keeps no record) is not served, and is evicted; new
+    /// Data of the key is refused, logged as suspected.
+    #[tokio::test]
+    async fn data_cached_before_a_suspect_mark_is_not_served_after_it() {
+        use ndn_security::{MemorySuspectStore, SuspectMarks, TrustError};
+        const D_PHOTO: &str = "/home/bob/member/d/photo";
+        const D_LATER: &str = "/home/bob/member/d/later";
+        let root = Key::new("/home/bob/KEY/0", 10);
+        let d = Key::new("/home/bob/member/d/KEY/4", 12);
+        let (_, b) = keys();
+        let keyring = Arc::new(Keyring::new());
+        keyring.adopt(context(&[&root, &b], 1, &[])).unwrap();
+        let certs = Arc::new(CertCache::new());
+        certs.insert(d.certified_by(&root));
+        let node = Node::with_certs(
+            Arc::clone(&keyring),
+            Arc::new(LruCs::new(1 << 20)),
+            true,
+            certs,
+        );
+        let validator = Arc::clone(node.lookup.validator.as_ref().unwrap());
+        let marks = SuspectMarks::open(
+            Arc::new(MemorySuspectStore::new()),
+            Vec::new(),
+            SuspectMarks::wall_clock_ms,
+        )
+        .unwrap();
+        validator.attach_suspect_marks(marks).unwrap();
+        node.receive(d.data(D_PHOTO)).await;
+        node.receive(b.data(B_PHOTO)).await;
+        assert!(node.serves(D_PHOTO).await && node.serves(B_PHOTO).await);
+
+        validator
+            .suspect(&d.name, SuspectMarks::wall_clock_ms())
+            .unwrap();
+
+        assert!(
+            !node.serves(D_PHOTO).await,
+            "Data of a suspected key cached before the mark must not be served"
+        );
+        assert_eq!(node.stamp(D_PHOTO).await, None, "and is evicted at the hit");
+        assert!(node.serves(B_PHOTO).await, "another key's Data still is");
+        assert!(matches!(
+            node.validation.process(d.data(D_LATER)).await,
+            Action::Refuse(_, ndn_packet::Refusal::Revoked)
+        ));
+        let (_, what) = crate::stages::validation::invalid_reason(&TrustError::Suspected {
+            key: d.name.to_string(),
+            since_ms: 0,
+            why: "",
+        });
+        assert!(what.contains("suspected"), "{what}");
     }
 
     /// A key revoked with a cut keeps the Data its cut accepts — served from

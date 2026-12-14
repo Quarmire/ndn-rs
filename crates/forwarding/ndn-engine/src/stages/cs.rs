@@ -32,11 +32,12 @@ impl CsLookupStage {
         // arrival — the runtime clock `CsInsertStage` stamps `stale_at` on — so
         // FreshnessPeriod expires in virtual time under a simulated runtime.
         if let Some(entry) = self.cs.get_erased(interest, ctx.arrival).await {
-            // Data judged before the latest revoking trust-context update is
-            // checked against the revocations held now. One atomic load
+            // Data judged before the latest revoking trust-context update or
+            // suspect mark or lift ([`Validator::trust_epoch`]) is checked
+            // against the revocations and marks held now. One atomic load
             // while the epoch has not moved since the entry was stamped.
             if let (Some(v), Some(stamped)) = (&self.validator, entry.revocation_epoch) {
-                let epoch = v.keyring().revocation_epoch();
+                let epoch = v.trust_epoch();
                 if stamped != epoch && !revocation_purge::recheck(&*self.cs, v, &entry, epoch).await
                 {
                     debug!(target: t::SECURITY, name=%entry.name, "cs lookup: cached Data's key is revoked, evicted");

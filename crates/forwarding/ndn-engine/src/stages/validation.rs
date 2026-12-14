@@ -319,9 +319,10 @@ impl ValidationStage {
         // (signed with DigestSha256). NFD reaches the same effect via an
         // explicit `m_localhostValidator` allowlist.
         //
-        // The revocation epoch is read BEFORE the context is consulted, so a
-        // revoking update that the check below did not see moves it.
-        let epoch = validator.keyring().revocation_epoch();
+        // The trust epoch (revocations, suspect marks) is read BEFORE the
+        // context is consulted, so a revoking update or mark that the check
+        // below did not see moves it.
+        let epoch = validator.trust_epoch();
         let (result, missing) = validator
             .validate_durable_cached(data)
             .instrument(span.clone())
@@ -395,7 +396,7 @@ impl ValidationStage {
                             continue;
                         }
                     };
-                    let epoch = validator.keyring().revocation_epoch();
+                    let epoch = validator.trust_epoch();
                     match validator.validate_durable_cached(data).await {
                         (ValidationResult::Valid(_), _) => {
                             self.stats.valid.fetch_add(1, Ordering::Relaxed);
@@ -436,7 +437,7 @@ impl ValidationStage {
 /// An `Invalid` verdict as the refusal the local downstreams are told (also
 /// the span's `reason`) and the log line's wording: a revoked key or a
 /// schema refusal is not a forged signature.
-fn invalid_reason(e: &TrustError) -> (Refusal, &'static str) {
+pub(crate) fn invalid_reason(e: &TrustError) -> (Refusal, &'static str) {
     match e {
         TrustError::Revoked { .. } => (
             Refusal::Revoked,
@@ -446,6 +447,11 @@ fn invalid_reason(e: &TrustError) -> (Refusal, &'static str) {
             Refusal::Revoked,
             "REFUSED — certificate expired by this node's clock and its role needs a cut \
              (DataRequiresCut)",
+        ),
+        TrustError::Suspected { .. } => (
+            Refusal::Revoked,
+            "REFUSED — signing key (or an issuer on its chain) is marked suspected (lost) on this \
+             node, and the Data was not first verified here before the mark",
         ),
         TrustError::InvalidSignature
         | TrustError::InvalidKey
