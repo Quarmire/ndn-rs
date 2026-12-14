@@ -505,7 +505,7 @@ fn a_secret_without_the_environment_comes_from_a_private_file_only() {
             "a test",
         )
     };
-    let words = read().err().expect("a file others may read").to_string();
+    let words = read().expect_err("a file others may read").to_string();
     assert!(words.contains("chmod 600"), "{words}");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(read().expect("a private file").expose(), b"right");
