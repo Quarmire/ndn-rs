@@ -1162,6 +1162,17 @@ recovery needs the device running (`device-not-running`): it refreshes the
 namespace by name first, so the recovery starts from the newest version (the
 `newest-*` codes).
 
+**Suspect before revoking.** A lost device's key is first marked suspected
+on the devices that validate its packets: `Validator::suspect(key, since)` on
+the engine's validator, with `ndn_security::SuspectMarks` attached over the
+PIB's `ndn_namespace::PibSuspectStore` (`<pib>/suspect/`; an unreadable marks
+file fails the host's start). From then on the key's packets are refused but
+for Data this device first verified before the mark; `unsuspect` lifts it.
+With no data layer, `revoke` issues a cut that keeps nothing, and
+`SuspectMarks::cut_candidates` lists by full name what the owner may re-admit
+later (`readmit`). These are library calls, no management verbs; their
+refusals are next-step.md §6's (trust-context.md §6.7).
+
 Params are strings. Names are NDN URIs, `pib` and `path` filesystem paths,
 `namespaces` (and `namespace` where it lists those held) comma-separated
 URIs, `secret` one of `root-passphrase`, `root-pin`, `kit-passphrase`,

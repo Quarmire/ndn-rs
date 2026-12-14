@@ -2192,6 +2192,46 @@ scope), so a process of the host that opens a loopback face learns the
 forwarder's verdict on Data it forged, as a local app does; a network
 downstream learns nothing (local-refusal.md §4.3).
 
+### 6.7 Suspect marks and the first-verified record
+
+A device that is lost is first **suspected** on the devices that validate its
+packets, before (or without) a revocation. `ndn_security::SuspectMarks`,
+attached to a validator (`Validator::attach_suspect_marks`), holds the marks
+and a record of what each watched signer's Data was, first verified here;
+both are local, kept through a `SuspectStore` (`ndn_namespace::PibSuspectStore`
+under `<pib>/suspect/`), never on the wire. Normative (SHAPES-DATA-CORE
+§13.1c):
+
+1. The gate's key is the key of the certificate or anchor whose public key
+   verified the packet (`SafeData::signer`), never the KeyLocator; a mark
+   matches by key name or by any public-key digest it lists
+   (`Validator::suspect` lists those of every cached certificate of the key;
+   an anchor's key is never marked: a root is replaced by a new context
+   version).
+2. A marked key anywhere above the signer on the walked chain refuses the
+   packet (under accept-signed: the signer certificate's issuer, one hop).
+3. A `Valid` Data walk that reached an anchor, of an unmarked signer under a
+   watched prefix, is recorded `(name, implicit digest, signed-region digest,
+   key digest, local time, seq)`; the first is kept, each key's records and
+   the total are bounded (the oldest kept). The mark check and the record
+   share one lock. While a key is marked nothing of it is recorded.
+4. A marked signer's Data is refused (`TrustError::Suspected`) unless it was
+   recorded with the same key digest **before** the mark: lower seq and an
+   earlier time. The seq is the order of events here; the clock only narrows.
+5. When the context judging the name revokes the signer, the revocation (and
+   its cut, §6.3) decides alone. Nothing lifts a mark but `unsuspect`.
+6. Signed Interests of a marked signer or issuer are refused, with no record
+   exception. Digest-only and local-face packets and expected-context
+   admission are not gated; a `scoped_view` carries no marks.
+7. Marks and lifts move `Validator::trust_epoch()` (the revocation epoch plus
+   the marks' epoch), which a forwarder's CS stamps and compares, so an entry
+   cached before a mark passes the gate again before it is served.
+
+`SuspectMarks::cut_candidates(key, bound)` lists the key's records before the
+bound (else before its mark), by full name: what the owner may re-admit in a
+later version (p8). Until a data layer exists a revocation's cut keeps
+nothing. Refusals: next-step.md §6.
+
 ## 7. Publication (RDR)
 
 A node that keeps contexts SHOULD publish them. ndn-fwd does so unless
