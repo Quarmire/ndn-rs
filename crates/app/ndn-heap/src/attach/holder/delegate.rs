@@ -1153,7 +1153,7 @@ impl Conn {
             }
             let text = format!(
                 "the person withdrew {}'s right to write {}, so this channel ended: ask the \
-                 person to allow it again in the panel",
+                 person to allow this app in the space again",
                 new.app, issued.space
             );
             self.end_issued(&issued, EndReason::GrantWithdrawn, text);

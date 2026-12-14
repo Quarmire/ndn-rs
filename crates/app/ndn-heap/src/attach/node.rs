@@ -1502,7 +1502,7 @@ impl AttachedNode {
     /// # Errors
     ///
     /// As [`Self::open`]; `TooMany` and `Local` when the space was made and the app's right on it
-    /// could not be recorded (the person can allow the app in the panel).
+    /// could not be recorded (the person can still allow the app in the space).
     pub async fn create(&self, share: u8) -> Result<Heap, HeapError> {
         self.refuse_when_promoted("create")?;
         let _gate = self.shared.gate.lock().await;

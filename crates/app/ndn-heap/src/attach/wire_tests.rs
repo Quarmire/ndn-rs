@@ -96,6 +96,7 @@ fn grant() -> AppGrant {
         app: "ed".into(),
         known_by: KnownBy::Claimed,
         spaces: vec![(n("/s"), Right::Write)],
+        prefixes: vec![],
         witness: false,
         generation: 5,
     }
@@ -106,6 +107,7 @@ fn grant2() -> AppGrant {
         app: "x".into(),
         known_by: KnownBy::Flatpak,
         spaces: vec![],
+        prefixes: vec![],
         witness: true,
         generation: 65_536,
     }
@@ -120,6 +122,7 @@ fn item() -> WireItem {
         id: entry(),
         winner: true,
         supersedes: vec![entry()],
+        heads: 1,
     }
 }
 
@@ -400,6 +403,18 @@ fn goldens() -> Vec<(&'static str, Record, String)> {
             "grant changed, flatpak with witness",
             Record::GrantChanged(GrantChanged { grant: grant2() }),
             format!("FD0789 12 {GRANT2}"),
+        ),
+        (
+            "grant changed, with a right on a name prefix",
+            Record::GrantChanged(GrantChanged {
+                grant: AppGrant {
+                    prefixes: vec![(n("/a"), Right::Write)],
+                    ..grant2()
+                },
+            }),
+            "FD0789 1C FD07D3 18 81 01 78 83 01 02 8B 08 81 01 02 83 03 08 01 61 87 00 \
+             89 04 00 01 00 00"
+                .into(),
         ),
         ("holder leaving", Record::HolderLeaving, "FD078B 00".into()),
         ("bye", Record::Bye, "FD078D 00".into()),

@@ -504,11 +504,17 @@ pub struct Kept {
     /// through entries the stream never saw is listed too: it is the stream's heads that count,
     /// not the entries' `after`. [`Heads::Winner`]: always empty.
     pub supersedes: Vec<EntryId>,
+    /// How many heads the path had when this was told, this one among them (0 for a removal
+    /// the register holds no head of any more). **More than 1 says writers wrote concurrently**,
+    /// in either mode: in [`Heads::Winner`] this value is the winner, not a merge, and the
+    /// others are read with `Heap::kept_all` or a [`Heads::All`] stream. A later head that does
+    /// not win is not told in [`Heads::Winner`]; the count is that of the moment of telling.
+    pub heads: usize,
 }
 
 impl Kept {
-    /// A kept value written by the entry `id`: the winner, no value superseded, not a removal,
-    /// of no stated age. The other fields are public: set them.
+    /// A kept value written by the entry `id`: the winner, the one head of its path, no value
+    /// superseded, not a removal, of no stated age. The other fields are public: set them.
     pub fn new(id: EntryId) -> Kept {
         Kept {
             id,
@@ -516,6 +522,7 @@ impl Kept {
             removed: false,
             winner: true,
             supersedes: Vec::new(),
+            heads: 1,
         }
     }
 }

@@ -935,8 +935,8 @@ impl Conn {
         };
         for (req, stream) in streams {
             let why = format!(
-                "the person withdrew {}'s access to {}: ask the person to allow it again in the \
-                 panel",
+                "the person withdrew {}'s access to {}: ask the person to allow this app in the \
+                 space again",
                 new.app, stream.space
             );
             let tail = [
@@ -967,7 +967,7 @@ impl Conn {
                     NextStep::AskOwner,
                     format!(
                         "the person withdrew {}'s right to write {space}, so its serve ended: ask \
-                         the person to allow it again in the panel",
+                         the person to allow this app in the space again",
                         new.app
                     ),
                     None,
@@ -979,10 +979,11 @@ impl Conn {
         // `GRANT_CHANGED` (SHAPES-ATTACH §5.5).
         self.reading_grant_moved(&new);
         self.delegate_grant_moved(&new);
-        // A grant of more spaces than a record can name is told as its first 1,024 (the holder
-        // still judges by the whole grant).
+        // A grant of more spaces or prefixes than a record can name is told as its first 1,024
+        // of each (the holder still judges by the whole grant).
         let mut told = (*new).clone();
         told.spaces.truncate(1024);
+        told.prefixes.truncate(1024);
         self.push_urgent(Record::GrantChanged(GrantChanged { grant: told }), false);
         for space in tell {
             self.push_state(&space, true);

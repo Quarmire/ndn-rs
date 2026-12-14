@@ -681,7 +681,7 @@ fn a_value_is_never_held_in_the_register() {
         size: _,
     } = head.clone();
     // The item a reader gets is built from a head and bytes the log read.
-    let item = head.item(Bytes::from_static(b"data"));
+    let item = head.item(Bytes::from_static(b"data"), 1);
     assert_eq!(item.bytes, Bytes::from_static(b"data"));
     assert_eq!(item.by, n("/p1"));
     assert_eq!(item.writer, n("/p1/d1"));

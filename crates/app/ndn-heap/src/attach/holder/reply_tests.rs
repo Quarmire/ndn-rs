@@ -55,6 +55,7 @@ fn kept_is(req: u64, path: &str) -> Record {
             },
             winner: true,
             supersedes: vec![],
+            heads: 1,
         }],
         more: false,
     })

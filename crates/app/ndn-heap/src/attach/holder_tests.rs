@@ -190,6 +190,7 @@ fn item_of(path: &str) -> WireItem {
         },
         winner: true,
         supersedes: vec![],
+        heads: 1,
     }
 }
 
@@ -1409,4 +1410,112 @@ async fn a_join_with_a_used_code_is_refused_as_used_with_ask_owner() {
     );
     assert_eq!(failure.next(), NextStep::AskOwner);
     assert!(failure.text().contains("used"), "{}", failure.text());
+}
+
+// -- Rights on name prefixes (R36) ---------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prefix_grant_opens_a_space_made_on_another_device_of_the_person() {
+    use super::holder_kit::Rig as HolderRig;
+    use crate::chan::rx_tests::{handle, rig_of};
+    use crate::node::tests::world;
+    let rig = rig_of(world(&["/alice/laptop", "/alice/phone"]).await).await;
+    let fresh = n("/alice/32=data/fresh");
+    rig.nodes[0]
+        .create(&fresh, public())
+        .await
+        .expect("the laptop makes the space");
+    let phone = HolderRig::over(handle(&rig.nodes[1]), None, DispatcherLimits::default());
+    phone
+        .auth
+        .set_prefixes("notes", &[(n("/alice"), Right::Write)], &[]);
+    let attached = phone.attach("notes");
+    let app = &attached.app;
+    if let Record::Refused(r) = app.call(open(app.req(), &fresh)).await {
+        panic!(
+            "a space under the grant's prefix opens by name: {}",
+            r.failure().text()
+        );
+    }
+    let elsewhere = n("/bob/32=data/fresh");
+    let r = refused(app.call(open(app.req(), &elsewhere)).await);
+    assert_eq!(
+        r.reason, 5,
+        "a space outside the prefix is not allowed: {r:?}"
+    );
+    let Record::SpacesAre(listed) = app.call(Record::Spaces(Spaces { req: app.req() })).await
+    else {
+        panic!("SPACES is answered with SPACES_ARE");
+    };
+    assert_eq!(
+        listed.spaces,
+        vec![fresh],
+        "SPACES lists the open space the prefix reaches"
+    );
+}
+
+#[test]
+fn a_prefix_grant_reaches_whole_components_of_the_owner_namespace_only() {
+    let grant = |spaces: &[(Name, Right)], prefixes: &[(Name, Right)]| super::auth::AppGrant {
+        prefixes: prefixes.to_vec(),
+        ..grant_of("app", spaces, 1)
+    };
+    let alice = grant(&[], &[(n("/alice"), Right::Write)]);
+    for (space, has) in [
+        ("/alice/32=data/x", Some(Right::Write)),
+        ("/alice/32=data/x/y", Some(Right::Write)),
+        ("/alicex/32=data/x", None),
+        ("/alice/work/32=data/x", None),
+        ("/bob/32=data/x", None),
+        ("/bob/32=data/alice", None),
+        ("/alice", None),
+        ("/alice/notaspace", None),
+    ] {
+        assert_eq!(alice.right(&n(space)), has, "/alice reaching {space}");
+    }
+    let one = grant(&[], &[(n("/alice/32=data/x"), Right::Read)]);
+    for (space, has) in [
+        ("/alice/32=data/x", Some(Right::Read)),
+        ("/alice/32=data/x/y", Some(Right::Read)),
+        ("/alice/32=data/xy", None),
+        ("/alice/32=data/y", None),
+    ] {
+        assert_eq!(
+            one.right(&n(space)),
+            has,
+            "/alice/32=data/x reaching {space}"
+        );
+    }
+    // A prefix shorter than the owner namespace reaches nothing: not the root, nor `/a` of
+    // `/a/b/32=data/x`.
+    let short = grant(&[], &[(Name::root(), Right::Own), (n("/a"), Right::Own)]);
+    assert_eq!(short.right(&n("/alice/32=data/x")), None);
+    assert_eq!(short.right(&n("/a/b/32=data/x")), None);
+    // An exact space is no prefix; the strongest of what reaches a space is its right.
+    let both = grant(
+        &[(n("/alice/32=data/a"), Right::Own)],
+        &[(n("/alice"), Right::Read)],
+    );
+    assert_eq!(both.right(&n("/alice/32=data/a")), Some(Right::Own));
+    assert_eq!(both.right(&n("/alice/32=data/a/b")), Some(Right::Read));
+    let exact = grant(&[(n("/alice/32=data/a"), Right::Write)], &[]);
+    assert_eq!(exact.right(&n("/alice/32=data/a/b")), None);
+}
+
+#[test]
+fn a_refusal_of_the_grant_asks_to_allow_the_app_in_the_space_and_names_no_panel() {
+    use super::auth::refusal_words;
+    let s = space();
+    for has in [None, Some(Right::Read), Some(Right::Write)] {
+        for needs in [Right::Read, Right::Write, Right::Own] {
+            let words = refusal_words("ed", &s, has, needs);
+            assert!(!words.contains("panel"), "{words}");
+            assert!(words.contains("ask the person to"), "{words}");
+        }
+    }
+    let words = refusal_words("ed", &s, None, Right::Read);
+    assert!(
+        words.contains("ask the person to allow this app in the space"),
+        "{words}"
+    );
 }

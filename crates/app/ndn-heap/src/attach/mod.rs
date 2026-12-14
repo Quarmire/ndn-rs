@@ -89,7 +89,7 @@ mod holder_delegate_flow_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_delegate_tests;
 #[cfg(all(test, feature = "attach"))]
-mod holder_kit;
+pub(crate) mod holder_kit;
 #[cfg(all(test, feature = "attach"))]
 mod holder_limits_tests;
 #[cfg(all(test, feature = "attach"))]
@@ -101,7 +101,7 @@ mod holder_serve_tests;
 #[cfg(all(test, feature = "attach"))]
 mod holder_teardown_tests;
 #[cfg(all(test, feature = "attach"))]
-mod holder_tests;
+pub(crate) mod holder_tests;
 #[cfg(all(test, feature = "attach"))]
 mod kill_tests;
 #[cfg(test)]

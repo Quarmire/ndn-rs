@@ -445,6 +445,7 @@ fn wire_item(got: &Got) -> Option<(ItemBody, Option<Bytes>)> {
                     id: kept.id.clone(),
                     winner: kept.winner,
                     supersedes: kept.supersedes.clone(),
+                    heads: kept.heads,
                 }),
                 blob,
             ))

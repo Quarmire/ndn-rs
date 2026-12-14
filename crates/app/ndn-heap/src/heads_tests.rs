@@ -1010,3 +1010,71 @@ async fn an_all_feed_reads_ahead_no_more_than_its_byte_budget() {
         "every head, in rank order, whatever the budget"
     );
 }
+
+// -- A value read says how many heads its path has (ndf REPLY-31 §4) ---------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_read_says_when_its_path_has_more_than_one_head() {
+    let mut f = fork(2, cfg()).await;
+    f.head(1, "/p", "one", &[]).await;
+    let one = f.heap.kept(&n("/p")).await.unwrap().unwrap();
+    assert_eq!(one.heads, 1, "one write, one head");
+    let mut got = f.heap.get(everything(), winner()).unwrap();
+    assert_eq!(kept(told(&drain(&mut got)[0])).heads, 1);
+
+    f.head(2, "/p", "two", &[]).await;
+    let value = f.heap.kept(&n("/p")).await.unwrap().unwrap();
+    assert_eq!(value.heads, 2, "kept says a concurrent write exists");
+    let every_head = f.heap.kept_all(&n("/p")).await.unwrap();
+    assert!(
+        every_head.iter().all(|item| item.heads == 2),
+        "{every_head:?}"
+    );
+    let mut winner = f.heap.get(everything(), winner()).unwrap();
+    let listed = drain(&mut winner);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        kept(told(&listed[0])).heads,
+        2,
+        "get's value says a concurrent write exists"
+    );
+    let mut every = f.heap.get(everything(), all()).unwrap();
+    assert!(
+        drain(&mut every)
+            .iter()
+            .all(|got| kept(told(got)).heads == 2)
+    );
+    // The same over an attached link: KEPT and WATCH say it too.
+    #[cfg(feature = "attach")]
+    {
+        use crate::attach::auth::Right;
+        use crate::attach::holder_kit::Rig;
+        use crate::attach::holder_tests::{kept as kept_record, watch_all};
+        use crate::attach::limits::DispatcherLimits;
+        use crate::attach::wire::{ItemBody, Record};
+        let rig = Rig::over(f.node.handle(), None, DispatcherLimits::default());
+        rig.auth.set("reader", &[(space(), Right::Read)]);
+        let attached = rig.attach("reader");
+        let app = &attached.app;
+        let Record::KeptIs(is) = app
+            .call(kept_record(app.req(), &space(), "/p", false))
+            .await
+        else {
+            panic!("KEPT is answered with KEPT_IS");
+        };
+        assert_eq!(is.items.len(), 1);
+        assert_eq!(
+            is.items[0].heads, 2,
+            "KEPT_IS says a concurrent write exists"
+        );
+        let req = app.req();
+        app.send(watch_all(req, &space())).await;
+        let Record::Item(item) = app.recv().await else {
+            panic!("a WATCH tells an ITEM first");
+        };
+        let ItemBody::Kept(w) = item.item else {
+            panic!("a kept value");
+        };
+        assert_eq!(w.heads, 2, "a watched value says a concurrent write exists");
+    }
+}

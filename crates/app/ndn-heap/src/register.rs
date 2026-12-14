@@ -84,6 +84,11 @@ pub struct Item {
     /// When the value was current, for a read of a past state; `None` for the
     /// present.
     pub as_of: Option<Duration>,
+    /// How many heads the path had when this was read, this one among them (0 for a removal
+    /// the register holds no head of any more). **More than 1 says writers wrote concurrently**:
+    /// this value is the winner (the head of highest signed-region digest), not a merge, and
+    /// the others are read with `Heap::kept_all` or `get` with `Heads::All`.
+    pub heads: usize,
 }
 
 /// A head: an applied entry nothing applied supersedes. A reference and
@@ -110,8 +115,8 @@ impl Head {
     }
 
     /// The item this head makes, once the log has read `bytes` (empty for a
-    /// removal).
-    pub(crate) fn item(&self, bytes: Bytes) -> Item {
+    /// removal), when its path has `heads` heads.
+    pub(crate) fn item(&self, bytes: Bytes, heads: usize) -> Item {
         Item {
             path: self.path.clone(),
             bytes,
@@ -119,6 +124,7 @@ impl Head {
             writer: self.entry.device.clone(),
             id: self.entry.clone(),
             as_of: None,
+            heads,
         }
     }
 }

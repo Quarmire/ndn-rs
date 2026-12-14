@@ -3012,7 +3012,7 @@ pub const FORGET_VISIT_MAX: usize = 256;   // the most entries one `Forget::Belo
 pub struct Merged { pub id: EntryId, pub open: Vec<EntryId> }   // `open`: the heads of the path other than `id`, as of the put
 pub const MERGED_MAX: usize = 8;    // the most heads one entry names (`AFTER_MAX`, §3.5)
 pub struct Item { pub path: Name, pub bytes: Bytes, pub by: Name, pub writer: Name,
-                  pub id: EntryId, pub as_of: Option<Duration> }
+                  pub id: EntryId, pub as_of: Option<Duration>, pub heads: usize }
 pub struct EntryId { pub device: Name, pub seq: u64, pub digest: [u8; 32] }
 pub struct Share { pub readers: Readers, pub writers: Vec<Name> }
 pub enum Readers { Anyone, Persons(Vec<Name>) }
@@ -3033,7 +3033,8 @@ pub struct Got { pub path: Name, pub bytes: Bytes, pub by: Name, pub writer: Nam
 pub enum Kind { Kept(Kept), Emitted(Emitted), Answered(Answered) }   // Answered: a query's answer, never an entry (query.md §3.2)
 #[non_exhaustive]
 pub struct Kept { pub id: EntryId, pub as_of: Option<Duration>, pub removed: bool,
-                  pub winner: bool, pub supersedes: Vec<EntryId> }   // `Kept::new(id)`: winner, nothing superseded
+                  pub winner: bool, pub supersedes: Vec<EntryId>,
+                  pub heads: usize }   // `Kept::new(id)`: winner, one head, nothing superseded
 #[non_exhaustive]
 pub enum GetNotice { Lagged { missed: u64 }, Withdrawn { id: EntryId, why: Refusal },
                      WithdrawalsMissed { missed: u64 },
@@ -3176,6 +3177,16 @@ replicas that both merge A and B each put an entry of bytes `R`; a library that 
 whenever it saw two heads would merge those two forever. With the rule the two equal
 heads stand (the winner is the same on every replica, §10.1) and nothing more is
 written.
+
+**A value read says how many heads its path has.** Every `Item` (`kept`, `kept_all`,
+`kept_entry`, a watched change) and every `Kept` of a `get` carries `heads`: how many heads the
+path had when it was read or told, this one among them (0 for a removal the register holds no
+head of any more). **More than 1 says writers wrote concurrently**: the value is the head of
+highest signed-region digest (§10.1), a deterministic but arbitrary winner and not a merge,
+and the others are read with `kept_all` or a `Heads::All` stream. In `Heads::Winner` a later
+head that does not win is not told, so the count is that of the moment of telling; a reader
+that must see every concurrent write uses `Heads::All`. Over an attached link the count
+crosses as `A_ITEM`'s `0x87 heads` (§16.4).
 
 **`kept(path)`** reads what this node holds and never waits for the network:
 `Some(item)` the value, `None` for a path that has none or was removed. Stale,
@@ -4667,7 +4678,7 @@ R6's fields, **0x07C7–0x07FF**:
 | 0x07CB | `A_PERSON` | name: a person |
 | 0x07CD | `A_DEVICE` | name: a device |
 | 0x07CF | `A_HOLDER` | group: `0x81 kind` (1 the agent, 2 an app), `0x82 pid` (a number below 2³², absent 0), `0x84 grace_ms` (the same) |
-| 0x07D3 | `A_GRANT` | group: `0x81 app` (text, 1 to 64 octets), `0x83 known_by` (1 the claimed name, 2 a Flatpak id), `0x85 space_right`* (group: `H_SPACE`, `0x81 right` 1 read, 2 write, 3 own), `0x87 witness` (flag), `0x89 generation` (number) |
+| 0x07D3 | `A_GRANT` | group: `0x81 app` (text, 1 to 64 octets), `0x83 known_by` (1 the claimed name, 2 a Flatpak id), `0x85 space_right`* (group: `H_SPACE`, `0x81 right` 1 read, 2 write, 3 own), `0x87 witness` (flag), `0x89 generation` (number), `0x8B prefix_right`* (group: `0x81 right`, `0x83 prefix` a name): a right on every space whose name the prefix begins with, component by component, when the prefix is no shorter than the space's owner namespace (`/alice` reaches every `/alice/32=data/…`, never `/alice/work/32=data/…`, `/alicex/…` or another person's space the person is a member of); a space's right is the strongest of its `space_right` and every `prefix_right` that reaches it. At most 1,024 of each |
 | 0x07D5 | `A_BODY` | the record's own parameters (§16.5.2) |
 | 0x07D7 | `A_DETAIL` | the typed fields of an error or a notice (§16.5.2) |
 | 0x07D9 | `A_MORE` | flag: more records of this reply follow under the same `H_REQ` |
@@ -4707,7 +4718,7 @@ The inner types are local to the record or group named; each is decoded against 
 | `INVITE` body | `0x81 role` (0 reader, 1 writer), `0x83 for_s` (seconds, below 2³²), `0x85 tries` (below 2³²) |
 | `SPACE_STATE` body | `0x81 owner` (name), `0x83 writers` (list of `A_PERSON`), `0x85 readers` (list of `A_PERSON`), `0x87 anyone` (flag: `Readers::Anyone`, instead of `readers`), `0x89 known` (flag), `0x8B ready` (flag), `0x8D holds_key` (flag), `0x8F epoch` (group: `0x81 device`, `0x83 seq`, `0x85 complete` flag; absent when no epoch is in force), `0x91 owner_device_ok` (flag) or `0x92 owner_device_why` (text; exactly one of the two), `0x95 unclean` (flag), `0x97 rolled_back` (flag), `0x99 rollbacks` (number; absent 0), `0x9B writer` (flag), `0x9D right` (1 read, 2 write, 3 own; required). §16.9 says what each answers |
 | `VERIFIED` body | `0x81 space`, `0x83 query_id`, `0x85 asker`, `0x87 asker_device`, `0x89 server_person`, `0x8B server`, `0x8D path`?, `0x8F query`?, `0x91 signed_at` (number), `0x93 answer` (group: `0x81 kind` 1 answered with `0x83 bytes`, 2 refused with `0x85 code` and `0x87 text`, 3 not served, 4 too large with `0x89 max`, 5 sealed with `0x83 bytes`, the ciphertext) |
-| `A_ITEM` (a kept value) | `A_PATH`, `A_VALUE` or `A_BLOB`, `A_BY`, `A_WRITER`, `A_ENTRY`, `0x81 removed` (flag: written **exactly** when the value is empty inline, refused otherwise), `0x83 winner` (flag), `0x85 supersedes` (a list of `A_ENTRY`, at most 64) |
+| `A_ITEM` (a kept value) | `A_PATH`, `A_VALUE` or `A_BLOB`, `A_BY`, `A_WRITER`, `A_ENTRY`, `0x81 removed` (flag: written **exactly** when the value is empty inline, refused otherwise), `0x83 winner` (flag), `0x85 supersedes` (a list of `A_ENTRY`, at most 64), `0x87 heads` (number: how many heads the path had, absent 1; more than 1 says writers wrote concurrently, §10.3) |
 | `A_ANSWER` (a query's answer) | `A_PATH`, `A_VALUE` (at most 65,536), `A_BY`, `A_WRITER`, `0x81 query_id`, `0x83 via` (1 signed, 2 sealed), `0x85 refusal` (group: `0x81 code`, `0x83 text`), `0x87 proof` (octets, at most 32,768) |
 | `A_DETAIL` | `0x81 name`, `0x83 space` (names), `0x85 limit`, `0x87 size`, `0x89 max` (numbers), `0x8B what` (text), `0x8D retry_after_ms`, `0x8F verdict` (a group, below), `0x91 missed`, `0x93 hidden`, `0x95 counts` (24 octets: six big-endian `u32`, in the order asked, answered, refused, failed, silent, not asked), and the globals `A_PATH`, `A_ENTRY`*, `A_WRITER`, `H_TEXT`, and, in a notice 8 only, `H_REASON` and `A_NEXT` |
 | the `verdict` group | `0x81 number` (1 `OutsideCut`, 2 `Lapsed`, 3 `NotMember`, 4 `NotOwnerDevice`, 5 `NotOwnerEpoch`, 6 `BadSignature`, 7 `Unsealed`, 8 `Sealed`, 9 `Suspected`, 10 `Untrusted`, 11 `Chain`, 12 `Fragmented`), `0x83 device`, `0x85 keeps_to`, `0x87 not_after`, `0x89 now`, `0x8B key`, `0x8D since`, `0x8F why`: a `Refusal` by number with the fields its number uses |
@@ -4956,7 +4967,8 @@ pub trait AttachAuth: Send + Sync {
     fn may_make(&self, peer: &Peer) -> Result<(), AuthError>;          // may this app make or join one more space? asked BEFORE anything is made
     fn changes(&self) -> watch::Receiver<u64>;                         // the generation of the whole table
 }
-pub struct AppGrant { pub app: String, pub known_by: KnownBy, pub spaces: Vec<(Name, Right)>, pub witness: bool, pub generation: u64 }
+pub struct AppGrant { pub app: String, pub known_by: KnownBy, pub spaces: Vec<(Name, Right)>, pub prefixes: Vec<(Name, Right)>, pub witness: bool, pub generation: u64 }
+// `right(space)`: the strongest of `spaces`' exact entry and every prefix that reaches `space` (`A_GRANT`'s `0x8B`)
 pub enum Right { Read = 1, Write = 2, Own = 3 }            // ordered: write includes read, own includes both
 pub enum KnownBy { Claimed = 1, Flatpak = 2 }
 pub enum AuthError { TooMany { limit: usize }, Local { reason: String } }   // next(): AskOwner, FixLocal
@@ -4981,7 +4993,7 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | `OPEN`, `KEPT`, `KEPT_ENTRY`, `EARLIER`, `WATCH` (the kept part and an `ask`), `VERIFY` | read | refused; `asked(.., Read)` | `OPEN` opens the space at the holder (`open_held`: idempotent, never waits for the network); the others need it open there (`Unavailable` otherwise) |
 | `PUT`, `PUT_MANY`, `SERVE` | write | refused (a `SERVE` as `ServeError::NotWriter`); `asked(.., Write)` | the held call's own refusals: this device is no writer (`NotAllowed`, `NotWriter`), `Overlap`, `TooMany`, `NotReady` |
 | `FORGET` | write | refused; `asked(.., Write)` | the held call's own refusals (§10.3); the device need not be a writer of the space |
-| `CHANGE`, `INVITE` | own | refused; `asked` is **not** called: the person grants own by making or joining a space with the app, never in the panel | `owner_device()` first: `NotOwner` from a device that is none |
+| `CHANGE`, `INVITE` | own | refused; `asked` is **not** called: the person grants own by making or joining a space with the app | `owner_device()` first: `NotOwner` from a device that is none |
 | `CREATE`, `JOIN` | none | — | the create bucket (§16.8.4), then `AttachAuth::may_make` (a refusal makes nothing), then `HolderSpaces::create` or `join`, then `AttachAuth::own` (§16.8.2); the caps are `AttachAuth`'s |
 | `SPACES` | none | the answer lists only the grant's spaces that are open at the holder | |
 | `RELEASE`, `UNWATCH`, `UNSERVE`, `REPLY` | none | — | the id or ticket must be one of this connection's |
@@ -4989,14 +5001,14 @@ For **every record** the dispatcher reads `auth.grant(peer)` and compares its `g
 | the ones only the holder sends, and `HELLO` | — | not a record an app sends: `REFUSED` 135 with `FixRequest` (when its `H_REQ` can be read), counted with the malformed records | |
 | an R9 record (`0x0701`–`0x071F`, `0x0755`) | `CHAN_OPEN` write (a denial is `NotGranted` 129 with the same uniform words), `READ_OPEN` read (a follower is refused as `get` refuses it), `CKPT_SIGN` write **on the space the channel was issued for** (a right lowered since is `NotYours`); `CHAN_STATE`, `CHAN_CLOSE`, `READ_CLOSE` and `EVIDENCE` only the connection's own ids (a record for another's is ignored, and counted where §16.5.4 and §16.5.5 say); the ten the holder sends are refused as malformed, 135 | with `delegate: Some`, the seven an app sends are served (§16.5.4, §16.5.5); with `None` (the default) every R9 record is `REFUSED` 128 `NotAttached` with `FixRequest` ("R9 … is not enabled on this dispatcher …"), counted; the link stays | |
 
-**A space the grant does not name is answered as one that does not exist.** The refusal is `HeapError::NotAllowed` (reason 5, `AskOwner`) whose words are built from the app's name and the space name the app sent **alone**: "the person has not allowed `<app>` in this space: ask the person to allow it in the panel"; a `SERVE` is refused as `ServeError::NotWriter` (reason 32) with the same words, so that an attached `serve` rebuilds a `ServeError`. Nothing about the space has been read when it is made, so the same octets answer for a space that exists and one that does not, whether or not the person is in it (a test compares them). A space the grant names with too low a right says so ("this app may only read `<space>`: ask the person to allow `<app>` to write it in the panel"; "this app does not own `<space>`: only the app that made or joined it may change its members or invite to it …"), which tells the app nothing it does not know. `NotGranted` (129) is not used by the kept verbs. **`asked`** is called for a read or write refusal once per (connection, space, right), for at most `asks_per_connection` pairs of a connection (a refusal is still sent for the rest); the bound of the panel's own list is the implementor's.
+**A space the grant does not reach is answered as one that does not exist.** A grant reaches a space by its exact entry or by a right on a name prefix (`AppGrant::prefixes`): a whole-component prefix of the space's name no shorter than its owner namespace, judged from the two names alone, so it reaches a space made on another device and not yet open here, and never a space of another namespace, a sub-namespace included, nor one of another person the person is a member of (membership is not in a name, and a third person adding the person must not widen an app's reach). The refusal is `HeapError::NotAllowed` (reason 5, `AskOwner`) whose words are built from the app's name and the space name the app sent **alone**: "the person has not allowed `<app>` in this space: ask the person to allow this app in the space"; a `SERVE` is refused as `ServeError::NotWriter` (reason 32) with the same words, so that an attached `serve` rebuilds a `ServeError`. Nothing about the space has been read when it is made, so the same octets answer for a space that exists and one that does not, whether or not the person is in it (a test compares them). A space the grant names with too low a right says so ("this app may only read `<space>`: ask the person to allow `<app>` to write in the space"; "this app does not own `<space>`: only the app that made or joined it may change its members or invite to it …"), which tells the app nothing it does not know. `NotGranted` (129) is not used by the kept verbs. **`asked`** is called for a read or write refusal once per (connection, space, right), for at most `asks_per_connection` pairs of a connection (a refusal is still sent for the rest); the bound of the program's own list is the implementor's.
 
 #### 16.8.2 The verbs
 
 | Verb | What the holder does | Answer |
 |---|---|---|
 | `OPEN` | opens the space, holds this connection's interest in its state (at most `open_interests`), pushes `SPACE_STATE` (forced) | `SPACE_IS` |
-| `CREATE`, `JOIN` | the connection's and the holder's create buckets, then **`AttachAuth::may_make(peer)` before anything is made**: `AuthError::TooMany` is `REFUSED` 132 (`AskOwner`: "no space was made (joined): …"), `AuthError::Local` is `HeapError::Local`, and no space exists. Then `HolderSpaces::create(sharing)` or `join(code)`, then `AttachAuth::own(peer, space)`, then reads the grant again, then pushes `SPACE_STATE`. **`own` moves the app's grant, so `GRANT_CHANGED` comes before `SPACE_STATE`**, then `SPACE_IS`. If `own` fails the space exists (and a consumed offer is not undone): `AuthError::TooMany` is `REFUSED` 132 (`AskOwner`), `AuthError::Local` is `HeapError::Local`, both with "the space `<name>` was made (joined), but the app's right on it could not be recorded (…); the space exists: the person can allow the app in it in the panel" | `SPACE_IS` |
+| `CREATE`, `JOIN` | the connection's and the holder's create buckets, then **`AttachAuth::may_make(peer)` before anything is made**: `AuthError::TooMany` is `REFUSED` 132 (`AskOwner`: "no space was made (joined): …"), `AuthError::Local` is `HeapError::Local`, and no space exists. Then `HolderSpaces::create(sharing)` or `join(code)`, then `AttachAuth::own(peer, space)`, then reads the grant again, then pushes `SPACE_STATE`. **`own` moves the app's grant, so `GRANT_CHANGED` comes before `SPACE_STATE`**, then `SPACE_IS`. If `own` fails the space exists (and a consumed offer is not undone): `AuthError::TooMany` is `REFUSED` 132 (`AskOwner`), `AuthError::Local` is `HeapError::Local`, both with "the space `<name>` was made (joined), but the app's right on it could not be recorded (…); the space exists: ask the person to allow this app in the space" | `SPACE_IS` |
 | `INVITE` | `owner_device()`, then **clamps the offer** (§16.8), then `HolderSpaces::invite`; `SPACE_STATE` is pushed (if it changed) before the answer | `CODE_IS` |
 | `CHANGE` | `owner_device()`, then `HeldHeap::change`; `SPACE_STATE` is pushed (forced) **before** the answer | `DONE` with `A_ENTRY` |
 | `SPACES` | the grant's spaces open at the holder (`NodeHandle::space_held`), split across records with `A_MORE` | `SPACES_ARE` |
@@ -5070,7 +5082,7 @@ A record the codec refuses is answered with `REFUSED` 135 when its `H_REQ` can b
 
 #### 16.8.6 A changed grant
 
-`AttachAuth::changes()` is awaited as well as the grant read for every record, so an idle app's streams end at once. **The grant is read inside the connection's grant step, and a read of an older generation is ignored:** it can neither replace the newer grant nor be used to judge, so a request task that reads the grant late cannot bring a withdrawn right back. When the generation moved the dispatcher, for each space whose right fell below what a stream or serving needed: ends each `WATCH` of it (queued items not yet sent are dropped, not "delivered") with `NOTICE 5` ("the person withdrew `<app>`'s access to `<space>`: ask the person to allow it again in the panel") and `DONE`, in the urgent queue; ends each `SERVE` of it with `REFUSED` **144 `GrantWithdrawn`** (`AskOwner`: "the person withdrew `<app>`'s right to write `<space>`, so its serve ended …") and frees its prefix and tickets. Then it sends `GRANT_CHANGED`, so the app sees the endings first. It pushes `SPACE_STATE` again (forced) for a space whose right changed and that the app can still read; for a space the grant no longer names the push stops and the last body is forgotten, so a restored right pushes in full. **A bulk record (`KEPT_IS`, `SPACES_ARE`, a `QUESTION`) still waiting for room when the grant falls is checked again as it enters the queue and dropped if the grant no longer allows it.** A widened grant sends the notice and the state only: an app opens again what it wants.
+`AttachAuth::changes()` is awaited as well as the grant read for every record, so an idle app's streams end at once. **The grant is read inside the connection's grant step, and a read of an older generation is ignored:** it can neither replace the newer grant nor be used to judge, so a request task that reads the grant late cannot bring a withdrawn right back. When the generation moved the dispatcher, for each space whose right fell below what a stream or serving needed: ends each `WATCH` of it (queued items not yet sent are dropped, not "delivered") with `NOTICE 5` ("the person withdrew `<app>`'s access to `<space>`: ask the person to allow this app in the space again") and `DONE`, in the urgent queue; ends each `SERVE` of it with `REFUSED` **144 `GrantWithdrawn`** (`AskOwner`: "the person withdrew `<app>`'s right to write `<space>`, so its serve ended …") and frees its prefix and tickets. Then it sends `GRANT_CHANGED`, so the app sees the endings first. It pushes `SPACE_STATE` again (forced) for a space whose right changed and that the app can still read; for a space the grant no longer names the push stops and the last body is forgotten, so a restored right pushes in full. **A bulk record (`KEPT_IS`, `SPACES_ARE`, a `QUESTION`) still waiting for room when the grant falls is checked again as it enters the queue and dropped if the grant no longer allows it.** A widened grant sends the notice and the state only: an app opens again what it wants.
 
 #### 16.8.7 Teardown on the loss of the link
 

@@ -462,6 +462,7 @@ impl AttachedSpace {
             writer: item.writer,
             id: item.id,
             as_of: None,
+            heads: item.heads,
         })
     }
 
@@ -591,6 +592,7 @@ impl AttachedSpace {
                 writer: item.writer,
                 id: item.id,
                 as_of: None,
+                heads: item.heads,
             });
         }
         Ok(out)

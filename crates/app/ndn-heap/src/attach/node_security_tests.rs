@@ -35,6 +35,7 @@ fn item(seq: u64, value: Bytes) -> WireItem {
         id: id(seq),
         winner: seq == 0,
         supersedes: vec![],
+        heads: 1,
     }
 }
 

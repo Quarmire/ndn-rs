@@ -434,6 +434,7 @@ impl KeptRoute {
         kept.removed = bytes.is_empty();
         kept.winner = w.winner;
         kept.supersedes = w.supersedes;
+        kept.heads = w.heads;
         let got = Got {
             path: w.path,
             bytes,

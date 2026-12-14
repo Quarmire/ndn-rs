@@ -122,6 +122,7 @@ pub(crate) fn kept_item(req: u64, path: &str, value: &str, seq: u64, winner: boo
             id: id(seq),
             winner,
             supersedes: vec![],
+            heads: 1,
         }),
     })
 }
@@ -916,8 +917,8 @@ async fn a_space_the_new_holders_grant_no_longer_names_ends_its_feeds_and_refuse
     let Record::Open(open_b) = holder2.recv().await else {
         panic!("OPEN");
     };
-    let why =
-        "the person has not allowed app in this space: ask the person to allow it in the panel";
+    let why = "the person has not allowed app in this space: ask the person to allow this app in \
+               the space";
     holder2
         .send(Record::Refused(Refused::from_heap(
             open_b.req,

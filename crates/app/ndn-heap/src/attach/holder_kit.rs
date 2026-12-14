@@ -47,6 +47,7 @@ pub(crate) fn grant_of(app: &str, spaces: &[(Name, Right)], generation: u64) -> 
         app: app.to_owned(),
         known_by: KnownBy::Claimed,
         spaces: spaces.to_vec(),
+        prefixes: vec![],
         witness: false,
         generation,
     }
@@ -57,6 +58,8 @@ pub(crate) fn grant_of(app: &str, spaces: &[(Name, Right)], generation: u64) -> 
 /// A grant table the test edits, and the log of what the dispatcher asked of it.
 pub(crate) struct Auth {
     table: Mutex<HashMap<String, Vec<(Name, Right)>>>,
+    /// The rights on name prefixes of each app ([`Auth::set_prefixes`]).
+    prefixes: Mutex<HashMap<String, Vec<(Name, Right)>>>,
     snapshots: Mutex<HashMap<String, Arc<AppGrant>>>,
     generation: watch::Sender<u64>,
     /// Every `asked(peer, space, right)`, in order.
@@ -79,6 +82,7 @@ impl Auth {
         Arc::new(Auth {
             table: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
+            prefixes: Mutex::new(HashMap::new()),
             generation: watch::Sender::new(1),
             asked: Mutex::new(Vec::new()),
             owned: Mutex::new(Vec::new()),
@@ -100,11 +104,25 @@ impl Auth {
         for (app, spaces) in table.iter() {
             let mut grant = grant_of(app, spaces, generation);
             grant.witness = self.witnessed.lock().contains(app);
+            grant.prefixes = self.prefixes.lock().get(app).cloned().unwrap_or_default();
             snaps.insert(app.clone(), Arc::new(grant));
         }
         drop(snaps);
         drop(table);
         self.generation.send_replace(generation);
+    }
+
+    /// Give `app` the rights on name prefixes `prefixes`, then [`set`](Self::set) its spaces.
+    pub(crate) fn set_prefixes(
+        &self,
+        app: &str,
+        prefixes: &[(Name, Right)],
+        spaces: &[(Name, Right)],
+    ) {
+        self.prefixes
+            .lock()
+            .insert(app.to_owned(), prefixes.to_vec());
+        self.set(app, spaces);
     }
 
     /// The grant table's snapshot of `app` now.

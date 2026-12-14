@@ -135,7 +135,7 @@ impl Conn {
         if let Err(e) = self.shared.auth.own(&self.peer, &space) {
             let text = format!(
                 "the space {space} was {what}, but the app's right on it could not be recorded \
-                 ({e}); the space exists: the person can allow the app in it in the panel"
+                 ({e}); the space exists: ask the person to allow this app in the space"
             );
             let refused = match e {
                 AuthError::TooMany { .. } => {
@@ -231,14 +231,14 @@ impl Conn {
     ) -> BoxFuture<'static, ()> {
         async move {
             let _flight = flight;
-            // The spaces the grant names that are open at the holder, and no other.
+            // The spaces the grant reaches that are open at the holder, and no other.
             let grant = self.st.lock().grant.clone();
             let node = self.shared.spaces.node();
-            let open: Vec<Name> = grant
-                .spaces
-                .iter()
-                .filter(|(name, _)| node.space_held(name).is_some())
-                .map(|(name, _)| name.clone())
+            let open: Vec<Name> = node
+                .inner
+                .member_spaces()
+                .into_iter()
+                .filter(|name| grant.right(name).is_some())
                 .collect();
             let mut chunks: Vec<Vec<Name>> = vec![Vec::new()];
             let mut size = 0;
@@ -416,6 +416,7 @@ impl Conn {
                             id: item.id,
                             winner: at == 0,
                             supersedes: Vec::new(),
+                            heads: item.heads,
                         },
                         blob,
                     )
@@ -478,6 +479,7 @@ impl Conn {
                     id: item.id,
                     winner: false,
                     supersedes: Vec::new(),
+                    heads: item.heads,
                 }],
                 more: false,
             });

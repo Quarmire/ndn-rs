@@ -916,7 +916,9 @@ impl Log {
                     None => {}
                 },
                 (Some(gone), _) | (None, Some(gone)) => {
-                    fx.changes.push(Change::Removed(gone.item(Bytes::new())))
+                    let heads = self.register.heads_of(&gone.path).len();
+                    fx.changes
+                        .push(Change::Removed(gone.item(Bytes::new(), heads)));
                 }
                 (None, None) => {}
             }

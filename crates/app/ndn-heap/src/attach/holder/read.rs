@@ -1618,7 +1618,7 @@ impl Conn {
                 EndReason::GrantWithdrawn,
                 format!(
                     "the person withdrew {}'s right to read {}, so this read ended: ask the \
-                     person to allow it again in the panel",
+                     person to allow this app in the space again",
                     new.app, read.space
                 ),
             );

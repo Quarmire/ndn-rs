@@ -831,7 +831,9 @@ impl Log {
     /// layer assembles; `None` when its payload is not held.
     pub(super) fn shown(&self, head: &Head) -> Option<Result<Item, Blob>> {
         Some(match self.view().payload_of(&head.entry, &head.path)? {
-            Payload::Inline(bytes) => Ok(head.item(bytes)),
+            Payload::Inline(bytes) => {
+                Ok(head.item(bytes, self.register.heads_of(&head.path).len()))
+            }
             Payload::Blob { size, root } => Err(Blob {
                 id: head.entry.clone(),
                 size,

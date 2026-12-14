@@ -554,6 +554,7 @@ fn kept_got(item: Item, removed: bool) -> Got {
     let mut kept = Kept::new(item.id);
     kept.as_of = item.as_of;
     kept.removed = removed;
+    kept.heads = item.heads;
     Got {
         path: item.path,
         bytes: item.bytes,
@@ -791,6 +792,7 @@ impl RegisterFeed {
                 });
                 let mut kept = Kept::new(head.entry.clone());
                 kept.removed = head.removal;
+                kept.heads = event.total;
                 kept.winner = head.entry == *winner;
                 if i == 0 {
                     kept.supersedes = retired.clone();
@@ -1084,7 +1086,7 @@ fn gone_slots(log: &Log, told: &Told, heads: Heads) -> Vec<(Name, Slot)> {
                     continue;
                 };
                 let item = match log.register.winner(path) {
-                    Some(removal) => removal.item(Bytes::new()),
+                    Some(removal) => removal.item(Bytes::new(), log.register.heads_of(path).len()),
                     None => Item {
                         path: path.clone(),
                         bytes: Bytes::new(),
@@ -1092,6 +1094,7 @@ fn gone_slots(log: &Log, told: &Told, heads: Heads) -> Vec<(Name, Slot)> {
                         writer: told.id.device.clone(),
                         id: told.id.clone(),
                         as_of: None,
+                        heads: 0,
                     },
                 };
                 out.push((path.clone(), Slot::Change(Change::Removed(item))));
@@ -2155,6 +2158,11 @@ impl SpaceInner {
             .contains(&Kind::ASSEMBLED.of(&blob.id.name(&self.name)))
     }
 
+    /// How many heads `path` has now.
+    fn heads_at(&self, path: &Name) -> usize {
+        self.log.lock().register.heads_of(path).len()
+    }
+
     /// The value in pieces of `blob`, joined from the store and opened
     /// (under its epoch key when the space is private): outside the lock. A
     /// value not recorded whole is not read at all, so nothing of the size
@@ -2203,7 +2211,8 @@ impl SpaceInner {
         let bytes = self.read_blob(node, blob).ok()?;
         let log = self.log.lock();
         let head = log.register.values().find(|h| h.entry == blob.id)?;
-        Some(Change::Put(head.item(bytes)))
+        let heads = log.register.heads_of(&head.path).len();
+        Some(Change::Put(head.item(bytes, heads)))
     }
 
     /// Tell every feed a blob head that is whole: the queues hold the
@@ -2849,7 +2858,9 @@ impl HeldHeap {
         let bytes = inner.read_blob(&self.node, &blob)?;
         let log = inner.log.lock();
         match log.register.value(path) {
-            Some(head) if head.entry == blob.id => Ok(Some(head.item(bytes))),
+            Some(head) if head.entry == blob.id => {
+                Ok(Some(head.item(bytes, log.register.heads_of(path).len())))
+            }
             _ => log.get(path),
         }
     }
@@ -2883,7 +2894,7 @@ impl HeldHeap {
         let mut missing: Vec<Blob> = Vec::new();
         for head in &heads {
             if head.removal {
-                items.push(head.item(Bytes::new()));
+                items.push(head.item(Bytes::new(), heads.len()));
                 continue;
             }
             let shown = inner.log.lock().shown(head);
@@ -2892,7 +2903,10 @@ impl HeldHeap {
                 Some(Err(blob)) if !inner.is_whole(&self.node, &blob) => missing.push(blob),
                 // The answer is an error already: a value is not read for it.
                 Some(Err(_)) if !missing.is_empty() => {}
-                Some(Err(blob)) => items.push(head.item(inner.read_blob(&self.node, &blob)?)),
+                Some(Err(blob)) => {
+                    let bytes = inner.read_blob(&self.node, &blob)?;
+                    items.push(head.item(bytes, heads.len()));
+                }
                 None => {
                     return Err(HeapError::Unavailable {
                         name: head.entry.name(&inner.name),
@@ -2932,7 +2946,7 @@ impl HeldHeap {
         let inner = &self.inner;
         let at = self.write_at(id, path)?;
         let blob = match at.value {
-            Ok(bytes) => return Ok(at.head.item(bytes)),
+            Ok(bytes) => return Ok(at.head.item(bytes, inner.heads_at(path))),
             Err(blob) => blob,
         };
         if !inner.is_whole(&self.node, &blob) {
@@ -2941,7 +2955,7 @@ impl HeldHeap {
             return Err(HeapError::Unavailable { name });
         }
         let bytes = inner.read_blob(&self.node, &blob)?;
-        Ok(at.head.item(bytes))
+        Ok(at.head.item(bytes, inner.heads_at(path)))
     }
 
     /// The heads of `path` the applied write entry `id` superseded when it was signed (its

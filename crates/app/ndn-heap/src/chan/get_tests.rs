@@ -138,6 +138,7 @@ async fn get_gives_the_current_kept_values_in_path_order_and_caught_up_resolves_
                 removed: false,
                 winner: true,
                 supersedes: Vec::new(),
+                heads: 1,
             }),
         })
     };
@@ -235,6 +236,7 @@ async fn a_removal_is_delivered_as_kept_with_removed_set() {
             removed: true,
             winner: true,
             supersedes: Vec::new(),
+            heads: 1,
         })
     );
 }

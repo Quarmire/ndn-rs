@@ -2,7 +2,7 @@
 //! ([`AttachAuth`]) and how spaces are made, joined and invited to ([`HolderSpaces`]).
 //!
 //! Both are traits because the policy is the program's, not the library's: ndn-agent keeps the
-//! grants file, the panel and ndf's naming of spaces. The dispatcher (stage A2) asks
+//! grants file and ndf's naming of spaces. The dispatcher (stage A2) asks
 //! [`AttachAuth::grant`] for **every** record, so the lookup must be a lock-free snapshot.
 //! Nothing here names a socket or a file.
 
@@ -27,7 +27,7 @@ pub enum Right {
     /// Write the space: `put`, `emit`, `serve`.
     Write = 2,
     /// Own the space: `change` its members and `invite`. The person grants it by making or
-    /// joining the space with the app, never in the panel.
+    /// joining the space with the app.
     Own = 3,
 }
 
@@ -72,19 +72,18 @@ impl From<Right> for crate::error::Access {
 pub(crate) fn refusal_words(app: &str, space: &Name, has: Option<Right>, needs: Right) -> String {
     match (has, needs) {
         (None, _) => format!(
-            "the person has not allowed {app} in this space: ask the person to allow it in the \
-             panel"
+            "the person has not allowed {app} in this space: ask the person to allow this app \
+             in the space"
         ),
         (Some(_), Right::Own) => format!(
             "this app does not own {space}: only the app that made or joined it may change its \
-             members or invite to it; ask the person to let {app} do so in the panel"
+             members or invite to it; ask the person to let {app} do so"
         ),
         (Some(_), Right::Write) => format!(
-            "this app may only read {space}: ask the person to allow {app} to write it in the \
-             panel"
+            "this app may only read {space}: ask the person to allow {app} to write in the space"
         ),
         (Some(_), Right::Read) => {
-            format!("this app may not read {space}: ask the person to allow {app} in the panel")
+            format!("this app may not read {space}: ask the person to allow this app in the space")
         }
     }
 }
@@ -123,9 +122,18 @@ pub struct AppGrant {
     pub app: String,
     /// How the name is known.
     pub known_by: KnownBy,
-    /// The spaces the grant names, each with its right. A space not listed is answered exactly
-    /// like one that does not exist.
+    /// The spaces the grant names one by one, each with its right. A space neither listed nor
+    /// under one of [`prefixes`](Self::prefixes) is answered exactly like one that does not exist.
     pub spaces: Vec<(Name, Right)>,
+    /// Rights on name prefixes, judged for every space under the prefix, open here or not (a
+    /// space made on another device of the person included). A prefix reaches a space when it
+    /// is a whole-component prefix of the space's name **at least as long as the space's owner
+    /// namespace** (the components before `32=data`): `/alice` reaches every space
+    /// `/alice/32=data/…`, never `/alice/work/32=data/…` (another namespace), `/alicex/…` or
+    /// a space of another person the person is a member of. A space's exact entry in
+    /// [`spaces`](Self::spaces) is no prefix: `/alice/32=data/a` there does not reach
+    /// `/alice/32=data/a/b`.
+    pub prefixes: Vec<(Name, Right)>,
     /// Whether the holder witnesses this app's channels (R9's `H_WITNESS`): the holder reads the
     /// app's frames itself before it signs a checkpoint.
     pub witness: bool,
@@ -134,23 +142,39 @@ pub struct AppGrant {
 }
 
 impl AppGrant {
-    /// The right the grant gives on `space`, if it names it.
+    /// The right the grant gives on `space`: the strongest of its exact entry and of every
+    /// prefix that reaches it ([`prefixes`](Self::prefixes)); `None` when nothing does.
     pub fn right(&self, space: &Name) -> Option<Right> {
-        self.spaces
+        let exact = self.spaces.iter().filter(|(name, _)| name == space);
+        let under = self
+            .prefixes
             .iter()
-            .find(|(name, _)| name == space)
-            .map(|(_, right)| *right)
+            .filter(|(prefix, _)| prefix_reaches(prefix, space));
+        exact.chain(under).map(|(_, right)| *right).max()
     }
 }
 
+/// Whether a grant's `prefix` reaches `space`: `space` is a space name, and `prefix` is a
+/// whole-component prefix of it no shorter than its owner namespace, so it never reaches a
+/// space of another namespace (`/alice` does not reach `/alice/work/32=data/…`).
+fn prefix_reaches(prefix: &Name, space: &Name) -> bool {
+    let Some(parsed) = crate::wire::parse_space_name(space) else {
+        return false;
+    };
+    let (prefix, space) = (prefix.components(), space.components());
+    prefix.len() >= parsed.owner.components().len()
+        && prefix.len() <= space.len()
+        && space[..prefix.len()] == *prefix
+}
+
 /// Why [`AttachAuth::own`] could not record an app's right: the space exists and the person can
-/// still allow the app in the panel.
+/// still allow the app in it.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
     /// The person's policy caps the spaces one app may make or join.
     #[error(
         "this app already made or joined {limit} spaces, the most the person allows it; ask the \
-         person to raise the cap in the panel, or use a space the app already has"
+         person to raise the cap, or use a space the app already has"
     )]
     TooMany {
         /// The cap.
@@ -159,7 +183,7 @@ pub enum AuthError {
     /// The right could not be written down (the grants file).
     #[error(
         "the app's right on the space could not be recorded: {reason}; fix the agent's grants \
-         file (its disk, its permissions), then allow the app in the space in the panel"
+         file (its disk, its permissions), then ask the person to allow this app in the space"
     )]
     Local {
         /// What failed.
