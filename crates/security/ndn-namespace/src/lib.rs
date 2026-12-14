@@ -92,6 +92,7 @@ pub mod publish;
 pub mod refresh;
 pub mod renewal;
 pub mod root;
+pub mod suspect_store;
 pub mod sync;
 pub mod sync_group;
 #[cfg(test)]
@@ -110,6 +111,7 @@ pub use ndn_cert::report::{
     MembershipChange, MembershipEvent, MembershipInfo, MembershipRelation, PendingEnrollInfo,
     RefreshState, RenewalInfo, RenewalState, TrustEvent, TrustRefusal, code, detail_code,
 };
+pub use suspect_store::PibSuspectStore;
 pub use words::HostWords;
 
 /// What a [`Participant`] is built from: see the [crate docs](crate).

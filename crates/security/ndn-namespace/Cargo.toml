@@ -12,6 +12,8 @@ classification = "spec"
 [dependencies]
 ndn-packet    = { workspace = true, features = ["std"] }
 ndn-security  = { workspace = true, features = ["custodian"] }
+# The suspect store's refusals (`suspect_store`).
+ndn-refusal   = { path = "../../core/ndn-refusal" }
 ndn-cert      = { workspace = true }
 ndn-trust-envelope = { workspace = true }
 ndn-identity  = { workspace = true }
