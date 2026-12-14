@@ -1,0 +1,28 @@
+[package]
+name = "ndn-signer"
+description = "Packet signing as a capability: PacketSigner over the region Signer, LocalSigner, CountingSigner."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-packet   = { workspace = true, features = ["std"] }
+ndn-security = { workspace = true }
+ndn-refusal  = { path = "../../core/ndn-refusal" }
+bytes        = { workspace = true, features = ["std"] }
+
+[features]
+# `CountingSigner`: counts calls per verb, for tests of code that takes a `PacketSigner`.
+test-kit = []
+
+[dev-dependencies]
+ndn-security = { workspace = true, features = ["memory-keeper"] }
+tokio        = { workspace = true, features = ["rt", "macros"] }
+zeroize      = "1.5"
+
+[lints]
+workspace = true

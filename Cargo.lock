@@ -1994,6 +1994,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-refusal"
+version = "0.1.0"
+
+[[package]]
 name = "ndn-rs-prelude"
 version = "0.1.0"
 dependencies = [
@@ -2069,6 +2073,18 @@ dependencies = [
 [[package]]
 name = "ndn-signals-core"
 version = "0.1.0"
+
+[[package]]
+name = "ndn-signer"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ndn-packet",
+ "ndn-refusal",
+ "ndn-security",
+ "tokio",
+ "zeroize",
+]
 
 [[package]]
 name = "ndn-storage"

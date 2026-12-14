@@ -34,6 +34,8 @@ members = [
     "crates/security/ndn-identity",
     "crates/security/ndn-namespace",
     "crates/security/ndn-trust-envelope",
+    "crates/core/ndn-refusal",
+    "crates/security/ndn-signer",
     "crates/forwarding/ndn-mgmt",
     "crates/platform/ndn-observability",
     "examples/hello-node",
@@ -80,6 +82,8 @@ default-members = [
     "crates/security/ndn-identity",
     "crates/security/ndn-namespace",
     "crates/security/ndn-trust-envelope",
+    "crates/core/ndn-refusal",
+    "crates/security/ndn-signer",
     "crates/forwarding/ndn-mgmt",
     "crates/platform/ndn-observability",
 ]
