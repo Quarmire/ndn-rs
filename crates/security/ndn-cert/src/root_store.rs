@@ -1534,27 +1534,63 @@ pub fn read_root_secret_private(
     confirm: bool,
     purpose: &str,
 ) -> Result<RootSecret, RootStoreError> {
-    #[cfg(unix)]
-    if let Some(path) = file {
-        use std::os::unix::fs::MetadataExt as _;
-        let mode = std::fs::metadata(path).map_err(io_err(path))?.mode();
-        if mode & 0o077 != 0 {
-            return Err(RootStoreError::Secret(format!(
-                "{} may be read or written by others (mode {:o}): nothing was read. Make it \
-                 yours alone (chmod 600 {}) and try again",
-                path.display(),
-                mode & 0o777,
-                path.display()
-            )));
-        }
+    let label = format!("root key {}", kind.as_str());
+    let Some(path) = file else {
+        let flag = format!("--{}-file", kind.as_str());
+        return read_secret(None, &flag, None, confirm, purpose, &label);
+    };
+    let secret = first_line(&private_text(path)?);
+    if secret.is_empty() {
+        return Err(RootStoreError::Secret(format!("refusing an empty {label}")));
     }
-    read_secret(
-        None,
-        &format!("--{}-file", kind.as_str()),
-        file,
-        confirm,
-        purpose,
-        &format!("root key {}", kind.as_str()),
+    Ok(RootSecret::new(secret.as_bytes().to_vec()))
+}
+
+/// The text of `path`, read through one open handle whose own metadata says it is a regular
+/// file of this user that no one else may read or write: a name swapped after the check is
+/// never read.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn private_text(path: &Path) -> Result<Zeroizing<String>, RootStoreError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let mut handle = std::fs::File::open(path).map_err(io_err(path))?;
+    let meta = handle.metadata().map_err(io_err(path))?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != me || meta.mode() & 0o077 != 0 {
+        return Err(RootStoreError::Secret(format!(
+            "{} is not a file of yours alone (owner {}, mode {:o}): nothing was read. Make it \
+             yours alone (chown to yourself, chmod 600 {}) and try again",
+            path.display(),
+            meta.uid(),
+            meta.mode() & 0o777,
+            path.display()
+        )));
+    }
+    let mut text = Zeroizing::new(String::new());
+    handle.read_to_string(&mut text).map_err(io_err(path))?;
+    Ok(text)
+}
+
+/// Where who may read a file cannot be checked, a secret is not read from one.
+#[cfg(not(unix))]
+fn private_text(path: &Path) -> Result<Zeroizing<String>, RootStoreError> {
+    Err(RootStoreError::Secret(format!(
+        "who may read {} cannot be checked on this system: nothing was read. Give the secret \
+         when asked on the terminal",
+        path.display()
+    )))
+}
+
+/// The first line of a secret file, without its line ending.
+fn first_line(text: &str) -> Zeroizing<String> {
+    Zeroizing::new(
+        text.lines()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('\r')
+            .to_string(),
     )
 }
 
@@ -1577,13 +1613,7 @@ pub fn read_secret(
         Zeroizing::new(value)
     } else if let Some(path) = file {
         let text = Zeroizing::new(std::fs::read_to_string(path).map_err(io_err(path))?);
-        Zeroizing::new(
-            text.lines()
-                .next()
-                .unwrap_or_default()
-                .trim_end_matches('\r')
-                .to_string(),
-        )
+        first_line(&text)
     } else {
         let no_terminal = |e: std::io::Error| {
             let instead = match env {
