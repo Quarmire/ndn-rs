@@ -112,10 +112,13 @@ async fn a_root_operation_needs_the_unlock_and_a_wrong_one_changes_nothing() {
     let store = RootStore::open(&pib).unwrap().expect("a root store");
     let before = files(dir.path());
 
-    assert!(matches!(
-        store.signer(None).await,
-        Err(RootStoreError::UnlockNeeded { .. })
-    ));
+    let needed = store.signer(None).await;
+    assert!(matches!(needed, Err(RootStoreError::UnlockNeeded { .. })));
+    let words = needed.err().unwrap().to_string();
+    assert!(
+        !words.contains("NDN_"),
+        "the words name no environment variable: {words}"
+    );
     assert!(matches!(
         store.signer(Some(&secret("wrong"))).await,
         Err(RootStoreError::WrongPassphrase { .. })
@@ -482,4 +485,28 @@ async fn removing_the_root_of_a_copied_pib_leaves_the_original_entry() {
     // ...the original's root still opens.
     let store = RootStore::open(&pib).unwrap().expect("the original root");
     assert!(store.signer(None).await.is_ok(), "the original entry stays");
+}
+
+/// A secret read with no environment comes from a file only the user may read, else the
+/// terminal: a file others may read is refused with what to do.
+#[cfg(unix)]
+#[test]
+fn a_secret_without_the_environment_comes_from_a_private_file_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("passphrase");
+    std::fs::write(&path, "right\nignored\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let read = || {
+        ndn_cert::read_root_secret_private(
+            ndn_cert::RootUnlockKind::Passphrase,
+            Some(&path),
+            false,
+            "a test",
+        )
+    };
+    let words = read().err().expect("a file others may read").to_string();
+    assert!(words.contains("chmod 600"), "{words}");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read().expect("a private file").expose(), b"right");
 }

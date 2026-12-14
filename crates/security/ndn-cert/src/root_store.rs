@@ -288,10 +288,9 @@ pub(crate) async fn check_generation_target(
 pub enum RootStoreError {
     #[error(
         "the root key {key} is in a {kind} store ({location}): this operation needs its \
-         {need}. The ndn-fwd CLI asks for it on the terminal, or reads it from {env} or a \
-         --{need}-file",
+         {need}. Give it when the program asks for it on the terminal, or in a file only \
+         you may read",
         need = .kind.unlock().as_str(),
-        env = .kind.unlock().env_var().unwrap_or("-"),
     )]
     UnlockNeeded {
         kind: RootStoreKind,
@@ -1525,6 +1524,40 @@ pub fn read_root_secret(
     )
 }
 
+/// The secret `kind` of a root store, for a program that takes no secret from the
+/// environment (ndn-agent): the first line of `file`, which only its owner may read or write
+/// (a file others may is refused), else asked on the terminal without echo — twice when
+/// `confirm`. No environment variable is read, and no refusal names one.
+pub fn read_root_secret_private(
+    kind: RootUnlockKind,
+    file: Option<&Path>,
+    confirm: bool,
+    purpose: &str,
+) -> Result<RootSecret, RootStoreError> {
+    #[cfg(unix)]
+    if let Some(path) = file {
+        use std::os::unix::fs::MetadataExt as _;
+        let mode = std::fs::metadata(path).map_err(io_err(path))?.mode();
+        if mode & 0o077 != 0 {
+            return Err(RootStoreError::Secret(format!(
+                "{} may be read or written by others (mode {:o}): nothing was read. Make it \
+                 yours alone (chmod 600 {}) and try again",
+                path.display(),
+                mode & 0o777,
+                path.display()
+            )));
+        }
+    }
+    read_secret(
+        None,
+        &format!("--{}-file", kind.as_str()),
+        file,
+        confirm,
+        purpose,
+        &format!("root key {}", kind.as_str()),
+    )
+}
+
 /// A secret for a CLI (a root store's or a recovery kit's): from the
 /// environment variable `env`, else the first line of `file` (the option
 /// `file_flag` names it), else asked on the terminal without echo — twice
@@ -1553,10 +1586,12 @@ pub fn read_secret(
         )
     } else {
         let no_terminal = |e: std::io::Error| {
+            let instead = match env {
+                Some(var) => format!("Set {var} or pass {file_flag} <path>"),
+                None => format!("Pass {file_flag} <path>"),
+            };
             RootStoreError::Secret(format!(
-                "cannot ask for the {label} ({e}): no terminal. Set {} or pass {file_flag} \
-                 <path>",
-                env.unwrap_or("-")
+                "cannot ask for the {label} ({e}): no terminal. {instead}"
             ))
         };
         let first = tty::read_hidden(&format!("{purpose} — {label}: ")).map_err(no_terminal)?;
