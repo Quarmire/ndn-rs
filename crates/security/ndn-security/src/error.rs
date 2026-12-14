@@ -89,6 +89,19 @@ pub enum TrustError {
         not_after: u64,
         now: u64,
     },
+    /// The key `key` is marked suspected (lost or stolen) on this device
+    /// since `since_ms` (ms since the Unix epoch, local time) and `why` says
+    /// how it bears on the packet ([`crate::SuspectMarks`]).
+    #[error(
+        "refused: key {key} is suspected (marked lost) since {since_ms} ms after the Unix epoch \
+         and {why}; if the device is found, unsuspect the key, or else revoke it with a cut \
+         that re-admits what it signed before it was lost"
+    )]
+    Suspected {
+        key: String,
+        since_ms: u64,
+        why: &'static str,
+    },
     /// A trust context arrived for a namespace the validator expects one for
     /// (an adoption in progress) and failed the expectation.
     #[error("trust context for {namespace} refused while adopting it: {reason}")]

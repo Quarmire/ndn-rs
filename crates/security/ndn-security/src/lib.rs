@@ -53,6 +53,9 @@ pub mod spki;
 #[cfg(feature = "ndnsec-compat")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ndnsec-compat")))]
 pub mod sqlite_pib;
+pub mod suspect;
+#[cfg(test)]
+mod suspect_tests;
 pub mod trust_context;
 pub mod trust_schema;
 pub mod unverified;
@@ -94,6 +97,10 @@ pub use signer::{
     SIGNATURE_TYPE_DIGEST_BLAKE3_KEYED, SIGNATURE_TYPE_DIGEST_BLAKE3_PLAIN, Signer,
 };
 pub use signing_info::{SignatureInfoOverrides, SignerSelection, SigningInfo};
+pub use suspect::{
+    Candidate, FirstVerified, MarkEntry, MemorySuspectStore, RecordBound, Stored, SuspectMarks,
+    SuspectStore,
+};
 pub use trust_context::{
     AdvertisedRelay, ContextExplanation, CutRange, CutTip, EnrollmentHint, KeyRole, LinkPolicy,
     OpenContextError, RevocationCut, SchemaBlob, SchemaFormat, SignedTrustContext,

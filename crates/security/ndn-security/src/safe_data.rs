@@ -34,6 +34,9 @@ pub struct SafeData {
     pub(crate) trust_path: TrustPath,
     pub(crate) verified_at: u64,
     pub(crate) signer_key: Option<[u8; 32]>,
+    /// The key name of the certificate or anchor whose public key verified
+    /// the Data (not its KeyLocator).
+    pub(crate) signer: Option<ndn_packet::Name>,
 }
 
 impl SafeData {
@@ -46,6 +49,7 @@ impl SafeData {
             trust_path: TrustPath::LocalFace { uid },
             verified_at: now_ns(),
             signer_key: None,
+            signer: None,
         }
     }
 
@@ -78,6 +82,14 @@ impl SafeData {
     /// adopted trust context.
     pub fn signer_key_digest(&self) -> Option<[u8; 32]> {
         self.signer_key
+    }
+
+    /// The key name of the certificate (or trust anchor) whose public key
+    /// verified the Data: the key [`signer_key_digest`](Self::signer_key_digest)
+    /// is of, whatever form its KeyLocator named it in (a certificate name,
+    /// a key digest). `None` where no key verified it.
+    pub fn signer(&self) -> Option<&ndn_packet::Name> {
+        self.signer.as_ref()
     }
 }
 

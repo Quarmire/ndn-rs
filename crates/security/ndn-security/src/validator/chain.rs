@@ -29,12 +29,8 @@ enum Hop {
 /// both the Data and signed-Interest fetch-enabled validation paths.
 enum WalkOutcome {
     /// The chain reached a trust anchor — or, under
-    /// [`Validator::accept_signed`], the packet's signer verified it; carries
-    /// the cert names walked, and for a Data packet the
-    /// [`public_key_digest`](crate::public_key_digest) of the key (a
-    /// certificate's, or an anchor's) whose public key verified its
-    /// signature.
-    Trusted(Vec<Name>, Option<[u8; 32]>),
+    /// [`Validator::accept_signed`], the packet's signer verified it.
+    Trusted(Walked),
     /// A cert in the chain couldn't be resolved (cache miss + no/failed fetch);
     /// carries the name of the first unresolved cert.
     Pending(Arc<Name>),
@@ -47,6 +43,23 @@ enum WalkOutcome {
     /// The refusal is of that copy, not of the key: another copy may be
     /// honest.
     RefusedCopy(Arc<Name>),
+}
+
+/// What a trusted walk took.
+struct Walked {
+    /// The KeyLocator names walked.
+    chain_names: Vec<Name>,
+    /// For a Data packet, the [`public_key_digest`](crate::public_key_digest)
+    /// of the key (a certificate's, or an anchor's) whose public key
+    /// verified its signature.
+    signer_key: Option<[u8; 32]>,
+    /// The key name of each hop's verifying certificate or anchor, with its
+    /// public-key digest: the signer first, then each key above it (under
+    /// accept-signed, the signer's certificate's issuer, one hop) — what the
+    /// suspect gate judges.
+    keys: Vec<(Name, Option<[u8; 32]>)>,
+    /// The walk ended at a trust anchor.
+    anchored: bool,
 }
 
 /// Where a walk took the certificate of a hop's key from, which decides
@@ -244,6 +257,7 @@ impl Validator {
                     trust_path: TrustPath::DigestSha256,
                     verified_at: now_ns(),
                     signer_key: None,
+                    signer: None,
                 };
                 return result(ValidationResult::Valid(Box::new(safe)));
             }
@@ -282,15 +296,21 @@ impl Validator {
             )
             .await
         {
-            WalkOutcome::Trusted(chain_names, signer_key) => {
+            WalkOutcome::Trusted(walked) => {
+                // The suspect gate; a walk that reached an anchor records.
+                if let Err(refused) = self.gate_data(data, &walked.keys, walked.anchored) {
+                    return result(ValidationResult::Invalid(refused));
+                }
                 let Ok(inner) = Data::decode(data.raw().clone()) else {
                     return result(ValidationResult::Invalid(TrustError::InvalidSignature));
                 };
+                let signer = walked.keys.into_iter().next().map(|(key, _)| key);
                 let safe = SafeData {
                     inner,
-                    trust_path: TrustPath::CertChain(chain_names),
+                    trust_path: TrustPath::CertChain(walked.chain_names),
                     verified_at: now_ns(),
-                    signer_key,
+                    signer_key: walked.signer_key,
+                    signer,
                 };
                 result(ValidationResult::Valid(Box::new(safe)))
             }
@@ -377,7 +397,10 @@ impl Validator {
             )
             .await
         {
-            WalkOutcome::Trusted(..) => InterestValidationOutcome::Valid,
+            WalkOutcome::Trusted(walked) => match self.gate_interest(&walked.keys) {
+                Ok(()) => InterestValidationOutcome::Valid,
+                Err(refused) => InterestValidationOutcome::Invalid(refused),
+            },
             WalkOutcome::Pending(_) | WalkOutcome::RefusedCopy(_) => {
                 InterestValidationOutcome::Pending
             }
@@ -441,7 +464,10 @@ impl Validator {
             )
             .await
         {
-            WalkOutcome::Trusted(..) => (InterestValidationOutcome::Valid, None),
+            WalkOutcome::Trusted(walked) => match self.gate_interest(&walked.keys) {
+                Ok(()) => (InterestValidationOutcome::Valid, None),
+                Err(refused) => invalid(refused),
+            },
             WalkOutcome::Pending(missing) | WalkOutcome::RefusedCopy(missing) => {
                 (InterestValidationOutcome::Pending, Some(missing))
             }
@@ -591,20 +617,21 @@ impl Validator {
         // The packet, while the walk is at its own signer (depth 0) of a
         // durable walk: the signer the durable rule judges.
         let signed_packet = |depth: usize| packet.filter(|_| durable && depth == 0);
-        let trusted = |chain_names: Vec<Name>,
-                       revoked: Option<TrustError>,
-                       missing: Option<Arc<Name>>,
-                       signer_key: Option<[u8; 32]>| match (revoked, missing)
-        {
-            (Some(refused), _) => WalkOutcome::Invalid(refused),
-            (None, Some(missing)) => WalkOutcome::Pending(missing),
-            (None, None) => WalkOutcome::Trusted(chain_names, signer_key),
-        };
+        let trusted =
+            |walked: Walked, revoked: Option<TrustError>, missing: Option<Arc<Name>>| match (
+                revoked, missing,
+            ) {
+                (Some(refused), _) => WalkOutcome::Invalid(refused),
+                (None, Some(missing)) => WalkOutcome::Pending(missing),
+                (None, None) => WalkOutcome::Trusted(walked),
+            };
         // The digest of the public key that verified the packet itself
         // (depth 0 of a walk with a packet), taken from the hop that just
         // verified it: no second verification.
         let mut signer_key: Option<[u8; 32]> = None;
         let mut chain_names: Vec<Name> = Vec::new();
+        // Each hop's verifying key, for the suspect gate (`Walked::keys`).
+        let mut keys: Vec<(Name, Option<[u8; 32]>)> = Vec::new();
         let mut seen: HashSet<Arc<Name>> = HashSet::new();
         let mut taken: Taken = Vec::new();
         let mut suspect: Option<Suspect> = None;
@@ -755,11 +782,22 @@ impl Validator {
                             signer_key = Some(crate::public_key_digest(&anchor.public_key));
                         }
                         chain_names.push(current_key_name.as_ref().clone());
+                        keys.push((
+                            anchor.key_name(),
+                            Some(crate::public_key_digest(&anchor.public_key)),
+                        ));
                         match self.reached_anchor(&taken, suspect) {
                             Some(refused) => refused,
-                            None => {
-                                trusted(chain_names, revoked_signer, missing_manifest, signer_key)
-                            }
+                            None => trusted(
+                                Walked {
+                                    chain_names,
+                                    signer_key,
+                                    keys,
+                                    anchored: true,
+                                },
+                                revoked_signer,
+                                missing_manifest,
+                            ),
                         }
                     }
                     Ok(VerifyOutcome::Invalid) => {
@@ -918,8 +956,23 @@ impl Validator {
             }
             chain_names.push(current_key_name.as_ref().clone());
             if !require_anchor {
-                return trusted(chain_names, revoked_signer, missing_manifest, signer_key);
+                // The signer's key and its certificate's issuer, one hop.
+                keys.extend(self.signer_and_issuer(&ctx, &cert));
+                return trusted(
+                    Walked {
+                        chain_names,
+                        signer_key,
+                        keys,
+                        anchored: false,
+                    },
+                    revoked_signer,
+                    missing_manifest,
+                );
             }
+            keys.push((
+                cert.key_name(),
+                Some(crate::public_key_digest(&cert.public_key)),
+            ));
 
             let Some(issuer) = &cert.issuer else {
                 fail!(WalkOutcome::Invalid(TrustError::CertNotFound {

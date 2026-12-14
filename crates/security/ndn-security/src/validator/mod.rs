@@ -132,6 +132,10 @@ pub struct Validator {
     /// `expecting` is the lock-free "any at all?" check on the hot path.
     expectations: std::sync::Mutex<Vec<expected::Expectation>>,
     expecting: std::sync::atomic::AtomicBool,
+    /// The suspect marks this validator's gates judge by (set once,
+    /// [`Self::attach_suspect_marks`]); never carried to a
+    /// [`scoped_view`](Self::scoped_view).
+    suspects: std::sync::OnceLock<Arc<crate::suspect::SuspectMarks>>,
 }
 
 impl Validator {
@@ -154,6 +158,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            suspects: std::sync::OnceLock::new(),
         }
     }
 
@@ -187,6 +192,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            suspects: std::sync::OnceLock::new(),
         }
     }
 
@@ -216,6 +222,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            suspects: std::sync::OnceLock::new(),
         }
     }
 
@@ -255,6 +262,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: self.refuse_without_anchors,
             refused_certs: DashMap::new(),
+            suspects: std::sync::OnceLock::new(),
         }
     }
 
@@ -345,6 +353,148 @@ impl Validator {
     /// The keyring this validator dispatches against.
     pub fn keyring(&self) -> &Arc<Keyring> {
         &self.keyring
+    }
+
+    /// Attach the suspect marks this validator's gates judge by; set once
+    /// (the marks already attached are returned as the error).
+    pub fn attach_suspect_marks(
+        &self,
+        m: Arc<crate::suspect::SuspectMarks>,
+    ) -> Result<(), Arc<crate::suspect::SuspectMarks>> {
+        self.suspects.set(m)
+    }
+
+    /// The suspect marks attached, if any.
+    pub fn suspect_marks(&self) -> Option<&Arc<crate::suspect::SuspectMarks>> {
+        self.suspects.get()
+    }
+
+    /// Mark `key` (a key or certificate name) suspected since `since_ms`
+    /// ([`SuspectMarks::suspect`](crate::SuspectMarks::suspect)), with the
+    /// public-key digest of every certificate of the key the cache holds, so
+    /// the key is refused under any name or locator form. An anchor's key is
+    /// refused (`FixRequest` 5): a root is replaced by a new context version.
+    /// Without marks attached it refuses `FixLocal` 3.
+    pub fn suspect(&self, key: &Name, since_ms: u64) -> Result<(), ndn_refusal::Refused> {
+        use ndn_refusal::NextStep;
+        let Some(marks) = self.suspects.get() else {
+            return Err(crate::suspect::store_failed(format!(
+                "{key} cannot be marked suspected: this validator has no suspect store attached; \
+                 open the suspect marks when the host starts"
+            )));
+        };
+        let key_name = crate::cert_name::key_name_of(key);
+        if self.keyring.is_anchor(&key_name) {
+            return Err(crate::suspect::refusal(
+                NextStep::FixRequest,
+                5,
+                format!(
+                    "{key_name} is a trust anchor's key, which a mark does not end: a root is \
+                     replaced by a new context version (recover the namespace with a kit)"
+                ),
+            ));
+        }
+        let public_keys = self
+            .cert_cache
+            .all(&key_name)
+            .iter()
+            .map(|c| crate::public_key_digest(&c.public_key))
+            .collect();
+        marks.suspect(key, since_ms, public_keys)
+    }
+
+    /// The epoch a verdict is stamped with: the keyring's
+    /// [`revocation_epoch`](Keyring::revocation_epoch) plus the attached
+    /// marks' [`epoch`](crate::SuspectMarks::epoch). It moves on every
+    /// revoking adoption, mark and lift; a verdict stamped with an older one
+    /// is judged again before it is relied on.
+    pub fn trust_epoch(&self) -> u64 {
+        self.keyring.revocation_epoch() + self.suspects.get().map_or(0, |m| m.epoch())
+    }
+
+    /// The suspect gate on a `Valid` Data result: `keys` are the signer
+    /// (the key of the certificate or anchor that verified it) then the keys
+    /// above it, each with its public-key digest; `record`: the walk reached
+    /// an anchor. No marks attached: nothing to judge.
+    pub(super) fn gate_data(
+        &self,
+        data: &Data,
+        keys: &[(Name, Option<[u8; 32]>)],
+        record: bool,
+    ) -> Result<(), TrustError> {
+        let Some(marks) = self.suspects.get() else {
+            return Ok(());
+        };
+        let Some(((signer, digest), issuers)) = keys.split_first() else {
+            return Ok(());
+        };
+        let ctx = self.keyring.context_for(&data.name);
+        let revoked = ctx.is_revoked(signer)
+            || data
+                .sig_info()
+                .and_then(|s| s.key_locator_name())
+                .is_some_and(|k| ctx.is_revoked(&k));
+        marks.gate(
+            crate::suspect::Signer {
+                key: signer,
+                digest: digest.as_ref(),
+            },
+            issuers,
+            crate::suspect::Gated::Data {
+                data,
+                revoked,
+                record,
+            },
+        )
+    }
+
+    /// The suspect gate on a `Valid` signed-Interest result (see
+    /// [`Self::gate_data`]): a marked signer or issuer refuses it.
+    pub(super) fn gate_interest(
+        &self,
+        keys: &[(Name, Option<[u8; 32]>)],
+    ) -> Result<(), TrustError> {
+        let Some(marks) = self.suspects.get() else {
+            return Ok(());
+        };
+        let Some(((signer, digest), issuers)) = keys.split_first() else {
+            return Ok(());
+        };
+        marks.gate(
+            crate::suspect::Signer {
+                key: signer,
+                digest: digest.as_ref(),
+            },
+            issuers,
+            crate::suspect::Gated::Interest,
+        )
+    }
+
+    /// `cert`'s key and, one hop up, its issuer's (resolved through the
+    /// anchors of `ctx` or the cache; by name alone when neither holds it),
+    /// for the gate of a walk that ends at the signer.
+    pub(super) fn signer_and_issuer(
+        &self,
+        ctx: &SignedTrustContext,
+        cert: &Certificate,
+    ) -> Vec<(Name, Option<[u8; 32]>)> {
+        let key = cert.key_name();
+        let mut keys = vec![(
+            key.clone(),
+            Some(crate::public_key_digest(&cert.public_key)),
+        )];
+        if let Some(issuer) = &cert.issuer
+            && crate::cert_name::key_name_of(issuer) != key
+        {
+            let resolved = ctx
+                .anchor_for(issuer)
+                .or_else(|| self.cert_cache.resolve(issuer).map(|(c, _)| c));
+            keys.push(match resolved {
+                Some(c) => (c.key_name(), Some(crate::public_key_digest(&c.public_key))),
+                None => (crate::cert_name::key_name_of(issuer), None),
+            });
+        }
+        keys
     }
 
     /// Whether this validator can fetch missing certificates over NDN. Command
@@ -534,6 +684,7 @@ impl Validator {
                         trust_path: crate::safe_data::TrustPath::DigestSha256,
                         verified_at: now_ns(),
                         signer_key: None,
+                        signer: None,
                     };
                     ValidationResult::Valid(Box::new(safe))
                 }
@@ -598,6 +749,11 @@ impl Validator {
         .await
         {
             Ok(VerifyOutcome::Valid) => {
+                // Single hop: never recorded (no anchor reached).
+                let keys = self.signer_and_issuer(&ctx, &cert);
+                if let Err(refused) = self.gate_data(data, &keys, false) {
+                    return ValidationResult::Invalid(refused);
+                }
                 let Ok(inner) = Data::decode(data.raw().clone()) else {
                     return ValidationResult::Invalid(TrustError::InvalidSignature);
                 };
@@ -608,6 +764,7 @@ impl Validator {
                     ]),
                     verified_at: now_ns(),
                     signer_key: Some(crate::public_key_digest(&cert.public_key)),
+                    signer: Some(cert.key_name()),
                 };
                 ValidationResult::Valid(Box::new(safe))
             }
@@ -693,7 +850,12 @@ impl Validator {
         )
         .await
         {
-            Ok(VerifyOutcome::Valid) => InterestValidationOutcome::Valid,
+            Ok(VerifyOutcome::Valid) => {
+                match self.gate_interest(&self.signer_and_issuer(&ctx, &cert)) {
+                    Ok(()) => InterestValidationOutcome::Valid,
+                    Err(refused) => InterestValidationOutcome::Invalid(refused),
+                }
+            }
             Ok(VerifyOutcome::Invalid) => {
                 InterestValidationOutcome::Invalid(TrustError::InvalidSignature)
             }

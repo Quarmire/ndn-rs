@@ -13,6 +13,8 @@ classification = "spec"
 portable-atomic = { workspace = true }
 ndn-packet    = { workspace = true, features = ["std"] }
 ndn-tlv       = { workspace = true, features = ["std"] }
+# The suspect marks' refusals (`suspect`): one NextStep taxonomy.
+ndn-refusal   = { path = "../../core/ndn-refusal" }
 # Shared no_std AEAD baseline (ChaCha20-Poly1305 seal/open over a signed region);
 # the `confidentiality` (content-key) module delegates its AEAD to it.
 ndn-crypto-core = { workspace = true }

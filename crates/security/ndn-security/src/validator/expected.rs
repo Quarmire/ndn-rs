@@ -323,6 +323,7 @@ impl Validator {
             },
             verified_at: now_ns(),
             signer_key: None,
+            signer: None,
         })))
     }
 }
