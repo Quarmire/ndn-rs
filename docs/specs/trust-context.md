@@ -2237,7 +2237,10 @@ nothing. Refusals: next-step.md §6.
 
 Residuals: records are never pruned, so the per-key slots stay taken by
 keys since rotated or revoked. A CS recheck through the gate validates the
-entry again and so moves the validator's verified/rejected counters.
+entry again and so moves the validator's verified/rejected counters. A
+vouched certificate named under the marked key but certifying another key
+(issued by another, unmarked key of the same identity) puts that key in the
+mark too; the owner checks the mark's keys.
 
 ## 7. Publication (RDR)
 
