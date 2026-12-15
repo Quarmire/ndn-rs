@@ -21,7 +21,8 @@ hmac         = "0.13"
 sha2         = { workspace = true }
 # A code's fingerprint is compared in constant time.
 subtle       = "2.4"
-# The code's secret and fingerprint are zeroed when dropped.
+# `ShortCode::encode`'s buffer of secret and fingerprint is zeroed when dropped
+# (the `ShortCode` fields themselves are not).
 zeroize      = "1.5"
 
 # `SELF_CERTIFYING`, the component `161=*` stands for.

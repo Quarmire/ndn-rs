@@ -35,7 +35,7 @@ hkdf         = { workspace = true }
 hmac         = "0.13"
 # A code's fingerprint is compared in constant time.
 subtle       = "2.4"
-# The offer's secret and the code's words are zeroed when dropped.
+# The keys of the grant and mirror notes are zeroed when dropped.
 zeroize      = "1.5"
 getrandom    = { workspace = true }
 tracing      = { workspace = true }
