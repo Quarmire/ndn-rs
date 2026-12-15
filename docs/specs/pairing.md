@@ -66,7 +66,8 @@ The words carry `S ‖ F` (`payload`, `split_payload`):
 - `S`: 16 octets from a CSPRNG, fresh for each code.
 - `F`: for a named namespace, the 10-octet keyed fingerprint
   `keyed_fingerprint(S, fp(anchor))` of invite.md §6.4 (label
-  `ndn-invite/intro/fp/1`, the same computation); for a self-certifying namespace
+  `ndn-invite/intro/fp/1`, the same computation, from `ndn-pair-code`, which
+  ndn-namespace uses without ndn-invite or the data layer); for a self-certifying namespace
   (the anchor's fingerprint appears as the `161=*` component of `ca-prefix`), all
   32 octets of the anchor's fingerprint (`code_fingerprint`).
 
@@ -79,7 +80,7 @@ secret never derive the same value (invite.md §4.5, pairing row):
 
 | Value | Derivation | Use |
 |---|---|---|
-| hint token `T` | `HMAC-SHA256(key = S, "ndn-namespace/pair/hint/1")[0..16]` (`hint_token`) | names the record `/<ns>/CA/32=hint/<T>` (`hint_record_name`, invite.md's `hint_name`) |
+| hint token `T` | `HMAC-SHA256(key = S, "ndn-namespace/pair/hint/1")[0..16]` (`hint_token`) | names the record `/<ns>/CA/32=hint/<T>` (`hint_record_name`, ndn-pair-code's `hint_name`) |
 | enrolment token `K` | `<role> "-" hex(HMAC-SHA256(key = S, "ndn-namespace/pair/token/1")[0..16]) "-until" U` (`enrolment_token`) | an ordinary invite token (ndncert-extensions §5.1), redeemed once inside NDNCERT's encrypted CHALLENGE |
 
 `<role>` is `member` or `guest`; `hex` is lower case, 32 characters; `U` is the

@@ -197,6 +197,9 @@ surface is therefore **two prefixes**:
 introduction_prefixes(D) = [ <D>/32=intro, <D>/32=hint ]
 ```
 
+(`introduction_prefixes` and `intro_prefix` live in `ndn-pair-code`, which pairing
+and link memory use without the data layer.)
+
 what a link dialled for an introduction routes, and no other name of `D`
 (ndn-link.md §13.3, §13.3A). The previous design's third prefix, `<D>/32=held`,
 is gone: the offer is fetched directly (§8.2).
@@ -250,7 +253,7 @@ Audited RustCrypto primitives only (`hmac`, `hkdf`, `sha2`, `subtle`,
 ### 4.1 Secret, commitment, proof key
 
 1. The **secret** is 16 octets from the device's entropy (the operating
-   system's by default), `SECRET_LEN`. 128 bits stay because an offer's
+   system's by default), `SECRET_LEN` (in `ndn-pair-code`). 128 bits stay because an offer's
    commitment is public in the offer packet, and a shorter secret could be
    searched offline.
 2. The **commitment** is SHA-256(`ndn-invite/intro/commit/1` ‖ secret).
@@ -518,7 +521,9 @@ reach the inviter's device by its key. A host that listens for links gives it
 (`Host::link_hint`, once per `offer` and once for each hint record made on
 request, §7): the device's **link key** — SHA-256 of its public key as a
 certificate carries it, 32 octets, the fingerprint a link handshake proves
-(ndn-link.md §3.3) — and at most `LINK_HINT_CANDIDATES_MAX` = 8 **candidates**,
+(ndn-link.md §3.3) — and at most `LINK_HINT_CANDIDATES_MAX` = 8 **candidates**
+(`LinkHint`, `HintCandidate`, `HintKind`, `LINK_HINT_CANDIDATES_MAX` and the two
+TLV numbers live in `ndn-pair-code`; ndn-invite's `code_link` builds on them),
 the addresses of its listening link socket, most promising first (an address
 another computer can reach, then one of a bridge or container interface, then
 loopback and link-local ones; ndn-link.md §14.2), each a kind (host, reflexive,
@@ -574,7 +579,7 @@ link hint, the key to dial.
 ### 6.3 The short code
 
 One line a person can read aloud or type (`ShortCode::encode`,
-`ShortCode::parse`):
+`ShortCode::parse`; `ShortCode`, `Contact`, `ShortError` live in `ndn-pair-code`):
 
 ```text
 short      = device SP [ contact SP ] word{20}     ; a named namespace: 10 octets, the fingerprint keyed by the code's secret
@@ -652,7 +657,8 @@ inviter before the record is held.
 A named namespace's code carries `keyed_fingerprint(secret, anchor) =
 HMAC-SHA256(key = secret, "ndn-invite/intro/fp/1" ‖ anchor)[..10]`, `anchor`
 being the 32-octet fingerprint of the namespace's anchor, not the first octets of
-`anchor` itself. It is the same number of octets and words as a plain truncation.
+`anchor` itself. It is the same number of octets and words as a plain truncation
+(`keyed_fingerprint` and `keyed_fingerprint_matches` live in `ndn-pair-code`).
 The joiner computes it again from the whole fingerprint of the anchor the verified
 credentials carry and compares in constant time. The code of a self-certifying
 namespace carries the whole 32 octets: they are the namespace's name, not a
@@ -724,7 +730,7 @@ the words form fetches no hint record.
 
 1. **Name.** `<D>/32=hint/<token>` (§2.1), `token = HMAC-SHA256(key = secret,
    "ndn-invite/intro/hint/1")[..16]` (`hint_token`; `hint_name`, `hint_prefix`,
-   `parse_hint_name`; `HINT_TOKEN_LEN` = 16). It is unguessable without the code
+   `parse_hint_name`; `HINT_TOKEN_LEN` = 16; all in `ndn-pair-code`). It is unguessable without the code
    (128 bits of an HMAC key), and it reveals nothing of the secret, which is never in
    a name or on a wire. The offer's own name is not used.
 2. **Data.** Signed by the device key through `Node::sign_packet`, with
@@ -1642,7 +1648,7 @@ Rules for a host that implements `Host::dial`, `Host::dial_first` or carries a j
    answer comes within the eight tries, and `join` returns `NotReady` ("the inviter's device … does not answer", `join.rs` `offline`)
    after calling `undial`. This is a host's defect, not the code's: the join is refused, never accepted unverified.
 
-Implementations: ndn-link's `LinkHints::dial` and `LinkHints::dial_first` pass `introduction_prefixes(inviter)` as the link's routes
+Implementations: ndn-link's `LinkHints::dial` and `LinkHints::dial_first` pass `ndn_pair_code::introduction_prefixes(inviter)` as the link's routes
 (ndn-link `src/hints.rs`, over `Links::dial_by_key` and `Links::dial_first`); the conformance stand-in host does it explicitly; the
 `ndn-heap` tool (`ndn-fwd`, a host with no link layer, so no `dial` call) asks its daemon to carry the two prefixes in transit
 (`security/transit`, mgmt-trust.md "Transit") for the length of each `join` verb, naming the inviter by `Invites::inviter_of(code)` (the
