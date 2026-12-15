@@ -190,6 +190,12 @@ async fn m2_put_makes_its_own_copy_first() {
         ndn_crypto_core::verify_data_ed25519(&first, &public),
         "the writer's own copy is first"
     );
+    let displaced = a
+        .take_alerts()
+        .into_iter()
+        .filter(|x| matches!(x, Alert::Equivocation { name: n, .. } if n == &name))
+        .count();
+    assert_eq!(displaced, 4, "one Equivocation alert per displaced copy");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -353,4 +359,123 @@ async fn p5b_admit_racing_concurrent_puts() {
     assert!(seq_of(&s, &after) > 100);
     let (r, last) = load(&*ts, &n(KEY)).unwrap()[&stream(&p, 0)].clone();
     assert!(r >= 164 && last.wseq > 100, "R {r}, last {}", last.wseq);
+}
+
+#[tokio::test]
+async fn r2_m1_a_valid_looking_envelope_does_not_pin_pieces() {
+    let (_ts, s) = test_store();
+    let a = alice(&s);
+    let p = a.put(pol_draft("p")).await.unwrap();
+    let v = a.put(data_draft("b", &p, vec![4; 5000])).await.unwrap();
+    // A stranger's vd-valid envelope under the same prefix naming the same payload.
+    let content = Data::decode(s.fetch(v.name()).unwrap().unwrap())
+        .unwrap()
+        .content()
+        .unwrap()
+        .clone();
+    let mut o = decode_object(&content).unwrap();
+    o.seq = 999;
+    let c2 = encode_object(&o);
+    let pin = version_name(v.object_prefix(), &c2);
+    s.insert(DataBuilder::new(pin, &c2).sign_digest_sha256())
+        .unwrap();
+    s.forget(v.name(), Forget::Value).unwrap();
+    let base = pieces_base(&v.object_prefix(), &sha256(&[4u8; 5000]));
+    assert!(
+        s.held(&base).is_empty(),
+        "the pieces are forgotten regardless"
+    );
+}
+
+#[tokio::test]
+async fn r2_m2_vd_bad_copies_take_no_slot() {
+    let (_ts, s) = test_store();
+    let a = alice(&s);
+    let p = a.put(pol_draft("p")).await.unwrap();
+    let v = a.put(data_draft("d", &p, b"real".to_vec())).await.unwrap();
+    let honest = s.fetch(v.name()).unwrap().unwrap();
+    let (_tb, sb) = test_store();
+    let b = objects(&sb, Arc::new(TestSigner::new(8, "/bob/KEY/k")), [0; 32]).unwrap();
+    for i in 0..4u8 {
+        sb.insert(DataBuilder::new(v.name().clone(), &[i]).sign_digest_sha256())
+            .unwrap();
+    }
+    b.admit(honest.clone()).unwrap();
+    let full = v.name().clone().append_implicit_digest(sha256(&honest));
+    assert_eq!(
+        sb.fetch(&full).unwrap(),
+        Some(honest),
+        "the honest copy is kept"
+    );
+    assert_eq!(
+        b.value(&v, None).await,
+        Ok(Value::Plain(Bytes::from_static(b"real")))
+    );
+}
+
+/// A store whose reads of stream records fail as absent (as `BackendStore` reports a read
+/// error), while its scan still lists them.
+struct HidesReserve(Arc<TestStore>);
+
+impl DataStore for HidesReserve {
+    fn insert(&self, name: ndn_packet::Name, wire: Bytes) {
+        self.0.insert(name, wire)
+    }
+    fn get(&self, name: &ndn_packet::Name) -> Option<Bytes> {
+        let hidden = name
+            .components()
+            .get(2)
+            .is_some_and(|c| matches!(c.value.as_ref(), b"reserve" | b"last"));
+        if hidden { None } else { self.0.get(name) }
+    }
+    fn scan_under(
+        &self,
+        prefix: &ndn_packet::Name,
+        limit: usize,
+    ) -> Vec<(ndn_packet::Name, Bytes)> {
+        self.0.scan_under(prefix, limit)
+    }
+    fn remove(&self, name: &ndn_packet::Name) {
+        self.0.remove(name)
+    }
+    fn apply(&self, ops: Vec<ndn_sync::StoreOp>) {
+        self.0.apply(ops)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.0.sync()
+    }
+}
+
+#[tokio::test]
+async fn r2_open_refuses_a_listed_stream_it_cannot_read() {
+    let (ts, s) = test_store();
+    let a = alice(&s);
+    a.put(pol_draft("p")).await.unwrap();
+    drop(a);
+    let hs = Store::open(Arc::new(HidesReserve(ts)) as Arc<dyn DataStore>).unwrap();
+    let e = alice_try(&hs).unwrap_err();
+    assert!(is(&e, NextStep::FixLocal, 1), "FixLocal 1: {e}");
+}
+
+fn alice_try(s: &Store) -> Result<Objects, ndn_refusal::Refused> {
+    let signer = TestSigner::new(7, KEY);
+    let own = signer.public();
+    objects(s, Arc::new(signer), own)
+}
+
+#[tokio::test]
+async fn r2_admit_refuses_before_storing() {
+    let (ts, s) = test_store();
+    let a = alice(&s);
+    let p = a.put(pol_draft("p")).await.unwrap();
+    // Damage the records of lane 5's stream, not yet used.
+    let [reserve, _] = crate::reserve::write_ops(&n(KEY), &stream(&p, 5), 64, &Default::default());
+    let ndn_sync::StoreOp::Insert(rk, _) = reserve else {
+        unreachable!()
+    };
+    ts.insert(rk, Bytes::from_static(&[1, 2, 3]));
+    let wire = own(&p, 5, 9, &TestSigner::new(7, KEY));
+    let name = Data::decode(wire.clone()).unwrap().name.as_ref().clone();
+    assert!(a.admit(wire).is_err(), "admit refuses");
+    assert!(s.copies(&name).unwrap().is_empty(), "and stored nothing");
 }

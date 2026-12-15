@@ -176,10 +176,11 @@ async fn st4_forget_value_removes_pieces_unless_shared() {
     d2.parents = vec![v1.clone()];
     let v2 = a.put(d2).await.unwrap();
     s.forget(v1.name(), Forget::Value).unwrap();
+    let e = a.value(&v2, None).await.unwrap_err();
     assert_eq!(
-        a.value(&v2, None).await.unwrap(),
-        Value::Plain(Bytes::from(big.clone())),
-        "a sibling sharing the payload keeps its pieces"
+        e.reason.next(),
+        NextStep::RetryLater,
+        "a sibling sharing the forgotten payload is not whole offline (refetchable): {e}"
     );
 
     let v3 = a

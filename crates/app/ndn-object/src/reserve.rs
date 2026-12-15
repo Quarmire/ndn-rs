@@ -102,9 +102,9 @@ pub(crate) fn load(
         for (k, _) in ds.scan_under(&prefix, 0) {
             let s = parse_stream(&prefix, &k)
                 .ok_or_else(|| refusal::corrupt(&k, "stream record key"))?;
-            if let Some(rec) = read_stream(ds, signer, &s)? {
-                out.insert(s, rec);
-            }
+            let rec = read_stream(ds, signer, &s)?
+                .ok_or_else(|| refusal::corrupt(&k, "stream record listed but not readable"))?;
+            out.insert(s, rec);
         }
     }
     Ok(out)

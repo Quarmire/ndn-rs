@@ -127,7 +127,6 @@ holding its Name TLV.
 | `reserve/<key>/<policy prefix>/<lane u16>` | `R`, u64 BE |
 | `last/<key>/<policy prefix>/<lane u16>` | last position u64 BE ‖ Name TLV of the version there (0 and the empty Name before the first version) |
 | `clean` | 1 octet 1: written by `Objects::close`, removed (and synced) before the next signature |
-| `vers/<object prefix>` | the `VersionDigest`s of the version Names under that prefix that hold a copy, 32 octets each (how `forget` finds sibling versions by key) |
 
 Rules:
 
@@ -144,8 +143,10 @@ Rules:
      written back, any `forgot/` record is removed, and the result is `New`.
 3. **One name, one content at version Names.** A second digest at a Name ending in type 162
    is `Equivocation { first }`. It is kept as evidence, at most 4 copies per such Name;
-   further ones are reported and not kept. The first stays first. Other Names hold any number
-   of copies (`New`).
+   further ones are reported and not kept. The first stays first. A copy whose
+   `VersionDigest` fails takes no slot: when the 4 are taken, an arriving copy whose digest
+   checks evicts the newest copy that fails it. Other Names hold any number of copies
+   (`New`).
 4. `fetch(full name)` returns exactly those octets. `fetch(name)` without a digest returns the
    **first-arrived** copy.
    - Not held: `Ok(None)`.
@@ -157,10 +158,9 @@ Rules:
      The envelope stays and is served.
      - The pieces are listed from the `O_BLOB` shape and `at/`, never by a scan.
      - Each removed piece copy gets `forgot/` = 2, so a fetch of it is `Forgotten`.
-     - The pieces stay when another version under the same object prefix (found through
-       `vers/`, never a scan) has a held, not forgotten copy whose `VersionDigest` checks
-       and that names the same payload digest. Other copies at the same version Name never
-       count.
+     - The pieces go whatever else names the same payload: they are content-addressed and
+       fetched again by digest. Another version sharing them reads as not whole offline
+       until they are fetched again (`value` with a `Net` does so).
    - `Forget::Value` on an inline version changes nothing.
    - `Forget::Whole` removes that copy and, as for `Value`, its pieces, and records
      `forgot/<full name>` = 2. Other copies (evidence) stay. `held` no longer lists it.
@@ -242,7 +242,7 @@ Rules:
    - It stores pieces, envelope and the stream's `last` record in **one** `apply`. Its own
      envelope is made the **first** copy at its Name: a copy placed there earlier is a
      forgery (only this writer signs there), so it moves behind, and the last copy is dropped
-     past the bound of 4.
+     past the bound of 4. Each displaced copy raises `Alert::Equivocation`.
    - `Ok` means handed to the store, which survives kill -9. The version is durable across
      power loss at the next `Store::sync`.
    - Natively, the store's blocking `sync` runs on `spawn_blocking` unless
@@ -265,17 +265,19 @@ Rules:
      never present without the other except by damage.
    - A failed sync is sticky: every later `put` refuses `FixLocal` 1 until reopened, and
      nothing is signed.
-   - Each stream is read from its own records **by key** the first time it is used (`open`
-     scans only to find damage early, so a store whose scan finds nothing still resumes).
-     It resumes at `max(R, last.wseq) + 1`. One record without the other is `FixLocal` 1.
+   - Each stream is read from its own records **by key** the first time it is used. `open`
+     scans only to find damage early; a stream the scan lists but whose records read as
+     absent is `FixLocal` 1. It resumes at `max(R, last.wseq) + 1`. One record without the
+     other is `FixLocal` 1.
    - `WPREV` is `last.Name`. It is absent at a stream's first version. After an **unclean**
      open (no `clean` record), it is absent for each stream's next version: a stated gap,
      since a power loss may have taken a version a peer saw.
    - `put_many` chains `WPREV` through the drafts of one stream.
 4. **`admit`** decodes the Data and its `OBJECT`, then checks in this order: the `vd`
    (`BadDigest`), the keyword against the kind (`BadKind`), the sealed-id rule, and the field
-   rules (parents of the same root, policy a `pol` version, `WPREV` a version). Only then does
-   it `Store::insert`. It raises `Alert::Equivocation` on `Equivocation`.
+   rules (parents of the same root, policy a `pol` version, `WPREV` a version), and for an
+   own version reads its stream's records. Only then does it `Store::insert`, so it never
+   refuses after storing. It raises `Alert::Equivocation` on `Equivocation`.
    - It checks **no authority**.
    - A refused version is not stored.
 5. **RolledBack** (authenticated) is raised only when all of these hold for an admitted

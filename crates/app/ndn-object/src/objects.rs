@@ -286,17 +286,18 @@ impl Objects {
 
     /// The slot of `s`, its state read from the stream's records by key the first time.
     fn slot(&self, s: &StreamId) -> Result<Arc<Slot>, Refused> {
-        let mut streams = self.inner.streams.lock();
-        if let Some(slot) = streams.get(s) {
+        if let Some(slot) = self.inner.streams.lock().get(s) {
             return Ok(Arc::clone(slot));
         }
+        // Read outside the shared lock; the first slot inserted wins.
         let rec = read_stream(&**self.inner.store.ds(), self.inner.signer.key(), s)?;
-        let slot = Arc::new(Slot {
+        let fresh = Arc::new(Slot {
             order: tokio::sync::Mutex::new(()),
             st: Mutex::new(Stream::from_records(rec, self.inner.unclean)),
         });
-        streams.insert(s.clone(), Arc::clone(&slot));
-        Ok(slot)
+        Ok(Arc::clone(
+            self.inner.streams.lock().entry(s.clone()).or_insert(fresh),
+        ))
     }
 
     /// Queue an alert. At the bound the oldest equivocation goes; a `RolledBack` never does.
@@ -642,7 +643,10 @@ impl Objects {
                     extra.extend(write_ops(key, &ids[i], guards[i].written, last));
                 }
             }
-            self.inner.store.commit(pieces, signed, extra)?;
+            let (_, displaced) = self.inner.store.commit(pieces, signed, extra)?;
+            for (name, first, other) in displaced {
+                self.alert(Alert::Equivocation { name, first, other });
+            }
             for (g, last) in guards.iter_mut().zip(lasts) {
                 if let Some(last) = last {
                     g.next = last.wseq + 1;
@@ -668,6 +672,26 @@ impl Objects {
             return Err(refusal::bad_digest(v.name()));
         }
         check_object(&v, &o)?;
+        // Everything that can refuse runs before the version is stored.
+        let own_key = data
+            .sig_info()
+            .and_then(|s| s.key_locator_name())
+            .is_some_and(|k| *k == *self.inner.signer.key());
+        let own = if v.writer() == self.inner.writer
+            && own_key
+            && ndn_crypto_core::verify_data_ed25519(&wire, &self.inner.own)
+        {
+            let stream = StreamId {
+                policy: match &o.policy {
+                    Some(p) => VersionName::parse(p.clone())?.object_prefix(),
+                    None => v.object_prefix(),
+                },
+                lane: o.lane,
+            };
+            Some((self.slot(&stream)?, stream))
+        } else {
+            None
+        };
         let admitted = match self.inner.store.insert(wire.clone())? {
             Inserted::New => Admitted::New(v.clone()),
             Inserted::Same => Admitted::Same(v.clone()),
@@ -680,15 +704,8 @@ impl Objects {
                 Admitted::Equivocation(v.clone())
             }
         };
-        let own_key = data
-            .sig_info()
-            .and_then(|s| s.key_locator_name())
-            .is_some_and(|k| *k == *self.inner.signer.key());
-        if v.writer() == self.inner.writer
-            && own_key
-            && ndn_crypto_core::verify_data_ed25519(&wire, &self.inner.own)
-        {
-            self.rolled_back(&v, &o)?;
+        if let Some((slot, stream)) = own {
+            self.rolled_back(&slot, &stream, &v, &o);
         }
         Ok(admitted)
     }
@@ -698,19 +715,11 @@ impl Objects {
     /// stream's lock and never below what was written; they are made durable by the sync
     /// every `put` makes before it signs a position past the synced `R`, so no blocking sync
     /// runs here.
-    fn rolled_back(&self, v: &VersionName, o: &Object) -> Result<(), Refused> {
-        let stream = StreamId {
-            policy: match &o.policy {
-                Some(p) => VersionName::parse(p.clone())?.object_prefix(),
-                None => v.object_prefix(),
-            },
-            lane: o.lane,
-        };
-        let slot = self.slot(&stream)?;
+    fn rolled_back(&self, slot: &Slot, stream: &StreamId, v: &VersionName, o: &Object) {
         let mut st = slot.st.lock();
         let seen = o.seq;
         if seen < st.next {
-            return Ok(());
+            return;
         }
         self.alert(Alert::RolledBack {
             policy: stream.policy.clone(),
@@ -728,11 +737,10 @@ impl Objects {
         self.inner
             .store
             .ds()
-            .apply(write_ops(self.inner.signer.key(), &stream, r, &st.last).into());
+            .apply(write_ops(self.inner.signer.key(), stream, r, &st.last).into());
         st.written = r;
         st.next = seen + 1;
         st.floor = st.floor.max(seen);
-        Ok(())
     }
 
     /// The first held copy of `v` whose `VersionDigest` checks.
