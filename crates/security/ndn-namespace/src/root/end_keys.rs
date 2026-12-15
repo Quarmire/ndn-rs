@@ -35,15 +35,14 @@ use std::sync::Arc;
 use ndn_cert::devices::RevokedHere;
 use ndn_cert::report::code;
 use ndn_cert::{
-    BumpError, CutFile, EndingKey, FileCaStore, Role, RootDevice, bump_context_revoking, ca_dir,
-    check_cuts, ending_keys, load_persisted_contexts,
+    BumpError, CutFile, EndingKey, FileCaStore, KeysToEnd, Role, RootDevice, ca_dir, check_cuts,
+    ending_keys, load_persisted_contexts,
 };
 use ndn_packet::Name;
 use ndn_security::{Certificate, FilePib, Keyring, SecretKeeper};
 
-use super::device::{check_device, hand_over, settle};
-use super::revoke::store_manifest;
-use super::{RootError, RunningDevice, SecretSource, VersionChange, open_pib, unlock_root};
+use super::revoke::{sign_revoking, store_manifest};
+use super::{RootError, RunningDevice, SecretSource, VersionChange, open_pib};
 use crate::admin::HandedOver;
 
 /// The keys of one namespace whose authority ended and that its held
@@ -284,11 +283,45 @@ pub fn pending_all(
     Ok(all)
 }
 
+/// Keys to end, each with its cut file, as [`plan`] checked them against
+/// one held version: what a root operation carries into the one version it
+/// signs (refused unless that is the version it follows). Made only by
+/// [`plan`], or [`Ending::none`].
+#[derive(Debug, Clone, Default)]
+pub struct Ending {
+    /// The namespace and held version planned against; `None` for none.
+    planned_on: Option<(Name, u64)>,
+    keys: Vec<(EndingKey, CutFile)>,
+}
+
+impl Ending {
+    /// No key to end: the operation's version is what it is without it.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Each key to end, with the cut file whose cut is signed beside it.
+    pub fn keys(&self) -> &[(EndingKey, CutFile)] {
+        &self.keys
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Without the keys of `revoked`: a revocation that names a key decides
+    /// its cut (or none) itself.
+    pub(super) fn without(mut self, revoked: &[Name]) -> Self {
+        self.keys.retain(|(e, _)| !revoked.contains(&e.key));
+        self
+    }
+}
+
 /// What [`end`] signs, decided before the root is unlocked.
 pub struct EndPlan {
     pub root: RootDevice,
     /// The keys ended in this version, each with its cut file.
-    pub ending: Vec<(EndingKey, CutFile)>,
+    pub ending: Ending,
     /// The keys to end that no cut file was given for: not revoked.
     pub without_cut: Vec<EndingKey>,
 }
@@ -342,9 +375,13 @@ pub fn plan(
         .into_iter()
         .filter(|e| !keys.contains(&e.key))
         .collect();
+    let planned_on = Some((pending.namespace, root.context.version()));
     Ok(EndPlan {
         root,
-        ending,
+        ending: Ending {
+            planned_on,
+            keys: ending,
+        },
         without_cut,
     })
 }
@@ -357,15 +394,18 @@ pub struct Ended {
     pub version: u64,
     pub root_key: Name,
     /// Each key revoked, with the cut file whose cut was signed beside it.
-    pub ended: Vec<(EndingKey, CutFile)>,
+    pub ended: Ending,
     pub handed_over: HandedOver,
 }
 
 /// Sign and hand over `planned` on the PIB at `pib_dir`: one version
-/// revoking every key of [`EndPlan::ending`] with its cut. Refusals:
+/// revoking every key of [`EndPlan::ending`] with its cut — the path a
+/// revocation carrying an ending signs through ([`super::revoke::revoke`]),
+/// with no key of its own. Any other root operation takes the same
+/// [`Ending`] into its one version instead. Refusals:
 /// `nothing-to-sign` (no key has a cut file), the running device's, the
 /// manifest's, if its cut has one (`cut-refused`), the secret's and `root-not-unlocked`,
-/// `version-not-taken`, `hand-over-unknown` (params `keys`).
+/// `version-not-taken`, `hand-over-unknown` (params `keys`, `ended`).
 pub async fn end(
     planned: EndPlan,
     pib_dir: &Path,
@@ -382,43 +422,72 @@ pub async fn end(
         )
         .with("version", held_version));
     }
-    check_device(device, pib_dir).await?;
-    for (_, file) in &ending {
-        store_manifest(pib_dir, &namespace, file)?;
-    }
-    let keys: Vec<Name> = ending.iter().map(|(e, _)| e.key.clone()).collect();
-    let cuts: Vec<_> = ending.iter().map(|(_, f)| f.cut.clone()).collect();
-    let signer = unlock_root(
-        &root.store,
-        secrets,
+    let (bump, handed_over) = sign_revoking(
+        &root,
+        &[],
+        None,
+        &ending,
         VersionChange::EndKeys {
             namespace: namespace.clone(),
         },
+        Vec::new(),
+        (pib_dir, device, secrets),
     )
     .await?;
-    let bump = bump_context_revoking(signer.as_ref(), &root.data, &keys, &cuts).await;
-    drop(signer);
-    let bump = bump?.ok_or_else(|| {
-        RootError::new(
-            code::NOTHING_TO_SIGN,
-            "the held trust context revokes every key named already; nothing was signed",
-        )
-        .with("version", held_version)
-    })?;
-    let version = bump.context.version();
-    let names: Vec<String> = keys.iter().map(Name::to_string).collect();
-    let handed_over = settle(
-        hand_over(device, pib_dir, &bump).await,
-        version,
-        held_version,
-        &[("keys", names.join(", "))],
-    )?;
     Ok(Ended {
         namespace,
         held_version,
-        version,
+        version: bump.context.version(),
         root_key: root.store.key_name().clone(),
         ended: ending,
         handed_over,
     })
+}
+
+/// The keys and cuts of `ending` for the version a root operation of
+/// `root` signs, before the root is unlocked: refused (`cut-refused`,
+/// `part` `ending`) unless `ending` was planned against the version `root`
+/// holds — so every check of [`plan`] holds for it — and its cuts'
+/// manifest packets (a cut that has some) are stored beside the contexts
+/// first, so the running device serves them with the version. The held
+/// version re-checks every key and cut as it signs.
+pub(super) fn prepare(
+    pib_dir: &Path,
+    root: &RootDevice,
+    ending: &Ending,
+) -> Result<KeysToEnd, RootError> {
+    let mut to_end = KeysToEnd::default();
+    let Some((namespace, version)) = &ending.planned_on else {
+        return Ok(to_end);
+    };
+    let held = (root.context.namespace(), root.context.version());
+    if held != (namespace, *version) {
+        return Err(RootError::new(
+            code::CUT_REFUSED,
+            "the keys to end were planned against another version than the one this operation \
+             signs; nothing was signed: plan the keys to end again, or sign without them",
+        )
+        .with("part", "ending")
+        .with("namespace", held.0)
+        .with("version", held.1)
+        .with("planned_namespace", namespace)
+        .with("planned_version", version));
+    }
+    for (key, file) in &ending.keys {
+        store_manifest(pib_dir, namespace, file).map_err(|e| e.with("part", "ending"))?;
+        to_end.keys.push(key.key.clone());
+        to_end.cuts.push(file.cut.clone());
+    }
+    Ok(to_end)
+}
+
+/// The `ended` param of a version not taken (`hand-over-unknown`,
+/// `version-not-taken`): the keys it ended, so asking again knows what it
+/// carried. None when it ended none.
+pub(super) fn ended_param(ending: &Ending) -> Option<(&'static str, String)> {
+    if ending.is_empty() {
+        return None;
+    }
+    let keys: Vec<String> = ending.keys.iter().map(|(e, _)| e.key.to_string()).collect();
+    Some(("ended", keys.join(", ")))
 }

@@ -36,6 +36,7 @@ use ndn_cert::{RootDevice, bump_context_readmitting, readmissions_to_add, root_d
 use ndn_packet::Name;
 
 use super::device::{check_device, hand_over, settle};
+use super::end_keys::{Ending, ended_param, prepare};
 use super::{RootError, RunningDevice, SecretSource, VersionChange, open_pib, unlock_root};
 use crate::admin::HandedOver;
 
@@ -112,19 +113,25 @@ pub struct Readmitted {
     pub key: Name,
     /// The full names the new version adds to its cut.
     pub readmitted: Vec<Name>,
+    /// The keys to end carried into this version, each with its cut.
+    pub ended: Ending,
     pub handed_over: HandedOver,
 }
 
 /// Sign and hand over the re-admission `planned` (on the PIB at
-/// `pib_dir`). Refusals: `nothing-to-sign` (no name given is left to add:
+/// `pib_dir`), ending `ending` ([`super::end_keys::plan`]) in the same
+/// version. Refusals: `nothing-to-sign` (no name given is left to add:
 /// each is decided by a range of the cut or listed by one of its exact
 /// entries already; a name below a tip is added, not left out), the running
 /// device's (`device-*`, before the root is
-/// unlocked), the secret's and `root-not-unlocked`, `version-not-taken`
-/// (nothing changed) and `hand-over-unknown` (params `key`, `names`: asking
-/// again once the device is idle settles it).
+/// unlocked), `cut-refused` (an ending cut's manifest cannot be stored, or
+/// the held version refuses an ending key or cut), the secret's and
+/// `root-not-unlocked`, `version-not-taken`
+/// (nothing changed) and `hand-over-unknown` (params `key`, `names`, `ended`
+/// when keys were ended: asking again once the device is idle settles it).
 pub async fn readmit(
     planned: ReadmitPlan,
+    ending: Ending,
     pib_dir: &Path,
     device: &dyn RunningDevice,
     secrets: &dyn SecretSource,
@@ -143,24 +150,27 @@ pub async fn readmit(
         return Err(nothing());
     }
     check_device(device, pib_dir).await?;
+    let to_end = prepare(pib_dir, &root, &ending)?;
     let signer = unlock_root(
         &root.store,
         secrets,
         VersionChange::Readmit { key: key.clone() },
     )
     .await?;
-    let bump = bump_context_readmitting(signer.as_ref(), &root.data, &key, &adding).await;
+    let bump = bump_context_readmitting(signer.as_ref(), &root.data, &key, &adding, &to_end).await;
     // The root signed its one version: drop it now (a software key is
     // zeroed). The running device gets only the signed version.
     drop(signer);
     let bump = bump?.ok_or_else(nothing)?;
     let version = bump.context.version();
     let names: Vec<String> = adding.iter().map(Name::to_string).collect();
+    let mut params = vec![("key", key.to_string()), ("names", names.join(", "))];
+    params.extend(ended_param(&ending));
     let handed_over = settle(
         hand_over(device, pib_dir, &bump).await,
         version,
         held_version,
-        &[("key", key.to_string()), ("names", names.join(", "))],
+        &params,
     )?;
     Ok(Readmitted {
         namespace: root.context.namespace().clone(),
@@ -169,6 +179,7 @@ pub async fn readmit(
         root_key: root.store.key_name().clone(),
         key,
         readmitted: adding,
+        ended: ending,
         handed_over,
     })
 }

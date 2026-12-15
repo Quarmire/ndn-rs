@@ -36,6 +36,7 @@ use ndn_security::{
 };
 
 use super::device::{check_device, hand_over, settle};
+use super::end_keys::{Ending, ended_param, prepare};
 use super::{RootError, RunningDevice, SecretSource, VersionChange, open_pib, unlock_root};
 use crate::admin::HandedOver;
 
@@ -298,16 +299,21 @@ pub struct SchemaUpdated {
     pub change: SchemaChange,
     /// The enrollment policy the new version states.
     pub policy: ApprovalPolicy,
+    /// The keys to end carried into this version, each with its cut.
+    pub ended: Ending,
     pub handed_over: HandedOver,
 }
 
 /// Sign and hand over the schema update `update` (on the PIB at
-/// `pib_dir`). Refusals: `nothing-to-sign`, the running device's (before
-/// the root is unlocked), the secret's and `root-not-unlocked`, the
-/// signature's (`schema-narrowing`, `signer-not-an-anchor`, …),
-/// `version-not-taken`, `hand-over-unknown` (param `namespace`).
+/// `pib_dir`), ending `ending` ([`super::end_keys::plan`]) in the same
+/// version. Refusals: `nothing-to-sign`, the running device's (before
+/// the root is unlocked), `cut-refused` (`part` `ending`), the secret's and
+/// `root-not-unlocked`, the signature's (`schema-narrowing`,
+/// `signer-not-an-anchor`, …), `version-not-taken`, `hand-over-unknown`
+/// (params `namespace`, `ended` when keys were ended).
 pub async fn update(
     update: SchemaUpdate,
+    ending: Ending,
     pib_dir: &Path,
     device: &dyn RunningDevice,
     secrets: &dyn SecretSource,
@@ -331,6 +337,7 @@ pub async fn update(
         return Err(nothing());
     }
     check_device(device, pib_dir).await?;
+    let to_end = prepare(pib_dir, &root, &ending)?;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -347,6 +354,7 @@ pub async fn update(
         plan.link.as_ref(),
         plan.relays.as_deref(),
         accept_narrowing,
+        &to_end,
     )
     .await;
     // The root signed its one version: drop it now.
@@ -356,11 +364,13 @@ pub async fn update(
         .map_err(|e| RootError::from(SchemaPlanError::Change(e)))?
         .ok_or_else(nothing)?;
     let version = signed.bump.context.version();
+    let mut params = vec![("namespace", namespace.to_string())];
+    params.extend(ended_param(&ending));
     let handed_over = settle(
         hand_over(device, pib_dir, &signed.bump).await,
         version,
         held_version,
-        &[("namespace", namespace.to_string())],
+        &params,
     )?;
     Ok(SchemaUpdated {
         namespace,
@@ -369,6 +379,7 @@ pub async fn update(
         root_key: root.store.key_name().clone(),
         change: signed.change,
         policy: plan.policy,
+        ended: ending,
         handed_over,
     })
 }
@@ -468,17 +479,21 @@ pub struct DataRequiresCutSet {
     pub before: Vec<String>,
     /// The roles the new version lists.
     pub after: Vec<String>,
+    /// The keys to end carried into this version, each with its cut.
+    pub ended: Ending,
     pub handed_over: HandedOver,
 }
 
 /// Sign and hand over the DataRequiresCut roles `plan` lists (on the PIB at
-/// `pib_dir`) with [`ndn_cert::bump_context_data_requires_cut`]. Refusals:
+/// `pib_dir`) with [`ndn_cert::bump_context_data_requires_cut`], ending
+/// `ending` ([`super::end_keys::plan`]) in the same version. Refusals:
 /// `nothing-to-sign` (the held version lists those roles already), the
-/// running device's (before the root is unlocked), the secret's and
-/// `root-not-unlocked`, `signer-not-an-anchor`, `version-not-taken`,
-/// `hand-over-unknown` (param `namespace`).
+/// running device's (before the root is unlocked), `cut-refused` (`part`
+/// `ending`), the secret's and `root-not-unlocked`, `signer-not-an-anchor`,
+/// `version-not-taken`, `hand-over-unknown` (params `namespace`, `ended`).
 pub async fn set_data_requires_cut(
     plan: DataRequiresCutPlan,
+    ending: Ending,
     pib_dir: &Path,
     device: &dyn RunningDevice,
     secrets: &dyn SecretSource,
@@ -504,6 +519,7 @@ pub async fn set_data_requires_cut(
         return Err(nothing());
     }
     check_device(device, pib_dir).await?;
+    let to_end = prepare(pib_dir, &root, &ending)?;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -512,16 +528,18 @@ pub async fn set_data_requires_cut(
         },
     )
     .await?;
-    let bump = bump_context_data_requires_cut(signer.as_ref(), &root.data, &roles).await;
+    let bump = bump_context_data_requires_cut(signer.as_ref(), &root.data, &roles, &to_end).await;
     // The root signed its one version: drop it now.
     drop(signer);
     let bump = bump?.ok_or_else(nothing)?;
     let version = bump.context.version();
+    let mut params = vec![("namespace", namespace.to_string())];
+    params.extend(ended_param(&ending));
     let handed_over = settle(
         hand_over(device, pib_dir, &bump).await,
         version,
         held_version,
-        &[("namespace", namespace.to_string())],
+        &params,
     )?;
     Ok(DataRequiresCutSet {
         namespace,
@@ -530,6 +548,7 @@ pub async fn set_data_requires_cut(
         root_key: root.store.key_name().clone(),
         before,
         after,
+        ended: ending,
         handed_over,
     })
 }

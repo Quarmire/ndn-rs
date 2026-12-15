@@ -544,9 +544,14 @@ mod tests {
         let kit = ndn_cert::recovery_anchor(Arc::new(seed.signer(&ns)))
             .await
             .unwrap();
-        let v2 = ndn_cert::add_recovery_anchor(root.as_ref(), &init.init.context_data, &kit)
-            .await
-            .unwrap();
+        let v2 = ndn_cert::add_recovery_anchor(
+            root.as_ref(),
+            &init.init.context_data,
+            &kit,
+            &ndn_cert::KeysToEnd::default(),
+        )
+        .await
+        .unwrap();
         let recovered = ndn_cert::recover_namespace_in_pib(
             &FilePib::create(replacement, None, ndn_security::keeper::KeyStore::File).unwrap(),
             &v2.data,
@@ -723,9 +728,14 @@ mod tests {
         let kit = ndn_cert::recovery_anchor(Arc::new(seed.signer(&ns)))
             .await
             .unwrap();
-        let v2 = ndn_cert::add_recovery_anchor(root.as_ref(), &init.init.context_data, &kit)
-            .await
-            .unwrap();
+        let v2 = ndn_cert::add_recovery_anchor(
+            root.as_ref(),
+            &init.init.context_data,
+            &kit,
+            &ndn_cert::KeysToEnd::default(),
+        )
+        .await
+        .unwrap();
         ndn_cert::persist_context(upstream, &v2.context, &v2.data).unwrap();
 
         let (face, publisher) = crate::publish::prepare(

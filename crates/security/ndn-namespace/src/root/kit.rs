@@ -26,6 +26,7 @@ use ndn_packet::Name;
 use ndn_security::{KeyRole, Signer};
 
 use super::device::{hand_over, not_taken, settle};
+use super::end_keys::{Ending, ended_param, prepare};
 use super::secret::{kit_secret, kit_words};
 use super::{
     RootError, RunningDevice, SecretKind, SecretPurpose, SecretSource, VersionChange, open_pib,
@@ -174,6 +175,8 @@ pub struct KitCreated {
     pub version: u64,
     /// The root key that signed.
     pub root_key: Name,
+    /// The keys to end carried into this version, each with its cut.
+    pub ended: Ending,
     /// Where the version went, and the recovery kits it lists; Err
     /// (`hand-over-unknown`): whether the running device took it is not
     /// known — the kit is kept, as that version may still be taken.
@@ -181,12 +184,15 @@ pub struct KitCreated {
 }
 
 /// Make a recovery kit of the namespace `request` names (else of the only
-/// one whose root the PIB of `request` holds), and a version listing it.
+/// one whose root the PIB of `request` holds), and a version listing it,
+/// ending `ending` ([`super::end_keys::plan`]; checked before the kit is
+/// made: `cut-refused`, `part` `ending`) in the same version.
 /// Refusals before the root signs leave nothing behind; from then on
 /// (`kit-not-added`) the kit file written is removed and nothing changed.
 /// The other namespaces whose roots the PIB holds are not touched.
 pub async fn create(
     request: KitRequest,
+    ending: Ending,
     device: &dyn RunningDevice,
     secrets: &dyn SecretSource,
 ) -> Result<KitCreated, RootError> {
@@ -220,11 +226,13 @@ pub async fn create(
         _ => None,
     };
     let pib = open_pib(&pib_dir, keeper)?;
+    let root = ndn_cert::root_device(&pib, namespace.as_ref(), KIT_WORK)?;
+    let to_end = prepare(&pib_dir, &root, &ending)?;
     let ndn_cert::RootDevice {
         store,
         context: ctx,
         data: held_data,
-    } = ndn_cert::root_device(&pib, namespace.as_ref(), KIT_WORK)?;
+    } = root;
     let namespace = store.namespace().clone();
 
     // The recovery key: in memory (words, file) or on the token.
@@ -321,7 +329,7 @@ pub async fn create(
             },
         )
         .await?;
-        let bump = add_recovery_anchor(root.as_ref(), &held_data, &anchor).await;
+        let bump = add_recovery_anchor(root.as_ref(), &held_data, &anchor, &to_end).await;
         drop(root);
         Ok::<_, RootError>(bump?)
     }
@@ -338,12 +346,11 @@ pub async fn create(
         Err(NotTaken::Refused(e)) => return Err(not_added(e)),
         // The version listing the kit may still be taken: the kit is kept,
         // so no anchor is left without its kit.
-        Err(unknown) => Err(not_taken(
-            unknown,
-            version,
-            ctx.version(),
-            &[("key", key.to_string())],
-        )),
+        Err(unknown) => {
+            let mut params = vec![("key", key.to_string())];
+            params.extend(ended_param(&ending));
+            Err(not_taken(unknown, version, ctx.version(), &params))
+        }
     };
     Ok(KitCreated {
         namespace,
@@ -355,6 +362,7 @@ pub async fn create(
         held_version: ctx.version(),
         version,
         root_key: store.key_name().clone(),
+        ended: ending,
         handed,
     })
 }
@@ -475,6 +483,8 @@ pub struct KitRevoked {
     pub held_version: u64,
     pub version: u64,
     pub root_key: Name,
+    /// The keys to end carried into this version, each with its cut.
+    pub ended: Ending,
     pub handed_over: HandedOver,
     /// The recovery kits the new version lists.
     pub recovery_kits: usize,
@@ -483,14 +493,16 @@ pub struct KitRevoked {
 /// Revoke the recovery kit `key` on the root device of `namespace` (else of
 /// the namespace covering `key`, of those whose root the PIB at `pib_dir`
 /// holds: `revoke-outside-namespace` when none does): a version without
-/// it, revoking its key. Refusals: `not-a-recovery-kit` (nothing signed),
-/// the secret's, `version-not-taken` (nothing changed), `hand-over-unknown`
-/// (param `key`).
+/// it, revoking its key, and ending `ending` ([`super::end_keys::plan`]).
+/// Refusals: `not-a-recovery-kit` (nothing signed), `cut-refused` (`part`
+/// `ending`), the secret's, `version-not-taken` (nothing changed),
+/// `hand-over-unknown` (params `key`, `ended` when keys were ended).
 pub async fn revoke(
     pib_dir: &Path,
     keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
     key: &Name,
     namespace: Option<&Name>,
+    ending: Ending,
     device: &dyn RunningDevice,
     secrets: &dyn SecretSource,
 ) -> Result<KitRevoked, RootError> {
@@ -515,36 +527,39 @@ pub async fn revoke(
             }
         },
     };
+    if !root.context.has_key_role(key, KeyRole::RECOVERY_ANCHOR) {
+        return Err(RootError::new(
+            code::NOT_A_RECOVERY_KIT,
+            "the key is no recovery kit of the held version; nothing was signed",
+        )
+        .with("key", key)
+        .with("namespace", root.store.namespace())
+        .with("version", root.context.version()));
+    }
+    let to_end = prepare(pib_dir, &root, &ending)?;
     let ndn_cert::RootDevice {
         store,
         context: ctx,
         data: held_data,
     } = root;
     let namespace = store.namespace().clone();
-    if !ctx.has_key_role(key, KeyRole::RECOVERY_ANCHOR) {
-        return Err(RootError::new(
-            code::NOT_A_RECOVERY_KIT,
-            "the key is no recovery kit of the held version; nothing was signed",
-        )
-        .with("key", key)
-        .with("namespace", &namespace)
-        .with("version", ctx.version()));
-    }
     let root = unlock_root(
         &store,
         secrets,
         VersionChange::RevokeKit { key: key.clone() },
     )
     .await?;
-    let bump = remove_recovery_anchor(root.as_ref(), &held_data, key).await;
+    let bump = remove_recovery_anchor(root.as_ref(), &held_data, key, &to_end).await;
     drop(root);
     let bump = bump?;
     let version = bump.context.version();
+    let mut params = vec![("key", key.to_string())];
+    params.extend(ended_param(&ending));
     let handed_over = settle(
         hand_over(device, pib_dir, &bump).await,
         version,
         ctx.version(),
-        &[("key", key.to_string())],
+        &params,
     )?;
     Ok(KitRevoked {
         namespace,
@@ -552,6 +567,7 @@ pub async fn revoke(
         held_version: ctx.version(),
         version,
         root_key: store.key_name().clone(),
+        ended: ending,
         handed_over,
         recovery_kits: bump
             .context

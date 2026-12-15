@@ -947,10 +947,15 @@ mod tests {
         let kit = ndn_cert::recovery_anchor(Arc::new(recovery.signer(&ns)))
             .await
             .unwrap();
-        let v2 = ndn_cert::add_recovery_anchor(root.as_ref(), &v1, &kit)
-            .await
-            .unwrap()
-            .data;
+        let v2 = ndn_cert::add_recovery_anchor(
+            root.as_ref(),
+            &v1,
+            &kit,
+            &ndn_cert::KeysToEnd::default(),
+        )
+        .await
+        .unwrap()
+        .data;
         let dir = tempfile::tempdir().unwrap();
         let recovered = ndn_cert::recover_namespace_in_pib(
             &FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap(),

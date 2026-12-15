@@ -1130,6 +1130,21 @@ error chains shows it, one that words codes ignores it).
 | schema | `root::schema::load`, `view`, `Adopted::explain`, `root_of`, `plan_update`, `update` | the held schema as data; why a key may sign a name; `N+1` carrying the current generated schema |
 | data requires cut | `root::schema::parse_data_requires_cut`, `plan_data_requires_cut`, `set_data_requires_cut` (`ndn_cert::bump_context_data_requires_cut`) | version `N+1` changing only the roles listed in DataRequiresCut (trust-context.md §3.3.13; CLI `ndn-fwd schema data-requires-cut <role>[,<role>…]` or `none`, printing `data_requires_cut = <before> -> <after>`); a bad role name is `root-bad-request` (`role`, `error`), the same set as held `nothing-to-sign` |
 
+**Keys to end ride with any root operation.** `revoke`, `readmit`, `kit::create`,
+`kit::revoke`, `schema::update` and `set_data_requires_cut` take an
+`end_keys::Ending` — made only by `end_keys::plan` (or `Ending::none()`), bound
+to the namespace and held version it was planned against — and sign it into
+their one version `N+1` (`ndn_cert::KeysToEnd` on every `bump_context_*`, and
+the recovery anchor functions); `end_keys::end` is the revocation path with no
+key of its own. Their outcomes return it as `ended`; a version not taken names
+its keys in the param `ended`. An ending planned against another version is
+refused before the root unlocks (`cut-refused`, `part` `ending`: plan the keys
+to end again, or sign without them); so is an ending cut whose manifest cannot
+be stored. A key the revocation names itself is revoked as it says, never by
+the ending's cut. The operation's own `nothing-to-sign` is decided first: an
+ending never makes an otherwise empty operation sign. A re-admission into a
+key no revocation names (an orphan cut) is `readmit-no-cut`.
+
 **Namespaces.** A PIB can hold the roots of several namespaces, one root store
 each. Every operation acts on one namespace and changes only its root, held
 version and kits: the namespace the host names, else the only one whose root

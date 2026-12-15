@@ -43,10 +43,11 @@
 use std::path::Path;
 
 use ndn_cert::report::code;
-use ndn_cert::{CutFile, GivenCut, RevocationPlan, bump_context_revoking};
+use ndn_cert::{ContextBump, CutFile, GivenCut, RevocationPlan, RootDevice, bump_context_revoking};
 use ndn_packet::Name;
 
 use super::device::{check_device, hand_over, settle};
+use super::end_keys::{Ending, ended_param, prepare};
 use super::{RootError, RunningDevice, SecretSource, VersionChange, open_pib, unlock_root};
 use crate::admin::HandedOver;
 
@@ -159,6 +160,8 @@ pub struct Revoked {
     /// The cut file whose cut was signed beside them, if any: its
     /// [`CutFile::left_out`] entries are refused with the rest.
     pub cut: Option<CutFile>,
+    /// The keys to end carried into this version, each with its cut.
+    pub ended: super::end_keys::Ending,
     pub handed_over: HandedOver,
 }
 
@@ -188,16 +191,20 @@ pub(crate) fn store_manifest(
 }
 
 /// Sign and hand over the revocation `planned` (of `name`, on the PIB at
-/// `pib_dir`). Refusals: `nothing-to-sign` (the held version revokes them
+/// `pib_dir`), ending `ending` ([`super::end_keys::plan`]) in the same
+/// version. Refusals: `nothing-to-sign` (the held version revokes them
 /// all), the running device's (`device-*`, before the root is unlocked),
-/// `cut-refused` (its manifest packets cannot be stored), the secret's and
+/// `cut-refused` (its manifest packets, or an ending cut's, cannot be
+/// stored; an ending key or cut the held version refuses), the secret's and
 /// `root-not-unlocked`, `version-not-taken` (nothing changed) and
-/// `hand-over-unknown` (params `keys`, `name`, and with a cut `lost`, the
-/// loss time signed into it in RFC 3339: asking again once the device is
-/// idle, with exactly that `--lost`, settles it).
+/// `hand-over-unknown` (params `keys`, `name`, `ended` when keys were
+/// ended, and with a cut `lost`, the loss time signed into it in RFC 3339:
+/// asking again once the device is idle, with exactly that `--lost`,
+/// settles it).
 pub async fn revoke(
     planned: RevocationPlan,
     name: &Name,
+    ending: Ending,
     pib_dir: &Path,
     device: &dyn RunningDevice,
     secrets: &dyn SecretSource,
@@ -208,52 +215,102 @@ pub async fn revoke(
         adding,
         cut,
     } = planned;
-    let held_version = root.context.version();
-    let nothing = || {
-        RootError::new(
-            code::NOTHING_TO_SIGN,
-            "the held trust context revokes every key named already; nothing was signed",
-        )
-        .with("version", held_version)
-    };
     if adding.is_empty() {
-        return Err(nothing());
+        return Err(nothing_to_revoke(root.context.version()));
     }
-    check_device(device, pib_dir).await?;
-    if let Some(cut) = &cut {
-        store_manifest(pib_dir, root.context.namespace(), cut)?;
-    }
-    let signer = unlock_root(
-        &root.store,
-        secrets,
-        VersionChange::Revoke { name: name.clone() },
-    )
-    .await?;
-    let cuts: Vec<_> = cut.iter().map(|c| c.cut.clone()).collect();
-    let bump = bump_context_revoking(signer.as_ref(), &root.data, &keys, &cuts).await;
-    // The root signed its one version: drop it now (a software key is
-    // zeroed). The running device gets only the signed version.
-    drop(signer);
-    let bump = bump?.ok_or_else(nothing)?;
-    let version = bump.context.version();
-    let added: Vec<String> = bump.added.iter().map(Name::to_string).collect();
-    let mut params = vec![("keys", added.join(", ")), ("name", name.to_string())];
+    let mut params = vec![("name", name.to_string())];
     if let Some(ms) = cut.as_ref().and_then(|c| c.cut.lost_at()) {
         params.push(("lost", format_when(ms)));
     }
-    let handed_over = settle(
-        hand_over(device, pib_dir, &bump).await,
-        version,
-        held_version,
-        &params,
-    )?;
+    // A key the revocation names is revoked as it says (its cut, or none),
+    // never by a cut the ending carries for it.
+    let ending = ending.without(&keys);
+    let (bump, handed_over) = sign_revoking(
+        &root,
+        &keys,
+        cut.as_ref(),
+        &ending,
+        VersionChange::Revoke { name: name.clone() },
+        params,
+        (pib_dir, device, secrets),
+    )
+    .await?;
     Ok(Revoked {
         namespace: root.context.namespace().clone(),
-        held_version,
-        version,
+        held_version: root.context.version(),
+        version: bump.context.version(),
         root_key: root.store.key_name().clone(),
-        revoked: bump.added,
+        revoked: bump
+            .added
+            .into_iter()
+            .filter(|k| keys.contains(k))
+            .collect(),
         cut,
+        ended: ending,
         handed_over,
     })
+}
+
+fn nothing_to_revoke(held_version: u64) -> RootError {
+    RootError::new(
+        code::NOTHING_TO_SIGN,
+        "the held trust context revokes every key named already; nothing was signed",
+    )
+    .with("version", held_version)
+}
+
+/// Where a version goes: the PIB, the running device that uses it, and
+/// the source of the root's secret.
+pub(super) type Target<'a> = (&'a Path, &'a dyn RunningDevice, &'a dyn SecretSource);
+
+/// The one way a version of `root` revokes keys: `keys` (with `cut`, the
+/// cut of one of them) and `ending` ([`super::end_keys::prepare`]) in ONE
+/// version, signed after the running device is checked and every manifest
+/// is stored, by the root unlocked for `change`, then handed over
+/// (`hand-over-unknown` params: `keys`, the keys of `keys` the version
+/// adds, when any, then `params`, then `ended` when keys were ended).
+/// [`revoke`] and [`super::end_keys::end`] (no `keys` of its own) sign
+/// through it.
+pub(super) async fn sign_revoking(
+    root: &RootDevice,
+    keys: &[Name],
+    cut: Option<&CutFile>,
+    ending: &Ending,
+    change: VersionChange,
+    params: Vec<(&'static str, String)>,
+    (pib_dir, device, secrets): Target<'_>,
+) -> Result<(ContextBump, HandedOver), RootError> {
+    let held_version = root.context.version();
+    check_device(device, pib_dir).await?;
+    if let Some(cut) = cut {
+        store_manifest(pib_dir, root.context.namespace(), cut)?;
+    }
+    let to_end = prepare(pib_dir, root, ending)?;
+    let mut revoking = keys.to_vec();
+    revoking.extend(to_end.keys);
+    let mut cuts: Vec<_> = cut.iter().map(|c| c.cut.clone()).collect();
+    cuts.extend(to_end.cuts);
+    let signer = unlock_root(&root.store, secrets, change).await?;
+    let bump = bump_context_revoking(signer.as_ref(), &root.data, &revoking, &cuts).await;
+    // The root signed its one version: drop it now (a software key is
+    // zeroed). The running device gets only the signed version.
+    drop(signer);
+    let bump = bump?.ok_or_else(|| nothing_to_revoke(held_version))?;
+    let own: Vec<String> = (bump.added.iter())
+        .filter(|k| keys.contains(k))
+        .map(Name::to_string)
+        .collect();
+    let mut all = Vec::new();
+    if !own.is_empty() {
+        all.push(("keys", own.join(", ")));
+    }
+    all.extend(params);
+    all.extend(ended_param(ending));
+    let handed_over = settle(
+        hand_over(device, pib_dir, &bump).await,
+        bump.context.version(),
+        held_version,
+        &all,
+    )?;
+    Ok((bump, handed_over))
 }
