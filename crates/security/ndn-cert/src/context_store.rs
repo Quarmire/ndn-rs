@@ -431,6 +431,71 @@ pub fn remove_kit_alone_mark(pib_root: &Path, namespace: &Name) -> Result<bool, 
     Ok(true)
 }
 
+/// Extension of the file beside a namespace's newest file that marks it as
+/// adopted by a recovery that has not finished (its first version neither
+/// handed over nor refused).
+pub const RECOVERY_ADOPTION_EXT: &str = "recovery-adoption";
+
+/// `<pib_root>/contexts/<hex of the namespace URI>.recovery-adoption`.
+fn recovery_adoption_path(pib_root: &Path, namespace: &Name) -> PathBuf {
+    pib_root.join(CONTEXTS_DIR).join(format!(
+        "{}.{RECOVERY_ADOPTION_EXT}",
+        namespace_hex(namespace)
+    ))
+}
+
+/// Mark `namespace` as being adopted by a recovery on a device that held
+/// none of it, durably, before the device is asked to adopt it: a recovery
+/// stopped before it handed its first version over (the process ended, the
+/// person stopped it at a prompt) leaves the mark, and the next recovery
+/// forgets what it adopted and starts from nothing again — it never takes
+/// the copy left behind for one the device held. Returns where it is.
+pub fn persist_recovery_adoption(
+    pib_root: &Path,
+    namespace: &Name,
+) -> Result<PathBuf, ContextStoreError> {
+    let io = |path: PathBuf| move |source| ContextStoreError::Io { path, source };
+    let dir = pib_root.join(CONTEXTS_DIR);
+    ndn_security::secure_fs::create_private_dir_all(&dir).map_err(io(dir.clone()))?;
+    let path = recovery_adoption_path(pib_root, namespace);
+    ndn_security::secure_fs::write_private(
+        &path,
+        format!("ndn-recovery-adoption 1\nnamespace {namespace}\n").as_bytes(),
+    )
+    .map_err(io(path.clone()))?;
+    ndn_security::secure_fs::sync_dir(&dir).map_err(io(dir))?;
+    Ok(path)
+}
+
+/// Whether a recovery-adoption mark of `namespace` is kept
+/// ([`persist_recovery_adoption`]). One that cannot be checked is an error.
+pub fn recovery_adoption_kept(
+    pib_root: &Path,
+    namespace: &Name,
+) -> Result<bool, ContextStoreError> {
+    let path = recovery_adoption_path(pib_root, namespace);
+    path.try_exists()
+        .map_err(|source| ContextStoreError::Io { path, source })
+}
+
+/// Remove the recovery-adoption mark of `namespace`: the recovery handed its
+/// first version over, or forgot what it adopted. Whether one was kept.
+pub fn remove_recovery_adoption(
+    pib_root: &Path,
+    namespace: &Name,
+) -> Result<bool, ContextStoreError> {
+    let path = recovery_adoption_path(pib_root, namespace);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(ContextStoreError::Io { path, source }),
+    }
+    let dir = pib_root.join(CONTEXTS_DIR);
+    ndn_security::secure_fs::sync_dir(&dir)
+        .map_err(|source| ContextStoreError::Io { path: dir, source })?;
+    Ok(true)
+}
+
 /// `<pib_root>/contexts/<hex of the namespace URI>.cuts`: the packets of
 /// the cut manifests of the namespace's revocation cuts, one file each,
 /// named by the hex of the packet's implicit digest (SHA-256 of its wire).

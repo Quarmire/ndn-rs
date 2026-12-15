@@ -2153,8 +2153,11 @@ where
                     version: offered,
                     refusal: Box::new(refusal),
                 },
-                Unreached::Fetch(source) => AdoptError::GenesisUnreachable {
+                // Version 1 and the pointer answered: not "nothing
+                // answered" — a recovery must not take it for that.
+                Unreached::Fetch(source) => AdoptError::NewestUnreachable {
                     namespace: namespace.to_string(),
+                    offered,
                     source: Box::new(source),
                 },
                 Unreached::InProgress(e) => e.into(),

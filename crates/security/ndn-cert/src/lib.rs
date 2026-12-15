@@ -72,9 +72,10 @@ pub use context_store::{
     adopt_stored_context, context_file_path, context_version_path, context_versions_dir,
     cut_manifests_dir, kit_alone_mark_path, load_persisted_contexts, offline_mark_path,
     persist_adoption, persist_context, persist_cut_manifest_packet, persist_kit_alone_mark,
-    persist_offline_mark, read_cut_manifest_packets, read_kit_alone_marks, read_offline_marks,
-    read_stored_context, read_stored_contexts, read_stored_versions, remove_kit_alone_mark,
-    remove_offline_mark, remove_stored_context, unfinished_removals,
+    persist_offline_mark, persist_recovery_adoption, read_cut_manifest_packets,
+    read_kit_alone_marks, read_offline_marks, read_stored_context, read_stored_contexts,
+    read_stored_versions, recovery_adoption_kept, remove_kit_alone_mark, remove_offline_mark,
+    remove_recovery_adoption, remove_stored_context, unfinished_removals,
 };
 pub use context_update::{
     BumpError, CatchUpStop, ContextBump, ContextRefresh, ContextStep, ContextUpdate, KeysToEnd,
@@ -130,7 +131,7 @@ pub use protocol::{
 pub use recovery::{
     CutKeyCertificates, DroppedCut, FileKit, KitFormat, KitPublic, KitRefreshed, OldRoot,
     RecoveredNamespace, RecoveryError, RecoveryPlan, RecoverySeed, RecoveryVersion, YubikeyKit,
-    add_recovery_anchor, kit_anchor, kit_lineage, kit_public, recertify_cut_keys,
+    add_recovery_anchor, kit_anchor, kit_lineage, kit_public, kit_written_date, recertify_cut_keys,
     recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor, recovery_key_name,
     recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor, seal_file_kit,
 };

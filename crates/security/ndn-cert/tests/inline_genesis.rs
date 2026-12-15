@@ -214,6 +214,53 @@ async fn the_owners_inline_genesis_leads_to_her_newest_version_by_name() {
     assert_eq!(bob.version_of(&line.ns), Some(4));
 }
 
+/// A network that names its newest version and then does not serve it.
+struct Stalls {
+    up: Upstream,
+    withheld: Name,
+}
+
+impl CaExchange for Stalls {
+    async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+        let decoded = Interest::decode(interest.clone()).unwrap();
+        if *decoded.name == self.withheld {
+            return Err(CertError::Transport(format!("stalled at {}", decoded.name)));
+        }
+        self.up.express(interest).await
+    }
+}
+
+/// Review M3: version 1 and the pointer answered, then the newest named
+/// was not served. Something answered, naming v4: that is not "nothing
+/// answered" (`GenesisUnreachable`, which a recovery may answer with the
+/// kit's own copy), and the version it named is kept in the refusal.
+#[tokio::test]
+async fn a_newest_named_then_withheld_is_not_nothing_answering() {
+    let line = Line::new().await;
+    let link = AnchorLink::from_envelope(&TrustEnvelope::Anchor {
+        namespace: Some(line.ns.to_string()),
+        fingerprint: None,
+        version: None,
+        context_data: None,
+        context_content: None,
+    })
+    .unwrap();
+    let mut stalls = Stalls {
+        up: line.network(),
+        withheld: line.versions[3].name.as_ref().clone(),
+    };
+    let bob = Keyring::new();
+    let refused = adopt_anchor_link(&bob, None, &mut stalls, &link)
+        .await
+        .expect_err("a newest nothing served was adopted");
+    assert!(
+        matches!(refused, AdoptError::NewestUnreachable { offered: 4, .. }),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("v4"), "{refused}");
+    assert!(bob.held(&line.ns).is_none());
+}
+
 /// An inline version 1 alone is taken only with no network bound
 /// (`adopt_anchor_envelope`), and the adoption says so. With a network
 /// bound that reaches nobody, the link is refused, saying to retry once the

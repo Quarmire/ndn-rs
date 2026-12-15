@@ -223,6 +223,20 @@ pub enum AdoptError {
         source: Box<FetchContextError>,
     },
     #[error(
+        "{namespace} answered — its version 1 and a newest version v{offered} — and then v{offered} \
+         could not be fetched: {source}. Something serves {namespace} and named a newer version \
+         than it delivered (it is stalling, or withholding it); nothing was adopted. Retry once \
+         it serves v{offered}, or through another of the namespace's devices"
+    )]
+    NewestUnreachable {
+        namespace: String,
+        /// The newest version the namespace's pointer named.
+        offered: u64,
+        /// Boxed: beside [`Self::Fetch`], it would grow every `AdoptError`.
+        #[source]
+        source: Box<FetchContextError>,
+    },
+    #[error(
         "the genesis of {namespace} checks against the name, but its newest version \
          v{version} does not follow from it ({refusal}); nothing was adopted"
     )]

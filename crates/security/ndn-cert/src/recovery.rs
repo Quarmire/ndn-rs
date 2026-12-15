@@ -76,8 +76,7 @@ use ndn_security::{
     public_key_digest,
 };
 use ndn_trust_envelope::{
-    ANCHOR_FINGERPRINT_LEN, KIT_ENDPOINTS_MAX, KIT_LINEAGE_MAX, KIT_LINEAGE_OCTETS_MAX,
-    TrustEnvelope,
+    KIT_ENDPOINTS_MAX, KIT_LINEAGE_MAX, KIT_LINEAGE_OCTETS_MAX, TrustEnvelope,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -436,16 +435,18 @@ fn nfc_passphrase(passphrase: &[u8]) -> Option<Zeroizing<String>> {
 }
 
 /// What a file kit carries outside its sealed key: public, and rewritten
-/// without the passphrase ([`refresh_file_kit`]).
+/// without the passphrase ([`refresh_file_kit`]). Nothing here is trusted
+/// for being in the file: a recovery checks the lineage from the genesis a
+/// self-certifying name hashes, and never takes an ordinary namespace on
+/// what the file says (an expected fingerprint written beside the key could
+/// be rewritten by anyone who can write the file).
 #[derive(Debug, Default)]
 pub struct KitPublic {
-    /// The namespace's expected fingerprint when the lineage was written:
-    /// the root that signed the kit's version.
-    pub fingerprint: Option<[u8; ANCHOR_FINGERPRINT_LEN]>,
     /// The namespace's shortest lineage up to the kit's version, oldest
     /// first, its last the kit's version `V_kit` ([`kit_lineage`]); empty for
-    /// a kit made before kits carried one, or whose lineage is over the
-    /// bound (such a kit recovers only from the network).
+    /// a kit made before kits carried one; the kit's version alone when the
+    /// lineage is over the bound (such a kit recovers only from the
+    /// network, its version a floor).
     pub lineage: Vec<Data>,
     /// When the lineage was written (Unix seconds): the date a confirmation
     /// of a recovery from the kit's own copy names.
@@ -457,23 +458,54 @@ pub struct KitPublic {
     pub endpoints: Vec<SocketAddr>,
 }
 
+/// A kit file's `written_secs` (Unix seconds) as a person reads it:
+/// `YYYY-MM-DD HH:MM UTC`. It is what the file says — written beside the
+/// sealed key, so a host shows it as the date written in the file.
+pub fn kit_written_date(written_secs: u64) -> String {
+    let iso = ndn_security::iso8601::format_iso_basic(written_secs.saturating_mul(1_000_000_000));
+    let iso = String::from_utf8_lossy(&iso);
+    format!(
+        "{}-{}-{} {}:{} UTC",
+        &iso[0..4],
+        &iso[4..6],
+        &iso[6..8],
+        &iso[9..11],
+        &iso[11..13]
+    )
+}
+
 /// The lineage a file kit carries, from the versions of its namespace held
 /// (oldest first, ending with the newest, the kit's version):
-/// [`crate::shortest_lineage`] then the newest. Empty when it would be over
-/// [`KIT_LINEAGE_MAX`] versions or [`KIT_LINEAGE_OCTETS_MAX`] octets (never
-/// cut short: the kit then recovers from the network only), or no version
-/// is given.
+/// [`crate::shortest_lineage`] then the newest. Over [`KIT_LINEAGE_MAX`]
+/// versions or [`KIT_LINEAGE_OCTETS_MAX`] octets, the newest alone (never a
+/// lineage cut short): the kit's version stays a floor of what a recovery
+/// fetches, and the kit then recovers from the network only. Empty when no
+/// version is given.
 pub fn kit_lineage(versions: &[Data]) -> Vec<Data> {
     let Some(newest) = versions.last() else {
         return Vec::new();
     };
+    let newest = Data::decode(newest.raw().clone()).expect("a Data decodes from its own wire");
     let mut lineage = crate::shortest_lineage(versions);
-    lineage.push(Data::decode(newest.raw().clone()).expect("a Data decodes from its own wire"));
-    let octets: usize = lineage.iter().map(|d| d.raw().len()).sum();
-    if lineage.len() > KIT_LINEAGE_MAX || octets > KIT_LINEAGE_OCTETS_MAX {
-        return Vec::new();
+    let octets: usize = lineage.iter().map(|d| d.raw().len()).sum::<usize>() + newest.raw().len();
+    if lineage.len() + 1 > KIT_LINEAGE_MAX || octets > KIT_LINEAGE_OCTETS_MAX {
+        return vec![newest];
     }
+    lineage.push(newest);
     lineage
+}
+
+/// Whether `cert` is signed by its own key (a self-signed anchor
+/// certificate): only the holder of the key can make one, so its name is
+/// the one that key chose.
+fn self_signed(cert: &Certificate) -> bool {
+    let (Some(region), Some(sig)) = (&cert.signed_region, &cert.sig_value) else {
+        return false;
+    };
+    matches!(
+        ndn_security::verify_public_key_signature(cert.sig_type, region, sig, &cert.public_key),
+        Ok(ndn_security::VerifyOutcome::Valid)
+    )
 }
 
 /// A file kit's content: the `ndn-trust://bag` URI of an envelope carrying
@@ -515,7 +547,7 @@ fn kit_envelope(
         key_name: key_name.to_string(),
         safebag,
         namespace: Some(namespace.to_string()),
-        fingerprint: public.fingerprint,
+        fingerprint: None,
         lineage: public.lineage.iter().map(|d| d.raw().clone()).collect(),
         lineage_at: public.written_secs,
         endpoints: public.endpoints.clone(),
@@ -559,7 +591,7 @@ impl FileKit {
             key_name,
             safebag,
             namespace: Some(namespace),
-            fingerprint,
+            fingerprint: _,
             lineage,
             lineage_at,
             endpoints,
@@ -588,6 +620,15 @@ impl FileKit {
                 anchor.name
             )));
         }
+        // Only the kit's key signs its certificate: a kit file pointed at
+        // another namespace (its names and certificate rewritten, the sealed
+        // key kept) is no kit of it.
+        if !self_signed(&anchor) {
+            return Err(not_a_kit(format!(
+                "its certificate {} is not signed by the kit's own key",
+                anchor.name
+            )));
+        }
         // Before any passphrase is asked for: a crafted kit asking for
         // billions of PBKDF2 iterations would take hours to open.
         bag.check_kdf_cost().map_err(|e| not_a_kit(e.to_string()))?;
@@ -603,7 +644,6 @@ impl FileKit {
             key_name,
             public_key: anchor.public_key.clone(),
             public: KitPublic {
-                fingerprint,
                 lineage,
                 written_secs: lineage_at,
                 endpoints,
@@ -613,6 +653,11 @@ impl FileKit {
         })
     }
 
+    /// Where it was read from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The kit's version `V_kit`: the last version of its lineage; `None`
     /// when it carries none.
     pub fn v_kit(&self) -> Option<u64> {
@@ -620,6 +665,18 @@ impl FileKit {
             .lineage
             .last()
             .and_then(crate::context_update::version_of)
+    }
+
+    /// Whether its lineage starts at the namespace's version 1, so a
+    /// device holding nothing of a self-certifying namespace can walk it
+    /// from the genesis the name hashes (a lineage over the bound carries
+    /// the kit's version alone: a floor, nothing to recover from).
+    pub fn carries_lineage_from_genesis(&self) -> bool {
+        self.public
+            .lineage
+            .first()
+            .and_then(crate::context_update::version_of)
+            == Some(1)
     }
 
     /// Unseal the recovery key with the kit passphrase: as given, then (a
@@ -649,8 +706,7 @@ impl FileKit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KitRefreshed {
     pub namespace: Name,
-    /// The kit's version now; `None` when the lineage is over the bound and
-    /// was left out (the kit recovers from the network only).
+    /// The kit's version now (the newest held).
     pub v_kit: Option<u64>,
     /// The Hub endpoints the kit carries now.
     pub endpoints: Vec<SocketAddr>,
@@ -659,9 +715,8 @@ pub struct KitRefreshed {
 /// Rewrite the public part of the file kit at `path` from what the PIB at
 /// `pib_dir` holds of its namespace, never its sealed key (no passphrase is
 /// asked): the lineage up to the newest version held ([`kit_lineage`]),
-/// when it was written, the expected fingerprint (the root that signed the
-/// newest), and the Hub's endpoints as this device's CA recorded them (an
-/// approved node's R42 endpoints; the kit's own are kept when it recorded
+/// when it was written, and the Hub's endpoints as this device's CA
+/// recorded them ([`kit_public`]; the kit's own are kept when it recorded
 /// none). Refused, the file unchanged, when no version is held or the
 /// newest no longer lists the kit as a recovery anchor (it was revoked: a
 /// lineage it is no anchor of would recover nothing). The file is replaced
@@ -694,11 +749,11 @@ pub fn refresh_file_kit(path: &Path, pib_dir: &Path) -> Result<KitRefreshed, Rec
 /// carries outside its sealed key, from what the PIB at `pib_dir` holds:
 /// the lineage of the versions stored, then `next` when given (signed, not
 /// stored yet: the version listing a new kit), up to the newest
-/// ([`kit_lineage`]); written now; the expected fingerprint (the root that
-/// signed the newest); the Hub's endpoints this device's CA recorded (an
-/// approved node's R42 endpoints; none when it runs no CA of it). Refused
-/// when no version is held, or the newest does not list the kit as a
-/// recovery anchor (a lineage it is no anchor of would recover nothing).
+/// ([`kit_lineage`]); written now; the Hub's endpoints this device's CA
+/// recorded (an approved relay's R42 endpoints whose key the newest does
+/// not revoke; none when it runs no CA of it). Refused when no version is
+/// held, or the newest does not list the kit as a recovery anchor (a
+/// lineage it is no anchor of would recover nothing).
 pub fn kit_public(
     pib_dir: &Path,
     namespace: &Name,
@@ -728,20 +783,25 @@ pub fn kit_public(
             version: 0,
             hint: " (this device holds no version of it)".into(),
         })?;
-    let (ctx, signer) = futures::executor::block_on(SignedTrustContext::open_signed(newest))?;
+    let (ctx, _) = futures::executor::block_on(SignedTrustContext::open_signed(newest))?;
     kit_anchor(&ctx, public_key)?;
     Ok(KitPublic {
-        fingerprint: Some(crate::anchor_fingerprint(&signer)),
         lineage: kit_lineage(&versions),
         written_secs: Some(crate::approval::now_secs()),
-        endpoints: recorded_endpoints(pib_dir, namespace)?,
+        endpoints: recorded_endpoints(pib_dir, namespace, &ctx)?,
     })
 }
 
-/// The endpoints this device's CA of `namespace` recorded for the nodes it
-/// approved (R42), newest approval first, each once, at most
+/// The endpoints this device's CA of `namespace` recorded for the relays
+/// (role `node`) it approved (R42) whose key `newest` does not revoke —
+/// a relay revoked since (a stolen one) is no source of the namespace's
+/// trust context — newest approval first, each once, at most
 /// [`KIT_ENDPOINTS_MAX`]. None when the PIB runs no CA of it.
-fn recorded_endpoints(pib_dir: &Path, namespace: &Name) -> Result<Vec<SocketAddr>, RecoveryError> {
+fn recorded_endpoints(
+    pib_dir: &Path,
+    namespace: &Name,
+    newest: &SignedTrustContext,
+) -> Result<Vec<SocketAddr>, RecoveryError> {
     use crate::store::CaStore as _;
     let dir = crate::ca_dir(pib_dir, namespace);
     if !dir.is_dir() {
@@ -757,6 +817,10 @@ fn recorded_endpoints(pib_dir: &Path, namespace: &Name) -> Result<Vec<SocketAddr
     records.retain(|r| {
         matches!(r.state, crate::approval::ApprovalState::Approved { .. })
             && !r.endpoints.is_empty()
+            && r.role.as_deref() == Some(Role::Node.as_str())
+            && r.key_name
+                .parse::<Name>()
+                .is_ok_and(|key| !newest.is_revoked(&key))
     });
     records.sort_by_key(|r| std::cmp::Reverse(r.created_secs));
     let mut endpoints: Vec<SocketAddr> = Vec::new();
@@ -933,13 +997,15 @@ fn is_anchor_key(ctx: &SignedTrustContext, public_key: &[u8]) -> bool {
 
 /// The recovery anchor of `ctx` whose key is `public_key`: a kit recovers
 /// only when its key is an anchor of the held context marked
-/// [`KeyRole::RECOVERY_ANCHOR`]. Returns the anchor's key name.
+/// [`KeyRole::RECOVERY_ANCHOR`], with a certificate the kit's key signed
+/// (anyone can certify a public key; only the kit names itself). Returns
+/// the anchor's key name.
 pub fn kit_anchor(ctx: &SignedTrustContext, public_key: &[u8]) -> Result<Name, RecoveryError> {
     let anchor = ctx
         .anchors()
         .iter()
         .find(|a| same_public_key(&a.value().public_key, public_key))
-        .map(|a| key_name_of(a.key()));
+        .map(|a| (key_name_of(a.key()), self_signed(a.value())));
     let refuse = |key: &Name, hint: &str| RecoveryError::NotARecoveryAnchor {
         key: key.to_string(),
         namespace: ctx.namespace().to_string(),
@@ -947,8 +1013,12 @@ pub fn kit_anchor(ctx: &SignedTrustContext, public_key: &[u8]) -> Result<Name, R
         hint: hint.to_string(),
     };
     match anchor {
-        Some(key) if ctx.has_key_role(&key, KeyRole::RECOVERY_ANCHOR) => Ok(key),
-        Some(key) => Err(refuse(&key, " (it is an anchor, but not a recovery key)")),
+        Some((key, false)) => Err(refuse(
+            &key,
+            " (its certificate there is not signed by the kit's own key)",
+        )),
+        Some((key, true)) if ctx.has_key_role(&key, KeyRole::RECOVERY_ANCHOR) => Ok(key),
+        Some((key, true)) => Err(refuse(&key, " (it is an anchor, but not a recovery key)")),
         None => Err(refuse(
             &recovery_key_name(ctx.namespace(), public_key),
             " (never added, revoked since, or a kit of another namespace)",

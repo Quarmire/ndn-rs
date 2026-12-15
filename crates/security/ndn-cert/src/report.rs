@@ -999,6 +999,13 @@ pub mod code {
         true,
         NextStep::UseOtherDevice,
     );
+    /// A namespace not held answered with its version 1 and a newest
+    /// version, then did not deliver that version (stalling, or withholding
+    /// it): something answered, so a recovery never takes it for nothing
+    /// answering (no kit-alone recovery). Params: `namespace`, `offered`,
+    /// `source`, `error`.
+    pub const NEWEST_NOT_REACHED: RefusalCode =
+        RefusalCode::new("newest-not-reached", 504, true, NextStep::UseOtherDevice);
     /// A device recovered from a kit's own copy met another line of the
     /// namespace (reported by a refresh, not answered to a request): recover
     /// again from the network. Params: `namespace`, `v_kit`, `jumped_to`,
@@ -1109,6 +1116,11 @@ pub mod code {
     /// answer, or refused the link). Params: `endpoint`, `namespace`.
     pub const LINK_DIAL_FAILED: RefusalCode =
         RefusalCode::new("link-dial-failed", 502, true, NextStep::RetryLater);
+    /// `links/undial-recovery` names no link key as 64 hex digits (as
+    /// `dial-recovery`'s answer gave it). Params: `uri` (as given, when one
+    /// was).
+    pub const LINK_KEY_MISSING: RefusalCode =
+        RefusalCode::new("link-key-missing", 400, false, NextStep::FixRequest);
 
     // --- data inspection (security/data-inspect)
 
