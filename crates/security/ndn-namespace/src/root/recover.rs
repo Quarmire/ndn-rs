@@ -175,7 +175,7 @@ pub struct RecoverRequest {
     /// says ([`Recovered::old_root`]).
     pub old_root: OldRoot,
     /// With the old root compromised: the other kits to keep (none from
-    /// the kit's own copy).
+    /// the kit's own copy, nor when the recovery jumps).
     pub kept_kits: Vec<Name>,
     /// With the old root compromised: the cut files of some of the keys
     /// `N+1` newly revokes (the old root's, the old root device's, the kits
@@ -486,11 +486,12 @@ pub async fn recover(
         // The newest came from the endpoints alone, which may have withheld
         // a version revoking keys: a holder of it takes the jump directly,
         // so the old root's certificates must stop chaining — compromised,
-        // whatever was asked (the kits named are kept).
+        // whatever was asked — and no other kit is kept (the withheld
+        // version may have revoked the one named), as from the kit's copy.
         NewestSource::Network {
             jumped_to: Some(jumped_to),
             ..
-        } => (OldRoot::Compromised, kept_kits, Some(*jumped_to)),
+        } => (OldRoot::Compromised, Vec::new(), Some(*jumped_to)),
         NewestSource::Network {
             jumped_to: None, ..
         } => (old_root, kept_kits, None),

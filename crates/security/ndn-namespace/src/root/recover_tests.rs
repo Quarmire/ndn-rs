@@ -910,6 +910,56 @@ async fn withheld_revocation_with_destroyed_root_readmits_nothing() {
     device.stop().await;
 }
 
+/// Re-review Low1: a recovery that jumps (the newest from the Hub alone)
+/// keeps no other kit, whatever `kept_kits` names — as a kit-alone one: a
+/// withheld version may have revoked the kit named.
+#[tokio::test]
+async fn a_jump_keeps_no_other_kit() {
+    let mut line = Line::new(4).await;
+    let other_seed = RecoverySeed::generate().unwrap();
+    let other = ndn_cert::recovery_anchor(Arc::new(other_seed.signer(&line.ns)))
+        .await
+        .unwrap();
+    let next = ndn_cert::add_recovery_anchor(
+        line.genesis.as_ref(),
+        line.versions.last().unwrap(),
+        &other,
+        &KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .data;
+    line.versions.push(next);
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 5);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub());
+    asked.old_root = OldRoot::Compromised;
+    asked.kept_kits = vec![other.key_name().clone()];
+
+    let done = recover(asked, &device, &secrets(&line))
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert!(
+        matches!(
+            done.source,
+            NewestSource::Network {
+                jumped_to: Some(69),
+                ..
+            }
+        ),
+        "{:?}",
+        done.source
+    );
+    let x = &done.recovered.version;
+    assert_eq!(x.kept_kits, vec![line.kit.key_name()]);
+    assert!(
+        x.bump.context.is_revoked(&other.key_name()),
+        "a jump kept a kit named with kept_kits"
+    );
+    device.stop().await;
+}
+
 /// Review H2: an ordinary namespace's file kit whose fingerprint — written
 /// beside the sealed key, rewritable without the passphrase — names
 /// someone else's root, whose context lists the person's kit key. On a
