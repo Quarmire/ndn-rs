@@ -640,10 +640,18 @@ certificate as an extra anchor, marked `recovery-anchor` (context TLV
 `/<ns>/KEY/r<first 8 bytes of SHA-256(public key), hex>`, so a word list
 alone rebuilds it. All formats are supported equally; several may coexist:
 - **Word list** — Ed25519 from a 32-byte seed shown once as 24 BIP39 English
-  words (the checksum refuses a mistyped word); nothing is stored.
+  words (the checksum refuses a mistyped word); nothing is stored. The words
+  cannot name the namespace, so the kit sheet also shows a non-secret
+  **namespace line** (the name-only anchor link `init` prints), which a
+  recovery into an empty PIB needs ([recovery-kit.md](recovery-kit.md) §4.1).
 - **Encrypted file** — the key in a SafeBag sealed by a kit passphrase
   (PBES2 as the root store), in an `ndn-trust://bag` envelope that also
-  carries the namespace and its expected fingerprint, written `0600`.
+  carries, outside the sealed key, the namespace, its expected fingerprint,
+  the kit's own copy of the namespace (its shortest lineage up to the kit's
+  version, at most 16 versions in 24 KiB) and the Hub's endpoints, written
+  `0600`. `recovery-kit refresh <file>` rewrites those without the
+  passphrase; the root device's host is prompted to (`kit-refresh-due`)
+  after every version that removes a key.
 - **Hardware** — P-256 generated on a second YubiKey's PIV slot (default
   `9d`, PIN policy `always`, touch policy chosen), non-exportable; refused on
   the root's own token and over a slot that holds a key unless the operator
@@ -658,15 +666,25 @@ missing answer. A recovery anchor is root-equivalent by design: keep it
 offline.
 
 ### F8 Restore after losing the root device (**have**)
-On a replacement device whose daemon holds the namespace's context (linked
-through a relay, say): `ndn-fwd recover --kit words|<file>|yubikey
---old-root destroyed|compromised [--keep-kit <key>]… [--cut <file>]…
+On a replacement device, its daemon running — holding the namespace's
+context, or holding nothing of the person at all: `ndn-fwd recover --kit
+words|<file>|yubikey --old-root destroyed|compromised [--namespace <ns>]
+[--endpoint <ip:port>]… [--from-held] [--keep-kit <key>]… [--cut <file>]…
 [--root-store …] [--device <name>]`.
-1. The daemon fetches the newest version by name (as `context refresh`); a
-   device holding none adopts it with a file kit's expected fingerprint, or
-   is told to adopt first (a context with nothing to check it against could
-   be a forgery the recovery key would then sign). The kit's key must be a
-   recovery anchor of that version.
+1. The daemon fetches the newest version by name (as `context refresh`). A
+   device holding none adopts it first over a link to the Hub (`--endpoint`,
+   else a file kit's own endpoints): a self-certifying namespace by its name,
+   an ordinary one only with a file kit's expected fingerprint (a context
+   with nothing to check it against could be a forgery the recovery key would
+   then sign); a word kit needs the namespace line. A version so adopted came
+   from the Hub alone, so the recovery jumps 64 versions past it (a version
+   the Hub withheld cannot take the namespace back); a refusal after the
+   adoption forgets the namespace again. Nothing answering, `--from-held`
+   recovers from the held version, or — holding none — from a file kit's own
+   copy: always compromised, keeping nothing, jumped 64 past the kit's
+   version, and watched for another line of the namespace
+   (`kit-line-diverged`: recover again) ([recovery-kit.md](recovery-kit.md)
+   §6.2). The kit's key must be a recovery anchor of that version.
 2. A new root (in the chosen store; never on the kit's token), a new CA key
    `/<ns>/CA/KEY/<id>` and a new admin identity `/<ns>/admin/<device>`, all
    with fresh key ids; the recovery key signs `N+1`: anchors = new root +

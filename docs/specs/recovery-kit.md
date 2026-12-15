@@ -168,6 +168,17 @@ The ndn-fwd CLI reads the words from the `NDN_KIT_WORDS` environment
 variable, else from the **first line** of `--words-file`, else from the
 terminal (informative).
 
+**Namespace line.** The words carry no namespace and cannot derive one: a
+self-certifying `/user/<h>` hashes the genesis root, not the recovery key,
+and an ordinary namespace is a free name. The kit sheet therefore also
+shows one non-secret **namespace line**: the name-only anchor link `init`
+prints (`ndn-trust://anchor/…` with Namespace alone,
+[trust-envelope.md](trust-envelope.md) §7.1). It is safe to keep anywhere
+(a password manager, an email to self). A recovery with words into a PIB
+that holds none of the namespace MUST be given it (`RecoverRequest.namespace`,
+ndn-fwd `--namespace`), else it is refused `kit-names-no-namespace`. A Hub
+sign-in or a file kit supplies it instead when there is one.
+
 ### 4.2 File kit (`file`)
 
 A file kit is a text file whose content, ignoring leading and trailing
@@ -192,6 +203,9 @@ TrustEnvelope (0x0470) {
     Wire              (0x0482) = SafeBag TLV (§4.2.2)
     Namespace         (0x0489) = UTF-8 NDN URI of <ns>                 ; REQUIRED for a recovery kit
     AnchorFingerprint (0x048e) = 32 bytes                              ; OPTIONAL
+    KitLineage        (0x0496) = signed trust-context Data wire        ; OPTIONAL, repeatable, oldest first
+    KitLineageAt      (0x0498) = u64, Unix seconds                     ; OPTIONAL
+    KitEndpoint       (0x049a) = address octets (4|16) + port (2)      ; OPTIONAL, repeatable
   }
 }
 ```
@@ -217,10 +231,37 @@ TrustEnvelope (0x0470) {
   field is stale. Adoption by it then fails, and the operator adopts the
   namespace with a current anchor link first (ndn-fwd says so). The kit
   itself still recovers a device that holds the context. The field is
-  outside the sealed key, so an implementation MAY rewrite it with the
-  current expected fingerprint without the passphrase. ndn-rs has no
-  command for that; `recovery-kit create` makes a kit with the current
-  one.
+  outside the sealed key, so it is rewritten without the passphrase by a
+  kit refresh (below).
+- `KitLineage` is the kit's **own copy of the namespace**: the shortest
+  lineage of versions `1 … V_kit` (`ndn_cert::kit_lineage`, trust-context.md
+  §1), its last version `V_kit` a version that lists the kit as a recovery
+  anchor. At most 16 versions in at most 24 KiB together; a decoder MUST
+  refuse more before keeping any. A lineage over the bound is left out, and
+  the kit then recovers from the network only (§6.2.2 needs it). The
+  lineage authenticates itself: version 1 against a self-certifying name,
+  else against `AnchorFingerprint`, and each later version by the
+  continuity rule. `KitLineageAt` is when it was written: the date the
+  confirmation of a kit-alone recovery names.
+- `KitEndpoint` (at most 8) is the person's Hub: the R42 endpoints the
+  namespace's CA recorded for the nodes it approved (newest approval
+  first), its QUIC link addresses. Hints only: they prove no reachability,
+  and everything fetched over them verifies on its own (§6.2.1). The
+  endpoints say where the person's Hub is; they are as secret as the file.
+- **Refresh.** The three public fields sit outside the sealed key, so they
+  are rewritten without the passphrase: `ndn_cert::refresh_file_kit(path,
+  pib_dir)` (ndn-fwd `recovery-kit refresh <kit-file>`) writes the
+  lineage up to the newest version held, `KitLineageAt` now, the current
+  `AnchorFingerprint` and the CA's endpoints (the kit's own kept when the
+  PIB records none), and never touches `KeyName` or `Wire`. Refused, the
+  file unchanged, when the newest version no longer lists the kit as a
+  recovery anchor. `recovery-kit create` writes all three. A version that
+  **removes** a key (a revocation, a rotation, a recovery, a kit removed)
+  makes every kit file made before it stale, so the root device's host
+  prompts for a refresh: the trust event `kit-refresh-due`
+  ([mgmt-trust.md](mgmt-trust.md) Notifications) `{namespace, version,
+  removed}`, emitted when the root device takes such a version. Versions
+  that only add keys need none.
 
 #### 4.2.2 SafeBag
 
@@ -408,7 +449,12 @@ On the replacement device, before anything is generated or signed:
    no CA certificate files.
 2. The operator MUST state what happened to the old root device:
    `destroyed` or `compromised` (§6.4). There is no default.
-3. The held version MUST be the newest one (§6.2).
+3. The held version MUST be the newest one (§6.2). A device that holds
+   **none** of the namespace (an empty PIB) adopts it first, from the
+   network (§6.2.1) or, nothing answering, from a file kit's own copy
+   (§6.2.2); a refusal after that adoption forgets it again
+   (`security/context-forget`), so a failed recovery leaves the device as
+   empty as it was.
 4. The held version MUST verify under its own anchors (self-consistency).
 5. The kit's public key MUST be a recovery anchor of that version (§6.3).
    With `compromised`, every kit named to keep MUST be one too.
@@ -426,10 +472,10 @@ context refresh. The outcome decides:
 | Current | the namespace serves the held version | proceed |
 | UpstreamOlder | what answered serves an older version than held | proceed from the held version |
 | Behind | a newer version is known to exist (its signed Data passed the continuity rule over sync) but is not held | MUST refuse; refresh until it is held |
-| Unreachable | nothing answered | MUST refuse, unless the operator explicitly vouches that no newer version exists (`--from-held`). Then proceed from the held version, and report it as not confirmed |
+| Unreachable | nothing answered | MUST refuse (`newest-unconfirmed`), unless the operator explicitly vouches that no newer version exists (`--from-held`, `from_held`). Then proceed from the held version, and report it as not confirmed (`NewestSource::Vouched`) |
 | Failed | the check failed, or a version answered and was refused | MUST refuse |
 | Source | this device holds the root key | MUST refuse (it is the root device) |
-| not held | the device holds no context for the namespace | adopt first: with a file kit, by its `Namespace` + `AnchorFingerprint` (a fingerprint-only anchor link, [trust-envelope.md](trust-envelope.md)); with words or YubiKey, MUST refuse and ask for the namespace's anchor link |
+| not held | the device holds no context for the namespace | §6.2.1, then §6.2.2 |
 
 A context fetched with nothing to authenticate it MUST NOT be recovered
 from. A forgery could list the kit's public anchor, and the recovery key
@@ -438,6 +484,85 @@ would then sign it.
 After the decision, the version the recovery starts from MUST equal the
 version the device holds and stores. ndn-fwd checks the daemon's answer
 against the copy in `<pib>/contexts/`.
+
+Where the version came from is reported (`Recovered.source`,
+`NewestSource`): `Network {version, via, jumped_to?}` (a node answered,
+over the device's routes and those toward `via`), `Vouched {version}`, or
+`Kit {v_kit, written_secs, jumped_to}` (§6.2.2). The caller says where to
+look (`RecoverRequest.from`, `RecoverFrom`): `Held` (the device holds the
+namespace; none held is refused `newest-not-held`), `Network {endpoints}`
+(the default of ndn-fwd `recover`, `--endpoint` repeatable), or
+`NetworkElseKit {endpoints}` (`--from-held` with a device holding none).
+Endpoints none given: a file kit's own `KitEndpoint`s.
+
+#### 6.2.1 An empty PIB: from the network
+
+1. **The namespace.** The one given (a word kit's namespace line, §4.1),
+   else a file kit's `Namespace`; a word or YubiKey kit with none given is
+   refused `kit-names-no-namespace`.
+2. **Routes.** Toward each endpoint (the person's Hub, else the kit's): the
+   running device dials it as a first contact over its QUIC links
+   (`links/dial-recovery`: no key to expect, an empty hello) and routes only
+   `<ns>/32=trust-context` over that link. One endpoint linking is enough;
+   with `NetworkElseKit`, none linking goes on to the device's own routes
+   and then §6.2.2. Endpoints are hints: nothing fetched over them is
+   trusted for coming from them.
+3. **Adoption.** The running device adopts the namespace
+   (`security/context-adopt`): a self-certifying namespace by its name
+   (version 1 checked against `<h>`, then the continuity rule to the
+   newest), an ordinary one only with an expected fingerprint (a file kit's
+   `AnchorFingerprint`); without one it is refused `kit-needs-anchor-link`.
+   A fetched line that is not the file kit's own (another version 1, or a
+   version at a number the kit's lineage holds that differs) is refused
+   `genesis-fork`; a newest older than the kit's `V_kit` is refused
+   `kit-newer-than-network` (the kit's version is a floor: what answered is
+   behind, or withholds).
+4. **The jump.** A version adopted here came from the endpoints alone: a
+   Hub can serve a genuine older version and withhold the newest, and
+   nothing tells the two apart. The recovery therefore signs `N+1` at
+   `M + 64` (`J = 64`, `JUMP`) instead of `M + 1`, then `M + 65` by the new
+   root (`NewestSource::Network {jumped_to}`): a device holding a newer
+   version that still lists the kit takes the jumped version directly by
+   the continuity rule (skips are allowed), so a withheld newest converges
+   instead of splitting. A device that held the namespace already refreshes
+   it by name and does not jump.
+
+#### 6.2.2 The kit alone
+
+Only when **nothing answered** (`context-unreachable`; never on a refusal,
+`Behind` or `Failed`), with `NetworkElseKit`, a **file kit carrying
+`KitLineage`**, and the person's yes (`from_held`) to a confirmation that
+says three things: nothing answered; the date (`KitLineageAt`) and version
+(`V_kit`) of the kit's copy; devices still at hand must be paired again and
+newer changes are replaced. Refusals: a word or YubiKey kit
+`kit-alone-needs-file-kit`; a file kit without a lineage
+`kit-without-lineage`; no yes `newest-unconfirmed` (with `v_kit`,
+`written_secs`).
+
+The rule (**J = 64**):
+
+1. The device adopts the kit's lineage offline (checked as an
+   introduction's lineage is: against the name or `AnchorFingerprint`, then
+   by continuity) at `V_kit`.
+2. The recovery is **compromised and keeps nothing**, whatever was asked:
+   the old root and every other kit listed in `V_kit` are revoked, no cut
+   file is taken. No certificate of the old CA chains any more, so a key
+   revoked after `V_kit` (which the stale copy does not know) is not
+   re-admitted; every surviving device pairs again.
+3. `N+1` is signed at `V_kit + 64`, `N+2` at `V_kit + 65` by the new root
+   (`NewestSource::Kit`). A device holding a real `N < V_kit + 64` whose `N`
+   still lists the kit takes it directly and converges; one whose `N`
+   removed the kit refuses it, as the person decided.
+4. The device records a **kit-alone mark** `{namespace, v_kit, jumped_to}`
+   beside the offline marks (same durability). While it stands, each
+   refresh of the namespace on this root device walks from `V_kit` to the
+   newest the network serves into a scratch keyring: one this device does
+   not store is **another line** — the trust event `kit-line-diverged`
+   `{namespace, v_kit, jumped_to, offered}` and the refresh detail
+   `kit-line-diverged`, next step `recover-again` (recover again from the
+   network, through a device that answered). One it stores, at or past the
+   jump, served by another node clears the mark. Nothing answering is no
+   evidence.
 
 ### 6.3 Matching the kit to the context
 

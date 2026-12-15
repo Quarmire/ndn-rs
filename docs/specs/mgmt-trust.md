@@ -74,6 +74,7 @@ A detail is the JSON object `{ "code": …, "params": { … }, "text": … }`
 | `provide-secret` | give the right secret (passphrase, PIN, recovery words) |
 | `wait` | wait for what is under way (a pending approval, a busy device) |
 | `ask-owner` | ask the namespace's owner, by another channel than the one that brought it, which of two lines of their namespace is theirs (a fork); adopt it again only after that check |
+| `recover-again` | recover the namespace again from the network, through a device of the line that answered: the line this device made from a kit's own copy is not the namespace's (recovery-kit.md §6) |
 | `other` | a step this client does not know (a newer peer): show `reason` |
 
 A client that reads an unknown `next` value treats it as `other`.
@@ -117,6 +118,7 @@ always signed.
 | `pair` | Uri: `ndn_cert::PairJoinRequest` `{code, device?}` | `ndn_cert::report::PairOutcome`, tagged `state`: `pending` (`PendingEnrollInfo`) once the CA's device shows the request (its six-digit `code`), or `enrolled` (`{namespace, identity, key, certificate, adopted_context?}`) when the join ended first; the node finishes a pending one itself once the person approves (`enroll-status` tells where it stands). A refusal is a pairing code's (`pair-*`) or an enrollment's |
 | `context-refresh` | Name: a namespace (absent: every held one) | list of `ContextRefreshInfo` (`detail` is a detail) |
 | `context-update` | ContextData: a signed trust-context Data made on this device | one `ContextRefreshInfo` |
+| `context-forget` | Name: a namespace | `ndn_cert::report::ContextForgottenInfo` `{namespace, version?, leftover?}`: the namespace is no longer trusted here (`ndn_namespace::keep::forget`); a recovery that adopted it and was then refused leaves the device as empty as it was. Refused with the codes of [Forget](#forget) |
 | `renew` | — | list of `RenewalInfo` (`detail` of a refused or failed one is a detail) |
 | `transit` | Name: a self-certifying namespace (`/user/<0xA1: 32 bytes>`); Flags `TRANSIT_RELEASE`: take one mark back instead of adding one | `TransitInfo` (`namespace`, `marks`, `held`) — see [Transit](#transit) |
 | `memberships` | — | list of `MembershipInfo` (read only: any local client) |
@@ -470,9 +472,13 @@ device's QUIC links (`links/list`, the TLV dataset of
 [ndn-link.md §14.10](ndn-link.md#1410-status-and-link-commands)) and runs
 the link commands `links/connect`, `links/disconnect` and `links/mode` on a
 configured link named by its label (ControlParameters Uri; the mode in
-LocalUri). A command answers a detail as JSON in the status text; it refuses
-with a refusal (the wire form above). `links/list` refuses the same way, as
-a ControlResponse in place of the dataset.
+LocalUri), and `links/dial-recovery`: a recovery's first contact with a Hub
+endpoint of a recovery kit (Uri `<ip>:<port>`, Name the namespace) — dialled
+with no key to expect and an empty hello, only the namespace's RDR prefix
+routed over the link (what the recovery fetches there verifies on its own;
+recovery-kit.md §4.2.1). A command answers a detail as JSON in the status
+text; it refuses with a refusal (the wire form above). `links/list` refuses
+the same way, as a ControlResponse in place of the dataset.
 
 Whatever the link library reports or refuses in words is a **link detail**
 (`ndn_mgmt_wire::LinkDetail`, catalogue `ndn_mgmt_wire::link_code`): a code,
@@ -501,7 +507,7 @@ set only when it applies.
 
 | code | status | retry | next | params | meaning |
 |---|---|---|---|---|---|
-| `links-unknown-verb` | 404 | no | fix-request | `verb` | the links module has no such verb (it answers `list`, `connect`, `disconnect`, `mode`) |
+| `links-unknown-verb` | 404 | no | fix-request | `verb` | the links module has no such verb (it answers `list`, `connect`, `disconnect`, `mode`, `dial-recovery`) |
 | `links-not-running` | 404 | no | fix-local | — | this node runs no QUIC links: it has no key (security is disabled) |
 | `link-label-missing` | 400 | no | fix-request | — | the command names no link (Uri empty) |
 | `link-mode-invalid` | 400 | no | fix-request | `mode` (as given) | not `always`, `on-demand`, `on-demand:<idle seconds>` or `off` |
@@ -509,12 +515,14 @@ set only when it applies.
 | `link-not-configured` | 400 | no | fix-local | `label` | the device linked in and is not configured: it has no mode and is not dialled; configuring it as a device or relay to link with makes it controllable |
 | `link-mode-missing` | 400 | no | fix-request | — | `links/mode` names no mode (LocalUri empty) |
 | `link-idle-out-of-range` | 400 | no | fix-request | `idle_secs`, `min`, `max` | the idle close is outside `min..=max` seconds (10..=86400): shorter closes a link between the packets of one exchange |
+| `link-endpoint-missing` | 400 | no | fix-request | `uri`? (as given) | `links/dial-recovery` names no namespace (Name), or no endpoint as `<ip>:<port>` (Uri) |
+| `link-dial-failed` | 502 | yes | retry-later | `endpoint`, `namespace` | `links/dial-recovery`: nothing linked at the endpoint (it did not answer, or refused the link): try again once it is reachable, or recover from the file kit's own copy |
 
 ### Command answers
 
 | code | status | retry | next | params | meaning |
 |---|---|---|---|---|---|
-| `linking` | — | — | — | `label` | `links/connect`: the link is wanted now, whatever its mode, and dialled at once, until disconnected |
+| `linking` | — | — | — | `label`; `endpoint`, `key` (dial-recovery) | `links/connect`: the link is wanted now, whatever its mode, and dialled at once, until disconnected; `links/dial-recovery`: the Hub endpoint linked (`key`: the key its handshake proved), the namespace's RDR prefix routed over it |
 | `link-released` | — | — | — | `label` | `links/disconnect`: the link is no longer asked for; an `off` link closes now, an `on-demand` one once idle, an `always` link stays up (set its mode to off to close it) |
 | `link-mode-set` | — | — | — | `label`, `mode` (`always`, `on-demand`, `off`), `idle_secs`? (on-demand) | `links/mode`: the link runs in this mode until the daemon restarts |
 
@@ -1260,7 +1268,13 @@ params too; a param shown `?` is set only when it applies.
 | `device-store-mismatch` | 409 | no | fix-request | `namespace`, `version`, `pib`, `stored`? | the running device holds `version` but its PIB stores another one (`stored`) or none |
 | `held-context-invalid` | 500 | no | fix-local | `namespace`, `version` | the stored version does not verify under its own anchors |
 | `newest-behind` | 409 | yes | refresh | `namespace`, `held_version`, `detail`; cause | a newer version exists than the one held: a recovery from it would fork the namespace |
-| `newest-unconfirmed` | 504 | yes | retry-later | `namespace`, `held_version`, `detail`; cause | nothing answered: whether the held version is the newest is unknown (the person may vouch for it, `from_held`) |
+| `newest-unconfirmed` | 504 | yes | retry-later | `namespace`, `held_version`, `detail`; cause — or, holding none, `namespace`, `v_kit`, `written_secs`; cause | nothing answered: whether the held version is the newest is unknown (the person may vouch for it, `from_held`); holding none, recovering from a file kit's own copy (`v_kit`, written at `written_secs`) needs the person's yes (`from_held`): it replaces newer changes and the devices pair again |
+| `kit-names-no-namespace` | 400 | no | fix-request | `format` | a word kit names no namespace, and none was given: enter the namespace line printed on the kit sheet |
+| `kit-needs-anchor-link` | 400 | no | fix-request | `namespace`, `format` | the device holds none of a namespace whose name does not certify it, and the kit carries no expected fingerprint: use the file kit, or adopt the namespace with its anchor link first |
+| `kit-alone-needs-file-kit` | 504 | yes | retry-later | `namespace`, `format`; cause | nothing of the namespace answered and a word (or YubiKey) kit carries no version to recover from: connect this device to the Hub or another device, then retry |
+| `kit-without-lineage` | 504 | yes | retry-later | `namespace`; cause | nothing answered and the kit file carries no copy of the namespace (made before kits carried one): connect this device to the Hub or another device, then retry; refresh the kit file from a device when there is one |
+| `kit-newer-than-network` | 409 | yes | use-other-device | `namespace`, `v_kit`, `newest` | what answered serves an older version than the kit's own copy (it is behind, or withholds the newest): the kit's version is the floor; recover through another device or the Hub |
+| `kit-line-diverged` | 409 | no | recover-again | `namespace`, `v_kit`, `jumped_to`, `offered` | a device recovered from a kit's own copy met another line of the namespace at a refresh (told as the `kit-line-diverged` event, never answered to a request): recover again from the network |
 | `recover-on-root-device` | 409 | no | none | `namespace` | the device holds the namespace's root: nothing to recover |
 | `newest-failed` | 504 | yes | retry-later | `namespace`, `held_version`, `detail`; cause | the newest version could not be fetched |
 | `newest-not-held` | 404 | no | adopt | `namespace` | the device holds no version and there is no expected fingerprint to adopt one with |
@@ -1435,6 +1449,8 @@ Trust stream:
 | `enrollment-ended` | `namespace`, `identity`, `request`, `state`: `denied` \| `expired` \| `failed` | this node's request for an admin's approval ended without a certificate |
 | `renewal-failed` | `key`, `state`: `refused` \| `failed`, `code`? | a renewal of this node's certificate failed; the current one stays in use until it expires |
 | `context-forgotten` | `namespace`, `cause`: `forgotten` \| `genesis-fork`, `code`? | this node no longer trusts the namespace: forgotten, or dropped as a fork (`code` = `genesis-fork`, next step ask-owner); a host keeping its own copy of the node's trust contexts drops it |
+| `kit-line-diverged` | `namespace`, `v_kit`, `jumped_to`, `offered`, `code` = `kit-line-diverged` | this node recovered the namespace from a kit's own copy (`v_kit`, signing `jumped_to`) and a refresh met another line of it, serving `offered`: recover again from the network (next step recover-again); told at each refresh while the mark stands |
+| `kit-refresh-due` | `namespace`, `version`, `removed` (key names) | the root device took `version`, which removes keys (a revocation, a rotation, a recovery, a kit removed): kit files made before it carry a stale copy of the namespace; the host prompts the person to refresh them (`ndn_cert::refresh_file_kit`). Versions that only add keys need none |
 
 Fields:
 
