@@ -9,7 +9,7 @@ use std::task::Poll;
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Name, NameComponent};
-use ndn_refusal::Refused;
+use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_signer::PacketSigner;
 use ndn_sync::StoreOp;
 use parking_lot::Mutex;
@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use crate::net::Net;
 use crate::pieces::{Assembler, PieceError, Pieces, join, split};
 use crate::refusal;
-use crate::reserve::{Last, StreamId, clean_key, load, read_clean, write_ops};
+use crate::reserve::{Last, StreamId, clean_key, load, read_clean, read_stream, write_ops};
 use crate::store::{Inserted, Store, admissible, key, read};
 use crate::wire::{
     Blob, Body, Carried, INLINE_MAX, KIND_POL, Object, ObjectRoot, Oid, PARENTS_MAX, POL,
@@ -98,8 +98,10 @@ pub enum Alert {
 
 #[derive(Debug)]
 struct Stream {
-    /// `R`, durable.
+    /// `R` behind a returned sync: positions up to it may be signed.
     r: u64,
+    /// The highest `R` written (synced or not); a write never goes below it.
+    written: u64,
     /// The next position to sign.
     next: u64,
     last: Last,
@@ -109,20 +111,30 @@ struct Stream {
     floor: u64,
 }
 
-/// A stream not seen before: nothing reserved, its first position 1.
-impl Default for Stream {
-    fn default() -> Self {
-        Stream {
-            r: 0,
-            next: 1,
-            last: Last::default(),
-            gap: false,
-            floor: 0,
+impl Stream {
+    /// A stream as its durable records leave it (`None`: never written).
+    fn from_records(rec: Option<(u64, Last)>, unclean: bool) -> Stream {
+        match rec {
+            Some((r, last)) => Stream {
+                r,
+                written: r,
+                next: r.max(last.wseq) + 1,
+                last,
+                gap: unclean,
+                floor: 0,
+            },
+            None => Stream {
+                r: 0,
+                written: 0,
+                next: 1,
+                last: Last::default(),
+                gap: false,
+                floor: 0,
+            },
         }
     }
 }
 
-#[derive(Default)]
 struct Slot {
     /// Held from position through signing to `apply`.
     order: tokio::sync::Mutex<()>,
@@ -137,7 +149,12 @@ struct Inner {
     writer: Name,
     signer: Arc<dyn PacketSigner>,
     own: [u8; 32],
+    /// The streams used since open, each read from its own records by key when first used.
     streams: Mutex<HashMap<StreamId, Arc<Slot>>>,
+    /// No `clean` record was found at open.
+    unclean: bool,
+    /// Taken shared by every `put`, exclusively by `close`.
+    closing: tokio::sync::RwLock<()>,
     /// A failed sync: every later `put` refuses until reopened.
     failed: Mutex<Option<String>>,
     /// The `clean` record is in the store: remove it, durably, before signing.
@@ -235,7 +252,8 @@ impl Objects {
         let registered = (ptr, signer.key().clone());
         let ds = &**store.ds();
         let clean = read_clean(ds)?;
-        let loaded = load(ds, signer.key())?;
+        // A scan only finds damage early; every stream is read by key when first used.
+        load(ds, signer.key())?;
         {
             let mut w = WRITERS.lock();
             if w.contains(&registered) {
@@ -243,32 +261,15 @@ impl Objects {
             }
             w.push(registered.clone());
         }
-        let streams = loaded
-            .into_iter()
-            .map(|(s, (r, last))| {
-                let st = Stream {
-                    r,
-                    next: r.max(last.wseq) + 1,
-                    last,
-                    gap: !clean,
-                    floor: 0,
-                };
-                (
-                    s,
-                    Arc::new(Slot {
-                        order: tokio::sync::Mutex::new(()),
-                        st: Mutex::new(st),
-                    }),
-                )
-            })
-            .collect();
         Ok(Objects {
             inner: Arc::new(Inner {
                 store,
                 writer,
                 signer,
                 own: own_ed25519,
-                streams: Mutex::new(streams),
+                streams: Mutex::new(HashMap::new()),
+                unclean: !clean,
+                closing: tokio::sync::RwLock::new(()),
                 failed: Mutex::new(None),
                 clean_on_disk: AtomicBool::new(clean),
                 alerts: Mutex::new((VecDeque::new(), 0)),
@@ -283,18 +284,34 @@ impl Objects {
         &self.inner.store
     }
 
-    fn slot(&self, s: &StreamId) -> Arc<Slot> {
-        Arc::clone(self.inner.streams.lock().entry(s.clone()).or_default())
+    /// The slot of `s`, its state read from the stream's records by key the first time.
+    fn slot(&self, s: &StreamId) -> Result<Arc<Slot>, Refused> {
+        let mut streams = self.inner.streams.lock();
+        if let Some(slot) = streams.get(s) {
+            return Ok(Arc::clone(slot));
+        }
+        let rec = read_stream(&**self.inner.store.ds(), self.inner.signer.key(), s)?;
+        let slot = Arc::new(Slot {
+            order: tokio::sync::Mutex::new(()),
+            st: Mutex::new(Stream::from_records(rec, self.inner.unclean)),
+        });
+        streams.insert(s.clone(), Arc::clone(&slot));
+        Ok(slot)
     }
 
+    /// Queue an alert. At the bound the oldest equivocation goes; a `RolledBack` never does.
     fn alert(&self, a: Alert) {
         let mut q = self.inner.alerts.lock();
-        if q.0.len() == ALERTS_MAX {
-            q.0.pop_front();
+        if q.0.len() >= ALERTS_MAX
+            && let Some(i) =
+                q.0.iter()
+                    .position(|x| matches!(x, Alert::Equivocation { .. }))
+        {
+            q.0.remove(i);
             q.1 += 1;
             tracing::warn!(
                 dropped = q.1,
-                "ndn-object alert queue full; oldest alert dropped"
+                "ndn-object alert queue full; oldest equivocation alert dropped"
             );
         }
         q.0.push_back(a);
@@ -457,7 +474,7 @@ impl Objects {
         if !known {
             let mut held = 0;
             for p in &d.parents {
-                let Some(wire) = self.inner.store.fetch(p.name())? else {
+                let VersionCopy::Found(wire) = self.version_copy(p)? else {
                     continue;
                 };
                 held += 1;
@@ -480,12 +497,17 @@ impl Objects {
         })
     }
 
-    async fn put_inner(&self, ds: Vec<Draft>, many: bool) -> Result<Vec<VersionName>, Refused> {
-        if let Some(why) = self.inner.failed.lock().clone() {
-            return Err(refusal::local(format_args!(
+    fn check_failed(&self) -> Result<(), Refused> {
+        match self.inner.failed.lock().clone() {
+            Some(why) => Err(refusal::local(format_args!(
                 "an earlier sync failed ({why}); nothing is signed until the store is reopened"
-            )));
+            ))),
+            None => Ok(()),
         }
+    }
+
+    async fn put_inner(&self, ds: Vec<Draft>, many: bool) -> Result<Vec<VersionName>, Refused> {
+        self.check_failed()?;
         let ready = ds
             .into_iter()
             .map(|d| self.prepare(d))
@@ -493,19 +515,24 @@ impl Objects {
         let mut ids: Vec<StreamId> = ready.iter().map(|r| r.stream.clone()).collect();
         ids.sort();
         ids.dedup();
-        let slots: Vec<Arc<Slot>> = ids.iter().map(|s| self.slot(s)).collect();
+        let slots = ids
+            .iter()
+            .map(|s| self.slot(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let _open = self.inner.closing.read().await;
         let mut order = Vec::with_capacity(slots.len());
         for s in &slots {
             order.push(s.order.lock().await);
         }
+        self.check_failed()?;
         let at = |s: &StreamId| ids.binary_search(s).unwrap_or_default();
+        let key = self.inner.signer.key();
         if self.inner.clean_on_disk.load(Ordering::SeqCst) {
             self.inner.store.ds().remove(&clean_key());
             self.sync().await?;
             self.inner.clean_on_disk.store(false, Ordering::SeqCst);
         }
         loop {
-            // Positions, and the reservations they need, synced before anything is signed.
             let mut want: Vec<u64> = slots.iter().map(|s| s.st.lock().next).collect();
             let mut pos = Vec::with_capacity(ready.len());
             for r in &ready {
@@ -513,26 +540,39 @@ impl Objects {
                 pos.push(want[i]);
                 want[i] += 1;
             }
-            let mut extend = Vec::new();
+            // Reservations: written under the stream's lock, never below an R written (by a
+            // put or a rollback), then synced before anything is signed.
+            let mut synced = Vec::new();
             for (i, s) in slots.iter().enumerate() {
-                let st = s.st.lock();
+                let mut st = s.st.lock();
                 let top = want[i] - 1;
-                if top > st.r {
-                    let r = st.r + (top - st.r).div_ceil(RESERVE_STEP) * RESERVE_STEP;
-                    extend.push((i, r, st.last.clone()));
+                if top <= st.r {
+                    continue;
+                }
+                if top > st.written {
+                    let r = st.written + (top - st.written).div_ceil(RESERVE_STEP) * RESERVE_STEP;
+                    self.inner
+                        .store
+                        .ds()
+                        .apply(write_ops(key, &ids[i], r, &st.last).into());
+                    st.written = r;
+                }
+                synced.push((i, st.written));
+            }
+            if !synced.is_empty() {
+                self.sync().await?;
+                for (i, r) in synced {
+                    let mut st = slots[i].st.lock();
+                    st.r = st.r.max(r);
                 }
             }
-            if !extend.is_empty() {
-                let key = self.inner.signer.key();
-                let ops = extend
-                    .iter()
-                    .flat_map(|(i, r, last)| write_ops(key, &ids[*i], *r, last))
-                    .collect();
-                self.inner.store.ds().apply(ops);
-                self.sync().await?;
-                for (i, r, _) in extend {
-                    slots[i].st.lock().r = r;
-                }
+            let passed = |w: u64, i: usize| w <= slots[i].st.lock().floor;
+            if ready
+                .iter()
+                .zip(&pos)
+                .any(|(r, &w)| passed(w, at(&r.stream)))
+            {
+                continue;
             }
             // The envelopes, WPREV chained through the batch.
             let mut prev: Vec<Option<Name>> = slots
@@ -567,8 +607,10 @@ impl Objects {
                 let b = builders.pop().unwrap_or_else(|| unreachable!());
                 vec![self.inner.signer.sign(b).await?]
             };
-            // Commit unless an own version seen meanwhile passed a position: then sign again.
+            // Commit under the stream locks, unless a sync failed meanwhile, or an own version
+            // admitted meanwhile passed a position (then position and sign again).
             let mut guards: Vec<_> = slots.iter().map(|s| s.st.lock()).collect();
+            self.check_failed()?;
             if ready
                 .iter()
                 .zip(&pos)
@@ -576,7 +618,7 @@ impl Objects {
             {
                 continue;
             }
-            let mut wires: Vec<Bytes> = ready
+            let pieces: Vec<Bytes> = ready
                 .iter()
                 .flat_map(|r| {
                     r.pieces
@@ -584,7 +626,6 @@ impl Objects {
                         .flat_map(|p| p.packets.iter().map(|q| q.wire.clone()))
                 })
                 .collect();
-            wires.extend(signed);
             let mut extra = Vec::new();
             let mut lasts: Vec<Option<Last>> = vec![None; slots.len()];
             for ((r, &w), v) in ready.iter().zip(&pos).zip(&names) {
@@ -596,13 +637,12 @@ impl Objects {
                     extra.push(StoreOp::Insert(roots_key(root), Bytes::from_static(&[1])));
                 }
             }
-            let key = self.inner.signer.key();
             for (i, last) in lasts.iter().enumerate() {
                 if let Some(last) = last {
-                    extra.extend(write_ops(key, &ids[i], guards[i].r, last));
+                    extra.extend(write_ops(key, &ids[i], guards[i].written, last));
                 }
             }
-            self.inner.store.commit(wires, extra)?;
+            self.inner.store.commit(pieces, signed, extra)?;
             for (g, last) in guards.iter_mut().zip(lasts) {
                 if let Some(last) = last {
                     g.next = last.wseq + 1;
@@ -654,7 +694,10 @@ impl Objects {
     }
 
     /// An own, validly signed version at `o.seq`: if at or above the stream's next position,
-    /// reserve above it (durably) before any later signature.
+    /// move the stream above it. `R ≥ seen + 64` and `last` are written at once, under the
+    /// stream's lock and never below what was written; they are made durable by the sync
+    /// every `put` makes before it signs a position past the synced `R`, so no blocking sync
+    /// runs here.
     fn rolled_back(&self, v: &VersionName, o: &Object) -> Result<(), Refused> {
         let stream = StreamId {
             policy: match &o.policy {
@@ -663,40 +706,59 @@ impl Objects {
             },
             lane: o.lane,
         };
-        let slot = self.slot(&stream);
+        let slot = self.slot(&stream)?;
         let mut st = slot.st.lock();
         let seen = o.seq;
-        if seen < st.next.max(1) {
+        if seen < st.next {
             return Ok(());
         }
         self.alert(Alert::RolledBack {
             policy: stream.policy.clone(),
             lane: o.lane,
-            reserved: st.r,
+            reserved: st.written,
             seen,
         });
-        let r = st.r.max(seen + RESERVE_STEP);
-        let last = if seen > st.last.wseq {
-            Last {
+        let r = st.written.max(seen + RESERVE_STEP);
+        if seen > st.last.wseq {
+            st.last = Last {
                 wseq: seen,
                 name: Some(v.name().clone()),
-            }
-        } else {
-            st.last.clone()
-        };
-        let ops = write_ops(self.inner.signer.key(), &stream, r, &last).into();
-        self.inner.store.ds().apply(ops);
-        self.inner.store.sync().map_err(|e| self.fail(e))?;
-        st.r = r;
+            };
+        }
+        self.inner
+            .store
+            .ds()
+            .apply(write_ops(self.inner.signer.key(), &stream, r, &st.last).into());
+        st.written = r;
         st.next = seen + 1;
         st.floor = st.floor.max(seen);
-        st.last = last;
         Ok(())
     }
 
-    /// The envelope of `v` from `net`, admitted. No piece is asked for.
+    /// The first held copy of `v` whose `VersionDigest` checks.
+    fn version_copy(&self, v: &VersionName) -> Result<VersionCopy, Refused> {
+        let store = &self.inner.store;
+        let mut found = VersionCopy::Absent;
+        for d in store.listed(v.name())? {
+            match store.fetch(&v.name().clone().append_implicit_digest(d)) {
+                Ok(Some(w)) if vd_checks(v, &w) => return Ok(VersionCopy::Found(w)),
+                Ok(Some(_)) => found = VersionCopy::Mismatch,
+                Ok(None) => {}
+                Err(e) if e.reason == Reason::new(NextStep::RetryLater, 1) => {
+                    if matches!(found, VersionCopy::Absent) {
+                        found = VersionCopy::Forgotten;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(found)
+    }
+
+    /// The envelope of `v` from `net` (a reply whose `VersionDigest` fails is passed over),
+    /// admitted. No piece is asked for.
     pub async fn fetch(&self, net: &Net, v: &VersionName) -> Result<Admitted, Refused> {
-        let wire = net.fetch(v.name(), None).await?;
+        let wire = net.fetch_where(v.name(), None, |w| vd_checks(v, w)).await?;
         self.admit(wire)
     }
 
@@ -705,16 +767,24 @@ impl Objects {
     /// ciphertext.
     pub async fn value(&self, v: &VersionName, net: Option<&Net>) -> Result<Value, Refused> {
         let store = &self.inner.store;
-        let wire = match (store.fetch(v.name()), net) {
-            (Ok(Some(w)), _) => w,
-            (Ok(None), Some(net)) | (Err(_), Some(net)) => {
-                self.fetch(net, v).await?;
-                store
-                    .fetch(v.name())?
-                    .ok_or_else(|| refusal::incomplete(v.name()))?
-            }
-            (Ok(None), None) => return Err(refusal::incomplete(v.name())),
-            (Err(e), None) => return Err(e),
+        let wire = match self.version_copy(v)? {
+            VersionCopy::Found(w) => w,
+            other => match net {
+                Some(net) => {
+                    self.fetch(net, v).await?;
+                    match self.version_copy(v)? {
+                        VersionCopy::Found(w) => w,
+                        _ => return Err(refusal::incomplete(v.name())),
+                    }
+                }
+                None => {
+                    return Err(match other {
+                        VersionCopy::Forgotten => refusal::forgotten(v.name()),
+                        VersionCopy::Mismatch => refusal::bad_digest(v.name()),
+                        _ => refusal::incomplete(v.name()),
+                    });
+                }
+            },
         };
         let data = admissible(&wire)?;
         let o = decode_object(data.content().unwrap_or(&Bytes::new()))?;
@@ -834,8 +904,11 @@ impl Objects {
         }
     }
 
-    /// Make every write durable, then record a clean close.
+    /// Make every write durable, then record a clean close. Refused after a failed sync; no
+    /// `put` runs meanwhile.
     pub async fn close(&self) -> Result<(), Refused> {
+        let _closing = self.inner.closing.write().await;
+        self.check_failed()?;
         self.sync().await?;
         self.inner
             .store
@@ -845,4 +918,20 @@ impl Objects {
         self.inner.clean_on_disk.store(true, Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// What `version_copy` found.
+enum VersionCopy {
+    Found(Bytes),
+    Forgotten,
+    Mismatch,
+    Absent,
+}
+
+/// Whether `wire` is a Data at `v` whose `VersionDigest` checks.
+fn vd_checks(v: &VersionName, wire: &Bytes) -> bool {
+    admissible(wire)
+        .ok()
+        .and_then(|d| d.content().cloned())
+        .is_some_and(|c| version_digest(&v.object_prefix(), &c) == v.digest())
 }

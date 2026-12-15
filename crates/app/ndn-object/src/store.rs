@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 use crate::pieces::{Shape, piece_name, pieces_base};
 use crate::refusal;
-use crate::wire::{Body, VERSION_DIGEST, VersionName, decode_object, sha256};
+use crate::wire::{Body, VERSION_DIGEST, VersionName, decode_object, sha256, version_digest};
 
 /// The most copies kept at one version Name.
 pub const VERSION_COPIES_MAX: usize = 4;
@@ -91,8 +91,24 @@ fn full_name(name: &Name, digest: &[u8; 32]) -> Name {
 
 /// The name and implicit digest of an admissible Data (rule 1).
 pub(crate) fn admissible(wire: &Bytes) -> Result<Data, Refused> {
+    let mut whole = ndn_tlv::TlvReader::new(wire.clone());
+    if whole.read_tlv().is_err() || !whole.is_empty() {
+        return Err(refusal::not_data(
+            "the bytes are not exactly one TLV (bytes follow the packet)",
+        ));
+    }
     let data = Data::decode(wire.clone())
         .map_err(|e| refusal::not_data(&format!("the bytes are not a Data packet ({e})")))?;
+    if data
+        .name
+        .components()
+        .last()
+        .is_some_and(|c| c.typ == tlv_type::IMPLICIT_SHA256)
+    {
+        return Err(refusal::not_data(
+            "the Data's Name ends in an implicit digest, which only a full name carries",
+        ));
+    }
     if data.sig_info().is_none() || data.sig_value().is_empty() {
         return Err(refusal::not_data(
             "the Data has no SignatureInfo or SignatureValue",
@@ -158,18 +174,23 @@ fn forgot_value(how: Forget) -> Bytes {
     })
 }
 
+/// A list of digests as read from the store, and as the batch leaves it.
+type Digests = (Vec<[u8; 32]>, Vec<[u8; 32]>);
+
 /// The writes of one `apply`, in rule-6 order: data (pieces before envelopes, as the caller
 /// offers them), then index records, then the caller's own records.
 #[derive(Default)]
 struct Plan {
     data: Vec<StoreOp>,
     records: Vec<StoreOp>,
-    /// Per Name: the length read from the store, and the list.
-    at: BTreeMap<Name, (usize, Vec<[u8; 32]>)>,
+    /// Per Name: its copy list.
+    at: BTreeMap<Name, Digests>,
+    /// Per object prefix: the `VersionDigest`s of its version Names.
+    vers: BTreeMap<Name, Digests>,
 }
 
 impl Plan {
-    /// The copy list of `name` as the batch leaves it (read once, then grown here).
+    /// The copy list of `name` as the batch leaves it.
     fn list<'a>(
         &'a mut self,
         ds: &dyn DataStore,
@@ -177,10 +198,54 @@ impl Plan {
     ) -> Result<&'a mut Vec<[u8; 32]>, Refused> {
         if !self.at.contains_key(name) {
             let list = read_at(ds, name)?;
-            self.at.insert(name.clone(), (list.len(), list));
+            self.at.insert(name.clone(), (list.clone(), list));
         }
         Ok(&mut self.at.get_mut(name).unwrap_or_else(|| unreachable!()).1)
     }
+
+    /// Note the first copy at the version Name `name`, so `forget` finds the object's
+    /// versions by key, never by a scan of its pieces.
+    fn note_version(&mut self, ds: &dyn DataStore, name: &Name) -> Result<(), Refused> {
+        let comps = name.components();
+        let prefix = Name::from_components(comps[..comps.len() - 1].iter().cloned());
+        let mut vd = [0u8; 32];
+        if let Some(c) = comps.last().filter(|c| c.value.len() == 32) {
+            vd.copy_from_slice(&c.value);
+        }
+        if !self.vers.contains_key(&prefix) {
+            let list = read_digests(ds, &vers_key(&prefix), "version index")?;
+            self.vers.insert(prefix.clone(), (list.clone(), list));
+        }
+        let list = &mut self
+            .vers
+            .get_mut(&prefix)
+            .unwrap_or_else(|| unreachable!())
+            .1;
+        if !list.contains(&vd) {
+            list.push(vd);
+        }
+        Ok(())
+    }
+}
+
+fn vers_key(prefix: &Name) -> Name {
+    key("vers", [tlv_component(prefix)])
+}
+
+/// A list of 32-octet digests at `key` (empty when absent).
+fn read_digests(ds: &dyn DataStore, key: &Name, what: &str) -> Result<Vec<[u8; 32]>, Refused> {
+    let list = read(ds, key, what, |v| {
+        (!v.is_empty() && v.len() % 32 == 0).then(|| {
+            v.chunks_exact(32)
+                .map(|c| {
+                    let mut d = [0u8; 32];
+                    d.copy_from_slice(c);
+                    d
+                })
+                .collect::<Vec<_>>()
+        })
+    })?;
+    Ok(list.unwrap_or_default())
 }
 
 struct Shared {
@@ -224,32 +289,44 @@ impl Store {
 
     /// Store one Data (rules 1–3).
     pub fn insert(&self, wire: Bytes) -> Result<Inserted, Refused> {
-        Ok(self.commit(vec![wire], Vec::new())?[0])
+        Ok(self.commit(vec![wire], Vec::new(), Vec::new())?[0])
     }
 
     /// Store several Data in ONE `DataStore::apply`; one refused refuses all.
     pub fn insert_many(&self, wires: Vec<Bytes>) -> Result<Vec<Inserted>, Refused> {
-        self.commit(wires, Vec::new())
+        self.commit(wires, Vec::new(), Vec::new())
     }
 
-    /// Insert `wires` and write `extra` records after them, in one `apply` (nothing when
-    /// nothing changes).
+    /// Insert `wires`, then `own` (this writer's own versions, each made the first copy at
+    /// its Name), then write `extra`, in one `apply` (nothing when nothing changes).
     pub(crate) fn commit(
         &self,
         wires: Vec<Bytes>,
+        own: Vec<Bytes>,
         extra: Vec<StoreOp>,
     ) -> Result<Vec<Inserted>, Refused> {
         let ds = &*self.inner.ds;
         let _w = self.inner.write.lock();
         let mut plan = Plan::default();
-        let mut out = Vec::with_capacity(wires.len());
+        let mut out = Vec::with_capacity(wires.len() + own.len());
         for wire in wires {
-            out.push(Self::plan_insert(ds, &mut plan, wire)?);
+            out.push(Self::plan_insert(ds, &mut plan, wire, false)?);
+        }
+        for wire in own {
+            out.push(Self::plan_insert(ds, &mut plan, wire, true)?);
         }
         let mut ops = plan.data;
-        for (name, (read_len, list)) in plan.at {
-            if list.len() > read_len {
+        for (name, (read, list)) in plan.at {
+            if list != read {
                 ops.push(StoreOp::Insert(at_key(&name), Bytes::from(list.concat())));
+            }
+        }
+        for (prefix, (read, list)) in plan.vers {
+            if list != read {
+                ops.push(StoreOp::Insert(
+                    vers_key(&prefix),
+                    Bytes::from(list.concat()),
+                ));
             }
         }
         ops.extend(plan.records);
@@ -260,12 +337,39 @@ impl Store {
         Ok(out)
     }
 
-    fn plan_insert(ds: &dyn DataStore, plan: &mut Plan, wire: Bytes) -> Result<Inserted, Refused> {
+    /// Plan one insert. An `own` version is made the first copy at its Name: a copy someone
+    /// else placed there first (a forgery: only this writer signs its versions) is moved
+    /// behind it, and the last copy is dropped when that passes the bound.
+    fn plan_insert(
+        ds: &dyn DataStore,
+        plan: &mut Plan,
+        wire: Bytes,
+        own: bool,
+    ) -> Result<Inserted, Refused> {
         let data = admissible(&wire)?;
         let name = (*data.name).clone();
         let digest = sha256(&wire);
         let full = full_name(&name, &digest);
+        let is_version = name
+            .components()
+            .last()
+            .is_some_and(|c| c.typ == VERSION_DIGEST);
         let list = plan.list(ds, &name)?;
+        if own {
+            list.retain(|d| *d != digest);
+            list.insert(0, digest);
+            let dropped = (list.len() > VERSION_COPIES_MAX)
+                .then(|| list.pop())
+                .flatten();
+            plan.data.push(StoreOp::Insert(full, wire));
+            if let Some(d) = dropped {
+                plan.data.push(StoreOp::Remove(full_name(&name, &d)));
+            }
+            if is_version {
+                plan.note_version(ds, &name)?;
+            }
+            return Ok(Inserted::New);
+        }
         if list.contains(&digest) {
             // The same bytes again: nothing, unless the held copy was forgotten (the record
             // goes) or is missing or damaged (the proven bytes are written back).
@@ -282,10 +386,6 @@ impl Store {
             }
             return Ok(Inserted::New);
         }
-        let is_version = name
-            .components()
-            .last()
-            .is_some_and(|c| c.typ == VERSION_DIGEST);
         if is_version && let Some(&first) = list.first() {
             if list.len() < VERSION_COPIES_MAX {
                 list.push(digest);
@@ -295,6 +395,9 @@ impl Store {
         }
         list.push(digest);
         plan.data.push(StoreOp::Insert(full, wire));
+        if is_version {
+            plan.note_version(ds, &name)?;
+        }
         Ok(Inserted::New)
     }
 
@@ -335,14 +438,18 @@ impl Store {
         }
     }
 
-    /// The digests held at `name`, in arrival order.
-    pub fn copies(&self, name: &Name) -> Vec<[u8; 32]> {
+    /// Every digest the copy list of `name` names, forgotten or not, in arrival order.
+    pub(crate) fn listed(&self, name: &Name) -> Result<Vec<[u8; 32]>, Refused> {
+        read_at(&*self.inner.ds, name)
+    }
+
+    /// The digests held at `name`, in arrival order. A damaged list is `FixLocal` 1.
+    pub fn copies(&self, name: &Name) -> Result<Vec<[u8; 32]>, Refused> {
         let ds = &*self.inner.ds;
-        read_at(ds, name)
-            .unwrap_or_default()
+        Ok(read_at(ds, name)?
             .into_iter()
             .filter(|d| ds.contains(&full_name(name, d)))
-            .collect()
+            .collect())
     }
 
     /// Forget one copy (a bare name: its first) by hand (rule 5), in one `apply`.
@@ -359,7 +466,7 @@ impl Store {
         let mut removes = Vec::new();
         let blob = envelope_blob(&wire);
         if let Some((prefix, payload, size)) = &blob
-            && !Self::shared_payload(ds, prefix, payload, &full)?
+            && !Self::shared_payload(ds, prefix, payload, name_of(&full))?
         {
             let base = pieces_base(prefix, payload);
             for kind in Shape::of(*size).kinds() {
@@ -387,24 +494,35 @@ impl Store {
         Ok(())
     }
 
-    /// Whether another held, not forgotten envelope under `prefix` names `payload`.
+    /// Whether another version under `prefix` (not the one at `version`) has a held, not
+    /// forgotten copy whose `VersionDigest` checks and that names `payload`. The versions
+    /// come from the version index, by key.
     fn shared_payload(
         ds: &dyn DataStore,
         prefix: &Name,
         payload: &[u8; 32],
-        full: &Name,
+        version: Name,
     ) -> Result<bool, Refused> {
-        let n = prefix.len();
-        for (name, wire) in ds.scan_under(prefix, 0) {
-            let comps = name.components();
-            if comps.len() != n + 2 || comps[n].typ != VERSION_DIGEST || &name == full {
+        for vd in read_digests(ds, &vers_key(prefix), "version index")? {
+            let name = prefix.clone().append_component(NameComponent::new(
+                VERSION_DIGEST,
+                Bytes::copy_from_slice(&vd),
+            ));
+            if name == version {
                 continue;
             }
-            if read_forgot(ds, &name)?.is_some() {
-                continue;
-            }
-            if envelope_blob(&wire).is_some_and(|(_, p, _)| &p == payload) {
-                return Ok(true);
+            for d in read_at(ds, &name)? {
+                let full = full_name(&name, &d);
+                if read_forgot(ds, &full)?.is_some() {
+                    continue;
+                }
+                let shares = ds
+                    .get(&full)
+                    .and_then(|w| envelope_blob(&w))
+                    .is_some_and(|(_, p, _)| &p == payload);
+                if shares {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -463,11 +581,22 @@ impl Store {
     }
 }
 
-/// The object prefix, payload digest and size of an envelope carrying its value in pieces.
+/// The Name of the full name `full` (without its implicit digest).
+fn name_of(full: &Name) -> Name {
+    let comps = full.components();
+    Name::from_components(comps[..comps.len() - 1].iter().cloned())
+}
+
+/// The object prefix, payload digest and size of an envelope carrying its value in pieces,
+/// only when its `VersionDigest` checks (a copy that fails it names nothing).
 fn envelope_blob(wire: &Bytes) -> Option<(Name, [u8; 32], u64)> {
     let data = Data::decode(wire.clone()).ok()?;
     let v = VersionName::parse((*data.name).clone()).ok()?;
-    let o = decode_object(data.content()?).ok()?;
+    let content = data.content()?;
+    if version_digest(&v.object_prefix(), content) != v.digest() {
+        return None;
+    }
+    let o = decode_object(content).ok()?;
     match o.value.body() {
         Body::Blob(b) => Some((v.object_prefix(), b.payload, b.size)),
         Body::Inline(_) => None,

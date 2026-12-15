@@ -96,32 +96,43 @@ pub(crate) fn load(
     ds: &dyn DataStore,
     signer: &Name,
 ) -> Result<HashMap<StreamId, (u64, Last)>, Refused> {
-    let rp = key("reserve", [tlv_component(signer)]);
-    let lp = key("last", [tlv_component(signer)]);
-    let mut out: HashMap<StreamId, (Option<u64>, Option<Last>)> = HashMap::new();
-    for (k, _) in ds.scan_under(&rp, 0) {
-        let s = parse_stream(&rp, &k).ok_or_else(|| refusal::corrupt(&k, "reservation key"))?;
-        let r = read(ds, &k, "reservation", |v| {
-            Some(u64::from_be_bytes(v.as_ref().try_into().ok()?))
-        })?;
-        out.entry(s).or_default().0 = r;
+    let mut out = HashMap::new();
+    for kind in ["reserve", "last"] {
+        let prefix = key(kind, [tlv_component(signer)]);
+        for (k, _) in ds.scan_under(&prefix, 0) {
+            let s = parse_stream(&prefix, &k)
+                .ok_or_else(|| refusal::corrupt(&k, "stream record key"))?;
+            if let Some(rec) = read_stream(ds, signer, &s)? {
+                out.insert(s, rec);
+            }
+        }
     }
-    for (k, _) in ds.scan_under(&lp, 0) {
-        let s = parse_stream(&lp, &k).ok_or_else(|| refusal::corrupt(&k, "last-version key"))?;
-        let l = read(ds, &k, "last-version record", decode_last)?;
-        out.entry(s).or_default().1 = l;
+    Ok(out)
+}
+
+/// The `R` and `last` of one stream, read by key (a scan is only ever a hint): `None` when
+/// neither is held; one without the other, or either unreadable, is `FixLocal` 1.
+pub(crate) fn read_stream(
+    ds: &dyn DataStore,
+    signer: &Name,
+    s: &StreamId,
+) -> Result<Option<(u64, Last)>, Refused> {
+    let rk = stream_key("reserve", signer, s);
+    let lk = stream_key("last", signer, s);
+    let r = read(ds, &rk, "reservation", |v| {
+        Some(u64::from_be_bytes(v.as_ref().try_into().ok()?))
+    })?;
+    let l = read(ds, &lk, "last-version record", decode_last)?;
+    match (r, l) {
+        (Some(r), Some(l)) => Ok(Some((r, l))),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(refusal::corrupt(
+            &lk,
+            "missing last-version record beside a reservation",
+        )),
+        (None, Some(_)) => Err(refusal::corrupt(
+            &rk,
+            "missing reservation beside a last-version record",
+        )),
     }
-    out.into_iter()
-        .map(|(s, rec)| match rec {
-            (Some(r), Some(l)) => Ok((s, (r, l))),
-            (Some(_), None) => Err(refusal::corrupt(
-                &stream_key("last", signer, &s),
-                "missing last-version record beside a reservation",
-            )),
-            (None, _) => Err(refusal::corrupt(
-                &stream_key("reserve", signer, &s),
-                "missing reservation beside a last-version record",
-            )),
-        })
-        .collect()
 }

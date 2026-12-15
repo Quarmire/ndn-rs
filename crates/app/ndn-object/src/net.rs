@@ -79,6 +79,17 @@ impl Net {
     /// [`REPLY_MAX`] octets; otherwise the wait goes on until the lifetime ends (`RetryLater`
     /// 2). Nothing is stored.
     pub async fn fetch(&self, name: &Name, digest: Option<[u8; 32]>) -> Result<Bytes, Refused> {
+        self.fetch_where(name, digest, |_| true).await
+    }
+
+    /// [`fetch`](Self::fetch), taking only a reply `accept` also takes: a reply it rejects is
+    /// passed over and the wait goes on, so a faster wrong answer does not hide a right one.
+    pub async fn fetch_where(
+        &self,
+        name: &Name,
+        digest: Option<[u8; 32]>,
+        accept: impl Fn(&Bytes) -> bool,
+    ) -> Result<Bytes, Refused> {
         if is_local(name) {
             return Err(refusal::localhost(name));
         }
@@ -107,6 +118,7 @@ impl Net {
                     if *data.name == *name
                         && raw.len() <= REPLY_MAX
                         && digest.is_none_or(|d| sha256(raw) == d)
+                        && accept(raw)
                     {
                         return Some(raw.clone());
                     }

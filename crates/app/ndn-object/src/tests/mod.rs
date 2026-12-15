@@ -16,6 +16,7 @@ use crate::{Draft, ObjectRoot, Objects, Oid, Store, Value, VersionName};
 
 mod pieces;
 mod put;
+mod review;
 mod store;
 mod wire;
 
@@ -121,17 +122,86 @@ impl PacketSigner for RefuseSecond {
     }
 }
 
-/// A `MemoryStore` that counts `apply` calls and whose `sync` can fail.
+/// A `MemoryStore` that counts `apply` calls, whose `sync` can fail, and whose next `sync`
+/// can be held until released ([`TestStore::hold_next_sync`]).
 #[derive(Default)]
 pub(crate) struct TestStore {
     pub mem: MemoryStore,
     pub applies: AtomicU64,
     pub fail_sync: AtomicBool,
+    hold_next: AtomicBool,
+    held: std::sync::Mutex<bool>,
+    release: std::sync::Condvar,
 }
 
 impl TestStore {
     pub(crate) fn applies(&self) -> u64 {
         self.applies.load(Ordering::SeqCst)
+    }
+
+    /// The next `sync` waits until [`Self::release`].
+    pub(crate) fn hold_next_sync(&self) {
+        *self.held.lock().unwrap() = true;
+        self.hold_next.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn release(&self) {
+        *self.held.lock().unwrap() = false;
+        self.release.notify_all();
+    }
+}
+
+/// A store over a `TestStore` whose `scan_under` finds nothing (a backend error, or a store
+/// that cannot enumerate).
+pub(crate) struct NoScan(pub Arc<TestStore>);
+
+impl DataStore for NoScan {
+    fn insert(&self, name: Name, wire: Bytes) {
+        self.0.insert(name, wire)
+    }
+    fn get(&self, name: &Name) -> Option<Bytes> {
+        self.0.get(name)
+    }
+    fn remove(&self, name: &Name) {
+        self.0.remove(name)
+    }
+    fn apply(&self, ops: Vec<StoreOp>) {
+        self.0.apply(ops)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.0.sync()
+    }
+}
+
+/// A signer that, while held, waits in `sign` until released.
+pub(crate) struct GatedSigner {
+    pub inner: TestSigner,
+    pub hold: AtomicBool,
+    pub entered: tokio::sync::Notify,
+    pub go: tokio::sync::Notify,
+}
+
+impl PacketSigner for GatedSigner {
+    fn key(&self) -> &Name {
+        self.inner.key()
+    }
+    fn sign<'a>(&'a self, data: DataBuilder) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        Box::pin(async move {
+            if self.hold.load(Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.go.notified().await;
+            }
+            self.inner.sign(data).await
+        })
+    }
+    fn sign_many<'a>(
+        &'a self,
+        data: Vec<DataBuilder>,
+    ) -> BoxFuture<'a, Result<Vec<Bytes>, Refused>> {
+        self.inner.sign_many(data)
+    }
+    fn sign_interest<'a>(&'a self, i: InterestBuilder) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        self.inner.sign_interest(i)
     }
 }
 
@@ -156,6 +226,12 @@ impl DataStore for TestStore {
         self.mem.apply(ops)
     }
     fn sync(&self) -> std::io::Result<()> {
+        if self.hold_next.swap(false, Ordering::SeqCst) {
+            let mut held = self.held.lock().unwrap();
+            while *held {
+                held = self.release.wait(held).unwrap();
+            }
+        }
         if self.fail_sync.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("disk gone"));
         }

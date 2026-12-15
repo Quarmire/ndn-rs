@@ -231,8 +231,13 @@ async fn p4_rolled_back_only_when_authenticated() {
         }],
         "an own, validly signed version above the next position is RolledBack"
     );
+    drop(a);
+    let a = alice(&s);
     let d = a.put(data_draft("d", &p, vec![2])).await.unwrap();
-    assert!(envelope(&s, &d).seq > 50, "the next put signs above it");
+    assert!(
+        envelope(&s, &d).seq > 50,
+        "after a reopen the next put still signs above it"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

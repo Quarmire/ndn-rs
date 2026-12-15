@@ -152,7 +152,11 @@ fn st3_one_name_one_content_at_version_names() {
         Some(&w[0]),
         "the first stays first"
     );
-    assert_eq!(s.copies(&name).len(), 4, "at most four copies are kept");
+    assert_eq!(
+        s.copies(&name).unwrap().len(),
+        4,
+        "at most four copies are kept"
+    );
     assert_eq!(
         s.fetch(&full(&name, &w[5])).unwrap(),
         None,
