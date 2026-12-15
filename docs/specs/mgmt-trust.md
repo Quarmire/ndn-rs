@@ -517,6 +517,7 @@ set only when it applies.
 | `link-idle-out-of-range` | 400 | no | fix-request | `idle_secs`, `min`, `max` | the idle close is outside `min..=max` seconds (10..=86400): shorter closes a link between the packets of one exchange |
 | `link-endpoint-missing` | 400 | no | fix-request | `uri`? (as given) | `links/dial-recovery` names no namespace (Name), or no endpoint as `<ip>:<port>` (Uri) |
 | `link-dial-failed` | 502 | yes | retry-later | `endpoint`, `namespace` | `links/dial-recovery`: nothing linked at the endpoint (it did not answer, or refused the link): try again once it is reachable, or recover from the file kit's own copy |
+| `link-key-missing` | 400 | no | fix-request | `uri`? | `links/undial-recovery` names no link key as 64 hex digits (the key `dial-recovery` answered with) |
 
 ### Command answers
 
@@ -1273,7 +1274,8 @@ params too; a param shown `?` is set only when it applies.
 | `kit-needs-anchor-link` | 400 | no | fix-request | `namespace`, `format` | the device holds none of a namespace whose name does not certify it, and the kit carries no expected fingerprint: use the file kit, or adopt the namespace with its anchor link first |
 | `kit-alone-needs-file-kit` | 504 | yes | retry-later | `namespace`, `format`; cause | nothing of the namespace answered and a word (or YubiKey) kit carries no version to recover from: connect this device to the Hub or another device, then retry |
 | `kit-without-lineage` | 504 | yes | retry-later | `namespace`; cause | nothing answered and the kit file carries no copy of the namespace (made before kits carried one): connect this device to the Hub or another device, then retry; refresh the kit file from a device when there is one |
-| `kit-newer-than-network` | 409 | yes | use-other-device | `namespace`, `v_kit`, `newest` | what answered serves an older version than the kit's own copy (it is behind, or withholds the newest): the kit's version is the floor; recover through another device or the Hub |
+| `kit-newer-than-network` | 409 | yes | use-other-device | `namespace`, `v_kit`, `newest` | what answered, or the version this device holds, is older than the kit's own copy (it is behind, or withholds the newest): the kit's version is the floor; recover through another device or the Hub (a device holding an older version forgets it first to use the kit's copy) |
+| `newest-not-reached` | 504 | yes | use-other-device | `namespace`, `offered`, `source`, `error` | a namespace not held answered with its version 1 and a newest version `offered`, then did not deliver it (stalling or withholding): something answered, so no recovery from the kit's own copy is offered; retry, or through another device |
 | `kit-line-diverged` | 409 | no | recover-again | `namespace`, `v_kit`, `jumped_to`, `offered` | a device recovered from a kit's own copy met another line of the namespace at a refresh (told as the `kit-line-diverged` event, never answered to a request): recover again from the network |
 | `recover-on-root-device` | 409 | no | none | `namespace` | the device holds the namespace's root: nothing to recover |
 | `newest-failed` | 504 | yes | retry-later | `namespace`, `held_version`, `detail`; cause | the newest version could not be fetched |
