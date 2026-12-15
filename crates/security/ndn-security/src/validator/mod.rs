@@ -371,19 +371,40 @@ impl Validator {
 
     /// Mark `key` (a key or certificate name) suspected since `since_ms`
     /// ([`SuspectMarks::suspect`](crate::SuspectMarks::suspect)), with the
-    /// public-key digest of every certificate of the key the cache holds, so
-    /// the key is refused under any name or locator form. An anchor's key is
-    /// refused (`FixRequest` 5): a root is replaced by a new context version.
-    /// Without marks attached it refuses `FixLocal` 3.
+    /// public-key digest of every certificate of the key the cache holds
+    /// **vouched for**, so the key is refused under any name or locator
+    /// form. An unverified copy (anyone asked may have served it) lists
+    /// nothing, and a digest equal to a trust anchor's public key is never
+    /// listed: the mark would refuse every chain under the anchor. (Only
+    /// here: [`SuspectMarks`](crate::SuspectMarks) does not see the anchors.)
+    ///
+    /// Refusals: no key or certificate name, `FixRequest` 3 (before
+    /// anything else); an anchor's key, `FixRequest` 5 (a root is replaced
+    /// by a new context version); no marks attached, `FixLocal` 4.
     pub fn suspect(&self, key: &Name, since_ms: u64) -> Result<(), ndn_refusal::Refused> {
+        use crate::cert_name::{is_cert_name, is_key_name, key_name_of};
         use ndn_refusal::NextStep;
+        if !is_key_name(key) && !is_cert_name(key) {
+            return Err(crate::suspect::refusal(
+                NextStep::FixRequest,
+                3,
+                format!(
+                    "{key} is not a key name (`<identity>/KEY/<id>`) or a certificate name: \
+                     name the lost device's key"
+                ),
+            ));
+        }
         let Some(marks) = self.suspects.get() else {
-            return Err(crate::suspect::store_failed(format!(
-                "{key} cannot be marked suspected: this validator has no suspect store attached; \
-                 open the suspect marks when the host starts"
-            )));
+            return Err(crate::suspect::refusal(
+                NextStep::FixLocal,
+                4,
+                format!(
+                    "{key} cannot be marked: no suspect store attached to this validator; the \
+                     host attaches one at start"
+                ),
+            ));
         };
-        let key_name = crate::cert_name::key_name_of(key);
+        let key_name = key_name_of(key);
         if self.keyring.is_anchor(&key_name) {
             return Err(crate::suspect::refusal(
                 NextStep::FixRequest,
@@ -394,11 +415,23 @@ impl Validator {
                 ),
             ));
         }
+        let anchor_keys: std::collections::HashSet<[u8; 32]> =
+            std::iter::once(Arc::clone(self.keyring.ambient()))
+                .chain(self.keyring.contexts())
+                .flat_map(|ctx| {
+                    ctx.anchors()
+                        .iter()
+                        .map(|a| crate::public_key_digest(&a.value().public_key))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
         let public_keys = self
             .cert_cache
-            .all(&key_name)
+            .all_by_kind(&key_name)
+            .0
             .iter()
             .map(|c| crate::public_key_digest(&c.public_key))
+            .filter(|d| !anchor_keys.contains(d))
             .collect();
         marks.suspect(key, since_ms, public_keys)
     }

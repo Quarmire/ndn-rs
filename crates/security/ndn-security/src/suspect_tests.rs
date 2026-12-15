@@ -657,3 +657,237 @@ async fn v16_the_trust_epoch_moves_on_mark_and_lift() {
     w.marks.unsuspect(&w.dev.name).unwrap();
     assert!(w.v.trust_epoch() > e1);
 }
+
+// Review round (CodeReview1c).
+
+fn caps_with(f: impl FnOnce(&mut Caps)) -> Caps {
+    let mut caps = Caps::DEFAULT;
+    f(&mut caps);
+    caps
+}
+
+/// H1: a certificate planted unverified under the marked key, carrying the
+/// root's public key, does not put the root's key in the mark.
+#[tokio::test]
+async fn r_h1_a_planted_unverified_certificate_does_not_mark_the_root() {
+    let w = World::new();
+    let other = Key::new("/home/bob/member/g/KEY/7", 30);
+    w.certs.insert(other.certified_by(&w.root));
+    let planted = Certificate {
+        name: Arc::new(w.dev.name.clone().append("evil").append_version(9)),
+        public_key: w.root.pk(),
+        valid_from: 0,
+        valid_until: u64::MAX,
+        issuer: Some(Arc::new(w.root.name.clone())),
+        signed_region: None,
+        sig_value: None,
+        sig_type: SignatureType::SignatureEd25519,
+    };
+    w.certs.insert_unverified(planted);
+    w.v.suspect(&w.dev.name, 1_000).unwrap();
+    let r =
+        w.v.validate_chain(&other.data("/home/bob/member/g/x", b"x"))
+            .await;
+    assert!(
+        valid(&r),
+        "root-chained Data of another key: {}",
+        verdict(&r)
+    );
+    let mark = &w.store.stored().marks[0];
+    assert_eq!(mark.public_keys, vec![w.dev.digest()]);
+}
+
+/// M1: a failing `sync_records` still writes the mark; a failing
+/// `put_marks` still marks for this run. Each refuses `FixLocal` 3.
+#[tokio::test]
+async fn r_m1_each_store_step_failing_alone() {
+    let w = World::new();
+    w.store.set_sync_failing(true);
+    let e = w.v.suspect(&w.dev.name, 1_000).unwrap_err();
+    assert_eq!(reason(&e), (NextStep::FixLocal, 3));
+    assert_eq!(w.store.stored().marks.len(), 1, "the mark is written");
+
+    let w = World::new();
+    w.store.set_put_marks_failing(true);
+    let e = w.v.suspect(&w.dev.name, 1_000).unwrap_err();
+    assert_eq!(reason(&e), (NextStep::FixLocal, 3));
+    assert!(w.store.stored().marks.is_empty());
+    assert_eq!(w.marks.suspected(&w.dev.name), Some(1_000));
+    assert!(suspected(&w.v.validate_chain(&w.dev.data(B, b"b")).await));
+}
+
+/// M2: attaching marks moves the trust epoch.
+#[tokio::test]
+async fn r_m2_attaching_marks_moves_the_trust_epoch() {
+    let root = Key::new("/home/bob/KEY/0", 10);
+    let keyring = Arc::new(Keyring::new());
+    keyring.adopt(Arc::new(context(&root, 1))).unwrap();
+    let v = Validator::with_keyring(keyring, Arc::new(CertCache::new()), None, 5);
+    let e0 = v.trust_epoch();
+    let marks = SuspectMarks::open(Arc::new(MemorySuspectStore::new()), vec![], clock).unwrap();
+    v.attach_suspect_marks(marks).unwrap();
+    assert_ne!(v.trust_epoch(), e0);
+}
+
+/// M3: the byte caps, per key and in all; L9: the key and total caps.
+#[tokio::test]
+async fn r_m3_byte_key_and_total_caps_stop_recording() {
+    for caps in [
+        caps_with(|c| c.per_key_bytes = 1),
+        caps_with(|c| c.total_bytes = 1),
+    ] {
+        let w = World::with(Stored::default(), vec![n("/home/bob")], caps);
+        let a = w.dev.data(A, b"a");
+        assert!(valid(&w.v.validate_chain(&a).await));
+        assert!(w.marks.record_full(), "{caps:?}");
+        assert!(w.store.stored().records.is_empty(), "{caps:?}");
+    }
+    for caps in [caps_with(|c| c.keys = 1), caps_with(|c| c.total = 1)] {
+        let w = World::with(Stored::default(), vec![n("/home/bob")], caps);
+        let other = Key::new("/home/bob/member/g/KEY/7", 30);
+        w.certs.insert(other.certified_by(&w.root));
+        assert!(valid(&w.v.validate_chain(&w.dev.data(A, b"a")).await));
+        assert!(!w.marks.record_full());
+        let x = other.data("/home/bob/member/g/x", b"x");
+        assert!(valid(&w.v.validate_chain(&x).await));
+        assert!(w.marks.record_full(), "{caps:?}");
+        assert_eq!(w.store.stored().records.len(), 1, "{caps:?}");
+    }
+}
+
+/// L1: a mark lists at most 255 public keys (the marks file's count).
+#[tokio::test]
+async fn r_l1_more_than_255_public_keys_are_refused() {
+    let w = World::new();
+    let keys: Vec<[u8; 32]> = (0..256u16)
+        .map(|i| {
+            let mut d = [0u8; 32];
+            d[..2].copy_from_slice(&i.to_be_bytes());
+            d
+        })
+        .collect();
+    let e = w.marks.suspect(&w.dev.name, 1_000, keys).unwrap_err();
+    assert_eq!(reason(&e), (NextStep::FixRequest, 4));
+    assert!(w.marks.suspects().is_empty());
+}
+
+/// L3: a stored seq of `u64::MAX` is corrupt: dropped, and the order goes on.
+#[tokio::test]
+async fn r_l3_a_maximal_seq_is_corrupt() {
+    let dev = Key::new("/home/bob/member/d/KEY/4", 12);
+    let c = dev.data(C, b"c");
+    let stored = Stored {
+        marks: vec![],
+        records: vec![(dev.name.clone(), record_of(&dev, &c, 500, u64::MAX))],
+    };
+    let w = World::with(stored, vec![n("/home/bob")], Caps::DEFAULT);
+    let a = w.dev.data(A, b"a");
+    assert!(valid(&w.v.validate_chain(&a).await));
+    set_now(2_000);
+    w.v.suspect(&w.dev.name, 2_000).unwrap();
+    assert!(valid(&w.v.validate_chain(&a).await));
+    assert!(
+        suspected(&w.v.validate_chain(&c).await),
+        "the corrupt record excuses nothing"
+    );
+}
+
+/// L6: a certificate issued by a marked key is not vouched for by the walk
+/// the gate refuses.
+#[tokio::test]
+async fn r_l6_a_walk_through_a_marked_key_vouches_for_nothing() {
+    let w = World::new();
+    let mid = Key::new("/home/bob/KEY/m", 20);
+    let leaf = Key::new("/home/bob/member/e/KEY/5", 21);
+    w.certs.insert(mid.certified_by(&w.root));
+    w.v.suspect(&mid.name, 1_000).unwrap();
+    w.certs.insert_unverified(leaf.certified_by(&mid));
+    let r =
+        w.v.validate_chain(&leaf.data("/home/bob/member/e/x", b"x"))
+            .await;
+    assert!(suspected(&r), "{}", verdict(&r));
+    assert!(!w.certs.holds_vouched(&leaf.cert_name()));
+}
+
+/// L9: nothing new of a marked key is recorded; `MARKS_MAX`; the
+/// `<key>/<issuer-id>` locator; a signed Interest whose issuer is marked.
+#[tokio::test]
+async fn r_l9_more_cases() {
+    let w = World::new();
+    w.v.suspect(&w.dev.name, 1_000).unwrap();
+    assert!(suspected(&w.v.validate_chain(&w.dev.data(B, b"b")).await));
+    assert!(
+        w.store.stored().records.is_empty(),
+        "nothing recorded while marked"
+    );
+
+    let w = World::with(
+        Stored::default(),
+        vec![n("/home/bob")],
+        caps_with(|c| c.marks = 1),
+    );
+    w.v.suspect(&w.dev.name, 1_000).unwrap();
+    let e =
+        w.v.suspect(&n("/home/bob/member/x/KEY/1"), 1_000)
+            .unwrap_err();
+    assert_eq!(reason(&e), (NextStep::FixRequest, 4));
+    w.v.suspect(&w.dev.name, 900).unwrap();
+
+    let w = World::new();
+    let locator = w.dev.name.clone().append("NA");
+    let early = w.dev.data_as(A, b"a", &locator);
+    let r = w.v.validate_chain(&early).await;
+    assert!(valid(&r), "{}", verdict(&r));
+    set_now(2_000);
+    w.v.suspect(&w.dev.name, 2_000).unwrap();
+    let r = w.v.validate_chain(&w.dev.data_as(B, b"b", &locator)).await;
+    assert!(suspected(&r), "{}", verdict(&r));
+
+    let w = World::new();
+    let mid = Key::new("/home/bob/KEY/m", 20);
+    let leaf = Key::new("/home/bob/member/e/KEY/5", 21);
+    w.certs.insert(mid.certified_by(&w.root));
+    w.certs.insert(leaf.certified_by(&mid));
+    let i = leaf.interest("/home/bob/member/e/cmd").await;
+    assert!(matches!(
+        w.v.validate_interest_chain(&i).await,
+        InterestValidationOutcome::Valid
+    ));
+    w.v.suspect(&mid.name, 1_000).unwrap();
+    for o in [
+        w.v.validate_interest(&i).await,
+        w.v.validate_interest_chain(&i).await,
+        w.v.validate_interest_cached_as(&i, &n("/home/bob/member/e"))
+            .await
+            .0,
+    ] {
+        assert!(matches!(
+            o,
+            InterestValidationOutcome::Invalid(TrustError::Suspected { .. })
+        ));
+    }
+}
+
+/// L10: a name that is no key name is refused 3 even when an anchor has it;
+/// no store attached is `FixLocal` 4.
+#[tokio::test]
+async fn r_l10_shape_first_and_no_store() {
+    let w = World::new();
+    let legacy = Key::new("/home/bob/legacy-root", 40);
+    assert!(
+        w.keyring
+            .context_for(&n("/home/bob"))
+            .add_anchor(legacy.anchor())
+    );
+    let e = w.v.suspect(&legacy.name, 1_000).unwrap_err();
+    assert_eq!(reason(&e), (NextStep::FixRequest, 3));
+
+    let root = Key::new("/home/bob/KEY/0", 10);
+    let keyring = Arc::new(Keyring::new());
+    keyring.adopt(Arc::new(context(&root, 1))).unwrap();
+    let v = Validator::with_keyring(keyring, Arc::new(CertCache::new()), None, 5);
+    let e = v
+        .suspect(&n("/home/bob/member/d/KEY/4"), 1_000)
+        .unwrap_err();
+    assert_eq!(reason(&e), (NextStep::FixLocal, 4));
+}

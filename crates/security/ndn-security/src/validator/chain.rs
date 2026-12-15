@@ -786,7 +786,7 @@ impl Validator {
                             anchor.key_name(),
                             Some(crate::public_key_digest(&anchor.public_key)),
                         ));
-                        match self.reached_anchor(&taken, suspect) {
+                        match self.reached_anchor(&taken, suspect, &keys) {
                             Some(refused) => refused,
                             None => trusted(
                                 Walked {
@@ -1015,14 +1015,28 @@ impl Validator {
 
     /// A walk reached an anchor: every unverified certificate it took — from
     /// the suspect's key up, with a suspect — verified up to it, and is
-    /// vouched for from now on. With a suspect, the bytes signed under the
-    /// suspect's key, now vouched for, are forged: the refusal.
-    fn reached_anchor(&self, taken: &Taken, suspect: Option<Suspect>) -> Option<WalkOutcome> {
-        let from = suspect.as_ref().map_or(0, |s| s.from);
-        for (cert, _) in &taken[from..] {
-            self.cert_cache.admit(cert);
+    /// vouched for from now on, unless one of the walk's `keys` is marked
+    /// suspected (the suspect gate refuses the packet: nothing it took is
+    /// vouched for). With a suspect, the bytes signed under the suspect's
+    /// key, now vouched for, are forged: the refusal.
+    fn reached_anchor(
+        &self,
+        taken: &Taken,
+        suspect: Option<Suspect>,
+        keys: &[(Name, Option<[u8; 32]>)],
+    ) -> Option<WalkOutcome> {
+        if !self.walks_a_marked_key(keys) {
+            let from = suspect.as_ref().map_or(0, |s| s.from);
+            for (cert, _) in &taken[from..] {
+                self.cert_cache.admit(cert);
+            }
         }
         suspect.map(|s| self.forged(&s.signed))
+    }
+
+    /// Whether any of a walk's `keys` is marked suspected.
+    fn walks_a_marked_key(&self, keys: &[(Name, Option<[u8; 32]>)]) -> bool {
+        self.suspects.get().is_some_and(|m| m.any_marked(keys))
     }
 
     /// A hop's signature — of `signed` (`None`: the packet's own) — failed
@@ -1507,7 +1521,13 @@ impl Validator {
                     )
                     .await;
                 match walked {
-                    WalkOutcome::Trusted(..) if self.anchor_required(&cert.name) => {
+                    // A renewal whose chain passes a key marked suspected
+                    // (its issuers: the suspect gate's rule 2) vouches for
+                    // nothing.
+                    WalkOutcome::Trusted(walked)
+                        if self.anchor_required(&cert.name)
+                            && !self.walks_a_marked_key(&walked.keys) =>
+                    {
                         self.cert_cache.admit(&cert);
                         return Ok(true);
                     }

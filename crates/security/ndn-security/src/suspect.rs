@@ -113,6 +113,8 @@ pub(crate) struct Caps {
     pub keys: usize,
     pub total: usize,
     pub marks: usize,
+    pub per_key_bytes: usize,
+    pub total_bytes: usize,
 }
 
 impl Caps {
@@ -121,27 +123,41 @@ impl Caps {
         keys: SuspectMarks::RECORD_KEYS_MAX,
         total: SuspectMarks::RECORDS_MAX,
         marks: SuspectMarks::MARKS_MAX,
+        per_key_bytes: SuspectMarks::RECORD_BYTES_PER_KEY,
+        total_bytes: SuspectMarks::RECORD_BYTES_MAX,
     };
 }
 
-/// One key's records, by `(name, signed digest)`.
-type Records = HashMap<(Name, [u8; 32]), FirstVerified>;
+/// One key's records, by `(name, signed digest)`, and their size.
+#[derive(Default)]
+struct KeyRecords {
+    recs: HashMap<(Name, [u8; 32]), FirstVerified>,
+    bytes: usize,
+}
+
+/// Octets a record takes, as stored: its Name TLV and the fixed tail.
+pub(crate) fn record_size(name_tlv_len: usize) -> usize {
+    name_tlv_len + 3 * 32 + 2 * 8
+}
 
 #[derive(Default)]
 struct State {
     marks: BTreeMap<Name, MarkEntry>,
     /// Marked key by each public-key digest its mark lists.
     by_digest: HashMap<[u8; 32], Name>,
-    records: HashMap<Name, Records>,
+    records: HashMap<Name, KeyRecords>,
     total: usize,
+    bytes: usize,
     next_seq: u64,
 }
 
 impl State {
-    fn take_seq(&mut self) -> u64 {
+    /// The next place in the order of events; `None` once exhausted (only
+    /// a corrupt store gets near `u64::MAX`).
+    fn take_seq(&mut self) -> Option<u64> {
         let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
+        self.next_seq = seq.checked_add(1)?;
+        Some(seq)
     }
 
     fn reindex(&mut self) {
@@ -164,23 +180,37 @@ impl State {
         })
     }
 
-    /// Insert `rec` of `key` unless held or a cap is hit; whether a cap was hit.
-    fn insert(&mut self, key: &Name, rec: FirstVerified, caps: &Caps) -> Result<bool, ()> {
-        let id = (rec.name.clone(), rec.signed_digest);
-        let new_key = !self.records.contains_key(key);
-        if self.total >= caps.total || (new_key && self.records.len() >= caps.keys) {
+    /// Whether `(name, signed)` of `key` is held.
+    fn holds(&self, key: &Name, id: &(Name, [u8; 32])) -> bool {
+        self.records
+            .get(key)
+            .is_some_and(|r| r.recs.contains_key(id))
+    }
+
+    /// Insert `rec` (`size` octets) of `key` unless a cap is hit (`Err`).
+    fn insert(
+        &mut self,
+        key: &Name,
+        rec: FirstVerified,
+        size: usize,
+        caps: &Caps,
+    ) -> Result<(), ()> {
+        let held = self.records.get(key);
+        let (count, bytes) = held.map_or((0, 0), |r| (r.recs.len(), r.bytes));
+        if self.total >= caps.total
+            || self.bytes + size > caps.total_bytes
+            || (held.is_none() && self.records.len() >= caps.keys)
+            || count >= caps.per_key
+            || bytes + size > caps.per_key_bytes
+        {
             return Err(());
         }
         let recs = self.records.entry(key.clone()).or_default();
-        if recs.contains_key(&id) {
-            return Ok(false);
-        }
-        if recs.len() >= caps.per_key {
-            return Err(());
-        }
-        recs.insert(id, rec);
+        recs.recs.insert((rec.name.clone(), rec.signed_digest), rec);
+        recs.bytes += size;
         self.total += 1;
-        Ok(true)
+        self.bytes += size;
+        Ok(())
     }
 }
 
@@ -214,12 +244,20 @@ const ISSUER_WHY: &str = "certified a key on its certificate chain";
 const INTEREST_WHY: &str = "signed this Interest";
 
 /// The suspect marks and the first-verified record beside a validator.
+///
+/// Residual: records are never pruned, so the [`Self::RECORD_KEYS_MAX`]
+/// slots stay taken by keys since rotated or revoked.
 pub struct SuspectMarks {
     store: Arc<dyn SuspectStore>,
     watched: Vec<Name>,
     clock: fn() -> u64,
     caps: Caps,
     state: Mutex<State>,
+    /// Serializes the store writes of `suspect` and `unsuspect` (in the
+    /// order their marks were taken), outside the state lock.
+    persist: Mutex<()>,
+    /// Whether any key is marked: the gate's lock-free fast path.
+    marked_any: AtomicBool,
     epoch: AtomicU64,
     full: AtomicBool,
 }
@@ -243,10 +281,17 @@ impl SuspectMarks {
     pub const RECORDS_MAX: usize = 1 << 20;
     /// Keys marked at once.
     pub const MARKS_MAX: usize = 1_024;
+    /// Record bytes (names and digests, as stored) kept per key.
+    pub const RECORD_BYTES_PER_KEY: usize = 16 << 20;
+    /// Record bytes kept in all.
+    pub const RECORD_BYTES_MAX: usize = 256 << 20;
+    /// Public-key digests one mark lists (the marks file's one-octet count).
+    pub const MARK_KEYS_MAX: usize = 255;
 
     /// Load the marks and records from `store`. Packets of keys under a
     /// `watched` prefix are recorded; `clock` is local time in ms since the
-    /// Unix epoch ([`Self::wall_clock_ms`] outside tests).
+    /// Unix epoch ([`Self::wall_clock_ms`] outside tests). A stored `seq` of
+    /// `u64::MAX` is corrupt and dropped; records past the caps are not kept.
     pub fn open(
         store: Arc<dyn SuspectStore>,
         watched: Vec<Name>,
@@ -263,25 +308,42 @@ impl SuspectMarks {
     ) -> Result<Arc<Self>, Refused> {
         let stored = store.load()?;
         let mut state = State::default();
-        let mut last = 0u64;
+        let mut last = None::<u64>;
         for mark in stored.marks {
-            last = last.max(mark.seq);
+            if mark.seq == u64::MAX {
+                tracing::warn!(key = %mark.key, "suspect mark with a corrupt seq dropped");
+                continue;
+            }
+            last = last.max(Some(mark.seq));
             state.marks.insert(mark.key.clone(), mark);
         }
         state.reindex();
         let mut full = false;
         for (key, rec) in stored.records {
-            last = last.max(rec.seq);
-            full |= state.insert(&key, rec, &caps).is_err();
+            if rec.seq == u64::MAX {
+                continue;
+            }
+            last = last.max(Some(rec.seq));
+            let id = (rec.name.clone(), rec.signed_digest);
+            if !state.holds(&key, &id) {
+                let size = record_size(rec.name.encode_to_tlv().len());
+                full |= state.insert(&key, rec, size, &caps).is_err();
+            }
         }
-        state.next_seq = last + 1;
+        // `last < u64::MAX`, so this never overflows.
+        state.next_seq = last.map_or(0, |l| l + 1);
+        let marked_any = !state.marks.is_empty();
         Ok(Arc::new(Self {
             store,
             watched,
             clock,
             caps,
             state: Mutex::new(state),
-            epoch: AtomicU64::new(0),
+            persist: Mutex::new(()),
+            marked_any: AtomicBool::new(marked_any),
+            // From 1, so attaching marks moves a validator's trust epoch:
+            // what was judged before they were attached is judged again.
+            epoch: AtomicU64::new(1),
             full: AtomicBool::new(full),
         }))
     }
@@ -299,10 +361,22 @@ impl SuspectMarks {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// After a change of the marks under `state`: the fast-path flag, the
+    /// epoch, and the snapshot to write.
+    fn changed(&self, state: &mut State) -> Vec<MarkEntry> {
+        state.reindex();
+        self.marked_any
+            .store(!state.marks.is_empty(), Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        state.marks.values().cloned().collect()
+    }
+
     /// Mark `key` (a key or certificate name) suspected since `since_ms`,
-    /// with its public-key digests `public_keys`; a key already marked gets
-    /// the new `since` and a new place in the order of events. Records are
-    /// made durable first. A store failure leaves the mark in force for
+    /// with its public-key digests `public_keys` (at most
+    /// [`Self::MARK_KEYS_MAX`]); a key already marked gets the new `since`
+    /// and a new place in the order of events. The mark is in force at
+    /// once; then the records are made durable and the marks written, each
+    /// tried whatever the other did. A store failure leaves the mark for
     /// this run (`FixLocal` 3).
     pub fn suspect(
         &self,
@@ -331,57 +405,76 @@ impl SuspectMarks {
                 ),
             ));
         }
-        let key = key_name_of(key);
-        let mut state = self.lock();
-        if !state.marks.contains_key(&key) && state.marks.len() >= self.caps.marks {
+        let mut public_keys = public_keys;
+        public_keys.sort_unstable();
+        public_keys.dedup();
+        if public_keys.len() > Self::MARK_KEYS_MAX {
             return Err(refusal(
                 NextStep::FixRequest,
                 4,
                 format!(
-                    "{} keys are already marked suspected, the most this device keeps: revoke \
-                     or unsuspect one of them first",
-                    state.marks.len()
+                    "{key} would be marked with {} public keys, more than the {} a mark keeps: \
+                     revoke the key's certificates instead",
+                    public_keys.len(),
+                    Self::MARK_KEYS_MAX
                 ),
             ));
         }
+        let key = key_name_of(key);
+        let _persist = self.persist.lock().unwrap_or_else(PoisonError::into_inner);
+        let marks = {
+            let mut state = self.lock();
+            if !state.marks.contains_key(&key) && state.marks.len() >= self.caps.marks {
+                return Err(refusal(
+                    NextStep::FixRequest,
+                    4,
+                    format!(
+                        "{} keys are already marked suspected, the most this device keeps: \
+                         revoke or unsuspect one of them first",
+                        state.marks.len()
+                    ),
+                ));
+            }
+            let Some(seq) = state.take_seq() else {
+                return Err(store_failed(format!(
+                    "{key} cannot be marked: the suspect store's order of events is exhausted \
+                     (a corrupt store); move <pib>/suspect aside and mark it again"
+                )));
+            };
+            state.marks.insert(
+                key.clone(),
+                MarkEntry {
+                    key: key.clone(),
+                    since_ms,
+                    seq,
+                    public_keys,
+                },
+            );
+            self.changed(&mut state)
+        };
         let synced = self.store.sync_records();
-        let seq = state.take_seq();
-        let mut public_keys = public_keys;
-        public_keys.sort_unstable();
-        public_keys.dedup();
-        state.marks.insert(
-            key.clone(),
-            MarkEntry {
-                key: key.clone(),
-                since_ms,
-                seq,
-                public_keys,
-            },
-        );
-        state.reindex();
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        let marks: Vec<MarkEntry> = state.marks.values().cloned().collect();
-        synced
-            .and_then(|()| self.store.put_marks(&marks))
-            .map_err(|e| {
-                store_failed(format!(
-                    "{key} is marked suspected for this run only: the suspect store failed \
-                     ({e}); repair the store and mark it again"
-                ))
-            })
+        let put = self.store.put_marks(&marks);
+        match synced.and(put) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(store_failed(format!(
+                "{key} is marked suspected, but the suspect store failed ({e}), so the mark may \
+                 hold for this run only; repair the store and mark it again"
+            ))),
+        }
     }
 
     /// Lift the mark of `key`; whether it was marked. A store failure
     /// leaves it lifted for this run (`FixLocal` 3).
     pub fn unsuspect(&self, key: &Name) -> Result<bool, Refused> {
         let key = key_name_of(key);
-        let mut state = self.lock();
-        if state.marks.remove(&key).is_none() {
-            return Ok(false);
-        }
-        state.reindex();
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        let marks: Vec<MarkEntry> = state.marks.values().cloned().collect();
+        let _persist = self.persist.lock().unwrap_or_else(PoisonError::into_inner);
+        let marks = {
+            let mut state = self.lock();
+            if state.marks.remove(&key).is_none() {
+                return Ok(false);
+            }
+            self.changed(&mut state)
+        };
         self.store.put_marks(&marks).map(|()| true).map_err(|e| {
             store_failed(format!(
                 "{key} is unsuspected for this run only: the suspect store failed ({e}); repair \
@@ -409,7 +502,7 @@ impl SuspectMarks {
         self.full.load(Ordering::Relaxed)
     }
 
-    /// Moves on every mark and lift.
+    /// Moves on every mark and lift; starts at 1.
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
     }
@@ -443,7 +536,7 @@ impl SuspectMarks {
             .records
             .get(&key)
             .into_iter()
-            .flat_map(|recs| recs.values())
+            .flat_map(|recs| recs.recs.values())
             .filter(|r| r.at_ms < before_ms && r.seq < before_seq)
             .map(|r| Candidate {
                 full_name: r.name.clone().append_implicit_digest(r.implicit_digest),
@@ -471,10 +564,23 @@ impl SuspectMarks {
         self.watched.iter().any(|p| key.has_prefix(p))
     }
 
+    /// Whether any of `keys` (key names with public-key digests) is marked.
+    /// Lock-free while nothing is.
+    pub(crate) fn any_marked(&self, keys: &[(Name, Option<[u8; 32]>)]) -> bool {
+        if !self.marked_any.load(Ordering::SeqCst) {
+            return false;
+        }
+        let state = self.lock();
+        keys.iter()
+            .any(|(name, digest)| state.mark_of(name, digest.as_ref()).is_some())
+    }
+
     /// The gate: the refusal of a verified packet whose `issuers` (keys
     /// above the signer on its chain, each with its public-key digest) or
     /// `signer` is marked; for Data of an unmarked watched signer whose walk
-    /// reached an anchor, the record. One lock covers both.
+    /// reached an anchor, the record. The mark check and the record's
+    /// insert share one lock; the hashing and the store append are outside
+    /// it, and nothing is locked while no key is marked and no record is due.
     pub(crate) fn gate(
         &self,
         signer: Signer<'_>,
@@ -486,16 +592,21 @@ impl SuspectMarks {
             since_ms: m.since_ms,
             why,
         };
-        let mut state = self.lock();
-        for (name, digest) in issuers {
-            if let Some(m) = state.mark_of(name, digest.as_ref()) {
-                return Err(suspected(m, ISSUER_WHY));
-            }
-        }
-        let mark = state.mark_of(signer.key, signer.digest).cloned();
+        let marked_any = self.marked_any.load(Ordering::SeqCst);
         let (data, revoked, record) = match packet {
             Gated::Interest => {
-                return mark.map_or(Ok(()), |m| Err(suspected(&m, INTEREST_WHY)));
+                if !marked_any {
+                    return Ok(());
+                }
+                let state = self.lock();
+                for (name, digest) in issuers {
+                    if let Some(m) = state.mark_of(name, digest.as_ref()) {
+                        return Err(suspected(m, ISSUER_WHY));
+                    }
+                }
+                return state
+                    .mark_of(signer.key, signer.digest)
+                    .map_or(Ok(()), |m| Err(suspected(m, INTEREST_WHY)));
             }
             Gated::Data {
                 data,
@@ -503,48 +614,83 @@ impl SuspectMarks {
                 record,
             } => (data, revoked, record),
         };
+        let recordable = match signer.digest {
+            Some(d) if record && self.watches(signer.key) => Some(*d),
+            _ => None,
+        };
+        if !marked_any && recordable.is_none() {
+            return Ok(());
+        }
         let signed = crate::signed_region_digest(data);
-        if let Some(m) = mark {
-            if revoked {
+        // The record's name is copied out of the packet's buffer: a slice
+        // of it would keep the whole received packet alive.
+        let copied = recordable.map(|_| {
+            let tlv = data.name.encode_to_tlv();
+            let name = Name::decode_from_tlv(bytes::Bytes::copy_from_slice(&tlv))
+                .unwrap_or_else(|_| data.name.as_ref().clone());
+            (name, record_size(tlv.len()))
+        });
+        let at_ms = (self.clock)();
+        let id = (data.name.as_ref().clone(), signed);
+        let made = {
+            let mut state = self.lock();
+            for (name, digest) in issuers {
+                if let Some(m) = state.mark_of(name, digest.as_ref()) {
+                    return Err(suspected(m, ISSUER_WHY));
+                }
+            }
+            if let Some(m) = state.mark_of(signer.key, signer.digest) {
+                if revoked {
+                    return Ok(());
+                }
+                let held = state
+                    .records
+                    .get(signer.key)
+                    .and_then(|recs| recs.recs.get(&id))
+                    .is_some_and(|r| {
+                        Some(&r.key_digest) == signer.digest
+                            && r.seq < m.seq
+                            && r.at_ms < m.since_ms
+                    });
+                return if held {
+                    Ok(())
+                } else {
+                    Err(suspected(m, SIGNER_WHY))
+                };
+            }
+            let (Some(key_digest), Some((name, size))) = (recordable, copied) else {
+                return Ok(());
+            };
+            if state.holds(signer.key, &id) {
                 return Ok(());
             }
-            let held = state
-                .records
-                .get(signer.key)
-                .and_then(|recs| recs.get(&(data.name.as_ref().clone(), signed)))
-                .is_some_and(|r| {
-                    Some(&r.key_digest) == signer.digest && r.seq < m.seq && r.at_ms < m.since_ms
-                });
-            return if held {
-                Ok(())
-            } else {
-                Err(suspected(&m, SIGNER_WHY))
+            let seq = state.next_seq;
+            let rec = FirstVerified {
+                name,
+                implicit_digest: data.implicit_digest(),
+                signed_digest: signed,
+                key_digest,
+                at_ms,
+                seq,
             };
-        }
-        let Some(digest) = signer.digest else {
-            return Ok(());
+            let fits = seq < u64::MAX
+                && state
+                    .insert(signer.key, rec.clone(), size, &self.caps)
+                    .is_ok();
+            if fits {
+                state.next_seq = seq + 1;
+            }
+            fits.then_some(rec)
         };
-        if !record || !self.watches(signer.key) {
-            return Ok(());
-        }
-        let rec = FirstVerified {
-            name: data.name.as_ref().clone(),
-            implicit_digest: data.implicit_digest(),
-            signed_digest: signed,
-            key_digest: *digest,
-            at_ms: (self.clock)(),
-            seq: state.next_seq,
-        };
-        match state.insert(signer.key, rec.clone(), &self.caps) {
-            Ok(true) => {
-                state.next_seq += 1;
+        match made {
+            Some(rec) => {
+                // Outside the lock: the store keeps them in seq order on load.
                 if let Err(e) = self.store.put_record(signer.key, &rec) {
                     tracing::warn!(key = %signer.key, name = %rec.name, error = %e,
                         "first-verified record kept for this run only: the suspect store failed");
                 }
             }
-            Ok(false) => {}
-            Err(()) => {
+            None => {
                 if !self.full.swap(true, Ordering::Relaxed) {
                     tracing::warn!(key = %signer.key,
                         "first-verified record full: nothing new is recorded (the oldest are kept)");
@@ -555,11 +701,14 @@ impl SuspectMarks {
     }
 }
 
-/// An in-memory [`SuspectStore`] (tests, wasm hosts) with a fail switch.
+/// An in-memory [`SuspectStore`] (tests, wasm hosts) with fail switches,
+/// for every operation or one at a time.
 #[derive(Debug, Default)]
 pub struct MemorySuspectStore {
     stored: Mutex<Stored>,
     failing: AtomicBool,
+    put_marks_failing: AtomicBool,
+    sync_failing: AtomicBool,
 }
 
 impl MemorySuspectStore {
@@ -571,25 +720,32 @@ impl MemorySuspectStore {
     pub fn with(stored: Stored) -> Self {
         Self {
             stored: Mutex::new(stored),
-            failing: AtomicBool::new(false),
+            ..Self::default()
         }
     }
 
-    /// Make every write (and `load`) fail while `failing`.
+    /// Make every operation fail while `failing`.
     pub fn set_failing(&self, failing: bool) {
         self.failing.store(failing, Ordering::SeqCst);
     }
 
-    /// What the store holds now.
-    pub fn stored(&self) -> Stored {
-        self.stored
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    /// Make `put_marks` alone fail while `failing`.
+    pub fn set_put_marks_failing(&self, failing: bool) {
+        self.put_marks_failing.store(failing, Ordering::SeqCst);
     }
 
-    fn check(&self) -> Result<(), Refused> {
-        if self.failing.load(Ordering::SeqCst) {
+    /// Make `sync_records` alone fail while `failing`.
+    pub fn set_sync_failing(&self, failing: bool) {
+        self.sync_failing.store(failing, Ordering::SeqCst);
+    }
+
+    /// What the store holds now.
+    pub fn stored(&self) -> Stored {
+        self.guard().clone()
+    }
+
+    fn check(&self, op: Option<&AtomicBool>) -> Result<(), Refused> {
+        if self.failing.load(Ordering::SeqCst) || op.is_some_and(|f| f.load(Ordering::SeqCst)) {
             Err(store_failed(
                 "the in-memory suspect store is switched to fail".to_string(),
             ))
@@ -605,23 +761,23 @@ impl MemorySuspectStore {
 
 impl SuspectStore for MemorySuspectStore {
     fn load(&self) -> Result<Stored, Refused> {
-        self.check()?;
+        self.check(None)?;
         Ok(self.stored())
     }
 
     fn put_marks(&self, marks: &[MarkEntry]) -> Result<(), Refused> {
-        self.check()?;
+        self.check(Some(&self.put_marks_failing))?;
         self.guard().marks = marks.to_vec();
         Ok(())
     }
 
     fn put_record(&self, key: &Name, rec: &FirstVerified) -> Result<(), Refused> {
-        self.check()?;
+        self.check(None)?;
         self.guard().records.push((key.clone(), rec.clone()));
         Ok(())
     }
 
     fn sync_records(&self) -> Result<(), Refused> {
-        self.check()
+        self.check(Some(&self.sync_failing))
     }
 }
