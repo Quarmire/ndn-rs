@@ -1758,8 +1758,9 @@ An update `(D, high)` of a group is handled so:
    here. A dropped name is walked no further.
 4. The log is told nothing of another device's counter (M4): the entry the
    counter names is **probed** when the log neither holds it nor asks for it,
-   alone for a stranger, `FETCH_TRIES` (3) asks and then asks after a pause that climbs
-   from 4 s, doubling, to 16 s (`PROBE_PAUSE_MAX`; r5 under loss: a device away for a minute
+   alone for a stranger, `FETCH_TRIES` (3) asks (after the first and second misses
+   250 ms and 500 ms, as §7.4) and then, after the k-th miss from the third on, a pause
+   of 4 s × 2^(k−3), at most 16 s: 4 s, 8 s, then 16 s (`PROBE_PAUSE_MAX`; r5 under loss: a device away for a minute
    and back must not wait 64 s after one lost ask; a forged counter's steady cost is one
    ask per 16 s per name); the holes below it are wanted once it is held and verified.
    **The ladder belongs to the device**: a higher counter changes the entry the probe
@@ -1927,8 +1928,9 @@ a restart, a lost packet or a refusal changes nothing about what is owed.
   A holder is for **copies only**: epoch keys are asked of the epoch's creator and the
   vouched members (§6.5), never of a holder.
 - **Asking again.** After an ask resolved, the next look at the same entry waits
-  250 ms. After `m` misses in a row an ask waits 250 ms × 2^`m`, at most 4 s;
-  from 16 misses in a row, 64 s: a source away for long costs one ask a minute,
+  250 ms. After the k-th miss in a row an ask waits 250 ms × 2^(k−1), at most
+  4 s: 250 ms, 500 ms, 1 s, 2 s, then 4 s; from the 17th miss in a row (16
+  missed before it), 64 s: a source away for long costs one ask a minute,
   until the entry comes or is no longer wanted. A refused packet (a forged copy,
   an entry whose judgement is pending) is not held, so it stays wanted and is
   asked again the same way; a genuine copy from another source ends it. An
@@ -2093,8 +2095,8 @@ nothing a node does; the `put_watch` example records them (§13.8).
 
 - **Forged notices.** A stranger can name any device at any counter. It costs a
   list of at most 64 names per group, vouched-for devices never displaced, and,
-  per device, entries probed: of a stranger one at a time, `FETCH_TRIES` (3) asks, then
-  asks after a pause climbing from 4 s, doubling, to 16 s (liveness: a device that was
+  per device, entries probed: of a stranger one at a time, `FETCH_TRIES` (3) asks (250 ms
+  and 500 ms apart), then after the third and later misses 4 s, 8 s, then 16 s (liveness: a device that was
   away for a minute and speaks again is asked within 16 s; a forged counter's steady
   cost is one ask per 16 s per name, however often it rises: the ladder is the device's,
   not the counter's, §7.2); of a device the log vouches for, see §7.2 item 4.
