@@ -652,6 +652,70 @@ mod tests {
         assert!(what.contains("suspected"), "{what}");
     }
 
+    /// e1, review round: marks attached after an entry was cached (loaded
+    /// with a mark) still judge it; an entry recorded before the mark (a
+    /// watched key) is still served.
+    #[tokio::test]
+    async fn suspect_marks_attached_late_judge_cached_data_and_records_keep_it() {
+        use ndn_security::{MarkEntry, MemorySuspectStore, Stored, SuspectMarks};
+        const D_PHOTO: &str = "/home/bob/member/d/photo";
+        let root = Key::new("/home/bob/KEY/0", 10);
+        let d = Key::new("/home/bob/member/d/KEY/4", 12);
+        let node = |certs: Arc<CertCache>| {
+            let keyring = Arc::new(Keyring::new());
+            keyring.adopt(context(&[&root], 1, &[])).unwrap();
+            Node::with_certs(keyring, Arc::new(LruCs::new(1 << 20)), true, certs)
+        };
+        let certs = Arc::new(CertCache::new());
+        certs.insert(d.certified_by(&root));
+
+        // Attached late, with the mark loaded from the store.
+        let late = node(Arc::clone(&certs));
+        late.receive(d.data(D_PHOTO)).await;
+        assert!(late.serves(D_PHOTO).await);
+        let stored = Stored {
+            marks: vec![MarkEntry {
+                key: d.name.clone(),
+                since_ms: 0,
+                seq: 1,
+                public_keys: vec![],
+            }],
+            records: vec![],
+        };
+        let marks = SuspectMarks::open(
+            Arc::new(MemorySuspectStore::with(stored)),
+            Vec::new(),
+            SuspectMarks::wall_clock_ms,
+        )
+        .unwrap();
+        let validator = Arc::clone(late.lookup.validator.as_ref().unwrap());
+        validator.attach_suspect_marks(marks).unwrap();
+        assert!(
+            !late.serves(D_PHOTO).await,
+            "an entry cached before the marks were attached is judged by them"
+        );
+
+        // Watched: recorded before the mark, so still served.
+        let watched = node(certs);
+        let validator = Arc::clone(watched.lookup.validator.as_ref().unwrap());
+        let marks = SuspectMarks::open(
+            Arc::new(MemorySuspectStore::new()),
+            vec![n("/home/bob")],
+            SuspectMarks::wall_clock_ms,
+        )
+        .unwrap();
+        validator.attach_suspect_marks(marks).unwrap();
+        watched.receive(d.data(D_PHOTO)).await;
+        std::thread::sleep(Duration::from_millis(2));
+        validator
+            .suspect(&d.name, SuspectMarks::wall_clock_ms())
+            .unwrap();
+        assert!(
+            watched.serves(D_PHOTO).await,
+            "first verified before the mark: still served"
+        );
+    }
+
     /// A key revoked with a cut keeps the Data its cut accepts — served from
     /// the CS and validated anew — while the rest it signed is purged and
     /// refused; its certificate stays, as in-cut Data needs it to verify.
