@@ -371,5 +371,25 @@ Conformance ob1–ob10, fng1, fng2 and fng4 run in ndn-sim's `ndn-data-conforman
 
 ## Store cost
 
-The table is measured by ndn-sim's `store_cost` binary (`ndn-data-conformance`) and filled in
-here from its output.
+Measured by ndn-sim's `store_cost` binary (`ndn-data-conformance`, release, 200 rounds,
+interleaved round robin) on an AMD EPYC 7532 (64 threads) under load: loadavg 52.95 / 49.98 /
+47.48 before, 52.94 / 50.08 / 47.54 after, from other builds on the same machine. Medians and
+p99 in µs; the p99 under this load is noisy.
+
+| Store | Operation | Median | p99 |
+|---|---|---:|---:|
+| MemoryStore | `Store::insert` + `fetch` by name, 1 KiB Data (signed before timing) | 17.6 | 35.3 |
+| MemoryStore | `Objects::put` + `value`, 1 KiB (inline) | 85.4 | 143.3 |
+| MemoryStore | heap `put` + `kept`, 1 KiB inline (`durable: Some(false)`) | 101.3 | 179.6 |
+| MemoryStore | `Objects::put` + `value`, 1 MiB (pieces) | 6,820.6 | 15,367.3 |
+| MemoryStore | heap `put` + `kept`, 1 MiB blob | 3,780.3 | 8,643.0 |
+| fjall | `Store::insert` + `fetch`, 1 KiB | 95.5 | 249.3 |
+| fjall | `Objects::put` + `value`, 1 KiB | 120.2 | 241.3 |
+| fjall | heap `put` + `kept`, 1 KiB | 145.7 | 272.3 |
+| fjall | `Objects::put` + `value`, 1 MiB | 9,811.4 | 49,567.3 |
+| fjall | heap `put` + `kept`, 1 MiB | 5,561.9 | 15,306.9 |
+
+At 1 KiB ndn-object is at or below heap. At 1 MiB it costs about 1.8× heap. The difference is
+work this specification requires and heap's blob does not do: the payload SHA-256 that names
+the pieces and that `value` checks (two passes over the payload, ≈0.7 ms each), and the
+per-piece copy list (`at/`, Store rule 2) read and written for each of the 257 pieces.
