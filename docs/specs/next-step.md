@@ -90,9 +90,10 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-signer` `LocalSigner` | `FixLocal` 2 | any other signing error, including a typed key-store refusal (`TrustError::KeyStoreRefused`) |
 | `ndn-signer` `LocalSigner` | `FixRequest` 1 | an Interest whose first name component is a Name TLV (its signature would verify as a Data) |
 | `ndn-security` `SuspectMarks` | `FixLocal` 3 | the suspect store failed (a mark or lift holds for this run only; an unreadable marks file at load, its path in `why`) |
+| `ndn-security` `SuspectMarks` | `FixLocal` 4 | `Validator::suspect` with no suspect store attached to the validator (the host attaches one at start) |
 | `ndn-security` `SuspectMarks` | `FixRequest` 2 | `cut_candidates` with no bound for a key that is not marked |
 | `ndn-security` `SuspectMarks` | `FixRequest` 3 | `suspect` of a name that is no key or certificate name |
-| `ndn-security` `SuspectMarks` | `FixRequest` 4 | `suspect` past `MARKS_MAX` keys marked |
+| `ndn-security` `SuspectMarks` | `FixRequest` 4 | `suspect` past `MARKS_MAX` keys marked, or of more than 255 public keys for one mark |
 | `ndn-security` `SuspectMarks` | `FixRequest` 5 | `Validator::suspect` of a trust anchor's key (a root is replaced by a new context version) |
 | `ndn-security` `SuspectMarks` | `FixRequest` 6 | `suspect` with `since` after this device's clock |
 | `ndn-security` `SuspectMarks` | `FixRequest` 7 | `cut_candidates` over records of two public keys of the key |

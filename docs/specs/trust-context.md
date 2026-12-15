@@ -2205,15 +2205,17 @@ under `<pib>/suspect/`), never on the wire. Normative (SHAPES-DATA-CORE
 1. The gate's key is the key of the certificate or anchor whose public key
    verified the packet (`SafeData::signer`), never the KeyLocator; a mark
    matches by key name or by any public-key digest it lists
-   (`Validator::suspect` lists those of every cached certificate of the key;
-   an anchor's key is never marked: a root is replaced by a new context
+   (`Validator::suspect` lists those of every certificate of the key the
+   cache holds vouched for, never an unverified copy nor an anchor's public
+   key; an anchor's key is never marked: a root is replaced by a new context
    version).
 2. A marked key anywhere above the signer on the walked chain refuses the
-   packet (under accept-signed: the signer certificate's issuer, one hop).
+   packet (under accept-signed: the signer certificate's issuer, one hop); a
+   walk through one vouches for no certificate it took, a renewal included.
 3. A `Valid` Data walk that reached an anchor, of an unmarked signer under a
    watched prefix, is recorded `(name, implicit digest, signed-region digest,
    key digest, local time, seq)`; the first is kept, each key's records and
-   the total are bounded (the oldest kept). The mark check and the record
+   the total are bounded in count and octets (the oldest kept). The mark check and the record
    share one lock. While a key is marked nothing of it is recorded.
 4. A marked signer's Data is refused (`TrustError::Suspected`) unless it was
    recorded with the same key digest **before** the mark: lower seq and an
@@ -2223,14 +2225,19 @@ under `<pib>/suspect/`), never on the wire. Normative (SHAPES-DATA-CORE
 6. Signed Interests of a marked signer or issuer are refused, with no record
    exception. Digest-only and local-face packets and expected-context
    admission are not gated; a `scoped_view` carries no marks.
-7. Marks and lifts move `Validator::trust_epoch()` (the revocation epoch plus
-   the marks' epoch), which a forwarder's CS stamps and compares, so an entry
-   cached before a mark passes the gate again before it is served.
+7. Attaching marks and every mark and lift move `Validator::trust_epoch()`
+   (the revocation epoch plus the marks' epoch, which starts at 1), which a
+   forwarder's CS stamps and compares, so an entry cached before a mark (or
+   before the marks were attached) passes the gate again before it is served.
 
 `SuspectMarks::cut_candidates(key, bound)` lists the key's records before the
 bound (else before its mark), by full name: what the owner may re-admit in a
 later version (p8). Until a data layer exists a revocation's cut keeps
 nothing. Refusals: next-step.md §6.
+
+Residuals: records are never pruned, so the per-key slots stay taken by
+keys since rotated or revoked. A CS recheck through the gate validates the
+entry again and so moves the validator's verified/rejected counters.
 
 ## 7. Publication (RDR)
 
