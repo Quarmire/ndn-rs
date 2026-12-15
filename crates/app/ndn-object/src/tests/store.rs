@@ -165,7 +165,7 @@ fn st3_one_name_one_content_at_version_names() {
 }
 
 #[tokio::test]
-async fn st4_forget_value_removes_pieces_unless_shared() {
+async fn st4_forget_value_removes_pieces() {
     let (ts, s) = test_store();
     let a = alice(&s);
     let p = a.put(pol_draft("p")).await.unwrap();
