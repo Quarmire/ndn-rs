@@ -228,9 +228,20 @@ impl PibSuspectStore {
         };
         let (mut count, mut bytes) = (0usize, 0usize);
         let mut capped = false;
+        // Whether the bytes at `at` cannot be a record: undecodable within
+        // what was read, not merely cut off by the read limit.
+        let corrupt = |rest: &[u8]| {
+            let ran_out = match tlv_len(rest) {
+                None => true,
+                Some(l) => take_name(rest).is_some() && rest.len() < l + RECORD_TAIL,
+            };
+            whole || !ran_out
+        };
+        let mut torn = at == 0 && !buf.is_empty() && corrupt(&buf);
         if at > 0 {
             while at < buf.len() {
                 let Some((rec, n)) = take_record(&buf[at..]) else {
+                    torn = corrupt(&buf[at..]);
                     break;
                 };
                 if count >= SuspectMarks::RECORDS_PER_KEY
@@ -249,14 +260,14 @@ impl PibSuspectStore {
                 budget.1 -= n;
             }
         }
-        if capped || !whole {
-            if capped || at < buf.len() {
+        if !torn {
+            if capped || at < buf.len() || !whole {
                 tracing::warn!(path = %path.display(), kept = count,
                     "first-verified records past the caps not loaded (nothing new of the key is recorded)");
             }
             return;
         }
-        if at < buf.len() {
+        {
             tracing::warn!(path = %path.display(), offset = at, len = buf.len(),
                 "first-verified records file cut at its first undecodable record (a torn append)");
             if let Err(e) = OpenOptions::new()
@@ -367,6 +378,12 @@ impl SuspectStore for PibSuspectStore {
             // next time, so no later record follows the torn one.
             if let Ok(before) = before {
                 let _ = file.set_len(before);
+            }
+            // The records appended before it are made durable now: the
+            // dropped handle would leave them out of the next sync.
+            if let Err(e) = file.sync_data() {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "could not sync the first-verified records file after a short write");
             }
             appending.files.remove(&path);
             return Err(io_failed(
