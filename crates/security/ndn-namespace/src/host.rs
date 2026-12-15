@@ -88,6 +88,21 @@ pub trait ContextStore: Send + Sync {
     /// caller serializes the changes of a namespace.
     fn clear_offline_mark(&self, mark: &ndn_cert::OfflineMark) -> Result<bool, String>;
 
+    /// Every kit-alone mark kept ([`ndn_cert::KitAloneMark`]: a recovery
+    /// from a kit's own copy made here), which a refresh checks the
+    /// namespace's line against. One that cannot be read is an error. A
+    /// store a recovery never writes into (an app's) keeps none.
+    fn kit_alone_marks(&self) -> Result<Vec<ndn_cert::KitAloneMark>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Remove the kit-alone mark of `namespace` (another node serves this
+    /// device's line); whether one was kept.
+    fn clear_kit_alone_mark(&self, namespace: &Name) -> Result<bool, String> {
+        let _ = namespace;
+        Ok(false)
+    }
+
     /// Forget everything kept for `namespace` (every version, its cut
     /// manifest packets, anything else kept beside them but its offline
     /// mark), durably, its newest version first: once that is durably gone,
@@ -230,6 +245,14 @@ impl ContextStore for PibContextStore {
 
     fn clear_offline_mark(&self, mark: &ndn_cert::OfflineMark) -> Result<bool, String> {
         ndn_cert::remove_offline_mark(&self.root, mark).map_err(|e| e.to_string())
+    }
+
+    fn kit_alone_marks(&self) -> Result<Vec<ndn_cert::KitAloneMark>, String> {
+        ndn_cert::read_kit_alone_marks(&self.root).map_err(|e| e.to_string())
+    }
+
+    fn clear_kit_alone_mark(&self, namespace: &Name) -> Result<bool, String> {
+        ndn_cert::remove_kit_alone_mark(&self.root, namespace).map_err(|e| e.to_string())
     }
 
     fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {

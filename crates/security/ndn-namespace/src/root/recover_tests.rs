@@ -1,0 +1,800 @@
+//! Recovering onto a device that holds nothing of the namespace (R45): the
+//! running device is a [`Participant`] on an in-process engine using the
+//! replacement PIB; the person's Hub is a publisher of another directory's
+//! versions, reached once a route to it is made.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ndn_cert::report::{ContextRefreshInfo, code};
+use ndn_cert::{KeysToEnd, OldRoot, RecoverySeed, RootSecret};
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
+use ndn_packet::{Data, Name};
+use ndn_security::{Ed25519Signer, Keyring, SecurityManager, SignedTrustContext, Signer};
+use parking_lot::Mutex;
+use tempfile::TempDir;
+
+use super::device::{Adoption, DeviceSession, Reach, RunningDevice};
+use super::init::RootStoreChoice;
+use super::kit::KitSpec;
+use super::recover::{NewestSource, Recertify, RecoverFrom, RecoverRequest, recover};
+use super::{RootError, SecretKind, SecretRequest, SecretSource};
+use crate::admin::SinkError;
+use crate::{Participant, ParticipantParts, PibContextStore};
+
+/// A self-certifying namespace's line: version 1 its genesis, a word kit
+/// listed from version 2, then versions signed by the genesis root.
+struct Line {
+    ns: Name,
+    genesis: Arc<dyn Signer>,
+    seed: Arc<RecoverySeed>,
+    kit: ndn_security::Certificate,
+    versions: Vec<Data>,
+}
+
+impl Line {
+    /// Versions 1 to `newest`, the kit listed from version 2.
+    async fn new(newest: u64) -> Self {
+        let genesis_seed = [61u8; 32];
+        let public = Ed25519Signer::from_seed(&genesis_seed, Name::root()).public_key_bytes();
+        let ns = ndn_security::self_certifying::self_certifying_name(&public);
+        let genesis: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(
+            &genesis_seed,
+            ns.clone().append("KEY").append("genesis"),
+        ));
+        let seed = Arc::new(RecoverySeed::generate().unwrap());
+        let kit = ndn_cert::recovery_anchor(Arc::new(seed.signer(&ns)))
+            .await
+            .unwrap();
+        Self::build(ns, genesis, seed, kit, None, newest).await
+    }
+
+    /// Another line of the same namespace, version 1 on: its genesis key
+    /// (a thief's copy) signed another version 1, and the same kit.
+    async fn fork(&self, newest: u64) -> Self {
+        Self::build(
+            self.ns.clone(),
+            Arc::clone(&self.genesis),
+            Arc::clone(&self.seed),
+            self.kit.clone(),
+            Some("thief"),
+            newest,
+        )
+        .await
+    }
+
+    async fn build(
+        ns: Name,
+        genesis: Arc<dyn Signer>,
+        seed: Arc<RecoverySeed>,
+        kit: ndn_security::Certificate,
+        other: Option<&str>,
+        newest: u64,
+    ) -> Self {
+        let anchor = ndn_cert::recovery_anchor(Arc::clone(&genesis))
+            .await
+            .unwrap();
+        let mut first = SignedTrustContext::hierarchical(ns.clone()).with_version(1);
+        if let Some(other) = other {
+            first = first.with_ca_endpoint(ns.clone().append(other).append("CA"));
+        }
+        assert!(first.add_anchor(anchor));
+        let v1 = first.sign_into_data_async(genesis.as_ref()).await.unwrap();
+        let v2 = ndn_cert::add_recovery_anchor(genesis.as_ref(), &v1, &kit, &KeysToEnd::default())
+            .await
+            .unwrap()
+            .data;
+        let mut line = Self {
+            ns,
+            genesis,
+            seed,
+            kit,
+            versions: vec![v1, v2],
+        };
+        line.extend_to(newest).await;
+        line
+    }
+
+    /// Versions up to `newest`, each the one before re-signed by the root.
+    async fn extend_to(&mut self, newest: u64) {
+        while (self.versions.len() as u64) < newest {
+            let next =
+                ndn_cert::reissue_version(self.genesis.as_ref(), self.versions.last().unwrap())
+                    .await
+                    .unwrap();
+            self.versions.push(next.data);
+        }
+    }
+
+    /// The next version, revoking `key`.
+    async fn revoke(&mut self, key: &Name) {
+        let next = ndn_cert::bump_context_revoking(
+            self.genesis.as_ref(),
+            self.versions.last().unwrap(),
+            std::slice::from_ref(key),
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        self.versions.push(next.data);
+    }
+
+    /// The next version, without the kit.
+    async fn remove_kit(&mut self) {
+        let next = ndn_cert::remove_recovery_anchor(
+            self.genesis.as_ref(),
+            self.versions.last().unwrap(),
+            &self.kit.key_name(),
+            &KeysToEnd::default(),
+        )
+        .await
+        .unwrap();
+        self.versions.push(next.data);
+    }
+
+    fn words(&self) -> String {
+        self.seed.to_words().to_string()
+    }
+
+    /// Keep versions 1 to `upto` in `dir`, as a device holding the line
+    /// up to there does.
+    fn keep_in(&self, dir: &Path, upto: u64) {
+        for data in &self.versions[..upto as usize] {
+            let ctx = ndn_cert::open_signed_context(data).unwrap().0;
+            ndn_cert::persist_context(dir, &ctx, data).unwrap();
+        }
+    }
+
+    /// The kit as a file made (or last refreshed) when `v_kit` was the
+    /// newest version: its lineage up to there, written at `written`.
+    fn kit_file(&self, dir: &Path, v_kit: u64) -> PathBuf {
+        let lineage = ndn_cert::kit_lineage(&self.versions[..v_kit as usize]);
+        assert!(!lineage.is_empty());
+        let uri = ndn_cert::seal_file_kit(
+            &self.seed,
+            &self.kit,
+            &self.ns,
+            &ndn_cert::KitPublic {
+                fingerprint: None,
+                lineage,
+                written_secs: Some(WRITTEN),
+                endpoints: Vec::new(),
+            },
+            &RootSecret::new(b"kit passphrase".to_vec()),
+        )
+        .unwrap();
+        let path = dir.join("bob.kit");
+        std::fs::write(&path, format!("{uri}\n")).unwrap();
+        path
+    }
+
+    /// A key of the old root device's line, certified by the genesis root:
+    /// its certificate, and a Data it signed.
+    async fn laptop_key(&self) -> (Name, Laptop) {
+        let key = self
+            .ns
+            .clone()
+            .append("member")
+            .append("laptop")
+            .append("KEY")
+            .append("l1");
+        let laptop = Ed25519Signer::from_seed(&[5; 32], key.clone());
+        let mgr = SecurityManager::new();
+        mgr.register_signer(self.genesis.key_name().clone(), Arc::clone(&self.genesis));
+        let cert = mgr
+            .certify_as(
+                &key,
+                bytes::Bytes::copy_from_slice(&laptop.public_key_bytes()),
+                self.genesis.key_name(),
+                30 * 86_400 * 1000,
+                ndn_security::cert_name::NDNCERT_ISSUER,
+                None,
+            )
+            .await
+            .unwrap();
+        let wire = ndn_packet::encode::DataBuilder::new(
+            self.ns
+                .clone()
+                .append("member")
+                .append("laptop")
+                .append("note"),
+            b"written on the laptop",
+        )
+        .sign_sync(laptop.sig_type(), Some(&key), |region| {
+            laptop.sign_sync(region).unwrap()
+        });
+        let data = Data::decode(wire).unwrap();
+        (key, Laptop { cert, data })
+    }
+}
+
+/// The laptop's certificate and a Data its key signed.
+struct Laptop {
+    cert: ndn_security::Certificate,
+    data: Data,
+}
+
+/// When a kit file's lineage was written, as the confirmation names it.
+const WRITTEN: u64 = 1_765_000_000;
+
+/// Whether the laptop's Data validates under `ctx` (its certificate known,
+/// to be walked to an anchor), a version of `line` (its self-certifying
+/// namespace taken from its genesis).
+async fn validates(line: &Line, ctx: SignedTrustContext, laptop: &Laptop) -> bool {
+    let keyring = Arc::new(Keyring::new());
+    let genesis = ndn_security::self_certifying::Genesis::open_stored(&line.versions[0])
+        .await
+        .unwrap();
+    keyring.adopt_genesis(&genesis, Arc::new(ctx)).unwrap();
+    let certs = Arc::new(ndn_security::CertCache::new());
+    certs.insert_unverified(laptop.cert.clone());
+    let validator = ndn_security::Validator::with_keyring(keyring, certs, None, 8);
+    matches!(
+        validator.validate_chain_cached(&laptop.data).await.0,
+        ndn_security::ValidationResult::Valid(_)
+    )
+}
+
+fn open(data: &Data) -> SignedTrustContext {
+    ndn_cert::open_signed_context(data).unwrap().0
+}
+
+/// Secrets from memory: the kit's words, and the kit passphrase.
+struct Secrets {
+    words: String,
+}
+
+#[async_trait::async_trait]
+impl SecretSource for Secrets {
+    async fn secret(&self, request: &SecretRequest) -> Result<RootSecret, RootError> {
+        match request.kind {
+            SecretKind::KitWords => Ok(RootSecret::new(self.words.clone().into_bytes())),
+            SecretKind::KitPassphrase => Ok(RootSecret::new(b"kit passphrase".to_vec())),
+            other => Err(RootError::new(code::SECRET_UNAVAILABLE, "not in this test")
+                .with("secret", other.as_str())),
+        }
+    }
+}
+
+/// The replacement device's running device: a participant on an engine,
+/// keeping in the PIB recovered into. The Hub, when there is one, serves
+/// the versions kept in its directory once a route toward its endpoint is
+/// made ([`DeviceSession::route`]).
+struct Device {
+    pib: PathBuf,
+    p: Arc<Participant>,
+    shutdown: Mutex<Option<ShutdownHandle>>,
+    hub: Option<(SocketAddr, PathBuf)>,
+    routed: Arc<Mutex<bool>>,
+}
+
+/// Where the Hub takes faces.
+const HUB: &str = "192.0.2.7:6363";
+
+fn hub_addr() -> SocketAddr {
+    HUB.parse().unwrap()
+}
+
+impl Device {
+    async fn new(pib: &Path, hub: Option<&Path>) -> Self {
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .security_profile(ndn_security::SecurityProfile::Disabled)
+            .security(Arc::new(SecurityManager::new()))
+            .build()
+            .await
+            .unwrap();
+        let p = Arc::new(Participant::new(ParticipantParts {
+            engine,
+            keyring: Arc::new(Keyring::new()),
+            store: Arc::new(PibContextStore::new(pib)),
+            publisher: None,
+            own_certs: None,
+            sync: None,
+            cas: Vec::new(),
+            words: Default::default(),
+        }));
+        Self {
+            pib: pib.to_path_buf(),
+            p,
+            shutdown: Mutex::new(Some(shutdown)),
+            hub: hub.map(|dir| (hub_addr(), dir.to_path_buf())),
+            routed: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    /// The device comes to reach `dir`'s versions (another device of the
+    /// person turning up).
+    fn reaches(&self, dir: &Path) {
+        serve(self.p.engine(), dir);
+    }
+
+    async fn stop(&self) {
+        let shutdown = self.shutdown.lock().take();
+        if let Some(shutdown) = shutdown {
+            shutdown.shutdown().await;
+        }
+    }
+}
+
+/// Serve the versions kept in `dir` to `engine` on a face of their own,
+/// routed toward each namespace kept.
+fn serve(engine: &ForwarderEngine, dir: &Path) {
+    let face_id = engine.faces().alloc_id();
+    let (face, publisher) = crate::publish::prepare(&PibContextStore::new(dir), face_id);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    engine.add_face(face, cancel.child_token());
+    std::mem::forget(publisher.spawn(engine, cancel, &tokio_util::task::TaskTracker::new()));
+}
+
+#[async_trait::async_trait]
+impl RunningDevice for Device {
+    fn address(&self) -> String {
+        "in-process".into()
+    }
+
+    async fn reach(&self) -> Result<Reach, RootError> {
+        Ok(Reach::Running(Box::new(Session {
+            pib: self.pib.clone(),
+            p: Arc::clone(&self.p),
+            hub: self.hub.clone(),
+            routed: Arc::clone(&self.routed),
+        })))
+    }
+}
+
+struct Session {
+    pib: PathBuf,
+    p: Arc<Participant>,
+    hub: Option<(SocketAddr, PathBuf)>,
+    routed: Arc<Mutex<bool>>,
+}
+
+#[async_trait::async_trait]
+impl DeviceSession for Session {
+    async fn pib(&self) -> Result<PathBuf, RootError> {
+        Ok(self.pib.clone())
+    }
+
+    async fn take(&self, data: &Data) -> Result<ContextRefreshInfo, SinkError<RootError>> {
+        crate::keep::apply_update(&self.p, data.raw().clone())
+            .await
+            .map_err(SinkError::Refused)
+    }
+
+    async fn refresh(&self, namespace: &Name) -> Result<Option<ContextRefreshInfo>, RootError> {
+        if self.p.keyring().version_of(namespace).is_none() {
+            return Ok(None);
+        }
+        let mut results = crate::refresh::refresh_contexts(&self.p, Some(namespace.clone()))
+            .await
+            .map_err(refused)?;
+        Ok(results.pop())
+    }
+
+    async fn adopt(&self, adoption: &Adoption<'_>) -> Result<u64, RootError> {
+        let link = ndn_cert::AnchorLink::from_envelope(&adoption.link())
+            .map_err(|e| RootError::new(code::LINK_INVALID, "no link").with("error", e))?;
+        let adopted = match adoption.introduced() {
+            Some(lineage) => crate::keep::adopt_introduced(&self.p, &link, &lineage).await,
+            None => crate::keep::adopt_link(&self.p, &link).await,
+        };
+        adopted.map(|info| info.version).map_err(refused)
+    }
+
+    async fn forget(&self, namespace: &Name) -> Result<(), RootError> {
+        crate::keep::forget(&self.p, namespace, &[])
+            .await
+            .map(drop)
+            .map_err(refused)
+    }
+
+    async fn route(&self, _namespace: &Name, endpoints: &[SocketAddr]) -> Result<(), RootError> {
+        if let Some((addr, dir)) = &self.hub
+            && endpoints.contains(addr)
+        {
+            let mut routed = self.routed.lock();
+            if !*routed {
+                serve(self.p.engine(), dir);
+                *routed = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The participant's refusal as the device's.
+fn refused(refusal: ndn_cert::report::TrustRefusal) -> RootError {
+    let mut e = RootError::new(code::DEVICE_FAILED, refusal.reason.clone());
+    e.refusal = refusal;
+    e
+}
+
+fn request(pib: &Path, kit: KitSpec, namespace: Option<Name>, from: RecoverFrom) -> RecoverRequest {
+    RecoverRequest {
+        pib_dir: pib.to_path_buf(),
+        kit,
+        namespace,
+        device: "laptop2".into(),
+        old_root: OldRoot::Compromised,
+        kept_kits: Vec::new(),
+        cuts: Vec::new(),
+        from,
+        from_held: false,
+        root: RootStoreChoice::File,
+        recertify: Recertify::No,
+        keeper: None,
+        key_store: Some(ndn_security::KeyStore::File),
+    }
+}
+
+fn via_hub() -> RecoverFrom {
+    RecoverFrom::Network {
+        endpoints: vec![hub_addr()],
+    }
+}
+
+fn else_kit() -> RecoverFrom {
+    RecoverFrom::NetworkElseKit {
+        endpoints: vec![hub_addr()],
+    }
+}
+
+fn dirs() -> (TempDir, TempDir) {
+    (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
+}
+
+fn secrets(line: &Line) -> Secrets {
+    Secrets {
+        words: line.words(),
+    }
+}
+
+#[track_caller]
+fn assert_code(e: &RootError, kind: ndn_cert::report::RefusalCode) {
+    assert!(e.is(kind), "{} expected, got {:?}", kind.code, e.refusal);
+}
+
+/// Nothing of the namespace is left on the device or in the PIB: not held,
+/// no version stored, no root, no kit-alone mark.
+fn left_empty(device: &Device, pib: &Path, ns: &Name) {
+    assert_eq!(device.p.keyring().version_of(ns), None, "still held");
+    assert!(
+        ndn_cert::read_stored_context(pib, ns).unwrap().is_none(),
+        "a version is still stored"
+    );
+    if let Ok(opened) = ndn_security::FilePib::open(pib, None) {
+        assert!(
+            ndn_cert::RootStore::open_for(&opened, ns)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(ndn_cert::read_kit_alone_marks(pib).unwrap().is_empty());
+}
+
+/// The request's test: a word kit made on the old master, whose directory
+/// is gone; the Hub holds `N` = 5. Recovered into an empty PIB with the
+/// words, the namespace line and the Hub's endpoint: this device is the
+/// root device. The newest came from the Hub alone, so the recovery jumps
+/// (owner decision 2): the kit signs `N + 64`, the new root `N + 65`, which
+/// this device holds and stores — not the request's `N + 2`.
+#[tokio::test]
+async fn recover_into_empty_pib_from_hub() {
+    let line = Line::new(5).await;
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 5);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+
+    let done = recover(
+        request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub()),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+
+    assert_eq!(done.namespace, line.ns);
+    assert_eq!(
+        done.source,
+        NewestSource::Network {
+            version: 5,
+            via: vec![hub_addr()],
+            jumped_to: Some(5 + 64),
+        }
+    );
+    assert_eq!(done.recovered.previous_version, 5);
+    assert_eq!(done.recovered.version.bump.context.version(), 5 + 64);
+    assert_eq!(done.recovered.root_version.context.version(), 5 + 65);
+    assert!(done.root_handed.is_ok());
+    assert_eq!(device.p.keyring().version_of(&line.ns), Some(5 + 65));
+    let (stored, _) = ndn_cert::read_stored_context(b.path(), &line.ns)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.version(), 5 + 65);
+    let pib = ndn_security::FilePib::open(b.path(), None).unwrap();
+    assert!(
+        ndn_cert::RootStore::open_for(&pib, &line.ns)
+            .unwrap()
+            .is_some()
+    );
+    device.stop().await;
+}
+
+/// No Hub answers: a file kit carrying its lineage (made at v5) recovers
+/// alone, once the person said yes (`from_held`): compromised, keeping
+/// nothing, signed at `V_kit + 64`, then `+ 65` by the new root. The old
+/// root's certificates stop chaining, and the kit-alone mark is kept.
+#[tokio::test]
+async fn recover_from_file_kit_alone() {
+    let line = Line::new(5).await;
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
+    asked.old_root = OldRoot::Destroyed;
+    asked.from_held = true;
+
+    let done = recover(asked, &device, &secrets(&line))
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+
+    assert_eq!(
+        done.source,
+        NewestSource::Kit {
+            v_kit: 5,
+            written_secs: Some(WRITTEN),
+            jumped_to: 5 + 64,
+        }
+    );
+    let x = &done.recovered.version;
+    assert_eq!(x.bump.context.version(), 69);
+    assert_eq!(done.recovered.root_version.context.version(), 70);
+    assert_eq!(device.p.keyring().version_of(&line.ns), Some(70));
+    // Compromised whatever was asked: the old root is no anchor and is
+    // revoked, and no other kit is kept.
+    let old_root = line.genesis.key_name().clone();
+    assert!(x.old_root_keys.contains(&old_root));
+    assert!(x.bump.context.is_revoked(&old_root));
+    assert_eq!(x.kept_kits, vec![line.kit.key_name()]);
+    let (_, laptop) = line.laptop_key().await;
+    assert!(validates(&line, open(&line.versions[4]), &laptop).await);
+    assert!(!validates(&line, open(&done.recovered.root_version.data), &laptop).await);
+    assert_eq!(
+        ndn_cert::read_kit_alone_marks(b.path()).unwrap(),
+        vec![ndn_cert::KitAloneMark {
+            namespace: line.ns.clone(),
+            v_kit: 5,
+            jumped_to: 69,
+        }]
+    );
+    device.stop().await;
+}
+
+/// The old master revoked the laptop key at `V_kit + 3`, then was lost; the
+/// network is blocked, so the recovery downgrades to the kit's copy (v5,
+/// which does not know the revocation). The laptop's certificate does not
+/// verify under the kit line: blocking the network re-admits no key.
+#[tokio::test]
+async fn kit_alone_does_not_readmit_revoked() {
+    let mut line = Line::new(5).await;
+    let (laptop_key, laptop) = line.laptop_key().await;
+    line.extend_to(7).await;
+    line.revoke(&laptop_key).await;
+    assert!(!validates(&line, open(&line.versions[7]), &laptop).await);
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
+    asked.from_held = true;
+
+    let done = recover(asked, &device, &secrets(&line))
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert!(matches!(done.source, NewestSource::Kit { v_kit: 5, .. }));
+    assert!(!validates(&line, open(&done.recovered.version.bump.data), &laptop).await);
+    assert!(!validates(&line, open(&done.recovered.root_version.data), &laptop).await);
+    device.stop().await;
+}
+
+/// A device that comes back holding `V_kit + 10`, whose anchors still list
+/// the kit, takes the kit line's jump directly: no split.
+#[tokio::test]
+async fn kit_alone_jump_converges() {
+    let mut line = Line::new(5).await;
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
+    asked.from_held = true;
+    let done = recover(asked, &device, &secrets(&line))
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+
+    line.extend_to(15).await;
+    let returning = open(&line.versions[14]);
+    let (taken, _) = ndn_cert::open_context_update(&returning, &done.recovered.version.bump.data)
+        .await
+        .unwrap();
+    assert_eq!(taken.version(), 69);
+    ndn_cert::open_context_update(&taken, &done.recovered.root_version.data)
+        .await
+        .unwrap();
+    device.stop().await;
+}
+
+/// A device comes back holding `V_kit + 100` of the real line: the kit line
+/// cannot be its next version, and the recovered device's refresh tells
+/// its host (`kit-line-diverged`, next step: recover again).
+#[tokio::test]
+async fn kit_alone_reports_divergence() {
+    use ndn_cert::report::TrustEvent;
+    let mut line = Line::new(5).await;
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
+    asked.from_held = true;
+    recover(asked, &device, &secrets(&line))
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+
+    line.extend_to(105).await;
+    let returning = tempfile::tempdir().unwrap();
+    line.keep_in(returning.path(), 105);
+    device.reaches(returning.path());
+    let mut events = device.p.events();
+    let results = crate::refresh::refresh_contexts(&device.p, Some(line.ns.clone()))
+        .await
+        .unwrap();
+    assert_eq!(results[0].detail.code, code::KIT_LINE_DIVERGED.code);
+    let diverged = loop {
+        match events.try_recv().expect("an event") {
+            TrustEvent::KitLineDiverged {
+                namespace,
+                v_kit,
+                jumped_to,
+                offered,
+                code: c,
+            } => break (namespace, v_kit, jumped_to, offered, c),
+            _ => continue,
+        }
+    };
+    assert_eq!(
+        diverged,
+        (
+            line.ns.to_string(),
+            5,
+            69,
+            105,
+            code::KIT_LINE_DIVERGED.code.to_owned()
+        )
+    );
+    assert_eq!(
+        code::KIT_LINE_DIVERGED.next,
+        ndn_cert::report::NextStep::RecoverAgain
+    );
+    // The mark stays until the person recovers again or dismisses it.
+    assert_eq!(ndn_cert::read_kit_alone_marks(b.path()).unwrap().len(), 1);
+    super::recover::dismiss_kit_line(b.path(), &line.ns).unwrap();
+    assert!(ndn_cert::read_kit_alone_marks(b.path()).unwrap().is_empty());
+    device.stop().await;
+}
+
+/// Words alone, nothing answering: refused — a word kit carries no version
+/// to start from (`kit-alone-needs-file-kit`). Words without the namespace
+/// line, or with an ordinary namespace and no anchor link, are refused
+/// before anything is asked. Nothing is left behind.
+#[tokio::test]
+async fn words_alone_offline_refused() {
+    let line = Line::new(5).await;
+    let (_unused, b) = dirs();
+    let device = Device::new(b.path(), None).await;
+    let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), else_kit());
+    asked.from_held = true;
+    let refused = recover(asked, &device, &secrets(&line))
+        .await
+        .err()
+        .unwrap();
+    assert_code(&refused, code::KIT_ALONE_NEEDS_FILE_KIT);
+    left_empty(&device, b.path(), &line.ns);
+
+    let refused = recover(
+        request(b.path(), KitSpec::Words, None, via_hub()),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_code(&refused, code::KIT_NAMES_NO_NAMESPACE);
+    let refused = recover(
+        request(
+            b.path(),
+            KitSpec::Words,
+            Some("/home/bob".parse().unwrap()),
+            via_hub(),
+        ),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_code(&refused, code::KIT_NEEDS_ANCHOR_LINK);
+    left_empty(&device, b.path(), &line.ns);
+    device.stop().await;
+}
+
+/// The Hub serves a line whose newest no longer lists the kit: the
+/// adoption succeeded, the recovery is refused (`kit-not-an-anchor`), and
+/// what was adopted is forgotten again — the PIB is as empty as before.
+#[tokio::test]
+async fn failed_adoption_leaves_pib_empty() {
+    let mut line = Line::new(5).await;
+    line.remove_kit().await;
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 6);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let refused = recover(
+        request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub()),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_code(&refused, code::KIT_NOT_AN_ANCHOR);
+    left_empty(&device, b.path(), &line.ns);
+    device.stop().await;
+}
+
+/// A Hub withholding the newest, serving v3 to a kit made at v5: refused
+/// (`kit-newer-than-network`) — the kit's version is a floor — and never
+/// downgraded to the kit's copy, as something answered. Forgotten again.
+#[tokio::test]
+async fn fake_hub_older_than_kit_refused() {
+    let line = Line::new(5).await;
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 3);
+    let kit_dir = tempfile::tempdir().unwrap();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
+    asked.from_held = true;
+    let refused = recover(asked, &device, &secrets(&line))
+        .await
+        .err()
+        .unwrap();
+    assert_code(&refused, code::KIT_NEWER_THAN_NETWORK);
+    assert_eq!(refused.param("v_kit"), Some("5"));
+    assert_eq!(refused.param("newest"), Some("3"));
+    left_empty(&device, b.path(), &line.ns);
+    device.stop().await;
+}
+
+/// A Hub serving another line of the namespace, its version 1 signed by
+/// the same genesis key (a thief's copy): what the kit carries differs, so
+/// it is a fork (`genesis-fork`), forgotten again.
+#[tokio::test]
+async fn fake_hub_forged_genesis() {
+    let line = Line::new(5).await;
+    let forged = line.fork(6).await;
+    let (hub, b) = dirs();
+    forged.keep_in(hub.path(), 6);
+    let kit_dir = tempfile::tempdir().unwrap();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let refused = recover(
+        request(b.path(), KitSpec::File(kit), None, via_hub()),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_code(&refused, code::GENESIS_FORK);
+    left_empty(&device, b.path(), &line.ns);
+    device.stop().await;
+}

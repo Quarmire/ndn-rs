@@ -116,7 +116,25 @@ impl DeviceSession for Session {
         ))
     }
 
-    async fn adopt(&self, _namespace: &Name, _fingerprint: &[u8; 32]) -> Result<u64, RootError> {
+    async fn adopt(&self, _adoption: &device::Adoption<'_>) -> Result<u64, RootError> {
+        Err(RootError::new(
+            code::DEVICE_FAILED,
+            "not asked in these tests",
+        ))
+    }
+
+    async fn forget(&self, _namespace: &Name) -> Result<(), RootError> {
+        Err(RootError::new(
+            code::DEVICE_FAILED,
+            "not asked in these tests",
+        ))
+    }
+
+    async fn route(
+        &self,
+        _namespace: &Name,
+        _endpoints: &[std::net::SocketAddr],
+    ) -> Result<(), RootError> {
         Err(RootError::new(
             code::DEVICE_FAILED,
             "not asked in these tests",
@@ -1079,6 +1097,7 @@ async fn a_recovery_is_refused_only_where_the_namespace_root_is_held() {
         old_root: OldRoot::Destroyed,
         kept_kits: Vec::new(),
         cuts: Vec::new(),
+        from: recover::RecoverFrom::Held,
         from_held: false,
         root: RootStoreChoice::File,
         recertify: recover::Recertify::No,

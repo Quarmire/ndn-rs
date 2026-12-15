@@ -961,6 +961,16 @@ mod tests {
             next_event(&mut root_events).await,
             updated(&ns, 1, 2, ContextChange::Update, &k1)
         );
+        // A version removing a key prompts the root device's host to refresh
+        // its kit files.
+        assert_eq!(
+            next_event(&mut root_events).await,
+            TrustEvent::KitRefreshDue {
+                namespace: ns.to_string(),
+                version: 2,
+                removed: k1.map(String::from).to_vec(),
+            }
+        );
         assert_eq!(
             next_event(&mut dev_events).await,
             updated(&ns, 1, 2, ContextChange::Sync, &k1)
@@ -1046,6 +1056,14 @@ mod tests {
         assert_eq!(
             next_event(&mut root_events).await,
             updated(&ns, 2, 3, ContextChange::Update, &k2)
+        );
+        assert_eq!(
+            next_event(&mut root_events).await,
+            TrustEvent::KitRefreshDue {
+                namespace: ns.to_string(),
+                version: 3,
+                removed: k2.map(String::from).to_vec(),
+            }
         );
         assert_eq!(
             next_event(&mut dev_events).await,

@@ -631,6 +631,7 @@ pub async fn apply_update(
         stored = kept.as_ref().is_ok_and(|k| k.stored.is_ok()),
         "adopted trust-context version made on this device"
     );
+    kit_refresh_due(p, &held, &context);
     let mut params = kept_params(p, &kept);
     params.extend([
         ("version", context.version().to_string()),
@@ -645,6 +646,41 @@ pub async fn apply_update(
         revoked,
         detail: detail(detail_code::UPDATE_ADOPTED, params),
     })
+}
+
+/// The root device took `next` after `held`: when `next` removes a key (an
+/// anchor `held` lists that it does not, or a revocation `held` lacks), a
+/// kit file made before it carries a stale copy of the namespace, so the
+/// host is told to prompt for refreshing it
+/// ([`TrustEvent::KitRefreshDue`](ndn_cert::report::TrustEvent::KitRefreshDue)).
+/// Versions that only add keys need none.
+fn kit_refresh_due(p: &Participant, held: &SignedTrustContext, next: &SignedTrustContext) {
+    if !p.store().holds_root_key(next) {
+        return;
+    }
+    let mut removed: Vec<String> = held
+        .anchors()
+        .iter()
+        .map(|a| a.value().key_name())
+        .filter(|key| !next.anchors().iter().any(|a| a.value().key_name() == *key))
+        .map(|key| key.to_string())
+        .collect();
+    removed.extend(
+        next.revocations()
+            .iter()
+            .filter(|r| !held.revocations().contains(r))
+            .map(Name::to_string),
+    );
+    removed.sort();
+    removed.dedup();
+    if removed.is_empty() {
+        return;
+    }
+    p.emit(ndn_cert::report::TrustEvent::KitRefreshDue {
+        namespace: next.namespace().to_string(),
+        version: next.version(),
+        removed,
+    });
 }
 
 /// The version `data` carries and where this device stores it, when it is
@@ -966,6 +1002,7 @@ mod tests {
             &[],
             &[],
             &ndn_cert::NewRootStore::File,
+            None,
         )
         .await
         .unwrap();

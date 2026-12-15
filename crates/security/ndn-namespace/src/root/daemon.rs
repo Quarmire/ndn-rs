@@ -9,6 +9,7 @@
 //! ([`MgmtDevice::worded_by`]) so the error chains a host shows read in its
 //! words.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,10 +19,9 @@ use ndn_ipc::{ForwarderError, MgmtClient};
 use ndn_mgmt_wire::ControlResponse;
 use ndn_mgmt_wire::control_response::status;
 use ndn_packet::{Data, Name};
-use ndn_trust_envelope::TrustEnvelope;
 
 use super::RootError;
-use super::device::{DeviceSession, Reach, RunningDevice};
+use super::device::{Adoption, DeviceSession, Reach, RunningDevice};
 use crate::admin::SinkError;
 
 /// How long one request waits for the daemon to take a version handed
@@ -240,32 +240,69 @@ impl DeviceSession for Session {
             .with("reason", &refusal.reason))
     }
 
-    async fn adopt(&self, namespace: &Name, fingerprint: &[u8; 32]) -> Result<u64, RootError> {
-        let link = TrustEnvelope::Anchor {
-            namespace: Some(namespace.to_string()),
-            fingerprint: Some(*fingerprint),
-            version: None,
-            context_data: None,
-            context_content: None,
-        }
-        .to_uri();
+    async fn adopt(&self, adoption: &Adoption<'_>) -> Result<u64, RootError> {
+        let link = adoption.link().to_uri();
+        let introduced = adoption.introduced();
         let resp = self
             .client
-            .security_context_adopt(&link, None, FETCH_TIMEOUT)
+            .security_context_adopt(&link, introduced.as_deref(), FETCH_TIMEOUT)
             .await
             .map_err(|e| self.failed(self.error_text(&e)).caused_by(e))?;
         if !resp.is_ok() {
-            let refusal = self.refused(&resp, code::NEWEST_NOT_ADOPTED);
-            return Err(RootError::new(
-                code::NEWEST_NOT_ADOPTED,
-                "adopting the namespace with the kit's expected fingerprint failed",
-            )
-            .with("namespace", namespace)
-            .with("status_code", resp.status_code)
-            .with("reason", &refusal.reason));
+            // The device's own code and params: a recovery tells nothing
+            // answering from a refusal by them.
+            let mut refused = RootError::new(code::NEWEST_NOT_ADOPTED, "");
+            refused.refusal = self
+                .refused(&resp, code::NEWEST_NOT_ADOPTED)
+                .with("namespace", adoption.namespace());
+            return Err(refused);
         }
         let info: AdoptedContextInfo = serde_json::from_str(&resp.status_text)
             .map_err(|e| self.failed(format!("unreadable answer ({e}): {}", resp.status_text)))?;
         Ok(info.version)
+    }
+
+    async fn forget(&self, namespace: &Name) -> Result<(), RootError> {
+        let resp = self
+            .client
+            .security_context_forget(namespace, FETCH_TIMEOUT)
+            .await
+            .map_err(|e| self.failed(self.error_text(&e)).caused_by(e))?;
+        if resp.is_ok() {
+            return Ok(());
+        }
+        let mut refused = RootError::new(code::DEVICE_FAILED, "");
+        refused.refusal = self
+            .refused(&resp, code::DEVICE_FAILED)
+            .with("namespace", namespace);
+        Err(refused)
+    }
+
+    /// Each endpoint is a kit's Hub endpoint (its R42 QUIC link address): the
+    /// daemon dials it as a first contact (`links/dial-recovery`), routing
+    /// only the namespace's RDR prefix over the link. One endpoint that links
+    /// is enough; none linking is refused with each one's answer.
+    async fn route(&self, namespace: &Name, endpoints: &[SocketAddr]) -> Result<(), RootError> {
+        let mut failures = Vec::new();
+        for endpoint in endpoints {
+            match self
+                .client
+                .link_dial_recovery(namespace, *endpoint, FETCH_TIMEOUT)
+                .await
+            {
+                Ok(resp) if resp.is_ok() => return Ok(()),
+                Ok(resp) => failures.push(format!(
+                    "{endpoint}: {}",
+                    self.refused(&resp, code::DEVICE_FAILED).reason
+                )),
+                Err(e) => failures.push(format!("{endpoint}: {}", self.error_text(&e))),
+            }
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        Err(self
+            .failed(format!("no Hub endpoint linked ({})", failures.join("; ")))
+            .with("namespace", namespace))
     }
 }

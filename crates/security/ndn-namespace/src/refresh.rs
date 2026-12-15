@@ -127,15 +127,14 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
         detail,
     };
     if p.store().holds_root_key(held) {
-        return info(
-            RefreshState::Source,
-            held_version,
-            Vec::new(),
-            Detail::new(
+        let detail = match probe_kit_line(p, &namespace).await {
+            Some(diverged) => diverged,
+            None => Detail::new(
                 detail_code::REFRESH_SOURCE,
                 "this node holds the namespace root key: new versions are made here",
             ),
-        );
+        };
+        return info(RefreshState::Source, held_version, Vec::new(), detail);
     }
     if let Some(forked) = confirm_offline(p, &namespace).await {
         return info(
@@ -295,6 +294,119 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
             )
         }
     }
+}
+
+/// On the root device of `namespace`, recovered here from a kit's own copy
+/// (its kit-alone mark, [`ndn_cert::KitAloneMark`]): whether the network
+/// serves another line of it. The newest it serves is reached from the
+/// kit's version under the continuity rule, as a holder of that version
+/// would (past this device's own publisher and cached metadata), into a
+/// keyring of its own — nothing is adopted. One that is not a version this
+/// device stores is another line: the host is told
+/// ([`TrustEvent::KitLineDiverged`](ndn_cert::report::TrustEvent::KitLineDiverged))
+/// and the detail says so, `kit-line-diverged`, whose next step is to
+/// recover again. One this device stores, at or past the jump, is this line
+/// served by another node: the mark goes. Anything else (nothing answers, a
+/// device behind the kit, a walk that does not reach) is no evidence.
+async fn probe_kit_line(p: &Participant, namespace: &Name) -> Option<Detail> {
+    let mark = match p.store().kit_alone_marks() {
+        Ok(marks) => marks.into_iter().find(|m| m.namespace == *namespace)?,
+        Err(e) => {
+            tracing::warn!(target: "security", %namespace, error = %e, "the kit-alone marks could not be read; the namespace's line is not checked now");
+            return None;
+        }
+    };
+    let stored: Vec<ndn_packet::Data> = p
+        .store()
+        .stored_versions(namespace)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|stored| stored.read.ok().map(|(_, data)| data))
+        .collect();
+    let version = |d: &ndn_packet::Data| {
+        d.name
+            .components()
+            .last()
+            .and_then(ndn_packet::NameComponent::as_version)
+    };
+    let Some(kit_version) = stored
+        .iter()
+        .find(|d| version(d) == Some(mark.v_kit))
+        .and_then(|d| ndn_cert::open_signed_context(d).ok())
+    else {
+        tracing::warn!(target: "security", %namespace, v_kit = mark.v_kit, "the kit's version is not stored: the namespace's line is not checked");
+        return None;
+    };
+    // A self-certifying namespace is taken only from its genesis: the
+    // stored version 1 (the kit's lineage starts there).
+    let from_kit = ndn_security::Keyring::new();
+    let kit_version = Arc::new(kit_version.0);
+    let adopted = match ndn_security::self_certifying::self_certifying_digest(namespace) {
+        Ok(Some(_)) => {
+            let genesis = stored.iter().find(|d| version(d) == Some(1))?;
+            let genesis = ndn_security::self_certifying::Genesis::open_stored(genesis)
+                .await
+                .ok()?;
+            from_kit.adopt_genesis(&genesis, kit_version)
+        }
+        _ => from_kit.adopt(kit_version),
+    };
+    if let Err(refusal) = adopted {
+        tracing::warn!(target: "security", %namespace, v_kit = mark.v_kit, error = %refusal, "the kit's version could not be taken as the start of the line check");
+        return None;
+    }
+    let bypass = p.publisher().map(|publisher| publisher.bypass(namespace));
+    crate::publish::forget_cached_metadata(p.engine(), namespace);
+    let reached = ndn_identity::refresh_context_via_engine(p.engine(), &from_kit, namespace).await;
+    drop(bypass);
+    let Ok(ContextRefresh::Updated(update)) = reached else {
+        return None;
+    };
+    let offered = update.context.version();
+    if stored.iter().any(|d| d.raw() == update.data.raw()) {
+        if offered >= mark.jumped_to {
+            match p.store().clear_kit_alone_mark(namespace) {
+                Ok(_) => {
+                    tracing::info!(target: "security", %namespace, offered, "another node serves the line this device recovered from its kit: the kit-alone mark is cleared")
+                }
+                Err(e) => {
+                    tracing::warn!(target: "security", %namespace, error = %e, "the kit-alone mark could not be cleared; it is checked again at the next refresh")
+                }
+            }
+        }
+        return None;
+    }
+    let diverged = code::KIT_LINE_DIVERGED;
+    tracing::warn!(
+        target: "security",
+        %namespace,
+        v_kit = mark.v_kit,
+        jumped_to = mark.jumped_to,
+        offered,
+        "the namespace serves another line than the one this device recovered from its kit"
+    );
+    p.emit(ndn_cert::report::TrustEvent::KitLineDiverged {
+        namespace: namespace.to_string(),
+        v_kit: mark.v_kit,
+        jumped_to: mark.jumped_to,
+        offered,
+        code: diverged.code.to_owned(),
+    });
+    Some(
+        Detail::new(
+            diverged.code,
+            format!(
+                "{namespace} serves v{offered}, which follows from the kit's v{} but is not of \
+                 the line this device recovered (v{} on): another device of the person holds a \
+                 newer line. Recover again from the network, through a device that answered",
+                mark.v_kit, mark.jumped_to
+            ),
+        )
+        .with("namespace", namespace)
+        .with("v_kit", mark.v_kit)
+        .with("jumped_to", mark.jumped_to)
+        .with("offered", offered),
+    )
 }
 
 /// The versions of `namespace` taken offline, when its offline mark says so
@@ -561,6 +673,7 @@ mod tests {
             &[],
             &[],
             &ndn_cert::NewRootStore::File,
+            None,
         )
         .await
         .unwrap();

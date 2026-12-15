@@ -10,14 +10,17 @@
 //! running the version is kept for its next start; the retry and undo rules
 //! of [`crate::admin::hand_over`].
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
 use ndn_cert::ContextBump;
 use ndn_cert::report::{ContextRefreshInfo, code};
 use ndn_packet::{Data, Name};
+use ndn_trust_envelope::TrustEnvelope;
 
 use super::RootError;
-use crate::admin::{ContextUpdateSink, HandedOver, NewestSource, NotTaken, SinkError};
+use crate::admin::{ContextUpdateSink, HandedOver, NotTaken, SinkError};
 use crate::host::PibContextStore;
 
 /// What reaching the running device found.
@@ -66,9 +69,92 @@ pub trait DeviceSession: Send + Sync {
     /// none (`security/context-refresh`).
     async fn refresh(&self, namespace: &Name) -> Result<Option<ContextRefreshInfo>, RootError>;
 
-    /// Adopt `namespace` from its anchor link with the expected
-    /// `fingerprint`; the version adopted (`security/context-adopt`).
-    async fn adopt(&self, namespace: &Name, fingerprint: &[u8; 32]) -> Result<u64, RootError>;
+    /// Adopt a namespace it holds none of (`security/context-adopt`): the
+    /// version adopted. A refusal keeps the device's code and params
+    /// (`context-unreachable`: nothing answered).
+    async fn adopt(&self, adoption: &Adoption<'_>) -> Result<u64, RootError>;
+
+    /// Forget `namespace` (`security/context-forget`): what a recovery
+    /// adopted, undone when the recovery is refused after it.
+    async fn forget(&self, namespace: &Name) -> Result<(), RootError>;
+
+    /// Route `namespace`'s trust contexts toward `endpoints` (the person's
+    /// Hub, a file kit's `Endpoints`: R42 QUIC link addresses): a link to
+    /// one of them dialled as a first contact, and a route of
+    /// `<ns>/32=trust-context` over it. Hints only: what is fetched over
+    /// them verifies on its own.
+    async fn route(&self, namespace: &Name, endpoints: &[SocketAddr]) -> Result<(), RootError>;
+}
+
+/// What a device holding none of a namespace is asked to adopt.
+#[derive(Debug, Clone, Copy)]
+pub enum Adoption<'a> {
+    /// From the network: a self-certifying namespace by its name alone
+    /// (version 1 checked as the genesis the name hashes), any other with its
+    /// expected fingerprint.
+    Network {
+        namespace: &'a Name,
+        fingerprint: Option<[u8; 32]>,
+    },
+    /// With no network, from a file kit's lineage (oldest first, its last
+    /// the kit's version), checked as an introduction's is: walked from the
+    /// genesis the name hashes (a self-certifying namespace) or against
+    /// `fingerprint`, and marked offline.
+    Lineage {
+        namespace: &'a Name,
+        fingerprint: Option<[u8; 32]>,
+        lineage: &'a [Data],
+    },
+}
+
+impl Adoption<'_> {
+    pub fn namespace(&self) -> &Name {
+        match self {
+            Adoption::Network { namespace, .. } | Adoption::Lineage { namespace, .. } => namespace,
+        }
+    }
+
+    /// The anchor link `security/context-adopt` carries: the namespace and
+    /// its expected fingerprint, and for a lineage its last version inline.
+    pub fn link(&self) -> TrustEnvelope {
+        let (namespace, fingerprint, presented) = match self {
+            Adoption::Network {
+                namespace,
+                fingerprint,
+            } => (namespace, fingerprint, None),
+            Adoption::Lineage {
+                namespace,
+                fingerprint,
+                lineage,
+            } => (namespace, fingerprint, lineage.last()),
+        };
+        TrustEnvelope::Anchor {
+            namespace: Some(namespace.to_string()),
+            fingerprint: *fingerprint,
+            version: presented.and_then(|d| {
+                d.name
+                    .components()
+                    .last()
+                    .and_then(ndn_packet::NameComponent::as_version)
+            }),
+            context_data: presented.map(|d| d.raw().clone()),
+            context_content: None,
+        }
+    }
+
+    /// The lineage before the version presented, as an introduction carries
+    /// it (`ContextLineage`); `None` for an adoption from the network.
+    pub fn introduced(&self) -> Option<Vec<Bytes>> {
+        match self {
+            Adoption::Network { .. } => None,
+            Adoption::Lineage { lineage, .. } => Some(
+                lineage[..lineage.len().saturating_sub(1)]
+                    .iter()
+                    .map(|d| d.raw().clone())
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// Refuse (`device-other-pib`) unless the device of `session`, at
@@ -219,20 +305,4 @@ pub(crate) fn not_taken(
         refused = refused.with(key, value);
     }
     refused
-}
-
-/// A session as the [`NewestSource`] of [`crate::admin::fetch_newest`].
-pub(crate) struct Newest<'a>(pub &'a dyn DeviceSession);
-
-#[async_trait::async_trait]
-impl NewestSource for Newest<'_> {
-    type Error = RootError;
-
-    async fn refresh(&self, namespace: &Name) -> Result<Option<ContextRefreshInfo>, RootError> {
-        self.0.refresh(namespace).await
-    }
-
-    async fn adopt(&self, namespace: &Name, fingerprint: &[u8; 32]) -> Result<u64, RootError> {
-        self.0.adopt(namespace, fingerprint).await
-    }
 }

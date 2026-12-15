@@ -279,42 +279,31 @@ pub async fn create(
     drop(signer);
     let key = anchor.key_name();
 
-    // A file kit is written before the root signs, and removed again if the
-    // new version does not land: no anchor without its kit.
-    if let (Some(out), Some(seed)) = (&out, &seed) {
-        let passphrase = kit_secret(
-            secrets,
-            SecretKind::KitPassphrase,
-            SecretPurpose::SealKit,
-            true,
-        )
-        .await?;
-        let root_fp = ctx
-            .anchors()
-            .iter()
-            .find(|a| {
-                ndn_cert::root_store::same_public_key(&a.value().public_key, store.public_key())
-            })
-            .map(|a| anchor_fingerprint(a.value()));
-        let uri = seal_file_kit(seed, &anchor, &namespace, root_fp, &passphrase)?;
-        ndn_security::secure_fs::write_private(out, format!("{uri}\n")).map_err(|e| {
-            RootError::new(
-                code::ROOT_LOCAL_FAILURE,
-                "the kit file could not be written",
+    // A file kit is sealed with its passphrase before the root signs, and
+    // written once the version listing it is signed — its lineage ends there
+    // — before that version is handed over; removed again if the version
+    // does not land: no anchor without its kit.
+    let passphrase = match (&out, &seed) {
+        (Some(_), Some(_)) => Some(
+            kit_secret(
+                secrets,
+                SecretKind::KitPassphrase,
+                SecretPurpose::SealKit,
+                true,
             )
-            .with("error", &e)
-            .with("write", out.display())
-            .caused_by(e)
-        })?;
-    }
+            .await?,
+        ),
+        _ => None,
+    };
     let not_added = |e: RootError| {
         let mut refused = RootError::wrapping(
             code::KIT_NOT_ADDED,
             "no recovery kit was added; the trust context is unchanged",
             e,
         );
-        if let Some(out) = &out {
-            let _ = std::fs::remove_file(out);
+        if let Some(out) = &out
+            && std::fs::remove_file(out).is_ok()
+        {
             refused = refused.with("removed", out.display());
         }
         refused
@@ -336,6 +325,30 @@ pub async fn create(
     }
     .await;
     let bump = signed.map_err(not_added)?;
+    if let (Some(out), Some(seed), Some(passphrase)) = (&out, &seed, &passphrase) {
+        let written = ndn_cert::kit_public(
+            &pib_dir,
+            &namespace,
+            Some(&bump.data),
+            &key,
+            &anchor.public_key,
+        )
+        .and_then(|public| seal_file_kit(seed, &anchor, &namespace, &public, passphrase))
+        .map_err(RootError::from)
+        .and_then(|uri| {
+            ndn_security::secure_fs::write_private(out, format!("{uri}\n")).map_err(|e| {
+                RootError::new(
+                    code::ROOT_LOCAL_FAILURE,
+                    "the kit file could not be written",
+                )
+                .with("error", &e)
+                .with("write", out.display())
+                .caused_by(e)
+            })
+        });
+        written.map_err(not_added)?;
+    }
+    drop(passphrase);
     let version = bump.context.version();
     let handed = match hand_over(device, &pib_dir, &bump).await {
         Ok(handed) => Ok((

@@ -68,6 +68,8 @@ pub mod key;
 pub mod kit;
 pub mod readmit;
 pub mod recover;
+#[cfg(test)]
+mod recover_tests;
 pub mod revoke;
 pub mod schema;
 mod secret;

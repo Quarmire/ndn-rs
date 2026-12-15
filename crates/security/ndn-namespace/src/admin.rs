@@ -24,16 +24,16 @@
 //! ([`keep_for_next_start`]) — unless it is stored there already, byte for
 //! byte (a device took it before it stopped).
 //!
-//! # Before a recovery ([`fetch_newest`])
+//! # Before a recovery ([`newest_of`])
 //!
 //! Recovering from an older version than the namespace serves would fork
 //! it, so the running device first refreshes the held version by name
 //! ([`newest_of`]: updated, current or upstream-older proceed; behind,
 //! failed and "this is the root device" refuse; nothing answering refuses
 //! unless the operator vouches that the held version is the newest). A
-//! device holding no version adopts one only with the namespace's expected
-//! fingerprint (a file kit carries it): a context fetched with nothing to
-//! check it against could be a forgery listing the kit's public anchor.
+//! device holding no version adopts one first, by name or with the
+//! namespace's expected fingerprint, never with nothing to check it against
+//! ([`crate::root::recover`]).
 //!
 //! # What the host provides
 //!
@@ -41,9 +41,8 @@
 //!   takes a version (`ndn-fwd`: the `security/context-update` management
 //!   verb over the daemon's socket, after checking the daemon uses the same
 //!   PIB), sorted into a [`SinkError`] when it does not answer "taken";
-//! - a [`NewestSource`]: the running device's refresh of a held namespace
-//!   and its adoption from an anchor link (`security/context-refresh`,
-//!   `security/context-adopt`);
+//! - the running device's refresh of a held namespace
+//!   (`security/context-refresh`), whose answer [`newest_of`] judges;
 //! - the [`ContextStore`] the running device loads at its start.
 //!
 //! Errors are the host's own type (`S::Error`), built from this module's
@@ -394,7 +393,7 @@ pub fn keep_for_next_start(store: &dyn ContextStore, bump: &ContextBump) -> Resu
     }
 }
 
-/// The version a recovery starts from ([`fetch_newest`]).
+/// The version a recovery starts from ([`newest_of`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Newest {
     pub version: u64,
@@ -416,7 +415,7 @@ pub enum NewestRefusal {
     },
     /// Nothing answered: whether the held version is the newest is unknown.
     /// The person at the device may vouch for it (`from_held` of
-    /// [`fetch_newest`]).
+    /// [`newest_of`]).
     Unreachable {
         namespace: Name,
         held_version: u64,
@@ -479,9 +478,9 @@ impl fmt::Display for NewestRefusal {
             ),
             NewestRefusal::NotHeld { namespace } => write!(
                 f,
-                "this device holds no trust context for {namespace}. Adopt it first with the \
-                 namespace's anchor link, so the version recovered from is authenticated, then \
-                 retry"
+                "this device holds no trust context for {namespace}. Recover from the network: \
+                 give the namespace line (or a file kit) and your Hub, so the version recovered \
+                 from is authenticated, then retry"
             ),
         }
     }
@@ -528,23 +527,6 @@ impl NewestRefusal {
     }
 }
 
-/// The running device's view of a namespace's newest version, for
-/// [`fetch_newest`].
-#[async_trait::async_trait]
-pub trait NewestSource: Send + Sync {
-    /// The host's error type.
-    type Error: From<NewestRefusal> + Send;
-
-    /// Refresh the held version of `namespace` by name (under the
-    /// continuity rule, as a refresh on request); `None` when the device
-    /// holds no version of it.
-    async fn refresh(&self, namespace: &Name) -> Result<Option<ContextRefreshInfo>, Self::Error>;
-
-    /// Adopt `namespace` from its anchor link carrying the expected
-    /// `fingerprint`; the version adopted.
-    async fn adopt(&self, namespace: &Name, fingerprint: &[u8; 32]) -> Result<u64, Self::Error>;
-}
-
 /// The anti-fork decision on a refresh of the held version of `namespace`:
 /// a recovery starts from the newest version only. `from_held`: the
 /// person at the device vouches that no version newer than the held one
@@ -583,34 +565,6 @@ pub fn newest_of(
             detail,
         }),
     }
-}
-
-/// Make the running device hold the newest version of `namespace`, fetched
-/// by name ([`newest_of`]); a device holding none adopts it only with the
-/// namespace's expected fingerprint `kit_fingerprint` (a file kit's).
-pub async fn fetch_newest<S>(
-    source: &S,
-    namespace: &Name,
-    kit_fingerprint: Option<[u8; 32]>,
-    from_held: bool,
-) -> Result<Newest, S::Error>
-where
-    S: NewestSource + ?Sized,
-{
-    if let Some(refresh) = source.refresh(namespace).await? {
-        return Ok(newest_of(namespace, &refresh, from_held)?);
-    }
-    let Some(fingerprint) = kit_fingerprint else {
-        return Err(NewestRefusal::NotHeld {
-            namespace: namespace.clone(),
-        }
-        .into());
-    };
-    let version = source.adopt(namespace, &fingerprint).await?;
-    Ok(Newest {
-        version,
-        confirmed: true,
-    })
 }
 
 #[cfg(test)]
@@ -933,26 +887,6 @@ mod tests {
         assert!(!not.is_refused());
     }
 
-    /// A running device whose refresh answers `refresh`, adopting `adopts`.
-    struct FakeSource {
-        refresh: Option<ContextRefreshInfo>,
-        adopted: Mutex<Option<[u8; 32]>>,
-    }
-
-    #[async_trait::async_trait]
-    impl NewestSource for FakeSource {
-        type Error = Error;
-
-        async fn refresh(&self, _: &Name) -> Result<Option<ContextRefreshInfo>, Error> {
-            Ok(self.refresh.clone())
-        }
-
-        async fn adopt(&self, _: &Name, fingerprint: &[u8; 32]) -> Result<u64, Error> {
-            *self.adopted.lock() = Some(*fingerprint);
-            Ok(7)
-        }
-    }
-
     fn refreshed(state: RefreshState) -> ContextRefreshInfo {
         ContextRefreshInfo {
             namespace: "/home/bob".into(),
@@ -1009,36 +943,5 @@ mod tests {
                 .refusal()
                 .is(code::NEWEST_UNCONFIRMED)
         );
-    }
-
-    #[tokio::test]
-    async fn a_device_holding_nothing_adopts_only_with_the_expected_fingerprint() {
-        let ns: Name = "/home/bob".parse().unwrap();
-        let source = FakeSource {
-            refresh: None,
-            adopted: Mutex::new(None),
-        };
-        let refused = fetch_newest(&source, &ns, None, true).await.unwrap_err();
-        assert!(refused.refusal().is(code::NEWEST_NOT_HELD));
-        assert_eq!(refused.refusal().param("namespace"), Some("/home/bob"));
-        assert!(source.adopted.lock().is_none());
-        let newest = fetch_newest(&source, &ns, Some([9; 32]), false)
-            .await
-            .unwrap();
-        assert_eq!((newest.version, newest.confirmed), (7, true));
-        assert_eq!(*source.adopted.lock(), Some([9; 32]));
-
-        let held = FakeSource {
-            refresh: Some(refreshed(RefreshState::Current)),
-            adopted: Mutex::new(None),
-        };
-        assert_eq!(
-            fetch_newest(&held, &ns, Some([9; 32]), false)
-                .await
-                .unwrap()
-                .version,
-            4
-        );
-        assert!(held.adopted.lock().is_none(), "held: never adopted");
     }
 }

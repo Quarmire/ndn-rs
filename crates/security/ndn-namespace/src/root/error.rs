@@ -427,6 +427,18 @@ impl From<RecoveryError> for RootError {
             E::Role(error) => {
                 RootError::new(code::ROOT_BAD_REQUEST, "a name is refused").with("error", error)
             }
+            E::VersionNotAfter {
+                namespace,
+                version,
+                asked,
+            } => RootError::new(
+                code::ROOT_BAD_REQUEST,
+                "a recovery signs a version after the one it recovers from",
+            )
+            .with("namespace", namespace)
+            .with("version", version)
+            .with("asked", asked)
+            .with("error", &e),
             _ => return local(e),
         };
         refused.caused_by(e)
