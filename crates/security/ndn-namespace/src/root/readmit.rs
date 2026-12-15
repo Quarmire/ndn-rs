@@ -155,6 +155,7 @@ pub async fn readmit(
         &root.store,
         secrets,
         VersionChange::Readmit { key: key.clone() },
+        &ending,
     )
     .await?;
     let bump = bump_context_readmitting(signer.as_ref(), &root.data, &key, &adding, &to_end).await;

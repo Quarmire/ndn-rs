@@ -309,10 +309,13 @@ impl Ending {
         self.keys.is_empty()
     }
 
-    /// Without the keys of `revoked`: a revocation that names a key decides
-    /// its cut (or none) itself.
-    pub(super) fn without(mut self, revoked: &[Name]) -> Self {
-        self.keys.retain(|(e, _)| !revoked.contains(&e.key));
+    /// Without the key `cut_of`, when given: the revocation's own cut is
+    /// for that key, and a key has one cut. A key the revocation names
+    /// without a cut of its own keeps the ending's.
+    pub(super) fn without_cut_of(mut self, cut_of: Option<&Name>) -> Self {
+        if let Some(key) = cut_of {
+            self.keys.retain(|(e, _)| e.key != *key);
+        }
         self
     }
 }
@@ -405,7 +408,7 @@ pub struct Ended {
 /// [`Ending`] into its one version instead. Refusals:
 /// `nothing-to-sign` (no key has a cut file), the running device's, the
 /// manifest's, if its cut has one (`cut-refused`), the secret's and `root-not-unlocked`,
-/// `version-not-taken`, `hand-over-unknown` (params `keys`, `ended`).
+/// `version-not-taken`, `hand-over-unknown` (param `ended`).
 pub async fn end(
     planned: EndPlan,
     pib_dir: &Path,

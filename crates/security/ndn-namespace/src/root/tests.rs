@@ -1004,7 +1004,10 @@ async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
         secrets.asked().last(),
         Some(&SecretRequest {
             kind: SecretKind::RootPassphrase,
-            purpose: SecretPurpose::SignVersion(VersionChange::Revoke { name: key }),
+            purpose: SecretPurpose::SignVersion {
+                change: VersionChange::Revoke { name: key },
+                ending: Vec::new(),
+            },
             confirm: false,
         })
     );
@@ -1025,6 +1028,21 @@ async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
     assert_code(&refused, code::ROOT_NOT_UNLOCKED);
     assert_eq!(refused.param("cause"), Some("wrong-secret"));
     assert_eq!(versions(&pib), (2, 1));
+
+    // A version that ends keys says which, as the root's secret is asked.
+    let ending = desk_ending(&pib, now_ms());
+    let desk = ending.keys()[0].0.key.clone();
+    let plan = revoke::plan(&pib, None, &tablet, None, None).unwrap();
+    revoke::revoke(plan, &tablet, ending, &pib, &Device::NotRunning, &secrets)
+        .await
+        .unwrap();
+    assert_eq!(
+        secrets.asked().last().map(|r| &r.purpose),
+        Some(&SecretPurpose::SignVersion {
+            change: VersionChange::Revoke { name: tablet },
+            ending: vec![desk],
+        })
+    );
 }
 
 #[tokio::test]
@@ -1198,6 +1216,29 @@ async fn a_revocation_ends_the_pending_keys_in_its_one_version() {
     assert!(held.revocation_cut(&desk).is_some());
     let pending = end_keys::pending(&pib, None, Some(&n("/a")), now).unwrap();
     assert!(pending.ending.is_empty(), "{:?}", pending.ending);
+}
+
+/// R43: a revocation naming a key to end without a cut of its own keeps
+/// the ending's cut for it, so what the key published honestly stays
+/// accepted.
+#[tokio::test]
+async fn a_revocation_of_a_key_to_end_keeps_the_endings_cut() {
+    let (_dir, pib) = two_roots().await;
+    let secrets = Secrets::new(b"unused");
+    let ending = desk_ending(&pib, now_ms());
+    let desk = ending.keys()[0].0.key.clone();
+
+    let planned = revoke::plan(&pib, None, &desk, None, None).unwrap();
+    let revoked = revoke::revoke(planned, &desk, ending, &pib, &Device::NotRunning, &secrets)
+        .await
+        .unwrap();
+    assert_eq!(revoked.ended.keys().len(), 1);
+    let (held, _) = read_stored_context(&pib, &n("/a")).unwrap().unwrap();
+    assert!(held.is_revoked(&desk));
+    assert!(
+        held.revocation_cut(&desk).is_some(),
+        "the ending's cut is kept"
+    );
 }
 
 /// R43: any root operation carries the ending, here setting the

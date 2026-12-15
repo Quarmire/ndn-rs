@@ -1141,10 +1141,12 @@ key of its own. Their outcomes return it as `ended`; a version not taken names
 its keys in the param `ended`. An ending planned against another version is
 refused before the root unlocks (`cut-refused`, `part` `ending`: plan the keys
 to end again, or sign without them); so is an ending cut whose manifest cannot
-be stored. A key the revocation names itself is revoked as it says, never by
-the ending's cut. The operation's own `nothing-to-sign` is decided first: an
-ending never makes an otherwise empty operation sign. A re-admission into a
-key no revocation names (an orphan cut) is `readmit-no-cut`.
+be stored. A revocation's own cut decides its key; a key it names without a
+cut of its own keeps the ending's cut. The root's secret is asked naming the
+keys ended (`SecretPurpose::SignVersion { change, ending }`). The operation's
+own `nothing-to-sign` is decided first: an ending never makes an otherwise
+empty operation sign. A re-admission into a key no revocation names (an
+orphan cut) is `readmit-no-cut`.
 
 **Namespaces.** A PIB can hold the roots of several namespaces, one root store
 each. Every operation acts on one namespace and changes only its root, held
@@ -1272,7 +1274,7 @@ params too; a param shown `?` is set only when it applies.
 | `hand-over-unanswered` | 504 | yes | wait | `version`, `waits` | the device never answered; it may still take the version |
 | `version-not-stored` | 500 | no | fix-local | `error` | no device runs, and the version could not be kept for its next start |
 | `version-not-taken` | 409 | no | other | `version`, `held_version`; cause; the operation's, as for `hand-over-unknown` | the signed version was not taken: nothing changed (what was made for it is undone) |
-| `hand-over-unknown` | 504 | yes | wait | `version`, `held_version`; cause; the operation's: `keys` and `name` (revoke, and `lost` with a cut: the loss time signed into it, RFC 3339), `key` and `names` (readmit), `key` (kit), `namespace` (schema), `root_key`, `ca_key`, `device_key`, `pib` (recover) | whether the device took the version is not known; it may still. Asking again once it is idle settles it (a revocation with a cut: with exactly that `lost` as `--lost`, so the same version is signed) |
+| `hand-over-unknown` | 504 | yes | wait | `version`, `held_version`; cause; the operation's: `keys` and `name` (revoke, and `lost` with a cut: the loss time signed into it, RFC 3339), `key` and `names` (readmit), `key` (kit), `namespace` (schema), `root_key`, `ca_key`, `device_key`, `pib` (recover); `ended` (`, `-separated) when the version also ends keys to end (end keys: `ended` alone) | whether the device took the version is not known; it may still. Asking again once it is idle settles it (a revocation with a cut: with exactly that `lost` as `--lost`, so the same version is signed) |
 | `schema-not-generated` | 500 | no | fix-local | `namespace`, `error` | the namespace's schema could not be generated |
 | `schema-narrowing` | 409 | no | fix-request | `namespace`, `version`, `what` (`rules`, `link`, `relays`), `removed` (`; `-separated) | the update narrows what devices may do; it is signed only with consent to narrow |
 | `schema-unreadable` | 500 | no | fix-local | `blob`, `format` (`lvs`, `native`), `error` | a schema blob of the held context cannot be read (one of the blobs of a schema view) |

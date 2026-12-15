@@ -361,7 +361,7 @@ fn revocations_with_cuts(
 /// them, orphan cuts of `ctx` ([`orphan_cuts`]) dropped: the one way a
 /// version revokes keys, for [`bump_context_revoking`] and for the keys to
 /// end every other root operation carries ([`KeysToEnd`]).
-fn with_revocations(
+pub(crate) fn with_revocations(
     ctx: &SignedTrustContext,
     next: SignedTrustContext,
     added: &[Name],

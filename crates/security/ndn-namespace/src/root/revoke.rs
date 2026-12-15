@@ -222,9 +222,9 @@ pub async fn revoke(
     if let Some(ms) = cut.as_ref().and_then(|c| c.cut.lost_at()) {
         params.push(("lost", format_when(ms)));
     }
-    // A key the revocation names is revoked as it says (its cut, or none),
-    // never by a cut the ending carries for it.
-    let ending = ending.without(&keys);
+    // The revocation's own cut decides its key; a key it names without
+    // one keeps the ending's cut, so what it published honestly stays.
+    let ending = ending.without_cut_of(cut.as_ref().map(|c| c.cut.key()));
     let (bump, handed_over) = sign_revoking(
         &root,
         &keys,
@@ -290,7 +290,7 @@ pub(super) async fn sign_revoking(
     revoking.extend(to_end.keys);
     let mut cuts: Vec<_> = cut.iter().map(|c| c.cut.clone()).collect();
     cuts.extend(to_end.cuts);
-    let signer = unlock_root(&root.store, secrets, change).await?;
+    let signer = unlock_root(&root.store, secrets, change, ending).await?;
     let bump = bump_context_revoking(signer.as_ref(), &root.data, &revoking, &cuts).await;
     // The root signed its one version: drop it now (a software key is
     // zeroed). The running device gets only the signed version.

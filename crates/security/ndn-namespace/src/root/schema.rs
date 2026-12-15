@@ -344,6 +344,7 @@ pub async fn update(
         VersionChange::UpdateSchema {
             namespace: namespace.clone(),
         },
+        &ending,
     )
     .await?;
     let signed = bump_context_schema(
@@ -526,6 +527,7 @@ pub async fn set_data_requires_cut(
         VersionChange::DataRequiresCut {
             namespace: namespace.clone(),
         },
+        &ending,
     )
     .await?;
     let bump = bump_context_data_requires_cut(signer.as_ref(), &root.data, &roles, &to_end).await;

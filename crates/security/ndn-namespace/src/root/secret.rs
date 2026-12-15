@@ -76,8 +76,12 @@ pub enum VersionChange {
 pub enum SecretPurpose {
     /// Creating a namespace root (init, or a recovery's new root).
     CreateRoot,
-    /// Unlocking the root to sign a new version.
-    SignVersion(VersionChange),
+    /// Unlocking the root to sign a new version making `change`, and
+    /// ending the keys `ending` in it (none: empty).
+    SignVersion {
+        change: VersionChange,
+        ending: Vec<Name>,
+    },
     /// Unlocking the root to move it to another store.
     MoveRoot,
     /// Sealing the root in its new store.

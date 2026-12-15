@@ -149,18 +149,22 @@ fn pib_unreadable(pib_dir: &Path, e: ndn_security::PibError) -> RootError {
         .caused_by(e)
 }
 
-/// The root of `store`, unlocked to sign `change` (its secret asked of
-/// `secrets`). A store that does not unlock is `root-not-unlocked`. Drop
-/// the signer right after signing.
+/// The root of `store`, unlocked to sign `change` ending `ending` (its
+/// secret asked of `secrets`, naming both). A store that does not unlock
+/// is `root-not-unlocked`. Drop the signer right after signing.
 pub(crate) async fn unlock_root(
     store: &RootStore,
     secrets: &dyn SecretSource,
     change: VersionChange,
+    ending: &end_keys::Ending,
 ) -> Result<Arc<dyn Signer>, RootError> {
     let unlock = secret::root_secret(
         secrets,
         store.unlock_kind(),
-        SecretPurpose::SignVersion(change),
+        SecretPurpose::SignVersion {
+            change,
+            ending: ending.keys().iter().map(|(e, _)| e.key.clone()).collect(),
+        },
         false,
     )
     .await?;

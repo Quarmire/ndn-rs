@@ -327,6 +327,7 @@ pub async fn create(
             VersionChange::AddKit {
                 namespace: namespace.clone(),
             },
+            &ending,
         )
         .await?;
         let bump = add_recovery_anchor(root.as_ref(), &held_data, &anchor, &to_end).await;
@@ -547,6 +548,7 @@ pub async fn revoke(
         &store,
         secrets,
         VersionChange::RevokeKit { key: key.clone() },
+        &ending,
     )
     .await?;
     let bump = remove_recovery_anchor(root.as_ref(), &held_data, key, &to_end).await;

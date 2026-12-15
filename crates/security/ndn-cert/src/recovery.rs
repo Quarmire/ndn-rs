@@ -81,6 +81,7 @@ use zeroize::Zeroizing;
 use crate::ca::{deserialize_cert, serialize_cert};
 use crate::context_update::{
     BumpError, ContextBump, KeysToEnd, UpdateRefusal, check_cut, open_context_update,
+    with_revocations,
 };
 use crate::error::CertError;
 use crate::namespace::{
@@ -842,10 +843,15 @@ pub async fn remove_recovery_anchor(
         return Err(RecoveryError::RemovesSigner(key.to_string()));
     }
     next.anchors().retain(|name, _| key_name_of(name) != *key);
-    let mut next = next.without_key_roles(|_, k| k == key);
-    if !next.is_revoked(key) {
-        next = next.with_revocation(key.clone());
-    }
+    let next = next.without_key_roles(|_, k| k == key);
+    // Revoked by the one step every revoking version takes: orphan cuts
+    // the held version carries are dropped with it.
+    let revoking: &[Name] = if ctx.is_revoked(key) {
+        &[]
+    } else {
+        std::slice::from_ref(key)
+    };
+    let next = with_revocations(&ctx, next, revoking, &[]);
     let ended = ending.to_add(&ctx).map_err(RecoveryError::Cut)?;
     finish(signer, &ctx, ending.apply(&ctx, next, &ended)).await
 }

@@ -294,6 +294,34 @@ async fn an_orphan_cut_is_never_carried_into_a_revocation() {
     );
 }
 
+/// A recovery kit revoked drops an orphan cut the held version carries, as
+/// every version that revokes a key does (the kit's key is revoked).
+#[tokio::test]
+async fn revoking_a_kit_drops_an_orphan_cut() {
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let seed = RecoverySeed::generate().unwrap();
+    let kit = recovery_anchor(Arc::new(seed.signer(&n("/home/bob"))))
+        .await
+        .unwrap();
+    let none = ndn_cert::KeysToEnd::default();
+    let with_kit = add_recovery_anchor(root.as_ref(), &root_dev.held(), &kit, &none)
+        .await
+        .unwrap()
+        .data;
+    let planted = root_dev
+        .plant_orphan(&with_kit, &cut_of(&tablet(), 9, 99))
+        .await;
+    let removed = remove_recovery_anchor(root.as_ref(), &planted, &kit.key_name(), &none)
+        .await
+        .unwrap();
+    assert!(removed.context.is_revoked(&kit.key_name()));
+    assert!(
+        removed.context.revocation_cut(&tablet()).is_none(),
+        "the orphan cut is not carried"
+    );
+}
+
 /// Every version the root device makes from one holding a cut carries it
 /// verbatim: another revocation, a schema update, a recovery kit added and
 /// a kit revoked, a re-admission into another key's cut.
