@@ -26,6 +26,8 @@ mod faces_create_idempotent;
 mod faces_update_tier2;
 #[path = "heap_over_ipc.rs"]
 mod heap_over_ipc;
+#[path = "identify_peer.rs"]
+mod identify_peer;
 #[path = "ipc_seam.rs"]
 mod ipc_seam;
 #[path = "local_operator_commands.rs"]

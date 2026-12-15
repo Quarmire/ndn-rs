@@ -14,6 +14,7 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use ndn_transport::face::ScopePolicy;
 use ndn_transport::{FaceId, FaceKind, PeerCredentials, SideTlvCodec, StreamFace};
 
 use super::operators::ProgramPeers;
@@ -28,9 +29,10 @@ pub type IpcFace = StreamFace<DynRead, DynWrite, SideTlvCodec>;
 /// An IPC face. `creds` are the peer credentials the operating system
 /// reported for the socket, or `None` where it reports none (a Windows named
 /// pipe). The face is a program face
-/// ([`ndn_transport::FaceTrust::Program`]) only when the credentials exist
-/// and `peers` admits them; otherwise its Data is validated. The socket is
-/// world-connectable, so being identified is not enough.
+/// ([`ndn_transport::FaceTrust::Program`]) only when `program` — the caller
+/// found `creds` admitted by its [`ProgramPeers`]; otherwise its Data is
+/// validated. The socket is world-connectable, so being identified is not
+/// enough.
 ///
 /// The face carries side frames: its pump (the task that writes queued records) is spawned
 /// here and ends when the face is dropped. Call it from within a Tokio runtime.
@@ -40,15 +42,12 @@ fn make_face(
     uri: String,
     r: DynRead,
     w: DynWrite,
+    program: bool,
     creds: Option<PeerCredentials>,
-    peers: &ProgramPeers,
 ) -> IpcFace {
     let face =
         StreamFace::new(id, kind, None, Some(uri), r, w, SideTlvCodec).with_peer_credentials(creds);
-    let face = match creds {
-        Some(c) if peers.contains(&c) => face.program_peer(),
-        _ => face,
-    };
+    let face = if program { face.program_peer() } else { face };
     let (face, pump) = face.with_side_lane();
     tokio::spawn(pump.run());
     face
@@ -69,6 +68,113 @@ pub(crate) fn unix_peer_credentials(stream: &tokio::net::UnixStream) -> Option<P
             tracing::warn!(error = %e, "could not read peer credentials of local socket");
             None
         }
+    }
+}
+
+/// Whether `creds` make a program face under `peers`: the kernel reported
+/// them and the policy admits them.
+fn is_program_peer(creds: Option<PeerCredentials>, peers: &ProgramPeers) -> bool {
+    creds.is_some_and(|c| peers.contains(&c))
+}
+
+/// A connection [`IpcListener::accept_peer`] took that is not yet a face:
+/// nothing it sends reaches the forwarder until [`admit`](Self::admit) makes
+/// its face. Identify the peer first — its kernel credentials, its socket
+/// (a pidfd from `SO_PEERPIDFD`, `SO_PEERSEC`, the Flatpak id under its
+/// pidfd's `/proc` entry) — then admit or [`refuse`](Self::refuse) it.
+/// Dropping it closes the socket, as a refusal does.
+pub struct AcceptedPeer {
+    socket: PlatformSocket,
+    uri: String,
+    creds: Option<PeerCredentials>,
+    /// The listener's [`ProgramPeers`] admit `creds`.
+    program: bool,
+}
+
+impl AcceptedPeer {
+    /// The credentials the kernel reported for the socket when it was
+    /// accepted; `None` where it reports none (a Windows named pipe) or
+    /// refused. The pid is the connecting process's at `connect` time and may
+    /// since have been reused: to act on the process, take a pidfd from the
+    /// socket (`SO_PEERPIDFD`) and refuse the peer when the kernel has none.
+    pub fn credentials(&self) -> Option<PeerCredentials> {
+        self.creds
+    }
+
+    /// The listener's URI (`unix://<path>`, `pipe://<path>`).
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// The accepted socket, to identify the peer by. Only identify with it:
+    /// bytes read here never reach the face, bytes written here precede the
+    /// face's, and a descriptor duplicated from it outlives a refusal.
+    #[cfg(unix)]
+    pub fn socket(&self) -> &tokio::net::UnixStream {
+        &self.socket
+    }
+
+    /// The accepted pipe instance, to identify the peer by (see
+    /// [`socket`](Self::socket) for what not to do with it).
+    #[cfg(windows)]
+    pub fn pipe(&self) -> &tokio::net::windows::named_pipe::NamedPipeServer {
+        &self.socket
+    }
+
+    /// Make the peer's face, of `kind`, with its trust fixed before its reader
+    /// starts. It is a program face ([`ndn_transport::FaceTrust::Program`])
+    /// only when `require_validation` is false *and* the listener's
+    /// [`ProgramPeers`] admit the peer's kernel credentials; otherwise its Data
+    /// is validated. Identification can demand validation, never grant trust
+    /// the policy withholds.
+    ///
+    /// `kind` must be a local kind (`FaceKind::App` for clients; the socket
+    /// frames bare TLV). `FaceKind::Management` grants operator authority over
+    /// the forwarder, whatever the trust: give it only to peers you would let
+    /// run the forwarder. A non-local kind is refused with `InvalidInput` and
+    /// the socket closed.
+    ///
+    /// Call it from within a Tokio runtime (the face's side-frame pump is
+    /// spawned here).
+    pub fn admit(
+        self,
+        id: FaceId,
+        kind: FaceKind,
+        require_validation: bool,
+    ) -> io::Result<IpcFace> {
+        if kind.scope_policy() != ScopePolicy::AlwaysLocal {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a local socket's face cannot be of the non-local kind {kind:?}; the peer at \
+                     {} was closed. Admit it as FaceKind::App (a client) or FaceKind::Management",
+                    self.uri
+                ),
+            ));
+        }
+        let (r, w) = split(self.socket);
+        Ok(make_face(
+            id,
+            kind,
+            self.uri,
+            r,
+            w,
+            self.program && !require_validation,
+            self.creds,
+        ))
+    }
+
+    /// Refuse the peer: close its socket, so nothing it sent reaches the
+    /// forwarder, and log why. The peer sees its connection closed; `reason`
+    /// should say why and what the peer's owner can do about it.
+    pub fn refuse(self, reason: &str) {
+        tracing::info!(
+            target: "face.system",
+            uri = %self.uri,
+            credentials = ?self.creds,
+            reason = ?reason,
+            "local peer refused; its socket is closed"
+        );
     }
 }
 
@@ -105,13 +211,25 @@ impl IpcListener {
         self.accept_as(face_id, FaceKind::Management).await
     }
 
-    /// Accept a connection with an explicit [`FaceKind`]. Use
-    /// `FaceKind::App` for ordinary client connections that should *not*
-    /// inherit operator-level management trust (privileged verbs then go
-    /// through signed-command auth, not face-kind).
+    /// Accept a connection with an explicit [`FaceKind`]: the peer is admitted
+    /// at once ([`AcceptedPeer::admit`], validated unless [`ProgramPeers`]
+    /// admit it). Use `FaceKind::App` for ordinary client connections that
+    /// should *not* inherit operator-level management trust (privileged verbs
+    /// then go through signed-command auth, not face-kind).
     pub async fn accept_as(&self, face_id: FaceId, kind: FaceKind) -> io::Result<IpcFace> {
-        let (r, w, uri, creds) = self.inner.accept().await?;
-        Ok(make_face(face_id, kind, uri, r, w, creds, &self.peers))
+        self.accept_peer().await?.admit(face_id, kind, false)
+    }
+
+    /// Accept a connection without making its face: identify the peer, then
+    /// admit or refuse it ([`AcceptedPeer`]). Cancel-safe.
+    pub async fn accept_peer(&self) -> io::Result<AcceptedPeer> {
+        let (socket, uri, creds) = self.inner.accept().await?;
+        Ok(AcceptedPeer {
+            program: is_program_peer(creds, &self.peers),
+            socket,
+            uri,
+            creds,
+        })
     }
 
     pub fn cleanup(&self) {
@@ -135,8 +253,8 @@ pub async fn ipc_face_connect(id: FaceId, path: &str) -> io::Result<IpcFace> {
         uri,
         r,
         w,
+        is_program_peer(creds, &ProgramPeers::this_user()),
         creds,
-        &ProgramPeers::this_user(),
     ))
 }
 
@@ -169,8 +287,8 @@ pub fn ipc_face_from_raw_fd(
         format!("fd://{fd}"),
         Box::new(r),
         Box::new(w),
+        is_program_peer(creds, &ProgramPeers::this_user()),
         creds,
-        &ProgramPeers::this_user(),
     ))
 }
 
@@ -208,12 +326,11 @@ impl PlatformListener {
         })
     }
 
-    async fn accept(&self) -> io::Result<(DynRead, DynWrite, String, Option<PeerCredentials>)> {
+    async fn accept(&self) -> io::Result<(PlatformSocket, String, Option<PeerCredentials>)> {
         let (stream, _) = self.listener.accept().await?;
         let creds = unix_peer_credentials(&stream);
-        let (r, w) = stream.into_split();
         let uri = format!("unix://{}", self.path);
-        Ok((Box::new(r), Box::new(w), uri, creds))
+        Ok((stream, uri, creds))
     }
 
     fn cleanup(&self) {
@@ -223,6 +340,15 @@ impl PlatformListener {
     fn uri(&self) -> &str {
         &self.path
     }
+}
+
+#[cfg(unix)]
+type PlatformSocket = tokio::net::UnixStream;
+
+#[cfg(unix)]
+fn split(socket: PlatformSocket) -> (DynRead, DynWrite) {
+    let (r, w) = socket.into_split();
+    (Box::new(r), Box::new(w))
 }
 
 #[cfg(unix)]
@@ -261,7 +387,7 @@ impl PlatformListener {
     }
 
     /// Named pipes carry no peer credentials here (`None`).
-    async fn accept(&self) -> io::Result<(DynRead, DynWrite, String, Option<PeerCredentials>)> {
+    async fn accept(&self) -> io::Result<(PlatformSocket, String, Option<PeerCredentials>)> {
         use std::sync::atomic::Ordering;
         use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -274,11 +400,22 @@ impl PlatformListener {
 
         server.connect().await?;
 
-        let (r, w) = tokio::io::split(server);
         let uri = format!("pipe://{}", self.path);
-        Ok((Box::new(r), Box::new(w), uri, None))
+        Ok((server, uri, None))
     }
+}
 
+#[cfg(windows)]
+type PlatformSocket = tokio::net::windows::named_pipe::NamedPipeServer;
+
+#[cfg(windows)]
+fn split(socket: PlatformSocket) -> (DynRead, DynWrite) {
+    let (r, w) = tokio::io::split(socket);
+    (Box::new(r), Box::new(w))
+}
+
+#[cfg(windows)]
+impl PlatformListener {
     fn cleanup(&self) {}
 
     fn uri(&self) -> &str {

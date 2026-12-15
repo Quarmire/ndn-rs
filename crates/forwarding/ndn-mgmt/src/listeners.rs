@@ -4,9 +4,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ndn_engine::ForwarderEngine;
-use ndn_face::local::ProgramPeers;
+use ndn_face::local::{AcceptedPeer, ProgramPeers};
 use ndn_transport::{FaceId, FaceKind};
 use tokio_util::sync::CancellationToken;
 
@@ -47,6 +48,77 @@ pub async fn run_face_listener_as(
     engine: ForwarderEngine,
     cancel: CancellationToken,
 ) {
+    run_face_listener_with(
+        path,
+        peers,
+        move |_, _| Admission::Admit {
+            kind,
+            require_validation: false,
+        },
+        IdentifyLimits::default(),
+        engine,
+        cancel,
+    )
+    .await
+}
+
+/// What [`run_face_listener_with`]'s identifying callback decides for an
+/// accepted connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Make the peer's face, of `kind` (see [`AcceptedPeer::admit`]). With
+    /// `require_validation` its Data is validated even when the listener's
+    /// [`ProgramPeers`] admit the peer; without it, the policy decides.
+    Admit {
+        kind: FaceKind,
+        require_validation: bool,
+    },
+    /// Close the peer's socket: nothing it sent reaches the forwarder.
+    /// `reason` is logged; say why and what the peer's owner can do.
+    Refuse { reason: String },
+}
+
+/// How many peers [`run_face_listener_with`] identifies at once and how long
+/// one may take. A peer that finds the limit reached, or whose identification
+/// outlasts `wait`, is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentifyLimits {
+    pub concurrent: usize,
+    pub wait: Duration,
+}
+
+impl Default for IdentifyLimits {
+    /// Eight at once, five seconds each.
+    fn default() -> Self {
+        Self {
+            concurrent: 8,
+            wait: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Accept NDN face connections on `path`, handing each accepted socket to
+/// `identify` before its face is made: the callback can read the peer's
+/// credentials, take a pidfd from the socket or learn its Flatpak id
+/// ([`AcceptedPeer`]), and then refuse the peer (its socket is closed; nothing
+/// it sent reaches the forwarder) or name its face's kind and whether its Data
+/// must be validated. It is given the [`FaceId`] the face will have.
+/// `peers` bounds program trust as in [`run_face_listener`]: a peer it does
+/// not admit is validated whatever the callback says.
+///
+/// `identify` runs on a blocking thread, at most `limits.concurrent` at once,
+/// so it may read files and sockets the peer influences. A peer that arrives
+/// while that many are being identified, whose identification takes longer
+/// than `limits.wait`, or whose callback panics, is refused. (A callback that
+/// overruns keeps its thread and slot until it returns.)
+pub async fn run_face_listener_with(
+    path: &str,
+    peers: ProgramPeers,
+    identify: impl Fn(FaceId, &AcceptedPeer) -> Admission + Send + Sync + 'static,
+    limits: IdentifyLimits,
+    engine: ForwarderEngine,
+    cancel: CancellationToken,
+) {
     let listener = match ndn_face::local::IpcListener::bind(path) {
         Ok(l) => l.with_program_peers(peers),
         Err(e) => {
@@ -55,25 +127,71 @@ pub async fn run_face_listener_as(
         }
     };
 
-    tracing::info!(target: "face.system", path = %listener.uri(), ?kind, "NDN face listener ready");
+    tracing::info!(target: "face.system", path = %listener.uri(), "NDN face listener ready");
 
+    let identify = Arc::new(identify);
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits.concurrent));
     loop {
-        let face_id = engine.faces().alloc_id();
-        let face = tokio::select! {
+        let peer = tokio::select! {
             _ = cancel.cancelled() => break,
-            r = listener.accept_as(face_id, kind) => match r {
-                Ok(f)  => f,
+            r = listener.accept_peer() => match r {
+                Ok(p) => p,
                 Err(e) => {
                     tracing::warn!(target: "face.system", error = %e, "face-listener: accept error");
+                    // An error that recurs at once (out of descriptors) must
+                    // not spin the task.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
             },
         };
-
-        tracing::debug!(target: "face.system", face = %face_id, ?kind, "face-listener: accepted connection");
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            peer.refuse(&format!(
+                "the forwarder is identifying {} other peers already; connect again shortly",
+                limits.concurrent
+            ));
+            continue;
+        };
+        let face_id = engine.faces().alloc_id();
+        let (identify, engine) = (identify.clone(), engine.clone());
         // Per-connection child token isolates teardown to one peer.
         let conn_cancel = cancel.child_token();
-        engine.add_face(face, conn_cancel);
+        tokio::spawn(async move {
+            let job = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let admission = identify(face_id, &peer);
+                (peer, admission)
+            });
+            let (peer, admission) = match tokio::time::timeout(limits.wait, job).await {
+                Ok(Ok(decided)) => decided,
+                Ok(Err(e)) => {
+                    tracing::warn!(target: "face.system", error = %e, "face-listener: the identifying callback failed; the peer is refused (its socket closed)");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(target: "face.system", wait = ?limits.wait, "face-listener: identifying a peer took too long; it is refused (its socket closes when the callback returns)");
+                    return;
+                }
+            };
+            match admission {
+                Admission::Refuse { reason } => peer.refuse(&reason),
+                Admission::Admit { .. } if conn_cancel.is_cancelled() => {
+                    peer.refuse("the listener stopped while the peer was being identified");
+                }
+                Admission::Admit {
+                    kind,
+                    require_validation,
+                } => match peer.admit(face_id, kind, require_validation) {
+                    Ok(face) => {
+                        tracing::debug!(target: "face.system", face = %face_id, ?kind, "face-listener: accepted connection");
+                        engine.add_face(face, conn_cancel);
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "face.system", error = %e, "face-listener: peer not admitted");
+                    }
+                },
+            }
+        });
     }
 
     listener.cleanup();

@@ -38,8 +38,8 @@ pub mod listeners;
 pub use listeners::mount_app_face_from_fd;
 #[cfg(not(target_arch = "wasm32"))]
 pub use listeners::{
-    UdpListener, bind_udp_listener, run_face_listener, run_face_listener_as, run_tcp_listener,
-    run_udp_listener,
+    Admission, IdentifyLimits, UdpListener, bind_udp_listener, run_face_listener,
+    run_face_listener_as, run_face_listener_with, run_tcp_listener, run_udp_listener,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use modules::MgmtAccessPolicy;
@@ -509,6 +509,7 @@ pub fn approval_row(record: &ndn_cert::ApprovalRecord) -> ndn_mgmt_wire::Pending
         reason,
         invite_id: record.invite_id.clone().unwrap_or_default(),
         suggested_device: record.suggested_device.clone().unwrap_or_default(),
+        endpoints: record.endpoints.iter().map(ToString::to_string).collect(),
     }
 }
 

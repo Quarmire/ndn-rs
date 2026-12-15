@@ -21,7 +21,7 @@ pub use in_proc::{InProcFace, InProcHandle};
 pub type AppFace = InProcFace;
 #[cfg(unix)]
 pub use ipc::ipc_face_from_raw_fd;
-pub use ipc::{IpcFace, IpcListener, ipc_face_connect};
+pub use ipc::{AcceptedPeer, IpcFace, IpcListener, ipc_face_connect};
 pub use operators::ProgramPeers;
 
 #[cfg(unix)]

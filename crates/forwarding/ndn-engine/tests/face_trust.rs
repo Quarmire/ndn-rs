@@ -418,6 +418,56 @@ async fn forged_data_on_a_unix_socket_of_another_user_is_refused_and_never_cache
     rig.shutdown.shutdown().await;
 }
 
+/// The upstream is a Unix socket of this process's own user — a program peer
+/// — whose listener's identifying callback asked for its Data to be validated
+/// (a sandboxed app, say). The face is validated from the start.
+async fn rig_unix_identified_as_validated() -> Rig {
+    let (engine, shutdown, consumer, _) = build(false).await;
+    let path = unique_socket_path("identified");
+    let listener = IpcListener::bind(path.to_str().unwrap()).unwrap();
+    let (client, accepted) = bounded(
+        "the dial of the rig's Unix socket and the listener's accept of it",
+        "the dial reached no listener or a listener of another rig, so the accept never saw its \
+         client",
+        async {
+            tokio::join!(
+                ipc_face_connect(FaceId(0), path.to_str().unwrap()),
+                listener.accept_peer()
+            )
+        },
+    )
+    .await;
+    let face = accepted
+        .unwrap()
+        .admit(FaceId(UPSTREAM), FaceKind::App, true)
+        .unwrap();
+    engine.add_face(face, CancellationToken::new());
+    listener.cleanup();
+    Rig {
+        consumer,
+        peer: Peer::Wire(Face::from_transport(client.unwrap())),
+        engine,
+        shutdown,
+    }
+}
+
+/// A program peer whose listener's callback said its Data must be validated
+/// gets a validated face: the first packet it sends, a forged Data, is
+/// refused and never cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_packet_of_a_face_its_listener_requires_validated_is_validated() {
+    let rig = rig_unix_identified_as_validated().await;
+    let out = forge_through(&rig).await;
+    let first = out.first.expect("the consumer hears back");
+    assert!(
+        !is_data(&first),
+        "forged Data on a face its listener required validated was delivered"
+    );
+    assert_eq!(refusal_of(&first), Some(Refusal::UntrustedRoot));
+    assert!(out.asked_again, "the forgery was cached");
+    rig.shutdown.shutdown().await;
+}
+
 const REQUESTER: u64 = 3;
 
 /// Whose command the forwarder is serving when it opens the upstream face.
