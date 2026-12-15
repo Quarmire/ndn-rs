@@ -547,6 +547,24 @@ impl MgmtClient {
             .await
     }
 
+    /// `links/undial-recovery`: take down the first-contact link a
+    /// [`link_dial_recovery`](Self::link_dial_recovery) made, by the key
+    /// (64 hex digits) its answer named. The command Interest lives
+    /// `timeout`, and so does the wait. Success carries a detail as JSON in
+    /// `status_text`; a refusal carries a `TrustRefusal` as JSON.
+    pub async fn link_undial_recovery(
+        &self,
+        key: &str,
+        timeout: std::time::Duration,
+    ) -> Result<ControlResponse, ForwarderError> {
+        let params = ControlParameters {
+            uri: Some(key.to_owned()),
+            ..Default::default()
+        };
+        self.deferred_command(module::LINKS, verb::UNDIAL_RECOVERY, &params, timeout)
+            .await
+    }
+
     /// A `links/*` command on the link labelled `label`: the answer is a
     /// detail as JSON in the status text.
     async fn link_command(

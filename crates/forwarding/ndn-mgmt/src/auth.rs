@@ -298,6 +298,16 @@ const TRUST_ADMIN_VERBS: &[(&[u8], &[u8])] = &[
         ndn_mgmt_wire::nfd_command::module::SECURITY,
         ndn_mgmt_wire::nfd_command::verb::CONTEXT_ADOPT,
     ),
+    // A recovery's first-contact links route a namespace's trust context
+    // (only a recovery, itself a trust change, dials them).
+    (
+        ndn_mgmt_wire::nfd_command::module::LINKS,
+        ndn_mgmt_wire::nfd_command::verb::DIAL_RECOVERY,
+    ),
+    (
+        ndn_mgmt_wire::nfd_command::module::LINKS,
+        ndn_mgmt_wire::nfd_command::verb::UNDIAL_RECOVERY,
+    ),
     (
         ndn_mgmt_wire::nfd_command::module::SECURITY,
         ndn_mgmt_wire::nfd_command::verb::ENROLL,
@@ -788,6 +798,11 @@ mod trust_admin_tests {
         assert!(is_trust_admin_verb(b"security", b"context-refresh"));
         assert!(is_trust_admin_verb(b"security", b"context-update"));
         assert!(is_trust_admin_verb(b"security", b"context-forget"));
+        // A recovery's first-contact links route a namespace's trust
+        // context: as much a trust change as the adoption they serve.
+        assert!(is_trust_admin_verb(b"links", b"dial-recovery"));
+        assert!(is_trust_admin_verb(b"links", b"undial-recovery"));
+        assert!(!is_trust_admin_verb(b"links", b"connect"));
         assert!(is_trust_admin_verb(b"security", b"renew"));
         assert!(!is_trust_admin_verb(b"security", b"transit"));
         assert_eq!(

@@ -114,6 +114,13 @@ pub mod verb {
     /// namespace in `ControlParameters.name` over that link: what a recovery
     /// fetches there verifies on its own.
     pub const DIAL_RECOVERY: &[u8] = b"dial-recovery";
+    /// `links/undial-recovery` — take down the first-contact link a
+    /// `dial-recovery` made, named by the key its handshake proved
+    /// (`ControlParameters.uri`, 64 hex digits, as `dial-recovery`'s answer
+    /// gave it), unless it has shown a certificate this node holds since:
+    /// once a recovery knows its newest version, whoever answered keeps no
+    /// route of the namespace.
+    pub const UNDIAL_RECOVERY: &[u8] = b"undial-recovery";
 
     pub const ADD_NEXTHOP: &[u8] = b"add-nexthop";
     pub const REMOVE_NEXTHOP: &[u8] = b"remove-nexthop";
