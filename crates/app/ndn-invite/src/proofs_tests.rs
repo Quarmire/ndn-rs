@@ -1,17 +1,16 @@
 //! The secret and its proofs (`proofs.rs`): commitment, proof key, ask and
-//! answer proofs, hint token, keyed fingerprint. The labels are wire: a test
-//! recomputes each with the audited crates and the label spelled out.
+//! answer proofs, and the derivations ndn-pair-code holds (hint token, keyed
+//! fingerprint). The labels are wire: a test recomputes each with the audited
+//! crates and the label spelled out.
 
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use ndn_foundation_types::Name;
 use sha2::{Digest, Sha256};
 
-use crate::proofs::{
-    SECRET_LEN, ask_proof, ask_proves, commitment, hint_token, keyed_fingerprint,
-    keyed_fingerprint_matches, proof_key,
-};
-use crate::short::SHORT_FINGERPRINT_LEN;
+use ndn_pair_code::{SECRET_LEN, SHORT_FINGERPRINT_LEN, hint_token, keyed_fingerprint};
+
+use crate::proofs::{ask_proof, ask_proves, commitment, proof_key};
 use crate::wire::{NONCE_LEN, OFFER_ID_LEN, offer_name};
 
 fn n(s: &str) -> Name {
@@ -117,46 +116,4 @@ fn the_proof_key_is_bound_to_the_offer_name() {
     let secret = [0x31; SECRET_LEN];
     let other = offer_name(&n("/alice/laptop"), &[9; OFFER_ID_LEN]);
     assert_ne!(proof_key(&secret, &offer()), proof_key(&secret, &other));
-}
-
-/// The keyed fingerprint a named namespace's short code carries: ten octets
-/// that depend on the code's secret and on the whole anchor fingerprint, and
-/// are not the anchor's own octets; a verifier compares it in constant time and
-/// refuses a tag of another length.
-#[test]
-fn the_keyed_fingerprint_depends_on_the_secret_and_the_whole_anchor() {
-    let secret: [u8; SECRET_LEN] = core::array::from_fn(|i| (i * 17 + 3) as u8);
-    let anchor: [u8; 32] = core::array::from_fn(|i| (i * 7 + 1) as u8);
-    let tag = keyed_fingerprint(&secret, &anchor);
-    assert_eq!(tag.len(), SHORT_FINGERPRINT_LEN);
-    assert_eq!(tag, keyed_fingerprint(&secret, &anchor), "deterministic");
-    assert_ne!(
-        tag[..],
-        anchor[..SHORT_FINGERPRINT_LEN],
-        "not the plain truncation"
-    );
-    let mut other_secret = secret;
-    other_secret[15] ^= 1;
-    assert_ne!(tag, keyed_fingerprint(&other_secret, &anchor));
-    // An anchor that differs only past the first ten octets gives another tag:
-    // the whole fingerprint is bound, not a prefix of it.
-    let mut other_anchor = anchor;
-    other_anchor[31] ^= 1;
-    assert_ne!(tag, keyed_fingerprint(&secret, &other_anchor));
-
-    assert!(keyed_fingerprint_matches(&secret, &anchor, &tag));
-    assert!(!keyed_fingerprint_matches(&other_secret, &anchor, &tag));
-    assert!(!keyed_fingerprint_matches(&secret, &other_anchor, &tag));
-    assert!(
-        !keyed_fingerprint_matches(&secret, &anchor, &anchor[..SHORT_FINGERPRINT_LEN]),
-        "the plain truncation of the anchor is no tag"
-    );
-    assert!(
-        !keyed_fingerprint_matches(&secret, &anchor, &tag[..9]),
-        "short"
-    );
-    let mut long = tag.to_vec();
-    long.push(0);
-    assert!(!keyed_fingerprint_matches(&secret, &anchor, &long), "long");
-    assert!(!keyed_fingerprint_matches(&secret, &anchor, &[]), "empty");
 }

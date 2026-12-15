@@ -21,16 +21,18 @@
 //! reader passes over one it does not know, odd ones are critical and a reader
 //! refuses what carries one it does not know.
 
-use std::net::{IpAddr, SocketAddr};
-
 use bytes::Bytes;
 use ndn_foundation_types::{Name, NameComponent, tlv_type};
 use ndn_heap::{EntryId, Timestamp};
+use ndn_pair_code::tlv::{LINK_CANDIDATE, LINK_KEY};
+use ndn_pair_code::{
+    HintCandidate, LINK_HINT_CANDIDATES_MAX, intro_prefix, read_candidate, write_link_hint,
+};
 use ndn_tlv::{TlvReader, TlvWriter};
 use ndn_trust_envelope::HINT_RELAYS_MAX;
 use sha2::{Digest, Sha256};
 
-use crate::host::{HintCandidate, HintKind, LINK_HINT_CANDIDATES_MAX, Role};
+use crate::host::Role;
 use crate::policy::IntroRefusal;
 
 /// TLV-TYPE numbers.
@@ -95,15 +97,6 @@ pub mod tlv {
     /// first — present only for a self-certifying namespace, in an ask and an
     /// acceptance (spec §16.1). Critical: the proofs cover it.
     pub const LINEAGE: u64 = 0x05B1;
-
-    /// 32 octets: SHA-256 of the inviter device's public key as a certificate
-    /// carries it (an Ed25519 key's 32 octets): the key the link handshake must
-    /// prove. In the value of the intro envelope's `LinkHint` (0x0478).
-    pub const LINK_KEY: u64 = 0x05B0;
-    /// One direct-path candidate address, repeatable: one octet of kind (0 host,
-    /// 1 reflexive, 2 advertised, 3 mapped), the IP address (4 octets for IPv4,
-    /// 16 for IPv6), the UDP port (2 octets, big-endian).
-    pub const LINK_CANDIDATE: u64 = 0x05B2;
     /// A hint record: `HintOffer`, `LinkKey`, `LinkCandidate`s, `HintRelay`s,
     /// `HintUntil`, `Credentials` — or, for an offer no longer served, just a
     /// `HintGone` and `Credentials`.
@@ -124,8 +117,6 @@ pub mod tlv {
 pub(crate) const INTRO: &[u8] = b"intro";
 /// The keyword that follows [`INTRO`] in an offer's name.
 pub(crate) const OFFER: &[u8] = b"offer";
-/// The keyword of a hint record's name: `<D>/32=hint/<token>`.
-pub(crate) const HINT: &[u8] = b"hint";
 /// The keyword of a proof's name: `<X>/32=ask/<binding>`.
 const ASK: &[u8] = b"ask";
 
@@ -145,9 +136,6 @@ pub const OFFER_ID_LEN: usize = 16;
 
 /// An offer's id: 16 random octets, the last component of its name.
 pub type OfferId = [u8; OFFER_ID_LEN];
-
-/// Octets of a hint token.
-pub const HINT_TOKEN_LEN: usize = 16;
 
 /// The most components after `32=data` in a space's name.
 const SPACE_REST_MAX: usize = 4;
@@ -396,12 +384,6 @@ fn read_admitted(value: Bytes) -> Result<EntryId, WireError> {
 
 // ---- names ------------------------------------------------------------------------------------
 
-/// `<device>/32=intro`: an ask Interest's name before its parameters digest,
-/// what an ask's sealing binds as associated data, and the prefix of the offers.
-pub fn intro_prefix(device: &Name) -> Name {
-    device.clone().append_component(kw(INTRO))
-}
-
 /// An ask's name: `<device>/32=intro/<ParametersSha256Digest>`, the digest over
 /// the ApplicationParameters TLV that carries `params` (the [`IntroAsk`] TLV), as
 /// the Interest carries it and its answer is named. The ask travels in the
@@ -455,37 +437,6 @@ pub fn parse_offer_name(name: &Name) -> Option<(Name, OfferId)> {
         .then(|| <OfferId>::try_from(&id.value[..]).ok())
         .flatten()
         .map(|id| (name_of(&comps[..at]), id))
-}
-
-/// `<device>/32=hint`: the prefix of a device's hint records.
-pub fn hint_prefix(device: &Name) -> Name {
-    device.clone().append_component(kw(HINT))
-}
-
-/// A hint record's name: `<device>/32=hint/<token>`.
-pub fn hint_name(device: &Name, token: &[u8; HINT_TOKEN_LEN]) -> Name {
-    hint_prefix(device).append(token)
-}
-
-/// The device and token a hint name `<device>/32=hint/<token>` names; `None` for
-/// any other name (a hint prefix, a longer name, a token of another length).
-pub fn parse_hint_name(name: &Name) -> Option<(Name, [u8; HINT_TOKEN_LEN])> {
-    let comps = name.components();
-    let at = comps.iter().position(|c| is_kw(c, HINT))?;
-    let token = comps.get(at + 1)?;
-    (is_device_comps(&comps[..at])
-        && at + 2 == comps.len()
-        && token.typ == tlv_type::GENERIC_NAME_COMPONENT)
-        .then(|| <[u8; HINT_TOKEN_LEN]>::try_from(&token.value[..]).ok())
-        .flatten()
-        .map(|token| (name_of(&comps[..at]), token))
-}
-
-/// The name prefixes a stranger's link to `device` carries (spec §19.2): the
-/// ask and the offer under `<device>/32=intro`, and a short code's hint record
-/// under `<device>/32=hint`, and nothing else of the device.
-pub fn introduction_prefixes(device: &Name) -> [Name; 2] {
-    [intro_prefix(device), hint_prefix(device)]
 }
 
 /// A protocol whose asks or answers carry a proof `<device>/32=ask/<binding>`
@@ -1003,74 +954,10 @@ fn refusal(code: u64, left: Option<u64>) -> Result<IntroRefusal, WireError> {
     })
 }
 
-// ---- the link hint and the hint record --------------------------------------------------------
-
-/// A link hint's TLVs into `w`: `key`, then each of the first `keep` (at most
-/// [`LINK_HINT_CANDIDATES_MAX`]) dialable distinct `candidates` once, in order.
-/// The inviter's own gathering chose which addresses to offer, so loopback and
-/// link-local ones are written as they are.
-pub(crate) fn write_link_hint(
-    w: &mut TlvWriter,
-    key: &[u8; 32],
-    candidates: &[HintCandidate],
-    keep: usize,
-) {
-    w.write_tlv(tlv::LINK_KEY, key);
-    let mut seen: Vec<&HintCandidate> = Vec::new();
-    for c in candidates {
-        if seen.len() == keep.min(LINK_HINT_CANDIDATES_MAX) {
-            break;
-        }
-        if !c.dialable(true) || seen.contains(&c) {
-            continue;
-        }
-        seen.push(c);
-        let mut value = [0u8; 19];
-        value[0] = c.kind.code();
-        let len = match c.addr.ip() {
-            IpAddr::V4(ip) => {
-                value[1..5].copy_from_slice(&ip.octets());
-                7
-            }
-            IpAddr::V6(ip) => {
-                value[1..17].copy_from_slice(&ip.octets());
-                19
-            }
-        };
-        value[len - 2..len].copy_from_slice(&c.addr.port().to_be_bytes());
-        w.write_tlv(tlv::LINK_CANDIDATE, &value[..len]);
-    }
-}
-
-/// One `LinkCandidate`'s value: the candidate it names, `None` for a kind this
-/// version does not know, an error for a length that is no address.
-pub(crate) fn read_candidate(v: &[u8]) -> Result<Option<HintCandidate>, WireError> {
-    let ip_len = match v.len() {
-        7 => 4,
-        19 => 16,
-        n => {
-            return Err(bad(format!(
-                "a link candidate is 7 or 19 octets (kind, address, port), not {n}"
-            )));
-        }
-    };
-    let Some(kind) = HintKind::from_code(v[0]) else {
-        return Ok(None);
-    };
-    let ip = if ip_len == 4 {
-        IpAddr::from(<[u8; 4]>::try_from(&v[1..5]).expect("4 octets"))
-    } else {
-        IpAddr::from(<[u8; 16]>::try_from(&v[1..17]).expect("16 octets"))
-    };
-    let port = u16::from_be_bytes([v[1 + ip_len], v[2 + ip_len]]);
-    Ok(Some(HintCandidate {
-        kind,
-        addr: SocketAddr::new(ip, port),
-    }))
-}
+// ---- the hint record --------------------------------------------------------------------------
 
 /// A hint record (spec §19.2): the content of the Data named
-/// `<device>/32=hint/<token>` ([`hint_name`]), signed by the device key. What the
+/// `<device>/32=hint/<token>` ([`ndn_pair_code::hint_name`]), signed by the device key. What the
 /// joiner needs to dial the inviter after a short code's first contact: the key,
 /// where to try it, relays by name and the credentials that let it verify the
 /// signer with nothing but the code's fingerprint — or a mark that the offer is no
@@ -1083,7 +970,7 @@ pub enum HintRecord {
         /// signature, at a name only the secret's holder can ask for.
         offer: Name,
         /// SHA-256 of the device's public key: what the dial must prove
-        /// ([`LinkHint::key`](crate::LinkHint::key)).
+        /// ([`LinkHint::key`](ndn_pair_code::LinkHint::key)).
         key: [u8; 32],
         /// Where to try, most promising first, at most
         /// [`LINK_HINT_CANDIDATES_MAX`] (reachability hints only).
@@ -1148,7 +1035,7 @@ impl HintRecord {
     }
 
     /// Read a hint Data's Content. Candidates are read as a link hint's are
-    /// ([`LinkHint::decode`](crate::LinkHint::decode)): loopback and link-local
+    /// ([`LinkHint::decode`](ndn_pair_code::LinkHint::decode)): loopback and link-local
     /// addresses are passed over unless `include_local`
     /// ([`IntroPolicy::local_candidates`](crate::IntroPolicy::local_candidates)).
     /// An error says what is wrong.
@@ -1168,13 +1055,13 @@ impl HintRecord {
                         return Err(bad("a hint record names one offer"));
                     }
                 }
-                tlv::LINK_KEY => {
+                LINK_KEY => {
                     if key.replace(read_digest(&v)?).is_some() {
                         return Err(bad("a hint record names one key"));
                     }
                 }
-                tlv::LINK_CANDIDATE => {
-                    if let Some(c) = read_candidate(&v)?
+                LINK_CANDIDATE => {
+                    if let Some(c) = read_candidate(&v).map_err(bad)?
                         && c.dialable(include_local)
                         && candidates.len() < LINK_HINT_CANDIDATES_MAX
                         && !candidates.contains(&c)

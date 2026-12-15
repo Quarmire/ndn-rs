@@ -20,12 +20,12 @@ use tokio_util::sync::CancellationToken;
 use crate::host::{Offer, Role};
 use crate::join_kit::join_until_admitted;
 use crate::policy::IntroPolicy;
-use crate::proofs::SECRET_LEN;
 use crate::store;
 use crate::test_kit::{
     Calls, Device, Net, Person, Setup, accepted, answer, ask, heap, key, n, notebook, skewed, start,
 };
 use crate::wire::{Outcome, parse_offer_name};
+use ndn_pair_code::SECRET_LEN;
 
 /// The heap layer's tuning of these cases: a short first look and settle, and Interest
 /// lifetimes a missing entry is waited out in half a second.

@@ -26,8 +26,7 @@ use subtle::ConstantTimeEq;
 use crate::error::InviteError;
 use crate::host::Host;
 use crate::policy::IntroPolicy;
-use crate::proofs::{SECRET_LEN, keyed_fingerprint_matches};
-use crate::short::SHORT_FINGERPRINT_LEN;
+use ndn_pair_code::{SECRET_LEN, SHORT_FINGERPRINT_LEN, keyed_fingerprint_matches};
 
 /// The longest certificate chain credentials carry, or are walked for.
 pub(crate) const CHAIN_MAX: usize = 8;
@@ -243,7 +242,7 @@ pub(crate) enum Fingerprint {
     /// bits), plain. A prefix of a public value, compared as the prefix.
     Prefix(Vec<u8>),
     /// A short code's 10 octets of a named namespace: the tag
-    /// ([`keyed_fingerprint`](crate::proofs::keyed_fingerprint)) keyed by the
+    /// ([`keyed_fingerprint`](ndn_pair_code::keyed_fingerprint)) keyed by the
     /// code's own secret, which the joiner recomputes from the verified anchor's
     /// whole fingerprint.
     Keyed {

@@ -30,16 +30,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::credentials;
 use crate::host::{
-    Adopting, Adoption, Anchor, Code, Departure, Dialing, FirstDialing, Grant, Host, LinkHint,
-    Offer, Role,
+    Adopting, Adoption, Anchor, Code, Departure, Dialing, FirstDialing, Grant, Host, Offer, Role,
 };
 use crate::invites::{InviteConfig, Invites};
 use crate::policy::IntroPolicy;
-use crate::proofs::{SECRET_LEN, ask_proof, proof_key};
+use crate::proofs::{ask_proof, proof_key};
 use crate::sealed::AskKey;
-use crate::wire::{
-    AnswerBody, AskBody, IntroAsk, Outcome, intro_name, intro_prefix, parse_offer_name,
-};
+use crate::wire::{AnswerBody, AskBody, IntroAsk, Outcome, intro_name, parse_offer_name};
+use ndn_pair_code::{LinkHint, SECRET_LEN, intro_prefix};
 
 /// A validity that outlasts any test.
 const VALIDITY_MS: u64 = 365 * 24 * 3600 * 1000;

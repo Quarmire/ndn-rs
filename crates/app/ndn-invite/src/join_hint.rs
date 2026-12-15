@@ -9,12 +9,13 @@ use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_packet::Data;
 
+use ndn_pair_code::{Contact, HintCandidate, HintKind, LinkHint};
+
 use crate::credentials::{Fingerprint, Opened, device_of, open_credentials, overlap};
 use crate::error::InviteError;
-use crate::host::{HintCandidate, HintKind, Host, LinkHint};
+use crate::host::Host;
 use crate::invites::Inner;
 use crate::policy::IntroRefusal;
-use crate::short::Contact;
 use crate::wire::{HintRecord, parse_offer_name};
 
 /// How many times a join sends its ask (the same parameters each time, so a retry

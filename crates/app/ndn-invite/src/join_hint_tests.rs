@@ -25,18 +25,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::credentials::{Fingerprint, credentials};
 use crate::error::InviteError;
-use crate::host::{HintCandidate, HintKind, Joined, LinkHint, Offer, Role};
+use crate::host::{Joined, Offer, Role};
 use crate::join_kit::{Gate, join_until_admitted, kit_config, sign_as};
 use crate::policy::{HINT_RETRIES_MAX, IntroPolicy, IntroRefusal};
-use crate::proofs::{SECRET_LEN, hint_token, keyed_fingerprint};
-use crate::short::{Contact, ShortCode};
 use crate::store;
 use crate::test_kit::{
     Calls, Device, Net, Person, Setup as Start, alice_offers, n, notebook, skewed, start,
 };
-use crate::wire::{
-    HINT_TOKEN_LEN, HintRecord, IntroRecord, hint_name, parse_hint_name, parse_intro_name,
-    parse_offer_name,
+use crate::wire::{HintRecord, IntroRecord, parse_intro_name, parse_offer_name};
+use ndn_pair_code::{
+    Contact, HINT_TOKEN_LEN, HintCandidate, HintKind, LinkHint, SECRET_LEN, ShortCode, hint_name,
+    hint_token, keyed_fingerprint, parse_hint_name,
 };
 
 mod proof;
@@ -111,7 +110,7 @@ impl Paths {
         let via_relay = self.relay_up.load(Ordering::SeqCst) && hints.contains(&self.relay);
         let linked = calls.linked()
             && (calls.adopted()
-                || crate::wire::introduction_prefixes(&self.device)
+                || ndn_pair_code::introduction_prefixes(&self.device)
                     .iter()
                     .any(|p| name.has_prefix(p)));
         if linked {
@@ -557,7 +556,7 @@ async fn a_typo_is_refused_with_the_message_before_anything_is_dialled() {
             .find(|code| {
                 matches!(
                     ShortCode::parse(code, false),
-                    Err(crate::short::ShortError::Checksum)
+                    Err(ndn_pair_code::ShortError::Checksum)
                 )
             })
             .expect("one of the typos is refused by the checksum")
@@ -1129,7 +1128,7 @@ fn assert_first_link_of_a_party_gone(rig: &Rig, party: [u8; 32]) {
     // hint. Once the namespace is adopted this network carries every name of the inviter
     // over a live link, so a join made again ([`Rig::join_admitted`]) while the space the
     // first attempt opened pulls its key would count the data layer's Interests too.
-    let intro = crate::wire::introduction_prefixes(&rig.paths.device);
+    let intro = ndn_pair_code::introduction_prefixes(&rig.paths.device);
     let beyond: Vec<Name> = rig
         .paths
         .over_link

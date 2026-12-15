@@ -23,6 +23,8 @@ ndn-cert     = { path = "../../security/ndn-cert", default-features = false }
 ndn-sync     = { workspace = true }
 # The code is an `ndn-trust://intro` link.
 ndn-trust-envelope = { workspace = true }
+# The short code, the hint names and proofs, and the inviter's link hint.
+ndn-pair-code = { workspace = true }
 bytes        = { workspace = true, features = ["std"] }
 thiserror    = { workspace = true }
 futures      = { workspace = true }

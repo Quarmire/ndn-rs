@@ -19,7 +19,8 @@ use crate::invites::{Inner, Invites};
 /// links gives it to its link layer (ndn-link's `LinkHints::serve`). `Clone + Send +
 /// Sync`; it holds the invitations weakly, so the host's links never keep them alive.
 /// The prefixes a dialled introduction link routes are
-/// [`introduction_prefixes`](crate::introduction_prefixes), a free function.
+/// [`introduction_prefixes`](ndn_pair_code::introduction_prefixes), a free function of
+/// `ndn-pair-code`.
 #[derive(Clone)]
 pub struct Surface {
     inner: Weak<Inner>,

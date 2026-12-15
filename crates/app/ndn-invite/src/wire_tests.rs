@@ -8,13 +8,13 @@ use ndn_tlv::TlvWriter;
 
 use crate::host::Role;
 use crate::policy::IntroRefusal;
-use crate::proofs::{SECRET_LEN, answer_proof, answer_proves, commitment, proof_key};
+use crate::proofs::{answer_proof, answer_proves, commitment, proof_key};
 use crate::wire::{
     AnswerBody, AskBody, AskProtocol, IntroAsk, IntroRecord, NONCE_LEN, OFFER_ID_LEN, OfferBody,
-    OfferId, Outcome, UsedBody, ask_binding, ask_name, hint_prefix, intro_name, intro_prefix,
-    introduction_prefixes, offer_name, offer_prefix, parse_ask_name, parse_intro_name,
-    parse_offer_name, tlv, write_name,
+    OfferId, Outcome, UsedBody, ask_binding, ask_name, intro_name, offer_name, offer_prefix,
+    parse_ask_name, parse_intro_name, parse_offer_name, tlv, write_name,
 };
+use ndn_pair_code::{SECRET_LEN, hint_prefix, intro_prefix, introduction_prefixes};
 
 fn n(s: &str) -> Name {
     s.parse().unwrap()
@@ -121,9 +121,9 @@ fn a_pairing_first_contact_routes_the_ca_hint_and_no_ndncert_name() {
     let ca = n("/ann/CA");
     let scope = introduction_prefixes(&ca);
     let routed = |name: &Name| scope.iter().any(|p| name.has_prefix(p));
-    assert!(routed(&crate::wire::hint_name(
+    assert!(routed(&ndn_pair_code::hint_name(
         &ca,
-        &[7; crate::wire::HINT_TOKEN_LEN]
+        &[7; ndn_pair_code::HINT_TOKEN_LEN]
     )));
     for verb in ["INFO", "PROBE", "NEW", "CHALLENGE", "STATUS", "KEY"] {
         assert!(!routed(&ca.clone().append(verb)), "{verb}");

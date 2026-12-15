@@ -13,7 +13,8 @@ use crate::grants_kit::{Inviter, Joiner, eventually, phone_of, removal_of};
 use crate::host::Role;
 use crate::join_kit::{Gate, is_log};
 use crate::test_kit::{Person, accepted, heap, n, notebook, start};
-use crate::wire::{hint_prefix, intro_name, intro_prefix, offer_name, offer_prefix};
+use crate::wire::{intro_name, offer_name, offer_prefix};
+use ndn_pair_code::{hint_prefix, intro_prefix};
 
 /// While an offer of the device has not expired by its clock the surface is open — a closed
 /// one included, as it still answers the key it admitted — and carries the ask and the

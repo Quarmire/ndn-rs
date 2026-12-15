@@ -316,7 +316,7 @@ async fn a_refused_or_unfinished_ask_grants_nothing() {
         &bob_phone,
         alice.laptop(),
         &alice.offer,
-        &[9; crate::proofs::SECRET_LEN],
+        &[9; ndn_pair_code::SECRET_LEN],
         &[],
     );
     let got = answer(alice.laptop(), wrong).await;

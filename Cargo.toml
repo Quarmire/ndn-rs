@@ -34,6 +34,7 @@ members = [
     "crates/security/ndn-identity",
     "crates/security/ndn-namespace",
     "crates/security/ndn-trust-envelope",
+    "crates/security/ndn-pair-code",
     "crates/core/ndn-refusal",
     "crates/security/ndn-signer",
     "crates/app/ndn-object",
@@ -83,6 +84,7 @@ default-members = [
     "crates/security/ndn-identity",
     "crates/security/ndn-namespace",
     "crates/security/ndn-trust-envelope",
+    "crates/security/ndn-pair-code",
     "crates/core/ndn-refusal",
     "crates/security/ndn-signer",
     "crates/app/ndn-object",
@@ -155,6 +157,7 @@ ndn-cert     = { path = "crates/security/ndn-cert" }
 ndn-identity = { path = "crates/security/ndn-identity" }
 ndn-namespace = { path = "crates/security/ndn-namespace" }
 ndn-trust-envelope = { path = "crates/security/ndn-trust-envelope" }
+ndn-pair-code = { path = "crates/security/ndn-pair-code" }
 ndn-mgmt     = { path = "crates/forwarding/ndn-mgmt" }
 ndn-observability = { path = "crates/platform/ndn-observability" }
 

@@ -36,8 +36,9 @@ use crate::host::Role;
 use crate::join_kit::kit_config;
 use crate::sealed::{open_ask, seal_ask};
 use crate::test_kit::{Calls, Net, Person, Setup, alice, alice_offers, ask, start};
-use crate::wire::{AskBody, INTRO_PACKET_MAX, IntroAsk, NONCE_LEN, intro_prefix, offer_name};
+use crate::wire::{AskBody, INTRO_PACKET_MAX, IntroAsk, NONCE_LEN, offer_name};
 use ndn_heap::NextStep;
+use ndn_pair_code::intro_prefix;
 use ndn_security::SecurityManager;
 use tokio_util::sync::CancellationToken;
 

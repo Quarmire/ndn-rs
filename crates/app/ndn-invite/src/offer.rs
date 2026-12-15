@@ -16,19 +16,21 @@ use ndn_packet::encode::DataBuilder;
 use ndn_sync::StoreOp;
 use ndn_trust_envelope::Introduction;
 
+use ndn_pair_code::{SECRET_LEN, intro_prefix};
+
 use crate::credentials::{Opened, device_of, open_credentials, overlap};
 use crate::error::InviteError;
-use crate::host::{Code, LinkHint, Offer, Role};
+use crate::host::{Code, Offer, Role, code_link};
 use crate::invites::{Held, Inner, Invites, Queued};
 use crate::marks::{self, Use};
 use crate::offers::{ClosedWhy, Mark, OfferState};
 use crate::policy::IntroRefusal;
-use crate::proofs::{SECRET_LEN, answer_proof, ask_proves, commitment, proof_key};
+use crate::proofs::{answer_proof, ask_proves, commitment, proof_key};
 use crate::sealed::{open_ask, open_note, wrap_note};
 use crate::store;
 use crate::wire::{
     AnswerBody, AskBody, IntroAsk, IntroRecord, OfferBody, OfferId, Outcome, UsedBody, ask_name,
-    intro_name, intro_prefix, offer_name, parse_offer_name,
+    intro_name, offer_name, parse_offer_name,
 };
 
 impl Invites {
@@ -230,7 +232,7 @@ impl Inner {
         // The host's link hint: this device's key and where to dial it, kept within one
         // QR by dropping what does not fit (spec §19.2).
         let hint = self.host.link_hint();
-        let link = LinkHint::code_link(intro, hint.as_ref(), &self.policy).ok_or_else(|| {
+        let link = code_link(intro, hint.as_ref(), &self.policy).ok_or_else(|| {
             InviteError::local(format_args!(
                 "the offer's link does not fit one QR even without relay hints or a link hint \
                  (the offer name {name} is too long): offer a space of a shorter name"

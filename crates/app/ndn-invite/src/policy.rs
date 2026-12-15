@@ -97,7 +97,7 @@ pub struct IntroPolicy {
     /// The most of the link hint's candidate addresses a **full link** carries
     /// (default 3): a code is typed, scanned and sent, and a hint is a few
     /// addresses of one device. The hint record serves all of them
-    /// ([`LINK_HINT_CANDIDATES_MAX`](crate::LINK_HINT_CANDIDATES_MAX)).
+    /// ([`LINK_HINT_CANDIDATES_MAX`](ndn_pair_code::LINK_HINT_CANDIDATES_MAX)).
     pub code_candidates: usize,
     /// The most relay devices a **full link** names (default 2), by name.
     pub code_relays: usize,

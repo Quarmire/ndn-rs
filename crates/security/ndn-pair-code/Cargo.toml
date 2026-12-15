@@ -1,0 +1,35 @@
+[package]
+name = "ndn-pair-code"
+description = "Pairing codes with no data layer: the short code, the hint names, the keyed fingerprint and the inviter's link hint (moved from ndn-invite, bytes unchanged)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-foundation-types = { workspace = true, features = ["std"] }
+ndn-tlv      = { workspace = true, features = ["std"] }
+# The short code's words and checksum, the secret's and the fingerprint's lengths.
+ndn-trust-envelope = { workspace = true }
+bytes        = { workspace = true, features = ["std"] }
+thiserror    = { workspace = true }
+# The hint token and the keyed fingerprint.
+hmac         = "0.13"
+sha2         = { workspace = true }
+# A code's fingerprint is compared in constant time.
+subtle       = "2.4"
+# The code's secret and fingerprint are zeroed when dropped.
+zeroize      = "1.5"
+
+# `SELF_CERTIFYING`, the component `161=*` stands for.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ndn-packet = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ndn-packet = { workspace = true, features = ["std-wasm"] }
+
+[lints]
+workspace = true

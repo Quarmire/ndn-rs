@@ -31,9 +31,10 @@ use crate::policy::IntroPolicy;
 use crate::sealed::open_note;
 use crate::store;
 use crate::wire::{
-    self, HINT_TOKEN_LEN, IntroRecord, NONCE_LEN, OfferBody, OfferId, offer_name, parse_hint_name,
-    parse_intro_name, parse_offer_name,
+    self, IntroRecord, NONCE_LEN, OfferBody, OfferId, offer_name, parse_intro_name,
+    parse_offer_name,
 };
+use ndn_pair_code::{HINT_TOKEN_LEN, parse_hint_name};
 
 /// The keywords this crate's [`Extension`] claims: the asks and offers
 /// (`<D>/32=intro`), the short codes' hint records (`<D>/32=hint`), and the proof

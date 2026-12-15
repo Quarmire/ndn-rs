@@ -20,15 +20,17 @@ use tokio::time::Instant;
 #[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
+use ndn_pair_code::{
+    Contact, HINT_TOKEN_LEN, LINK_HINT_CANDIDATES_MAX, LinkHint, SECRET_LEN, ShortCode, hint_token,
+    keyed_fingerprint, parse_hint_name,
+};
+
 use crate::error::InviteError;
-use crate::host::{LINK_HINT_CANDIDATES_MAX, LinkHint};
 use crate::invites::{Inner, State};
 use crate::policy::IntroRefusal;
-use crate::proofs::{SECRET_LEN, hint_token, keyed_fingerprint};
 use crate::sealed::wrap_note;
-use crate::short::{Contact, ShortCode};
 use crate::store;
-use crate::wire::{HINT_TOKEN_LEN, HintRecord, OfferId, parse_hint_name};
+use crate::wire::{HintRecord, OfferId};
 
 /// How long a signed hint record is answered again as it is, and its
 /// `FreshnessPeriod`: a signature is paid at most once in this time for an offer,

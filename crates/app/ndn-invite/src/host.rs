@@ -3,17 +3,17 @@
 //! and joined spaces the link layer is told, the inviter's link hint, and the
 //! [`Host`] trait.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_foundation_types::Name;
 use ndn_heap::Timestamp;
-use ndn_tlv::TlvWriter;
+use ndn_pair_code::{LINK_HINT_CANDIDATES_MAX, LinkHint};
 use ndn_trust_envelope::{Introduction, TrustEnvelope};
 
 use crate::policy::IntroPolicy;
-use crate::wire::{WireError, bad, each, read_candidate, read_digest, tlv, write_link_hint};
+use crate::wire::{WireError, bad};
 
 // ---- what callers see -------------------------------------------------------------------------
 
@@ -161,7 +161,7 @@ pub struct Code {
     /// half.
     pub words: String,
     /// The **short code**, one line a person can read aloud or type
-    /// ([`ShortCode`](crate::ShortCode)): the inviter's device name, a first
+    /// ([`ShortCode`](ndn_pair_code::ShortCode)): the inviter's device name, a first
     /// contact, and 20 or 36 words. `None` when [`short_why`](Self::short_why) says
     /// why.
     pub short: Option<String>,
@@ -197,182 +197,40 @@ pub struct Joined {
     pub inviter: Name,
 }
 
-/// The most direct-path candidate addresses a code carries, and a join dials: a
-/// hint is a few addresses of one device, and a code stays within one QR (spec
-/// §19.2).
-pub const LINK_HINT_CANDIDATES_MAX: usize = 8;
-
-/// How the inviter's device knows a candidate address of its own: the kinds of
-/// ndn-link (`ndn_link::CandidateKind`; ndn-link.md), by the same codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HintKind {
-    /// An address of one of its interfaces, on its link socket's port.
-    Host,
-    /// The address a linked device sees it at: beyond the NATs on that path.
-    Reflexive,
-    /// An address configured to reach its link socket (a port forward).
-    Advertised,
-    /// An address a port-mapping protocol mapped to its link socket.
-    Mapped,
-}
-
-impl HintKind {
-    /// The kind's octet on the wire.
-    pub fn code(self) -> u8 {
-        match self {
-            HintKind::Host => 0,
-            HintKind::Reflexive => 1,
-            HintKind::Advertised => 2,
-            HintKind::Mapped => 3,
-        }
-    }
-
-    /// The kind a code names; `None` for one this version does not know.
-    pub fn from_code(code: u8) -> Option<Self> {
-        Some(match code {
-            0 => HintKind::Host,
-            1 => HintKind::Reflexive,
-            2 => HintKind::Advertised,
-            3 => HintKind::Mapped,
-            _ => return None,
-        })
-    }
-}
-
-/// One address where a device may be tried directly, over UDP.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HintCandidate {
-    /// How the device knows it.
-    pub kind: HintKind,
-    /// The address and port.
-    pub addr: SocketAddr,
-}
-
-impl HintCandidate {
-    /// Whether a device can sensibly be dialled at this address: not the
-    /// unspecified, a multicast or the broadcast address, not port 0, and, unless
-    /// `include_local`, not a loopback or link-local one. A code from a stranger is
-    /// not made to send datagrams to those.
-    pub(crate) fn dialable(&self, include_local: bool) -> bool {
-        let ip = self.addr.ip().to_canonical();
-        self.addr.port() != 0
-            && !ip.is_unspecified()
-            && !ip.is_multicast()
-            && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
-            && (include_local || !is_local(ip))
-    }
-}
-
-/// Whether `ip` is a loopback or link-local address (the ones ndn-link's candidate
-/// gathering leaves out).
-fn is_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80,
-    }
-}
-
-/// The inviter's link hint (spec §19.2): the key of its device and where to try it
-/// directly. The key is what the dial's handshake proves; the addresses only say
-/// where to try (spec §19.7).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkHint {
-    /// SHA-256 of the device's public key as a certificate carries it: the key the
-    /// link must prove (the fingerprint of ndn-link's `KeyFingerprint`).
-    pub key: [u8; 32],
-    /// Where to try, most promising first, at most [`LINK_HINT_CANDIDATES_MAX`].
-    pub candidates: Vec<HintCandidate>,
-}
-
-impl LinkHint {
-    /// The hint's TLVs (the value of the intro envelope's `LinkHint`): the key,
-    /// then each of the first [`LINK_HINT_CANDIDATES_MAX`] candidates once, in
-    /// order. The inviter's own gathering chose which addresses to offer, so
-    /// loopback and link-local ones it was given are written as they are.
-    pub fn encode(&self) -> Bytes {
-        self.encode_first(self.candidates.len())
-    }
-
-    /// [`encode`](Self::encode) with at most `keep` candidates.
-    fn encode_first(&self, keep: usize) -> Bytes {
-        let mut w = TlvWriter::new();
-        write_link_hint(&mut w, &self.key, &self.candidates, keep);
-        w.finish()
-    }
-
-    /// Read the value of an intro envelope's `LinkHint`: one key and its
-    /// candidates — the first [`LINK_HINT_CANDIDATES_MAX`] distinct ones that name
-    /// an address this device may dial and a kind this version knows; the others
-    /// are passed over. Loopback and link-local addresses are passed over unless
-    /// `include_local` ([`IntroPolicy::local_candidates`]): a stranger's code does
-    /// not make this device send datagrams to itself or its link. An error says
-    /// what is wrong: a join carries on without the hint (it only helps to reach).
-    pub fn decode(value: &[u8], include_local: bool) -> Result<Self, String> {
-        let mut key = None;
-        let mut candidates: Vec<HintCandidate> = Vec::new();
-        each(Bytes::copy_from_slice(value), |t, v| {
-            match t {
-                tlv::LINK_KEY => {
-                    if key.is_some() {
-                        return Err(bad("a link hint names two keys"));
-                    }
-                    key = Some(read_digest(&v)?);
-                }
-                tlv::LINK_CANDIDATE => {
-                    if let Some(c) = read_candidate(&v)?
-                        && c.dialable(include_local)
-                        && candidates.len() < LINK_HINT_CANDIDATES_MAX
-                        && !candidates.contains(&c)
-                    {
-                        candidates.push(c);
-                    }
-                }
-                _ => return Ok(false),
-            }
-            Ok(true)
-        })
-        .map_err(|e| e.0)?;
-        Ok(LinkHint {
-            key: key.ok_or("a link hint names no key")?,
-            candidates,
-        })
-    }
-
-    /// The link of an offer's code carrying `hint`, within one QR: the secret, the
-    /// offer and the fingerprint are never dropped; at most
-    /// [`IntroPolicy::code_relays`] relay hints are named and at most
-    /// [`IntroPolicy::code_candidates`] candidates carried; relay hints go first
-    /// (all of them), then the hint's last candidates one by one, then the hint
-    /// itself. `None` when even those do not fit.
-    pub fn code_link(
-        mut intro: Introduction,
-        hint: Option<&LinkHint>,
-        policy: &IntroPolicy,
-    ) -> Option<String> {
-        intro.relays.truncate(policy.code_relays);
-        if let Some(hint) = hint.filter(|h| !h.candidates.is_empty()) {
-            let most = hint
-                .candidates
-                .len()
-                .min(LINK_HINT_CANDIDATES_MAX)
-                .min(policy.code_candidates);
-            for keep in (1..=most).rev() {
-                let link = TrustEnvelope::Intro(Introduction {
-                    link_hint: Some(hint.encode_first(keep)),
-                    ..intro.clone()
-                })
-                .qr_uri();
-                if link.is_some() {
-                    return link;
-                }
+/// The link of an offer's code carrying `hint`, within one QR: the secret, the
+/// offer and the fingerprint are never dropped; at most
+/// [`IntroPolicy::code_relays`] relay hints are named and at most
+/// [`IntroPolicy::code_candidates`] candidates carried; relay hints go first
+/// (all of them), then the hint's last candidates one by one, then the hint
+/// itself. `None` when even those do not fit.
+pub fn code_link(
+    mut intro: Introduction,
+    hint: Option<&LinkHint>,
+    policy: &IntroPolicy,
+) -> Option<String> {
+    intro.relays.truncate(policy.code_relays);
+    if let Some(hint) = hint.filter(|h| !h.candidates.is_empty()) {
+        let most = hint
+            .candidates
+            .len()
+            .min(LINK_HINT_CANDIDATES_MAX)
+            .min(policy.code_candidates);
+        for keep in (1..=most).rev() {
+            let link = TrustEnvelope::Intro(Introduction {
+                link_hint: Some(hint.encode_first(keep)),
+                ..intro.clone()
+            })
+            .qr_uri();
+            if link.is_some() {
+                return link;
             }
         }
-        TrustEnvelope::Intro(Introduction {
-            link_hint: None,
-            ..intro
-        })
-        .qr_uri()
     }
+    TrustEnvelope::Intro(Introduction {
+        link_hint: None,
+        ..intro
+    })
+    .qr_uri()
 }
 
 // ---- the host ---------------------------------------------------------------------------------
@@ -581,7 +439,7 @@ pub trait Host: Send + Sync {
     /// is up, `key` being the SHA-256 of the public key the handshake proved (the
     /// fingerprint of ndn-link's `KeyFingerprint`); until the joiner holds the
     /// inviter's namespace the link routes only
-    /// [`introduction_prefixes`](crate::introduction_prefixes) of `inviter` — never
+    /// [`introduction_prefixes`](ndn_pair_code::introduction_prefixes) of `inviter` — never
     /// the names the code claims for the device — so whoever answers at the address
     /// gets the introduction's Interests and nothing else, and what it may send in
     /// is bounded (answers under those prefixes, Interests for the joiner's own

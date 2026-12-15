@@ -19,7 +19,7 @@
 //! 36-word code carries the fingerprint it stands for.
 //!
 //! The code names no offer: the hint record at
-//! [`hint_name`](crate::wire::hint_name)`(device, `[`hint_token`](crate::proofs::hint_token)`(secret))`
+//! [`hint_name`](crate::hint_name)`(device, `[`hint_token`](crate::hint_token)`(secret))`
 //! does, signed by the inviter, and the offer it names is `<device>/32=intro/offer/<id>`.
 
 use std::net::SocketAddr;
@@ -30,10 +30,10 @@ use ndn_trust_envelope::{ANCHOR_FINGERPRINT_LEN, words};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::host::{HintCandidate, HintKind};
+use crate::link_hint::{HintCandidate, HintKind};
 use crate::proofs::{SECRET_LEN, keyed_fingerprint_matches};
 
-/// Octets of the keyed fingerprint ([`keyed_fingerprint`](crate::proofs::keyed_fingerprint),
+/// Octets of the keyed fingerprint ([`keyed_fingerprint`](crate::keyed_fingerprint),
 /// an HMAC of the anchor's fingerprint under the code's secret) a named
 /// namespace's short code carries (80 bits; spec §19.7 gives the reason). A
 /// self-certifying namespace's carries all [`ANCHOR_FINGERPRINT_LEN`].
@@ -71,7 +71,7 @@ pub struct ShortCode {
     /// The anchor's fingerprint as the code carries it: all
     /// [`ANCHOR_FINGERPRINT_LEN`] octets (a self-certifying namespace, whose name
     /// it is), or [`SHORT_FINGERPRINT_LEN`] octets of the tag
-    /// [`keyed_fingerprint`](crate::proofs::keyed_fingerprint) makes of it with
+    /// [`keyed_fingerprint`](crate::keyed_fingerprint) makes of it with
     /// this code's secret.
     pub fingerprint: Vec<u8>,
 }
@@ -349,7 +349,7 @@ impl ShortCode {
 
     /// Whether `fingerprint`, the SHA-256 of an anchor's key, is the one this code
     /// names: the whole 32 octets equal it, or the 10 octets are the tag keyed by
-    /// this code's secret ([`keyed_fingerprint`](crate::proofs::keyed_fingerprint))
+    /// this code's secret ([`keyed_fingerprint`](crate::keyed_fingerprint))
     /// of it. Compared in constant time.
     pub fn matches(&self, fingerprint: &[u8; ANCHOR_FINGERPRINT_LEN]) -> bool {
         match <[u8; ANCHOR_FINGERPRINT_LEN]>::try_from(&self.fingerprint[..]) {

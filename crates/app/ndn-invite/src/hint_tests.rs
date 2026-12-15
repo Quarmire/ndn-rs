@@ -17,13 +17,15 @@ use ndn_sync::DataStore;
 
 use crate::credentials::open_credentials;
 use crate::hint::HINT_CACHE;
-use crate::host::{HintCandidate, HintKind, LinkHint, Offer, Role};
+use crate::host::{Offer, Role};
 use crate::policy::{IntroPolicy, IntroRefusal};
-use crate::proofs::{SECRET_LEN, hint_token, keyed_fingerprint};
-use crate::short::{Contact, ShortCode};
 use crate::store;
 use crate::test_kit::{Calls, Device, Person, Setup, alice_offers, key, n, notebook, skewed};
-use crate::wire::{HINT_TOKEN_LEN, HintRecord, OfferId, hint_name, hint_prefix, parse_offer_name};
+use crate::wire::{HintRecord, OfferId, parse_offer_name};
+use ndn_pair_code::{
+    Contact, HINT_TOKEN_LEN, HintCandidate, HintKind, LinkHint, SECRET_LEN, ShortCode, hint_name,
+    hint_prefix, hint_token, keyed_fingerprint,
+};
 
 /// How a rig's inviter is set up.
 struct Spec {

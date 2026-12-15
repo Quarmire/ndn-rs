@@ -16,7 +16,7 @@ use ndn_trust_envelope::TrustEnvelope;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::InviteError;
-use crate::host::{HintCandidate, HintKind, LinkHint, Role};
+use crate::host::Role;
 use crate::join_kit::{
     Gate, admitted_in, is_key, is_log_or_key, join_until_admitted, joined_again, kit_config,
     sign_as,
@@ -25,6 +25,7 @@ use crate::policy::IntroRefusal;
 use crate::proofs::{answer_proof, proof_key};
 use crate::test_kit::{Calls, Net, Person, Setup, alice, alice_offers, heap, n, notebook};
 use crate::wire::{AnswerBody, Outcome, ask_name, parse_intro_name, parse_offer_name};
+use ndn_pair_code::{HintCandidate, HintKind, LinkHint};
 
 // ---- the wait: a join returns once this person may write --------------------------------
 

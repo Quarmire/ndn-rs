@@ -22,13 +22,13 @@ use tokio_util::sync::CancellationToken;
 use crate::error::InviteError;
 use crate::host::{Offer, Role};
 use crate::policy::{IntroPolicy, IntroRefusal};
-use crate::proofs::SECRET_LEN;
 use crate::store;
 use crate::test_kit::{
     Calls, Device, Net, Offered, Person, Setup, accepted, alice, alice_offers, answer, ask, heap,
     key, n, notebook, skewed, start,
 };
 use crate::wire::{IntroRecord, OfferId, Outcome, offer_name, offer_prefix, parse_offer_name};
+use ndn_pair_code::SECRET_LEN;
 
 #[path = "offer_audit_tests.rs"]
 mod audit;

@@ -1817,6 +1817,7 @@ dependencies = [
  "ndn-heap",
  "ndn-namespace",
  "ndn-packet",
+ "ndn-pair-code",
  "ndn-security",
  "ndn-sync",
  "ndn-tlv",
@@ -1923,10 +1924,10 @@ dependencies = [
  "ndn-engine",
  "ndn-face",
  "ndn-identity",
- "ndn-invite",
  "ndn-ipc",
  "ndn-mgmt-wire",
  "ndn-packet",
+ "ndn-pair-code",
  "ndn-refusal",
  "ndn-security",
  "ndn-store",
@@ -2003,6 +2004,22 @@ dependencies = [
  "sha2 0.11.0",
  "smallvec",
  "web-time",
+]
+
+[[package]]
+name = "ndn-pair-code"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hmac 0.13.0",
+ "ndn-foundation-types",
+ "ndn-packet",
+ "ndn-tlv",
+ "ndn-trust-envelope",
+ "sha2 0.11.0",
+ "subtle",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]

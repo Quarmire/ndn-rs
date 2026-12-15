@@ -22,18 +22,21 @@ use tracing::debug;
 #[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
+use ndn_pair_code::{
+    Contact, HINT_TOKEN_LEN, LinkHint, SECRET_LEN, ShortCode, hint_name, hint_token, intro_prefix,
+};
+
 use crate::credentials::{Fingerprint, credentials, device_of, open_credentials, overlap};
 use crate::error::InviteError;
-use crate::host::{Joined, LinkHint, Role};
+use crate::host::{Joined, Role};
 use crate::invites::{Inner, Invites};
 use crate::join_hint::{ASK_TRIES, FirstContact, OFFER_TRIES};
 use crate::policy::IntroRefusal;
-use crate::proofs::{SECRET_LEN, answer_proves, ask_proof, commitment, hint_token, proof_key};
+use crate::proofs::{answer_proves, ask_proof, commitment, proof_key};
 use crate::sealed::seal_ask;
-use crate::short::{Contact, ShortCode};
 use crate::wire::{
-    self, AnswerBody, AskBody, HINT_TOKEN_LEN, INTRO_PACKET_MAX, IntroAsk, IntroRecord, Outcome,
-    hint_name, intro_name, intro_prefix, parse_offer_name,
+    self, AnswerBody, AskBody, INTRO_PACKET_MAX, IntroAsk, IntroRecord, Outcome, intro_name,
+    parse_offer_name,
 };
 
 /// How often a join looks again at what it waits for (the data layer fetches and
@@ -238,7 +241,7 @@ impl Invites {
     /// The inviter's device a code names (the offer's device of a link or words code, a
     /// short code's device), read as [`join`](Self::join) reads it and with nothing dialled
     /// or asked. A host whose forwarder holds no trust of the inviter yet carries
-    /// [`introduction_prefixes`](crate::introduction_prefixes) of this device in transit
+    /// [`introduction_prefixes`](ndn_pair_code::introduction_prefixes) of this device in transit
     /// (spec §12.1) from before the join's first Interest and releases them when the join
     /// ends.
     ///
