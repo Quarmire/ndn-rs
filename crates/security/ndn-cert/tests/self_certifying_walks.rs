@@ -68,10 +68,15 @@ impl Recovered {
             .unwrap();
         let seed = RecoverySeed::generate().unwrap();
         let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-        let with_kit = add_recovery_anchor(thief.as_ref(), line.last().unwrap(), &kit)
-            .await
-            .unwrap()
-            .data;
+        let with_kit = add_recovery_anchor(
+            thief.as_ref(),
+            line.last().unwrap(),
+            &kit,
+            &ndn_cert::KeysToEnd::default(),
+        )
+        .await
+        .unwrap()
+        .data;
 
         let phone_dir = tempfile::tempdir().unwrap();
         let phone =

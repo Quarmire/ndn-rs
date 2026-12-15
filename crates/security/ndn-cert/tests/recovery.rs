@@ -109,9 +109,14 @@ async fn add_word_kit(root_dev: &RootDevice, held: &Data) -> (RecoverySeed, Data
     let anchor = recovery_anchor(Arc::new(seed.signer(&n("/home/bob"))))
         .await
         .unwrap();
-    let bump = add_recovery_anchor(root_dev.root().await.as_ref(), held, &anchor)
-        .await
-        .unwrap();
+    let bump = add_recovery_anchor(
+        root_dev.root().await.as_ref(),
+        held,
+        &anchor,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap();
     (seed, bump.data)
 }
 
@@ -194,9 +199,14 @@ async fn a_kit_never_contains_or_stores_the_root_key() {
     assert!(!contains(uri.as_bytes(), &root_seed) && !contains(uri.as_bytes(), &root_pkcs8));
 
     // Adding it changes the context only; the PIB gains no key.
-    let bump = add_recovery_anchor(root_dev.root().await.as_ref(), &held, &anchor)
-        .await
-        .unwrap();
+    let bump = add_recovery_anchor(
+        root_dev.root().await.as_ref(),
+        &held,
+        &anchor,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap();
     assert!(
         bump.context
             .has_key_role(&anchor.key_name(), KeyRole::RECOVERY_ANCHOR)
@@ -519,9 +529,14 @@ async fn revoking_a_kit_removes_its_power() {
     let kit = seed.signer(&n("/home/bob"));
     let kit_key = kit.key_name().clone();
 
-    let removed = remove_recovery_anchor(root_dev.root().await.as_ref(), &with_kit, &kit_key)
-        .await
-        .unwrap();
+    let removed = remove_recovery_anchor(
+        root_dev.root().await.as_ref(),
+        &with_kit,
+        &kit_key,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap();
     let after = open(&removed.data);
     assert!(!after.is_anchor(&kit_key));
     assert!(after.is_revoked(&kit_key));

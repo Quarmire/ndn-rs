@@ -80,7 +80,7 @@ use zeroize::Zeroizing;
 
 use crate::ca::{deserialize_cert, serialize_cert};
 use crate::context_update::{
-    BumpError, ContextBump, UpdateRefusal, check_cut, open_context_update,
+    BumpError, ContextBump, KeysToEnd, UpdateRefusal, check_cut, open_context_update,
 };
 use crate::error::CertError;
 use crate::namespace::{
@@ -790,12 +790,14 @@ async fn finish(
 /// Version `N+1` of the held context `held` with the recovery key of
 /// `anchor` (its self-signed certificate) added as an anchor marked
 /// [`KeyRole::RECOVERY_ANCHOR`], signed by `signer` — an anchor key of
-/// `held` (the root, unlocked from its root store). Everything else is
+/// `held` (the root, unlocked from its root store) — and ending `ending`
+/// ([`KeysToEnd`]: refused as [`RecoveryError::Cut`]). Everything else is
 /// carried over. Pure: nothing is adopted, stored or published.
 pub async fn add_recovery_anchor(
     signer: &dyn Signer,
     held: &Data,
     anchor: &Certificate,
+    ending: &KeysToEnd,
 ) -> Result<ContextBump, RecoveryError> {
     let (ctx, next) = open_next(signer, held).await?;
     if is_anchor_key(&ctx, &anchor.public_key) {
@@ -807,17 +809,20 @@ pub async fn add_recovery_anchor(
     if !next.add_anchor(anchor.clone()) {
         return Err(RecoveryError::AnchorNotValid(anchor.name.to_string()));
     }
-    finish(signer, &ctx, next).await
+    let ended = ending.to_add(&ctx).map_err(RecoveryError::Cut)?;
+    finish(signer, &ctx, ending.apply(&ctx, next, &ended)).await
 }
 
 /// Version `N+1` of `held` without the recovery anchor `key`: its
 /// certificates leave the anchor set, its role goes, and the key is revoked
-/// (a kit that leaked can sign nothing anyone accepts afterwards). Signed by
-/// `signer`, an anchor key of `held` other than `key`.
+/// (a kit that leaked can sign nothing anyone accepts afterwards), ending
+/// `ending` too ([`KeysToEnd`]: refused as [`RecoveryError::Cut`]). Signed
+/// by `signer`, an anchor key of `held` other than `key`.
 pub async fn remove_recovery_anchor(
     signer: &dyn Signer,
     held: &Data,
     key: &Name,
+    ending: &KeysToEnd,
 ) -> Result<ContextBump, RecoveryError> {
     let (ctx, next) = open_next(signer, held).await?;
     if !ctx.has_key_role(key, KeyRole::RECOVERY_ANCHOR) {
@@ -841,7 +846,8 @@ pub async fn remove_recovery_anchor(
     if !next.is_revoked(key) {
         next = next.with_revocation(key.clone());
     }
-    finish(signer, &ctx, next).await
+    let ended = ending.to_add(&ctx).map_err(RecoveryError::Cut)?;
+    finish(signer, &ctx, ending.apply(&ctx, next, &ended)).await
 }
 
 /// Version `N+1` of `held` with exactly its content, signed by `signer` —

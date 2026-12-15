@@ -428,10 +428,15 @@ async fn the_name_survives_a_recovery_after_a_compromise() {
     let ns = alice.ns();
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(alice.root().await.as_ref(), alice.v2(), &kit)
-        .await
-        .unwrap()
-        .data;
+    let v3 = add_recovery_anchor(
+        alice.root().await.as_ref(),
+        alice.v2(),
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .data;
     let follower = follower(&ns, &[alice.genesis(), alice.v2(), &v3]).await;
 
     let dir = tempfile::tempdir().unwrap();
@@ -503,10 +508,15 @@ async fn an_inline_later_version_of_a_namespace_not_held_is_reached_from_its_gen
     let ns = alice.ns();
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(alice.root().await.as_ref(), alice.v2(), &kit)
-        .await
-        .unwrap()
-        .data;
+    let v3 = add_recovery_anchor(
+        alice.root().await.as_ref(),
+        alice.v2(),
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .data;
     let dir = tempfile::tempdir().unwrap();
     let recovered = recover_namespace_in_pib(
         &FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap(),
@@ -556,10 +566,15 @@ async fn the_name_survives_its_root_moving_to_a_p256_key() {
     let ns = alice.ns();
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(alice.root().await.as_ref(), alice.v2(), &kit)
-        .await
-        .unwrap()
-        .data;
+    let v3 = add_recovery_anchor(
+        alice.root().await.as_ref(),
+        alice.v2(),
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .data;
     let follower = follower(&ns, &[alice.genesis(), alice.v2(), &v3]).await;
 
     let mgr = SecurityManager::new();
@@ -621,10 +636,15 @@ async fn a_long_line_after_a_recovery_is_followed_whatever_its_length() {
     let ns = alice.ns();
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(alice.root().await.as_ref(), alice.v2(), &kit)
-        .await
-        .unwrap()
-        .data;
+    let v3 = add_recovery_anchor(
+        alice.root().await.as_ref(),
+        alice.v2(),
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .data;
     let follower = follower(&ns, &[alice.genesis(), alice.v2(), &v3]).await;
 
     let dir = tempfile::tempdir().unwrap();

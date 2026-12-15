@@ -318,27 +318,41 @@ async fn every_root_version_carries_every_cut() {
         direct_pairs: LinkPolicy::default_direct_pairs(),
     };
     let hint = ApprovalPolicy::default().to_hint();
-    let v4 = bump_context_schema(root.as_ref(), &v3, &schema, &hint, Some(&link), None, true)
-        .await
-        .unwrap()
-        .expect("another link policy")
-        .bump
-        .data;
+    let v4 = bump_context_schema(
+        root.as_ref(),
+        &v3,
+        &schema,
+        &hint,
+        Some(&link),
+        None,
+        true,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .expect("another link policy")
+    .bump
+    .data;
     carries(&v4);
 
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&n("/home/bob"))))
         .await
         .unwrap();
-    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit)
+    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit, &ndn_cert::KeysToEnd::default())
         .await
         .unwrap()
         .data;
     carries(&v5);
-    let v6 = remove_recovery_anchor(root.as_ref(), &v5, &kit.key_name())
-        .await
-        .unwrap()
-        .data;
+    let v6 = remove_recovery_anchor(
+        root.as_ref(),
+        &v5,
+        &kit.key_name(),
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .data;
     carries(&v6);
 
     let readmitted = full(&entry(&tablet(), "notes", 9), 7);
@@ -347,6 +361,7 @@ async fn every_root_version_carries_every_cut() {
         &v6,
         &tablet(),
         std::slice::from_ref(&readmitted),
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -381,6 +396,7 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
         &v2,
         &phone(),
         &[late.clone(), snapshot.clone(), late.clone()],
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -397,10 +413,16 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
     // Present already, or accepted by a range: nothing to sign.
     let in_range = full(&entry(&phone(), "notes", 3), 9);
     assert!(
-        bump_context_readmitting(root.as_ref(), &bump.data, &phone(), &[late, in_range])
-            .await
-            .unwrap()
-            .is_none()
+        bump_context_readmitting(
+            root.as_ref(),
+            &bump.data,
+            &phone(),
+            &[late, in_range],
+            &ndn_cert::KeysToEnd::default()
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
 
     let v1 = root_dev.held();
@@ -409,7 +431,8 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
             root.as_ref(),
             &v1,
             &phone(),
-            &[full(&entry(&phone(), "notes", 7), 1)]
+            &[full(&entry(&phone(), "notes", 7), 1)],
+            &ndn_cert::KeysToEnd::default()
         )
         .await,
         Err(BumpError::ReadmitNoCut { .. })
@@ -424,14 +447,21 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
             root.as_ref(),
             &bare,
             &tablet(),
-            &[full(&entry(&tablet(), "notes", 1), 1)]
+            &[full(&entry(&tablet(), "notes", 1), 1)],
+            &ndn_cert::KeysToEnd::default()
         )
         .await,
         Err(BumpError::ReadmitRevokedWithoutCut { .. })
     ));
     assert!(matches!(
-        bump_context_readmitting(root.as_ref(), &v2, &phone(), &[entry(&phone(), "notes", 7)])
-            .await,
+        bump_context_readmitting(
+            root.as_ref(),
+            &v2,
+            &phone(),
+            &[entry(&phone(), "notes", 7)],
+            &ndn_cert::KeysToEnd::default()
+        )
+        .await,
         Err(BumpError::ReadmitNotFullName { .. })
     ));
     for outside in [
@@ -445,7 +475,8 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
                     root.as_ref(),
                     &v2,
                     &phone(),
-                    std::slice::from_ref(&outside)
+                    std::slice::from_ref(&outside),
+                    &ndn_cert::KeysToEnd::default()
                 )
                 .await,
                 Err(BumpError::ReadmitOutsideLog { .. })
@@ -458,7 +489,8 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
             root.as_ref(),
             &v2,
             &n("/home/alice/member/phone/KEY/p"),
-            &[]
+            &[],
+            &ndn_cert::KeysToEnd::default()
         )
         .await,
         Err(BumpError::NotAKeyOfNamespace { .. })
@@ -480,7 +512,7 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
     let v2 = revoke_with(&root_dev, &root_dev.held(), &phone(), &cut).await;
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit)
+    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit, &ndn_cert::KeysToEnd::default())
         .await
         .unwrap()
         .data;
@@ -593,7 +625,7 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
         .unwrap();
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit)
+    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit, &ndn_cert::KeysToEnd::default())
         .await
         .unwrap()
         .data;
@@ -792,7 +824,7 @@ async fn a_tip_outside_the_keys_device_log_is_refused() {
     let ns = n("/home/bob");
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit)
+    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit, &ndn_cert::KeysToEnd::default())
         .await
         .unwrap()
         .data;
@@ -859,26 +891,40 @@ async fn a_tip_cut_is_carried_verbatim_and_never_lowered() {
         direct_pairs: LinkPolicy::default_direct_pairs(),
     };
     let hint = ApprovalPolicy::default().to_hint();
-    let v4 = bump_context_schema(root.as_ref(), &v3, &schema, &hint, Some(&link), None, true)
-        .await
-        .unwrap()
-        .expect("another link policy")
-        .bump
-        .data;
+    let v4 = bump_context_schema(
+        root.as_ref(),
+        &v3,
+        &schema,
+        &hint,
+        Some(&link),
+        None,
+        true,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .expect("another link policy")
+    .bump
+    .data;
     carries(&v4);
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&n("/home/bob"))))
         .await
         .unwrap();
-    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit)
+    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit, &ndn_cert::KeysToEnd::default())
         .await
         .unwrap()
         .data;
     carries(&v5);
-    let v6 = remove_recovery_anchor(root.as_ref(), &v5, &kit.key_name())
-        .await
-        .unwrap()
-        .data;
+    let v6 = remove_recovery_anchor(
+        root.as_ref(),
+        &v5,
+        &kit.key_name(),
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .data;
     carries(&v6);
 
     // Another revocation of the key, with a lower tip, is refused.
@@ -945,10 +991,16 @@ async fn a_readmission_of_an_entry_below_a_tip_is_added_as_an_exact_entry() {
     let at_tip = full(&entry(&phone(), "notes", 4), 2);
     let below = full(&entry(&phone(), "notes", 3), 3);
     let asked = [above.clone(), at_tip.clone(), below.clone()];
-    let bump = bump_context_readmitting(root.as_ref(), &v2, &phone(), &asked)
-        .await
-        .unwrap()
-        .expect("a name below the tip is signed too");
+    let bump = bump_context_readmitting(
+        root.as_ref(),
+        &v2,
+        &phone(),
+        &asked,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .expect("a name below the tip is signed too");
     let readmitted = bump.context.revocation_cut(&phone()).unwrap();
     assert_eq!(readmitted.tips(), tips.tips());
     let mut exact = readmitted.exact().to_vec();
@@ -966,7 +1018,8 @@ async fn a_readmission_of_an_entry_below_a_tip_is_added_as_an_exact_entry() {
                 root.as_ref(),
                 &bump.data,
                 &phone(),
-                std::slice::from_ref(name)
+                std::slice::from_ref(name),
+                &ndn_cert::KeysToEnd::default()
             )
             .await
             .unwrap()

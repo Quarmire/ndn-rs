@@ -69,7 +69,7 @@ impl Line {
         let kit = recovery_anchor(Arc::new(recovery.signer(&ns)))
             .await
             .unwrap();
-        let v2 = add_recovery_anchor(a.as_ref(), &v1, &kit)
+        let v2 = add_recovery_anchor(a.as_ref(), &v1, &kit, &ndn_cert::KeysToEnd::default())
             .await
             .unwrap()
             .data;

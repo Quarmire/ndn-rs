@@ -329,9 +329,75 @@ pub struct ContextBump {
     pub context: SignedTrustContext,
     /// Its signed Data at `/<ns>/32=trust-context/v=<N+1>`.
     pub data: Data,
-    /// The revocation entries this version adds (none for a schema update
-    /// or a re-admission).
+    /// The revocation entries this version adds: the keys revoked, or the
+    /// keys another root operation ended in it ([`KeysToEnd`]).
     pub added: Vec<Name>,
+}
+
+/// Keys to end carried into the one version another root operation signs
+/// (a re-admission, a schema or DataRequiresCut change, a recovery anchor
+/// added or removed): each key revoked as [`bump_context_revoking`] revokes
+/// it, with `cuts` beside them ([`check_cuts`]). Empty: nothing is ended
+/// and the operation's version is what it is without it.
+#[derive(Debug, Clone, Default)]
+pub struct KeysToEnd {
+    pub keys: Vec<Name>,
+    pub cuts: Vec<RevocationCut>,
+}
+
+/// The keys of `revoke` a version after `ctx` adds to its revocations
+/// ([`revocations_to_add`]), `cuts` checked against them ([`check_cuts`]).
+fn revocations_with_cuts(
+    ctx: &SignedTrustContext,
+    revoke: &[Name],
+    cuts: &[RevocationCut],
+) -> Result<Vec<Name>, BumpError> {
+    let added = revocations_to_add(ctx, revoke)?;
+    check_cuts(ctx, &added, cuts)?;
+    Ok(added)
+}
+
+/// `next` (the version after `ctx`) revoking `added` with `cuts` beside
+/// them, orphan cuts of `ctx` ([`orphan_cuts`]) dropped: the one way a
+/// version revokes keys, for [`bump_context_revoking`] and for the keys to
+/// end every other root operation carries ([`KeysToEnd`]).
+fn with_revocations(
+    ctx: &SignedTrustContext,
+    next: SignedTrustContext,
+    added: &[Name],
+    cuts: &[RevocationCut],
+) -> SignedTrustContext {
+    let orphans = orphan_cuts(ctx);
+    let mut next = next.without_revocation_cuts(|c| orphans.contains(c.key()));
+    for name in added {
+        next = next.with_revocation(name.clone());
+    }
+    for cut in cuts {
+        next = next.with_revocation_cut(cut.clone());
+    }
+    next
+}
+
+impl KeysToEnd {
+    /// The keys a version after `ctx` ends: checked as
+    /// [`bump_context_revoking`] checks its keys and cuts, before anything
+    /// is signed.
+    pub(crate) fn to_add(&self, ctx: &SignedTrustContext) -> Result<Vec<Name>, BumpError> {
+        revocations_with_cuts(ctx, &self.keys, &self.cuts)
+    }
+
+    /// `next` ending `added` ([`Self::to_add`]); unchanged when none.
+    pub(crate) fn apply(
+        &self,
+        ctx: &SignedTrustContext,
+        next: SignedTrustContext,
+        added: &[Name],
+    ) -> SignedTrustContext {
+        if added.is_empty() {
+            return next;
+        }
+        with_revocations(ctx, next, added, &self.cuts)
+    }
 }
 
 /// The entries of `revoke` that a version after `ctx` would add to its
@@ -502,8 +568,7 @@ pub async fn bump_context_revoking(
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
 
-    let added = revocations_to_add(&ctx, revoke)?;
-    check_cuts(&ctx, &added, cuts)?;
+    let added = revocations_with_cuts(&ctx, revoke, cuts)?;
     if added.is_empty() {
         return Ok(None);
     }
@@ -511,15 +576,12 @@ pub async fn bump_context_revoking(
     let version = next_version(&ctx)?;
     // `held` verified above, so its Content is present and decodes.
     let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let orphans = orphan_cuts(&ctx);
-    let mut next = SignedTrustContext::decode_content(content, version)?
-        .without_revocation_cuts(|c| orphans.contains(c.key()));
-    for name in &added {
-        next = next.with_revocation(name.clone());
-    }
-    for cut in cuts {
-        next = next.with_revocation_cut(cut.clone());
-    }
+    let next = with_revocations(
+        &ctx,
+        SignedTrustContext::decode_content(content, version)?,
+        &added,
+        cuts,
+    );
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,
@@ -548,8 +610,11 @@ fn readmission(
             namespace: namespace.to_string(),
         });
     }
-    let Some(cut) = ctx.revocation_cut(key) else {
-        let revoked = ctx.is_revoked(key);
+    // An orphan cut (one no revocation names) is no cut: it is never
+    // re-admitted into, so it cannot decide what an unrevoked key signed.
+    let revoked = ctx.is_revoked(key);
+    let cut = ctx.revocation_cut(key).filter(|_| revoked);
+    let Some(cut) = cut else {
         let (key, namespace, version) = (key.to_string(), namespace.to_string(), ctx.version());
         return Err(if revoked {
             BumpError::ReadmitRevokedWithoutCut {
@@ -619,14 +684,17 @@ pub fn readmissions_to_add(
 /// (re-admission: each accepts one packet, by name and digest; never a
 /// range), signed by `signer`, an anchor key of `held`. Checked as
 /// [`readmissions_to_add`] does; `Ok(None)` when there is nothing to add
-/// (nothing is signed). Every other field — the cut's ranges and tips,
-/// earlier exact entries, the other cuts — is carried over verbatim.
+/// (nothing is signed, nothing ended). The same version ends `ending`
+/// ([`KeysToEnd`]; its keys listed in [`ContextBump::added`]). Every other
+/// field — the cut's ranges and tips, earlier exact entries, the other
+/// cuts — is carried over verbatim.
 /// Pure: nothing is adopted, stored or published.
 pub async fn bump_context_readmitting(
     signer: &dyn Signer,
     held: &Data,
     key: &Name,
     names: &[Name],
+    ending: &KeysToEnd,
 ) -> Result<Option<ContextBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
@@ -641,16 +709,18 @@ pub async fn bump_context_readmitting(
                 name: name.to_string(),
             })?;
     }
+    let ended = ending.to_add(&ctx)?;
 
     let version = next_version(&ctx)?;
     // `held` verified above, so its Content is present and decodes.
     let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
     let next = SignedTrustContext::decode_content(content, version)?.with_revocation_cut(cut);
+    let next = ending.apply(&ctx, next, &ended);
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,
         data,
-        added: Vec::new(),
+        added: ended,
     }))
 }
 
@@ -659,12 +729,15 @@ pub async fn bump_context_readmitting(
 /// of `held`. Data a key of a listed role signs is accepted only while a
 /// certificate of the key is valid by the reader's clock, or once the key
 /// is revoked with a cut that accepts it. `Ok(None)` when `held` lists
-/// exactly these roles already (nothing is signed). Every other field is
+/// exactly these roles already (nothing is signed, nothing ended). The
+/// same version ends `ending` ([`KeysToEnd`]; its keys listed in
+/// [`ContextBump::added`]). Every other field is
 /// carried over verbatim. Pure: nothing is adopted, stored or published.
 pub async fn bump_context_data_requires_cut(
     signer: &dyn Signer,
     held: &Data,
     roles: &[crate::roles::Role],
+    ending: &KeysToEnd,
 ) -> Result<Option<ContextBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
@@ -674,6 +747,7 @@ pub async fn bump_context_data_requires_cut(
     if ctx.data_requires_cut() == wanted.as_slice() {
         return Ok(None);
     }
+    let ended = ending.to_add(&ctx)?;
     let version = next_version(&ctx)?;
     // `held` verified above, so its Content is present and decodes.
     let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
@@ -684,11 +758,12 @@ pub async fn bump_context_data_requires_cut(
     for role in wanted {
         next = next.with_data_requires_cut(role);
     }
+    let next = ending.apply(&ctx, next, &ended);
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,
         data,
-        added: Vec::new(),
+        added: ended,
     }))
 }
 
@@ -1007,8 +1082,14 @@ pub fn schema_change(
 /// revocations and key roles. Checked as [`schema_change`] checks (a
 /// narrowing of the schema, the link policy or the relays refused unless
 /// `accept_narrowing`); `Ok(None)` when `held` carries these rules, this
-/// hint, this link policy and these relays already (nothing is signed).
+/// hint, this link policy and these relays already (nothing is signed,
+/// nothing ended). The same version ends `ending` ([`KeysToEnd`]; its keys
+/// listed in [`ContextBump::added`]).
 /// Pure: nothing is adopted, stored or published.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is one independent input of the version, as its plan gives it"
+)]
 pub async fn bump_context_schema(
     signer: &dyn Signer,
     held: &Data,
@@ -1017,6 +1098,7 @@ pub async fn bump_context_schema(
     link: Option<&LinkPolicy>,
     relays: Option<&[AdvertisedRelay]>,
     accept_narrowing: bool,
+    ending: &KeysToEnd,
 ) -> Result<Option<SchemaBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
@@ -1024,6 +1106,7 @@ pub async fn bump_context_schema(
     if change.is_empty() {
         return Ok(None);
     }
+    let ended = ending.to_add(&ctx)?;
 
     let version = next_version(&ctx)?;
     // `held` verified above, so its Content is present and decodes.
@@ -1039,12 +1122,13 @@ pub async fn bump_context_schema(
     if change.changes_relays() {
         next = next.with_relays(change.relays.clone());
     }
+    let next = ending.apply(&ctx, next, &ended);
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(SchemaBump {
         bump: ContextBump {
             context: next,
             data,
-            added: Vec::new(),
+            added: ended,
         },
         change,
     }))
