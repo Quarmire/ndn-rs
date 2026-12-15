@@ -48,18 +48,57 @@ pub async fn run_face_listener_as(
     engine: ForwarderEngine,
     cancel: CancellationToken,
 ) {
-    run_face_listener_with(
-        path,
-        peers,
-        move |_, _| Admission::Admit {
-            kind,
-            require_validation: false,
-        },
-        IdentifyLimits::default(),
-        engine,
-        cancel,
-    )
+    let child = cancel.clone();
+    accept_loop(path, peers, &cancel, |peer| {
+        let face_id = engine.faces().alloc_id();
+        match peer.admit(face_id, kind, false) {
+            Ok(face) => {
+                tracing::debug!(target: "face.system", face = %face_id, ?kind, "face-listener: accepted connection");
+                // Per-connection child token isolates teardown to one peer.
+                engine.add_face(face, child.child_token());
+            }
+            Err(e) => {
+                tracing::warn!(target: "face.system", error = %e, "face-listener: peer not admitted");
+            }
+        }
+    })
     .await
+}
+
+/// Bind `path` and hand each accepted connection to `on_peer` until `cancel`.
+async fn accept_loop(
+    path: &str,
+    peers: ProgramPeers,
+    cancel: &CancellationToken,
+    mut on_peer: impl FnMut(AcceptedPeer),
+) {
+    let listener = match ndn_face::local::IpcListener::bind(path) {
+        Ok(l) => l.with_program_peers(peers),
+        Err(e) => {
+            tracing::error!(target: "face.system", path = %path, error = %e, "face-listener: bind failed");
+            return;
+        }
+    };
+
+    tracing::info!(target: "face.system", path = %listener.uri(), "NDN face listener ready");
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = listener.accept_peer() => match r {
+                Ok(peer) => on_peer(peer),
+                Err(e) => {
+                    tracing::warn!(target: "face.system", error = %e, "face-listener: accept error");
+                    // An error that recurs at once (out of descriptors) must
+                    // not spin the task.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        }
+    }
+
+    listener.cleanup();
+    tracing::info!(target: "face.system", "NDN face listener stopped");
 }
 
 /// What [`run_face_listener_with`]'s identifying callback decides for an
@@ -78,21 +117,27 @@ pub enum Admission {
     Refuse { reason: String },
 }
 
-/// How many peers [`run_face_listener_with`] identifies at once and how long
-/// one may take. A peer that finds the limit reached, or whose identification
-/// outlasts `wait`, is refused.
+/// How many peers [`run_face_listener_with`] identifies at once, how long
+/// one may take, and how many callbacks that overran `wait` may still hold a
+/// thread. A peer that finds `concurrent` identifications under way, or
+/// `overrunning` callbacks still running past their wait, is refused; so is
+/// one whose identification outlasts `wait`. An overrun frees its slot at
+/// once but keeps its thread (and the peer's socket) until the callback
+/// returns, so a callback that never returns costs one of `overrunning`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdentifyLimits {
     pub concurrent: usize,
     pub wait: Duration,
+    pub overrunning: usize,
 }
 
 impl Default for IdentifyLimits {
-    /// Eight at once, five seconds each.
+    /// Eight at once, five seconds each, eight overrunning.
     fn default() -> Self {
         Self {
             concurrent: 8,
             wait: Duration::from_secs(5),
+            overrunning: 8,
         }
     }
 }
@@ -106,11 +151,14 @@ impl Default for IdentifyLimits {
 /// `peers` bounds program trust as in [`run_face_listener`]: a peer it does
 /// not admit is validated whatever the callback says.
 ///
-/// `identify` runs on a blocking thread, at most `limits.concurrent` at once,
-/// so it may read files and sockets the peer influences. A peer that arrives
-/// while that many are being identified, whose identification takes longer
-/// than `limits.wait`, or whose callback panics, is refused. (A callback that
-/// overruns keeps its thread and slot until it returns.)
+/// `identify` runs on a blocking thread, at most `limits.concurrent` within
+/// their wait at once, so it may read files and sockets the peer influences.
+/// A peer whose identification takes longer than `limits.wait`, or whose
+/// callback panics, is refused; an overrun frees its slot at once but keeps
+/// its thread until the callback returns. A peer that arrives while
+/// `limits.concurrent` identifications are under way, or while
+/// `limits.concurrent + limits.overrunning` callbacks hold threads, is
+/// refused without running the callback ([`IdentifyLimits`]).
 pub async fn run_face_listener_with(
     path: &str,
     peers: ProgramPeers,
@@ -119,46 +167,38 @@ pub async fn run_face_listener_with(
     engine: ForwarderEngine,
     cancel: CancellationToken,
 ) {
-    let listener = match ndn_face::local::IpcListener::bind(path) {
-        Ok(l) => l.with_program_peers(peers),
-        Err(e) => {
-            tracing::error!(target: "face.system", path = %path, error = %e, "face-listener: bind failed");
-            return;
-        }
-    };
-
-    tracing::info!(target: "face.system", path = %listener.uri(), "NDN face listener ready");
-
     let identify = Arc::new(identify);
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.concurrent));
-    loop {
-        let peer = tokio::select! {
-            _ = cancel.cancelled() => break,
-            r = listener.accept_peer() => match r {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(target: "face.system", error = %e, "face-listener: accept error");
-                    // An error that recurs at once (out of descriptors) must
-                    // not spin the task.
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    continue;
-                }
-            },
+    let threads = Arc::new(tokio::sync::Semaphore::new(
+        limits.concurrent + limits.overrunning,
+    ));
+    let child = cancel.clone();
+    accept_loop(path, peers, &cancel, |peer| {
+        let Ok(thread) = threads.clone().try_acquire_owned() else {
+            peer.refuse(&format!(
+                "{} identifying callbacks are still running past their wait; connect again \
+                 once they return, and have the forwarder's operator check the callback",
+                limits.overrunning
+            ));
+            return;
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             peer.refuse(&format!(
                 "the forwarder is identifying {} other peers already; connect again shortly",
                 limits.concurrent
             ));
-            continue;
+            return;
         };
         let face_id = engine.faces().alloc_id();
         let (identify, engine) = (identify.clone(), engine.clone());
         // Per-connection child token isolates teardown to one peer.
-        let conn_cancel = cancel.child_token();
+        let conn_cancel = child.child_token();
         tokio::spawn(async move {
+            // The slot is this task's: it is freed when the wait ends, however
+            // long the callback runs on. The thread permit is the callback's.
+            let _slot = slot;
             let job = tokio::task::spawn_blocking(move || {
-                let _slot = slot;
+                let _thread = thread;
                 let admission = identify(face_id, &peer);
                 (peer, admission)
             });
@@ -192,10 +232,8 @@ pub async fn run_face_listener_with(
                 },
             }
         });
-    }
-
-    listener.cleanup();
-    tracing::info!(target: "face.system", "NDN face listener stopped");
+    })
+    .await
 }
 
 /// Mount a single already-connected fd as a `FaceKind::App` face on `engine`,
