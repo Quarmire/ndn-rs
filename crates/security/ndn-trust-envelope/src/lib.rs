@@ -105,6 +105,22 @@ const T_CONTEXT_DATA: u64 = 0x048F; // anchor: the signed trust-context Data (fu
 const T_NAMESPACE_WIRE: u64 = 0x0490; // intro: the inviter's namespace, a Name's components
 const T_OFFER_WIRE: u64 = 0x0492; // intro: the offer's name relative to the namespace
 const T_RELAY_WIRE: u64 = 0x0494; // intro: a relay's name relative to the namespace (repeatable)
+// A recovery kit file's public part, beside the sealed key (recovery-kit.md §4.2.1). Even: an
+// older reader skips them and reads the kit as one without them.
+const T_KIT_LINEAGE: u64 = 0x0496; // bag: one version of the kit's lineage, a signed context Data (repeatable)
+const T_KIT_LINEAGE_AT: u64 = 0x0498; // bag: when the lineage was written (Unix seconds)
+const T_KIT_ENDPOINT: u64 = 0x049A; // bag: one endpoint of the person's Hub, address octets then port (repeatable)
+
+/// The most versions a kit file's lineage carries (as an introduction's
+/// lineage, invite.md §16.1): a longer one is left out when the kit is
+/// written, and refused when read.
+pub const KIT_LINEAGE_MAX: usize = 16;
+
+/// The most octets a kit file's lineage carries, all versions together.
+pub const KIT_LINEAGE_OCTETS_MAX: usize = 24 * 1024;
+
+/// The most Hub endpoints a kit file carries (a node's R42 endpoints).
+pub const KIT_ENDPOINTS_MAX: usize = 8;
 
 /// Length of an anchor fingerprint (SHA-256 of the anchor's public key).
 pub const ANCHOR_FINGERPRINT_LEN: usize = 32;
@@ -242,7 +258,15 @@ impl TrustKind {
             ],
             TrustKind::Delegation => &[T_WIRE, T_PRINCIPAL_PUBKEY],
             TrustKind::Recovery => &[T_WIRE],
-            TrustKind::Bag => &[T_KEY_NAME, T_WIRE, T_NAMESPACE, T_ANCHOR_FINGERPRINT],
+            TrustKind::Bag => &[
+                T_KEY_NAME,
+                T_WIRE,
+                T_NAMESPACE,
+                T_ANCHOR_FINGERPRINT,
+                T_KIT_LINEAGE,
+                T_KIT_LINEAGE_AT,
+                T_KIT_ENDPOINT,
+            ],
             TrustKind::Capability => &[
                 T_DIRECTION,
                 T_NAMESPACE,
@@ -495,15 +519,26 @@ pub enum TrustEnvelope {
     Recovery { bundle: Bytes },
     /// A password-encrypted SafeBag and the key name it carries. A recovery
     /// kit also names the namespace the key recovers and the namespace's
-    /// expected fingerprint when the kit was made (the root that signed the
-    /// context then), so a device that holds no context of the namespace can
-    /// adopt the right one before recovering. Both are optional on the wire:
-    /// a plain key-migration bag carries neither.
+    /// expected fingerprint when the kit was made or last refreshed (the root
+    /// that signed the context then), so a device that holds no context of
+    /// the namespace can adopt the right one before recovering; and, outside
+    /// the sealed key (rewritten without the passphrase), the namespace's
+    /// shortest lineage up to the kit's version (`lineage`, oldest first,
+    /// its last the kit's version), when it was written, and the person's
+    /// Hub's endpoints. All optional on the wire: a plain key-migration bag
+    /// carries none of them.
     Bag {
         key_name: String,
         safebag: Bytes,
         namespace: Option<String>,
         fingerprint: Option<[u8; ANCHOR_FINGERPRINT_LEN]>,
+        /// At most [`KIT_LINEAGE_MAX`] signed context Data wires, at most
+        /// [`KIT_LINEAGE_OCTETS_MAX`] octets together.
+        lineage: Vec<Bytes>,
+        /// When `lineage` was written (Unix seconds).
+        lineage_at: Option<u64>,
+        /// At most [`KIT_ENDPOINTS_MAX`]: hints, proving nothing.
+        endpoints: Vec<std::net::SocketAddr>,
     },
     /// An ephemeral scoped capability (pairing).
     Capability(Capability),
@@ -598,6 +633,9 @@ impl TrustEnvelope {
                 safebag,
                 namespace,
                 fingerprint,
+                lineage,
+                lineage_at,
+                endpoints,
             } => {
                 w.write_tlv(T_KEY_NAME, key_name.as_bytes());
                 w.write_tlv(T_WIRE, safebag);
@@ -606,6 +644,15 @@ impl TrustEnvelope {
                 }
                 if let Some(fp) = fingerprint {
                     w.write_tlv(T_ANCHOR_FINGERPRINT, fp);
+                }
+                for version in lineage {
+                    w.write_tlv(T_KIT_LINEAGE, version);
+                }
+                if let Some(at) = lineage_at {
+                    w.write_tlv(T_KIT_LINEAGE_AT, &at.to_be_bytes());
+                }
+                for endpoint in endpoints {
+                    w.write_tlv(T_KIT_ENDPOINT, &endpoint_octets(*endpoint));
                 }
             }
             TrustEnvelope::Capability(c) => {
@@ -714,6 +761,10 @@ impl TrustEnvelope {
         // Relays in the order they came, each as text (old links) or as a
         // relative name (the compact form).
         let mut relay_items: Vec<Result<String, Bytes>> = Vec::new();
+        let mut lineage: Vec<Bytes> = Vec::new();
+        let mut lineage_octets = 0usize;
+        let mut lineage_at: Option<u64> = None;
+        let mut endpoints: Vec<std::net::SocketAddr> = Vec::new();
 
         let fields = kind.body_fields();
         let mut r = TlvReader::new(body);
@@ -796,6 +847,35 @@ impl TrustEnvelope {
                     check_name_len("introduction namespace", v.len())?;
                     set_once(&mut namespace, read_wire_name(v)?.to_string())?
                 }
+                T_KIT_LINEAGE => {
+                    // Before the version is kept: what a kit makes a
+                    // device hold is bounded by count and octets.
+                    if lineage.len() == KIT_LINEAGE_MAX {
+                        return Err(EnvelopeError::TooMany {
+                            what: "kit lineage versions",
+                            limit: KIT_LINEAGE_MAX,
+                        });
+                    }
+                    lineage_octets += v.len();
+                    if lineage_octets > KIT_LINEAGE_OCTETS_MAX {
+                        return Err(EnvelopeError::TooLarge {
+                            what: "kit lineage",
+                            len: lineage_octets,
+                            limit: KIT_LINEAGE_OCTETS_MAX,
+                        });
+                    }
+                    lineage.push(v);
+                }
+                T_KIT_LINEAGE_AT => set_once(&mut lineage_at, read_u64(&v)?)?,
+                T_KIT_ENDPOINT => {
+                    if endpoints.len() == KIT_ENDPOINTS_MAX {
+                        return Err(EnvelopeError::TooMany {
+                            what: "kit endpoints",
+                            limit: KIT_ENDPOINTS_MAX,
+                        });
+                    }
+                    endpoints.push(read_endpoint(&v)?);
+                }
                 _ => unreachable!("every type in body_fields() has an arm"),
             }
         }
@@ -841,6 +921,9 @@ impl TrustEnvelope {
                 safebag: wire.ok_or(need("safebag"))?,
                 namespace,
                 fingerprint,
+                lineage,
+                lineage_at,
+                endpoints,
             },
             TrustKind::Capability => TrustEnvelope::Capability(Capability {
                 direction: CapDirection::from_code(direction.ok_or(need("direction"))?)?,
@@ -1180,6 +1263,27 @@ fn read_str(b: &[u8]) -> Result<String, EnvelopeError> {
     String::from_utf8(b.to_vec()).map_err(|_| EnvelopeError::Malformed("non-utf8 string field"))
 }
 
+/// An endpoint as a kit carries it: the address's octets (4 or 16), then
+/// the port (2, big-endian), as a `NodeEndpoint` is.
+fn endpoint_octets(e: std::net::SocketAddr) -> Vec<u8> {
+    let mut out = match e.ip() {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    out.extend_from_slice(&e.port().to_be_bytes());
+    out
+}
+
+fn read_endpoint(b: &[u8]) -> Result<std::net::SocketAddr, EnvelopeError> {
+    let ip: std::net::IpAddr = match b.len() {
+        6 => <[u8; 4]>::try_from(&b[..4]).expect("4 octets").into(),
+        18 => <[u8; 16]>::try_from(&b[..16]).expect("16 octets").into(),
+        _ => return Err(EnvelopeError::Malformed("kit endpoint length")),
+    };
+    let port = u16::from_be_bytes([b[b.len() - 2], b[b.len() - 1]]);
+    Ok(std::net::SocketAddr::new(ip, port))
+}
+
 fn read_u64(b: &[u8]) -> Result<u64, EnvelopeError> {
     if b.is_empty() || b.len() > 8 {
         return Err(EnvelopeError::Malformed("u64 field length"));
@@ -1380,13 +1484,66 @@ mod tests {
             safebag: Bytes::from_static(b"\x80\x10encrypted-safebag"),
             namespace: None,
             fingerprint: None,
+            lineage: Vec::new(),
+            lineage_at: None,
+            endpoints: Vec::new(),
         });
         round_trip(&TrustEnvelope::Bag {
             key_name: "/home/bob/KEY/r0011223344556677".into(),
             safebag: Bytes::from_static(b"\x80\x10encrypted-safebag"),
             namespace: Some("/home/bob".into()),
             fingerprint: Some([7; ANCHOR_FINGERPRINT_LEN]),
+            lineage: vec![
+                Bytes::from_static(b"version-1-data"),
+                Bytes::from_static(b"version-9-data"),
+            ],
+            lineage_at: Some(1_765_000_000),
+            endpoints: vec![
+                "192.0.2.10:6363".parse().unwrap(),
+                "[2001:db8::10]:6363".parse().unwrap(),
+            ],
         });
+    }
+
+    /// A kit file's lineage and endpoints are bounded when read: one version
+    /// or endpoint over the count, or lineage octets over the bound, is
+    /// refused before it is kept.
+    #[test]
+    fn a_kit_bags_lineage_and_endpoints_are_bounded() {
+        let bag = |lineage: Vec<Bytes>, endpoints: Vec<std::net::SocketAddr>| {
+            TrustEnvelope::Bag {
+                key_name: "/home/bob/KEY/r0011223344556677".into(),
+                safebag: Bytes::from_static(b"\x80\x10encrypted-safebag"),
+                namespace: Some("/home/bob".into()),
+                fingerprint: None,
+                lineage,
+                lineage_at: None,
+                endpoints,
+            }
+            .encode()
+        };
+        let versions = |n: usize, len: usize| vec![Bytes::from(vec![7u8; len]); n];
+        let eps = |n: u8| {
+            (1..=n)
+                .map(|i| std::net::SocketAddr::from(([10, 0, 0, i], 6363)))
+                .collect::<Vec<_>>()
+        };
+        assert!(TrustEnvelope::decode(&bag(versions(KIT_LINEAGE_MAX, 100), eps(8))).is_ok());
+        assert!(matches!(
+            TrustEnvelope::decode(&bag(versions(KIT_LINEAGE_MAX + 1, 100), Vec::new())),
+            Err(EnvelopeError::TooMany { .. })
+        ));
+        assert!(matches!(
+            TrustEnvelope::decode(&bag(
+                versions(4, KIT_LINEAGE_OCTETS_MAX / 4 + 1),
+                Vec::new()
+            )),
+            Err(EnvelopeError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            TrustEnvelope::decode(&bag(Vec::new(), eps(9))),
+            Err(EnvelopeError::TooMany { .. })
+        ));
     }
 
     #[test]

@@ -141,7 +141,13 @@ trust-context range `0x0410`–`0x041F`. The types have meaning only inside an e
 | `0x0492` | OfferWire | in Body | a relative name (§4.4): the offer record's name | intro (replaces Offer) |
 | `0x0493` | — | — | unassigned | — |
 | `0x0494` | RelayWire | in Body, repeatable | a relative name (§4.4): the device name of a relay that reaches the inviter | intro (optional; replaces RelayHint) |
-| `0x0495`–`0x049F` | — | — | unassigned | — |
+| `0x0495` | — | — | unassigned | — |
+| `0x0496` | KitLineage | in Body, repeatable (at most 16, at most 24 KiB together) | full NDN Data wire of one signed trust-context version: a recovery kit's own copy of its namespace, oldest first ([recovery-kit.md](recovery-kit.md) §4.2.1) | bag (optional) |
+| `0x0497` | — | — | unassigned | — |
+| `0x0498` | KitLineageAt | in Body | u64: when KitLineage was written (Unix seconds) | bag (optional) |
+| `0x0499` | — | — | unassigned | — |
+| `0x049A` | KitEndpoint | in Body, repeatable (at most 8) | the person's Hub endpoint: 4 (IPv4) or 16 (IPv6) address octets, then the port (2 octets, big-endian) | bag (optional) |
+| `0x049B`–`0x049F` | — | — | unassigned | — |
 
 ### 4.3 Structure and canonical order
 
@@ -163,7 +169,7 @@ and `*` a field that repeats zero or more times.
 | invite | CaPrefix, IdentityNamespace, Token, TtlSecs?, AnchorFingerprint?, DeviceName? |
 | delegation | Wire, PrincipalPubkey |
 | recovery | Wire |
-| bag | KeyName, Wire, Namespace?, AnchorFingerprint? |
+| bag | KeyName, Wire, Namespace?, AnchorFingerprint?, KitLineage*, KitLineageAt?, KitEndpoint* |
 | capability | Direction, Namespace, ScopePattern*, TtlSecs, Nonce?, Grant? |
 | intro | NamespaceWire?, AnchorFingerprint, OfferWire, Secret, LinkHint?, RelayWire* |
 

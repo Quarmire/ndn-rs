@@ -20,6 +20,9 @@ fn main() {
             safebag: read_artifact(&args[1]),
             namespace: None,
             fingerprint: None,
+            lineage: Vec::new(),
+            lineage_at: None,
+            endpoints: Vec::new(),
         },
         // `<signed-context-data-file>` is a signed context Data wire, e.g. the
         // `<pib>/contexts/<hex>.tc` file `ndn-fwd init` / `ndn-fwd adopt` write.
