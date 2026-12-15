@@ -1122,8 +1122,9 @@ seq up; counters only decide **what to fetch**.
    adopts the longest such prefix, raises its own head to it, and signs above
    it. Entries of the hole that are not in that prefix stay valid orphans.
 3. **Evidence.** An own-name entry above that reservation that verifies is evidence
-   of a rollback or a key copy: the node stores it, does **not** apply it,
-   raises `Alert::RolledBack { reserved, seen }`, and resumes above it.
+   of a rollback or a key copy: the node stores it, applies it when it chains
+   (held, waiting, until then), raises `Alert::RolledBack { reserved, seen }`,
+   and resumes above it.
 4. **Unbacked.** A heard counter for this device above its own head with no
    fetched, verified entry behind it raises `Alert::UnbackedCounter { device,
    seen }` and changes nothing.
@@ -4454,7 +4455,7 @@ Each property of §1.6 is held by one module and shown by named tests (the
 | 6 | An epoch key goes only to whom the records admit, and is checked | `seal.rs`, `serve.rs` | `may_grant_refuses_each_condition_and_names_which`, `a_key_that_fails_the_key_check_is_dropped`, `a_non_reader_gets_no_answer_and_the_granter_fetches_nothing`, `a_removed_reader_is_refused_every_later_grant`, `an_asker_with_a_revoked_key_gets_no_grant`, `a_kept_seal_key_and_grant_are_not_served_after_the_judge_moves` |
 | 7 | An unsealed entry in a sealed space is refused | `log/admit.rs` | `an_unsealed_entry_in_a_sealed_space_is_refused`, `a_sealed_entry_in_a_public_space_is_refused` |
 | 8 | Digests are signed-region digests | `wire/digest.rs`, `log/admit.rs` | `a_reencoded_copy_has_the_same_signed_digest`, `a_relays_high_s_copy_changes_nothing` |
-| 9 | The head survives restart; a replayed lower one changes nothing | `store.rs`, `reserve.rs`, `log.rs` | `a_devices_own_head_after_restart_comes_from_its_ledger_even_if_an_entry_does_not_decode`, `a_device_that_cannot_read_its_own_ledger_does_not_open_the_space`, `a_reopen_in_the_same_process_trusts_only_an_r_a_flush_covered`, `an_own_entry_above_r_durable_raises_rolledback_and_is_not_applied`, `d9_a_crash_between_put_and_flush_never_re_signs_a_seq_a_peer_saw`, `no_two_entries_at_one_seq_for_random_crash_points` |
+| 9 | The head survives restart; a replayed lower one changes nothing | `store.rs`, `reserve.rs`, `log.rs` | `a_devices_own_head_after_restart_comes_from_its_ledger_even_if_an_entry_does_not_decode`, `a_device_that_cannot_read_its_own_ledger_does_not_open_the_space`, `a_reopen_in_the_same_process_trusts_only_an_r_a_flush_covered`, `an_own_entry_above_r_durable_that_chains_to_nothing_held_raises_rolledback_and_waits`, `d9_a_crash_between_put_and_flush_never_re_signs_a_seq_a_peer_saw`, `no_two_entries_at_one_seq_for_random_crash_points` |
 | 10 | No decision accepts anything because of a clock | `trust.rs` | `a_key_lapsed_by_this_clock_is_lapsed` |
 | 11 | A notice is bounded and decides nothing | `heard.rs`, `sync.rs` | `heard_never_displaces_a_vouched_device`, `a_sync_interest_naming_many_devices_leaves_the_list_bounded`, `a_vector_naming_a_device_at_counter_zero_is_ignored`, `a_notice_names_nothing_it_decides` |
 | 12 | A miss decides nothing; ask again while owed | `fetch.rs` | `a_forged_entry_is_asked_again_with_growing_pauses`, `a_replayed_stale_notice_never_stops_the_fetch_of_a_newer_entry` |
