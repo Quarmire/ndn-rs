@@ -105,7 +105,7 @@ impl Store {
     pub fn insert(&self, wire: Bytes) -> Result<Inserted, Refused>;
     pub fn insert_many(&self, wires: Vec<Bytes>) -> Result<Vec<Inserted>, Refused>;
     pub fn fetch(&self, name: &Name) -> Result<Option<Bytes>, Refused>;
-    pub fn copies(&self, name: &Name) -> Vec<[u8; 32]>;
+    pub fn copies(&self, name: &Name) -> Result<Vec<[u8; 32]>, Refused>;
     pub fn forget(&self, name: &Name, how: Forget) -> Result<(), Refused>;
     pub fn retention(&self) -> KeepPolicy;
     pub fn set_retention(&self, p: KeepPolicy) -> Result<(), Refused>;
@@ -127,13 +127,15 @@ holding its Name TLV.
 | `reserve/<key>/<policy prefix>/<lane u16>` | `R`, u64 BE |
 | `last/<key>/<policy prefix>/<lane u16>` | last position u64 BE ‖ Name TLV of the version there (0 and the empty Name before the first version) |
 | `clean` | 1 octet 1: written by `Objects::close`, removed (and synced) before the next signature |
+| `vers/<object prefix>` | the `VersionDigest`s of the version Names under that prefix that hold a copy, 32 octets each (how `forget` finds sibling versions by key) |
 
 Rules:
 
 1. `insert` admits any wire that decodes as a Data with SignatureInfo and SignatureValue,
    whatever the signature type. That includes DigestSha256 pieces, Ed25519, and file-ng
    `VERSION` (0x0891) packets and chunks. It checks no signature and parses no Content.
-   - Not a Data, or ContentType Nack (3): `FixRequest` 1.
+   - Not a Data, ContentType Nack (3), bytes after the Data TLV, or a Name ending in an
+     ImplicitSha256 component: `FixRequest` 1.
    - A Name under `/localhost`: `FixRequest` 2, for insert, fetch and serve alike.
 2. **Keyed by full name.** Every Data is stored at its full name, so many copies at one Name
    coexist. Per Name, `at/` keeps the arrival-ordered digest list.
@@ -155,8 +157,10 @@ Rules:
      The envelope stays and is served.
      - The pieces are listed from the `O_BLOB` shape and `at/`, never by a scan.
      - Each removed piece copy gets `forgot/` = 2, so a fetch of it is `Forgotten`.
-     - The pieces stay when another held, not forgotten envelope under the same object prefix
-       names the same payload digest.
+     - The pieces stay when another version under the same object prefix (found through
+       `vers/`, never a scan) has a held, not forgotten copy whose `VersionDigest` checks
+       and that names the same payload digest. Other copies at the same version Name never
+       count.
    - `Forget::Value` on an inline version changes nothing.
    - `Forget::Whole` removes that copy and, as for `Value`, its pieces, and records
      `forgot/<full name>` = 2. Other copies (evidence) stay. `held` no longer lists it.
@@ -175,6 +179,7 @@ impl Net {
     pub fn new(node: ndn_app::Node, lifetime: Duration) -> Self;
     pub async fn serve(&self, store: Store, prefix: &Name, cancel: CancellationToken) -> Result<(), Refused>;
     pub async fn fetch(&self, name: &Name, digest: Option<[u8; 32]>) -> Result<Bytes, Refused>;
+    pub async fn fetch_where(&self, name: &Name, digest: Option<[u8; 32]>, accept: impl Fn(&Bytes) -> bool) -> Result<Bytes, Refused>;
 }
 ```
 
@@ -234,7 +239,10 @@ Rules:
      pieces; a sealed `ct` goes the same way, inside `O_SEALED`.
    - It computes `vd` and signs through `PacketSigner::sign`. `put_many` makes one
      `sign_many`, all or nothing.
-   - It stores pieces, envelope and the stream's `last` record in **one** `apply`.
+   - It stores pieces, envelope and the stream's `last` record in **one** `apply`. Its own
+     envelope is made the **first** copy at its Name: a copy placed there earlier is a
+     forgery (only this writer signs there), so it moves behind, and the last copy is dropped
+     past the bound of 4.
    - `Ok` means handed to the store, which survives kill -9. The version is durable across
      power loss at the next `Store::sync`.
    - Natively, the store's blocking `sync` runs on `spawn_blocking` unless
@@ -244,18 +252,22 @@ Rules:
    and the signer key refuses a second `open` (`FixLocal` 3). The entry is released when the
    `Objects` drops.
    - A stream is serialized: its lock is held from position through signing to `apply`.
+   - The sticky failure is checked on entry, again once the stream locks are held, and
+     again just before the commit.
 3. **Streams and WSEQ.** A stream is (signer key, policy object prefix, lane). The policy
    object prefix is the `O_POLICY` Name without `vd`, or, for a `pol` version with no
    policy, its own object prefix. So a new version of a policy continues its stream.
    - A position `w` is signed only if `w ≤ R` and a returned sync covers `R`.
    - When the next position would pass `R`, `R` grows by steps of 64. `reserve/` and `last/`
-     are written in one `apply` and synced **before** signing; the in-memory `R` moves only
-     after the sync returned `Ok`. Writing both records together means one is never present
-     without the other except by damage.
+     are written in one `apply`, under the stream's state lock, never below an `R` already
+     written (by a `put` or a rollback), and synced **before** signing. The in-memory `R`
+     moves only after the sync returned `Ok`. Writing both records together means one is
+     never present without the other except by damage.
    - A failed sync is sticky: every later `put` refuses `FixLocal` 1 until reopened, and
      nothing is signed.
-   - On `open`, each stream resumes at `max(R, last.wseq) + 1`. One record without the other
-     is `FixLocal` 1.
+   - Each stream is read from its own records **by key** the first time it is used (`open`
+     scans only to find damage early, so a store whose scan finds nothing still resumes).
+     It resumes at `max(R, last.wseq) + 1`. One record without the other is `FixLocal` 1.
    - `WPREV` is `last.Name`. It is absent at a stream's first version. After an **unclean**
      open (no `clean` record), it is absent for each stream's next version: a stated gap,
      since a power loss may have taken a version a peer saw.
@@ -270,12 +282,19 @@ Rules:
    version: `W` is this writer, its KeyLocator Name is the signer's key, and its signature
    verifies with `own_ed25519` (`ndn_crypto_core::verify_data_ed25519`).
    - At `seen` ≥ the stream's next position, it raises `Alert::RolledBack`.
-   - It writes and syncs `R ≥ seen + 64`, and `last` = (seen, Name) when `seen` >
-     `last.wseq`.
-   - No later `put` signs at or below `seen`. A `put` that was signing when it happened
-     signs again above it before anything is stored.
+   - It writes `R ≥ seen + 64` (never below an `R` written) and `last` = (seen, Name) when
+     `seen` > `last.wseq`, at once, under the stream's state lock. It runs no blocking sync:
+     the records are made durable by the sync every `put` makes before it signs a position
+     past the synced `R`. A crash before that loses the records, but nothing was signed in
+     between.
+   - No later `put` signs at or below `seen`. A `put` checks the stream before signing and
+     again before its commit. A rollback that lands while the signer is working makes it
+     discard that signature (never stored) and sign again above `seen`.
    - Anything else changes no reservation.
 6. **`value`**:
+   - The envelope is the first held copy at `v`'s Name whose `VersionDigest` checks; other
+     copies are passed over. With none: with `net`, it is fetched; offline, a mismatching
+     copy is `BadDigest`, a forgotten one `RetryLater` 1, none `RetryLater` 3.
    - Inline values come from the envelope.
    - A blob is joined from the store:
      - every piece is checked against its parent's digest;
@@ -289,12 +308,15 @@ Rules:
    - Offline: forgotten (the envelope's value or a piece) is `RetryLater` 1; incomplete is
      `RetryLater` 3; a damaged piece is `FixLocal` 2.
    - At most 4 joins run at once per `Objects`.
-7. **Lazy:** `fetch` is `Net::fetch` then `admit`. It fetches the envelope only, with no
-   piece Interest before `value`.
+7. **Lazy:** `fetch` is `Net::fetch_where` then `admit`. A reply whose `VersionDigest` fails
+   is passed over and the wait goes on. It fetches the envelope only, with no piece Interest
+   before `value`.
 8. **Bounds:** `put_many` takes at most 64 drafts and at most 64 MiB of values in total; one
    value is at most 64 MiB (`FixRequest` 7).
-9. **Alerts:** a queue bounded at 64; the oldest is dropped, counted and logged.
-10. **`close`:** sync, write `clean`, sync.
+9. **Alerts:** a queue bounded at 64; at the bound the oldest `Equivocation` is dropped,
+   counted and logged. A `RolledBack` alert is never dropped.
+10. **`close`:** excludes every `put` while it runs and refuses (`FixLocal` 1) after a
+    failed sync; otherwise sync, write `clean`, sync.
 
 ## 7. Reasons
 
@@ -328,6 +350,8 @@ Each refusal is an `ndn_refusal::Refused` whose `why` names what was wrong and w
 - **R2c.** A store without an atomic `apply` keeps only a prefix of a batch. The order of
   rule 6 keeps every prefix consistent, but `put_many`'s all-or-none holds only on an atomic
   store (`MemoryStore`, `BackendStore`).
+- **Blocking reads.** `DataStore` reads and `apply` are synchronous. `serve`, `value` and
+  `admit` call them on the calling task; only `sync` is moved off it (`spawn_blocking`).
 
 ## 9. Tests
 
