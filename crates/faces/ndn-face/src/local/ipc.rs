@@ -188,10 +188,13 @@ pub struct IpcListener {
 }
 
 impl IpcListener {
-    /// Bind `path` now: the socket accepts connections when this returns,
-    /// and a failure is this call's error. On Unix the socket is made
-    /// world-connectable (`0666`); to choose its mode or bind it under a
-    /// directory descriptor, bind it yourself and use [`IpcListener::from_std`].
+    /// Unix: bind `path` now: the socket accepts connections when this
+    /// returns, and a failure is this call's error. A stale socket at the path
+    /// is replaced; one a listener serves (`AddrInUse`) or a file that is not
+    /// a socket is refused. The socket is made world-connectable (`0666`); to
+    /// choose its mode or bind it under a directory descriptor, bind it
+    /// yourself and use [`IpcListener::from_std`]. Windows: only the pipe name
+    /// is checked here; the first pipe instance is created by the first accept.
     pub fn bind(path: &str) -> io::Result<Self> {
         Ok(Self {
             inner: PlatformListener::bind(path)?,
@@ -327,8 +330,20 @@ impl PlatformListener {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let _ = std::fs::remove_file(path);
+        remove_stale_socket(path)?;
+        // Fails with `AddrInUse` if another listener bound the path since.
         let listener = tokio::net::UnixListener::bind(path)?;
+        // The socket file this bind made, so cleanup removes it and never a
+        // file that later replaced it at the path.
+        let meta = std::fs::symlink_metadata(path)?;
+        let this = {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                listener,
+                path: path.to_owned(),
+                bound: Some((meta.dev(), meta.ino())),
+            }
+        };
         // When the forwarder runs as root (required to bind a socket under
         // /run and to open privileged faces) the socket inherits root
         // ownership and the process umask — typically denying connect() to
@@ -339,27 +354,42 @@ impl PlatformListener {
         // reachable by local clients.
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)) {
+                this.cleanup();
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot make the face socket {path} connectable by local users (mode \
+                         0666): {e}; check the directory's owner, or bind the socket yourself \
+                         and use IpcListener::from_std"
+                    ),
+                ));
+            }
         }
-        // The socket file this bind made, so cleanup removes it and never a
-        // file that later replaced it at the path.
-        let bound = {
-            use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::symlink_metadata(path)?;
-            Some((meta.dev(), meta.ino()))
-        };
-        Ok(Self {
-            listener,
-            path: path.to_owned(),
-            bound,
-        })
+        Ok(this)
     }
 
     fn from_std(listener: std::os::unix::net::UnixListener) -> io::Result<Self> {
-        let path = match listener.local_addr()?.as_pathname() {
+        let addr = listener.local_addr()?;
+        let path = match addr.as_pathname() {
             Some(p) => p.to_string_lossy().into_owned(),
-            None => String::new(),
+            None => abstract_name(&addr).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the listener has no path or name, so no peer can connect to it; bind it \
+                     to a path before handing it over",
+                )
+            })?,
         };
+        if !is_listening(&listener)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the socket {path} is bound but not listening, so it can accept no peer; \
+                     call listen(2) on it (std's UnixListener::bind does) before handing it over"
+                ),
+            ));
+        }
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener: tokio::net::UnixListener::from_std(listener)?,
@@ -390,6 +420,86 @@ impl PlatformListener {
     fn uri(&self) -> &str {
         &self.path
     }
+}
+
+/// Clear the way for binding `path`: nothing there, or a socket nobody
+/// listens on (left by a listener that died), which is removed. A socket a
+/// listener serves is `AddrInUse` and any other file is refused: neither is
+/// removed.
+#[cfg(unix)]
+fn remove_stale_socket(path: &str) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{path} exists and is not a socket; remove it or choose another socket path"),
+        ));
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("another listener serves {path}; stop it or choose another socket path"),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!(
+                "cannot tell whether a listener serves {path} ({e}); remove the socket or choose another path"
+            ),
+        )),
+    }
+}
+
+/// `@name` for a Linux abstract socket address.
+#[cfg(unix)]
+fn abstract_name(addr: &std::os::unix::net::SocketAddr) -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        #[cfg(target_os = "linux")]
+        use std::os::linux::net::SocketAddrExt;
+        addr.as_abstract_name()
+            .map(|name| format!("@{}", String::from_utf8_lossy(name)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = addr;
+        None
+    }
+}
+
+/// Whether `listen(2)` was called on the socket (`SO_ACCEPTCONN`).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn is_listening(listener: &std::os::unix::net::UnixListener) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut on: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: a valid fd, and an int-sized buffer with its length.
+    let r = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut on as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(on != 0)
 }
 
 #[cfg(unix)]
