@@ -1,0 +1,46 @@
+[package]
+name = "ndn-object"
+description = "Signed objects by exact name: a store of any Data keyed by full name, pieces, lazy values, and the OBJECT version envelope"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-tlv         = { workspace = true, features = ["std"] }
+ndn-crypto-core = { workspace = true }
+ndn-refusal     = { path = "../../core/ndn-refusal" }
+ndn-signer      = { path = "../../security/ndn-signer" }
+ndn-sync        = { workspace = true }
+ndn-app         = { workspace = true }
+bytes           = { workspace = true, features = ["std"] }
+sha2            = { workspace = true }
+getrandom       = { workspace = true }
+parking_lot     = { workspace = true }
+tokio-util      = { workspace = true }
+tracing         = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ndn-packet = { workspace = true, features = ["std"] }
+# `rt`: the store's blocking `sync` runs on the blocking pool (`spawn_blocking`).
+tokio      = { workspace = true, features = ["sync", "rt"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ndn-packet = { workspace = true, features = ["std-wasm"] }
+getrandom  = { workspace = true, features = ["js"] }
+tokio      = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio          = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+ndn-signer     = { path = "../../security/ndn-signer", features = ["test-kit"] }
+# The tests' Ed25519 `PacketSigner` (a fixed seed), without ndn-security.
+ed25519-dalek  = { version = "2" }
+# An in-process face pair: `Net` over two `Node`s and a hand-driven link (p6).
+ndn-face-local = { workspace = true }
+ndn-transport  = { workspace = true }
+
+[lints]
+workspace = true

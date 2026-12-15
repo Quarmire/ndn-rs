@@ -1927,6 +1927,7 @@ dependencies = [
  "ndn-ipc",
  "ndn-mgmt-wire",
  "ndn-packet",
+ "ndn-refusal",
  "ndn-security",
  "ndn-store",
  "ndn-strategy",
@@ -1943,6 +1944,29 @@ dependencies = [
  "tokio-util",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "ndn-object"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "ndn-app",
+ "ndn-crypto-core",
+ "ndn-face-local",
+ "ndn-packet",
+ "ndn-refusal",
+ "ndn-signer",
+ "ndn-sync",
+ "ndn-tlv",
+ "ndn-transport",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2045,6 +2069,7 @@ dependencies = [
  "ndn-crypto-core",
  "ndn-foundation-types",
  "ndn-packet",
+ "ndn-refusal",
  "ndn-tlv",
  "p256",
  "pbkdf2",

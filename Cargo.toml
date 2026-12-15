@@ -36,6 +36,7 @@ members = [
     "crates/security/ndn-trust-envelope",
     "crates/core/ndn-refusal",
     "crates/security/ndn-signer",
+    "crates/app/ndn-object",
     "crates/forwarding/ndn-mgmt",
     "crates/platform/ndn-observability",
     "examples/hello-node",
@@ -84,6 +85,7 @@ default-members = [
     "crates/security/ndn-trust-envelope",
     "crates/core/ndn-refusal",
     "crates/security/ndn-signer",
+    "crates/app/ndn-object",
     "crates/forwarding/ndn-mgmt",
     "crates/platform/ndn-observability",
 ]
@@ -141,6 +143,7 @@ ndn-security  = { path = "crates/security/ndn-security" }
 ndn-engine    = { path = "crates/forwarding/ndn-engine" }
 ndn-app       = { path = "crates/app/ndn-app" }
 ndn-heap      = { path = "crates/app/ndn-heap" }
+ndn-object    = { path = "crates/app/ndn-object" }
 ndn-invite    = { path = "crates/app/ndn-invite" }
 ndn-rs-prelude = { path = "crates/app/ndn-rs-prelude" }
 ndn-ipc       = { path = "crates/forwarding/ndn-ipc" }
