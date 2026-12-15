@@ -344,6 +344,10 @@ name is none of these. If it is a keyword:
 | any other, **registered by an extension** (§10.9) | that extension's answer |
 | any other | not served |
 
+`sync` has no row: a sync-group name `<O>/32=sync/…` (§2.3, §2.5) carries
+no device part and is never answered by this router, which Nacks it as a core
+keyword no kind owns; the SVS producer of the group answers it.
+
 The parser of the kind still judges the name; the router only chooses which
 parser to run. A node MUST NOT serve any other name, except its **own key** `<D>/KEY/<id>`
 and the certificates of that key (§7.6), which it answers whatever the keyword rule says (a
@@ -804,8 +808,9 @@ pub mod wire {
     }
     pub struct Prev { pub digest: [u8; 32], pub seq: Option<u64> }      // §3.6
     pub struct EntryRef { pub device: Name, pub seq: u64, pub digest: [u8; 32] }
-    pub enum Kind { Put, Members, Epoch }
-    pub enum Body { Put(PutBody), Sealed(SealedBody), Members(MembersBody), Epoch(EpochBody) }
+    pub enum Kind { Put, Members, Epoch, Puts }
+    pub enum Body { Put(PutBody), Sealed(SealedBody), Members(MembersBody), Epoch(EpochBody),
+                    Puts(PutsBody), SealedPuts(SealedBody) }
     pub struct PutBody { pub path: Name, pub payload: Payload }
     pub enum Payload { Inline(Bytes), Blob { size: u64, root: [u8; 32] } }
     // SealedBody, EpochId, MembersBody, Op, Role, EpochBody: the shapes of §5, §6.
@@ -896,8 +901,8 @@ path carries no flush.
    disk; nothing already signed is retracted and reads continue (§4.6).
 8. An own-name entry above the reservation the store held at open
    (`R_durable` then; this run's extensions do not count) is evidence of a key
-   copy or a rollback: it MUST NOT be applied, MUST be stored, and MUST be
-   reported (§4.8).
+   copy or a rollback: it MUST be stored and MUST be reported (§4.8); it is
+   applied as any entry is, when it chains, since every peer applies it.
 
 ### 4.3 The store layout
 
@@ -1382,9 +1387,9 @@ An **epoch** is named by the `Epoch` entry that started it: `EpochId { creator,
 seq }`, the device that signed the entry and its seq. Its key is 32 random
 octets made by that device. The entry carries the key's **check** and the
 **audience**: the persons the epoch is for. The epoch **in force** (§5.3 rule 6)
-is the one writers seal in. A space with a reader added or removed since its
-last epoch is not `complete()` until an owner device signs a new epoch (§5.3
-rule 7).
+is the one writers seal in. A space with a reader removed since its last
+epoch, or added by an `ADD` that does not name the epoch in force, is not
+`complete()` until an owner device signs a new epoch (§5.3 rules 5–7).
 
 ### 6.2 Keys and primitives
 
@@ -1611,9 +1616,9 @@ judging of it is local.
 ### 6.6 Forward only
 
 Said plainly (invariant 9): a **removed reader is refused every later grant**
-(condition 3), and the new epoch that its removal forces has a key that did not
+(condition 4), and the new epoch that its removal forces has a key that did not
 exist before; a **device whose key is revoked is refused every later grant**
-(condition 5), whatever its person may read, and the epoch the revocation forces
+(condition 6), whatever its person may read, and the epoch the revocation forces
 (§5.3 rule 8) has a key it was never given. **What a removed reader or a revoked
 device already opened it keeps**, and a key it was already granted still opens
 what it sealed. A reader added by an `ADD` that names the
@@ -2590,8 +2595,9 @@ it is taken while its person is a writer (`Suspected`); what is held stays.
   space opened later reads the shared record. A device whose **own** key is
   revoked by a context held here, or marked suspected, signs nothing: `put` and
   `change` answer `Refused` (`Untrusted` or `Suspected`, `AskOwner`).
-- **`since`** is by this node's clock and is the default `held_before` bound of
-  the key's cut.
+- **`since`** is by this node's clock and is the bound a host may pass as the
+  key's cut's `held_before`; it is no default: a cut asked with no bound is
+  refused (`BadRequest`, naming `since`; §9.5 step 1).
 - **`suspected(key)`** is the earliest `since` among the open spaces' marks.
   **`unsuspect(key)`** clears it in every space; the host does this when the key
   is safe.
@@ -2807,7 +2813,9 @@ For each path the register keeps its **heads**: the applied entries that no
 other applied entry names in its `after` (§3.5). The **value** of a path is the
 head of highest **rank** unless that head is a removal (a Put whose `INLINE` is
 empty), and then the path has no value. The rank of a head is its signed-region
-digest, then its device name, then its seq; the digest decides and the other two
+digest, then its device name, then its seq, each compared highest first (the
+higher device name in NDN canonical order, then the higher seq, wins a tie);
+the digest decides and the other two
 only make the order total (§1.5).
 
 - **Named last, else highest digest.** A Put whose `after` names the heads of
@@ -4968,7 +4976,7 @@ pub trait AttachAuth: Send + Sync {
     fn changes(&self) -> watch::Receiver<u64>;                         // the generation of the whole table
 }
 pub struct AppGrant { pub app: String, pub known_by: KnownBy, pub spaces: Vec<(Name, Right)>, pub prefixes: Vec<(Name, Right)>, pub witness: bool, pub generation: u64 }
-// `right(space)`: the strongest of `spaces`' exact entry and every prefix that reaches `space` (`A_GRANT`'s `0x8B`)
+// `right(space)`: the strongest of `spaces`' exact entry and every prefix that reaches `space` (`A_GRANT`'s `0x8C`)
 pub enum Right { Read = 1, Write = 2, Own = 3 }            // ordered: write includes read, own includes both
 pub enum KnownBy { Claimed = 1, Flatpak = 2 }
 pub enum AuthError { TooMany { limit: usize }, Local { reason: String } }   // next(): AskOwner, FixLocal
