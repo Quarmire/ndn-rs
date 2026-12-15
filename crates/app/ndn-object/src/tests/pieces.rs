@@ -48,8 +48,8 @@ fn pc1_split_join_verify_and_lazy_reads() {
         let got = join(
             &prefix,
             &blob,
-            |nm, d| map.get(&nm.clone().append_implicit_digest(*d)).cloned(),
-            |nm, d| map.contains_key(&nm.clone().append_implicit_digest(*d)),
+            |full| map.get(full).cloned(),
+            |full| map.contains_key(full),
         );
         assert_eq!(got.unwrap(), payload, "size {size} joins back");
 
@@ -63,8 +63,8 @@ fn pc1_split_join_verify_and_lazy_reads() {
             let e = join(
                 &prefix,
                 &blob,
-                |nm, d| bad.get(&nm.clone().append_implicit_digest(*d)).cloned(),
-                |nm, d| bad.contains_key(&nm.clone().append_implicit_digest(*d)),
+                |full| bad.get(full).cloned(),
+                |full| bad.contains_key(full),
             )
             .unwrap_err();
             assert!(
@@ -82,13 +82,13 @@ fn pc1_split_join_verify_and_lazy_reads() {
         let e = join(
             &prefix,
             &blob,
-            |nm, d| {
-                if is_chunk(nm) {
+            |full| {
+                if is_chunk(full) {
                     chunk_reads.set(chunk_reads.get() + 1);
                 }
-                gone.get(&nm.clone().append_implicit_digest(*d)).cloned()
+                gone.get(full).cloned()
             },
-            |nm, d| gone.contains_key(&nm.clone().append_implicit_digest(*d)),
+            |full| gone.contains_key(full),
         )
         .unwrap_err();
         assert!(

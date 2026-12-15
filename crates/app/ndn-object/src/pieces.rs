@@ -139,9 +139,12 @@ pub(crate) enum PieceError {
     Shape { name: Name, why: String },
 }
 
-/// One piece.
+/// One piece as built or proven here: its Name, implicit digest and wire, so storing it
+/// needs no second parse or hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Piece {
+    pub name: Name,
+    pub digest: [u8; 32],
     pub wire: Bytes,
 }
 
@@ -154,9 +157,9 @@ pub(crate) struct Pieces {
 }
 
 fn packet(name: Name, content: &[u8]) -> (Piece, [u8; 32]) {
-    let wire = DataBuilder::new(name, content).sign_digest_sha256();
+    let wire = DataBuilder::new(name.clone(), content).sign_digest_sha256();
     let digest = sha256(&wire);
-    (Piece { wire }, digest)
+    (Piece { name, digest, wire }, digest)
 }
 
 /// A manifest node's Content: its children's digests, concatenated.
@@ -205,17 +208,11 @@ pub(crate) fn split(object_prefix: &Name, payload: &[u8]) -> Pieces {
     }
 }
 
-/// Decode `wire` as piece `kind`, checked to be the one `expected` names.
-fn decode(
-    base: &Name,
-    kind: PieceKind,
-    wire: &Bytes,
-    expected: &[u8; 32],
-) -> Result<Data, PieceError> {
-    let name = piece_name(base, kind);
+/// Decode `wire` as the piece named `name`, checked to be the one `expected` names.
+fn decode(name: &Name, wire: &Bytes, expected: &[u8; 32]) -> Result<Data, PieceError> {
     if sha256(wire) != *expected {
         return Err(PieceError::Wrong {
-            name,
+            name: name.clone(),
             digest: *expected,
         });
     }
@@ -223,30 +220,31 @@ fn decode(
         name: name.clone(),
         why: "it is not a Data packet".into(),
     })?;
-    if *data.name != name {
+    if *data.name != *name {
         return Err(PieceError::Shape {
-            name,
+            name: name.clone(),
             why: "the listed packet carries another name".into(),
         });
     }
     Ok(data)
 }
 
-fn shape_err(name: Name, why: String) -> PieceError {
-    PieceError::Shape { name, why }
+fn shape_err(name: &Name, why: String) -> PieceError {
+    PieceError::Shape {
+        name: name.clone(),
+        why,
+    }
 }
 
-/// The digests node `k` lists, checked against `expected` and the shape.
+/// The digests node `k`, named `name`, lists, checked against `expected` and the shape.
 fn open_node(
-    base: &Name,
+    name: &Name,
     shape: &Shape,
     k: u64,
     wire: &Bytes,
     expected: &[u8; 32],
 ) -> Result<Vec<[u8; 32]>, PieceError> {
-    let kind = PieceKind::Manifest(k);
-    let data = decode(base, kind, wire, expected)?;
-    let name = piece_name(base, kind);
+    let data = decode(name, wire, expected)?;
     let content = data.content().cloned().unwrap_or_default();
     let Some(children) = shape.children(k) else {
         return Err(shape_err(
@@ -275,20 +273,19 @@ fn open_node(
         .collect())
 }
 
-/// The octets chunk `i` carries, checked against `expected` and the shape.
+/// The octets chunk `i`, named `name`, carries, checked against `expected` and the shape.
 fn open_chunk(
-    base: &Name,
+    name: &Name,
     shape: &Shape,
     i: u64,
     wire: &Bytes,
     expected: &[u8; 32],
 ) -> Result<Bytes, PieceError> {
-    let kind = PieceKind::Chunk(i);
-    let data = decode(base, kind, wire, expected)?;
+    let data = decode(name, wire, expected)?;
     let content = data.content().cloned().unwrap_or_default();
     if i >= shape.chunks || content.len() != shape.chunk_len(i) {
         return Err(shape_err(
-            piece_name(base, kind),
+            name,
             format!(
                 "it carries {} octets where chunk {i} of a payload of {} octets carries {}",
                 content.len(),
@@ -329,10 +326,15 @@ impl Assembler {
             .collect()
     }
 
-    /// Offer the packet for `kind`. `Ok(true)` when proven (the caller keeps it); `Ok(false)`
-    /// when it is not wanted now. A copy that is not the listed piece is `Wrong` and changes
-    /// nothing.
-    pub(crate) fn offer(&mut self, kind: PieceKind, wire: &Bytes) -> Result<bool, PieceError> {
+    /// Offer the packet for `kind`, named `name`. `Ok(true)` when proven (the caller keeps
+    /// it); `Ok(false)` when it is not wanted now. A copy that is not the listed piece is
+    /// `Wrong` and changes nothing.
+    pub(crate) fn offer(
+        &mut self,
+        kind: PieceKind,
+        name: &Name,
+        wire: &Bytes,
+    ) -> Result<bool, PieceError> {
         if self.proven.contains(&kind) {
             return Ok(false);
         }
@@ -341,12 +343,12 @@ impl Assembler {
         };
         match kind {
             PieceKind::Manifest(k) => {
-                let digests = open_node(&self.base, &self.shape, k, wire, &expected)?;
+                let digests = open_node(name, &self.shape, k, wire, &expected)?;
                 let kids = self.shape.children(k).into_iter().flatten();
                 self.wanted.extend(kids.zip(digests));
             }
             PieceKind::Chunk(i) => {
-                open_chunk(&self.base, &self.shape, i, wire, &expected)?;
+                open_chunk(name, &self.shape, i, wire, &expected)?;
             }
         }
         self.wanted.remove(&kind);
@@ -355,15 +357,16 @@ impl Assembler {
     }
 }
 
-/// The payload from its pieces as `get` finds them by (name, digest), every node and chunk
-/// checked against the digest its parent lists and the root against `blob.root`. The chunks
-/// are read only once `has` says every one is held, so a value with a piece missing costs the
-/// nodes read and nothing of its size; the output is allocated once.
+/// The payload from its pieces as `get` finds them by full name (piece name ‖ the digest its
+/// parent lists), every node and chunk checked against that digest and the root against
+/// `blob.root`. The chunks are read only once `has` says every one is held, so a value with a
+/// piece missing costs the nodes read and nothing of its size; the output is allocated once
+/// and each piece's name is built once.
 pub(crate) fn join(
     object_prefix: &Name,
     blob: &Blob,
-    get: impl Fn(&Name, &[u8; 32]) -> Option<Bytes>,
-    has: impl Fn(&Name, &[u8; 32]) -> bool,
+    get: impl Fn(&Name) -> Option<Bytes>,
+    has: impl Fn(&Name) -> bool,
 ) -> Result<Vec<u8>, PieceError> {
     let base = pieces_base(object_prefix, &blob.payload);
     let shape = Shape::of(blob.size.min(VALUE_MAX));
@@ -371,32 +374,35 @@ pub(crate) fn join(
     while let Some((&PieceKind::Manifest(k), &expected)) = wanted.iter().next() {
         wanted.remove(&PieceKind::Manifest(k));
         let name = piece_name(&base, PieceKind::Manifest(k));
-        let wire = get(&name, &expected).ok_or(PieceError::Incomplete {
-            missing: name,
-            digest: expected,
-        })?;
-        let digests = open_node(&base, &shape, k, &wire, &expected)?;
+        let wire =
+            get(&name.clone().append_implicit_digest(expected)).ok_or(PieceError::Incomplete {
+                missing: name.clone(),
+                digest: expected,
+            })?;
+        let digests = open_node(&name, &shape, k, &wire, &expected)?;
         wanted.extend(shape.children(k).into_iter().flatten().zip(digests));
     }
-    for (&kind, d) in &wanted {
+    // Only chunks are left, in order: each named once, all checked held before any is read.
+    let mut chunks = Vec::with_capacity(wanted.len());
+    for (kind, expected) in wanted {
+        let PieceKind::Chunk(i) = kind else { continue };
         let name = piece_name(&base, kind);
-        if !has(&name, d) {
+        let full = name.clone().append_implicit_digest(expected);
+        if !has(&full) {
             return Err(PieceError::Incomplete {
                 missing: name,
-                digest: *d,
+                digest: expected,
             });
         }
+        chunks.push((i, name, full, expected));
     }
     let mut out = Vec::with_capacity(blob.size as usize);
-    for (kind, expected) in wanted {
-        let name = piece_name(&base, kind);
-        let wire = get(&name, &expected).ok_or(PieceError::Incomplete {
-            missing: name,
+    for (i, name, full, expected) in chunks {
+        let wire = get(&full).ok_or_else(|| PieceError::Incomplete {
+            missing: name.clone(),
             digest: expected,
         })?;
-        if let PieceKind::Chunk(i) = kind {
-            out.extend_from_slice(&open_chunk(&base, &shape, i, &wire, &expected)?);
-        }
+        out.extend_from_slice(&open_chunk(&name, &shape, i, &wire, &expected)?);
     }
     Ok(out)
 }

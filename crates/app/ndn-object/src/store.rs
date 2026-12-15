@@ -15,7 +15,7 @@ use ndn_refusal::Refused;
 use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
 
-use crate::pieces::{Shape, piece_name, pieces_base};
+use crate::pieces::{Piece, Shape, piece_name, pieces_base};
 use crate::refusal;
 use crate::wire::{Body, VERSION_DIGEST, VersionName, decode_object, sha256, version_digest};
 
@@ -143,7 +143,12 @@ pub(crate) fn read<T>(
 }
 
 fn read_at(ds: &dyn DataStore, name: &Name) -> Result<Vec<[u8; 32]>, Refused> {
-    let list = read(ds, &at_key(name), "copy list", |v| {
+    read_list(ds, &at_key(name))
+}
+
+/// The copy list at the `at/` key `key`.
+fn read_list(ds: &dyn DataStore, key: &Name) -> Result<Vec<[u8; 32]>, Refused> {
+    let list = read(ds, key, "copy list", |v| {
         (!v.is_empty() && v.len() % 32 == 0).then(|| {
             v.chunks_exact(32)
                 .map(|c| {
@@ -186,8 +191,8 @@ pub(crate) type Displaced = (Name, [u8; 32], [u8; 32]);
 struct Plan {
     data: Vec<StoreOp>,
     records: Vec<StoreOp>,
-    /// Per Name: its copy list.
-    at: BTreeMap<Name, Digests>,
+    /// Per Name: its `at/` key (built once) and its copy list.
+    at: BTreeMap<Name, (Name, Digests)>,
     displaced: Vec<Displaced>,
 }
 
@@ -199,10 +204,11 @@ impl Plan {
         name: &Name,
     ) -> Result<&'a mut Vec<[u8; 32]>, Refused> {
         if !self.at.contains_key(name) {
-            let list = read_at(ds, name)?;
-            self.at.insert(name.clone(), (list.clone(), list));
+            let key = at_key(name);
+            let list = read_list(ds, &key)?;
+            self.at.insert(name.clone(), (key, (list.clone(), list)));
         }
-        Ok(&mut self.at.get_mut(name).unwrap_or_else(|| unreachable!()).1)
+        Ok(&mut self.at.get_mut(name).unwrap_or_else(|| unreachable!()).1.1)
     }
 }
 
@@ -272,19 +278,23 @@ impl Store {
 
     /// Store one Data (rules 1–3).
     pub fn insert(&self, wire: Bytes) -> Result<Inserted, Refused> {
-        Ok(self.commit(vec![wire], Vec::new(), Vec::new())?.0[0])
+        Ok(self
+            .commit(Vec::new(), vec![wire], Vec::new(), Vec::new())?
+            .0[0])
     }
 
     /// Store several Data in ONE `DataStore::apply`; one refused refuses all.
     pub fn insert_many(&self, wires: Vec<Bytes>) -> Result<Vec<Inserted>, Refused> {
-        Ok(self.commit(wires, Vec::new(), Vec::new())?.0)
+        Ok(self.commit(Vec::new(), wires, Vec::new(), Vec::new())?.0)
     }
 
-    /// Insert `wires`, then `own` (this writer's own versions, each made the first copy at
-    /// its Name), then write `extra`, in one `apply` (nothing when nothing changes). Returns
-    /// what each insert came to and every copy an own version displaced.
+    /// Insert `pieces` (built or proven here, so neither parsed nor hashed again), `wires`,
+    /// then `own` (this writer's own versions, each made the first copy at its Name), then
+    /// write `extra`, in one `apply` (nothing when nothing changes). Returns what each of
+    /// `wires` and `own` came to and every copy an own version displaced.
     pub(crate) fn commit(
         &self,
+        pieces: Vec<Piece>,
         wires: Vec<Bytes>,
         own: Vec<Bytes>,
         extra: Vec<StoreOp>,
@@ -292,6 +302,9 @@ impl Store {
         let ds = &*self.inner.ds;
         let _w = self.inner.write.lock();
         let mut plan = Plan::default();
+        for p in pieces {
+            Self::plan_known(ds, &mut plan, p.name, p.digest, p.wire, false)?;
+        }
         let mut out = Vec::with_capacity(wires.len() + own.len());
         for wire in wires {
             out.push(Self::plan_insert(ds, &mut plan, wire, false)?);
@@ -300,9 +313,9 @@ impl Store {
             out.push(Self::plan_insert(ds, &mut plan, wire, true)?);
         }
         let mut ops = plan.data;
-        for (name, (read, list)) in plan.at {
+        for (key, (read, list)) in plan.at.into_values() {
             if list != read {
-                ops.push(StoreOp::Insert(at_key(&name), Bytes::from(list.concat())));
+                ops.push(StoreOp::Insert(key, Bytes::from(list.concat())));
             }
         }
         ops.extend(plan.records);
@@ -313,9 +326,6 @@ impl Store {
         Ok((out, plan.displaced))
     }
 
-    /// Plan one insert. An `own` version is made the first copy at its Name: a copy someone
-    /// else placed there first (a forgery: only this writer signs its versions) is moved
-    /// behind it, and the last copy is dropped when that passes the bound.
     fn plan_insert(
         ds: &dyn DataStore,
         plan: &mut Plan,
@@ -325,6 +335,21 @@ impl Store {
         let data = admissible(&wire)?;
         let name = (*data.name).clone();
         let digest = sha256(&wire);
+        Self::plan_known(ds, plan, name, digest, wire, own)
+    }
+
+    /// Plan one insert of an admissible Data whose Name and implicit digest are known. An
+    /// `own` version is made the first copy at its Name: a copy someone else placed there
+    /// first (a forgery: only this writer signs its versions) is moved behind it, and the
+    /// last copy is dropped when that passes the bound.
+    fn plan_known(
+        ds: &dyn DataStore,
+        plan: &mut Plan,
+        name: Name,
+        digest: [u8; 32],
+        wire: Bytes,
+        own: bool,
+    ) -> Result<Inserted, Refused> {
         let full = full_name(&name, &digest);
         let is_version = name
             .components()

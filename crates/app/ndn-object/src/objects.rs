@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
 use crate::net::Net;
-use crate::pieces::{Assembler, PieceError, Pieces, join, split};
+use crate::pieces::{Assembler, Piece, PieceError, Pieces, join, split};
 use crate::refusal;
 use crate::reserve::{Last, StreamId, clean_key, load, read_clean, read_stream, write_ops};
 use crate::store::{Inserted, Store, admissible, key, read};
@@ -619,13 +619,9 @@ impl Objects {
             {
                 continue;
             }
-            let pieces: Vec<Bytes> = ready
+            let pieces: Vec<Piece> = ready
                 .iter()
-                .flat_map(|r| {
-                    r.pieces
-                        .iter()
-                        .flat_map(|p| p.packets.iter().map(|q| q.wire.clone()))
-                })
+                .flat_map(|r| r.pieces.iter().flat_map(|p| p.packets.iter().cloned()))
                 .collect();
             let mut extra = Vec::new();
             let mut lasts: Vec<Option<Last>> = vec![None; slots.len()];
@@ -643,7 +639,7 @@ impl Objects {
                     extra.extend(write_ops(key, &ids[i], guards[i].written, last));
                 }
             }
-            let (_, displaced) = self.inner.store.commit(pieces, signed, extra)?;
+            let (_, displaced) = self.inner.store.commit(pieces, Vec::new(), signed, extra)?;
             for (name, first, other) in displaced {
                 self.alert(Alert::Equivocation { name, first, other });
             }
@@ -857,12 +853,7 @@ impl Objects {
 
     fn join_local(&self, prefix: &Name, blob: &Blob) -> Result<Vec<u8>, PieceError> {
         let ds = self.inner.store.ds();
-        join(
-            prefix,
-            blob,
-            |n, d| ds.get(&n.clone().append_implicit_digest(*d)),
-            |n, d| ds.contains(&n.clone().append_implicit_digest(*d)),
-        )
+        join(prefix, blob, |full| ds.get(full), |full| ds.contains(full))
     }
 
     /// Fetch every piece not held intact, each proven by its parent's digest, and store the
@@ -878,7 +869,7 @@ impl Objects {
             let mut need = Vec::new();
             for (kind, name, d) in wanted {
                 let held = ds.get(&name.clone().append_implicit_digest(d));
-                match held.map(|w| asm.offer(kind, &w)) {
+                match held.map(|w| asm.offer(kind, &name, &w)) {
                     Some(Ok(_)) => {}
                     Some(Err(PieceError::Shape { name, why })) => {
                         return Err(refusal::malformed(format_args!("piece {name}: {why}")));
@@ -892,9 +883,9 @@ impl Objects {
                 .collect())
             .await;
             let mut keep = Vec::new();
-            for ((kind, _, _), wire) in need.into_iter().zip(got) {
+            for ((kind, name, _), wire) in need.into_iter().zip(got) {
                 let wire = wire?;
-                match asm.offer(kind, &wire) {
+                match asm.offer(kind, &name, &wire) {
                     Ok(true) => keep.push(wire),
                     Ok(false) => {}
                     Err(PieceError::Shape { name, why }) => {
