@@ -256,6 +256,9 @@ pub struct SuspectMarks {
     /// Serializes the store writes of `suspect` and `unsuspect` (in the
     /// order their marks were taken), outside the state lock.
     persist: Mutex<()>,
+    /// Read by each gate across a record's insert and append; written by
+    /// `suspect` around `sync_records`.
+    appends: std::sync::RwLock<()>,
     /// Whether any key is marked: the gate's lock-free fast path.
     marked_any: AtomicBool,
     epoch: AtomicU64,
@@ -311,8 +314,12 @@ impl SuspectMarks {
         let mut last = None::<u64>;
         for mark in stored.marks {
             if mark.seq == u64::MAX {
-                tracing::warn!(key = %mark.key, "suspect mark with a corrupt seq dropped");
-                continue;
+                return Err(store_failed(format!(
+                    "the suspect marks are corrupt: the mark of {} has the impossible seq \
+                     u64::MAX; restore the marks file from a backup, or remove it and mark \
+                     the lost devices' keys again",
+                    mark.key
+                )));
             }
             last = last.max(Some(mark.seq));
             state.marks.insert(mark.key.clone(), mark);
@@ -340,6 +347,7 @@ impl SuspectMarks {
             caps,
             state: Mutex::new(state),
             persist: Mutex::new(()),
+            appends: std::sync::RwLock::new(()),
             marked_any: AtomicBool::new(marked_any),
             // From 1, so attaching marks moves a validator's trust epoch:
             // what was judged before they were attached is judged again.
@@ -452,7 +460,12 @@ impl SuspectMarks {
             );
             self.changed(&mut state)
         };
-        let synced = self.store.sync_records();
+        // Every record inserted before the mark has been appended once no
+        // gate holds the appends guard.
+        let synced = {
+            let _appends = self.appends.write().unwrap_or_else(PoisonError::into_inner);
+            self.store.sync_records()
+        };
         let put = self.store.put_marks(&marks);
         match synced.and(put) {
             Ok(()) => Ok(()),
@@ -632,6 +645,10 @@ impl SuspectMarks {
         });
         let at_ms = (self.clock)();
         let id = (data.name.as_ref().clone(), signed);
+        // Held across the insert and the store append: `suspect` takes it
+        // exclusively before syncing, so every record ordered before a mark
+        // is in the store when the records are made durable.
+        let _appends = self.appends.read().unwrap_or_else(PoisonError::into_inner);
         let made = {
             let mut state = self.lock();
             for (name, digest) in issuers {
@@ -684,7 +701,8 @@ impl SuspectMarks {
         };
         match made {
             Some(rec) => {
-                // Outside the lock: the store keeps them in seq order on load.
+                // Outside the state lock, under the appends guard; the
+                // store keeps them in seq order on load.
                 if let Err(e) = self.store.put_record(signer.key, &rec) {
                     tracing::warn!(key = %signer.key, name = %rec.name, error = %e,
                         "first-verified record kept for this run only: the suspect store failed");

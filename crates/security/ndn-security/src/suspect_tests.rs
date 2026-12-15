@@ -891,3 +891,22 @@ async fn r_l10_shape_first_and_no_store() {
         .unwrap_err();
     assert_eq!(reason(&e), (NextStep::FixLocal, 4));
 }
+
+/// Re-review: a mark with a corrupt seq refuses `open` (never dropped: a
+/// dropped mark would admit the lost key's packets).
+#[test]
+fn r2_a_corrupt_mark_seq_refuses_open() {
+    let stored = Stored {
+        marks: vec![MarkEntry {
+            key: n("/home/bob/member/d/KEY/4"),
+            since_ms: 1,
+            seq: u64::MAX,
+            public_keys: vec![],
+        }],
+        records: vec![],
+    };
+    let e =
+        SuspectMarks::open(Arc::new(MemorySuspectStore::with(stored)), vec![], clock).unwrap_err();
+    assert_eq!(reason(&e), (NextStep::FixLocal, 3));
+    assert!(e.why.contains("marks"), "{}", e.why);
+}
