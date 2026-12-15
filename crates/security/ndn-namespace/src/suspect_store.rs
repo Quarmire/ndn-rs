@@ -25,7 +25,7 @@ use bytes::Bytes;
 use ndn_packet::Name;
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::secure_fs;
-use ndn_security::{FirstVerified, MarkEntry, Stored, SuspectStore};
+use ndn_security::{FirstVerified, MarkEntry, Stored, SuspectMarks, SuspectStore};
 use sha2::{Digest, Sha256};
 
 /// Octets of a record after its name.
@@ -196,27 +196,65 @@ impl PibSuspectStore {
     }
 
     /// The records of one file, cutting it at its first undecodable record.
-    fn load_records(path: &Path, out: &mut Vec<(Name, FirstVerified)>) {
-        let buf = match std::fs::read(path) {
-            Ok(buf) => buf,
+    /// Reading stops past the per-key caps and once `budget` (records and
+    /// octets left in all, [`SuspectMarks`]' caps) is spent: what lies past
+    /// them would not be kept, and is never read whole into memory.
+    fn load_records(
+        path: &Path,
+        out: &mut Vec<(Name, FirstVerified)>,
+        budget: &mut (usize, usize),
+    ) {
+        use std::io::Read;
+        // The key's name, then its records up to the per-key byte cap.
+        let limit = (SuspectMarks::RECORD_BYTES_PER_KEY + (64 << 10)).min(budget.1 + (64 << 10));
+        let mut buf = Vec::new();
+        let read = File::open(path).and_then(|f| {
+            let len = f.metadata()?.len();
+            f.take(limit as u64).read_to_end(&mut buf)?;
+            Ok(len)
+        });
+        let len = match read {
+            Ok(len) => len,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e,
                     "first-verified records unreadable: skipped (their packets may be refused later)");
                 return;
             }
         };
+        let whole = len as usize == buf.len();
         let (key, mut at) = match take_name(&buf) {
             Some(header) => header,
             None => (Name::root(), 0),
         };
+        let (mut count, mut bytes) = (0usize, 0usize);
+        let mut capped = false;
         if at > 0 {
             while at < buf.len() {
                 let Some((rec, n)) = take_record(&buf[at..]) else {
                     break;
                 };
+                if count >= SuspectMarks::RECORDS_PER_KEY
+                    || bytes + n > SuspectMarks::RECORD_BYTES_PER_KEY
+                    || budget.0 == 0
+                    || n > budget.1
+                {
+                    capped = true;
+                    break;
+                }
                 out.push((key.clone(), rec));
                 at += n;
+                count += 1;
+                bytes += n;
+                budget.0 -= 1;
+                budget.1 -= n;
             }
+        }
+        if capped || !whole {
+            if capped || at < buf.len() {
+                tracing::warn!(path = %path.display(), kept = count,
+                    "first-verified records past the caps not loaded (nothing new of the key is recorded)");
+            }
+            return;
         }
         if at < buf.len() {
             tracing::warn!(path = %path.display(), offset = at, len = buf.len(),
@@ -232,8 +270,22 @@ impl PibSuspectStore {
         }
     }
 
+    /// Create `dir` (private) if missing; a new directory's entry is made
+    /// durable in its parent.
+    fn ensure_dir(dir: &Path) -> io::Result<()> {
+        if dir.is_dir() {
+            return Ok(());
+        }
+        secure_fs::create_private_dir_all(dir)?;
+        match dir.parent() {
+            Some(parent) => secure_fs::sync_dir(parent),
+            None => Ok(()),
+        }
+    }
+
     fn open_append(&self, path: &Path, key: &Name) -> io::Result<(File, bool)> {
-        secure_fs::create_private_dir_all(&self.verified_dir())?;
+        Self::ensure_dir(&self.dir)?;
+        Self::ensure_dir(&self.verified_dir())?;
         let mut opts = OpenOptions::new();
         opts.append(true).create(true);
         #[cfg(unix)]
@@ -266,6 +318,7 @@ impl SuspectStore for PibSuspectStore {
         };
         let mut records = Vec::new();
         let dir = self.verified_dir();
+        let mut budget = (SuspectMarks::RECORDS_MAX, SuspectMarks::RECORD_BYTES_MAX);
         match std::fs::read_dir(&dir) {
             Ok(entries) => {
                 let mut paths: Vec<PathBuf> = entries
@@ -273,8 +326,8 @@ impl SuspectStore for PibSuspectStore {
                     .filter(|p| p.is_file())
                     .collect();
                 paths.sort();
-                for path in paths {
-                    Self::load_records(&path, &mut records);
+                for path in paths.iter().take(SuspectMarks::RECORD_KEYS_MAX) {
+                    Self::load_records(path, &mut records, &mut budget);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -288,8 +341,7 @@ impl SuspectStore for PibSuspectStore {
     }
 
     fn put_marks(&self, marks: &[MarkEntry]) -> Result<(), Refused> {
-        secure_fs::create_private_dir_all(&self.dir)
-            .map_err(|e| io_failed("create", &self.dir, &e))?;
+        Self::ensure_dir(&self.dir).map_err(|e| io_failed("create", &self.dir, &e))?;
         let path = self.marks_path();
         secure_fs::write_private(&path, encode_marks(marks))
             .map_err(|e| io_failed("write the suspect marks file", &path, &e))
@@ -309,8 +361,21 @@ impl SuspectStore for PibSuspectStore {
             appending.files.insert(path.clone(), file);
         }
         let file = appending.files.get_mut(&path).expect("inserted above");
-        file.write_all(&encode_record(rec))
-            .map_err(|e| io_failed("append to the first-verified records file", &path, &e))
+        let before = file.metadata().map(|m| m.len());
+        if let Err(e) = file.write_all(&encode_record(rec)) {
+            // A short write: cut back to the last whole record and reopen
+            // next time, so no later record follows the torn one.
+            if let Ok(before) = before {
+                let _ = file.set_len(before);
+            }
+            appending.files.remove(&path);
+            return Err(io_failed(
+                "append to the first-verified records file",
+                &path,
+                &e,
+            ));
+        }
+        Ok(())
     }
 
     fn sync_records(&self) -> Result<(), Refused> {

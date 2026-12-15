@@ -252,3 +252,22 @@ async fn n3_after_reopen_the_verdicts_stand() {
     assert!(valid(&v.validate_durable_cached(&d1).await.0));
     assert!(suspected(&v.validate_durable_cached(&d2).await.0));
 }
+
+/// n2, review round: the store's files are private.
+#[cfg(unix)]
+#[test]
+fn n2_the_store_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let pib = tempfile::tempdir().unwrap();
+    let key = device().name;
+    let store = PibSuspectStore::new(pib.path());
+    store.put_record(&key, &record(1, 1)).unwrap();
+    store.sync_records().unwrap();
+    store.put_marks(&[]).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = pib.path().join("suspect");
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&dir.join("verified")), 0o700);
+    assert_eq!(mode(&dir.join("marks")), 0o600);
+    assert_eq!(mode(&records_file(pib.path(), &key)), 0o600);
+}
