@@ -62,26 +62,15 @@ async fn reconnecting_local_clients_leak_no_face_and_no_socket() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("app.sock");
     let cancel = CancellationToken::new();
-    tokio::spawn({
-        let (engine, cancel) = (engine.clone(), cancel.clone());
-        let path = path.to_str().expect("utf-8 path").to_owned();
-        async move {
-            run_face_listener_as(
-                &path,
-                FaceKind::App,
-                ProgramPeers::this_user(),
-                engine,
-                cancel,
-            )
-            .await
-        }
-    });
-    for _ in 0..500 {
-        if path.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    let listener = ndn_face::local::IpcListener::bind(path.to_str().expect("utf-8 path"))
+        .expect("bind the face socket")
+        .with_program_peers(ProgramPeers::this_user());
+    tokio::spawn(run_face_listener_as(
+        listener,
+        FaceKind::App,
+        engine.clone(),
+        cancel.clone(),
+    ));
 
     let faces = engine.faces().len();
     // One client first, so whatever the runtime opens once is open before

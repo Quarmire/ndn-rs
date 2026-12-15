@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
-use ndn_face::local::{AcceptedPeer, ProgramPeers};
+use ndn_face::local::{AcceptedPeer, IpcListener, ProgramPeers};
 use ndn_mgmt::listeners::{Admission, IdentifyLimits, run_face_listener_with};
 use ndn_packet::Name;
 use ndn_packet::encode::InterestBuilder;
@@ -40,27 +40,16 @@ async fn listen(
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("identify.sock");
     let cancel = CancellationToken::new();
-    tokio::spawn({
-        let (engine, cancel) = (engine.clone(), cancel.clone());
-        let path = path.to_str().expect("utf-8 path").to_owned();
-        async move {
-            run_face_listener_with(
-                &path,
-                ProgramPeers::this_user(),
-                identify,
-                limits,
-                engine,
-                cancel,
-            )
-            .await
-        }
-    });
-    for _ in 0..500 {
-        if path.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    let listener = IpcListener::bind(path.to_str().expect("utf-8 path"))
+        .expect("bind the face socket")
+        .with_program_peers(ProgramPeers::this_user());
+    tokio::spawn(run_face_listener_with(
+        listener,
+        identify,
+        limits,
+        engine.clone(),
+        cancel.clone(),
+    ));
     Listening {
         engine,
         _shutdown: shutdown,
@@ -290,26 +279,15 @@ async fn a_burst_of_clients_all_get_faces_from_run_face_listener_as() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("burst.sock");
     let cancel = CancellationToken::new();
-    tokio::spawn({
-        let (engine, cancel) = (engine.clone(), cancel.clone());
-        let path = path.to_str().expect("utf-8 path").to_owned();
-        async move {
-            ndn_mgmt::listeners::run_face_listener_as(
-                &path,
-                FaceKind::App,
-                ProgramPeers::this_user(),
-                engine,
-                cancel,
-            )
-            .await
-        }
-    });
-    for _ in 0..500 {
-        if path.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    let listener = IpcListener::bind(path.to_str().expect("utf-8 path"))
+        .expect("bind the face socket")
+        .with_program_peers(ProgramPeers::this_user());
+    tokio::spawn(ndn_mgmt::listeners::run_face_listener_as(
+        listener,
+        FaceKind::App,
+        engine.clone(),
+        cancel.clone(),
+    ));
     let faces = engine.faces().len();
     const BURST: usize = 256;
     let clients: Vec<_> = (0..BURST)

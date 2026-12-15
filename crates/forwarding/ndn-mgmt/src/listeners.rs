@@ -7,29 +7,32 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ndn_engine::ForwarderEngine;
-use ndn_face::local::{AcceptedPeer, ProgramPeers};
+use ndn_face::local::{AcceptedPeer, IpcListener};
 use ndn_transport::{FaceId, FaceKind};
 use tokio_util::sync::CancellationToken;
 
-/// Accept NDN face connections on `path` and register each as an
+/// Accept NDN face connections on `listener` and register each as an
 /// `FaceKind::Management` face (the NFD management socket; each command is
 /// authorized by the connection's peer credentials or by its signature).
 ///
-/// `peers` says whose connections are program faces: the daemon's user and
-/// root always, plus the members of `[security] program_groups`. The socket
-/// is world-connectable, so every other user's connection is accepted but
-/// gets a validated face: its Data is checked before it is cached. Membership
-/// of a program group skips that check for the user's sockets.
+/// Bind the listener first ([`IpcListener::bind`], which reports a failed
+/// bind to you), so the socket accepts connections before this runs. Its
+/// [`ProgramPeers`](ndn_face::local::ProgramPeers)
+/// ([`IpcListener::with_program_peers`]) say whose connections are program
+/// faces: the daemon's user and root always, plus the members of
+/// `[security] program_groups`. The socket is world-connectable, so every
+/// other user's connection is accepted but gets a validated face: its Data is
+/// checked before it is cached. Membership of a program group skips that
+/// check for the user's sockets.
 ///
-/// `path` is a Unix domain socket path on Unix (e.g. `/run/nfd/nfd.sock`)
-/// or a Named Pipe path on Windows (e.g. `\\.\pipe\ndn`).
+/// At `cancel` the listener is cleaned up ([`IpcListener::cleanup`]): a
+/// socket it bound is removed, one the caller bound is left to the caller.
 pub async fn run_face_listener(
-    path: &str,
-    peers: ProgramPeers,
+    listener: IpcListener,
     engine: ForwarderEngine,
     cancel: CancellationToken,
 ) {
-    run_face_listener_as(path, FaceKind::Management, peers, engine, cancel).await
+    run_face_listener_as(listener, FaceKind::Management, engine, cancel).await
 }
 
 /// Like [`run_face_listener`] but accepts each connection with an explicit
@@ -42,14 +45,13 @@ pub async fn run_face_listener(
 /// A client that disconnects leaves nothing behind: its face, socket and tasks
 /// are removed (an `App` face after `ndn_engine::APP_FACE_DRAIN`).
 pub async fn run_face_listener_as(
-    path: &str,
+    listener: IpcListener,
     kind: FaceKind,
-    peers: ProgramPeers,
     engine: ForwarderEngine,
     cancel: CancellationToken,
 ) {
     let child = cancel.clone();
-    accept_loop(path, peers, &cancel, |peer| {
+    accept_loop(listener, &cancel, |peer| {
         let face_id = engine.faces().alloc_id();
         match peer.admit(face_id, kind, false) {
             Ok(face) => {
@@ -65,21 +67,12 @@ pub async fn run_face_listener_as(
     .await
 }
 
-/// Bind `path` and hand each accepted connection to `on_peer` until `cancel`.
+/// Hand each connection `listener` accepts to `on_peer` until `cancel`.
 async fn accept_loop(
-    path: &str,
-    peers: ProgramPeers,
+    listener: IpcListener,
     cancel: &CancellationToken,
     mut on_peer: impl FnMut(AcceptedPeer),
 ) {
-    let listener = match ndn_face::local::IpcListener::bind(path) {
-        Ok(l) => l.with_program_peers(peers),
-        Err(e) => {
-            tracing::error!(target: "face.system", path = %path, error = %e, "face-listener: bind failed");
-            return;
-        }
-    };
-
     tracing::info!(target: "face.system", path = %listener.uri(), "NDN face listener ready");
 
     loop {
@@ -142,14 +135,17 @@ impl Default for IdentifyLimits {
     }
 }
 
-/// Accept NDN face connections on `path`, handing each accepted socket to
+/// Accept NDN face connections on `listener`, handing each accepted socket to
 /// `identify` before its face is made: the callback can read the peer's
 /// credentials, take a pidfd from the socket or learn its Flatpak id
 /// ([`AcceptedPeer`]), and then refuse the peer (its socket is closed; nothing
 /// it sent reaches the forwarder) or name its face's kind and whether its Data
 /// must be validated. It is given the [`FaceId`] the face will have.
-/// `peers` bounds program trust as in [`run_face_listener`]: a peer it does
-/// not admit is validated whatever the callback says.
+/// The listener's program peers bound program trust as in
+/// [`run_face_listener`]: a peer they do not admit is validated whatever the
+/// callback says. A listener the caller bound ([`IpcListener::from_std`]),
+/// e.g. with mode `0600`, serves connections made before this runs, and its
+/// path is left to the caller at `cancel`.
 ///
 /// `identify` runs on a blocking thread, at most `limits.concurrent` within
 /// their wait at once, so it may read files and sockets the peer influences.
@@ -160,8 +156,7 @@ impl Default for IdentifyLimits {
 /// `limits.concurrent + limits.overrunning` callbacks hold threads, is
 /// refused without running the callback ([`IdentifyLimits`]).
 pub async fn run_face_listener_with(
-    path: &str,
-    peers: ProgramPeers,
+    listener: IpcListener,
     identify: impl Fn(FaceId, &AcceptedPeer) -> Admission + Send + Sync + 'static,
     limits: IdentifyLimits,
     engine: ForwarderEngine,
@@ -173,7 +168,7 @@ pub async fn run_face_listener_with(
         limits.concurrent + limits.overrunning,
     ));
     let child = cancel.clone();
-    accept_loop(path, peers, &cancel, |peer| {
+    accept_loop(listener, &cancel, |peer| {
         let Ok(thread) = threads.clone().try_acquire_owned() else {
             peer.refuse(&format!(
                 "{} identifying callbacks are still running past their wait; connect again \

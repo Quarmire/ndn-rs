@@ -52,13 +52,10 @@ async fn daemon() -> Daemon {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("ndn.sock");
     let socket = sock.to_str().expect("utf-8 path").to_owned();
-    tokio::spawn({
-        let (socket, engine, cancel) = (socket.clone(), engine.clone(), cancel.clone());
-        async move { run_face_listener(&socket, ProgramPeers::this_user(), engine, cancel).await }
-    });
-    while !sock.exists() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let listener = ndn_face::local::IpcListener::bind(&socket)
+        .expect("bind the face socket")
+        .with_program_peers(ProgramPeers::this_user());
+    tokio::spawn(run_face_listener(listener, engine.clone(), cancel.clone()));
     Daemon {
         engine,
         cancel,

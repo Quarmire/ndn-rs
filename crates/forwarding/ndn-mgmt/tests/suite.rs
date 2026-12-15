@@ -8,6 +8,8 @@
 //! Platform gating is unchanged: `ipc_seam` carries a `#![cfg(unix)]` inner
 //! attribute, which empties that module on non-unix targets.
 
+#[path = "caller_bound_listener.rs"]
+mod caller_bound_listener;
 #[path = "cs_erase.rs"]
 mod cs_erase;
 #[path = "cs_list.rs"]

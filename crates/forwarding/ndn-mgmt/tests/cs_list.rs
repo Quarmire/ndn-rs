@@ -6,7 +6,6 @@
 #![cfg(unix)]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine};
 use ndn_face::local::ProgramPeers;
@@ -42,18 +41,10 @@ async fn daemon(
         MgmtHandles::default(),
     ));
     let sock_path = sock.to_str().expect("utf-8 path").to_owned();
-    {
-        let (path, engine, cancel) = (sock_path.clone(), engine.clone(), cancel.clone());
-        tokio::spawn(async move {
-            run_face_listener(&path, ProgramPeers::this_user(), engine, cancel).await
-        });
-    }
-    for _ in 0..100 {
-        if sock.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let listener = ndn_face::local::IpcListener::bind(&sock_path)
+        .expect("bind the face socket")
+        .with_program_peers(ProgramPeers::this_user());
+    tokio::spawn(run_face_listener(listener, engine.clone(), cancel.clone()));
     (engine, shutdown, cancel, sock_path)
 }
 

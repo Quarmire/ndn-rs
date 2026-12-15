@@ -79,18 +79,10 @@ async fn a_pair_make_answer_is_not_served_from_the_content_store() {
         handles,
     ));
     let sock_path = sock.to_str().expect("utf-8 path").to_owned();
-    {
-        let (path, engine, cancel) = (sock_path.clone(), engine.clone(), cancel.clone());
-        tokio::spawn(async move {
-            run_face_listener(&path, ProgramPeers::this_user(), engine, cancel).await
-        });
-    }
-    for _ in 0..100 {
-        if sock.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let listener = ndn_face::local::IpcListener::bind(&sock_path)
+        .expect("bind the face socket")
+        .with_program_peers(ProgramPeers::this_user());
+    tokio::spawn(run_face_listener(listener, engine.clone(), cancel.clone()));
 
     // The operator makes a code.
     let operator = MgmtClient::connect(&sock_path)

@@ -179,7 +179,8 @@ impl AcceptedPeer {
 }
 
 /// Unix: binds a domain socket at `path`, removing any stale file first;
-/// call [`IpcListener::cleanup`] on shutdown.
+/// call [`IpcListener::cleanup`] on shutdown to remove it. A listener the
+/// caller bound ([`IpcListener::from_std`]) leaves its path to the caller.
 /// Windows: `path` is a named pipe (`\\.\pipe\…`); cleanup is automatic.
 pub struct IpcListener {
     inner: PlatformListener,
@@ -187,9 +188,23 @@ pub struct IpcListener {
 }
 
 impl IpcListener {
+    /// Bind `path` now: the socket accepts connections when this returns,
+    /// and a failure is this call's error. On Unix the socket is made
+    /// world-connectable (`0666`); to choose its mode or bind it under a
+    /// directory descriptor, bind it yourself and use [`IpcListener::from_std`].
     pub fn bind(path: &str) -> io::Result<Self> {
         Ok(Self {
             inner: PlatformListener::bind(path)?,
+            peers: ProgramPeers::this_user(),
+        })
+    }
+
+    /// Serve a socket the caller bound and is listening on. The caller owns
+    /// its path, mode and removal: [`IpcListener::cleanup`] leaves it alone.
+    #[cfg(unix)]
+    pub fn from_std(listener: std::os::unix::net::UnixListener) -> io::Result<Self> {
+        Ok(Self {
+            inner: PlatformListener::from_std(listener)?,
             peers: ProgramPeers::this_user(),
         })
     }
@@ -232,6 +247,9 @@ impl IpcListener {
         })
     }
 
+    /// Unix: remove the socket file [`IpcListener::bind`] made, if it is still
+    /// the one at the path (never another socket that replaced it). Does
+    /// nothing for a listener from [`IpcListener::from_std`].
     pub fn cleanup(&self) {
         self.inner.cleanup();
     }
@@ -296,6 +314,9 @@ pub fn ipc_face_from_raw_fd(
 struct PlatformListener {
     listener: tokio::net::UnixListener,
     path: String,
+    /// The device and inode of the socket file this listener bound, which
+    /// cleanup removes; `None` when the caller bound it and owns the path.
+    bound: Option<(u64, u64)>,
 }
 
 #[cfg(unix)]
@@ -320,9 +341,30 @@ impl PlatformListener {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
         }
+        // The socket file this bind made, so cleanup removes it and never a
+        // file that later replaced it at the path.
+        let bound = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(path)?;
+            Some((meta.dev(), meta.ino()))
+        };
         Ok(Self {
             listener,
             path: path.to_owned(),
+            bound,
+        })
+    }
+
+    fn from_std(listener: std::os::unix::net::UnixListener) -> io::Result<Self> {
+        let path = match listener.local_addr()?.as_pathname() {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => String::new(),
+        };
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener: tokio::net::UnixListener::from_std(listener)?,
+            path,
+            bound: None,
         })
     }
 
@@ -334,7 +376,15 @@ impl PlatformListener {
     }
 
     fn cleanup(&self) {
-        let _ = std::fs::remove_file(&self.path);
+        use std::os::unix::fs::MetadataExt;
+        let Some((dev, ino)) = self.bound else {
+            return;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && (meta.dev(), meta.ino()) == (dev, ino)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 
     fn uri(&self) -> &str {
