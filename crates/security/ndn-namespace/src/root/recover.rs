@@ -6,23 +6,31 @@
 //! PIB recovered into):
 //!
 //! 1. **The newest version** ([`RecoverRequest::from`]), routed first toward
-//!    the endpoints given (the person's Hub, a file kit's `Endpoints`):
+//!    the endpoints given (the person's Hub, a file kit's `Endpoints`: each
+//!    linked, every link taken down again once the newest is known):
 //!    - a device holding the namespace refreshes it by name
 //!      ([`crate::admin::newest_of`]). Recovering from an older version
 //!      than the namespace serves would fork it, so a failed refresh stops
 //!      here; when nothing answers, the person may vouch that the held
-//!      version is the newest (`from_held`);
+//!      version is the newest (`from_held`). A file kit's version is a
+//!      floor of what is held too (`kit-newer-than-network`);
 //!    - a device holding none adopts it from the network
-//!      ([`RecoverFrom::Network`]): a self-certifying namespace by its name
-//!      (a word kit's namespace line), any other with a file kit's expected
-//!      fingerprint (`kit-needs-anchor-link` without one). The newest then
-//!      came from the endpoints given alone, so the recovery **jumps**: the
-//!      kit signs `M + 64` ([`JUMP`]), a holder of a version the endpoints
-//!      withheld taking it directly. A file kit's version is a floor
-//!      (`kit-newer-than-network`) and its lineage must be the one fetched
-//!      (`genesis-fork`);
+//!      ([`RecoverFrom::Network`]): only a self-certifying namespace, by its
+//!      name (a word kit's namespace line) — any other needs its anchor
+//!      link adopted first (`kit-needs-anchor-link`): nothing a kit file
+//!      says beside its sealed key authenticates it. The newest then came
+//!      from the endpoints given alone, which may withhold a version, so
+//!      the recovery **jumps** and is **compromised** whatever was asked:
+//!      the kit signs `M + 64` ([`JUMP`]), a holder of a version the
+//!      endpoints withheld taking it directly, and the old root's
+//!      certificates (of keys that version revoked) chain no more. A file
+//!      kit's version is a floor (`kit-newer-than-network`) and its lineage
+//!      must be the one fetched (`genesis-fork`). Something that answered
+//!      and then stalled is not "nothing answered" (`newest-not-reached`);
 //!    - nothing answering, with [`RecoverFrom::NetworkElseKit`] and the
-//!      person's yes (`from_held`): a file kit carrying its lineage
+//!      person's yes to the kit's copy at the version they were shown
+//!      (`kit_copy`; else `newest-unconfirmed` names it and its date): a
+//!      file kit carrying its lineage from version 1
 //!      (`kit-alone-needs-file-kit` for words, `kit-without-lineage` for an
 //!      old file kit) is adopted offline from that lineage, and the recovery
 //!      is compromised, keeps nothing but the kit used and jumps to
@@ -31,7 +39,11 @@
 //!      (`kit-line-diverged`, [`crate::refresh`]).
 //!
 //!    Any refusal after the device adopted the namespace here forgets it
-//!    again: a failed attempt leaves the device as empty as it was.
+//!    again: a failed attempt leaves the device as empty as it was. A
+//!    recovery stopped before its first version is handed over (the
+//!    process ended) leaves a recovery-adoption mark, and the next recovery
+//!    forgets what it adopted first: it never starts from that copy as if
+//!    held.
 //! 2. **The kit**: its key must be a recovery anchor of that version (which
 //!    must verify under its own anchors), else nothing is signed.
 //! 3. **The new root device** ([`ndn_cert::recover_namespace_in_pib`]): a
@@ -80,7 +92,7 @@ use ndn_trust_envelope::TrustEnvelope;
 
 use super::device::{Adoption, DeviceSession, hand_over, not_taken, session_on};
 use super::init::{RootStoreChoice, absolute, anchor_link, new_root_store};
-use super::kit::{KitSpec, kit_namespace, kit_public_key, open_kit};
+use super::kit::{KitSpec, kit_namespace, kit_public_key, open_read_kit};
 use super::{RootError, RunningDevice, SecretPurpose, SecretSource, create_pib, new_keys_store};
 use crate::admin::{HandedOver, NewestRefusal, NotTaken, newest_of};
 
@@ -102,16 +114,21 @@ pub enum RecoverFrom {
     /// device's own routes).
     Network { endpoints: Vec<SocketAddr> },
     /// [`Network`](Self::Network); when nothing answers (not when something
-    /// answered and was refused), and the person said yes (`from_held`),
-    /// from a file kit's own copy of the namespace.
-    NetworkElseKit { endpoints: Vec<SocketAddr> },
+    /// answered and was refused), from a file kit's own copy of the
+    /// namespace — only at `kit_copy`, the kit's version the person said yes
+    /// to (shown with its date by the `newest-unconfirmed` refusal that
+    /// asks; `None`: not asked yet).
+    NetworkElseKit {
+        endpoints: Vec<SocketAddr>,
+        kit_copy: Option<u64>,
+    },
 }
 
 impl RecoverFrom {
     fn endpoints(&self) -> &[SocketAddr] {
         match self {
             RecoverFrom::Held => &[],
-            RecoverFrom::Network { endpoints } | RecoverFrom::NetworkElseKit { endpoints } => {
+            RecoverFrom::Network { endpoints } | RecoverFrom::NetworkElseKit { endpoints, .. } => {
                 endpoints
             }
         }
@@ -132,9 +149,10 @@ pub enum NewestSource {
     /// Nothing answered: the person vouched that the held `version` is the
     /// newest.
     Vouched { version: u64 },
-    /// Nothing answered: the file kit's own copy, its version `v_kit`, its
-    /// lineage written at `written_secs` (Unix seconds); the kit signed
-    /// `jumped_to` (`v_kit + 64`), compromised, keeping nothing else.
+    /// Nothing answered: the file kit's own copy, its version `v_kit` (the
+    /// one the person said yes to), its lineage written at `written_secs`
+    /// (Unix seconds, as the file says); the kit signed `jumped_to`
+    /// (`v_kit + 64`), compromised, keeping nothing else.
     Kit {
         v_kit: u64,
         written_secs: Option<u64>,
@@ -152,8 +170,9 @@ pub struct RecoverRequest {
     pub namespace: Option<Name>,
     /// This device's name (`<ns>/admin/<device>`).
     pub device: String,
-    /// The old root; a recovery from the kit's own copy is compromised
-    /// whatever this says.
+    /// The old root; a recovery from the kit's own copy, or one that jumps
+    /// (the newest from the endpoints alone), is compromised whatever this
+    /// says ([`Recovered::old_root`]).
     pub old_root: OldRoot,
     /// With the old root compromised: the other kits to keep (none from
     /// the kit's own copy).
@@ -169,9 +188,9 @@ pub struct RecoverRequest {
     pub cuts: Vec<GivenCut>,
     /// Where the newest version comes from.
     pub from: RecoverFrom,
-    /// Nothing answers: the person vouches — for the held version, that no
-    /// newer one exists; with [`RecoverFrom::NetworkElseKit`] and nothing
-    /// held, for the kit's own copy (its date and version shown).
+    /// Nothing answers: the person vouches for the held version, that no
+    /// newer one exists (the kit's own copy is said yes to by
+    /// [`RecoverFrom::NetworkElseKit`]'s `kit_copy`).
     pub from_held: bool,
     pub root: RootStoreChoice,
     /// With the old root compromised: whether the keys `N+1` revokes with a
@@ -225,6 +244,10 @@ pub struct Recovered {
     pub kit_format: ndn_cert::KitFormat,
     /// Where the version recovered from came from.
     pub source: NewestSource,
+    /// What the recovery took the old root to be: as asked, except that a
+    /// recovery from the kit's own copy or one that jumped (the newest from
+    /// the endpoints alone) is compromised whatever was asked.
+    pub old_root: OldRoot,
     pub recovered: RecoveredNamespace,
     /// Where `N+1` went.
     pub handed: HandedOver,
@@ -296,7 +319,9 @@ struct Start {
 /// The namespace a recovery acts on, before anything is asked: the one
 /// named (a word kit's namespace line), else a file kit's; else, from what
 /// is held, the only one the PIB holds. A word kit names none, so a
-/// recovery from the network needs the namespace line.
+/// recovery from the network needs the namespace line; a file kit's names
+/// its own, and another one named is refused (`kit-other-namespace`)
+/// before anything is adopted.
 fn namespace_of(
     named: Option<Name>,
     kit: &KitSpec,
@@ -304,11 +329,23 @@ fn namespace_of(
     from: &RecoverFrom,
     pib_dir: &Path,
 ) -> Result<Name, RootError> {
+    if let Some(file_kit) = file_kit {
+        if let Some(named) = named
+            && named != file_kit.namespace
+        {
+            return Err(RootError::new(
+                code::KIT_OTHER_NAMESPACE,
+                "the kit recovers another namespace than the one named: name the kit's, or use \
+                 the kit of the namespace named",
+            )
+            .with("path", file_kit.path().display())
+            .with("kit", &file_kit.namespace)
+            .with("namespace", named));
+        }
+        return Ok(file_kit.namespace.clone());
+    }
     if let Some(named) = named {
         return Ok(named);
-    }
-    if let Some(file_kit) = file_kit {
-        return Ok(file_kit.namespace.clone());
     }
     if *from == RecoverFrom::Held {
         return kit_namespace(None, Some(kit), pib_dir);
@@ -380,28 +417,37 @@ pub async fn recover(
     //    which is also the one the new versions go to. Routed toward the
     //    endpoints given, else a file kit's own `Endpoints`.
     let session = session_on(device, &pib_dir).await?;
+    // A recovery stopped after the device adopted the namespace for it
+    // left the copy it adopted: forgotten first, never taken for one held.
+    undo_unfinished(&*session, &pib_dir, &namespace).await?;
     let from = match (from, &file_kit) {
         (RecoverFrom::Network { endpoints }, Some(k)) if endpoints.is_empty() => {
             RecoverFrom::Network {
                 endpoints: k.public.endpoints.clone(),
             }
         }
-        (RecoverFrom::NetworkElseKit { endpoints }, Some(k)) if endpoints.is_empty() => {
+        (
             RecoverFrom::NetworkElseKit {
-                endpoints: k.public.endpoints.clone(),
-            }
-        }
+                endpoints,
+                kit_copy,
+            },
+            Some(k),
+        ) if endpoints.is_empty() => RecoverFrom::NetworkElseKit {
+            endpoints: k.public.endpoints.clone(),
+            kit_copy,
+        },
         (from, _) => from,
     };
-    if !from.endpoints().is_empty()
-        && let Err(e) = session.route(&namespace, from.endpoints()).await
-    {
-        // No Hub endpoint linked: the kit's own copy may still be asked for,
-        // once the device's own routes answer nothing either.
-        if !matches!(from, RecoverFrom::NetworkElseKit { .. }) {
-            return Err(e);
-        }
-    }
+    let links = match from.endpoints() {
+        [] => Vec::new(),
+        endpoints => match session.route(&namespace, endpoints).await {
+            Ok(links) => links,
+            // No Hub endpoint linked: the kit's own copy may still be asked
+            // for, once the device's own routes answer nothing either.
+            Err(_) if matches!(from, RecoverFrom::NetworkElseKit { .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        },
+    };
     let start = newest(
         &*session,
         &pib_dir,
@@ -411,9 +457,15 @@ pub async fn recover(
         &kit,
         file_kit.as_ref(),
     )
-    .await?;
+    .await;
+    // The newest is known (or refused): whoever answered over the links
+    // made for it keeps no route of the namespace.
+    if !links.is_empty() {
+        session.unroute(&namespace, &links).await;
+    }
+    let start = start?;
     let adopted_here = start.adopted_here;
-    let forget = |e: RootError| forget_if(adopted_here, &*session, &namespace, e);
+    let forget = |e: RootError| forget_if(adopted_here, &*session, &pib_dir, &namespace, e);
     let kit_alone = matches!(start.source, NewestSource::Kit { .. });
     let (old_root, kept_kits, at) = match &start.source {
         NewestSource::Kit { jumped_to, .. } => {
@@ -431,7 +483,17 @@ pub async fn recover(
             }
             (OldRoot::Compromised, Vec::new(), Some(*jumped_to))
         }
-        NewestSource::Network { jumped_to, .. } => (old_root, kept_kits, *jumped_to),
+        // The newest came from the endpoints alone, which may have withheld
+        // a version revoking keys: a holder of it takes the jump directly,
+        // so the old root's certificates must stop chaining — compromised,
+        // whatever was asked (the kits named are kept).
+        NewestSource::Network {
+            jumped_to: Some(jumped_to),
+            ..
+        } => (OldRoot::Compromised, kept_kits, Some(*jumped_to)),
+        NewestSource::Network {
+            jumped_to: None, ..
+        } => (old_root, kept_kits, None),
         NewestSource::Vouched { .. } => (old_root, kept_kits, None),
     };
     let prepared = prepare(
@@ -440,6 +502,7 @@ pub async fn recover(
         &namespace,
         start.version,
         &kit,
+        file_kit.as_ref(),
         secrets,
         root_choice,
         keeper.as_deref(),
@@ -483,6 +546,9 @@ pub async fn recover(
             ];
             let e = not_taken(not, next, recovered.previous_version, &params);
             if !refused {
+                // Not known to be taken: the root stays in the PIB, so a
+                // recovery run again is refused (`already-root-device`)
+                // before it would forget what this one adopted.
                 return Err(e);
             }
             recovered.undo(&pib);
@@ -492,6 +558,9 @@ pub async fn recover(
             return Err(forget(e).await);
         }
     };
+    if adopted_here && let Err(e) = ndn_cert::remove_recovery_adoption(&pib_dir, &namespace) {
+        tracing::warn!(target: "security", %namespace, error = %e, "the recovery-adoption mark of a recovery taken was not removed: the next recovery of it is refused as the root device's");
+    }
     drop(session);
     // N+1 is the namespace's from here on: nothing is undone any more. N+2
     // makes the new root the signer of the newest version.
@@ -562,6 +631,7 @@ pub async fn recover(
         namespace,
         kit_format: kit.format(),
         source: start.source,
+        old_root,
         anchor_fingerprint: anchor_fingerprint(&recovered.anchor),
         pib_abs: absolute(&pib_dir),
         anchors,
@@ -590,6 +660,11 @@ async fn newest(
 ) -> Result<Start, RootError> {
     if let Some(refresh) = session.refresh(namespace).await? {
         let newest = newest_of(namespace, &refresh, from_held)?;
+        // A file kit's version is a floor here too: what is held (or what
+        // answered) older than the kit's own copy is never recovered from.
+        if let Some(file_kit) = file_kit {
+            same_line(pib_dir, namespace, file_kit, newest.version)?;
+        }
         let source = if newest.confirmed {
             NewestSource::Network {
                 version: newest.version,
@@ -617,23 +692,19 @@ async fn newest(
         .ok()
         .flatten()
         .is_some();
-    let fingerprint = file_kit.and_then(|k| k.public.fingerprint);
-    if !self_certifying && fingerprint.is_none() {
+    if !self_certifying {
         return Err(RootError::new(
             code::KIT_NEEDS_ANCHOR_LINK,
-            "nothing checks a version of this namespace fetched for the kit: its name does not \
-             certify it, and the kit carries no expected fingerprint. Use your file kit, or \
-             adopt the namespace with its anchor link first",
+            "this device holds nothing of the namespace, and nothing it could fetch for the kit \
+             can be checked: the namespace's name does not certify it, and what a kit file says \
+             about it beside the sealed key anyone who can write the file could have written. \
+             Adopt the namespace with its anchor link first (from another of your devices, or \
+             the one printed when it was made), then recover",
         )
         .with("namespace", namespace)
         .with("format", kit.format()));
     }
-    let adopted = session
-        .adopt(&Adoption::Network {
-            namespace,
-            fingerprint,
-        })
-        .await;
+    let adopted = adopt_marked(session, pib_dir, &Adoption::Network { namespace }).await;
     let unreachable = match adopted {
         Ok(version) => {
             let start = Start {
@@ -648,10 +719,11 @@ async fn newest(
             if let Some(file_kit) = file_kit
                 && let Err(e) = same_line(pib_dir, namespace, file_kit, version)
             {
-                return Err(forget_adopted(session, namespace, e).await);
+                return Err(forget_adopted(session, pib_dir, namespace, e).await);
             }
             return Ok(start);
         }
+        // Nothing answered — not "answered, then stalled" (`newest-not-reached`).
         Err(e) if e.is(code::CONTEXT_UNREACHABLE) => e,
         Err(e) => return Err(e),
     };
@@ -669,23 +741,32 @@ async fn newest(
         .with("namespace", namespace)
         .with("format", kit.format()));
     };
-    let Some(v_kit) = file_kit.v_kit() else {
+    let Some(v_kit) = file_kit
+        .v_kit()
+        .filter(|_| file_kit.carries_lineage_from_genesis())
+    else {
         return Err(RootError::wrapping(
             code::KIT_WITHOUT_LINEAGE,
             "nothing of the namespace answered, and this kit file carries no copy of the \
-             namespace (made before kits carried one): connect this device to your Hub or \
-             another of your devices, then retry; refresh the kit file from a device when you \
-             have one",
+             namespace to recover from (made before kits carried one, or its lineage was too \
+             long to carry): connect this device to your Hub or another of your devices, then \
+             retry; refresh the kit file from a device when you have one",
             unreachable,
         )
         .with("namespace", namespace));
     };
-    if !from_held {
-        return Err(RootError::wrapping(
+    // The person's yes names the copy: the kit's version they were shown.
+    let confirmed = match from {
+        RecoverFrom::NetworkElseKit { kit_copy, .. } => *kit_copy,
+        _ => None,
+    };
+    if confirmed != Some(v_kit) {
+        let mut refused = RootError::wrapping(
             code::NEWEST_UNCONFIRMED,
-            "nothing of the namespace answered: recovering from the kit's own copy replaces \
-             newer changes and needs your devices paired again; say yes to it, or connect this \
-             device to your Hub or another of your devices, then retry",
+            "nothing of the namespace answered: recovering from the kit's own copy (its version \
+             and the date written in the file, shown) replaces newer changes and needs your \
+             devices paired again; say yes to that copy, or connect this device to your Hub or \
+             another of your devices, then retry",
             unreachable,
         )
         .with("namespace", namespace)
@@ -696,15 +777,21 @@ async fn newest(
                 .public
                 .written_secs
                 .map_or_else(String::new, |s| s.to_string()),
-        ));
+        );
+        if let Some(confirmed) = confirmed {
+            refused = refused.with("confirmed", confirmed);
+        }
+        return Err(refused);
     }
-    let version = session
-        .adopt(&Adoption::Lineage {
+    let version = adopt_marked(
+        session,
+        pib_dir,
+        &Adoption::Lineage {
             namespace,
-            fingerprint,
             lineage: &file_kit.public.lineage,
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(Start {
         version,
         source: NewestSource::Kit {
@@ -728,7 +815,7 @@ fn jump(namespace: &Name, version: u64) -> Result<u64, RootError> {
     })
 }
 
-/// A file kit's version is a floor of the newest fetched
+/// A file kit's version is a floor of the newest fetched or held
 /// (`kit-newer-than-network`), and every version its lineage carries must be
 /// the one the device stores at that number (`genesis-fork`).
 fn same_line(
@@ -742,8 +829,10 @@ fn same_line(
     {
         return Err(RootError::new(
             code::KIT_NEWER_THAN_NETWORK,
-            "what answered serves an older version than the kit's own: it is behind, or \
-             withholds the newest. Try another source (your Hub, another of your devices)",
+            "what answered, or what this device holds, is an older version than the kit's own: \
+             it is behind, or withholds the newest. Try another source (your Hub, another of \
+             your devices); a device holding an older version forgets it first to recover from \
+             the kit's own copy",
         )
         .with("namespace", namespace)
         .with("v_kit", v_kit)
@@ -777,11 +866,68 @@ fn version_of(data: &ndn_packet::Data) -> u64 {
         .unwrap_or_default()
 }
 
+/// Ask the device to adopt `adoption`, the namespace marked as adopted by
+/// this recovery first ([`ndn_cert::persist_recovery_adoption`]): a
+/// recovery stopped before its first version is handed over leaves the
+/// mark, and the next one forgets what was adopted ([`undo_unfinished`]).
+/// A refused adoption adopted nothing: its mark goes again.
+async fn adopt_marked(
+    session: &dyn DeviceSession,
+    pib_dir: &Path,
+    adoption: &Adoption<'_>,
+) -> Result<u64, RootError> {
+    let namespace = adoption.namespace();
+    ndn_cert::persist_recovery_adoption(pib_dir, namespace)?;
+    let adopted = session.adopt(adoption).await;
+    if adopted.is_err()
+        && let Err(e) = ndn_cert::remove_recovery_adoption(pib_dir, namespace)
+    {
+        tracing::warn!(target: "security", %namespace, error = %e, "the recovery-adoption mark of a refused adoption was not removed: the next recovery forgets the namespace first");
+    }
+    adopted
+}
+
+/// A recovery of `namespace` stopped after the device adopted it (the mark
+/// [`adopt_marked`] keeps): the device forgets it, then the mark goes, so
+/// this recovery starts from nothing again instead of from the copy left
+/// behind — which would skip the jump, the kit-alone rule and the floor.
+/// Refused when it cannot be forgotten.
+async fn undo_unfinished(
+    session: &dyn DeviceSession,
+    pib_dir: &Path,
+    namespace: &Name,
+) -> Result<(), RootError> {
+    if !ndn_cert::recovery_adoption_kept(pib_dir, namespace)? {
+        return Ok(());
+    }
+    session.forget(namespace).await.map_err(|e| {
+        e.with(
+            "unfinished_recovery",
+            "a recovery stopped earlier adopted the namespace here; it must be forgotten before \
+             recovering again",
+        )
+    })?;
+    ndn_cert::remove_recovery_adoption(pib_dir, namespace)?;
+    Ok(())
+}
+
 /// Undo an adoption this recovery made, refused by `e`: the device forgets
-/// the namespace; when it cannot, the refusal says so (`not_forgotten`).
-async fn forget_adopted(session: &dyn DeviceSession, namespace: &Name, e: RootError) -> RootError {
+/// the namespace, then its recovery-adoption mark goes; when it cannot be
+/// forgotten, the refusal says so (`not_forgotten`) and the mark stays, so
+/// the next recovery forgets it first.
+async fn forget_adopted(
+    session: &dyn DeviceSession,
+    pib_dir: &Path,
+    namespace: &Name,
+    e: RootError,
+) -> RootError {
     match session.forget(namespace).await {
-        Ok(()) => e,
+        Ok(()) => {
+            if let Err(not) = ndn_cert::remove_recovery_adoption(pib_dir, namespace) {
+                tracing::warn!(target: "security", %namespace, error = %not, "the recovery-adoption mark of a forgotten adoption was not removed");
+            }
+            e
+        }
         Err(not) => {
             tracing::warn!(target: "security", %namespace, error = %not.refusal.reason, "the namespace a refused recovery adopted was not forgotten");
             e.with("not_forgotten", &not.refusal.reason)
@@ -794,11 +940,12 @@ async fn forget_adopted(session: &dyn DeviceSession, namespace: &Name, e: RootEr
 async fn forget_if(
     adopted: bool,
     session: &dyn DeviceSession,
+    pib_dir: &Path,
     namespace: &Name,
     e: RootError,
 ) -> RootError {
     if adopted {
-        forget_adopted(session, namespace, e).await
+        forget_adopted(session, pib_dir, namespace, e).await
     } else {
         e
     }
@@ -815,6 +962,7 @@ async fn prepare(
     namespace: &Name,
     version: u64,
     kit: &KitSpec,
+    file_kit: Option<&FileKit>,
     secrets: &dyn SecretSource,
     root_choice: RootStoreChoice,
     keeper: Option<&dyn ndn_security::SecretKeeper>,
@@ -852,8 +1000,9 @@ async fn prepare(
         })?;
 
     // 2. The kit: its key must be a recovery anchor of the newest version.
-    let opened = open_kit(
+    let opened = open_read_kit(
         kit,
+        file_kit,
         namespace,
         SecretPurpose::Recover {
             namespace: namespace.clone(),

@@ -134,12 +134,14 @@ impl DeviceSession for Session {
         &self,
         _namespace: &Name,
         _endpoints: &[std::net::SocketAddr],
-    ) -> Result<(), RootError> {
+    ) -> Result<Vec<super::device::RecoveryLink>, RootError> {
         Err(RootError::new(
             code::DEVICE_FAILED,
             "not asked in these tests",
         ))
     }
+
+    async fn unroute(&self, _namespace: &Name, _links: &[super::device::RecoveryLink]) {}
 }
 
 /// A PIB holding the roots of `/a` and `/c` (plaintext roots: no secret).

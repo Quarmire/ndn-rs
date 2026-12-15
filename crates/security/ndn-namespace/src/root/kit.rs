@@ -86,19 +86,42 @@ pub async fn open_kit(
     purpose: SecretPurpose,
     secrets: &dyn SecretSource,
 ) -> Result<OpenedKit, RootError> {
-    Ok(match spec {
-        KitSpec::Words => OpenedKit {
+    let read = match spec {
+        KitSpec::File(path) => Some(FileKit::read(path)?),
+        _ => None,
+    };
+    open_read_kit(spec, read.as_ref(), namespace, purpose, secrets).await
+}
+
+/// [`open_kit`], a file kit's file read already (`read`): what was read
+/// once is what is opened, whatever the file holds now.
+pub(crate) async fn open_read_kit(
+    spec: &KitSpec,
+    read: Option<&FileKit>,
+    namespace: &Name,
+    purpose: SecretPurpose,
+    secrets: &dyn SecretSource,
+) -> Result<OpenedKit, RootError> {
+    Ok(match (spec, read) {
+        (KitSpec::Words, _) => OpenedKit {
             signer: Arc::new(kit_words(secrets, purpose).await?.signer(namespace)),
             token: None,
         },
-        KitSpec::File(path) => {
-            let kit = FileKit::read(path)?;
+        (KitSpec::File(path), None) => {
+            return Err(RootError::new(
+                code::ROOT_LOCAL_FAILURE,
+                "the kit file was not read before it was opened",
+            )
+            .with("path", path.display())
+            .with("error", "the kit file was not read before it was opened"));
+        }
+        (KitSpec::File(_), Some(kit)) => {
             if kit.namespace != *namespace {
                 return Err(RootError::new(
                     code::KIT_OTHER_NAMESPACE,
                     "the kit recovers another namespace",
                 )
-                .with("path", path.display())
+                .with("path", kit.path().display())
                 .with("kit", &kit.namespace)
                 .with("namespace", namespace));
             }
@@ -108,7 +131,7 @@ pub async fn open_kit(
                 token: None,
             }
         }
-        KitSpec::Yubikey(kit) => {
+        (KitSpec::Yubikey(kit), _) => {
             let pin = kit_secret(secrets, SecretKind::KitPin, purpose, false).await?;
             let (signer, serial) = kit.signer(namespace, &pin).await?;
             OpenedKit {

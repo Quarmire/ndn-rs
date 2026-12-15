@@ -15,7 +15,7 @@ use ndn_security::{Ed25519Signer, Keyring, SecurityManager, SignedTrustContext, 
 use parking_lot::Mutex;
 use tempfile::TempDir;
 
-use super::device::{Adoption, DeviceSession, Reach, RunningDevice};
+use super::device::{Adoption, DeviceSession, Reach, RecoveryLink, RunningDevice};
 use super::init::RootStoreChoice;
 use super::kit::KitSpec;
 use super::recover::{NewestSource, Recertify, RecoverFrom, RecoverRequest, recover};
@@ -62,6 +62,22 @@ impl Line {
             newest,
         )
         .await
+    }
+
+    /// A line of the ordinary (not self-certifying) namespace `/home/bob`
+    /// signed by a root of someone else's (whoever rewrote a kit file's
+    /// fingerprint), listing this kit from version 2.
+    async fn ordinary(newest: u64) -> Self {
+        let ns: Name = "/home/bob".parse().unwrap();
+        let genesis: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(
+            &[71u8; 32],
+            ns.clone().append("KEY").append("eve"),
+        ));
+        let seed = Arc::new(RecoverySeed::generate().unwrap());
+        let kit = ndn_cert::recovery_anchor(Arc::new(seed.signer(&ns)))
+            .await
+            .unwrap();
+        Self::build(ns, genesis, seed, kit, None, newest).await
     }
 
     async fn build(
@@ -150,6 +166,13 @@ impl Line {
     /// The kit as a file made (or last refreshed) when `v_kit` was the
     /// newest version: its lineage up to there, written at `written`.
     fn kit_file(&self, dir: &Path, v_kit: u64) -> PathBuf {
+        self.kit_file_naming(dir, v_kit, None)
+    }
+
+    /// [`Self::kit_file`], its envelope's `AnchorFingerprint` (beside the
+    /// sealed key: anyone who can write the file can write one) set to
+    /// `fingerprint`.
+    fn kit_file_naming(&self, dir: &Path, v_kit: u64, fingerprint: Option<[u8; 32]>) -> PathBuf {
         let lineage = ndn_cert::kit_lineage(&self.versions[..v_kit as usize]);
         assert!(!lineage.is_empty());
         let uri = ndn_cert::seal_file_kit(
@@ -157,7 +180,6 @@ impl Line {
             &self.kit,
             &self.ns,
             &ndn_cert::KitPublic {
-                fingerprint: None,
                 lineage,
                 written_secs: Some(WRITTEN),
                 endpoints: Vec::new(),
@@ -165,6 +187,27 @@ impl Line {
             &RootSecret::new(b"kit passphrase".to_vec()),
         )
         .unwrap();
+        let uri = match ndn_trust_envelope::TrustEnvelope::from_uri(&uri).unwrap() {
+            ndn_trust_envelope::TrustEnvelope::Bag {
+                key_name,
+                safebag,
+                namespace,
+                lineage,
+                lineage_at,
+                endpoints,
+                ..
+            } => ndn_trust_envelope::TrustEnvelope::Bag {
+                key_name,
+                safebag,
+                namespace,
+                fingerprint,
+                lineage,
+                lineage_at,
+                endpoints,
+            }
+            .to_uri(),
+            other => panic!("{other:?}"),
+        };
         let path = dir.join("bob.kit");
         std::fs::write(&path, format!("{uri}\n")).unwrap();
         path
@@ -268,6 +311,8 @@ struct Device {
     shutdown: Mutex<Option<ShutdownHandle>>,
     hub: Option<(SocketAddr, PathBuf)>,
     routed: Arc<Mutex<bool>>,
+    /// The links a recovery took down again ([`DeviceSession::unroute`]).
+    unrouted: Arc<Mutex<Vec<RecoveryLink>>>,
 }
 
 /// Where the Hub takes faces.
@@ -301,6 +346,7 @@ impl Device {
             shutdown: Mutex::new(Some(shutdown)),
             hub: hub.map(|dir| (hub_addr(), dir.to_path_buf())),
             routed: Arc::new(Mutex::new(false)),
+            unrouted: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -340,6 +386,7 @@ impl RunningDevice for Device {
             p: Arc::clone(&self.p),
             hub: self.hub.clone(),
             routed: Arc::clone(&self.routed),
+            unrouted: Arc::clone(&self.unrouted),
         })))
     }
 }
@@ -349,6 +396,7 @@ struct Session {
     p: Arc<Participant>,
     hub: Option<(SocketAddr, PathBuf)>,
     routed: Arc<Mutex<bool>>,
+    unrouted: Arc<Mutex<Vec<RecoveryLink>>>,
 }
 
 #[async_trait::async_trait]
@@ -390,7 +438,13 @@ impl DeviceSession for Session {
             .map_err(refused)
     }
 
-    async fn route(&self, _namespace: &Name, endpoints: &[SocketAddr]) -> Result<(), RootError> {
+    /// Each endpoint given links (the Hub's serves its directory): one link
+    /// each, named by its endpoint.
+    async fn route(
+        &self,
+        _namespace: &Name,
+        endpoints: &[SocketAddr],
+    ) -> Result<Vec<RecoveryLink>, RootError> {
         if let Some((addr, dir)) = &self.hub
             && endpoints.contains(addr)
         {
@@ -400,7 +454,14 @@ impl DeviceSession for Session {
                 *routed = true;
             }
         }
-        Ok(())
+        Ok(endpoints
+            .iter()
+            .map(|e| RecoveryLink(e.to_string()))
+            .collect())
+    }
+
+    async fn unroute(&self, _namespace: &Name, links: &[RecoveryLink]) {
+        self.unrouted.lock().extend_from_slice(links);
     }
 }
 
@@ -435,9 +496,12 @@ fn via_hub() -> RecoverFrom {
     }
 }
 
-fn else_kit() -> RecoverFrom {
+/// From the Hub, else from the kit's own copy at `kit_copy`: the version
+/// of it the person said yes to (`None`: not asked yet).
+fn else_kit(kit_copy: Option<u64>) -> RecoverFrom {
     RecoverFrom::NetworkElseKit {
         endpoints: vec![hub_addr()],
+        kit_copy,
     }
 }
 
@@ -532,9 +596,8 @@ async fn recover_from_file_kit_alone() {
     let (kit_dir, b) = dirs();
     let kit = line.kit_file(kit_dir.path(), 5);
     let device = Device::new(b.path(), None).await;
-    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
+    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
     asked.old_root = OldRoot::Destroyed;
-    asked.from_held = true;
 
     let done = recover(asked, &device, &secrets(&line))
         .await
@@ -586,8 +649,7 @@ async fn kit_alone_does_not_readmit_revoked() {
     let (kit_dir, b) = dirs();
     let kit = line.kit_file(kit_dir.path(), 5);
     let device = Device::new(b.path(), None).await;
-    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
-    asked.from_held = true;
+    let asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
 
     let done = recover(asked, &device, &secrets(&line))
         .await
@@ -606,8 +668,7 @@ async fn kit_alone_jump_converges() {
     let (kit_dir, b) = dirs();
     let kit = line.kit_file(kit_dir.path(), 5);
     let device = Device::new(b.path(), None).await;
-    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
-    asked.from_held = true;
+    let asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
     let done = recover(asked, &device, &secrets(&line))
         .await
         .unwrap_or_else(|e| panic!("{:?}", e.refusal));
@@ -634,8 +695,7 @@ async fn kit_alone_reports_divergence() {
     let (kit_dir, b) = dirs();
     let kit = line.kit_file(kit_dir.path(), 5);
     let device = Device::new(b.path(), None).await;
-    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
-    asked.from_held = true;
+    let asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
     recover(asked, &device, &secrets(&line))
         .await
         .unwrap_or_else(|e| panic!("{:?}", e.refusal));
@@ -691,8 +751,12 @@ async fn words_alone_offline_refused() {
     let line = Line::new(5).await;
     let (_unused, b) = dirs();
     let device = Device::new(b.path(), None).await;
-    let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), else_kit());
-    asked.from_held = true;
+    let asked = request(
+        b.path(),
+        KitSpec::Words,
+        Some(line.ns.clone()),
+        else_kit(Some(5)),
+    );
     let refused = recover(asked, &device, &secrets(&line))
         .await
         .err()
@@ -761,8 +825,7 @@ async fn fake_hub_older_than_kit_refused() {
     let kit_dir = tempfile::tempdir().unwrap();
     let kit = line.kit_file(kit_dir.path(), 5);
     let device = Device::new(b.path(), Some(hub.path())).await;
-    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit());
-    asked.from_held = true;
+    let asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
     let refused = recover(asked, &device, &secrets(&line))
         .await
         .err()
@@ -796,5 +859,309 @@ async fn fake_hub_forged_genesis() {
     .unwrap();
     assert_code(&refused, code::GENESIS_FORK);
     left_empty(&device, b.path(), &line.ns);
+    device.stop().await;
+}
+
+/// Review H1: the Hub withholds the version revoking the laptop key (it
+/// serves v5; the real newest, v8, revokes the key). Recovered from the
+/// Hub with the old root said destroyed: a holder of v8, whose anchors
+/// list the kit, takes the jump directly — and the laptop's key must not
+/// chain there again.
+#[tokio::test]
+async fn withheld_revocation_with_destroyed_root_readmits_nothing() {
+    let mut line = Line::new(5).await;
+    let (laptop_key, laptop) = line.laptop_key().await;
+    line.extend_to(7).await;
+    line.revoke(&laptop_key).await;
+    assert!(!validates(&line, open(&line.versions[7]), &laptop).await);
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 5);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub());
+    asked.old_root = OldRoot::Destroyed;
+
+    let done = recover(asked, &device, &secrets(&line))
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert!(
+        matches!(
+            done.source,
+            NewestSource::Network {
+                version: 5,
+                jumped_to: Some(69),
+                ..
+            }
+        ),
+        "{:?}",
+        done.source
+    );
+    // Compromised whatever was asked, and the result says so.
+    assert_eq!(done.old_root, OldRoot::Compromised);
+    let holder = open(&line.versions[7]);
+    let (taken, _) = ndn_cert::open_context_update(&holder, &done.recovered.version.bump.data)
+        .await
+        .unwrap();
+    assert_eq!(taken.version(), 69);
+    assert!(
+        !validates(&line, taken, &laptop).await,
+        "the jump re-admitted a key the withheld version revoked"
+    );
+    assert!(!validates(&line, open(&done.recovered.root_version.data), &laptop).await);
+    device.stop().await;
+}
+
+/// Review H2: an ordinary namespace's file kit whose fingerprint — written
+/// beside the sealed key, rewritable without the passphrase — names
+/// someone else's root, whose context lists the person's kit key. On a
+/// device holding none of it, from the Hub or from the kit's own lineage:
+/// refused before anything is adopted or signed.
+#[tokio::test]
+async fn ordinary_namespace_on_the_kit_fingerprint_alone_refused() {
+    let forged = Line::ordinary(3).await;
+    let fingerprint = ndn_cert::anchor_fingerprint(
+        open(&forged.versions[0])
+            .anchors()
+            .iter()
+            .next()
+            .unwrap()
+            .value(),
+    );
+    let (hub, b) = dirs();
+    forged.keep_in(hub.path(), 3);
+    let kit_dir = tempfile::tempdir().unwrap();
+    let kit = forged.kit_file_naming(kit_dir.path(), 3, Some(fingerprint));
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let refused = recover(
+        request(b.path(), KitSpec::File(kit.clone()), None, via_hub()),
+        &device,
+        &secrets(&forged),
+    )
+    .await
+    .err()
+    .expect("a namespace adopted on the kit file's fingerprint alone");
+    assert_code(&refused, code::KIT_NEEDS_ANCHOR_LINK);
+    left_empty(&device, b.path(), &forged.ns);
+    device.stop().await;
+
+    let offline = tempfile::tempdir().unwrap();
+    let device = Device::new(offline.path(), None).await;
+    let asked = request(offline.path(), KitSpec::File(kit), None, else_kit(Some(3)));
+    let refused = recover(asked, &device, &secrets(&forged))
+        .await
+        .err()
+        .expect("a namespace adopted from the kit file's lineage on its fingerprint alone");
+    assert_code(&refused, code::KIT_NEEDS_ANCHOR_LINK);
+    left_empty(&device, offline.path(), &forged.ns);
+    device.stop().await;
+}
+
+/// Secrets of a person who stops the recovery at the kit passphrase
+/// (Ctrl-C): told when it is asked, never answered.
+struct Stopped {
+    asked: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl SecretSource for Stopped {
+    async fn secret(&self, _request: &SecretRequest) -> Result<RootSecret, RootError> {
+        self.asked.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Review M2: a recovery from the kit's own copy stopped at the passphrase
+/// prompt (the process ends: nothing after it runs), then run again with
+/// the old root said destroyed: still the kit-alone rule — compromised,
+/// the jump, the mark.
+#[tokio::test]
+async fn stopped_at_the_passphrase_then_rerun_keeps_the_kit_alone_rule() {
+    let line = Line::new(5).await;
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let stopped = Stopped {
+        asked: tokio::sync::Notify::new(),
+    };
+    let asked = request(
+        b.path(),
+        KitSpec::File(kit.clone()),
+        None,
+        else_kit(Some(5)),
+    );
+    tokio::select! {
+        _ = recover(asked, &device, &stopped) => panic!("the recovery went on without the passphrase"),
+        () = stopped.asked.notified() => {}
+    }
+
+    let mut again = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
+    again.old_root = OldRoot::Destroyed;
+    let done = recover(again, &device, &secrets(&line))
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert!(
+        matches!(
+            done.source,
+            NewestSource::Kit {
+                v_kit: 5,
+                jumped_to: 69,
+                ..
+            }
+        ),
+        "{:?}",
+        done.source
+    );
+    assert!(
+        done.recovered
+            .version
+            .old_root_keys
+            .contains(line.genesis.key_name())
+    );
+    assert_eq!(ndn_cert::read_kit_alone_marks(b.path()).unwrap().len(), 1);
+    device.stop().await;
+}
+
+/// Review M5: the device holds v3 of the line (adopted earlier) and nothing
+/// answers; the file kit's own copy is v5. Recovering from the held v3
+/// would vouch for an older version than the kit's: refused — the kit's
+/// version is a floor on the held path too.
+#[tokio::test]
+async fn held_older_than_the_kit_refused() {
+    let line = Line::new(5).await;
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let Reach::Running(session) = device.reach().await.unwrap() else {
+        panic!("the device runs");
+    };
+    let older = ndn_cert::kit_lineage(&line.versions[..3]);
+    session
+        .adopt(&Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &older,
+        })
+        .await
+        .unwrap();
+    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
+    asked.from_held = true;
+    let refused = recover(asked, &device, &secrets(&line))
+        .await
+        .err()
+        .expect("recovered from a held version older than the kit's");
+    assert_code(&refused, code::KIT_NEWER_THAN_NETWORK);
+    assert_eq!(refused.param("newest"), Some("3"));
+    assert_eq!(device.p.keyring().version_of(&line.ns), Some(3));
+    device.stop().await;
+}
+
+/// Review L6: a namespace named that is not the one the file kit recovers:
+/// refused before anything is adopted (`kit-other-namespace`).
+#[tokio::test]
+async fn named_namespace_other_than_the_kit_refused() {
+    let line = Line::new(5).await;
+    let other = ndn_security::self_certifying::self_certifying_name(
+        &Ed25519Signer::from_seed(&[62; 32], Name::root()).public_key_bytes(),
+    );
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let asked = request(
+        b.path(),
+        KitSpec::File(kit),
+        Some(other.clone()),
+        else_kit(Some(5)),
+    );
+    let refused = recover(asked, &device, &secrets(&line))
+        .await
+        .err()
+        .expect("recovered another namespace than the kit's");
+    assert_code(&refused, code::KIT_OTHER_NAMESPACE);
+    left_empty(&device, b.path(), &other);
+    left_empty(&device, b.path(), &line.ns);
+    device.stop().await;
+}
+
+/// Review M4: every endpoint given is linked, and every link made for step
+/// 1 is taken down once the newest version is known — after a recovery,
+/// and after a refusal — so no stranger keeps the namespace's trust
+/// context routed to it.
+#[tokio::test]
+async fn recovery_links_taken_down_after_the_newest_is_known() {
+    let line = Line::new(5).await;
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 5);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let other: SocketAddr = "198.51.100.9:6363".parse().unwrap();
+    let both = RecoverFrom::Network {
+        endpoints: vec![other, hub_addr()],
+    };
+    recover(
+        request(
+            b.path(),
+            KitSpec::Words,
+            Some(line.ns.clone()),
+            both.clone(),
+        ),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    let links = vec![
+        RecoveryLink(other.to_string()),
+        RecoveryLink(hub_addr().to_string()),
+    ];
+    assert_eq!(*device.unrouted.lock(), links);
+    device.stop().await;
+
+    let mut removed = Line::new(5).await;
+    removed.remove_kit().await;
+    let (hub, b) = dirs();
+    removed.keep_in(hub.path(), 6);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let refused = recover(
+        request(b.path(), KitSpec::Words, Some(removed.ns.clone()), both),
+        &device,
+        &secrets(&removed),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_code(&refused, code::KIT_NOT_AN_ANCHOR);
+    assert_eq!(*device.unrouted.lock(), links);
+    device.stop().await;
+}
+
+/// Review L1: the kit's own copy is used only at the version the person
+/// said yes to. Not asked yet, the refusal names the kit's version and
+/// date; a yes to another version (the file changed since) is refused the
+/// same way; nothing is left behind either time.
+#[tokio::test]
+async fn kit_copy_used_only_at_the_version_confirmed() {
+    let line = Line::new(5).await;
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    for asked in [None, Some(4)] {
+        let refused = recover(
+            request(b.path(), KitSpec::File(kit.clone()), None, else_kit(asked)),
+            &device,
+            &secrets(&line),
+        )
+        .await
+        .err()
+        .expect("recovered from the kit's copy without a yes to its version");
+        assert_code(&refused, code::NEWEST_UNCONFIRMED);
+        assert_eq!(refused.param("v_kit"), Some("5"));
+        assert_eq!(refused.param("written_secs"), Some(&*WRITTEN.to_string()));
+        left_empty(&device, b.path(), &line.ns);
+    }
+    let done = recover(
+        request(b.path(), KitSpec::File(kit), None, else_kit(Some(5))),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert!(matches!(done.source, NewestSource::Kit { v_kit: 5, .. }));
     device.stop().await;
 }

@@ -60,6 +60,18 @@ pub fn adopt_refusal(e: &AdoptError) -> TrustRefusal {
                 ],
             );
         }
+        // Something answered and named its newest: never "nothing answered".
+        AdoptError::NewestUnreachable {
+            namespace,
+            offered,
+            source,
+        } => {
+            return TrustRefusal::new(code::NEWEST_NOT_REACHED, e.to_string())
+                .with("namespace", namespace)
+                .with("offered", offered)
+                .with("source", source)
+                .with("error", e);
+        }
         AdoptError::WrongContext { namespace, reason } => {
             return refuse(
                 code::CONTEXT_REFUSED,

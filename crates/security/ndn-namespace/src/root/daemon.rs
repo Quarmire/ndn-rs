@@ -21,7 +21,7 @@ use ndn_mgmt_wire::control_response::status;
 use ndn_packet::{Data, Name};
 
 use super::RootError;
-use super::device::{Adoption, DeviceSession, Reach, RunningDevice};
+use super::device::{Adoption, DeviceSession, Reach, RecoveryLink, RunningDevice};
 use crate::admin::SinkError;
 
 /// How long one request waits for the daemon to take a version handed
@@ -279,10 +279,16 @@ impl DeviceSession for Session {
     }
 
     /// Each endpoint is a kit's Hub endpoint (its R42 QUIC link address): the
-    /// daemon dials it as a first contact (`links/dial-recovery`), routing
-    /// only the namespace's RDR prefix over the link. One endpoint that links
-    /// is enough; none linking is refused with each one's answer.
-    async fn route(&self, namespace: &Name, endpoints: &[SocketAddr]) -> Result<(), RootError> {
+    /// daemon dials every one as a first contact (`links/dial-recovery`),
+    /// routing only the namespace's RDR prefix over each link — one source
+    /// that answers cannot alone stall or withhold what the others serve.
+    /// None linking is refused with each one's answer.
+    async fn route(
+        &self,
+        namespace: &Name,
+        endpoints: &[SocketAddr],
+    ) -> Result<Vec<RecoveryLink>, RootError> {
+        let mut links = Vec::new();
         let mut failures = Vec::new();
         for endpoint in endpoints {
             match self
@@ -290,7 +296,18 @@ impl DeviceSession for Session {
                 .link_dial_recovery(namespace, *endpoint, FETCH_TIMEOUT)
                 .await
             {
-                Ok(resp) if resp.is_ok() => return Ok(()),
+                Ok(resp) if resp.is_ok() => {
+                    match serde_json::from_str::<ndn_cert::report::Detail>(&resp.status_text)
+                        .ok()
+                        .and_then(|d| d.param("key").map(str::to_owned))
+                    {
+                        Some(key) => links.push(RecoveryLink(key)),
+                        None => failures.push(format!(
+                            "{endpoint}: linked, but the answer names no key ({})",
+                            resp.status_text
+                        )),
+                    }
+                }
                 Ok(resp) => failures.push(format!(
                     "{endpoint}: {}",
                     self.refused(&resp, code::DEVICE_FAILED).reason
@@ -298,11 +315,29 @@ impl DeviceSession for Session {
                 Err(e) => failures.push(format!("{endpoint}: {}", self.error_text(&e))),
             }
         }
-        if failures.is_empty() {
-            return Ok(());
+        if !links.is_empty() || endpoints.is_empty() {
+            if !failures.is_empty() {
+                tracing::info!(target: "security", %namespace, failures = %failures.join("; "), "some Hub endpoints did not link");
+            }
+            return Ok(links);
         }
         Err(self
             .failed(format!("no Hub endpoint linked ({})", failures.join("; ")))
             .with("namespace", namespace))
+    }
+
+    async fn unroute(&self, namespace: &Name, links: &[RecoveryLink]) {
+        for RecoveryLink(key) in links {
+            match self.client.link_undial_recovery(key, FETCH_TIMEOUT).await {
+                Ok(resp) if resp.is_ok() => {}
+                Ok(resp) => {
+                    let refused = self.refused(&resp, code::DEVICE_FAILED);
+                    tracing::warn!(target: "security", %namespace, key, reason = %refused.reason, "a recovery's first-contact link was not taken down");
+                }
+                Err(e) => {
+                    tracing::warn!(target: "security", %namespace, key, error = %self.error_text(&e), "a recovery's first-contact link was not taken down");
+                }
+            }
+        }
     }
 }

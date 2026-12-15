@@ -80,29 +80,41 @@ pub trait DeviceSession: Send + Sync {
 
     /// Route `namespace`'s trust contexts toward `endpoints` (the person's
     /// Hub, a file kit's `Endpoints`: R42 QUIC link addresses): a link to
-    /// one of them dialled as a first contact, and a route of
-    /// `<ns>/32=trust-context` over it. Hints only: what is fetched over
-    /// them verifies on its own.
-    async fn route(&self, namespace: &Name, endpoints: &[SocketAddr]) -> Result<(), RootError>;
+    /// each of them dialled as a first contact, and a route of
+    /// `<ns>/32=trust-context` over each. Hints only: what is fetched over
+    /// them verifies on its own. The links made, for [`Self::unroute`];
+    /// refused when none links.
+    async fn route(
+        &self,
+        namespace: &Name,
+        endpoints: &[SocketAddr],
+    ) -> Result<Vec<RecoveryLink>, RootError>;
+
+    /// Take down the links [`Self::route`] made, once the recovery knows
+    /// its newest version (or was refused): whoever answered there was a
+    /// stranger, and keeps no route of the namespace. A link that went, or
+    /// that showed a certificate this device holds, stays as it is.
+    async fn unroute(&self, namespace: &Name, links: &[RecoveryLink]);
 }
+
+/// A link [`DeviceSession::route`] made: the device's own handle of it (for
+/// a daemon, the key the link's handshake proved, in hex).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryLink(pub String);
 
 /// What a device holding none of a namespace is asked to adopt.
 #[derive(Debug, Clone, Copy)]
 pub enum Adoption<'a> {
     /// From the network: a self-certifying namespace by its name alone
-    /// (version 1 checked as the genesis the name hashes), any other with its
-    /// expected fingerprint.
-    Network {
-        namespace: &'a Name,
-        fingerprint: Option<[u8; 32]>,
-    },
-    /// With no network, from a file kit's lineage (oldest first, its last
-    /// the kit's version), checked as an introduction's is: walked from the
-    /// genesis the name hashes (a self-certifying namespace) or against
-    /// `fingerprint`, and marked offline.
+    /// (version 1 checked as the genesis the name hashes, then the newest
+    /// reached from it).
+    Network { namespace: &'a Name },
+    /// With no network, from a file kit's lineage of a self-certifying
+    /// namespace (oldest first, its last the kit's version), checked as an
+    /// introduction's is — walked from the genesis the name hashes — and
+    /// marked offline.
     Lineage {
         namespace: &'a Name,
-        fingerprint: Option<[u8; 32]>,
         lineage: &'a [Data],
     },
 }
@@ -114,23 +126,16 @@ impl Adoption<'_> {
         }
     }
 
-    /// The anchor link `security/context-adopt` carries: the namespace and
-    /// its expected fingerprint, and for a lineage its last version inline.
+    /// The anchor link `security/context-adopt` carries: the namespace by
+    /// name, and for a lineage its last version inline.
     pub fn link(&self) -> TrustEnvelope {
-        let (namespace, fingerprint, presented) = match self {
-            Adoption::Network {
-                namespace,
-                fingerprint,
-            } => (namespace, fingerprint, None),
-            Adoption::Lineage {
-                namespace,
-                fingerprint,
-                lineage,
-            } => (namespace, fingerprint, lineage.last()),
+        let (namespace, presented) = match self {
+            Adoption::Network { namespace } => (namespace, None),
+            Adoption::Lineage { namespace, lineage } => (namespace, lineage.last()),
         };
         TrustEnvelope::Anchor {
             namespace: Some(namespace.to_string()),
-            fingerprint: *fingerprint,
+            fingerprint: None,
             version: presented.and_then(|d| {
                 d.name
                     .components()
