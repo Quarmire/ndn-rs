@@ -100,7 +100,8 @@ async fn accept_loop(
 pub enum Admission {
     /// Make the peer's face, of `kind` (see [`AcceptedPeer::admit`]). With
     /// `require_validation` its Data is validated even when the listener's
-    /// [`ProgramPeers`] admit the peer; without it, the policy decides.
+    /// [`ProgramPeers`](ndn_face::local::ProgramPeers) admit the peer;
+    /// without it, the policy decides.
     Admit {
         kind: FaceKind,
         require_validation: bool,
