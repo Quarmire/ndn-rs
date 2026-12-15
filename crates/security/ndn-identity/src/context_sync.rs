@@ -993,9 +993,14 @@ mod tests {
         let kit = ndn_cert::recovery_anchor(Arc::clone(&recovery))
             .await
             .unwrap();
-        let v2 = ndn_cert::add_recovery_anchor(root_signer.as_ref(), &root.init.context_data, &kit)
-            .await
-            .unwrap();
+        let v2 = ndn_cert::add_recovery_anchor(
+            root_signer.as_ref(),
+            &root.init.context_data,
+            &kit,
+            &ndn_cert::KeysToEnd::default(),
+        )
+        .await
+        .unwrap();
         let keyring = node_holding(&root);
         let fetcher = MapFetcher::new();
         fetcher.publish(2, &v2.data);
@@ -1093,9 +1098,14 @@ mod tests {
         let kit = ndn_cert::recovery_anchor(Arc::clone(&recovery))
             .await
             .unwrap();
-        let v2 = ndn_cert::add_recovery_anchor(root_signer.as_ref(), &root.init.context_data, &kit)
-            .await
-            .unwrap();
+        let v2 = ndn_cert::add_recovery_anchor(
+            root_signer.as_ref(),
+            &root.init.context_data,
+            &kit,
+            &ndn_cert::KeysToEnd::default(),
+        )
+        .await
+        .unwrap();
         let new_root_mgr = SecurityManager::new();
         let new_root_key = n("/home/bob/KEY/root2");
         new_root_mgr.generate_ed25519(new_root_key.clone()).unwrap();
