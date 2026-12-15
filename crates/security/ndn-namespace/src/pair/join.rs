@@ -26,9 +26,9 @@ use ndn_cert::report::{EnrollOutcome, EnrolledInfo, PendingEnrollInfo, TrustRefu
 use ndn_cert::roles::Role;
 use ndn_cert::roles::parse_device_identity;
 use ndn_cert::{AnchorLink, InviteLink, OutgoingState, TokenDenial};
-use ndn_invite::{Contact, ShortCode};
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Data, Name};
+use ndn_pair_code::{Contact, ShortCode};
 use ndn_security::{
     Certificate, SignedTrustContext, VerifyOutcome, anchor_fingerprint, cert_name::key_name_of,
     verifier::verify_by_sig_type,
@@ -77,7 +77,7 @@ pub struct RelayDial {
 pub trait PairLinks: Send + Sync {
     /// Dial `addr` as a first contact (§6.1 step 2): an empty hello, no key to expect; until this
     /// device holds the namespace the link routes only the introduction prefixes of `ca_prefix`
-    /// (`ndn_invite::introduction_prefixes`). `Ok(key)`: the key the handshake proved.
+    /// (`ndn_pair_code::introduction_prefixes`). `Ok(key)`: the key the handshake proved.
     fn dial_first<'a>(
         &'a self,
         ca_prefix: &'a Name,
@@ -343,11 +343,9 @@ pub async fn verify(
     // 3.
     let anchor_fp = anchor_fingerprint(&anchor);
     let matches = match code.fingerprint.len() {
-        ndn_invite::SHORT_FINGERPRINT_LEN => ndn_invite::proofs::keyed_fingerprint_matches(
-            &code.secret,
-            &anchor_fp,
-            &code.fingerprint,
-        ),
+        ndn_pair_code::SHORT_FINGERPRINT_LEN => {
+            ndn_pair_code::keyed_fingerprint_matches(&code.secret, &anchor_fp, &code.fingerprint)
+        }
         _ => same(&code.fingerprint, &anchor_fp),
     };
     if !matches || *ctx.namespace() != namespace {
@@ -911,7 +909,7 @@ async fn enrol(
     adopted_context: Option<AdoptedContextInfo>,
     identity: Name,
     one_at_a_time: tokio::sync::MutexGuard<'_, ()>,
-    secret: &[u8; ndn_invite::SECRET_LEN],
+    secret: &[u8; ndn_pair_code::SECRET_LEN],
     on_code: &(dyn Fn(&PendingEnrollInfo) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<Joined, TrustRefusal> {

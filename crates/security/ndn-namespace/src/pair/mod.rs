@@ -1,7 +1,7 @@
 //! The pairing code: enrolling one's own new device by a line read off a device that runs the
 //! namespace's CA (SHAPES-R2R3 §2; `docs/specs/invite.md` §6.3).
 //!
-//! A pairing code **is** ndn-invite's [`ShortCode`], unchanged on the wire, with the CA prefix
+//! A pairing code **is** ndn-pair-code's [`ShortCode`], unchanged on the wire, with the CA prefix
 //! `/<ns>/CA` in its device slot:
 //!
 //! ```text
@@ -11,11 +11,11 @@
 //!
 //! Its words carry the payload `S ‖ fingerprint` ([`payload`], [`split_payload`]): a 16-octet
 //! secret `S` and the anchor's fingerprint as the code carries it ([`code_fingerprint`], the keyed
-//! fingerprint ndn-invite makes, label `ndn-invite/intro/fp/1`). From `S`, under labels of their own
+//! fingerprint ndn-pair-code makes, label `ndn-invite/intro/fp/1`). From `S`, under labels of their own
 //! so a pairing secret and an introduction secret never collide:
 //!
 //! - the **hint token** `T` ([`hint_token`]) names the CA's signed record
-//!   `/<ns>/CA/32=hint/<T>` ([`hint_record_name`], ndn-invite's `hint_name`): a
+//!   `/<ns>/CA/32=hint/<T>` ([`hint_record_name`], ndn-pair-code's `hint_name`): a
 //!   [`wire::PairHint`], or once the code is spent a [`wire::PairGone`];
 //! - the **enrolment token** `K` ([`enrolment_token`]) is an ordinary invite token
 //!   `<role>-<32 hex>-until<U>` (ndncert-extensions §5.1), redeemed once in NDNCERT's encrypted
@@ -28,10 +28,9 @@
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
-use ndn_invite::wire::HINT_TOKEN_LEN;
-use ndn_invite::{Contact, SECRET_LEN, ShortCode};
 use ndn_packet::tlv_type::{NAME_COMPONENT, SELF_CERTIFYING};
 use ndn_packet::{Name, NameComponent};
+use ndn_pair_code::{Contact, HINT_TOKEN_LEN, SECRET_LEN, ShortCode};
 use sha2::Sha256;
 
 pub mod ca;
@@ -78,7 +77,7 @@ pub fn hint_token(secret: &[u8; SECRET_LEN]) -> [u8; HINT_TOKEN_LEN] {
 
 /// The name of the CA's record for a code: `<ca_prefix>/32=hint/<T>`.
 pub fn hint_record_name(ca_prefix: &Name, secret: &[u8; SECRET_LEN]) -> Name {
-    ndn_invite::hint_name(ca_prefix, &hint_token(secret))
+    ndn_pair_code::hint_name(ca_prefix, &hint_token(secret))
 }
 
 /// The enrolment token `K = <role> "-" hex(HMAC-SHA256(S, "ndn-namespace/pair/token/1")[..16])
@@ -115,12 +114,12 @@ fn self_certifying(prefix: &Name, anchor: &[u8; 32]) -> bool {
 
 /// The anchor's fingerprint as a code for `ca_prefix` carries it: all 32 octets when the namespace
 /// is the self-certifying one `anchor` names (the code then has 36 words and writes `161=*`), else
-/// ndn-invite's keyed fingerprint of `anchor` under `secret` (10 octets, 20 words).
+/// ndn-pair-code's keyed fingerprint of `anchor` under `secret` (10 octets, 20 words).
 pub fn code_fingerprint(ca_prefix: &Name, secret: &[u8; SECRET_LEN], anchor: &[u8; 32]) -> Vec<u8> {
     if self_certifying(ca_prefix, anchor) {
         anchor.to_vec()
     } else {
-        ndn_invite::proofs::keyed_fingerprint(secret, anchor).to_vec()
+        ndn_pair_code::keyed_fingerprint(secret, anchor).to_vec()
     }
 }
 
@@ -154,7 +153,7 @@ pub fn split_payload(payload: &[u8]) -> Option<([u8; SECRET_LEN], &[u8])> {
     let (secret, fingerprint) = payload.split_at_checked(SECRET_LEN)?;
     matches!(
         fingerprint.len(),
-        ndn_invite::SHORT_FINGERPRINT_LEN | ndn_trust_envelope::ANCHOR_FINGERPRINT_LEN
+        ndn_pair_code::SHORT_FINGERPRINT_LEN | ndn_trust_envelope::ANCHOR_FINGERPRINT_LEN
     )
     .then(|| (secret.try_into().expect("16 octets"), fingerprint))
 }

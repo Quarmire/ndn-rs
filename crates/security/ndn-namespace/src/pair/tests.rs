@@ -5,10 +5,10 @@
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use ndn_invite::{Contact, HintCandidate, HintKind, LinkHint, ShortCode, ShortError};
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::tlv_type::SELF_CERTIFYING;
 use ndn_packet::{Name, NameComponent};
+use ndn_pair_code::{Contact, HintCandidate, HintKind, LinkHint, ShortCode, ShortError};
 use ndn_security::{Ed25519Signer, Signer};
 
 use super::wire::{PairGone, PairGoneReason, PairHint, PairMode, PairRecord, PairRole, tlv};
@@ -60,7 +60,7 @@ fn c46_a_fixed_secret_and_anchor_give_the_golden_code_and_tokens() {
         "29e5833a915a6429a4e3a7948475c338ef436eb82be89c92f059704403db9d55"
     );
     assert_eq!(
-        hex(&ndn_invite::proofs::keyed_fingerprint(&S, &anchor())),
+        hex(&ndn_pair_code::keyed_fingerprint(&S, &anchor())),
         KEYED_FP
     );
     let code = pairing_code(name("/ann/CA"), contact(), S, &anchor());
@@ -87,7 +87,7 @@ fn c46_a_fixed_secret_and_anchor_give_the_golden_code_and_tokens() {
     assert_eq!(hex(&hint_token(&S)), T);
     assert_eq!(
         hint_record_name(&name("/ann/CA"), &S),
-        ndn_invite::hint_name(&name("/ann/CA"), &unhex(T).try_into().unwrap())
+        ndn_pair_code::hint_name(&name("/ann/CA"), &unhex(T).try_into().unwrap())
     );
     assert_eq!(enrolment_token(&S, PairRole::Member, UNTIL), K);
     assert!(enrolment_token(&S, PairRole::Guest, UNTIL).starts_with("guest-4356126173d77cdb"));
@@ -160,7 +160,7 @@ fn only_a_name_ending_in_ca_is_a_pairing_code() {
 fn the_labels_are_the_wires() {
     assert_eq!(HINT_LABEL, b"ndn-namespace/pair/hint/1");
     assert_eq!(TOKEN_LABEL, b"ndn-namespace/pair/token/1");
-    assert_ne!(hint_token(&S), ndn_invite::hint_token(&S));
+    assert_ne!(hint_token(&S), ndn_pair_code::hint_token(&S));
     assert_eq!(DEFAULT_TTL.as_secs(), 5 * 60);
     assert_eq!((TTL_MIN.as_secs(), TTL_MAX.as_secs()), (60, 60 * 60));
 }

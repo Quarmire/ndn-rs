@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_cert::Role;
-use ndn_invite::LinkHint;
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Name, NameComponent, decode_nni};
+use ndn_pair_code::LinkHint;
 use ndn_security::{Signer, TrustError};
 use ndn_tlv::{TlvReader, TlvWriter};
 

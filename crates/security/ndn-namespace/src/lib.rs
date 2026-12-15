@@ -36,7 +36,7 @@
 //!   kits, recover, move the root key, update the schema — with the host's
 //!   secret entry and running device behind traits, typed outcomes and
 //!   coded refusals.
-//! - [`pair`]: the pairing code — ndn-invite's short code naming the
+//! - [`pair`]: the pairing code — ndn-pair-code's short code naming the
 //!   namespace's CA `/<ns>/CA`, its derivations (hint token, enrolment
 //!   token) and the CA's signed records ([`pair::wire`]).
 //!

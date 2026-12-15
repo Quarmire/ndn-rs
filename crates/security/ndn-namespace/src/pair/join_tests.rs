@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 
 use bytes::Bytes;
 use ndn_cert::report::NextStep;
-use ndn_invite::{Contact, HintCandidate, HintKind, LinkHint, ShortCode};
 use ndn_packet::{Data, Name};
+use ndn_pair_code::{Contact, HintCandidate, HintKind, LinkHint, ShortCode};
 use ndn_security::{
     AdvertisedRelay, Certificate, Ed25519Signer, SignedTrustContext, Signer, anchor_fingerprint,
     encode_cert_data,

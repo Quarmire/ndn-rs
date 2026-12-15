@@ -35,8 +35,8 @@ use ndn_cert::{
     ApprovalPolicy, ApprovalState, ApprovalStore, CaInvites, CertError, ChallengeHandler,
     InviteEntry, InvitePairing, InviteState, Role,
 };
-use ndn_invite::{Contact, HintKind, LinkHint, SECRET_LEN};
 use ndn_packet::{Name, NameComponent};
+use ndn_pair_code::{Contact, HintKind, LinkHint, SECRET_LEN};
 use ndn_security::{SignedTrustContext, Signer};
 use parking_lot::Mutex;
 use zeroize::Zeroizing;
@@ -414,7 +414,7 @@ impl Pairing {
         self.inner
             .ca
             .as_ref()
-            .map(|ca| ndn_invite::hint_prefix(&ca.ca_prefix))
+            .map(|ca| ndn_pair_code::hint_prefix(&ca.ca_prefix))
     }
 
     /// [`hint_prefix`](Self::hint_prefix) while a code is open (neither used, withdrawn nor
@@ -455,10 +455,10 @@ impl Pairing {
         let Some(ca) = self.inner.ca.as_ref() else {
             return false;
         };
-        let Some((device, t)) = ndn_invite::parse_hint_name(name) else {
+        let Some((device, t)) = ndn_pair_code::parse_hint_name(name) else {
             return false;
         };
-        if device != ca.ca_prefix || ndn_invite::hint_name(&ca.ca_prefix, &t) != *name {
+        if device != ca.ca_prefix || ndn_pair_code::hint_name(&ca.ca_prefix, &t) != *name {
             return false;
         }
         let id = self.inner.codes.lock().get(&hex(&t)).cloned();
@@ -660,7 +660,7 @@ impl Pairing {
             until,
             role,
             mode,
-            hint_name: ndn_invite::hint_name(&ca.ca_prefix, &t),
+            hint_name: ndn_pair_code::hint_name(&ca.ca_prefix, &t),
             entry,
             warnings,
         })
@@ -796,10 +796,10 @@ impl Pairing {
         let Some(ca) = self.inner.ca.as_ref() else {
             return Ok(None);
         };
-        let Some((device, t)) = ndn_invite::parse_hint_name(name) else {
+        let Some((device, t)) = ndn_pair_code::parse_hint_name(name) else {
             return Ok(None);
         };
-        if device != ca.ca_prefix || &ndn_invite::hint_name(&ca.ca_prefix, &t) != name {
+        if device != ca.ca_prefix || &ndn_pair_code::hint_name(&ca.ca_prefix, &t) != name {
             return Ok(None);
         }
         let hint = hex(&t);

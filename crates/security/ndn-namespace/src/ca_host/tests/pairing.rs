@@ -5,8 +5,8 @@ use std::sync::Mutex as StdMutex;
 
 use bytes::Bytes;
 use ndn_cert::{ApprovalPolicy, InviteState, NamespacePolicies};
-use ndn_invite::{HintCandidate, HintKind, LinkHint, ShortCode};
 use ndn_packet::Data;
+use ndn_pair_code::{HintCandidate, HintKind, LinkHint, ShortCode};
 use ndn_security::AdvertisedRelay;
 
 use super::*;
@@ -190,7 +190,7 @@ async fn hint_answers_only_known_token() {
     let ca = prepared(dir.path(), confirming(), vec![relay("192.0.2.7:6363")]).await;
     let made = make(&ca, &phone()).await.unwrap();
 
-    let unknown = ndn_invite::hint_name(&n("/home/bob/CA"), &[7u8; 16]);
+    let unknown = ndn_pair_code::hint_name(&n("/home/bob/CA"), &[7u8; 16]);
     assert!(ca.pairing().answer(&unknown).await.is_none(), "no oracle");
 
     let wire = ca

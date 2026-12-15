@@ -208,7 +208,7 @@ impl PairLinks for Bridge {
     ) -> FirstDialing<'a> {
         Box::pin(async move {
             self.record(Call::First(ca_prefix.clone(), addr));
-            for prefix in ndn_invite::introduction_prefixes(ca_prefix) {
+            for prefix in ndn_pair_code::introduction_prefixes(ca_prefix) {
                 self.engine.fib().add_nexthop(&prefix, self.face, 0);
             }
             Ok(FIRST_KEY)
@@ -217,7 +217,7 @@ impl PairLinks for Bridge {
 
     fn undial_first(&self, ca_prefix: &Name, key: [u8; 32]) {
         self.record(Call::UndialFirst(key));
-        for prefix in ndn_invite::introduction_prefixes(ca_prefix) {
+        for prefix in ndn_pair_code::introduction_prefixes(ca_prefix) {
             self.engine.fib().remove_nexthop(&prefix, self.face);
         }
     }
@@ -868,7 +868,7 @@ async fn c50_a_code_redeems_once() {
         )
         .await
         .unwrap();
-    let secret = ndn_invite::ShortCode::parse(&made.code, true)
+    let secret = ndn_pair_code::ShortCode::parse(&made.code, true)
         .unwrap()
         .secret;
     let k = crate::pair::enrolment_token(&secret, PairRole::Member, made.until);
@@ -927,7 +927,7 @@ async fn a_node_code_opens_only_a_node_request_on_approval() {
         )
         .await
         .unwrap();
-    let secret = ndn_invite::ShortCode::parse(&made.code, true)
+    let secret = ndn_pair_code::ShortCode::parse(&made.code, true)
         .unwrap()
         .secret;
     let k = crate::pair::enrolment_token(&secret, PairRole::Node, made.until);
@@ -1257,10 +1257,10 @@ async fn an_open_code_survives_a_ca_restart() {
     .await
     .expect("namespace init");
     let cfg = namespace_cfg(bob_dir.path(), vec![]);
-    let own = ndn_invite::LinkHint {
+    let own = ndn_pair_code::LinkHint {
         key: RELAY_KEY,
-        candidates: vec![ndn_invite::HintCandidate {
-            kind: ndn_invite::HintKind::Host,
+        candidates: vec![ndn_pair_code::HintCandidate {
+            kind: ndn_pair_code::HintKind::Host,
             addr: contact(),
         }],
     };
@@ -1572,7 +1572,7 @@ async fn an_unreadable_stored_link_is_refused_at_the_ca() {
         .unwrap();
     laptop.stop().await;
     let restarted = start_laptop(dir.path(), &namespace_cfg(dir.path(), vec![])).await;
-    let name = ndn_invite::hint_name(&n("/home/bob/CA"), &t);
+    let name = ndn_pair_code::hint_name(&n("/home/bob/CA"), &t);
     let refused = restarted
         .host
         .pairing()
