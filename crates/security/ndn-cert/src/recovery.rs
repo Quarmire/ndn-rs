@@ -716,18 +716,16 @@ pub struct KitRefreshed {
 /// `pib_dir` holds of its namespace, never its sealed key (no passphrase is
 /// asked): the lineage up to the newest version held ([`kit_lineage`]),
 /// when it was written, and the Hub's endpoints as this device's CA
-/// recorded them ([`kit_public`]; the kit's own are kept when it recorded
-/// none). Refused, the file unchanged, when no version is held or the
+/// recorded them ([`kit_public`]; none recorded: the kit carries none, its
+/// earlier ones dropped — a relay revoked since must not stay a source).
+/// Refused, the file unchanged, when no version is held or the
 /// newest no longer lists the kit as a recovery anchor (it was revoked: a
 /// lineage it is no anchor of would recover nothing). The file is replaced
 /// atomically, owner-only.
 pub fn refresh_file_kit(path: &Path, pib_dir: &Path) -> Result<KitRefreshed, RecoveryError> {
     let kit = FileKit::read(path)?;
     let namespace = kit.namespace.clone();
-    let mut public = kit_public(pib_dir, &namespace, None, &kit.key_name, &kit.public_key)?;
-    if public.endpoints.is_empty() {
-        public.endpoints = kit.public.endpoints.clone();
-    }
+    let public = kit_public(pib_dir, &namespace, None, &kit.key_name, &kit.public_key)?;
     let uri = kit_envelope(&kit.key_name, kit.sealed.clone(), &namespace, &public).to_uri();
     ndn_security::secure_fs::write_private(path, format!("{uri}\n")).map_err(|source| {
         RecoveryError::Io {

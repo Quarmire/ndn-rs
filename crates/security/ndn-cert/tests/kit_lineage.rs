@@ -301,6 +301,27 @@ async fn a_refreshed_kit_names_only_relays_not_revoked() {
     assert_eq!(refreshed.endpoints, vec![a("192.0.2.1:6363")]);
 }
 
+/// Re-review: a kit refreshed where the CA records no relay carries no
+/// endpoint — the ones it carried before are dropped, never kept (a relay
+/// since revoked would stay a source of the namespace otherwise).
+#[tokio::test]
+async fn a_refreshed_kit_drops_endpoints_no_record_names() {
+    let bob = Bob::new().await;
+    let file = bob.kit_file(&KitPublic {
+        lineage: kit_lineage(&bob.versions),
+        written_secs: Some(1),
+        endpoints: vec![a("192.0.2.9:6363")],
+    });
+    let refreshed = refresh_file_kit(file.path(), bob.dir.path()).unwrap();
+    assert_eq!(refreshed.endpoints, Vec::<std::net::SocketAddr>::new());
+    let kit = FileKit::read(file.path()).unwrap();
+    assert!(
+        kit.public.endpoints.is_empty(),
+        "{:?}",
+        kit.public.endpoints
+    );
+}
+
 #[tokio::test]
 async fn a_recovery_signs_at_the_version_asked() {
     let mut bob = Bob::new().await;

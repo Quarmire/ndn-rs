@@ -974,9 +974,9 @@ pub mod code {
     pub const KIT_NAMES_NO_NAMESPACE: RefusalCode =
         RefusalCode::new("kit-names-no-namespace", 400, false, NextStep::FixRequest);
     /// A namespace whose name does not certify it, recovered on a device
-    /// that holds none of it with no expected fingerprint (a word kit, or a
-    /// file kit without one): use the file kit or an anchor link. Params:
-    /// `namespace`, `format`.
+    /// that holds none of it: nothing a kit (words or file) says beside its
+    /// sealed key can authenticate a version. Adopt the namespace with its
+    /// anchor link first, then recover. Params: `namespace`, `format`.
     pub const KIT_NEEDS_ANCHOR_LINK: RefusalCode =
         RefusalCode::new("kit-needs-anchor-link", 400, false, NextStep::FixRequest);
     /// Nothing of the namespace answered, and a word kit carries no version
