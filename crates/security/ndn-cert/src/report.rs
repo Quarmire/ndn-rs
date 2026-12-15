@@ -12,6 +12,19 @@
 
 use ndn_packet::Name;
 
+/// The outcome of a successful `security/context-forget`, returned to the
+/// client as JSON in the ControlResponse status text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextForgottenInfo {
+    pub namespace: String,
+    /// The version held; `None` when none was (an earlier forget finished).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    /// What was left in the store, forgotten at the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leftover: Option<String>,
+}
+
 /// The outcome of a successful `security/context-adopt`, returned to the
 /// client as JSON in the ControlResponse status text.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -89,6 +102,10 @@ pub enum NextStep {
     /// brought it, which of two lines of their namespace is theirs (a fork);
     /// adopt it again only after that check.
     AskOwner,
+    /// Recover the namespace again, from the network, through a device of
+    /// the line that answered: the line this device made from a kit's own
+    /// copy is not the namespace's (recovery-kit.md §6.6).
+    RecoverAgain,
     /// A step this client does not know (a newer peer): show the reason.
     #[serde(other)]
     Other,
@@ -953,6 +970,41 @@ pub mod code {
     /// `namespace`, `status_code`, `reason`.
     pub const NEWEST_NOT_ADOPTED: RefusalCode =
         RefusalCode::new("newest-not-adopted", 403, false, NextStep::Adopt);
+    /// A word kit names no namespace, and none was given. Params: `format`.
+    pub const KIT_NAMES_NO_NAMESPACE: RefusalCode =
+        RefusalCode::new("kit-names-no-namespace", 400, false, NextStep::FixRequest);
+    /// A namespace whose name does not certify it, recovered on a device
+    /// that holds none of it with no expected fingerprint (a word kit, or a
+    /// file kit without one): use the file kit or an anchor link. Params:
+    /// `namespace`, `format`.
+    pub const KIT_NEEDS_ANCHOR_LINK: RefusalCode =
+        RefusalCode::new("kit-needs-anchor-link", 400, false, NextStep::FixRequest);
+    /// Nothing of the namespace answered, and a word kit carries no version
+    /// to recover from: connect to the Hub or another device. Params:
+    /// `namespace`, `format`; cause.
+    pub const KIT_ALONE_NEEDS_FILE_KIT: RefusalCode =
+        RefusalCode::new("kit-alone-needs-file-kit", 504, true, NextStep::RetryLater);
+    /// Nothing of the namespace answered, and the kit file carries no copy
+    /// of it (made before kits carried one): connect to the Hub or another
+    /// device; refresh the kit file from a device. Params: `namespace`;
+    /// cause.
+    pub const KIT_WITHOUT_LINEAGE: RefusalCode =
+        RefusalCode::new("kit-without-lineage", 504, true, NextStep::RetryLater);
+    /// What answered serves an older version than the kit's own (it is
+    /// behind, or withholds the newest): try another source. Params:
+    /// `namespace`, `v_kit`, `newest`.
+    pub const KIT_NEWER_THAN_NETWORK: RefusalCode = RefusalCode::new(
+        "kit-newer-than-network",
+        409,
+        true,
+        NextStep::UseOtherDevice,
+    );
+    /// A device recovered from a kit's own copy met another line of the
+    /// namespace (reported by a refresh, not answered to a request): recover
+    /// again from the network. Params: `namespace`, `v_kit`, `jumped_to`,
+    /// `offered`.
+    pub const KIT_LINE_DIVERGED: RefusalCode =
+        RefusalCode::new("kit-line-diverged", 409, false, NextStep::RecoverAgain);
     /// No device runs where the operation needs one. Params: `address`,
     /// `error`.
     pub const DEVICE_NOT_RUNNING: RefusalCode =
@@ -1049,6 +1101,14 @@ pub mod code {
     /// The idle close is out of bounds. Params: `idle_secs`, `min`, `max`.
     pub const LINK_IDLE_OUT_OF_RANGE: RefusalCode =
         RefusalCode::new("link-idle-out-of-range", 400, false, NextStep::FixRequest);
+    /// `links/dial-recovery` names no namespace, or no endpoint as
+    /// `<ip>:<port>`. Params: `uri` (as given, when one was).
+    pub const LINK_ENDPOINT_MISSING: RefusalCode =
+        RefusalCode::new("link-endpoint-missing", 400, false, NextStep::FixRequest);
+    /// `links/dial-recovery`: nothing linked at the endpoint (it did not
+    /// answer, or refused the link). Params: `endpoint`, `namespace`.
+    pub const LINK_DIAL_FAILED: RefusalCode =
+        RefusalCode::new("link-dial-failed", 502, true, NextStep::RetryLater);
 
     // --- data inspection (security/data-inspect)
 
@@ -2143,6 +2203,28 @@ pub enum TrustEvent {
         cause: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
+    },
+    /// This device recovered the namespace from a kit's own copy
+    /// (`v_kit`, signing `jumped_to`), and a refresh met another line of it:
+    /// the namespace serves `offered`, which is not of this device's line.
+    /// `code` is `kit-line-diverged`, whose next step is to recover again
+    /// from the network. Reported at each refresh while the mark stands.
+    KitLineDiverged {
+        namespace: String,
+        v_kit: u64,
+        jumped_to: u64,
+        offered: u64,
+        code: String,
+    },
+    /// The root device took `version`, which removes keys (`removed`: a
+    /// revocation, a rotation, a recovery, a kit removed): a recovery kit
+    /// file made before it carries a stale copy of the namespace. The host
+    /// prompts the person to refresh their kit files
+    /// (`ndn_cert::refresh_file_kit`). Versions that only add keys need none.
+    KitRefreshDue {
+        namespace: String,
+        version: u64,
+        removed: Vec<String>,
     },
     /// A kind this client does not know: skip it.
     #[serde(other)]

@@ -83,6 +83,7 @@ impl Line {
             &[],
             &[],
             &NewRootStore::File,
+            None,
         )
         .await
         .unwrap();

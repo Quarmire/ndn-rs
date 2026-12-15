@@ -358,6 +358,79 @@ pub fn remove_offline_mark(
     Ok(true)
 }
 
+/// Extension of the file beside a namespace's newest file that holds its
+/// kit-alone mark ([`crate::KitAloneMark`]).
+pub const KIT_ALONE_MARK_EXT: &str = "kit-alone-mark";
+
+/// `<pib_root>/contexts/<hex of the namespace URI>.kit-alone-mark`.
+pub fn kit_alone_mark_path(pib_root: &Path, namespace: &Name) -> PathBuf {
+    pib_root
+        .join(CONTEXTS_DIR)
+        .join(format!("{}.{KIT_ALONE_MARK_EXT}", namespace_hex(namespace)))
+}
+
+/// Keep `mark` as its namespace's kit-alone mark, replacing the one kept,
+/// durably (atomic, owner-only, its directory synced) before this returns:
+/// a recovery from a kit's own copy writes it before it hands its first
+/// version over. Returns where it is.
+pub fn persist_kit_alone_mark(
+    pib_root: &Path,
+    mark: &crate::KitAloneMark,
+) -> Result<PathBuf, ContextStoreError> {
+    let io = |path: PathBuf| move |source| ContextStoreError::Io { path, source };
+    let dir = pib_root.join(CONTEXTS_DIR);
+    ndn_security::secure_fs::create_private_dir_all(&dir).map_err(io(dir.clone()))?;
+    let path = kit_alone_mark_path(pib_root, &mark.namespace);
+    ndn_security::secure_fs::write_private(&path, mark.encode().as_bytes())
+        .map_err(io(path.clone()))?;
+    ndn_security::secure_fs::sync_dir(&dir).map_err(io(dir))?;
+    Ok(path)
+}
+
+/// Every kit-alone mark kept under `pib_root`, by namespace. One that cannot
+/// be read is an error, never taken as none (fail closed).
+pub fn read_kit_alone_marks(
+    pib_root: &Path,
+) -> Result<Vec<crate::KitAloneMark>, ContextStoreError> {
+    let dir = pib_root.join(CONTEXTS_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(ContextStoreError::Io { path: dir, source }),
+    };
+    let mut marks = Vec::new();
+    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+        if path.extension().and_then(|x| x.to_str()) != Some(KIT_ALONE_MARK_EXT) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).map_err(|source| ContextStoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let mark = crate::KitAloneMark::decode(&text).map_err(|why| ContextStoreError::Io {
+            path: path.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, why),
+        })?;
+        marks.push(mark);
+    }
+    marks.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+    Ok(marks)
+}
+
+/// Remove the kit-alone mark of `namespace`; whether one was kept.
+pub fn remove_kit_alone_mark(pib_root: &Path, namespace: &Name) -> Result<bool, ContextStoreError> {
+    let path = kit_alone_mark_path(pib_root, namespace);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(ContextStoreError::Io { path, source }),
+    }
+    let dir = pib_root.join(CONTEXTS_DIR);
+    ndn_security::secure_fs::sync_dir(&dir)
+        .map_err(|source| ContextStoreError::Io { path: dir, source })?;
+    Ok(true)
+}
+
 /// `<pib_root>/contexts/<hex of the namespace URI>.cuts`: the packets of
 /// the cut manifests of the namespace's revocation cuts, one file each,
 /// named by the hex of the packet's implicit digest (SHA-256 of its wire).

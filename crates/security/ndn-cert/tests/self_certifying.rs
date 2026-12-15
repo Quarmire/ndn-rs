@@ -450,6 +450,7 @@ async fn the_name_survives_a_recovery_after_a_compromise() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
     )
     .await
     .unwrap();
@@ -527,6 +528,7 @@ async fn an_inline_later_version_of_a_namespace_not_held_is_reached_from_its_gen
         &[],
         &[],
         &NewRootStore::File,
+        None,
     )
     .await
     .unwrap();
@@ -590,6 +592,7 @@ async fn the_name_survives_its_root_moving_to_a_p256_key() {
         old_root: OldRoot::Destroyed,
         kept_kits: &[],
         cuts: &[],
+        at: None,
     };
     let v4 = recovery_version(&seed.signer(&ns), &v3, &plan)
         .await
@@ -658,6 +661,7 @@ async fn a_long_line_after_a_recovery_is_followed_whatever_its_length() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
     )
     .await
     .unwrap();

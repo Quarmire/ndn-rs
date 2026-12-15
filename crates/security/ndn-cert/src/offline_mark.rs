@@ -141,6 +141,70 @@ fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The durable record of a recovery from a file kit's own copy, nothing of
+/// the namespace answering (recovery-kit.md §6.6): the kit's version
+/// `v_kit` and the version the kit signed, `jumped_to` (`v_kit + 64`). On
+/// the device that recovered, while it stands, a version of the namespace
+/// fetched that is not of this line — one in `(v_kit, jumped_to)`, one past
+/// the newest it holds, or one at a number it holds with other content — is
+/// reported (`kit-line-diverged`, next step: recover again). It is removed
+/// once another node serves this line's newest, or the person dismisses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitAloneMark {
+    pub namespace: Name,
+    pub v_kit: u64,
+    pub jumped_to: u64,
+}
+
+/// The first line of a kit-alone mark file, naming its format.
+const KIT_ALONE_HEADER: &str = "ndn-kit-alone-mark 1";
+
+impl KitAloneMark {
+    /// The text kept on disk: a header, the namespace, the two versions.
+    pub fn encode(&self) -> String {
+        format!(
+            "{KIT_ALONE_HEADER}\nnamespace {}\nv_kit {}\njumped_to {}\n",
+            self.namespace, self.v_kit, self.jumped_to
+        )
+    }
+
+    /// Read [`encode`](Self::encode)'s text back; why not, when it is not
+    /// one (a damaged mark is never taken as none).
+    pub fn decode(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines();
+        if lines.next() != Some(KIT_ALONE_HEADER) {
+            return Err(format!(
+                "not a kit-alone mark (its first line is not {KIT_ALONE_HEADER:?})"
+            ));
+        }
+        let mut field = |key: &str| {
+            lines
+                .next()
+                .and_then(|l| l.strip_prefix(key))
+                .and_then(|l| l.strip_prefix(' '))
+                .map(str::to_owned)
+                .ok_or_else(|| format!("no {key} line"))
+        };
+        let namespace = field("namespace")?
+            .parse::<Name>()
+            .map_err(|e| format!("its namespace is no name: {e}"))?;
+        let number = |text: String, what: &str| {
+            text.parse::<u64>()
+                .map_err(|e| format!("unreadable {what}: {e}"))
+        };
+        let v_kit = number(field("v_kit")?, "v_kit")?;
+        let jumped_to = number(field("jumped_to")?, "jumped_to")?;
+        if jumped_to <= v_kit {
+            return Err(format!("jumped_to {jumped_to} is not after v_kit {v_kit}"));
+        }
+        Ok(Self {
+            namespace,
+            v_kit,
+            jumped_to,
+        })
+    }
+}
+
 fn unhex(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 {
         return None;

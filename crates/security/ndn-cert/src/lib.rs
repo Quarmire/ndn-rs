@@ -70,9 +70,10 @@ pub use client::{CaExchange, ChallengeExchange, ChallengeRound, EnrollmentSessio
 pub use context_store::{
     ContextStoreError, RemoveError, StoredCutManifestPacket, adopt_envelope_into_store,
     adopt_stored_context, context_file_path, context_version_path, context_versions_dir,
-    cut_manifests_dir, load_persisted_contexts, offline_mark_path, persist_adoption,
-    persist_context, persist_cut_manifest_packet, persist_offline_mark, read_cut_manifest_packets,
-    read_offline_marks, read_stored_context, read_stored_contexts, read_stored_versions,
+    cut_manifests_dir, kit_alone_mark_path, load_persisted_contexts, offline_mark_path,
+    persist_adoption, persist_context, persist_cut_manifest_packet, persist_kit_alone_mark,
+    persist_offline_mark, read_cut_manifest_packets, read_kit_alone_marks, read_offline_marks,
+    read_stored_context, read_stored_contexts, read_stored_versions, remove_kit_alone_mark,
     remove_offline_mark, remove_stored_context, unfinished_removals,
 };
 pub use context_update::{
@@ -109,7 +110,7 @@ pub use namespace::{
     init_self_certifying_in_pib, init_self_certifying_in_pib_with, root_key_name, sign_genesis,
 };
 pub use node_identity::{NodeIdentity, NodeIdentitySource, choose_node_identity};
-pub use offline_mark::OfflineMark;
+pub use offline_mark::{KitAloneMark, OfflineMark};
 pub use onboarding::{
     AdoptError, AdvertConfig, AnchorAdvert, AnchorLink, CONTEXT_EXPECTATION_TTL, FetchContextError,
     LinkAdoption, adopt_anchor_envelope, adopt_anchor_link, adopt_introduced,
@@ -127,10 +128,11 @@ pub use protocol::{
     NewResponse, ProbeResponse, RevokeRequest, RevokeResponse, RevokeStatus,
 };
 pub use recovery::{
-    CutKeyCertificates, DroppedCut, FileKit, KitFormat, OldRoot, RecoveredNamespace, RecoveryError,
-    RecoveryPlan, RecoverySeed, RecoveryVersion, YubikeyKit, add_recovery_anchor, kit_anchor,
-    recertify_cut_keys, recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor,
-    recovery_key_name, recovery_version, reissue_version, remove_recovery_anchor, seal_file_kit,
+    CutKeyCertificates, DroppedCut, FileKit, KitFormat, KitPublic, KitRefreshed, OldRoot,
+    RecoveredNamespace, RecoveryError, RecoveryPlan, RecoverySeed, RecoveryVersion, YubikeyKit,
+    add_recovery_anchor, kit_anchor, kit_lineage, kit_public, recertify_cut_keys,
+    recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor, recovery_key_name,
+    recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor, seal_file_kit,
 };
 pub use renewal::{
     RENEWAL_CHALLENGE, RenewalError, issuing_ca_prefix, renew_certificate, renewal_proof_message,

@@ -190,6 +190,7 @@ fn recovery_plan<'a>(
         old_root,
         kept_kits: &[],
         cuts,
+        at: None,
     }
 }
 
@@ -681,6 +682,7 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
     )
     .await
     .unwrap();

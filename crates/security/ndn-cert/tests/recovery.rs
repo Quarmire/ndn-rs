@@ -183,7 +183,7 @@ async fn a_kit_never_contains_or_stores_the_root_key() {
         &seed,
         &anchor,
         &n("/home/bob"),
-        None,
+        &ndn_cert::KitPublic::default(),
         &RootSecret::new(b"kit".to_vec()),
     )
     .unwrap();
@@ -240,6 +240,7 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
     )
     .await
     .unwrap_err();
@@ -258,6 +259,7 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
             old_root: OldRoot::Destroyed,
             kept_kits: &[],
             cuts: &[],
+            at: None,
         },
     )
     .await
@@ -332,6 +334,7 @@ async fn recover(
         &[],
         &[],
         &NewRootStore::File,
+        None,
     )
     .await
     .unwrap();
@@ -457,6 +460,7 @@ async fn a_compromised_recovery_keeps_no_kit_nobody_vouched_for() {
         std::slice::from_ref(spare.key_name()),
         &[],
         &NewRootStore::File,
+        None,
     )
     .await
     .unwrap();
@@ -512,6 +516,7 @@ async fn a_kit_to_keep_that_is_no_recovery_anchor_is_refused_before_anything_is_
             &[kept],
             &[],
             &NewRootStore::File,
+            None,
         )
         .await
         .unwrap_err();
@@ -559,6 +564,7 @@ async fn revoking_a_kit_removes_its_power() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
     )
     .await
     .unwrap_err();
