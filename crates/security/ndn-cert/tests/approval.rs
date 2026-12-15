@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use ndn_cert::approval::PairJoin;
 use ndn_cert::approval::{
     DEFAULT_REQUEST_TTL, MAX_HELD_PER_REQUEST, MAX_HELD_STATUS, STATUS_ANSWER_MARGIN,
     STATUS_LIFETIME,
@@ -1114,10 +1115,19 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
 
     // The namespace as an earlier `ndn-fwd init` left it.
     let (old_schema, old_hint) = old_generated_schema();
-    let old = bump_context_schema(root.as_ref(), &v1, &old_schema, &old_hint, None, None, true)
-        .await
-        .unwrap()
-        .unwrap();
+    let old = bump_context_schema(
+        root.as_ref(),
+        &v1,
+        &old_schema,
+        &old_hint,
+        None,
+        None,
+        true,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     adopt_update(&rd, &old.bump.data).await;
     let (id, _) = request(&rd, &ca, &key("node", "vps", 3)).await;
     let deny = Decision::Deny {
@@ -1141,6 +1151,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
         None,
         None,
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -1186,6 +1197,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
         None,
         None,
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await;
     assert!(matches!(again, Ok(None)), "nothing to sign: {again:?}");
@@ -1197,6 +1209,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
         None,
         None,
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     {
@@ -1231,10 +1244,19 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         direct_paths: true,
         direct_pairs: LinkPolicy::default_direct_pairs(),
     };
-    let v2 = bump_context_schema(root.as_ref(), &v1, &schema, &hint, Some(&held), None, true)
-        .await
-        .unwrap()
-        .expect("another link policy");
+    let v2 = bump_context_schema(
+        root.as_ref(),
+        &v1,
+        &schema,
+        &hint,
+        Some(&held),
+        None,
+        true,
+        &ndn_cert::KeysToEnd::default(),
+    )
+    .await
+    .unwrap()
+    .expect("another link policy");
     assert_eq!(v2.bump.context.stated_link_policy(), Some(&held));
 
     // No [ca] link keys: the held policy is carried, field for field.
@@ -1251,6 +1273,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         None,
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -1274,6 +1297,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         Some(&wider),
         None,
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -1314,6 +1338,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
             Some(&narrower),
             None,
             false,
+            &ndn_cert::KeysToEnd::default(),
         )
         .await;
         assert!(
@@ -1328,6 +1353,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
             Some(&narrower),
             None,
             true,
+            &ndn_cert::KeysToEnd::default(),
         )
         .await
         .unwrap()
@@ -1348,6 +1374,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         Some(&no_direct),
         None,
         true,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -1360,6 +1387,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         Some(&wider),
         None,
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -1383,6 +1411,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         Some(std::slice::from_ref(&relay)),
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -1396,6 +1425,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         None,
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -1413,6 +1443,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         Some(&[]),
         false,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await;
     assert!(
@@ -1427,6 +1458,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         Some(&[]),
         true,
+        &ndn_cert::KeysToEnd::default(),
     )
     .await
     .unwrap()
@@ -1545,4 +1577,50 @@ async fn the_host_is_told_of_every_request_opened_and_decided() {
             (approved, "approved"),
         ]
     );
+}
+
+/// A node's pairing join: its endpoints, signed by the request key, are recorded with the
+/// request; a member key's are refused with nothing pending.
+#[tokio::test]
+async fn a_node_join_records_its_signed_endpoints_and_a_members_are_refused() {
+    let rd = RootDevice::new().await;
+    let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+    let endpoints: Vec<std::net::SocketAddr> = vec![
+        "192.168.1.20:6363".parse().unwrap(),
+        "[2001:db8::1]:6363".parse().unwrap(),
+    ];
+    let join = PairJoin {
+        link_fingerprint: [4; 32],
+        endpoints: endpoints.clone(),
+    };
+    let ask = |key: Arc<dyn Signer>| {
+        let join = join.clone();
+        let (rd, ca) = (&rd, &ca);
+        async move {
+            poll_approval(
+                &mut ca.clone(),
+                &rd.keyring,
+                &ns(),
+                &ns(),
+                key,
+                None,
+                None,
+                Some(&join),
+            )
+            .await
+        }
+    };
+    let Ok(ApprovalPoll::Pending(p)) = ask(key("node", "hub", 21)).await else {
+        panic!("the node's request is pending");
+    };
+    let record = ca.approvals.get(&p.request_id).unwrap();
+    assert_eq!(record.endpoints, endpoints);
+    assert_eq!(record.link_fingerprint.as_deref(), Some(&*"04".repeat(32)));
+    let pending = ca.approvals.pending().len();
+    let refused = ask(key("member", "phone", 22)).await;
+    assert!(
+        matches!(&refused, Err(ApprovalEnrollError::Denied(why)) if why.contains("node")),
+        "{refused:?}"
+    );
+    assert_eq!(ca.approvals.pending().len(), pending, "nothing pending");
 }

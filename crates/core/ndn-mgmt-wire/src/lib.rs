@@ -266,6 +266,8 @@ pub mod ca_tlv {
     pub const INVITE_ID: u64 = 0xF2;
     /// UTF-8 string, optional: the device name that invite suggested.
     pub const SUGGESTED_DEVICE: u64 = 0xF4;
+    /// UTF-8 string, repeated: one endpoint (`ip:port`) a node that paired takes links at.
+    pub const ENDPOINT: u64 = 0xF6;
 }
 
 /// One request for an admin's approval, as `ca/list-approvals` lists it.
@@ -298,6 +300,9 @@ pub struct PendingApproval {
     /// The device name that invite suggested; empty when none. Compare
     /// with [`device`](Self::device), which the requester chose.
     pub suggested_device: String,
+    /// Where the requester, a node that paired by a code, takes links (`ip:port`, signed by its
+    /// request key and verified by the CA); empty for any other request.
+    pub endpoints: alloc::vec::Vec<String>,
 }
 
 /// Why a namespace's requests are missing from a `ca/list-approvals`
@@ -351,6 +356,9 @@ impl ApprovalListing {
                 text(ca_tlv::REASON, &r.reason);
                 text(ca_tlv::INVITE_ID, &r.invite_id);
                 text(ca_tlv::SUGGESTED_DEVICE, &r.suggested_device);
+                for endpoint in &r.endpoints {
+                    text(ca_tlv::ENDPOINT, endpoint);
+                }
                 for (typ, v) in [
                     (ca_tlv::CREATED, r.created_secs),
                     (ca_tlv::EXPIRES, r.expires_secs),
@@ -408,6 +416,7 @@ impl ApprovalListing {
                     ca_tlv::REASON => row.reason = s(),
                     ca_tlv::INVITE_ID => row.invite_id = s(),
                     ca_tlv::SUGGESTED_DEVICE => row.suggested_device = s(),
+                    ca_tlv::ENDPOINT => row.endpoints.push(s()),
                     ca_tlv::CREATED => row.created_secs = read_nni(&v).unwrap_or(0),
                     ca_tlv::EXPIRES => row.expires_secs = read_nni(&v).unwrap_or(0),
                     _ => {}
@@ -477,6 +486,7 @@ mod tests {
                 state: "denied".into(),
                 approver: "uid 1000 (bob)".into(),
                 reason: "not mine".into(),
+                endpoints: alloc::vec!["192.168.1.20:6363".into(), "[2001:db8::1]:6363".into()],
                 ..Default::default()
             },
         ];

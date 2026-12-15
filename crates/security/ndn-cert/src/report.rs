@@ -536,6 +536,12 @@ pub mod code {
     /// `contact`, `tries`?.
     pub const PAIR_UNREACHABLE: RefusalCode =
         RefusalCode::new("pair-unreachable", 504, true, NextStep::RetryLater);
+    /// A node's join would advertise an endpoint no other device can dial (a wildcard
+    /// `0.0.0.0:P` its links did not resolve to this host's addresses, port 0, a multicast or
+    /// broadcast address, one given twice) or more than `node_endpoints::MAX`: nothing was
+    /// requested. Params: `endpoints`, `error`.
+    pub const PAIR_ENDPOINT_INVALID: RefusalCode =
+        RefusalCode::new("pair-endpoint-invalid", 400, false, NextStep::FixLocal);
     /// The record's name, its content or its signature failed (damage, or
     /// an impostor). Params: `check` (`name`, `parse`, `signature`),
     /// `error`?.

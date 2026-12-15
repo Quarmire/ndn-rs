@@ -158,6 +158,8 @@ pub(crate) struct Bridge {
     pub(crate) calls: StdMutex<Vec<Call>>,
     /// Whether the phone held the relay's namespace when the relay was dialled.
     held_at_enrollment: StdMutex<Option<bool>>,
+    /// Where this device's links take links ([`PairLinks::endpoints`]).
+    pub(crate) endpoints: StdMutex<Vec<SocketAddr>>,
 }
 
 impl Bridge {
@@ -184,6 +186,7 @@ impl Bridge {
             face: near_id,
             calls: StdMutex::new(Vec::new()),
             held_at_enrollment: StdMutex::new(None),
+            endpoints: StdMutex::new(Vec::new()),
         })
     }
 
@@ -249,6 +252,10 @@ impl PairLinks for Bridge {
 
     fn link_fingerprint(&self) -> Option<[u8; 32]> {
         Some(JOINER_LINK)
+    }
+
+    fn endpoints(&self) -> Vec<SocketAddr> {
+        self.endpoints.lock().unwrap().clone()
     }
 }
 
@@ -368,7 +375,22 @@ struct Paired {
 /// Pair a phone with an empty PIB by `bob`'s code, the person approving on the laptop the
 /// request whose six digits the phone shows (through `approver::decide`, as the local operator).
 async fn pair_by_code(laptop: &Laptop, phone: &Phone, code: &str) -> Paired {
-    pair_by_code_with(laptop, phone, code, false).await
+    pair_by_code_with(laptop, phone, code, false, &[]).await
+}
+
+/// [`pair_by_code`], the phone's links taking links at `endpoints`.
+async fn pair_by_code_listening(
+    laptop: &Laptop,
+    phone: &Phone,
+    code: &str,
+    endpoints: &[SocketAddr],
+) -> Paired {
+    pair_by_code_with(laptop, phone, code, false, endpoints).await
+}
+
+/// Where a joining device's links take links, in these tests.
+fn hub_endpoint() -> SocketAddr {
+    "192.168.1.20:6363".parse().unwrap()
 }
 
 /// [`pair_by_code`]; with `second_wait`, another wait on the request (as the daemon's status
@@ -378,8 +400,10 @@ async fn pair_by_code_with(
     phone: &Phone,
     code: &str,
     second_wait: bool,
+    endpoints: &[SocketAddr],
 ) -> Paired {
     let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
+    *bridge.endpoints.lock().unwrap() = endpoints.to_vec();
     let (shown_tx, mut shown_rx) = tokio::sync::mpsc::unbounded_channel();
     let on_code = move |pending: &crate::PendingEnrollInfo| {
         let _ = shown_tx.send(pending.clone());
@@ -460,7 +484,7 @@ async fn token_then_approval_end_to_end() {
     let made = laptop.make().await;
     let phone = phone(phone_dir.path()).await;
 
-    let paired = pair_by_code(&laptop, &phone, &made.code).await;
+    let paired = pair_by_code_listening(&laptop, &phone, &made.code, &[hub_endpoint()]).await;
     let joined = paired
         .joined
         .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
@@ -486,6 +510,15 @@ async fn token_then_approval_end_to_end() {
     assert_eq!(namespace, n("/home/bob"));
     assert_eq!(identity, n("/home/bob/member/phone"));
     assert!(key.has_prefix(&n("/home/bob/member/phone/KEY")), "{key}");
+    let record = laptop.host.approvals().expect("approvals").records();
+    let record = record
+        .iter()
+        .find(|r| r.key_name == key.to_string())
+        .expect("the approved request is on record");
+    assert!(
+        record.endpoints.is_empty(),
+        "a member's join advertises no endpoints, whatever its links listen on"
+    );
     assert!(certificate.has_prefix(&key), "{certificate}");
     assert!(
         phone.vault.certificate(&key).is_some(),
@@ -535,7 +568,7 @@ async fn a_node_code_enrols_a_node() {
     assert_eq!(made.role, Role::Node);
     let relay_box = phone(box_dir.path()).await;
 
-    let paired = pair_by_code(&laptop, &relay_box, &made.code).await;
+    let paired = pair_by_code_listening(&laptop, &relay_box, &made.code, &[hub_endpoint()]).await;
     let joined = paired
         .joined
         .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
@@ -563,6 +596,59 @@ async fn a_node_code_enrols_a_node() {
     );
     let device = ndn_cert::roles::parse_device_key(&n("/home/bob"), &key).expect("a device key");
     assert_eq!(device.role, Role::Node);
+    assert_eq!(
+        record.endpoints,
+        vec![hub_endpoint()],
+        "the node's signed endpoints are on record"
+    );
+    relay_box.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// R42: a node's links that leave a wildcard unresolved are refused before anything is asked:
+/// `0.0.0.0:P` is never advertised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_join_never_advertises_a_wildcard() {
+    let (bob_dir, box_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(bob_dir.path()).await;
+    let made = laptop
+        .host
+        .pairing()
+        .make(
+            &PairRequest {
+                role: Some(Role::Node),
+                device: Some("hub".into()),
+                created_by: "uid 1000 (bob)".into(),
+                ..Default::default()
+            },
+            &SystemResolver,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
+    let relay_box = phone(box_dir.path()).await;
+    let wildcard: SocketAddr = "0.0.0.0:6363".parse().unwrap();
+    let paired = pair_by_code_listening(&laptop, &relay_box, &made.code, &[wildcard]).await;
+    let refused = paired.joined.expect_err("a wildcard is refused");
+    assert_eq!(
+        refused.code,
+        code::PAIR_ENDPOINT_INVALID.code,
+        "{}",
+        refused.reason
+    );
+    assert!(
+        refused.reason.contains("0.0.0.0:6363"),
+        "{}",
+        refused.reason
+    );
+    assert!(
+        laptop
+            .host
+            .approvals()
+            .expect("approvals")
+            .records()
+            .is_empty(),
+        "nothing was requested"
+    );
     relay_box.shutdown.shutdown().await;
     laptop.stop().await;
 }
@@ -899,7 +985,7 @@ async fn two_waits_on_one_approved_request_issue_one_certificate() {
     let made = laptop.make().await;
     let phone = phone(phone_dir.path()).await;
 
-    let paired = pair_by_code_with(&laptop, &phone, &made.code, true).await;
+    let paired = pair_by_code_with(&laptop, &phone, &made.code, true, &[]).await;
     let Joined::Enrolled { key, .. } = paired
         .joined
         .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason))

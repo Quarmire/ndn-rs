@@ -21,7 +21,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use ndn_app::EngineAppExt as _;
+use ndn_cert::approval::PairJoin;
 use ndn_cert::report::{EnrollOutcome, EnrolledInfo, PendingEnrollInfo, TrustRefusal, code};
+use ndn_cert::roles::Role;
 use ndn_cert::roles::parse_device_identity;
 use ndn_cert::{AnchorLink, InviteLink, OutgoingState, TokenDenial};
 use ndn_invite::{Contact, ShortCode};
@@ -105,6 +107,14 @@ pub trait PairLinks: Send + Sync {
     /// `None` while this device links with no key (then nothing binds a link, and the join is
     /// refused `pair-unreachable` before any request).
     fn link_fingerprint(&self) -> Option<[u8; 32]>;
+
+    /// Where this device's links take links: concrete addresses, a wildcard bind already
+    /// resolved to this host's interface addresses on its port (ndn-link `HostCandidates`).
+    /// Sent, signed by the request key, when the device joins as a node
+    /// ([`ndn_cert::node_endpoints`]); empty when it does not listen. A join that would
+    /// advertise a wildcard or another address no device can dial is refused
+    /// `pair-endpoint-invalid` before any request.
+    fn endpoints(&self) -> Vec<SocketAddr>;
 }
 
 /// A pairing code as read (§6.1 step 1).
@@ -603,9 +613,21 @@ pub enum Joined {
     Pending(PendingEnrollInfo),
 }
 
-/// The request's token denial as the pairing refusal it is, else `refusal` as it is.
+/// The request's token denial, or the CA's refusal of a node's endpoints, as the pairing refusal
+/// it is, else `refusal` as it is.
 fn as_pairing(refusal: TrustRefusal) -> TrustRefusal {
     let said = refusal.param("error").unwrap_or(&refusal.reason);
+    if ndn_cert::node_endpoints::is_denial(said) {
+        let said = said.to_owned();
+        return TrustRefusal::new(
+            code::PAIR_ENDPOINT_INVALID,
+            format!(
+                "the CA's device refused the endpoints this node takes links at ({said}); the \
+                 code was not used: fix where its link socket listens, then pair again"
+            ),
+        )
+        .with("error", said);
+    }
     match TokenDenial::of_reason(said) {
         Some(TokenDenial::Redeemed) => TrustRefusal::new(
             code::PAIR_USED,
@@ -760,6 +782,28 @@ pub async fn join(
         )
         .with("device", device));
     }
+    // A node says where it takes links, signed with its request key: never a wildcard, which no
+    // other device can dial. Refused before anything is adopted, dialled or asked.
+    let endpoints = if role == Role::Node {
+        links.endpoints()
+    } else {
+        Vec::new()
+    };
+    if !endpoints.is_empty()
+        && let Err(why) = ndn_cert::node_endpoints::check(&endpoints)
+    {
+        let listed = endpoints
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(TrustRefusal::new(
+            code::PAIR_ENDPOINT_INVALID,
+            format!("this node's links take links at {listed}, which it cannot advertise: {why}"),
+        )
+        .with("endpoints", listed)
+        .with("error", why));
+    }
 
     // 6: adopt the verified context, then 7: the relay, by the key the verified record vouches
     // for. Holding the namespace when it is dialled, this device identifies the relay on the
@@ -805,6 +849,7 @@ pub async fn join(
             ca_cert,
             hint,
             link_fingerprint,
+            endpoints,
         },
         adopted_context,
         identity,
@@ -862,6 +907,9 @@ struct Granted {
     ca_cert: Certificate,
     hint: PairHint,
     link_fingerprint: [u8; 32],
+    /// Where this device takes links, when it joins as a node ([`PairLinks::endpoints`],
+    /// checked); empty for any other role.
+    endpoints: Vec<SocketAddr>,
 }
 
 /// Step 8 of §6.1: enrol `identity` as the record's mode says, letting `one_at_a_time` go once a
@@ -884,6 +932,7 @@ async fn enrol(
         ca_cert,
         hint,
         link_fingerprint,
+        endpoints,
     } = granted;
     // The CA's certificate, verified under the anchor: its answers validate without a fetch.
     if let Some(mgr) = p.engine().security() {
@@ -927,7 +976,10 @@ async fn enrol(
                 &ca,
                 role.role(),
                 Some(token),
-                Some(link_fingerprint),
+                Some(PairJoin {
+                    link_fingerprint,
+                    endpoints,
+                }),
                 enrolling,
             )
             .await

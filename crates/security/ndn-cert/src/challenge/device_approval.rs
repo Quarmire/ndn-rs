@@ -24,6 +24,7 @@ use crate::{
     },
     error::CertError,
     invites::TokenDenial,
+    node_endpoints,
     protocol::CertRequest,
     roles::Role,
 };
@@ -165,6 +166,37 @@ impl DeviceApprovalChallenge {
              ask again as {namespace}/<role>/<device>"
         ))
     }
+
+    /// The endpoints a node's pairing join carried ([`node_endpoints::PARAM`]), verified: only a
+    /// node's key of this CA's namespace advertises them, signed by that key.
+    fn node_endpoints(
+        &self,
+        key: &Name,
+        public_key: &[u8],
+        value: &serde_json::Value,
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
+        let Some(value) = value.as_str() else {
+            return Err(format!(
+                "the {} parameter is not a string",
+                node_endpoints::PARAM
+            ));
+        };
+        let Some(namespace) = self
+            .invite
+            .as_ref()
+            .map(|req| &req.namespace)
+            .or(self.store.namespace())
+        else {
+            return Err("this CA is no namespace's CA: it records no node's endpoints".into());
+        };
+        if crate::roles::parse_device_key(namespace, key).is_none_or(|d| d.role != Role::Node) {
+            return Err(format!(
+                "{key} is not a node's key: only a node pairing as {namespace}/node/<device> \
+                 advertises the endpoints it takes links at"
+            ));
+        }
+        node_endpoints::verify(value, key, public_key)
+    }
 }
 
 fn state_of(key: &str, public_key: &str, request: Option<&str>) -> ChallengeState {
@@ -233,15 +265,31 @@ impl ChallengeHandler for DeviceApprovalChallenge {
                     }
                 },
             };
-            let record = match self
-                .store
-                .open_request(&key, &public_key, resume, link, || {
-                    self.redeem_invite(&key, parameters)
-                }) {
-                Ok(record) => record,
-                Err(OpenRefusal::Expired(reason)) => return Ok(ChallengeOutcome::Expired(reason)),
-                Err(OpenRefusal::Refused(reason)) => return Ok(ChallengeOutcome::Denied(reason)),
+            let endpoints = match parameters.get(node_endpoints::PARAM) {
+                None => Vec::new(),
+                Some(v) => match self.node_endpoints(&key, &public_key, v) {
+                    Ok(endpoints) => endpoints,
+                    Err(why) => {
+                        return Ok(ChallengeOutcome::Denied(node_endpoints::denial(&format!(
+                            "{why}; nothing is pending and no invite was used"
+                        ))));
+                    }
+                },
             };
+            let record =
+                match self
+                    .store
+                    .open_request(&key, &public_key, resume, link, endpoints, || {
+                        self.redeem_invite(&key, parameters)
+                    }) {
+                    Ok(record) => record,
+                    Err(OpenRefusal::Expired(reason)) => {
+                        return Ok(ChallengeOutcome::Expired(reason));
+                    }
+                    Err(OpenRefusal::Refused(reason)) => {
+                        return Ok(ChallengeOutcome::Denied(reason));
+                    }
+                };
             Ok(match &record.state {
                 ApprovalState::Pending => ChallengeOutcome::Pending {
                     status_message: format!(

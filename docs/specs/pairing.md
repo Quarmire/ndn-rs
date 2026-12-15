@@ -186,7 +186,9 @@ PairGone = PAIR_GONE { PairGoneReason PairContext PairCaCert }
 | `PairLineage` | 0x0854 | the shortest lineage of a self-certifying namespace up to `PairContext` (`ndn_cert::shortest_lineage`): trust-context Data, whole, oldest first, version 1 first; absent for any other namespace and at version 1 |
 
 The numbers are ndn-namespace's block 0x0840–0x085F ([README.md](README.md));
-0x0840, 0x0853 and 0x0855–0x085F are free. Odd types are critical, even ones skippable.
+0x0858 is `NodeEndpoints` (§4, the value of a node's CHALLENGE parameter, not a record field);
+0x0840, 0x0853, 0x0855–0x0857 and 0x0859–0x085F are free. Odd types are critical, even ones
+skippable.
 A reader MUST refuse:
 
 - a record of another type, or octets after the record;
@@ -249,7 +251,18 @@ key's fingerprint. The value is encrypted under the NDNCERT session key, so it i
 authenticated only to the session that redeemed the code — to whoever holds the code — not
 signed by the request key; the CA's device compares it with the handshake-proven key of the
 link that carries each packet (ndn-link §8.1), and §9 states what a code holder can claim
-(`ApprovalRecord::{invite_id, suggested_device, expires_secs, code_until, link_fingerprint}`). Both
+(`ApprovalRecord::{invite_id, suggested_device, expires_secs, code_until, link_fingerprint,
+endpoints}`). A joiner by a **node** code also sends the endpoints it takes links at, at most 8
+concrete unicast addresses (never a wildcard `0.0.0.0:P` or `[::]:P`: its links resolve a
+wildcard bind to this host's interface addresses on `P`), as the CHALLENGE parameter
+`node-endpoints` (`ndn_cert::node_endpoints`): the TLV `NodeEndpoints` 0x0858 = { `NodeEndpoint`
+0x0655 (1 to 8: the address's 4 or 16 octets, then the port's 2, big-endian), `NodeEndpointsSig`
+0x0657 }, base64url without padding, the signature by the request key (Ed25519 or ECDSA P-256)
+over `"ndn-pair-node-endpoints\0"`, the request key's Name TLV and the `NodeEndpoint` TLVs as
+sent. The CA verifies it under the request's public key, refuses it from a key that is not
+`/<ns>/node/<device>` (or at a CA with no namespace) and records the endpoints with a request it
+opens (`ApprovalRecord::endpoints`); a refusal is the denial `pair-endpoint-invalid: <why>`, with
+nothing pending and the code unused. `approvals list` and the panel show them. Both
 screens MUST show the
 six-digit verification code bound to the requesting key and request
 (ndncert-extensions §7); the CA device's panel lists the request with
@@ -308,6 +321,11 @@ introduction surface is open while "an offer or a pairing code is open"
 4. Verify the record (§6.2). On any failure nothing more is dialled, adopted or
    asked.
 5. Take the first-contact link down, whatever the record said: it proved nothing.
+   A node code's joiner then gathers the endpoints it takes links at
+   (`PairLinks::endpoints`: a wildcard bind resolved to this host's interface
+   addresses on its port, and the addresses configured to reach it) and checks them
+   (`ndn_cert::node_endpoints::check`), refusing `pair-endpoint-invalid` before
+   anything is adopted, dialled or asked. A node that does not listen sends none.
 6. Adopt `PairContext` with the verified fingerprint and the record's
    `PairLineage`, with no network (`keep::adopt_introduced`, R11's one path): a
    self-certifying namespace is checked against its name by the lineage, its
@@ -373,6 +391,7 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 | `pair-code-unreadable` | joiner, step 1 | the code does not read (a ShortCode error of invite.md §17.2), or its first contact is no address; nothing dialled (error) | `FixRequest` (check the code on the CA device) |
 | `pair-not-a-pairing-code` | joiner, step 1 | the device slot names a device, not `/<ns>/CA` (device) | `FixRequest` (an invitation to a space: use join) |
 | `pair-unreachable` | joiner, steps 2–3, 6 | the first contact or the relay did not answer, or no record after 8 tries (contact, tries) | `RetryLater` |
+| `pair-endpoint-invalid` | joiner, after step 5; or the CA's `device-approval` denial | a node's endpoints include a wildcard, port 0, a multicast or broadcast or IPv4-mapped address, a repeat, or more than 8; at the CA, also an unreadable or wrongly signed value, or endpoints from a key that is not a node's (endpoints, error). Nothing is pending and the code is not used | `FixLocal` (fix where the link socket listens) |
 | `pair-contact-unknown` | joiner, check 6 | the first contact is neither a listed relay with its key nor the CA device's own address in the record (contact, namespace) | `GetInvite` |
 | `pair-hint-damaged` | joiner, checks 1, 2, 5 | name, parse or signature failed (which) | `RetryLater` |
 | `pair-anchor-mismatch` | joiner, check 3 | the anchor's fingerprint differs from the code's | `FixRequest` (make a new code and compare it) |
@@ -473,6 +492,14 @@ A relay carries the pairing without new link kinds or scopes:
   just a device: approve a `node` request only for one's own box. The node holds exactly a
   node's powers (nothing records how it enrolled), and revocation is the remedy. Admin is never
   offered by code.
+- **A node's endpoints are its own claim** (R42). A node joining by a node code sends where it
+  takes links (`NodeEndpoints`, §4), signed by its request key: the signature says which key
+  claims the list, so it cannot be moved onto another request, but it proves no reachability —
+  a code holder can list any concrete unicast addresses, as it can choose its device name. The
+  panel and `approvals list` show them as what the node says. The list is built from the
+  node's own knowledge only (its interfaces' addresses on the link socket's port and the
+  addresses configured to reach it), never from what a linked peer reports seeing it at, so a
+  peer cannot put an address into it or block a pairing through it.
 - **Guessed code.** `S` is 128 bits; `T` is an HMAC output and reveals nothing of
   `S`; `K` carries 128 bits. The checksum is no authenticator and MUST NOT be
   relied on as one.

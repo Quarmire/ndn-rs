@@ -37,6 +37,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ndn_cert::approval::PairJoin;
 use ndn_cert::report::{
     AdoptedContextInfo, ContextRefreshInfo, Detail, EnrollOutcome, EnrollRequest, EnrolledInfo,
     PendingEnrollInfo, RefreshState, TrustRefusal, code, detail_code,
@@ -717,16 +718,17 @@ pub fn pending_info(
 /// vault's request store, the key kept first, and
 /// [`crate::approval_wait`] finishes it), or `enrolled` if the CA issued at
 /// once. A request for this identity still pending is answered as it
-/// stands: no second key, no second request. `link_fingerprint`: the key
-/// this device's link to the CA's device proves, sent with the request
-/// (a pairing joiner's enrolment link: the CA binds that link to it).
+/// stands: no second key, no second request. `join`: what a pairing joiner
+/// sends with the request ([`PairJoin`]: the key its link to the CA's device
+/// proves, so the CA binds that link to it, and a node's endpoints, signed by
+/// the new key).
 pub async fn enroll_by_approval(
     p: &Participant,
     vault: &dyn KeyVault,
     ca_prefix: &Name,
     role: Role,
     token: Option<String>,
-    link_fingerprint: Option<[u8; 32]>,
+    join: Option<PairJoin>,
     enrolling: Enrolling,
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let requests = request_store(vault)?;
@@ -762,7 +764,7 @@ pub async fn enroll_by_approval(
         Arc::clone(&signer),
         None,
         token.as_deref(),
-        link_fingerprint.as_ref(),
+        join.as_ref(),
     )
     .await;
     match poll {

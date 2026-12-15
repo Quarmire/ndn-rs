@@ -27,6 +27,7 @@ pub mod invites;
 pub mod issued;
 pub mod issuers;
 pub mod namespace;
+pub mod node_endpoints;
 pub mod node_identity;
 pub mod offline_mark;
 pub mod onboarding;
@@ -75,7 +76,7 @@ pub use context_store::{
     remove_offline_mark, remove_stored_context, unfinished_removals,
 };
 pub use context_update::{
-    BumpError, CatchUpStop, ContextBump, ContextRefresh, ContextStep, ContextUpdate,
+    BumpError, CatchUpStop, ContextBump, ContextRefresh, ContextStep, ContextUpdate, KeysToEnd,
     MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, RefreshError, SchemaBump,
     SchemaChange, Unfetched, UpdateRefusal, VersionSource, adopt_by_name, adopt_scoped,
     bump_context_data_requires_cut, bump_context_readmitting, bump_context_revoking,

@@ -425,6 +425,7 @@ mod tests {
             expires_secs: 0,
             code_until: None,
             link_fingerprint: None,
+            endpoints: Vec::new(),
             invite_id: None,
             suggested_device: None,
             state: ApprovalState::Pending,

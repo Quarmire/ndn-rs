@@ -45,7 +45,7 @@ pub async fn poll_approval_via_engine(
     device_key: Arc<dyn Signer>,
     resume: Option<&str>,
     token: Option<&str>,
-    link_fingerprint: Option<&[u8; 32]>,
+    join: Option<&ndn_cert::approval::PairJoin>,
 ) -> Result<ApprovalPoll, ApprovalEnrollError> {
     let mut exchange = EngineExchange::new(engine);
     ndn_cert::poll_approval(
@@ -56,7 +56,7 @@ pub async fn poll_approval_via_engine(
         device_key,
         resume,
         token,
-        link_fingerprint,
+        join,
     )
     .await
 }

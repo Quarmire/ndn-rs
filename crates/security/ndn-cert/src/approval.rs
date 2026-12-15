@@ -55,6 +55,7 @@
 //! that was offline still learns the outcome.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -179,6 +180,16 @@ pub const TOKEN_PARAM: &str = "token";
 /// authenticated only to the session that redeemed the code (whoever holds the
 /// code), not signed by the request key and not proven by the link it names.
 pub const LINK_PARAM: &str = "link-fingerprint";
+
+/// What a pairing joiner sends beside its request: the fingerprint of the key its enrolment link
+/// proves ([`LINK_PARAM`]) and, for a node, the endpoints it takes links at (signed by the request
+/// key, [`crate::node_endpoints`]; empty for any other role, or a node that does not listen).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairJoin {
+    pub link_fingerprint: [u8; 32],
+    pub endpoints: Vec<SocketAddr>,
+}
+
 /// How long the CA keeps one poll's NDNCERT session: the requester never
 /// reuses it — the next poll is a new exchange — so it is short.
 pub const POLL_SESSION_SECS: u32 = 60;
@@ -226,6 +237,11 @@ pub struct ApprovalRecord {
     /// request key. Absent when the requester sent none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_fingerprint: Option<String>,
+    /// Where the requester, a node that paired by a code, takes links: its endpoints as its
+    /// CHALLENGE carried them ([`crate::node_endpoints::PARAM`]), signed by the request key and
+    /// verified by the CA. Empty when it sent none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<SocketAddr>,
     /// The invite redeemed with this request (the CA requires one beside
     /// the approval for its role): its id, as `ca/invite-list` lists it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -704,13 +720,15 @@ impl ApprovalStore {
     /// when no invite is needed, `Ok(Some(claim))` when one is, and the
     /// claim's `redeem` consumes it — called only once the new record is
     /// saved, so a storage failure never burns the one-time invite.
-    /// `link_fingerprint` (hex) is recorded with a new record only.
+    /// `link_fingerprint` (hex) and `endpoints` (a node's, verified by the caller) are recorded
+    /// with a new record only.
     pub(crate) fn open_request<'r>(
         &self,
         key_name: &Name,
         public_key: &[u8],
         resume: Option<&str>,
         link_fingerprint: Option<String>,
+        endpoints: Vec<SocketAddr>,
         invite: impl FnOnce() -> Result<Option<InviteClaim<'r>>, String>,
     ) -> Result<ApprovalRecord, OpenRefusal> {
         self.prune();
@@ -820,6 +838,7 @@ impl ApprovalStore {
                 }),
             code_until: claim.as_ref().and_then(|c| c.code_until),
             link_fingerprint,
+            endpoints,
             invite_id: claim.as_ref().map(|c| c.id.clone()),
             suggested_device: claim.as_ref().and_then(|c| c.suggested_device.clone()),
             state: ApprovalState::Pending,
@@ -1991,10 +2010,10 @@ impl ApprovalEnrollError {
 /// fresh NEW → CHALLENGE(`device-approval`) exchange. `resume`: the request
 /// this poll continues (`None` opens one, or finds the key's current one);
 /// `token`: an invite token, when the CA requires one beside the approval
-/// (redeemed only when the request is opened); `link_fingerprint`: the
-/// fingerprint of the key this device's link to the CA's device proves (a
-/// pairing joiner's enrolment link, [`LINK_PARAM`]), recorded with a request
-/// opened. Approved: the certificate is
+/// (redeemed only when the request is opened); `join`: what a pairing joiner
+/// sends beside its request ([`PairJoin`]: its enrolment link's key
+/// fingerprint, [`LINK_PARAM`], and a node's endpoints, signed here by
+/// `device_key`), recorded with a request opened. Approved: the certificate is
 /// fetched and checked (it certifies `device_key`, is valid now, chains to
 /// the namespace root under its schema). Nothing is stored.
 #[allow(clippy::too_many_arguments)]
@@ -2006,7 +2025,7 @@ pub async fn poll_approval<E>(
     device_key: Arc<dyn Signer>,
     resume: Option<&str>,
     token: Option<&str>,
-    link_fingerprint: Option<&[u8; 32]>,
+    join: Option<&PairJoin>,
 ) -> Result<ApprovalPoll, ApprovalEnrollError>
 where
     E: CaExchange + ?Sized,
@@ -2018,8 +2037,14 @@ where
     if let Some(token) = token {
         params.insert(TOKEN_PARAM.into(), token.into());
     }
-    if let Some(fingerprint) = link_fingerprint {
-        params.insert(LINK_PARAM.into(), hex(fingerprint).into());
+    if let Some(join) = join {
+        params.insert(LINK_PARAM.into(), hex(&join.link_fingerprint).into());
+        if !join.endpoints.is_empty() {
+            let signed = crate::node_endpoints::sign(device_key.as_ref(), &join.endpoints)
+                .await
+                .map_err(ApprovalEnrollError::Signing)?;
+            params.insert(crate::node_endpoints::PARAM.into(), signed.into());
+        }
     }
     let public_key = device_key
         .public_key()
@@ -2431,14 +2456,21 @@ mod tests {
         let key: Name = format!("/home/node/d{i}/KEY/k").parse().unwrap();
         let until = store.now() + 3_600;
         store
-            .open_request(&key, &[i as u8; 32], None, Some(hex(&LINK)), || {
-                Ok(Some(InviteClaim {
-                    id: format!("code-{i}"),
-                    suggested_device: None,
-                    code_until: Some(until),
-                    redeem: Box::new(|| Ok(())),
-                }))
-            })
+            .open_request(
+                &key,
+                &[i as u8; 32],
+                None,
+                Some(hex(&LINK)),
+                Vec::new(),
+                || {
+                    Ok(Some(InviteClaim {
+                        id: format!("code-{i}"),
+                        suggested_device: None,
+                        code_until: Some(until),
+                        redeem: Box::new(|| Ok(())),
+                    }))
+                },
+            )
             .map_err(|_| "refused")
             .unwrap()
     }
