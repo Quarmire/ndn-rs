@@ -527,6 +527,26 @@ impl MgmtClient {
         self.link_command(verb::MODE, label, Some(mode)).await
     }
 
+    /// `links/dial-recovery`: dial the Hub `endpoint` (a recovery kit's
+    /// `Endpoints`) as a first contact and route the RDR prefix of
+    /// `namespace` over the link. The command Interest lives `timeout`, and
+    /// so does the wait. Success carries a detail (code `linking`) as JSON
+    /// in `status_text`; a refusal carries a `TrustRefusal` as JSON.
+    pub async fn link_dial_recovery(
+        &self,
+        namespace: &ndn_packet::Name,
+        endpoint: std::net::SocketAddr,
+        timeout: std::time::Duration,
+    ) -> Result<ControlResponse, ForwarderError> {
+        let params = ControlParameters {
+            name: Some(namespace.clone()),
+            uri: Some(endpoint.to_string()),
+            ..Default::default()
+        };
+        self.deferred_command(module::LINKS, verb::DIAL_RECOVERY, &params, timeout)
+            .await
+    }
+
     /// A `links/*` command on the link labelled `label`: the answer is a
     /// detail as JSON in the status text.
     async fn link_command(
@@ -967,6 +987,24 @@ impl MgmtClient {
             ..Default::default()
         };
         self.deferred_command(module::SECURITY, verb::CONTEXT_ADOPT, &params, timeout)
+            .await
+    }
+
+    /// `security/context-forget`: ask the daemon to stop trusting
+    /// `namespace`, for good (`ndn_namespace::keep::forget`). The command
+    /// Interest lives `timeout`, and so does the wait. Success carries
+    /// `ndn_mgmt::ContextForgottenInfo` as JSON in `status_text`; a refusal
+    /// carries a `TrustRefusal` as JSON ([`crate::trust_refusal`]).
+    pub async fn security_context_forget(
+        &self,
+        namespace: &ndn_packet::Name,
+        timeout: std::time::Duration,
+    ) -> Result<ControlResponse, ForwarderError> {
+        let params = ControlParameters {
+            name: Some(namespace.clone()),
+            ..Default::default()
+        };
+        self.deferred_command(module::SECURITY, verb::CONTEXT_FORGET, &params, timeout)
             .await
     }
 

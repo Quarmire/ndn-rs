@@ -108,6 +108,12 @@ pub mod verb {
     /// `links/mode` — set the mode of the link labelled in `uri` to the
     /// [`LinkModeArg`](crate::LinkModeArg) in `local_uri`, until restart.
     pub const MODE: &[u8] = b"mode";
+    /// `links/dial-recovery` — dial the Hub endpoint in `ControlParameters.uri`
+    /// (`<ip>:<port>`, a recovery kit's `Endpoints`) as a first contact (no
+    /// key to expect, an empty hello) and route only the RDR prefix of the
+    /// namespace in `ControlParameters.name` over that link: what a recovery
+    /// fetches there verifies on its own.
+    pub const DIAL_RECOVERY: &[u8] = b"dial-recovery";
 
     pub const ADD_NEXTHOP: &[u8] = b"add-nexthop";
     pub const REMOVE_NEXTHOP: &[u8] = b"remove-nexthop";
@@ -177,6 +183,11 @@ pub mod verb {
     /// fingerprint). Authorized by the peer credentials of the local
     /// management socket.
     pub const CONTEXT_ADOPT: &[u8] = b"context-adopt";
+    /// `security/context-forget` — stop trusting the namespace in
+    /// `ControlParameters.name`, for good (`ndn_namespace::keep::forget`): a
+    /// recovery that adopted it and is then refused leaves the device as
+    /// empty as it was. Authorized like [`CONTEXT_ADOPT`].
+    pub const CONTEXT_FORGET: &[u8] = b"context-forget";
     /// `security/enroll` — enroll this node with the CA an `ndn-trust://invite`
     /// or `ndn-trust://anchor` link (in `ControlParameters.uri`) names: the
     /// daemon generates the key for the identity in `ControlParameters.name`

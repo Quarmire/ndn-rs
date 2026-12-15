@@ -591,11 +591,11 @@ impl InviteMgmtBackend for ndn_cert::HostCas {
 // personal namespace produces them, see the `ndn-namespace` crate).
 pub use ndn_cert::NodeIdentitySource;
 pub use ndn_cert::report::{
-    AdoptedContextInfo, ApprovalDecision, ContextRefreshInfo, EnrollOutcome, EnrollRequest,
-    EnrolledInfo, IdentityStatus, KeyCustodyStatus, MembershipChange, MembershipEvent,
-    MembershipInfo, MembershipRelation, PendingEnrollInfo, RefreshState, RenewalInfo, RenewalState,
-    RootStoreStatus, SigningIdentityStatus, TransitInfo, TrustEvent, TrustRefusal,
-    UnavailableKeyStatus,
+    AdoptedContextInfo, ApprovalDecision, ContextForgottenInfo, ContextRefreshInfo, EnrollOutcome,
+    EnrollRequest, EnrolledInfo, IdentityStatus, KeyCustodyStatus, MembershipChange,
+    MembershipEvent, MembershipInfo, MembershipRelation, PendingEnrollInfo, RefreshState,
+    RenewalInfo, RenewalState, RootStoreStatus, SigningIdentityStatus, TransitInfo, TrustEvent,
+    TrustRefusal, UnavailableKeyStatus,
 };
 
 /// Where this node keeps the root key of a namespace it is the root device
@@ -716,6 +716,16 @@ pub trait TrustAdminMgmtBackend: Send + Sync {
         Err(not_at_runtime(
             "context-update",
             "this node does not take trust-context updates at runtime",
+        ))
+    }
+
+    /// Stop trusting `namespace` on this node, for good
+    /// (`security/context-forget`: `ndn_namespace::keep::forget`).
+    async fn forget_context(&self, namespace: Name) -> Result<ContextForgottenInfo, TrustRefusal> {
+        let _ = namespace;
+        Err(not_at_runtime(
+            "context-forget",
+            "this node does not forget trust contexts at runtime",
         ))
     }
 

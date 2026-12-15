@@ -300,6 +300,9 @@ impl MgmtModule for SecurityModule {
         if verb == verb::CONTEXT_UPDATE {
             return security_context_update(params, ctx.trust_context_handler);
         }
+        if verb == verb::CONTEXT_FORGET {
+            return security_context_forget(params, ctx.trust_context_handler);
+        }
         if verb == verb::RENEW {
             return security_renew(ctx.trust_context_handler);
         }
@@ -373,6 +376,34 @@ fn security_context_adopt(
     let backend = Arc::clone(backend);
     MgmtResponse::Deferred(Box::pin(async move {
         json_answer(backend.adopt(link, introduced).await)
+    }))
+}
+
+/// `security/context-forget`: stop trusting the namespace in
+/// `ControlParameters.name`, for good. Already authorized by the
+/// trust-admin peer-credential gate (and refused over `/localhop`). Answered
+/// deferred: it waits for any other change of trust under way. Success:
+/// `200` with [`crate::ContextForgottenInfo`] as JSON status text.
+fn security_context_forget(
+    params: ControlParameters,
+    backend: Option<&Arc<dyn crate::TrustAdminMgmtBackend>>,
+) -> MgmtResponse {
+    let Some(backend) = backend else {
+        return refused(&crate::not_at_runtime(
+            "context-forget",
+            "this node does not forget trust contexts at runtime",
+        ));
+    };
+    let Some(namespace) = params.name else {
+        return refused(&crate::missing_parameter(
+            "context-forget",
+            "Name",
+            "the namespace to forget",
+        ));
+    };
+    let backend = Arc::clone(backend);
+    MgmtResponse::Deferred(Box::pin(async move {
+        json_answer(backend.forget_context(namespace).await)
     }))
 }
 
