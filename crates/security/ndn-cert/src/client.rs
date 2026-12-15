@@ -245,9 +245,16 @@ impl EnrollmentSession {
                 let reason = resp
                     .error_info
                     .unwrap_or_else(|| "challenge denied".to_string());
-                // NameNotAllowed: the CA refuses the name itself, whatever
-                // the challenge proves; RunOutOfTime: the challenge can no
-                // longer pass, start over.
+                // A failure carrying parameters is a refusal with a stable code
+                // (`ChallengeOutcome::Refused`). Otherwise NameNotAllowed: the CA
+                // refuses the name itself, whatever the challenge proves;
+                // RunOutOfTime: the challenge can no longer pass, start over.
+                if !resp.parameters.is_empty() {
+                    return Err(CertError::ChallengeRefused {
+                        reason,
+                        parameters: resp.parameters,
+                    });
+                }
                 Err(CertError::from_ca_failure(resp.error_code, reason))
             }
             // STATUS_CHALLENGE (CA awaits requester) and STATUS_PENDING

@@ -968,6 +968,17 @@ impl CaState {
                 }
             }
 
+            ChallengeOutcome::Refused { reason, parameters } => {
+                self.pending.remove(request_id);
+                ChallengeResponseTlv {
+                    status: STATUS_FAILURE,
+                    error_code: Some(7),
+                    error_info: Some(reason),
+                    parameters,
+                    ..Default::default()
+                }
+            }
+
             ChallengeOutcome::Expired(reason) => {
                 self.pending.remove(request_id);
                 refused(ErrorCode::RunOutOfTime, reason)

@@ -19,7 +19,7 @@ use ndn_packet::{Name, SignatureType};
 use ndn_security::{Signer, VerifyOutcome, verify_public_key_signature};
 use ndn_tlv::{TlvReader, TlvWriter};
 
-use crate::report::code::PAIR_ENDPOINT_INVALID;
+use crate::report::{RefusalCode, code};
 
 /// The CHALLENGE parameter that carries a node's signed endpoints.
 pub const PARAM: &str = "node-endpoints";
@@ -105,21 +105,68 @@ pub fn check(endpoints: &[SocketAddr]) -> Result<(), String> {
     Ok(())
 }
 
-/// The CA's denial of a [`PARAM`] value: the code `pair-endpoint-invalid`, then `why`, so the
-/// joiner reports it as that code ([`is_denial`]), not as an admin's denial.
-pub fn denial(why: &str) -> String {
-    format!("{}: {why}", PAIR_ENDPOINT_INVALID.code)
+/// The CHALLENGE failure parameter that carries a [`Refused`]'s stable code.
+pub const REFUSAL_PARAM: &str = "refusal";
+
+/// Why the CA refused a node's endpoints, each its own refusal code and next step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// The value does not read, is not signed by the request key, or lists an endpoint
+    /// [`check`] refuses: `pair-endpoint-invalid` (fix where the link socket listens).
+    Invalid,
+    /// The request key is not a node's: `pair-endpoint-not-a-node` (pair by a node code).
+    NotANode,
+    /// This CA is no namespace's CA: `pair-endpoint-no-namespace` (pair with the namespace's
+    /// own CA).
+    NoNamespace,
 }
 
-/// Whether a CA's refusal text is a [`denial`]: the code at its start, or after a wrapper's
-/// `…: ` prefix.
-pub fn is_denial(reason: &str) -> bool {
-    let parts: Vec<&str> = reason.split(": ").collect();
-    parts.split_last().is_some_and(|(_, prefixes)| {
-        prefixes
-            .iter()
-            .any(|p| p.trim() == PAIR_ENDPOINT_INVALID.code)
-    })
+impl Cause {
+    const ALL: [Cause; 3] = [Self::Invalid, Self::NotANode, Self::NoNamespace];
+
+    /// The refusal code this cause is reported under.
+    pub fn code(self) -> RefusalCode {
+        match self {
+            Self::Invalid => code::PAIR_ENDPOINT_INVALID,
+            Self::NotANode => code::PAIR_ENDPOINT_NOT_A_NODE,
+            Self::NoNamespace => code::PAIR_ENDPOINT_NO_NAMESPACE,
+        }
+    }
+}
+
+/// The CA's refusal of a [`PARAM`] value: nothing was opened and no invite was used. Carried
+/// as a CHALLENGE failure whose [`REFUSAL_PARAM`] names its code ([`Refused::parameters`]), so
+/// the requester never reads it from free text an admin could also write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub cause: Cause,
+    pub why: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl Refused {
+    /// The failure parameters that carry this refusal.
+    pub fn parameters(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut out = serde_json::Map::new();
+        out.insert(REFUSAL_PARAM.into(), self.cause.code().code.into());
+        out
+    }
+
+    /// The refusal a CHALLENGE failure's `parameters` carry, if they carry one; `why` is the
+    /// failure's text.
+    pub fn from_parameters(
+        parameters: &serde_json::Map<String, serde_json::Value>,
+        why: String,
+    ) -> Option<Self> {
+        let named = parameters.get(REFUSAL_PARAM)?.as_str()?;
+        let cause = Cause::ALL.into_iter().find(|c| c.code().code == named)?;
+        Some(Self { cause, why })
+    }
 }
 
 fn endpoint_octets(e: SocketAddr) -> Vec<u8> {
@@ -347,14 +394,24 @@ mod tests {
     }
 
     #[test]
-    fn a_denial_is_told_from_an_admins() {
-        let why = denial("0.0.0.0:7000 is a wildcard address");
-        assert!(is_denial(&why));
-        assert!(is_denial(&format!("device-approval: {why}")));
-        assert!(!is_denial(
-            "request 1a denied by uid 0: pair-endpoint-invalid"
-        ));
-        assert!(!is_denial("denied by an admin"));
+    fn a_refusal_travels_by_its_code_and_only_by_it() {
+        for cause in [Cause::Invalid, Cause::NotANode, Cause::NoNamespace] {
+            let refused = Refused {
+                cause,
+                why: "why".into(),
+            };
+            assert_eq!(
+                Refused::from_parameters(&refused.parameters(), "why".into()),
+                Some(refused)
+            );
+        }
+        assert_eq!(
+            Refused::from_parameters(&serde_json::Map::new(), "x".into()),
+            None
+        );
+        let mut other = serde_json::Map::new();
+        other.insert(REFUSAL_PARAM.into(), "request-denied".into());
+        assert_eq!(Refused::from_parameters(&other, "x".into()), None);
     }
 
     /// A `NodeEndpoints` value signed by `signer` over `endpoints`, with `extra` appended inside.

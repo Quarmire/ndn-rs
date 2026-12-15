@@ -450,6 +450,8 @@ pub(crate) enum OpenRefusal {
     Expired(String),
     /// Anything else, with what to do.
     Refused(String),
+    /// A node's endpoints were refused (only when a new request was to be opened).
+    Endpoints(crate::node_endpoints::Refused),
 }
 
 /// The CA's durable approval records (see the module docs). Cheap to
@@ -720,15 +722,16 @@ impl ApprovalStore {
     /// when no invite is needed, `Ok(Some(claim))` when one is, and the
     /// claim's `redeem` consumes it — called only once the new record is
     /// saved, so a storage failure never burns the one-time invite.
-    /// `link_fingerprint` (hex) and `endpoints` (a node's, verified by the caller) are recorded
-    /// with a new record only.
+    /// `link_fingerprint` (hex) is recorded with a new record only; `endpoints` runs only for a
+    /// new one, before `invite` (a refusal opens nothing and spends nothing), and gives the
+    /// node's verified endpoints it records.
     pub(crate) fn open_request<'r>(
         &self,
         key_name: &Name,
         public_key: &[u8],
         resume: Option<&str>,
         link_fingerprint: Option<String>,
-        endpoints: Vec<SocketAddr>,
+        endpoints: impl FnOnce() -> Result<Vec<SocketAddr>, crate::node_endpoints::Refused>,
         invite: impl FnOnce() -> Result<Option<InviteClaim<'r>>, String>,
     ) -> Result<ApprovalRecord, OpenRefusal> {
         self.prune();
@@ -778,6 +781,7 @@ impl ApprovalStore {
                 iso_secs(other.expires_secs)
             )));
         }
+        let endpoints = endpoints().map_err(OpenRefusal::Endpoints)?;
         let claim = invite().map_err(OpenRefusal::Refused)?;
         if live.len() >= MAX_PENDING {
             return Err(OpenRefusal::Refused(format!(
@@ -1972,6 +1976,11 @@ pub enum ApprovalEnrollError {
          device asks the CA again"
     )]
     UntrustedAnswer(String),
+    /// The CA refused the node's endpoints the request carried
+    /// ([`crate::node_endpoints`]), by the stable code its answer's parameters name: nothing
+    /// was opened (not final, like every unsigned CHALLENGE answer).
+    #[error("the CA refused this node's endpoints: {0}")]
+    EndpointsRefused(crate::node_endpoints::Refused),
 }
 
 impl ApprovalEnrollError {
@@ -2091,6 +2100,14 @@ where
             }));
         }
         Err(CertError::ChallengeFailed(reason)) => return Err(ApprovalEnrollError::Denied(reason)),
+        Err(CertError::ChallengeRefused { reason, parameters }) => {
+            return Err(
+                match crate::node_endpoints::Refused::from_parameters(&parameters, reason.clone()) {
+                    Some(refused) => ApprovalEnrollError::EndpointsRefused(refused),
+                    None => ApprovalEnrollError::CaRefused(reason),
+                },
+            );
+        }
         Err(CertError::ChallengeExpired(reason)) => {
             return Err(ApprovalEnrollError::Expired(reason));
         }
@@ -2461,7 +2478,7 @@ mod tests {
                 &[i as u8; 32],
                 None,
                 Some(hex(&LINK)),
-                Vec::new(),
+                || Ok(Vec::new()),
                 || {
                     Ok(Some(InviteClaim {
                         id: format!("code-{i}"),

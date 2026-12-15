@@ -613,21 +613,10 @@ pub enum Joined {
     Pending(PendingEnrollInfo),
 }
 
-/// The request's token denial, or the CA's refusal of a node's endpoints, as the pairing refusal
-/// it is, else `refusal` as it is.
-fn as_pairing(refusal: TrustRefusal) -> TrustRefusal {
+/// The request's token denial as the pairing refusal it is, else `refusal` as it is (a refusal
+/// of a node's endpoints already carries its own code, from the CA's answer's parameters).
+pub(super) fn as_pairing(refusal: TrustRefusal) -> TrustRefusal {
     let said = refusal.param("error").unwrap_or(&refusal.reason);
-    if ndn_cert::node_endpoints::is_denial(said) {
-        let said = said.to_owned();
-        return TrustRefusal::new(
-            code::PAIR_ENDPOINT_INVALID,
-            format!(
-                "the CA's device refused the endpoints this node takes links at ({said}); the \
-                 code was not used: fix where its link socket listens, then pair again"
-            ),
-        )
-        .with("error", said);
-    }
     match TokenDenial::of_reason(said) {
         Some(TokenDenial::Redeemed) => TrustRefusal::new(
             code::PAIR_USED,

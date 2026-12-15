@@ -47,6 +47,13 @@ pub enum ChallengeOutcome {
         next_state: ChallengeState,
     },
     Denied(String),
+    /// Refused with a stable code the requester reads from `parameters`, not from `reason`'s
+    /// free text (e.g. [`crate::node_endpoints::REFUSAL_PARAM`]): nothing was opened. Sent as a
+    /// failure carrying the parameters, inside the session's encryption.
+    Refused {
+        reason: String,
+        parameters: serde_json::Map<String, serde_json::Value>,
+    },
     /// The challenge can no longer pass — what it waited on expired or is
     /// gone — so the requester must start over. Sent with NDNCERT's
     /// `RunOutOfTime` error code.

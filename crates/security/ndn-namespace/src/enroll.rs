@@ -97,6 +97,7 @@ pub fn approval_refusal(e: &ApprovalEnrollError) -> TrustRefusal {
         E::CaRefused(_) => code::CA_REFUSED,
         E::Signing(_) => code::SIGNING_FAILED,
         E::IssuedCertificate(_) => code::ISSUED_CERTIFICATE_REFUSED,
+        E::EndpointsRefused(refused) => refused.cause.code(),
     };
     TrustRefusal::new(kind, e.to_string()).with("error", e)
 }

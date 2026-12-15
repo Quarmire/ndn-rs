@@ -662,3 +662,16 @@ fn intro_code_given_to_pair_refused() {
     assert_eq!(read.namespace, n("/ann"));
     assert_eq!(read.contact, contact());
 }
+
+/// R42 review L3: a refusal is classified by what the CA's answer carries, never by its free
+/// text: an admin's denial whose reason reads like an endpoint refusal stays `request-denied`.
+#[test]
+fn an_admins_denial_text_is_never_read_as_an_endpoint_refusal() {
+    let denied = crate::enroll::approval_refusal(&ndn_cert::ApprovalEnrollError::Denied(
+        "request 1a denied by uid 0: pair-endpoint-invalid: not ours".into(),
+    ));
+    assert_eq!(
+        super::join::as_pairing(denied).code,
+        code::REQUEST_DENIED.code
+    );
+}

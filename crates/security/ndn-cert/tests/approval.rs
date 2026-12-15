@@ -1619,8 +1619,29 @@ async fn a_node_join_records_its_signed_endpoints_and_a_members_are_refused() {
     let pending = ca.approvals.pending().len();
     let refused = ask(key("member", "phone", 22)).await;
     assert!(
-        matches!(&refused, Err(ApprovalEnrollError::Denied(why)) if why.contains("node")),
-        "{refused:?}"
+        matches!(
+            &refused,
+            Err(ApprovalEnrollError::EndpointsRefused(r))
+                if r.cause == ndn_cert::node_endpoints::Cause::NotANode
+                    && r.why.contains("node")
+        ),
+        "a structured refusal, by cause: {refused:?}"
     );
     assert_eq!(ca.approvals.pending().len(), pending, "nothing pending");
+    // An admin's denial is a denial whatever its free text says.
+    ca.approvals
+        .decide_locally(
+            &p.request_id,
+            Decision::Deny {
+                reason: "pair-endpoint-invalid: not ours".into(),
+            },
+            "uid 0 (bob)",
+        )
+        .unwrap();
+    let hub = key("node", "hub", 21);
+    let denied = poll(&rd, &ca, &hub, Some(&p.request_id)).await;
+    assert!(
+        matches!(&denied, Err(ApprovalEnrollError::Denied(_))),
+        "{denied:?}"
+    );
 }

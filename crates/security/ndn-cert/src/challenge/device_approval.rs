@@ -174,28 +174,38 @@ impl DeviceApprovalChallenge {
         key: &Name,
         public_key: &[u8],
         value: &serde_json::Value,
-    ) -> Result<Vec<std::net::SocketAddr>, String> {
-        let Some(value) = value.as_str() else {
-            return Err(format!(
-                "the {} parameter is not a string",
-                node_endpoints::PARAM
-            ));
-        };
+    ) -> Result<Vec<std::net::SocketAddr>, node_endpoints::Refused> {
+        let refused = |cause, why: String| node_endpoints::Refused { cause, why };
         let Some(namespace) = self
             .invite
             .as_ref()
             .map(|req| &req.namespace)
             .or(self.store.namespace())
         else {
-            return Err("this CA is no namespace's CA: it records no node's endpoints".into());
+            return Err(refused(
+                node_endpoints::Cause::NoNamespace,
+                "this CA is no namespace's CA: it records no node's endpoints; pair with the \
+                 namespace's own CA"
+                    .into(),
+            ));
         };
         if crate::roles::parse_device_key(namespace, key).is_none_or(|d| d.role != Role::Node) {
-            return Err(format!(
-                "{key} is not a node's key: only a node pairing as {namespace}/node/<device> \
-                 advertises the endpoints it takes links at"
+            return Err(refused(
+                node_endpoints::Cause::NotANode,
+                format!(
+                    "{key} is not a node's key: only a node pairing as {namespace}/node/<device> \
+                     by a node code advertises the endpoints it takes links at"
+                ),
             ));
         }
+        let Some(value) = value.as_str() else {
+            return Err(refused(
+                node_endpoints::Cause::Invalid,
+                format!("the {} parameter is not a string", node_endpoints::PARAM),
+            ));
+        };
         node_endpoints::verify(value, key, public_key)
+            .map_err(|why| refused(node_endpoints::Cause::Invalid, why))
     }
 }
 
@@ -265,16 +275,11 @@ impl ChallengeHandler for DeviceApprovalChallenge {
                     }
                 },
             };
-            let endpoints = match parameters.get(node_endpoints::PARAM) {
-                None => Vec::new(),
-                Some(v) => match self.node_endpoints(&key, &public_key, v) {
-                    Ok(endpoints) => endpoints,
-                    Err(why) => {
-                        return Ok(ChallengeOutcome::Denied(node_endpoints::denial(&format!(
-                            "{why}; nothing is pending and no invite was used"
-                        ))));
-                    }
-                },
+            // Read only when a new request is opened (a resumed or current one keeps what it
+            // recorded): a refusal then means nothing was opened and no invite was used.
+            let endpoints = || match parameters.get(node_endpoints::PARAM) {
+                None => Ok(Vec::new()),
+                Some(v) => self.node_endpoints(&key, &public_key, v),
             };
             let record =
                 match self
@@ -288,6 +293,14 @@ impl ChallengeHandler for DeviceApprovalChallenge {
                     }
                     Err(OpenRefusal::Refused(reason)) => {
                         return Ok(ChallengeOutcome::Denied(reason));
+                    }
+                    Err(OpenRefusal::Endpoints(refused)) => {
+                        return Ok(ChallengeOutcome::Refused {
+                            reason: format!(
+                                "{refused}; no request was opened and no invite was used"
+                            ),
+                            parameters: refused.parameters(),
+                        });
                     }
                 };
             Ok(match &record.state {

@@ -536,12 +536,25 @@ pub mod code {
     /// `contact`, `tries`?.
     pub const PAIR_UNREACHABLE: RefusalCode =
         RefusalCode::new("pair-unreachable", 504, true, NextStep::RetryLater);
-    /// A node's join would advertise an endpoint no other device can dial (a wildcard
-    /// `0.0.0.0:P` its links did not resolve to this host's addresses, port 0, a multicast or
-    /// broadcast address, one given twice) or more than `node_endpoints::MAX`: nothing was
-    /// requested. Params: `endpoints`, `error`.
+    /// A node's endpoints no other device can dial (a wildcard `0.0.0.0:P` its links did not
+    /// resolve to this host's addresses, port 0, a multicast, broadcast or IPv4-mapped address,
+    /// one given twice) or more than `node_endpoints::MAX`, refused by the joiner before any
+    /// request; or a value the CA could not read or verify under the request key: nothing was
+    /// opened and the code is not used. Params: `endpoints`? (the joiner's own check), `error`.
     pub const PAIR_ENDPOINT_INVALID: RefusalCode =
         RefusalCode::new("pair-endpoint-invalid", 400, false, NextStep::FixLocal);
+    /// The CA took endpoints from a key that is not `/<ns>/node/<device>`: only a node pairing
+    /// by a node code advertises them. Nothing was opened. Params: `error`.
+    pub const PAIR_ENDPOINT_NOT_A_NODE: RefusalCode =
+        RefusalCode::new("pair-endpoint-not-a-node", 403, false, NextStep::FixRequest);
+    /// The CA is no namespace's CA, so it records no node's endpoints: pair with the
+    /// namespace's own CA. Nothing was opened. Params: `error`.
+    pub const PAIR_ENDPOINT_NO_NAMESPACE: RefusalCode = RefusalCode::new(
+        "pair-endpoint-no-namespace",
+        409,
+        false,
+        NextStep::UseOtherDevice,
+    );
     /// The record's name, its content or its signature failed (damage, or
     /// an impostor). Params: `check` (`name`, `parse`, `signature`),
     /// `error`?.
@@ -980,13 +993,15 @@ pub mod code {
     pub const VERSION_NOT_STORED: RefusalCode =
         RefusalCode::new("version-not-stored", 500, false, NextStep::FixLocal);
     /// The signed version was not taken: nothing changed. Params:
-    /// `version`, `held_version`, `cause` and its params.
+    /// `version`, `held_version`, `cause` and its params, and the
+    /// operation's, as for [`HAND_OVER_UNKNOWN`].
     pub const VERSION_NOT_TAKEN: RefusalCode =
         RefusalCode::new("version-not-taken", 409, false, NextStep::Other);
     /// Whether the running device took the signed version is not known; it
     /// may still. Asking again once it is idle settles it. Params:
     /// `version`, `cause` and its params, and the operation's (`keys`,
-    /// `key`, `namespace`).
+    /// `key`, `namespace`, and `ended`: the keys to end the version also
+    /// revokes, when any).
     pub const HAND_OVER_UNKNOWN: RefusalCode =
         RefusalCode::new("hand-over-unknown", 504, true, NextStep::Wait);
     /// The namespace's schema could not be generated. Params: `namespace`,

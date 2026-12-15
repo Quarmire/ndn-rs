@@ -261,8 +261,11 @@ wildcard bind to this host's interface addresses on `P`), as the CHALLENGE param
 over `"ndn-pair-node-endpoints\0"`, the request key's Name TLV and the `NodeEndpoint` TLVs as
 sent. The CA verifies it under the request's public key, refuses it from a key that is not
 `/<ns>/node/<device>` (or at a CA with no namespace) and records the endpoints with a request it
-opens (`ApprovalRecord::endpoints`); a refusal is the denial `pair-endpoint-invalid: <why>`, with
-nothing pending and the code unused. `approvals list` and the panel show them. Both
+opens (`ApprovalRecord::endpoints`), reading the parameter only when it opens a new request. A
+refusal is a CHALLENGE failure whose parameter `refusal` names its code
+(`ChallengeOutcome::Refused`, `node_endpoints::Refused`), never read from the failure's text:
+`pair-endpoint-invalid`, `pair-endpoint-not-a-node` or `pair-endpoint-no-namespace` (§7); no
+request is opened and the code is not used. `approvals list` and the panel show them. Both
 screens MUST show the
 six-digit verification code bound to the requesting key and request
 (ndncert-extensions §7); the CA device's panel lists the request with
@@ -391,7 +394,9 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 | `pair-code-unreadable` | joiner, step 1 | the code does not read (a ShortCode error of invite.md §17.2), or its first contact is no address; nothing dialled (error) | `FixRequest` (check the code on the CA device) |
 | `pair-not-a-pairing-code` | joiner, step 1 | the device slot names a device, not `/<ns>/CA` (device) | `FixRequest` (an invitation to a space: use join) |
 | `pair-unreachable` | joiner, steps 2–3, 6 | the first contact or the relay did not answer, or no record after 8 tries (contact, tries) | `RetryLater` |
-| `pair-endpoint-invalid` | joiner, after step 5; or the CA's `device-approval` denial | a node's endpoints include a wildcard, port 0, a multicast or broadcast or IPv4-mapped address, a repeat, or more than 8; at the CA, also an unreadable or wrongly signed value, or endpoints from a key that is not a node's (endpoints, error). Nothing is pending and the code is not used | `FixLocal` (fix where the link socket listens) |
+| `pair-endpoint-invalid` | joiner, after step 5; or the CA's `device-approval` refusal | a node's endpoints include a wildcard, port 0, a multicast or broadcast or IPv4-mapped address, a repeat, or more than 8 (endpoints, error); at the CA, a value that does not read or is not signed by the request key (error). Nothing is opened and the code is not used | `FixLocal` (fix where the link socket listens) |
+| `pair-endpoint-not-a-node` | the CA's `device-approval` refusal | endpoints from a key that is not `/<ns>/node/<device>` (error); nothing opened | `FixRequest` (pair by a node code) |
+| `pair-endpoint-no-namespace` | the CA's `device-approval` refusal | the CA is no namespace's CA (error); nothing opened | `UseOtherDevice` (pair with the namespace's own CA) |
 | `pair-contact-unknown` | joiner, check 6 | the first contact is neither a listed relay with its key nor the CA device's own address in the record (contact, namespace) | `GetInvite` |
 | `pair-hint-damaged` | joiner, checks 1, 2, 5 | name, parse or signature failed (which) | `RetryLater` |
 | `pair-anchor-mismatch` | joiner, check 3 | the anchor's fingerprint differs from the code's | `FixRequest` (make a new code and compare it) |

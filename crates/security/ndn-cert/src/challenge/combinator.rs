@@ -182,6 +182,10 @@ async fn threshold_round(
         ChallengeOutcome::Denied(r) => Ok(ChallengeOutcome::Denied(format!(
             "{label} sub-challenge {idx} denied: {r}"
         ))),
+        ChallengeOutcome::Refused { reason, parameters } => Ok(ChallengeOutcome::Refused {
+            reason: format!("{label} sub-challenge {idx} refused: {reason}"),
+            parameters,
+        }),
         ChallengeOutcome::Expired(r) => Ok(ChallengeOutcome::Expired(format!(
             "{label} sub-challenge {idx} expired: {r}"
         ))),
@@ -407,6 +411,10 @@ impl ChallengeHandler for AnyOf {
                 ChallengeOutcome::Denied(r) => Ok(ChallengeOutcome::Denied(format!(
                     "AnyOf sub-challenge {idx} denied: {r}"
                 ))),
+                ChallengeOutcome::Refused { reason, parameters } => Ok(ChallengeOutcome::Refused {
+                    reason: format!("AnyOf sub-challenge {idx} refused: {reason}"),
+                    parameters,
+                }),
                 ChallengeOutcome::Expired(r) => Ok(ChallengeOutcome::Expired(format!(
                     "AnyOf sub-challenge {idx} expired: {r}"
                 ))),

@@ -49,6 +49,15 @@ pub enum CertError {
     /// RunOutOfTime.
     #[error("{info} (NDNCERT ErrorCode {code})")]
     CaFailure { code: u8, info: String },
+    /// The requester's reading of a CHALLENGE failure that carries parameters: a refusal whose
+    /// stable code is in `parameters` (a
+    /// [`ChallengeOutcome::Refused`](crate::challenge::ChallengeOutcome::Refused)), never read
+    /// from `reason`'s free text.
+    #[error("challenge refused: {reason}")]
+    ChallengeRefused {
+        reason: String,
+        parameters: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 impl CertError {
@@ -60,7 +69,7 @@ impl CertError {
             Self::CaFailure { code, .. } => return *code,
             Self::PolicyDenied(_) => ErrorCode::NameNotAllowed,
             Self::ChallengeExpired(_) => ErrorCode::RunOutOfTime,
-            Self::ChallengeFailed(_) => ErrorCode::RunOutOfTries,
+            Self::ChallengeFailed(_) | Self::ChallengeRefused { .. } => ErrorCode::RunOutOfTries,
             Self::InvalidRequest(_) | Self::Name(_) | Self::Serialization(_) => {
                 ErrorCode::BadParameterFormat
             }
@@ -83,6 +92,7 @@ impl CertError {
         match self {
             Self::PolicyDenied(reason)
             | Self::ChallengeFailed(reason)
+            | Self::ChallengeRefused { reason, .. }
             | Self::ChallengeExpired(reason)
             | Self::CaFailure { info: reason, .. } => reason.clone(),
             Self::RequestNotFound(_) => {
