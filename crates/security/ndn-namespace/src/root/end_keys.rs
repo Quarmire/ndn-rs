@@ -234,7 +234,11 @@ pub(super) fn ca_record(pib_dir: &Path, namespace: &Name) -> Result<CaRecord, Ro
     })
 }
 
-fn pending_of(pib_dir: &Path, root: &RootDevice, now: u64) -> Result<Pending, RootError> {
+pub(super) fn pending_of(
+    pib_dir: &Path,
+    root: &RootDevice,
+    now: u64,
+) -> Result<Pending, RootError> {
     let namespace = root.context.namespace().clone();
     let record = ca_record(pib_dir, &namespace)?;
     Ok(Pending {

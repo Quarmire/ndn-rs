@@ -617,27 +617,29 @@ async fn list_grants(
 /// directory: admin and member device keys that `ctx` does not revoke, not
 /// in `excluded` (revoked by the version being made), not revoked in the
 /// CA's record, not pending their end; and the escrow key `ctx` lists
-/// unless excluded.
-fn targets(
-    pib_dir: &Path,
+/// unless excluded. A CA record or pending list that cannot be read
+/// refuses (a device revoked only there must never be granted), before
+/// anything is signed.
+pub(crate) fn targets(
+    pib: &FilePib,
     ctx: &SignedTrustContext,
     excluded: &[Name],
 ) -> Result<Vec<Target>, RootError> {
-    let ns = ctx.namespace();
+    let (ns, pib_dir) = (ctx.namespace(), pib.root());
     let ca_revoked: Vec<Name> = ndn_cert::FileCaStore::open(ndn_cert::ca_dir(pib_dir, ns))
         .and_then(|s| ndn_cert::CaStore::load(&s))
-        .map(|snapshot| {
-            snapshot
-                .revoked
-                .iter()
-                .filter_map(|uri| uri.parse::<Name>().ok())
-                .map(|n| key_name_of(&n))
-                .collect()
-        })
-        .unwrap_or_default();
-    let ending: Vec<Name> = super::end_keys::pending(pib_dir, None, Some(ns), now_ms())
-        .map(|p| p.ending.into_iter().map(|e| e.key).collect())
-        .unwrap_or_default();
+        .map_err(|e| local("the CA's record cannot be read, so no grant is made", e))?
+        .revoked
+        .iter()
+        .filter_map(|uri| uri.parse::<Name>().ok())
+        .map(|n| key_name_of(&n))
+        .collect();
+    let root = ndn_cert::root_device(pib, Some(ns), "the encryption key is granted")?;
+    let ending: Vec<Name> = super::end_keys::pending_of(pib_dir, &root, now_ms())?
+        .ending
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
     let mut out: Vec<Target> = directory(pib_dir)?
         .into_iter()
         .filter(|(device, _)| {
@@ -706,7 +708,7 @@ pub(crate) async fn certify_and_seal(
 ) -> Result<Prepared, RootError> {
     let ns = ctx.namespace().clone();
     let cert = certify(pib, &ns, &rotation.new_key, public).await?;
-    let targets = targets(pib.root(), ctx, excluded)?;
+    let targets = targets(pib, ctx, excluded)?;
     let device = device_signer(pib, &ns)?;
     let sealed = seal(&enc_keys(pib), &device, &ns, &rotation.new_key, &targets).await?;
     Ok(Prepared {
@@ -826,7 +828,7 @@ async fn grant_missing(
 ) -> Result<usize, RootError> {
     let (ns, pib_dir) = (ctx.namespace(), pib.root());
     let granted = granted(pib_dir, ns, key)?;
-    let missing: Vec<Target> = targets(pib_dir, ctx, &[])?
+    let missing: Vec<Target> = targets(pib, ctx, &[])?
         .into_iter()
         .filter(|t| !granted.contains(&t.recipient))
         .collect();

@@ -1386,6 +1386,44 @@ async fn an_os_keyring_pib_makes_and_grants_encryption_keys_with_the_process_kee
     assert!(cert.is_some(), "the escrow key's certificate is kept");
 }
 
+/// Review L1: the grant targets refuse when the CA's record cannot be
+/// read (a device revoked only there would otherwise be granted), so a
+/// rotation refuses before it signs.
+#[tokio::test]
+async fn grant_targets_refuse_when_the_ca_record_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let pib = dir.path().to_path_buf();
+    init::init(
+        InitRequest {
+            pib_dir: pib.clone(),
+            namespace: InitNamespace::Named(n("/k")),
+            device: "desk".into(),
+            force: false,
+            stated: PolicyInput::default(),
+            root: RootStoreChoice::File,
+            keeper: None,
+            key_store: Some(ndn_security::KeyStore::File),
+        },
+        &Secrets::new(b"unused"),
+    )
+    .await
+    .unwrap();
+    let ctx = read_stored_context(&pib, &n("/k")).unwrap().unwrap().0;
+    let handle = FilePib::open(&pib, None).unwrap();
+    assert!(super::enc::targets(&handle, &ctx, &[]).is_ok());
+    // A revocation record that cannot be read (a directory in its place).
+    std::fs::create_dir(
+        ndn_cert::ca_dir(&pib, &n("/k"))
+            .join("revoked")
+            .join("unreadable"),
+    )
+    .unwrap();
+    let refused = super::enc::targets(&handle, &ctx, &[])
+        .err()
+        .expect("refused");
+    assert_code(&refused, code::ROOT_LOCAL_FAILURE);
+}
+
 /// `init` whose key store in effect is the OS keychain — given, or
 /// recorded in the PIB — refuses before anything is asked or written when
 /// the process has no keeper or it is locked.
