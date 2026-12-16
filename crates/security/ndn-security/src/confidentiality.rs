@@ -199,7 +199,7 @@ pub fn unwrap_ck(
 pub const X25519_LEN: usize = 32;
 
 /// Domain label of the KEK derivation in [`wrap_ck_to`] / [`RecipientKey::unwrap_ck`].
-const X25519_KEK_LABEL: &[u8] = b"ndn-security/confidentiality/x25519-kek/1";
+pub(crate) const X25519_KEK_LABEL: &[u8] = b"ndn-security/confidentiality/x25519-kek/1";
 
 /// A recipient's long-lived X25519 key pair: the per-recipient key-wrap path
 /// for a recipient whose signing key cannot agree keys (or must not). The
@@ -333,7 +333,7 @@ pub fn wrap_ck_to_pair(
 /// The KEK of an X25519 agreement: HKDF-SHA256 with the shared secret as
 /// input key material, no salt, and `info` the domain label followed by the
 /// ephemeral and the recipient public keys.
-fn x25519_kek(
+pub(crate) fn x25519_kek(
     shared: &MontgomeryPoint,
     ephemeral: &[u8; X25519_LEN],
     recipient: &[u8; X25519_LEN],

@@ -2,8 +2,10 @@
 //!
 //! Provisional block `0x0410–0x041F` in the app-defined range (`>= 0x0400`),
 //! above `ndn-packet`'s `REFLEXIVE_NAME = 0x0402` with `0x0403–0x040F` as
-//! headroom (two of its even numbers, [`CUT_TIP`] 0x0404 and
-//! [`CUT_TIP_DIGEST`] 0x0406, are sub-TLVs of a [`REVOCATION_CUT`]), continued
+//! headroom (of which [`CUT_TIP`] 0x0404, [`CUT_TIP_DIGEST`] 0x0406 and
+//! [`CUT_LOST_AT`] 0x040A are sub-TLVs of a [`REVOCATION_CUT`], and
+//! [`ENC_GRANT`] 0x0408, [`ENC_WRAP`] 0x0409 and [`ENC_DELIVERY`] 0x040C
+//! carry the person encryption key's grants and delivery keys), continued
 //! in `0x0420–0x042F` once every even number of the
 //! first block was taken ([`ADVERTISED_RELAY`] and its sub-TLVs). Not LP
 //! (`0x500`), not management (`0xD0`), not NDNCERT (`0x81–0xAF`). Flagged
@@ -194,6 +196,20 @@ pub const CUT_TIP_DIGEST: u64 = 0x0406;
 /// context's signature like every field. Non-critical (even), numbered
 /// below the trust-context block: an old node skips it.
 pub const CUT_LOST_AT: u64 = 0x040A;
+
+/// The Content of a grant Data `<ns>/32=enc/32=grant/<kid>/<r>`: the `Name`
+/// of the person encryption key granted followed by one [`ENC_WRAP`]
+/// ([`EncGrant`](crate::EncGrant)). Outside the context; even.
+pub const ENC_GRANT: u64 = 0x0408;
+
+/// In [`ENC_GRANT`]: exactly 92 octets, `ephemeral(32) ‖ nonce(12) ‖
+/// tag(16) ‖ ct(32)`, the key's secret wrapped to a delivery or escrow key
+/// with the grant Data's Name TLV as AAD. Critical (odd).
+pub const ENC_WRAP: u64 = 0x0409;
+
+/// In an NDNCERT NEW body: the joiner's delivery-key Data (wire), signed by
+/// its device key. Even: a CA without it skips it.
+pub const ENC_DELIVERY: u64 = 0x040C;
 
 /// A device role whose keys' Data needs a cut once their certificate
 /// lapsed, repeatable: the UTF-8 role name (the name component right after

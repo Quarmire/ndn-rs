@@ -39,6 +39,9 @@ pub mod keyring;
 pub mod lvs;
 pub mod lvs_compile;
 pub mod manager;
+pub mod person_enc;
+#[cfg(test)]
+mod person_enc_tests;
 pub mod pib;
 pub mod profile;
 pub mod replay_guard;
@@ -87,6 +90,10 @@ pub use manager::{
     KeyUnavailable, SecurityManager, SigningIdentity, UnavailableKey, encode_cert_data,
     encode_cert_data_with_description,
 };
+pub use person_enc::{
+    AGREE_LABEL, AgreeKey, ESCROW_LABEL, EncGrant, EncHistory, EncKeys, EncListing, KeyId,
+    PersonEncKey, RecoverySeedRef, enc_key_name, is_enc_key_name, is_escrow_key_name, resolve,
+};
 pub use pib::{FilePib, KeyCustody, PibError};
 pub use profile::SecurityProfile;
 pub use replay_guard::{KeyFingerprint, ReplayCheck, ReplayGuard};
@@ -97,6 +104,7 @@ pub use signer::{
     SIGNATURE_TYPE_DIGEST_BLAKE3_KEYED, SIGNATURE_TYPE_DIGEST_BLAKE3_PLAIN, Signer,
 };
 pub use signing_info::{SignatureInfoOverrides, SignerSelection, SigningInfo};
+pub use spki::{X25519_SPKI_LEN, X25519_SPKI_PREFIX, is_x25519_spki, unwrap_x25519, wrap_x25519};
 pub use suspect::{
     Candidate, FirstVerified, MarkEntry, MemorySuspectStore, RecordBound, Stored, SuspectMarks,
     SuspectStore,

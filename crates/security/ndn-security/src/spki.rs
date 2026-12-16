@@ -59,6 +59,39 @@ pub fn is_ed25519_spki(bytes: &[u8]) -> bool {
     bytes.len() == ED25519_SPKI_LEN && bytes[..12] == ED25519_SPKI_PREFIX
 }
 
+/// Total bytes in an X25519 SPKI envelope (RFC 8410): the person
+/// encryption key's certificate content.
+pub const X25519_SPKI_LEN: usize = 44;
+
+/// 12-byte fixed prefix of an X25519 SPKI envelope: the Ed25519 one with
+/// the OID 1.3.101.110 (`id-X25519`, `06 03 2B 65 6E`).
+pub const X25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x6E, 0x03, 0x21, 0x00,
+];
+
+/// Wrap a 32-byte X25519 public key as a DER SPKI envelope.
+pub fn wrap_x25519(raw_key: &[u8; 32]) -> [u8; X25519_SPKI_LEN] {
+    let mut out = [0u8; X25519_SPKI_LEN];
+    out[..12].copy_from_slice(&X25519_SPKI_PREFIX);
+    out[12..].copy_from_slice(raw_key);
+    out
+}
+
+/// The 32-byte X25519 key of an X25519 SPKI envelope, `None` for any other
+/// shape (an Ed25519 SPKI included).
+pub fn unwrap_x25519(spki: &[u8]) -> Option<[u8; 32]> {
+    if !is_x25519_spki(spki) {
+        return None;
+    }
+    spki[12..].try_into().ok()
+}
+
+/// True if `bytes` is an X25519 SPKI envelope (length and prefix match): a
+/// key that agrees, never signs.
+pub fn is_x25519_spki(bytes: &[u8]) -> bool {
+    bytes.len() == X25519_SPKI_LEN && bytes[..12] == X25519_SPKI_PREFIX
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

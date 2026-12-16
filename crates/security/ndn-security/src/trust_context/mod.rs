@@ -304,11 +304,21 @@ impl KeyRole {
     /// A key that lives on the root device beside the root: its CA key and
     /// its admin device key. A recovery after a compromise revokes them.
     pub const ROOT_DEVICE: KeyRole = KeyRole(2);
+    /// The person encryption key `<ns>/32=enc/KEY/<id>` (an X25519 key the
+    /// person's CA certified): at most one, read by
+    /// [`person_enc_listing`](SignedTrustContext::person_enc_listing). Never
+    /// an anchor, never signing authority.
+    pub const PERSON_ENCRYPTION: KeyRole = KeyRole(3);
+    /// The escrow key `<ns>/32=enc/ESCROW/<id>` of a recovery kit made with
+    /// escrow: at most one. Never an anchor, never signing authority.
+    pub const ESCROW: KeyRole = KeyRole(4);
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RECOVERY_ANCHOR => "recovery-anchor",
             Self::ROOT_DEVICE => "root-device",
+            Self::PERSON_ENCRYPTION => "person-encryption",
+            Self::ESCROW => "escrow",
             _ => "unknown",
         }
     }

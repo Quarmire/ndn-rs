@@ -57,6 +57,11 @@ pub fn verify_public_key_signature(
     sig_value: &[u8],
     public_key: &[u8],
 ) -> Result<VerifyOutcome, TrustError> {
+    // An X25519 key agrees, never signs: refused before any algorithm arm,
+    // so a 44-octet X25519 SPKI is never read as another algorithm's key.
+    if crate::spki::is_x25519_spki(public_key) {
+        return Err(TrustError::NotASigningKey);
+    }
     match sig_type {
         SignatureType::SignatureEd25519 => {
             // Certificate Format v2 stores the public key as a 44-byte

@@ -70,6 +70,15 @@ pub enum TrustError {
          {why}"
     )]
     NotPublicKeySignature { sig_type: String, why: &'static str },
+    /// The key given to verify a signature is an X25519 key (an SPKI with
+    /// OID 1.3.101.110, such as a person encryption key's certificate): it
+    /// agrees keys and never signs, so nothing it is said to have signed is
+    /// accepted, whatever the signature type.
+    #[error(
+        "the key is an X25519 encryption key (OID 1.3.101.110), which never signs: a packet or \
+         certificate naming it as its signer is refused; sign with a signing key"
+    )]
+    NotASigningKey,
     /// The trust context refuses what `name` (a key or certificate name)
     /// signed: `why` says which rule (a revocation without a cut, or outside
     /// the key's cut — see the `REVOKED*` constants) and what to do. A lapsed
