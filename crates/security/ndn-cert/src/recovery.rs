@@ -413,15 +413,18 @@ impl RecoverySeed {
         ndn_security::RecoverySeedRef(&self.0).escrow_public()
     }
 
-    /// Store this seed's escrow secret in `keys` as `name`
-    /// (`<ns>/32=enc/ESCROW/<id>`), the seed itself never leaving here;
-    /// the escrow public key ([`escrow_key`](Self::escrow_key)).
-    pub fn import_escrow(
+    /// Open the escrow `grants` (each verified by the caller under rule G,
+    /// with its key's resolved certificate) with this seed's escrow key
+    /// `escrow_key`, keeping the person keys opened in `keys`; answers their
+    /// names. The escrow secret is never stored and the seed never leaves
+    /// ([`ndn_security::EncKeys::open_escrowed`]).
+    pub fn open_escrowed(
         &self,
         keys: &ndn_security::EncKeys,
-        name: &Name,
-    ) -> Result<[u8; 32], ndn_refusal::Refused> {
-        keys.import_escrow(name, &ndn_security::RecoverySeedRef(&self.0))
+        escrow_key: &Name,
+        grants: &[(Data, ndn_security::PersonEncKey)],
+    ) -> Result<Vec<Name>, ndn_refusal::Refused> {
+        keys.open_escrowed(&ndn_security::RecoverySeedRef(&self.0), escrow_key, grants)
     }
 
     fn pkcs8(&self) -> Result<Zeroizing<Vec<u8>>, RecoveryError> {

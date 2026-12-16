@@ -411,19 +411,42 @@ async fn an_escrow_kit_lists_its_escrow_key_once() {
     );
 }
 
-/// The escrow secret goes from the seed into `EncKeys` without the seed
-/// leaving `RecoverySeed`; the key held is the one `escrow_key` names.
+/// The seed opens grants to its escrow key without leaving `RecoverySeed`;
+/// the person key opened is held and the escrow secret is not.
 #[test]
-fn import_escrow_holds_the_seeds_escrow_key() {
+fn open_escrowed_holds_the_opened_key_not_the_escrow_key() {
     let dir = tempfile::tempdir().unwrap();
     let pib =
         Arc::new(FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap());
-    let keys = ndn_security::EncKeys::open(pib);
+    let keys = ndn_security::EncKeys::open(Arc::clone(&pib));
     let seed = RecoverySeed::from_words(VECTOR).unwrap();
-    let name = n("/home/bob/32=enc/ESCROW/0011223344556677");
-    assert_eq!(seed.import_escrow(&keys, &name).unwrap(), seed.escrow_key());
-    let held = keys.held().unwrap();
-    assert!(held.iter().any(|(k, _)| *k == name), "{held:?}");
+    let escrow = n("/home/bob/32=enc/ESCROW/0011223344556677");
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = ndn_security::EncKeys::open(Arc::new(
+        FilePib::create(root_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap(),
+    ));
+    let key = n("/home/bob/32=enc/KEY/8899aabbccddeeff");
+    let public = root.generate(&key).unwrap();
+    let gname = n("/home/bob/32=enc/32=grant/8899aabbccddeeff/rrrrrrrrrrrrrrrr");
+    let grant = root.grant(&key, &seed.escrow_key(), &gname).unwrap();
+    let grant = ndn_packet::Data::decode(
+        ndn_packet::encode::DataBuilder::new(gname, &grant.encode()).build(),
+    )
+    .unwrap();
+    let cert = ndn_security::PersonEncKey {
+        key: key.clone(),
+        cert: key.clone().append("NDNCERT").append_version(1),
+        public,
+        id: ndn_security::KeyId::of(&public),
+        not_after_ms: u64::MAX,
+    };
+    assert_eq!(
+        seed.open_escrowed(&keys, &escrow, &[(grant, cert)]).unwrap(),
+        vec![key.clone()]
+    );
+    let held: Vec<Name> = keys.held().unwrap().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(held, vec![key]);
+    assert!(pib.secret(&escrow).unwrap().is_none());
 }
 
 /// A file kit opens to its seed: the same recovery key and escrow key as
