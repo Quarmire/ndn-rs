@@ -1020,7 +1020,7 @@ async fn prepare(
     // A kit made with escrow opens every key sealed to its escrow key from
     // the grants this device keeps, before the recovery version rotates.
     if let Some(seed) = &opened.seed {
-        super::enc::open_escrowed(pib, &held, seed, &kit_public)?;
+        super::enc::open_escrowed(pib, &held, seed, &kit_public).await?;
     }
     // The recovery version rotates the person key: retired when the old
     // root was destroyed, revoked when it was compromised.

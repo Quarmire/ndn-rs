@@ -1707,6 +1707,66 @@ async fn m3_a_recovery_with_escrow_keeps_granting_to_escrow() {
     );
 }
 
+/// Review M2: a certificate of the current key at the highest version
+/// with an attacker's public key, and a grant to the escrow key wrapping
+/// the attacker's secret, both signed by no key of the namespace and kept
+/// by the replacement device, never shadow the real key: the escrow
+/// recovery opens only grants that validate, with certificates that
+/// resolve under the held versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn m2_a_forged_certificate_and_grant_never_replace_the_real_key() {
+    let e = escrowed().await;
+    let public_of = |cert: &Data| ndn_security::unwrap_x25519(cert.content().unwrap()).unwrap();
+    let real = public_of(
+        &enc::certificate(e.root_dir.path(), &ns(), &e.second)
+            .unwrap()
+            .unwrap(),
+    );
+    let escrow_public = public_of(
+        &enc::certificate(e.root_dir.path(), &ns(), &e.escrow)
+            .unwrap()
+            .unwrap(),
+    );
+    let attacker_dir = tempfile::tempdir().unwrap();
+    let attacker = EncKeys::open(Arc::new(
+        FilePib::create(
+            attacker_dir.path(),
+            None,
+            ndn_security::keeper::KeyStore::File,
+        )
+        .unwrap(),
+    ));
+    let fake_public = attacker.generate(&e.second).unwrap();
+    let cert = forged(
+        e.second.clone().append("NDNCERT").append_version(u64::MAX),
+        &ndn_security::wrap_x25519(&fake_public),
+    )
+    .await;
+    let grant_name = grants_of(&e.second).append_component(ndn_packet::NameComponent::generic(
+        Bytes::from_static(&[9u8; 16]),
+    ));
+    let grant = attacker
+        .grant(&e.second, &escrow_public, &grant_name)
+        .unwrap();
+    let grant = forged(grant_name, &grant.encode()).await;
+    let store = PibContextStore::new(e.new_dir.path());
+    store.persist_enc_packet(&ns(), &cert).unwrap();
+    store.persist_enc_packet(&ns(), &grant).unwrap();
+
+    e.recover(OldRoot::Compromised).await;
+    let keys = EncKeys::open(Arc::new(FilePib::open(e.new_dir.path(), None).unwrap()));
+    let held = keys.held().unwrap();
+    let (_, id) = held
+        .iter()
+        .find(|(k, _)| *k == e.second)
+        .expect("the real key is held");
+    assert_eq!(
+        *id,
+        ndn_security::KeyId::of(&real),
+        "the key held is the real one, not the forged"
+    );
+}
+
 /// The encryption packets `pib` keeps of the namespace, by name, a grant
 /// set only in its newest version (a fetch gets that one).
 fn kept_enc_names(pib: &Path) -> std::collections::BTreeSet<Name> {

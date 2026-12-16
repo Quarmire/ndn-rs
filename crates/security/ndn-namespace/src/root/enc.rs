@@ -936,7 +936,13 @@ pub(crate) async fn first_key(pib: &FilePib, ctx: &SignedTrustContext, cert: &Da
 /// derived for this call only (never kept: [`ndn_cert::RecoverySeed::open_escrowed`]),
 /// so the new root device holds every key escrow covers (current, retired,
 /// revoked). The keys held now; nothing when the kit is not the escrow kit.
-pub(crate) fn open_escrowed(
+///
+/// Nothing kept is trusted for being kept: the certificate of each code-3
+/// key a held version lists is the one [`ndn_security::resolve`] accepts
+/// under that version (never the highest `v=`), and a grant is opened only
+/// when it validates under `held` (schema rule G), both offline, through
+/// the issuer certificates kept with the packets.
+pub(crate) async fn open_escrowed(
     pib: &FilePib,
     held: &SignedTrustContext,
     seed: &ndn_cert::RecoverySeed,
@@ -957,76 +963,176 @@ pub(crate) fn open_escrowed(
         .into_iter()
         .filter_map(|wire| Data::decode(wire).ok())
         .collect();
-    // Only keys some held version names as the person key are opened.
-    let versions: Vec<SignedTrustContext> = store
+    // The held version, owned for the validator, and every held version,
+    // each naming the code-3 key it lists.
+    let (owned, _) = ndn_cert::read_stored_context(pib.root(), ns)?
+        .ok_or_else(|| local("the held version cannot be read", ns))?;
+    let owned = Arc::new(owned);
+    let validator = offline_validator(Arc::clone(&owned), &kept)?;
+    let mut versions: Vec<Arc<SignedTrustContext>> = store
         .stored_versions(ns)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|s| s.read.ok().map(|(c, _)| c))
+        .filter_map(|s| s.read.ok().map(|(c, _)| Arc::new(c)))
         .collect();
-    let mut named: Vec<Name> = held
-        .revocations()
-        .iter()
-        .filter(|k| {
-            ndn_security::is_enc_key_name(ns, k) && !ndn_security::is_escrow_key_name(ns, k)
-        })
-        .cloned()
-        .collect();
-    named.extend(listed(held));
-    named.extend(ndn_security::EncHistory::from_contexts(&versions).known);
-    named.sort();
-    named.dedup();
+    versions.push(owned);
+    // Each key with the version listing it, if held; the keys the held
+    // version revokes as person keys, listed only by versions not held
+    // here, are checked without a listing.
+    let mut named: Vec<(Name, Option<&SignedTrustContext>)> = Vec::new();
+    for version in &versions {
+        if let Some(key) = listed(version)
+            && !named.iter().any(|(k, _)| *k == key)
+        {
+            named.push((key, Some(version.as_ref())));
+        }
+    }
+    for key in held.revocations() {
+        if ndn_security::is_enc_key_name(ns, key)
+            && !ndn_security::is_escrow_key_name(ns, key)
+            && !named.iter().any(|(k, _)| k == key)
+        {
+            named.push((key.clone(), None));
+        }
+    }
     let mut grants: Vec<(Data, ndn_security::PersonEncKey)> = Vec::new();
-    for key in named {
-        let under = key.clone().append(ndn_security::cert_name::NDNCERT_ISSUER);
-        let Some(cert) = kept
-            .iter()
-            .filter(|d| d.name.has_prefix(&under))
-            .max_by_key(|d| version(d))
-        else {
+    for (key, listing) in named {
+        let Some(person) = resolve_kept(&key, listing, &kept, &validator).await else {
             continue;
         };
-        let Some(public) = cert.content().and_then(|c| ndn_security::unwrap_x25519(c)) else {
-            continue;
-        };
-        let person = ndn_security::PersonEncKey {
-            key: key.clone(),
-            cert: (*cert.name).clone(),
-            public,
-            id: KeyId::of(&public),
-            not_after_ms: 0,
-        };
-        grants.extend(
-            kept.iter()
-                .filter(|d| is_grant_of(ns, &key, &d.name))
-                .filter_map(|grant| {
-                    Some((Data::decode(grant.raw().clone()).ok()?, person.clone()))
-                }),
-        );
+        for grant in kept.iter().filter(|d| is_grant_of(ns, &key, &d.name)) {
+            match validator.validate_chain(grant).await {
+                ndn_security::ValidationResult::Valid(_) => {
+                    if let Ok(grant) = Data::decode(grant.raw().clone()) {
+                        grants.push((grant, person.clone()));
+                    }
+                }
+                other => {
+                    tracing::warn!(target: "security", grant = %grant.name, result = ?other, "a kept grant that does not validate under the held version is not opened")
+                }
+            }
+        }
     }
     let opened = seed
         .open_escrowed(&keys, escrow, &grants)
         .map_err(refused)?;
     // The escrow key's certificate, the one carrying this seed's escrow
-    // public key, kept as the root device that made it keeps it: every
-    // rotation of the recovered root grants to escrow while it is listed.
+    // public key and chaining through the CA, kept as the root device that
+    // made it keeps it: every rotation of the recovered root grants to
+    // escrow while it is listed.
     let escrow_public = seed.escrow_key();
     let under = escrow
         .clone()
         .append(ndn_security::cert_name::NDNCERT_ISSUER);
-    if let Some(cert) = kept
+    let mut certs: Vec<&Data> = kept
         .iter()
         .filter(|d| {
             d.name.has_prefix(&under)
                 && d.content().and_then(|c| ndn_security::unwrap_x25519(c)) == Some(escrow_public)
         })
-        .max_by_key(|d| version(d))
-    {
-        keep_certificate(pib.root(), ns, cert.raw())
-            .map_err(|e| local("the escrow key's certificate was not kept", e))?;
+        .collect();
+    certs.sort_by_key(|d| std::cmp::Reverse(self::version(d)));
+    for cert in certs {
+        if matches!(
+            validator.validate_chain(cert).await,
+            ndn_security::ValidationResult::Valid(_)
+        ) {
+            keep_certificate(pib.root(), ns, cert.raw())
+                .map_err(|e| local("the escrow key's certificate was not kept", e))?;
+            break;
+        }
     }
     tracing::info!(target: "security", namespace = %ns, opened = opened.len(), "opened the keys sealed to the escrow key");
     Ok(opened)
+}
+
+/// The certificate of `key` among `kept` that holds: with `listing` (a
+/// held version listing `key` as its code-3 key), the newest one
+/// [`ndn_security::resolve`] accepts under it; without (a key only a held
+/// version's revocations name), the newest named `<key>/NDNCERT/v=<N>`
+/// with an X25519 key that chains through the CA under the held version.
+/// Escrow opens past keys, so a certificate that lapsed since still
+/// names the key it certified. Never the highest `v=` for being highest.
+async fn resolve_kept(
+    key: &Name,
+    listing: Option<&SignedTrustContext>,
+    kept: &[Data],
+    validator: &ndn_security::Validator,
+) -> Option<ndn_security::PersonEncKey> {
+    let now = now_ms();
+    let mut certs: Vec<&Data> = kept
+        .iter()
+        .filter(|d| {
+            d.name.len() == key.len() + 2
+                && d.name.has_prefix(key)
+                && d.name.components()[key.len()].value.as_ref()
+                    == ndn_security::cert_name::NDNCERT_ISSUER.as_bytes()
+        })
+        .collect();
+    certs.sort_by_key(|d| std::cmp::Reverse(version(d)));
+    for cert in certs {
+        let Ok(parsed) = Certificate::decode(cert) else {
+            continue;
+        };
+        let not_after_ms = parsed.valid_until / 1_000_000;
+        let found = match listing {
+            Some(version) => ndn_security::resolve(version, cert, validator, now.min(not_after_ms))
+                .await
+                .map_err(|e| e.why),
+            None => {
+                let public = cert
+                    .content()
+                    .and_then(|c| ndn_security::unwrap_x25519(c))
+                    .ok_or_else(|| "not an X25519 key".to_owned());
+                match public {
+                    Ok(public) => match validator.validate_chain(cert).await {
+                        ndn_security::ValidationResult::Valid(_) => {
+                            Ok(ndn_security::PersonEncKey {
+                                key: key.clone(),
+                                cert: (*cert.name).clone(),
+                                public,
+                                id: KeyId::of(&public),
+                                not_after_ms,
+                            })
+                        }
+                        other => Err(format!("does not chain: {other:?}")),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match found {
+            Ok(person) => return Some(person),
+            Err(why) => {
+                tracing::warn!(target: "security", certificate = %cert.name, why = %why, "a kept certificate that does not hold under the held versions is not used")
+            }
+        }
+    }
+    None
+}
+
+/// A validator holding `held` as the context of its namespace, its
+/// certificate cache filled with the issuer certificates `kept` holds
+/// (those outside `<ns>/32=enc`, kept beside the packets they validated);
+/// it fetches nothing.
+fn offline_validator(
+    held: Arc<SignedTrustContext>,
+    kept: &[Data],
+) -> Result<ndn_security::Validator, RootError> {
+    let enc = packets::prefix(held.namespace());
+    let keyring = Arc::new(Keyring::new());
+    keyring
+        .adopt(held)
+        .map_err(|e| local("the held version cannot be used to validate", e))?;
+    let cache = Arc::new(ndn_security::CertCache::new());
+    for data in kept.iter().filter(|d| !d.name.has_prefix(&enc)) {
+        if let Ok(cert) = Certificate::decode(data) {
+            cache.insert_unverified(cert);
+        }
+    }
+    Ok(ndn_security::Validator::with_keyring(
+        keyring, cache, None, 8,
+    ))
 }
 
 // ── the CA's grant at pairing ──────────────────────────────────────────────
