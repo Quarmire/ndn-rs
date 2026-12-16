@@ -920,6 +920,24 @@ pub mod code {
     /// `cause` and its params, `removed` (the kit file removed, if any).
     pub const KIT_NOT_ADDED: RefusalCode =
         RefusalCode::new("kit-not-added", 409, false, NextStep::Other);
+    /// A kit with escrow was asked of a kind that cannot carry it (a
+    /// YubiKey kit: its key never leaves the token, so no escrow secret
+    /// derives from it); refused before anything is made. Params: `format`.
+    pub const ESCROW_UNSUPPORTED_KIT: RefusalCode =
+        RefusalCode::new("escrow-unsupported-kit", 400, false, NextStep::FixRequest);
+    /// The namespace lists an escrow key already (at most one): revoke its
+    /// kit first. Params: `namespace`, `escrow`.
+    pub const ESCROW_EXISTS: RefusalCode =
+        RefusalCode::new("escrow-exists", 409, false, NextStep::FixRequest);
+    /// A delivery key under a guest or node device: only admin and member
+    /// devices receive the person's encryption key. Params: `device`.
+    pub const ENC_DELIVERY_ROLE: RefusalCode =
+        RefusalCode::new("enc-delivery-role", 400, false, NextStep::FixRequest);
+    /// The namespace's schema has no grant rule yet (rule G): no person
+    /// encryption key is made and no grant published until `schema
+    /// update`. Params: `namespace`, `version`.
+    pub const ENC_SCHEMA_OUTDATED: RefusalCode =
+        RefusalCode::new("enc-schema-outdated", 409, false, NextStep::FixRequest);
     /// The signing key is no anchor of the held version. Params: `key`,
     /// `namespace`, `version`.
     pub const SIGNER_NOT_AN_ANCHOR: RefusalCode =
