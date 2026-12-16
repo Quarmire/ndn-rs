@@ -1331,13 +1331,46 @@ impl RootEnc {
         });
         let (tx, started) = tokio::sync::watch::channel(false);
         let task = Arc::clone(&inner);
+        let mut vouched = task
+            .engine
+            .security()
+            .map(|mgr| mgr.cert_cache().vouched_changes());
         tokio::spawn(async move {
             task.pass().await;
             let _ = tx.send(true);
+            let mut next = tokio::time::Instant::now() + PASS_EVERY;
+            // The devices a pass ran for already: a device whose delivery
+            // key cannot be fetched waits for the next timed pass.
+            let mut tried: std::collections::HashSet<Name> = Default::default();
             loop {
+                let newly_vouched = async {
+                    match vouched.as_mut() {
+                        Some(rx) => rx.changed().await.is_ok(),
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(PASS_EVERY) => task.pass().await,
+                    _ = tokio::time::sleep_until(next) => {
+                        tried.clear();
+                        task.pass().await;
+                        next = tokio::time::Instant::now() + PASS_EVERY;
+                    }
+                    live = newly_vouched => {
+                        if !live {
+                            vouched = None;
+                            continue;
+                        }
+                        let unknown: Vec<Name> = task
+                            .unknown_devices()
+                            .into_iter()
+                            .filter(|d| !tried.contains(d))
+                            .collect();
+                        if !unknown.is_empty() {
+                            tried.extend(unknown);
+                            task.pass().await;
+                        }
+                    }
                 }
             }
         });
@@ -1361,7 +1394,41 @@ impl RootEnc {
     }
 }
 
+/// The certificates of `ns`'s devices and CA that `pib_dir`'s store
+/// recorded as vouched for ([`crate::ContextStore::record_device_cert`]).
+pub(crate) fn recorded_certs(pib_dir: &Path, ns: &Name) -> Vec<ndn_security::Certificate> {
+    use crate::ContextStore as _;
+    PibContextStore::new(pib_dir)
+        .recorded_device_certs(ns)
+        .unwrap_or_else(|e| {
+            tracing::warn!(target: "security", namespace = %ns, error = %e, "the record of this namespace's devices was not read");
+            Vec::new()
+        })
+        .into_iter()
+        .filter_map(|wire| Data::decode(wire).ok())
+        .filter_map(|data| ndn_security::Certificate::decode(&data).ok())
+        .collect()
+}
+
 impl Inner {
+    /// The admin and member device keys under the namespace the engine
+    /// vouched for that have no delivery key in the directory: a device this
+    /// root device met since its last pass.
+    fn unknown_devices(&self) -> Vec<Name> {
+        let Some(mgr) = self.engine.security() else {
+            return Vec::new();
+        };
+        let known: Vec<Name> = directory(self.pib.root())
+            .map(|d| d.into_iter().map(|(k, _)| k).collect())
+            .unwrap_or_default();
+        mgr.cert_cache()
+            .vouched_under(&self.namespace)
+            .into_iter()
+            .map(|c| c.key_name())
+            .filter(|k| is_target_role(&self.namespace, k) && !known.contains(k))
+            .collect()
+    }
+
     async fn pass(&self) {
         let _one = self.passing.lock().await;
         let ns = &self.namespace;
@@ -1400,8 +1467,9 @@ impl Inner {
             return Ok(());
         }
         // The admin and member device keys this root device knows of: those
-        // its CA issued, and those named by the certificates it holds (after
-        // a recovery, the devices of the earlier CA).
+        // its CA issued, those named by the certificates it holds, and those
+        // recorded durably as vouched for (after a recovery, the devices of
+        // the earlier CA this node met as an adopter before).
         let mut devices: Vec<Name> = self
             .ca
             .issued_certificates()
@@ -1416,6 +1484,17 @@ impl Inner {
                     .into_iter()
                     .map(|c| c.key_name()),
             );
+        }
+        // The recorded certificates answer a validation of a recorded
+        // device's delivery key as fetched copies would: each is vouched
+        // for only by a walk to this version's anchor.
+        for cert in recorded_certs(pib.root(), ns) {
+            if is_target_role(ns, &cert.key_name()) {
+                devices.push(cert.key_name());
+            }
+            if let Some(mgr) = self.engine.security() {
+                mgr.cert_cache().insert_unverified(cert);
+            }
         }
         devices.sort();
         devices.dedup();

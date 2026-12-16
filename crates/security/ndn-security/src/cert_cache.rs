@@ -216,6 +216,9 @@ pub struct CertCache {
     /// Cut-manifest packets, by full name: resolved and fetched like
     /// certificates by a durable walk ([`crate::cut_manifest`]).
     manifests: crate::cut_manifest::CutManifests,
+    /// Bumped each time a certificate is vouched for under a name none was
+    /// vouched for under before ([`vouched_changes`](Self::vouched_changes)).
+    vouched: tokio::sync::watch::Sender<u64>,
 }
 
 impl CertCache {
@@ -226,6 +229,7 @@ impl CertCache {
             by_key: DashMap::new(),
             by_digest: DashMap::new(),
             manifests: crate::cut_manifest::CutManifests::default(),
+            vouched: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -234,6 +238,14 @@ impl CertCache {
     /// missing, or inserted by whoever holds them).
     pub fn cut_manifests(&self) -> &crate::cut_manifest::CutManifests {
         &self.manifests
+    }
+
+    /// A receiver told each time a certificate is vouched for under a name
+    /// none was vouched for under before (a counter): a holder that keeps a
+    /// record of the certificates it met reads [`vouched_under`](Self::vouched_under)
+    /// again on each change, never on a timer.
+    pub fn vouched_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.vouched.subscribe()
     }
 
     /// The certificate `name` resolves to: among cached certificates of the
@@ -365,7 +377,10 @@ impl CertCache {
         self.by_digest.insert(digest, cert.key_name());
         self.index(&cert);
         self.unverified.remove(&cert.name);
-        self.local.insert(Arc::clone(&cert.name), cert);
+        let new = self.local.insert(Arc::clone(&cert.name), cert).is_none();
+        if new {
+            self.vouched.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
 
     /// Hold `cert`, fetched over the network, as unverified: a walk takes
@@ -580,6 +595,29 @@ mod tests {
         assert_eq!(cert.valid_from, valid_from_ns);
         assert_eq!(cert.valid_until, valid_until_ns);
         assert_eq!(cert.name.components().len(), 3);
+    }
+
+    /// A holder is told each time a certificate is vouched for under a name
+    /// not vouched for before, never for an unverified one or the same
+    /// certificate again.
+    #[test]
+    fn a_newly_vouched_certificate_is_told() {
+        let cache = CertCache::new();
+        let mut told = cache.vouched_changes();
+        let cert = Certificate::decode(
+            &Data::decode(make_cert_data(&[1u8; 32], 0, u64::MAX / 2)).unwrap(),
+        )
+        .unwrap();
+        assert!(cache.insert_unverified(cert.clone()));
+        assert!(!told.has_changed().unwrap(), "unverified: not told");
+        cache.admit(&cert);
+        assert!(told.has_changed().unwrap(), "vouched: told");
+        told.mark_unchanged();
+        cache.insert(cert);
+        assert!(
+            !told.has_changed().unwrap(),
+            "the same name again: not told"
+        );
     }
 
     #[test]

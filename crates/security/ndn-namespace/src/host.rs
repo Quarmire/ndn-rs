@@ -15,6 +15,11 @@ use ndn_cert::{RequestStore, RootStore};
 use ndn_packet::{Data, Name};
 use ndn_security::{Certificate, FilePib, KeyUnavailable, SignedTrustContext, Signer};
 
+/// How many device certificates a store records per namespace
+/// ([`ContextStore::record_device_cert`]): a bound on what the certificates
+/// met can make it keep; past it, none is recorded (logged).
+pub const MAX_RECORDED_DEVICES: usize = 1024;
+
 /// One stored trust-context version, read back and re-verified, or why it
 /// could not be.
 pub struct StoredContext {
@@ -92,6 +97,23 @@ pub trait ContextStore: Send + Sync {
     fn forget_enc_packet(&self, namespace: &Name, name: &Name) -> Result<(), String> {
         let _ = (namespace, name);
         Ok(())
+    }
+
+    /// Record the certificate `wire` of an admin or member device of
+    /// `namespace` this node vouched for, durably: the devices a root device
+    /// recovered here grants the person key to ([`crate::root::enc`]'s
+    /// catch-up pass). Whether it was newly recorded; one recorded already,
+    /// or past [`MAX_RECORDED_DEVICES`] per namespace, is not. A store that
+    /// keeps none records nothing.
+    fn record_device_cert(&self, namespace: &Name, wire: &Bytes) -> Result<bool, String> {
+        let _ = (namespace, wire);
+        Ok(false)
+    }
+
+    /// Every device certificate recorded for `namespace` (Data wires).
+    fn recorded_device_certs(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
+        let _ = namespace;
+        Ok(Vec::new())
     }
 
     /// On the root device: the packets a root operation signed for
@@ -290,6 +312,33 @@ impl ContextStore for PibContextStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
+    }
+
+    fn record_device_cert(&self, namespace: &Name, wire: &Bytes) -> Result<bool, String> {
+        let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::DEVICES, namespace);
+        let data = Data::decode(wire.clone()).map_err(|e| e.to_string())?;
+        if crate::publish::enc::packet_path(&dir, &data.name).exists() {
+            return Ok(false);
+        }
+        let held = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries.count(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
+        if held >= MAX_RECORDED_DEVICES {
+            tracing::warn!(target: "security", namespace = %namespace, certificate = %data.name, max = MAX_RECORDED_DEVICES, "the record of this namespace's devices is full; this certificate is not recorded");
+            return Ok(false);
+        }
+        crate::publish::enc::write_packet(&dir, wire)
+            .map(|_| true)
+            .map_err(|e| e.to_string())
+    }
+
+    fn recorded_device_certs(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
+        let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::DEVICES, namespace);
+        crate::publish::enc::read_packets(&dir)
+            .map(|read| read.into_iter().map(|(_, wire)| wire).collect())
+            .map_err(|e| e.to_string())
     }
 
     fn take_enc_outbox(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {

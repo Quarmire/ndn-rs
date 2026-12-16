@@ -124,8 +124,10 @@ impl Participant {
     }
 
     /// The delivery key of `identity` (in `ns`): the one kept whose secret
-    /// is held, served; else a new one, signed by `signer`, kept and
-    /// served. Its Data wire; `None` when no keys are held.
+    /// is held and which `signer`'s key signed, served; else a new one,
+    /// signed by `signer`, kept and served (a delivery key dies with the
+    /// device key: a device enrolled again under a new key sends a new one).
+    /// Its Data wire; `None` when no keys are held.
     async fn delivery(
         &self,
         ns: &Name,
@@ -151,7 +153,11 @@ impl Participant {
             .into_iter()
             .find(|wire| {
                 Data::decode(wire.clone()).is_ok_and(|d| {
-                    d.name.has_prefix(&under) && held.iter().any(|(k, _)| *k == *d.name)
+                    d.name.has_prefix(&under)
+                        && held.iter().any(|(k, _)| *k == *d.name)
+                        && d.sig_info()
+                            .and_then(|s| s.key_locator_name())
+                            .is_some_and(|l| *l == *signer.key_name())
                 })
             });
         let wire = match kept {
@@ -305,6 +311,68 @@ pub(crate) fn kept(p: &Participant, ctx: &SignedTrustContext) {
     runtime.spawn(async move {
         if let Err(e) = follower.follow(&ns, None).await {
             tracing::warn!(target: "security", namespace = %ns, error = %e, "this device does not hold the person encryption key yet; the root device's catch-up pass grants it");
+        }
+    });
+}
+
+/// Record, in `p`'s store, the certificate of every admin and member device
+/// of a held namespace that the engine vouched for and the held version
+/// does not revoke, and the namespace's CA certificates their chains rest on
+/// ([`ContextStore::record_device_cert`]): the devices a root device
+/// recovered on this node grants the person key to, validated through the
+/// earlier CA's certificate when nothing serves it any more. How many were
+/// newly recorded.
+pub fn record_devices(p: &Participant) -> usize {
+    let Some(mgr) = p.engine().security() else {
+        return 0;
+    };
+    let mut recorded = 0;
+    for ctx in p.keyring().contexts() {
+        let ns = ctx.namespace();
+        let ca = ns.clone().append("CA");
+        for cert in mgr.cert_cache().vouched_under(ns) {
+            let key = cert.key_name();
+            if !(is_target_role(ns, &key) || key.has_prefix(&ca)) || ctx.is_revoked(&key) {
+                continue;
+            }
+            let Some(wire) = cert.data_wire() else {
+                continue;
+            };
+            match p.store().record_device_cert(ns, &wire) {
+                Ok(true) => recorded += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(target: "security", certificate = %cert.name, error = %e, "a device certificate was not recorded; a root device recovered here may not grant it the person key")
+                }
+            }
+        }
+    }
+    recorded
+}
+
+/// Keep [`record_devices`] current: at once, then each time the engine
+/// vouches for a certificate it had not (an event, not a timer), until
+/// `cancel`.
+pub fn spawn_device_record(
+    p: Arc<Participant>,
+    cancel: tokio_util::sync::CancellationToken,
+    tasks: &tokio_util::task::TaskTracker,
+) {
+    let Some(mut changes) = p
+        .engine()
+        .security()
+        .map(|mgr| mgr.cert_cache().vouched_changes())
+    else {
+        return;
+    };
+    tasks.spawn(async move {
+        loop {
+            record_devices(&p);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                changed = changes.changed() => if changed.is_err() { return },
+            }
         }
     });
 }

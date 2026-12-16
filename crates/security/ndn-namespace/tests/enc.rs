@@ -1403,6 +1403,88 @@ async fn x11_p5_the_catch_up_pass_grants_a_member_paired_without_a_key() {
     root.stop().await;
 }
 
+/// e13 by event: a running root device that vouches for the certificate of
+/// a member it holds no delivery key of (it met the device: validated its
+/// Data) runs its catch-up pass then, not at its next start or timed pass,
+/// and the member holds the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn e13_a_device_met_by_the_running_root_is_granted_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", false).await;
+    phone.enroll(root.invite("member")).await;
+    phone.hold().await;
+    let cert = phone
+        .vault
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&phone.identity))
+        .and_then(|k| phone.vault.issued_certificate(&k).unwrap())
+        .unwrap();
+    root.engine
+        .security()
+        .unwrap()
+        .cert_cache()
+        .insert(Certificate::decode(&Data::decode(cert).unwrap()).unwrap());
+    let mut held = false;
+    for _ in 0..100 {
+        ndn_namespace::enc_device::ensure_current(&phone.p).await;
+        held = phone.holds(&key);
+        if held {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(held, "granted by the pass the vouched certificate ran");
+    root.stop().await;
+}
+
+/// Rule 8, "it dies with the device key": a member that enrolls again with
+/// a new device key (its old certificate revoked, as a compromised recovery
+/// revokes the old CA's chain)
+/// sends a delivery key signed by that new key, which the CA keeps in its
+/// directory, so its SUCCESS carries a grant again.
+#[tokio::test(flavor = "multi_thread")]
+async fn e5_a_device_enrolled_again_sends_a_delivery_key_of_its_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let first: Vec<Name> = phone.vault.keys().unwrap();
+    revoke(&root, &phone.identity, &root.running()).await;
+    phone.refresh().await;
+    ndn_namespace::enroll::enroll(
+        &phone.p,
+        &phone.vault,
+        ndn_cert::report::EnrollRequest {
+            link_uri: root.invite("member"),
+            identity: phone.identity.clone(),
+            force: true,
+        },
+    )
+    .await
+    .expect("enrolled again");
+    let second = phone
+        .vault
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&phone.identity) && !first.contains(k))
+        .expect("a new device key");
+    assert!(
+        enc::directory(&root.pib)
+            .unwrap()
+            .iter()
+            .any(|(device, _)| *device == second),
+        "the CA keeps a delivery key of {second}"
+    );
+    root.stop().await;
+}
+
 /// x12: a certificate in its last third is reissued with `v` + 1 for the
 /// same key; no context version is made.
 #[tokio::test(flavor = "multi_thread")]
@@ -1806,6 +1888,17 @@ async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
             &held_data,
         )
         .unwrap();
+    // As an adopter the new laptop met the phone (validated its Data,
+    // vouching for its certificate): it records the device durably.
+    let cache = new_engine.security().unwrap().cert_cache_arc();
+    for wire in std::iter::once(phone_cert).chain(phone.vault.issuers()) {
+        cache.insert(Certificate::decode(&Data::decode(wire).unwrap()).unwrap());
+    }
+    assert_eq!(
+        ndn_namespace::enc_device::record_devices(running.p.as_ref().unwrap()),
+        2,
+        "the phone's certificate and its CA's are recorded"
+    );
     let secrets = Secrets::default();
     *secrets.words.lock() = Some(words);
     let recovered = ndn_namespace::root::recover::recover(
@@ -1833,14 +1926,10 @@ async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
         "the recovered root holds a delivery key"
     );
 
-    // e13: the recovered root starts, holding the phone's certificate and
-    // its issuer (the earlier CA's); its catch-up pass grants the phone the
+    // e13: the recovered root starts with an empty certificate cache; the
+    // record names the phone, and its catch-up pass grants the phone the
     // new key.
     let root = Root::start(new_dir.path()).await;
-    let cache = root.engine.security().unwrap().cert_cache_arc();
-    for wire in std::iter::once(phone_cert).chain(phone.vault.issuers()) {
-        cache.insert(Certificate::decode(&Data::decode(wire).unwrap()).unwrap());
-    }
     rejoin(phone.p.engine(), &root.engine, &phone.identity);
     phone.refresh().await;
     root.enc.pass().await;

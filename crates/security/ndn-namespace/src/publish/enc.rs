@@ -216,6 +216,9 @@ pub(crate) const OUTBOX: &str = "outbox";
 pub(crate) const CERTS: &str = "certs";
 /// The root device's grant sets: which `<r>` each `<kid>` lists.
 pub(crate) const GRANTS: &str = "grants";
+/// The certificates of the namespace's admin and member devices this node
+/// vouched for ([`crate::ContextStore::record_device_cert`]).
+pub(crate) const DEVICES: &str = "devices";
 
 /// `<pib>/enc/<part>/<first 16 octets of SHA-256 of the namespace URI, hex>`:
 /// one directory per namespace for `part` ([`SERVED`], [`OUTBOX`],
