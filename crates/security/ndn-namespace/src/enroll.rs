@@ -686,7 +686,6 @@ pub async fn enroll_by_invite(
             return Err(refusal);
         }
     };
-    let namespace = enrolling.namespace.clone();
     let enrolled = install(
         p,
         vault,
@@ -698,7 +697,6 @@ pub async fn enroll_by_invite(
         None,
     )
     .await?;
-    p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
     Ok(EnrollOutcome::Enrolled(enrolled))
 }
 
@@ -825,7 +823,6 @@ pub async fn enroll_by_approval(
             )))
         }
         Ok(ApprovalPoll::Issued(issued)) => {
-            let namespace = enrolling.namespace.clone();
             let enrolled = install(
                 p,
                 vault,
@@ -837,7 +834,6 @@ pub async fn enroll_by_approval(
                 None,
             )
             .await?;
-            p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
             Ok(EnrollOutcome::Enrolled(enrolled))
         }
         Err(e) => {
@@ -907,6 +903,12 @@ pub async fn install(
             "enrolled, but the issuer certificates of its chain were not kept"
         );
     }
+
+    // The person-key grant SUCCESS carried opens now, before the identity
+    // is activated and the device is told it enrolled: a host then remakes
+    // the enrollment link it came over and tells its request issued, and
+    // the device holds the key from that moment.
+    p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
 
     // The running engine's key store signs the identity's Data with the new
     // key from now on (`SecurityManager::signer_for`), beside the device's

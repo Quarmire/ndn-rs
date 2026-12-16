@@ -200,15 +200,65 @@ impl Participant {
         }
     }
 
-    /// After an enrolment installed its certificate: open `grant` (the one
-    /// SUCCESS carried, if any), then keep the namespace's encryption
-    /// packets. A grant that does not open is logged.
+    /// Once an enrolment stored its certificate, before the identity is
+    /// activated ([`crate::enroll::install`]): open `grant` (the one SUCCESS
+    /// carried, if any), then keep the namespace's encryption packets. The
+    /// device enrolled over a path that may carry only its enrollment, so
+    /// what is not reached now is tried again each time its route to `ns`
+    /// changes (on a task, up to [`ENROLLED_RETRIES`] times; the periodic
+    /// [`ensure_current`] covers the rest). A grant that does not open is
+    /// logged.
     pub(crate) async fn enrolled_enc(&self, ns: &Name, grant: Option<&Bytes>) {
-        let grant = grant.and_then(|g| Data::decode(g.clone()).ok());
-        if let Err(e) = Follower::of(self).follow(ns, grant).await {
-            tracing::warn!(target: "security", namespace = %ns, error = %e, "this device does not hold the person encryption key yet; the root device's catch-up pass grants it");
-        }
+        let grant = grant.cloned();
+        let decoded = |g: &Option<Bytes>| g.as_ref().and_then(|g| Data::decode(g.clone()).ok());
+        let follower = Follower::of(self);
+        let mut changes = follower.engine.fib().changes();
+        let mut route = route_to(&follower.engine, ns);
+        let Err(e) = follower.follow(ns, decoded(&grant)).await else {
+            return;
+        };
+        tracing::info!(target: "security", namespace = %ns, error = %e, "this device does not hold the person encryption key yet; it tries again once its route to the namespace changes");
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let ns = ns.clone();
+        runtime.spawn(async move {
+            let mut last = e;
+            for _ in 0..ENROLLED_RETRIES {
+                loop {
+                    if changes.changed().await.is_err() {
+                        return;
+                    }
+                    let now = route_to(&follower.engine, &ns);
+                    if now != route {
+                        route = now;
+                        break;
+                    }
+                }
+                match follower.follow(&ns, decoded(&grant)).await {
+                    Ok(()) => return,
+                    Err(e) => last = e,
+                }
+            }
+            tracing::warn!(target: "security", namespace = %ns, error = %last, "this device does not hold the person encryption key yet; the root device's catch-up pass grants it");
+        });
     }
+}
+
+/// How many changes of its route to the namespace an enrolled device
+/// follows the namespace's encryption packets on before it leaves them to
+/// the periodic check.
+const ENROLLED_RETRIES: usize = 8;
+
+/// The faces `engine` forwards an Interest for `ns` to (its longest match).
+fn route_to(engine: &ForwarderEngine, ns: &Name) -> Vec<u64> {
+    let mut faces: Vec<u64> = engine
+        .fib()
+        .lpm(ns)
+        .map(|e| e.nexthops.iter().map(|h| h.face_id.0).collect())
+        .unwrap_or_default();
+    faces.sort_unstable();
+    faces
 }
 
 /// Check every namespace this device holds a delivery key in: it holds the

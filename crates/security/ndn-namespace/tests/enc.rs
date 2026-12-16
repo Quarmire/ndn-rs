@@ -183,9 +183,12 @@ impl DeviceSession for Session {
 
 // ── a device's keys ────────────────────────────────────────────────────────
 
-/// A device's keys in the PIB at `root`, as a host keeps them.
+/// A device's keys in the PIB at `root`, as a host keeps them;
+/// `on_activate` runs when an enrolment activates its identity (the moment
+/// a host's links learn the new certificate and remake an enrollment link).
 struct TestVault {
     root: PathBuf,
+    on_activate: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl TestVault {
@@ -257,6 +260,9 @@ impl KeyVault for TestVault {
         self.pib()?.get_issued_cert(key).map_err(|e| e.to_string())
     }
     fn activate(&self, _: &Name, _: &Name, _: Arc<dyn Signer>, first: bool) -> Activation {
+        if let Some(hook) = self.on_activate.lock().unwrap().take() {
+            hook();
+        }
         Activation {
             signing_now: true,
             node_identity: first,
@@ -533,7 +539,10 @@ impl Device {
             &CancellationToken::new(),
             &TaskTracker::new(),
         );
-        let vault = TestVault { root: pib.clone() };
+        let vault = TestVault {
+            root: pib.clone(),
+            on_activate: Default::default(),
+        };
         let keys = EncKeys::open(Arc::new(
             FilePib::create(&pib, None, ndn_security::keeper::KeyStore::File).unwrap(),
         ));
@@ -769,6 +778,77 @@ async fn p2_e5_a_member_holds_the_key_from_its_pairing_grant() {
         directory
             .iter()
             .any(|(device, _)| device.has_prefix(&phone.identity))
+    );
+    root.stop().await;
+}
+
+/// e5 over an enrollment link: the path the device enrolls over carries
+/// only its enrollment (`<ns>/CA`, `<ns>/32=trust-context`), so nothing
+/// else of the namespace
+/// answers when its certificate is installed; once the full path is up
+/// (a route to `<ns>`), the device opens the grant SUCCESS carried by
+/// itself, with no refresh asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn e5_a_member_paired_over_an_enrollment_link_opens_its_grant_once_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    drop_upstream(phone.p.engine());
+    let enrollment = [
+        n("/home/bob/CA"),
+        ns().append_component(ndn_packet::NameComponent::keyword(Bytes::from_static(
+            b"trust-context",
+        ))),
+    ];
+    join(
+        phone.p.engine(),
+        &enrollment,
+        &root.engine,
+        std::slice::from_ref(&phone.identity),
+    );
+    phone.enroll(root.invite("member")).await;
+    assert!(!phone.holds(&key), "nothing but the CA answers yet");
+    join(phone.p.engine(), &[ns()], &root.engine, &[]);
+    until("the member opens its grant once linked", || {
+        phone.holds(&key)
+    })
+    .await;
+    root.stop().await;
+}
+
+/// e5 by the moment the device is told it enrolled: the grant SUCCESS
+/// carried opens before the identity is activated (when a host's links
+/// learn the new certificate, close the enrollment link it came over, and
+/// its request is told issued), so the member holds the key from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn e5_the_pairing_grant_opens_before_the_identity_is_activated() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    let held_then = Arc::new(std::sync::Mutex::new(None));
+    let (pib, seen, wanted) = (
+        phone.vault.root.clone(),
+        Arc::clone(&held_then),
+        key.clone(),
+    );
+    *phone.vault.on_activate.lock().unwrap() = Some(Box::new(move || {
+        let keys = EncKeys::open(Arc::new(
+            FilePib::create(&pib, None, ndn_security::keeper::KeyStore::File).unwrap(),
+        ));
+        let held = keys.held().unwrap().iter().any(|(k, _)| *k == wanted);
+        *seen.lock().unwrap() = Some(held);
+    }));
+    phone.enroll(root.invite("member")).await;
+    assert_eq!(
+        *held_then.lock().unwrap(),
+        Some(true),
+        "the member holds {key} from SUCCESS when its identity is activated"
     );
     root.stop().await;
 }

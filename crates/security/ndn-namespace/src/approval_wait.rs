@@ -482,7 +482,6 @@ async fn issue(
             .await
             {
                 Ok(info) => {
-                    p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
                     tracing::info!(
                         target: "security",
                         request = %id,
