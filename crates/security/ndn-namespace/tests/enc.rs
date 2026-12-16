@@ -346,11 +346,27 @@ fn join(a: &ForwarderEngine, to_b: &[Name], b: &ForwarderEngine, to_a: &[Name]) 
     }
 }
 
+/// Remove `engine`'s upstream routes of the namespace (the link to a
+/// device that is gone), keeping the route toward its own publisher, which
+/// answers the issuer certificates it keeps behind every upstream path.
+fn drop_upstream(engine: &ForwarderEngine) {
+    let fib = engine.fib();
+    for hop in fib
+        .get(&ns())
+        .map(|e| e.nexthops.clone())
+        .unwrap_or_default()
+    {
+        if hop.cost < ndn_namespace::publish::HELD_ROUTE_COST {
+            fib.remove_nexthop(&ns(), hop.face_id);
+        }
+    }
+}
+
 /// Join the device engine `device` (its identity `identity`) to the root
 /// device's restarted engine `root`, in place of the link to the stopped
 /// one.
 fn rejoin(device: &ForwarderEngine, root: &ForwarderEngine, identity: &Name) {
-    device.fib().remove_prefix(&ns());
+    drop_upstream(device);
     join(device, &[ns()], root, std::slice::from_ref(identity));
 }
 
@@ -985,6 +1001,140 @@ async fn m1_a_forged_grant_set_is_neither_kept_nor_served() {
     root.stop().await;
 }
 
+/// The root device's admin key and a newer certificate of it, issued by
+/// the CA in the root PIB at `pib` and kept there (a renewal); its name.
+async fn renew_admin(pib: &Path) -> Name {
+    let admin_key = n("/home/bob/admin/desk/KEY/device");
+    let ca_key = n("/home/bob/CA/KEY/ca");
+    let pib = FilePib::open(pib, None).unwrap();
+    let mgr = SecurityManager::new();
+    mgr.register_signer(ca_key.clone(), pib.get_signer(&ca_key).unwrap());
+    let old = pib.get_cert(&admin_key).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let cert = mgr
+        .certify_as(
+            &admin_key,
+            old.public_key.clone(),
+            &ca_key,
+            90 * 86_400_000,
+            ndn_security::cert_name::NDNCERT_ISSUER,
+            None,
+        )
+        .await
+        .unwrap();
+    pib.store_cert(&admin_key, &cert).unwrap();
+    (*cert.name).clone()
+}
+
+/// Review N1: an adopter never answers for the issuers it keeps. After
+/// the root's admin certificate is renewed, the adopter's Interest for the
+/// admin key gets the renewed one; it keeps that one in place of the old
+/// copy, and grants signed after the renewal still open there.
+#[tokio::test(flavor = "multi_thread")]
+async fn n1_a_renewed_admin_certificate_is_fetched_and_replaces_the_kept_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let tv = Device::new(&root.engine, "/home/bob/member/tv", true).await;
+    tv.enroll(root.invite("member")).await;
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    let admin_key = n("/home/bob/admin/desk/KEY/device");
+    let old = (*phone
+        .fetch(admin_key.clone(), true)
+        .await
+        .expect("the admin certificate")
+        .name)
+        .clone();
+    assert!(
+        kept_enc_names(&phone.vault.root).contains(&old),
+        "the adopter keeps the admin certificate as validator material"
+    );
+    root.stop().await;
+
+    let renewed = renew_admin(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    rejoin(phone.p.engine(), &root.engine, &phone.identity);
+    rejoin(tv.p.engine(), &root.engine, &tv.identity);
+    let got = phone
+        .fetch(admin_key.clone(), true)
+        .await
+        .expect("the admin certificate");
+    assert_eq!(*got.name, renewed, "answered locally with the kept copy");
+    // The validator learns the renewed copy in place of the old one (as it
+    // does once the old one expires and its fetch reaches the root).
+    let cache = phone.p.engine().security().unwrap().cert_cache_arc();
+    cache.remove(&old);
+    cache.insert_unverified(Certificate::decode(&got).unwrap());
+
+    revoke(&root, &tv.identity, &root.running()).await;
+    let new = current(&root.held());
+    phone.refresh().await;
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    assert!(phone.holds(&new), "a grant signed after the renewal opens");
+    let kept = kept_enc_names(&phone.vault.root);
+    assert!(
+        kept.contains(&renewed),
+        "the renewed copy is kept: {kept:?}"
+    );
+    assert!(!kept.contains(&old), "the old copy is replaced: {kept:?}");
+    root.stop().await;
+}
+
+/// A node joined to `engine` that Nacks (NoRoute) every Interest `engine`
+/// routes to it under `prefix`, at cost 0; the face's id.
+fn nacker(engine: &ForwarderEngine, prefix: &Name) -> ndn_transport::FaceId {
+    let id = engine.faces().alloc_id();
+    let (face, handle) = InProcFace::new(id, 64);
+    engine.add_face(face, CancellationToken::new());
+    engine.fib().add_nexthop(prefix, id, 0);
+    let producer = ndn_app::Producer::from_handle(handle, prefix.clone());
+    tokio::spawn(async move {
+        let _ = producer
+            .serve(|_, responder| async move {
+                let _ = responder.nack(ndn_packet::NackReason::NoRoute).await;
+            })
+            .await;
+    });
+    id
+}
+
+/// Review N1: an adopter's kept issuers answer under `<ns>` only behind
+/// the upstream route: when upstream Nacks, the held copy answers; with no
+/// upstream, a name it holds no certificate for is Nacked at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn n1_an_upstream_nack_makes_the_held_copy_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    let admin_key = n("/home/bob/admin/desk/KEY/device");
+    let held = phone
+        .fetch(admin_key.clone(), true)
+        .await
+        .expect("the admin certificate");
+
+    drop_upstream(phone.p.engine());
+    let upstream = nacker(phone.p.engine(), &ns());
+    let got = phone
+        .fetch(admin_key.clone(), true)
+        .await
+        .expect("the held copy answers after the Nack");
+    assert_eq!(got.name, held.name);
+
+    phone.p.engine().fib().remove_nexthop(&ns(), upstream);
+    let started = std::time::Instant::now();
+    assert!(phone.fetch(n("/home/bob/nothing"), true).await.is_none());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "Nacked at once, not timed out"
+    );
+    root.stop().await;
+}
+
 /// e6: a CanBePrefix Interest for the key's name answers its certificate
 /// (X25519 SPKI), never a grant or a set, after a rotation and a pairing.
 #[tokio::test(flavor = "multi_thread")]
@@ -1596,6 +1746,8 @@ async fn escrowed() -> Escrowed {
     )
     .await;
     root.stop().await;
+    // The link to Bob's root goes down with it.
+    drop_upstream(&alice_engine);
     drop(phone);
 
     // Every device of Bob is gone; the new laptop reaches Alice's node.

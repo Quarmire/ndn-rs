@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_packet::{Data, Name, NameComponent};
@@ -123,6 +124,66 @@ impl EncSet {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.packets.len()
+    }
+}
+
+/// The issuer certificates a node keeps beside a namespace's encryption
+/// packets (the CA's, the admin devices': the chains of the packets it
+/// kept), each the newest copy of its key this node validated. Served
+/// under `<ns>` behind every upstream route ([`super::HELD_ROUTE_COST`]),
+/// so an Interest for an issuer reaches its owner first and a renewal is
+/// learned there; a held copy answers only once upstream Nacks or no
+/// upstream route is left (every device of the person gone).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HeldIssuers {
+    certs: BTreeMap<Name, (ndn_security::Certificate, Bytes)>,
+}
+
+impl HeldIssuers {
+    /// Hold the certificate `wire` (named `<identity>/KEY/<id>/<issuer>/v=<N>`)
+    /// in place of any older copy of its key; whether it is held now (not
+    /// when a newer copy of the key is).
+    pub(crate) fn add(&mut self, wire: &Bytes) -> bool {
+        let Some(cert) = Data::decode(wire.clone())
+            .ok()
+            .filter(|data| {
+                let c = data.name.components();
+                c.len() >= 4
+                    && c[c.len() - 4].value.as_ref() == b"KEY"
+                    && c[c.len() - 1].as_version().is_some()
+            })
+            .and_then(|data| ndn_security::Certificate::decode(&data).ok())
+        else {
+            return false;
+        };
+        let key = cert.key_name();
+        let order = |c: &ndn_security::Certificate| (c.valid_from, Arc::clone(&c.name));
+        if self
+            .certs
+            .values()
+            .any(|(held, _)| held.key_name() == key && order(held) > order(&cert))
+        {
+            return false;
+        }
+        self.certs.retain(|_, (held, _)| held.key_name() != key);
+        self.certs
+            .insert((*cert.name).clone(), (cert, wire.clone()));
+        true
+    }
+
+    /// What answers an Interest for `name`: the certificate of that name,
+    /// or with `can_be_prefix` the newest one under it; only one valid now.
+    pub(crate) fn answer(&self, name: &Name, can_be_prefix: bool) -> Option<&Bytes> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        self.certs
+            .range(name.clone()..)
+            .take_while(|(n, _)| n.has_prefix(name))
+            .filter(|(n, _)| can_be_prefix || *n == name)
+            .filter(|(_, (cert, _))| cert.is_valid_at(now))
+            .max_by_key(|(_, (cert, _))| (cert.valid_from, Arc::clone(&cert.name)))
+            .map(|(_, (_, wire))| wire)
     }
 }
 
@@ -227,5 +288,42 @@ mod tests {
         let answered = set.answer(&n(key), true).unwrap();
         let data = Data::decode(answered.clone()).unwrap();
         assert!(data.name.has_prefix(&n(&format!("{key}/NDNCERT"))));
+    }
+
+    /// A certificate `name` of a fixed key, valid from `from` to `until`
+    /// (ns since the epoch).
+    async fn issuer_cert(name: &str, from: u64, until: u64) -> Bytes {
+        let signer = ndn_security::Ed25519Signer::from_seed(&[3; 32], n("/home/bob/CA/KEY/ca"));
+        ndn_security::encode_cert_data(&n(name), &[7; 32], &signer, from, until)
+            .await
+            .unwrap()
+    }
+
+    /// Review N1: of each key's issuer certificates, only the newest valid
+    /// now is served; an older one is dropped once a newer one is held, an
+    /// expired one is never served, and nothing but a certificate answers.
+    #[tokio::test]
+    async fn held_issuers_serve_only_the_newest_copy_valid_now() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let hour = 3_600_000_000_000;
+        let key = "/home/bob/admin/desk/KEY/device";
+        let old = issuer_cert(&format!("{key}/NDNCERT/v=1"), now - 2 * hour, now + hour).await;
+        let new = issuer_cert(&format!("{key}/NDNCERT/v=2"), now - hour, now + 2 * hour).await;
+        let mut held = HeldIssuers::default();
+        assert!(held.add(&old));
+        assert!(held.add(&new), "a renewal replaces the copy held");
+        assert!(!held.add(&old), "an older copy never comes back");
+        assert_eq!(held.answer(&n(key), true), Some(&new));
+        assert_eq!(held.answer(&n(&format!("{key}/NDNCERT/v=1")), false), None);
+        assert_eq!(held.answer(&n("/home/bob/admin/desk/data"), true), None);
+
+        let ca = "/home/bob/CA/KEY/ca";
+        let expired = issuer_cert(&format!("{ca}/NA/v=1"), now - 2 * hour, now - hour).await;
+        assert!(held.add(&expired));
+        assert_eq!(held.answer(&n(ca), true), None, "an expired copy is served");
+        assert_eq!(held.answer(&n(&format!("{ca}/NA/v=1")), false), None);
     }
 }

@@ -1020,10 +1020,16 @@ the code-3 and code-4 certificates, grant sets and grants of the versions
 it holds. A node keeps and serves such a packet only after it validated it
 under the version it holds: a grant or grant set signed by an admin key
 (schema rule G), a certificate chained through the CA to an anchor. It
-keeps the issuer certificates on those chains with them and serves them
-too, so a node following through it, or an escrow recovery with every
-device gone, validates without the person's devices. A grant set lists at
-most 512 `<r>` (8192 octets of content, so it fits one Data packet); a
+keeps the issuer certificates on those chains with them, the newest
+validated certificate of each key in place of any older one, and serves
+them on one route `<ns>` whose cost is above every upstream path's: an
+Interest for an issuer reaches its owner first, so a renewed certificate
+is found, and the held copy answers only on an upstream Nack or with no
+upstream route left (an escrow recovery with every device gone). Only the
+newest copy valid now answers; any other name under `<ns>` is Nacked at
+once. An upstream that stays silent is not fallen back from (the
+Interest times out and the consumer retries). A grant set
+lists at most 512 `<r>` (8192 octets of content, so it fits one Data packet); a
 larger one is refused, and the root device rotates the key before its set
 would grow past that.
 

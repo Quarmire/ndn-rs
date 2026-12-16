@@ -67,19 +67,22 @@ pub fn fetched_namespaces(p: &Participant) -> Vec<Name> {
         .collect()
 }
 
-/// Wait until the route of every namespace in `namespaces` has a nexthop
-/// whose face is up, or `within` passed. At start the FIB may hold routes
-/// before the faces they point at are open, and an Interest forwarded to a
-/// face not yet up is dropped: a check, or a Sync Interest, sent then would
-/// be lost until the next period.
+/// Wait until the route of every namespace in `namespaces` has an upstream
+/// nexthop whose face is up, or `within` passed. At start the FIB may hold
+/// routes before the faces they point at are open, and an Interest
+/// forwarded to a face not yet up is dropped: a check, or a Sync Interest,
+/// sent then would be lost until the next period. This node's own route
+/// toward the issuer certificates it keeps
+/// ([`crate::publish::HELD_ROUTE_COST`]) reaches no upstream and does not
+/// count.
 pub async fn faces_up(engine: &ForwarderEngine, namespaces: &[Name], within: Duration) {
     let deadline = tokio::time::Instant::now() + within;
     let has_face = |ns: &Name| {
         engine.fib().lpm(ns).is_some_and(|entry| {
-            entry
-                .nexthops
-                .iter()
-                .any(|hop| engine.faces().get(hop.face_id).is_some())
+            entry.nexthops.iter().any(|hop| {
+                hop.cost < crate::publish::HELD_ROUTE_COST
+                    && engine.faces().get(hop.face_id).is_some()
+            })
         })
     };
     while !namespaces.iter().all(has_face) && tokio::time::Instant::now() < deadline {

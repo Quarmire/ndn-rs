@@ -33,7 +33,11 @@
 //! The same face serves, under `/<ns>/32=enc` (a second FIB entry per
 //! namespace), the person encryption packets the node keeps for it
 //! ([`super::enc`]): read from the store at startup, added with
-//! [`PublishedContexts::publish_enc`].
+//! [`PublishedContexts::publish_enc`]. Under `/<ns>` itself (a third FIB
+//! entry, at [`HELD_ROUTE_COST`], behind every upstream route) it answers
+//! the issuer certificates kept on those packets' chains
+//! ([`super::enc::HeldIssuers`]: only the newest copy valid now) and Nacks
+//! anything else at once.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
@@ -59,6 +63,13 @@ use crate::ContextStore;
 /// `ndn_app::rdr` (the same 1 s for objects it publishes).
 pub const METADATA_FRESHNESS: Duration = Duration::from_secs(1);
 
+/// The cost of the route `<ns>` toward the publisher, which answers the
+/// issuer certificates this node keeps for the namespace: above every
+/// upstream path (ndn-link's joined routes cost 1010), so the owner of a
+/// key is asked first and the held copy answers only on a Nack or with no
+/// upstream route at all.
+pub const HELD_ROUTE_COST: u32 = 10_000;
+
 /// One published namespace: the names it answers and the wires it answers
 /// with.
 #[derive(Debug, Clone)]
@@ -78,6 +89,10 @@ struct Published {
     /// namespace ([`super::enc`]).
     enc_prefix: Name,
     enc: super::enc::EncSet,
+    /// `<ns>`, and the issuer certificates kept on the chains of its
+    /// encryption packets.
+    namespace: Name,
+    issuers: super::enc::HeldIssuers,
 }
 
 impl Published {
@@ -91,6 +106,8 @@ impl Published {
             manifests: HashMap::new(),
             enc_prefix: super::enc::prefix(ctx.namespace()),
             enc: super::enc::EncSet::default(),
+            namespace: ctx.namespace().clone(),
+            issuers: super::enc::HeldIssuers::default(),
         }
     }
 
@@ -192,7 +209,9 @@ pub fn prepare(store: &dyn ContextStore, face_id: FaceId) -> (InProcFace, Contex
         match store.stored_enc_packets(ctx.namespace()) {
             Ok(packets) => {
                 for wire in &packets {
-                    published.enc.add(ctx.namespace(), wire);
+                    if !published.enc.add(ctx.namespace(), wire) {
+                        published.issuers.add(wire);
+                    }
                 }
             }
             Err(e) => not_published(&store.location(), &e),
@@ -255,7 +274,10 @@ fn answer<'a>(contexts: &'a [Published], name: &Name, can_be_prefix: bool) -> Op
             return c.enc.answer(name, can_be_prefix);
         }
         if !name.has_prefix(&c.prefix) {
-            return None;
+            return name
+                .has_prefix(&c.namespace)
+                .then(|| c.issuers.answer(name, can_be_prefix))
+                .flatten();
         }
         // A cut manifest packet, by full name, or by name.
         if let Some(wire) = c.manifests.get(name) {
@@ -356,6 +378,9 @@ impl ContextPublisher {
 fn log_published(engine: &ForwarderEngine, c: &Published, face_id: FaceId) {
     engine.fib().add_nexthop(&c.prefix, face_id, 0);
     engine.fib().add_nexthop(&c.enc_prefix, face_id, 0);
+    engine
+        .fib()
+        .add_nexthop(&c.namespace, face_id, HELD_ROUTE_COST);
     tracing::info!(
         target: "security",
         prefix = %c.prefix,
@@ -399,6 +424,9 @@ impl PublishedContexts {
                 self.engine.fib().add_nexthop(&prefix, self.face_id, 0);
             }
         }
+        self.engine
+            .fib()
+            .add_nexthop(ctx.namespace(), self.face_id, HELD_ROUTE_COST);
         tracing::info!(
             target: "security",
             context = %ctx.rdr_name(),
@@ -470,6 +498,25 @@ impl PublishedContexts {
         added
     }
 
+    /// Serve the issuer certificates `certs` (Data wires, validated on the
+    /// chain of an encryption packet kept) of `namespace` under `<ns>`,
+    /// each in place of an older copy of its key, behind every upstream
+    /// route ([`HELD_ROUTE_COST`]). Returns how many are newly served.
+    pub fn publish_issuers(&self, namespace: &Name, certs: &[Bytes]) -> usize {
+        let prefix = ndn_cert::rdr_prefix(namespace);
+        let mut list = self
+            .list
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next = list.to_vec();
+        let Some(entry) = next.iter_mut().find(|c| c.prefix == prefix) else {
+            return 0;
+        };
+        let added = certs.iter().filter(|wire| entry.issuers.add(wire)).count();
+        *list = Arc::new(next);
+        added
+    }
+
     /// Serve nothing of `namespace` from now on (it was forgotten): its
     /// versions, metadata and cut manifest packets leave the published set
     /// and its FIB entry toward this publisher is removed, then everything
@@ -498,6 +545,7 @@ impl PublishedContexts {
             self.engine
                 .fib()
                 .remove_nexthop(&super::enc::prefix(namespace), self.face_id);
+            self.engine.fib().remove_nexthop(namespace, self.face_id);
             withdrawn
         };
         let evicted = evict_now(self.engine.cs().as_ref(), &prefix);

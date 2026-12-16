@@ -1271,14 +1271,15 @@ mod tests {
         assert_eq!(forgotten.version, Some(4));
         assert!(p.held_context(&ns).is_none());
         assert_eq!(group_strategy(&p, &ns), None);
-        // Only this device's publisher and Content Store left to answer.
-        p.engine()
-            .fib()
-            .remove_nexthop(&ndn_cert::rdr_prefix(&ns), FaceId(0xFFFF_0005));
+        // Only this device's publisher and Content Store left to answer
+        // (the upstream publisher's routes, `<ns>/32=trust-context` and the
+        // held-issuer route `<ns>`, are removed).
+        let fib = p.engine().fib();
+        fib.remove_nexthop(&ndn_cert::rdr_prefix(&ns), FaceId(0xFFFF_0005));
+        fib.remove_nexthop(&ns, FaceId(0xFFFF_0005));
         assert!(!answers(&p, v4.clone()).await, "v4 still answered");
-        p.engine()
-            .fib()
-            .add_nexthop(&ndn_cert::rdr_prefix(&ns), FaceId(0xFFFF_0005), 10);
+        fib.add_nexthop(&ndn_cert::rdr_prefix(&ns), FaceId(0xFFFF_0005), 10);
+        fib.add_nexthop(&ns, FaceId(0xFFFF_0005), crate::publish::HELD_ROUTE_COST);
 
         adopt(&p, &ns, line.last().unwrap(), 4).await;
         assert!(group_strategy(&p, &ns).is_some(), "not carried again");

@@ -86,6 +86,14 @@ pub trait ContextStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Keep the person encryption packet named `name` of `namespace` no
+    /// longer (one replaced or no longer valid). Forgetting one not kept
+    /// changes nothing.
+    fn forget_enc_packet(&self, namespace: &Name, name: &Name) -> Result<(), String> {
+        let _ = (namespace, name);
+        Ok(())
+    }
+
     /// On the root device: the packets a root operation signed for
     /// `namespace` while this device was not running them (the encryption
     /// outbox, `root::enc`), moved to the packets kept
@@ -272,6 +280,16 @@ impl ContextStore for PibContextStore {
         crate::publish::enc::read_packets(&dir)
             .map(|read| read.into_iter().map(|(_, wire)| wire).collect())
             .map_err(|e| e.to_string())
+    }
+
+    fn forget_enc_packet(&self, namespace: &Name, name: &Name) -> Result<(), String> {
+        let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::SERVED, namespace);
+        let path = crate::publish::enc::packet_path(&dir, name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     fn take_enc_outbox(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {

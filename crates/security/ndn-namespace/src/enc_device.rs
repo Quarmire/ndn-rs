@@ -265,7 +265,6 @@ struct Follower {
     keyring: Arc<Keyring>,
     store: Arc<dyn ContextStore>,
     publisher: Option<PublishedContexts>,
-    own_certs: Option<Arc<crate::publish::OwnCertificates>>,
     keys: Option<Arc<EncKeys>>,
 }
 
@@ -276,32 +275,66 @@ impl Follower {
             keyring: Arc::clone(p.keyring()),
             store: Arc::clone(&p.store),
             publisher: p.publisher().cloned(),
-            own_certs: p.own_certs().cloned(),
             keys: p.enc.get(),
         }
     }
 
-    /// The certificates kept beside `ns`'s encryption packets (the issuers
-    /// on the chains of the packets kept: the CA's, the admin devices'),
-    /// cached for the validator and served, so this node validates offline
-    /// and nodes following through it find the chains here.
-    fn serve_kept_issuers(&self, ns: &Name) {
-        let cache = self.engine.security().map(|mgr| mgr.cert_cache_arc());
-        for wire in self.store.stored_enc_packets(ns).unwrap_or_default() {
-            let Ok(data) = Data::decode(wire.clone()) else {
+    /// The issuer certificates kept beside `ns`'s encryption packets (the
+    /// CA's, the admin devices'), each the newest of its key this node
+    /// validated, cached for the validator so this node validates offline.
+    /// The publisher serves them under `<ns>` behind every upstream route,
+    /// so an Interest for an issuer reaches its owner first and a renewal
+    /// is learned there.
+    fn cache_kept_issuers(&self, ns: &Name) {
+        let Some(cache) = self.engine.security().map(|mgr| mgr.cert_cache_arc()) else {
+            return;
+        };
+        for cert in self.kept_issuers(ns) {
+            cache.insert_unverified(cert);
+        }
+    }
+
+    /// The issuer certificates kept for `ns` (the packets kept that are not
+    /// under `<ns>/32=enc`).
+    fn kept_issuers(&self, ns: &Name) -> Vec<ndn_security::Certificate> {
+        let enc = crate::publish::enc::prefix(ns);
+        self.store
+            .stored_enc_packets(ns)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|wire| Data::decode(wire).ok())
+            .filter(|data| !data.name.has_prefix(&enc))
+            .filter_map(|data| ndn_security::Certificate::decode(&data).ok())
+            .collect()
+    }
+
+    /// Keep, of each key some of `validated` (issuer certificates on a
+    /// chain that just validated) certify, only its newest kept
+    /// certificate: a renewed issuer replaces the copy kept before.
+    fn replace_issuers(&self, ns: &Name, validated: &[Bytes]) {
+        let keys: Vec<Name> = validated
+            .iter()
+            .filter_map(|wire| Data::decode(wire.clone()).ok())
+            .filter_map(|data| ndn_security::Certificate::decode(&data).ok())
+            .map(|cert| cert.key_name())
+            .collect();
+        let kept = self.kept_issuers(ns);
+        for key in keys {
+            let Some(newest) = kept
+                .iter()
+                .filter(|cert| cert.key_name() == key)
+                .map(|cert| &*cert.name)
+                .max()
+            else {
                 continue;
             };
-            if data.name.has_prefix(&crate::publish::enc::prefix(ns)) {
-                continue;
-            }
-            let Ok(cert) = ndn_security::Certificate::decode(&data) else {
-                continue;
-            };
-            if let Some(cache) = &cache {
-                cache.insert_unverified(cert);
-            }
-            if let Some(own) = &self.own_certs {
-                own.serve(wire);
+            for cert in kept
+                .iter()
+                .filter(|cert| cert.key_name() == key && &*cert.name != newest)
+            {
+                if let Err(e) = self.store.forget_enc_packet(ns, &cert.name) {
+                    tracing::warn!(target: "security", certificate = %cert.name, error = %e, "a replaced issuer certificate is still kept; the newer one is used once cached");
+                }
             }
         }
     }
@@ -309,8 +342,9 @@ impl Follower {
     /// Keep and serve `data` when it is a packet of `ns` this node keeps
     /// ([`admits`]) and it validates under the held context (grants and
     /// sets: signed by an admin key, schema rule G; certificates: through
-    /// the CA to an anchor), with the issuer certificates on its chain;
-    /// whether it was kept. Nothing unvalidated is ever kept or served.
+    /// the CA to an anchor), with the issuer certificates on its chain
+    /// (served under `<ns>` behind every upstream route). Whether it was
+    /// kept. Nothing unvalidated is ever kept or served.
     async fn keep(&self, ns: &Name, data: &Data, validator: &ndn_security::Validator) -> bool {
         if !admits(ns, data) {
             tracing::debug!(target: "security", name = %data.name, "a packet of the wrong shape under the encryption prefix is not kept");
@@ -340,13 +374,10 @@ impl Follower {
                 tracing::warn!(target: "security", error = %e, "an encryption packet was not kept; it is served until the next start only");
             }
         }
+        self.replace_issuers(ns, &wires[1..]);
         if let Some(publisher) = &self.publisher {
             publisher.publish_enc(ns, std::slice::from_ref(data.raw()));
-        }
-        if let Some(own) = &self.own_certs {
-            for wire in &wires[1..] {
-                own.serve(wire.clone());
-            }
+            publisher.publish_issuers(ns, &wires[1..]);
         }
         true
     }
@@ -365,7 +396,7 @@ impl Follower {
         else {
             return Ok(());
         };
-        self.serve_kept_issuers(ns);
+        self.cache_kept_issuers(ns);
         let cancel = tokio_util::sync::CancellationToken::new();
         let _faces = cancel.clone().drop_guard();
         let validator = crate::root::enc::validator(&self.engine, &self.keyring, &cancel);
