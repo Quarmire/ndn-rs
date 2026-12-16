@@ -205,36 +205,6 @@ pub(crate) fn is_grant_of(ns: &Name, key: &Name, name: &Name) -> bool {
         && name.components()[prefix.len()].value.len() == 16
 }
 
-/// The escrow key of a kit whose recovery key is `kit_public` (raw
-/// Ed25519, or its SPKI): `<ns>/32=enc/ESCROW/<hex KeyId of it>`, so a kit
-/// revoke or a recovery tells the escrow kit from the context.
-pub(crate) fn escrow_key_name(ns: &Name, kit_public: &[u8]) -> Option<Name> {
-    let raw: [u8; 32] = match kit_public.try_into() {
-        Ok(raw) => raw,
-        Err(_) => ndn_security::spki::unwrap_ed25519(kit_public)?,
-    };
-    let id = KeyId::of(&raw);
-    Some(
-        packets::prefix(ns)
-            .append("ESCROW")
-            .append(crate::hex(&id.0).as_str()),
-    )
-}
-
-/// The recovery kit `ctx` lists whose escrow key is the code-4 key it lists.
-pub(crate) fn escrow_kit_of(ctx: &SignedTrustContext) -> Option<Name> {
-    let escrow = ctx.keys_with_role(KeyRole::ESCROW).next()?;
-    ctx.keys_with_role(KeyRole::RECOVERY_ANCHOR)
-        .find(|kit| {
-            ctx.anchors()
-                .iter()
-                .find(|a| a.value().key_name() == **kit)
-                .and_then(|a| escrow_key_name(ctx.namespace(), &a.value().public_key))
-                .is_some_and(|name| &name == escrow)
-        })
-        .cloned()
-}
-
 // ── what the root device keeps ─────────────────────────────────────────────
 
 fn local(what: &str, e: impl std::fmt::Display) -> RootError {
@@ -254,19 +224,47 @@ fn delivery_dir(pib_dir: &Path) -> PathBuf {
 }
 
 /// The root device's directory: each device key it knows a delivery key
-/// of, with that delivery-key Data (verified when it was kept).
+/// of, with that delivery-key Data (verified when it was kept). The device
+/// key is the one the entry was kept under ([`keep_delivery`] files it by
+/// that key); an entry whose KeyLocator names another key, or a key whose
+/// identity is not the delivery key's (`<identity>/32=enc/<id>`), is no
+/// entry of anyone's: it is skipped (logged), so the catch-up pass fetches
+/// the device's own delivery key in its place.
 pub fn directory(pib_dir: &Path) -> Result<Vec<(Name, Data)>, RootError> {
-    let read = packets::read_packets(&delivery_dir(pib_dir))
-        .map_err(|e| local("the directory cannot be read", e))?;
+    let dir = delivery_dir(pib_dir);
+    let read = packets::read_packets(&dir).map_err(|e| local("the directory cannot be read", e))?;
     Ok(read
         .into_iter()
-        .filter_map(|(_, wire)| {
+        .filter_map(|(path, wire)| {
             let data = Data::decode(wire).ok()?;
-            let locator: Arc<Name> = data.sig_info()?.key_locator_name()?;
-            let device = key_name_of(locator.as_ref());
-            Some((device, data))
+            let device = data
+                .sig_info()
+                .and_then(|s| s.key_locator_name())
+                .map(|locator| key_name_of(locator.as_ref()));
+            match device {
+                Some(device)
+                    if path == packets::packet_path(&dir, &device)
+                        && identity_of(&device) == identity_of(&data.name) =>
+                {
+                    Some((device, data))
+                }
+                _ => {
+                    tracing::warn!(target: "security", entry = %path.display(), name = %data.name, "a directory entry not signed by the device key it is kept under is skipped; the catch-up pass fetches that device's own delivery key");
+                    None
+                }
+            }
         })
         .collect())
+}
+
+/// The identity of a device key (`<identity>/KEY/<id>`) or of a delivery
+/// key (`<identity>/32=enc/<id>`): the name without its last two components.
+fn identity_of(name: &Name) -> Name {
+    Name::from_components(
+        name.components()[..name.len().saturating_sub(2)]
+            .iter()
+            .cloned(),
+    )
 }
 
 /// Keep `data`, the delivery key of `device_key`, in the directory (in
@@ -797,11 +795,7 @@ pub(crate) async fn ensure_own_delivery(pib: &FilePib, ns: &Name) -> Result<(), 
     {
         return Ok(());
     }
-    let identity = Name::from_components(
-        device_key.components()[..device_key.len().saturating_sub(2)]
-            .iter()
-            .cloned(),
-    );
+    let identity = identity_of(&device_key);
     let (name, public) = keys.make_delivery(&identity).map_err(refused)?;
     let wire = sign_packet(
         &device,
@@ -873,7 +867,7 @@ pub(crate) async fn make_escrow(
     seed: &ndn_cert::RecoverySeed,
     kit_public: &[u8],
 ) -> Result<Escrow, RootError> {
-    let name = escrow_key_name(ns, kit_public)
+    let name = ndn_security::escrow_key_name(ns, kit_public)
         .ok_or_else(|| local("the kit's key is not an Ed25519 key", "no escrow key name"))?;
     let public = seed.escrow_key();
     let cert = certify(pib, ns, &name, &public).await?;
@@ -938,7 +932,7 @@ pub(crate) fn open_escrowed(
     let Some(escrow) = held.keys_with_role(KeyRole::ESCROW).next() else {
         return Ok(Vec::new());
     };
-    if escrow_key_name(ns, kit_public).as_ref() != Some(escrow) {
+    if ndn_security::escrow_key_name(ns, kit_public).as_ref() != Some(escrow) {
         return Ok(Vec::new());
     }
     let keys = enc_keys(pib);
@@ -1042,6 +1036,17 @@ impl RootGrants {
                 "a delivery key of a device that is neither admin nor member is never kept",
             )
             .with("key", &delivery.subject_key));
+        }
+        let signer = delivery
+            .data
+            .sig_info()
+            .and_then(|s| s.key_locator_name())
+            .map(|locator| key_name_of(locator.as_ref()));
+        if signer.as_ref() != Some(&delivery.subject_key) {
+            return Err(local(
+                "a delivery key whose KeyLocator does not name the joiner's key is never kept",
+                format_args!("{} for {}", delivery.data.name, delivery.subject_key),
+            ));
         }
         keep_delivery(self.pib.root(), &delivery.subject_key, delivery.data.raw())
             .map_err(|e| local("a delivery key was not kept", e))?;
@@ -1274,11 +1279,7 @@ impl Inner {
     /// `<device>/32=enc/<id>`, an X25519 SPKI, signed by `device_key`, valid
     /// under the held context.
     async fn fetch_delivery(&self, device_key: &Name) -> Option<Data> {
-        let identity = Name::from_components(
-            device_key.components()[..device_key.len().saturating_sub(2)]
-                .iter()
-                .cloned(),
-        );
+        let identity = identity_of(device_key);
         let under = identity.append_component(keyword(b"enc"));
         let data = fetch(&self.engine, under.clone(), true).await;
         let data = data?;

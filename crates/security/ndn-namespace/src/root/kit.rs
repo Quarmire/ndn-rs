@@ -645,22 +645,23 @@ pub async fn revoke(
         .with("namespace", root.store.namespace())
         .with("version", root.context.version()));
     }
-    let mut to_end = prepare(pib_dir, &root, &ending)?;
+    let to_end = prepare(pib_dir, &root, &ending)?;
     let ndn_cert::RootDevice {
         store,
         context: ctx,
         data: held_data,
     } = root;
     let namespace = store.namespace().clone();
-    // The escrow kit's end ends escrow: its escrow key is revoked (code 4
-    // dropped) and the person key rotated, in this version.
-    if super::enc::escrow_kit_of(&ctx).as_ref() == Some(key)
-        && let Some(escrow) = ctx.keys_with_role(KeyRole::ESCROW).next()
-    {
-        to_end.keys.push(escrow.clone());
-    }
+    // The escrow kit's end ends escrow: ndn-cert revokes its escrow key
+    // (code 4 dropped) with the kit, so the person key rotates in this
+    // version.
     let mut revoking = to_end.keys.clone();
     revoking.push(key.clone());
+    if ctx.escrow_kit().as_ref() == Some(key)
+        && let Some(escrow) = ctx.keys_with_role(KeyRole::ESCROW).next()
+    {
+        revoking.push(escrow.clone());
+    }
     let rotation = super::enc::rotation_for(&pib, &ctx, &revoking).await?;
     let root = unlock_root(
         &store,

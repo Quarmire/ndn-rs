@@ -811,6 +811,104 @@ async fn e2_p3_p4_a_revoke_rotates_and_grants_the_rest() {
     root.stop().await;
 }
 
+/// The root's directory entry of `device` replaced by its delivery-key
+/// Data signed again by `device`'s real device key, its KeyLocator naming
+/// `locator`: what a joiner whose software was hostile at enrolment could
+/// have had kept.
+async fn forge_directory_entry(root_pib: &Path, device: &Device, locator: &Name) {
+    let dir = root_pib.join("enc").join("delivery");
+    let (path, data) = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find_map(|path| {
+            let data = Data::decode(Bytes::from(std::fs::read(&path).ok()?)).ok()?;
+            data.name
+                .has_prefix(&device.identity)
+                .then_some((path, data))
+        })
+        .expect("the device's directory entry");
+    let key = device
+        .vault
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&device.identity))
+        .unwrap();
+    let signer = device.vault.signer(&key).unwrap();
+    let forged =
+        ndn_packet::encode::DataBuilder::new((*data.name).clone(), data.content().unwrap())
+            .sign_fallible(signer.sig_type(), Some(locator), |region| {
+                let (s, region) = (Arc::clone(&signer), region.to_vec());
+                async move { s.sign(&region).await }
+            })
+            .await
+            .unwrap();
+    std::fs::write(&path, &forged).unwrap();
+}
+
+/// Review H1: a member whose directory entry carries a KeyLocator naming
+/// another device is still known as itself: once revoked it is no target,
+/// and its delivery secret opens none of the next key's grants; the
+/// catch-up pass replaces a bad entry of a device it serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn h1_a_foreign_key_locator_never_keeps_a_revoked_member_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let tv = Device::new(&root.engine, "/home/bob/member/tv", true).await;
+    tv.enroll(root.invite("member")).await;
+    let key_of = |device: &Device| {
+        device
+            .vault
+            .keys()
+            .unwrap()
+            .into_iter()
+            .find(|k| k.has_prefix(&device.identity))
+            .unwrap()
+    };
+    // The phone's entry names the admin's key.
+    forge_directory_entry(&root.pib, &phone, &key_of(&laptop)).await;
+
+    let revoked = revoke(&root, &phone.identity, &root.running()).await;
+    let rotated = revoked.enc.expect("the version rotates");
+    assert_eq!(
+        rotated.grants, 3,
+        "the root device, the admin and the tv: {rotated:?}"
+    );
+    let held = root.held();
+    let new = current(&held);
+    laptop.refresh().await;
+    until("the admin opens its grant of the new key", || {
+        laptop.holds(&new)
+    })
+    .await;
+    let cert = resolved(&laptop, &held, &new).await;
+    let after = grants(&laptop, &new).await;
+    assert!(
+        !opens_any(&phone, &after, &cert),
+        "the revoked member opens none"
+    );
+
+    // The catch-up pass fetches the tv's own entry in place of a bad one.
+    let ghost = n("/home/bob/member/ghost/KEY/x");
+    forge_directory_entry(&root.pib, &tv, &ghost).await;
+    root.enc.pass().await;
+    let directory = enc::directory(&root.pib).unwrap();
+    assert!(
+        directory.iter().any(|(device, _)| *device == key_of(&tv)),
+        "{directory:?}"
+    );
+    assert!(
+        directory.iter().all(|(device, _)| *device != ghost),
+        "{directory:?}"
+    );
+    root.stop().await;
+}
+
 /// e6: a CanBePrefix Interest for the key's name answers its certificate
 /// (X25519 SPKI), never a grant or a set, after a rotation and a pairing.
 #[tokio::test(flavor = "multi_thread")]

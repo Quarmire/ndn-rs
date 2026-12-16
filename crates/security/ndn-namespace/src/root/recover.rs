@@ -1038,8 +1038,6 @@ async fn prepare(
         }
         _ => None,
     };
-    let escrow_kit = super::enc::escrow_kit_of(&held);
-
     // 3. The new root device: never on the kit's token, which must sign
     //    N+1 after the new root exists.
     let mut root = new_root_store(&root_choice, secrets, keeper).await?;
@@ -1056,7 +1054,6 @@ async fn prepare(
         cuts,
         &root,
         at,
-        escrow_kit.as_ref(),
         rotation.as_ref().map(|(r, _)| r),
     )
     .await;
