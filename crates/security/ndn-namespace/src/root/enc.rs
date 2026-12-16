@@ -225,7 +225,7 @@ fn delivery_dir(pib_dir: &Path) -> PathBuf {
 
 /// The root device's directory: each device key it knows a delivery key
 /// of, with that delivery-key Data (verified when it was kept). The device
-/// key is the one the entry was kept under ([`keep_delivery`] files it by
+/// key is the one the entry was kept under (`keep_delivery` files it by
 /// that key); an entry whose KeyLocator names another key, or a key whose
 /// identity is not the delivery key's (`<identity>/32=enc/<id>`), is no
 /// entry of anyone's: it is skipped (logged), so the catch-up pass fetches

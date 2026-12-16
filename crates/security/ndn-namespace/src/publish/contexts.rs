@@ -485,7 +485,7 @@ impl PublishedContexts {
     }
 
     /// Serve the person encryption packets `packets` (Data wires) of
-    /// `namespace` under `<ns>/32=enc` ([`super::enc::admits`] decides which
+    /// `namespace` under `<ns>/32=enc` (the publisher's `admits` decides which
     /// are kept), beside its versions. Nothing is served for a namespace
     /// this publisher does not publish. Returns how many are newly served.
     pub fn publish_enc(&self, namespace: &Name, packets: &[Bytes]) -> usize {

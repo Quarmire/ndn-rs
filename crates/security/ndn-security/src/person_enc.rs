@@ -10,7 +10,7 @@
 //!   sealed and opened, and [`EncKeys::agree`] answers, inside it. The
 //!   escrow secret is derived from a recovery seed per call and never kept.
 //! - [`EncGrant`] is the content of a grant Data
-//!   `<ns>/32=enc/32=grant/<kid>/<r>` ([`ENC_GRANT`](crate::trust_context::tlv::ENC_GRANT)).
+//!   `<ns>/32=enc/32=grant/<kid>/<r>` ([`ENC_GRANT`]).
 //!
 //! Refusals are [`Refused`] whose `why` starts with the code
 //! (`enc-no-key: …`); the reasons are listed in `docs/specs/next-step.md` §6.
