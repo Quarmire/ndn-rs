@@ -1,0 +1,1570 @@
+//! The person encryption key on root devices and member devices (stage 1d,
+//! SHAPES-DATA-CORE §13.1d): the first key at `init`, rotation in every
+//! revoking version, grants at pairing, at rotation and by the catch-up
+//! pass, the outbox, renewal, escrow kits and recoveries — over `root::init`
+//! in tempdir PIBs, a root device running its CA on an engine, and devices
+//! on engines of their own joined to it by a face.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_app::EngineAppExt as _;
+use ndn_cert::report::{ContextRefreshInfo, TrustRefusal, code};
+use ndn_cert::roles::Role;
+use ndn_cert::{
+    KitFormat, OldRoot, PolicyInput, RequestStore, RootSecret, YubikeyKit, read_stored_context,
+};
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
+use ndn_face::local::InProcFace;
+use ndn_namespace::admin::SinkError;
+use ndn_namespace::ca_host::{CaHost, CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
+use ndn_namespace::publish::{OwnCertificates, PublishedContexts};
+use ndn_namespace::root::device::{Adoption, DeviceSession, Reach, RecoveryLink};
+use ndn_namespace::root::enc::{self, EncRotated, RootEnc};
+use ndn_namespace::root::end_keys::Ending;
+use ndn_namespace::root::init::{InitNamespace, InitRequest, RootStoreChoice};
+use ndn_namespace::root::kit::{KitRequest, KitSpec};
+use ndn_namespace::root::recover::{Recertify, RecoverFrom, RecoverRequest};
+use ndn_namespace::root::{RootError, RunningDevice, SecretKind, SecretRequest, SecretSource};
+use ndn_namespace::{
+    Activation, ContextStore, KeyVault, Participant, ParticipantParts, PibContextStore,
+};
+use ndn_packet::encode::InterestBuilder;
+use ndn_packet::{Data, Name};
+use ndn_security::{
+    Certificate, EncKeys, FilePib, KeyRole, KeyUnavailable, PibError, SecurityManager,
+    SignedTrustContext, Signer,
+};
+use parking_lot::Mutex;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+const NS: &str = "/home/bob";
+
+fn n(s: &str) -> Name {
+    s.parse().unwrap()
+}
+
+fn ns() -> Name {
+    n(NS)
+}
+
+/// Wait, at most 15 s, until `done` holds (durable state another task
+/// writes); panics naming `what` otherwise.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ── secrets, the running device ────────────────────────────────────────────
+
+/// Every passphrase is `pw`; kit words are those set.
+#[derive(Default)]
+struct Secrets {
+    words: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl SecretSource for Secrets {
+    async fn secret(&self, request: &SecretRequest) -> Result<RootSecret, RootError> {
+        match request.kind {
+            SecretKind::RootPassphrase | SecretKind::KitPassphrase => {
+                Ok(RootSecret::new(b"pw".to_vec()))
+            }
+            SecretKind::KitWords => self
+                .words
+                .lock()
+                .clone()
+                .map(|w| RootSecret::new(w.into_bytes()))
+                .ok_or_else(|| RootError::new(code::SECRET_UNAVAILABLE, "no words")),
+            _ => Err(RootError::new(
+                code::SECRET_UNAVAILABLE,
+                "not in these tests",
+            )),
+        }
+    }
+}
+
+/// The running device on a PIB: a participant, or nothing running.
+struct Running {
+    pib: PathBuf,
+    p: Option<Arc<Participant>>,
+}
+
+#[async_trait::async_trait]
+impl RunningDevice for Running {
+    fn address(&self) -> String {
+        "in-process".into()
+    }
+
+    async fn reach(&self) -> Result<Reach, RootError> {
+        Ok(match &self.p {
+            Some(p) => Reach::Running(Box::new(Session {
+                pib: self.pib.clone(),
+                p: Arc::clone(p),
+            })),
+            None => Reach::NotRunning {
+                error: "nothing listens".into(),
+            },
+        })
+    }
+}
+
+struct Session {
+    pib: PathBuf,
+    p: Arc<Participant>,
+}
+
+fn refused(refusal: TrustRefusal) -> RootError {
+    let mut e = RootError::new(code::DEVICE_FAILED, refusal.reason.clone());
+    e.refusal = refusal;
+    e
+}
+
+#[async_trait::async_trait]
+impl DeviceSession for Session {
+    async fn pib(&self) -> Result<PathBuf, RootError> {
+        Ok(self.pib.clone())
+    }
+
+    async fn take(&self, data: &Data) -> Result<ContextRefreshInfo, SinkError<RootError>> {
+        ndn_namespace::keep::apply_update(&self.p, data.raw().clone())
+            .await
+            .map_err(SinkError::Refused)
+    }
+
+    async fn refresh(&self, namespace: &Name) -> Result<Option<ContextRefreshInfo>, RootError> {
+        if self.p.keyring().version_of(namespace).is_none() {
+            return Ok(None);
+        }
+        let mut results =
+            ndn_namespace::refresh::refresh_contexts(&self.p, Some(namespace.clone()))
+                .await
+                .map_err(refused)?;
+        Ok(results.pop())
+    }
+
+    async fn adopt(&self, adoption: &Adoption<'_>) -> Result<u64, RootError> {
+        let link = ndn_cert::AnchorLink::from_envelope(&adoption.link())
+            .map_err(|e| RootError::new(code::LINK_INVALID, "no link").with("error", e))?;
+        let adopted = match adoption.introduced() {
+            Some(lineage) => ndn_namespace::keep::adopt_introduced(&self.p, &link, &lineage).await,
+            None => ndn_namespace::keep::adopt_link(&self.p, &link).await,
+        };
+        adopted.map(|info| info.version).map_err(refused)
+    }
+
+    async fn forget(&self, namespace: &Name) -> Result<(), RootError> {
+        ndn_namespace::keep::forget(&self.p, namespace, &[])
+            .await
+            .map(drop)
+            .map_err(refused)
+    }
+
+    async fn route(
+        &self,
+        _namespace: &Name,
+        endpoints: &[std::net::SocketAddr],
+    ) -> Result<Vec<RecoveryLink>, RootError> {
+        Ok(endpoints
+            .iter()
+            .map(|e| RecoveryLink(e.to_string()))
+            .collect())
+    }
+
+    async fn unroute(&self, _namespace: &Name, _links: &[RecoveryLink]) {}
+}
+
+// ── a device's keys ────────────────────────────────────────────────────────
+
+/// A device's keys in the PIB at `root`, as a host keeps them.
+struct TestVault {
+    root: PathBuf,
+}
+
+impl TestVault {
+    fn pib(&self) -> Result<FilePib, String> {
+        FilePib::create(&self.root, None, ndn_security::keeper::KeyStore::File)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl KeyVault for TestVault {
+    fn location(&self) -> String {
+        self.root.display().to_string()
+    }
+    fn default_identity(&self) -> Result<Option<Name>, String> {
+        Ok(self.pib()?.get_default_identity().ok().flatten())
+    }
+    fn request_store(&self) -> Result<RequestStore, String> {
+        RequestStore::open(self.root.join("requests")).map_err(|e| e.to_string())
+    }
+    fn generate(&self, key: &Name) -> Result<Arc<dyn Signer>, String> {
+        Ok(Arc::new(
+            self.pib()?
+                .generate_ed25519(key)
+                .map_err(|e| e.to_string())?,
+        ))
+    }
+    fn keep_pending(&self, _: &Name) -> Result<(), String> {
+        Ok(())
+    }
+    fn signer(&self, key: &Name) -> Result<Arc<dyn Signer>, KeyUnavailable> {
+        self.pib()
+            .map_err(KeyUnavailable::Unreadable)?
+            .get_signer(key)
+            .map_err(|e| KeyUnavailable::Gone(e.to_string()))
+    }
+    fn discard(&self, key: &Name) -> Result<(), String> {
+        self.pib()?.delete_key(key).map_err(|e| e.to_string())
+    }
+    fn store_certificate(&self, key: &Name, cert: &Data) -> Result<(), String> {
+        self.pib()?
+            .store_issued_cert(key, cert.raw())
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    fn make_default(&self, identity: &Name) -> Result<(), String> {
+        self.pib()?
+            .set_default_identity(identity)
+            .map_err(|e| e.to_string())
+    }
+    fn keep_issuers(&self, issuers: &[Data]) -> Result<(), String> {
+        ndn_cert::issuers::keep_issuer_certs(&self.root, issuers)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    fn issuers(&self) -> Vec<Bytes> {
+        ndn_cert::issuers::stored_issuer_certs(&self.root)
+    }
+    fn keys(&self) -> Result<Vec<Name>, String> {
+        match FilePib::open(&self.root, None) {
+            Ok(pib) => pib.list_keys().map_err(|e| e.to_string()),
+            Err(PibError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn certificate(&self, key: &Name) -> Option<Certificate> {
+        FilePib::open(&self.root, None).ok()?.get_cert(key).ok()
+    }
+    fn issued_certificate(&self, key: &Name) -> Result<Option<Bytes>, String> {
+        self.pib()?.get_issued_cert(key).map_err(|e| e.to_string())
+    }
+    fn activate(&self, _: &Name, _: &Name, _: Arc<dyn Signer>, first: bool) -> Activation {
+        Activation {
+            signing_now: true,
+            node_identity: first,
+            at_next_start: Vec::new(),
+        }
+    }
+}
+
+// ── nodes ──────────────────────────────────────────────────────────────────
+
+/// An engine with a security manager (content store off: every fetch
+/// reaches its producer).
+async fn engine() -> (ForwarderEngine, ShutdownHandle, Arc<SecurityManager>) {
+    let mgr = Arc::new(SecurityManager::new());
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .security_profile(ndn_security::SecurityProfile::Disabled)
+        .security(Arc::clone(&mgr))
+        .build()
+        .await
+        .expect("engine builds");
+    engine.cs().set_admit(false);
+    engine.cs().set_serve(false);
+    (engine, shutdown, mgr)
+}
+
+/// A participant on `engine` keeping contexts at `pib`: every stored
+/// version held, published (contexts and encryption packets) and its own
+/// certificates `own` served.
+fn participant(
+    engine: &ForwarderEngine,
+    mgr: &SecurityManager,
+    pib: &Path,
+    own: Vec<Bytes>,
+    cas: Vec<Arc<ndn_cert::CaState>>,
+    cancel: &CancellationToken,
+    tasks: &TaskTracker,
+) -> (Arc<Participant>, PublishedContexts) {
+    let store = PibContextStore::new(pib);
+    let keyring = Arc::clone(mgr.keyring());
+    for stored in store.stored_contexts().unwrap_or_default() {
+        if let Ok((ctx, _)) = stored.read {
+            let _ = keyring.adopt(Arc::new(ctx));
+        }
+    }
+    let face_id = engine.faces().alloc_id();
+    let (face, publisher) = ndn_namespace::publish::prepare(&store, face_id);
+    engine.add_face(face, cancel.child_token());
+    let published = publisher.spawn(engine, cancel.child_token(), tasks);
+    let own_certs = OwnCertificates::spawn(engine, own, &[], &keyring, cancel.child_token(), tasks);
+    let p = Arc::new(Participant::new(ParticipantParts {
+        engine: engine.clone(),
+        keyring,
+        store: Arc::new(store),
+        publisher: Some(published.clone()),
+        own_certs: Some(own_certs),
+        sync: None,
+        cas,
+        words: Default::default(),
+    }));
+    (p, published)
+}
+
+/// Join `a` and `b` by one face each; `a` routes `to_b` toward `b`, `b`
+/// routes `to_a` toward `a`.
+fn join(a: &ForwarderEngine, to_b: &[Name], b: &ForwarderEngine, to_a: &[Name]) {
+    let cancel = CancellationToken::new();
+    let a_id = a.faces().alloc_id();
+    let (a_face, a_handle) = InProcFace::new(a_id, 256);
+    a.add_face(a_face, cancel.clone());
+    let b_id = b.faces().alloc_id();
+    let (b_face, b_handle) = InProcFace::new(b_id, 256);
+    b.add_face(b_face, cancel.clone());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(pkt) = a_handle.recv() => { let _ = b_handle.send(pkt).await; }
+                Some(pkt) = b_handle.recv() => { let _ = a_handle.send(pkt).await; }
+                else => return,
+            }
+        }
+    });
+    for name in to_b {
+        a.fib().add_nexthop(name, a_id, 0);
+    }
+    for name in to_a {
+        b.fib().add_nexthop(name, b_id, 0);
+    }
+}
+
+/// Join the device engine `device` (its identity `identity`) to the root
+/// device's restarted engine `root`, in place of the link to the stopped
+/// one.
+fn rejoin(device: &ForwarderEngine, root: &ForwarderEngine, identity: &Name) {
+    device.fib().remove_prefix(&ns());
+    join(device, &[ns()], root, std::slice::from_ref(identity));
+}
+
+/// Bob's root device: the PIB `root::init` made, running its CA, its
+/// participant and its encryption duties on one engine.
+struct Root {
+    pib: PathBuf,
+    engine: ForwarderEngine,
+    shutdown: ShutdownHandle,
+    host: CaHost,
+    p: Arc<Participant>,
+    enc: RootEnc,
+    cancel: CancellationToken,
+}
+
+/// Make `/home/bob` in `pib` (members and admins by invite alone).
+async fn init(pib: &Path) -> ndn_namespace::root::init::Initialized {
+    ndn_namespace::root::init::init(
+        InitRequest {
+            pib_dir: pib.to_path_buf(),
+            namespace: InitNamespace::Named(ns()),
+            device: "desk".into(),
+            force: false,
+            stated: PolicyInput {
+                approval_roles: Some(Vec::new()),
+                ..Default::default()
+            },
+            root: RootStoreChoice::File,
+            keeper: None,
+            key_store: Some(ndn_security::keeper::KeyStore::File),
+        },
+        &Secrets::default(),
+    )
+    .await
+    .expect("init")
+}
+
+fn ca_cfg(pib: &Path) -> CaHostConfig {
+    CaHostConfig {
+        identity: n("/home/bob/CA"),
+        prefix: ns(),
+        key: CaKey::Pib {
+            pib_root: pib.to_path_buf(),
+        },
+        lifetimes: RoleLifetimes::uniform(Duration::from_secs(90 * 86_400)),
+        renewable: vec![Role::Admin, Role::Member, Role::Node],
+        approval: PolicyInput::default(),
+        approval_request_ttl: Duration::from_secs(7 * 86_400),
+        challenges: Vec::new(),
+        require_attestation: None,
+        emit_attestations: false,
+        pairing: Default::default(),
+        info: "bob".into(),
+    }
+}
+
+/// Every certificate the root PIB keeps (its device, the CA, the root).
+fn pib_certs(pib: &Path) -> Vec<Bytes> {
+    let pib = FilePib::open(pib, None).unwrap();
+    pib.list_keys()
+        .unwrap()
+        .iter()
+        .filter_map(|k| pib.get_cert(k).ok())
+        .filter_map(|c| c.data_wire())
+        .collect()
+}
+
+impl Root {
+    /// Start the root device on the PIB at `pib` (a restart is another
+    /// call): its encryption duties' start pass has run when this returns.
+    async fn start(pib: &Path) -> Root {
+        let (engine, shutdown, mgr) = engine().await;
+        let cancel = CancellationToken::new();
+        let tasks = TaskTracker::new();
+        let prepared =
+            PreparedCa::prepare(ca_cfg(pib), Arc::new(PibContextStore::new(pib)), None, None)
+                .await
+                .expect("CA prepares");
+        let host = prepared.start(&engine, cancel.clone()).expect("CA starts");
+        let (p, published) = participant(
+            &engine,
+            &mgr,
+            pib,
+            pib_certs(pib),
+            vec![Arc::clone(host.state())],
+            &cancel,
+            &tasks,
+        );
+        let enc = host.run_enc(published);
+        enc.started().await;
+        Root {
+            pib: pib.to_path_buf(),
+            engine,
+            shutdown,
+            host,
+            p,
+            enc,
+            cancel,
+        }
+    }
+
+    fn running(&self) -> Running {
+        Running {
+            pib: self.pib.clone(),
+            p: Some(Arc::clone(&self.p)),
+        }
+    }
+
+    fn held(&self) -> SignedTrustContext {
+        read_stored_context(&self.pib, &ns()).unwrap().unwrap().0
+    }
+
+    fn invite(&self, role: &str) -> String {
+        let request = ndn_cert::InviteRequest {
+            role: role.into(),
+            ..Default::default()
+        };
+        self.host
+            .invites()
+            .create(&request, "test")
+            .expect("invite")
+            .link
+    }
+
+    async fn stop(self) {
+        self.host.stop().await;
+        self.cancel.cancel();
+        self.shutdown.shutdown().await;
+    }
+}
+
+/// The current person key a context lists.
+fn current(ctx: &SignedTrustContext) -> Name {
+    ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION)
+        .next()
+        .expect("a code-3 entry")
+        .clone()
+}
+
+/// A device of Bob's: its own engine and PIB, joined to the root's engine.
+struct Device {
+    _dir: TempDir,
+    p: Arc<Participant>,
+    vault: TestVault,
+    keys: EncKeys,
+    identity: Name,
+    _shutdown: ShutdownHandle,
+}
+
+impl Device {
+    /// A device that will be `identity`, joined to `root`; with
+    /// `encryption`, it holds its `EncKeys` before it enrolls (a 1d host).
+    async fn new(root: &ForwarderEngine, identity: &str, encryption: bool) -> Device {
+        let dir = tempfile::tempdir().unwrap();
+        let pib = dir.path().join("pib");
+        let (engine, shutdown, mgr) = engine().await;
+        join(&engine, &[ns()], root, &[n(identity)]);
+        let (p, _) = participant(
+            &engine,
+            &mgr,
+            &pib,
+            Vec::new(),
+            Vec::new(),
+            &CancellationToken::new(),
+            &TaskTracker::new(),
+        );
+        let vault = TestVault { root: pib.clone() };
+        let keys = EncKeys::open(Arc::new(
+            FilePib::create(&pib, None, ndn_security::keeper::KeyStore::File).unwrap(),
+        ));
+        let device = Device {
+            _dir: dir,
+            p,
+            vault,
+            keys,
+            identity: n(identity),
+            _shutdown: shutdown,
+        };
+        if encryption {
+            device.hold().await;
+        }
+        device
+    }
+
+    /// The host hands the device its `EncKeys` (a start on 1d).
+    async fn hold(&self) {
+        let keys = EncKeys::open(Arc::new(
+            FilePib::create(&self.vault.root, None, ndn_security::keeper::KeyStore::File).unwrap(),
+        ));
+        self.p
+            .hold_enc_keys(keys, &self.vault)
+            .await
+            .expect("encryption keys held");
+    }
+
+    /// Enroll with `link`; the outcome (an admin's request waits for an
+    /// approval: [`enroll_admin`](Self::enroll_admin)).
+    async fn enroll(&self, link: String) -> ndn_cert::report::EnrollOutcome {
+        ndn_namespace::enroll::enroll(
+            &self.p,
+            &self.vault,
+            ndn_cert::report::EnrollRequest {
+                link_uri: link,
+                identity: self.identity.clone(),
+                force: false,
+            },
+        )
+        .await
+        .expect("enrolled")
+    }
+
+    /// Enroll as an admin of `root`: invited, the request approved by the
+    /// root's local operator, the device waiting for the decision.
+    async fn enroll_admin(&self, root: &Root) {
+        let ndn_cert::report::EnrollOutcome::Pending(pending) =
+            self.enroll(root.invite("admin")).await
+        else {
+            return;
+        };
+        root.host
+            .approvals()
+            .expect("admins by approval")
+            .decide_locally(&pending.code, ndn_cert::Decision::Approve, "test")
+            .expect("approved");
+        let waited = ndn_namespace::approval_wait::wait_for_decision(
+            &self.p,
+            &self.vault,
+            &pending.key,
+            Some(std::time::Instant::now() + Duration::from_secs(15)),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(waited, ndn_namespace::approval_wait::Waited::Ended(_)),
+            "the admin's request ended"
+        );
+    }
+
+    fn holds(&self, key: &Name) -> bool {
+        self.keys.held().unwrap().iter().any(|(k, _)| k == key)
+    }
+
+    /// This device's delivery key, if it made one.
+    fn delivery(&self) -> Option<Name> {
+        let under = self.identity.clone().append_component(enc_component());
+        self.keys
+            .held()
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .find(|k| k.has_prefix(&under))
+    }
+
+    async fn refresh(&self) {
+        ndn_namespace::refresh::refresh_contexts(&self.p, Some(ns()))
+            .await
+            .expect("refreshed");
+    }
+
+    async fn fetch(&self, name: Name, prefix: bool) -> Option<Data> {
+        let cancel = CancellationToken::new();
+        let _face = cancel.clone().drop_guard();
+        let mut consumer = self.p.engine().app_consumer(cancel);
+        let mut interest = InterestBuilder::new(name).must_be_fresh();
+        if prefix {
+            interest = interest.can_be_prefix();
+        }
+        consumer.fetch_with(interest).await.ok()
+    }
+}
+
+fn enc_component() -> ndn_packet::NameComponent {
+    ndn_packet::NameComponent::keyword(Bytes::from_static(b"enc"))
+}
+
+fn kid(key: &Name) -> ndn_packet::NameComponent {
+    key.components().last().unwrap().clone()
+}
+
+/// `<ns>/32=enc/32=grant/<kid>`.
+fn grants_of(key: &Name) -> Name {
+    ns().append_component(enc_component())
+        .append_component(ndn_packet::NameComponent::keyword(Bytes::from_static(
+            b"grant",
+        )))
+        .append_component(kid(key))
+}
+
+/// The grants of `key` the newest set `device` fetches names.
+async fn grants(device: &Device, key: &Name) -> Vec<Data> {
+    let set_prefix = grants_of(key).append_component(ndn_packet::NameComponent::keyword(
+        Bytes::from_static(b"set"),
+    ));
+    let set = device.fetch(set_prefix, true).await.expect("a grant set");
+    let content = set.content().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for r in content.chunks(16) {
+        let name = grants_of(key).append_component(ndn_packet::NameComponent::generic(
+            Bytes::copy_from_slice(r),
+        ));
+        out.push(device.fetch(name, false).await.expect("each grant listed"));
+    }
+    out
+}
+
+/// Whether any of `grants` opens with `device`'s delivery key.
+fn opens_any(device: &Device, grants: &[Data], cert: &ndn_security::PersonEncKey) -> bool {
+    let Some(via) = device.delivery() else {
+        return false;
+    };
+    grants
+        .iter()
+        .any(|g| device.keys.apply_grant(g, cert, &via).is_ok())
+}
+
+/// The person key `key`'s certificate, fetched and resolved under `ctx`.
+async fn resolved(
+    device: &Device,
+    ctx: &SignedTrustContext,
+    key: &Name,
+) -> ndn_security::PersonEncKey {
+    let cert = device.fetch(key.clone(), true).await.expect("certificate");
+    let cancel = CancellationToken::new();
+    let _faces = cancel.clone().drop_guard();
+    let engine = device.p.engine();
+    let cache = engine.security().unwrap().cert_cache_arc();
+    let fetcher = ndn_app::engine_cert_fetcher(engine, Arc::clone(&cache), cancel.clone());
+    let validator = ndn_security::Validator::with_keyring(
+        Arc::clone(device.p.keyring()),
+        cache,
+        Some(fetcher),
+        8,
+    );
+    ndn_security::resolve(ctx, &cert, &validator, now_ms())
+        .await
+        .expect("resolves")
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+async fn revoke(
+    root: &Root,
+    device: &Name,
+    running: &Running,
+) -> ndn_namespace::root::revoke::Revoked {
+    let plan =
+        ndn_namespace::root::revoke::plan(&root.pib, None, device, None, None).expect("plan");
+    ndn_namespace::root::revoke::revoke(
+        plan,
+        device,
+        Ending::none(),
+        &root.pib,
+        running,
+        &Secrets::default(),
+    )
+    .await
+    .expect("revoked")
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+/// p2, e5: a member joiner holds the current key from its SUCCESS grant, its
+/// secret's public key is the certificate's, and the published grant set
+/// lists it; a guest joiner that sends a delivery key anyway gets no grant
+/// and no directory entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn p2_e5_a_member_holds_the_key_from_its_pairing_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    assert!(phone.holds(&key), "the member holds {key} from SUCCESS");
+    let cert = resolved(&phone, &root.held(), &key).await;
+    let listed = grants(&phone, &key).await;
+    assert!(
+        opens_any(&phone, &listed, &cert),
+        "the published set lists its grant"
+    );
+
+    let tv = Device::new(&root.engine, "/home/bob/guest/tv", true).await;
+    tv.enroll(root.invite("guest")).await;
+    assert!(!tv.holds(&key));
+    assert!(tv.delivery().is_none(), "a guest makes no delivery key");
+    let directory = enc::directory(&root.pib).unwrap();
+    assert!(
+        directory
+            .iter()
+            .all(|(device, _)| !device.has_prefix(&n("/home/bob/guest"))),
+        "{directory:?}"
+    );
+    assert!(
+        directory
+            .iter()
+            .any(|(device, _)| device.has_prefix(&phone.identity))
+    );
+    root.stop().await;
+}
+
+/// e2, p3, p4: revoking a member rotates the key in the same version, the
+/// old one revoked; the grants go to the root device and the admin only;
+/// the admin adopts N+1, fetches the set and opens its grant, holding old
+/// and new; the revoked member's delivery secret opens none of them and it
+/// still holds the old key.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2_p3_p4_a_revoke_rotates_and_grants_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let old = current(&root.held());
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let tv = Device::new(&root.engine, "/home/bob/guest/tv", true).await;
+    tv.enroll(root.invite("guest")).await;
+    assert!(laptop.holds(&old) && phone.holds(&old));
+
+    let revoked = revoke(&root, &phone.identity, &root.running()).await;
+    let rotated: EncRotated = revoked.enc.clone().expect("the version rotates");
+    assert_eq!(
+        rotated.grants, 2,
+        "the root device and the admin: {rotated:?}"
+    );
+    assert_eq!(rotated.retired.as_ref(), Some(&old));
+    assert!(rotated.revoked);
+    let held = root.held();
+    let new = current(&held);
+    assert_eq!(new, rotated.key);
+    assert_ne!(new, old);
+    assert!(
+        held.is_revoked(&old),
+        "the old key is revoked without a cut"
+    );
+
+    laptop.refresh().await;
+    until("the admin opens its grant of the new key", || {
+        laptop.holds(&new)
+    })
+    .await;
+    assert!(laptop.holds(&old), "the old key stays held");
+
+    let cert = resolved(&laptop, &held, &new).await;
+    let after = grants(&laptop, &new).await;
+    assert_eq!(after.len(), 2);
+    assert!(
+        !opens_any(&phone, &after, &cert),
+        "the revoked member opens none"
+    );
+    assert!(phone.holds(&old) && !phone.holds(&new));
+    root.stop().await;
+}
+
+/// e6: a CanBePrefix Interest for the key's name answers its certificate
+/// (X25519 SPKI), never a grant or a set, after a rotation and a pairing.
+#[tokio::test(flavor = "multi_thread")]
+async fn e6_only_certificates_answer_under_the_key_name() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    revoke(&root, &phone.identity, &root.running()).await;
+    // The admin adopts N+1 and keeps what it names, which it serves too.
+    let new = current(&root.held());
+    laptop.refresh().await;
+    until("the admin opens its grant of the new key", || {
+        laptop.holds(&new)
+    })
+    .await;
+    for key in [new] {
+        let data = laptop.fetch(key.clone(), true).await.expect("answered");
+        assert!(
+            data.name.has_prefix(&key.clone().append("NDNCERT")),
+            "{}",
+            data.name
+        );
+        assert!(ndn_security::is_x25519_spki(data.content().unwrap()));
+    }
+    root.stop().await;
+}
+
+/// e10: the daemon is stopped when `revoke` signs N+1; the grants wait in
+/// the outbox and are published at its next start; the admin opens its.
+#[tokio::test(flavor = "multi_thread")]
+async fn e10_grants_signed_while_the_daemon_is_stopped_publish_at_its_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    let phone_key_holder = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone_key_holder.enroll(root.invite("member")).await;
+    root.stop().await;
+
+    let stopped = Running {
+        pib: dir.path().to_path_buf(),
+        p: None,
+    };
+    let plan =
+        ndn_namespace::root::revoke::plan(dir.path(), None, &phone_key_holder.identity, None, None)
+            .unwrap();
+    let revoked = ndn_namespace::root::revoke::revoke(
+        plan,
+        &phone_key_holder.identity,
+        Ending::none(),
+        dir.path(),
+        &stopped,
+        &Secrets::default(),
+    )
+    .await
+    .expect("kept for the next start");
+    let new = revoked.enc.expect("rotated").key;
+
+    let root = Root::start(dir.path()).await;
+    rejoin(
+        laptop.p.engine(),
+        &root.engine,
+        &n("/home/bob/admin/laptop"),
+    );
+    laptop.refresh().await;
+    until("the admin opens its grant from the outbox", || {
+        laptop.holds(&new)
+    })
+    .await;
+    root.stop().await;
+}
+
+/// x11, p5: a member that joined without a delivery key (its host held no
+/// `EncKeys` then) makes one at its first start on 1d; it reports
+/// `enc-grant-missing` until the root's next start, whose catch-up pass
+/// grants it the current key.
+#[tokio::test(flavor = "multi_thread")]
+async fn x11_p5_the_catch_up_pass_grants_a_member_paired_without_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", false).await;
+    phone.enroll(root.invite("member")).await;
+    assert!(!phone.holds(&key));
+    phone.hold().await;
+    assert!(phone.delivery().is_some(), "made at its first start on 1d");
+    let missing = ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    assert!(
+        missing
+            .iter()
+            .any(|(_, e)| e.why.starts_with("enc-grant-missing")),
+        "{missing:?}"
+    );
+    root.stop().await;
+
+    let root = Root::start(dir.path()).await;
+    rejoin(phone.p.engine(), &root.engine, &phone.identity);
+    root.enc.pass().await;
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    assert!(phone.holds(&key), "granted by the catch-up pass");
+    root.stop().await;
+}
+
+/// x12: a certificate in its last third is reissued with `v` + 1 for the
+/// same key; no context version is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn x12_renewal_reissues_the_certificate_in_its_last_third() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let before = read_stored_context(dir.path(), &ns()).unwrap().unwrap().0;
+    let key = current(&before);
+    let first = enc::certificate(dir.path(), &ns(), &key)
+        .unwrap()
+        .expect("held");
+    let validity = ndn_cert::ENC_CERT_VALIDITY_MS;
+    // Not due in its first two thirds.
+    let early = now_ms() + validity / 2;
+    assert!(
+        enc::renew(dir.path(), None, &ns(), early)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let late = now_ms() + validity * 3 / 4;
+    let renewed = enc::renew(dir.path(), None, &ns(), late)
+        .await
+        .unwrap()
+        .expect("renewed");
+    let second = enc::certificate(dir.path(), &ns(), &key).unwrap().unwrap();
+    assert_eq!(*second.name, renewed);
+    let version = |d: &Data| d.name.components().last().unwrap().as_version().unwrap();
+    assert_eq!(version(&second), version(&first) + 1);
+    assert_eq!(second.content(), first.content(), "the same key");
+    let after = read_stored_context(dir.path(), &ns()).unwrap().unwrap().0;
+    assert_eq!(after.version(), before.version(), "no context version");
+}
+
+/// e4 (schema half): Data whose KeyLocator names the encryption key or its
+/// certificate is refused by the generated schema; the grant rule takes
+/// only an admin key.
+#[tokio::test(flavor = "multi_thread")]
+async fn e4_the_schema_takes_no_data_signed_by_the_encryption_key() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let ctx = read_stored_context(dir.path(), &ns()).unwrap().unwrap().0;
+    let key = current(&ctx);
+    let cert = key.clone().append("NDNCERT").append_version(1);
+    for data in [
+        "/home/bob/32=obj/a/b",
+        "/home/bob/admin/desk/x",
+        "/home/bob/32=enc/32=grant/a/b",
+    ] {
+        assert!(!ctx.authorizes_hop(&n(data), &key, None), "{data} by {key}");
+        assert!(
+            !ctx.authorizes_hop(&n(data), &cert, None),
+            "{data} by {cert}"
+        );
+    }
+}
+
+/// e12: before `schema update` (a context without rule G) a revoke makes no
+/// key and no grant; after it the first key is listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn e12_no_key_before_the_schema_update_then_the_first_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+    // A namespace made before 1d: its schema has no grant rule, no code 3.
+    let made = ndn_cert::init_namespace_in_pib_with(
+        &pib,
+        &ns(),
+        "desk",
+        false,
+        &ndn_cert::NewRootStore::File,
+        &ndn_cert::NamespacePolicies {
+            approval: ndn_cert::ApprovalPolicy {
+                roles: Vec::new(),
+                invite_also: false,
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    downgrade_schema(dir.path(), &pib, &made).await;
+    let ctx = read_stored_context(dir.path(), &ns()).unwrap().unwrap().0;
+    assert!(!enc::has_rule_g(&ctx));
+
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    assert!(
+        phone
+            .keys
+            .held()
+            .unwrap()
+            .iter()
+            .all(|(k, _)| !ndn_security::is_enc_key_name(&ns(), k))
+    );
+    let revoked = revoke(&root, &phone.identity, &root.running()).await;
+    assert!(revoked.enc.is_none(), "no key without rule G");
+    assert_eq!(
+        root.held()
+            .keys_with_role(KeyRole::PERSON_ENCRYPTION)
+            .count(),
+        0
+    );
+
+    let pib = FilePib::open(&root.pib, None).unwrap();
+    let held = ndn_cert::root_device(&pib, Some(&ns()), "the schema is updated").unwrap();
+    let plan = ndn_namespace::root::schema::plan_update(held, &PolicyInput::default(), false)
+        .expect("plan");
+    let updated = ndn_namespace::root::schema::update(
+        plan,
+        Ending::none(),
+        &root.pib,
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("updated");
+    let first = updated.enc.expect("the first key");
+    assert_eq!(first.retired, None);
+    assert_eq!(current(&root.held()), first.key);
+    root.stop().await;
+}
+
+/// e11: a request replayed with the member's delivery key gets a grant
+/// wrapped to the member's key, which the replayer's secrets cannot open.
+#[tokio::test(flavor = "multi_thread")]
+async fn e11_a_replayed_request_gets_a_grant_it_cannot_open() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let delivery = enc::directory(&root.pib)
+        .unwrap()
+        .into_iter()
+        .find(|(device, _)| device.has_prefix(&phone.identity))
+        .expect("the member's delivery key")
+        .1;
+    // The replayer sends the member's request again, with its delivery key.
+    let thief = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    let device_key = phone
+        .vault
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&phone.identity))
+        .unwrap();
+    let signer = phone.vault.signer(&device_key).unwrap();
+    let mut exchange = Wire(thief.p.engine().app_consumer(CancellationToken::new()));
+    let mut params = serde_json::Map::new();
+    let token = ndn_cert::InviteLink::from_uri(&root.invite("member"))
+        .unwrap()
+        .token;
+    params.insert("token".into(), token.into());
+    let _ = ndn_cert::client::one_challenge_round(
+        &mut exchange,
+        &ns(),
+        signer,
+        0,
+        "token",
+        params,
+        Some(delivery.raw().clone()),
+    )
+    .await;
+    let cert = resolved(&phone, &root.held(), &key).await;
+    let listed = grants(&thief, &key).await;
+    assert!(
+        !opens_any(&thief, &listed, &cert),
+        "the replayer opens nothing"
+    );
+    root.stop().await;
+}
+
+/// e7, e8 (refusals): a YubiKey kit with escrow refuses
+/// `escrow-unsupported-kit` and changes nothing; a second escrow kit refuses
+/// `escrow-exists`; the warnings are rule 10's words exactly.
+#[tokio::test(flavor = "multi_thread")]
+async fn e7_e8_escrow_refusals_and_warnings() {
+    assert_eq!(
+        enc::FILE_KIT_ESCROW_WARNING,
+        "anyone with this file and its passphrase can open everything sealed to you"
+    );
+    assert_eq!(
+        enc::WORD_KIT_ESCROW_WARNING,
+        "anyone with these words can open everything sealed to you"
+    );
+    assert_eq!(
+        enc::escrow_warning(KitFormat::Words),
+        Some(enc::WORD_KIT_ESCROW_WARNING)
+    );
+    assert_eq!(
+        enc::escrow_warning(KitFormat::File),
+        Some(enc::FILE_KIT_ESCROW_WARNING)
+    );
+    assert_eq!(enc::escrow_warning(KitFormat::Yubikey), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let none = Running {
+        pib: dir.path().to_path_buf(),
+        p: None,
+    };
+    let before = read_stored_context(dir.path(), &ns())
+        .unwrap()
+        .unwrap()
+        .0
+        .version();
+    let refused = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Yubikey, true),
+        Ending::none(),
+        &none,
+        &Secrets::default(),
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert!(
+        refused.is(code::ESCROW_UNSUPPORTED_KIT),
+        "{:?}",
+        refused.refusal
+    );
+    assert_eq!(
+        read_stored_context(dir.path(), &ns())
+            .unwrap()
+            .unwrap()
+            .0
+            .version(),
+        before
+    );
+
+    let made = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, true),
+        Ending::none(),
+        &none,
+        &Secrets::default(),
+    )
+    .await
+    .expect("an escrow word kit");
+    let escrow = made.escrow.clone().expect("escrow listed");
+    let ctx = read_stored_context(dir.path(), &ns()).unwrap().unwrap().0;
+    assert_eq!(
+        ctx.keys_with_role(KeyRole::ESCROW).collect::<Vec<_>>(),
+        vec![&escrow]
+    );
+    let status = enc::status(dir.path(), None, Some(&ns())).unwrap();
+    assert_eq!(status.escrow.as_ref(), Some(&escrow));
+    assert!(
+        status.describe().ends_with("escrow on"),
+        "{}",
+        status.describe()
+    );
+
+    let second = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, true),
+        Ending::none(),
+        &none,
+        &Secrets::default(),
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert!(second.is(code::ESCROW_EXISTS), "{:?}", second.refusal);
+
+    // e8: revoking the escrow kit drops code 4, revokes the escrow key and
+    // rotates code 3.
+    let old = current(&ctx);
+    let gone = ndn_namespace::root::kit::revoke(
+        dir.path(),
+        None,
+        &made.key,
+        Some(&ns()),
+        Ending::none(),
+        &none,
+        &Secrets::default(),
+    )
+    .await
+    .expect("revoked");
+    assert!(gone.enc.is_some());
+    let ctx = read_stored_context(dir.path(), &ns()).unwrap().unwrap().0;
+    assert_eq!(ctx.keys_with_role(KeyRole::ESCROW).count(), 0);
+    assert!(ctx.is_revoked(&escrow) && ctx.is_revoked(&old));
+    assert_ne!(current(&ctx), old);
+}
+
+fn kit(pib: &Path, format: KitFormat, escrow: bool) -> KitRequest {
+    KitRequest {
+        pib_dir: pib.to_path_buf(),
+        keeper: None,
+        namespace: Some(ns()),
+        format,
+        out: None,
+        yubikey: YubikeyKit {
+            serial: None,
+            slot: ndn_cert::recovery::DEFAULT_KIT_SLOT.to_string(),
+            touch_policy: "always".to_string(),
+        },
+        replace_slot: false,
+        escrow,
+    }
+}
+
+/// The replacement device's running device for a recovery into `pib`.
+async fn replacement(
+    pib: &Path,
+    root_engine: Option<&ForwarderEngine>,
+) -> (Running, ForwarderEngine) {
+    let (engine, _shutdown, mgr) = engine().await;
+    std::mem::forget(_shutdown);
+    if let Some(root) = root_engine {
+        join(&engine, &[ns()], root, &[]);
+    }
+    let (p, _) = participant(
+        &engine,
+        &mgr,
+        pib,
+        Vec::new(),
+        Vec::new(),
+        &CancellationToken::new(),
+        &TaskTracker::new(),
+    );
+    (
+        Running {
+            pib: pib.to_path_buf(),
+            p: Some(p),
+        },
+        engine,
+    )
+}
+
+fn recover_request(
+    pib: &Path,
+    old_root: OldRoot,
+    link: &ndn_trust_envelope::TrustEnvelope,
+) -> RecoverRequest {
+    let _ = link;
+    RecoverRequest {
+        pib_dir: pib.to_path_buf(),
+        kit: KitSpec::Words,
+        namespace: Some(ns()),
+        device: "laptop2".into(),
+        old_root,
+        kept_kits: Vec::new(),
+        cuts: Vec::new(),
+        from: RecoverFrom::Held,
+        from_held: true,
+        root: RootStoreChoice::File,
+        recertify: Recertify::No,
+        keeper: None,
+        key_store: Some(ndn_security::keeper::KeyStore::File),
+    }
+}
+
+/// e9, e13: a destroyed recovery retires the old key (no Revocation) and
+/// lists a new one; the recovered root holds a delivery key; a surviving
+/// member, not paired again, holds the new key from the start-up catch-up
+/// pass of the recovered root (its delivery key unreachable at recovery).
+/// A compromised one revokes the old key.
+#[tokio::test(flavor = "multi_thread")]
+async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let old = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let kit = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, false),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("a kit");
+    let words = kit.words.as_ref().unwrap().to_words().to_string();
+    let link = made.fingerprint_link.clone();
+    // The person's laptop is destroyed; a new laptop holds the namespace.
+    let phone_cert = phone
+        .vault
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&phone.identity))
+        .and_then(|k| phone.vault.issued_certificate(&k).unwrap())
+        .unwrap();
+    root.stop().await;
+
+    let new_dir = tempfile::tempdir().unwrap();
+    let (running, new_engine) = replacement(new_dir.path(), None).await;
+    // The new laptop holds the context (adopted from the person's phone).
+    let held_data = read_stored_context(dir.path(), &ns()).unwrap().unwrap().1;
+    running
+        .p
+        .as_ref()
+        .unwrap()
+        .keyring()
+        .adopt(Arc::new(
+            read_stored_context(dir.path(), &ns()).unwrap().unwrap().0,
+        ))
+        .unwrap();
+    PibContextStore::new(new_dir.path())
+        .persist(
+            &read_stored_context(dir.path(), &ns()).unwrap().unwrap().0,
+            &held_data,
+        )
+        .unwrap();
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(words);
+    let recovered = ndn_namespace::root::recover::recover(
+        recover_request(new_dir.path(), OldRoot::Destroyed, &link),
+        &running,
+        &secrets,
+    )
+    .await
+    .expect("recovered");
+    drop(new_engine);
+    let rotated = recovered.enc.clone().expect("the recovery rotates");
+    assert!(!rotated.revoked, "a destroyed old root retires the key");
+    let ctx = read_stored_context(new_dir.path(), &ns())
+        .unwrap()
+        .unwrap()
+        .0;
+    assert!(!ctx.is_revoked(&old));
+    let new = current(&ctx);
+    assert_eq!(new, rotated.key);
+    assert!(
+        enc::directory(new_dir.path())
+            .unwrap()
+            .iter()
+            .any(|(device, _)| device.has_prefix(&n("/home/bob/admin/laptop2"))),
+        "the recovered root holds a delivery key"
+    );
+
+    // e13: the recovered root starts, holding the phone's certificate and
+    // its issuer (the earlier CA's); its catch-up pass grants the phone the
+    // new key.
+    let root = Root::start(new_dir.path()).await;
+    let cache = root.engine.security().unwrap().cert_cache_arc();
+    for wire in std::iter::once(phone_cert).chain(phone.vault.issuers()) {
+        cache.insert(Certificate::decode(&Data::decode(wire).unwrap()).unwrap());
+    }
+    rejoin(phone.p.engine(), &root.engine, &phone.identity);
+    phone.refresh().await;
+    root.enc.pass().await;
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    until("the surviving phone holds the new key", || {
+        phone.holds(&new)
+    })
+    .await;
+    root.stop().await;
+}
+
+/// e7 (recovery half), e8 (compromised): a word kit made with escrow
+/// recovers the current key and the retired and revoked ones with every
+/// device of the person stopped, from what the replacement device adopted;
+/// the compromised recovery that does not keep the escrow kit ends escrow.
+#[tokio::test(flavor = "multi_thread")]
+async fn e7_an_escrow_kit_recovers_every_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let first = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    revoke(&root, &phone.identity, &root.running()).await;
+    let second = current(&root.held());
+    let escrow_kit = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, true),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("an escrow kit");
+    let words = escrow_kit.words.as_ref().unwrap().to_words().to_string();
+    // Another person's node adopted Bob's context and keeps what it serves.
+    let alice_dir = tempfile::tempdir().unwrap();
+    let (alice, alice_engine) = replacement(alice_dir.path(), Some(&root.engine)).await;
+    let alice_p = alice.p.clone().unwrap();
+    let link = ndn_cert::AnchorLink::from_envelope(&made.fingerprint_link).unwrap();
+    ndn_namespace::keep::adopt_link(&alice_p, &link)
+        .await
+        .expect("alice adopts");
+    let ns_dir = alice_dir.path().to_path_buf();
+    let root_pib = dir.path().to_path_buf();
+    until(
+        "alice keeps every encryption packet the root serves",
+        || keeps_all(&root_pib, &ns_dir),
+    )
+    .await;
+    root.stop().await;
+    drop(phone);
+
+    // Every device of Bob is gone; the new laptop reaches Alice's node.
+    let new_dir = tempfile::tempdir().unwrap();
+    let (running, _new_engine) = replacement(new_dir.path(), Some(&alice_engine)).await;
+    let p = running.p.clone().unwrap();
+    ndn_namespace::keep::adopt_link(&p, &link)
+        .await
+        .expect("adopts from alice");
+    let new_pib = new_dir.path().to_path_buf();
+    until("the new laptop keeps every packet alice serves", || {
+        keeps_all(&ns_dir, &new_pib)
+    })
+    .await;
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(words);
+    let recovered = ndn_namespace::root::recover::recover(
+        recover_request(new_dir.path(), OldRoot::Compromised, &made.fingerprint_link),
+        &running,
+        &secrets,
+    )
+    .await
+    .expect("recovered");
+    let keys = EncKeys::open(Arc::new(FilePib::open(new_dir.path(), None).unwrap()));
+    let held: Vec<Name> = keys.held().unwrap().into_iter().map(|(k, _)| k).collect();
+    assert!(held.contains(&first) && held.contains(&second), "{held:?}");
+    assert!(recovered.enc.is_some());
+    let ctx = read_stored_context(new_dir.path(), &ns())
+        .unwrap()
+        .unwrap()
+        .0;
+    assert!(
+        ctx.is_revoked(&second),
+        "compromised: the old key is revoked"
+    );
+}
+
+/// The encryption packets `pib` keeps of the namespace, by name, a grant
+/// set only in its newest version (a fetch gets that one).
+fn kept_enc_names(pib: &Path) -> std::collections::BTreeSet<Name> {
+    let mut newest: std::collections::BTreeMap<Name, Name> = Default::default();
+    for wire in PibContextStore::new(pib)
+        .stored_enc_packets(&ns())
+        .unwrap_or_default()
+    {
+        let name = (*Data::decode(wire).unwrap().name).clone();
+        let set = name.len() >= 2 && name.components()[name.len() - 2].value.as_ref() == b"set";
+        let key = if set {
+            Name::from_components(name.components()[..name.len() - 1].iter().cloned())
+        } else {
+            name.clone()
+        };
+        let slot = newest.entry(key).or_insert_with(|| name.clone());
+        if name > *slot {
+            *slot = name;
+        }
+    }
+    newest.into_values().collect()
+}
+
+/// Whether `to` keeps every encryption packet `from` keeps (and some).
+fn keeps_all(from: &Path, to: &Path) -> bool {
+    let want = kept_enc_names(from);
+    !want.is_empty() && want.is_subset(&kept_enc_names(to))
+}
+
+/// e7 (escrow off): a kit made without escrow opens no grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn e7_a_kit_without_escrow_lists_no_escrow_key() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let none = Running {
+        pib: dir.path().to_path_buf(),
+        p: None,
+    };
+    let made = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, false),
+        Ending::none(),
+        &none,
+        &Secrets::default(),
+    )
+    .await
+    .unwrap();
+    assert!(made.escrow.is_none());
+    let ctx = read_stored_context(dir.path(), &ns()).unwrap().unwrap().0;
+    assert_eq!(ctx.keys_with_role(KeyRole::ESCROW).count(), 0);
+    assert!(
+        enc::status(dir.path(), None, Some(&ns()))
+            .unwrap()
+            .describe()
+            .ends_with("escrow off")
+    );
+}
+
+/// Interests out through a consumer of an engine.
+struct Wire(ndn_app::Consumer);
+
+impl ndn_cert::CaExchange for Wire {
+    async fn express(&mut self, interest: Bytes) -> Result<Data, ndn_cert::CertError> {
+        self.0
+            .fetch_wire(interest, Duration::from_secs(4))
+            .await
+            .map_err(|e| ndn_cert::CertError::Transport(e.to_string()))
+    }
+}
+
+/// Version N+1 of the namespace `made` made in `pib`, its schema as a
+/// namespace made before 1d has it: the native rules without the person
+/// key's (O, P, A, K, G); the LVS blob (certificate rules) as it is.
+async fn downgrade_schema(dir: &Path, pib: &FilePib, made: &ndn_cert::PersistedNamespace) {
+    let held = &made.init.context_data;
+    let blobs: Vec<ndn_security::SchemaBlob> = made
+        .init
+        .context
+        .published_schemas()
+        .into_iter()
+        .map(|b| {
+            if b.format != ndn_security::SchemaFormat::NativeText {
+                return b;
+            }
+            let text = String::from_utf8(b.body.to_vec()).unwrap();
+            let old: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    !["32=obj", "32=pol", "32=acl", "32=key", "32=enc"]
+                        .iter()
+                        .any(|k| l.contains(k))
+                })
+                .collect();
+            ndn_security::SchemaBlob {
+                format: ndn_security::SchemaFormat::NativeText,
+                body: Bytes::from(old.join("\n") + "\n"),
+            }
+        })
+        .collect();
+    let root = ndn_cert::RootStore::open_for(pib, &ns())
+        .unwrap()
+        .unwrap()
+        .signer(None)
+        .await
+        .unwrap();
+    let bump = ndn_cert::bump_context_schema(
+        root.as_ref(),
+        held,
+        &blobs,
+        made.init.context.enrollment_hint().unwrap(),
+        None,
+        None,
+        true,
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("a narrower schema signs");
+    ndn_cert::persist_context(dir, &bump.bump.context, &bump.bump.data).unwrap();
+}

@@ -644,6 +644,11 @@ pub async fn enroll_by_invite(
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let identity = &enrolling.identity;
     let (key, signer) = generate_key(vault, identity)?;
+    // An admin or member joiner sends its delivery key with NEW, signed by
+    // the new key; SUCCESS then carries its grant of the person key.
+    let delivery = p
+        .enrolment_delivery(&enrolling.namespace, identity, &signer)
+        .await;
     tracing::info!(
         target: "security",
         key = %key,
@@ -655,7 +660,7 @@ pub async fn enroll_by_invite(
         p.keyring(),
         invite,
         Arc::clone(&signer),
-        None,
+        delivery,
     )
     .await
     {
@@ -681,7 +686,8 @@ pub async fn enroll_by_invite(
             return Err(refusal);
         }
     };
-    install(
+    let namespace = enrolling.namespace.clone();
+    let enrolled = install(
         p,
         vault,
         &key,
@@ -691,8 +697,9 @@ pub async fn enroll_by_invite(
         Spent::Invite,
         None,
     )
-    .await
-    .map(EnrollOutcome::Enrolled)
+    .await?;
+    p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
+    Ok(EnrollOutcome::Enrolled(enrolled))
 }
 
 /// The `pending` answer for `request`.
@@ -751,6 +758,9 @@ pub async fn enroll_by_approval(
         )));
     }
     let (key, signer) = generate_key(vault, &enrolling.identity)?;
+    let delivery = p
+        .enrolment_delivery(&enrolling.namespace, &enrolling.identity, &signer)
+        .await;
     tracing::info!(
         target: "security",
         key = %key,
@@ -767,7 +777,7 @@ pub async fn enroll_by_approval(
         None,
         token.as_deref(),
         join.as_ref(),
-        None,
+        delivery,
     )
     .await;
     match poll {
@@ -814,18 +824,22 @@ pub async fn enroll_by_approval(
                 enrolling.adopted_context,
             )))
         }
-        Ok(ApprovalPoll::Issued(issued)) => install(
-            p,
-            vault,
-            &key,
-            signer,
-            &issued,
-            enrolling,
-            Spent::Approval,
-            None,
-        )
-        .await
-        .map(EnrollOutcome::Enrolled),
+        Ok(ApprovalPoll::Issued(issued)) => {
+            let namespace = enrolling.namespace.clone();
+            let enrolled = install(
+                p,
+                vault,
+                &key,
+                signer,
+                &issued,
+                enrolling,
+                Spent::Approval,
+                None,
+            )
+            .await?;
+            p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
+            Ok(EnrollOutcome::Enrolled(enrolled))
+        }
         Err(e) => {
             discard(vault, &key);
             tracing::warn!(

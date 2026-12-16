@@ -302,6 +302,9 @@ pub struct SchemaUpdated {
     /// The keys to end carried into this version, each with its cut.
     pub ended: Ending,
     pub handed_over: HandedOver,
+    /// The person encryption key this version lists first (the held
+    /// version listed none), or its rotation (the version ends a key).
+    pub enc: Option<super::enc::EncRotated>,
 }
 
 /// Sign and hand over the schema update `update` (on the PIB at
@@ -338,6 +341,13 @@ pub async fn update(
     }
     check_device(device, pib_dir).await?;
     let to_end = prepare(pib_dir, &root, &ending)?;
+    // A schema with rule G lists the first key; a version ending a key
+    // rotates the listed one.
+    let pib = super::root_pib(pib_dir, &root)?;
+    let rotation = match super::enc::listed(&root.context) {
+        None => Some(super::enc::rotate(&pib, &root.context, None, false, &to_end.keys).await?),
+        Some(_) => super::enc::rotation_for(&pib, &root.context, &to_end.keys).await?,
+    };
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -356,7 +366,7 @@ pub async fn update(
         plan.relays.as_deref(),
         accept_narrowing,
         &to_end,
-        None,
+        rotation.as_ref().map(|r| &r.rotation),
     )
     .await;
     // The root signed its one version: drop it now.
@@ -366,6 +376,10 @@ pub async fn update(
         .map_err(|e| RootError::from(SchemaPlanError::Change(e)))?
         .ok_or_else(nothing)?;
     let version = signed.bump.context.version();
+    let enc = match rotation {
+        Some(rotation) => Some(super::enc::commit(&pib, rotation).await),
+        None => None,
+    };
     let mut params = vec![("namespace", namespace.to_string())];
     params.extend(ended_param(&ending));
     let handed_over = settle(
@@ -383,6 +397,7 @@ pub async fn update(
         policy: plan.policy,
         ended: ending,
         handed_over,
+        enc,
     })
 }
 
@@ -484,6 +499,8 @@ pub struct DataRequiresCutSet {
     /// The keys to end carried into this version, each with its cut.
     pub ended: Ending,
     pub handed_over: HandedOver,
+    /// The person encryption key's rotation (when the version ends a key).
+    pub enc: Option<super::enc::EncRotated>,
 }
 
 /// Sign and hand over the DataRequiresCut roles `plan` lists (on the PIB at
@@ -522,6 +539,8 @@ pub async fn set_data_requires_cut(
     }
     check_device(device, pib_dir).await?;
     let to_end = prepare(pib_dir, &root, &ending)?;
+    let pib = super::root_pib(pib_dir, &root)?;
+    let rotation = super::enc::rotation_for(&pib, &root.context, &to_end.keys).await?;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -531,12 +550,22 @@ pub async fn set_data_requires_cut(
         &ending,
     )
     .await?;
-    let bump =
-        bump_context_data_requires_cut(signer.as_ref(), &root.data, &roles, &to_end, None).await;
+    let bump = bump_context_data_requires_cut(
+        signer.as_ref(),
+        &root.data,
+        &roles,
+        &to_end,
+        rotation.as_ref().map(|r| &r.rotation),
+    )
+    .await;
     // The root signed its one version: drop it now.
     drop(signer);
     let bump = bump?.ok_or_else(nothing)?;
     let version = bump.context.version();
+    let enc = match rotation {
+        Some(rotation) => Some(super::enc::commit(&pib, rotation).await),
+        None => None,
+    };
     let mut params = vec![("namespace", namespace.to_string())];
     params.extend(ended_param(&ending));
     let handed_over = settle(
@@ -554,5 +583,6 @@ pub async fn set_data_requires_cut(
         after,
         ended: ending,
         handed_over,
+        enc,
     })
 }

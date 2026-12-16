@@ -54,7 +54,7 @@ pub(super) async fn load_pib(
     identity: &Name,
     pib_root: &Path,
     keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
-) -> Result<(KeyChain, Certificate, Bytes), TrustRefusal> {
+) -> Result<(KeyChain, Certificate, Bytes, FilePib), TrustRefusal> {
     let pib = FilePib::open(pib_root, keeper).map_err(|e| {
         missing(
             identity,
@@ -205,6 +205,7 @@ pub(super) async fn load_pib(
         KeyChain::from_parts(Arc::new(mgr), identity.clone(), key_name),
         anchor,
         ca_cert_wire,
+        pib,
     ))
 }
 

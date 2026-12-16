@@ -1,0 +1,1329 @@
+//! The person encryption key on the root device (stage 1d,
+//! SHAPES-DATA-CORE §13.1d): the first key, its rotation in every version
+//! that revokes a key, renewal of its certificate, the grants that hand its
+//! private half to the person's admin and member devices, escrow, and the
+//! catch-up pass of the running root device.
+//!
+//! What the root device keeps beside the PIB, `<pib>/enc/`:
+//!
+//! - `delivery/`: the directory, one verified delivery-key Data per device
+//!   key (`<ns>/<role>/<device>/32=enc/<id>`, signed by that device key);
+//!   filled at pairing (the CA's [`RootGrants`]), with the root device's own
+//!   delivery key, and by the catch-up pass.
+//! - `certs/<ns>/`: the certificates of the person and escrow keys.
+//! - `grants/<ns>/<kid>`: which grants (`<r>`, and to whom) each key's grant
+//!   set lists; changed read-modify-write under `<kid>.lock`, so every set
+//!   version lists every `<r>` of its `<kid>`.
+//! - `outbox/<ns>/`: what an operation signed (certificates, grants, grant
+//!   sets) for the running root device to publish, now or at its next start
+//!   ([`crate::ContextStore::take_enc_outbox`]).
+//!
+//! A version that revokes a device key, the escrow key or the person key is
+//! made with a rotation ([`ndn_cert::EncRotation`]): the new key is
+//! generated (kept before anything else), certified by the CA key and
+//! sealed to every target before the root signs; the certificate, grants
+//! and grant set go to the outbox after it signed, before the version is
+//! handed over. A failure before the signature leaves an unlisted key that
+//! nothing uses. Grants and sets are signed by the root device's admin key
+//! (schema rule G); certificates by the CA key.
+//!
+//! The private halves stay in the PIB's secret store ([`EncKeys`]), opened
+//! through the PIB each operation opened with the process's keeper, so a
+//! PIB whose keys the OS keychain keeps rotates as any other.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_cert::ca::{EncDelivery, GrantSource};
+use ndn_cert::report::code;
+use ndn_cert::roles::Role;
+use ndn_cert::{CaState, EncRotation, KitFormat};
+use ndn_engine::ForwarderEngine;
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_packet::{Data, Name, NameComponent};
+use ndn_security::cert_name::key_name_of;
+use ndn_security::{
+    Certificate, EncKeys, FilePib, KeyId, KeyRole, Keyring, SignedTrustContext, Signer,
+};
+use tokio_util::sync::CancellationToken;
+
+use super::RootError;
+use crate::publish::PublishedContexts;
+use crate::publish::enc::{self as packets, CERTS, GRANTS, OUTBOX, keyword};
+use crate::{ContextStore, PibContextStore};
+
+/// What a file kit made with escrow warns, at creation and in a form.
+pub const FILE_KIT_ESCROW_WARNING: &str =
+    "anyone with this file and its passphrase can open everything sealed to you";
+/// What a word kit made with escrow warns, at creation and in a form.
+pub const WORD_KIT_ESCROW_WARNING: &str =
+    "anyone with these words can open everything sealed to you";
+
+/// The warning a kit of `format` made with escrow shows; `None` for a
+/// YubiKey kit, which takes no escrow (`escrow-unsupported-kit`).
+pub fn escrow_warning(format: KitFormat) -> Option<&'static str> {
+    match format {
+        KitFormat::Words => Some(WORD_KIT_ESCROW_WARNING),
+        KitFormat::File => Some(FILE_KIT_ESCROW_WARNING),
+        KitFormat::Yubikey => None,
+    }
+}
+
+/// The rotation a version made: the key it lists, the one it replaced
+/// (`None`: the first key), whether that one is revoked (else retired), and
+/// how many grants of the new key were sealed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncRotated {
+    pub key: Name,
+    pub retired: Option<Name>,
+    pub revoked: bool,
+    pub grants: usize,
+}
+
+impl EncRotated {
+    /// "encryption key rotated; `<n>` grants", or the first key's note.
+    pub fn describe(&self) -> String {
+        match &self.retired {
+            Some(_) => format!("encryption key rotated; {} grants", self.grants),
+            None => format!(
+                "encryption key {} listed; {} grants",
+                key_id(&self.key),
+                self.grants
+            ),
+        }
+    }
+}
+
+/// A namespace's person encryption key and escrow, as its held version
+/// lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncStatus {
+    pub namespace: Name,
+    pub key: Option<Name>,
+    pub escrow: Option<Name>,
+}
+
+impl EncStatus {
+    /// "encryption key `<id>`, escrow on" (or off; "no encryption key"
+    /// before the schema update lists one).
+    pub fn describe(&self) -> String {
+        let escrow = if self.escrow.is_some() { "on" } else { "off" };
+        match &self.key {
+            Some(key) => format!("encryption key {}, escrow {escrow}", key_id(key)),
+            None => format!("no encryption key, escrow {escrow}"),
+        }
+    }
+}
+
+/// The person encryption key and escrow of `namespace` (else of the only
+/// namespace whose root the PIB at `pib_dir` holds), from its held version.
+pub fn status(
+    pib_dir: &Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+    namespace: Option<&Name>,
+) -> Result<EncStatus, RootError> {
+    let pib = super::open_pib(pib_dir, keeper)?;
+    let root = ndn_cert::root_device(&pib, namespace, "the encryption key is read")?;
+    let ctx = &root.context;
+    Ok(EncStatus {
+        namespace: ctx.namespace().clone(),
+        key: listed(ctx),
+        escrow: ctx.keys_with_role(KeyRole::ESCROW).next().cloned(),
+    })
+}
+
+/// The `<id>` of a key name (its last component), as text.
+fn key_id(key: &Name) -> String {
+    key.components()
+        .last()
+        .map(|c| String::from_utf8_lossy(&c.value).into_owned())
+        .unwrap_or_default()
+}
+
+/// The code-3 key `ctx` lists.
+pub(crate) fn listed(ctx: &SignedTrustContext) -> Option<Name> {
+    ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION)
+        .next()
+        .cloned()
+}
+
+/// Whether `ctx`'s schema has rule G (an admin key signs grants under
+/// `<ns>/32=enc/32=grant/`): without it, no key is made and no grant is
+/// published for the namespace (`enc-schema-outdated`).
+pub fn has_rule_g(ctx: &SignedTrustContext) -> bool {
+    let ns = ctx.namespace();
+    let grant =
+        grants_prefix(ns, &NameComponent::generic(Bytes::from_static(b"probe"))).append("probe");
+    let admin = ns
+        .clone()
+        .append("admin")
+        .append("probe")
+        .append("KEY")
+        .append("probe");
+    ctx.authorizes_hop(&grant, &admin, None)
+}
+
+// ── names ──────────────────────────────────────────────────────────────────
+
+/// `<ns>/32=enc/32=grant/<kid>`.
+fn grants_prefix(ns: &Name, kid: &NameComponent) -> Name {
+    packets::prefix(ns)
+        .append_component(keyword(b"grant"))
+        .append_component(kid.clone())
+}
+
+fn kid(key: &Name) -> NameComponent {
+    key.components()
+        .last()
+        .cloned()
+        .unwrap_or_else(|| NameComponent::generic(Bytes::new()))
+}
+
+/// `<ns>/32=enc/32=grant/<kid>/32=set`.
+pub(crate) fn set_prefix(ns: &Name, key: &Name) -> Name {
+    grants_prefix(ns, &kid(key)).append_component(keyword(b"set"))
+}
+
+/// The grant `<r>` of `key`.
+fn grant_name(ns: &Name, key: &Name, r: &[u8; 16]) -> Name {
+    grant_name_of(ns, key, r)
+}
+
+/// `<ns>/32=enc/32=grant/<kid of key>/<r>`.
+pub(crate) fn grant_name_of(ns: &Name, key: &Name, r: &[u8]) -> Name {
+    grants_prefix(ns, &kid(key)).append_component(NameComponent::generic(Bytes::copy_from_slice(r)))
+}
+
+/// Whether `name` is a grant of `key` (`<ns>/32=enc/32=grant/<kid>/<r>`).
+pub(crate) fn is_grant_of(ns: &Name, key: &Name, name: &Name) -> bool {
+    let prefix = grants_prefix(ns, &kid(key));
+    name.len() == prefix.len() + 1
+        && name.has_prefix(&prefix)
+        && name.components()[prefix.len()].value.len() == 16
+}
+
+/// The escrow key of a kit whose recovery key is `kit_public` (raw
+/// Ed25519, or its SPKI): `<ns>/32=enc/ESCROW/<hex KeyId of it>`, so a kit
+/// revoke or a recovery tells the escrow kit from the context.
+pub(crate) fn escrow_key_name(ns: &Name, kit_public: &[u8]) -> Option<Name> {
+    let raw: [u8; 32] = match kit_public.try_into() {
+        Ok(raw) => raw,
+        Err(_) => ndn_security::spki::unwrap_ed25519(kit_public)?,
+    };
+    let id = KeyId::of(&raw);
+    Some(
+        packets::prefix(ns)
+            .append("ESCROW")
+            .append(crate::hex(&id.0).as_str()),
+    )
+}
+
+/// The recovery kit `ctx` lists whose escrow key is the code-4 key it lists.
+pub(crate) fn escrow_kit_of(ctx: &SignedTrustContext) -> Option<Name> {
+    let escrow = ctx.keys_with_role(KeyRole::ESCROW).next()?;
+    ctx.keys_with_role(KeyRole::RECOVERY_ANCHOR)
+        .find(|kit| {
+            ctx.anchors()
+                .iter()
+                .find(|a| a.value().key_name() == **kit)
+                .and_then(|a| escrow_key_name(ctx.namespace(), &a.value().public_key))
+                .is_some_and(|name| &name == escrow)
+        })
+        .cloned()
+}
+
+// ── what the root device keeps ─────────────────────────────────────────────
+
+fn local(what: &str, e: impl std::fmt::Display) -> RootError {
+    RootError::new(
+        code::ROOT_LOCAL_FAILURE,
+        format!("the person encryption key: {what}"),
+    )
+    .with("error", e)
+}
+
+fn refused(e: ndn_refusal::Refused) -> RootError {
+    local("the encryption key store refused", &e.why)
+}
+
+fn delivery_dir(pib_dir: &Path) -> PathBuf {
+    pib_dir.join("enc").join("delivery")
+}
+
+/// The root device's directory: each device key it knows a delivery key
+/// of, with that delivery-key Data (verified when it was kept).
+pub fn directory(pib_dir: &Path) -> Result<Vec<(Name, Data)>, RootError> {
+    let read = packets::read_packets(&delivery_dir(pib_dir))
+        .map_err(|e| local("the directory cannot be read", e))?;
+    Ok(read
+        .into_iter()
+        .filter_map(|(_, wire)| {
+            let data = Data::decode(wire).ok()?;
+            let locator: Arc<Name> = data.sig_info()?.key_locator_name()?;
+            let device = key_name_of(locator.as_ref());
+            Some((device, data))
+        })
+        .collect())
+}
+
+/// Keep `data`, the delivery key of `device_key`, in the directory (in
+/// place of the one it had).
+fn keep_delivery(pib_dir: &Path, device_key: &Name, data: &Bytes) -> io::Result<()> {
+    let dir = delivery_dir(pib_dir);
+    ndn_security::secure_fs::create_private_dir_all(&dir)?;
+    ndn_security::secure_fs::write_private(&packets::packet_path(&dir, device_key), data)
+}
+
+/// The newest certificate of `key` (a person or escrow key of `ns`) the
+/// root device at `pib_dir` keeps.
+pub fn certificate(pib_dir: &Path, ns: &Name, key: &Name) -> Result<Option<Data>, RootError> {
+    let under = key.clone().append(ndn_security::cert_name::NDNCERT_ISSUER);
+    let read = packets::read_packets(&packets::ns_dir(pib_dir, CERTS, ns))
+        .map_err(|e| local("its certificates cannot be read", e))?;
+    Ok(read
+        .into_iter()
+        .filter_map(|(_, wire)| Data::decode(wire).ok())
+        .filter(|d| d.name.has_prefix(&under))
+        .max_by_key(version))
+}
+
+fn version(data: &Data) -> u64 {
+    data.name
+        .components()
+        .last()
+        .and_then(NameComponent::as_version)
+        .unwrap_or(0)
+}
+
+fn to_outbox(pib_dir: &Path, ns: &Name, wires: &[Bytes]) -> io::Result<()> {
+    let dir = packets::ns_dir(pib_dir, OUTBOX, ns);
+    for wire in wires {
+        packets::write_packet(&dir, wire)?;
+    }
+    Ok(())
+}
+
+fn keep_certificate(pib_dir: &Path, ns: &Name, wire: &Bytes) -> io::Result<()> {
+    packets::write_packet(&packets::ns_dir(pib_dir, CERTS, ns), wire)?;
+    to_outbox(pib_dir, ns, std::slice::from_ref(wire))
+}
+
+/// Publish what the outbox of `ns` holds (moved to the packets served).
+pub(crate) fn drain(store: &dyn ContextStore, publisher: Option<&PublishedContexts>, ns: &Name) {
+    match store.take_enc_outbox(ns) {
+        Ok(taken) if taken.is_empty() => {}
+        Ok(taken) => {
+            let served = publisher.map_or(0, |p| p.publish_enc(ns, &taken));
+            tracing::info!(target: "security", namespace = %ns, taken = taken.len(), served, "published the encryption packets a root operation signed");
+        }
+        Err(e) => {
+            tracing::warn!(target: "security", namespace = %ns, error = %e, "the encryption outbox was not published; it is tried again at the next start")
+        }
+    }
+}
+
+// ── keys and signers ───────────────────────────────────────────────────────
+
+fn enc_keys(pib: &FilePib) -> EncKeys {
+    EncKeys::open(Arc::new(pib.clone()))
+}
+
+/// The key of the certificate file `file` of `ns`'s CA directory.
+fn ca_dir_key(pib_dir: &Path, ns: &Name, file: &str) -> Result<Name, RootError> {
+    let path = ndn_cert::ca_dir(pib_dir, ns).join(file);
+    let wire = std::fs::read(&path)
+        .map_err(|e| local(&format!("{} cannot be read", path.display()), e))?;
+    ndn_cert::ca::deserialize_cert(&wire)
+        .map(|c| c.key_name())
+        .ok_or_else(|| {
+            local(
+                &format!("{} is not a certificate", path.display()),
+                "undecodable",
+            )
+        })
+}
+
+fn signer(pib: &FilePib, key: &Name) -> Result<Arc<dyn Signer>, RootError> {
+    pib.get_signer(key)
+        .map_err(|e| local(&format!("the key {key} cannot sign"), e))
+}
+
+/// The root device's admin key (it signs grants and grant sets).
+fn device_signer(pib: &FilePib, ns: &Name) -> Result<Arc<dyn Signer>, RootError> {
+    let key = ca_dir_key(pib.root(), ns, ndn_cert::namespace::DEVICE_CERT_FILE)?;
+    signer(pib, &key)
+}
+
+/// `data` signed by `signer`, its key named in the KeyLocator.
+pub(crate) async fn sign_packet(
+    signer: &Arc<dyn Signer>,
+    data: DataBuilder,
+) -> Result<Bytes, RootError> {
+    let s = Arc::clone(signer);
+    let locator = signer.key_name().clone();
+    data.sign_fallible(s.sig_type(), Some(&locator), |region| {
+        let region = region.to_vec();
+        async move { s.sign(&region).await }
+    })
+    .await
+    .map_err(|e| local("a packet could not be signed", e))
+}
+
+/// The certificate of `key` (public `public`), issued by `ns`'s CA key.
+async fn certify(
+    pib: &FilePib,
+    ns: &Name,
+    key: &Name,
+    public: &[u8; 32],
+) -> Result<Data, RootError> {
+    let ca_key = ca_dir_key(pib.root(), ns, ndn_cert::namespace::CA_CERT_FILE)?;
+    let ca = signer(pib, &ca_key)?;
+    let mgr = ndn_security::SecurityManager::new();
+    mgr.register_signer(ca_key.clone(), ca);
+    ndn_cert::certify_enc_key(
+        &mgr,
+        key,
+        ndn_security::wrap_x25519(public),
+        &ca_key,
+        ndn_cert::ENC_CERT_VALIDITY_MS,
+    )
+    .await
+    .map_err(|e| local(&format!("{key} could not be certified"), e))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Renew the certificate of `ns`'s current person key when `now_ms` is in
+/// the last third of its validity: the same key, `v` + 1, issued by the CA
+/// key; no context version. The new certificate's name, or `None` when
+/// none is due (or the namespace lists no key).
+pub async fn renew(
+    pib_dir: &Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+    ns: &Name,
+    now_ms: u64,
+) -> Result<Option<Name>, RootError> {
+    renew_in(&super::open_pib(pib_dir, keeper)?, ns, now_ms).await
+}
+
+async fn renew_in(pib: &FilePib, ns: &Name, now_ms: u64) -> Result<Option<Name>, RootError> {
+    let pib_dir = pib.root();
+    let Some((ctx, _)) = ndn_cert::read_stored_context(pib_dir, ns)? else {
+        return Ok(None);
+    };
+    let Some(key) = listed(&ctx) else {
+        return Ok(None);
+    };
+    let Some(held) = certificate(pib_dir, ns, &key)? else {
+        return Ok(None);
+    };
+    let cert =
+        Certificate::decode(&held).map_err(|e| local("its certificate cannot be read", e))?;
+    let now_ns = now_ms.saturating_mul(1_000_000);
+    let due = cert.valid_until - cert.valid_until.saturating_sub(cert.valid_from) / 3;
+    if now_ns < due {
+        return Ok(None);
+    }
+    let content = held.content().cloned().unwrap_or_default();
+    let name = key
+        .clone()
+        .append(ndn_security::cert_name::NDNCERT_ISSUER)
+        .append_version(version(&held) + 1);
+    let ca_key = ca_dir_key(pib_dir, ns, ndn_cert::namespace::CA_CERT_FILE)?;
+    let ca = signer(pib, &ca_key)?;
+    let until = now_ns.saturating_add(ndn_cert::ENC_CERT_VALIDITY_MS.saturating_mul(1_000_000));
+    let wire = ndn_security::encode_cert_data(&name, &content, ca.as_ref(), now_ns, until)
+        .await
+        .map_err(|e| local("its certificate could not be renewed", e))?;
+    keep_certificate(pib_dir, ns, &wire)
+        .map_err(|e| local("the renewed certificate was not kept", e))?;
+    tracing::info!(target: "security", certificate = %name, "renewed the person encryption key's certificate");
+    Ok(Some(name))
+}
+
+// ── grants ─────────────────────────────────────────────────────────────────
+
+/// Someone a grant is sealed to: a delivery key or the escrow key.
+#[derive(Debug, Clone)]
+pub(crate) struct Target {
+    pub(crate) recipient: Name,
+    pub(crate) public: [u8; 32],
+}
+
+/// A grant sealed and signed, not yet listed.
+#[derive(Debug, Clone)]
+pub(crate) struct Sealed {
+    wire: Bytes,
+    r: [u8; 16],
+    recipient: Name,
+}
+
+async fn seal(
+    keys: &EncKeys,
+    device: &Arc<dyn Signer>,
+    ns: &Name,
+    key: &Name,
+    targets: &[Target],
+) -> Result<Vec<Sealed>, RootError> {
+    let mut out = Vec::with_capacity(targets.len());
+    for target in targets {
+        let mut r = [0u8; 16];
+        getrandom::getrandom(&mut r).map_err(|e| local("the system random generator failed", e))?;
+        let name = grant_name(ns, key, &r);
+        let grant = keys.grant(key, &target.public, &name).map_err(refused)?;
+        let wire = sign_packet(device, DataBuilder::new(name, &grant.encode())).await?;
+        out.push(Sealed {
+            wire,
+            r,
+            recipient: target.recipient.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Which grants a key's set lists, kept at `grants/<ns>/<kid>`.
+#[derive(Default)]
+struct SetState {
+    version: u64,
+    entries: Vec<([u8; 16], Name)>,
+}
+
+impl SetState {
+    fn read(path: &Path) -> io::Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let bad = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is damaged", path.display()),
+            )
+        };
+        let mut lines = text.lines();
+        let version = lines.next().and_then(|l| l.parse().ok()).ok_or_else(bad)?;
+        let mut entries = Vec::new();
+        for line in lines {
+            let (r, recipient) = line.split_once(' ').ok_or_else(bad)?;
+            let r = unhex16(r).ok_or_else(bad)?;
+            entries.push((r, recipient.parse().map_err(|_| bad())?));
+        }
+        Ok(Self { version, entries })
+    }
+
+    fn encode(&self) -> String {
+        let mut text = format!("{}\n", self.version);
+        for (r, recipient) in &self.entries {
+            text.push_str(&format!("{} {recipient}\n", crate::hex(r)));
+        }
+        text
+    }
+}
+
+fn unhex16(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn set_path(pib_dir: &Path, ns: &Name, key: &Name) -> PathBuf {
+    packets::ns_dir(pib_dir, GRANTS, ns).join(key_id(key))
+}
+
+/// The recipients `key`'s grant set lists.
+fn granted(pib_dir: &Path, ns: &Name, key: &Name) -> Result<Vec<Name>, RootError> {
+    SetState::read(&set_path(pib_dir, ns, key))
+        .map(|s| {
+            s.entries
+                .into_iter()
+                .map(|(_, recipient)| recipient)
+                .collect()
+        })
+        .map_err(|e| local("a grant set cannot be read", e))
+}
+
+/// Put `sealed` (grants of `key`) in the outbox, then a new version of
+/// `key`'s grant set listing them beside every grant listed before — read,
+/// changed and written under `<kid>.lock`, so no concurrent change drops an
+/// `<r>`. How many grants were added.
+async fn list_grants(
+    pib_dir: &Path,
+    ns: &Name,
+    key: &Name,
+    sealed: Vec<Sealed>,
+    device: &Arc<dyn Signer>,
+) -> Result<usize, RootError> {
+    if sealed.is_empty() {
+        return Ok(0);
+    }
+    let wires: Vec<Bytes> = sealed.iter().map(|s| s.wire.clone()).collect();
+    to_outbox(pib_dir, ns, &wires).map_err(|e| local("its grants were not kept", e))?;
+    let path = set_path(pib_dir, ns, key);
+    let dir = packets::ns_dir(pib_dir, GRANTS, ns);
+    ndn_security::secure_fs::create_private_dir_all(&dir)
+        .map_err(|e| local("its grant sets cannot be kept", e))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{}.lock", key_id(key))))
+        .map_err(|e| local("a grant set cannot be locked", e))?;
+    lock.lock()
+        .map_err(|e| local("a grant set cannot be locked", e))?;
+    let mut state = SetState::read(&path).map_err(|e| local("a grant set cannot be read", e))?;
+    let added = sealed.len();
+    state
+        .entries
+        .extend(sealed.into_iter().map(|s| (s.r, s.recipient)));
+    state.version = now_ms().max(state.version + 1);
+    let content: Vec<u8> = state.entries.iter().flat_map(|(r, _)| *r).collect();
+    let set = sign_packet(
+        device,
+        DataBuilder::new(set_prefix(ns, key).append_version(state.version), &content)
+            .freshness(Duration::from_secs(1)),
+    )
+    .await?;
+    to_outbox(pib_dir, ns, std::slice::from_ref(&set))
+        .map_err(|e| local("a grant set was not kept", e))?;
+    ndn_security::secure_fs::write_private(&path, state.encode())
+        .map_err(|e| local("a grant set was not kept", e))?;
+    drop(lock);
+    Ok(added)
+}
+
+/// The devices whose delivery keys a grant of `ns`'s key goes to, from the
+/// directory: admin and member device keys that `ctx` does not revoke, not
+/// in `excluded` (revoked by the version being made), not revoked in the
+/// CA's record, not pending their end; and the escrow key `ctx` lists
+/// unless excluded.
+fn targets(
+    pib_dir: &Path,
+    ctx: &SignedTrustContext,
+    excluded: &[Name],
+) -> Result<Vec<Target>, RootError> {
+    let ns = ctx.namespace();
+    let ca_revoked: Vec<Name> = ndn_cert::FileCaStore::open(ndn_cert::ca_dir(pib_dir, ns))
+        .and_then(|s| ndn_cert::CaStore::load(&s))
+        .map(|snapshot| {
+            snapshot
+                .revoked
+                .iter()
+                .filter_map(|uri| uri.parse::<Name>().ok())
+                .map(|n| key_name_of(&n))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ending: Vec<Name> = super::end_keys::pending(pib_dir, None, Some(ns), now_ms())
+        .map(|p| p.ending.into_iter().map(|e| e.key).collect())
+        .unwrap_or_default();
+    let mut out: Vec<Target> = directory(pib_dir)?
+        .into_iter()
+        .filter(|(device, _)| {
+            is_target_role(ns, device)
+                && !ctx.is_revoked(device)
+                && !excluded.contains(device)
+                && !ca_revoked.contains(device)
+                && !ending.contains(device)
+        })
+        .filter_map(|(_, data)| delivery_target(&data))
+        .collect();
+    if let Some(escrow) = ctx.keys_with_role(KeyRole::ESCROW).next()
+        && !excluded.contains(escrow)
+        && !ctx.is_revoked(escrow)
+        && let Some(cert) = certificate(pib_dir, ns, escrow)?
+        && let Some(public) = cert.content().and_then(|c| ndn_security::unwrap_x25519(c))
+    {
+        out.push(Target {
+            recipient: escrow.clone(),
+            public,
+        });
+    }
+    Ok(out)
+}
+
+/// Whether `device_key` is an admin's or member's key of `ns`.
+pub(crate) fn is_target_role(ns: &Name, device_key: &Name) -> bool {
+    ndn_cert::roles::parse_device_key(ns, device_key)
+        .is_some_and(|d| matches!(d.role, Role::Admin | Role::Member))
+}
+
+fn delivery_target(data: &Data) -> Option<Target> {
+    Some(Target {
+        recipient: (*data.name).clone(),
+        public: ndn_security::unwrap_x25519(data.content()?)?,
+    })
+}
+
+// ── rotations ──────────────────────────────────────────────────────────────
+
+/// A new key made, certified and sealed to its targets before the root
+/// signs the version listing it ([`EncRotation`]).
+pub(crate) struct Prepared {
+    namespace: Name,
+    pub(crate) rotation: EncRotation,
+    cert: Bytes,
+    sealed: Vec<Sealed>,
+}
+
+/// A new person key of `ns`, kept before this returns: its name and public
+/// key. Nothing lists it yet.
+pub(crate) fn new_key(pib: &FilePib, ns: &Name) -> Result<(Name, [u8; 32]), RootError> {
+    let key = ndn_security::enc_key_name(ns).map_err(|e| local("no key name", e))?;
+    let public = enc_keys(pib).generate(&key).map_err(refused)?;
+    Ok((key, public))
+}
+
+/// Certify the new key `key` and seal it to the targets of `ctx`'s
+/// namespace (`excluded`: the keys the version being made revokes).
+pub(crate) async fn certify_and_seal(
+    pib: &FilePib,
+    ctx: &SignedTrustContext,
+    rotation: EncRotation,
+    public: &[u8; 32],
+    excluded: &[Name],
+) -> Result<Prepared, RootError> {
+    let ns = ctx.namespace().clone();
+    let cert = certify(pib, &ns, &rotation.new_key, public).await?;
+    let targets = targets(pib.root(), ctx, excluded)?;
+    let device = device_signer(pib, &ns)?;
+    let sealed = seal(&enc_keys(pib), &device, &ns, &rotation.new_key, &targets).await?;
+    Ok(Prepared {
+        namespace: ns,
+        rotation,
+        cert: cert.raw().clone(),
+        sealed,
+    })
+}
+
+/// The rotation a version of `ctx` revoking `revoking` must carry: `None`
+/// when `ctx` lists no key or the version revokes no device key, escrow key
+/// or person key it does not revoke already. The old key is revoked.
+pub(crate) async fn rotation_for(
+    pib: &FilePib,
+    ctx: &SignedTrustContext,
+    revoking: &[Name],
+) -> Result<Option<Prepared>, RootError> {
+    let Some(current) = listed(ctx) else {
+        return Ok(None);
+    };
+    let ns = ctx.namespace();
+    let escrow = ctx.keys_with_role(KeyRole::ESCROW).next();
+    let needed = revoking.iter().any(|k| {
+        !ctx.is_revoked(k)
+            && (ndn_cert::roles::parse_device_key(ns, k).is_some()
+                || Some(k) == escrow
+                || *k == current)
+    });
+    if !needed {
+        return Ok(None);
+    }
+    rotate(pib, ctx, Some(current), true, revoking)
+        .await
+        .map(Some)
+}
+
+/// A new key retiring (`revoke`: revoking) `retire`, made and sealed.
+pub(crate) async fn rotate(
+    pib: &FilePib,
+    ctx: &SignedTrustContext,
+    retire: Option<Name>,
+    revoke: bool,
+    excluded: &[Name],
+) -> Result<Prepared, RootError> {
+    let (key, public) = new_key(pib, ctx.namespace())?;
+    let rotation = EncRotation {
+        new_key: key,
+        retire,
+        revoke,
+    };
+    certify_and_seal(pib, ctx, rotation, &public, excluded).await
+}
+
+/// After the version listing `prepared` is signed, before it is handed
+/// over: its certificate, grants and grant set go to the outbox. What fails
+/// here is logged (the version is signed: a missing grant is made by the
+/// next catch-up pass).
+pub(crate) async fn commit(pib: &FilePib, prepared: Prepared) -> EncRotated {
+    let pib_dir = pib.root();
+    let Prepared {
+        namespace,
+        rotation,
+        cert,
+        sealed,
+    } = prepared;
+    if let Err(e) = keep_certificate(pib_dir, &namespace, &cert) {
+        tracing::error!(target: "security", key = %rotation.new_key, error = %e, "the new encryption key's certificate was not kept: renew it from the root device");
+    }
+    let grants = match device_signer(pib, &namespace) {
+        Ok(device) => list_grants(pib_dir, &namespace, &rotation.new_key, sealed, &device).await,
+        Err(e) => Err(e),
+    }
+    .unwrap_or_else(|e| {
+        tracing::error!(target: "security", key = %rotation.new_key, error = %e.refusal.reason, "the new encryption key's grants were not kept; the next catch-up pass makes them");
+        0
+    });
+    EncRotated {
+        key: rotation.new_key,
+        retired: rotation.retire,
+        revoked: rotation.revoke,
+        grants,
+    }
+}
+
+/// The root device's own delivery key of `ns`, made (signed by its device
+/// key) and kept in the directory unless one is kept whose secret it holds.
+pub(crate) async fn ensure_own_delivery(pib: &FilePib, ns: &Name) -> Result<(), RootError> {
+    let pib_dir = pib.root();
+    let device = device_signer(pib, ns)?;
+    let device_key = device.key_name().clone();
+    let keys = enc_keys(pib);
+    let held = keys.held().map_err(refused)?;
+    if directory(pib_dir)?
+        .iter()
+        .any(|(k, d)| *k == device_key && held.iter().any(|(h, _)| *h == *d.name))
+    {
+        return Ok(());
+    }
+    let identity = Name::from_components(
+        device_key.components()[..device_key.len().saturating_sub(2)]
+            .iter()
+            .cloned(),
+    );
+    let (name, public) = keys.make_delivery(&identity).map_err(refused)?;
+    let wire = sign_packet(
+        &device,
+        DataBuilder::new(name, &ndn_security::wrap_x25519(&public)),
+    )
+    .await?;
+    keep_delivery(pib_dir, &device_key, &wire)
+        .map_err(|e| local("the root device's delivery key was not kept", e))
+}
+
+/// Grant `key` (held here) to every target of `ctx` it has no grant to;
+/// how many.
+async fn grant_missing(
+    pib: &FilePib,
+    ctx: &SignedTrustContext,
+    key: &Name,
+) -> Result<usize, RootError> {
+    let (ns, pib_dir) = (ctx.namespace(), pib.root());
+    let granted = granted(pib_dir, ns, key)?;
+    let missing: Vec<Target> = targets(pib_dir, ctx, &[])?
+        .into_iter()
+        .filter(|t| !granted.contains(&t.recipient))
+        .collect();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let device = device_signer(pib, ns)?;
+    let sealed = seal(&enc_keys(pib), &device, ns, key, &missing).await?;
+    list_grants(pib_dir, ns, key, sealed, &device).await
+}
+
+/// Grant every key the root device holds of `ns` (current, retired and
+/// revoked) to the escrow key `escrow` (public `public`); how many.
+pub(crate) async fn grant_to_escrow(
+    pib: &FilePib,
+    ns: &Name,
+    escrow: &Name,
+    public: &[u8; 32],
+) -> Result<usize, RootError> {
+    let keys = enc_keys(pib);
+    let device = device_signer(pib, ns)?;
+    let target = [Target {
+        recipient: escrow.clone(),
+        public: *public,
+    }];
+    let mut total = 0;
+    for (key, _) in keys.held().map_err(refused)? {
+        if !ndn_security::is_enc_key_name(ns, &key) || ndn_security::is_escrow_key_name(ns, &key) {
+            continue;
+        }
+        let sealed = seal(&keys, &device, ns, &key, &target).await?;
+        total += list_grants(pib.root(), ns, &key, sealed, &device).await?;
+    }
+    Ok(total)
+}
+
+/// The escrow key of a kit made with escrow: `seed`'s ([`ndn_cert::RecoverySeed::escrow_key`]),
+/// named after its recovery key `kit_public`, certified before the version
+/// listing it is signed. The root device never holds its secret.
+pub(crate) struct Escrow {
+    pub(crate) name: Name,
+    public: [u8; 32],
+    cert: Bytes,
+}
+
+pub(crate) async fn make_escrow(
+    pib: &FilePib,
+    ns: &Name,
+    seed: &ndn_cert::RecoverySeed,
+    kit_public: &[u8],
+) -> Result<Escrow, RootError> {
+    let name = escrow_key_name(ns, kit_public)
+        .ok_or_else(|| local("the kit's key is not an Ed25519 key", "no escrow key name"))?;
+    let public = seed.escrow_key();
+    let cert = certify(pib, ns, &name, &public).await?;
+    Ok(Escrow {
+        name,
+        public,
+        cert: cert.raw().clone(),
+    })
+}
+
+/// After the version listing `escrow` is signed: its certificate kept and
+/// published, and every key the root device holds granted to it (the
+/// warning covers the past). How many grants; what fails is logged.
+pub(crate) async fn commit_escrow(pib: &FilePib, ns: &Name, escrow: &Escrow) -> usize {
+    if let Err(e) = keep_certificate(pib.root(), ns, &escrow.cert) {
+        tracing::error!(target: "security", key = %escrow.name, error = %e, "the escrow key's certificate was not kept");
+    }
+    grant_to_escrow(pib, ns, &escrow.name, &escrow.public)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(target: "security", key = %escrow.name, error = %e.refusal.reason, "the grants to the escrow key were not all made");
+            0
+        })
+}
+
+/// At `init`, after the first version (`ctx`) listing the key `cert`
+/// certifies: the certificate kept, the root device's delivery key made and
+/// the key granted to it, all for the running root device to publish. What
+/// fails is logged (the start pass makes what is missing).
+pub(crate) async fn first_key(pib: &FilePib, ctx: &SignedTrustContext, cert: &Data) {
+    let ns = ctx.namespace();
+    if let Err(e) = keep_certificate(pib.root(), ns, cert.raw()) {
+        tracing::error!(target: "security", certificate = %cert.name, error = %e, "the encryption key's certificate was not kept");
+    }
+    let granted = async {
+        ensure_own_delivery(pib, ns).await?;
+        match listed(ctx) {
+            Some(key) => grant_missing(pib, ctx, &key).await,
+            None => Ok(0),
+        }
+    }
+    .await;
+    if let Err(e) = granted {
+        tracing::warn!(target: "security", namespace = %ns, error = %e.refusal.reason, "the root device does not hold its grant of the encryption key yet; its next start makes it");
+    }
+}
+
+/// A recovery with a kit made with escrow (`seed`, its recovery key
+/// `kit_public`), before the recovery version rotates: the escrow key `held`
+/// lists, when it is this kit's, is imported, and every grant sealed to it
+/// among the packets this device keeps of the namespace is opened, so the
+/// new root device holds every key escrow covers (current, retired,
+/// revoked). The keys held now; nothing when the kit is not the escrow kit.
+pub(crate) fn open_escrowed(
+    pib: &FilePib,
+    held: &SignedTrustContext,
+    seed: &ndn_cert::RecoverySeed,
+    kit_public: &[u8],
+) -> Result<Vec<Name>, RootError> {
+    let ns = held.namespace();
+    let Some(escrow) = held.keys_with_role(KeyRole::ESCROW).next() else {
+        return Ok(Vec::new());
+    };
+    if escrow_key_name(ns, kit_public).as_ref() != Some(escrow) {
+        return Ok(Vec::new());
+    }
+    let keys = enc_keys(pib);
+    seed.import_escrow(&keys, escrow).map_err(refused)?;
+    let store = PibContextStore::new(pib.root());
+    let kept: Vec<Data> = store
+        .stored_enc_packets(ns)
+        .map_err(|e| local("the namespace's encryption packets cannot be read", e))?
+        .into_iter()
+        .filter_map(|wire| Data::decode(wire).ok())
+        .collect();
+    // Only keys some held version names as the person key are opened.
+    let versions: Vec<SignedTrustContext> = store
+        .stored_versions(ns)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| s.read.ok().map(|(c, _)| c))
+        .collect();
+    let mut named: Vec<Name> = held
+        .revocations()
+        .iter()
+        .filter(|k| {
+            ndn_security::is_enc_key_name(ns, k) && !ndn_security::is_escrow_key_name(ns, k)
+        })
+        .cloned()
+        .collect();
+    named.extend(listed(held));
+    named.extend(ndn_security::EncHistory::from_contexts(&versions).known);
+    named.sort();
+    named.dedup();
+    let mut opened = Vec::new();
+    for key in named {
+        let under = key.clone().append(ndn_security::cert_name::NDNCERT_ISSUER);
+        let Some(cert) = kept
+            .iter()
+            .filter(|d| d.name.has_prefix(&under))
+            .max_by_key(|d| version(d))
+        else {
+            continue;
+        };
+        let Some(public) = cert.content().and_then(|c| ndn_security::unwrap_x25519(c)) else {
+            continue;
+        };
+        let person = ndn_security::PersonEncKey {
+            key: key.clone(),
+            cert: (*cert.name).clone(),
+            public,
+            id: KeyId::of(&public),
+            not_after_ms: 0,
+        };
+        let grants = kept.iter().filter(|d| is_grant_of(ns, &key, &d.name));
+        if grants
+            .into_iter()
+            .any(|grant| keys.apply_grant(grant, &person, escrow).is_ok())
+        {
+            opened.push(key);
+        }
+    }
+    tracing::info!(target: "security", namespace = %ns, opened = opened.len(), "opened the keys sealed to the escrow key");
+    Ok(opened)
+}
+
+// ── the CA's grant at pairing ──────────────────────────────────────────────
+
+/// The grant a joiner gets with its certificate ([`GrantSource`]): its
+/// delivery key kept in the directory, the current key sealed to it,
+/// listed in a new grant set version and published at once.
+pub struct RootGrants {
+    pib: FilePib,
+    namespace: Name,
+    keyring: Arc<Keyring>,
+    published: PublishedContexts,
+}
+
+impl RootGrants {
+    async fn grant(&self, delivery: &EncDelivery) -> Result<Option<Bytes>, RootError> {
+        let ns = &self.namespace;
+        if !is_target_role(ns, &delivery.subject_key) {
+            return Err(RootError::new(
+                code::ENC_DELIVERY_ROLE,
+                "a delivery key of a device that is neither admin nor member is never kept",
+            )
+            .with("key", &delivery.subject_key));
+        }
+        keep_delivery(self.pib.root(), &delivery.subject_key, delivery.data.raw())
+            .map_err(|e| local("a delivery key was not kept", e))?;
+        let Some(ctx) = self
+            .keyring
+            .contexts()
+            .into_iter()
+            .find(|c| c.namespace() == ns)
+        else {
+            return Ok(None);
+        };
+        if !has_rule_g(&ctx) {
+            tracing::info!(target: "security", code = code::ENC_SCHEMA_OUTDATED.code, namespace = %ns, "no grant at pairing: the namespace's schema predates the encryption key; update the schema to list one");
+            return Ok(None);
+        }
+        let Some(key) = listed(&ctx) else {
+            return Ok(None);
+        };
+        let device = device_signer(&self.pib, ns)?;
+        let target = [Target {
+            recipient: (*delivery.data.name).clone(),
+            public: delivery.public,
+        }];
+        let sealed = seal(&enc_keys(&self.pib), &device, ns, &key, &target).await?;
+        let grant = sealed.first().map(|s| s.wire.clone());
+        list_grants(self.pib.root(), ns, &key, sealed, &device).await?;
+        drain(
+            &PibContextStore::new(self.pib.root()),
+            Some(&self.published),
+            ns,
+        );
+        Ok(grant)
+    }
+}
+
+impl GrantSource for RootGrants {
+    fn grant_at_success<'a>(
+        &'a self,
+        delivery: &'a EncDelivery,
+    ) -> futures::future::BoxFuture<'a, Option<Bytes>> {
+        Box::pin(async move {
+            match self.grant(delivery).await {
+                Ok(grant) => grant,
+                Err(e) => {
+                    tracing::warn!(target: "security", key = %delivery.subject_key, error = %e.refusal.reason, "no grant at pairing; the catch-up pass at the next start grants the device");
+                    None
+                }
+            }
+        })
+    }
+}
+
+// ── the running root device ────────────────────────────────────────────────
+
+/// How often the running root device renews and catches up.
+const PASS_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// How long a catch-up fetch of a delivery key waits.
+const FETCH_LIFETIME: Duration = Duration::from_secs(2);
+
+struct Inner {
+    pib: FilePib,
+    namespace: Name,
+    engine: ForwarderEngine,
+    published: PublishedContexts,
+    ca: Arc<CaState>,
+    passing: tokio::sync::Mutex<()>,
+}
+
+/// The encryption duties of a running root device
+/// ([`crate::ca_host::CaHost::run_enc`]): at start and every few hours, a
+/// pass that publishes the outbox, makes the root device's delivery key,
+/// renews the certificate and grants the current key to every admin or
+/// member device that has no grant of it.
+#[derive(Clone)]
+pub struct RootEnc {
+    inner: Option<Arc<Inner>>,
+    started: tokio::sync::watch::Receiver<bool>,
+}
+
+impl RootEnc {
+    /// Duties that do nothing (a CA without a PIB or a namespace).
+    pub(crate) fn none() -> Self {
+        Self {
+            inner: None,
+            started: tokio::sync::watch::channel(true).1,
+        }
+    }
+
+    /// Run the duties of `ns`'s root device at `pib`, its CA `ca`, on
+    /// `engine`, publishing through `published`, until `cancel`; the CA asks
+    /// [`RootGrants`] for its pairing grants from now on.
+    pub(crate) fn spawn(
+        pib: FilePib,
+        namespace: Name,
+        engine: ForwarderEngine,
+        published: PublishedContexts,
+        ca: Arc<CaState>,
+        cancel: CancellationToken,
+    ) -> Self {
+        let keyring = engine
+            .security()
+            .map(|mgr| Arc::clone(mgr.keyring()))
+            .unwrap_or_default();
+        ca.set_grant_source(Arc::new(RootGrants {
+            pib: pib.clone(),
+            namespace: namespace.clone(),
+            keyring,
+            published: published.clone(),
+        }));
+        let inner = Arc::new(Inner {
+            pib,
+            namespace,
+            engine,
+            published,
+            ca,
+            passing: tokio::sync::Mutex::new(()),
+        });
+        let (tx, started) = tokio::sync::watch::channel(false);
+        let task = Arc::clone(&inner);
+        tokio::spawn(async move {
+            task.pass().await;
+            let _ = tx.send(true);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(PASS_EVERY) => task.pass().await,
+                }
+            }
+        });
+        Self {
+            inner: Some(inner),
+            started,
+        }
+    }
+
+    /// Wait until the pass at start has run.
+    pub async fn started(&self) {
+        let mut started = self.started.clone();
+        let _ = started.wait_for(|s| *s).await;
+    }
+
+    /// Run a pass now (one at a time).
+    pub async fn pass(&self) {
+        if let Some(inner) = &self.inner {
+            inner.pass().await;
+        }
+    }
+}
+
+impl Inner {
+    async fn pass(&self) {
+        let _one = self.passing.lock().await;
+        let ns = &self.namespace;
+        let store = PibContextStore::new(self.pib.root());
+        drain(&store, Some(&self.published), ns);
+        if let Err(e) = self.catch_up().await {
+            tracing::warn!(target: "security", namespace = %ns, error = %e.refusal.reason, "the encryption catch-up pass did not finish; it runs again later");
+        }
+        drain(&store, Some(&self.published), ns);
+    }
+
+    async fn catch_up(&self) -> Result<(), RootError> {
+        let (pib, ns) = (&self.pib, &self.namespace);
+        let Some(ctx) = self.engine.security().and_then(|mgr| {
+            mgr.keyring()
+                .contexts()
+                .into_iter()
+                .find(|c| c.namespace() == ns)
+        }) else {
+            return Ok(());
+        };
+        let Some(key) = listed(&ctx) else {
+            return Ok(());
+        };
+        if !has_rule_g(&ctx) {
+            return Ok(());
+        }
+        ensure_own_delivery(pib, ns).await?;
+        renew_in(pib, ns, now_ms()).await?;
+        if !enc_keys(pib)
+            .held()
+            .map_err(refused)?
+            .iter()
+            .any(|(k, _)| *k == key)
+        {
+            return Ok(());
+        }
+        // The admin and member device keys this root device knows of: those
+        // its CA issued, and those named by the certificates it holds (after
+        // a recovery, the devices of the earlier CA).
+        let mut devices: Vec<Name> = self
+            .ca
+            .issued_certificates()
+            .into_iter()
+            .filter(|(_, revoked)| !revoked)
+            .map(|(c, _)| c.key_name())
+            .collect();
+        if let Some(mgr) = self.engine.security() {
+            devices.extend(
+                mgr.cert_cache()
+                    .vouched_under(ns)
+                    .into_iter()
+                    .map(|c| c.key_name()),
+            );
+        }
+        devices.sort();
+        devices.dedup();
+        let known: Vec<Name> = directory(pib.root())?.into_iter().map(|(k, _)| k).collect();
+        for device in devices {
+            if !is_target_role(ns, &device)
+                || ctx.is_revoked(&device)
+                || self.ca.is_revoked(&device.to_string())
+                || known.contains(&device)
+            {
+                continue;
+            }
+            if let Some(data) = self.fetch_delivery(&device).await {
+                keep_delivery(pib.root(), &device, data.raw())
+                    .map_err(|e| local("a delivery key was not kept", e))?;
+            }
+        }
+        let made = grant_missing(pib, &ctx, &key).await?;
+        if made > 0 {
+            tracing::info!(target: "security", namespace = %ns, key = %key, grants = made, "granted the encryption key to devices that had none");
+        }
+        Ok(())
+    }
+
+    /// The delivery key `device_key`'s device serves, verified: named
+    /// `<device>/32=enc/<id>`, an X25519 SPKI, signed by `device_key`, valid
+    /// under the held context.
+    async fn fetch_delivery(&self, device_key: &Name) -> Option<Data> {
+        let identity = Name::from_components(
+            device_key.components()[..device_key.len().saturating_sub(2)]
+                .iter()
+                .cloned(),
+        );
+        let under = identity.append_component(keyword(b"enc"));
+        let data = fetch(&self.engine, under.clone(), true).await;
+        let data = data?;
+        let signer = data.sig_info()?.key_locator_name().map(|n| key_name_of(&n));
+        let ok = data.name.len() == under.len() + 1
+            && data.name.has_prefix(&under)
+            && data
+                .content()
+                .is_some_and(|c| ndn_security::is_x25519_spki(c))
+            && signer.as_ref() == Some(device_key);
+        if !ok {
+            tracing::warn!(target: "security", name = %data.name, "a delivery key of the wrong shape or signer was not kept");
+            return None;
+        }
+        let keyring = Arc::clone(self.engine.security()?.keyring());
+        let cancel = CancellationToken::new();
+        let _faces = cancel.clone().drop_guard();
+        match validator(&self.engine, &keyring, &cancel)
+            .validate_chain(&data)
+            .await
+        {
+            ndn_security::ValidationResult::Valid(_) => Some(data),
+            other => {
+                tracing::warn!(target: "security", name = %data.name, result = ?other, "a delivery key that does not validate was not kept");
+                None
+            }
+        }
+    }
+}
+
+/// The validator a check of person encryption packets walks with: the
+/// engine's own when it has one, else one over `keyring` that fetches
+/// missing certificates through `engine` (its faces live until `cancel`).
+pub(crate) fn validator(
+    engine: &ForwarderEngine,
+    keyring: &Arc<Keyring>,
+    cancel: &CancellationToken,
+) -> Arc<ndn_security::Validator> {
+    if let Some(v) = engine.validator() {
+        return v;
+    }
+    let cache = engine
+        .security()
+        .map(|mgr| mgr.cert_cache_arc())
+        .unwrap_or_else(|| Arc::new(ndn_security::CertCache::new()));
+    let fetcher = ndn_app::engine_cert_fetcher(engine, Arc::clone(&cache), cancel.clone());
+    Arc::new(ndn_security::Validator::with_keyring(
+        Arc::clone(keyring),
+        cache,
+        Some(fetcher),
+        8,
+    ))
+}
+
+/// Fetch `name` through `engine` (MustBeFresh; CanBePrefix as `prefix`
+/// says), waiting at most [`FETCH_LIFETIME`].
+pub(crate) async fn fetch(engine: &ForwarderEngine, name: Name, prefix: bool) -> Option<Data> {
+    use ndn_app::EngineAppExt as _;
+    let cancel = CancellationToken::new();
+    let _face = cancel.clone().drop_guard();
+    let mut consumer = engine.app_consumer(cancel);
+    let mut interest = InterestBuilder::new(name)
+        .must_be_fresh()
+        .lifetime(FETCH_LIFETIME);
+    if prefix {
+        interest = interest.can_be_prefix();
+    }
+    consumer.fetch_with(interest).await.ok()
+}

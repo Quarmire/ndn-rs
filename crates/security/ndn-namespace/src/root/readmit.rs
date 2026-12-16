@@ -116,6 +116,8 @@ pub struct Readmitted {
     /// The keys to end carried into this version, each with its cut.
     pub ended: Ending,
     pub handed_over: HandedOver,
+    /// The person encryption key's rotation (when the version ends a key).
+    pub enc: Option<super::enc::EncRotated>,
 }
 
 /// Sign and hand over the re-admission `planned` (on the PIB at
@@ -151,6 +153,8 @@ pub async fn readmit(
     }
     check_device(device, pib_dir).await?;
     let to_end = prepare(pib_dir, &root, &ending)?;
+    let pib = super::root_pib(pib_dir, &root)?;
+    let rotation = super::enc::rotation_for(&pib, &root.context, &to_end.keys).await?;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -158,13 +162,24 @@ pub async fn readmit(
         &ending,
     )
     .await?;
-    let bump =
-        bump_context_readmitting(signer.as_ref(), &root.data, &key, &adding, &to_end, None).await;
+    let bump = bump_context_readmitting(
+        signer.as_ref(),
+        &root.data,
+        &key,
+        &adding,
+        &to_end,
+        rotation.as_ref().map(|r| &r.rotation),
+    )
+    .await;
     // The root signed its one version: drop it now (a software key is
     // zeroed). The running device gets only the signed version.
     drop(signer);
     let bump = bump?.ok_or_else(nothing)?;
     let version = bump.context.version();
+    let enc = match rotation {
+        Some(rotation) => Some(super::enc::commit(&pib, rotation).await),
+        None => None,
+    };
     let names: Vec<String> = adding.iter().map(Name::to_string).collect();
     let mut params = vec![("key", key.to_string()), ("names", names.join(", "))];
     params.extend(ended_param(&ending));
@@ -183,5 +198,6 @@ pub async fn readmit(
         readmitted: adding,
         ended: ending,
         handed_over,
+        enc,
     })
 }

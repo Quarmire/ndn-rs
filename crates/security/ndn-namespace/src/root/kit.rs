@@ -76,6 +76,9 @@ pub fn kit_namespace(
 pub struct OpenedKit {
     pub signer: Arc<dyn Signer>,
     pub token: Option<u32>,
+    /// A word or file kit's seed: a recovery imports its escrow key from
+    /// it. Never handed out of the crate.
+    pub(crate) seed: Option<RecoverySeed>,
 }
 
 /// Open the kit `spec` as the recovery key of `namespace`, its words,
@@ -103,10 +106,14 @@ pub(crate) async fn open_read_kit(
     secrets: &dyn SecretSource,
 ) -> Result<OpenedKit, RootError> {
     Ok(match (spec, read) {
-        (KitSpec::Words, _) => OpenedKit {
-            signer: Arc::new(kit_words(secrets, purpose).await?.signer(namespace)),
-            token: None,
-        },
+        (KitSpec::Words, _) => {
+            let seed = kit_words(secrets, purpose).await?;
+            OpenedKit {
+                signer: Arc::new(seed.signer(namespace)),
+                token: None,
+                seed: Some(seed),
+            }
+        }
         (KitSpec::File(path), None) => {
             return Err(RootError::new(
                 code::ROOT_LOCAL_FAILURE,
@@ -126,9 +133,11 @@ pub(crate) async fn open_read_kit(
                 .with("namespace", namespace));
             }
             let passphrase = kit_secret(secrets, SecretKind::KitPassphrase, purpose, false).await?;
+            let seed = kit.open(&passphrase)?;
             OpenedKit {
-                signer: Arc::new(kit.open(&passphrase)?.signer(namespace)),
+                signer: Arc::new(seed.signer(namespace)),
                 token: None,
+                seed: Some(seed),
             }
         }
         (KitSpec::Yubikey(kit), _) => {
@@ -137,6 +146,7 @@ pub(crate) async fn open_read_kit(
             OpenedKit {
                 signer,
                 token: Some(serial),
+                seed: None,
             }
         }
     })
@@ -179,6 +189,10 @@ pub struct KitRequest {
     pub yubikey: YubikeyKit,
     /// A YubiKey kit: generate even over a slot holding a key.
     pub replace_slot: bool,
+    /// List an escrow key derived from the kit's seed (word and file kits
+    /// only; off by default): whoever holds the kit can then open
+    /// everything sealed to the person ([`super::enc::escrow_warning`]).
+    pub escrow: bool,
 }
 
 /// A recovery kit made, and the version listing it.
@@ -204,6 +218,10 @@ pub struct KitCreated {
     /// (`hand-over-unknown`): whether the running device took it is not
     /// known — the kit is kept, as that version may still be taken.
     pub handed: Result<(HandedOver, usize), RootError>,
+    /// The escrow key the version lists, when the kit was made with escrow.
+    pub escrow: Option<Name>,
+    /// The person encryption key's rotation (when the version ends a key).
+    pub enc: Option<super::enc::EncRotated>,
 }
 
 /// Make a recovery kit of the namespace `request` names (else of the only
@@ -227,7 +245,16 @@ pub async fn create(
         out,
         yubikey,
         replace_slot,
+        escrow,
     } = request;
+    if escrow && format == KitFormat::Yubikey {
+        return Err(RootError::new(
+            code::ESCROW_UNSUPPORTED_KIT,
+            "a YubiKey kit holds no seed an escrow key derives from: make a word or file kit \
+             with escrow, or this one without; nothing was made",
+        )
+        .with("format", "yubikey"));
+    }
     let out = match format {
         KitFormat::File => {
             let out = out.ok_or_else(|| {
@@ -257,6 +284,25 @@ pub async fn create(
         data: held_data,
     } = root;
     let namespace = store.namespace().clone();
+    if escrow {
+        if let Some(listed) = ctx.keys_with_role(KeyRole::ESCROW).next() {
+            return Err(RootError::new(
+                code::ESCROW_EXISTS,
+                "the namespace lists an escrow key already: revoke the escrow kit first; nothing \
+                 was made",
+            )
+            .with("escrow", listed));
+        }
+        if !super::enc::has_rule_g(&ctx) || super::enc::listed(&ctx).is_none() {
+            return Err(RootError::new(
+                code::ENC_SCHEMA_OUTDATED,
+                "the namespace lists no encryption key yet: update its schema first; nothing was \
+                 made",
+            )
+            .with("namespace", &namespace));
+        }
+    }
+    let rotation = super::enc::rotation_for(&pib, &ctx, &to_end.keys).await?;
 
     // The recovery key: in memory (words, file) or on the token.
     let (seed, signer, kit): (Option<RecoverySeed>, Arc<dyn Signer>, KitLocation) = match format {
@@ -301,6 +347,12 @@ pub async fn create(
     let anchor = recovery_anchor(Arc::clone(&signer)).await?;
     drop(signer);
     let key = anchor.key_name();
+    let escrowed = match (&seed, escrow) {
+        (Some(seed), true) => {
+            Some(super::enc::make_escrow(&pib, &namespace, seed, &anchor.public_key).await?)
+        }
+        _ => None,
+    };
 
     // A file kit is sealed with its passphrase before the root signs, and
     // written once the version listing it is signed — its lineage ends there
@@ -342,8 +394,15 @@ pub async fn create(
             &ending,
         )
         .await?;
-        let bump =
-            add_recovery_anchor(root.as_ref(), &held_data, &anchor, None, &to_end, None).await;
+        let bump = add_recovery_anchor(
+            root.as_ref(),
+            &held_data,
+            &anchor,
+            escrowed.as_ref().map(|e| &e.name),
+            &to_end,
+            rotation.as_ref().map(|r| &r.rotation),
+        )
+        .await;
         drop(root);
         Ok::<_, RootError>(bump?)
     }
@@ -374,6 +433,13 @@ pub async fn create(
     }
     drop(passphrase);
     let version = bump.context.version();
+    let enc = match rotation {
+        Some(rotation) => Some(super::enc::commit(&pib, rotation).await),
+        None => None,
+    };
+    if let Some(escrowed) = &escrowed {
+        super::enc::commit_escrow(&pib, &namespace, escrowed).await;
+    }
     let handed = match hand_over(device, &pib_dir, &bump).await {
         Ok(handed) => Ok((
             handed,
@@ -402,6 +468,8 @@ pub async fn create(
         root_key: store.key_name().clone(),
         ended: ending,
         handed,
+        escrow: escrowed.map(|e| e.name),
+        enc,
     })
 }
 
@@ -524,6 +592,9 @@ pub struct KitRevoked {
     /// The keys to end carried into this version, each with its cut.
     pub ended: Ending,
     pub handed_over: HandedOver,
+    /// The person encryption key's rotation: revoking the escrow kit (or
+    /// ending a key) rotates it.
+    pub enc: Option<super::enc::EncRotated>,
     /// The recovery kits the new version lists.
     pub recovery_kits: usize,
 }
@@ -574,13 +645,23 @@ pub async fn revoke(
         .with("namespace", root.store.namespace())
         .with("version", root.context.version()));
     }
-    let to_end = prepare(pib_dir, &root, &ending)?;
+    let mut to_end = prepare(pib_dir, &root, &ending)?;
     let ndn_cert::RootDevice {
         store,
         context: ctx,
         data: held_data,
     } = root;
     let namespace = store.namespace().clone();
+    // The escrow kit's end ends escrow: its escrow key is revoked (code 4
+    // dropped) and the person key rotated, in this version.
+    if super::enc::escrow_kit_of(&ctx).as_ref() == Some(key)
+        && let Some(escrow) = ctx.keys_with_role(KeyRole::ESCROW).next()
+    {
+        to_end.keys.push(escrow.clone());
+    }
+    let mut revoking = to_end.keys.clone();
+    revoking.push(key.clone());
+    let rotation = super::enc::rotation_for(&pib, &ctx, &revoking).await?;
     let root = unlock_root(
         &store,
         secrets,
@@ -588,10 +669,21 @@ pub async fn revoke(
         &ending,
     )
     .await?;
-    let bump = remove_recovery_anchor(root.as_ref(), &held_data, key, &to_end, None).await;
+    let bump = remove_recovery_anchor(
+        root.as_ref(),
+        &held_data,
+        key,
+        &to_end,
+        rotation.as_ref().map(|r| &r.rotation),
+    )
+    .await;
     drop(root);
     let bump = bump?;
     let version = bump.context.version();
+    let enc = match rotation {
+        Some(rotation) => Some(super::enc::commit(&pib, rotation).await),
+        None => None,
+    };
     let mut params = vec![("key", key.to_string())];
     params.extend(ended_param(&ending));
     let handed_over = settle(
@@ -608,6 +700,7 @@ pub async fn revoke(
         root_key: store.key_name().clone(),
         ended: ending,
         handed_over,
+        enc,
         recovery_kits: bump
             .context
             .keys_with_role(KeyRole::RECOVERY_ANCHOR)

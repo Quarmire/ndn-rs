@@ -29,6 +29,11 @@
 //! [`crate::keep`] and served at once — which is how an
 //! update travels on to the nodes downstream of this one. The metadata names
 //! the newest version held; an older one added later is served by name only.
+//!
+//! The same face serves, under `/<ns>/32=enc` (a second FIB entry per
+//! namespace), the person encryption packets the node keeps for it
+//! ([`super::enc`]): read from the store at startup, added with
+//! [`PublishedContexts::publish_enc`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
@@ -69,6 +74,10 @@ struct Published {
     /// The cut manifest packets of the namespace's cuts, by full name
     /// (name + implicit digest), verbatim.
     manifests: HashMap<Name, Bytes>,
+    /// `<ns>/32=enc`, and the person encryption packets kept for the
+    /// namespace ([`super::enc`]).
+    enc_prefix: Name,
+    enc: super::enc::EncSet,
 }
 
 impl Published {
@@ -80,6 +89,8 @@ impl Published {
             metadata: metadata_data(ctx.namespace(), &ctx.rdr_name(), ctx.version()),
             versions: BTreeMap::from([(ctx.version(), data.raw().clone())]),
             manifests: HashMap::new(),
+            enc_prefix: super::enc::prefix(ctx.namespace()),
+            enc: super::enc::EncSet::default(),
         }
     }
 
@@ -178,6 +189,14 @@ pub fn prepare(store: &dyn ContextStore, face_id: FaceId) -> (InProcFace, Contex
             }
             Err(e) => not_published(&store.location(), &e),
         }
+        match store.stored_enc_packets(ctx.namespace()) {
+            Ok(packets) => {
+                for wire in &packets {
+                    published.enc.add(ctx.namespace(), wire);
+                }
+            }
+            Err(e) => not_published(&store.location(), &e),
+        }
         contexts.push(published);
     }
     if contexts.is_empty() {
@@ -225,12 +244,15 @@ fn metadata_data(namespace: &Name, versioned: &Name, version: u64) -> Bytes {
         .build()
 }
 
-/// What to answer an Interest named `name` with: a stored wire, or `None`
-/// for a Nack.
-fn answer<'a>(contexts: &'a [Published], name: &Name) -> Option<&'a Bytes> {
+/// What to answer an Interest named `name` (`can_be_prefix` as it says)
+/// with: a stored wire, or `None` for a Nack.
+fn answer<'a>(contexts: &'a [Published], name: &Name, can_be_prefix: bool) -> Option<&'a Bytes> {
     contexts.iter().find_map(|c| {
         if *name == c.metadata_name {
             return Some(&c.metadata);
+        }
+        if name.has_prefix(&c.enc_prefix) {
+            return c.enc.answer(name, can_be_prefix);
         }
         if !name.has_prefix(&c.prefix) {
             return None;
@@ -300,7 +322,11 @@ impl ContextPublisher {
                 let snapshot: Snapshot =
                     Arc::clone(&list.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
                 async move {
-                    let sent = match answer(&snapshot, &interest.name) {
+                    let sent = match answer(
+                        &snapshot,
+                        &interest.name,
+                        interest.selectors().can_be_prefix,
+                    ) {
                         Some(wire) => responder.respond_bytes(wire.clone()).await,
                         None => responder.nack(NackReason::NoRoute).await,
                     };
@@ -329,6 +355,7 @@ impl ContextPublisher {
 
 fn log_published(engine: &ForwarderEngine, c: &Published, face_id: FaceId) {
     engine.fib().add_nexthop(&c.prefix, face_id, 0);
+    engine.fib().add_nexthop(&c.enc_prefix, face_id, 0);
     tracing::info!(
         target: "security",
         prefix = %c.prefix,
@@ -366,9 +393,11 @@ impl PublishedContexts {
     pub fn publish(&self, ctx: &SignedTrustContext, data: &Data) {
         let prefix = ndn_cert::rdr_prefix(ctx.namespace());
         let bypassed = self.lock_bypassed();
-        if !bypassed.contains_key(&prefix) {
-            // Else routed toward the publisher again when the fetch ends.
-            self.engine.fib().add_nexthop(&prefix, self.face_id, 0);
+        for prefix in [prefix.clone(), super::enc::prefix(ctx.namespace())] {
+            if !bypassed.contains_key(&prefix) {
+                // Else routed toward the publisher again when the fetch ends.
+                self.engine.fib().add_nexthop(&prefix, self.face_id, 0);
+            }
         }
         tracing::info!(
             target: "security",
@@ -419,6 +448,28 @@ impl PublishedContexts {
         added
     }
 
+    /// Serve the person encryption packets `packets` (Data wires) of
+    /// `namespace` under `<ns>/32=enc` ([`super::enc::admits`] decides which
+    /// are kept), beside its versions. Nothing is served for a namespace
+    /// this publisher does not publish. Returns how many are newly served.
+    pub fn publish_enc(&self, namespace: &Name, packets: &[Bytes]) -> usize {
+        let prefix = ndn_cert::rdr_prefix(namespace);
+        let mut list = self
+            .list
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next = list.to_vec();
+        let Some(entry) = next.iter_mut().find(|c| c.prefix == prefix) else {
+            return 0;
+        };
+        let added = packets
+            .iter()
+            .filter(|wire| entry.enc.add(namespace, wire))
+            .count();
+        *list = Arc::new(next);
+        added
+    }
+
     /// Serve nothing of `namespace` from now on (it was forgotten): its
     /// versions, metadata and cut manifest packets leave the published set
     /// and its FIB entry toward this publisher is removed, then everything
@@ -444,6 +495,9 @@ impl PublishedContexts {
             let withdrawn = next.len() != before;
             *list = Arc::new(next);
             self.engine.fib().remove_nexthop(&prefix, self.face_id);
+            self.engine
+                .fib()
+                .remove_nexthop(&super::enc::prefix(namespace), self.face_id);
             withdrawn
         };
         let evicted = evict_now(self.engine.cs().as_ref(), &prefix);
@@ -463,7 +517,18 @@ impl PublishedContexts {
     /// instead of being answered with the version this node already holds
     /// (which would make a newer version impossible to fetch).
     pub fn bypass(&self, namespace: &Name) -> PublisherBypass {
-        let prefix = ndn_cert::rdr_prefix(namespace);
+        self.bypass_prefix(ndn_cert::rdr_prefix(namespace))
+    }
+
+    /// As [`bypass`](Self::bypass), for the namespace's person encryption
+    /// packets (`<ns>/32=enc`): while the guard lives, a fetch of them
+    /// reaches the nodes that serve the namespace, never the copies this
+    /// node keeps.
+    pub fn bypass_enc(&self, namespace: &Name) -> PublisherBypass {
+        self.bypass_prefix(super::enc::prefix(namespace))
+    }
+
+    fn bypass_prefix(&self, prefix: Name) -> PublisherBypass {
         let mut bypassed = self.lock_bypassed();
         let count = bypassed.entry(prefix.clone()).or_insert(0);
         if *count == 0 {
@@ -576,7 +641,10 @@ impl Drop for PublisherBypass {
             .list
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if list.iter().any(|c| c.prefix == self.prefix) {
+        if list
+            .iter()
+            .any(|c| c.prefix == self.prefix || c.enc_prefix == self.prefix)
+        {
             p.engine.fib().add_nexthop(&self.prefix, p.face_id, 0);
         }
     }
@@ -598,6 +666,11 @@ mod tests {
 
     fn n(s: &str) -> Name {
         s.parse().unwrap()
+    }
+
+    /// What an exact (not CanBePrefix) Interest for `name` is answered with.
+    fn answer<'a>(contexts: &'a [Published], name: &Name) -> Option<&'a Bytes> {
+        super::answer(contexts, name, false)
     }
 
     fn stored(dir: &Path, ns: &str) -> ndn_cert::NamespaceInit {

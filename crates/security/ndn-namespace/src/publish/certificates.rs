@@ -19,7 +19,10 @@
 //! - every valid certificate the engine's key store caches for each key the
 //!   device signs with (the node key and every signing identity's), kept or
 //!   not: an ephemeral identity serves its self-signed certificate, so a
-//!   verifier resolves its KeyLocator here.
+//!   verifier resolves its KeyLocator here;
+//! - the device's delivery keys (`<identity>/32=enc/<id>`, signed by its
+//!   device key; stage 1d), which the root device's catch-up pass fetches
+//!   with CanBePrefix under `<identity>/32=enc`.
 //!
 //! Which certificate answers is [`ndn_security::CertSet`]'s rule. A
 //! certificate that a held trust context revokes (its key, or the
@@ -46,6 +49,8 @@ pub struct OwnCertificates {
     engine: ForwarderEngine,
     face_id: FaceId,
     certs: RwLock<CertSet>,
+    /// Delivery-key Data by name.
+    deliveries: RwLock<std::collections::BTreeMap<Name, Bytes>>,
 }
 
 impl OwnCertificates {
@@ -70,6 +75,7 @@ impl OwnCertificates {
             engine: engine.clone(),
             face_id,
             certs: RwLock::new(CertSet::new()),
+            deliveries: RwLock::new(std::collections::BTreeMap::new()),
         });
         let running: Vec<Bytes> = engine
             .security()
@@ -159,6 +165,29 @@ impl OwnCertificates {
         tracing::info!(target: "security", certificate = %name, "serving this node's certificate");
     }
 
+    /// Serve the delivery-key Data `wire` (`<identity>/32=enc/<id>`) from
+    /// now on, by name and under `<identity>/32=enc`.
+    pub fn serve_delivery(&self, wire: Bytes) {
+        let Ok(data) = Data::decode(wire.clone()) else {
+            tracing::warn!(target: "security", "not serving an undecodable delivery key");
+            return;
+        };
+        let name = (*data.name).clone();
+        let under = Name::from_components(
+            name.components()[..name.len().saturating_sub(1)]
+                .iter()
+                .cloned(),
+        );
+        let mut deliveries = self
+            .deliveries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if deliveries.insert(name.clone(), wire).is_none() {
+            self.engine.fib().add_nexthop(&under, self.face_id, 0);
+            tracing::info!(target: "security", key = %name, "serving this node's delivery key");
+        }
+    }
+
     fn withdraw_where(&self, revoked: impl Fn(&Name) -> bool) {
         let mut certs = self.certs.write().unwrap_or_else(PoisonError::into_inner);
         let withdrawn = certs.remove_where(revoked);
@@ -176,10 +205,30 @@ impl OwnCertificates {
         }
     }
 
-    /// The certificate `interest` asks for ([`CertSet::answer`]).
+    /// The certificate `interest` asks for ([`CertSet::answer`]), else the
+    /// delivery key.
     fn answer(&self, interest: &Interest) -> Option<Bytes> {
         let certs = self.certs.read().unwrap_or_else(PoisonError::into_inner);
-        certs.answer(interest.name.as_ref(), interest.selectors().can_be_prefix)
+        if let Some(wire) = certs.answer(interest.name.as_ref(), interest.selectors().can_be_prefix)
+        {
+            return Some(wire);
+        }
+        let name: &Name = interest.name.as_ref();
+        let deliveries = self
+            .deliveries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(wire) = deliveries.get(name) {
+            return Some(wire.clone());
+        }
+        if !interest.selectors().can_be_prefix {
+            return None;
+        }
+        deliveries
+            .range(name.clone()..)
+            .take_while(|(n, _)| n.has_prefix(name))
+            .last()
+            .map(|(_, wire)| wire.clone())
     }
 
     /// The newest certificate valid now this device serves under `name` (a

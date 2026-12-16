@@ -399,6 +399,8 @@ pub struct Ended {
     /// Each key revoked, with the cut file whose cut was signed beside it.
     pub ended: Ending,
     pub handed_over: HandedOver,
+    /// The person encryption key's rotation this version carries.
+    pub enc: Option<super::enc::EncRotated>,
 }
 
 /// Sign and hand over `planned` on the PIB at `pib_dir`: one version
@@ -425,7 +427,7 @@ pub async fn end(
         )
         .with("version", held_version));
     }
-    let (bump, handed_over) = sign_revoking(
+    let (bump, handed_over, enc) = sign_revoking(
         &root,
         &[],
         None,
@@ -444,6 +446,7 @@ pub async fn end(
         root_key: root.store.key_name().clone(),
         ended: ending,
         handed_over,
+        enc,
     })
 }
 

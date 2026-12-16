@@ -299,6 +299,9 @@ fn store_and_publish(
     // The manifests of its cuts: served from the store, the missing ones
     // fetched by full name.
     crate::cut_manifests::keep(p.engine(), &p.store, p.publisher(), ctx);
+    // Its person encryption packets: the root device publishes what its
+    // operations signed; any other node fetches and keeps them.
+    crate::enc_device::kept(p, ctx);
     Ok(stored)
 }
 

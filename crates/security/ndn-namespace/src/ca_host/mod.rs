@@ -289,6 +289,10 @@ pub struct PreparedCa {
     store: Option<Arc<dyn CaStore>>,
     pairing: Pairing,
     membership: Option<CaMembership>,
+    /// The PIB of a PIB-backed CA (its root device's), opened with the
+    /// process's keeper: where the person encryption duties keep their
+    /// state and keys ([`CaHost::run_enc`]).
+    pib: Option<ndn_security::FilePib>,
 }
 
 /// The CA namespace `prefix` must not end in `/CA`: the CA appends `/CA`
@@ -464,7 +468,7 @@ impl PreparedCa {
         cfg.pairing.check()?;
         let identity = &cfg.identity;
 
-        let (keychain, anchor, store, namespace, ca_cert_wire) = match &cfg.key {
+        let (keychain, anchor, store, namespace, ca_cert_wire, pib) = match &cfg.key {
             CaKey::Ephemeral => {
                 if store.is_some() {
                     return Err(TrustRefusal::new(
@@ -485,10 +489,10 @@ impl PreparedCa {
                      Demo only.",
                 );
                 let (keychain, anchor) = identity::ephemeral(identity)?;
-                (keychain, anchor, None, None, None)
+                (keychain, anchor, None, None, None, None)
             }
             CaKey::Pib { pib_root } => {
-                let (keychain, anchor, ca_cert_wire) =
+                let (keychain, anchor, ca_cert_wire, pib) =
                     identity::load_pib(identity, pib_root, keeper).await?;
                 let ca_dir = ndn_cert::ca_dir_of(pib_root, identity);
                 let store = match store {
@@ -515,7 +519,14 @@ impl PreparedCa {
                     namespace = ?namespace.as_ref().map(Name::to_string),
                     "CA identity loaded from PIB",
                 );
-                (keychain, anchor, Some(store), namespace, Some(ca_cert_wire))
+                (
+                    keychain,
+                    anchor,
+                    Some(store),
+                    namespace,
+                    Some(ca_cert_wire),
+                    Some(pib),
+                )
             }
         };
 
@@ -643,6 +654,7 @@ impl PreparedCa {
             store,
             pairing,
             membership,
+            pib,
         })
     }
 
@@ -717,6 +729,7 @@ impl PreparedCa {
             store,
             pairing,
             membership,
+            pib,
         } = self;
         // The node's trust contexts: the CA stops serving what the held
         // version of its namespace's context revokes, renewals of
@@ -880,6 +893,8 @@ impl PreparedCa {
             hints,
             issued,
             membership,
+            namespace,
+            pib,
         })
     }
 }
@@ -1060,6 +1075,9 @@ pub struct CaHost {
     pairing: Pairing,
     hints: Option<HintFace>,
     membership: Option<CaMembership>,
+    /// The namespace and PIB of a namespace CA on its root device.
+    namespace: Option<Name>,
+    pib: Option<ndn_security::FilePib>,
     issued: ndn_cert::CaIssued,
 }
 
@@ -1109,6 +1127,28 @@ impl CaHost {
     /// host shows on its links; `None` for a demo CA.
     pub fn own_membership(&self) -> Option<&CaMembership> {
         self.membership.as_ref()
+    }
+
+    /// Run the person encryption duties of the root device this namespace
+    /// CA runs on ([`crate::root::enc::RootEnc`]), publishing through
+    /// `published` (the running device's publisher), until [`stop`](Self::stop):
+    /// from now on the CA seals the current key to each admin or member
+    /// joiner at SUCCESS. A demo CA, or one without a PIB, has none.
+    pub fn run_enc(
+        &self,
+        published: crate::publish::PublishedContexts,
+    ) -> crate::root::enc::RootEnc {
+        match (&self.pib, &self.namespace) {
+            (Some(pib), Some(namespace)) => crate::root::enc::RootEnc::spawn(
+                pib.clone(),
+                namespace.clone(),
+                self.engine.clone(),
+                published,
+                Arc::clone(&self.state),
+                self.cancel.clone(),
+            ),
+            _ => crate::root::enc::RootEnc::none(),
+        }
     }
 
     /// Stop serving: release held status Interests (devices then ask a

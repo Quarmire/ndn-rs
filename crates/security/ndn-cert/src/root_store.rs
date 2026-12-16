@@ -553,6 +553,12 @@ impl RootStore {
             .find(|s| &s.namespace == namespace))
     }
 
+    /// The process's keeper this store was opened with (from its PIB):
+    /// what an operation on this root reopens the PIB with.
+    pub fn keeper(&self) -> Option<Arc<dyn SecretKeeper>> {
+        self.keeper.0.clone()
+    }
+
     /// The one root store of the PIB at `pib` ([`open_all`](Self::open_all)).
     /// `None`: this PIB holds no namespace root. A PIB holding the roots of
     /// several namespaces is refused ([`RootStoreError::SeveralRoots`],

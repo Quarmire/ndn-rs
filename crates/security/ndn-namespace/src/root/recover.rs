@@ -270,6 +270,9 @@ pub struct Recovered {
     /// again by the new CA (recorded in its store), or why not — `None`
     /// when the person did not confirm it (or the old root was destroyed).
     pub recertified: Option<Result<CutKeyCertificates, RootError>>,
+    /// The person encryption key's rotation in `N+1` (`None`: the
+    /// namespace listed no key).
+    pub enc: Option<super::enc::EncRotated>,
 }
 
 impl Recovered {
@@ -515,8 +518,8 @@ pub async fn recover(
         &cut_files,
     )
     .await;
-    let recovered = match prepared {
-        Ok(recovered) => recovered,
+    let (recovered, enc) = match prepared {
+        Ok(prepared) => prepared,
         Err(e) => return Err(forget(e).await),
     };
     if kit_alone {
@@ -642,6 +645,7 @@ pub async fn recover(
         handed,
         root_handed,
         recertified,
+        enc,
     })
 }
 
@@ -973,7 +977,7 @@ async fn prepare(
     cuts: &[RevocationCut],
     at: Option<u64>,
     cut_files: &[CutFile],
-) -> Result<RecoveredNamespace, RootError> {
+) -> Result<(RecoveredNamespace, Option<super::enc::EncRotated>), RootError> {
     let mismatch = || {
         RootError::new(
             code::DEVICE_STORE_MISMATCH,
@@ -1011,7 +1015,30 @@ async fn prepare(
         secrets,
     )
     .await?;
-    kit_anchor(&held, &kit_public_key(&opened)?)?;
+    let kit_public = kit_public_key(&opened)?;
+    kit_anchor(&held, &kit_public)?;
+    // A kit made with escrow opens every key sealed to its escrow key from
+    // the grants this device keeps, before the recovery version rotates.
+    if let Some(seed) = &opened.seed {
+        super::enc::open_escrowed(pib, &held, seed, &kit_public)?;
+    }
+    // The recovery version rotates the person key: retired when the old
+    // root was destroyed, revoked when it was compromised.
+    let rotation = match super::enc::listed(&held) {
+        Some(current) if super::enc::has_rule_g(&held) => {
+            let (key, public) = super::enc::new_key(pib, namespace)?;
+            Some((
+                ndn_cert::EncRotation {
+                    new_key: key,
+                    retire: Some(current),
+                    revoke: old_root == OldRoot::Compromised,
+                },
+                public,
+            ))
+        }
+        _ => None,
+    };
+    let escrow_kit = super::enc::escrow_kit_of(&held);
 
     // 3. The new root device: never on the kit's token, which must sign
     //    N+1 after the new root exists.
@@ -1029,8 +1056,8 @@ async fn prepare(
         cuts,
         &root,
         at,
-        None,
-        None,
+        escrow_kit.as_ref(),
+        rotation.as_ref().map(|(r, _)| r),
     )
     .await;
     // Both keys signed what they sign here: drop them now.
@@ -1045,7 +1072,28 @@ async fn prepare(
             return Err(e);
         }
     }
-    Ok(recovered)
+    // The new CA certifies the key; the recovered root's own delivery key is
+    // made and granted, the rest of the devices by the catch-up pass at its
+    // start (a library operation reaches no device).
+    let enc = match rotation {
+        Some((rotation, public)) => {
+            let n1 = &recovered.version.bump.context;
+            let prepared = async {
+                super::enc::ensure_own_delivery(pib, namespace).await?;
+                super::enc::certify_and_seal(pib, n1, rotation, &public, &[]).await
+            }
+            .await;
+            match prepared {
+                Ok(prepared) => Some(super::enc::commit(pib, prepared).await),
+                Err(e) => {
+                    recovered.undo(pib);
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
+    Ok((recovered, enc))
 }
 
 /// The person dismissed the kit-alone mark of `namespace` (the line the

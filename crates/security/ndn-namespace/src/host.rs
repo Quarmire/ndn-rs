@@ -69,6 +69,33 @@ pub trait ContextStore: Send + Sync {
     /// Every cut manifest packet kept for `namespace` (Data wires).
     fn stored_cut_manifests(&self, namespace: &Name) -> Result<Vec<Bytes>, String>;
 
+    /// Keep the person encryption packet `wire` (a Data wire: a certificate,
+    /// grant set or grant under `<ns>/32=enc`, or this device's own
+    /// delivery key) of `namespace`, durably, so the device serves it again
+    /// after a restart ([`crate::publish::PublishedContexts::publish_enc`]).
+    /// Storing it again changes nothing. Returns where it is kept. A store
+    /// that keeps none refuses.
+    fn persist_enc_packet(&self, namespace: &Name, wire: &Bytes) -> Result<String, String> {
+        let _ = (namespace, wire);
+        Err("this store keeps no person encryption packets".to_owned())
+    }
+
+    /// Every person encryption packet kept for `namespace` (Data wires).
+    fn stored_enc_packets(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
+        let _ = namespace;
+        Ok(Vec::new())
+    }
+
+    /// On the root device: the packets a root operation signed for
+    /// `namespace` while this device was not running them (the encryption
+    /// outbox, `root::enc`), moved to the packets kept
+    /// ([`persist_enc_packet`](Self::persist_enc_packet)) and returned for
+    /// serving. A store a root operation never writes into keeps none.
+    fn take_enc_outbox(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
+        let _ = namespace;
+        Ok(Vec::new())
+    }
+
     /// Keep `mark`, its namespace's offline mark ([`ndn_cert::OfflineMark`]:
     /// the versions taken offline from an introduction's lineage, and
     /// whether a fork was found), replacing the one kept, durably before
@@ -233,6 +260,34 @@ impl ContextStore for PibContextStore {
             .collect())
     }
 
+    fn persist_enc_packet(&self, namespace: &Name, wire: &Bytes) -> Result<String, String> {
+        let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::SERVED, namespace);
+        crate::publish::enc::write_packet(&dir, wire)
+            .map(|path| path.display().to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    fn stored_enc_packets(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
+        let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::SERVED, namespace);
+        crate::publish::enc::read_packets(&dir)
+            .map(|read| read.into_iter().map(|(_, wire)| wire).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    fn take_enc_outbox(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
+        let outbox =
+            crate::publish::enc::ns_dir(&self.root, crate::publish::enc::OUTBOX, namespace);
+        let mut taken = Vec::new();
+        for (path, wire) in crate::publish::enc::read_packets(&outbox).map_err(|e| e.to_string())? {
+            // Kept for serving first: a crash between the two leaves it in
+            // both, never in neither.
+            self.persist_enc_packet(namespace, &wire)?;
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            taken.push(wire);
+        }
+        Ok(taken)
+    }
+
     fn mark_offline(&self, mark: &ndn_cert::OfflineMark) -> Result<String, String> {
         ndn_cert::persist_offline_mark(&self.root, mark)
             .map(|path| path.display().to_string())
@@ -256,10 +311,21 @@ impl ContextStore for PibContextStore {
     }
 
     fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
-        match ndn_cert::remove_stored_context(&self.root, namespace) {
-            Ok(()) => Ok(None),
-            Err(ndn_cert::RemoveError::Leftover(e)) => Ok(Some(e.to_string())),
-            Err(ndn_cert::RemoveError::NotCommitted(e)) => Err(e.to_string()),
+        let left = match ndn_cert::remove_stored_context(&self.root, namespace) {
+            Ok(()) => None,
+            Err(ndn_cert::RemoveError::Leftover(e)) => Some(e.to_string()),
+            Err(ndn_cert::RemoveError::NotCommitted(e)) => return Err(e.to_string()),
+        };
+        // The namespace's encryption packets go with it (an outbox a root
+        // operation filled stays: the root device publishes it).
+        let served =
+            crate::publish::enc::ns_dir(&self.root, crate::publish::enc::SERVED, namespace);
+        match std::fs::remove_dir_all(&served) {
+            Ok(()) => Ok(left),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(left),
+            Err(e) => Ok(Some(left.unwrap_or_else(|| {
+                format!("its encryption packets at {}: {e}", served.display())
+            }))),
         }
     }
 

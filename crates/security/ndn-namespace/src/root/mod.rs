@@ -61,6 +61,7 @@
 
 pub mod daemon;
 pub mod device;
+pub mod enc;
 pub mod end_keys;
 mod error;
 pub mod init;
@@ -94,6 +95,12 @@ pub(crate) fn open_pib(
     keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
 ) -> Result<FilePib, RootError> {
     FilePib::open(pib_dir, keeper).map_err(|e| pib_unreadable(pib_dir, e))
+}
+
+/// The PIB at `pib_dir` opened with the keeper `root` was opened with, for
+/// an operation that keeps or uses keys there after `root` was planned.
+pub(crate) fn root_pib(pib_dir: &Path, root: &ndn_cert::RootDevice) -> Result<FilePib, RootError> {
+    open_pib(pib_dir, root.store.keeper())
 }
 
 /// Where the PIB at `pib_dir` is to keep new keys, decided before anything

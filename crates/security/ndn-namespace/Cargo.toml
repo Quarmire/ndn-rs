@@ -50,6 +50,10 @@ hmac          = "0.13"
 sha2          = { workspace = true }
 # The code's secret `S` and enrolment token `K` are overwritten when dropped.
 zeroize       = "1.5"
+# Person encryption (`root::enc`): grant ids `<r>`, and the CA's grant hook
+# (`ndn_cert::ca::GrantSource`, a boxed future).
+getrandom     = { workspace = true }
+futures       = { workspace = true }
 
 [dev-dependencies]
 tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util"] }

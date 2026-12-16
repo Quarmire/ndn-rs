@@ -182,6 +182,7 @@ fn word_kit(namespace: Option<&str>) -> KitRequest {
             touch_policy: "always".to_string(),
         },
         replace_slot: false,
+        escrow: false,
     }
 }
 
@@ -1333,6 +1334,56 @@ async fn an_os_keyring_root_opens_in_root_operations_with_the_process_keeper() {
         matches!(refused, ndn_cert::RootStoreError::NotBuilt { .. }),
         "{refused:?}"
     );
+}
+
+/// A PIB whose keys the OS keychain keeps (a memory keeper here) makes,
+/// certifies and seals person encryption keys in root operations: a kit
+/// made with escrow certifies the escrow key with the keychain-kept CA key
+/// and grants it the keychain-kept person key.
+#[tokio::test]
+async fn an_os_keyring_pib_makes_and_grants_encryption_keys_with_the_process_keeper() {
+    let dir = tempfile::tempdir().unwrap();
+    let pib = dir.path().to_path_buf();
+    let keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>> = Some(std::sync::Arc::new(
+        ndn_security::keeper::MemoryKeeper::new(),
+    ));
+    init::init(
+        InitRequest {
+            pib_dir: pib.clone(),
+            namespace: InitNamespace::Named(n("/k")),
+            device: "desk".into(),
+            force: false,
+            stated: PolicyInput::default(),
+            root: RootStoreChoice::OsKeyring,
+            keeper: keeper.clone(),
+            key_store: Some(ndn_security::KeyStore::OsKeyring),
+        },
+        &Secrets::new(b"unused"),
+    )
+    .await
+    .unwrap();
+    let status = super::enc::status(&pib, keeper.clone(), None).unwrap();
+    assert!(status.key.is_some(), "init lists the first key: {status:?}");
+    let made = kit::create(
+        KitRequest {
+            pib_dir: pib.clone(),
+            keeper: keeper.clone(),
+            escrow: true,
+            ..word_kit(Some("/k"))
+        },
+        end_keys::Ending::none(),
+        &Device::NotRunning,
+        &Secrets::new(b"unused"),
+    )
+    .await
+    .unwrap();
+    assert!(made.escrow.is_some());
+    let escrow = super::enc::status(&pib, keeper, None)
+        .unwrap()
+        .escrow
+        .unwrap();
+    let cert = super::enc::certificate(&pib, &n("/k"), &escrow).unwrap();
+    assert!(cert.is_some(), "the escrow key's certificate is kept");
 }
 
 /// `init` whose key store in effect is the OS keychain — given, or

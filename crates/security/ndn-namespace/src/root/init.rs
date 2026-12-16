@@ -257,12 +257,18 @@ pub async fn init(
             (namespace, Some(key))
         }
     };
-    let policies = stated.new_namespace_policies(&namespace)?;
+    let mut policies = stated.new_namespace_policies(&namespace)?;
     // Where new keys go is decided (or refused) before any secret is asked
     // or anything is made.
     let record = new_keys_store(&pib_dir, keeper.as_deref(), key_store)?;
     let root = new_root_store(&root, secrets, keeper.as_deref()).await?;
     let pib = create_pib(&pib_dir, keeper.clone(), record)?;
+    // The person encryption key, kept before the first version lists it.
+    let (enc_key, enc_public) = super::enc::new_key(&pib, &namespace)?;
+    policies.enc_key = Some(ndn_cert::EncKeyInit {
+        key: enc_key,
+        spki: ndn_security::wrap_x25519(&enc_public),
+    });
     let persisted = match &genesis {
         None => {
             init_namespace_in_pib_with(&pib, &namespace, &device, force, &root, &policies).await?
@@ -271,6 +277,9 @@ pub async fn init(
     };
     let self_certifying = genesis.is_some();
     drop(root);
+    if let Some(cert) = &persisted.enc_cert {
+        super::enc::first_key(&pib, &persisted.init.context, cert).await;
+    }
     let init = &persisted.init;
     let fingerprint = anchor_fingerprint(&init.anchor);
     let fingerprint_link = anchor_link(&namespace, fingerprint, init.context.version(), None);

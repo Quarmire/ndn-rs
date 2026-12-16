@@ -22,6 +22,9 @@
 //! - [`ca_host`]: run the namespace's CA on the device that holds it, on
 //!   any engine (prepare, start, stop).
 //! - [`renewal`]: renew the device's certificates before they expire.
+//! - [`enc_device`]: the person encryption key on a device — keep and serve
+//!   each namespace's encryption packets, and open this device's grant of
+//!   the current key.
 //! - [`publish`]: serve held trust contexts by name (RDR) and the device's
 //!   own certificates.
 //! - [`sync`]: the namespaces' trust-context sync groups, which push each
@@ -82,6 +85,7 @@ pub mod approver;
 pub mod ca_host;
 pub mod cut_manifests;
 pub mod devices;
+pub mod enc_device;
 pub mod enroll;
 mod events;
 pub mod host;
@@ -187,6 +191,9 @@ pub struct Participant {
     /// Woken when the device records a new request for an admin's
     /// approval, so the status watch waits on it at once.
     pub(crate) requests_changed: tokio::sync::Notify,
+    /// The person, escrow and delivery keys, once the host hands them over
+    /// ([`Participant::hold_enc_keys`]).
+    pub(crate) enc: Arc<enc_device::EncHeld>,
 }
 
 impl Participant {
@@ -232,6 +239,7 @@ impl Participant {
             renewal_failures: parking_lot::Mutex::new(std::collections::HashMap::new()),
             certificates_changed: tokio::sync::Notify::new(),
             requests_changed: tokio::sync::Notify::new(),
+            enc: Arc::default(),
         }
     }
 

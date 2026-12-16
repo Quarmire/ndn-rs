@@ -442,6 +442,8 @@ async fn issue(
     {
         return Issue::Ended(Box::new(kept));
     }
+    // The fresh NEW after approval carries the delivery key again.
+    let delivery = p.enrolment_delivery(&namespace, &identity, &signer).await;
     let poll = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Issue::Abandoned,
@@ -454,14 +456,14 @@ async fn issue(
             Some(&id),
             None,
             None,
-            None,
+            delivery,
         ) => poll,
     };
     match poll {
         Ok(ApprovalPoll::Pending(_)) => Issue::Pending,
         Ok(ApprovalPoll::Issued(issued)) => {
             let enrolling = Enrolling {
-                namespace,
+                namespace: namespace.clone(),
                 identity,
                 previous_identity: vault.default_identity().ok().flatten(),
                 adopted_context: None,
@@ -480,6 +482,7 @@ async fn issue(
             .await
             {
                 Ok(info) => {
+                    p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
                     tracing::info!(
                         target: "security",
                         request = %id,

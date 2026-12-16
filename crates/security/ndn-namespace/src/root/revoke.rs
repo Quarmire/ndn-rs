@@ -162,6 +162,9 @@ pub struct Revoked {
     pub cut: Option<CutFile>,
     /// The keys to end carried into this version, each with its cut.
     pub ended: super::end_keys::Ending,
+    /// The person encryption key's rotation this version carries (`None`:
+    /// the held version lists no key, or revokes nothing that needs it).
+    pub enc: Option<super::enc::EncRotated>,
     pub handed_over: HandedOver,
 }
 
@@ -225,7 +228,7 @@ pub async fn revoke(
     // The revocation's own cut decides its key; a key it names without
     // one keeps the ending's cut, so what it published honestly stays.
     let ending = ending.without_cut_of(cut.as_ref().map(|c| c.cut.key()));
-    let (bump, handed_over) = sign_revoking(
+    let (bump, handed_over, enc) = sign_revoking(
         &root,
         &keys,
         cut.as_ref(),
@@ -248,6 +251,7 @@ pub async fn revoke(
         cut,
         ended: ending,
         handed_over,
+        enc,
     })
 }
 
@@ -265,8 +269,10 @@ pub(super) type Target<'a> = (&'a Path, &'a dyn RunningDevice, &'a dyn SecretSou
 
 /// The one way a version of `root` revokes keys: `keys` (with `cut`, the
 /// cut of one of them) and `ending` ([`super::end_keys::prepare`]) in ONE
-/// version, signed after the running device is checked and every manifest
-/// is stored, by the root unlocked for `change`, then handed over
+/// version, signed after the running device is checked, every manifest is
+/// stored and the person encryption key's rotation is made
+/// ([`super::enc::rotation_for`]), by the root unlocked for `change`; the
+/// rotation's packets kept for publishing, then handed over
 /// (`hand-over-unknown` params: `keys`, the keys of `keys` the version
 /// adds, when any, then `params`, then `ended` when keys were ended).
 /// [`revoke`] and [`super::end_keys::end`] (no `keys` of its own) sign
@@ -279,7 +285,7 @@ pub(super) async fn sign_revoking(
     change: VersionChange,
     params: Vec<(&'static str, String)>,
     (pib_dir, device, secrets): Target<'_>,
-) -> Result<(ContextBump, HandedOver), RootError> {
+) -> Result<(ContextBump, HandedOver, Option<super::enc::EncRotated>), RootError> {
     let held_version = root.context.version();
     check_device(device, pib_dir).await?;
     if let Some(cut) = cut {
@@ -290,12 +296,25 @@ pub(super) async fn sign_revoking(
     revoking.extend(to_end.keys);
     let mut cuts: Vec<_> = cut.iter().map(|c| c.cut.clone()).collect();
     cuts.extend(to_end.cuts);
+    let pib = super::root_pib(pib_dir, root)?;
+    let rotation = super::enc::rotation_for(&pib, &root.context, &revoking).await?;
     let signer = unlock_root(&root.store, secrets, change, ending).await?;
-    let bump = bump_context_revoking(signer.as_ref(), &root.data, &revoking, &cuts, None).await;
+    let bump = bump_context_revoking(
+        signer.as_ref(),
+        &root.data,
+        &revoking,
+        &cuts,
+        rotation.as_ref().map(|r| &r.rotation),
+    )
+    .await;
     // The root signed its one version: drop it now (a software key is
     // zeroed). The running device gets only the signed version.
     drop(signer);
     let bump = bump?.ok_or_else(|| nothing_to_revoke(held_version))?;
+    let enc = match rotation {
+        Some(rotation) => Some(super::enc::commit(&pib, rotation).await),
+        None => None,
+    };
     let own: Vec<String> = (bump.added.iter())
         .filter(|k| keys.contains(k))
         .map(Name::to_string)
@@ -312,5 +331,5 @@ pub(super) async fn sign_revoking(
         held_version,
         &all,
     )?;
-    Ok((bump, handed_over))
+    Ok((bump, handed_over, enc))
 }
