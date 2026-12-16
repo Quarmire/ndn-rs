@@ -558,8 +558,9 @@ fn granted(pib_dir: &Path, ns: &Name, key: &Name) -> Result<Vec<Name>, RootError
 }
 
 /// Put `sealed` (grants of `key`) in the outbox, then a new version of
-/// `key`'s grant set listing them beside every grant listed before — read,
-/// changed, signed and written under `<kid>.lock`, so no concurrent change
+/// `key`'s grant set listing them beside every grant listed before, one
+/// per device (a device's earlier entry is replaced) — read, changed,
+/// signed and written under `<kid>.lock`, so no concurrent change
 /// (another task, or a root operation in another process) drops an `<r>`.
 /// The lock is a blocking file lock, so the whole read-modify-write runs on
 /// a blocking thread: a runtime worker never waits on it, and the signature
@@ -598,6 +599,13 @@ async fn list_grants(
             .map_err(|e| local("a grant set cannot be locked", e))?;
         let mut state =
             SetState::read(&path).map_err(|e| local("a grant set cannot be read", e))?;
+        // One entry per device: a device paired again (another SUCCESS,
+        // with a fresh delivery key or the same) replaces its earlier one.
+        state.entries.retain(|(_, listed)| {
+            !sealed
+                .iter()
+                .any(|s| identity_of(&s.recipient) == identity_of(listed))
+        });
         if state.entries.len() + sealed.len() > packets::MAX_SET_GRANTS {
             return Err(local(
                 "the key's grant set is full; rotate the person encryption key (revoke a lost device, or recover) so a new key starts a new set",
@@ -1505,4 +1513,53 @@ pub(crate) async fn fetch(engine: &ForwarderEngine, name: Name, prefix: bool) ->
         interest = interest.can_be_prefix();
     }
     consumer.fetch_with(interest).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(s: &str) -> Name {
+        s.parse().unwrap()
+    }
+
+    fn sealed(r: u8, recipient: &str) -> Sealed {
+        let r = [r; 16];
+        let name = n("/home/bob/32=enc/32=grant/0011223344556677").append_component(
+            ndn_packet::NameComponent::generic(Bytes::copy_from_slice(&r)),
+        );
+        Sealed {
+            wire: DataBuilder::new(name, b"g").build(),
+            r,
+            recipient: n(recipient),
+        }
+    }
+
+    /// Review R1: a device paired again (another SUCCESS, a fresh delivery
+    /// key or the same) replaces its earlier entry in the key's grant set;
+    /// another device's entry stays, and the set does not grow.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r1_a_device_paired_again_replaces_its_entry_in_the_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = n("/home/bob");
+        let key = n("/home/bob/32=enc/KEY/0011223344556677");
+        let device: Arc<dyn Signer> = Arc::new(ndn_security::Ed25519Signer::from_seed(
+            &[1; 32],
+            n("/home/bob/admin/desk/KEY/device"),
+        ));
+        for (r, recipient) in [
+            (1, "/home/bob/member/phone/32=enc/aa"),
+            (2, "/home/bob/member/tv/32=enc/bb"),
+            (3, "/home/bob/member/phone/32=enc/cc"),
+            (4, "/home/bob/member/phone/32=enc/cc"),
+        ] {
+            list_grants(dir.path(), &ns, &key, vec![sealed(r, recipient)], &device)
+                .await
+                .unwrap();
+        }
+        let listed = granted(dir.path(), &ns, &key).unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(listed.contains(&n("/home/bob/member/phone/32=enc/cc")));
+        assert!(listed.contains(&n("/home/bob/member/tv/32=enc/bb")));
+    }
 }

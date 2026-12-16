@@ -1028,8 +1028,9 @@ is found, and the held copy answers only on an upstream Nack or with no
 upstream route left (an escrow recovery with every device gone). Only the
 newest copy valid now answers; any other name under `<ns>` is Nacked at
 once. An upstream that stays silent is not fallen back from (the
-Interest times out and the consumer retries). A grant set
-lists at most 512 `<r>` (8192 octets of content, so it fits one Data packet); a
+Interest times out and the consumer retries). A grant set lists one `<r>`
+per device (a device paired again replaces its earlier entry), at most
+512 `<r>` (8192 octets of content, so it fits one Data packet); a
 larger one is refused, and the root device rotates the key before its set
 would grow past that.
 
