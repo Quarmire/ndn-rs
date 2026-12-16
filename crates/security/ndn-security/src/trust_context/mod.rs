@@ -3683,7 +3683,7 @@ mod tests {
         assert_eq!(tlv::CUT_TIP, 0x0404);
 
         // The old node: the tip sub-TLV is an unassigned even number.
-        let old = RevocationCut::decode(&wire(0x0408)).unwrap();
+        let old = RevocationCut::decode(&wire(0x040E)).unwrap();
         assert!(old.tips().is_empty() && old.ranges().is_empty() && old.exact().is_empty());
         assert_eq!(old.manifest(), None);
         assert_eq!(old.key_digest(), Some(&digest(0x40)));
@@ -3708,7 +3708,7 @@ mod tests {
             SignedTrustContext::decode_content(&with_fields(&base, &[wire(tip_type)]), 1).unwrap()
         };
         let below = notes.clone().append_sequence_num(3);
-        assert!(read(0x0408).refuses_data(&n(PHONE_KEY), &below, &digest(1)));
+        assert!(read(0x040E).refuses_data(&n(PHONE_KEY), &below, &digest(1)));
         assert!(!read(tlv::CUT_TIP).refuses_data(&n(PHONE_KEY), &below, &digest(1)));
     }
 
@@ -4456,7 +4456,7 @@ mod tests {
                         notes.clone(),
                         seq(&[7]),
                         tip_digest(&[1; 32]),
-                        tlv_bytes(0x0408, &[]).to_vec(),
+                        tlv_bytes(0x040E, &[]).to_vec(),
                     ]),
                 ])],
             ),
