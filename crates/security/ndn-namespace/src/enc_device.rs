@@ -206,8 +206,8 @@ impl Participant {
         }
     }
 
-    /// Once an enrolment stored its certificate, before the identity is
-    /// activated ([`crate::enroll::install`]): open `grant` (the one SUCCESS
+    /// Once SUCCESS arrived, before the enrolment stores its certificate
+    /// ([`crate::enroll::install`]): open `grant` (the one SUCCESS
     /// carried, if any), then keep the namespace's encryption packets. The
     /// device enrolled over a path that may carry only its enrollment, so
     /// what is not reached now is tried again each time its route to `ns`

@@ -1214,6 +1214,18 @@ mod tests {
         let enc = super::super::enc::prefix(&n("/home/bob"));
         for upstream in [enc.clone(), n("/home/bob")] {
             engine.fib().add_nexthop(&upstream, hub, 0);
+            // The held routes follow the FIB on a watcher: wait until the
+            // name's longest match reaches the upstream.
+            let name = enc.clone().append("KEY").append("0011223344556677");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !engine
+                .fib()
+                .lpm(&name)
+                .is_some_and(|e| e.nexthops.iter().any(|h| h.face_id == hub))
+            {
+                assert!(tokio::time::Instant::now() < deadline, "not settled");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let data = consumer
                 .fetch_with(
                     ndn_packet::encode::InterestBuilder::new(

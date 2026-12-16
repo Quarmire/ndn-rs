@@ -879,6 +879,12 @@ pub async fn install(
         adopted_context,
         mut context_check,
     } = enrolling;
+    // The person-key grant SUCCESS carried opens first, while the path the
+    // enrolment came over stands: once the certificate is stored a host
+    // lists the membership, and once the identity is activated it remakes
+    // the enrollment link and tells the request issued; the device holds
+    // the key by then.
+    p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
     if let Err(e) = vault.store_certificate(key, &issued.data) {
         discard(vault, key);
         return Err(refuse(
@@ -903,12 +909,6 @@ pub async fn install(
             "enrolled, but the issuer certificates of its chain were not kept"
         );
     }
-
-    // The person-key grant SUCCESS carried opens now, before the identity
-    // is activated and the device is told it enrolled: a host then remakes
-    // the enrollment link it came over and tells its request issued, and
-    // the device holds the key from that moment.
-    p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
 
     // The running engine's key store signs the identity's Data with the new
     // key from now on (`SecurityManager::signer_for`), beside the device's

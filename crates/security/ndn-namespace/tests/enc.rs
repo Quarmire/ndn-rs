@@ -184,11 +184,12 @@ impl DeviceSession for Session {
 // ── a device's keys ────────────────────────────────────────────────────────
 
 /// A device's keys in the PIB at `root`, as a host keeps them;
-/// `on_activate` runs when an enrolment activates its identity (the moment
-/// a host's links learn the new certificate and remake an enrollment link).
+/// `on_store` runs when an enrolment stores the device's certificate (from
+/// then on a host's status lists the membership, and its links learn the
+/// certificate and remake the enrollment link once it is activated).
 struct TestVault {
     root: PathBuf,
-    on_activate: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_store: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl TestVault {
@@ -228,6 +229,9 @@ impl KeyVault for TestVault {
         self.pib()?.delete_key(key).map_err(|e| e.to_string())
     }
     fn store_certificate(&self, key: &Name, cert: &Data) -> Result<(), String> {
+        if let Some(hook) = self.on_store.lock().unwrap().take() {
+            hook();
+        }
         self.pib()?
             .store_issued_cert(key, cert.raw())
             .map(drop)
@@ -260,9 +264,6 @@ impl KeyVault for TestVault {
         self.pib()?.get_issued_cert(key).map_err(|e| e.to_string())
     }
     fn activate(&self, _: &Name, _: &Name, _: Arc<dyn Signer>, first: bool) -> Activation {
-        if let Some(hook) = self.on_activate.lock().unwrap().take() {
-            hook();
-        }
         Activation {
             signing_now: true,
             node_identity: first,
@@ -541,7 +542,7 @@ impl Device {
         );
         let vault = TestVault {
             root: pib.clone(),
-            on_activate: Default::default(),
+            on_store: Default::default(),
         };
         let keys = EncKeys::open(Arc::new(
             FilePib::create(&pib, None, ndn_security::keeper::KeyStore::File).unwrap(),
@@ -819,12 +820,12 @@ async fn e5_a_member_paired_over_an_enrollment_link_opens_its_grant_once_linked(
     root.stop().await;
 }
 
-/// e5 by the moment the device is told it enrolled: the grant SUCCESS
-/// carried opens before the identity is activated (when a host's links
-/// learn the new certificate, close the enrollment link it came over, and
-/// its request is told issued), so the member holds the key from then on.
+/// e5 by the moment the device's certificate is stored: the grant SUCCESS
+/// carried opens first, while the enrollment path stands, so a host that
+/// lists the membership (or remakes its links, or tells its request issued)
+/// finds the member holding the key.
 #[tokio::test(flavor = "multi_thread")]
-async fn e5_the_pairing_grant_opens_before_the_identity_is_activated() {
+async fn e5_the_pairing_grant_opens_before_the_certificate_is_stored() {
     let dir = tempfile::tempdir().unwrap();
     init(dir.path()).await;
     let root = Root::start(dir.path()).await;
@@ -837,7 +838,7 @@ async fn e5_the_pairing_grant_opens_before_the_identity_is_activated() {
         Arc::clone(&held_then),
         key.clone(),
     );
-    *phone.vault.on_activate.lock().unwrap() = Some(Box::new(move || {
+    *phone.vault.on_store.lock().unwrap() = Some(Box::new(move || {
         let keys = EncKeys::open(Arc::new(
             FilePib::create(&pib, None, ndn_security::keeper::KeyStore::File).unwrap(),
         ));
@@ -848,7 +849,7 @@ async fn e5_the_pairing_grant_opens_before_the_identity_is_activated() {
     assert_eq!(
         *held_then.lock().unwrap(),
         Some(true),
-        "the member holds {key} from SUCCESS when its identity is activated"
+        "the member holds {key} from SUCCESS when its certificate is stored"
     );
     root.stop().await;
 }
