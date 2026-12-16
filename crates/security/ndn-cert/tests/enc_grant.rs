@@ -4,8 +4,9 @@
 //! - an admin or member joiner's verified delivery-key Data reaches the
 //!   CA's [`GrantSource`], and the grant it returns rides in SUCCESS;
 //! - a guest joiner's delivery key is ignored: no grant, no hook call;
-//! - a delivery key signed by another key, or named outside the requested
-//!   identity, is refused: the device joins without the key.
+//! - a delivery key signed by another key, whose KeyLocator names another
+//!   key, or named outside the requested identity, is refused: the device
+//!   joins without the key.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -199,6 +200,18 @@ async fn a_delivery_key_not_bound_to_the_requester_is_refused() {
         |region| own.sign_sync(region).unwrap(),
     );
     let session = enroll(&ca, "/home/bob/admin/pad", Some(not_x25519)).await;
+    assert_eq!(session.enc_grant(), None);
+
+    // Signed by the requested key, but its KeyLocator names another device
+    // (a revoked member would then pass as that device in the directory).
+    let foreign = Ed25519Signer::from_seed(&[7; 32], n("/home/bob/member/ghost/KEY/k1"));
+    let name = n("/home/bob/member/watch/32=enc/abcd");
+    let session = enroll(
+        &ca,
+        "/home/bob/member/watch",
+        Some(delivery(&name, public, &foreign)),
+    )
+    .await;
     assert_eq!(session.enc_grant(), None);
 
     assert!(grants.seen.lock().is_empty());

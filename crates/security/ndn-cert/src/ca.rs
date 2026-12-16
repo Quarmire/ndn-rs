@@ -1580,9 +1580,10 @@ pub fn deserialize_cert(data: &[u8]) -> Option<Certificate> {
 
 /// The delivery-key Data `wire` and its X25519 public key, when it binds to
 /// the request for `subject_key` (`<identity>/KEY/<id>`, public key
-/// `request_key`): named `<identity>/32=enc/<id>`, signed by `request_key`
-/// (a replayed `cert_request` cannot carry another delivery key), content an
-/// X25519 SPKI. Else why not.
+/// `request_key`): named `<identity>/32=enc/<id>`, its KeyLocator naming
+/// `subject_key` (the root's directory reads the device from it), signed by
+/// `request_key` (a replayed `cert_request` cannot carry another delivery
+/// key), content an X25519 SPKI. Else why not.
 fn verify_delivery(
     subject_key: &ndn_packet::Name,
     request_key: &[u8],
@@ -1604,10 +1605,20 @@ fn verify_delivery(
             data.name
         ));
     }
-    let sig_type = data
+    let sig_info = data
         .sig_info()
-        .map(|s| s.sig_type)
         .ok_or_else(|| "it carries no SignatureInfo".to_string())?;
+    let locator = sig_info
+        .key_locator_name()
+        .map(|n| ndn_security::cert_name::key_name_of(&n));
+    if locator.as_ref() != Some(subject_key) {
+        return Err(format!(
+            "its KeyLocator names {}, not the requested key {subject_key}; \
+             the joiner must sign its delivery key with the key it enrols",
+            locator.map_or_else(|| "no key".to_string(), |k| k.to_string())
+        ));
+    }
+    let sig_type = sig_info.sig_type;
     match ndn_security::verify_public_key_signature(
         sig_type,
         data.signed_region(),
