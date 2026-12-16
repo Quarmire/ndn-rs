@@ -240,7 +240,17 @@ async fn a_relayed_nack_carries_each_downstreams_own_interest_and_pit_token() {
     let (local_face, local) = InProcFace::new(FaceId(LOCAL), 64);
     let (remote_face, remote) = InProcFace::new_kind(FaceId(REMOTE), 64, FaceKind::Tcp);
     let (up_face, upstream) = InProcFace::new(FaceId(UPSTREAM), 64);
+    // The second Interest must aggregate, so the engine's wall clock (the
+    // retransmission-suppression time base) is held still: under load the
+    // real gap between the two Interests can exceed the suppression window,
+    // which would rightly re-forward it.
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_nanos() as u64;
+    let rt = crate::side_support::WarpRuntime::new(now_ns, crate::side_support::Warp::Frozen);
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .runtime(rt)
         .validator(Arc::new(validator(&root, &member, false).await))
         .face(local_face)
         .face(remote_face)
