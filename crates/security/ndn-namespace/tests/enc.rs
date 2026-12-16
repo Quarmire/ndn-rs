@@ -1704,6 +1704,59 @@ async fn m3_a_recovery_with_escrow_keeps_granting_to_escrow() {
     );
 }
 
+/// Review I5: a context listing code 3 under a schema without rule G (a
+/// narrowed schema) can still be recovered: the recovery rotates the key,
+/// as every recovery of a context listing one must.
+#[tokio::test(flavor = "multi_thread")]
+async fn i5_a_context_listing_a_key_without_rule_g_still_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = init(dir.path()).await;
+    let old = current(&made.persisted.init.context);
+    let pib = FilePib::open(dir.path(), None).unwrap();
+    downgrade_schema(dir.path(), &pib, &made.persisted).await;
+    let held = read_stored_context(dir.path(), &ns()).unwrap().unwrap().0;
+    assert!(!enc::has_rule_g(&held));
+    assert_eq!(current(&held), old, "code 3 is still listed");
+    let none = Running {
+        pib: dir.path().to_path_buf(),
+        p: None,
+    };
+    let kit = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, false),
+        Ending::none(),
+        &none,
+        &Secrets::default(),
+    )
+    .await
+    .expect("a kit");
+    let words = kit.words.as_ref().unwrap().to_words().to_string();
+
+    let new_dir = tempfile::tempdir().unwrap();
+    let (running, _engine) = replacement(new_dir.path(), None).await;
+    let (ctx, data) = read_stored_context(dir.path(), &ns()).unwrap().unwrap();
+    PibContextStore::new(new_dir.path())
+        .persist(&ctx, &data)
+        .unwrap();
+    running
+        .p
+        .as_ref()
+        .unwrap()
+        .keyring()
+        .adopt(Arc::new(ctx))
+        .unwrap();
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(words);
+    let recovered = ndn_namespace::root::recover::recover(
+        recover_request(new_dir.path(), OldRoot::Destroyed, &made.fingerprint_link),
+        &running,
+        &secrets,
+    )
+    .await
+    .expect("recovered");
+    let rotated = recovered.enc.expect("the recovery rotates");
+    assert_eq!(rotated.retired.as_ref(), Some(&old));
+}
+
 /// Review I6: the escrow key's certificate is renewed by the same rule as
 /// the person key's (last third, `v` + 1, same key), so an escrow recovery
 /// a year on still finds it valid.

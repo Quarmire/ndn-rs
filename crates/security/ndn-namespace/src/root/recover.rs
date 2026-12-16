@@ -1022,10 +1022,11 @@ async fn prepare(
     if let Some(seed) = &opened.seed {
         super::enc::open_escrowed(pib, &held, seed, &kit_public).await?;
     }
-    // The recovery version rotates the person key: retired when the old
-    // root was destroyed, revoked when it was compromised.
+    // The recovery version rotates the person key whenever one is listed
+    // (rule 5, schema rule G or not): retired when the old root was
+    // destroyed, revoked when it was compromised.
     let rotation = match super::enc::listed(&held) {
-        Some(current) if super::enc::has_rule_g(&held) => {
+        Some(current) => {
             let (key, public) = super::enc::new_key(pib, namespace)?;
             Some((
                 ndn_cert::EncRotation {
@@ -1036,7 +1037,7 @@ async fn prepare(
                 public,
             ))
         }
-        _ => None,
+        None => None,
     };
     // 3. The new root device: never on the kit's token, which must sign
     //    N+1 after the new root exists.
