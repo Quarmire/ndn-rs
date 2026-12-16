@@ -386,9 +386,7 @@ impl ContextPublisher {
 fn log_published(engine: &ForwarderEngine, c: &Published, face_id: FaceId) {
     engine.fib().add_nexthop(&c.prefix, face_id, 0);
     engine.fib().add_nexthop(&c.enc_prefix, face_id, 0);
-    engine
-        .fib()
-        .add_nexthop(&c.namespace, face_id, HELD_ROUTE_COST);
+    route_held(engine, &c.namespace, face_id);
     tracing::info!(
         target: "security",
         prefix = %c.prefix,
@@ -397,6 +395,19 @@ fn log_published(engine: &ForwarderEngine, c: &Published, face_id: FaceId) {
         face = face_id.0,
         "publishing trust context (RDR)"
     );
+}
+
+/// Route `namespace` toward the publisher's held issuers at
+/// [`HELD_ROUTE_COST`] only where that adds a fallback and shadows nothing:
+/// beside an entry at `namespace` itself (the upstream route there, in the
+/// same entry), or when no route covers `namespace` at all. A new entry at
+/// `namespace` under a shorter route (`/`, a hub's default) would win every
+/// Interest under `namespace` by longest-prefix match and Nack it here.
+fn route_held(engine: &ForwarderEngine, namespace: &Name, face_id: FaceId) {
+    let fib = engine.fib();
+    if fib.get(namespace).is_some() || fib.lpm(namespace).is_none() {
+        fib.add_nexthop(namespace, face_id, HELD_ROUTE_COST);
+    }
 }
 
 /// The running publisher's set of contexts, shared with the adoption backend.
@@ -432,9 +443,7 @@ impl PublishedContexts {
                 self.engine.fib().add_nexthop(&prefix, self.face_id, 0);
             }
         }
-        self.engine
-            .fib()
-            .add_nexthop(ctx.namespace(), self.face_id, HELD_ROUTE_COST);
+        route_held(&self.engine, ctx.namespace(), self.face_id);
         tracing::info!(
             target: "security",
             context = %ctx.rdr_name(),
@@ -522,6 +531,7 @@ impl PublishedContexts {
         };
         let added = certs.iter().filter(|wire| entry.issuers.add(wire)).count();
         *list = Arc::new(next);
+        route_held(&self.engine, namespace, self.face_id);
         added
     }
 
@@ -921,6 +931,46 @@ mod tests {
         assert_eq!(next_face(&engine), upstream, "another fetch still runs");
         drop(second);
         assert_eq!(next_face(&engine), publisher_face);
+        shutdown.shutdown().await;
+    }
+
+    /// The held-issuer route never shadows a shorter route: with only `/`
+    /// covering `/home/bob`, an Interest under `/home/bob` still goes to
+    /// that route's upstream (no `/home/bob` entry is made); with no route
+    /// covering it, or an entry at `/home/bob` itself, the held face joins.
+    #[tokio::test]
+    async fn the_held_route_never_shadows_a_shorter_route() {
+        let dir = tempfile::tempdir().unwrap();
+        stored(dir.path(), "/home/bob");
+        let (face, publisher) = prepare(&PibContextStore::new(dir.path()), FACE);
+        let (engine, shutdown) =
+            ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
+                .face(face)
+                .build()
+                .await
+                .unwrap();
+        let upstream = FaceId(4242);
+        engine.fib().add_nexthop(&Name::root(), upstream, 0);
+        let published = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
+        published.publish_issuers(&n("/home/bob"), &[]);
+        let data = n("/home/bob/folder/page");
+        let hops = engine.fib().lpm(&data).unwrap().nexthops.clone();
+        assert!(
+            hops.iter().all(|h| h.face_id == upstream),
+            "shadowed: {hops:?}"
+        );
+
+        engine.fib().add_nexthop(&n("/home/bob"), upstream, 0);
+        published.publish_issuers(&n("/home/bob"), &[]);
+        let hops = engine.fib().lpm(&data).unwrap().nexthops.clone();
+        assert!(
+            hops.iter()
+                .any(|h| h.face_id == FACE && h.cost == HELD_ROUTE_COST)
+        );
         shutdown.shutdown().await;
     }
 
