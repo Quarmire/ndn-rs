@@ -209,6 +209,14 @@ pub fn prepare(store: &dyn ContextStore, face_id: FaceId) -> (InProcFace, Contex
         match store.stored_enc_packets(ctx.namespace()) {
             Ok(packets) => {
                 for wire in &packets {
+                    // Kept once validated; one resting on a key the held
+                    // version revokes is served no more (the follower
+                    // drops it from the store).
+                    if Data::decode(wire.clone())
+                        .is_ok_and(|data| super::enc::revoked_by(&ctx, &data))
+                    {
+                        continue;
+                    }
                     if !published.enc.add(ctx.namespace(), wire) {
                         published.issuers.add(wire);
                     }
@@ -515,6 +523,25 @@ impl PublishedContexts {
         let added = certs.iter().filter(|wire| entry.issuers.add(wire)).count();
         *list = Arc::new(next);
         added
+    }
+
+    /// Serve the encryption packets and issuer certificates named `names`
+    /// of `namespace` no more (they rest on a key a version revokes).
+    pub fn withdraw_enc(&self, namespace: &Name, names: &[Name]) {
+        let prefix = ndn_cert::rdr_prefix(namespace);
+        let mut list = self
+            .list
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next = list.to_vec();
+        let Some(entry) = next.iter_mut().find(|c| c.prefix == prefix) else {
+            return;
+        };
+        for name in names {
+            entry.enc.remove(name);
+            entry.issuers.remove(name);
+        }
+        *list = Arc::new(next);
     }
 
     /// Serve nothing of `namespace` from now on (it was forgotten): its

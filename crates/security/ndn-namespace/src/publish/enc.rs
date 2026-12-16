@@ -83,6 +83,17 @@ pub(crate) fn admits(namespace: &Name, data: &Data) -> bool {
             .is_some_and(|content| ndn_security::is_x25519_spki(content))
 }
 
+/// Whether `ctx` revokes what `data` (a packet kept for `ctx`'s namespace)
+/// rests on: the key that signed it, or, for an issuer certificate kept on
+/// a chain (outside `<ns>/32=enc`), the key it certifies. Such a packet is
+/// neither kept nor served any more. A certificate of a revoked person or
+/// escrow key stays: escrow opens past keys, and the CA signed it.
+pub(crate) fn revoked_by(ctx: &ndn_security::SignedTrustContext, data: &Data) -> bool {
+    let signer = data.sig_info().and_then(|s| s.key_locator_name());
+    signer.is_some_and(|locator| ctx.is_revoked(&locator))
+        || (!data.name.has_prefix(&prefix(ctx.namespace())) && ctx.is_revoked(&data.name))
+}
+
 /// The encryption packets one namespace's node serves, by name.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EncSet {
@@ -119,6 +130,11 @@ impl EncSet {
             .take_while(|(n, _)| n.has_prefix(name))
             .last()
             .map(|(_, wire)| wire)
+    }
+
+    /// Serve the packet named `name` no more.
+    pub(crate) fn remove(&mut self, name: &Name) {
+        self.packets.remove(name);
     }
 
     #[cfg(test)]
@@ -184,6 +200,11 @@ impl HeldIssuers {
             .filter(|(_, (cert, _))| cert.is_valid_at(now))
             .max_by_key(|(_, (cert, _))| (cert.valid_from, Arc::clone(&cert.name)))
             .map(|(_, (_, wire))| wire)
+    }
+
+    /// Serve the certificate named `name` no more.
+    pub(crate) fn remove(&mut self, name: &Name) {
+        self.certs.remove(name);
     }
 }
 

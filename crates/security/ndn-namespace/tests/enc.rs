@@ -1135,6 +1135,85 @@ async fn n1_an_upstream_nack_makes_the_held_copy_answer() {
     root.stop().await;
 }
 
+/// The names of the encryption packets `pib` keeps of the namespace.
+fn stored_enc_names(pib: &Path) -> Vec<Name> {
+    PibContextStore::new(pib)
+        .stored_enc_packets(&ns())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| (*Data::decode(w).unwrap().name).clone())
+        .collect()
+}
+
+/// Review R2: a grant set an admin signed while trusted (here at the
+/// highest version, shadowing the root's sets) is kept by an adopter, then
+/// purged from its store and from serving once it adopts a version that
+/// revokes that admin.
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_packets_signed_by_a_key_revoked_later_are_purged() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let tv = Device::new(&root.engine, "/home/bob/member/tv", true).await;
+    tv.enroll(root.invite("member")).await;
+    let first = current(&root.held());
+
+    // The admin signs a set of the first key at the highest version.
+    let set_prefix = grants_of(&first).append_component(ndn_packet::NameComponent::keyword(
+        Bytes::from_static(b"set"),
+    ));
+    let under = laptop.identity.clone().append("KEY");
+    let laptop_key = laptop
+        .vault
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&under))
+        .expect("the admin's device key");
+    let signer = laptop.vault.signer(&laptop_key).unwrap();
+    let fake = ndn_packet::encode::DataBuilder::new(
+        set_prefix.clone().append_version(u64::MAX),
+        &[7u8; 16],
+    )
+    .sign_fallible(signer.sig_type(), Some(&laptop_key), |region| {
+        let (s, region) = (Arc::clone(&signer), region.to_vec());
+        async move { s.sign(&region).await }
+    })
+    .await
+    .unwrap();
+    let fake_name = (*Data::decode(fake.clone()).unwrap().name).clone();
+    mallory(phone.p.engine(), &set_prefix, fake);
+
+    // A version the phone follows: it keeps the admin's set.
+    revoke(&root, &tv.identity, &root.running()).await;
+    phone.refresh().await;
+    let pib = phone.vault.root.clone();
+    until("the phone keeps the admin's set", || {
+        stored_enc_names(&pib).contains(&fake_name)
+    })
+    .await;
+
+    // A version revoking the admin: the set goes.
+    phone.p.engine().fib().remove_prefix(&set_prefix);
+    revoke(&root, &laptop.identity, &root.running()).await;
+    phone.refresh().await;
+    until("the phone purges the revoked admin's set", || {
+        !stored_enc_names(&pib).contains(&fake_name)
+    })
+    .await;
+    drop_upstream(phone.p.engine());
+    let served = phone.fetch(set_prefix, true).await;
+    assert!(
+        served.is_none_or(|d| version_of(&d) != u64::MAX),
+        "the purged set is still served"
+    );
+    root.stop().await;
+}
+
 /// e6: a CanBePrefix Interest for the key's name answers its certificate
 /// (X25519 SPKI), never a grant or a set, after a rotation and a pairing.
 #[tokio::test(flavor = "multi_thread")]

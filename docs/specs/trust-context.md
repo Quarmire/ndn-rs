@@ -1019,7 +1019,10 @@ logs `enc-grant-missing`. Every node that adopts the context also serves
 the code-3 and code-4 certificates, grant sets and grants of the versions
 it holds. A node keeps and serves such a packet only after it validated it
 under the version it holds: a grant or grant set signed by an admin key
-(schema rule G), a certificate chained through the CA to an anchor. It
+(schema rule G), a certificate chained through the CA to an anchor. On
+adopting a version, and at start before it serves them, it drops every
+packet resting on a key that version revokes (the key that signed it, or
+the key an issuer certificate certifies). It
 keeps the issuer certificates on those chains with them, the newest
 validated certificate of each key in place of any older one, and serves
 them on one route `<ns>` whose cost is above every upstream path's: an

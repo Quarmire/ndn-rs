@@ -279,6 +279,35 @@ impl Follower {
         }
     }
 
+    /// Drop, from the store and from serving, every packet kept for `ns`
+    /// that rests on a key `ctx` revokes ([`crate::publish::enc::revoked_by`]):
+    /// a grant set an admin signed before its revocation never shadows the
+    /// root's sets afterwards.
+    fn purge(&self, ns: &Name, ctx: &SignedTrustContext) {
+        let revoked: Vec<Name> = self
+            .store
+            .stored_enc_packets(ns)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|wire| Data::decode(wire).ok())
+            .filter(|data| crate::publish::enc::revoked_by(ctx, data))
+            .map(|data| (*data.name).clone())
+            .collect();
+        for name in &revoked {
+            match self.store.forget_enc_packet(ns, name) {
+                Ok(()) => {
+                    tracing::info!(target: "security", name = %name, "a packet resting on a revoked key is no longer kept")
+                }
+                Err(e) => {
+                    tracing::warn!(target: "security", name = %name, error = %e, "a packet resting on a revoked key is still kept; it is not served")
+                }
+            }
+        }
+        if let Some(publisher) = &self.publisher {
+            publisher.withdraw_enc(ns, &revoked);
+        }
+    }
+
     /// The issuer certificates kept beside `ns`'s encryption packets (the
     /// CA's, the admin devices'), each the newest of its key this node
     /// validated, cached for the validator so this node validates offline.
@@ -396,6 +425,7 @@ impl Follower {
         else {
             return Ok(());
         };
+        self.purge(ns, &ctx);
         self.cache_kept_issuers(ns);
         let cancel = tokio_util::sync::CancellationToken::new();
         let _faces = cancel.clone().drop_guard();
