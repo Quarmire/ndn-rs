@@ -884,7 +884,12 @@ fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
     let p1 = root.generate(&k1).unwrap();
     let p2 = root.generate(&k2).unwrap();
     root.generate(&k3).unwrap();
-    let g = |k: &Name, r: u8| grant_data(&grant_name(k, r), &root.grant(k, &public, &grant_name(k, r)).unwrap());
+    let g = |k: &Name, r: u8| {
+        grant_data(
+            &grant_name(k, r),
+            &root.grant(k, &public, &grant_name(k, r)).unwrap(),
+        )
+    };
     let grants = vec![
         (g(&k1, 4), person_key(&k1, p1)),
         (g(&k2, 5), person_key(&k2, p2)),
@@ -905,7 +910,7 @@ fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
         pib.list_secrets()
             .unwrap()
             .iter()
-            .all(|s| &pib.secret(s).unwrap().unwrap()[..] != &okm[..])
+            .all(|s| pib.secret(s).unwrap().unwrap()[..] != okm[..])
     );
     refused(
         keys.open_escrowed(&RecoverySeedRef(&seed), &k1, &grants),
