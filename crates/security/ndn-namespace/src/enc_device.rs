@@ -392,12 +392,11 @@ impl Follower {
         keys.dedup();
         let current = listed(&ctx);
         let mut current_grants: Vec<Data> = Vec::new();
-        if let Some(grant) = first {
-            if is_grant_of(ns, current.as_ref().unwrap_or(&Name::root()), &grant.name)
-                && self.keep(ns, &grant, &validator).await
-            {
-                current_grants.push(grant);
-            }
+        if let Some(grant) = first
+            && is_grant_of(ns, current.as_ref().unwrap_or(&Name::root()), &grant.name)
+            && self.keep(ns, &grant, &validator).await
+        {
+            current_grants.push(grant);
         }
         {
             let _bypass = self.publisher.as_ref().map(|p| p.bypass_enc(ns));

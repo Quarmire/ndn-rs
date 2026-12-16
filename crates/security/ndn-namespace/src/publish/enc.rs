@@ -63,7 +63,7 @@ pub(crate) fn admits(namespace: &Name, data: &Data) -> bool {
                 let content = data.content().map_or(0, |c| c.len());
                 c[n + 2] == keyword(b"set")
                     && c[n + 3].as_version().is_some()
-                    && content % 16 == 0
+                    && content.is_multiple_of(16)
                     && content / 16 <= MAX_SET_GRANTS
             }
             _ => false,

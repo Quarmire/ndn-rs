@@ -1418,9 +1418,7 @@ async fn grant_targets_refuse_when_the_ca_record_cannot_be_read() {
             .join("unreadable"),
     )
     .unwrap();
-    let refused = super::enc::targets(&handle, &ctx, &[])
-        .err()
-        .expect("refused");
+    let refused = super::enc::targets(&handle, &ctx, &[]).expect_err("refused");
     assert_code(&refused, code::ROOT_LOCAL_FAILURE);
 }
 
