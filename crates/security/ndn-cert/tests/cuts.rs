@@ -192,7 +192,6 @@ fn recovery_plan<'a>(
         kept_kits: &[],
         cuts,
         at: None,
-        escrow_kit: None,
     }
 }
 
@@ -715,7 +714,6 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
         &[],
         &[],
         &NewRootStore::File,
-        None,
         None,
         None,
     )
@@ -1294,11 +1292,28 @@ async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
         vec![&n(ENC_OLD)]
     );
     assert_rotation_required(&readmit(r, &held, &end_phone, None).await.unwrap_err());
-    let bump = readmit(r, &held, &end_phone, Some(&rotation(false)))
+    // A device revoke revokes the old key too (rule 5): `revoke: false` is refused.
+    assert_rotation_required(
+        &readmit(r, &held, &end_phone, Some(&rotation(false)))
+            .await
+            .unwrap_err(),
+    );
+    let bump = readmit(r, &held, &end_phone, Some(&rotation(true)))
         .await
         .unwrap()
         .unwrap();
-    assert_rotated(&bump.context, false);
+    assert_rotated(&bump.context, true);
+    assert_rotation_required(
+        &bump_context_revoking(
+            root.as_ref(),
+            &held,
+            &[phone()],
+            &[],
+            Some(&rotation(false)),
+        )
+        .await
+        .unwrap_err(),
+    );
 
     // bump_context_schema with keys to end.
     assert_rotation_required(&schema_bump(r, &held, &end_phone, None).await.unwrap_err());
@@ -1334,7 +1349,8 @@ async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
             .unwrap_err(),
     );
 
-    // recovery_version: destroyed retires the key, compromised revokes it.
+    // recovery_version: destroyed retires the key, compromised revokes it;
+    // the other way round is refused.
     let new_root_mgr = SecurityManager::new();
     let new_root_key = n("/home/bob/KEY/root2");
     new_root_mgr.generate_ed25519(new_root_key.clone()).unwrap();
@@ -1350,11 +1366,121 @@ async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
             Err(RecoveryError::EncRotation(err)) => assert_rotation_required(&err),
             other => panic!("{old_root}: {other:?}"),
         }
+        match recovery_version(&signer, &held, &plan, Some(&rotation(!revoke))).await {
+            Err(RecoveryError::EncRotation(err)) => assert_rotation_required(&err),
+            other => panic!("{old_root} with revoke = {}: {other:?}", !revoke),
+        }
         let version = recovery_version(&signer, &held, &plan, Some(&rotation(revoke)))
             .await
             .unwrap();
         assert_rotated(&version.bump.context, revoke);
     }
+}
+
+/// The escrow key of `kit` (`<ns>/32=enc/ESCROW/<hex KeyId of its key>`).
+fn escrow_of(kit: &Certificate) -> Name {
+    ndn_security::escrow_key_name(&n("/home/bob"), &kit.public_key).unwrap()
+}
+
+/// Removing the escrow kit ends escrow by itself: the escrow key is revoked
+/// and code 4 dropped though the caller names nothing to end.
+#[tokio::test]
+async fn removing_the_escrow_kit_ends_escrow_without_a_hint() {
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let ns = n("/home/bob");
+    let seed = RecoverySeed::generate().unwrap();
+    let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
+    let escrow = escrow_of(&kit);
+    let v2 = add_recovery_anchor(
+        root.as_ref(),
+        &root_dev.held(),
+        &kit,
+        Some(&escrow),
+        &KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .data;
+    let held = list_role(&root_dev, &v2, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
+    assert_eq!(open(&held).escrow_kit(), Some(kit.key_name()));
+    let none = KeysToEnd::default();
+    match remove_recovery_anchor(root.as_ref(), &held, &kit.key_name(), &none, None).await {
+        Err(RecoveryError::EncRotation(err)) => assert_rotation_required(&err),
+        other => panic!("{other:?}"),
+    }
+    let bump = remove_recovery_anchor(
+        root.as_ref(),
+        &held,
+        &kit.key_name(),
+        &none,
+        Some(&rotation(true)),
+    )
+    .await
+    .unwrap();
+    assert_rotated(&bump.context, true);
+    assert!(bump.context.is_revoked(&escrow));
+    assert_eq!(bump.context.keys_with_role(KeyRole::ESCROW).count(), 0);
+}
+
+/// A compromised recovery that does not keep the escrow kit ends escrow; a
+/// destroyed one keeps it. Derived from the version, never from the caller.
+#[tokio::test]
+async fn a_compromised_recovery_ends_escrow_with_its_kit() {
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let ns = n("/home/bob");
+    let signing_seed = RecoverySeed::generate().unwrap();
+    let signing = recovery_anchor(Arc::new(signing_seed.signer(&ns)))
+        .await
+        .unwrap();
+    let escrow_seed = RecoverySeed::generate().unwrap();
+    let escrow_kit = recovery_anchor(Arc::new(escrow_seed.signer(&ns)))
+        .await
+        .unwrap();
+    let escrow = escrow_of(&escrow_kit);
+    let none = KeysToEnd::default();
+    let v2 = add_recovery_anchor(root.as_ref(), &root_dev.held(), &signing, None, &none, None)
+        .await
+        .unwrap()
+        .data;
+    let v3 = add_recovery_anchor(root.as_ref(), &v2, &escrow_kit, Some(&escrow), &none, None)
+        .await
+        .unwrap()
+        .data;
+    let held = list_role(&root_dev, &v3, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
+    let new_root_mgr = SecurityManager::new();
+    let new_root_key = n("/home/bob/KEY/root2");
+    new_root_mgr.generate_ed25519(new_root_key.clone()).unwrap();
+    let new_root = new_root_mgr.get_signer_sync(&new_root_key).unwrap();
+    let new_anchor = new_root_mgr
+        .issue_self_signed_async(&new_root_key, new_root.public_key().unwrap(), u64::MAX)
+        .await
+        .unwrap();
+    let signer = signing_seed.signer(&ns);
+    let plan = recovery_plan(&new_anchor, OldRoot::Compromised, &[]);
+    let version = recovery_version(&signer, &held, &plan, Some(&rotation(true)))
+        .await
+        .unwrap();
+    assert!(version.bump.context.is_revoked(&escrow));
+    assert_eq!(
+        version.bump.context.keys_with_role(KeyRole::ESCROW).count(),
+        0
+    );
+    let plan = recovery_plan(&new_anchor, OldRoot::Destroyed, &[]);
+    let version = recovery_version(&signer, &held, &plan, Some(&rotation(false)))
+        .await
+        .unwrap();
+    assert!(!version.bump.context.is_revoked(&escrow));
+    assert_eq!(
+        version
+            .bump
+            .context
+            .keys_with_role(KeyRole::ESCROW)
+            .collect::<Vec<_>>(),
+        vec![&escrow]
+    );
 }
 
 /// Revoking the escrow key (a kit's end) drops its code-4 entry and, as a

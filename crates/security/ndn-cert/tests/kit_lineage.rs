@@ -343,7 +343,6 @@ async fn a_recovery_signs_at_the_version_asked() {
         kept_kits: &[],
         cuts: &[],
         at,
-        escrow_kit: None,
     };
     let kit = bob.seed.signer(&n("/home/bob"));
     let jumped = recovery_version(&kit, &v_kit, &plan(Some(4 + 64)), None)

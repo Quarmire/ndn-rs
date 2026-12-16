@@ -94,7 +94,6 @@ impl Recovered {
             &NewRootStore::File,
             None,
             None,
-            None,
         )
         .await
         .unwrap();

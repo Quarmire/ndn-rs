@@ -247,7 +247,6 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
         &NewRootStore::File,
         None,
         None,
-        None,
     )
     .await
     .unwrap_err();
@@ -267,7 +266,6 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
             kept_kits: &[],
             cuts: &[],
             at: None,
-            escrow_kit: None,
         },
         None,
     )
@@ -441,7 +439,8 @@ fn open_escrowed_holds_the_opened_key_not_the_escrow_key() {
         not_after_ms: u64::MAX,
     };
     assert_eq!(
-        seed.open_escrowed(&keys, &escrow, &[(grant, cert)]).unwrap(),
+        seed.open_escrowed(&keys, &escrow, &[(grant, cert)])
+            .unwrap(),
         vec![key.clone()]
     );
     let held: Vec<Name> = keys.held().unwrap().into_iter().map(|(k, _)| k).collect();
@@ -497,7 +496,6 @@ async fn recover(
         &[],
         &[],
         &NewRootStore::File,
-        None,
         None,
         None,
     )
@@ -627,7 +625,6 @@ async fn a_compromised_recovery_keeps_no_kit_nobody_vouched_for() {
         &NewRootStore::File,
         None,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -685,7 +682,6 @@ async fn a_kit_to_keep_that_is_no_recovery_anchor_is_refused_before_anything_is_
             &NewRootStore::File,
             None,
             None,
-            None,
         )
         .await
         .unwrap_err();
@@ -734,7 +730,6 @@ async fn revoking_a_kit_removes_its_power() {
         &[],
         &[],
         &NewRootStore::File,
-        None,
         None,
         None,
     )

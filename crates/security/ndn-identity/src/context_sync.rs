@@ -1026,7 +1026,6 @@ mod tests {
             kept_kits: &[],
             cuts: &[],
             at: None,
-            escrow_kit: None,
         };
         let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan, None)
             .await
@@ -1127,7 +1126,6 @@ mod tests {
             kept_kits: &[],
             cuts: &[],
             at: None,
-            escrow_kit: None,
         };
         let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan, None)
             .await

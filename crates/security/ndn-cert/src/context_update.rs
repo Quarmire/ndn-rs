@@ -408,30 +408,49 @@ pub(crate) fn with_revocations(
     for cut in cuts {
         next = next.with_revocation_cut(cut.clone());
     }
-    with_enc_rotation(ctx, next, added, enc, false)
+    with_enc_rotation(ctx, next, enc, None)
 }
 
 /// `next` with the person encryption key rotated by `enc`, enforcing
-/// rule 5 of stage 1d: when `ctx` lists a code-3 key and the version
-/// revokes (`revoked`) a device key (`<ns>/<role>/<device>/KEY/<k>`), the
-/// code-4 escrow key or the code-3 key — or is a recovery version
-/// (`recovery`) — a rotation is required. A revoked code-4 key loses its
-/// entry (escrow ends with its key). A rotation must retire exactly the
-/// listed key and name a fresh `<ns>/32=enc/KEY/<id>`.
+/// rule 5 of stage 1d from the two versions alone: when `ctx` lists a
+/// code-3 key and `next` newly revokes a device key
+/// (`<ns>/<role>/<device>/KEY/<k>`), the code-4 escrow key or the code-3
+/// key, a rotation with `revoke` is required; a recovery version
+/// (`recovery`, its old root's fate) always rotates, revoking the old key
+/// for a compromised old root and retiring it for a destroyed one. A
+/// code-4 key `next` revokes loses its entry (escrow ends with its key). A
+/// rotation must retire exactly the listed key and name a fresh
+/// `<ns>/32=enc/KEY/<id>`.
 pub(crate) fn with_enc_rotation(
     ctx: &SignedTrustContext,
     next: SignedTrustContext,
-    revoked: &[Name],
     enc: Option<&EncRotation>,
-    recovery: bool,
+    recovery: Option<crate::recovery::OldRoot>,
 ) -> Result<SignedTrustContext, BumpError> {
+    use crate::recovery::OldRoot;
     use ndn_security::KeyRole;
     let namespace = ctx.namespace();
     let listed: Vec<&Name> = ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION).collect();
     let escrow: Vec<&Name> = ctx.keys_with_role(KeyRole::ESCROW).collect();
+    let forcing: Vec<String> = next
+        .revocations()
+        .iter()
+        .filter(|k| !ctx.is_revoked(k))
+        .filter(|k| {
+            crate::roles::parse_device_key(namespace, k).is_some()
+                || listed.contains(k)
+                || escrow.contains(k)
+        })
+        .map(Name::to_string)
+        .collect();
     let mut next = next;
-    if revoked.iter().any(|k| escrow.contains(&k)) {
-        next = next.without_key_roles(|role, key| role == KeyRole::ESCROW && revoked.contains(key));
+    if escrow.iter().any(|k| next.is_revoked(k)) {
+        let ended: Vec<Name> = escrow
+            .iter()
+            .filter(|k| next.is_revoked(k))
+            .map(|k| (*k).clone())
+            .collect();
+        next = next.without_key_roles(|role, key| role == KeyRole::ESCROW && ended.contains(key));
     }
     let refuse = |why: String| BumpError::EncRotationRequired {
         namespace: namespace.to_string(),
@@ -442,22 +461,13 @@ pub(crate) fn with_enc_rotation(
         if listed.is_empty() {
             return Ok(next);
         }
-        if recovery {
+        if recovery.is_some() {
             return Err(refuse(
                 "this recovery version does not rotate it (a recovery always does: revoked for \
                  a compromised old root, retired for a destroyed one)"
                     .into(),
             ));
         }
-        let forcing: Vec<String> = revoked
-            .iter()
-            .filter(|k| {
-                crate::roles::parse_device_key(namespace, k).is_some()
-                    || listed.contains(k)
-                    || escrow.contains(k)
-            })
-            .map(Name::to_string)
-            .collect();
         if forcing.is_empty() {
             return Ok(next);
         }
@@ -466,6 +476,28 @@ pub(crate) fn with_enc_rotation(
             forcing.join(", ")
         )));
     };
+    match recovery {
+        _ if listed.is_empty() => {}
+        Some(old_root) if rotation.revoke != (old_root == OldRoot::Compromised) => {
+            return Err(refuse(format!(
+                "this recovery from a {old_root} old root must {} the old key, not {} it",
+                if old_root == OldRoot::Compromised {
+                    "revoke"
+                } else {
+                    "retire"
+                },
+                if rotation.revoke { "revoke" } else { "retire" }
+            )));
+        }
+        None if !forcing.is_empty() && !rotation.revoke => {
+            return Err(refuse(format!(
+                "this version revokes {} and must revoke the old key too (revoke = true), not \
+                 retire it",
+                forcing.join(", ")
+            )));
+        }
+        _ => {}
+    }
     if listed.len() > 1 || rotation.retire.as_ref() != listed.first().copied() {
         return Err(refuse(format!(
             "the rotation retires {}, but the version before lists {}",
