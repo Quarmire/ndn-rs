@@ -69,7 +69,7 @@ impl Line {
         let kit = recovery_anchor(Arc::new(recovery.signer(&ns)))
             .await
             .unwrap();
-        let v2 = add_recovery_anchor(a.as_ref(), &v1, &kit, &ndn_cert::KeysToEnd::default())
+        let v2 = add_recovery_anchor(a.as_ref(), &v1, &kit, &ndn_cert::KeysToEnd::default(), None)
             .await
             .unwrap()
             .data;
@@ -83,6 +83,8 @@ impl Line {
             &[],
             &[],
             &NewRootStore::File,
+            None,
+            None,
             None,
         )
         .await

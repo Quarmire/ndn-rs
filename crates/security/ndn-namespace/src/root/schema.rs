@@ -356,6 +356,7 @@ pub async fn update(
         plan.relays.as_deref(),
         accept_narrowing,
         &to_end,
+        None,
     )
     .await;
     // The root signed its one version: drop it now.
@@ -530,7 +531,8 @@ pub async fn set_data_requires_cut(
         &ending,
     )
     .await?;
-    let bump = bump_context_data_requires_cut(signer.as_ref(), &root.data, &roles, &to_end).await;
+    let bump =
+        bump_context_data_requires_cut(signer.as_ref(), &root.data, &roles, &to_end, None).await;
     // The root signed its one version: drop it now.
     drop(signer);
     let bump = bump?.ok_or_else(nothing)?;

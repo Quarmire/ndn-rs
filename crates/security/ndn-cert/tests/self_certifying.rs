@@ -356,6 +356,7 @@ async fn a_self_certifying_namespace_is_adopted_by_its_name_alone() {
         alice.v2(),
         std::slice::from_ref(&revoked),
         &[],
+        None,
     )
     .await
     .unwrap()
@@ -433,6 +434,7 @@ async fn the_name_survives_a_recovery_after_a_compromise() {
         alice.v2(),
         &kit,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -450,6 +452,8 @@ async fn the_name_survives_a_recovery_after_a_compromise() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
+        None,
         None,
     )
     .await
@@ -514,6 +518,7 @@ async fn an_inline_later_version_of_a_namespace_not_held_is_reached_from_its_gen
         alice.v2(),
         &kit,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -528,6 +533,8 @@ async fn an_inline_later_version_of_a_namespace_not_held_is_reached_from_its_gen
         &[],
         &[],
         &NewRootStore::File,
+        None,
+        None,
         None,
     )
     .await
@@ -573,6 +580,7 @@ async fn the_name_survives_its_root_moving_to_a_p256_key() {
         alice.v2(),
         &kit,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -593,8 +601,9 @@ async fn the_name_survives_its_root_moving_to_a_p256_key() {
         kept_kits: &[],
         cuts: &[],
         at: None,
+        escrow_kit: None,
     };
-    let v4 = recovery_version(&seed.signer(&ns), &v3, &plan)
+    let v4 = recovery_version(&seed.signer(&ns), &v3, &plan, None)
         .await
         .unwrap()
         .bump
@@ -644,6 +653,7 @@ async fn a_long_line_after_a_recovery_is_followed_whatever_its_length() {
         alice.v2(),
         &kit,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -661,6 +671,8 @@ async fn a_long_line_after_a_recovery_is_followed_whatever_its_length() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
+        None,
         None,
     )
     .await
@@ -691,6 +703,7 @@ async fn a_long_line_after_a_recovery_is_followed_whatever_its_length() {
             line.last().unwrap(),
             std::slice::from_ref(&gone),
             &[],
+            None,
         )
         .await
         .unwrap()

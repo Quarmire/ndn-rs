@@ -78,9 +78,9 @@ pub use context_store::{
     remove_recovery_adoption, remove_stored_context, unfinished_removals,
 };
 pub use context_update::{
-    BumpError, CatchUpStop, ContextBump, ContextRefresh, ContextStep, ContextUpdate, KeysToEnd,
-    MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, RefreshError, SchemaBump,
-    SchemaChange, Unfetched, UpdateRefusal, VersionSource, adopt_by_name, adopt_scoped,
+    BumpError, CatchUpStop, ContextBump, ContextRefresh, ContextStep, ContextUpdate, EncRotation,
+    KeysToEnd, MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, RefreshError,
+    SchemaBump, SchemaChange, Unfetched, UpdateRefusal, VersionSource, adopt_by_name, adopt_scoped,
     bump_context_data_requires_cut, bump_context_readmitting, bump_context_revoking,
     bump_context_schema, check_cut, check_cuts, confirm_lineage, device_log_of, follow_versions,
     key_name_of, link_narrowing, open_context_update, orphan_cuts, readmissions_to_add,
@@ -104,11 +104,12 @@ pub use invites::{
 };
 pub use issued::{CaIssued, CaIssuedListing, HostCas, HostIssued, IssuedEntry};
 pub use namespace::{
-    ExistingGenesisKey, GENESIS_ROOT_CERT_VERSION, GENESIS_ROOT_VALID_FROM_NS,
-    GENESIS_ROOT_VALID_UNTIL_NS, GenesisCheck, GenesisKey, NamespaceInit, NamespaceInitError,
-    PersistedNamespace, ValidityMode, ca_dir, ca_dir_of, ca_key_name, device_key_name,
-    init_namespace, init_namespace_in_pib, init_namespace_in_pib_with, init_self_certifying,
-    init_self_certifying_in_pib, init_self_certifying_in_pib_with, root_key_name, sign_genesis,
+    ENC_CERT_VALIDITY_MS, ExistingGenesisKey, GENESIS_ROOT_CERT_VERSION,
+    GENESIS_ROOT_VALID_FROM_NS, GENESIS_ROOT_VALID_UNTIL_NS, GenesisCheck, GenesisKey,
+    NamespaceInit, NamespaceInitError, PersistedNamespace, ValidityMode, ca_dir, ca_dir_of,
+    ca_key_name, certify_enc_key, device_key_name, init_namespace, init_namespace_in_pib,
+    init_namespace_in_pib_with, init_self_certifying, init_self_certifying_in_pib,
+    init_self_certifying_in_pib_with, root_key_name, sign_genesis,
 };
 pub use node_identity::{NodeIdentity, NodeIdentitySource, choose_node_identity};
 pub use offline_mark::{KitAloneMark, OfflineMark};

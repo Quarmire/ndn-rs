@@ -500,7 +500,7 @@ async fn revoke_in_store(dir: &Path, keys: &[Name]) -> Data {
         .unwrap()
         .get_signer(&ndn_cert::root_key_name(&ns))
         .unwrap();
-    let bump = ndn_cert::bump_context_revoking(root.as_ref(), &held, keys, &[])
+    let bump = ndn_cert::bump_context_revoking(root.as_ref(), &held, keys, &[], None)
         .await
         .unwrap()
         .expect("a new version");

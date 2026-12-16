@@ -1,0 +1,205 @@
+//! The person-key grant in the NDNCERT SUCCESS answer (stage 1d rule 9).
+//! Each test guards one invariant:
+//!
+//! - an admin or member joiner's verified delivery-key Data reaches the
+//!   CA's [`GrantSource`], and the grant it returns rides in SUCCESS;
+//! - a guest joiner's delivery key is ignored: no grant, no hook call;
+//! - a delivery key signed by another key, or named outside the requested
+//!   identity, is refused: the device joins without the key.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use ndn_cert::ca::{CaConfig, CaState, EncDelivery, GrantSource};
+use ndn_cert::challenge::ChallengeHandler;
+use ndn_cert::client::EnrollmentSession;
+use ndn_cert::roles::Role;
+use ndn_cert::{HierarchicalPolicy, NopChallenge};
+use ndn_packet::encode::DataBuilder;
+use ndn_packet::{Name, SignatureType};
+use ndn_security::{Ed25519Signer, SecurityManager, Signer, wrap_x25519};
+use parking_lot::Mutex;
+
+fn n(s: &str) -> Name {
+    s.parse().unwrap()
+}
+
+/// What the grant source was given: subject key, role, delivery key name,
+/// delivery public key.
+type Seen = (Name, Role, Name, [u8; 32]);
+
+/// Answers every delivery with `grant`, recording what it was given.
+struct FakeGrants {
+    grant: Bytes,
+    seen: Mutex<Vec<Seen>>,
+}
+
+impl GrantSource for FakeGrants {
+    fn grant_at_success<'a>(&'a self, delivery: &'a EncDelivery) -> BoxFuture<'a, Option<Bytes>> {
+        self.seen.lock().push((
+            delivery.subject_key.clone(),
+            delivery.role,
+            (*delivery.data.name).clone(),
+            delivery.public,
+        ));
+        Box::pin(async move { Some(self.grant.clone()) })
+    }
+}
+
+fn make_ca(grants: Arc<FakeGrants>) -> Arc<CaState> {
+    let mgr = Arc::new(SecurityManager::new());
+    let ca_key_name = n("/home/bob/CA/KEY/k1");
+    mgr.generate_ed25519(ca_key_name.clone()).unwrap();
+    let ca_pubkey = mgr
+        .get_signer_sync(&ca_key_name)
+        .unwrap()
+        .public_key()
+        .unwrap();
+    let ca_cert = mgr
+        .issue_self_signed(&ca_key_name, ca_pubkey, 365 * 24 * 3600 * 1_000)
+        .unwrap();
+    mgr.add_trust_anchor(ca_cert);
+    let challenges: Vec<Box<dyn ChallengeHandler>> = vec![Box::new(NopChallenge)];
+    let config = CaConfig::new(
+        n("/home/bob/CA"),
+        "grant test CA".into(),
+        Duration::from_secs(86_400),
+        Duration::from_secs(7 * 86_400),
+        challenges,
+        Box::new(HierarchicalPolicy),
+    )
+    .with_signing_key(ca_key_name);
+    let state = CaState::new(config, mgr);
+    state.set_grant_source(grants);
+    Arc::new(state)
+}
+
+/// A delivery-key Data `name` carrying the X25519 SPKI of `public`, signed
+/// by `signer`.
+fn delivery(name: &Name, public: [u8; 32], signer: &Ed25519Signer) -> Bytes {
+    DataBuilder::new(name.clone(), &wrap_x25519(&public)).sign_sync(
+        SignatureType::SignatureEd25519,
+        Some(signer.key_name()),
+        |region| signer.sign_sync(region).unwrap(),
+    )
+}
+
+/// NEW (with `enc_delivery`) → CHALLENGE for `identity`'s key of seed 7;
+/// the completed session.
+async fn enroll(ca: &CaState, identity: &str, enc_delivery: Option<Bytes>) -> EnrollmentSession {
+    let key_name = n(&format!("{identity}/KEY/k1"));
+    let signer = Arc::new(Ed25519Signer::from_seed(&[7; 32], key_name.clone()));
+    let mut session = EnrollmentSession::new(key_name, signer, 86_400);
+    if let Some(delivery) = enc_delivery {
+        session.set_enc_delivery(delivery);
+    }
+    let new_body = session.new_request_body().await.unwrap();
+    let new_resp = ca.handle_new(&new_body).await.unwrap();
+    session.handle_new_response(&new_resp).unwrap();
+    let body = session
+        .challenge_request_body("nop", serde_json::Map::new())
+        .unwrap();
+    let request_id = session.request_id().unwrap().to_string();
+    let resp = ca.handle_challenge(&request_id, &body).await.unwrap();
+    session.handle_challenge_response(&resp).unwrap();
+    assert!(session.is_complete(), "{identity} is issued either way");
+    session
+}
+
+fn grant_wire() -> Bytes {
+    DataBuilder::new(n("/home/bob/32=enc/32=grant/0011223344556677/r"), b"g").build()
+}
+
+#[tokio::test]
+async fn success_carries_the_grant_for_a_member_only() {
+    let grants = Arc::new(FakeGrants {
+        grant: grant_wire(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ca = make_ca(grants.clone());
+    let public = [9u8; 32];
+
+    // A member's delivery key, signed by its device key: verified, granted.
+    let member = n("/home/bob/member/phone");
+    let member_key = Ed25519Signer::from_seed(&[7; 32], member.clone().append("KEY").append("k1"));
+    let name = n("/home/bob/member/phone/32=enc/abcd");
+    let session = enroll(
+        &ca,
+        "/home/bob/member/phone",
+        Some(delivery(&name, public, &member_key)),
+    )
+    .await;
+    assert_eq!(session.enc_grant(), Some(&grant_wire()));
+    assert_eq!(
+        grants.seen.lock().clone(),
+        vec![(member_key.key_name().clone(), Role::Member, name, public)]
+    );
+
+    // A guest's is ignored.
+    let guest = n("/home/bob/guest/tv");
+    let guest_key = Ed25519Signer::from_seed(&[7; 32], guest.clone().append("KEY").append("k1"));
+    let name = n("/home/bob/guest/tv/32=enc/abcd");
+    let session = enroll(
+        &ca,
+        "/home/bob/guest/tv",
+        Some(delivery(&name, public, &guest_key)),
+    )
+    .await;
+    assert_eq!(session.enc_grant(), None);
+    assert_eq!(grants.seen.lock().len(), 1);
+
+    // No delivery: no grant.
+    let session = enroll(&ca, "/home/bob/admin/desk", None).await;
+    assert_eq!(session.enc_grant(), None);
+    assert_eq!(grants.seen.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn a_delivery_key_not_bound_to_the_requester_is_refused() {
+    let grants = Arc::new(FakeGrants {
+        grant: grant_wire(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ca = make_ca(grants.clone());
+    let public = [9u8; 32];
+
+    // Signed by another key.
+    let laptop = n("/home/bob/member/laptop");
+    let other = Ed25519Signer::from_seed(&[8; 32], laptop.clone().append("KEY").append("k1"));
+    let name = n("/home/bob/member/laptop/32=enc/abcd");
+    let session = enroll(
+        &ca,
+        "/home/bob/member/laptop",
+        Some(delivery(&name, public, &other)),
+    )
+    .await;
+    assert_eq!(session.enc_grant(), None);
+
+    // Named under another identity.
+    let tablet = n("/home/bob/member/tablet");
+    let own = Ed25519Signer::from_seed(&[7; 32], tablet.clone().append("KEY").append("k1"));
+    let elsewhere = n("/home/bob/member/laptop/32=enc/abcd");
+    let session = enroll(
+        &ca,
+        "/home/bob/member/tablet",
+        Some(delivery(&elsewhere, public, &own)),
+    )
+    .await;
+    assert_eq!(session.enc_grant(), None);
+
+    // Not an X25519 SPKI.
+    let pad = n("/home/bob/admin/pad");
+    let own = Ed25519Signer::from_seed(&[7; 32], pad.clone().append("KEY").append("k1"));
+    let name = n("/home/bob/admin/pad/32=enc/abcd");
+    let not_x25519 = DataBuilder::new(name, &[1u8; 32]).sign_sync(
+        SignatureType::SignatureEd25519,
+        Some(own.key_name()),
+        |region| own.sign_sync(region).unwrap(),
+    );
+    let session = enroll(&ca, "/home/bob/admin/pad", Some(not_x25519)).await;
+    assert_eq!(session.enc_grant(), None);
+
+    assert!(grants.seen.lock().is_empty());
+}

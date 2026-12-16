@@ -73,6 +73,7 @@ impl Recovered {
             line.last().unwrap(),
             &kit,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap()
@@ -90,6 +91,8 @@ impl Recovered {
             &[],
             &[],
             &NewRootStore::File,
+            None,
+            None,
             None,
         )
         .await

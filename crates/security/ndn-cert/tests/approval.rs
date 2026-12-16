@@ -1124,6 +1124,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
         None,
         true,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1152,6 +1153,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
         None,
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1198,6 +1200,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
         None,
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await;
     assert!(matches!(again, Ok(None)), "nothing to sign: {again:?}");
@@ -1210,6 +1213,7 @@ async fn a_schema_update_gives_an_older_namespace_the_decision_rules() {
         None,
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     {
@@ -1253,6 +1257,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         true,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1274,6 +1279,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1298,6 +1304,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1339,6 +1346,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
             None,
             false,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await;
         assert!(
@@ -1354,6 +1362,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
             None,
             true,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap()
@@ -1375,6 +1384,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         true,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1388,6 +1398,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1412,6 +1423,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         Some(std::slice::from_ref(&relay)),
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1426,6 +1438,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         None,
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1444,6 +1457,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         Some(&[]),
         false,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await;
     assert!(
@@ -1459,6 +1473,7 @@ async fn a_schema_update_changes_the_link_policy_never_narrowing_silently() {
         Some(&[]),
         true,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()

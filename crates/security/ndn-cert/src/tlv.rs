@@ -65,6 +65,28 @@ pub const TLV_ISSUED_CERT_NAME: u64 = 0xA9;
 pub const TLV_ERROR_CODE: u64 = 0xAB;
 pub const TLV_ERROR_INFO: u64 = 0xAD;
 pub const TLV_AUTH_TAG: u64 = 0xAF;
+/// The joiner's delivery-key Data (stage 1d, trust-context.md §3.3.14), in
+/// the NEW body after `cert_request`. Not an NDNCERT 0.3 number: a CA
+/// without it skips it as an unknown TLV.
+pub const TLV_ENC_DELIVERY: u64 = ndn_security::trust_context::tlv::ENC_DELIVERY;
+/// An NDN Data packet. The SUCCESS answer carries the person-key grant as
+/// the grant Data's own wire (outer type 0x06), appended after the NDNCERT
+/// fields; a joiner without stage 1d skips it as an unknown TLV.
+pub const TLV_DATA: u64 = 0x06;
+/// The longest `ENC_DELIVERY` value or grant Data accepted (octets): one
+/// NDN packet (MAX_NDN_PACKET_SIZE).
+pub const MAX_ENC_DATA: usize = 8800;
+
+/// `val` of TLV `typ` when it fits [`MAX_ENC_DATA`], else refused.
+fn bounded(typ: u64, val: Bytes, field: &str) -> Result<Bytes, CertError> {
+    if val.len() > MAX_ENC_DATA {
+        return Err(CertError::InvalidRequest(format!(
+            "{field} (TLV 0x{typ:X}) is {} octets, more than one packet ({MAX_ENC_DATA})",
+            val.len()
+        )));
+    }
+    Ok(val)
+}
 
 /// CHALLENGE parameter codec — NDNCERT v0.3 §2.4.3. Non-string JSON values
 /// are written as compact JSON text so they round-trip.
@@ -233,10 +255,13 @@ impl CaProfileTlv {
 }
 
 /// ApplicationParameters of `/<ca>/CA/NEW`. `ecdh_pub` is an uncompressed
-/// P-256 point (65 bytes); `cert_request` is the requester's self-signed cert.
+/// P-256 point (65 bytes); `cert_request` is the requester's self-signed
+/// cert; `enc_delivery`, an admin or member joiner's delivery-key Data
+/// (wire) signed by the requested key ([`TLV_ENC_DELIVERY`]).
 pub struct NewRequestTlv {
     pub ecdh_pub: Bytes,
     pub cert_request: Bytes,
+    pub enc_delivery: Option<Bytes>,
 }
 
 impl NewRequestTlv {
@@ -244,6 +269,9 @@ impl NewRequestTlv {
         let mut w = TlvWriter::new();
         w.write_tlv(TLV_ECDH_PUB, &self.ecdh_pub);
         w.write_tlv(TLV_CERT_REQUEST, &self.cert_request);
+        if let Some(delivery) = &self.enc_delivery {
+            w.write_tlv(TLV_ENC_DELIVERY, delivery);
+        }
         w.finish()
     }
 
@@ -251,6 +279,7 @@ impl NewRequestTlv {
         let mut r = TlvReader::new(buf);
         let mut ecdh_pub = None;
         let mut cert_request = None;
+        let mut enc_delivery = None;
 
         while !r.is_empty() {
             let (typ, val) = r
@@ -259,6 +288,9 @@ impl NewRequestTlv {
             match typ {
                 TLV_ECDH_PUB => ecdh_pub = Some(val),
                 TLV_CERT_REQUEST => cert_request = Some(val),
+                TLV_ENC_DELIVERY => {
+                    enc_delivery = Some(bounded(typ, val, "ENC_DELIVERY")?);
+                }
                 _ => {}
             }
         }
@@ -268,6 +300,7 @@ impl NewRequestTlv {
                 .ok_or_else(|| CertError::InvalidRequest("missing ecdh-pub".into()))?,
             cert_request: cert_request
                 .ok_or_else(|| CertError::InvalidRequest("missing cert-request".into()))?,
+            enc_delivery,
         })
     }
 }
@@ -484,6 +517,9 @@ pub struct ChallengeResponseTlv {
     /// with a challenge or pending status (NDNCERT 0.3 §3.3), e.g. the
     /// request id and verification code of a `device-approval` request.
     pub parameters: serde_json::Map<String, serde_json::Value>,
+    /// SUCCESS only: the person-key grant Data (its whole wire, outer type
+    /// [`TLV_DATA`]) for an admin or member joiner.
+    pub enc_grant: Option<Bytes>,
 }
 
 /// NDNCERT v0.3 status codes.
@@ -518,6 +554,9 @@ impl ChallengeResponseTlv {
             w.write_tlv(TLV_ERROR_INFO, ei.as_bytes());
         }
         w.write_raw(&encode_challenge_parameters(&self.parameters));
+        if let Some(grant) = &self.enc_grant {
+            w.write_raw(grant);
+        }
         w.finish()
     }
 
@@ -531,6 +570,7 @@ impl ChallengeResponseTlv {
         let mut error_code = None;
         let mut error_info = None;
         let mut parameters = serde_json::Map::new();
+        let mut enc_grant = None;
         let mut pending_key: Option<String> = None;
 
         while !r.is_empty() {
@@ -572,6 +612,12 @@ impl ChallengeResponseTlv {
                         parameters.insert(key, serde_json::Value::String(value.to_string()));
                     }
                 }
+                TLV_DATA => {
+                    let val = bounded(typ, val, "the grant Data")?;
+                    let mut grant = TlvWriter::new();
+                    grant.write_tlv(TLV_DATA, &val);
+                    enc_grant = Some(grant.finish());
+                }
                 _ => {}
             }
         }
@@ -585,6 +631,7 @@ impl ChallengeResponseTlv {
             error_code,
             error_info,
             parameters,
+            enc_grant,
         })
     }
 }
@@ -833,11 +880,98 @@ mod tests {
         let req = NewRequestTlv {
             ecdh_pub: Bytes::from(vec![0x04u8; 65]),
             cert_request: Bytes::from_static(b"cert-data"),
+            enc_delivery: None,
         };
         let encoded = req.encode();
         let decoded = NewRequestTlv::decode(encoded).unwrap();
         assert_eq!(decoded.ecdh_pub.len(), 65);
         assert_eq!(&decoded.cert_request[..], b"cert-data");
+    }
+
+    /// ENC_DELIVERY (0x040C) rides after cert_request; a decoder without it
+    /// skips it; an oversized one is refused.
+    #[test]
+    fn new_request_carries_enc_delivery() {
+        let delivery = Bytes::from_static(b"\x06\x03\x07\x01\x08");
+        let req = NewRequestTlv {
+            ecdh_pub: Bytes::from(vec![0x04u8; 65]),
+            cert_request: Bytes::from_static(b"cert-data"),
+            enc_delivery: Some(delivery.clone()),
+        };
+        let encoded = req.encode();
+        let decoded = NewRequestTlv::decode(encoded.clone()).unwrap();
+        assert_eq!(decoded.enc_delivery, Some(delivery));
+        assert_eq!(&decoded.cert_request[..], b"cert-data");
+        // The field follows cert_request on the wire, and an old decoder
+        // (ECDH_PUB and CERT_REQUEST, `_ => {}` for the rest) parses past it.
+        let mut r = TlvReader::new(encoded);
+        let mut types = Vec::new();
+        while !r.is_empty() {
+            types.push(r.read_tlv().unwrap().0);
+        }
+        assert_eq!(
+            types,
+            vec![TLV_ECDH_PUB, TLV_CERT_REQUEST, TLV_ENC_DELIVERY]
+        );
+        // Absent stays absent.
+        let plain = NewRequestTlv {
+            enc_delivery: None,
+            ..req
+        };
+        assert_eq!(
+            NewRequestTlv::decode(plain.encode()).unwrap().enc_delivery,
+            None
+        );
+        // Oversized refused.
+        let big = NewRequestTlv {
+            enc_delivery: Some(Bytes::from(vec![0u8; MAX_ENC_DATA + 1])),
+            ..plain
+        };
+        assert!(NewRequestTlv::decode(big.encode()).is_err());
+    }
+
+    /// The SUCCESS grant rides as the grant Data's own TLV (type 0x06); a
+    /// decoder without it skips it; an oversized one is refused.
+    #[test]
+    fn challenge_response_carries_enc_grant() {
+        let grant = {
+            let mut w = TlvWriter::new();
+            w.write_tlv(TLV_DATA, b"\x07\x03\x08\x01g");
+            w.finish()
+        };
+        let resp = ChallengeResponseTlv {
+            status: STATUS_SUCCESS,
+            issued_cert_name: Some("/com/acme/alice/KEY/k1/NDNCERT/v=1".to_string()),
+            enc_grant: Some(grant.clone()),
+            ..Default::default()
+        };
+        let encoded = resp.encode();
+        let decoded = ChallengeResponseTlv::decode(encoded.clone()).unwrap();
+        assert_eq!(decoded.enc_grant, Some(grant));
+        assert_eq!(
+            decoded.issued_cert_name.as_deref(),
+            Some("/com/acme/alice/KEY/k1/NDNCERT/v=1")
+        );
+        let mut r = TlvReader::new(encoded);
+        let mut types = Vec::new();
+        while !r.is_empty() {
+            types.push(r.read_tlv().unwrap().0);
+        }
+        assert_eq!(types.last(), Some(&TLV_DATA));
+        let without = ChallengeResponseTlv {
+            status: STATUS_SUCCESS,
+            ..Default::default()
+        };
+        assert_eq!(
+            ChallengeResponseTlv::decode(without.encode())
+                .unwrap()
+                .enc_grant,
+            None
+        );
+        let mut w = TlvWriter::new();
+        w.write_tlv(TLV_STATUS, &[STATUS_SUCCESS]);
+        w.write_tlv(TLV_DATA, &vec![0u8; MAX_ENC_DATA + 1]);
+        assert!(ChallengeResponseTlv::decode(w.finish()).is_err());
     }
 
     #[test]
@@ -866,6 +1000,7 @@ mod tests {
             error_code: None,
             error_info: None,
             parameters: Default::default(),
+            enc_grant: None,
         };
         let encoded = resp.encode();
         let decoded = ChallengeResponseTlv::decode(encoded).unwrap();

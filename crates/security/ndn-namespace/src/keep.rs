@@ -1000,6 +1000,7 @@ mod tests {
             &v1,
             &kit,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap()
@@ -1014,6 +1015,8 @@ mod tests {
             &[],
             &[],
             &ndn_cert::NewRootStore::File,
+            None,
+            None,
             None,
         )
         .await

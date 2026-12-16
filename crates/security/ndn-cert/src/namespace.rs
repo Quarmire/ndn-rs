@@ -38,6 +38,7 @@ use crate::client::CaExchange;
 use crate::context_store::{
     ContextStoreError, context_file_path, namespace_hex, persist_context, remove_stored_context,
 };
+use crate::error::CertError;
 use crate::onboarding::{anchor_fingerprint, fetch_versioned_context, rdr_prefix};
 use crate::roles::{Role, RoleError, device_identity, namespace_schema, validate_namespace};
 use crate::root_store::{NewRootStore, PendingRoot, RootStore, RootStoreError};
@@ -58,6 +59,10 @@ pub const CA_CERT_VALIDITY_MS: u64 = 10 * 365 * 24 * 3600 * 1000;
 /// Lifetime of the primary device's cert minted by [`init_namespace_in_pib`]: a day
 /// short of the CA's, so it ends inside the issuer's validity.
 pub const DEVICE_CERT_VALIDITY_MS: u64 = CA_CERT_VALIDITY_MS - 24 * 3600 * 1000;
+/// Lifetime of a person encryption or escrow key certificate
+/// ([`certify_enc_key`]): 365 days. The root device renews it in the last
+/// third (stage 1d rule 4).
+pub const ENC_CERT_VALIDITY_MS: u64 = 365 * 24 * 3600 * 1000;
 /// Version of the root anchor certificate a self-certifying namespace's
 /// genesis lists, `<root key>/self/v=0` ([`sign_genesis`]): fixed, where
 /// an ordinary certificate's version is the time it was issued, so the
@@ -903,6 +908,54 @@ pub(crate) async fn certify_new_key(
         .await?;
     pib.store_cert(key, &cert)?;
     Ok(cert)
+}
+
+/// The certificate of the person encryption key or escrow key `key`
+/// (`<ns>/32=enc/KEY/<id>` or `<ns>/32=enc/ESCROW/<id>`) with the X25519
+/// SPKI `spki`, issued by the CA key `ca_key` (held by `mgr`) for
+/// `validity_ms` ([`ENC_CERT_VALIDITY_MS`]) and named
+/// `<key>/NDNCERT/v=<N>`, as its signed Data. Issued on the root device,
+/// never over NDNCERT (stage 1d rule 4). The SPKI is kept as given, so the
+/// certificate never reads as an Ed25519 key; anything else is refused.
+pub async fn certify_enc_key(
+    mgr: &SecurityManager,
+    key: &Name,
+    spki: [u8; ndn_security::X25519_SPKI_LEN],
+    ca_key: &Name,
+    validity_ms: u64,
+) -> Result<Data, CertError> {
+    let comps = key.components();
+    let namespace = Name::from_components(comps[..comps.len().saturating_sub(3)].iter().cloned());
+    if !ndn_security::is_enc_key_name(&namespace, key)
+        && !ndn_security::is_escrow_key_name(&namespace, key)
+    {
+        return Err(CertError::InvalidRequest(format!(
+            "{key} is not a person encryption or escrow key name \
+             (<ns>/32=enc/KEY/<id> or <ns>/32=enc/ESCROW/<id>): make it with enc_key_name"
+        )));
+    }
+    if !ndn_security::is_x25519_spki(&spki) {
+        return Err(CertError::InvalidRequest(format!(
+            "the public key given for {key} is not an X25519 SPKI: wrap the raw key with \
+             wrap_x25519"
+        )));
+    }
+    let cert = mgr
+        .certify_as(
+            key,
+            bytes::Bytes::copy_from_slice(&spki),
+            ca_key,
+            validity_ms,
+            ndn_security::cert_name::NDNCERT_ISSUER,
+            None,
+        )
+        .await?;
+    let wire = cert.data_wire().ok_or_else(|| {
+        CertError::InvalidRequest(format!(
+            "the certificate of {key} was minted without its signature"
+        ))
+    })?;
+    Data::decode(wire).map_err(|e| CertError::InvalidRequest(format!("certificate of {key}: {e}")))
 }
 
 /// How a node enforces validity, given whether it has a reliable clock (N4).

@@ -291,7 +291,7 @@ pub(super) async fn sign_revoking(
     let mut cuts: Vec<_> = cut.iter().map(|c| c.cut.clone()).collect();
     cuts.extend(to_end.cuts);
     let signer = unlock_root(&root.store, secrets, change, ending).await?;
-    let bump = bump_context_revoking(signer.as_ref(), &root.data, &revoking, &cuts).await;
+    let bump = bump_context_revoking(signer.as_ref(), &root.data, &revoking, &cuts, None).await;
     // The root signed its one version: drop it now (a software key is
     // zeroed). The running device gets only the signed version.
     drop(signer);

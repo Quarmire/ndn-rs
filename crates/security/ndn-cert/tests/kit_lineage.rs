@@ -75,6 +75,7 @@ impl Bob {
             &out.init.context_data,
             &anchor,
             &KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap();
@@ -190,6 +191,7 @@ async fn refreshing_a_kit_file_rewrites_what_is_public_and_never_the_sealed_key(
         bob.versions.last().unwrap(),
         &bob.anchor.key_name(),
         &KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap();
@@ -289,6 +291,7 @@ async fn a_refreshed_kit_names_only_relays_not_revoked() {
         bob.versions.last().unwrap(),
         &[n("/home/bob/node/stolen/KEY/k")],
         &[],
+        None,
     )
     .await
     .unwrap()
@@ -336,9 +339,10 @@ async fn a_recovery_signs_at_the_version_asked() {
         kept_kits: &[],
         cuts: &[],
         at,
+        escrow_kit: None,
     };
     let kit = bob.seed.signer(&n("/home/bob"));
-    let jumped = recovery_version(&kit, &v_kit, &plan(Some(4 + 64)))
+    let jumped = recovery_version(&kit, &v_kit, &plan(Some(4 + 64)), None)
         .await
         .unwrap();
     assert_eq!(jumped.bump.context.version(), 68);
@@ -353,7 +357,7 @@ async fn a_recovery_signs_at_the_version_asked() {
 
     // At or below the version recovered from: refused.
     for at in [3, 4] {
-        let refused = recovery_version(&kit, &v_kit, &plan(Some(at)))
+        let refused = recovery_version(&kit, &v_kit, &plan(Some(at)), None)
             .await
             .unwrap_err();
         assert!(
@@ -362,7 +366,7 @@ async fn a_recovery_signs_at_the_version_asked() {
         );
     }
     assert_eq!(
-        recovery_version(&kit, &v_kit, &plan(None))
+        recovery_version(&kit, &v_kit, &plan(None), None)
             .await
             .unwrap()
             .bump
@@ -448,6 +452,7 @@ async fn a_recovery_anchor_not_signed_by_its_own_key_is_no_kit_anchor() {
         &bob.versions[0],
         &forged,
         &KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap();

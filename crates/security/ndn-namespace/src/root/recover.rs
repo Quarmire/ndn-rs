@@ -1029,6 +1029,8 @@ async fn prepare(
         cuts,
         &root,
         at,
+        None,
+        None,
     )
     .await;
     // Both keys signed what they sign here: drop them now.

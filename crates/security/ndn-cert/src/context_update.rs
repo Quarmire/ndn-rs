@@ -317,6 +317,19 @@ pub enum BumpError {
         /// The relays of the held version the new one no longer advertises.
         dropped: Vec<String>,
     },
+    #[error(
+        "v{version} of {namespace} lists a person encryption key (KeyRole 3), and {why}: every \
+         version that revokes a device key, the escrow key or the encryption key rotates the \
+         encryption key in that same version, so a revoked device cannot open what is sealed \
+         afterwards. Make and certify a new key on the root device and pass its rotation \
+         (`EncRotation`, retiring the listed key) with this version"
+    )]
+    EncRotationRequired {
+        namespace: String,
+        version: u64,
+        /// What the version does without the rotation it needs.
+        why: String,
+    },
     #[error("the schema cannot be read: {0}")]
     Schema(String),
     #[error("signing the new version: {0}")]
@@ -357,25 +370,139 @@ fn revocations_with_cuts(
     Ok(added)
 }
 
+/// The person encryption key a version lists in place of the one before
+/// (trust-context.md §3.3.14, KeyRole 3): `new_key` (`<ns>/32=enc/KEY/<id>`,
+/// made and certified by the root device) replaces the code-3 entry;
+/// `retire` is the key the version before lists (`None` only when it lists
+/// none: the first key, at `schema update`); `revoke` also puts `retire` in
+/// the Revocation, without a cut (a device revoke, a compromised recovery,
+/// the escrow kit's end), else it is only retired (a destroyed recovery).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncRotation {
+    pub new_key: Name,
+    pub retire: Option<Name>,
+    pub revoke: bool,
+}
+
 /// `next` (the version after `ctx`) revoking `added` with `cuts` beside
-/// them, orphan cuts of `ctx` ([`orphan_cuts`]) dropped: the one way a
-/// version revokes keys, for [`bump_context_revoking`] and for the keys to
-/// end every other root operation carries ([`KeysToEnd`]).
+/// them, orphan cuts of `ctx` ([`orphan_cuts`]) dropped when it revokes any,
+/// and the person encryption key rotated by `enc`
+/// ([`with_enc_rotation`]): the one way a version revokes keys, for
+/// [`bump_context_revoking`] and for the keys to end every other root
+/// operation carries ([`KeysToEnd`]).
 pub(crate) fn with_revocations(
     ctx: &SignedTrustContext,
     next: SignedTrustContext,
     added: &[Name],
     cuts: &[RevocationCut],
-) -> SignedTrustContext {
-    let orphans = orphan_cuts(ctx);
-    let mut next = next.without_revocation_cuts(|c| orphans.contains(c.key()));
+    enc: Option<&EncRotation>,
+) -> Result<SignedTrustContext, BumpError> {
+    let mut next = next;
+    if !added.is_empty() {
+        let orphans = orphan_cuts(ctx);
+        next = next.without_revocation_cuts(|c| orphans.contains(c.key()));
+    }
     for name in added {
         next = next.with_revocation(name.clone());
     }
     for cut in cuts {
         next = next.with_revocation_cut(cut.clone());
     }
-    next
+    with_enc_rotation(ctx, next, added, enc, false)
+}
+
+/// `next` with the person encryption key rotated by `enc`, enforcing
+/// rule 5 of stage 1d: when `ctx` lists a code-3 key and the version
+/// revokes (`revoked`) a device key (`<ns>/<role>/<device>/KEY/<k>`), the
+/// code-4 escrow key or the code-3 key — or is a recovery version
+/// (`recovery`) — a rotation is required. A revoked code-4 key loses its
+/// entry (escrow ends with its key). A rotation must retire exactly the
+/// listed key and name a fresh `<ns>/32=enc/KEY/<id>`.
+pub(crate) fn with_enc_rotation(
+    ctx: &SignedTrustContext,
+    next: SignedTrustContext,
+    revoked: &[Name],
+    enc: Option<&EncRotation>,
+    recovery: bool,
+) -> Result<SignedTrustContext, BumpError> {
+    use ndn_security::KeyRole;
+    let namespace = ctx.namespace();
+    let listed: Vec<&Name> = ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION).collect();
+    let escrow: Vec<&Name> = ctx.keys_with_role(KeyRole::ESCROW).collect();
+    let mut next = next;
+    if revoked.iter().any(|k| escrow.contains(&k)) {
+        next = next.without_key_roles(|role, key| role == KeyRole::ESCROW && revoked.contains(key));
+    }
+    let refuse = |why: String| BumpError::EncRotationRequired {
+        namespace: namespace.to_string(),
+        version: ctx.version(),
+        why,
+    };
+    let Some(rotation) = enc else {
+        if listed.is_empty() {
+            return Ok(next);
+        }
+        if recovery {
+            return Err(refuse(
+                "this recovery version does not rotate it (a recovery always does: revoked for \
+                 a compromised old root, retired for a destroyed one)"
+                    .into(),
+            ));
+        }
+        let forcing: Vec<String> = revoked
+            .iter()
+            .filter(|k| {
+                crate::roles::parse_device_key(namespace, k).is_some()
+                    || listed.contains(k)
+                    || escrow.contains(k)
+            })
+            .map(Name::to_string)
+            .collect();
+        if forcing.is_empty() {
+            return Ok(next);
+        }
+        return Err(refuse(format!(
+            "this version revokes {} without rotating it",
+            forcing.join(", ")
+        )));
+    };
+    if listed.len() > 1 || rotation.retire.as_ref() != listed.first().copied() {
+        return Err(refuse(format!(
+            "the rotation retires {}, but the version before lists {}",
+            rotation
+                .retire
+                .as_ref()
+                .map_or("no key".to_string(), Name::to_string),
+            if listed.is_empty() {
+                "none".to_string()
+            } else {
+                listed
+                    .iter()
+                    .map(|k| k.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        )));
+    }
+    let new_key = &rotation.new_key;
+    if !ndn_security::is_enc_key_name(namespace, new_key)
+        || listed.contains(&new_key)
+        || ctx.is_revoked(new_key)
+    {
+        return Err(refuse(format!(
+            "the rotation's new key {new_key} is not a fresh {namespace}/32=enc/KEY/<id> name"
+        )));
+    }
+    next = next
+        .without_key_roles(|role, _| role == KeyRole::PERSON_ENCRYPTION)
+        .with_key_role(KeyRole::PERSON_ENCRYPTION, new_key.clone());
+    if rotation.revoke
+        && let Some(old) = &rotation.retire
+        && !next.is_revoked(old)
+    {
+        next = next.with_revocation(old.clone());
+    }
+    Ok(next)
 }
 
 impl KeysToEnd {
@@ -386,24 +513,26 @@ impl KeysToEnd {
         revocations_with_cuts(ctx, &self.keys, &self.cuts)
     }
 
-    /// `next` ending `added` ([`Self::to_add`]); unchanged when none.
+    /// `next` ending `added` ([`Self::to_add`]) and rotating the person
+    /// encryption key by `enc` ([`with_revocations`]).
     pub(crate) fn apply(
         &self,
         ctx: &SignedTrustContext,
         next: SignedTrustContext,
         added: &[Name],
-    ) -> SignedTrustContext {
-        if added.is_empty() {
-            return next;
-        }
-        with_revocations(ctx, next, added, &self.cuts)
+        enc: Option<&EncRotation>,
+    ) -> Result<SignedTrustContext, BumpError> {
+        let cuts: &[RevocationCut] = if added.is_empty() { &[] } else { &self.cuts };
+        with_revocations(ctx, next, added, cuts, enc)
     }
 }
 
 /// The entries of `revoke` that a version after `ctx` would add to its
 /// revocations — the ones `ctx` does not revoke already, each once; empty when
 /// it revokes all of them. Refused when an entry is not a key name
-/// ([`key_name_of`]) under the namespace, or is the key of one of its anchors.
+/// ([`key_name_of`]) under the namespace — the escrow key the context lists
+/// (KeyRole 4, `<ns>/32=enc/ESCROW/<id>`) excepted, so the escrow kit's end
+/// revokes it — or is the key of one of its anchors.
 /// Needs no key: a caller checks a revocation with it before unlocking the
 /// root that signs it ([`bump_context_revoking`] applies the same checks).
 pub fn revocations_to_add(
@@ -413,7 +542,10 @@ pub fn revocations_to_add(
     let namespace = ctx.namespace();
     let mut added = Vec::new();
     for name in revoke {
-        if !name.has_prefix(namespace) || key_name_of(name).as_ref() != Some(name) {
+        let escrow = ctx
+            .keys_with_role(ndn_security::KeyRole::ESCROW)
+            .any(|k| k == name);
+        if !escrow && (!name.has_prefix(namespace) || key_name_of(name).as_ref() != Some(name)) {
             return Err(BumpError::NotAKeyOfNamespace {
                 name: name.to_string(),
                 namespace: namespace.to_string(),
@@ -557,13 +689,18 @@ pub fn check_cuts(
 /// are checked as [`revocations_to_add`] does;
 /// ones already revoked are not repeated, and `Ok(None)` when all of them are
 /// (no new version is needed, nothing is signed; a cut is then refused, as
-/// its key is revoked already). Pure: nothing is adopted, stored or
+/// its key is revoked already). `enc` rotates the person encryption key in
+/// the same version ([`EncRotation`]); with a code-3 entry in `held`, a
+/// version revoking a device, escrow or encryption key without one is
+/// refused [`BumpError::EncRotationRequired`] — as by every other builder
+/// that revokes or ends keys. Pure: nothing is adopted, stored or
 /// published.
 pub async fn bump_context_revoking(
     signer: &dyn Signer,
     held: &Data,
     revoke: &[Name],
     cuts: &[RevocationCut],
+    enc: Option<&EncRotation>,
 ) -> Result<Option<ContextBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
@@ -581,7 +718,8 @@ pub async fn bump_context_revoking(
         SignedTrustContext::decode_content(content, version)?,
         &added,
         cuts,
-    );
+        enc,
+    )?;
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,
@@ -695,6 +833,7 @@ pub async fn bump_context_readmitting(
     key: &Name,
     names: &[Name],
     ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
 ) -> Result<Option<ContextBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
@@ -715,7 +854,7 @@ pub async fn bump_context_readmitting(
     // `held` verified above, so its Content is present and decodes.
     let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
     let next = SignedTrustContext::decode_content(content, version)?.with_revocation_cut(cut);
-    let next = ending.apply(&ctx, next, &ended);
+    let next = ending.apply(&ctx, next, &ended, enc)?;
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,
@@ -738,6 +877,7 @@ pub async fn bump_context_data_requires_cut(
     held: &Data,
     roles: &[crate::roles::Role],
     ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
 ) -> Result<Option<ContextBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
@@ -758,7 +898,7 @@ pub async fn bump_context_data_requires_cut(
     for role in wanted {
         next = next.with_data_requires_cut(role);
     }
-    let next = ending.apply(&ctx, next, &ended);
+    let next = ending.apply(&ctx, next, &ended, enc)?;
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,
@@ -1099,6 +1239,7 @@ pub async fn bump_context_schema(
     relays: Option<&[AdvertisedRelay]>,
     accept_narrowing: bool,
     ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
 ) -> Result<Option<SchemaBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
@@ -1122,7 +1263,7 @@ pub async fn bump_context_schema(
     if change.changes_relays() {
         next = next.with_relays(change.relays.clone());
     }
-    let next = ending.apply(&ctx, next, &ended);
+    let next = ending.apply(&ctx, next, &ended, enc)?;
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(SchemaBump {
         bump: ContextBump {

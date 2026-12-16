@@ -661,6 +661,7 @@ mod tests {
             &init.init.context_data,
             &kit,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap();
@@ -673,6 +674,8 @@ mod tests {
             &[],
             &[],
             &ndn_cert::NewRootStore::File,
+            None,
+            None,
             None,
         )
         .await
@@ -846,6 +849,7 @@ mod tests {
             &init.init.context_data,
             &kit,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap();

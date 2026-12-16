@@ -62,6 +62,10 @@ pub struct EnrollmentSession {
     request_id_bytes: Option<[u8; 8]>,
     encryption_iv: Option<[u8; 12]>,
     decryption_iv: Option<[u8; 12]>,
+    /// The delivery-key Data sent in NEW ([`Self::set_enc_delivery`]).
+    enc_delivery: Option<Bytes>,
+    /// The person-key grant Data the CA's SUCCESS carried.
+    enc_grant: Option<Bytes>,
 }
 
 impl EnrollmentSession {
@@ -78,11 +82,29 @@ impl EnrollmentSession {
             request_id_bytes: None,
             encryption_iv: None,
             decryption_iv: None,
+            enc_delivery: None,
+            enc_grant: None,
         }
     }
 
     pub fn signer(&self) -> &Arc<dyn Signer> {
         &self.signer
+    }
+
+    /// Send `delivery` — this device's delivery-key Data (wire), signed by
+    /// the key being enrolled — in NEW (`ENC_DELIVERY`), so an admin or
+    /// member joiner's SUCCESS can carry the person-key grant. Set before
+    /// [`new_request_body`](Self::new_request_body).
+    pub fn set_enc_delivery(&mut self, delivery: Bytes) {
+        self.enc_delivery = Some(delivery);
+    }
+
+    /// The person-key grant Data (wire, unverified: the caller verifies it
+    /// under the trust context before applying it) the CA's SUCCESS carried;
+    /// `None` when it carried none (a guest or node, a CA without the key,
+    /// or a delivery key the CA refused).
+    pub fn enc_grant(&self) -> Option<&Bytes> {
+        self.enc_grant.as_ref()
     }
 
     /// ApplicationParameters body for `/<ca>/CA/NEW`. Generates a fresh
@@ -120,6 +142,7 @@ impl EnrollmentSession {
         let tlv = NewRequestTlv {
             ecdh_pub: bytes::Bytes::from(ecdh_pub_bytes),
             cert_request: cert_wire,
+            enc_delivery: self.enc_delivery.clone(),
         };
         Ok(tlv.encode().to_vec())
     }
@@ -287,6 +310,7 @@ impl EnrollmentSession {
                     .parse()
                     .map_err(|_| CertError::Name(format!("invalid cert name: {cert_name_str}")))?;
                 self.issued_cert_name = Some(cert_name);
+                self.enc_grant = resp.enc_grant;
                 // The certificate has its own cert-v2 name
                 // (`<key>/<issuer-id>/<version>`), so fetching it by that name
                 // never returns an earlier certificate of the same key.
@@ -809,6 +833,7 @@ mod tests {
             error_code: None,
             error_info: None,
             parameters: Default::default(),
+            enc_grant: None,
         };
         let plaintext = round1_resp.encode();
         let mut ca_iv = crate::ecdh::new_encryption_iv().unwrap();
@@ -855,6 +880,7 @@ mod tests {
             error_code: None,
             error_info: None,
             parameters: Default::default(),
+            enc_grant: None,
         };
         let plaintext_bytes = plaintext_resp.encode();
         let mut ca_iv = crate::ecdh::new_encryption_iv().unwrap();
@@ -897,6 +923,7 @@ mod tests {
             error_code: None,
             error_info: None,
             parameters: Default::default(),
+            enc_grant: None,
         };
         let plaintext = resp.encode();
         let mut ca_iv = crate::ecdh::new_encryption_iv().unwrap();

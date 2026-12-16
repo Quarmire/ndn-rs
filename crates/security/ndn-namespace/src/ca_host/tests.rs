@@ -1090,6 +1090,7 @@ async fn a_newer_context_policy_stops_new_requests() {
         None,
         true,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()

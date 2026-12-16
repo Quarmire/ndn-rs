@@ -106,6 +106,41 @@ struct PendingRequest {
     request_id_bytes: [u8; 8],
     encryption_iv: [u8; 12],
     decryption_iv: Option<[u8; 12]>,
+    /// The joiner's delivery-key Data from NEW (`ENC_DELIVERY`), judged at
+    /// SUCCESS ([`GrantSource`]).
+    enc_delivery: Option<bytes::Bytes>,
+}
+
+/// An admin or member joiner's delivery key, verified by the CA at SUCCESS
+/// (stage 1d rule 9): `data` is named `<identity>/32=enc/<id>` under the
+/// requested identity, signed by the requested key (the `cert_request`'s
+/// public key), and carries the X25519 SPKI of `public`.
+#[derive(Debug)]
+pub struct EncDelivery {
+    /// The key the CA just certified (`<ns>/<role>/<device>/KEY/<id>`).
+    pub subject_key: ndn_packet::Name,
+    /// Its role: [`Role::Admin`](crate::roles::Role::Admin) or
+    /// [`Role::Member`](crate::roles::Role::Member), never another.
+    pub role: crate::roles::Role,
+    /// The delivery-key Data, as the joiner sent it.
+    pub data: ndn_packet::Data,
+    /// The delivery key's raw X25519 public key.
+    pub public: [u8; 32],
+}
+
+/// Where a CA gets the person-key grant for a joiner it certifies (stage 1d
+/// rule 9), given to [`CaState::set_grant_source`] by the host that holds the
+/// person's keys (ndn-namespace's `ca_host`; ndn-cert stays free of it).
+/// Called once per SUCCESS of an admin or member subject whose
+/// `ENC_DELIVERY` the CA verified; it records the delivery key, seals and
+/// publishes the grant of the current key to it, and answers the grant
+/// Data's wire — or `None` (no key, schema without rule G, a failure,
+/// logged by the source). The CA appends what it answers to SUCCESS.
+pub trait GrantSource: Send + Sync {
+    fn grant_at_success<'a>(
+        &'a self,
+        delivery: &'a EncDelivery,
+    ) -> futures::future::BoxFuture<'a, Option<bytes::Bytes>>;
 }
 
 pub struct CaState {
@@ -145,6 +180,8 @@ pub struct CaState {
     earlier_ca: std::sync::OnceLock<Arc<Keyring>>,
     /// Told of every certificate this CA issues, once it is recorded.
     issued_observer: std::sync::OnceLock<IssuedObserver>,
+    /// Seals the person-key grant a SUCCESS carries ([`GrantSource`]).
+    grant_source: std::sync::OnceLock<Arc<dyn GrantSource>>,
 }
 
 /// Told of each certificate a CA issues (by invite, on an approval, or a
@@ -168,6 +205,7 @@ impl CaState {
             in_flight: DashSet::new(),
             earlier_ca: std::sync::OnceLock::new(),
             issued_observer: std::sync::OnceLock::new(),
+            grant_source: std::sync::OnceLock::new(),
         };
         state.serve_own_certificate();
         state
@@ -212,6 +250,13 @@ impl CaState {
     /// Set once: a later call is ignored.
     pub fn set_issued_observer(&self, observer: IssuedObserver) {
         let _ = self.issued_observer.set(observer);
+    }
+
+    /// Ask `source` for the person-key grant of every admin or member
+    /// joiner whose delivery key verifies, from now on. Set once: a later
+    /// call is ignored.
+    pub fn set_grant_source(&self, source: Arc<dyn GrantSource>) {
+        let _ = self.grant_source.set(source);
     }
 
     /// Serve the CA's own certificate on cert-fetch so requesters can walk
@@ -818,6 +863,7 @@ impl CaState {
                 request_id_bytes,
                 encryption_iv: new_encryption_iv()?,
                 decryption_iv: None,
+                enc_delivery: new_req.enc_delivery,
             },
         );
 
@@ -1052,8 +1098,15 @@ impl CaState {
                                 ),
                             ),
                             None => {
-                                self.issue(&pending.cert_request, validity, &attestation_set)
-                                    .await?
+                                let issued = self
+                                    .issue(&pending.cert_request, validity, &attestation_set)
+                                    .await?;
+                                self.with_grant(
+                                    issued,
+                                    &pending.cert_request,
+                                    pending.enc_delivery.as_ref(),
+                                )
+                                .await
                             }
                         }
                     }
@@ -1355,6 +1408,88 @@ impl CaState {
         })
     }
 
+    /// `response` (a SUCCESS for `req`) with the person-key grant of the
+    /// joiner's verified delivery key `delivery` appended, when the subject
+    /// is an admin or member and the [`GrantSource`] answers one. A guest
+    /// or node subject's delivery key is ignored; one that fails
+    /// verification is refused (logged): the device joins without the key,
+    /// and the root device's catch-up pass grants it later.
+    async fn with_grant(
+        &self,
+        mut response: ChallengeResponseTlv,
+        req: &CertRequest,
+        delivery: Option<&bytes::Bytes>,
+    ) -> ChallengeResponseTlv {
+        let (Some(delivery), Some(source)) = (delivery, self.grant_source.get()) else {
+            return response;
+        };
+        if response.status != STATUS_SUCCESS {
+            return response;
+        }
+        let Ok(subject_key) = req.name.parse::<ndn_packet::Name>() else {
+            return response;
+        };
+        let namespace = {
+            let prefix = self.config.prefix.components();
+            match prefix.split_last() {
+                Some((last, ns)) if last.value.as_ref() == b"CA" => {
+                    ndn_packet::Name::from_components(ns.iter().cloned())
+                }
+                _ => self.config.prefix.clone(),
+            }
+        };
+        let role = match crate::roles::parse_device_key(&namespace, &subject_key) {
+            Some(d)
+                if matches!(
+                    d.role,
+                    crate::roles::Role::Admin | crate::roles::Role::Member
+                ) =>
+            {
+                d.role
+            }
+            _ => {
+                tracing::debug!(key = %subject_key, "ENC_DELIVERY ignored: not an admin or member key");
+                return response;
+            }
+        };
+        let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&req.public_key)
+            .unwrap_or_default();
+        let (data, public) = match verify_delivery(&subject_key, &public_key, delivery) {
+            Ok(found) => found,
+            Err(why) => {
+                tracing::warn!(
+                    key = %subject_key,
+                    "ENC_DELIVERY refused: {why}. The device joins without the person \
+                     encryption key; once it publishes a delivery key signed by its device key, \
+                     the root device's catch-up pass grants it"
+                );
+                return response;
+            }
+        };
+        let found = EncDelivery {
+            subject_key,
+            role,
+            data,
+            public,
+        };
+        match source.grant_at_success(&found).await {
+            Some(grant)
+                if grant.len() <= crate::tlv::MAX_ENC_DATA
+                    && ndn_packet::Data::decode(grant.clone()).is_ok() =>
+            {
+                response.enc_grant = Some(grant);
+            }
+            Some(_) => tracing::warn!(
+                key = %found.subject_key,
+                "the grant source answered something that is not one Data packet; SUCCESS \
+                 carries no grant"
+            ),
+            None => {}
+        }
+        response
+    }
+
     /// `policy_validity` is clamped to `max_validity` and the client's
     /// requested window (NDNCERT v0.3: `not_after <= min(now + max_validity,
     /// ca_cert.valid_until)`).
@@ -1441,6 +1576,56 @@ pub fn deserialize_cert(data: &[u8]) -> Option<Certificate> {
     let bytes = bytes::Bytes::copy_from_slice(data);
     let parsed = ndn_packet::Data::decode(bytes).ok()?;
     Certificate::decode(&parsed).ok()
+}
+
+/// The delivery-key Data `wire` and its X25519 public key, when it binds to
+/// the request for `subject_key` (`<identity>/KEY/<id>`, public key
+/// `request_key`): named `<identity>/32=enc/<id>`, signed by `request_key`
+/// (a replayed `cert_request` cannot carry another delivery key), content an
+/// X25519 SPKI. Else why not.
+fn verify_delivery(
+    subject_key: &ndn_packet::Name,
+    request_key: &[u8],
+    wire: &bytes::Bytes,
+) -> Result<(ndn_packet::Data, [u8; 32]), String> {
+    let data = ndn_packet::Data::decode(wire.clone())
+        .map_err(|e| format!("it is not a Data packet ({e})"))?;
+    let comps = subject_key.components();
+    let identity =
+        ndn_packet::Name::from_components(comps[..comps.len().saturating_sub(2)].iter().cloned());
+    let under = identity
+        .clone()
+        .append_component(ndn_packet::NameComponent::keyword(
+            bytes::Bytes::from_static(b"enc"),
+        ));
+    if !data.name.has_prefix(&under) || data.name.len() != under.len() + 1 {
+        return Err(format!(
+            "it is named {}, not {under}/<id> under the requested identity",
+            data.name
+        ));
+    }
+    let sig_type = data
+        .sig_info()
+        .map(|s| s.sig_type)
+        .ok_or_else(|| "it carries no SignatureInfo".to_string())?;
+    match ndn_security::verify_public_key_signature(
+        sig_type,
+        data.signed_region(),
+        data.sig_value(),
+        request_key,
+    ) {
+        Ok(ndn_security::VerifyOutcome::Valid) => {}
+        _ => {
+            return Err(format!(
+                "it is not signed by the requested key {subject_key}"
+            ));
+        }
+    }
+    let public = data
+        .content()
+        .and_then(|c| ndn_security::unwrap_x25519(c))
+        .ok_or_else(|| "its content is not an X25519 SPKI (44 octets)".to_string())?;
+    Ok((data, public))
 }
 
 /// Whether `signature` over `message` verifies under `public_key`, an

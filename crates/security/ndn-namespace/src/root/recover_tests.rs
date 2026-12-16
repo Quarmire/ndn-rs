@@ -97,10 +97,11 @@ impl Line {
         }
         assert!(first.add_anchor(anchor));
         let v1 = first.sign_into_data_async(genesis.as_ref()).await.unwrap();
-        let v2 = ndn_cert::add_recovery_anchor(genesis.as_ref(), &v1, &kit, &KeysToEnd::default())
-            .await
-            .unwrap()
-            .data;
+        let v2 =
+            ndn_cert::add_recovery_anchor(genesis.as_ref(), &v1, &kit, &KeysToEnd::default(), None)
+                .await
+                .unwrap()
+                .data;
         let mut line = Self {
             ns,
             genesis,
@@ -130,6 +131,7 @@ impl Line {
             self.versions.last().unwrap(),
             std::slice::from_ref(key),
             &[],
+            None,
         )
         .await
         .unwrap()
@@ -144,6 +146,7 @@ impl Line {
             self.versions.last().unwrap(),
             &self.kit.key_name(),
             &KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap();
@@ -925,6 +928,7 @@ async fn a_jump_keeps_no_other_kit() {
         line.versions.last().unwrap(),
         &other,
         &KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()

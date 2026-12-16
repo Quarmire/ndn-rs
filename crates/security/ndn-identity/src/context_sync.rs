@@ -998,6 +998,7 @@ mod tests {
             &root.init.context_data,
             &kit,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1024,8 +1025,9 @@ mod tests {
             kept_kits: &[],
             cuts: &[],
             at: None,
+            escrow_kit: None,
         };
-        let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan)
+        let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan, None)
             .await
             .unwrap()
             .bump;
@@ -1104,6 +1106,7 @@ mod tests {
             &root.init.context_data,
             &kit,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1122,8 +1125,9 @@ mod tests {
             kept_kits: &[],
             cuts: &[],
             at: None,
+            escrow_kit: None,
         };
-        let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan)
+        let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan, None)
             .await
             .unwrap()
             .bump;

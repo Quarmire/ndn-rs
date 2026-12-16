@@ -114,6 +114,7 @@ async fn add_word_kit(root_dev: &RootDevice, held: &Data) -> (RecoverySeed, Data
         held,
         &anchor,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap();
@@ -204,6 +205,7 @@ async fn a_kit_never_contains_or_stores_the_root_key() {
         &held,
         &anchor,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap();
@@ -241,6 +243,8 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
         &[],
         &NewRootStore::File,
         None,
+        None,
+        None,
     )
     .await
     .unwrap_err();
@@ -260,7 +264,9 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
             kept_kits: &[],
             cuts: &[],
             at: None,
+            escrow_kit: None,
         },
+        None,
     )
     .await
     .unwrap_err();
@@ -317,6 +323,29 @@ fn a_mistyped_word_list_is_refused() {
     }
 }
 
+/// x10: the escrow key of the 0x7f × 32 seed is the X25519 public of
+/// HKDF-SHA256(seed, info "ndn/enc-escrow") clamped, and is not the kit's
+/// Ed25519 public key.
+#[test]
+fn x10_escrow_key_is_hkdf_of_the_seed() {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+    let seed = RecoverySeed::from_words(VECTOR).unwrap();
+    let mut secret = [0u8; 32];
+    Hkdf::<Sha256>::new(None, &[0x7f; 32])
+        .expand(b"ndn/enc-escrow", &mut secret)
+        .unwrap();
+    secret[0] &= 248;
+    secret[31] &= 127;
+    secret[31] |= 64;
+    let expected = ndn_security::RecipientKey::from_bytes(secret).public();
+    assert_eq!(seed.escrow_key(), expected);
+    assert_ne!(
+        seed.escrow_key().as_slice(),
+        seed.signer(&Name::root()).public_key_bytes().as_slice()
+    );
+}
+
 /// Recover from `held` with `seed` into a fresh replacement PIB.
 async fn recover(
     held: &Data,
@@ -334,6 +363,8 @@ async fn recover(
         &[],
         &[],
         &NewRootStore::File,
+        None,
+        None,
         None,
     )
     .await
@@ -461,6 +492,8 @@ async fn a_compromised_recovery_keeps_no_kit_nobody_vouched_for() {
         &[],
         &NewRootStore::File,
         None,
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -517,6 +550,8 @@ async fn a_kit_to_keep_that_is_no_recovery_anchor_is_refused_before_anything_is_
             &[],
             &NewRootStore::File,
             None,
+            None,
+            None,
         )
         .await
         .unwrap_err();
@@ -539,6 +574,7 @@ async fn revoking_a_kit_removes_its_power() {
         &with_kit,
         &kit_key,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap();
@@ -564,6 +600,8 @@ async fn revoking_a_kit_removes_its_power() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
+        None,
         None,
     )
     .await
@@ -678,11 +716,17 @@ async fn a_node_offline_across_a_recovery_catches_up_version_by_version() {
     let n1 = &recovered.version.bump.data;
     let n2 = &recovered.root_version.data;
     let revoked = n("/home/bob/member/phone/KEY/k1");
-    let n3 = bump_context_revoking(new_root.as_ref(), n2, std::slice::from_ref(&revoked), &[])
-        .await
-        .unwrap()
-        .unwrap()
-        .data;
+    let n3 = bump_context_revoking(
+        new_root.as_ref(),
+        n2,
+        std::slice::from_ref(&revoked),
+        &[],
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .data;
     let v = open(&with_kit).version();
     assert!(matches!(
         open_context_update(&open(&with_kit), &n3).await,

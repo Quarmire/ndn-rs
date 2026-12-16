@@ -23,16 +23,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_cert::{
-    ApprovalPolicy, BumpError, NewRootStore, OldRoot, PersistedNamespace, RecoveryError,
-    RecoveryPlan, RecoverySeed, RootStore, add_recovery_anchor, bump_context_readmitting,
-    bump_context_revoking, bump_context_schema, device_log_of, init_namespace_in_pib,
-    namespace_schema, read_stored_context, recertify_cut_keys, recertify_cut_keys_in_pib,
-    recover_namespace_in_pib, recovery_anchor, recovery_version, reissue_version,
-    remove_recovery_anchor,
+    ApprovalPolicy, BumpError, EncRotation, KeysToEnd, NewRootStore, OldRoot, PersistedNamespace,
+    RecoveryError, RecoveryPlan, RecoverySeed, RootStore, add_recovery_anchor,
+    bump_context_readmitting, bump_context_revoking, bump_context_schema, device_log_of,
+    init_namespace_in_pib, namespace_schema, read_stored_context, recertify_cut_keys,
+    recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor, recovery_version,
+    reissue_version, remove_recovery_anchor,
 };
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_security::{
-    Certificate, Ed25519Signer, FilePib, LinkPolicy, RevocationCut, SecurityManager,
+    Certificate, Ed25519Signer, FilePib, KeyRole, LinkPolicy, RevocationCut, SecurityManager,
     SignedTrustContext, Signer, cut_manifest, public_key_digest,
 };
 
@@ -171,6 +171,7 @@ async fn revoke_with(root_dev: &RootDevice, held: &Data, key: &Name, cut: &Revoc
         held,
         std::slice::from_ref(key),
         std::slice::from_ref(cut),
+        None,
     )
     .await
     .unwrap()
@@ -191,6 +192,7 @@ fn recovery_plan<'a>(
         kept_kits: &[],
         cuts,
         at: None,
+        escrow_kit: None,
     }
 }
 
@@ -209,7 +211,7 @@ async fn a_cut_is_signed_only_with_the_revocation_of_its_key() {
     assert!(ctx.is_revoked(&phone()));
     assert_eq!(ctx.revocation_cut(&phone()), Some(&cut));
 
-    let bare = bump_context_revoking(root.as_ref(), &v1, &[tablet()], &[])
+    let bare = bump_context_revoking(root.as_ref(), &v1, &[tablet()], &[], None)
         .await
         .unwrap()
         .unwrap();
@@ -218,17 +220,17 @@ async fn a_cut_is_signed_only_with_the_revocation_of_its_key() {
 
     let given = std::slice::from_ref(&cut);
     assert!(matches!(
-        bump_context_revoking(root.as_ref(), &v1, &[tablet()], given).await,
+        bump_context_revoking(root.as_ref(), &v1, &[tablet()], given, None).await,
         Err(BumpError::CutOtherKey { .. })
     ));
     assert!(matches!(
-        bump_context_revoking(root.as_ref(), &v2, &[phone()], given).await,
+        bump_context_revoking(root.as_ref(), &v2, &[phone()], given, None).await,
         Err(BumpError::CutAfterRevocation { .. })
     ));
     let mut outside = RevocationCut::new(phone());
     outside.add_seq(&device_log_of(&tablet()).append("notes"), 1);
     assert!(matches!(
-        bump_context_revoking(root.as_ref(), &v1, &[phone()], &[outside]).await,
+        bump_context_revoking(root.as_ref(), &v1, &[phone()], &[outside], None).await,
         Err(BumpError::CutOutsideLog { .. })
     ));
 }
@@ -249,7 +251,7 @@ async fn a_new_cut_names_its_public_key_and_carries_its_manifest() {
     names_only.add_run(&notes, 1, 4);
     names_only.set_key_digest(public_key_digest(&public_key(PHONE_SEED)));
     assert!(matches!(
-        bump_context_revoking(root.as_ref(), &v1, &[phone()], &[names_only]).await,
+        bump_context_revoking(root.as_ref(), &v1, &[phone()], &[names_only], None).await,
         Err(BumpError::CutWithoutManifest { .. })
     ));
 
@@ -260,7 +262,7 @@ async fn a_new_cut_names_its_public_key_and_carries_its_manifest() {
         .set_manifest(full_cut.manifest().unwrap().clone())
         .unwrap();
     assert!(matches!(
-        bump_context_revoking(root.as_ref(), &v1, &[phone()], &[no_digest]).await,
+        bump_context_revoking(root.as_ref(), &v1, &[phone()], &[no_digest], None).await,
         Err(BumpError::CutWithoutKeyDigest { .. })
     ));
 }
@@ -278,14 +280,14 @@ async fn an_orphan_cut_is_never_carried_into_a_revocation() {
         .await;
 
     assert!(matches!(
-        bump_context_revoking(root.as_ref(), &planted, &[tablet()], &[]).await,
+        bump_context_revoking(root.as_ref(), &planted, &[tablet()], &[], None).await,
         Err(BumpError::OrphanCut { .. })
     ));
     let own = cut_of(&tablet(), 2, TABLET_SEED);
     let with_own = revoke_with(&root_dev, &planted, &tablet(), &own).await;
     assert_eq!(open(&with_own).revocation_cut(&tablet()), Some(&own));
 
-    let other = bump_context_revoking(root.as_ref(), &planted, &[phone()], &[])
+    let other = bump_context_revoking(root.as_ref(), &planted, &[phone()], &[], None)
         .await
         .unwrap()
         .unwrap();
@@ -306,14 +308,14 @@ async fn revoking_a_kit_drops_an_orphan_cut() {
         .await
         .unwrap();
     let none = ndn_cert::KeysToEnd::default();
-    let with_kit = add_recovery_anchor(root.as_ref(), &root_dev.held(), &kit, &none)
+    let with_kit = add_recovery_anchor(root.as_ref(), &root_dev.held(), &kit, &none, None)
         .await
         .unwrap()
         .data;
     let planted = root_dev
         .plant_orphan(&with_kit, &cut_of(&tablet(), 9, 99))
         .await;
-    let removed = remove_recovery_anchor(root.as_ref(), &planted, &kit.key_name(), &none)
+    let removed = remove_recovery_anchor(root.as_ref(), &planted, &kit.key_name(), &none, None)
         .await
         .unwrap();
     assert!(removed.context.is_revoked(&kit.key_name()));
@@ -356,6 +358,7 @@ async fn every_root_version_carries_every_cut() {
         None,
         true,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -368,16 +371,23 @@ async fn every_root_version_carries_every_cut() {
     let kit = recovery_anchor(Arc::new(seed.signer(&n("/home/bob"))))
         .await
         .unwrap();
-    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit, &ndn_cert::KeysToEnd::default())
-        .await
-        .unwrap()
-        .data;
+    let v5 = add_recovery_anchor(
+        root.as_ref(),
+        &v4,
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .data;
     carries(&v5);
     let v6 = remove_recovery_anchor(
         root.as_ref(),
         &v5,
         &kit.key_name(),
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -391,6 +401,7 @@ async fn every_root_version_carries_every_cut() {
         &tablet(),
         std::slice::from_ref(&readmitted),
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -426,6 +437,7 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
         &phone(),
         &[late.clone(), snapshot.clone(), late.clone()],
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -447,7 +459,8 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
             &bump.data,
             &phone(),
             &[late, in_range],
-            &ndn_cert::KeysToEnd::default()
+            &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await
         .unwrap()
@@ -461,12 +474,13 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
             &v1,
             &phone(),
             &[full(&entry(&phone(), "notes", 7), 1)],
-            &ndn_cert::KeysToEnd::default()
+            &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await,
         Err(BumpError::ReadmitNoCut { .. })
     ));
-    let bare = bump_context_revoking(root.as_ref(), &v2, &[tablet()], &[])
+    let bare = bump_context_revoking(root.as_ref(), &v2, &[tablet()], &[], None)
         .await
         .unwrap()
         .unwrap()
@@ -477,7 +491,8 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
             &bare,
             &tablet(),
             &[full(&entry(&tablet(), "notes", 1), 1)],
-            &ndn_cert::KeysToEnd::default()
+            &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await,
         Err(BumpError::ReadmitRevokedWithoutCut { .. })
@@ -488,7 +503,8 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
             &v2,
             &phone(),
             &[entry(&phone(), "notes", 7)],
-            &ndn_cert::KeysToEnd::default()
+            &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await,
         Err(BumpError::ReadmitNotFullName { .. })
@@ -505,7 +521,8 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
                     &v2,
                     &phone(),
                     std::slice::from_ref(&outside),
-                    &ndn_cert::KeysToEnd::default()
+                    &ndn_cert::KeysToEnd::default(),
+                    None,
                 )
                 .await,
                 Err(BumpError::ReadmitOutsideLog { .. })
@@ -519,7 +536,8 @@ async fn a_readmission_adds_exact_names_to_an_existing_cut_only() {
             &v2,
             &n("/home/alice/member/phone/KEY/p"),
             &[],
-            &ndn_cert::KeysToEnd::default()
+            &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await,
         Err(BumpError::NotAKeyOfNamespace { .. })
@@ -541,10 +559,16 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
     let v2 = revoke_with(&root_dev, &root_dev.held(), &phone(), &cut).await;
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit, &ndn_cert::KeysToEnd::default())
-        .await
-        .unwrap()
-        .data;
+    let v3 = add_recovery_anchor(
+        root.as_ref(),
+        &v2,
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .data;
     let v3 = root_dev.plant_orphan(&v3, &cut_of(&tablet(), 9, 99)).await;
 
     let new_root_mgr = SecurityManager::new();
@@ -564,7 +588,7 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
         (OldRoot::Compromised, std::slice::from_ref(&admin_cut)),
     ] {
         let plan = recovery_plan(&new_anchor, old_root, cuts);
-        let version = recovery_version(&signer, &v3, &plan).await.unwrap();
+        let version = recovery_version(&signer, &v3, &plan, None).await.unwrap();
         assert_eq!(
             version
                 .dropped_cuts
@@ -602,7 +626,7 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
         (OldRoot::Compromised, &twice[..]),
     ] {
         let plan = recovery_plan(&new_anchor, old_root, cuts);
-        let refused = recovery_version(&signer, &v3, &plan).await;
+        let refused = recovery_version(&signer, &v3, &plan, None).await;
         assert!(
             matches!(
                 refused,
@@ -654,10 +678,16 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
         .unwrap();
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit, &ndn_cert::KeysToEnd::default())
-        .await
-        .unwrap()
-        .data;
+    let v5 = add_recovery_anchor(
+        root.as_ref(),
+        &v4,
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .data;
 
     let phone_cert = root_dev.member_cert(&phone(), PHONE_SEED).await;
     let laptop_cert = root_dev.member_cert(&laptop, 6).await;
@@ -682,6 +712,8 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
         &[],
         &[],
         &NewRootStore::File,
+        None,
+        None,
         None,
     )
     .await
@@ -802,7 +834,7 @@ async fn a_cut_of_tips_needs_no_manifest() {
     let mut no_manifest = tip_cut_of(&phone(), 4, PHONE_SEED);
     no_manifest.add_run(&device_log_of(&phone()).append("notes"), 1, 3);
     assert!(matches!(
-        bump_context_revoking(root.as_ref(), &v1, &[phone()], &[no_manifest]).await,
+        bump_context_revoking(root.as_ref(), &v1, &[phone()], &[no_manifest], None).await,
         Err(BumpError::CutWithoutManifest { .. })
     ));
 }
@@ -839,7 +871,7 @@ async fn a_tip_outside_the_keys_device_log_is_refused() {
             "{said}"
         );
         assert!(matches!(
-            bump_context_revoking(root.as_ref(), &v1, &[phone()], &[cut]).await,
+            bump_context_revoking(root.as_ref(), &v1, &[phone()], &[cut], None).await,
             Err(BumpError::CutOutsideLog { .. })
         ));
     }
@@ -854,10 +886,16 @@ async fn a_tip_outside_the_keys_device_log_is_refused() {
     let ns = n("/home/bob");
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit, &ndn_cert::KeysToEnd::default())
-        .await
-        .unwrap()
-        .data;
+    let v3 = add_recovery_anchor(
+        root.as_ref(),
+        &v2,
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .data;
     let ctx3 = open(&v3);
     let signed = SignedTrustContext::decode_content(v3.content().unwrap(), ctx3.version() + 1)
         .unwrap()
@@ -875,7 +913,7 @@ async fn a_tip_outside_the_keys_device_log_is_refused() {
         .await
         .unwrap();
     let plan = recovery_plan(&new_anchor, OldRoot::Destroyed, &[]);
-    let version = recovery_version(&seed.signer(&ns), &signed, &plan)
+    let version = recovery_version(&seed.signer(&ns), &signed, &plan, None)
         .await
         .unwrap();
     assert_eq!(
@@ -930,6 +968,7 @@ async fn a_tip_cut_is_carried_verbatim_and_never_lowered() {
         None,
         true,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -941,16 +980,23 @@ async fn a_tip_cut_is_carried_verbatim_and_never_lowered() {
     let kit = recovery_anchor(Arc::new(seed.signer(&n("/home/bob"))))
         .await
         .unwrap();
-    let v5 = add_recovery_anchor(root.as_ref(), &v4, &kit, &ndn_cert::KeysToEnd::default())
-        .await
-        .unwrap()
-        .data;
+    let v5 = add_recovery_anchor(
+        root.as_ref(),
+        &v4,
+        &kit,
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .data;
     carries(&v5);
     let v6 = remove_recovery_anchor(
         root.as_ref(),
         &v5,
         &kit.key_name(),
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -960,7 +1006,7 @@ async fn a_tip_cut_is_carried_verbatim_and_never_lowered() {
     // Another revocation of the key, with a lower tip, is refused.
     let lower = tip_cut_of(&phone(), 2, PHONE_SEED);
     assert!(matches!(
-        bump_context_revoking(root.as_ref(), &v6, &[phone()], &[lower]).await,
+        bump_context_revoking(root.as_ref(), &v6, &[phone()], &[lower], None).await,
         Err(BumpError::CutAfterRevocation { .. })
     ));
 
@@ -1027,6 +1073,7 @@ async fn a_readmission_of_an_entry_below_a_tip_is_added_as_an_exact_entry() {
         &phone(),
         &asked,
         &ndn_cert::KeysToEnd::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1049,7 +1096,8 @@ async fn a_readmission_of_an_entry_below_a_tip_is_added_as_an_exact_entry() {
                 &bump.data,
                 &phone(),
                 std::slice::from_ref(name),
-                &ndn_cert::KeysToEnd::default()
+                &ndn_cert::KeysToEnd::default(),
+                None,
             )
             .await
             .unwrap()
@@ -1102,4 +1150,247 @@ fn a_cut_file_carries_a_tip_cut_verbatim() {
         CutFile::new(both).check_manifest(),
         Err(BumpError::CutManifestIncomplete { .. })
     ));
+}
+
+const ENC_OLD: &str = "/home/bob/32=enc/KEY/0011223344556677";
+const ENC_NEW: &str = "/home/bob/32=enc/KEY/8899aabbccddeeff";
+const ESCROW: &str = "/home/bob/32=enc/ESCROW/0123456789abcdef";
+
+/// `held` with `key` listed in KeyRole `role`, signed by the root.
+async fn list_role(root_dev: &RootDevice, held: &Data, role: KeyRole, key: &str) -> Data {
+    let ctx = open(held);
+    SignedTrustContext::decode_content(held.content().unwrap(), ctx.version() + 1)
+        .unwrap()
+        .with_key_role(role, n(key))
+        .sign_into_data_async(root_dev.root().await.as_ref())
+        .await
+        .unwrap()
+}
+
+fn rotation(revoke: bool) -> EncRotation {
+    EncRotation {
+        new_key: n(ENC_NEW),
+        retire: Some(n(ENC_OLD)),
+        revoke,
+    }
+}
+
+/// The new key is the one code-3 entry; the old one is revoked iff `revoke`.
+fn assert_rotated(ctx: &SignedTrustContext, revoke: bool) {
+    let listed: Vec<&Name> = ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION).collect();
+    assert_eq!(listed, vec![&n(ENC_NEW)]);
+    assert_eq!(ctx.is_revoked(&n(ENC_OLD)), revoke);
+}
+
+fn assert_rotation_required(err: &BumpError) {
+    assert!(
+        matches!(err, BumpError::EncRotationRequired { .. }),
+        "{err}"
+    );
+    assert_eq!(
+        ndn_cert::report::code::ENC_ROTATION_REQUIRED.code,
+        "enc-rotation-required"
+    );
+}
+
+/// Re-admit one tablet log entry after `held`, ending `ending`.
+async fn readmit(
+    root: &dyn Signer,
+    held: &Data,
+    ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
+) -> Result<Option<ndn_cert::ContextBump>, BumpError> {
+    let readmitted = full(&entry(&tablet(), "notes", 9), 7);
+    bump_context_readmitting(
+        root,
+        held,
+        &tablet(),
+        std::slice::from_ref(&readmitted),
+        ending,
+        enc,
+    )
+    .await
+}
+
+/// A schema version after `held` with another link policy, ending `ending`.
+async fn schema_bump(
+    root: &dyn Signer,
+    held: &Data,
+    ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
+) -> Result<Option<ndn_cert::SchemaBump>, BumpError> {
+    let schema = namespace_schema(&n("/home/bob")).unwrap().blobs();
+    let link = LinkPolicy {
+        roles: vec!["admin".into(), "node".into()],
+        relay_roles: vec!["node".into()],
+        enrollment_links: true,
+        direct_paths: true,
+        direct_pairs: LinkPolicy::default_direct_pairs(),
+    };
+    let hint = ApprovalPolicy::default().to_hint();
+    bump_context_schema(
+        root,
+        held,
+        &schema,
+        &hint,
+        Some(&link),
+        None,
+        true,
+        ending,
+        enc,
+    )
+    .await
+}
+
+/// x8: with a code-3 entry, every version that revokes a device key rotates
+/// the person encryption key: without a rotation it is refused, with one it
+/// signs, lists the new key and revokes the old one when asked.
+#[tokio::test]
+async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let ns = n("/home/bob");
+    let tablet_cut = cut_of(&tablet(), 2, TABLET_SEED);
+    let v2 = revoke_with(&root_dev, &root_dev.held(), &tablet(), &tablet_cut).await;
+    let seed = RecoverySeed::generate().unwrap();
+    let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
+    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit, &KeysToEnd::default(), None)
+        .await
+        .unwrap()
+        .data;
+    let held = list_role(&root_dev, &v3, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
+    let end_phone = KeysToEnd {
+        keys: vec![phone()],
+        cuts: vec![],
+    };
+
+    // bump_context_revoking
+    let err = bump_context_revoking(root.as_ref(), &held, &[phone()], &[], None)
+        .await
+        .unwrap_err();
+    assert_rotation_required(&err);
+    let bump = bump_context_revoking(root.as_ref(), &held, &[phone()], &[], Some(&rotation(true)))
+        .await
+        .unwrap()
+        .expect("a new version");
+    assert_rotated(&bump.context, true);
+
+    // bump_context_readmitting: nothing ended needs no rotation; keys to end do.
+    let r = root.as_ref();
+    let plain = readmit(r, &held, &KeysToEnd::default(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        plain
+            .context
+            .keys_with_role(KeyRole::PERSON_ENCRYPTION)
+            .collect::<Vec<_>>(),
+        vec![&n(ENC_OLD)]
+    );
+    assert_rotation_required(&readmit(r, &held, &end_phone, None).await.unwrap_err());
+    let bump = readmit(r, &held, &end_phone, Some(&rotation(false)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_rotated(&bump.context, false);
+
+    // bump_context_schema with keys to end.
+    assert_rotation_required(&schema_bump(r, &held, &end_phone, None).await.unwrap_err());
+    let bump = schema_bump(r, &held, &end_phone, Some(&rotation(true)))
+        .await
+        .unwrap()
+        .unwrap()
+        .bump;
+    assert_rotated(&bump.context, true);
+    assert!(bump.context.is_revoked(&phone()));
+
+    // A schema update with no code-3 entry lists the first key.
+    let first = EncRotation {
+        new_key: n(ENC_NEW),
+        retire: None,
+        revoke: false,
+    };
+    let bump = schema_bump(r, &v3, &KeysToEnd::default(), Some(&first))
+        .await
+        .unwrap()
+        .unwrap()
+        .bump;
+    assert_eq!(
+        bump.context
+            .keys_with_role(KeyRole::PERSON_ENCRYPTION)
+            .collect::<Vec<_>>(),
+        vec![&n(ENC_NEW)]
+    );
+    // A rotation must retire the listed key, never another.
+    assert_rotation_required(
+        &schema_bump(r, &held, &KeysToEnd::default(), Some(&first))
+            .await
+            .unwrap_err(),
+    );
+
+    // recovery_version: destroyed retires the key, compromised revokes it.
+    let new_root_mgr = SecurityManager::new();
+    let new_root_key = n("/home/bob/KEY/root2");
+    new_root_mgr.generate_ed25519(new_root_key.clone()).unwrap();
+    let new_root = new_root_mgr.get_signer_sync(&new_root_key).unwrap();
+    let new_anchor = new_root_mgr
+        .issue_self_signed_async(&new_root_key, new_root.public_key().unwrap(), u64::MAX)
+        .await
+        .unwrap();
+    let signer = seed.signer(&ns);
+    for (old_root, revoke) in [(OldRoot::Destroyed, false), (OldRoot::Compromised, true)] {
+        let plan = recovery_plan(&new_anchor, old_root, &[]);
+        match recovery_version(&signer, &held, &plan, None).await {
+            Err(RecoveryError::EncRotation(err)) => assert_rotation_required(&err),
+            other => panic!("{old_root}: {other:?}"),
+        }
+        let version = recovery_version(&signer, &held, &plan, Some(&rotation(revoke)))
+            .await
+            .unwrap();
+        assert_rotated(&version.bump.context, revoke);
+    }
+}
+
+/// Revoking the escrow key (a kit's end) drops its code-4 entry and, as a
+/// key revoke, rotates the person encryption key in the same version.
+#[tokio::test]
+async fn ending_the_escrow_key_drops_code_4_and_rotates() {
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let ns = n("/home/bob");
+    let seed = RecoverySeed::generate().unwrap();
+    let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
+    let v2 = add_recovery_anchor(
+        root.as_ref(),
+        &root_dev.held(),
+        &kit,
+        &KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .data;
+    let v3 = list_role(&root_dev, &v2, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
+    let held = list_role(&root_dev, &v3, KeyRole::ESCROW, ESCROW).await;
+    let ending = KeysToEnd {
+        keys: vec![n(ESCROW)],
+        cuts: vec![],
+    };
+    match remove_recovery_anchor(root.as_ref(), &held, &kit.key_name(), &ending, None).await {
+        Err(RecoveryError::EncRotation(err)) => assert_rotation_required(&err),
+        other => panic!("{other:?}"),
+    }
+    let bump = remove_recovery_anchor(
+        root.as_ref(),
+        &held,
+        &kit.key_name(),
+        &ending,
+        Some(&rotation(true)),
+    )
+    .await
+    .unwrap();
+    assert_rotated(&bump.context, true);
+    assert!(bump.context.is_revoked(&n(ESCROW)));
+    assert_eq!(bump.context.keys_with_role(KeyRole::ESCROW).count(), 0);
 }

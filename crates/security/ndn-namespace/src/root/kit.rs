@@ -342,7 +342,7 @@ pub async fn create(
             &ending,
         )
         .await?;
-        let bump = add_recovery_anchor(root.as_ref(), &held_data, &anchor, &to_end).await;
+        let bump = add_recovery_anchor(root.as_ref(), &held_data, &anchor, &to_end, None).await;
         drop(root);
         Ok::<_, RootError>(bump?)
     }
@@ -587,7 +587,7 @@ pub async fn revoke(
         &ending,
     )
     .await?;
-    let bump = remove_recovery_anchor(root.as_ref(), &held_data, key, &to_end).await;
+    let bump = remove_recovery_anchor(root.as_ref(), &held_data, key, &to_end, None).await;
     drop(root);
     let bump = bump?;
     let version = bump.context.version();

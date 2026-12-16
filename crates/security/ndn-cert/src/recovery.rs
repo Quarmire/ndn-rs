@@ -83,8 +83,8 @@ use zeroize::Zeroizing;
 
 use crate::ca::{deserialize_cert, serialize_cert};
 use crate::context_update::{
-    BumpError, ContextBump, KeysToEnd, UpdateRefusal, check_cut, open_context_update,
-    with_revocations,
+    BumpError, ContextBump, EncRotation, KeysToEnd, UpdateRefusal, check_cut, open_context_update,
+    with_enc_rotation, with_revocations,
 };
 use crate::error::CertError;
 use crate::namespace::{
@@ -266,6 +266,10 @@ pub enum RecoveryError {
     DuplicateCut(String),
     #[error("{0}; nothing was signed")]
     Cut(BumpError),
+    /// The version needs a rotation of the person encryption key
+    /// ([`BumpError::EncRotationRequired`]).
+    #[error("{0}; nothing was signed")]
+    EncRotation(BumpError),
     #[error("the CA store {}: {source}", .dir.display())]
     CaStore {
         dir: PathBuf,
@@ -398,6 +402,13 @@ impl RecoverySeed {
         let probe = Ed25519Signer::from_seed(&self.0, Name::root());
         let name = recovery_key_name(namespace, &probe.public_key_bytes());
         Ed25519Signer::from_seed(&self.0, name)
+    }
+
+    /// The X25519 public key of this seed's escrow key (stage 1d rule 10):
+    /// HKDF-SHA256 of the seed with info `ndn/enc-escrow`, clamped —
+    /// derived by [`ndn_security::RecoverySeedRef`], the one derivation.
+    pub fn escrow_key(&self) -> [u8; 32] {
+        ndn_security::RecoverySeedRef(&self.0).escrow_public()
     }
 
     fn pkcs8(&self) -> Result<Zeroizing<Vec<u8>>, RecoveryError> {
@@ -1088,13 +1099,16 @@ async fn finish(
 /// `anchor` (its self-signed certificate) added as an anchor marked
 /// [`KeyRole::RECOVERY_ANCHOR`], signed by `signer` — an anchor key of
 /// `held` (the root, unlocked from its root store) — and ending `ending`
-/// ([`KeysToEnd`]: refused as [`RecoveryError::Cut`]). Everything else is
+/// ([`KeysToEnd`]: refused as [`RecoveryError::Cut`]) and rotating the
+/// person encryption key by `enc` (required when it ends a key and the held
+/// version lists one: [`RecoveryError::EncRotation`]). Everything else is
 /// carried over. Pure: nothing is adopted, stored or published.
 pub async fn add_recovery_anchor(
     signer: &dyn Signer,
     held: &Data,
     anchor: &Certificate,
     ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
 ) -> Result<ContextBump, RecoveryError> {
     let (ctx, next) = open_next(signer, held, None).await?;
     if is_anchor_key(&ctx, &anchor.public_key) {
@@ -1107,19 +1121,27 @@ pub async fn add_recovery_anchor(
         return Err(RecoveryError::AnchorNotValid(anchor.name.to_string()));
     }
     let ended = ending.to_add(&ctx).map_err(RecoveryError::Cut)?;
-    finish(signer, &ctx, ending.apply(&ctx, next, &ended)).await
+    let next = ending
+        .apply(&ctx, next, &ended, enc)
+        .map_err(refused_bump)?;
+    finish(signer, &ctx, next).await
 }
 
 /// Version `N+1` of `held` without the recovery anchor `key`: its
 /// certificates leave the anchor set, its role goes, and the key is revoked
 /// (a kit that leaked can sign nothing anyone accepts afterwards), ending
-/// `ending` too ([`KeysToEnd`]: refused as [`RecoveryError::Cut`]). Signed
-/// by `signer`, an anchor key of `held` other than `key`.
+/// `ending` too ([`KeysToEnd`]: refused as [`RecoveryError::Cut`]), in one
+/// revoking step with `enc` rotating the person encryption key (required
+/// with a code-3 entry when the version revokes a device, escrow or
+/// encryption key: [`RecoveryError::EncRotation`]). The escrow kit's end
+/// names the escrow key (KeyRole 4) in `ending`; its entry goes with it.
+/// Signed by `signer`, an anchor key of `held` other than `key`.
 pub async fn remove_recovery_anchor(
     signer: &dyn Signer,
     held: &Data,
     key: &Name,
     ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
 ) -> Result<ContextBump, RecoveryError> {
     let (ctx, next) = open_next(signer, held, None).await?;
     if !ctx.has_key_role(key, KeyRole::RECOVERY_ANCHOR) {
@@ -1142,14 +1164,21 @@ pub async fn remove_recovery_anchor(
     let next = next.without_key_roles(|_, k| k == key);
     // Revoked by the one step every revoking version takes: orphan cuts
     // the held version carries are dropped with it.
-    let revoking: &[Name] = if ctx.is_revoked(key) {
-        &[]
-    } else {
-        std::slice::from_ref(key)
-    };
-    let next = with_revocations(&ctx, next, revoking, &[]);
-    let ended = ending.to_add(&ctx).map_err(RecoveryError::Cut)?;
-    finish(signer, &ctx, ending.apply(&ctx, next, &ended)).await
+    let mut revoking = ending.to_add(&ctx).map_err(RecoveryError::Cut)?;
+    if !ctx.is_revoked(key) && !revoking.contains(key) {
+        revoking.push(key.clone());
+    }
+    let next = with_revocations(&ctx, next, &revoking, &ending.cuts, enc).map_err(refused_bump)?;
+    finish(signer, &ctx, next).await
+}
+
+/// A builder's refusal as a recovery error: a missing rotation of the
+/// person encryption key, else a refused key to end.
+fn refused_bump(e: BumpError) -> RecoveryError {
+    match e {
+        e @ BumpError::EncRotationRequired { .. } => RecoveryError::EncRotation(e),
+        e => RecoveryError::Cut(e),
+    }
 }
 
 /// Version `N+1` of `held` with exactly its content, signed by `signer` —
@@ -1196,6 +1225,11 @@ pub struct RecoveryPlan<'a> {
     /// recovery that jumps (recovery-kit.md §6.6), so a holder of a version
     /// between whose anchors still list the kit takes it directly.
     pub at: Option<u64>,
+    /// The recovery anchor key of the escrow kit (the kit whose seed makes
+    /// the KeyRole 4 escrow key), when the namespace has one. A compromised
+    /// recovery that removes it ends escrow: the escrow key is revoked and
+    /// its entry dropped (stage 1d rule 10).
+    pub escrow_kit: Option<&'a Name>,
 }
 
 /// Version `N+1` made by a recovery key.
@@ -1360,11 +1394,17 @@ fn check_recovery_cuts(
 /// and [`RecoveryPlan::cuts`] are added beside those revocations (each the
 /// cut of a key revoked here, else refused before anything is signed).
 /// Schema, CA endpoints, earlier revocations and their cuts are carried
-/// over. Pure.
+/// over. The person encryption key is rotated by `enc` (stage 1d rule 5:
+/// `revoke` for a compromised old root, retired for a destroyed one;
+/// required whenever `held` lists one, else
+/// [`RecoveryError::EncRotation`]); when the compromised recovery removes
+/// [`RecoveryPlan::escrow_kit`], the escrow key is revoked and its KeyRole 4
+/// entry dropped. Pure.
 pub async fn recovery_version(
     recovery: &dyn Signer,
     held: &Data,
     plan: &RecoveryPlan<'_>,
+    enc: Option<&EncRotation>,
 ) -> Result<RecoveryVersion, RecoveryError> {
     let (ctx, _) = SignedTrustContext::open_signed(held).await?;
     let recovery_pk = recovery.public_key().unwrap_or_default();
@@ -1394,6 +1434,7 @@ pub async fn recovery_version(
         ));
     }
 
+    let mut revoked: Vec<Name> = Vec::new();
     if plan.old_root == OldRoot::Compromised {
         next.anchors().retain(|name, _| {
             let key = key_name_of(name);
@@ -1412,12 +1453,26 @@ pub async fn recovery_version(
             }
             if !next.is_revoked(key) {
                 next = next.with_revocation(key.clone());
+                revoked.push(key.clone());
+            }
+        }
+        // Escrow ends with its kit (stage 1d rule 10).
+        if plan
+            .escrow_kit
+            .is_some_and(|kit| removed_kits.contains(kit))
+        {
+            for key in ctx.keys_with_role(KeyRole::ESCROW) {
+                if !next.is_revoked(key) {
+                    next = next.with_revocation(key.clone());
+                    revoked.push(key.clone());
+                }
             }
         }
         for cut in plan.cuts {
             next = next.with_revocation_cut(cut.clone());
         }
     }
+    let next = with_enc_rotation(&ctx, next, &revoked, enc, true).map_err(refused_bump)?;
     // The cuts carried from `N` are checked again: `N` may have been signed
     // by whoever held a compromised root. One no revocation of `N` names
     // (orphan) or that lists a name outside its key's device log is not
@@ -1787,7 +1842,9 @@ fn remove_recovered(
 /// answers that it did not adopt `N+1`, [`RecoveredNamespace::undo`] (not
 /// when no answer came: the daemon may still adopt it). A node that held
 /// `N` follows both (it keeps them and serves them by name, so the nodes
-/// behind it do too). A failure here removes whatever was written.
+/// behind it do too). `escrow_kit` and `enc` are [`RecoveryPlan::escrow_kit`]
+/// and the rotation [`recovery_version`] takes. A failure here removes
+/// whatever was written.
 #[allow(
     clippy::too_many_arguments,
     reason = "each is one independent input of the recovery, named at the one call site of a host"
@@ -1802,6 +1859,8 @@ pub async fn recover_namespace_in_pib(
     cuts: &[RevocationCut],
     root: &NewRootStore,
     at: Option<u64>,
+    escrow_kit: Option<&Name>,
+    enc: Option<&EncRotation>,
 ) -> Result<RecoveredNamespace, RecoveryError> {
     let (ctx, _) = SignedTrustContext::open_signed(held).await?;
     let namespace = ctx.namespace().clone();
@@ -1874,7 +1933,9 @@ pub async fn recover_namespace_in_pib(
                 kept_kits,
                 cuts,
                 at,
+                escrow_kit,
             },
+            enc,
         )
         .await?;
         let root_version = reissue_version(root_signer.as_ref(), &version.bump.data).await?;

@@ -1072,6 +1072,12 @@ pub mod code {
     /// `removed` (`; `-separated).
     pub const SCHEMA_NARROWING: RefusalCode =
         RefusalCode::new("schema-narrowing", 409, false, NextStep::FixRequest);
+    /// A version revokes a device, escrow or encryption key (or is a
+    /// recovery) while the held context lists a person encryption key, and
+    /// carries no rotation of it ([`crate::BumpError::EncRotationRequired`]).
+    /// Params: `namespace`, `version`, `error`.
+    pub const ENC_ROTATION_REQUIRED: RefusalCode =
+        RefusalCode::new("enc-rotation-required", 409, false, NextStep::FixRequest);
     /// A schema blob of the held context cannot be read. Params: `blob`
     /// (its index), `format` (`lvs` or `native`), `error`.
     pub const SCHEMA_UNREADABLE: RefusalCode =

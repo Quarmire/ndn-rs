@@ -454,6 +454,12 @@ pub fn namespace_schema(namespace: &Name) -> Result<NamespaceSchema, RoleError> 
          #deny: {lvs_ns}/_/_device/\"KEY\"/_/\"ndncert-deny\"/_ <= #admin\n\
          #pending: {lvs_ns}/\"CA\"/\"PENDING\"/_ <= #admin\n"
     ));
+    // The person encryption key and the escrow key (R47 B2): certificates
+    // only, issued by the CA. Neither key signs, so no rule names either.
+    lvs.push_str(&format!(
+        "#enc: {lvs_ns}/\"32=enc\"/\"KEY\"/_/\"{NDNCERT_ISSUER}\"/_ <= #ca\n\
+         #escrow: {lvs_ns}/\"32=enc\"/\"ESCROW\"/_/\"{NDNCERT_ISSUER}\"/_ <= #ca\n"
+    ));
 
     // Signers by key name; the validator also accepts a signer named by one
     // of its certificates (it judges a certificate name by its key's).
@@ -468,6 +474,19 @@ pub fn namespace_schema(namespace: &Name) -> Result<NamespaceSchema, RoleError> 
             "{ns}/{SHARED}/<**data> => {ns}/{role}/<device>/KEY/<key>\n"
         ));
     }
+    // Rules O, P, A, K: objects, policies, ACLs and object keys, written by
+    // admin and member devices. Rule G: person-key grants, admin only.
+    for role in [Role::Admin, Role::Member] {
+        for keyword in ["32=obj", "32=pol", "32=acl", "32=key"] {
+            native.push_str(&format!(
+                "{ns}/{keyword}/<**data> => {ns}/{role}/<device>/KEY/<key>\n"
+            ));
+        }
+    }
+    native.push_str(&format!(
+        "{ns}/32=enc/32=grant/<**data> => {ns}/{}/<device>/KEY/<key>\n",
+        Role::Admin
+    ));
 
     let lvs_binary = compile_lvs_to_binary(&lvs)?;
     Ok(NamespaceSchema {
@@ -888,7 +907,15 @@ mod tests {
         let model = ndn_security::LvsModel::decode(&schema.lvs_binary).unwrap();
         // The rendered binary names every rule of the source.
         let text = model.to_text();
-        for rule in ["#root:", "#context:", "#ca:", "#guest:", "#approve:"] {
+        for rule in [
+            "#root:",
+            "#context:",
+            "#ca:",
+            "#guest:",
+            "#approve:",
+            "#enc:",
+            "#escrow:",
+        ] {
             assert!(text.contains(rule), "{rule} missing from:\n{text}");
         }
         assert!(namespace_schema(&n("/")).is_err());
@@ -901,5 +928,70 @@ mod tests {
         let admin = n("/home/bob/admin/laptop/KEY/k1");
         assert!(back.authorizes(&n("/home/bob/shared/x"), &admin));
         assert!(!back.authorizes(&n("/home/bob/shared/x"), &n("/home/bob/guest/a/KEY/k")));
+    }
+
+    /// The schema as generated before stage 1d: no `#enc`/`#escrow`, no rules O, P, A, K, G.
+    fn context_before_enc_rules() -> SignedTrustContext {
+        let schema = namespace_schema(&n("/home/bob")).unwrap();
+        let keep = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !l.contains("32=enc") && !l.contains("32=obj") && !l.contains("32=pol"))
+                .filter(|l| !l.contains("32=acl") && !l.contains("32=key"))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        let lvs = compile_lvs_to_binary(&keep(&schema.lvs_source)).unwrap();
+        SignedTrustContext::hierarchical(n("/home/bob"))
+            .with_schema_blobs(vec![
+                SchemaBlob::lvs(lvs),
+                SchemaBlob::native_text(keep(&schema.native_rules)),
+            ])
+            .unwrap()
+            .schema_authoritative()
+    }
+
+    /// s1: rules O and G. Members and admins write `32=obj`; guests do not;
+    /// only admins write grants.
+    #[test]
+    fn s1_object_and_grant_rules() {
+        let ctx = context();
+        let admin = "/home/bob/admin/laptop/KEY/k1";
+        let member = "/home/bob/member/phone/KEY/k1";
+        let guest = "/home/bob/guest/tv/KEY/k1";
+        let obj = "/home/bob/32=obj/o1/v=1";
+        assert!(hop(&ctx, obj, member));
+        assert!(hop(&ctx, obj, admin));
+        assert!(!hop(&ctx, obj, guest));
+        for kw in ["32=pol", "32=acl", "32=key"] {
+            assert!(hop(&ctx, &format!("/home/bob/{kw}/x/v=1"), member), "{kw}");
+            assert!(!hop(&ctx, &format!("/home/bob/{kw}/x/v=1"), guest), "{kw}");
+        }
+        let grant = "/home/bob/32=enc/32=grant/0011223344556677/r1";
+        assert!(hop(&ctx, grant, admin));
+        assert!(!hop(&ctx, grant, member));
+        assert!(!hop(&ctx, grant, guest));
+        // Nothing maps any Data to the encryption or escrow key names.
+        assert!(!hop(&ctx, "/home/bob/32=enc/KEY/0011223344556677/x", admin));
+        assert!(!hop(
+            &ctx,
+            "/home/bob/32=enc/ESCROW/0011223344556677/x",
+            admin
+        ));
+    }
+
+    /// s3: under a context without the rules, `32=obj` is refused (passes before and after 1d).
+    #[test]
+    fn s3_object_data_refused_under_the_old_schema() {
+        let ctx = context_before_enc_rules();
+        assert!(!hop(
+            &ctx,
+            "/home/bob/32=obj/o1/v=1",
+            "/home/bob/member/phone/KEY/k1"
+        ));
+        assert!(!hop(
+            &ctx,
+            "/home/bob/32=obj/o1/v=1",
+            "/home/bob/admin/laptop/KEY/k1"
+        ));
     }
 }

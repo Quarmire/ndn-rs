@@ -158,7 +158,8 @@ pub async fn readmit(
         &ending,
     )
     .await?;
-    let bump = bump_context_readmitting(signer.as_ref(), &root.data, &key, &adding, &to_end).await;
+    let bump =
+        bump_context_readmitting(signer.as_ref(), &root.data, &key, &adding, &to_end, None).await;
     // The root signed its one version: drop it now (a software key is
     // zeroed). The running device gets only the signed version.
     drop(signer);
