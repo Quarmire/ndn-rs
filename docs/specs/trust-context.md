@@ -1034,7 +1034,13 @@ is found, and the held copy answers only on an upstream Nack or with no
 upstream route left (an escrow recovery with every device gone). Only the
 newest copy valid now answers; any other name under `<ns>` is Nacked at
 once. An upstream that stays silent is not fallen back from (the
-Interest times out and the consumer retries). A grant set lists one `<r>`
+Interest times out and the consumer retries). The encryption packets it
+keeps are served the same way, on a route `<ns>/32=enc` held behind every
+upstream path by the same rule (an entry there exists only beside an
+upstream route at `<ns>/32=enc`, such as a relay's CA route to the root
+device, or where nothing covers it; otherwise they answer through `<ns>`):
+a packet it does not keep is fetched from upstream, never Nacked here
+while an upstream route stands. A grant set lists one `<r>`
 per device (a device paired again replaces its earlier entry), at most
 512 `<r>` (8192 octets of content, so it fits one Data packet); a
 larger one is refused, and the root device rotates the key before its set

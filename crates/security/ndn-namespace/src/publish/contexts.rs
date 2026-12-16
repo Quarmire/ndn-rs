@@ -339,33 +339,43 @@ impl ContextPublisher {
         for c in &self.contexts {
             log_published(engine, c, self.face_id);
         }
+        let bypassed: Arc<Mutex<HashMap<Name, usize>>> = Arc::new(Mutex::new(HashMap::new()));
         let published = PublishedContexts {
             engine: engine.clone(),
             face_id: self.face_id,
             list: Arc::new(RwLock::new(Arc::new(self.contexts))),
-            bypassed: Arc::new(Mutex::new(HashMap::new())),
+            bypassed: Arc::clone(&bypassed),
         };
         let list = Arc::clone(&published.list);
-        // The held routes follow the FIB: on every change each one joins an
-        // entry at its namespace, stands where nothing covers it, or leaves
+        // The held routes follow the FIB: on every change each one (the
+        // namespace's, and its encryption packets' unless bypassed) joins an
+        // entry at its prefix, stands where nothing covers it, or leaves
         // when left alone under a shorter route ([`route_held`]).
-        let (watched, watcher_list, mut changes, held_face) = (
+        let (watched, watcher_list, mut changes, held_face, watcher_bypassed) = (
             engine.clone(),
             Arc::clone(&list),
             engine.fib().changes(),
             self.face_id,
+            Arc::clone(&bypassed),
         );
         let watcher_cancel = cancel.clone();
         tasks.spawn(async move {
             loop {
-                let namespaces: Vec<Name> = watcher_list
+                let held: Vec<(Name, Name)> = watcher_list
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .iter()
-                    .map(|c| c.namespace.clone())
+                    .map(|c| (c.namespace.clone(), c.enc_prefix.clone()))
                     .collect();
-                for ns in &namespaces {
+                for (ns, enc) in &held {
                     route_held(&watched, ns, held_face);
+                    let skipped = watcher_bypassed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .contains_key(enc);
+                    if !skipped {
+                        route_held(&watched, enc, held_face);
+                    }
                 }
                 tokio::select! {
                     biased;
@@ -381,6 +391,7 @@ impl ContextPublisher {
                 let snapshot: Snapshot =
                     Arc::clone(&list.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
                 let engine = engine.clone();
+                let bypassed = Arc::clone(&bypassed);
                 async move {
                     let name = &interest.name;
                     // Reached through a held route: it is checked against
@@ -393,17 +404,21 @@ impl ContextPublisher {
                     }) {
                         route_held(&engine, &c.namespace, face_id);
                     }
-                    // Versions and encryption packets are answered only
-                    // while their own route toward this publisher stands:
-                    // one withdrawn (a bypass, a fetch that must reach the
-                    // network) is never answered through the held route.
+                    // Versions are answered only while their own route
+                    // toward this publisher stands, and encryption packets
+                    // only while no fetch bypasses them: one withdrawn (a
+                    // bypass, a fetch that must reach the network) is never
+                    // answered through the held route.
                     let unrouted = snapshot.iter().any(|c| {
-                        [&c.prefix, &c.enc_prefix].into_iter().any(|p| {
-                            name.has_prefix(p)
-                                && !engine.fib().get(p).is_some_and(|e| {
-                                    e.nexthops.iter().any(|hop| hop.face_id == face_id)
-                                })
-                        })
+                        (name.has_prefix(&c.prefix)
+                            && !engine.fib().get(&c.prefix).is_some_and(|e| {
+                                e.nexthops.iter().any(|hop| hop.face_id == face_id)
+                            }))
+                            || (name.has_prefix(&c.enc_prefix)
+                                && bypassed
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .contains_key(&c.enc_prefix))
                     });
                     let reply = if unrouted {
                         None
@@ -439,7 +454,7 @@ impl ContextPublisher {
 
 fn log_published(engine: &ForwarderEngine, c: &Published, face_id: FaceId) {
     engine.fib().add_nexthop(&c.prefix, face_id, 0);
-    engine.fib().add_nexthop(&c.enc_prefix, face_id, 0);
+    route_held(engine, &c.enc_prefix, face_id);
     route_held(engine, &c.namespace, face_id);
     tracing::info!(
         target: "security",
@@ -525,7 +540,7 @@ impl PublishedContexts {
         for prefix in [prefix.clone(), super::enc::prefix(ctx.namespace())] {
             if !bypassed.contains_key(&prefix) {
                 // Else routed toward the publisher again when the fetch ends.
-                self.engine.fib().add_nexthop(&prefix, self.face_id, 0);
+                self.route(&prefix);
             }
         }
         route_held(&self.engine, ctx.namespace(), self.face_id);
@@ -716,6 +731,22 @@ impl PublishedContexts {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Route `prefix` toward this publisher: a trust-context prefix at cost
+    /// 0 (its versions answer first), an encryption prefix as a held route
+    /// behind every upstream path ([`route_held`]): a packet this node does
+    /// not keep is fetched from the nodes that publish it.
+    fn route(&self, prefix: &Name) {
+        let enc = prefix
+            .components()
+            .last()
+            .is_some_and(|c| *c == ndn_packet::NameComponent::keyword(Bytes::from_static(b"enc")));
+        if enc {
+            route_held(&self.engine, prefix, self.face_id);
+        } else {
+            self.engine.fib().add_nexthop(prefix, self.face_id, 0);
+        }
+    }
 }
 
 /// Evict `namespace`'s trust-context metadata
@@ -815,7 +846,7 @@ impl Drop for PublisherBypass {
             .iter()
             .any(|c| c.prefix == self.prefix || c.enc_prefix == self.prefix)
         {
-            p.engine.fib().add_nexthop(&self.prefix, p.face_id, 0);
+            p.route(&self.prefix);
         }
     }
 }
@@ -1138,6 +1169,63 @@ mod tests {
             hops.iter()
                 .any(|h| h.face_id == FACE && h.cost == HELD_ROUTE_COST)
         );
+        shutdown.shutdown().await;
+    }
+
+    /// The encryption packets this node keeps answer behind every upstream
+    /// path, as the held issuers do: an Interest under `<ns>/32=enc` for a
+    /// packet it does not keep reaches the upstream that routes `<ns>/32=enc`
+    /// (a relay's link to the root device) or `<ns>` (a device's link to its
+    /// relay), never a Nack from this publisher.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn encryption_packets_not_kept_are_fetched_upstream() {
+        use ndn_app::EngineAppExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        stored(dir.path(), "/home/bob");
+        let (face, publisher) = prepare(&PibContextStore::new(dir.path()), FACE);
+        let (engine, shutdown) =
+            ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
+                .face(face)
+                .build()
+                .await
+                .unwrap();
+        engine.cs().set_admit(false);
+        engine.cs().set_serve(false);
+        let hub = engine.faces().alloc_id();
+        let (hub_face, hub_handle) = ndn_face::local::InProcFace::new(hub, 16);
+        engine.add_face(hub_face, tokio_util::sync::CancellationToken::new());
+        let producer = Producer::from_handle(hub_handle, Name::root());
+        tokio::spawn(async move {
+            let _ = producer
+                .serve(|interest, responder| async move {
+                    let wire = DataBuilder::new((*interest.name).clone(), b"up").build();
+                    let _ = responder.respond_bytes(wire).await;
+                })
+                .await;
+        });
+        let _published = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _face = cancel.clone().drop_guard();
+        let mut consumer = engine.app_consumer(cancel);
+        let enc = super::super::enc::prefix(&n("/home/bob"));
+        for upstream in [enc.clone(), n("/home/bob")] {
+            engine.fib().add_nexthop(&upstream, hub, 0);
+            let data = consumer
+                .fetch_with(
+                    ndn_packet::encode::InterestBuilder::new(
+                        enc.clone().append("KEY").append("0011223344556677"),
+                    )
+                    .lifetime(Duration::from_secs(2)),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("upstream at {upstream}: {e}"));
+            assert_eq!(data.content().map(|c| c.to_vec()), Some(b"up".to_vec()));
+            engine.fib().remove_nexthop(&upstream, hub);
+        }
         shutdown.shutdown().await;
     }
 
