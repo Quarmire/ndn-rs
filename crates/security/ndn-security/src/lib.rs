@@ -92,7 +92,8 @@ pub use manager::{
 };
 pub use person_enc::{
     AGREE_LABEL, AgreeKey, ESCROW_LABEL, EncGrant, EncHistory, EncKeys, EncListing, KeyId,
-    PersonEncKey, RecoverySeedRef, enc_key_name, is_enc_key_name, is_escrow_key_name, resolve,
+    PersonEncKey, RecoverySeedRef, enc_key_name, escrow_key_name, is_enc_key_name,
+    is_escrow_key_name, resolve,
 };
 pub use pib::{FilePib, KeyCustody, PibError};
 pub use profile::SecurityProfile;

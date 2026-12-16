@@ -149,6 +149,27 @@ pub fn is_escrow_key_name(ns: &Name, key: &Name) -> bool {
     enc_prefix(key, ESCROW).is_some_and(|p| p == ns.components())
 }
 
+/// The escrow key of a recovery kit whose key is `kit_public` (raw Ed25519,
+/// or its SPKI): `<ns>/32=enc/ESCROW/<16 hex of KeyId of it>`, so a kit
+/// revoke or a recovery tells the escrow kit from the context alone.
+pub fn escrow_key_name(ns: &Name, kit_public: &[u8]) -> Option<Name> {
+    let raw: [u8; 32] = match kit_public.try_into() {
+        Ok(raw) => raw,
+        Err(_) => crate::spki::unwrap_ed25519(kit_public)?,
+    };
+    let hex: String = KeyId::of(&raw)
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(
+        ns.clone()
+            .append_component(enc_component())
+            .append(ESCROW)
+            .append(hex.as_str()),
+    )
+}
+
 /// The grant name shape for `key`: `<ns>/32=enc/32=grant/<kid>/<r>`, `<r>`
 /// 16 octets, `<kid>` the key's id.
 fn is_grant_name_of(grant: &Name, key: &Name) -> bool {
@@ -229,6 +250,21 @@ impl SignedTrustContext {
             }
         };
         Ok(EncListing { key, escrow })
+    }
+
+    /// The recovery anchor (KeyRole 2) this context lists whose escrow key
+    /// ([`escrow_key_name`]) is its code-4 key, if any.
+    pub fn escrow_kit(&self) -> Option<Name> {
+        let escrow = self.keys_with_role(KeyRole::ESCROW).next()?;
+        self.keys_with_role(KeyRole::RECOVERY_ANCHOR)
+            .find(|kit| {
+                self.anchors()
+                    .iter()
+                    .find(|a| a.value().key_name() == **kit)
+                    .and_then(|a| escrow_key_name(self.namespace(), &a.value().public_key))
+                    .is_some_and(|name| &name == escrow)
+            })
+            .cloned()
     }
 }
 
