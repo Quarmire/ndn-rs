@@ -5,9 +5,10 @@
 //!
 //! - [`resolve`] is the one way to find a person's key: listing, name, key
 //!   type, revocation, expiry, then the certificate chain.
-//! - [`EncKeys`] holds this device's private halves (person, escrow and
-//!   delivery keys) in the PIB's secret store and never returns one: grants
-//!   are sealed and opened, and [`EncKeys::agree`] answers, inside it.
+//! - [`EncKeys`] holds this device's private halves (person and delivery
+//!   keys) in the PIB's secret store and never returns one: grants are
+//!   sealed and opened, and [`EncKeys::agree`] answers, inside it. The
+//!   escrow secret is derived from a recovery seed per call and never kept.
 //! - [`EncGrant`] is the content of a grant Data
 //!   `<ns>/32=enc/32=grant/<kid>/<r>` ([`ENC_GRANT`](crate::trust_context::tlv::ENC_GRANT)).
 //!
@@ -543,7 +544,8 @@ pub enum AgreeKey<'a> {
     Id(KeyId),
 }
 
-/// The private halves this device holds (person, escrow and delivery keys),
+/// The private halves this device holds (person and delivery keys; never the
+/// escrow key, which [`EncKeys::open_escrowed`] derives per call),
 /// kept by name in the PIB's secret store: sealed by the keychain when the
 /// PIB's new keys go there, else owner-only files; `protect_all` moves them.
 /// No method returns one.
@@ -608,22 +610,47 @@ impl EncKeys {
         Ok(secret.public())
     }
 
-    /// The escrow key `<ns>/32=enc/ESCROW/<id>` of a recovery kit's seed,
-    /// kept before `Ok`; answers its public key.
-    pub fn import_escrow(
+    /// Open the escrow `grants` with the escrow key `escrow_key`
+    /// (`<ns>/32=enc/ESCROW/<id>`) of a recovery kit's `seed`, and keep each
+    /// person key opened, durable before `Ok`; answers the names kept. The
+    /// escrow secret is derived for this call only and never stored, so a
+    /// later compromise of this device does not open future grants to
+    /// escrow. Each grant (verified by the caller under rule G) is paired
+    /// with its key's resolved certificate; one that is not a grant of that
+    /// key, does not open with the escrow key, or wraps a secret whose
+    /// public key is not the certificate's is skipped.
+    pub fn open_escrowed(
         &self,
-        key: &Name,
         seed: &RecoverySeedRef<'_>,
-    ) -> Result<[u8; 32], Refused> {
-        if enc_prefix(key, ESCROW).is_none() {
+        escrow_key: &Name,
+        grants: &[(Data, PersonEncKey)],
+    ) -> Result<Vec<Name>, Refused> {
+        let Some(ns) = enc_prefix(escrow_key, ESCROW) else {
             return Err(refuse(
                 ENC_MISNAMED,
-                format_args!("{key} is not an escrow key name (<ns>/32=enc/ESCROW/<id>)"),
+                format_args!("{escrow_key} is not an escrow key name (<ns>/32=enc/ESCROW/<id>)"),
             ));
+        };
+        let recipient = RecipientKey::from_bytes(*seed.escrow_secret());
+        let mut kept = Vec::new();
+        for (grant, cert) in grants {
+            if enc_prefix(&cert.key, KEY_COMPONENT) != Some(ns) {
+                tracing::debug!(target: "ndn::security", key = %cert.key, escrow = %escrow_key, "escrow grant of another namespace skipped");
+                continue;
+            }
+            let secret = match open_checked(grant, cert, || Ok(recipient.clone())) {
+                Ok(secret) => secret,
+                Err(why) => {
+                    tracing::debug!(target: "ndn::security", grant = %grant.name, why = %why.why, "escrow grant skipped");
+                    continue;
+                }
+            };
+            self.keep_new(&cert.key, &secret)?;
+            if !kept.contains(&cert.key) {
+                kept.push(cert.key.clone());
+            }
         }
-        let secret = RecipientKey::from_bytes(*seed.escrow_secret());
-        self.keep_new(key, &secret)?;
-        Ok(secret.public())
+        Ok(kept)
     }
 
     /// A new delivery key `<device>/32=enc/<id>` for the device identity
@@ -667,49 +694,28 @@ impl EncKeys {
         EncGrant::seal(key, secret.expose(), to, grant_name)
     }
 
-    /// Open the verified grant Data `grant` with the held delivery or escrow
-    /// key `via`, check the secret against `cert`, and keep it under
-    /// `cert.key`; answers that name.
+    /// Open the verified grant Data `grant` with the held delivery key
+    /// `via`, check the secret against `cert`, and keep it under
+    /// `cert.key`; answers that name. Escrow grants: [`open_escrowed`](Self::open_escrowed).
     pub fn apply_grant(
         &self,
         grant: &Data,
         cert: &PersonEncKey,
         via: &Name,
     ) -> Result<Name, Refused> {
-        let content = grant.content().map(|c| c.as_ref()).unwrap_or_default();
-        let decoded = EncGrant::decode(content)?;
-        let name: &Name = &grant.name;
-        if decoded.key != cert.key || !is_grant_name_of(name, &cert.key) {
-            return Err(refuse(
-                ENC_GRANT_BAD,
-                format_args!(
-                    "the grant {name} for {} is not a grant of {}",
-                    decoded.key, cert.key
-                ),
-            ));
-        }
-        let Some(recipient) = self.secret(via)? else {
-            return Err(refuse(
-                ENC_GRANT_MISSING,
-                format_args!("{via} is not held on this device, so no grant to it opens"),
-            ));
-        };
-        let secret = RecipientKey::from_bytes(*decoded.open(&recipient, name)?);
-        if secret.public() != cert.public {
-            return Err(refuse(
-                ENC_GRANT_BAD,
-                format_args!(
-                    "the grant {name} wraps a secret whose public key is not the certificate's \
-                     ({}); the root device must issue it again",
-                    cert.cert
-                ),
-            ));
-        }
+        let secret = open_checked(grant, cert, || {
+            self.secret(via)?.ok_or_else(|| {
+                refuse(
+                    ENC_GRANT_MISSING,
+                    format_args!("{via} is not held on this device, so no grant to it opens"),
+                )
+            })
+        })?;
         self.keep_new(&cert.key, &secret)?;
         Ok(cert.key.clone())
     }
 
-    /// The names and ids of the person, escrow and delivery keys held.
+    /// The names and ids of the person and delivery keys held.
     pub fn held(&self) -> Result<Vec<(Name, KeyId)>, Refused> {
         let mut out = Vec::new();
         for name in self.pib.list_secrets().map_err(store_failed)? {
@@ -786,6 +792,22 @@ impl EncKeys {
                 format_args!("{what} was never this person's encryption key"),
             )
         };
+        // Only person keys: a history naming a delivery or escrow key (it is
+        // built by the caller) never reaches that private half.
+        if let Some(k) = history
+            .current
+            .iter()
+            .chain(&history.known)
+            .find(|k| enc_prefix(k, KEY_COMPONENT).is_none())
+        {
+            return Err(refuse(
+                AGREE_UNKNOWN_KEY,
+                format_args!(
+                    "{k}, named by the key history, is not a person encryption key \
+                     (<ns>/32=enc/KEY/<id>); build the history with EncHistory::from_contexts"
+                ),
+            ));
+        }
         match which {
             AgreeKey::Current => {
                 let no_key = |why: &str| {
@@ -815,18 +837,65 @@ impl EncKeys {
                 }
             }
             AgreeKey::Id(id) => {
+                let mut unheld = Vec::new();
                 for k in &history.known {
-                    if let Some(s) = self.secret(k)?
-                        && KeyId::of(&s.public()) == id
-                    {
-                        return Ok((k.clone(), s));
+                    match self.secret(k)? {
+                        Some(s) if KeyId::of(&s.public()) == id => return Ok((k.clone(), s)),
+                        Some(_) => {}
+                        None => unheld.push(k.to_string()),
                     }
                 }
                 let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
-                Err(unknown(format!("the key with id {hex}")))
+                // A key never received here has no public key to take an id
+                // from: the id may be one of those.
+                if unheld.is_empty() {
+                    return Err(unknown(format!("the key with id {hex}")));
+                }
+                Err(refuse(
+                    AGREE_KEY_NOT_HELD,
+                    format_args!(
+                        "no key held here has id {hex}, and the person's keys {} were never \
+                         received on this device; use a device that holds them",
+                        unheld.join(", ")
+                    ),
+                ))
             }
         }
     }
+}
+
+/// The secret the grant Data `grant` wraps for `cert.key`, opened with the
+/// key `recipient` answers, once `grant` is shown to be a grant of that key
+/// and the secret's public key is the certificate's.
+fn open_checked(
+    grant: &Data,
+    cert: &PersonEncKey,
+    recipient: impl FnOnce() -> Result<RecipientKey, Refused>,
+) -> Result<RecipientKey, Refused> {
+    let content = grant.content().map(|c| c.as_ref()).unwrap_or_default();
+    let decoded = EncGrant::decode(content)?;
+    let name: &Name = &grant.name;
+    if decoded.key != cert.key || !is_grant_name_of(name, &cert.key) {
+        return Err(refuse(
+            ENC_GRANT_BAD,
+            format_args!(
+                "the grant {name} for {} is not a grant of {}",
+                decoded.key, cert.key
+            ),
+        ));
+    }
+    let secret = RecipientKey::from_bytes(*decoded.open(&recipient()?, name)?);
+    if secret.public() != cert.public {
+        return Err(refuse(
+            ENC_GRANT_BAD,
+            format_args!(
+                "the grant {name} wraps a secret whose public key is not the certificate's \
+                 ({}); the root device must issue it again",
+                cert.cert
+            ),
+        ));
+    }
+    Ok(secret)
 }
 
 /// Whether the little-endian u-coordinate (bit 255 clear) is below

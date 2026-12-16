@@ -741,6 +741,14 @@ fn x6_agree_by_name_and_id() {
         NextStep::UseOtherDevice,
         1,
     );
+    // By id: k3 is known and not held, so an id held keys do not match
+    // may be k3's (its id needs its public key).
+    refused(
+        keys.agree(AgreeKey::Id(KeyId([0; 8])), &h3, &eph, b"", b""),
+        "agree-key-not-held",
+        NextStep::UseOtherDevice,
+        1,
+    );
     refused(
         keys.agree(AgreeKey::Current, &h3, &eph, b"", b""),
         "agree-no-key",
@@ -767,6 +775,32 @@ fn x6_agree_by_name_and_id() {
         NextStep::AskOwner,
         7,
     );
+}
+
+/// A history that names a delivery or escrow key, even one held here, never
+/// lets `agree` use its private half.
+#[test]
+fn agree_refuses_a_history_naming_no_person_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = EncKeys::open(file_pib(&dir));
+    let (delivery, dp) = keys.make_delivery(&n("/alice/member/phone")).unwrap();
+    let eph = RecipientKey::from_bytes([55u8; 32]).public();
+    let history = EncHistory {
+        current: Some(delivery.clone()),
+        known: vec![delivery.clone()],
+    };
+    for which in [
+        AgreeKey::Current,
+        AgreeKey::Named(&delivery),
+        AgreeKey::Id(KeyId::of(&dp)),
+    ] {
+        refused(
+            keys.agree(which, &history, &eph, b"", b""),
+            "agree-unknown-key",
+            NextStep::FixRequest,
+            11,
+        );
+    }
 }
 
 // ── x7: custody ─────────────────────────────────────────────────────────
@@ -824,13 +858,13 @@ fn x7_custody_follows_the_pib() {
 }
 
 #[test]
-fn escrow_import_is_hkdf_of_the_seed() {
+fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
     let dir = tempfile::tempdir().unwrap();
     let pib = file_pib(&dir);
     let keys = EncKeys::open(Arc::clone(&pib));
     let seed = [0x7fu8; 32];
     let esc = n(&format!("/alice/32=enc/ESCROW/{ID}"));
-    let public = keys.import_escrow(&esc, &RecoverySeedRef(&seed)).unwrap();
+    let public = RecoverySeedRef(&seed).escrow_public();
     let mut okm = [0u8; 32];
     Hkdf::<Sha256>::new(None, &seed)
         .expand(ESCROW_LABEL, &mut okm)
@@ -839,23 +873,42 @@ fn escrow_import_is_hkdf_of_the_seed() {
     okm[31] &= 127;
     okm[31] |= 64;
     assert_eq!(public, x25519_public(okm));
-    assert_eq!(RecoverySeedRef(&seed).escrow_public(), public);
-    assert_eq!(&pib.secret(&esc).unwrap().unwrap()[..], &okm[..]);
     assert_eq!(ESCROW_LABEL, b"ndn/enc-escrow");
-    // The escrow key opens a grant addressed to it.
+    // The root grants two keys to escrow; a third grant's certificate
+    // carries another public key, so it is not stored.
     let root_dir = tempfile::tempdir().unwrap();
     let root = EncKeys::open(file_pib(&root_dir));
-    let key = alice_enc();
-    let kp = root.generate(&key).unwrap();
-    let gname = grant_name(&key, 4);
-    let g = root.grant(&key, &public, &gname).unwrap();
-    assert_eq!(
-        keys.apply_grant(&grant_data(&gname, &g), &person_key(&key, kp), &esc)
-            .unwrap(),
-        key
+    let k1 = alice_enc();
+    let k2 = n("/alice/32=enc/KEY/8899aabbccddeeff");
+    let k3 = n("/alice/32=enc/KEY/0123456789abcdef");
+    let p1 = root.generate(&k1).unwrap();
+    let p2 = root.generate(&k2).unwrap();
+    root.generate(&k3).unwrap();
+    let g = |k: &Name, r: u8| grant_data(&grant_name(k, r), &root.grant(k, &public, &grant_name(k, r)).unwrap());
+    let grants = vec![
+        (g(&k1, 4), person_key(&k1, p1)),
+        (g(&k2, 5), person_key(&k2, p2)),
+        (g(&k3, 6), person_key(&k3, p1)),
+    ];
+    let mut opened = keys
+        .open_escrowed(&RecoverySeedRef(&seed), &esc, &grants)
+        .unwrap();
+    opened.sort();
+    let mut want = vec![k1.clone(), k2.clone()];
+    want.sort();
+    assert_eq!(opened, want);
+    // The opened keys are held; the escrow secret is nowhere in the PIB.
+    assert!(pib.secret(&esc).unwrap().is_none());
+    let held: Vec<Name> = keys.held().unwrap().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(held, want);
+    assert!(
+        pib.list_secrets()
+            .unwrap()
+            .iter()
+            .all(|s| &pib.secret(s).unwrap().unwrap()[..] != &okm[..])
     );
     refused(
-        keys.import_escrow(&key, &RecoverySeedRef(&seed)),
+        keys.open_escrowed(&RecoverySeedRef(&seed), &k1, &grants),
         "enc-misnamed",
         NextStep::AskOwner,
         3,
