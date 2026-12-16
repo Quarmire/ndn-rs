@@ -1167,8 +1167,9 @@ it in that same version; a builder given none refuses
 seals the grants, signs, hands over, then publishes; grants it could not
 publish wait in `<pib>/enc/outbox/` for the next start. `schema update` lists
 the first key; before it, no key or grant is made (`enc-schema-outdated`).
-The root daemon renews the certificate at start and on its timer in the
-last third of its validity, with the CA key only and no new version. At
+The root daemon renews the certificates of the person key and of the escrow
+key at start and on its timer, each in the last third of its validity, with
+the CA key only and no new version. At
 each start and after each rotation a catch-up pass grants the current key to
 admin and member devices that lack it; after a recovery that includes the
 devices named by the certificates the trust context holds, which are not

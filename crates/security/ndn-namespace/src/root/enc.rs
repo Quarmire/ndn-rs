@@ -398,52 +398,56 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Renew the certificate of `ns`'s current person key when `now_ms` is in
-/// the last third of its validity: the same key, `v` + 1, issued by the CA
-/// key; no context version. The new certificate's name, or `None` when
-/// none is due (or the namespace lists no key).
+/// Renew the certificates of `ns`'s current person key and of its escrow
+/// key (code 4, when listed), each when `now_ms` is in the last third of
+/// its validity: the same key, `v` + 1, issued by the CA key; no context
+/// version. The new certificates' names; none when none is due.
 pub async fn renew(
     pib_dir: &Path,
     keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
     ns: &Name,
     now_ms: u64,
-) -> Result<Option<Name>, RootError> {
+) -> Result<Vec<Name>, RootError> {
     renew_in(&super::open_pib(pib_dir, keeper)?, ns, now_ms).await
 }
 
-async fn renew_in(pib: &FilePib, ns: &Name, now_ms: u64) -> Result<Option<Name>, RootError> {
+async fn renew_in(pib: &FilePib, ns: &Name, now_ms: u64) -> Result<Vec<Name>, RootError> {
     let pib_dir = pib.root();
     let Some((ctx, _)) = ndn_cert::read_stored_context(pib_dir, ns)? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let Some(key) = listed(&ctx) else {
-        return Ok(None);
-    };
-    let Some(held) = certificate(pib_dir, ns, &key)? else {
-        return Ok(None);
-    };
-    let cert =
-        Certificate::decode(&held).map_err(|e| local("its certificate cannot be read", e))?;
-    let now_ns = now_ms.saturating_mul(1_000_000);
-    let due = cert.valid_until - cert.valid_until.saturating_sub(cert.valid_from) / 3;
-    if now_ns < due {
-        return Ok(None);
+    let keys = listed(&ctx)
+        .into_iter()
+        .chain(ctx.keys_with_role(KeyRole::ESCROW).next().cloned());
+    let mut renewed = Vec::new();
+    for key in keys {
+        let Some(held) = certificate(pib_dir, ns, &key)? else {
+            continue;
+        };
+        let cert =
+            Certificate::decode(&held).map_err(|e| local("its certificate cannot be read", e))?;
+        let now_ns = now_ms.saturating_mul(1_000_000);
+        let due = cert.valid_until - cert.valid_until.saturating_sub(cert.valid_from) / 3;
+        if now_ns < due {
+            continue;
+        }
+        let content = held.content().cloned().unwrap_or_default();
+        let name = key
+            .clone()
+            .append(ndn_security::cert_name::NDNCERT_ISSUER)
+            .append_version(version(&held) + 1);
+        let ca_key = ca_dir_key(pib_dir, ns, ndn_cert::namespace::CA_CERT_FILE)?;
+        let ca = signer(pib, &ca_key)?;
+        let until = now_ns.saturating_add(ndn_cert::ENC_CERT_VALIDITY_MS.saturating_mul(1_000_000));
+        let wire = ndn_security::encode_cert_data(&name, &content, ca.as_ref(), now_ns, until)
+            .await
+            .map_err(|e| local("its certificate could not be renewed", e))?;
+        keep_certificate(pib_dir, ns, &wire)
+            .map_err(|e| local("the renewed certificate was not kept", e))?;
+        tracing::info!(target: "security", certificate = %name, "renewed an encryption key's certificate");
+        renewed.push(name);
     }
-    let content = held.content().cloned().unwrap_or_default();
-    let name = key
-        .clone()
-        .append(ndn_security::cert_name::NDNCERT_ISSUER)
-        .append_version(version(&held) + 1);
-    let ca_key = ca_dir_key(pib_dir, ns, ndn_cert::namespace::CA_CERT_FILE)?;
-    let ca = signer(pib, &ca_key)?;
-    let until = now_ns.saturating_add(ndn_cert::ENC_CERT_VALIDITY_MS.saturating_mul(1_000_000));
-    let wire = ndn_security::encode_cert_data(&name, &content, ca.as_ref(), now_ns, until)
-        .await
-        .map_err(|e| local("its certificate could not be renewed", e))?;
-    keep_certificate(pib_dir, ns, &wire)
-        .map_err(|e| local("the renewed certificate was not kept", e))?;
-    tracing::info!(target: "security", certificate = %name, "renewed the person encryption key's certificate");
-    Ok(Some(name))
+    Ok(renewed)
 }
 
 // ── grants ─────────────────────────────────────────────────────────────────

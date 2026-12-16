@@ -1112,15 +1112,12 @@ async fn x12_renewal_reissues_the_certificate_in_its_last_third() {
         enc::renew(dir.path(), None, &ns(), early)
             .await
             .unwrap()
-            .is_none()
+            .is_empty()
     );
     let late = now_ms() + validity * 3 / 4;
-    let renewed = enc::renew(dir.path(), None, &ns(), late)
-        .await
-        .unwrap()
-        .expect("renewed");
+    let renewed = enc::renew(dir.path(), None, &ns(), late).await.unwrap();
     let second = enc::certificate(dir.path(), &ns(), &key).unwrap().unwrap();
-    assert_eq!(*second.name, renewed);
+    assert_eq!(renewed, vec![(*second.name).clone()]);
     let version = |d: &Data| d.name.components().last().unwrap().as_version().unwrap();
     assert_eq!(version(&second), version(&first) + 1);
     assert_eq!(second.content(), first.content(), "the same key");
@@ -1705,6 +1702,38 @@ async fn m3_a_recovery_with_escrow_keeps_granting_to_escrow() {
         rotated.grants, 2,
         "its own delivery key and escrow: {rotated:?}"
     );
+}
+
+/// Review I6: the escrow key's certificate is renewed by the same rule as
+/// the person key's (last third, `v` + 1, same key), so an escrow recovery
+/// a year on still finds it valid.
+#[tokio::test(flavor = "multi_thread")]
+async fn i6_renewal_reissues_the_escrow_certificate_too() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let none = Running {
+        pib: dir.path().to_path_buf(),
+        p: None,
+    };
+    let made = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, true),
+        Ending::none(),
+        &none,
+        &Secrets::default(),
+    )
+    .await
+    .expect("an escrow kit");
+    let escrow = made.escrow.expect("escrow listed");
+    let first = enc::certificate(dir.path(), &ns(), &escrow)
+        .unwrap()
+        .expect("held");
+    let late = now_ms() + ndn_cert::ENC_CERT_VALIDITY_MS * 3 / 4;
+    enc::renew(dir.path(), None, &ns(), late).await.unwrap();
+    let second = enc::certificate(dir.path(), &ns(), &escrow)
+        .unwrap()
+        .unwrap();
+    assert_eq!(version_of(&second), version_of(&first) + 1);
+    assert_eq!(second.content(), first.content(), "the same key");
 }
 
 /// Review M2: a certificate of the current key at the highest version
