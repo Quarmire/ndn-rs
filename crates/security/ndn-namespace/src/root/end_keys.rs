@@ -234,11 +234,29 @@ pub(super) fn ca_record(pib_dir: &Path, namespace: &Name) -> Result<CaRecord, Ro
     })
 }
 
-pub(super) fn pending_of(
+/// The keys the CA's record revokes (key names) and the device keys
+/// pending their end under `ctx` at `now`, from the record the PIB at
+/// `pib_dir` keeps of `ctx`'s namespace: what a grant of the person
+/// encryption key never goes to. A record that cannot be read refuses.
+pub(super) fn revoked_or_ending(
     pib_dir: &Path,
-    root: &RootDevice,
+    ctx: &ndn_security::SignedTrustContext,
     now: u64,
-) -> Result<Pending, RootError> {
+) -> Result<(Vec<Name>, Vec<Name>), RootError> {
+    let record = ca_record(pib_dir, ctx.namespace())?;
+    let ending = ending_keys(ctx, &record.issued, &record.revoked_here(ctx), now)
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    let revoked = record
+        .revoked
+        .iter()
+        .map(ndn_security::cert_name::key_name_of)
+        .collect();
+    Ok((revoked, ending))
+}
+
+fn pending_of(pib_dir: &Path, root: &RootDevice, now: u64) -> Result<Pending, RootError> {
     let namespace = root.context.namespace().clone();
     let record = ca_record(pib_dir, &namespace)?;
     Ok(Pending {

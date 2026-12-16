@@ -555,8 +555,11 @@ fn granted(pib_dir: &Path, ns: &Name, key: &Name) -> Result<Vec<Name>, RootError
 
 /// Put `sealed` (grants of `key`) in the outbox, then a new version of
 /// `key`'s grant set listing them beside every grant listed before — read,
-/// changed and written under `<kid>.lock`, so no concurrent change drops an
-/// `<r>`. How many grants were added.
+/// changed, signed and written under `<kid>.lock`, so no concurrent change
+/// (another task, or a root operation in another process) drops an `<r>`.
+/// The lock is a blocking file lock, so the whole read-modify-write runs on
+/// a blocking thread: a runtime worker never waits on it, and the signature
+/// it waits for is made on that thread. How many grants were added.
 async fn list_grants(
     pib_dir: &Path,
     ns: &Name,
@@ -569,48 +572,59 @@ async fn list_grants(
     }
     let wires: Vec<Bytes> = sealed.iter().map(|s| s.wire.clone()).collect();
     to_outbox(pib_dir, ns, &wires).map_err(|e| local("its grants were not kept", e))?;
-    let path = set_path(pib_dir, ns, key);
-    let dir = packets::ns_dir(pib_dir, GRANTS, ns);
-    ndn_security::secure_fs::create_private_dir_all(&dir)
-        .map_err(|e| local("its grant sets cannot be kept", e))?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(format!("{}.lock", key_id(key))))
-        .map_err(|e| local("a grant set cannot be locked", e))?;
-    lock.lock()
-        .map_err(|e| local("a grant set cannot be locked", e))?;
-    let mut state = SetState::read(&path).map_err(|e| local("a grant set cannot be read", e))?;
-    if state.entries.len() + sealed.len() > packets::MAX_SET_GRANTS {
-        return Err(local(
-            "the key's grant set is full; rotate the person encryption key (revoke a lost device, or recover) so a new key starts a new set",
-            format_args!(
-                "{} grants listed, {} more, at most {}",
-                state.entries.len(),
-                sealed.len(),
-                packets::MAX_SET_GRANTS
-            ),
-        ));
-    }
-    let added = sealed.len();
-    state
-        .entries
-        .extend(sealed.into_iter().map(|s| (s.r, s.recipient)));
-    state.version = now_ms().max(state.version + 1);
-    let content: Vec<u8> = state.entries.iter().flat_map(|(r, _)| *r).collect();
-    let set = sign_packet(
-        device,
-        DataBuilder::new(set_prefix(ns, key).append_version(state.version), &content)
-            .freshness(Duration::from_secs(1)),
-    )
-    .await?;
-    to_outbox(pib_dir, ns, std::slice::from_ref(&set))
-        .map_err(|e| local("a grant set was not kept", e))?;
-    ndn_security::secure_fs::write_private(&path, state.encode())
-        .map_err(|e| local("a grant set was not kept", e))?;
-    drop(lock);
-    Ok(added)
+    let (pib_dir, ns, key, device) = (
+        pib_dir.to_path_buf(),
+        ns.clone(),
+        key.clone(),
+        Arc::clone(device),
+    );
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let path = set_path(&pib_dir, &ns, &key);
+        let dir = packets::ns_dir(&pib_dir, GRANTS, &ns);
+        ndn_security::secure_fs::create_private_dir_all(&dir)
+            .map_err(|e| local("its grant sets cannot be kept", e))?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{}.lock", key_id(&key))))
+            .map_err(|e| local("a grant set cannot be locked", e))?;
+        lock.lock()
+            .map_err(|e| local("a grant set cannot be locked", e))?;
+        let mut state =
+            SetState::read(&path).map_err(|e| local("a grant set cannot be read", e))?;
+        if state.entries.len() + sealed.len() > packets::MAX_SET_GRANTS {
+            return Err(local(
+                "the key's grant set is full; rotate the person encryption key (revoke a lost device, or recover) so a new key starts a new set",
+                format_args!(
+                    "{} grants listed, {} more, at most {}",
+                    state.entries.len(),
+                    sealed.len(),
+                    packets::MAX_SET_GRANTS
+                ),
+            ));
+        }
+        let added = sealed.len();
+        state
+            .entries
+            .extend(sealed.into_iter().map(|s| (s.r, s.recipient)));
+        state.version = now_ms().max(state.version + 1);
+        let content: Vec<u8> = state.entries.iter().flat_map(|(r, _)| *r).collect();
+        let set = runtime.block_on(sign_packet(
+            &device,
+            DataBuilder::new(set_prefix(&ns, &key).append_version(state.version), &content)
+                .freshness(Duration::from_secs(1)),
+        ))?;
+        to_outbox(&pib_dir, &ns, std::slice::from_ref(&set))
+            .map_err(|e| local("a grant set was not kept", e))?;
+        ndn_security::secure_fs::write_private(&path, state.encode())
+            .map_err(|e| local("a grant set was not kept", e))?;
+        drop(lock);
+        Ok(added)
+    })
+    .await
+    .map_err(|e| local("the grant set update did not finish", e))?
 }
 
 /// The devices whose delivery keys a grant of `ns`'s key goes to, from the
@@ -626,20 +640,7 @@ pub(crate) fn targets(
     excluded: &[Name],
 ) -> Result<Vec<Target>, RootError> {
     let (ns, pib_dir) = (ctx.namespace(), pib.root());
-    let ca_revoked: Vec<Name> = ndn_cert::FileCaStore::open(ndn_cert::ca_dir(pib_dir, ns))
-        .and_then(|s| ndn_cert::CaStore::load(&s))
-        .map_err(|e| local("the CA's record cannot be read, so no grant is made", e))?
-        .revoked
-        .iter()
-        .filter_map(|uri| uri.parse::<Name>().ok())
-        .map(|n| key_name_of(&n))
-        .collect();
-    let root = ndn_cert::root_device(pib, Some(ns), "the encryption key is granted")?;
-    let ending: Vec<Name> = super::end_keys::pending_of(pib_dir, &root, now_ms())?
-        .ending
-        .into_iter()
-        .map(|e| e.key)
-        .collect();
+    let (ca_revoked, ending) = super::end_keys::revoked_or_ending(pib_dir, ctx, now_ms())?;
     let mut out: Vec<Target> = directory(pib_dir)?
         .into_iter()
         .filter(|(device, _)| {
