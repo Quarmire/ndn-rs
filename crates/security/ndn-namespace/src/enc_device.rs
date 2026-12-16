@@ -265,6 +265,7 @@ struct Follower {
     keyring: Arc<Keyring>,
     store: Arc<dyn ContextStore>,
     publisher: Option<PublishedContexts>,
+    own_certs: Option<Arc<crate::publish::OwnCertificates>>,
     keys: Option<Arc<EncKeys>>,
 }
 
@@ -275,26 +276,86 @@ impl Follower {
             keyring: Arc::clone(p.keyring()),
             store: Arc::clone(&p.store),
             publisher: p.publisher().cloned(),
+            own_certs: p.own_certs().cloned(),
             keys: p.enc.get(),
         }
     }
 
-    fn keep(&self, ns: &Name, data: &Data) {
-        if !admits(ns, data) {
-            return;
+    /// The certificates kept beside `ns`'s encryption packets (the issuers
+    /// on the chains of the packets kept: the CA's, the admin devices'),
+    /// cached for the validator and served, so this node validates offline
+    /// and nodes following through it find the chains here.
+    fn serve_kept_issuers(&self, ns: &Name) {
+        let cache = self.engine.security().map(|mgr| mgr.cert_cache_arc());
+        for wire in self.store.stored_enc_packets(ns).unwrap_or_default() {
+            let Ok(data) = Data::decode(wire.clone()) else {
+                continue;
+            };
+            if data.name.has_prefix(&crate::publish::enc::prefix(ns)) {
+                continue;
+            }
+            let Ok(cert) = ndn_security::Certificate::decode(&data) else {
+                continue;
+            };
+            if let Some(cache) = &cache {
+                cache.insert_unverified(cert);
+            }
+            if let Some(own) = &self.own_certs {
+                own.serve(wire);
+            }
         }
-        if let Err(e) = self.store.persist_enc_packet(ns, data.raw()) {
-            tracing::warn!(target: "security", name = %data.name, error = %e, "an encryption packet was not kept; it is served until the next start only");
+    }
+
+    /// Keep and serve `data` when it is a packet of `ns` this node keeps
+    /// ([`admits`]) and it validates under the held context (grants and
+    /// sets: signed by an admin key, schema rule G; certificates: through
+    /// the CA to an anchor), with the issuer certificates on its chain;
+    /// whether it was kept. Nothing unvalidated is ever kept or served.
+    async fn keep(&self, ns: &Name, data: &Data, validator: &ndn_security::Validator) -> bool {
+        if !admits(ns, data) {
+            tracing::debug!(target: "security", name = %data.name, "a packet of the wrong shape under the encryption prefix is not kept");
+            return false;
+        }
+        let chain = match validator.validate_chain(data).await {
+            ndn_security::ValidationResult::Valid(safe) => match safe.trust_path() {
+                ndn_security::safe_data::TrustPath::CertChain(names) => names.clone(),
+                _ => Vec::new(),
+            },
+            other => {
+                tracing::warn!(target: "security", name = %data.name, result = ?other, "an encryption packet that does not validate under the held context is neither kept nor served");
+                return false;
+            }
+        };
+        let mut wires = vec![data.raw().clone()];
+        if let Some(mgr) = self.engine.security() {
+            wires.extend(
+                chain
+                    .into_iter()
+                    .filter_map(|name| mgr.cert_cache().get(&Arc::new(name)))
+                    .filter_map(|cert| cert.data_wire()),
+            );
+        }
+        for wire in &wires {
+            if let Err(e) = self.store.persist_enc_packet(ns, wire) {
+                tracing::warn!(target: "security", error = %e, "an encryption packet was not kept; it is served until the next start only");
+            }
         }
         if let Some(publisher) = &self.publisher {
             publisher.publish_enc(ns, std::slice::from_ref(data.raw()));
         }
+        if let Some(own) = &self.own_certs {
+            for wire in &wires[1..] {
+                own.serve(wire.clone());
+            }
+        }
+        true
     }
 
     /// Keep the certificates, grant sets and grants of every person and
-    /// escrow key the held versions of `ns` name; then, holding a delivery
-    /// key of `ns` and not its current key, open the grant sealed to it
-    /// (`first`, a grant given directly, tried first).
+    /// escrow key the held versions of `ns` name, each validated first;
+    /// then, holding a delivery key of `ns` and not its current key, open
+    /// the grant sealed to it (`first`, a grant given directly, tried
+    /// first).
     async fn follow(&self, ns: &Name, first: Option<Data>) -> Result<(), Refused> {
         let Some(ctx) = self
             .keyring
@@ -304,6 +365,10 @@ impl Follower {
         else {
             return Ok(());
         };
+        self.serve_kept_issuers(ns);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _faces = cancel.clone().drop_guard();
+        let validator = crate::root::enc::validator(&self.engine, &self.keyring, &cancel);
         let mut keys: Vec<Name> = Vec::new();
         let mut versions: Vec<Arc<SignedTrustContext>> = self
             .store
@@ -326,12 +391,19 @@ impl Follower {
         keys.sort();
         keys.dedup();
         let current = listed(&ctx);
-        let mut current_grants: Vec<Data> = first.into_iter().collect();
+        let mut current_grants: Vec<Data> = Vec::new();
+        if let Some(grant) = first {
+            if is_grant_of(ns, current.as_ref().unwrap_or(&Name::root()), &grant.name)
+                && self.keep(ns, &grant, &validator).await
+            {
+                current_grants.push(grant);
+            }
+        }
         {
             let _bypass = self.publisher.as_ref().map(|p| p.bypass_enc(ns));
             for key in &keys {
                 if let Some(cert) = fetch(&self.engine, key.clone(), true).await {
-                    self.keep(ns, &cert);
+                    self.keep(ns, &cert, &validator).await;
                 }
                 if ndn_security::is_escrow_key_name(ns, key) {
                     continue;
@@ -339,7 +411,10 @@ impl Follower {
                 let Some(set) = fetch(&self.engine, set_prefix(ns, key), true).await else {
                     continue;
                 };
-                self.keep(ns, &set);
+                // Only a set that validated names grants to fetch.
+                if !self.keep(ns, &set, &validator).await {
+                    continue;
+                }
                 let content = set.content().cloned().unwrap_or_default();
                 for r in content.chunks(16) {
                     let name = crate::root::enc::grant_name_of(ns, key, r);
@@ -349,8 +424,7 @@ impl Follower {
                     let Some(grant) = fetch(&self.engine, name, false).await else {
                         continue;
                     };
-                    self.keep(ns, &grant);
-                    if current.as_ref() == Some(key) {
+                    if self.keep(ns, &grant, &validator).await && current.as_ref() == Some(key) {
                         current_grants.push(grant);
                     }
                 }
@@ -368,9 +442,6 @@ impl Follower {
         if via.is_empty() || held.iter().any(|(k, _)| *k == current) {
             return Ok(());
         }
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let _faces = cancel.clone().drop_guard();
-        let validator = crate::root::enc::validator(&self.engine, &self.keyring, &cancel);
         let cert = fetch(&self.engine, current.clone(), true)
             .await
             .ok_or_else(|| {
@@ -382,17 +453,8 @@ impl Follower {
         let mut last = grant_missing(format_args!(
             "no grant of {current} is sealed to this device"
         ));
+        // Every grant here validated under the held context when kept.
         for grant in current_grants {
-            if !is_grant_of(ns, &current, &grant.name) {
-                continue;
-            }
-            match validator.validate_chain(&grant).await {
-                ndn_security::ValidationResult::Valid(_) => {}
-                other => {
-                    tracing::debug!(target: "security", grant = %grant.name, result = ?other, "a grant that does not validate is not opened");
-                    continue;
-                }
-            }
             for v in &via {
                 match keys.apply_grant(&grant, &cert, v) {
                     Ok(key) => {

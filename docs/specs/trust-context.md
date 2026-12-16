@@ -1017,7 +1017,15 @@ fetches the grant set, then each grant, and opens them until one opens; the
 opened secret MUST match the certificate (`enc-grant-bad`). If none opens it
 logs `enc-grant-missing`. Every node that adopts the context also serves
 the code-3 and code-4 certificates, grant sets and grants of the versions
-it holds.
+it holds. A node keeps and serves such a packet only after it validated it
+under the version it holds: a grant or grant set signed by an admin key
+(schema rule G), a certificate chained through the CA to an anchor. It
+keeps the issuer certificates on those chains with them and serves them
+too, so a node following through it, or an escrow recovery with every
+device gone, validates without the person's devices. A grant set lists at
+most 512 `<r>` (8192 octets of content, so it fits one Data packet); a
+larger one is refused, and the root device rotates the key before its set
+would grow past that.
 
 **Pairing and escrow.** A joiner sends `ENC_DELIVERY` in NEW; the CA
 answers with a grant in SUCCESS ([pairing.md](pairing.md)). An opt-in

@@ -582,6 +582,17 @@ async fn list_grants(
     lock.lock()
         .map_err(|e| local("a grant set cannot be locked", e))?;
     let mut state = SetState::read(&path).map_err(|e| local("a grant set cannot be read", e))?;
+    if state.entries.len() + sealed.len() > packets::MAX_SET_GRANTS {
+        return Err(local(
+            "the key's grant set is full; rotate the person encryption key (revoke a lost device, or recover) so a new key starts a new set",
+            format_args!(
+                "{} grants listed, {} more, at most {}",
+                state.entries.len(),
+                sealed.len(),
+                packets::MAX_SET_GRANTS
+            ),
+        ));
+    }
     let added = sealed.len();
     state
         .entries

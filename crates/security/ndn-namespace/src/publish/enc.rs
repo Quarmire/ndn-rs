@@ -7,14 +7,19 @@
 //!
 //! Nothing but certificates is served under `<ns>/32=enc/KEY/` or
 //! `<ns>/32=enc/ESCROW/`: a packet there is kept only when it is named
-//! `<key>/NDNCERT/v=<N>` and carries an X25519 SPKI ([`admits`]). Grant sets
-//! and grants are kept under `<ns>/32=enc/32=grant/`; nothing else is. A
-//! delivery key (`<ns>/<role>/<device>/32=enc/<id>`) is its device's and
-//! served by its device with its certificates ([`super::OwnCertificates`]).
+//! `<key>/NDNCERT/v=<N>` and carries an X25519 SPKI ([`admits`]). Under
+//! `<ns>/32=enc/32=grant/<kid>/` only grants (`<r>`, 16 octets) and grant
+//! sets (`32=set/v=<N>`, at most [`MAX_SET_GRANTS`] `<r>`) are kept; nothing
+//! else is. A delivery key (`<ns>/<role>/<device>/32=enc/<id>`) is its
+//! device's and served by its device with its certificates
+//! ([`super::OwnCertificates`]).
 //!
 //! The packets are signed (certificates by the CA, grants and sets by the
-//! root device's admin key); a fetcher verifies each under the context
-//! version it holds, so a node serving them vouches for nothing.
+//! root device's admin key). A node republishes what it fetched, and a
+//! CanBePrefix Interest is answered with the newest packet under its name,
+//! so a node keeps and serves a packet only after it validated it under
+//! the context version it holds (`crate::enc_device`): what it serves
+//! is what the person's root device and CA signed.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -33,9 +38,16 @@ pub(crate) fn keyword(word: &'static [u8]) -> NameComponent {
     NameComponent::keyword(Bytes::from_static(word))
 }
 
-/// Whether `data` is a packet of `namespace` this node keeps and serves:
-/// a certificate `<ns>/32=enc/{KEY,ESCROW}/<id>/NDNCERT/v=<N>` with an
-/// X25519 SPKI, or anything under `<ns>/32=enc/32=grant/`.
+/// The most `<r>` one grant set lists: its content (16 octets each) then
+/// fits one Data packet. A set listing more is refused by every node; the
+/// root device rotates the key before its set would.
+pub(crate) const MAX_SET_GRANTS: usize = 512;
+
+/// Whether `data` is a packet of `namespace` this node keeps and serves
+/// (once validated): a certificate `<ns>/32=enc/{KEY,ESCROW}/<id>/NDNCERT/v=<N>`
+/// with an X25519 SPKI, a grant `<ns>/32=enc/32=grant/<kid>/<r>` (`<r>` 16
+/// octets), or a grant set `<ns>/32=enc/32=grant/<kid>/32=set/v=<N>` of
+/// at most [`MAX_SET_GRANTS`] 16-octet `<r>`.
 pub(crate) fn admits(namespace: &Name, data: &Data) -> bool {
     let name: &Name = &data.name;
     let enc = prefix(namespace);
@@ -45,7 +57,17 @@ pub(crate) fn admits(namespace: &Name, data: &Data) -> bool {
     let c = name.components();
     let n = enc.len();
     if c.get(n) == Some(&keyword(b"grant")) {
-        return c.len() > n + 2;
+        return match c.len() - n {
+            3 => c[n + 2].value.len() == 16,
+            4 => {
+                let content = data.content().map_or(0, |c| c.len());
+                c[n + 2] == keyword(b"set")
+                    && c[n + 3].as_version().is_some()
+                    && content % 16 == 0
+                    && content / 16 <= MAX_SET_GRANTS
+            }
+            _ => false,
+        };
     }
     if c.len() != n + 4 {
         return false;
@@ -191,8 +213,17 @@ mod tests {
             &cert("/home/bob/member/phone/32=enc/0011223344556677", &spki)
         ));
         let grant = "/home/bob/32=enc/32=grant/0011223344556677/r";
+        assert!(!set.add(&ns, &cert(grant, b"g")), "<r> is 16 octets");
+        let grant = "/home/bob/32=enc/32=grant/0011223344556677/0123456789abcdef";
         assert!(set.add(&ns, &cert(grant, b"g")));
-        assert_eq!(set.len(), 2);
+        let sets = "/home/bob/32=enc/32=grant/0011223344556677/32=set";
+        assert!(set.add(&ns, &cert(&format!("{sets}/v=1"), &[1; 32])));
+        assert!(!set.add(&ns, &cert(&format!("{sets}/v=2"), &[1; 17])));
+        assert!(!set.add(
+            &ns,
+            &cert(&format!("{sets}/v=3"), &vec![1; 16 * (MAX_SET_GRANTS + 1)])
+        ));
+        assert_eq!(set.len(), 3);
         let answered = set.answer(&n(key), true).unwrap();
         let data = Data::decode(answered.clone()).unwrap();
         assert!(data.name.has_prefix(&n(&format!("{key}/NDNCERT"))));

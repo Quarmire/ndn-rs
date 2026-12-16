@@ -909,6 +909,82 @@ async fn h1_a_foreign_key_locator_never_keeps_a_revoked_member_a_target() {
     root.stop().await;
 }
 
+/// `data` signed by a fresh Ed25519 key that `/home/bob` never certified,
+/// its KeyLocator naming an admin key: what any node answering an Interest
+/// can make.
+async fn forged(name: Name, content: &[u8]) -> Bytes {
+    let dir = tempfile::tempdir().unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+    let locator = n("/home/bob/admin/evil/KEY/x");
+    let signer: Arc<dyn Signer> = Arc::new(pib.generate_ed25519(&locator).unwrap());
+    ndn_packet::encode::DataBuilder::new(name, content)
+        .sign_fallible(signer.sig_type(), Some(&locator), |region| {
+            let (s, region) = (Arc::clone(&signer), region.to_vec());
+            async move { s.sign(&region).await }
+        })
+        .await
+        .unwrap()
+}
+
+/// A node joined to `engine` that answers every Interest `engine` routes to
+/// it under `prefix` with `wire`.
+fn mallory(engine: &ForwarderEngine, prefix: &Name, wire: Bytes) {
+    let id = engine.faces().alloc_id();
+    let (face, handle) = InProcFace::new(id, 64);
+    engine.add_face(face, CancellationToken::new());
+    engine.fib().add_nexthop(prefix, id, 0);
+    tokio::spawn(async move {
+        while handle.recv().await.is_some() {
+            let _ = handle.send(wire.clone()).await;
+        }
+    });
+}
+
+fn version_of(data: &Data) -> u64 {
+    data.name.components().last().unwrap().as_version().unwrap()
+}
+
+/// Review M1: a grant set at the highest version, signed by no admin key,
+/// that a node answers a member with is neither kept nor served by the
+/// member; the genuine set still delivers the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn m1_a_forged_grant_set_is_neither_kept_nor_served() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let tv = Device::new(&root.engine, "/home/bob/member/tv", true).await;
+    tv.enroll(root.invite("member")).await;
+    revoke(&root, &tv.identity, &root.running()).await;
+    let new = current(&root.held());
+    let set_prefix = grants_of(&new).append_component(ndn_packet::NameComponent::keyword(
+        Bytes::from_static(b"set"),
+    ));
+    let fake = forged(set_prefix.clone().append_version(u64::MAX), &[7u8; 16]).await;
+    let fake_name = (*Data::decode(fake.clone()).unwrap().name).clone();
+    mallory(phone.p.engine(), &set_prefix, fake);
+    phone.refresh().await;
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    let kept: Vec<Name> = PibContextStore::new(&phone.vault.root)
+        .stored_enc_packets(&ns())
+        .unwrap()
+        .into_iter()
+        .map(|w| (*Data::decode(w).unwrap().name).clone())
+        .collect();
+    assert!(
+        !kept.contains(&fake_name),
+        "the forged set is kept: {kept:?}"
+    );
+
+    phone.p.engine().fib().remove_prefix(&set_prefix);
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    assert!(phone.holds(&new), "the genuine set delivers the key");
+    let served = phone.fetch(set_prefix, true).await.expect("a set served");
+    assert_ne!(version_of(&served), u64::MAX, "the forged set is served");
+    root.stop().await;
+}
+
 /// e6: a CanBePrefix Interest for the key's name answers its certificate
 /// (X25519 SPKI), never a grant or a set, after a rotation and a pairing.
 #[tokio::test(flavor = "multi_thread")]
