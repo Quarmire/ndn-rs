@@ -933,33 +933,41 @@ pub(crate) async fn first_key(pib: &FilePib, ctx: &SignedTrustContext, cert: &Da
     }
 }
 
+/// What an escrow recovery opens, checked before the recovery version is
+/// signed and stored only after ([`EscrowOpening::open`]): a refused
+/// recovery keeps nothing of it, and the same recovery redone opens it all.
+pub(crate) struct EscrowOpening {
+    namespace: Name,
+    escrow: Name,
+    grants: Vec<(Data, ndn_security::PersonEncKey)>,
+    cert: Option<Bytes>,
+}
+
 /// A recovery with a kit made with escrow (`seed`, its recovery key
-/// `kit_public`), before the recovery version rotates: when the escrow key
-/// `held` lists is this kit's, every grant sealed to it among the packets
-/// this device keeps of the namespace is opened with the escrow secret
-/// derived for this call only (never kept: [`ndn_cert::RecoverySeed::open_escrowed`]),
-/// so the new root device holds every key escrow covers (current, retired,
-/// revoked). The keys held now; nothing when the kit is not the escrow kit.
+/// `kit_public`), before the recovery version is signed: when the escrow
+/// key `held` lists is this kit's, the grants sealed to it among the
+/// packets this device keeps of the namespace, each with its key's
+/// certificate, and the escrow key's certificate; `None` when the kit is
+/// not the escrow kit. Nothing is stored here.
 ///
 /// Nothing kept is trusted for being kept: the certificate of each code-3
 /// key a held version lists is the one [`ndn_security::resolve`] accepts
 /// under that version (never the highest `v=`), and a grant is opened only
 /// when it validates under `held` (schema rule G), both offline, through
 /// the issuer certificates kept with the packets.
-pub(crate) async fn open_escrowed(
+pub(crate) async fn escrow_opening(
     pib: &FilePib,
     held: &SignedTrustContext,
     seed: &ndn_cert::RecoverySeed,
     kit_public: &[u8],
-) -> Result<Vec<Name>, RootError> {
+) -> Result<Option<EscrowOpening>, RootError> {
     let ns = held.namespace();
     let Some(escrow) = held.keys_with_role(KeyRole::ESCROW).next() else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if ndn_security::escrow_key_name(ns, kit_public).as_ref() != Some(escrow) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let keys = enc_keys(pib);
     let store = PibContextStore::new(pib.root());
     let kept: Vec<Data> = store
         .stored_enc_packets(ns)
@@ -1017,13 +1025,8 @@ pub(crate) async fn open_escrowed(
             }
         }
     }
-    let opened = seed
-        .open_escrowed(&keys, escrow, &grants)
-        .map_err(refused)?;
-    // The escrow key's certificate, the one carrying this seed's escrow
-    // public key and chaining through the CA, kept as the root device that
-    // made it keeps it: every rotation of the recovered root grants to
-    // escrow while it is listed.
+    // The escrow key's certificate: the one carrying this seed's escrow
+    // public key and chaining through the CA.
     let escrow_public = seed.escrow_key();
     let under = escrow
         .clone()
@@ -1036,18 +1039,48 @@ pub(crate) async fn open_escrowed(
         })
         .collect();
     certs.sort_by_key(|d| std::cmp::Reverse(self::version(d)));
-    for cert in certs {
+    let mut cert = None;
+    for candidate in certs {
         if matches!(
-            validator.validate_chain(cert).await,
+            validator.validate_chain(candidate).await,
             ndn_security::ValidationResult::Valid(_)
         ) {
-            keep_certificate(pib.root(), ns, cert.raw())
-                .map_err(|e| local("the escrow key's certificate was not kept", e))?;
+            cert = Some(candidate.raw().clone());
             break;
         }
     }
-    tracing::info!(target: "security", namespace = %ns, opened = opened.len(), "opened the keys sealed to the escrow key");
-    Ok(opened)
+    Ok(Some(EscrowOpening {
+        namespace: ns.clone(),
+        escrow: escrow.clone(),
+        grants,
+        cert,
+    }))
+}
+
+impl EscrowOpening {
+    /// After the recovery version is signed: every grant opened with the
+    /// escrow secret derived from `seed` for this call only (never kept:
+    /// [`ndn_cert::RecoverySeed::open_escrowed`]), so the new root device
+    /// holds every key escrow covers (current, retired, revoked); and the
+    /// escrow key's certificate kept as the root device that made it keeps
+    /// it, so every rotation of the recovered root grants to escrow while
+    /// it is listed. The keys held now.
+    pub(crate) fn open(
+        self,
+        pib: &FilePib,
+        seed: &ndn_cert::RecoverySeed,
+    ) -> Result<Vec<Name>, RootError> {
+        let ns = &self.namespace;
+        let opened = seed
+            .open_escrowed(&enc_keys(pib), &self.escrow, &self.grants)
+            .map_err(refused)?;
+        if let Some(cert) = &self.cert {
+            keep_certificate(pib.root(), ns, cert)
+                .map_err(|e| local("the escrow key's certificate was not kept", e))?;
+        }
+        tracing::info!(target: "security", namespace = %ns, opened = opened.len(), "opened the keys sealed to the escrow key");
+        Ok(opened)
+    }
 }
 
 /// The certificate of `key` among `kept` that holds: with `listing` (a

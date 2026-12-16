@@ -1005,7 +1005,7 @@ async fn prepare(
         })?;
 
     // 2. The kit: its key must be a recovery anchor of the newest version.
-    let opened = open_read_kit(
+    let mut opened = open_read_kit(
         kit,
         file_kit,
         namespace,
@@ -1018,10 +1018,14 @@ async fn prepare(
     let kit_public = kit_public_key(&opened)?;
     kit_anchor(&held, &kit_public)?;
     // A kit made with escrow opens every key sealed to its escrow key from
-    // the grants this device keeps, before the recovery version rotates.
-    if let Some(seed) = &opened.seed {
-        super::enc::open_escrowed(pib, &held, seed, &kit_public).await?;
-    }
+    // the grants this device keeps: checked now, opened and stored only
+    // once the recovery version is signed, so a refused recovery keeps
+    // nothing of it.
+    let seed = opened.seed.take();
+    let escrow = match &seed {
+        Some(seed) => super::enc::escrow_opening(pib, &held, seed, &kit_public).await?,
+        None => None,
+    };
     // The recovery version rotates the person key whenever one is listed
     // (rule 5, schema rule G or not): retired when the old root was
     // destroyed, revoked when it was compromised.
@@ -1070,6 +1074,13 @@ async fn prepare(
             return Err(e);
         }
     }
+    if let (Some(escrow), Some(seed)) = (escrow, &seed)
+        && let Err(e) = escrow.open(pib, seed)
+    {
+        recovered.undo(pib);
+        return Err(e);
+    }
+    drop(seed);
     // The new CA certifies the key; the recovered root's own delivery key is
     // made and granted, the rest of the devices by the catch-up pass at its
     // start (a library operation reaches no device).

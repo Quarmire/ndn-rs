@@ -1704,6 +1704,33 @@ async fn m3_a_recovery_with_escrow_keeps_granting_to_escrow() {
     );
 }
 
+/// Review I4: an escrow recovery refused before it signs keeps nothing it
+/// opened (the keys are stored only once the recovery version is signed),
+/// so the same recovery done right afterwards opens them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn i4_a_refused_escrow_recovery_keeps_nothing_and_can_be_redone() {
+    let e = escrowed().await;
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(e.words.clone());
+    let mut wrong = recover_request(e.new_dir.path(), OldRoot::Compromised, &e.link);
+    wrong.kept_kits = vec![n("/home/bob/KEY/no-such-kit")];
+    ndn_namespace::root::recover::recover(wrong, &e.running, &secrets)
+        .await
+        .err()
+        .expect("refused: no such kit");
+    let held = e.held();
+    assert!(
+        !held.contains(&e.first) && !held.contains(&e.second),
+        "nothing opened is kept: {held:?}"
+    );
+    e.recover(OldRoot::Compromised).await;
+    let held = e.held();
+    assert!(
+        held.contains(&e.first) && held.contains(&e.second),
+        "{held:?}"
+    );
+}
+
 /// Review I5: a context listing code 3 under a schema without rule G (a
 /// narrowed schema) can still be recovered: the recovery rotates the key,
 /// as every recovery of a context listing one must.
