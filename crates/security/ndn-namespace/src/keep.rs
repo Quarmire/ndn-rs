@@ -1021,7 +1021,6 @@ mod tests {
             &ndn_cert::NewRootStore::File,
             None,
             None,
-            None,
         )
         .await
         .unwrap();
