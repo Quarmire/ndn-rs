@@ -922,10 +922,11 @@ pub(crate) async fn first_key(pib: &FilePib, ctx: &SignedTrustContext, cert: &Da
 }
 
 /// A recovery with a kit made with escrow (`seed`, its recovery key
-/// `kit_public`), before the recovery version rotates: the escrow key `held`
-/// lists, when it is this kit's, is imported, and every grant sealed to it
-/// among the packets this device keeps of the namespace is opened, so the
-/// new root device holds every key escrow covers (current, retired,
+/// `kit_public`), before the recovery version rotates: when the escrow key
+/// `held` lists is this kit's, every grant sealed to it among the packets
+/// this device keeps of the namespace is opened with the escrow secret
+/// derived for this call only (never kept: [`ndn_cert::RecoverySeed::open_escrowed`]),
+/// so the new root device holds every key escrow covers (current, retired,
 /// revoked). The keys held now; nothing when the kit is not the escrow kit.
 pub(crate) fn open_escrowed(
     pib: &FilePib,
@@ -941,7 +942,6 @@ pub(crate) fn open_escrowed(
         return Ok(Vec::new());
     }
     let keys = enc_keys(pib);
-    seed.import_escrow(&keys, escrow).map_err(refused)?;
     let store = PibContextStore::new(pib.root());
     let kept: Vec<Data> = store
         .stored_enc_packets(ns)
@@ -968,7 +968,7 @@ pub(crate) fn open_escrowed(
     named.extend(ndn_security::EncHistory::from_contexts(&versions).known);
     named.sort();
     named.dedup();
-    let mut opened = Vec::new();
+    let mut grants: Vec<(Data, ndn_security::PersonEncKey)> = Vec::new();
     for key in named {
         let under = key.clone().append(ndn_security::cert_name::NDNCERT_ISSUER);
         let Some(cert) = kept
@@ -988,14 +988,17 @@ pub(crate) fn open_escrowed(
             id: KeyId::of(&public),
             not_after_ms: 0,
         };
-        let grants = kept.iter().filter(|d| is_grant_of(ns, &key, &d.name));
-        if grants
-            .into_iter()
-            .any(|grant| keys.apply_grant(grant, &person, escrow).is_ok())
-        {
-            opened.push(key);
-        }
+        grants.extend(
+            kept.iter()
+                .filter(|d| is_grant_of(ns, &key, &d.name))
+                .filter_map(|grant| {
+                    Some((Data::decode(grant.raw().clone()).ok()?, person.clone()))
+                }),
+        );
     }
+    let opened = seed
+        .open_escrowed(&keys, escrow, &grants)
+        .map_err(refused)?;
     tracing::info!(target: "security", namespace = %ns, opened = opened.len(), "opened the keys sealed to the escrow key");
     Ok(opened)
 }

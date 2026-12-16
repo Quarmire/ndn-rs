@@ -1372,12 +1372,25 @@ async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
     root.stop().await;
 }
 
-/// e7 (recovery half), e8 (compromised): a word kit made with escrow
-/// recovers the current key and the retired and revoked ones with every
-/// device of the person stopped, from what the replacement device adopted;
-/// the compromised recovery that does not keep the escrow kit ends escrow.
-#[tokio::test(flavor = "multi_thread")]
-async fn e7_an_escrow_kit_recovers_every_key() {
+/// Bob's namespace with a member revoked (two keys: `first` revoked,
+/// `second` current) and a word kit made with escrow; Alice's node adopted
+/// it and keeps every encryption packet the root served; the root stopped.
+/// The new laptop (`new_dir`) adopted from Alice and keeps every packet
+/// Alice keeps: what an escrow recovery with every device gone starts from.
+struct Escrowed {
+    _dirs: Vec<TempDir>,
+    root_dir: TempDir,
+    new_dir: TempDir,
+    running: Running,
+    _engines: Vec<ForwarderEngine>,
+    words: String,
+    link: ndn_trust_envelope::TrustEnvelope,
+    first: Name,
+    second: Name,
+    escrow: Name,
+}
+
+async fn escrowed() -> Escrowed {
     let dir = tempfile::tempdir().unwrap();
     let made = init(dir.path()).await;
     let root = Root::start(dir.path()).await;
@@ -1395,6 +1408,7 @@ async fn e7_an_escrow_kit_recovers_every_key() {
     .await
     .expect("an escrow kit");
     let words = escrow_kit.words.as_ref().unwrap().to_words().to_string();
+    let escrow = escrow_kit.escrow.clone().expect("escrow listed");
     // Another person's node adopted Bob's context and keeps what it serves.
     let alice_dir = tempfile::tempdir().unwrap();
     let (alice, alice_engine) = replacement(alice_dir.path(), Some(&root.engine)).await;
@@ -1415,7 +1429,7 @@ async fn e7_an_escrow_kit_recovers_every_key() {
 
     // Every device of Bob is gone; the new laptop reaches Alice's node.
     let new_dir = tempfile::tempdir().unwrap();
-    let (running, _new_engine) = replacement(new_dir.path(), Some(&alice_engine)).await;
+    let (running, new_engine) = replacement(new_dir.path(), Some(&alice_engine)).await;
     let p = running.p.clone().unwrap();
     ndn_namespace::keep::adopt_link(&p, &link)
         .await
@@ -1425,26 +1439,76 @@ async fn e7_an_escrow_kit_recovers_every_key() {
         keeps_all(&ns_dir, &new_pib)
     })
     .await;
-    let secrets = Secrets::default();
-    *secrets.words.lock() = Some(words);
-    let recovered = ndn_namespace::root::recover::recover(
-        recover_request(new_dir.path(), OldRoot::Compromised, &made.fingerprint_link),
-        &running,
-        &secrets,
-    )
-    .await
-    .expect("recovered");
-    let keys = EncKeys::open(Arc::new(FilePib::open(new_dir.path(), None).unwrap()));
-    let held: Vec<Name> = keys.held().unwrap().into_iter().map(|(k, _)| k).collect();
-    assert!(held.contains(&first) && held.contains(&second), "{held:?}");
+    Escrowed {
+        _dirs: vec![alice_dir],
+        root_dir: dir,
+        new_dir,
+        running,
+        _engines: vec![alice_engine, new_engine],
+        words,
+        link: made.fingerprint_link.clone(),
+        first,
+        second,
+        escrow,
+    }
+}
+
+impl Escrowed {
+    async fn recover(&self, old_root: OldRoot) -> ndn_namespace::root::recover::Recovered {
+        let secrets = Secrets::default();
+        *secrets.words.lock() = Some(self.words.clone());
+        ndn_namespace::root::recover::recover(
+            recover_request(self.new_dir.path(), old_root, &self.link),
+            &self.running,
+            &secrets,
+        )
+        .await
+        .expect("recovered")
+    }
+
+    fn held(&self) -> Vec<Name> {
+        let keys = EncKeys::open(Arc::new(FilePib::open(self.new_dir.path(), None).unwrap()));
+        keys.held().unwrap().into_iter().map(|(k, _)| k).collect()
+    }
+}
+
+/// e7 (recovery half), e8 (compromised): a word kit made with escrow
+/// recovers the current key and the retired and revoked ones with every
+/// device of the person stopped, from what the replacement device adopted.
+#[tokio::test(flavor = "multi_thread")]
+async fn e7_an_escrow_kit_recovers_every_key() {
+    let e = escrowed().await;
+    let recovered = e.recover(OldRoot::Compromised).await;
+    let held = e.held();
+    assert!(
+        held.contains(&e.first) && held.contains(&e.second),
+        "{held:?}"
+    );
     assert!(recovered.enc.is_some());
-    let ctx = read_stored_context(new_dir.path(), &ns())
+    let ctx = read_stored_context(e.new_dir.path(), &ns())
         .unwrap()
         .unwrap()
         .0;
     assert!(
-        ctx.is_revoked(&second),
+        ctx.is_revoked(&e.second),
         "compromised: the old key is revoked"
+    );
+}
+
+/// Review M4: the escrow secret opens the escrow grants during the
+/// recovery only; the recovered root device never keeps it, so its later
+/// compromise opens no future grant to escrow.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_an_escrow_recovery_keeps_no_escrow_secret() {
+    let e = escrowed().await;
+    e.recover(OldRoot::Compromised).await;
+    let held = e.held();
+    assert!(held.contains(&e.second), "{held:?}");
+    assert!(
+        held.iter()
+            .all(|k| !ndn_security::is_escrow_key_name(&ns(), k)),
+        "the escrow secret is not kept: {held:?} (escrow {})",
+        e.escrow
     );
 }
 
