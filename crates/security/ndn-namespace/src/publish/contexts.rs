@@ -346,17 +346,71 @@ impl ContextPublisher {
             bypassed: Arc::new(Mutex::new(HashMap::new())),
         };
         let list = Arc::clone(&published.list);
+        // The held routes follow the FIB: on every change each one joins an
+        // entry at its namespace, stands where nothing covers it, or leaves
+        // when left alone under a shorter route ([`route_held`]).
+        let (watched, watcher_list, mut changes, held_face) = (
+            engine.clone(),
+            Arc::clone(&list),
+            engine.fib().changes(),
+            self.face_id,
+        );
+        let watcher_cancel = cancel.clone();
+        tasks.spawn(async move {
+            loop {
+                let namespaces: Vec<Name> = watcher_list
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .map(|c| c.namespace.clone())
+                    .collect();
+                for ns in &namespaces {
+                    route_held(&watched, ns, held_face);
+                }
+                tokio::select! {
+                    biased;
+                    _ = watcher_cancel.cancelled() => return,
+                    changed = changes.changed() => if changed.is_err() { return },
+                }
+            }
+        });
+        let (engine, face_id) = (engine.clone(), self.face_id);
         let producer = Producer::from_handle(self.handle, Name::root());
         tasks.spawn(async move {
             let serving = producer.serve(|interest, responder| {
                 let snapshot: Snapshot =
                     Arc::clone(&list.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                let engine = engine.clone();
                 async move {
-                    let sent = match answer(
-                        &snapshot,
-                        &interest.name,
-                        interest.selectors().can_be_prefix,
-                    ) {
+                    let name = &interest.name;
+                    // Reached through a held route: it is checked against
+                    // the FIB as it is first (a change not yet seen by the
+                    // watcher above).
+                    if let Some(c) = snapshot.iter().find(|c| {
+                        name.has_prefix(&c.namespace)
+                            && !name.has_prefix(&c.prefix)
+                            && !name.has_prefix(&c.enc_prefix)
+                    }) {
+                        route_held(&engine, &c.namespace, face_id);
+                    }
+                    // Versions and encryption packets are answered only
+                    // while their own route toward this publisher stands:
+                    // one withdrawn (a bypass, a fetch that must reach the
+                    // network) is never answered through the held route.
+                    let unrouted = snapshot.iter().any(|c| {
+                        [&c.prefix, &c.enc_prefix].into_iter().any(|p| {
+                            name.has_prefix(p)
+                                && !engine.fib().get(p).is_some_and(|e| {
+                                    e.nexthops.iter().any(|hop| hop.face_id == face_id)
+                                })
+                        })
+                    });
+                    let reply = if unrouted {
+                        None
+                    } else {
+                        answer(&snapshot, name, interest.selectors().can_be_prefix)
+                    };
+                    let sent = match reply {
                         Some(wire) => responder.respond_bytes(wire.clone()).await,
                         None => responder.nack(NackReason::NoRoute).await,
                     };
@@ -402,12 +456,43 @@ fn log_published(engine: &ForwarderEngine, c: &Published, face_id: FaceId) {
 /// beside an entry at `namespace` itself (the upstream route there, in the
 /// same entry), or when no route covers `namespace` at all. A new entry at
 /// `namespace` under a shorter route (`/`, a hub's default) would win every
-/// Interest under `namespace` by longest-prefix match and Nack it here.
+/// Interest under `namespace` by longest-prefix match and Nack it here; a
+/// held route found left alone under one leaves ([`shadowing`]).
+/// Writes only when the route must change, so the FIB watcher that runs it
+/// on every change settles.
 fn route_held(engine: &ForwarderEngine, namespace: &Name, face_id: FaceId) {
     let fib = engine.fib();
-    if fib.get(namespace).is_some() || fib.lpm(namespace).is_none() {
+    let entry = fib.get(namespace);
+    let held = entry
+        .as_ref()
+        .is_some_and(|e| e.nexthops.iter().any(|hop| hop.face_id == face_id));
+    if shadowing(engine, namespace, face_id) {
+        fib.remove_nexthop(namespace, face_id);
+    } else if !held && (entry.is_some() || fib.lpm(namespace).is_none()) {
         fib.add_nexthop(namespace, face_id, HELD_ROUTE_COST);
     }
+}
+
+/// Whether the held route of `namespace` (this publisher's `face_id`) is
+/// left alone in its entry while a shorter route covers `namespace`: it
+/// would then win every Interest under `namespace` by longest-prefix match
+/// (its upstream route there was removed after it joined, or the covering
+/// route came after it). Checked on every FIB change, on every
+/// publication and on every Interest the held route brings.
+fn shadowing(engine: &ForwarderEngine, namespace: &Name, face_id: FaceId) -> bool {
+    let fib = engine.fib();
+    let alone = fib
+        .get(namespace)
+        .is_some_and(|e| e.nexthops.iter().all(|hop| hop.face_id == face_id));
+    alone
+        && !namespace.is_empty()
+        && fib
+            .lpm(&Name::from_components(
+                namespace.components()[..namespace.len() - 1]
+                    .iter()
+                    .cloned(),
+            ))
+            .is_some()
 }
 
 /// The running publisher's set of contexts, shared with the adoption backend.
@@ -931,6 +1016,88 @@ mod tests {
         assert_eq!(next_face(&engine), upstream, "another fetch still runs");
         drop(second);
         assert_eq!(next_face(&engine), publisher_face);
+        shutdown.shutdown().await;
+    }
+
+    /// The held route left alone at `/home/bob` (its upstream route there
+    /// removed after it joined) leaves on that FIB change, so the shorter
+    /// route `/` still carries an Interest under `/home/bob`. With nothing
+    /// covering `/home/bob` it stands again (the escrow case), and leaves
+    /// again when a covering route appears.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_route_left_alone_never_shadows_a_shorter_route() {
+        use ndn_app::EngineAppExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        stored(dir.path(), "/home/bob");
+        let (face, publisher) = prepare(&PibContextStore::new(dir.path()), FACE);
+        let (engine, shutdown) =
+            ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
+                .face(face)
+                .build()
+                .await
+                .unwrap();
+        engine.cs().set_admit(false);
+        engine.cs().set_serve(false);
+        // A producer behind `/` answering everything.
+        let hub = engine.faces().alloc_id();
+        let (hub_face, hub_handle) = ndn_face::local::InProcFace::new(hub, 16);
+        engine.add_face(hub_face, tokio_util::sync::CancellationToken::new());
+        engine.fib().add_nexthop(&Name::root(), hub, 0);
+        let producer = Producer::from_handle(hub_handle, Name::root());
+        tokio::spawn(async move {
+            let _ = producer
+                .serve(|interest, responder| async move {
+                    let wire = DataBuilder::new((*interest.name).clone(), b"hub").build();
+                    let _ = responder.respond_bytes(wire).await;
+                })
+                .await;
+        });
+        let upstream = FaceId(4242);
+        engine.fib().add_nexthop(&n("/home/bob"), upstream, 0);
+        let _published = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
+        let fib = engine.fib();
+        let held = |fib: &ndn_engine::Fib| {
+            fib.get(&n("/home/bob"))
+                .is_some_and(|e| e.nexthops.iter().any(|h| h.face_id == FACE))
+        };
+        let settle = |want: bool| {
+            let fib = Arc::clone(&fib);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while held(&fib) != want {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "held route != {want}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        assert!(held(&fib), "joined beside the upstream route");
+        fib.remove_nexthop(&n("/home/bob"), upstream);
+        settle(false).await;
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _face = cancel.clone().drop_guard();
+        let mut consumer = engine.app_consumer(cancel);
+        let data = consumer
+            .fetch_with(
+                ndn_packet::encode::InterestBuilder::new(n("/home/bob/folder/page"))
+                    .lifetime(Duration::from_secs(2)),
+            )
+            .await
+            .expect("the shorter route carries it");
+        assert_eq!(data.content().map(|c| c.to_vec()), Some(b"hub".to_vec()));
+        assert!(fib.get(&n("/home/bob")).is_none(), "the held nexthop left");
+
+        fib.remove_nexthop(&Name::root(), hub);
+        settle(true).await;
+        fib.add_nexthop(&Name::root(), hub, 0);
+        settle(false).await;
         shutdown.shutdown().await;
     }
 

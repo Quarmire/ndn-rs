@@ -111,13 +111,28 @@ impl FibTrie {
 
 pub struct Fib {
     trie: ArcSwap<FibTrie>,
+    /// Bumped after every write, so a holder of a route that depends on the
+    /// others ([`Fib::changes`]) re-evaluates it from the FIB as it is.
+    changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl Fib {
     pub fn new() -> Self {
         Self {
             trie: ArcSwap::from_pointee(FibTrie::default()),
+            changed: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// A receiver told after every change of the FIB (a write counter): a
+    /// route whose presence depends on the other routes is re-evaluated on
+    /// each change, never on a timer.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn bump(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     pub fn lpm(&self, name: &Name) -> Option<Arc<FibEntry>> {
@@ -162,6 +177,7 @@ impl Fib {
             t.insert(prefix, Arc::new(FibEntry { nexthops }));
             t
         });
+        self.bump();
     }
 
     pub fn dump(&self) -> Vec<(Name, Arc<FibEntry>)> {
@@ -181,6 +197,7 @@ impl Fib {
             t.remove(prefix);
             t
         });
+        self.bump();
     }
 
     pub fn set_nexthops(&self, prefix: &Name, nexthops: Vec<FibNexthop>) {
@@ -195,6 +212,7 @@ impl Fib {
             }
             t
         });
+        self.bump();
     }
 
     /// Replace the nexthops at exactly `prefix` with what `update` makes of
@@ -218,6 +236,7 @@ impl Fib {
             }
             t
         });
+        self.bump();
         before.get(prefix)
     }
 
@@ -243,6 +262,7 @@ impl Fib {
             }
             t
         });
+        self.bump();
     }
 
     pub fn remove_nexthop(&self, prefix: &Name, face_id: FaceId) {
@@ -263,6 +283,7 @@ impl Fib {
             }
             t
         });
+        self.bump();
     }
 }
 

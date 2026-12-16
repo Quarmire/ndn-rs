@@ -1025,9 +1025,10 @@ packet resting on a key that version revokes (the key that signed it, or
 the key an issuer certificate certifies). It
 keeps the issuer certificates on those chains with them, the newest
 validated certificate of each key in place of any older one, and serves
-them on one route `<ns>` (added only beside an entry at `<ns>`, or where
-no route covers `<ns>`, so it never shadows a shorter route such as a
-hub's `/`) whose cost is above every upstream path's: an
+them on one route `<ns>` (beside an entry at `<ns>`, or where no route
+covers `<ns>`; re-evaluated on every FIB change, so it leaves whenever it
+would be alone under a shorter route such as a hub's `/`) whose cost is
+above every upstream path's: an
 Interest for an issuer reaches its owner first, so a renewed certificate
 is found, and the held copy answers only on an upstream Nack or with no
 upstream route left (an escrow recovery with every device gone). Only the
