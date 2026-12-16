@@ -352,6 +352,20 @@ introduction surface is open while "an offer or a pairing code is open"
 
 `ndn_namespace::pair::join` composes these.
 
+**Person encryption key.** An admin or member joiner makes its delivery key
+before NEW and puts `ENC_DELIVERY` (`0x040C`: the delivery-key Data, signed by
+its device key) in the NEW body after `cert_request`; a CA without it skips
+the field. The CA keeps it with the pending request. On SUCCESS for an admin
+or member subject, it checks the Data (name under the requested identity,
+signed by the `cert_request`'s key, X25519 content), stores it, seals and
+publishes one grant of the current key, and appends the grant Data as
+`enc_grant` to the SUCCESS answer, inside the session envelope; an older
+joiner skips it. A guest or node subject's `ENC_DELIVERY` is ignored. A
+replayed request gets a grant only the genuine delivery key opens. After
+approval the fresh NEW carries `ENC_DELIVERY` again. With no field, a bad
+one, or a CA without the key, the device joins without the key and the root
+device's catch-up pass grants it later (trust-context.md §3.3.14).
+
 ### 6.2 Verification order
 
 The joiner MUST verify in this order and stop at the first failure. A failure

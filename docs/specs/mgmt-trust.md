@@ -1159,6 +1159,22 @@ own `nothing-to-sign` is decided first: an ending never makes an otherwise
 empty operation sign. A re-admission into a key no revocation names (an
 orphan cut) is `readmit-no-cut`.
 
+**Person encryption key.** `root::enc` keeps the person's X25519 encryption
+key (trust-context.md §3.3.14). Every version that revokes a key — `revoke`,
+`end_keys::end`, `readmit`, kit and schema versions, and recovery — rotates
+it in that same version; a builder given none refuses
+`enc-rotation-required`. The root device makes and certifies the new key,
+seals the grants, signs, hands over, then publishes; grants it could not
+publish wait in `<pib>/enc/outbox/` for the next start. `schema update` lists
+the first key; before it, no key or grant is made (`enc-schema-outdated`).
+The root daemon renews the certificate at start and on its timer in the
+last third of its validity, with the CA key only and no new version. At
+each start and after each rotation a catch-up pass grants the current key to
+admin and member devices that lack it; after a recovery that includes the
+devices named by the certificates the trust context holds, which are not
+re-paired. `escrow-unsupported-kit`, `escrow-exists`, `enc-delivery-role`
+and `enc-schema-outdated` are `RootError` codes.
+
 **Namespaces.** A PIB can hold the roots of several namespaces, one root store
 each. Every operation acts on one namespace and changes only its root, held
 version and kits: the namespace the host names, else the only one whose root

@@ -133,8 +133,11 @@ whose even numbers are taken too, and then at `0x0430–0x043F`: `0x0430`,
 manifest, which is a Data of its own, not part of the TrustContext
 (§3.3.12). The odd numbers of both later blocks are unassigned.
 `0x0404` (CutTip) and `0x0406` (CutTipDigest) sit just below the block, as
-sub-TLVs of a RevocationCut that were added after it was full; the rest of
-`0x0403–0x040F` is free. The block is provisional and
+sub-TLVs of a RevocationCut that were added after it was full; `0x040A`
+(CutLostAt) is a sub-TLV of RevocationCut too (§3.3.12). `0x0408`
+(ENC_GRANT), `0x0409` (ENC_WRAP) and `0x040C` (ENC_DELIVERY) are the
+person encryption key's (§3.3.14); they are not TrustContext fields. The
+rest of `0x0403–0x040F` is free. The block is provisional and
 has not been submitted to the NDN TLV registry.
 
 The value encodings differ in one place that implementers must notice. The
@@ -390,12 +393,16 @@ value = RoleCode Name      ; RoleCode = 1 OCTET; Name = complete 0x07 TLV
 |---|---|
 | `1` | **recovery-anchor**: the named key is an anchor generated for a recovery kit. It is kept offline and used only to sign a version that replaces a lost root device ([recovery-kit.md](recovery-kit.md)). |
 | `2` | **root-device**: the named key lives on the root device beside the root, e.g. the CA key `/<ns>/CA/KEY/ca` and the root device's admin key. A recovery after a compromise revokes these keys. Unlike the root these keys are used unattended; they are kept in the root device PIB's key store (sealed by the OS keychain, or in files by recorded choice: [personal-namespace.md](personal-namespace.md) §2), protected together by `ndn-fwd key protect --all`, and never exported: moving the CA is a new CA key on the new device (personal-namespace.md, F3). The role is a fact of the context, not of custody. |
+| `3` | **person-encryption**: the named key is the person's X25519 encryption key, `<ns>/32=enc/KEY/<id>` (§3.3.14). A context lists at most one. |
+| `4` | **escrow**: the named key is the escrow key of a recovery kit, `<ns>/32=enc/ESCROW/<id>`, which receives grants of the person encryption key (§3.3.14). A context lists at most one. |
 | other | Unknown. A decoder MUST keep the entry and MUST re-emit it unchanged when it makes a new version from this one. |
 
 The Name is a key name. Entries are unique per (code, name). A value of
 length ≤ 1, or one whose remainder is not a valid Name TLV, MUST be dropped
 without rejecting the context. A node that does not understand KeyRole
 treats every anchor alike, which is correct for a recovery anchor.
+Codes `3` and `4` are never anchors and never carry signing authority: no
+Data is accepted as signed by the keys they name.
 
 #### 3.3.10 LinkPolicy (`0x0412`)
 
@@ -932,6 +939,97 @@ repeats.
 **Older nodes.** A decoder that predates this field skips it (even type)
 and accepts a lapsed key's Data as §6.3 says, until it holds the key's
 revocation; it is as open as every node was before the field.
+
+#### 3.3.14 Person encryption key and grants
+
+Each person has one X25519 encryption key. The context lists it with
+KeyRole `3` (§3.3.9); the person's CA certifies it; admin and member devices
+hold its private half through grants. `<ns>` is the namespace; `<id>` is 16
+lowercase hex of 8 random octets.
+
+| What | Name | Signed by | Content |
+|---|---|---|---|
+| encryption key | `<ns>/32=enc/KEY/<id>` | never signs | — |
+| its certificate | `<ns>/32=enc/KEY/<id>/NDNCERT/v=<N>`, ContentType KEY | the CA key `<ns>/CA/KEY/…` | X25519 SPKI, 44 octets, OID 1.3.101.110 |
+| escrow key, certificate | `<ns>/32=enc/ESCROW/<id>`, `…/NDNCERT/v=<N>` | the CA key | X25519 SPKI |
+| delivery key | `<ns>/<role>/<device>/32=enc/<id>`, role `admin` or `member` | that device's key | X25519 SPKI |
+| grant set | `<ns>/32=enc/32=grant/<kid>/32=set/v=<ms>` | the root device's admin key | concatenated 16-octet `<r>` values |
+| grant | `<ns>/32=enc/32=grant/<kid>/<r>`, `<r>` 16 random octets | the root device's admin key | `ENC_GRANT` |
+
+`<kid>` is the `<id>` of the key granted. The escrow key's `<id>` is not
+random: it is the 16 lowercase hex of SHA-256(the kit's Ed25519 public)[..8],
+so a kit revoke or a recovery tells the escrow kit from the context alone.
+Nothing but certificates is published under `…/32=enc/KEY/` or
+`…/32=enc/ESCROW/`.
+
+| TLV | Number | Parity | Value |
+|---|---|---|---|
+| `ENC_GRANT` | `0x0408` | even, non-critical | `Name` (the key granted) ‖ `ENC_WRAP` |
+| `ENC_WRAP` | `0x0409` | odd, critical | `ephemeral(32) ‖ nonce(12) ‖ tag(16) ‖ ct(32)`, exactly 92 octets, sealed to the delivery or escrow key with the grant Data's Name TLV as AAD |
+| `ENC_DELIVERY` | `0x040C` | even, non-critical | the delivery-key Data (wire), signed by the joiner's device key |
+
+An `ENC_WRAP` that is not 92 octets, or a `Name` that is not a code-3 or
+retired key's shape, MUST refuse the grant.
+
+**Listing.** Zero code-3 entries refuse `enc-no-key`; two or more refuse
+`enc-ambiguous`; a code-3 Name not of the shape `<ns>/32=enc/KEY/<id>`
+refuses `enc-misnamed`. A second code-4 entry, or a misnamed one, refuses
+the escrow only. The context is root-signed, so a stolen CA can certify a
+key but never list it.
+
+**Resolution.** One resolver, in order, first failure wins: the listing;
+the certificate's name is `<listed key>/NDNCERT/v=<N>` (`enc-misnamed`);
+its content is an X25519 SPKI (`enc-wrong-key-type`); neither key nor
+certificate is revoked in the context (`enc-revoked`); now ≤ NotAfter
+(`enc-expired`); the certificate chains to an anchor of the context
+through the CA (`enc-unchained`).
+
+**Rotation.** Every version that revokes a device key of any role, the
+escrow key or the code-3 key MUST replace the code-3 entry. A builder
+refuses `enc-rotation-required` otherwise. A revoked device's rotation puts
+the old key in `Revocation`, without a cut. After a recovery, the old key
+is revoked when the old root is compromised and retired (not revoked) when
+it was destroyed. Devices keep old private halves to open old data.
+
+**Order.** The root device makes the new key durably, certifies it, seals
+one grant per target, signs the version, hands it over, then publishes the
+certificate, the grants and the grant set. Grants not yet published are
+kept and published at the next start.
+
+**Targets.** A grant goes to every known delivery key of an admin or member
+device that is not revoked in the new version, not revoked by the CA and
+not pending its end, and to the escrow key when listed. Each grant set
+version lists every `<r>` for its `<kid>`. Guest and node devices are never
+targets; a delivery key under their names is refused (`enc-delivery-role`).
+At each root-device start and after each rotation, a catch-up pass fetches
+the delivery keys of the devices it knows and grants the current key to
+any that lack one. After a recovery, surviving devices are not re-paired:
+the recovered root also grants to every unrevoked admin or member device
+named by the certificates it holds or fetches under the context. The
+recovery itself has no network, so it grants only the recovered root's own
+delivery key; the catch-up pass at the recovered root's first start grants
+the rest, and later passes grant those not yet reachable.
+
+**Devices and serving.** An admin or member device makes its delivery key
+at enrolment, or at its first start on this version, and serves it signed by
+its device key. On adopting a version whose code-3 key it does not hold, it
+fetches the grant set, then each grant, and opens them until one opens; the
+opened secret MUST match the certificate (`enc-grant-bad`). If none opens it
+logs `enc-grant-missing`. Every node that adopts the context also serves
+the code-3 and code-4 certificates, grant sets and grants of the versions
+it holds.
+
+**Pairing and escrow.** A joiner sends `ENC_DELIVERY` in NEW; the CA
+answers with a grant in SUCCESS ([pairing.md](pairing.md)). An opt-in
+escrow on a word or file kit adds a code-4 entry and grants to it, for the
+current key and every held past key ([recovery-kit.md](recovery-kit.md)).
+
+**`agree`.** A held key answers `HKDF-SHA256(ss, salt, "ndn-agree-v1/" ‖
+info)`, never `ss`. It refuses a low-order or non-canonical ephemeral
+(`agree-bad-point`), salt over 64 or info over 256 octets
+(`agree-bad-input`), and unknown, absent or unheld keys (`agree-unknown-key`,
+`agree-no-key`, `agree-key-not-held`). No other label begins with
+`ndn-agree-v1/`.
 
 ### 3.4 Decoder rules
 

@@ -413,6 +413,24 @@ the continuity rule against `N` before it is handed over.
 Several kits may coexist. Every later version MUST carry over every
 `KeyRole` entry it does not deliberately change.
 
+**Escrow (opt-in).** `create` takes `escrow` (off by default). A `yubikey`
+kit with escrow is refused `escrow-unsupported-kit` before anything is
+generated. For `words` and `file`, the escrow key is
+`HKDF-SHA256(ikm = seed, salt = none, info = "ndn/enc-escrow")`, clamped, as
+an X25519 secret. In the same version the CA certifies it, a `KeyRole` entry
+with code `4` lists it, and it gets grants of the current person encryption
+key and of every retired or revoked key the root device holds
+(trust-context.md §3.3.14); every later rotation grants to it too. A context
+lists at most one escrow key: a second escrow kit is refused
+`escrow-exists` (revoke the escrow kit first). Revoking the escrow kit, or a
+compromised recovery that does not keep it, drops code 4, revokes the escrow
+key without a cut and rotates the person encryption key. A recovery with the
+escrow kit opens every grant addressed to the escrow key and keeps those
+keys as retired. Creation, in the CLI and the TUI, prints exactly: for a file
+kit "anyone with this file and its passphrase can open everything sealed to
+you"; for a word kit "anyone with these words can open everything sealed to
+you".
+
 ### 5.2 Revoke
 
 Version `N+1` = the content of `N`, with these changes:

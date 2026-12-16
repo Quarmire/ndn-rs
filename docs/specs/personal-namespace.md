@@ -280,6 +280,18 @@ replaces the hex. Any other malformed entry is refused
   with role `recovery-anchor` (context TLV `KeyRole`, 0x041E); file kits are
   an `ndn-trust://bag` envelope that also names the namespace and its
   expected fingerprint (**have**: F7).
+- **Person encryption key** (NEW, R47) — one X25519 key per person, listed
+  with KeyRole `3`, certified by the CA, given to admin and member devices by
+  grants (trust-context.md §3.3.14):
+
+  | What | Name | Signed by |
+  |---|---|---|
+  | encryption key | `<ns>/32=enc/KEY/<id>` | never signs |
+  | its certificate | `<ns>/32=enc/KEY/<id>/NDNCERT/v=<N>` (X25519 SPKI) | the CA key |
+  | escrow key, certificate | `<ns>/32=enc/ESCROW/<id>`, `…/NDNCERT/v=<N>` | the CA key |
+  | delivery key | `<ns>/<role>/<device>/32=enc/<id>`, role `admin` or `member` | that device's key |
+  | grant set | `<ns>/32=enc/32=grant/<kid>/32=set/v=<ms>` | the root device's admin key |
+  | grant | `<ns>/32=enc/32=grant/<kid>/<r>` (`ENC_GRANT`) | the root device's admin key |
 
 ## 4. Generated trust schema
 

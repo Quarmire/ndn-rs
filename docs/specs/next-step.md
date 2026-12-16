@@ -97,12 +97,35 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-security` `SuspectMarks` | `FixRequest` 5 | `Validator::suspect` of a trust anchor's key (a root is replaced by a new context version) |
 | `ndn-security` `SuspectMarks` | `FixRequest` 6 | `suspect` with `since` after this device's clock |
 | `ndn-security` `SuspectMarks` | `FixRequest` 7 | `cut_candidates` over records of two public keys of the key |
+| `ndn-security` `person_enc` | `AskOwner` 1 | `enc-no-key`: the context lists no person encryption key (KeyRole 3) |
+| `ndn-security` `person_enc` | `AskOwner` 2 | `enc-ambiguous`: the context lists two or more KeyRole 3 entries |
+| `ndn-security` `person_enc` | `AskOwner` 3 | `enc-misnamed`: a listed or certified name of the wrong shape |
+| `ndn-security` `person_enc` | `AskOwner` 4 | `enc-wrong-key-type`: the certificate's content is not an X25519 SPKI |
+| `ndn-security` `person_enc` | `AskOwner` 5 | `enc-unchained`: the certificate does not chain to an anchor of the context |
+| `ndn-security` `person_enc` | `AskOwner` 6 | `enc-revoked`: the key or its certificate is revoked in the context |
+| `ndn-security` `person_enc` | `RetryLater` 1 | `enc-expired`: the certificate is past NotAfter; the person's root device must be online to renew it |
+| `ndn-security` `EncKeys` | `RetryLater` 2 | `enc-grant-missing`: no held grant for the current key opens |
+| `ndn-security` `EncKeys` | `FixRequest` 8 | `enc-grant-bad`: a grant is malformed, of the wrong length, or its secret does not match the certificate |
+| `ndn-security` `EncKeys::agree` | `FixRequest` 9 | `agree-bad-point`: a low-order or non-canonical ephemeral |
+| `ndn-security` `EncKeys::agree` | `FixRequest` 10 | `agree-bad-input`: salt over 64 or info over 256 octets |
+| `ndn-security` `EncKeys::agree` | `FixRequest` 11 | `agree-unknown-key`: the named key was never this person's |
+| `ndn-security` `EncKeys::agree` | `AskOwner` 7 | `agree-no-key`: no KeyRole 3 entry, the current key revoked, or not held |
+| `ndn-security` `EncKeys::agree`, `EncKeys::grant` | `UseOtherDevice` 1 | `agree-key-not-held`: the person's key, never received on this device (also `grant` of a key not held) |
+| `ndn-security` `EncKeys` | `FixLocal` 5 | `enc-store-failed`: the PIB secret store failed (or the RNG) |
+| `ndn-security` `EncKeys` | `FixRequest` 12 | `enc-key-held`: generate, import or apply a grant for a name already held with another secret (held keys are never replaced) |
+
+Every `Refused.why` from `person_enc` begins with its code and `": "`.
 
 ## 7. Mapping from the old taxonomies (documentation only)
 
 Two older enums exist until pin 9: ndn-heap's (`error.rs`, `A_NEXT` 0–6) and ndn-cert's
 (`report.rs`). No code maps them in stage 1. At pin 9 both enums, and heap's `heap_next()`,
 migrate to `ndn-refusal` or disappear. Until then two taxonomies exist, bounded by the freeze.
+One ndn-cert code belongs to the person encryption key: `enc-rotation-required`
+(`BumpError::EncRotationRequired` with its `report::code`), a version that revokes a key
+without rotating the person encryption key (trust-context.md §3.3.14). It stays in ndn-cert's
+taxonomy until pin 9, as do ndn-namespace's `RootError` codes `escrow-unsupported-kit`,
+`escrow-exists`, `enc-delivery-role` and `enc-schema-outdated`.
 
 | # | Class | Heap | ndn-cert |
 |---|---|---|---|
