@@ -40,12 +40,24 @@ pub(crate) fn is_key_component(c: &NameComponent) -> bool {
     c.typ == ndn_packet::tlv_type::NAME_COMPONENT && c.value.as_ref() == KEY_COMPONENT.as_bytes()
 }
 
+/// Whether `comps[i]` marks a key: the GenericNameComponent `KEY`, or
+/// `ESCROW` right under `32=enc` (a person escrow key
+/// `<ns>/32=enc/ESCROW/<id>`, [`crate::is_escrow_key_name`]).
+fn marks_key(comps: &[NameComponent], i: usize) -> bool {
+    let c = &comps[i];
+    is_key_component(c)
+        || (c.typ == ndn_packet::tlv_type::NAME_COMPONENT
+            && c.value.as_ref() == b"ESCROW"
+            && i > 0
+            && comps[i - 1] == NameComponent::keyword(Bytes::from_static(b"enc")))
+}
+
 /// Whether `name` has the certificate shape `…/KEY/<key-id>/<issuer-id>/<version>`
 /// (ndn-cxx `Certificate::isValidName`: at least four components, `KEY`
-/// fourth from last).
+/// fourth from last; or an escrow key's `32=enc/ESCROW` there).
 pub fn is_cert_name(name: &Name) -> bool {
     let comps = name.components();
-    comps.len() >= 4 && is_key_component(&comps[comps.len() - 4])
+    comps.len() >= 4 && marks_key(comps, comps.len() - 4)
 }
 
 /// The key a key or certificate name belongs to: a certificate name
@@ -71,10 +83,11 @@ pub fn new_key_name(identity: &Name) -> Result<Name, crate::TrustError> {
     Ok(identity.clone().append(KEY_COMPONENT).append(hex.as_str()))
 }
 
-/// Whether `name` has the key shape `…/KEY/<key-id>` (`KEY` second from last).
+/// Whether `name` has the key shape `…/KEY/<key-id>` (`KEY` second from
+/// last), or is an escrow key `…/32=enc/ESCROW/<id>`.
 pub fn is_key_name(name: &Name) -> bool {
     let comps = name.components();
-    comps.len() >= 2 && is_key_component(&comps[comps.len() - 2])
+    comps.len() >= 2 && marks_key(comps, comps.len() - 2)
 }
 
 /// The name of a certificate of `key_name` issued by `issuer_id` at
@@ -205,5 +218,23 @@ mod tests {
         assert!(!is_cert_name(&cert));
         assert_eq!(key_name_of(&cert), cert);
         assert!(is_cert_name(&n("/home/bob/x/KEY/k1/self/v=1")));
+    }
+
+    /// A person escrow key `<ns>/32=enc/ESCROW/<id>` is a key: its
+    /// certificates are `<key>/NDNCERT/v=<N>`, as the schema's escrow
+    /// certificate rule names them, and resolve back to it.
+    #[test]
+    fn an_escrow_key_names_v2_certificates() {
+        let key = n("/home/bob")
+            .append_component(NameComponent::keyword(Bytes::from_static(b"enc")))
+            .append("ESCROW")
+            .append("e1");
+        assert!(is_key_name(&key));
+        let cert = cert_name(&key, NDNCERT_ISSUER, 7);
+        assert_eq!(cert, key.clone().append(NDNCERT_ISSUER).append_version(7));
+        assert!(is_cert_name(&cert));
+        assert_eq!(key_name_of(&cert), key);
+        // `ESCROW` marks a key only under `32=enc`.
+        assert!(!is_key_name(&n("/home/bob/ESCROW/e1")));
     }
 }

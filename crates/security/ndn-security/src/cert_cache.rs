@@ -292,6 +292,19 @@ impl CertCache {
         self.matching(name).any(|(_, vouched)| vouched)
     }
 
+    /// Every certificate vouched for whose name is under `prefix` (a
+    /// namespace, an identity), in no particular order: a lookup in what is
+    /// held, never a fetch. For a caller that enumerates the keys a
+    /// namespace's held certificates name (a recovered root device finding
+    /// the devices of the earlier CA).
+    pub fn vouched_under(&self, prefix: &Name) -> Vec<Certificate> {
+        self.local
+            .iter()
+            .filter(|e| e.key().has_prefix(prefix))
+            .map(|e| e.value().clone())
+            .collect()
+    }
+
     /// The newest certificate vouched for under `name` (see [`get`](Self::get)), one valid now
     /// before an expired one; never an unverified one, which anyone who is asked may have
     /// served: a lookup in what is held, never a fetch. For a caller that reads a certificate's
