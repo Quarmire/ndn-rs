@@ -1512,6 +1512,27 @@ async fn m4_an_escrow_recovery_keeps_no_escrow_secret() {
     );
 }
 
+/// Review M3: after a destroyed recovery that keeps the escrow kit, the
+/// recovered root keeps the escrow key's certificate, so the recovery's
+/// rotation grants the new key to escrow as well as to its own delivery
+/// key, and so does every later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn m3_a_recovery_with_escrow_keeps_granting_to_escrow() {
+    let e = escrowed().await;
+    let recovered = e.recover(OldRoot::Destroyed).await;
+    let rotated = recovered.enc.expect("the recovery rotates");
+    assert!(
+        enc::certificate(e.new_dir.path(), &ns(), &e.escrow)
+            .unwrap()
+            .is_some(),
+        "the recovered root keeps the escrow certificate"
+    );
+    assert_eq!(
+        rotated.grants, 2,
+        "its own delivery key and escrow: {rotated:?}"
+    );
+}
+
 /// The encryption packets `pib` keeps of the namespace, by name, a grant
 /// set only in its newest version (a fetch gets that one).
 fn kept_enc_names(pib: &Path) -> std::collections::BTreeSet<Name> {

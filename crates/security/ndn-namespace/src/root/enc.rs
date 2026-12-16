@@ -999,6 +999,24 @@ pub(crate) fn open_escrowed(
     let opened = seed
         .open_escrowed(&keys, escrow, &grants)
         .map_err(refused)?;
+    // The escrow key's certificate, the one carrying this seed's escrow
+    // public key, kept as the root device that made it keeps it: every
+    // rotation of the recovered root grants to escrow while it is listed.
+    let escrow_public = seed.escrow_key();
+    let under = escrow
+        .clone()
+        .append(ndn_security::cert_name::NDNCERT_ISSUER);
+    if let Some(cert) = kept
+        .iter()
+        .filter(|d| {
+            d.name.has_prefix(&under)
+                && d.content().and_then(|c| ndn_security::unwrap_x25519(c)) == Some(escrow_public)
+        })
+        .max_by_key(|d| version(d))
+    {
+        keep_certificate(pib.root(), ns, cert.raw())
+            .map_err(|e| local("the escrow key's certificate was not kept", e))?;
+    }
     tracing::info!(target: "security", namespace = %ns, opened = opened.len(), "opened the keys sealed to the escrow key");
     Ok(opened)
 }
