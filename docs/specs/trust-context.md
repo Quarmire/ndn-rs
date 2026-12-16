@@ -1023,6 +1023,8 @@ it holds.
 answers with a grant in SUCCESS ([pairing.md](pairing.md)). An opt-in
 escrow on a word or file kit adds a code-4 entry and grants to it, for the
 current key and every held past key ([recovery-kit.md](recovery-kit.md)).
+A recovery with that kit derives the escrow secret for one call
+(`EncKeys::open_escrowed`) and never stores it on any device.
 
 **`agree`.** A held key answers `HKDF-SHA256(ss, salt, "ndn-agree-v1/" ‖
 info)`, never `ss`. It refuses a low-order or non-canonical ephemeral

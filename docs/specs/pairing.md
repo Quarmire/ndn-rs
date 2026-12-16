@@ -356,8 +356,9 @@ introduction surface is open while "an offer or a pairing code is open"
 before NEW and puts `ENC_DELIVERY` (`0x040C`: the delivery-key Data, signed by
 its device key) in the NEW body after `cert_request`; a CA without it skips
 the field. The CA keeps it with the pending request. On SUCCESS for an admin
-or member subject, it checks the Data (name under the requested identity,
-signed by the `cert_request`'s key, X25519 content), stores it, seals and
+or member subject, it checks the Data (named `<identity>/32=enc/<id>` under
+the requested identity, KeyLocator naming the requested key, signed by the
+`cert_request`'s key, X25519 content), stores it, seals and
 publishes one grant of the current key, and appends the grant Data as
 `enc_grant` to the SUCCESS answer, inside the session envelope; an older
 joiner skips it. A guest or node subject's `ENC_DELIVERY` is ignored. A

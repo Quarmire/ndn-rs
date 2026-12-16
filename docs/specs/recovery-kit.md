@@ -425,8 +425,10 @@ lists at most one escrow key: a second escrow kit is refused
 `escrow-exists` (revoke the escrow kit first). Revoking the escrow kit, or a
 compromised recovery that does not keep it, drops code 4, revokes the escrow
 key without a cut and rotates the person encryption key. A recovery with the
-escrow kit opens every grant addressed to the escrow key and keeps those
-keys as retired. Creation, in the CLI and the TUI, prints exactly: for a file
+escrow kit derives the escrow secret for that call only, never storing it on
+any device (`RecoverySeed::open_escrowed`), opens every verified grant
+addressed to the escrow key whose secret matches its key's certificate, and
+keeps those keys as retired. Creation, in the CLI and the TUI, prints exactly: for a file
 kit "anyone with this file and its passphrase can open everything sealed to
 you"; for a word kit "anyone with these words can open everything sealed to
 you".
