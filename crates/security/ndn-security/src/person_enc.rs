@@ -252,7 +252,7 @@ impl SignedTrustContext {
         Ok(EncListing { key, escrow })
     }
 
-    /// The recovery anchor (KeyRole 2) this context lists whose escrow key
+    /// The recovery anchor (KeyRole code 1) this context lists whose escrow key
     /// ([`escrow_key_name`]) is its code-4 key, if any.
     pub fn escrow_kit(&self) -> Option<Name> {
         let escrow = self.keys_with_role(KeyRole::ESCROW).next()?;
