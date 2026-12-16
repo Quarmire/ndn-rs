@@ -196,6 +196,7 @@ pub fn init_namespace(
         EnrollmentHint::namespace_default(),
         LinkPolicy::default(),
         Vec::new(),
+        None,
     ))
 }
 
@@ -225,6 +226,7 @@ pub fn init_self_certifying(
         EnrollmentHint::namespace_default(),
         LinkPolicy::default(),
         Vec::new(),
+        None,
     ))
 }
 
@@ -443,7 +445,7 @@ fn refuse_self_certifying(namespace: &Name) -> Result<(), NamespaceInitError> {
 /// by `mgr` (in memory or a hardware signer registered with it). The
 /// `root_device_keys` (the CA and admin keys that will live beside the root)
 /// get the [`KeyRole::ROOT_DEVICE`] role in the context, which advertises
-/// `relays`.
+/// `relays` and lists `enc_key` as [`KeyRole::PERSON_ENCRYPTION`] when given.
 ///
 /// Given `genesis_check`, the namespace is self-certifying: the root first
 /// signs its genesis ([`sign_genesis`]), whose anchor certificate is the
@@ -458,6 +460,7 @@ async fn build_namespace(
     hint: EnrollmentHint,
     link: LinkPolicy,
     relays: Vec<AdvertisedRelay>,
+    enc_key: Option<&Name>,
 ) -> Result<NamespaceInit, NamespaceInitError> {
     let anchor_key = root_key_name(namespace);
     let signer = mgr.get_signer_sync(&anchor_key)?;
@@ -489,6 +492,9 @@ async fn build_namespace(
     }
     for key in root_device_keys {
         context = context.with_key_role(KeyRole::ROOT_DEVICE, key.clone());
+    }
+    if let Some(key) = enc_key {
+        context = context.with_key_role(KeyRole::PERSON_ENCRYPTION, key.clone());
     }
     for role in Role::DATA_REQUIRES_CUT {
         context = context.with_data_requires_cut(role.as_str());
@@ -541,6 +547,10 @@ pub struct PersistedNamespace {
     pub device_cert_path: PathBuf,
     /// Where the root key lives now.
     pub root_store: RootStore,
+    /// The certificate of the person encryption key the first version
+    /// lists ([`NamespacePolicies::enc_key`]), issued by the new CA;
+    /// `None` when none was given. Not stored: the caller keeps it.
+    pub enc_cert: Option<Data>,
 }
 
 /// Why [`init_namespace_in_pib`] failed.
@@ -824,6 +834,7 @@ async fn init_in_pib(
         policies.approval.to_hint(),
         policies.link.clone(),
         policies.relays.clone(),
+        policies.enc_key.as_ref().map(|k| &k.key),
     )
     .await?;
     let root_store = pending.commit(pib, namespace, &init.anchor)?;
@@ -852,6 +863,14 @@ async fn init_in_pib(
         ndn_security::cert_name::NDNCERT_ISSUER,
     )
     .await?;
+    let enc_cert = match &policies.enc_key {
+        Some(enc) => Some(
+            certify_enc_key(&mgr, &enc.key, enc.spki, &ca_key, ENC_CERT_VALIDITY_MS)
+                .await
+                .map_err(|e| TrustError::KeyStore(e.to_string()))?,
+        ),
+        None => None,
+    };
 
     let io = |path: &Path| {
         let path = path.to_path_buf();
@@ -887,6 +906,7 @@ async fn init_in_pib(
         anchor_cert_path,
         device_cert_path,
         root_store,
+        enc_cert,
     })
 }
 

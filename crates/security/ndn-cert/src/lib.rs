@@ -54,8 +54,8 @@ pub use attestation::{
 };
 pub use ca::{CaConfig, CaRevocation, CaState, IssuedObserver};
 pub use ca_policy::{
-    ChallengeOrder, ChallengeSlot, NamespacePolicies, PolicyError, PolicyInput, SchemaPlanError,
-    SchemaUpdatePlan, challenge_order, plan_schema_update, same_link_policy,
+    ChallengeOrder, ChallengeSlot, EncKeyInit, NamespacePolicies, PolicyError, PolicyInput,
+    SchemaPlanError, SchemaUpdatePlan, challenge_order, plan_schema_update, same_link_policy,
 };
 pub use challenge::device_approval::DeviceApprovalChallenge;
 pub use challenge::email::{EmailChallenge, EmailSender};

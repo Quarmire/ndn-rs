@@ -1050,3 +1050,54 @@ async fn a_held_namespace_takes_a_recovery_from_a_link_only_by_continuity() {
     assert!(matches!(res, Ok(ContextRefresh::Updated(_))), "{res:?}");
     assert_eq!(node.version_of(&ns), Some(v + 2));
 }
+
+/// A namespace made with a person encryption key lists it as code 3 in its
+/// first version and carries its X25519 certificate issued by the new CA
+/// (stage 1d: `root::init` names the key; the first version lists it).
+#[tokio::test]
+async fn a_first_version_lists_the_person_key_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+    let key = n("/home/bob/32=enc/KEY/0011223344556677");
+    let spki = ndn_security::wrap_x25519(&[9; 32]);
+    let policies = ndn_cert::NamespacePolicies {
+        enc_key: Some(ndn_cert::EncKeyInit {
+            key: key.clone(),
+            spki,
+        }),
+        ..Default::default()
+    };
+    let out = ndn_cert::init_namespace_in_pib_with(
+        &pib,
+        &n("/home/bob"),
+        "desk",
+        false,
+        &NewRootStore::File,
+        &policies,
+    )
+    .await
+    .unwrap();
+    let listed: Vec<_> = out
+        .init
+        .context
+        .keys_with_role(KeyRole::PERSON_ENCRYPTION)
+        .cloned()
+        .collect();
+    assert_eq!(listed, vec![key.clone()]);
+    let cert = out.enc_cert.expect("the key's certificate");
+    assert!(cert.name.has_prefix(&key.clone().append("NDNCERT")));
+    assert_eq!(cert.content().map(|c| c.to_vec()), Some(spki.to_vec()));
+
+    let other = tempfile::tempdir().unwrap();
+    let pib = FilePib::create(other.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+    let plain = init_namespace_in_pib(&pib, &n("/home/alice"), "desk", false, &NewRootStore::File)
+        .await
+        .unwrap();
+    assert!(plain.enc_cert.is_none());
+    let listed = plain
+        .init
+        .context
+        .keys_with_role(KeyRole::PERSON_ENCRYPTION)
+        .count();
+    assert_eq!(listed, 0);
+}

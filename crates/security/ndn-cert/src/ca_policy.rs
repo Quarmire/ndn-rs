@@ -53,7 +53,8 @@ pub struct PolicyInput {
 
 /// What a new namespace's first trust context advertises
 /// ([`PolicyInput::new_namespace_policies`]); by default
-/// [`ApprovalPolicy::new_namespace`], the default link policy, no relay.
+/// [`ApprovalPolicy::new_namespace`], the default link policy, no relay,
+/// no person encryption key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamespacePolicies {
     /// Which roles enroll only on an admin's approval.
@@ -62,6 +63,19 @@ pub struct NamespacePolicies {
     pub link: LinkPolicy,
     /// The relays every member learns.
     pub relays: Vec<AdvertisedRelay>,
+    /// The person encryption key the first version lists (KeyRole 3,
+    /// stage 1d), made by the root device before the namespace is; its
+    /// certificate is issued by the new CA
+    /// ([`PersistedNamespace::enc_cert`](crate::PersistedNamespace)).
+    pub enc_key: Option<EncKeyInit>,
+}
+
+/// A person encryption key a new namespace lists from its first version:
+/// its name (`<ns>/32=enc/KEY/<id>`) and X25519 SPKI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncKeyInit {
+    pub key: Name,
+    pub spki: [u8; ndn_security::X25519_SPKI_LEN],
 }
 
 impl Default for NamespacePolicies {
@@ -70,6 +84,7 @@ impl Default for NamespacePolicies {
             approval: ApprovalPolicy::new_namespace(),
             link: LinkPolicy::default(),
             relays: Vec::new(),
+            enc_key: None,
         }
     }
 }
@@ -352,6 +367,7 @@ impl PolicyInput {
                 .link_policy(&LinkPolicy::default())?
                 .unwrap_or_default(),
             relays: self.advertised_relays(namespace)?.unwrap_or_default(),
+            enc_key: None,
         })
     }
 
@@ -790,6 +806,7 @@ mod tests {
                 approval: ApprovalPolicy::new_namespace(),
                 link: link.clone(),
                 relays: Vec::new(),
+                enc_key: None,
             }
         );
 
