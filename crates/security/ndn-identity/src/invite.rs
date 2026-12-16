@@ -35,6 +35,7 @@ pub async fn enroll_with_invite_via_engine(
     keyring: &Arc<Keyring>,
     invite: &InviteLink,
     device_key: Arc<dyn Signer>,
+    enc_delivery: Option<bytes::Bytes>,
 ) -> Result<InviteEnrollment, InviteEnrollFailure> {
     let validator = engine.validator();
     let mut exchange = EngineExchange::new(engine);
@@ -44,6 +45,7 @@ pub async fn enroll_with_invite_via_engine(
         &mut exchange,
         invite,
         device_key,
+        enc_delivery,
     )
     .await
 }

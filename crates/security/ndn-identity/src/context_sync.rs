@@ -997,6 +997,7 @@ mod tests {
             root_signer.as_ref(),
             &root.init.context_data,
             &kit,
+            None,
             &ndn_cert::KeysToEnd::default(),
             None,
         )
@@ -1105,6 +1106,7 @@ mod tests {
             root_signer.as_ref(),
             &root.init.context_data,
             &kit,
+            None,
             &ndn_cert::KeysToEnd::default(),
             None,
         )

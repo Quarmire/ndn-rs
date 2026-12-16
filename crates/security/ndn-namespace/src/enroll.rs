@@ -655,6 +655,7 @@ pub async fn enroll_by_invite(
         p.keyring(),
         invite,
         Arc::clone(&signer),
+        None,
     )
     .await
     {
@@ -766,6 +767,7 @@ pub async fn enroll_by_approval(
         None,
         token.as_deref(),
         join.as_ref(),
+        None,
     )
     .await;
     match poll {

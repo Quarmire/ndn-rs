@@ -150,6 +150,7 @@ async fn enroll(
         &mut root_dev.wire.clone(),
         &invite,
         key,
+        None,
     )
     .await
     .map(|e| e.issued.cert)

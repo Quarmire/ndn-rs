@@ -1563,6 +1563,7 @@ dependencies = [
  "hkdf 0.13.0",
  "libc",
  "ndn-packet",
+ "ndn-refusal",
  "ndn-security",
  "ndn-tlv",
  "ndn-trust-envelope",

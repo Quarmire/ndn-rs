@@ -433,6 +433,7 @@ async fn the_name_survives_a_recovery_after_a_compromise() {
         alice.root().await.as_ref(),
         alice.v2(),
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -517,6 +518,7 @@ async fn an_inline_later_version_of_a_namespace_not_held_is_reached_from_its_gen
         alice.root().await.as_ref(),
         alice.v2(),
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -579,6 +581,7 @@ async fn the_name_survives_its_root_moving_to_a_p256_key() {
         alice.root().await.as_ref(),
         alice.v2(),
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -652,6 +655,7 @@ async fn a_long_line_after_a_recovery_is_followed_whatever_its_length() {
         alice.root().await.as_ref(),
         alice.v2(),
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )

@@ -301,6 +301,8 @@ where
                 Ok(Some(params))
             }
         },
+        // A renewal carries no delivery key: the key's grants stand.
+        None,
     )
     .await
     .map_err(|e| RenewalError::from_cert(e, &ca_prefix, &cert_name))?;

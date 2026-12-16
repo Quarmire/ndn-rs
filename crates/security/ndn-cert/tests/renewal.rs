@@ -153,6 +153,7 @@ async fn enroll(ns: &Namespace, role: &str, token: &str, device: &str, seed: u8)
         &mut CaWire(Arc::clone(&ns.ca)),
         &invite,
         Arc::clone(&key),
+        None,
     )
     .await
     .map_err(|f| f.error)

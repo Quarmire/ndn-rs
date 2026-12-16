@@ -46,6 +46,7 @@ pub async fn poll_approval_via_engine(
     resume: Option<&str>,
     token: Option<&str>,
     join: Option<&ndn_cert::approval::PairJoin>,
+    enc_delivery: Option<bytes::Bytes>,
 ) -> Result<ApprovalPoll, ApprovalEnrollError> {
     let mut exchange = EngineExchange::new(engine);
     ndn_cert::poll_approval(
@@ -57,6 +58,7 @@ pub async fn poll_approval_via_engine(
         resume,
         token,
         join,
+        enc_delivery,
     )
     .await
 }

@@ -113,6 +113,7 @@ async fn add_word_kit(root_dev: &RootDevice, held: &Data) -> (RecoverySeed, Data
         root_dev.root().await.as_ref(),
         held,
         &anchor,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -193,7 +194,8 @@ async fn a_kit_never_contains_or_stores_the_root_key() {
     let opened = FileKit::read(file.path())
         .unwrap()
         .open(&RootSecret::new(b"kit".to_vec()))
-        .unwrap();
+        .unwrap()
+        .signer(&n("/home/bob"));
     assert_eq!(opened.public_key_bytes(), kit.public_key_bytes());
     let sealed = opened.to_pkcs8_der().unwrap();
     assert!(!contains(&sealed, &root_seed));
@@ -204,6 +206,7 @@ async fn a_kit_never_contains_or_stores_the_root_key() {
         root_dev.root().await.as_ref(),
         &held,
         &anchor,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -343,6 +346,114 @@ fn x10_escrow_key_is_hkdf_of_the_seed() {
     assert_ne!(
         seed.escrow_key().as_slice(),
         seed.signer(&Name::root()).public_key_bytes().as_slice()
+    );
+}
+
+/// A new kit's recovery anchor.
+async fn new_kit_anchor() -> Certificate {
+    recovery_anchor(Arc::new(
+        RecoverySeed::generate().unwrap().signer(&n("/home/bob")),
+    ))
+    .await
+    .unwrap()
+}
+
+/// An escrow kit's version lists its escrow key as code 4, at most once: a
+/// second escrow key, or one not named `<ns>/32=enc/ESCROW/<id>`, is refused
+/// and nothing is signed (stage 1d rule 10).
+#[tokio::test]
+async fn an_escrow_kit_lists_its_escrow_key_once() {
+    let root_dev = RootDevice::new().await;
+    let (_, held) = root_dev.held();
+    let escrow = n("/home/bob/32=enc/ESCROW/0011223344556677");
+    let bump = add_recovery_anchor(
+        root_dev.root().await.as_ref(),
+        &held,
+        &new_kit_anchor().await,
+        Some(&escrow),
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let listed: Vec<_> = bump
+        .context
+        .keys_with_role(KeyRole::ESCROW)
+        .cloned()
+        .collect();
+    assert_eq!(listed, vec![escrow.clone()]);
+
+    let second = add_recovery_anchor(
+        root_dev.root().await.as_ref(),
+        &bump.data,
+        &new_kit_anchor().await,
+        Some(&n("/home/bob/32=enc/ESCROW/8899aabbccddeeff")),
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(second, Err(RecoveryError::Escrow(_))),
+        "{second:?}"
+    );
+    let misnamed = add_recovery_anchor(
+        root_dev.root().await.as_ref(),
+        &held,
+        &new_kit_anchor().await,
+        Some(&n("/home/bob/32=enc/KEY/0011223344556677")),
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(misnamed, Err(RecoveryError::Escrow(_))),
+        "{misnamed:?}"
+    );
+}
+
+/// The escrow secret goes from the seed into `EncKeys` without the seed
+/// leaving `RecoverySeed`; the key held is the one `escrow_key` names.
+#[test]
+fn import_escrow_holds_the_seeds_escrow_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let pib =
+        Arc::new(FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap());
+    let keys = ndn_security::EncKeys::open(pib);
+    let seed = RecoverySeed::from_words(VECTOR).unwrap();
+    let name = n("/home/bob/32=enc/ESCROW/0011223344556677");
+    assert_eq!(seed.import_escrow(&keys, &name).unwrap(), seed.escrow_key());
+    let held = keys.held().unwrap();
+    assert!(held.iter().any(|(k, _)| *k == name), "{held:?}");
+}
+
+/// A file kit opens to its seed: the same recovery key and escrow key as
+/// the seed it was sealed from.
+#[tokio::test]
+async fn a_file_kit_opens_to_its_seed() {
+    let root_dev = RootDevice::new().await;
+    let (_, held) = root_dev.held();
+    let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
+    let anchor = recovery_anchor(Arc::new(seed.signer(&n("/home/bob"))))
+        .await
+        .unwrap();
+    let public = ndn_cert::kit_public(
+        root_dev.pib.root(),
+        &n("/home/bob"),
+        Some(&with_kit),
+        &anchor.key_name(),
+        &anchor.public_key,
+    )
+    .unwrap();
+    let passphrase = RootSecret::new(b"correct horse".to_vec());
+    let uri = seal_file_kit(&seed, &anchor, &n("/home/bob"), &public, &passphrase).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kit");
+    std::fs::write(&path, format!("{uri}\n")).unwrap();
+    let opened = FileKit::read(&path).unwrap().open(&passphrase).unwrap();
+    assert_eq!(opened.escrow_key(), seed.escrow_key());
+    assert_eq!(
+        opened.signer(&n("/home/bob")).public_key_bytes(),
+        seed.signer(&n("/home/bob")).public_key_bytes()
     );
 }
 

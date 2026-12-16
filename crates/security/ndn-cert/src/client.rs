@@ -393,6 +393,7 @@ where
         validity_secs,
         challenge_type,
         respond,
+        None,
     )
     .await?;
     session
@@ -402,7 +403,10 @@ where
 }
 
 /// [`enroll`], returning the completed session; fetch the certificate by its
-/// [`issued_cert_name`](EnrollmentSession::issued_cert_name).
+/// [`issued_cert_name`](EnrollmentSession::issued_cert_name). `enc_delivery`,
+/// the device's delivery-key Data (stage 1d rule 9), rides in NEW
+/// ([`EnrollmentSession::set_enc_delivery`]); the grant the SUCCESS carries
+/// is [`EnrollmentSession::enc_grant`].
 pub async fn run_session<E, F, Fut>(
     exchange: &mut E,
     ca_prefix: &Name,
@@ -410,6 +414,7 @@ pub async fn run_session<E, F, Fut>(
     validity_secs: u64,
     challenge_type: &str,
     respond: F,
+    enc_delivery: Option<Bytes>,
 ) -> Result<EnrollmentSession, CertError>
 where
     E: CaExchange + ?Sized,
@@ -423,6 +428,7 @@ where
         validity_secs,
         challenge_type,
         respond,
+        enc_delivery,
     )
     .await?;
     if complete {
@@ -436,8 +442,9 @@ where
     ))
 }
 
-/// NEW, then CHALLENGE rounds while `respond` supplies parameters. Returns
-/// the session and whether it completed (`false`: `respond` stopped).
+/// NEW (carrying `enc_delivery` when given), then CHALLENGE rounds while
+/// `respond` supplies parameters. Returns the session and whether it
+/// completed (`false`: `respond` stopped).
 async fn drive<E, F, Fut>(
     exchange: &mut E,
     ca_prefix: &Name,
@@ -445,6 +452,7 @@ async fn drive<E, F, Fut>(
     validity_secs: u64,
     challenge_type: &str,
     mut respond: F,
+    enc_delivery: Option<Bytes>,
 ) -> Result<(EnrollmentSession, bool), CertError>
 where
     E: CaExchange + ?Sized,
@@ -452,6 +460,9 @@ where
     Fut: Future<Output = Result<Option<serde_json::Map<String, serde_json::Value>>, CertError>>,
 {
     let mut session = EnrollmentSession::new(signer.key_name().clone(), signer, validity_secs);
+    if let Some(delivery) = enc_delivery {
+        session.set_enc_delivery(delivery);
+    }
 
     let new_body = session.new_request_body().await?;
     let new_name = ca_prefix.clone().append("CA").append("NEW");
@@ -514,8 +525,12 @@ where
 /// The outcome of [`one_challenge_round`].
 #[derive(Debug)]
 pub enum ChallengeExchange {
-    /// The CA issued a certificate of this name.
-    Issued(Name),
+    /// The CA issued the certificate `cert`; `enc_grant`, the person-key
+    /// grant Data its SUCCESS carried ([`EnrollmentSession::enc_grant`]).
+    Issued {
+        cert: Name,
+        enc_grant: Option<Bytes>,
+    },
     /// The CA answered challenge / pending: its status message and the
     /// parameters it returned.
     Pending {
@@ -528,6 +543,7 @@ pub enum ChallengeExchange {
 /// round carrying `params` — for a challenge the requester resumes in a
 /// later, fresh exchange rather than in this session (e.g. waiting for an
 /// admin's `device-approval`). A refusal is an error as for [`enroll`].
+/// `enc_delivery` rides in NEW as for [`run_session`].
 pub async fn one_challenge_round<E>(
     exchange: &mut E,
     ca_prefix: &Name,
@@ -535,6 +551,7 @@ pub async fn one_challenge_round<E>(
     validity_secs: u64,
     challenge_type: &str,
     params: serde_json::Map<String, serde_json::Value>,
+    enc_delivery: Option<Bytes>,
 ) -> Result<ChallengeExchange, CertError>
 where
     E: CaExchange + ?Sized,
@@ -547,14 +564,18 @@ where
         validity_secs,
         challenge_type,
         |_| std::future::ready(Ok(params.take())),
+        enc_delivery,
     )
     .await?;
     if complete {
-        return session
+        let cert = session
             .issued_cert_name()
             .cloned()
-            .map(ChallengeExchange::Issued)
-            .ok_or_else(|| CertError::InvalidRequest("no issued cert name on success".into()));
+            .ok_or_else(|| CertError::InvalidRequest("no issued cert name on success".into()))?;
+        return Ok(ChallengeExchange::Issued {
+            cert,
+            enc_grant: session.enc_grant().cloned(),
+        });
     }
     Ok(ChallengeExchange::Pending {
         status: session

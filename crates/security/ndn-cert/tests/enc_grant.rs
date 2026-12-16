@@ -203,3 +203,84 @@ async fn a_delivery_key_not_bound_to_the_requester_is_refused() {
 
     assert!(grants.seen.lock().is_empty());
 }
+
+/// Routes the driver's Interests straight into a `CaState`.
+struct CaWire(Arc<CaState>);
+
+impl ndn_cert::CaExchange for CaWire {
+    async fn express(
+        &mut self,
+        interest_wire: Bytes,
+    ) -> Result<ndn_packet::Data, ndn_cert::CertError> {
+        let proto = ndn_cert::CertError::Transport;
+        let interest = ndn_packet::Interest::decode(interest_wire)
+            .map_err(|e| proto(format!("decode: {e:?}")))?;
+        let comps = interest.name.components();
+        let verb = |v: &[u8]| comps.iter().position(|c| c.value.as_ref() == v);
+        let params = || interest.app_parameters().cloned().unwrap_or_default();
+        let body = if verb(b"NEW").is_some() {
+            self.0.handle_new(&params()).await?
+        } else if let Some(i) = verb(b"CHALLENGE") {
+            let rid: String = comps[i + 1]
+                .value
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            self.0.handle_challenge(&rid, &params()).await?
+        } else {
+            return Err(proto(format!("unexpected {}", interest.name)));
+        };
+        let reply = DataBuilder::new(interest.name.as_ref().clone(), &body).sign_digest_sha256();
+        ndn_packet::Data::decode(reply).map_err(|e| proto(format!("{e:?}")))
+    }
+}
+
+/// The drivers carry the delivery key in NEW and return the SUCCESS grant
+/// (stage 1d rule 9): one round of `one_challenge_round`, the path the
+/// approval poll takes, and `run_session`, the invite path's.
+#[tokio::test]
+async fn the_drivers_send_the_delivery_key_and_return_the_grant() {
+    let grants = Arc::new(FakeGrants {
+        grant: grant_wire(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ca = make_ca(grants.clone());
+    let key = n("/home/bob/member/phone/KEY/k1");
+    let signer = Arc::new(Ed25519Signer::from_seed(&[7; 32], key.clone()));
+    let name = n("/home/bob/member/phone/32=enc/abcd");
+    let wire = delivery(&name, [9; 32], &signer);
+
+    let mut exchange = CaWire(Arc::clone(&ca));
+    let issued = ndn_cert::client::one_challenge_round(
+        &mut exchange,
+        &n("/home/bob/CA"),
+        signer.clone(),
+        86_400,
+        "nop",
+        serde_json::Map::new(),
+        Some(wire.clone()),
+    )
+    .await
+    .unwrap();
+    match issued {
+        ndn_cert::client::ChallengeExchange::Issued { enc_grant, .. } => {
+            assert_eq!(enc_grant, Some(grant_wire()));
+        }
+        other => panic!("not issued: {other:?}"),
+    }
+
+    let mut params = Some(serde_json::Map::new());
+    let session = ndn_cert::client::run_session(
+        &mut exchange,
+        &n("/home/bob/CA"),
+        signer,
+        86_400,
+        "nop",
+        |_| std::future::ready(Ok(params.take())),
+        Some(wire),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.enc_grant(), Some(&grant_wire()));
+    assert_eq!(grants.seen.lock().len(), 2);
+}

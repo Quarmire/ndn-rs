@@ -205,6 +205,7 @@ async fn poll(
         resume,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1621,6 +1622,7 @@ async fn a_node_join_records_its_signed_endpoints_and_a_members_are_refused() {
                 None,
                 None,
                 Some(&join),
+                None,
             )
             .await
         }

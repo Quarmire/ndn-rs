@@ -212,6 +212,7 @@ async fn enroll(earlier: &Earlier) -> Device {
         &mut Net::to(&earlier.ca),
         &invite,
         Arc::clone(&key),
+        None,
     )
     .await
     .map_err(|f| f.error)

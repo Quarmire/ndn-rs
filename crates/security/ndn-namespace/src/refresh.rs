@@ -660,6 +660,7 @@ mod tests {
             root.as_ref(),
             &init.init.context_data,
             &kit,
+            None,
             &ndn_cert::KeysToEnd::default(),
             None,
         )
@@ -848,6 +849,7 @@ mod tests {
             root.as_ref(),
             &init.init.context_data,
             &kit,
+            None,
             &ndn_cert::KeysToEnd::default(),
             None,
         )

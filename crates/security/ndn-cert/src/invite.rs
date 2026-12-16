@@ -457,6 +457,10 @@ pub struct IssuedCertificate {
     /// certificate's chain at a renewal, at a later CA of the namespace that
     /// did not issue it, once nobody else serves its CA's certificate.
     pub issuers: Vec<Data>,
+    /// The person-key grant Data (wire, unverified) the CA's SUCCESS
+    /// carried for the delivery key sent in NEW (stage 1d rule 9); the
+    /// caller verifies it under the trust context before applying it.
+    pub enc_grant: Option<bytes::Bytes>,
 }
 
 /// The outcome of [`enroll_with_invite`].
@@ -542,20 +546,23 @@ where
 /// through, if any: it admits the expected context during adoption. Nothing
 /// is stored; `device_key` must be named `<identity_prefix>/<device>/KEY/<id>`
 /// ([`new_device_key_name`]). The certificate's lifetime is the CA's to
-/// decide: the request names none.
+/// decide: the request names none. `enc_delivery`, the device's
+/// delivery-key Data, rides in NEW; the grant SUCCESS carries is
+/// [`IssuedCertificate::enc_grant`].
 pub async fn enroll_with_invite<E>(
     keyring: &Arc<Keyring>,
     forwarder: Option<&Validator>,
     exchange: &mut E,
     invite: &InviteLink,
     device_key: Arc<dyn Signer>,
+    enc_delivery: Option<bytes::Bytes>,
 ) -> Result<InviteEnrollment, InviteEnrollFailure>
 where
     E: CaExchange + Send + ?Sized,
 {
     invite.device_of_key(device_key.key_name())?;
     let adopted = ensure_invite_context(keyring, forwarder, exchange, invite).await?;
-    match issue(exchange, keyring, invite, device_key).await {
+    match issue(exchange, keyring, invite, device_key, enc_delivery).await {
         Ok(issued) => Ok(InviteEnrollment { adopted, issued }),
         Err(error) => Err(InviteEnrollFailure { adopted, error }),
     }
@@ -566,6 +573,7 @@ async fn issue<E>(
     keyring: &Arc<Keyring>,
     invite: &InviteLink,
     device_key: Arc<dyn Signer>,
+    enc_delivery: Option<bytes::Bytes>,
 ) -> Result<IssuedCertificate, InviteEnrollError>
 where
     E: CaExchange + ?Sized,
@@ -576,7 +584,7 @@ where
         serde_json::Value::String(invite.token.clone()),
     );
     let mut params = Some(params);
-    let cert_name = crate::client::enroll(
+    let session = crate::client::run_session(
         exchange,
         &invite.ca_prefix,
         Arc::clone(&device_key),
@@ -584,9 +592,16 @@ where
         0,
         "token",
         |_| std::future::ready(Ok(params.take())),
+        enc_delivery,
     )
     .await
     .map_err(|e| InviteEnrollError::from_cert(e, invite))?;
+    let cert_name = session.issued_cert_name().cloned().ok_or_else(|| {
+        InviteEnrollError::from_cert(
+            crate::CertError::InvalidRequest("no issued cert name on success".into()),
+            invite,
+        )
+    })?;
     let data = crate::client::fetch_issued_cert_via(exchange, &invite.ca_prefix, &cert_name)
         .await
         .map_err(|e| InviteEnrollError::from_cert(e, invite))?;
@@ -596,6 +611,7 @@ where
     issued.issuers = check_chain(&data, keyring, exchange, &invite.namespace)
         .await
         .map_err(|e| e.into_invite(invite))?;
+    issued.enc_grant = session.enc_grant().cloned();
     Ok(issued)
 }
 
@@ -744,6 +760,7 @@ pub(crate) async fn check_issued(
         cert,
         issuer,
         issuers: Vec::new(),
+        enc_grant: None,
     })
 }
 

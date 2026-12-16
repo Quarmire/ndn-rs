@@ -999,6 +999,7 @@ mod tests {
             root.as_ref(),
             &v1,
             &kit,
+            None,
             &ndn_cert::KeysToEnd::default(),
             None,
         )

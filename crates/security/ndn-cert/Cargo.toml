@@ -27,6 +27,7 @@ yubikey-piv = ["ndn-security/yubikey-piv"]
 ndn-tlv      = { workspace = true, features = ["std"] }
 ndn-packet   = { workspace = true, features = ["std"] }
 ndn-security = { workspace = true }
+ndn-refusal  = { path = "../../core/ndn-refusal" }
 ndn-trust-envelope = { workspace = true }
 bytes        = { workspace = true, features = ["std"] }
 serde        = { workspace = true }

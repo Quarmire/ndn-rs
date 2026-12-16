@@ -127,7 +127,7 @@ pub(crate) async fn open_read_kit(
             }
             let passphrase = kit_secret(secrets, SecretKind::KitPassphrase, purpose, false).await?;
             OpenedKit {
-                signer: Arc::new(kit.open(&passphrase)?),
+                signer: Arc::new(kit.open(&passphrase)?.signer(namespace)),
                 token: None,
             }
         }
@@ -342,7 +342,8 @@ pub async fn create(
             &ending,
         )
         .await?;
-        let bump = add_recovery_anchor(root.as_ref(), &held_data, &anchor, &to_end, None).await;
+        let bump =
+            add_recovery_anchor(root.as_ref(), &held_data, &anchor, None, &to_end, None).await;
         drop(root);
         Ok::<_, RootError>(bump?)
     }

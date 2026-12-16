@@ -308,7 +308,7 @@ async fn revoking_a_kit_drops_an_orphan_cut() {
         .await
         .unwrap();
     let none = ndn_cert::KeysToEnd::default();
-    let with_kit = add_recovery_anchor(root.as_ref(), &root_dev.held(), &kit, &none, None)
+    let with_kit = add_recovery_anchor(root.as_ref(), &root_dev.held(), &kit, None, &none, None)
         .await
         .unwrap()
         .data;
@@ -375,6 +375,7 @@ async fn every_root_version_carries_every_cut() {
         root.as_ref(),
         &v4,
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -563,6 +564,7 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
         root.as_ref(),
         &v2,
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -682,6 +684,7 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
         root.as_ref(),
         &v4,
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -890,6 +893,7 @@ async fn a_tip_outside_the_keys_device_log_is_refused() {
         root.as_ref(),
         &v2,
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -984,6 +988,7 @@ async fn a_tip_cut_is_carried_verbatim_and_never_lowered() {
         root.as_ref(),
         &v4,
         &kit,
+        None,
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -1254,7 +1259,7 @@ async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
     let v2 = revoke_with(&root_dev, &root_dev.held(), &tablet(), &tablet_cut).await;
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
-    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit, &KeysToEnd::default(), None)
+    let v3 = add_recovery_anchor(root.as_ref(), &v2, &kit, None, &KeysToEnd::default(), None)
         .await
         .unwrap()
         .data;
@@ -1365,6 +1370,7 @@ async fn ending_the_escrow_key_drops_code_4_and_rotates() {
         root.as_ref(),
         &root_dev.held(),
         &kit,
+        None,
         &KeysToEnd::default(),
         None,
     )

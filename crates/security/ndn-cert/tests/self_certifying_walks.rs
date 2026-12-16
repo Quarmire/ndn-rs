@@ -72,6 +72,7 @@ impl Recovered {
             thief.as_ref(),
             line.last().unwrap(),
             &kit,
+            None,
             &ndn_cert::KeysToEnd::default(),
             None,
         )

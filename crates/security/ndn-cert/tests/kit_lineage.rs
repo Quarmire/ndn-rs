@@ -74,6 +74,7 @@ impl Bob {
             root.as_ref(),
             &out.init.context_data,
             &anchor,
+            None,
             &KeysToEnd::default(),
             None,
         )
@@ -140,7 +141,10 @@ async fn a_file_kit_carries_its_lineage_and_endpoints_beside_the_sealed_key() {
     assert_eq!(raw(&kit.public.lineage), raw(&lineage));
     assert_eq!(kit.v_kit(), Some(2));
     assert_eq!(
-        kit.open(&Bob::passphrase()).unwrap().public_key_bytes(),
+        kit.open(&Bob::passphrase())
+            .unwrap()
+            .signer(&n("/home/bob"))
+            .public_key_bytes(),
         bob.seed.signer(&n("/home/bob")).public_key_bytes()
     );
 
@@ -451,6 +455,7 @@ async fn a_recovery_anchor_not_signed_by_its_own_key_is_no_kit_anchor() {
         bob.root.as_ref(),
         &bob.versions[0],
         &forged,
+        None,
         &KeysToEnd::default(),
         None,
     )

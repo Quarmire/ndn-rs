@@ -152,6 +152,7 @@ async fn run(
         &mut wire,
         &invite,
         device_key(&invite, device),
+        None,
     )
     .await
     .map(|e| e.issued.cert)
@@ -251,7 +252,7 @@ async fn other_root_or_foreign_key_is_refused_before_contacting_the_ca() {
         &DEVICE_SEED,
         "/home/bob/admin/phone/KEY/k".parse().unwrap(),
     ));
-    let result = enroll_with_invite(&keyring, None, &mut wire, &invite, foreign).await;
+    let result = enroll_with_invite(&keyring, None, &mut wire, &invite, foreign, None).await;
     assert!(matches!(
         result.map_err(|f| f.error),
         Err(InviteEnrollError::KeyOutsideInvite { .. })

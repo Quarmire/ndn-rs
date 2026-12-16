@@ -2024,7 +2024,10 @@ impl ApprovalEnrollError {
 /// fingerprint, [`LINK_PARAM`], and a node's endpoints, signed here by
 /// `device_key`), recorded with a request opened. Approved: the certificate is
 /// fetched and checked (it certifies `device_key`, is valid now, chains to
-/// the namespace root under its schema). Nothing is stored.
+/// the namespace root under its schema). `enc_delivery`, the device's
+/// delivery-key Data, rides in NEW; the grant an approved SUCCESS carries
+/// is [`IssuedCertificate::enc_grant`](crate::IssuedCertificate). Nothing
+/// is stored.
 #[allow(clippy::too_many_arguments)]
 pub async fn poll_approval<E>(
     exchange: &mut E,
@@ -2035,6 +2038,7 @@ pub async fn poll_approval<E>(
     resume: Option<&str>,
     token: Option<&str>,
     join: Option<&PairJoin>,
+    enc_delivery: Option<bytes::Bytes>,
 ) -> Result<ApprovalPoll, ApprovalEnrollError>
 where
     E: CaExchange + ?Sized,
@@ -2065,10 +2069,11 @@ where
         0,
         DEVICE_APPROVAL,
         params,
+        enc_delivery,
     )
     .await;
-    let cert_name = match outcome {
-        Ok(ChallengeExchange::Issued(name)) => name,
+    let (cert_name, enc_grant) = match outcome {
+        Ok(ChallengeExchange::Issued { cert, enc_grant }) => (cert, enc_grant),
         Ok(ChallengeExchange::Pending { parameters, status }) => {
             let param = |k: &str| {
                 parameters
@@ -2131,6 +2136,7 @@ where
     issued.issuers = check_chain(&data, keyring, exchange, namespace)
         .await
         .map_err(checked)?;
+    issued.enc_grant = enc_grant;
     Ok(ApprovalPoll::Issued(issued))
 }
 

@@ -234,6 +234,8 @@ pub enum RecoveryError {
     },
     #[error("{0} is already an anchor of this trust context")]
     AlreadyAnAnchor(String),
+    #[error("{0}: nothing was signed")]
+    Escrow(String),
     #[error("the recovery anchor certificate {0} is not valid now")]
     AnchorNotValid(String),
     #[error("{0} signs this version, so it cannot remove itself from the anchors")]
@@ -409,6 +411,17 @@ impl RecoverySeed {
     /// derived by [`ndn_security::RecoverySeedRef`], the one derivation.
     pub fn escrow_key(&self) -> [u8; 32] {
         ndn_security::RecoverySeedRef(&self.0).escrow_public()
+    }
+
+    /// Store this seed's escrow secret in `keys` as `name`
+    /// (`<ns>/32=enc/ESCROW/<id>`), the seed itself never leaving here;
+    /// the escrow public key ([`escrow_key`](Self::escrow_key)).
+    pub fn import_escrow(
+        &self,
+        keys: &ndn_security::EncKeys,
+        name: &Name,
+    ) -> Result<[u8; 32], ndn_refusal::Refused> {
+        keys.import_escrow(name, &ndn_security::RecoverySeedRef(&self.0))
     }
 
     fn pkcs8(&self) -> Result<Zeroizing<Vec<u8>>, RecoveryError> {
@@ -690,26 +703,34 @@ impl FileKit {
             == Some(1)
     }
 
-    /// Unseal the recovery key with the kit passphrase: as given, then (a
-    /// kit is sealed with it) its Unicode NFC form.
-    pub fn open(&self, passphrase: &RootSecret) -> Result<Ed25519Signer, RecoveryError> {
+    /// Unseal the kit's seed with the kit passphrase: as given, then (a kit
+    /// is sealed with it) its Unicode NFC form. Its recovery key is
+    /// [`RecoverySeed::signer`] of the kit's namespace, checked here to be
+    /// the key of the kit's certificate; its escrow key is
+    /// [`RecoverySeed::escrow_key`].
+    pub fn open(&self, passphrase: &RootSecret) -> Result<RecoverySeed, RecoveryError> {
         let nfc = nfc_passphrase(passphrase.expose());
-        let signer = std::iter::once(passphrase.expose())
+        let seed = std::iter::once(passphrase.expose())
             .chain(nfc.as_ref().map(|nfc| nfc.as_bytes()))
             .find_map(|password| {
                 let pkcs8 = Zeroizing::new(self.bag.decrypt_pkcs8(password).ok()?);
-                Ed25519Signer::from_pkcs8_der(&pkcs8, self.key_name.clone()).ok()
+                ndn_security::safebag::pkcs8_to_ed25519_seed(&pkcs8)
+                    .ok()
+                    .map(|seed| RecoverySeed(Zeroizing::new(seed)))
             })
             .ok_or_else(|| RecoveryError::WrongKitPassphrase {
                 path: self.path.display().to_string(),
             })?;
-        if !same_public_key(&signer.public_key_bytes(), &self.public_key) {
+        let signer = seed.signer(&self.namespace);
+        if !same_public_key(&signer.public_key_bytes(), &self.public_key)
+            || *signer.key_name() != self.key_name
+        {
             return Err(RecoveryError::NotAKit {
                 path: self.path.display().to_string(),
                 reason: "the sealed key is not the key of its certificate".into(),
             });
         }
-        Ok(signer)
+        Ok(seed)
     }
 }
 
@@ -1101,12 +1122,17 @@ async fn finish(
 /// `held` (the root, unlocked from its root store) — and ending `ending`
 /// ([`KeysToEnd`]: refused as [`RecoveryError::Cut`]) and rotating the
 /// person encryption key by `enc` (required when it ends a key and the held
-/// version lists one: [`RecoveryError::EncRotation`]). Everything else is
-/// carried over. Pure: nothing is adopted, stored or published.
+/// version lists one: [`RecoveryError::EncRotation`]). `escrow`, an escrow
+/// kit's key (`<ns>/32=enc/ESCROW/<id>`, stage 1d rule 10), is listed as
+/// [`KeyRole::ESCROW`] in the same version: refused as
+/// [`RecoveryError::Escrow`] when `held` lists one already or the name is
+/// not of that shape. Everything else is carried over. Pure: nothing is
+/// adopted, stored or published.
 pub async fn add_recovery_anchor(
     signer: &dyn Signer,
     held: &Data,
     anchor: &Certificate,
+    escrow: Option<&Name>,
     ending: &KeysToEnd,
     enc: Option<&EncRotation>,
 ) -> Result<ContextBump, RecoveryError> {
@@ -1116,7 +1142,22 @@ pub async fn add_recovery_anchor(
             anchor.key_name().to_string(),
         ));
     }
-    let next = next.with_key_role(KeyRole::RECOVERY_ANCHOR, anchor.key_name());
+    let mut next = next.with_key_role(KeyRole::RECOVERY_ANCHOR, anchor.key_name());
+    if let Some(escrow) = escrow {
+        if let Some(listed) = ctx.keys_with_role(KeyRole::ESCROW).next() {
+            return Err(RecoveryError::Escrow(format!(
+                "{} lists the escrow key {listed} already (at most one): revoke its kit first",
+                ctx.namespace()
+            )));
+        }
+        if !ndn_security::is_escrow_key_name(ctx.namespace(), escrow) {
+            return Err(RecoveryError::Escrow(format!(
+                "{escrow} is not an escrow key name {}/32=enc/ESCROW/<id>",
+                ctx.namespace()
+            )));
+        }
+        next = next.with_key_role(KeyRole::ESCROW, escrow.clone());
+    }
     if !next.add_anchor(anchor.clone()) {
         return Err(RecoveryError::AnchorNotValid(anchor.name.to_string()));
     }
@@ -2069,7 +2110,9 @@ mod tests {
         std::fs::write(&path, uri).unwrap();
         let kit = FileKit::read(&path).unwrap();
         for passphrase in [&nfc, &nfd] {
-            assert_eq!(kit.open(passphrase).unwrap().public_key_bytes(), public_key);
+            let ns = "/home/bob".parse().unwrap();
+            let opened = kit.open(passphrase).unwrap();
+            assert_eq!(opened.signer(&ns).public_key_bytes(), public_key);
         }
         assert!(matches!(
             kit.open(&RootSecret::new(b"cafe creme".to_vec())),
@@ -2080,7 +2123,11 @@ mod tests {
         let wire = anchor.data_wire().unwrap();
         let raw = SafeBag::encrypt(wire, &seed.pkcs8().unwrap(), nfd.expose()).unwrap();
         let kit = FileKit::read(&write_kit(dir.path(), "old.kit", &anchor, &raw)).unwrap();
-        assert_eq!(kit.open(&nfd).unwrap().public_key_bytes(), public_key);
+        let ns = "/home/bob".parse().unwrap();
+        assert_eq!(
+            kit.open(&nfd).unwrap().signer(&ns).public_key_bytes(),
+            public_key
+        );
     }
 
     /// An EncryptedPrivateKeyInfo (PBES2, PBKDF2-HMAC-SHA256, AES-256-CBC)
