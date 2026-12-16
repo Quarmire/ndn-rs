@@ -599,15 +599,12 @@ impl PacketDispatcher {
                     .await;
                 }
             }
-            ForwardingAction::Nack(_reason) => {
-                self.nack_downstreams(&token, upstream_reason).await;
-            }
-            // The strategy has nothing more to send (multicast sent to every upstream
-            // already). While an upstream that has not Nacked may still answer the entry waits
-            // for it; once every upstream has Nacked nobody can, and the downstreams are told
-            // the least severe reason among them (NFD `ProcessNackTraditional`) instead of
-            // timing out.
-            ForwardingAction::Suppress => {
+            // The strategy has nothing more to send (it would Nack, or multicast sent to every
+            // upstream already). While an upstream that has not Nacked may still answer the
+            // entry waits for it; once every upstream has Nacked nobody can, and the downstreams
+            // are told the least severe reason among them (NFD `ProcessNackTraditional`) instead
+            // of timing out.
+            ForwardingAction::Nack(_) | ForwardingAction::Suppress => {
                 let all_nacked = self.strategy.pit.with_entry(&token, |e| {
                     e.out_records
                         .iter()
@@ -618,7 +615,7 @@ impl PacketDispatcher {
                 match all_nacked.flatten() {
                     Some(reason) => self.nack_downstreams(&token, reason).await,
                     None => {
-                        debug!(target: t::FWD_STRATEGY, "nack suppressed by strategy: an upstream may still answer")
+                        debug!(target: t::FWD_STRATEGY, "nack held: an upstream may still answer")
                     }
                 }
             }

@@ -226,6 +226,50 @@ async fn the_upstreams_own_nack_reaches_the_consumer() {
     rig.shutdown.shutdown().await;
 }
 
+/// While one upstream still holds the entry's Interest, the Nack of another
+/// it was also sent to (a second downstream's Interest that went to the next
+/// nexthop) ends nothing: every downstream waits, and the pending upstream's
+/// Data reaches them all (NFD `ProcessNackTraditional`: Nack downstream only
+/// once every out-record has Nacked).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nack_while_another_upstream_is_pending_ends_nothing() {
+    let rig = rig(true).await;
+    // A second downstream asks for the same name (its own nonce); the
+    // forwarder sends it to the next nexthop.
+    let second = InterestBuilder::new(n("/t/x"))
+        .lifetime(Duration::from_secs(4))
+        .build();
+    let mut at_spare = None;
+    for _ in 0..20 {
+        rig.stranger
+            .send(second.clone())
+            .await
+            .expect("send Interest");
+        if let Some(wire) = recv_timeout(&rig.spare, 200).await {
+            at_spare = Some(interest_of(&wire));
+            break;
+        }
+    }
+    let at_spare = at_spare.expect("the second Interest reaches the next nexthop");
+    rig.spare
+        .send(encode_lp_nack(NackReason::NoRoute, at_spare.raw()))
+        .await
+        .expect("send Nack");
+    rig.settle_after_nack(SPARE).await;
+    rig.upstream_answers().await;
+    for (who, face) in [("consumer", &rig.consumer), ("second", &rig.stranger)] {
+        let got = recv_timeout(face, 1000)
+            .await
+            .unwrap_or_else(|| panic!("the {who} hears back"));
+        assert!(
+            is_data(&got),
+            "the {who} gets the pending upstream's Data, not {:?}",
+            nack_reason(&got)
+        );
+    }
+    rig.shutdown.shutdown().await;
+}
+
 /// A route back through the face the Interest came in over is no one to fail over to: the
 /// Nack of the only real upstream is the consumer's answer, with its reason, not the Interest
 /// sent back to the consumer (which a router upstream of the consumer then drops as a loop,
