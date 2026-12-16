@@ -1128,8 +1128,9 @@ async fn finish(
 /// version lists one: [`RecoveryError::EncRotation`]). `escrow`, an escrow
 /// kit's key (`<ns>/32=enc/ESCROW/<id>`, stage 1d rule 10), is listed as
 /// [`KeyRole::ESCROW`] in the same version: refused as
-/// [`RecoveryError::Escrow`] when `held` lists one already or the name is
-/// not of that shape. Everything else is carried over. Pure: nothing is
+/// [`RecoveryError::Escrow`] when `held` lists one already, the name is
+/// not of that shape, or it is not the key `anchor` derives
+/// (`ndn_security::escrow_key_name`). Everything else is carried over. Pure: nothing is
 /// adopted, stored or published.
 pub async fn add_recovery_anchor(
     signer: &dyn Signer,
@@ -1157,6 +1158,13 @@ pub async fn add_recovery_anchor(
             return Err(RecoveryError::Escrow(format!(
                 "{escrow} is not an escrow key name {}/32=enc/ESCROW/<id>",
                 ctx.namespace()
+            )));
+        }
+        let derived = ndn_security::escrow_key_name(ctx.namespace(), &anchor.public_key);
+        if derived.as_ref() != Some(escrow) {
+            return Err(RecoveryError::Escrow(format!(
+                "{escrow} is not the escrow key of the kit {}: a kit's escrow key is derived from its anchor; make the kit again",
+                anchor.key_name()
             )));
         }
         next = next.with_key_role(KeyRole::ESCROW, escrow.clone());

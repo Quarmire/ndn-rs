@@ -357,17 +357,37 @@ async fn new_kit_anchor() -> Certificate {
 }
 
 /// An escrow kit's version lists its escrow key as code 4, at most once: a
-/// second escrow key, or one not named `<ns>/32=enc/ESCROW/<id>`, is refused
-/// and nothing is signed (stage 1d rule 10).
+/// second escrow key, one not named `<ns>/32=enc/ESCROW/<id>`, or one that
+/// is not derived from the kit's anchor (`escrow_key_name`), is refused and
+/// nothing is signed (stage 1d rule 10; re-review R3).
 #[tokio::test]
 async fn an_escrow_kit_lists_its_escrow_key_once() {
     let root_dev = RootDevice::new().await;
     let (_, held) = root_dev.held();
-    let escrow = n("/home/bob/32=enc/ESCROW/0011223344556677");
+    let ns = n("/home/bob");
+    let escrow_of = |anchor: &Certificate| {
+        ndn_security::escrow_key_name(&ns, &anchor.public_key).expect("an Ed25519 anchor")
+    };
+    let kit = new_kit_anchor().await;
+    let escrow = escrow_of(&kit);
+    let other = new_kit_anchor().await;
+    let underived = add_recovery_anchor(
+        root_dev.root().await.as_ref(),
+        &held,
+        &kit,
+        Some(&escrow_of(&other)),
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(underived, Err(RecoveryError::Escrow(_))),
+        "{underived:?}"
+    );
     let bump = add_recovery_anchor(
         root_dev.root().await.as_ref(),
         &held,
-        &new_kit_anchor().await,
+        &kit,
         Some(&escrow),
         &ndn_cert::KeysToEnd::default(),
         None,
@@ -384,8 +404,8 @@ async fn an_escrow_kit_lists_its_escrow_key_once() {
     let second = add_recovery_anchor(
         root_dev.root().await.as_ref(),
         &bump.data,
-        &new_kit_anchor().await,
-        Some(&n("/home/bob/32=enc/ESCROW/8899aabbccddeeff")),
+        &other,
+        Some(&escrow_of(&other)),
         &ndn_cert::KeysToEnd::default(),
         None,
     )
