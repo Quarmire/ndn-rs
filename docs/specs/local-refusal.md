@@ -224,6 +224,9 @@ When the forwarder refuses a Data:
    forwarded: the exact-name entry, the parameters- or implicit-digest-stripped entry, and
    CanBePrefix entries at shorter prefixes. Their nonces enter the Dead Nonce List. Persistent
    (subscription) in-records are not consumed and get no refusal.
+   A private answer ([answers-to-asker.md](answers-to-asker.md)) matches only the in-record
+   its answer token names, so only that Interest is consumed and only its face can be
+   refused.
 3. For each pending Interest the Data consumed (one per downstream face and Interest name: a
    face whose exact Interest and CanBePrefix Interest at a shorter prefix were both consumed
    counts twice):

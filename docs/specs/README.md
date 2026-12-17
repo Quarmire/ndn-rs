@@ -18,6 +18,7 @@ define the bytes on the wire:
 | [recovery-kit.md](recovery-kit.md) | Recovery kits: BIP39 → Ed25519 recovery key, key naming, file kit (PBES2), hardware kit |
 | [pairing.md](pairing.md) | Pairing: a device that runs the namespace's CA shows a short code (`/<ns>/CA contact words`) another of the person's devices enrols by; derivations, the CA-signed `PairHint`/`PairGone` records (block 0x0840–0x085F), lifetime, contact choice, joiner verification order, approval, refusals |
 | [local-refusal.md](local-refusal.md) | NackReason 170–176 for local faces |
+| [answers-to-asker.md](answers-to-asker.md) | Answers to the asker: the per-Interest answer token (LP `PitToken`, kind 0x01; 0x02 reserved), the `PrivateAnswer` marker 0x0371, which faces receive tokens (`ANSWER_TOKENS`), no aggregation toward answering faces, the three drop reasons, never cached |
 | [mgmt-trust.md](mgmt-trust.md) | Trust management outcomes: refusal codes, next-step classes, details, per-verb catalogues (trust-admin, approvals, links, side routes, invites, root-device operations, notifications) |
 
 ## Other specifications
@@ -100,9 +101,12 @@ NDNLPv2 headers are TLV-TYPEs of their own, below the application blocks above a
 | 0x0334 | `CachePolicy`, `NoCache` (1) | NDNLPv2; the channel's setup Data carries it ([channel.md](channel.md) §3.2) |
 | 0x0360, 0x0362, 0x0364 | A-LAL `Presence`, previous-hop location, data location (even, non-critical, ndn-rs experimental) | `ndn-packet` `lp/al_lal.rs` |
 | 0x0370 | `SideRoute`: the route id (8 octets) and a TTL in seconds (2), exactly 10 octets, on a channel session Data (even: a forwarder that predates it skips it) | [channel.md](channel.md) §14.3 (`ndn_packet::tlv_type::LP_SIDE_ROUTE`) |
+| 0x0371 | `PrivateAnswer`: empty marker on a Data that also carries an answer token as `PitToken`; the Data answers only the Interest the token names (odd, critical: a forwarder that predates it drops the packet rather than fan the answer out) | [answers-to-asker.md](answers-to-asker.md) §2 (`ndn_packet::tlv_type::LP_PRIVATE_ANSWER`) |
 | 0x0520 | `TraceContext` | [trace-context-lp-tlv.md](trace-context-lp-tlv.md) |
 
 0x0370 was free. Before `SideRoute` no spec and no code of `ndn-rs`, `ndn-ext`, `ndn-radio` or `ndn-fwd` named it (`grep` for `0x0370` and `LP_SIDE_ROUTE`, build directories excluded, finds only `ndn-packet`'s definition and codec and the doc comments of `ndn-engine`), and this registry had no NDNLPv2 table.
+
+0x0371 was free. Before `PrivateAnswer` no spec and no code of `ndn-rs`, `ndn-ext`, `ndn-radio` or `ndn-fwd` named it (`grep` for `0x0371` and `LP_PRIVATE_ANSWER`, build directories excluded, found nothing).
 
 ### Name-component types
 

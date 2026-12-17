@@ -141,6 +141,18 @@ Inert on this fleet only because the config sets `[security] profile =
 "disabled"`. Anyone arming the validator on a lossy link should expect this
 to dominate their latency profile.
 
+### Answers to the asker: PitTokens issued to local producers
+NFD only echoes a PitToken it received; it issues none and matches Data by
+name alone. ndn-rs issues its own 13-octet answer token (kind `0x01`, PIT
+key, nonce) as `PitToken` on every Interest it sends to a face that answers
+its own Interests (in-process producers; Unix/Shm/App faces with the ndn-rs
+`ANSWER_TOKENS` face flag, bit 16), does **not** aggregate a new downstream's
+Interest onto an entry already sent to such a face, and delivers a Data from
+it that carries the token **and** the `PrivateAnswer` marker (LP 0x0371) only
+to the Interest the token names, never caching it. Local faces only; packet
+semantics do not change, and Data without the marker is matched as in NFD.
+Spec: [specs/answers-to-asker.md](specs/answers-to-asker.md).
+
 ### Stage order is inverted relative to NFD
 NFD inserts into the PIT FIRST and consults the CS only
 `if (!pitEntry->hasInRecords())` — an aggregated Interest never touches the

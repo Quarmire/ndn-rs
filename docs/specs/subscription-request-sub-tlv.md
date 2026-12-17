@@ -86,6 +86,11 @@ PIT entry** instead of the normal short-lived one:
   in the replay guard for the full `max_lifetime_secs`, not just the
   classical 4-second window. Otherwise a long-running subscription
   could be replayed at any point during its lifetime.
+- Private answers are excluded: a Data that a local producer sends as an
+  answer to one Interest (answer token + `PrivateAnswer` marker, see
+  [answers-to-asker.md](answers-to-asker.md)) goes only to that Interest.
+  A persistent CanBePrefix entry of another face does **not** receive it,
+  even when its prefix matches the Data name.
 
 A forwarder that does not implement the extension SHOULD ignore the
 sub-TLV (the critical-bit rule guarantees it) and treat the Interest

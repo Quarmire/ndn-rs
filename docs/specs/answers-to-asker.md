@@ -1,0 +1,138 @@
+# Answers to the asker
+
+Status: normative for ndn-rs forwarders and local producers. Code: `ndn-transport`
+(`answer_token.rs`, `face_options.rs`, `link_service/mod.rs`), `ndn-face-local`
+(`TaggedBytes::pit_token`, `InProcHandle::answer`), `ndn-engine` (`engine.rs`
+`issue_answer_token`, `stages/decode.rs` `PrivateAnswerTag`, `stages/pit.rs`, `stages/cs.rs`).
+
+A local producer (forwarder management, an app) can answer an Interest with Data that only
+that Interest's sender may see: `ca/pair-make` answers a pairing code, `ca/invite-create` an
+invite token. Plain NDN matching would hand that Data to every pending Interest its name
+satisfies, including a persistent CanBePrefix subscription
+([subscription-request-sub-tlv.md](subscription-request-sub-tlv.md)) at a shorter prefix and
+another face's Interest aggregated onto the same PIT entry. `CachePolicy=NoCache` keeps such
+Data out of the Content Store; it does not keep it out of the PIT fan-out.
+
+The forwarder therefore gives every Interest it sends to a face that answers its own
+Interests a per-Interest **answer token**. A producer that echoes the token **and** the
+`PrivateAnswer` marker gets its Data delivered to that one Interest and to nothing else.
+Packet semantics do not change; all of this applies only on local faces.
+
+## 1. The answer token
+
+The token is carried as the NDNLPv2 `PitToken` (0x62). Its value is 13 octets:
+
+| Octets | Field |
+|---|---|
+| 0 | kind: `0x01` answer |
+| 1–8 | the PIT key (name hash and discriminator, big-endian) of the entry the Interest is pending in |
+| 9–12 | the nonce (big-endian) of that Interest's in-record |
+
+- Kind `0x02` is reserved for the owner tag (a later phase); it shares the `PitToken` field
+  and never parses as an answer token. Any other length or kind is not an answer token.
+- The token names **one Interest**, not one PIT entry: two faces pending on one name hold
+  different nonces and so different tokens.
+- The token is predictable: the PIT key is a fixed-key hash anyone can compute. What makes
+  it unforgeable for a face is the asker's nonce, which goes only to the producer, together
+  with the out-record check of §5.
+
+## 2. The `PrivateAnswer` marker (LP 0x0371)
+
+`PrivateAnswer` (0x0371, empty, odd so critical) on a Data says that Data answers only the
+Interest its `PitToken` names. A Data is a **private answer** only when all three hold:
+
+1. it carries a `PitToken` that parses as a kind-`0x01` answer token;
+2. it carries the `PrivateAnswer` marker;
+3. it arrived on a face the forwarder issues answer tokens to (§3).
+
+A token without the marker, or the marker from any other face, is matched as ever (the
+marker from a face that receives no tokens is ignored and traced).
+
+The marker is required because echoing a token is not by itself a statement of privacy.
+A forwarder chained behind another on a local face echoes the downstream's tokens on every
+Data it returns, public pushes and notifications included, as NDNLPv2 asks of an upstream.
+If the token alone narrowed matching, such a chain would starve every other pending entry.
+With the marker, only a producer that means "this answer is for its asker" narrows anything.
+Being critical, a decoder that predates the marker drops the packet rather than fan the
+answer out.
+
+The producer's frame is `PitToken` (the token) + `CachePolicy` `NoCache` + `PrivateAnswer`
++ `Fragment` (a bare Data), built by `AnswerToken::frame_answer`.
+
+## 3. Which faces receive tokens
+
+The choice is per face, never by `FaceKind` alone or scope:
+
+- **In-process faces** (`InProcFace`) of an in-process kind (one whose scope policy is
+  always local: App, Internal, Management, Compute) always receive tokens. The token travels
+  **beside** the bytes (`Transport::send_interest_with_token`, `TaggedBytes::pit_token`),
+  never LP-framed: ndn-mgmt and ndn-app's demux refuse LP-framed Interests on these faces.
+  An `InProcFace` stamped with a network kind stands in for a network peer and receives none.
+- **Local stream faces** (Unix, shared memory, App) receive tokens only with the per-face
+  option `ANSWER_TOKENS` (`FaceOption::AnswerTokens`, `faces/create` or `faces/update`
+  flag bit `BIT_ANSWER_TOKENS` = `1 << 16`, an ndn-rs bit outside NFD's). With it on, every
+  Interest sent there is LP-framed with the token as `PitToken`; without it the face gets
+  the same bytes as before. Only the passthrough link service accepts the option, and it
+  grants nothing else: no `NextHopFaceId`, no `IncomingFaceId`, and no program face is
+  needed (unlike LocalFields). The option is for producer faces; a forwarder upstream that
+  echoes tokens without the marker narrows nothing (§2).
+- Every other face receives no token.
+
+Every path that sends an Interest issues the token through one helper
+(`issue_answer_token`): the strategy's `Send`, the Nack-failover resend and `ForwardAfter`.
+An Interest to a token-receiving face that has no PIT entry or nonce goes without a token,
+with a warning; its producer cannot answer it privately.
+
+## 4. No aggregation toward an answering face
+
+If a PIT entry already holds an out-record to a token-receiving face, an Interest from a
+**new** downstream face does not join the pending Interest. It is sent to those faces
+itself, with its own token (`AskAnswerers`). Otherwise a face that joined within the
+aggregation window, or re-asked with the same name, would receive the first asker's answer.
+Retransmissions from the same face are handled as for any entry. Cost: a local producer
+sees every duplicate Interest from distinct faces.
+
+## 5. Matching a private answer
+
+A private answer (§2) skips every other PIT lookup (exact name, name without digest, full
+name, the CanBePrefix prefix walk). The forwarder looks up only the entry the token's PIT
+key names and delivers to the in-record whose nonce is the token's nonce, and to nothing
+else. Otherwise it drops the Data with one of three reasons:
+
+| Drop reason | When | What the producer or asker does |
+|---|---|---|
+| `AnswerTokenStale` | no such entry, or no in-record with that nonce (expired, answered, or retransmitted with a new nonce) | the asker asks again; its new Interest gets its own token |
+| `AnswerTokenNotIssued` | the entry has no out-record to the face the Data came from | a producer must echo only the `PitToken` of an Interest it received |
+| `AnswerTokenNameMismatch` | the entry's key is neither the Data's name (with or without its implicit digest, or the full name) nor, for a CanBePrefix in-record, a proper prefix of it | a producer must answer an Interest with Data that matches it |
+
+Name checks compare key hashes under both discriminators, since a subscription entry's
+stored name keeps its digest component. A stale answer is not unsolicited Data: no
+admission policy (`AdmitLocal`, `AdmitAll`) can cache it.
+
+Credit and reaping are as for any match: a classical in-record is consumed, a persistent
+one pays one credit, and the entry goes once no in-record is left. A persistent CanBePrefix
+entry of another face never receives a private answer.
+
+## 6. Content Store
+
+A private answer is never inserted into the Content Store, with or without `NoCache` and
+whatever the admission policy. Producers still send `NoCache` (`frame_answer` does), but
+correctness does not depend on it.
+
+## 7. Producers
+
+- **ndn-face-local:** `InProcHandle::answer(data, token)` builds the LP frame of §2, so the
+  caller cannot drop the token or the marker. `TaggedBytes::pit_token` holds the token of a
+  received Interest.
+- **ndn-mgmt:** every answer goes through a `Reply { handle, token }` and
+  `InProcHandle::answer`. A `Reply` without a token is not sent; the handler logs "no answer
+  token for <name>: the engine issues one on every Interest to management; not answering".
+  Notification streams publish without a token and stay public.
+- **ndn-app:** a `Responder` has two ways to reply. `Responder::answer` sends a private
+  answer with the Interest's token and the marker, and fails with an error when the
+  Interest carried no token (the face does not receive tokens: enable `ANSWER_TOKENS` on
+  it). `Responder::respond` sends ordinary Data that every matching pending Interest may
+  receive; use it for public Data.
+
+A Data without a token and marker (pushes, notifications, public Data) is matched exactly as
+before.

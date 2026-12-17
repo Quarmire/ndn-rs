@@ -224,6 +224,24 @@ enforcement, and the pipeline mirrors it with the flag. Both express the same
 invariant: data that cannot be authenticated does not flow where authenticated
 data is required.
 
+### Answers to the asker
+
+A local producer's answer can carry a secret only its asker may see (a
+pairing code, an invite token). `NoCache` keeps such Data out of the Content
+Store, but plain NDN matching would still hand it to every pending Interest
+its name satisfies, including another face's persistent CanBePrefix
+subscription under `/localhost/nfd`. The forwarder therefore issues each
+Interest it sends to a face that answers its own Interests a per-Interest
+answer token (LP `PitToken`, carrying the PIT key and the asker's nonce), does
+not aggregate other faces' Interests toward that face, and delivers a Data
+that echoes the token with the `PrivateAnswer` marker (LP 0x0371) to that one
+Interest only, never caching it. A token naming no pending Interest, an entry
+not asked of the answering face, or an entry the Data name cannot satisfy is
+dropped (`AnswerTokenStale`, `AnswerTokenNotIssued`,
+`AnswerTokenNameMismatch`). The marker is required so a chained forwarder that
+merely echoes tokens narrows nothing. ndn-mgmt answers only with a token. The
+normative rules are in `docs/specs/answers-to-asker.md`.
+
 ### Local refusal
 
 A Data the validation stage refuses is not forwarded. Instead every *local*
