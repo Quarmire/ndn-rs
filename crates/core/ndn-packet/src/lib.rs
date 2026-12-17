@@ -163,6 +163,12 @@ pub mod tlv_type {
     /// predates it skips it and forwards the Data without it. Value: channel
     /// id (8 octets, big-endian) then TTL in seconds (2 octets, big-endian).
     pub const LP_SIDE_ROUTE: u64 = 0x0370;
+    /// `PrivateAnswer` (0x0371): an empty marker on a Data that also carries
+    /// a `PitToken`, saying the Data answers only the Interest that token
+    /// names. A forwarder that issued the token delivers it to that asker
+    /// only (see `docs/specs/answers-to-asker.md`). Odd (critical): a decoder
+    /// that predates it drops the packet rather than fan the answer out.
+    pub const LP_PRIVATE_ANSWER: u64 = 0x0371;
     pub const LP_INCOMING_FACE_ID: u64 = 0x032C;
     pub const LP_NEXT_HOP_FACE_ID: u64 = 0x0330;
     pub const LP_CACHE_POLICY: u64 = 0x0334;

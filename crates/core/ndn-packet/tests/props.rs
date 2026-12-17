@@ -230,6 +230,7 @@ proptest! {
             next_hop_face_id,
             cache_policy,
             side_route: None,
+            private_answer: false,
         };
         let wire = encode_lp_with_headers(&fragment, &headers);
 

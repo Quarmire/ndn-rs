@@ -45,6 +45,9 @@ pub struct LpPacket {
     /// `SideRoute` (0x0370): the fan-out label of a channel session Data
     /// ([`super::SideRoute`]).
     pub side_route: Option<super::SideRoute>,
+    /// `PrivateAnswer` (0x0371): the Data answers only the Interest its
+    /// `PitToken` names ([`super::LpHeaders::private_answer`]).
+    pub private_answer: bool,
 }
 
 impl LpPacket {
@@ -74,6 +77,7 @@ impl LpPacket {
         let mut al_prev_hop_loc = None;
         let mut al_data_loc = None;
         let mut side_route = None;
+        let mut private_answer = false;
 
         // Enforce NDNLPv2 §"Element Order": LP headers ascend by TLV-TYPE,
         // only `Ack` (0x0344) is repeatable, and `Fragment` (0x50) is last.
@@ -185,6 +189,15 @@ impl LpPacket {
                         ))
                     })?);
                 }
+                tlv_type::LP_PRIVATE_ANSWER => {
+                    if !v.is_empty() {
+                        return Err(crate::PacketError::MalformedPacket(format!(
+                            "PrivateAnswer (0x0371) value is {} octets, must be empty",
+                            v.len()
+                        )));
+                    }
+                    private_answer = true;
+                }
                 tlv_type::INTEREST | tlv_type::DATA => {
                     // NDNLPv2 requires the network-layer packet to be wrapped
                     // in `LpFragment` (0x50). Bare Interest/Data is not spec.
@@ -229,6 +242,7 @@ impl LpPacket {
             al_prev_hop_loc,
             al_data_loc,
             side_route,
+            private_answer,
         })
     }
 }
@@ -765,6 +779,7 @@ mod tests {
             next_hop_face_id: None,
             cache_policy: Some(CachePolicyType::NoCache),
             side_route: None,
+            private_answer: false,
         };
         let wire = encode_lp_with_headers(&interest_wire, &headers);
         let lp = LpPacket::decode(wire).unwrap();
@@ -862,6 +877,7 @@ mod tests {
             next_hop_face_id: None,
             cache_policy: None,
             side_route: None,
+            private_answer: false,
         };
         let wire = encode_lp_with_headers(&interest_wire, &headers);
         let lp = LpPacket::decode(wire).unwrap();
@@ -898,6 +914,7 @@ mod tests {
                 next_hop_face_id: Some(3),
                 cache_policy: Some(CachePolicyType::NoCache),
                 side_route: Some(crate::lp::SideRoute { id, ttl_secs: ttl }),
+                private_answer: false,
             };
             let lp = LpPacket::decode(encode_lp_with_headers(&data, &headers)).unwrap();
             assert_eq!(
@@ -1012,5 +1029,37 @@ mod tests {
         assert!(crate::lp::peek_lp_name(&with).is_some());
         let (_, acks) = crate::lp::extract_acks(&with);
         assert!(acks.is_empty());
+    }
+    /// The private-answer marker is empty, round-trips through the encoder,
+    /// sits after SideRoute in TLV-TYPE order, and refuses a value.
+    #[test]
+    fn a_private_answer_marker_round_trips_and_must_be_empty() {
+        let data = fixture_interest_wire();
+        let headers = LpHeaders {
+            pit_token: Some(Bytes::from_static(&[1, 2, 3])),
+            side_route: Some(crate::lp::SideRoute { id: 1, ttl_secs: 2 }),
+            private_answer: true,
+            ..LpHeaders::default()
+        };
+        let wire = encode_lp_with_headers(&data, &headers);
+        let lp = LpPacket::decode(wire).expect("encoder output must decode");
+        assert!(lp.private_answer, "the marker must decode");
+        assert_eq!(lp.pit_token.as_deref(), Some(&[1u8, 2, 3][..]));
+        let plain = encode_lp_with_headers(&data, &LpHeaders::default());
+        assert!(!LpPacket::decode(plain).unwrap().private_answer);
+
+        let wire = build_lp_wire(&[(tlv_type::LP_PRIVATE_ANSWER, &[0])], Some(&data));
+        let err = LpPacket::decode(wire).expect_err("a marker with a value must not decode");
+        assert!(
+            matches!(&err, crate::PacketError::MalformedPacket(m) if m.contains("PrivateAnswer")),
+            "{err:?}"
+        );
+    }
+
+    /// The type is odd, so a decoder that predates it refuses the packet
+    /// rather than deliver the answer to everyone.
+    #[test]
+    fn the_private_answer_marker_is_critical() {
+        assert!(crate::is_critical_tlv_type(tlv_type::LP_PRIVATE_ANSWER));
     }
 }

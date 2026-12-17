@@ -123,6 +123,9 @@ pub fn encode_lp_with_headers(fragment: &[u8], headers: &LpHeaders) -> Bytes {
         if let Some(route) = headers.side_route {
             w.write_tlv(tlv_type::LP_SIDE_ROUTE, &route.to_value());
         }
+        if headers.private_answer {
+            w.write_tlv(tlv_type::LP_PRIVATE_ANSWER, &[]);
+        }
         w.write_tlv(tlv_type::LP_FRAGMENT, fragment);
     });
     w.finish()

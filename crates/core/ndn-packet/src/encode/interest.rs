@@ -257,12 +257,8 @@ impl InterestBuilder {
             Some(face_id) => crate::lp::encode_lp_with_headers(
                 &interest_wire,
                 &crate::lp::LpHeaders {
-                    pit_token: None,
-                    congestion_mark: None,
-                    incoming_face_id: None,
                     next_hop_face_id: Some(face_id),
-                    cache_policy: None,
-                    side_route: None,
+                    ..Default::default()
                 },
             ),
             None => interest_wire,

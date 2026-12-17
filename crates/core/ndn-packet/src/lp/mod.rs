@@ -39,6 +39,10 @@ pub struct LpHeaders {
     pub cache_policy: Option<CachePolicyType>,
     /// `SideRoute` (0x0370): the fan-out label of a channel session Data.
     pub side_route: Option<SideRoute>,
+    /// `PrivateAnswer` (0x0371, empty): the Data answers exactly the
+    /// Interest its `PitToken` names, so a forwarder that issued that token
+    /// delivers it to that asker only. See `docs/specs/answers-to-asker.md`.
+    pub private_answer: bool,
 }
 
 /// The `SideRoute` LP header (TLV 0x0370): the label a session Data carries so
