@@ -92,7 +92,7 @@ struct Rig {
 
 /// The engine with `SUB` subscribed at `/p` (its subscription drained at the
 /// producer). `strategy` replaces best-route when given.
-async fn rig_with(strategy: Option<ForwardAfterStrategy>) -> Rig {
+async fn rig_with<S: ndn_strategy::Strategy>(strategy: Option<S>) -> Rig {
     let (asker_face, asker) = InProcFace::new(FaceId(ASKER), 64);
     let (other_face, other) = InProcFace::new(FaceId(OTHER), 64);
     let (sub_face, sub) = InProcFace::new(FaceId(SUB), 64);
@@ -129,7 +129,7 @@ async fn rig_with(strategy: Option<ForwardAfterStrategy>) -> Rig {
 }
 
 async fn rig() -> Rig {
-    rig_with(None).await
+    rig_with(None::<ForwardAfterStrategy>).await
 }
 
 /// `ASKER` asks `name`; the producer's view of the Interest.
@@ -227,6 +227,33 @@ async fn two_askers_of_one_name_each_get_only_their_own_answer() {
     assert!(
         recv(&rig.sub, 300).await.is_none(),
         "the subscriber got one"
+    );
+    rig.shutdown.shutdown().await;
+}
+
+/// A new local asker past the entry's retransmission-suppression window is
+/// asked of the producer with its own token and is also the entry's
+/// retransmission: the upstream that issues no tokens, already asked, is
+/// asked again (not skipped as if the own ask were a first Interest).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_ask_past_the_window_is_also_the_entrys_retransmission() {
+    let rig = rig_with(Some(ndn_strategy::MulticastStrategy::new())).await;
+    let client = add_unix_face(&rig, "retx").await;
+    rig.engine.fib().add_nexthop(&n("/p"), FaceId(UNIX), 0);
+    let a = ask(&rig, &rig.asker, "/p/retx").await;
+    recv_wire(&client, 1000)
+        .await
+        .expect("the first Interest reaches the other upstream");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let b = ask(&rig, &rig.other, "/p/retx").await;
+    assert_ne!(
+        a.pit_token.unwrap(),
+        b.pit_token.expect("the own ask carries a token"),
+        "the new asker was not asked with its own token"
+    );
+    assert!(
+        recv_wire(&client, 1000).await.is_some(),
+        "the entry was not retransmitted to the upstream that issues no tokens"
     );
     rig.shutdown.shutdown().await;
 }

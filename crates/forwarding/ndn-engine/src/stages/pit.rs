@@ -26,13 +26,19 @@ pub const MAX_PERSISTENT_LIFETIME_SECS: u32 = ndn_packet::MAX_PERSISTENT_LIFETIM
 /// hour at most.
 pub const MAX_INTEREST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Tag on an Interest that did not join a pending Interest because that one
-/// was asked of a face that answers its own Interests (`AskAnswerers`). The
-/// strategy forwards it as a first Interest — no retransmission suppression,
-/// no untried-upstream preference — and sends it to such a face even when
-/// the face already holds an out-record of the entry, so the face issues it
-/// its own answer token.
-pub struct OwnAskTag;
+/// Tag on an Interest from a new local downstream of an entry already asked
+/// of faces that answer their own Interests (`AskAnswerers`): it does not
+/// join that pending Interest at those faces. The strategy sends it to
+/// `answerers` (and any such face it chooses), each with its own answer
+/// token, even where the face holds an out-record of the entry. Within the
+/// entry's retransmission-suppression window (`retransmission` false) that
+/// is all it sends: every other upstream's pending Interest serves it, as
+/// aggregation does. Past the window it is also forwarded as the entry's
+/// retransmission.
+pub struct OwnAskTag {
+    pub answerers: SmallVec<[FaceId; 4]>,
+    pub retransmission: bool,
+}
 
 /// Tag on an Interest from a new local downstream of an entry nothing was
 /// sent upstream for yet (another Interest's strategy pass may be running).
@@ -196,12 +202,14 @@ impl PitCheckStage {
             /// upstream out-record was torn down with its face (F15 B2): it must
             /// re-forward to re-establish the upstream leg, not aggregate-suppress.
             ReForward,
-            /// A new downstream of an entry already asked of faces that
-            /// answer their own Interests: it does not join the pending
-            /// Interest (the answer is that asker's alone). It is forwarded as
-            /// any Interest is (strategy, NextHopFaceId), so a token-receiving
-            /// face it goes to issues it its own answer token.
-            AskAnswerers,
+            /// A new local downstream of an entry already asked of the
+            /// faces `answerers`, which answer their own Interests: it does
+            /// not join the pending Interest there (the answer is that
+            /// asker's alone). See [`OwnAskTag`].
+            AskAnswerers {
+                answerers: SmallVec<[FaceId; 4]>,
+                retransmission: bool,
+            },
             /// A new downstream on a local face while nothing went upstream
             /// yet: re-forwarded as `ReForward`, tagged so the strategy asks a
             /// token-receiving nexthop on its own (`NewLocalDownstreamTag`).
@@ -297,22 +305,29 @@ impl PitCheckStage {
                 // down the shared PIT. Gated on the subscription flavor only —
                 // classical Interests keep NFD aggregation / retx-suppression below.
                 // `upstream_lost` (face teardown) is subsumed and cleared.
+                // The faces a new local downstream is asked of on its own
+                // (`AskAnswerers`): the entry's upstreams that answer their own
+                // Interests. Local askers only: an answer is private to a local
+                // face; a network downstream aggregates as in NFD, so a remote
+                // sender cannot multiply an in-process producer's work by
+                // varying its face.
+                let answerers: SmallVec<[FaceId; 4]> = if new_downstream && ingress_local {
+                    entry
+                        .out_records
+                        .iter()
+                        .map(|o| FaceId(o.face_id))
+                        .filter(|&f| {
+                            self.face_table
+                                .get(f)
+                                .is_some_and(|face| face.receives_answer_tokens())
+                        })
+                        .collect()
+                } else {
+                    SmallVec::new()
+                };
                 if persistent.is_some() {
                     entry.upstream_lost = false;
                     CheckResult::ReForward
-                } else if new_downstream
-                    // Local askers only: an answer is private to a local
-                    // face; a network downstream aggregates as in NFD, so a
-                    // remote sender cannot multiply an in-process
-                    // producer's work by varying its face.
-                    && ingress_local
-                    && entry.out_records.iter().any(|o| {
-                        self.face_table
-                            .get(FaceId(o.face_id))
-                            .is_some_and(|face| face.receives_answer_tokens())
-                    })
-                {
-                    CheckResult::AskAnswerers
                 } else if should_retx_reforward(entry, now_ns) {
                     // Retransmission suppression (NFD RetxSuppression, D.09):
                     // classical only — the persistent path keeps its own F15
@@ -322,8 +337,24 @@ impl PitCheckStage {
                     // aggregates (true duplicate); once that window since our
                     // last upstream send elapses, let it re-forward so the
                     // strategy can move to an untried upstream — driving failover
-                    // past a silently-lost upstream that never Nacks.
-                    CheckResult::ReForward
+                    // past a silently-lost upstream that never Nacks. A new
+                    // local downstream is also asked of the answering faces.
+                    if answerers.is_empty() {
+                        CheckResult::ReForward
+                    } else {
+                        CheckResult::AskAnswerers {
+                            answerers,
+                            retransmission: true,
+                        }
+                    }
+                } else if !answerers.is_empty() {
+                    // Within the window: asked of the answering faces only;
+                    // every other upstream's pending Interest serves it, as
+                    // aggregation does.
+                    CheckResult::AskAnswerers {
+                        answerers,
+                        retransmission: false,
+                    }
                 } else if new_downstream && entry.out_records.is_empty() {
                     // Nothing was sent upstream yet: the Interest that made the
                     // entry is still in its strategy pass, which excludes the
@@ -391,9 +422,15 @@ impl PitCheckStage {
                 trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="subscription-reforward", "pit op");
                 Action::Continue(ctx)
             }
-            CheckResult::AskAnswerers => {
-                trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="ask-answerers", "pit op");
-                ctx.tags.insert(OwnAskTag);
+            CheckResult::AskAnswerers {
+                answerers,
+                retransmission,
+            } => {
+                trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, out_faces=?answerers, retransmission, action="ask-answerers", "pit op");
+                ctx.tags.insert(OwnAskTag {
+                    answerers,
+                    retransmission,
+                });
                 Action::Continue(ctx)
             }
             CheckResult::NewLocalDownstream => {

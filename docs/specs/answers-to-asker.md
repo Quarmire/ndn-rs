@@ -108,10 +108,14 @@ entry's Interest once, from the face of the in-record it was sent for.
 
 If a PIT entry already holds an out-record to a token-receiving face, an Interest from a
 **new** downstream face on a **local** face (`FaceScope::Local`) does not join the pending
-Interest. It is sent to those faces itself, with its own token (`AskAnswerers`). Otherwise a
-face that joined within the aggregation window, or re-asked with the same name, would
-receive the first asker's answer. Retransmissions from the same face are handled as for
-any entry. Cost: a local producer sees every duplicate Interest from distinct local faces.
+Interest there. It is sent to those faces itself, with its own token (`AskAnswerers`).
+Otherwise a face that joined within the aggregation window, or re-asked with the same name,
+would receive the first asker's answer. Within the entry's retransmission-suppression window
+that is all it sends: every other upstream's pending Interest serves it, as aggregation does
+(the strategy's other choices get no copy). Past the window it is also the entry's
+retransmission, forwarded by the strategy as any retransmission is, so an upstream already
+asked is asked again. Retransmissions from the same face are handled as for any entry.
+Cost: a local producer sees every duplicate Interest from distinct local faces.
 The same holds when two local faces ask at once and the second passes the PIT check before
 the first's strategy pass has sent anything: the second is tagged a new local downstream,
 and when a nexthop answers its own Interests it is forwarded as an own ask. Either pass,

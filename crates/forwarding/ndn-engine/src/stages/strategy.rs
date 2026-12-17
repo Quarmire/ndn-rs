@@ -256,6 +256,19 @@ impl StrategyStage {
             }
         });
     }
+
+    /// The faces among `faces` the forwarder issues answer tokens to.
+    fn answering_only(
+        &self,
+        mut faces: SmallVec<[ndn_transport::FaceId; 4]>,
+    ) -> SmallVec<[ndn_transport::FaceId; 4]> {
+        faces.retain(|f| {
+            self.face_table
+                .get(*f)
+                .is_some_and(|face| face.receives_answer_tokens())
+        });
+        faces
+    }
 }
 
 impl StrategyStage {
@@ -361,12 +374,19 @@ impl StrategyStage {
         // PIT check's retransmission window. `seen` is also what the
         // out-record commit below checks against.
         let arrival = ctx.arrival;
-        // An Interest asked on its own (`OwnAskTag`) is a first Interest:
-        // nothing seen, nothing suppressed. So is a new local downstream that
-        // passed the PIT check while nothing went upstream yet, when a
-        // nexthop answers its own Interests: another pass may be sending
-        // there, and that Interest's answer is not this one's.
-        let own_ask = ctx.tags.get::<crate::stages::pit::OwnAskTag>().is_some()
+        // An Interest asked on its own (`OwnAskTag`) within the entry's
+        // suppression window is a first Interest: nothing seen, nothing
+        // suppressed. So is a new local downstream that passed the PIT check
+        // while nothing went upstream yet, when a nexthop answers its own
+        // Interests: another pass may be sending there, and that Interest's
+        // answer is not this one's.
+        let own_ask_tag = ctx
+            .tags
+            .get::<crate::stages::pit::OwnAskTag>()
+            .map(|t| (t.answerers.clone(), t.retransmission));
+        // Asked of the answering faces only (no retransmission of the entry).
+        let ask_alone = matches!(own_ask_tag, Some((_, false)));
+        let own_ask = ask_alone
             || (ctx
                 .tags
                 .get::<crate::stages::pit::NewLocalDownstreamTag>()
@@ -461,6 +481,63 @@ impl StrategyStage {
             }
             other => other,
         };
+
+        // A new local downstream asked on its own (`AskAnswerers`) is sent to
+        // the faces that answer their own Interests — the entry's
+        // (`answerers`) and any the strategy chose — for its own token there.
+        // Within the suppression window that is all: every other upstream's
+        // pending Interest serves it, as aggregation does, so the strategy's
+        // other choices (an upstream not asked yet, or the face another
+        // downstream's Interest came in on) get no copy. Past the window the
+        // strategy's choice is sent too, as the entry's retransmission.
+        let action = match own_ask_tag {
+            None => action,
+            Some((answerers, retransmission)) => {
+                let ask = |faces: SmallVec<[ndn_transport::FaceId; 4]>| {
+                    let mut out = if retransmission {
+                        faces
+                    } else {
+                        self.answering_only(faces)
+                    };
+                    for f in &answerers {
+                        if *f != ctx.face_id && !out.contains(f) {
+                            out.push(*f);
+                        }
+                    }
+                    out
+                };
+                match action {
+                    Some(ForwardingAction::ForwardAfter { faces, delay }) => {
+                        Some(ForwardingAction::ForwardAfter {
+                            faces: ask(faces),
+                            delay,
+                        })
+                    }
+                    Some(ForwardingAction::Forward(faces)) => {
+                        Some(ForwardingAction::Forward(ask(faces)))
+                    }
+                    // The strategy sends nothing (it would Nack or suppress):
+                    // the answering faces are asked all the same.
+                    other => {
+                        let faces = ask(SmallVec::new());
+                        if faces.is_empty() {
+                            other
+                        } else {
+                            Some(ForwardingAction::Forward(faces))
+                        }
+                    }
+                }
+            }
+        };
+        if ask_alone
+            && let Some(
+                ForwardingAction::Forward(faces) | ForwardingAction::ForwardAfter { faces, .. },
+            ) = &action
+            && faces.is_empty()
+        {
+            trace!(target: t::FWD_STRATEGY, face=%ctx.face_id, name=%name, action="aggregate", "strategy decision: own ask has no face to go to; it waits on the entry's pending Interest");
+            return Action::Drop(DropReason::Suppressed);
+        }
 
         if let Some(action) = action {
             match action {
