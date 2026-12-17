@@ -60,6 +60,12 @@ With the marker, only a producer that means "this answer is for its asker" narro
 Being critical, a decoder that predates the marker drops the packet rather than fan the
 answer out.
 
+A forwarder passes the marker on. When it delivers a private answer to an in-record whose
+`PitToken` is a kind-`0x01` answer token (a downstream forwarder issued it, its face toward
+this one having `ANSWER_TOKENS` on), it echoes that token **with** the marker, so the
+downstream narrows the answer to its own asker too; privacy holds along the whole chain.
+An in-record with any other token, or none, gets the Data without the marker, as before.
+
 The producer's frame is `PitToken` (the token) + `CachePolicy` `NoCache` + `PrivateAnswer`
 + `Fragment` (a bare Data), built by `AnswerToken::frame_answer`.
 
@@ -83,7 +89,8 @@ The choice is per face, never by `FaceKind` alone or scope:
   face is refused `403` with `field=flags:answer-tokens reason=not-the-requesting-face`
   (in `faces/create`'s re-attach, a `partial_failures` entry), since the option decides
   whether the face's private answers are delivered at all. The option is for producer
-  faces; a forwarder upstream that echoes tokens without the marker narrows nothing (§2).
+  faces and for faces toward an upstream ndn-rs forwarder, which passes the marker on with
+  the token (§2); an upstream that echoes tokens without the marker narrows nothing.
 - Every other face receives no token.
 
 Every path that sends an Interest issues the token through one helper

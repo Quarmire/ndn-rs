@@ -454,6 +454,65 @@ async fn recv_wire(face: &Face, ms: u64) -> Option<Bytes> {
         .and_then(|r| r.ok())
 }
 
+/// Privacy holds across a chain: a downstream forwarder E1 issues its own
+/// tokens on its face toward E2 (`ANSWER_TOKENS`); E2's producer answers
+/// privately; E2 passes the marker on with E1's token, so E1 narrows the
+/// answer to its asker and its subscriber under `/c` gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_answer_stays_private_across_a_chained_forwarder() {
+    let e2 = rig().await;
+    let (a1_face, a1) = InProcFace::new(FaceId(ASKER), 64);
+    let (s1_face, s1) = InProcFace::new(FaceId(SUB), 64);
+    let (e1, e1_shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(a1_face)
+        .face(s1_face)
+        .build()
+        .await
+        .expect("engine build");
+    let path = unique_socket_path("chain");
+    let listener = IpcListener::bind(path.to_str().unwrap()).unwrap();
+    let (client, accepted) = tokio::join!(
+        ipc_face_connect(FaceId(UNIX), path.to_str().unwrap()),
+        listener.accept_as(FaceId(UNIX), FaceKind::App)
+    );
+    e2.engine
+        .add_face(accepted.unwrap(), CancellationToken::new());
+    e1.add_face(client.unwrap(), CancellationToken::new());
+    listener.cleanup();
+    e1.faces()
+        .get(FaceId(UNIX))
+        .unwrap()
+        .link_service
+        .apply(FaceOption::AnswerTokens(true))
+        .unwrap();
+    e1.fib().add_nexthop(&n("/c"), FaceId(UNIX), 0);
+    e2.engine.fib().add_nexthop(&n("/c"), FaceId(PRODUCER), 0);
+
+    s1.send(subscription("/c")).await.unwrap();
+    recv_tagged(&e2.producer, 1000)
+        .await
+        .expect("E1's subscription reaches E2's producer");
+    a1.send(interest("/c/q")).await.unwrap();
+    let got = recv_tagged(&e2.producer, 1000)
+        .await
+        .expect("E1's Interest reaches E2's producer");
+    e2.producer
+        .answer(
+            encode_data_unsigned(&n("/c/q"), b"secret"),
+            got.pit_token.unwrap(),
+        )
+        .await
+        .unwrap();
+    let at_a1 = recv(&a1, 1000).await.expect("E1's asker gets its answer");
+    assert_eq!(content(&at_a1).as_deref(), Some(&b"secret"[..]));
+    assert!(
+        recv(&s1, 500).await.is_none(),
+        "E1's subscriber under /c got E2's private answer"
+    );
+    e1_shutdown.shutdown().await;
+    e2.shutdown.shutdown().await;
+}
+
 /// Without `ANSWER_TOKENS` a Unix face gets the Interest's bytes unchanged;
 /// with it, the Interest LP-framed with its token as `PitToken`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

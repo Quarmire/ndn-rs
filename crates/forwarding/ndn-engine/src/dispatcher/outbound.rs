@@ -398,6 +398,12 @@ impl PacketDispatcher {
         };
         // The PIT stage marks a Data that no out-record of the arrival face accounts for.
         let asked = ctx.tags.get::<DataFromUnaskedFace>().is_none();
+        // A private answer (never a cache hit: the CS never holds one).
+        let private = !ctx.cs_hit
+            && ctx
+                .tags
+                .get::<crate::stages::decode::PrivateAnswerTag>()
+                .is_some();
         for (i, face_id) in ctx.out_faces.iter().enumerate() {
             // Don't echo forwarded Data back out the face it arrived on —
             // EXCEPT on ad-hoc links, where re-radiating onto the shared
@@ -461,12 +467,23 @@ impl PacketDispatcher {
                 } else {
                     ctx.face_id.0
                 });
+            let pit_token = ctx.out_pit_tokens.get(i).and_then(|t| t.clone());
+            // A private answer goes on private: when this downstream's
+            // Interest carried a forwarder's answer token (kind 0x01), the
+            // marker goes with it, so that forwarder narrows the answer to
+            // its own asker too instead of fanning it out.
+            let private_answer = private
+                && pit_token
+                    .as_deref()
+                    .and_then(ndn_transport::AnswerToken::parse)
+                    .is_some();
             let intent = EgressIntent {
                 headers: LpHeaders {
-                    pit_token: ctx.out_pit_tokens.get(i).and_then(|t| t.clone()),
+                    pit_token,
                     incoming_face_id,
                     side_route,
                     cache_policy,
+                    private_answer,
                     ..Default::default()
                 },
                 nack: None,
