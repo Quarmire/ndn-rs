@@ -1,6 +1,6 @@
 //! Control-response and status-dataset wire helpers.
 //!
-//! - [`Reply`] — where an answer goes: the management face and the answer
+//! - `Reply` — where an answer goes: the management face and the answer
 //!   token of the Interest it answers; every answer is sent through it.
 //! - `send_response` / `build_mgmt_response_wire` — encode a
 //!   `ControlResponse`, signing it when a host signer is wired.
