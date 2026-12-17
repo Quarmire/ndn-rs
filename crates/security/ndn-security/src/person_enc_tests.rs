@@ -721,18 +721,36 @@ fn x6_agree_by_name_and_id() {
         .agree(AgreeKey::Current, &history, &eph, b"", b"i")
         .unwrap();
     assert_eq!(used, p2);
+    // k3 is well formed and of this namespace, never received here: it
+    // may be the person's (a device that joined after it was retired
+    // never saw it listed), so another device of the person may hold it.
     refused(
         keys.agree(AgreeKey::Named(&k3), &history, &eph, b"", b""),
-        "agree-unknown-key",
-        NextStep::FixRequest,
-        11,
+        "agree-key-not-held",
+        NextStep::UseOtherDevice,
+        1,
     );
     refused(
         keys.agree(AgreeKey::Id(KeyId([0; 8])), &history, &eph, b"", b""),
-        "agree-unknown-key",
-        NextStep::FixRequest,
-        11,
+        "agree-key-not-held",
+        NextStep::UseOtherDevice,
+        1,
     );
+    // Provably not this person's: a key of another namespace, another
+    // shape, or an escrow key.
+    for foreign in [
+        n("/bob/32=enc/KEY/0123456789abcdef"),
+        n("/alice/32=enc/ESCROW/0123456789abcdef"),
+        n("/alice/KEY/0123456789abcdef"),
+        n("/alice/32=enc/KEY/not-an-id"),
+    ] {
+        refused(
+            keys.agree(AgreeKey::Named(&foreign), &history, &eph, b"", b""),
+            "agree-unknown-key",
+            NextStep::FixRequest,
+            11,
+        );
+    }
     // k3 listed (current) but never received here.
     let h3 = EncHistory::from_contexts(&[ctx_v(3, &k3, &[]), ctx_v(2, &k2, &[])]);
     refused(
@@ -786,6 +804,7 @@ fn agree_refuses_a_history_naming_no_person_key() {
     let (delivery, dp) = keys.make_delivery(&n("/alice/member/phone")).unwrap();
     let eph = RecipientKey::from_bytes([55u8; 32]).public();
     let history = EncHistory {
+        namespace: Some(n("/alice")),
         current: Some(delivery.clone()),
         known: vec![delivery.clone()],
     };
@@ -800,6 +819,33 @@ fn agree_refuses_a_history_naming_no_person_key() {
             NextStep::FixRequest,
             11,
         );
+    }
+}
+
+/// Review F2: a history whose keys are not of its namespace (or that names
+/// none) never lets `agree` use a person key of another namespace held in
+/// the same PIB.
+#[test]
+fn agree_refuses_a_history_naming_another_namespaces_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = EncKeys::open(file_pib(&dir));
+    let bob = n("/bob/32=enc/KEY/0123456789abcdef");
+    keys.generate(&bob).unwrap();
+    let eph = RecipientKey::from_bytes([55u8; 32]).public();
+    for namespace in [Some(n("/alice")), None] {
+        let history = EncHistory {
+            namespace,
+            current: Some(bob.clone()),
+            known: vec![bob.clone()],
+        };
+        for which in [AgreeKey::Current, AgreeKey::Named(&bob)] {
+            refused(
+                keys.agree(which, &history, &eph, b"", b""),
+                "agree-unknown-key",
+                NextStep::FixRequest,
+                11,
+            );
+        }
     }
 }
 

@@ -108,9 +108,9 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-security` `EncKeys` | `FixRequest` 8 | `enc-grant-bad`: a grant is malformed, of the wrong length, or its secret does not match the certificate |
 | `ndn-security` `EncKeys::agree` | `FixRequest` 9 | `agree-bad-point`: a low-order or non-canonical ephemeral |
 | `ndn-security` `EncKeys::agree` | `FixRequest` 10 | `agree-bad-input`: salt over 64 or info over 256 octets |
-| `ndn-security` `EncKeys::agree` | `FixRequest` 11 | `agree-unknown-key`: the named key was never this person's |
+| `ndn-security` `EncKeys::agree` | `FixRequest` 11 | `agree-unknown-key`: the named key is provably not this person's (not `<ns>/32=enc/KEY/<id>` of the history's namespace) |
 | `ndn-security` `EncKeys::agree` | `AskOwner` 7 | `agree-no-key`: no KeyRole 3 entry, the current key revoked, or not held |
-| `ndn-security` `EncKeys::agree`, `EncKeys::grant` | `UseOtherDevice` 1 | `agree-key-not-held`: the person's key, never received on this device (also `grant` of a key not held) |
+| `ndn-security` `EncKeys::agree`, `EncKeys::grant` | `UseOtherDevice` 1 | `agree-key-not-held`: a well-formed name of the person's keys, or an id, not held on this device; another device of the person may hold it (also `grant` of a key not held) |
 | `ndn-security` `EncKeys` | `FixLocal` 5 | `enc-store-failed`: the PIB secret store failed (or the RNG) |
 | `ndn-security` `EncKeys` | `FixRequest` 12 | `enc-key-held`: generate, import or apply a grant for a name already held with another secret (held keys are never replaced) |
 

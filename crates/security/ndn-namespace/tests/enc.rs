@@ -48,9 +48,37 @@ fn n(s: &str) -> Name {
     s.parse().unwrap()
 }
 
-fn ns() -> Name {
-    n(NS)
+thread_local! {
+    /// The namespace of this test's [`init`]: `/home/bob`, or a
+    /// self-certifying `/user/<0xA1: …>` known only once made. A test's body
+    /// runs on its own thread, which every helper reading it runs on.
+    static NAMESPACE: std::cell::RefCell<Option<Name>> = const { std::cell::RefCell::new(None) };
 }
+
+fn ns() -> Name {
+    NAMESPACE
+        .with(|ns| ns.borrow().clone())
+        .unwrap_or_else(|| n(NS))
+}
+
+/// `rel` under this test's namespace.
+fn under(rel: &str) -> Name {
+    n(rel)
+        .components()
+        .iter()
+        .fold(ns(), |name, c| name.append_component(c.clone()))
+}
+
+/// The kinds of namespace a person makes.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// `/home/bob`.
+    Named,
+    /// `/user/<0xA1: …>`, as `init` names one by default.
+    SelfCertifying,
+}
+
+const KINDS: [Kind; 2] = [Kind::Named, Kind::SelfCertifying];
 
 /// Wait, at most 15 s, until `done` holds (durable state another task
 /// writes); panics naming `what` otherwise.
@@ -303,11 +331,8 @@ fn participant(
 ) -> (Arc<Participant>, PublishedContexts) {
     let store = PibContextStore::new(pib);
     let keyring = Arc::clone(mgr.keyring());
-    for stored in store.stored_contexts().unwrap_or_default() {
-        if let Ok((ctx, _)) = stored.read {
-            let _ = keyring.adopt(Arc::new(ctx));
-        }
-    }
+    // As a device starts: a self-certifying namespace from its genesis.
+    let _ = ndn_cert::load_persisted_contexts(pib, &keyring);
     let face_id = engine.faces().alloc_id();
     let (face, publisher) = ndn_namespace::publish::prepare(&store, face_id);
     engine.add_face(face, cancel.child_token());
@@ -391,10 +416,20 @@ struct Root {
 
 /// Make `/home/bob` in `pib` (members and admins by invite alone).
 async fn init(pib: &Path) -> ndn_namespace::root::init::Initialized {
-    ndn_namespace::root::init::init(
+    init_as(pib, Kind::Named).await
+}
+
+/// Make a namespace of `kind` in `pib` (members and admins by invite
+/// alone); it is this test's [`ns`] from now on.
+async fn init_as(pib: &Path, kind: Kind) -> ndn_namespace::root::init::Initialized {
+    let namespace = match kind {
+        Kind::Named => InitNamespace::Named(n(NS)),
+        Kind::SelfCertifying => InitNamespace::self_certifying(None).expect("a root key"),
+    };
+    let made = ndn_namespace::root::init::init(
         InitRequest {
             pib_dir: pib.to_path_buf(),
-            namespace: InitNamespace::Named(ns()),
+            namespace,
             device: "desk".into(),
             force: false,
             stated: PolicyInput {
@@ -408,12 +443,15 @@ async fn init(pib: &Path) -> ndn_namespace::root::init::Initialized {
         &Secrets::default(),
     )
     .await
-    .expect("init")
+    .expect("init");
+    let made_ns = made.persisted.init.context.namespace().clone();
+    NAMESPACE.with(|ns| *ns.borrow_mut() = Some(made_ns));
+    made
 }
 
 fn ca_cfg(pib: &Path) -> CaHostConfig {
     CaHostConfig {
-        identity: n("/home/bob/CA"),
+        identity: under("/CA"),
         prefix: ns(),
         key: CaKey::Pib {
             pib_root: pib.to_path_buf(),
@@ -2063,42 +2101,79 @@ async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
 }
 
 /// Bob's namespace with a member revoked (two keys: `first` revoked,
-/// `second` current) and a word kit made with escrow; Alice's node adopted
-/// it and keeps every encryption packet the root served; the root stopped.
-/// The new laptop (`new_dir`) adopted from Alice and keeps every packet
-/// Alice keeps: what an escrow recovery with every device gone starts from.
+/// `second` current) and a kit made with escrow (`kit`; `words` for a word
+/// kit); Alice's node adopted it and keeps every encryption packet the
+/// root served; the root stopped. The new laptop (`new_dir`) adopted from
+/// Alice and keeps every packet Alice keeps: what an escrow recovery with
+/// every device gone starts from. `before`: what the root device's
+/// `agree` answered for `first` and `second` ([`agreed`]). `tablet`: the
+/// PIB directory of a member that joined after the rotation (it held
+/// `second` only), stopped with the rest; `alice`: Alice's node's PIB.
 struct Escrowed {
+    tablet: TempDir,
+    alice: PathBuf,
     _dirs: Vec<TempDir>,
     root_dir: TempDir,
     new_dir: TempDir,
     running: Running,
-    _engines: Vec<ForwarderEngine>,
+    engines: Vec<ForwarderEngine>,
     words: String,
+    kit: KitSpec,
     link: ndn_trust_envelope::TrustEnvelope,
     first: Name,
     second: Name,
     escrow: Name,
+    before: Vec<Result<[u8; 32], String>>,
 }
 
+/// [`escrowed_in`] for `/home/bob` with a word kit.
 async fn escrowed() -> Escrowed {
+    escrowed_in(Kind::Named, KitFormat::Words).await
+}
+
+/// The [`Escrowed`] scene for a namespace of `kind`, with an escrow kit of
+/// `format` (words, or a file in a directory of its own).
+async fn escrowed_in(kind: Kind, format: KitFormat) -> Escrowed {
     let dir = tempfile::tempdir().unwrap();
-    let made = init(dir.path()).await;
+    let made = init_as(dir.path(), kind).await;
     let root = Root::start(dir.path()).await;
     let first = current(&root.held());
-    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    let phone = Device::new(&root.engine, &under("/member/phone").to_string(), true).await;
     phone.enroll(root.invite("member")).await;
     revoke(&root, &phone.identity, &root.running()).await;
     let second = current(&root.held());
+    let tablet = Device::new(&root.engine, &under("/member/tablet").to_string(), true).await;
+    tablet.enroll(root.invite("member")).await;
+    until("the tablet holds the current key", || tablet.holds(&second)).await;
+    let kit_dir = tempfile::tempdir().unwrap();
+    let mut request = kit(dir.path(), format, true);
+    let kit_spec = match format {
+        KitFormat::File => {
+            let path = kit_dir.path().join("bob.kit");
+            request.out = Some(path.clone());
+            KitSpec::File(path)
+        }
+        _ => KitSpec::Words,
+    };
     let escrow_kit = ndn_namespace::root::kit::create(
-        kit(dir.path(), KitFormat::Words, true),
+        request,
         Ending::none(),
         &root.running(),
         &Secrets::default(),
     )
     .await
     .expect("an escrow kit");
-    let words = escrow_kit.words.as_ref().unwrap().to_words().to_string();
+    let words = escrow_kit
+        .words
+        .as_ref()
+        .map(|w| w.to_words().to_string())
+        .unwrap_or_default();
     let escrow = escrow_kit.escrow.clone().expect("escrow listed");
+    let before = agreed(dir.path(), &[first.clone(), second.clone()]);
+    assert!(
+        before.iter().all(Result::is_ok),
+        "the root device agrees with both keys: {before:?}"
+    );
     // Another person's node adopted Bob's context and keeps what it serves.
     let alice_dir = tempfile::tempdir().unwrap();
     let (alice, alice_engine) = replacement(alice_dir.path(), Some(&root.engine)).await;
@@ -2118,6 +2193,7 @@ async fn escrowed() -> Escrowed {
     // The link to Bob's root goes down with it.
     drop_upstream(&alice_engine);
     drop(phone);
+    let Device { _dir: tablet, .. } = tablet;
 
     // Every device of Bob is gone; the new laptop reaches Alice's node.
     let new_dir = tempfile::tempdir().unwrap();
@@ -2132,58 +2208,215 @@ async fn escrowed() -> Escrowed {
     })
     .await;
     Escrowed {
-        _dirs: vec![alice_dir],
+        alice: ns_dir,
+        tablet,
+        _dirs: vec![alice_dir, kit_dir],
         root_dir: dir,
         new_dir,
         running,
-        _engines: vec![alice_engine, new_engine],
+        engines: vec![alice_engine, new_engine],
         words,
+        kit: kit_spec,
         link: made.fingerprint_link.clone(),
         first,
         second,
         escrow,
+        before,
     }
+}
+
+/// What `agree` answers on the PIB at `pib`, by name, for each of `keys`
+/// (a fixed ephemeral key, salt and info), from the versions it holds.
+fn agreed(pib: &Path, keys: &[Name]) -> Vec<Result<[u8; 32], String>> {
+    let mut held: Vec<SignedTrustContext> = ndn_cert::read_stored_versions(pib, &ns())
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, stored)| stored.ok().map(|(c, _)| c))
+        .collect();
+    held.extend(read_stored_context(pib, &ns()).unwrap().map(|(c, _)| c));
+    let history = ndn_security::EncHistory::from_contexts(&held);
+    let eph = ndn_security::RecipientKey::from_bytes([7u8; 32]).public();
+    let keys_here = EncKeys::open(Arc::new(FilePib::open(pib, None).unwrap()));
+    keys.iter()
+        .map(|k| {
+            keys_here
+                .agree(
+                    ndn_security::AgreeKey::Named(k),
+                    &history,
+                    &eph,
+                    b"salt",
+                    b"info",
+                )
+                .map(|(_, out)| *out)
+                .map_err(|r| r.why)
+        })
+        .collect()
 }
 
 impl Escrowed {
     async fn recover(&self, old_root: OldRoot) -> ndn_namespace::root::recover::Recovered {
+        self.recover_on(self.new_dir.path(), &self.running, old_root)
+            .await
+    }
+
+    /// The recovery with this scene's kit into `pib`, run by `running`.
+    async fn recover_on(
+        &self,
+        pib: &Path,
+        running: &Running,
+        old_root: OldRoot,
+    ) -> ndn_namespace::root::recover::Recovered {
         let secrets = Secrets::default();
         *secrets.words.lock() = Some(self.words.clone());
-        ndn_namespace::root::recover::recover(
-            recover_request(self.new_dir.path(), old_root, &self.link),
-            &self.running,
-            &secrets,
-        )
-        .await
-        .expect("recovered")
+        let mut request = recover_request(pib, old_root, &self.link);
+        request.kit = self.kit.clone();
+        ndn_namespace::root::recover::recover(request, running, &secrets)
+            .await
+            .expect("recovered")
     }
 
     fn held(&self) -> Vec<Name> {
         let keys = EncKeys::open(Arc::new(FilePib::open(self.new_dir.path(), None).unwrap()));
         keys.held().unwrap().into_iter().map(|(k, _)| k).collect()
     }
+
+    /// What `agree` answers on `pib` for `first` and `second` is what the
+    /// root device answered before every device was lost.
+    fn agrees_as_before(&self, pib: &Path) {
+        let after = agreed(pib, &[self.first.clone(), self.second.clone()]);
+        assert_eq!(after, self.before, "agree answers as before the loss");
+    }
 }
 
 /// e7 (recovery half), e8 (compromised): a word kit made with escrow
 /// recovers the current key and the retired and revoked ones with every
-/// device of the person stopped, from what the replacement device adopted.
+/// device of the person stopped, from what the replacement device adopted;
+/// in a named and a self-certifying namespace.
 #[tokio::test(flavor = "multi_thread")]
 async fn e7_an_escrow_kit_recovers_every_key() {
-    let e = escrowed().await;
-    let recovered = e.recover(OldRoot::Compromised).await;
-    let held = e.held();
-    assert!(
-        held.contains(&e.first) && held.contains(&e.second),
-        "{held:?}"
+    for kind in KINDS {
+        let e = escrowed_in(kind, KitFormat::Words).await;
+        let recovered = e.recover(OldRoot::Compromised).await;
+        let held = e.held();
+        assert!(
+            held.contains(&e.first) && held.contains(&e.second),
+            "{kind:?}: {held:?}"
+        );
+        assert!(recovered.enc.is_some());
+        let ctx = read_stored_context(e.new_dir.path(), &ns())
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(
+            ctx.is_revoked(&e.second),
+            "{kind:?}: compromised: the old key is revoked"
+        );
+        e.agrees_as_before(e.new_dir.path());
+    }
+}
+
+/// R50: an escrow recovery of a self-certifying namespace (`/user/…`, as
+/// `init` names one by default) with every device lost opens every key,
+/// with a word kit and with a file kit, and `agree` answers on the new
+/// device what it answered before the loss.
+#[tokio::test(flavor = "multi_thread")]
+async fn r50_a_self_certifying_escrow_recovery_agrees_as_before() {
+    for format in [KitFormat::Words, KitFormat::File] {
+        let e = escrowed_in(Kind::SelfCertifying, format).await;
+        e.recover(OldRoot::Destroyed).await;
+        let held = e.held();
+        assert!(
+            held.contains(&e.first) && held.contains(&e.second),
+            "{format:?}: {held:?}"
+        );
+        e.agrees_as_before(e.new_dir.path());
+    }
+}
+
+/// R50: an escrow recovery of a self-certifying namespace on one of the
+/// person's own devices (the tablet, a member that joined after the
+/// rotation) recovers every key from what it keeps, and `agree` there
+/// answers as the root device did before the loss.
+#[tokio::test(flavor = "multi_thread")]
+async fn r50_a_self_certifying_escrow_recovery_on_an_own_device() {
+    let e = escrowed_in(Kind::SelfCertifying, KitFormat::Words).await;
+    let pib = e.tablet.path().join("pib");
+    let (running, _engine) = replacement(&pib, Some(&e.engines[0])).await;
+    let link = ndn_cert::AnchorLink::from_envelope(&e.link).unwrap();
+    ndn_namespace::keep::adopt_link(running.p.as_ref().unwrap(), &link)
+        .await
+        .expect("the tablet follows alice");
+    until("the tablet keeps every packet alice serves", || {
+        keeps_all(&e.alice, &pib)
+    })
+    .await;
+    e.recover_on(&pib, &running, OldRoot::Destroyed).await;
+    e.agrees_as_before(&pib);
+}
+
+/// A6: a device that joined after a rotation never received the retired
+/// key: asked for it by name or by id, `agree` answers
+/// `agree-key-not-held` (another device of the person may hold it); a key
+/// name of another namespace is `agree-unknown-key`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a6_a_device_joined_after_a_rotation_says_another_device_may_hold_it() {
+    let e = escrowed_in(Kind::Named, KitFormat::Words).await;
+    let pib = e.tablet.path().join("pib");
+    let first_id = EncKeys::open(Arc::new(FilePib::open(e.root_dir.path(), None).unwrap()))
+        .held()
+        .unwrap()
+        .into_iter()
+        .find_map(|(k, id)| (k == e.first).then_some(id))
+        .expect("the root device holds the retired key");
+    let held: Vec<SignedTrustContext> = read_stored_context(&pib, &ns())
+        .unwrap()
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    let history = ndn_security::EncHistory::from_contexts(&held);
+    let keys = EncKeys::open(Arc::new(FilePib::open(&pib, None).unwrap()));
+    let eph = ndn_security::RecipientKey::from_bytes([7u8; 32]).public();
+    let code = |which: ndn_security::AgreeKey<'_>| {
+        let refused = keys
+            .agree(which, &history, &eph, b"", b"")
+            .map(|(public, _)| public)
+            .expect_err("refused");
+        (
+            refused.why.split(':').next().unwrap().to_owned(),
+            refused.next(),
+        )
+    };
+    for which in [
+        ndn_security::AgreeKey::Named(&e.first),
+        ndn_security::AgreeKey::Id(first_id),
+    ] {
+        assert_eq!(
+            code(which),
+            (
+                "agree-key-not-held".to_owned(),
+                ndn_refusal::NextStep::UseOtherDevice
+            ),
+            "{which:?}"
+        );
+    }
+    let foreign = n("/home/alice/32=enc/KEY/0123456789abcdef");
+    assert_eq!(
+        code(ndn_security::AgreeKey::Named(&foreign)),
+        (
+            "agree-unknown-key".to_owned(),
+            ndn_refusal::NextStep::FixRequest
+        )
     );
-    assert!(recovered.enc.is_some());
-    let ctx = read_stored_context(e.new_dir.path(), &ns())
-        .unwrap()
-        .unwrap()
-        .0;
     assert!(
-        ctx.is_revoked(&e.second),
-        "compromised: the old key is revoked"
+        keys.agree(
+            ndn_security::AgreeKey::Named(&e.second),
+            &history,
+            &eph,
+            b"",
+            b""
+        )
+        .is_ok(),
+        "the key it received answers"
     );
 }
 
@@ -2192,16 +2425,18 @@ async fn e7_an_escrow_kit_recovers_every_key() {
 /// compromise opens no future grant to escrow.
 #[tokio::test(flavor = "multi_thread")]
 async fn m4_an_escrow_recovery_keeps_no_escrow_secret() {
-    let e = escrowed().await;
-    e.recover(OldRoot::Compromised).await;
-    let held = e.held();
-    assert!(held.contains(&e.second), "{held:?}");
-    assert!(
-        held.iter()
-            .all(|k| !ndn_security::is_escrow_key_name(&ns(), k)),
-        "the escrow secret is not kept: {held:?} (escrow {})",
-        e.escrow
-    );
+    for kind in KINDS {
+        let e = escrowed_in(kind, KitFormat::Words).await;
+        e.recover(OldRoot::Compromised).await;
+        let held = e.held();
+        assert!(held.contains(&e.second), "{kind:?}: {held:?}");
+        assert!(
+            held.iter()
+                .all(|k| !ndn_security::is_escrow_key_name(&ns(), k)),
+            "{kind:?}: the escrow secret is not kept: {held:?} (escrow {})",
+            e.escrow
+        );
+    }
 }
 
 /// Review M3: after a destroyed recovery that keeps the escrow kit, the
@@ -2230,26 +2465,28 @@ async fn m3_a_recovery_with_escrow_keeps_granting_to_escrow() {
 /// so the same recovery done right afterwards opens them all.
 #[tokio::test(flavor = "multi_thread")]
 async fn i4_a_refused_escrow_recovery_keeps_nothing_and_can_be_redone() {
-    let e = escrowed().await;
-    let secrets = Secrets::default();
-    *secrets.words.lock() = Some(e.words.clone());
-    let mut wrong = recover_request(e.new_dir.path(), OldRoot::Compromised, &e.link);
-    wrong.kept_kits = vec![n("/home/bob/KEY/no-such-kit")];
-    ndn_namespace::root::recover::recover(wrong, &e.running, &secrets)
-        .await
-        .err()
-        .expect("refused: no such kit");
-    let held = e.held();
-    assert!(
-        !held.contains(&e.first) && !held.contains(&e.second),
-        "nothing opened is kept: {held:?}"
-    );
-    e.recover(OldRoot::Compromised).await;
-    let held = e.held();
-    assert!(
-        held.contains(&e.first) && held.contains(&e.second),
-        "{held:?}"
-    );
+    for kind in KINDS {
+        let e = escrowed_in(kind, KitFormat::Words).await;
+        let secrets = Secrets::default();
+        *secrets.words.lock() = Some(e.words.clone());
+        let mut wrong = recover_request(e.new_dir.path(), OldRoot::Compromised, &e.link);
+        wrong.kept_kits = vec![under("/KEY/no-such-kit")];
+        ndn_namespace::root::recover::recover(wrong, &e.running, &secrets)
+            .await
+            .err()
+            .expect("refused: no such kit");
+        let held = e.held();
+        assert!(
+            !held.contains(&e.first) && !held.contains(&e.second),
+            "{kind:?}: nothing opened is kept: {held:?}"
+        );
+        e.recover(OldRoot::Compromised).await;
+        let held = e.held();
+        assert!(
+            held.contains(&e.first) && held.contains(&e.second),
+            "{kind:?}: {held:?}"
+        );
+    }
 }
 
 /// Review I5: a context listing code 3 under a schema without rule G (a

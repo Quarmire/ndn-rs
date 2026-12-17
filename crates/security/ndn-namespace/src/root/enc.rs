@@ -985,10 +985,9 @@ pub(crate) async fn escrow_opening(
         .collect();
     // The held version, owned for the validator, and every held version,
     // each naming the code-3 key it lists.
-    let (owned, _) = ndn_cert::read_stored_context(pib.root(), ns)?
+    let (owned, owned_data) = ndn_cert::read_stored_context(pib.root(), ns)?
         .ok_or_else(|| local("the held version cannot be read", ns))?;
-    let owned = Arc::new(owned);
-    let validator = offline_validator(Arc::clone(&owned), &kept)?;
+    let (validator, owned) = offline_validator(pib, owned, &owned_data, &kept)?;
     let mut versions: Vec<Arc<SignedTrustContext>> = store
         .stored_versions(ns)
         .unwrap_or_default()
@@ -1156,18 +1155,22 @@ async fn resolve_kept(
     None
 }
 
-/// A validator holding `held` as the context of its namespace, its
-/// certificate cache filled with the issuer certificates `kept` holds
-/// (those outside `<ns>/32=enc`, kept beside the packets they validated);
-/// it fetches nothing.
+/// A validator holding the stored version `held` (its signed Data
+/// `held_data`) as the context of its namespace, adopted as the device
+/// adopts what its PIB stores ([`ndn_cert::adopt_stored_context`]: a
+/// self-certifying namespace from its stored genesis), its certificate
+/// cache filled with the issuer certificates `kept` holds (those outside
+/// `<ns>/32=enc`, kept beside the packets they validated); it fetches
+/// nothing. Returns the validator with `held` as adopted.
 fn offline_validator(
-    held: Arc<SignedTrustContext>,
+    pib: &FilePib,
+    held: SignedTrustContext,
+    held_data: &Data,
     kept: &[Data],
-) -> Result<ndn_security::Validator, RootError> {
+) -> Result<(ndn_security::Validator, Arc<SignedTrustContext>), RootError> {
     let enc = packets::prefix(held.namespace());
     let keyring = Arc::new(Keyring::new());
-    keyring
-        .adopt(held)
+    let held = ndn_cert::adopt_stored_context(pib.root(), &keyring, held, held_data)
         .map_err(|e| local("the held version cannot be used to validate", e))?;
     let cache = Arc::new(ndn_security::CertCache::new());
     for data in kept.iter().filter(|d| !d.name.has_prefix(&enc)) {
@@ -1175,8 +1178,9 @@ fn offline_validator(
             cache.insert_unverified(cert);
         }
     }
-    Ok(ndn_security::Validator::with_keyring(
-        keyring, cache, None, 8,
+    Ok((
+        ndn_security::Validator::with_keyring(keyring, cache, None, 8),
+        held,
     ))
 }
 

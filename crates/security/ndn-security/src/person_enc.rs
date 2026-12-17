@@ -392,18 +392,24 @@ pub async fn resolve(
 
 /// The code-3 history of the held context versions, current first;
 /// `current` is `None` when the newest version lists no key, lists one
-/// badly, or revokes it.
+/// badly, or revokes it. `namespace` is the person's namespace, the one of
+/// the newest version held (`None` when none is): [`EncKeys::agree`] tells
+/// a key provably not the person's by it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncHistory {
+    pub namespace: Option<Name>,
     pub current: Option<Name>,
     pub known: Vec<Name>,
 }
 
 impl EncHistory {
-    /// From the context versions held for one namespace, in any order.
+    /// From the context versions held for one namespace, in any order;
+    /// versions of another namespace than the newest one are ignored.
     pub fn from_contexts(held: &[SignedTrustContext]) -> Self {
         let mut by_version: Vec<&SignedTrustContext> = held.iter().collect();
         by_version.sort_by_key(|c| std::cmp::Reverse(c.version()));
+        let namespace = by_version.first().map(|c| c.namespace().clone());
+        by_version.retain(|c| Some(c.namespace()) == namespace.as_ref());
         let current = by_version.first().and_then(|c| {
             let key = c.person_enc_listing().ok()?.key;
             (!c.is_revoked(&key)).then_some(key)
@@ -416,7 +422,11 @@ impl EncHistory {
                 }
             }
         }
-        Self { current, known }
+        Self {
+            namespace,
+            current,
+            known,
+        }
     }
 }
 
@@ -574,9 +584,10 @@ impl RecoverySeedRef<'_> {
 pub enum AgreeKey<'a> {
     /// The key the newest context lists ([`EncHistory::current`]).
     Current,
-    /// A key of [`EncHistory::known`] by name (retired and revoked allowed).
+    /// A person key of [`EncHistory::namespace`] held here, by name
+    /// (retired and revoked allowed).
     Named(&'a Name),
-    /// A key of [`EncHistory::known`] by id.
+    /// A person key of [`EncHistory::namespace`] held here, by id.
     Id(KeyId),
 }
 
@@ -816,31 +827,46 @@ impl EncKeys {
         which: AgreeKey<'_>,
         history: &EncHistory,
     ) -> Result<(Name, RecipientKey), Refused> {
-        let not_held = |k: &Name| {
+        let not_held = |what: String| {
             refuse(
                 AGREE_KEY_NOT_HELD,
-                format_args!("{k} was never received on this device; use a device that holds it"),
+                format_args!(
+                    "{what} is not held on this device; another device of yours may hold it, \
+                     so ask there"
+                ),
             )
         };
-        let unknown = |what: String| {
-            refuse(
+        let unknown = |k: &Name| match &history.namespace {
+            Some(ns) => refuse(
                 AGREE_UNKNOWN_KEY,
-                format_args!("{what} was never this person's encryption key"),
-            )
+                format_args!(
+                    "{k} is not a person encryption key of {ns} ({ns}/32=enc/KEY/<id>); name \
+                     one, or none for the current key"
+                ),
+            ),
+            None => refuse(
+                AGREE_UNKNOWN_KEY,
+                format_args!(
+                    "{k} is not a person encryption key (<ns>/32=enc/KEY/<id>); name one, or \
+                     none for the current key"
+                ),
+            ),
         };
-        // Only person keys: a history naming a delivery or escrow key (it is
-        // built by the caller) never reaches that private half.
-        if let Some(k) = history
-            .current
-            .iter()
-            .chain(&history.known)
-            .find(|k| enc_prefix(k, KEY_COMPONENT).is_none())
-        {
+        // Only person keys of the history's namespace: a history naming a
+        // delivery or escrow key, or a key of another namespace (it is built
+        // by the caller), never reaches that private half.
+        if let Some(k) = history.current.iter().chain(&history.known).find(|k| {
+            !history
+                .namespace
+                .as_ref()
+                .is_some_and(|ns| is_enc_key_name(ns, k))
+        }) {
             return Err(refuse(
                 AGREE_UNKNOWN_KEY,
                 format_args!(
-                    "{k}, named by the key history, is not a person encryption key \
-                     (<ns>/32=enc/KEY/<id>); build the history with EncHistory::from_contexts"
+                    "{k}, named by the key history, is not a person encryption key of its \
+                     namespace (<ns>/32=enc/KEY/<id>); build the history with \
+                     EncHistory::from_contexts"
                 ),
             ));
         }
@@ -863,38 +889,43 @@ impl EncKeys {
                     None => Err(no_key(&format!("{k} is not held on this device"))),
                 }
             }
+            // Only a name that cannot be a person key of this namespace is
+            // provably not the person's: any well-formed one may be a key
+            // this device never saw listed (it joined after a rotation).
+            // A key of the namespace held here is used even when no held
+            // version lists it (a version listing a retired key may not be
+            // kept): it was stored from a grant or escrow that held, or
+            // generated here by the root device.
             AgreeKey::Named(k) => {
-                if !history.known.contains(k) {
-                    return Err(unknown(k.to_string()));
+                let Some(ns) = &history.namespace else {
+                    return match enc_prefix(k, KEY_COMPONENT) {
+                        Some(_) => Err(not_held(k.to_string())),
+                        None => Err(unknown(k)),
+                    };
+                };
+                if !is_enc_key_name(ns, k) {
+                    return Err(unknown(k));
                 }
                 match self.secret(k)? {
                     Some(s) => Ok((k.clone(), s)),
-                    None => Err(not_held(k)),
+                    None => Err(not_held(k.to_string())),
                 }
             }
+            // An id is never provably not the person's: a key never
+            // received here has no public key to take an id from.
             AgreeKey::Id(id) => {
-                let mut unheld = Vec::new();
-                for k in &history.known {
-                    match self.secret(k)? {
-                        Some(s) if KeyId::of(&s.public()) == id => return Ok((k.clone(), s)),
-                        Some(_) => {}
-                        None => unheld.push(k.to_string()),
+                if let Some(ns) = &history.namespace {
+                    for (k, held) in self.held()? {
+                        if held == id
+                            && is_enc_key_name(ns, &k)
+                            && let Some(s) = self.secret(&k)?
+                        {
+                            return Ok((k, s));
+                        }
                     }
                 }
                 let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
-                // A key never received here has no public key to take an id
-                // from: the id may be one of those.
-                if unheld.is_empty() {
-                    return Err(unknown(format!("the key with id {hex}")));
-                }
-                Err(refuse(
-                    AGREE_KEY_NOT_HELD,
-                    format_args!(
-                        "no key held here has id {hex}, and the person's keys {} were never \
-                         received on this device; use a device that holds them",
-                        unheld.join(", ")
-                    ),
-                ))
+                Err(not_held(format!("the person key with id {hex}")))
             }
         }
     }
