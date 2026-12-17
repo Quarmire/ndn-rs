@@ -9,6 +9,8 @@
 //! `partition_throughput` carry `#![cfg(feature = "partitioned-fwd")]` inner
 //! attributes, which empty those modules unless the feature is on.
 
+#[path = "answers_to_asker.rs"]
+mod answers_to_asker;
 #[path = "broadcast_data_parity.rs"]
 mod broadcast_data_parity;
 #[path = "closed_app_face.rs"]

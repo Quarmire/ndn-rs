@@ -7,7 +7,7 @@ use tracing::{debug, trace};
 
 use crate::engine::EgressIntent;
 use crate::observability::targets as t;
-use crate::pipeline::{Action, NackReason, PacketContext};
+use crate::pipeline::{Action, DecodedPacket, NackReason, PacketContext};
 use crate::side::{SideId, SideRefusal};
 use crate::stages::decode::{LpCachePolicy, SideRouteTag};
 use crate::stages::pit::DataFromUnaskedFace;
@@ -111,6 +111,7 @@ impl PacketDispatcher {
                 ..Default::default()
             },
             nack: Some(reason),
+            answer_token: None,
         };
         // NFD NOutNacks.
         if let Some(state) = self.face_states.get(&face) {
@@ -255,13 +256,20 @@ impl PacketDispatcher {
                         .unwrap_or(false);
                     let incoming_face_id =
                         (uses_lp && self.local_fields_enabled(*face_id)).then_some(ctx.face_id.0);
-                    let intent = EgressIntent {
+                    let mut intent = EgressIntent {
                         headers: LpHeaders {
                             incoming_face_id,
                             ..Default::default()
                         },
-                        nack: None,
+                        ..Default::default()
                     };
+                    if let Some(f) = &face {
+                        let nonce = match &ctx.packet {
+                            DecodedPacket::Interest(i) => i.nonce(),
+                            _ => None,
+                        };
+                        crate::engine::issue_answer_token(f, ctx.pit_token, nonce, &mut intent);
+                    }
                     if let Some(state) = self.face_states.get(face_id) {
                         state.counters.out_interests.fetch_add(1, Ordering::Relaxed);
                     }
@@ -303,6 +311,7 @@ impl PacketDispatcher {
                         ..Default::default()
                     },
                     nack: Some(packet_reason),
+                    answer_token: None,
                 };
                 // NFD NOutNacks (LinkService::sendNack, link-service.cpp:73).
                 if let Some(state) = self.face_states.get(&ctx.face_id) {
@@ -461,6 +470,7 @@ impl PacketDispatcher {
                     ..Default::default()
                 },
                 nack: None,
+                answer_token: None,
             };
             if let Some(state) = self.face_states.get(face_id) {
                 state.counters.out_data.fetch_add(1, Ordering::Relaxed);

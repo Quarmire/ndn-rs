@@ -26,6 +26,17 @@ pub enum DropReason {
     /// `SubscriptionRequest` sub-TLV present but out of range
     /// (wrong version, zero count/lifetime, or lifetime above max).
     InvalidPersistentRequest,
+    /// A private answer (answer token + `PrivateAnswer` marker) names no
+    /// pending Interest: its entry, or the in-record with its nonce, is gone
+    /// (expired, satisfied, or retransmitted with a new nonce). Not
+    /// unsolicited Data: never cached.
+    AnswerTokenStale,
+    /// A private answer names a PIT entry no Interest of which went out of
+    /// the face it came from: a producer must echo only the token of an
+    /// Interest it received.
+    AnswerTokenNotIssued,
+    /// A private answer names a PIT entry its Data name cannot satisfy.
+    AnswerTokenNameMismatch,
     Other,
 }
 
@@ -66,6 +77,9 @@ mod tests {
             DropReason::ValidationPending,
             DropReason::ValidationTimeout,
             DropReason::InvalidPersistentRequest,
+            DropReason::AnswerTokenStale,
+            DropReason::AnswerTokenNotIssued,
+            DropReason::AnswerTokenNameMismatch,
             DropReason::Other,
         ];
         for (i, a) in reasons.iter().enumerate() {

@@ -573,6 +573,7 @@ impl StrategyStage {
                         _ => None,
                     };
                     let arrival = ctx.arrival;
+                    let in_face = ctx.face_id;
                     let runtime = Arc::clone(&self.runtime);
                     let sleep = runtime.sleep(delay);
                     self.runtime.spawn(Box::pin(async move {
@@ -598,7 +599,22 @@ impl StrategyStage {
                                         e.add_out_record(face_id.0, nonce, arrival)
                                     });
                                 }
-                                let _ = face.send_bytes(raw_bytes.clone()).await;
+                                // Sent as the strategy's `Send` would be: from
+                                // the Interest's in-face, with its answer token.
+                                let mut intent = crate::engine::EgressIntent::default();
+                                crate::engine::issue_answer_token(
+                                    &face,
+                                    pit_token,
+                                    sent_nonce,
+                                    &mut intent,
+                                );
+                                let _ = crate::engine::send_with_intent(
+                                    &face,
+                                    raw_bytes.clone(),
+                                    in_face,
+                                    &intent,
+                                )
+                                .await;
                             }
                         }
                     }));

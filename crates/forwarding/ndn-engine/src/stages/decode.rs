@@ -53,6 +53,14 @@ pub struct PrefixAnnouncement(pub Bytes);
 #[derive(Clone, Copy, Debug)]
 pub struct SideRouteTag(pub ndn_packet::SideRoute);
 
+/// A private answer: a Data that arrived on a face the forwarder issues
+/// answer tokens to, carrying a kind-0x01 `PitToken` and the `PrivateAnswer`
+/// marker (0x0371). The PIT match delivers it to the one Interest the token
+/// names, and the CS never admits it (`docs/specs/answers-to-asker.md`). A
+/// token without the marker, or from a face issued no tokens, makes no tag.
+#[derive(Clone, Copy, Debug)]
+pub struct PrivateAnswerTag(pub ndn_transport::AnswerToken);
+
 /// Decodes raw bytes into Interest, Data, or Nack. Handles bare TLV and
 /// NDNLPv2 LpPacket wrappers (LpPackets with a Nack header produce
 /// `DecodedPacket::Nack`). Enforces `/localhost` scope at ingress.
@@ -367,6 +375,27 @@ impl TlvDecodeStage {
         }
         if let Some(ref policy) = lp.cache_policy {
             ctx.tags.insert(LpCachePolicy(*policy));
+        }
+        // A private answer counts only with both the marker and a kind-0x01
+        // token, and only from a face the forwarder issues tokens to: a
+        // chained forwarder that echoes tokens without the marker, or any
+        // other face, is matched as ever.
+        if lp.private_answer
+            && let Some(token) = lp
+                .pit_token
+                .as_deref()
+                .and_then(ndn_transport::AnswerToken::parse)
+        {
+            if self
+                .face_table
+                .get(ctx.face_id)
+                .is_some_and(|f| f.receives_answer_tokens())
+            {
+                ctx.tags.insert(PrivateAnswerTag(token));
+            } else {
+                trace!(target: t::FACE_LP, face=%ctx.face_id,
+                    "decode: private-answer marker from a face issued no answer tokens, ignoring");
+            }
         }
         if let Some(ref pa) = lp.prefix_announcement {
             ctx.tags.insert(PrefixAnnouncement(pa.clone()));

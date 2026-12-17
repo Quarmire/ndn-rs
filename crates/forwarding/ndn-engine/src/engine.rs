@@ -34,8 +34,8 @@ use ndn_store::{ErasedContentStore, Pit, PitToken, StrategyTable};
 use ndn_strategy::{MeasurementsTable, SignalsTable};
 use ndn_transport::FaceKind;
 use ndn_transport::{
-    BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, CongestionPolicy, FaceId,
-    FacePersistency, FaceTable, NFD_FLAG_BITS,
+    BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, CongestionPolicy, FACE_FLAG_BITS,
+    FaceId, FacePersistency, FaceTable,
 };
 
 use crate::discovery_context::EngineDiscoveryContext;
@@ -105,6 +105,58 @@ pub struct EgressIntent {
     pub headers: ndn_packet::lp::LpHeaders,
     /// When set, the payload is the Interest a Nack wraps (not a fragment).
     pub nack: Option<ndn_packet::NackReason>,
+    /// The answer token of an Interest sent to an in-process face: it goes
+    /// beside the bytes ([`ndn_transport::Face::send_interest_with_token`]),
+    /// never in `headers`. Set only by [`issue_answer_token`].
+    pub answer_token: Option<ndn_transport::AnswerToken>,
+}
+
+/// The one place an Interest send gets its answer token
+/// (`docs/specs/answers-to-asker.md`): every path that sends an Interest
+/// (the strategy's `Send`, the Nack-failover resend, `ForwardAfter`) builds
+/// its [`EgressIntent`] through this. A face that answers its own Interests
+/// gets a token naming PIT entry `pit_key` and the in-record with `nonce`:
+/// an in-process face beside the bytes, a local stream face with
+/// `ANSWER_TOKENS` as the LP `PitToken`. Any other face gets nothing.
+pub fn issue_answer_token(
+    face: &ndn_transport::Face,
+    pit_key: Option<ndn_store::PitToken>,
+    nonce: Option<u32>,
+    intent: &mut EgressIntent,
+) {
+    if !face.receives_answer_tokens() {
+        return;
+    }
+    let (Some(key), Some(nonce)) = (pit_key, nonce) else {
+        tracing::warn!(target: crate::observability::targets::FWD_PIPELINE, face=%face.id(),
+            "Interest sent without an answer token: it has no PIT entry or nonce; \
+             the producer on this face cannot answer it privately");
+        return;
+    };
+    let token = ndn_transport::AnswerToken::new(key.0, nonce);
+    if face.takes_answer_tokens() {
+        intent.answer_token = Some(token);
+    } else {
+        intent.headers.pit_token = Some(bytes::Bytes::copy_from_slice(token.as_bytes()));
+    }
+}
+
+/// Send one packet on `face` now, as the send loop would: an Interest with
+/// an in-process answer token beside its bytes, anything else framed by
+/// [`frame_with_intent`].
+pub async fn send_with_intent(
+    face: &ndn_transport::Face,
+    payload: bytes::Bytes,
+    source: FaceId,
+    intent: &EgressIntent,
+) -> Result<(), ndn_transport::FaceError> {
+    match intent.answer_token {
+        Some(token) => face.send_interest_with_token(payload, source, token).await,
+        None => {
+            let wire = frame_with_intent(&payload, intent, face.kind().uses_lp_framing());
+            face.send_bytes_with_source(wire, source).await
+        }
+    }
 }
 
 /// Per-egress-packet queue item: **bare** network payload, the originating
@@ -237,10 +289,11 @@ impl FaceState {
 
     /// Read-modify-write with the NFD `Flags`+`Mask` shape: bits set in
     /// `mask` take their value from `flags`, others are preserved. Bits
-    /// outside [`NFD_FLAG_BITS`] are silently masked off. Returns the
-    /// post-update bitmap.
+    /// outside [`FACE_FLAG_BITS`] are silently masked off. Returns the
+    /// post-update bitmap. (`BIT_ANSWER_TOKENS` is recorded here for
+    /// `faces/list`; the forwarder reads it from the face's link service.)
     pub fn apply_face_flags_mask(&self, flags: u64, mask: u64) -> u64 {
-        let allowed = mask & NFD_FLAG_BITS;
+        let allowed = mask & FACE_FLAG_BITS;
         let current = self.flags.load(Ordering::Relaxed);
         let updated = (current & !allowed) | (flags & allowed);
         self.flags.store(updated, Ordering::Relaxed);
@@ -1360,6 +1413,18 @@ pub(crate) async fn run_face_sender(
                     }
                 };
 
+                // An Interest with an in-process answer token goes beside its
+                // bytes, never framed, batched or reliability-tracked.
+                if let Some(token) = first.2.answer_token {
+                    bump(std::slice::from_ref(&first.0));
+                    if let Err(e) = face.send_interest_with_token(first.0, first.1, token).await
+                        && handle_send_error(e)
+                    {
+                        return;
+                    }
+                    continue;
+                }
+
                 // Reliability frames canonically per packet (TxSequence +
                 // piggybacked Acks + retx tracking) and is low-volume, so it
                 // bypasses cross-item batching. It frames a *bare* packet: an
@@ -1422,8 +1487,22 @@ pub(crate) async fn run_face_sender(
                     let mut idx = 0;
                     while idx < items.len() {
                         let src = items[idx].1;
+                        if let Some(token) = items[idx].2.answer_token {
+                            let payload = items[idx].0.clone();
+                            idx += 1;
+                            bump(std::slice::from_ref(&payload));
+                            if let Err(e) = face.send_interest_with_token(payload, src, token).await
+                                && handle_send_error(e)
+                            {
+                                return;
+                            }
+                            continue;
+                        }
                         let mut wires = Vec::new();
-                        while idx < items.len() && items[idx].1 == src {
+                        while idx < items.len()
+                            && items[idx].1 == src
+                            && items[idx].2.answer_token.is_none()
+                        {
                             wires.push(frame_with_intent(&items[idx].0, &items[idx].2, lp));
                             idx += 1;
                         }

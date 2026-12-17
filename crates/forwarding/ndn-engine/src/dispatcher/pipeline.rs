@@ -556,10 +556,11 @@ impl PacketDispatcher {
                             r.selector.clone(),
                             r.parameters.clone(),
                             left_ns,
+                            r.nonce,
                         ))
                     })
                     .flatten();
-                let Some((entry_name, selector, parameters, left_ns)) = pending else {
+                let Some((entry_name, selector, parameters, left_ns, asker_nonce)) = pending else {
                     debug!(target: t::FWD_STRATEGY, face=%ctx.face_id, name=%name, "nack failover skipped: no downstream still waits on this entry");
                     return;
                 };
@@ -589,11 +590,22 @@ impl PacketDispatcher {
                     }
                     // out_bytes is counted once, in the send loop, where the
                     // framed wire length is known.
+                    // The answer token names the in-record this resend asks
+                    // for, as on every other Interest send.
+                    let mut intent = crate::engine::EgressIntent::default();
+                    if let Some(face) = self.face_table.get(*face_id) {
+                        crate::engine::issue_answer_token(
+                            &face,
+                            Some(token),
+                            Some(asker_nonce),
+                            &mut intent,
+                        );
+                    }
                     self.enqueue_send_with_source(
                         *face_id,
                         interest_wire.clone(),
                         FaceId::INVALID,
-                        crate::engine::EgressIntent::default(),
+                        intent,
                         self.classify(Some(&name), true),
                     )
                     .await;

@@ -9,7 +9,7 @@ use ndn_packet::CachePolicyType;
 use ndn_security::Validator;
 use ndn_store::{CsAdmissionPolicy, CsMeta, ErasedContentStore, deadline_after_ms};
 
-use crate::stages::decode::LpCachePolicy;
+use crate::stages::decode::{LpCachePolicy, PrivateAnswerTag};
 
 pub struct CsLookupStage {
     pub cs: Arc<dyn ErasedContentStore>,
@@ -92,6 +92,12 @@ impl CsInsertStage {
                 return Action::Satisfy(ctx);
             }
 
+            // A private answer is for its asker only: never cached, with or
+            // without NoCache, whatever the admission policy.
+            if ctx.tags.get::<PrivateAnswerTag>().is_some() {
+                trace!(target: t::FWD_CS, name=%data.name, "cs-insert: private answer, skipping");
+                return Action::Satisfy(ctx);
+            }
             if ctx
                 .tags
                 .get::<LpCachePolicy>()

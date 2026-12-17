@@ -4,12 +4,13 @@ use tracing::trace;
 
 use crate::observability::targets as t;
 use crate::pipeline::{Action, DecodedPacket, DownstreamInterest, DropReason, PacketContext};
-use crate::stages::decode::SideRouteTag;
+use crate::stages::decode::{PrivateAnswerTag, SideRouteTag};
 use ndn_store::{
     DeadNonceList, InRecord, NameHashes, NonceFingerprint, PersistentState, Pit, PitEntry,
     PitKeyDiscriminator, PitToken, deadline_after_ms,
 };
 use ndn_transport::FaceId;
+use tracing::{debug, warn};
 
 #[cfg(not(target_arch = "wasm32"))]
 use ndn_security::{InterestValidationOutcome, Validator};
@@ -175,6 +176,11 @@ impl PitCheckStage {
             /// upstream out-record was torn down with its face (F15 B2): it must
             /// re-forward to re-establish the upstream leg, not aggregate-suppress.
             ReForward,
+            /// A new downstream of an entry already asked of faces that
+            /// answer their own Interests: it does not join the pending
+            /// Interest (the answer is that asker's alone), it is asked of
+            /// those faces itself, with its own answer token.
+            AskAnswerers(SmallVec<[FaceId; 4]>),
         }
         // Atomic check-and-insert: holding the per-shard write lock across
         // lookup and insert prevents two concurrent same-name Interests on
@@ -269,6 +275,25 @@ impl PitCheckStage {
                 if persistent.is_some() {
                     entry.upstream_lost = false;
                     CheckResult::ReForward
+                } else if let Some(answerers) = new_downstream
+                    .then(|| {
+                        entry
+                            .out_records
+                            .iter()
+                            .map(|o| FaceId(o.face_id))
+                            .filter(|&f| {
+                                self.face_table
+                                    .get(f)
+                                    .is_some_and(|face| face.receives_answer_tokens())
+                            })
+                            .collect::<SmallVec<[FaceId; 4]>>()
+                    })
+                    .filter(|a| !a.is_empty())
+                {
+                    for f in &answerers {
+                        entry.add_out_record(f.0, nonce, now_ns);
+                    }
+                    CheckResult::AskAnswerers(answerers)
                 } else if should_retx_reforward(entry, now_ns) {
                     // Retransmission suppression (NFD RetxSuppression, D.09):
                     // classical only — the persistent path keeps its own F15
@@ -338,6 +363,10 @@ impl PitCheckStage {
             CheckResult::ReForward => {
                 trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="subscription-reforward", "pit op");
                 Action::Continue(ctx)
+            }
+            CheckResult::AskAnswerers(faces) => {
+                trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, out_faces=?faces, action="ask-answerers", "pit op");
+                Action::Send(ctx, faces)
             }
         }
     }
@@ -542,6 +571,47 @@ impl PitMatchStage {
             }
         };
 
+        // A private answer (answer token + marker from a token-receiving
+        // face) goes to the one Interest its token names, never through the
+        // lookups below (`docs/specs/answers-to-asker.md`).
+        if let Some(&PrivateAnswerTag(answer)) = ctx.tags.get::<PrivateAnswerTag>() {
+            let key = PitToken(answer.pit_key());
+            let exact = key == token || key == token_classical || stripped_token == Some(key);
+            let at_prefix = !exact
+                && prefix_hashes.iter().any(|&h| {
+                    [
+                        PitKeyDiscriminator::PersistentAttach,
+                        PitKeyDiscriminator::Classical,
+                    ]
+                    .into_iter()
+                    .any(|d| PitToken::from_name_hash_keyed(h, None, d) == key)
+                });
+            let exact = exact
+                || (!at_prefix
+                    && match &ctx.packet {
+                        DecodedPacket::Data(data) => {
+                            let full = data_name
+                                .as_ref()
+                                .clone()
+                                .append_implicit_digest(data.implicit_digest());
+                            PitToken::from_name_hash_keyed(
+                                NameHashes::full_name_hash(&full),
+                                None,
+                                PitKeyDiscriminator::Classical,
+                            ) == key
+                        }
+                        _ => false,
+                    });
+            let name_match = if exact {
+                Some(false)
+            } else if at_prefix {
+                Some(true)
+            } else {
+                None
+            };
+            return self.match_answer(ctx, key, answer.nonce(), name_match, &data_name);
+        }
+
         // findAllDataMatches (NFD forwarder.cpp:315): one Data can satisfy
         // *several* PIT entries at once — the exact-name entry under either
         // discriminator, the PSDC/digest-stripped fallback, and any CanBePrefix
@@ -667,6 +737,92 @@ impl PitMatchStage {
         trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%data_name, "pit-match: unsolicited Data");
         ctx.unsolicited = true;
         Action::Continue(ctx)
+    }
+
+    /// Deliver a private answer to the in-record of entry `key` whose nonce
+    /// is `nonce`, and to nothing else. `name_match` is `Some(false)` when
+    /// the entry's key is the Data's own name (with or without its digest),
+    /// `Some(true)` when it is a proper prefix of it (then only a CanBePrefix
+    /// in-record qualifies), `None` when it is neither. Credit and reaping as
+    /// in [`Self::consume_entry`]: a persistent in-record pays one credit,
+    /// a classical one is consumed; the entry goes once no in-record is left.
+    fn match_answer(
+        &self,
+        mut ctx: PacketContext,
+        key: PitToken,
+        nonce: u32,
+        name_match: Option<bool>,
+        data_name: &Arc<ndn_packet::Name>,
+    ) -> Action {
+        enum Outcome {
+            Stale,
+            NotIssued,
+            Mismatch,
+            Delivered(Box<InRecord>, Arc<ndn_packet::Name>, bool),
+        }
+        let arrival_face = ctx.face_id.0;
+        let outcome = self
+            .pit
+            .with_entry_mut(&key, |e| {
+                let Some(i) = e.in_records.iter().position(|r| r.nonce == nonce) else {
+                    return Outcome::Stale;
+                };
+                if !e.out_records.iter().any(|o| o.face_id == arrival_face) {
+                    return Outcome::NotIssued;
+                }
+                match name_match {
+                    None => return Outcome::Mismatch,
+                    Some(true) if !e.in_records[i].selector.can_be_prefix => {
+                        return Outcome::Mismatch;
+                    }
+                    Some(_) => {}
+                }
+                let rec = match e.in_records[i].persistent.as_mut() {
+                    Some(ps) if ps.data_count_remaining > 1 => {
+                        ps.data_count_remaining -= 1;
+                        e.in_records[i].clone()
+                    }
+                    _ => e.in_records.swap_remove(i),
+                };
+                Outcome::Delivered(Box::new(rec), Arc::clone(&e.name), e.in_records.is_empty())
+            })
+            .unwrap_or(Outcome::Stale);
+        match outcome {
+            Outcome::Stale => {
+                debug!(target: t::FWD_PIT, face=%ctx.face_id, name=%data_name, nonce,
+                    "private answer dropped: the Interest its token names is no longer pending \
+                     (expired, answered, or asked again with a new nonce); the asker must ask again");
+                Action::Drop(DropReason::AnswerTokenStale)
+            }
+            Outcome::NotIssued => {
+                warn!(target: t::FWD_PIT, face=%ctx.face_id, name=%data_name,
+                    "Data from face {} names a PIT entry not asked of {}; a producer must echo \
+                     only the PitToken of an Interest it received", ctx.face_id, ctx.face_id);
+                Action::Drop(DropReason::AnswerTokenNotIssued)
+            }
+            Outcome::Mismatch => {
+                warn!(target: t::FWD_PIT, face=%ctx.face_id, name=%data_name,
+                    "private answer dropped: its Data name cannot satisfy the Interest its token \
+                     names; a producer must answer an Interest with Data that matches it");
+                Action::Drop(DropReason::AnswerTokenNameMismatch)
+            }
+            Outcome::Delivered(rec, entry_name, now_empty) => {
+                if now_empty && let Some((_, entry)) = self.pit.remove(&key) {
+                    insert_dead_nonces(&self.dead_nonce_list, &entry, ctx.arrival);
+                }
+                trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%data_name, out_face=rec.face_id, action="satisfy-private", "pit op");
+                crate::observability::fan_out::emit_data_fan_out(
+                    [(rec.face_id, rec.trace_ids.iter().copied().collect())],
+                    &data_name.to_string(),
+                );
+                if ctx.record_downstream {
+                    record_downstream(&mut ctx.out_interests, &entry_name, &rec);
+                }
+                ctx.out_faces = smallvec::smallvec![FaceId(rec.face_id)];
+                ctx.out_pit_tokens = smallvec::smallvec![rec.lp_pit_token];
+                Action::Continue(ctx)
+            }
+        }
     }
 
     /// Consume a single PIT entry identified by `token`, appending its
@@ -2267,5 +2423,136 @@ mod d09_retx_tests {
             matches!(action, Action::Continue(_)),
             "with no upstream out-record yet, an arrival from another face must reach the strategy"
         );
+    }
+}
+
+/// The token branch of the PIT match (`docs/specs/answers-to-asker.md`): a
+/// Data whose decode found a kind-0x01 token and the `PrivateAnswer` marker
+/// on a token-receiving face.
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use crate::stages::decode::PrivateAnswerTag;
+    use ndn_packet::encode::encode_data_unsigned;
+    use ndn_packet::{Data, Name, Selector};
+    use ndn_transport::AnswerToken;
+
+    const ANSWERER: u64 = 10;
+
+    fn stage(pit: &Arc<Pit>) -> PitMatchStage {
+        PitMatchStage {
+            pit: Arc::clone(pit),
+            dead_nonce_list: None,
+        }
+    }
+
+    /// An entry at `name` with an in-record per `(face, nonce, can_be_prefix)`
+    /// and an out-record to `asked`.
+    fn seed(pit: &Pit, name: &str, ins: &[(u64, u32, bool)], asked: u64) -> PitToken {
+        let name: Name = name.parse().unwrap();
+        let token = PitToken::from_interest(&name);
+        let now = now_ns();
+        let mut entry = PitEntry::new(Arc::new(name), now, 4000);
+        for &(face, nonce, cbp) in ins {
+            let sel = Selector {
+                can_be_prefix: cbp,
+                ..Selector::default()
+            };
+            entry.add_in_record(face, nonce, now + 4_000_000_000, None, sel);
+        }
+        entry.add_out_record(asked, ins[0].1, now);
+        pit.insert(token, entry);
+        token
+    }
+
+    fn answer(stage: &PitMatchStage, name: &str, token: AnswerToken) -> Action {
+        let wire = encode_data_unsigned(&name.parse().unwrap(), b"a");
+        let mut ctx = PacketContext::new(wire.clone(), FaceId(ANSWERER), 0);
+        ctx.packet = DecodedPacket::Data(Box::new(Data::decode(wire).unwrap()));
+        ctx.tags.insert(PrivateAnswerTag(token));
+        stage.process(ctx)
+    }
+
+    fn delivered(action: Action) -> Vec<FaceId> {
+        match action {
+            Action::Continue(ctx) => ctx.out_faces.to_vec(),
+            Action::Drop(r) => panic!("dropped: {r:?}"),
+            _ => panic!("neither delivered nor dropped"),
+        }
+    }
+
+    #[test]
+    fn only_the_in_record_with_the_tokens_nonce_gets_the_answer() {
+        let pit = Arc::new(Pit::new());
+        let key = seed(&pit, "/p/q", &[(1, 7, false), (2, 9, false)], ANSWERER);
+        let sub = seed(&pit, "/p", &[(3, 5, true)], ANSWERER);
+        let got = delivered(answer(&stage(&pit), "/p/q", AnswerToken::new(key.0, 7)));
+        assert_eq!(got, vec![FaceId(1)]);
+        assert!(
+            pit.with_entry(&key, |e| e
+                .in_records
+                .iter()
+                .map(|r| r.face_id)
+                .collect::<Vec<_>>())
+                == Some(vec![2]),
+            "the other asker's in-record must stay pending"
+        );
+        assert!(pit.contains(&sub), "the CanBePrefix entry was consumed");
+        let got = delivered(answer(&stage(&pit), "/p/q", AnswerToken::new(key.0, 9)));
+        assert_eq!(got, vec![FaceId(2)]);
+        assert!(
+            !pit.contains(&key),
+            "an entry with no in-record left must go"
+        );
+    }
+
+    #[test]
+    fn a_token_at_a_prefix_answers_only_a_can_be_prefix_in_record() {
+        let pit = Arc::new(Pit::new());
+        let key = seed(&pit, "/p", &[(1, 7, true), (2, 9, false)], ANSWERER);
+        let got = delivered(answer(&stage(&pit), "/p/q", AnswerToken::new(key.0, 7)));
+        assert_eq!(got, vec![FaceId(1)]);
+        assert!(matches!(
+            answer(&stage(&pit), "/p/q", AnswerToken::new(key.0, 9)),
+            Action::Drop(DropReason::AnswerTokenNameMismatch)
+        ));
+    }
+
+    #[test]
+    fn a_token_naming_no_pending_interest_is_stale() {
+        let pit = Arc::new(Pit::new());
+        let gone = PitToken::from_interest(&"/p/gone".parse().unwrap());
+        assert!(matches!(
+            answer(&stage(&pit), "/p/gone", AnswerToken::new(gone.0, 7)),
+            Action::Drop(DropReason::AnswerTokenStale)
+        ));
+        let key = seed(&pit, "/p/q", &[(1, 7, false)], ANSWERER);
+        assert!(matches!(
+            answer(&stage(&pit), "/p/q", AnswerToken::new(key.0, 8)),
+            Action::Drop(DropReason::AnswerTokenStale)
+        ));
+        assert!(pit.contains(&key), "a stale answer consumed the entry");
+    }
+
+    #[test]
+    fn a_token_for_an_entry_not_asked_of_the_face_is_not_issued() {
+        let pit = Arc::new(Pit::new());
+        let key = seed(&pit, "/p/q", &[(1, 7, false)], ANSWERER + 1);
+        assert!(matches!(
+            answer(&stage(&pit), "/p/q", AnswerToken::new(key.0, 7)),
+            Action::Drop(DropReason::AnswerTokenNotIssued)
+        ));
+        assert!(pit.contains(&key));
+    }
+
+    #[test]
+    fn a_token_whose_entry_cannot_match_the_name_is_a_mismatch() {
+        let pit = Arc::new(Pit::new());
+        let key = seed(&pit, "/a/b", &[(1, 7, true)], ANSWERER);
+        assert!(matches!(
+            answer(&stage(&pit), "/x/y", AnswerToken::new(key.0, 7)),
+            Action::Drop(DropReason::AnswerTokenNameMismatch)
+        ));
+        assert!(pit.contains(&key));
     }
 }

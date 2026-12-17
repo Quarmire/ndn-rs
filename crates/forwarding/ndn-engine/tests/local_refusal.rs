@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use ndn_engine::{EngineBuilder, EngineConfig, ShutdownHandle};
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_local::{InProcFace, InProcHandle};
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::lp::{LpPacket, encode_lp_nack};
@@ -23,7 +23,7 @@ use ndn_security::{
     CertCache, CertFetcher, Certificate, Ed25519Signer, FetchFn, FetchMiss, Keyring,
     SignedTrustContext, Signer, Validator,
 };
-use ndn_transport::{FaceId, FaceKind};
+use ndn_transport::{Face, FaceError, FaceId, FaceKind};
 
 const LOCAL: u64 = 1;
 const REMOTE: u64 = 2;
@@ -38,6 +38,60 @@ async fn recv_timeout(h: &InProcHandle, ms: u64) -> Option<Bytes> {
         .await
         .ok()
         .flatten()
+}
+
+/// The upstream's end of its face: an in-process face, or — for a forwarder
+/// on this host — the other end of a Unix socket face. A forwarder is no
+/// producer: it is issued no answer tokens, so Interests from two
+/// downstreams aggregate toward it (an in-process app face answers its own
+/// Interests and is asked once per Interest; `docs/specs/answers-to-asker.md`).
+enum Upstream {
+    InProc(InProcHandle),
+    Forwarder(Face),
+}
+
+impl Upstream {
+    async fn send(&self, wire: Bytes) -> Result<(), FaceError> {
+        match self {
+            Upstream::InProc(h) => h.send(wire).await,
+            Upstream::Forwarder(f) => f.transport.send_bytes(wire).await,
+        }
+    }
+
+    async fn recv(&self, ms: u64) -> Option<Bytes> {
+        match self {
+            Upstream::InProc(h) => recv_timeout(h, ms).await,
+            Upstream::Forwarder(f) => {
+                tokio::time::timeout(Duration::from_millis(ms), f.transport.recv_bytes())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+        }
+    }
+}
+
+/// A forwarder on this host as `UPSTREAM`: a Unix socket of this user (a
+/// program face, whose refusals the forwarder believes) accepted by `engine`.
+async fn forwarder_upstream(engine: &ForwarderEngine) -> Upstream {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ndn-local-refusal-{}-{}.sock",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let listener = ndn_face::IpcListener::bind(path.to_str().unwrap()).unwrap();
+    let (client, accepted) = tokio::join!(
+        ndn_face::ipc_face_connect(FaceId(0), path.to_str().unwrap()),
+        listener.accept_as(FaceId(UPSTREAM), FaceKind::Unix)
+    );
+    engine.add_face(
+        accepted.unwrap(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    listener.cleanup();
+    Upstream::Forwarder(Face::from_transport(client.unwrap()))
 }
 
 /// The refusal a reply carries, `None` for anything else.
@@ -115,7 +169,7 @@ async fn validator_fetching(
 struct Rig {
     local: InProcHandle,
     remote: InProcHandle,
-    upstream: InProcHandle,
+    upstream: Upstream,
     /// The Interest as the upstream received it.
     forwarded: Bytes,
     shutdown: ShutdownHandle,
@@ -126,19 +180,20 @@ struct Rig {
 async fn rig_with(validator: Validator, name: &str, local_upstream: bool) -> Rig {
     let (local_face, local) = InProcFace::new(FaceId(LOCAL), 64);
     let (remote_face, remote) = InProcFace::new_kind(FaceId(REMOTE), 64, FaceKind::Tcp);
-    let (up_face, upstream) = if local_upstream {
-        InProcFace::new(FaceId(UPSTREAM), 64)
-    } else {
-        InProcFace::new_kind(FaceId(UPSTREAM), 64, FaceKind::Tcp)
-    };
-    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+    let (up_face, up_handle) = InProcFace::new_kind(FaceId(UPSTREAM), 64, FaceKind::Tcp);
+    let mut builder = EngineBuilder::new(EngineConfig::default())
         .validator(Arc::new(validator))
         .face(local_face)
-        .face(remote_face)
-        .face(up_face)
-        .build()
-        .await
-        .expect("engine build");
+        .face(remote_face);
+    if !local_upstream {
+        builder = builder.face(up_face);
+    }
+    let (engine, shutdown) = builder.build().await.expect("engine build");
+    let upstream = if local_upstream {
+        forwarder_upstream(&engine).await
+    } else {
+        Upstream::InProc(up_handle)
+    };
     engine.fib().add_nexthop(&n("/t"), FaceId(UPSTREAM), 0);
     let interest = || {
         InterestBuilder::new(n(name))
@@ -146,12 +201,13 @@ async fn rig_with(validator: Validator, name: &str, local_upstream: bool) -> Rig
             .build()
     };
     local.send(interest()).await.expect("send Interest");
-    let forwarded = recv_timeout(&upstream, 500)
+    let forwarded = upstream
+        .recv(500)
         .await
         .expect("the Interest reaches the upstream");
     remote.send(interest()).await.expect("send Interest");
     assert!(
-        recv_timeout(&upstream, 200).await.is_none(),
+        upstream.recv(200).await.is_none(),
         "the second Interest is aggregated"
     );
     Rig {
@@ -239,7 +295,6 @@ async fn a_relayed_nack_carries_each_downstreams_own_interest_and_pit_token() {
     let member = Ed25519Signer::from_seed(&[2; 32], n("/t/m/KEY/k"));
     let (local_face, local) = InProcFace::new(FaceId(LOCAL), 64);
     let (remote_face, remote) = InProcFace::new_kind(FaceId(REMOTE), 64, FaceKind::Tcp);
-    let (up_face, upstream) = InProcFace::new(FaceId(UPSTREAM), 64);
     // The second Interest must aggregate, so the engine's wall clock (the
     // retransmission-suppression time base) is held still: under load the
     // real gap between the two Interests can exceed the suppression window,
@@ -254,10 +309,10 @@ async fn a_relayed_nack_carries_each_downstreams_own_interest_and_pit_token() {
         .validator(Arc::new(validator(&root, &member, false).await))
         .face(local_face)
         .face(remote_face)
-        .face(up_face)
         .build()
         .await
         .expect("engine build");
+    let upstream = forwarder_upstream(&engine).await;
     engine.fib().add_nexthop(&n("/t"), FaceId(UPSTREAM), 0);
 
     let interest = || {
@@ -276,12 +331,13 @@ async fn a_relayed_nack_carries_each_downstreams_own_interest_and_pit_token() {
         .send(encode_lp_with_headers(&mine, &headers))
         .await
         .expect("send Interest");
-    let forwarded = recv_timeout(&upstream, 500)
+    let forwarded = upstream
+        .recv(500)
         .await
         .expect("the Interest reaches the upstream");
     remote.send(theirs.clone()).await.expect("send Interest");
     assert!(
-        recv_timeout(&upstream, 200).await.is_none(),
+        upstream.recv(200).await.is_none(),
         "the second Interest is aggregated"
     );
     let forwarded = match LpPacket::decode(forwarded.clone()) {
