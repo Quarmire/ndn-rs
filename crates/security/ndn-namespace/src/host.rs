@@ -341,6 +341,17 @@ impl ContextStore for PibContextStore {
                 let held = Data::decode(Bytes::from(held))
                     .ok()
                     .and_then(|d| Certificate::decode(&d).ok());
+                if let Some(h) = &held
+                    && h.public_key != cert.public_key
+                {
+                    tracing::warn!(
+                        target: "security",
+                        recorded = %h.name,
+                        offered = %cert.name,
+                        "a certificate for a recorded device key certifies other key bits; the record keeps the one it holds"
+                    );
+                    return Ok(false);
+                }
                 if held.is_some_and(|h| h.is_valid_at(now) && order(&h) >= order(&cert)) {
                     return Ok(false);
                 }
@@ -643,6 +654,52 @@ mod tests {
 
         store.forget_device_key(&ns, &n(key)).unwrap();
         assert!(recorded(&store).is_empty(), "a forgotten key goes");
+    }
+
+    /// Review F1: a certificate for a recorded key name that certifies a
+    /// different public key is never a renewal: the record keeps the one
+    /// it holds, so the delivery key the real key signed still validates.
+    #[tokio::test]
+    async fn a_certificate_with_other_key_bits_never_replaces_the_record() {
+        use ndn_security::{Ed25519Verifier, Signer as _, VerifyOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let store = PibContextStore::new(dir.path());
+        let ns = n("/home/bob");
+        let key = "/home/bob/member/phone/KEY/k";
+        let device = ndn_security::Ed25519Signer::from_seed(&[5; 32], n(key));
+        let ca = ndn_security::Ed25519Signer::from_seed(&[3; 32], n("/home/bob/CA/KEY/ca"));
+        let t = now();
+        let real = ndn_security::encode_cert_data(
+            &n(&format!("{key}/NDNCERT/v=1")),
+            &device.public_key_bytes(),
+            &ca,
+            t - 2 * HOUR,
+            t + HOUR,
+        )
+        .await
+        .unwrap();
+        let forged = ndn_security::encode_cert_data(
+            &n(&format!("{key}/NDNCERT/v=2")),
+            &[9; 32],
+            &ca,
+            t - HOUR,
+            t + 2 * HOUR,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.record_device_cert(&ns, &real), Ok(true));
+        assert_eq!(store.record_device_cert(&ns, &forged), Ok(false));
+        assert_eq!(recorded(&store), [n(&format!("{key}/NDNCERT/v=1"))]);
+
+        let held = store.recorded_device_certs(&ns).unwrap();
+        let held = Certificate::decode(&Data::decode(held[0].clone()).unwrap()).unwrap();
+        let delivery = b"the delivery key's signed region";
+        let sig = device.sign_sync(delivery).unwrap();
+        assert_eq!(
+            Ed25519Verifier.verify_sync(delivery, &sig, &held.public_key),
+            VerifyOutcome::Valid,
+            "the delivery key still validates against the record"
+        );
     }
 
     /// Review D3: at the bound (counted in keys) the record makes room by
