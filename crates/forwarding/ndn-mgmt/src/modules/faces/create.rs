@@ -15,7 +15,8 @@ use ndn_transport::Transport;
 use tokio_util::sync::CancellationToken;
 
 use super::update::{
-    LOCAL_FIELDS_OPTION, NOT_A_PROGRAM_FACE, local_fields_needs_program_face, mtu_refusal_reason,
+    ANSWER_TOKENS_OPTION, LOCAL_FIELDS_OPTION, NOT_A_PROGRAM_FACE, NOT_THE_REQUESTING_FACE,
+    answer_tokens_needs_requesting_face, local_fields_needs_program_face, mtu_refusal_reason,
     persistency_refusal_reason, refusal_reason_text,
 };
 
@@ -35,7 +36,7 @@ pub(super) async fn faces_create(
     // remaining options. Refusals collect into `partial_failures` on
     // the response body — NFD clients ignore the extra field.
     if let Some(existing_id) = existing_face_id_for_uri(engine, &uri) {
-        return faces_create_idempotent(existing_id, uri, &params, engine);
+        return faces_create_idempotent(existing_id, uri, &params, source_face, engine);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -134,6 +135,7 @@ fn faces_create_idempotent(
     face_id: FaceId,
     uri: String,
     params: &ControlParameters,
+    source_face: Option<FaceId>,
     engine: &ForwarderEngine,
 ) -> ControlResponse {
     let target = match engine.faces().get(face_id) {
@@ -175,6 +177,14 @@ fn faces_create_idempotent(
                 continue;
             }
             let on = (flags & bit) != 0;
+            if answer_tokens_needs_requesting_face(face_id, bit, source_face, engine) {
+                partial_failures.push((
+                    ANSWER_TOKENS_OPTION.to_owned(),
+                    NOT_THE_REQUESTING_FACE.to_owned(),
+                ));
+                commit_mask &= !bit;
+                continue;
+            }
             if local_fields_needs_program_face(&target, bit, on) {
                 partial_failures.push((
                     LOCAL_FIELDS_OPTION.to_owned(),

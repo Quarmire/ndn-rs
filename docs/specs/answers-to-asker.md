@@ -45,8 +45,12 @@ Interest its `PitToken` names. A Data is a **private answer** only when all thre
 2. it carries the `PrivateAnswer` marker;
 3. it arrived on a face the forwarder issues answer tokens to (§3).
 
-A token without the marker, or the marker from any other face, is matched as ever (the
-marker from a face that receives no tokens is ignored and traced).
+A token without the marker is matched as ever. The marker without the other two fails
+closed: a Data marked `PrivateAnswer` whose `PitToken` is missing or not a kind-`0x01`
+token, or that arrives on a face not receiving tokens **at that moment** (for instance
+`ANSWER_TOKENS` was turned off after the Interest went out), is dropped as
+`AnswerTokenNotIssued` and logged with what to do; it is never matched as ordinary Data,
+fanned out, or cached.
 
 The marker is required because echoing a token is not by itself a statement of privacy.
 A forwarder chained behind another on a local face echoes the downstream's tokens on every
@@ -74,8 +78,12 @@ The choice is per face, never by `FaceKind` alone or scope:
   Interest sent there is LP-framed with the token as `PitToken`; without it the face gets
   the same bytes as before. Only the passthrough link service accepts the option, and it
   grants nothing else: no `NextHopFaceId`, no `IncomingFaceId`, and no program face is
-  needed (unlike LocalFields). The option is for producer faces; a forwarder upstream that
-  echoes tokens without the marker narrows nothing (§2).
+  needed (unlike LocalFields). Only the face itself (the command arrives on it, FaceId
+  omitted or its own) or the operator's management face may turn it on or off; any other
+  face is refused `403` with `field=flags:answer-tokens reason=not-the-requesting-face`
+  (in `faces/create`'s re-attach, a `partial_failures` entry), since the option decides
+  whether the face's private answers are delivered at all. The option is for producer
+  faces; a forwarder upstream that echoes tokens without the marker narrows nothing (§2).
 - Every other face receives no token.
 
 Every path that sends an Interest issues the token through one helper
@@ -102,7 +110,7 @@ else. Otherwise it drops the Data with one of three reasons:
 | Drop reason | When | What the producer or asker does |
 |---|---|---|
 | `AnswerTokenStale` | no such entry, or no in-record with that nonce (expired, answered, or retransmitted with a new nonce) | the asker asks again; its new Interest gets its own token |
-| `AnswerTokenNotIssued` | the entry has no out-record to the face the Data came from | a producer must echo only the `PitToken` of an Interest it received |
+| `AnswerTokenNotIssued` | the entry has no out-record to the face the Data came from; or (at decode, §2) the marker came without a kind-`0x01` token or from a face not receiving tokens now | a producer must echo only the `PitToken` of an Interest it received; a producer on a stream face keeps `ANSWER_TOKENS` on while it answers |
 | `AnswerTokenNameMismatch` | the entry's key is neither the Data's name (with or without its implicit digest, or the full name) nor, for a CanBePrefix in-record, a proper prefix of it | a producer must answer an Interest with Data that matches it |
 
 Name checks compare key hashes under both discriminators, since a subscription entry's

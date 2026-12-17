@@ -81,6 +81,14 @@ pub(super) fn faces_update(
                 continue;
             }
             let on = (flags & bit) != 0;
+            if answer_tokens_needs_requesting_face(face_id, bit, source_face, engine) {
+                events.push(FaceEvent::OptionRefused {
+                    face_id,
+                    option: ANSWER_TOKENS_OPTION.to_owned(),
+                    reason: NOT_THE_REQUESTING_FACE.to_owned(),
+                });
+                return (not_the_requesting_face_response(), events);
+            }
             if local_fields_needs_program_face(&target, bit, on) {
                 events.push(FaceEvent::OptionRefused {
                     face_id,
@@ -251,6 +259,42 @@ pub(super) fn local_fields_needs_program_face(
     on: bool,
 ) -> bool {
     bit == BIT_LOCAL_FIELDS && on && target.trust() != FaceTrust::Program
+}
+
+/// Reason an ANSWER_TOKENS change is refused when it names a face other than
+/// the requester's own.
+pub(super) const NOT_THE_REQUESTING_FACE: &str = "not-the-requesting-face";
+
+/// `flags:answer-tokens`, the option name an ANSWER_TOKENS refusal is
+/// reported under.
+pub(super) const ANSWER_TOKENS_OPTION: &str = "flags:answer-tokens";
+
+/// Whether changing `bit` on `face_id` must be refused because the request
+/// comes from another face. ANSWER_TOKENS decides whether the forwarder
+/// delivers that face's private answers (a private answer from a face that
+/// does not receive tokens is dropped), so only the face itself or the
+/// operator's management face may turn it on or off.
+pub(super) fn answer_tokens_needs_requesting_face(
+    face_id: FaceId,
+    bit: u64,
+    source_face: Option<FaceId>,
+    engine: &ForwarderEngine,
+) -> bool {
+    bit == BIT_ANSWER_TOKENS
+        && source_face != Some(face_id)
+        && !is_management_face(source_face, engine)
+}
+
+pub(super) fn not_the_requesting_face_response() -> ControlResponse {
+    ControlResponse::error(
+        status::UNAUTHORIZED,
+        format!(
+            "field={ANSWER_TOKENS_OPTION} reason={NOT_THE_REQUESTING_FACE}: ANSWER_TOKENS \
+             decides whether the forwarder delivers this face's private answers, so only the \
+             face itself may change it (omit FaceId, or name the face the command is sent \
+             on), or the operator's management socket. Send faces/update from that face."
+        ),
+    )
 }
 
 fn not_a_program_face_response() -> ControlResponse {

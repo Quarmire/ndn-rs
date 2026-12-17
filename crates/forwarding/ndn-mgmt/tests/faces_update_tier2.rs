@@ -28,7 +28,8 @@ use ndn_face_local::InProcFace;
 use ndn_mgmt::{MgmtHandles, mount_management};
 use ndn_packet::{Name, encode::InterestBuilder};
 use ndn_transport::{
-    BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceId, FaceKind,
+    BIT_ANSWER_TOKENS, BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceId,
+    FaceKind,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -278,5 +279,52 @@ async fn faces_update_local_fields_on_a_program_face_is_not_refused_for_trust() 
         cr.status_text,
     );
 
+    env.cancel.cancel();
+}
+
+/// ANSWER_TOKENS decides whether the forwarder delivers a face's private
+/// answers at all, so only that face itself (or the operator's management
+/// face) may change it: another face asking for it is refused with the
+/// named field and reason, and the option stays as it was.
+#[tokio::test]
+async fn faces_update_refuses_answer_tokens_on_another_face() {
+    let env = setup_with_extra(|builder| {
+        let (second_face, _h) = InProcFace::new(SECOND_FACE_ID, 64);
+        builder.add_face(second_face);
+    })
+    .await;
+    let cp = ControlParameters {
+        face_id: Some(SECOND_FACE_ID.0),
+        flags: Some(0),
+        mask: Some(BIT_ANSWER_TOKENS),
+        ..Default::default()
+    };
+    let cr = dispatch(&env, &cp).await;
+    assert_eq!(
+        cr.status_code, 403,
+        "ANSWER_TOKENS on another face must be refused; got {} {:?}",
+        cr.status_code, cr.status_text,
+    );
+    assert!(
+        cr.status_text
+            .contains("field=flags:answer-tokens reason=not-the-requesting-face"),
+        "named field and reason absent from body: {:?}",
+        cr.status_text,
+    );
+    env.cancel.cancel();
+}
+
+/// A face may set ANSWER_TOKENS on itself.
+#[tokio::test]
+async fn faces_update_answer_tokens_on_the_requesting_face_is_not_refused() {
+    let env = setup_with_extra(|_| {}).await;
+    let cp = ControlParameters {
+        face_id: Some(APP_FACE_ID.0),
+        flags: Some(BIT_ANSWER_TOKENS),
+        mask: Some(BIT_ANSWER_TOKENS),
+        ..Default::default()
+    };
+    let cr = dispatch(&env, &cp).await;
+    assert_eq!(cr.status_code, 200, "{:?}", cr.status_text);
     env.cancel.cancel();
 }

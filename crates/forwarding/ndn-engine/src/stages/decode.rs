@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use tracing::trace;
+use tracing::{trace, warn};
 
 use crate::observability::targets as t;
 use crate::pipeline::{Action, DecodedPacket, DropReason, PacketContext};
@@ -57,7 +57,8 @@ pub struct SideRouteTag(pub ndn_packet::SideRoute);
 /// answer tokens to, carrying a kind-0x01 `PitToken` and the `PrivateAnswer`
 /// marker (0x0371). The PIT match delivers it to the one Interest the token
 /// names, and the CS never admits it (`docs/specs/answers-to-asker.md`). A
-/// token without the marker, or from a face issued no tokens, makes no tag.
+/// token without the marker makes no tag; the marker without a kind-0x01
+/// token, or from a face not receiving tokens now, drops the frame.
 #[derive(Clone, Copy, Debug)]
 pub struct PrivateAnswerTag(pub ndn_transport::AnswerToken);
 
@@ -377,25 +378,33 @@ impl TlvDecodeStage {
             ctx.tags.insert(LpCachePolicy(*policy));
         }
         // A private answer counts only with both the marker and a kind-0x01
-        // token, and only from a face the forwarder issues tokens to: a
-        // chained forwarder that echoes tokens without the marker, or any
-        // other face, is matched as ever.
-        if lp.private_answer
-            && let Some(token) = lp
+        // token, and only from a face the forwarder issues tokens to now. A
+        // marked frame that fails either check is dropped, never matched as
+        // ordinary Data: its producer meant it for one asker, so fanning it
+        // out (or caching it as unsolicited) would leak it. A chained
+        // forwarder that echoes tokens without the marker is matched as ever.
+        if lp.private_answer {
+            let Some(token) = lp
                 .pit_token
                 .as_deref()
                 .and_then(ndn_transport::AnswerToken::parse)
-        {
-            if self
+            else {
+                warn!(target: t::FACE_LP, face=%ctx.face_id,
+                    "decode: private-answer marker without a kind-0x01 answer token from face {}, \
+                     dropping; a producer must echo the PitToken of the Interest it answers", ctx.face_id);
+                return Action::Drop(DropReason::AnswerTokenNotIssued);
+            };
+            if !self
                 .face_table
                 .get(ctx.face_id)
                 .is_some_and(|f| f.receives_answer_tokens())
             {
-                ctx.tags.insert(PrivateAnswerTag(token));
-            } else {
-                trace!(target: t::FACE_LP, face=%ctx.face_id,
-                    "decode: private-answer marker from a face issued no answer tokens, ignoring");
+                warn!(target: t::FACE_LP, face=%ctx.face_id,
+                    "decode: private answer from face {} which does not receive answer tokens now, \
+                     dropping; enable ANSWER_TOKENS on the face (faces/update) and ask again", ctx.face_id);
+                return Action::Drop(DropReason::AnswerTokenNotIssued);
             }
+            ctx.tags.insert(PrivateAnswerTag(token));
         }
         if let Some(ref pa) = lp.prefix_announcement {
             ctx.tags.insert(PrefixAnnouncement(pa.clone()));

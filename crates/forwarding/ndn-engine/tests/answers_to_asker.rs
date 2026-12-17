@@ -467,9 +467,10 @@ async fn answer_tokens_do_not_enable_next_hop_face_id() {
 }
 
 /// A token and marker on Data from a face that is issued no tokens (a Unix
-/// face without `ANSWER_TOKENS`) are ignored: the Data is matched as ever.
+/// face without `ANSWER_TOKENS`) drop the Data: a marked frame is never
+/// matched as ordinary Data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_token_from_a_face_issued_none_is_ignored() {
+async fn a_private_answer_from_a_face_issued_none_is_dropped() {
     let rig = rig().await;
     let client = add_unix_face(&rig, "none").await;
     rig.sub.send(subscription("/u")).await.unwrap();
@@ -491,10 +492,72 @@ async fn a_token_from_a_face_issued_none_is_ignored() {
         .send_bytes(forged.frame_answer(&encode_data_unsigned(&n("/u/x"), b"x")))
         .await
         .unwrap();
-    assert!(recv(&rig.asker, 1000).await.is_some(), "the asker gets it");
     assert!(
-        recv(&rig.sub, 1000).await.is_some(),
-        "a token from a face issued none narrowed the delivery"
+        recv(&rig.sub, 1000).await.is_none(),
+        "a private answer from a face issued no tokens reached the subscriber"
     );
+    assert!(
+        recv(&rig.asker, 300).await.is_none(),
+        "a private answer from a face issued no tokens was matched"
+    );
+    rig.shutdown.shutdown().await;
+}
+
+/// `ANSWER_TOKENS` turned off between the token's issue and the answer: the
+/// answer is dropped, not fanned out to a subscriber.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_answer_after_answer_tokens_turned_off_is_dropped() {
+    let rig = rig().await;
+    let client = add_unix_face(&rig, "off").await;
+    let face = rig.engine.faces().get(FaceId(UNIX)).unwrap();
+    face.link_service
+        .apply(FaceOption::AnswerTokens(true))
+        .unwrap();
+    rig.sub.send(subscription("/u")).await.unwrap();
+    let _ = recv_wire(&client, 1000)
+        .await
+        .expect("the subscription arrives");
+    rig.asker.send(interest("/u/q")).await.unwrap();
+    let got = recv_wire(&client, 1000)
+        .await
+        .expect("the Interest arrives");
+    let lp = LpPacket::decode(got).unwrap();
+    let token = AnswerToken::parse(lp.pit_token.as_deref().unwrap()).unwrap();
+    face.link_service
+        .apply(FaceOption::AnswerTokens(false))
+        .unwrap();
+    client
+        .transport
+        .send_bytes(token.frame_answer(&encode_data_unsigned(&n("/u/q"), b"secret")))
+        .await
+        .unwrap();
+    assert!(
+        recv(&rig.sub, 1000).await.is_none(),
+        "the private answer reached the subscriber"
+    );
+    assert!(recv(&rig.asker, 300).await.is_none());
+    rig.shutdown.shutdown().await;
+}
+
+/// The marker with a `PitToken` that is no kind-0x01 answer token drops the
+/// Data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marker_without_an_answer_token_is_dropped() {
+    let rig = rig().await;
+    ask(&rig, &rig.asker, "/p/bad").await;
+    let marked = encode_lp_with_headers(
+        &encode_data_unsigned(&n("/p/bad"), b"secret"),
+        &LpHeaders {
+            pit_token: Some(Bytes::from_static(&[0x02, 1, 2, 3])),
+            private_answer: true,
+            ..LpHeaders::default()
+        },
+    );
+    rig.producer.send(marked).await.unwrap();
+    assert!(
+        recv(&rig.sub, 1000).await.is_none(),
+        "a marked Data without an answer token reached the subscriber"
+    );
+    assert!(recv(&rig.asker, 300).await.is_none());
     rig.shutdown.shutdown().await;
 }
