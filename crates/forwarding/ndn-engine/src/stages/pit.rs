@@ -26,6 +26,14 @@ pub const MAX_PERSISTENT_LIFETIME_SECS: u32 = ndn_packet::MAX_PERSISTENT_LIFETIM
 /// hour at most.
 pub const MAX_INTEREST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Tag on an Interest that did not join a pending Interest because that one
+/// was asked of a face that answers its own Interests (`AskAnswerers`). The
+/// strategy forwards it as a first Interest — no retransmission suppression,
+/// no untried-upstream preference — and sends it to such a face even when
+/// the face already holds an out-record of the entry, so the face issues it
+/// its own answer token.
+pub struct OwnAskTag;
+
 /// Checks the PIT for a pending Interest:
 /// - duplicate nonce → `Drop(LoopDetected)`
 /// - same-name entry → aggregate as new in-record, `Drop(Suppressed)`
@@ -178,9 +186,10 @@ impl PitCheckStage {
             ReForward,
             /// A new downstream of an entry already asked of faces that
             /// answer their own Interests: it does not join the pending
-            /// Interest (the answer is that asker's alone), it is asked of
-            /// those faces itself, with its own answer token.
-            AskAnswerers(SmallVec<[FaceId; 4]>),
+            /// Interest (the answer is that asker's alone). It is forwarded as
+            /// any Interest is (strategy, NextHopFaceId), so a token-receiving
+            /// face it goes to issues it its own answer token.
+            AskAnswerers,
         }
         // Atomic check-and-insert: holding the per-shard write lock across
         // lookup and insert prevents two concurrent same-name Interests on
@@ -275,25 +284,14 @@ impl PitCheckStage {
                 if persistent.is_some() {
                     entry.upstream_lost = false;
                     CheckResult::ReForward
-                } else if let Some(answerers) = new_downstream
-                    .then(|| {
-                        entry
-                            .out_records
-                            .iter()
-                            .map(|o| FaceId(o.face_id))
-                            .filter(|&f| {
-                                self.face_table
-                                    .get(f)
-                                    .is_some_and(|face| face.receives_answer_tokens())
-                            })
-                            .collect::<SmallVec<[FaceId; 4]>>()
+                } else if new_downstream
+                    && entry.out_records.iter().any(|o| {
+                        self.face_table
+                            .get(FaceId(o.face_id))
+                            .is_some_and(|face| face.receives_answer_tokens())
                     })
-                    .filter(|a| !a.is_empty())
                 {
-                    for f in &answerers {
-                        entry.add_out_record(f.0, nonce, now_ns);
-                    }
-                    CheckResult::AskAnswerers(answerers)
+                    CheckResult::AskAnswerers
                 } else if should_retx_reforward(entry, now_ns) {
                     // Retransmission suppression (NFD RetxSuppression, D.09):
                     // classical only — the persistent path keeps its own F15
@@ -364,9 +362,10 @@ impl PitCheckStage {
                 trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="subscription-reforward", "pit op");
                 Action::Continue(ctx)
             }
-            CheckResult::AskAnswerers(faces) => {
-                trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, out_faces=?faces, action="ask-answerers", "pit op");
-                Action::Send(ctx, faces)
+            CheckResult::AskAnswerers => {
+                trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="ask-answerers", "pit op");
+                ctx.tags.insert(OwnAskTag);
+                Action::Continue(ctx)
             }
         }
     }

@@ -361,8 +361,12 @@ impl StrategyStage {
         // PIT check's retransmission window. `seen` is also what the
         // out-record commit below checks against.
         let arrival = ctx.arrival;
+        // An Interest asked on its own (`OwnAskTag`) is a first Interest:
+        // nothing seen, nothing suppressed.
+        let own_ask = ctx.tags.get::<crate::stages::pit::OwnAskTag>().is_some();
         let (seen, suppressed_faces, entry_retx_suppressed) = ctx
             .pit_token
+            .filter(|_| !own_ask)
             .and_then(|tok| {
                 self.pit.with_entry(&tok, |e| {
                     (
@@ -505,6 +509,17 @@ impl StrategyStage {
                             effective_faces
                                 .into_iter()
                                 .filter(|fid| {
+                                    // An own ask goes to a face that answers
+                                    // its own Interests even when the face
+                                    // holds an out-record of the entry: that
+                                    // pending Interest's answer is another
+                                    // asker's. Elsewhere the pending Interest
+                                    // brings Data for this downstream too.
+                                    let own_token = own_ask
+                                        && self
+                                            .face_table
+                                            .get(*fid)
+                                            .is_some_and(|f| f.receives_answer_tokens());
                                     let skip = self.pit.with_entry_mut(&token, |entry| {
                                         let skip = entry
                                             .out_records
@@ -512,11 +527,12 @@ impl StrategyStage {
                                             .find(|or| or.face_id == fid.0)
                                             .is_some_and(|or| {
                                                 or.last_nonce == nonce
-                                                    || !seen.contains(&(
-                                                        or.face_id,
-                                                        or.last_nonce,
-                                                        or.sent_at,
-                                                    ))
+                                                    || (!own_token
+                                                        && !seen.contains(&(
+                                                            or.face_id,
+                                                            or.last_nonce,
+                                                            or.sent_at,
+                                                        )))
                                             });
                                         if !skip {
                                             entry.add_out_record(fid.0, nonce, now);
