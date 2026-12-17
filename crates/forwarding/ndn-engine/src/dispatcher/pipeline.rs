@@ -303,8 +303,24 @@ impl PacketDispatcher {
                 // it before answering: leaving it would make later Interests
                 // for this name aggregate onto an entry that nothing will ever
                 // satisfy, stalling the consumer until the lifetime expires.
+                // The entry must still hold this Interest's in-record: between
+                // the PIT check and this lookup a Data can match the entry
+                // (answering this Interest) and enter the CS, and this hit
+                // would answer it a second time.
                 if let Some(token) = ctx.pit_token {
-                    self.strategy.pit.remove(&token);
+                    let nonce = match &ctx.packet {
+                        DecodedPacket::Interest(i) => i.nonce(),
+                        _ => None,
+                    };
+                    let pending = self.strategy.pit.remove(&token).is_some_and(|(_, e)| {
+                        e.in_records
+                            .iter()
+                            .any(|r| r.face_id == ctx.face_id.0 && Some(r.nonce) == nonce)
+                    });
+                    if !pending {
+                        trace!(target: t::FWD_CS, face=%ctx.face_id, "cs hit for an Interest the PIT match already answered; not answered again");
+                        return;
+                    }
                 }
                 self.satisfy(ctx).await;
                 return;
