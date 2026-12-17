@@ -29,6 +29,16 @@ fn nack_severity(reason: &ndn_packet::NackReason) -> u8 {
     }
 }
 
+/// One downstream Interest a Nack failover may resend for: an in-record of
+/// the entry, as rebuilt for the next upstream.
+struct FailoverAsk {
+    face: FaceId,
+    selector: ndn_packet::Selector,
+    parameters: Option<bytes::Bytes>,
+    left_ns: u64,
+    nonce: u32,
+}
+
 impl PacketDispatcher {
     pub(super) const BATCH_SIZE: usize = 64;
 
@@ -540,41 +550,44 @@ impl PacketDispatcher {
                 // the verified one), else the latest. Not a byte of what the
                 // Nack enclosed is sent on. The nonce stays: NFD resends the
                 // entry's Interest to the next upstream unchanged.
+                //
+                // A face that answers its own Interests answers each only to
+                // its asker, so it is asked once per waiting in-record, each
+                // with that in-record's nonce and answer token, from that
+                // downstream's face: one resend would answer one downstream
+                // and leave the others that aggregated here to time out.
                 let now = ctx.arrival;
                 let pending = self
                     .strategy
                     .pit
                     .with_entry(&token, |e| {
-                        let r = e
+                        let primary = e
                             .in_records
                             .iter()
-                            .find(|r| r.nonce == nonce)
-                            .or(e.in_records.last())?;
-                        let left_ns = r.expires_at.saturating_sub(now);
-                        Some((
-                            e.name.clone(),
-                            r.selector.clone(),
-                            r.parameters.clone(),
-                            left_ns,
-                            r.nonce,
-                        ))
+                            .position(|r| r.nonce == nonce)
+                            .or(e.in_records.len().checked_sub(1))?;
+                        let records = e
+                            .in_records
+                            .iter()
+                            .map(|r| FailoverAsk {
+                                face: FaceId(r.face_id),
+                                selector: r.selector.clone(),
+                                parameters: r.parameters.clone(),
+                                left_ns: r.expires_at.saturating_sub(now),
+                                nonce: r.nonce,
+                            })
+                            .collect::<smallvec::SmallVec<[FailoverAsk; 2]>>();
+                        Some((e.name.clone(), records, primary))
                     })
                     .flatten();
-                let Some((entry_name, selector, parameters, left_ns, asker_nonce)) = pending else {
+                let Some((entry_name, records, primary)) = pending else {
                     debug!(target: t::FWD_STRATEGY, face=%ctx.face_id, name=%name, "nack failover skipped: no downstream still waits on this entry");
                     return;
                 };
-                if left_ns == 0 {
+                if records[primary].left_ns == 0 {
                     debug!(target: t::FWD_STRATEGY, face=%ctx.face_id, name=%name, "nack failover skipped: the Interest's lifetime is spent");
                     return;
                 }
-                let interest_wire = ndn_packet::Nack::pending_interest_wire(
-                    &entry_name,
-                    &selector,
-                    nonce,
-                    left_ns.div_ceil(1_000_000),
-                    parameters.as_ref(),
-                );
                 // Record the failover send as an out-record so a subsequent
                 // Nack from this new upstream excludes it too (D.09).
                 // The failover out-record's sent_at must share the time base the retx
@@ -582,33 +595,53 @@ impl PacketDispatcher {
                 // not a fresh wall-clock read — deterministic under a virtual runtime.
                 // (ndn-lab slice 0c; fixes a 0b miss on the Nack path.)
                 for face_id in &faces {
-                    self.strategy
-                        .pit
-                        .with_entry_mut(&token, |e| e.add_out_record(face_id.0, nonce, now));
-                    if let Some(state) = self.face_states.get(face_id) {
-                        state.counters.out_interests.fetch_add(1, Ordering::Relaxed);
-                    }
-                    // out_bytes is counted once, in the send loop, where the
-                    // framed wire length is known.
-                    // The answer token names the in-record this resend asks
-                    // for, as on every other Interest send.
-                    let mut intent = crate::engine::EgressIntent::default();
-                    if let Some(face) = self.face_table.get(*face_id) {
-                        crate::engine::issue_answer_token(
-                            &face,
-                            Some(token),
-                            Some(asker_nonce),
-                            &mut intent,
+                    let face = self.face_table.get(*face_id);
+                    let answers_own = face.as_ref().is_some_and(|f| f.receives_answer_tokens());
+                    let asks: smallvec::SmallVec<[&FailoverAsk; 2]> = if answers_own {
+                        records.iter().filter(|r| r.left_ns > 0).collect()
+                    } else {
+                        smallvec::smallvec![&records[primary]]
+                    };
+                    for ask in asks {
+                        // A token-receiving face gets each in-record's own
+                        // nonce (its token names it); any other face the
+                        // entry's Interest unchanged.
+                        let sent_nonce = if answers_own { ask.nonce } else { nonce };
+                        let interest_wire = ndn_packet::Nack::pending_interest_wire(
+                            &entry_name,
+                            &ask.selector,
+                            sent_nonce,
+                            ask.left_ns.div_ceil(1_000_000),
+                            ask.parameters.as_ref(),
                         );
+                        self.strategy.pit.with_entry_mut(&token, |e| {
+                            e.add_out_record(face_id.0, sent_nonce, now)
+                        });
+                        if let Some(state) = self.face_states.get(face_id) {
+                            state.counters.out_interests.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // out_bytes is counted once, in the send loop, where the
+                        // framed wire length is known.
+                        // The answer token names the in-record this resend asks
+                        // for, as on every other Interest send.
+                        let mut intent = crate::engine::EgressIntent::default();
+                        if let Some(face) = &face {
+                            crate::engine::issue_answer_token(
+                                face,
+                                Some(token),
+                                Some(ask.nonce),
+                                &mut intent,
+                            );
+                        }
+                        self.enqueue_send_with_source(
+                            *face_id,
+                            interest_wire,
+                            ask.face,
+                            intent,
+                            self.classify(Some(&name), true),
+                        )
+                        .await;
                     }
-                    self.enqueue_send_with_source(
-                        *face_id,
-                        interest_wire.clone(),
-                        FaceId::INVALID,
-                        intent,
-                        self.classify(Some(&name), true),
-                    )
-                    .await;
                 }
             }
             // The strategy has nothing more to send (it would Nack, or multicast sent to every

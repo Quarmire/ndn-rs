@@ -91,6 +91,12 @@ Every path that sends an Interest issues the token through one helper
 An Interest to a token-receiving face that has no PIT entry or nonce goes without a token,
 with a warning; its producer cannot answer it privately.
 
+A Nack failover to a token-receiving face resends once per in-record still waiting on the
+entry, each with that in-record's nonce and token and from that downstream's face, since
+downstreams that aggregated behind a face issued no tokens were all waiting on one
+Interest and a private answer satisfies only one. A failover to any other face resends the
+entry's Interest once, from the face of the in-record it was sent for.
+
 ## 4. No aggregation toward an answering face
 
 If a PIT entry already holds an out-record to a token-receiving face, an Interest from a

@@ -311,6 +311,69 @@ async fn the_nack_failover_resend_carries_a_token() {
     rig.shutdown.shutdown().await;
 }
 
+/// Two downstreams aggregated behind an upstream that issues no tokens (a
+/// network stand-in); it Nacks and the failover goes to a producer that
+/// answers its own Interests: it is asked once per waiting downstream, each
+/// with its own token and from that downstream's face, and both get their
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nack_failover_to_a_producer_asks_for_every_waiting_downstream() {
+    let rig = rig().await;
+    let (net_face, net) = InProcFace::new_kind(FaceId(12), 64, FaceKind::Udp);
+    rig.engine.add_face(net_face, CancellationToken::new());
+    rig.engine.fib().add_nexthop(&n("/x"), FaceId(12), 1);
+    rig.engine.fib().add_nexthop(&n("/x"), FaceId(PRODUCER), 2);
+    rig.asker.send(interest("/x/1")).await.unwrap();
+    let first = recv_tagged(&net, 1000)
+        .await
+        .expect("the Interest reaches the network upstream");
+    assert!(first.pit_token.is_none());
+    rig.other.send(interest("/x/1")).await.unwrap();
+    assert!(
+        recv_tagged(&net, 300).await.is_none(),
+        "the second Interest did not aggregate behind the first"
+    );
+    let i = Interest::decode(payload(&first.wire)).unwrap();
+    net.send(encode_lp_nack(NackReason::NoRoute, i.raw()))
+        .await
+        .unwrap();
+    let mut asked = Vec::new();
+    while let Some(got) = recv_tagged(&rig.producer, 500).await {
+        asked.push(got);
+    }
+    assert_eq!(
+        asked.len(),
+        2,
+        "the failover asked the producer once per waiting downstream"
+    );
+    for got in &asked {
+        assert_ne!(
+            got.source_face,
+            Some(FaceId::INVALID),
+            "the failover resend has no source face"
+        );
+        let token = got.pit_token.expect("a token on each failover resend");
+        assert_eq!(
+            token.nonce(),
+            Interest::decode(got.wire.clone()).unwrap().nonce().unwrap(),
+            "a resend's token names another Interest than the one sent"
+        );
+        rig.producer
+            .answer(encode_data_unsigned(&n("/x/1"), b"private"), token)
+            .await
+            .unwrap();
+    }
+    assert!(
+        recv(&rig.asker, 1000).await.is_some(),
+        "the asker got nothing"
+    );
+    assert!(
+        recv(&rig.other, 1000).await.is_some(),
+        "the aggregated downstream got nothing"
+    );
+    rig.shutdown.shutdown().await;
+}
+
 /// A strategy that forwards every Interest to `PRODUCER` after a delay.
 struct ForwardAfterStrategy {
     name: Name,
