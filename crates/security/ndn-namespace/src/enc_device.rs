@@ -208,28 +208,39 @@ impl Participant {
 
     /// Once SUCCESS arrived, before the enrolment stores its certificate
     /// ([`crate::enroll::install`]): open `grant` (the one SUCCESS
-    /// carried, if any), then keep the namespace's encryption packets. The
-    /// device enrolled over a path that may carry only its enrollment, so
-    /// what is not reached now is tried again each time its route to `ns`
-    /// changes (on a task, up to [`ENROLLED_RETRIES`] times; the periodic
-    /// [`ensure_current`] covers the rest). A grant that does not open is
-    /// logged.
+    /// carried, if any) alone, one certificate fetch, so the device holds
+    /// the key before a host lists the membership and nothing longer delays
+    /// the certificate. Then, on a task, keep the namespace's encryption
+    /// packets ([`Follower::follow`]). The device enrolled over a path that
+    /// may carry only its enrollment, so what is not reached is tried again
+    /// each time its route to `ns` changes (up to [`ENROLLED_RETRIES`]
+    /// times; the periodic [`ensure_current`] covers the rest). A grant
+    /// that does not open is logged.
     pub(crate) async fn enrolled_enc(&self, ns: &Name, grant: Option<&Bytes>) {
         let grant = grant.cloned();
-        let decoded = |g: &Option<Bytes>| g.as_ref().and_then(|g| Data::decode(g.clone()).ok());
         let follower = Follower::of(self);
         let mut changes = follower.engine.fib().changes();
         let mut route = route_to(&follower.engine, ns);
-        let Err(e) = follower.follow(ns, decoded(&grant)).await else {
-            return;
-        };
-        tracing::info!(target: "security", namespace = %ns, error = %e, "this device does not hold the person encryption key yet; it tries again once its route to the namespace changes");
+        if let Some(grant) = &grant
+            && let Err(e) = follower.open_first(ns, grant).await
+        {
+            tracing::info!(target: "security", namespace = %ns, error = %e, "the grant SUCCESS carried does not open yet; it is tried again as the namespace is followed");
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let ns = ns.clone();
         runtime.spawn(async move {
-            let mut last = e;
+            let attempt = async |follower: &Follower| {
+                if let Some(grant) = &grant {
+                    let _ = follower.open_first(&ns, grant).await;
+                }
+                follower.follow(&ns).await
+            };
+            let Err(mut last) = attempt(&follower).await else {
+                return;
+            };
+            tracing::info!(target: "security", namespace = %ns, error = %last, "this device does not hold the person encryption key yet; it tries again once its route to the namespace changes");
             for _ in 0..ENROLLED_RETRIES {
                 loop {
                     if changes.changed().await.is_err() {
@@ -241,7 +252,7 @@ impl Participant {
                         break;
                     }
                 }
-                match follower.follow(&ns, decoded(&grant)).await {
+                match attempt(&follower).await {
                     Ok(()) => return,
                     Err(e) => last = e,
                 }
@@ -288,7 +299,7 @@ pub async fn ensure_current(p: &Participant) -> Vec<(Name, Refused)> {
         if held.iter().any(|(k, _)| *k == current) {
             continue;
         }
-        if let Err(e) = follower.follow(ns, None).await {
+        if let Err(e) = follower.follow(ns).await {
             missing.push((ns.clone(), e));
         }
     }
@@ -309,7 +320,7 @@ pub(crate) fn kept(p: &Participant, ctx: &SignedTrustContext) {
     };
     let follower = Follower::of(p);
     runtime.spawn(async move {
-        if let Err(e) = follower.follow(&ns, None).await {
+        if let Err(e) = follower.follow(&ns).await {
             tracing::warn!(target: "security", namespace = %ns, error = %e, "this device does not hold the person encryption key yet; the root device's catch-up pass grants it");
         }
     });
@@ -400,8 +411,28 @@ impl Follower {
     /// Drop, from the store and from serving, every packet kept for `ns`
     /// that rests on a key `ctx` revokes ([`crate::publish::enc::revoked_by`]):
     /// a grant set an admin signed before its revocation never shadows the
-    /// root's sets afterwards.
+    /// root's sets afterwards. The record of the namespace's devices
+    /// ([`ContextStore::record_device_cert`]) drops each device key `ctx`
+    /// revokes; the CA certificates recorded stay, for the chains of the
+    /// devices an earlier CA certified.
     fn purge(&self, ns: &Name, ctx: &SignedTrustContext) {
+        let recorded = self.store.recorded_device_certs(ns).unwrap_or_default();
+        for key in recorded
+            .into_iter()
+            .filter_map(|wire| Data::decode(wire).ok())
+            .filter_map(|data| ndn_security::Certificate::decode(&data).ok())
+            .map(|cert| cert.key_name())
+            .filter(|key| is_target_role(ns, key) && ctx.is_revoked(key))
+        {
+            match self.store.forget_device_key(ns, &key) {
+                Ok(()) => {
+                    tracing::info!(target: "security", key = %key, "a revoked device key is no longer recorded")
+                }
+                Err(e) => {
+                    tracing::warn!(target: "security", key = %key, error = %e, "a revoked device key is still recorded; the root's catch-up pass refuses it as revoked")
+                }
+            }
+        }
         let revoked: Vec<Name> = self
             .store
             .stored_enc_packets(ns)
@@ -529,18 +560,49 @@ impl Follower {
         true
     }
 
-    /// Keep the certificates, grant sets and grants of every person and
-    /// escrow key the held versions of `ns` name, each validated first;
-    /// then, holding a delivery key of `ns` and not its current key, open
-    /// the grant sealed to it (`first`, a grant given directly, tried
-    /// first).
-    async fn follow(&self, ns: &Name, first: Option<Data>) -> Result<(), Refused> {
-        let Some(ctx) = self
-            .keyring
+    /// Open `grant` (the one SUCCESS carried) alone, kept once it
+    /// validates under the held context of `ns`: one certificate fetch, no
+    /// walk of the namespace's other packets ([`Self::follow`] does that).
+    async fn open_first(&self, ns: &Name, grant: &Bytes) -> Result<(), Refused> {
+        let Some(ctx) = self.held(ns) else {
+            return Ok(());
+        };
+        let grant = Data::decode(grant.clone()).map_err(|e| {
+            grant_missing(format_args!(
+                "the grant SUCCESS carried is not a Data packet: {e}"
+            ))
+        })?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _faces = cancel.clone().drop_guard();
+        let validator = crate::root::enc::validator(&self.engine, &self.keyring, &cancel);
+        let current = listed(&ctx);
+        let grants = match &current {
+            Some(key) if is_grant_of(ns, key, &grant.name) => {
+                if self.keep(ns, &grant, &validator).await {
+                    vec![grant]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        self.open(ns, &ctx, current, grants, &validator).await
+    }
+
+    /// The held context of `ns`.
+    fn held(&self, ns: &Name) -> Option<Arc<SignedTrustContext>> {
+        self.keyring
             .contexts()
             .into_iter()
             .find(|c| c.namespace() == ns)
-        else {
+    }
+
+    /// Keep the certificates, grant sets and grants of every person and
+    /// escrow key the held versions of `ns` name, each validated first;
+    /// then, holding a delivery key of `ns` and not its current key, open
+    /// the grant sealed to it.
+    async fn follow(&self, ns: &Name) -> Result<(), Refused> {
+        let Some(ctx) = self.held(ns) else {
             return Ok(());
         };
         self.purge(ns, &ctx);
@@ -571,12 +633,6 @@ impl Follower {
         keys.dedup();
         let current = listed(&ctx);
         let mut current_grants: Vec<Data> = Vec::new();
-        if let Some(grant) = first
-            && is_grant_of(ns, current.as_ref().unwrap_or(&Name::root()), &grant.name)
-            && self.keep(ns, &grant, &validator).await
-        {
-            current_grants.push(grant);
-        }
         {
             let _bypass = self.publisher.as_ref().map(|p| p.bypass_enc(ns));
             for key in &keys {
@@ -608,6 +664,21 @@ impl Follower {
                 }
             }
         }
+        self.open(ns, &ctx, current, current_grants, &validator)
+            .await
+    }
+
+    /// Holding a delivery key of `ns` and not `current` (the person key
+    /// `ctx` lists), open the first of `grants` (of `current`, each
+    /// validated when kept) sealed to this device.
+    async fn open(
+        &self,
+        ns: &Name,
+        ctx: &SignedTrustContext,
+        current: Option<Name>,
+        grants: Vec<Data>,
+        validator: &ndn_security::Validator,
+    ) -> Result<(), Refused> {
         let (Some(keys), Some(current)) = (&self.keys, current) else {
             return Ok(());
         };
@@ -627,12 +698,11 @@ impl Follower {
                     "the certificate of {current} cannot be fetched"
                 ))
             })?;
-        let cert = ndn_security::resolve(&ctx, &cert, &validator, now_ms()).await?;
+        let cert = ndn_security::resolve(ctx, &cert, validator, now_ms()).await?;
         let mut last = grant_missing(format_args!(
             "no grant of {current} is sealed to this device"
         ));
-        // Every grant here validated under the held context when kept.
-        for grant in current_grants {
+        for grant in grants {
             for v in &via {
                 match keys.apply_grant(&grant, &cert, v) {
                     Ok(key) => {

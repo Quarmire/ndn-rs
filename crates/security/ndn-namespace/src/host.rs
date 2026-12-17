@@ -15,9 +15,10 @@ use ndn_cert::{RequestStore, RootStore};
 use ndn_packet::{Data, Name};
 use ndn_security::{Certificate, FilePib, KeyUnavailable, SignedTrustContext, Signer};
 
-/// How many device certificates a store records per namespace
+/// How many device keys a store records per namespace
 /// ([`ContextStore::record_device_cert`]): a bound on what the certificates
-/// met can make it keep; past it, none is recorded (logged).
+/// met can make it keep. At the bound, expired certificates make room;
+/// still full, a new key is refused, saying why.
 pub const MAX_RECORDED_DEVICES: usize = 1024;
 
 /// One stored trust-context version, read back and re-verified, or why it
@@ -102,9 +103,12 @@ pub trait ContextStore: Send + Sync {
     /// Record the certificate `wire` of an admin or member device of
     /// `namespace` this node vouched for, durably: the devices a root device
     /// recovered here grants the person key to ([`crate::root::enc`]'s
-    /// catch-up pass). Whether it was newly recorded; one recorded already,
-    /// or past [`MAX_RECORDED_DEVICES`] per namespace, is not. A store that
-    /// keeps none records nothing.
+    /// catch-up pass). One certificate per key, the newest valid now (by
+    /// NotBefore, then name): a renewal replaces the one recorded. Whether
+    /// it was newly recorded; an older, equal or expired one is not. At
+    /// [`MAX_RECORDED_DEVICES`] keys, expired certificates go first; still
+    /// full, a new key is refused with why. A store that keeps none records
+    /// nothing.
     fn record_device_cert(&self, namespace: &Name, wire: &Bytes) -> Result<bool, String> {
         let _ = (namespace, wire);
         Ok(false)
@@ -114,6 +118,14 @@ pub trait ContextStore: Send + Sync {
     fn recorded_device_certs(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
         let _ = namespace;
         Ok(Vec::new())
+    }
+
+    /// Record the device key `key` of `namespace` no longer (a version this
+    /// node adopted revokes it). Forgetting one not recorded changes
+    /// nothing.
+    fn forget_device_key(&self, namespace: &Name, key: &Name) -> Result<(), String> {
+        let _ = (namespace, key);
+        Ok(())
     }
 
     /// On the root device: the packets a root operation signed for
@@ -317,21 +329,39 @@ impl ContextStore for PibContextStore {
     fn record_device_cert(&self, namespace: &Name, wire: &Bytes) -> Result<bool, String> {
         let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::DEVICES, namespace);
         let data = Data::decode(wire.clone()).map_err(|e| e.to_string())?;
-        if crate::publish::enc::packet_path(&dir, &data.name).exists() {
+        let cert = Certificate::decode(&data).map_err(|e| e.to_string())?;
+        let now = now_ns();
+        if !cert.is_valid_at(now) {
             return Ok(false);
         }
-        let held = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries.count(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(format!("{}: {e}", dir.display())),
-        };
-        if held >= MAX_RECORDED_DEVICES {
-            tracing::warn!(target: "security", namespace = %namespace, certificate = %data.name, max = MAX_RECORDED_DEVICES, "the record of this namespace's devices is full; this certificate is not recorded");
-            return Ok(false);
+        let order = |c: &Certificate| (c.valid_from, Arc::clone(&c.name));
+        let path = crate::publish::enc::packet_path(&dir, &cert.key_name());
+        match std::fs::read(&path) {
+            Ok(held) => {
+                let held = Data::decode(Bytes::from(held))
+                    .ok()
+                    .and_then(|d| Certificate::decode(&d).ok());
+                if held.is_some_and(|h| h.is_valid_at(now) && order(&h) >= order(&cert)) {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if recorded_keys(&dir)? >= MAX_RECORDED_DEVICES {
+                    drop_expired(&dir, now)?;
+                }
+                if recorded_keys(&dir)? >= MAX_RECORDED_DEVICES {
+                    return Err(format!(
+                        "the record of {namespace}'s devices is full ({MAX_RECORDED_DEVICES} keys, none expired), so {} is not recorded; a root device recovered here grants it the person key only once it meets the device again",
+                        data.name
+                    ));
+                }
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
-        crate::publish::enc::write_packet(&dir, wire)
+        ndn_security::secure_fs::create_private_dir_all(&dir)
+            .and_then(|()| ndn_security::secure_fs::write_private(&path, wire))
             .map(|_| true)
-            .map_err(|e| e.to_string())
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     fn recorded_device_certs(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
@@ -339,6 +369,16 @@ impl ContextStore for PibContextStore {
         crate::publish::enc::read_packets(&dir)
             .map(|read| read.into_iter().map(|(_, wire)| wire).collect())
             .map_err(|e| e.to_string())
+    }
+
+    fn forget_device_key(&self, namespace: &Name, key: &Name) -> Result<(), String> {
+        let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::DEVICES, namespace);
+        let path = crate::publish::enc::packet_path(&dir, key);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     fn take_enc_outbox(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {
@@ -501,4 +541,147 @@ pub trait KeyVault: Send + Sync {
         signer: Arc<dyn Signer>,
         first_identity: bool,
     ) -> Activation;
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// How many device keys the record `dir` holds (one file each).
+fn recorded_keys(dir: &Path) -> Result<usize, String> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(entries.count()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
+/// Drop from the record `dir` every certificate expired at `now` (or no
+/// longer readable as one).
+fn drop_expired(dir: &Path, now: u64) -> Result<(), String> {
+    let held =
+        crate::publish::enc::read_packets(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (path, wire) in held {
+        let live = Data::decode(wire)
+            .ok()
+            .and_then(|d| Certificate::decode(&d).ok())
+            .is_some_and(|c| c.is_valid_at(now));
+        if !live {
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(s: &str) -> Name {
+        s.parse().unwrap()
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    const HOUR: u64 = 3_600_000_000_000;
+
+    async fn cert(name: &str, from: u64, until: u64) -> Bytes {
+        let signer = ndn_security::Ed25519Signer::from_seed(&[3; 32], n("/home/bob/CA/KEY/ca"));
+        ndn_security::encode_cert_data(&n(name), &[7; 32], &signer, from, until)
+            .await
+            .unwrap()
+    }
+
+    fn recorded(store: &PibContextStore) -> Vec<Name> {
+        let mut names: Vec<Name> = store
+            .recorded_device_certs(&n("/home/bob"))
+            .unwrap()
+            .into_iter()
+            .map(|w| (*Data::decode(w).unwrap().name).clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Review D3: the record keeps one certificate per device key, the
+    /// newest valid one: a renewal replaces the copy recorded, an older or
+    /// expired copy is never recorded, and a key forgotten (revoked) goes.
+    #[tokio::test]
+    async fn the_record_keeps_the_newest_valid_certificate_of_each_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PibContextStore::new(dir.path());
+        let ns = n("/home/bob");
+        let key = "/home/bob/member/phone/KEY/k";
+        let (t, old_name, new_name) = (
+            now(),
+            format!("{key}/NDNCERT/v=1"),
+            format!("{key}/NDNCERT/v=2"),
+        );
+        let old = cert(&old_name, t - 2 * HOUR, t + HOUR).await;
+        let new = cert(&new_name, t - HOUR, t + 2 * HOUR).await;
+        assert_eq!(store.record_device_cert(&ns, &old), Ok(true));
+        assert_eq!(store.record_device_cert(&ns, &new), Ok(true), "a renewal");
+        assert_eq!(recorded(&store), [n(&new_name)], "the renewal replaces");
+        assert_eq!(store.record_device_cert(&ns, &old), Ok(false));
+        assert_eq!(recorded(&store), [n(&new_name)], "never an older copy");
+
+        let expired = cert(
+            "/home/bob/member/tv/KEY/k/NDNCERT/v=1",
+            t - 2 * HOUR,
+            t - HOUR,
+        )
+        .await;
+        assert_eq!(store.record_device_cert(&ns, &expired), Ok(false));
+        assert_eq!(recorded(&store), [n(&new_name)], "never an expired one");
+
+        store.forget_device_key(&ns, &n(key)).unwrap();
+        assert!(recorded(&store).is_empty(), "a forgotten key goes");
+    }
+
+    /// Review D3: at the bound (counted in keys) the record makes room by
+    /// dropping expired certificates first; still full, it refuses, saying
+    /// why, never silently.
+    #[tokio::test]
+    async fn a_full_record_drops_expired_keys_first_then_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PibContextStore::new(dir.path());
+        let ns = n("/home/bob");
+        let t = now();
+        let short = cert(
+            "/home/bob/member/old/KEY/k/NDNCERT/v=1",
+            t - HOUR,
+            t + 500_000_000,
+        )
+        .await;
+        assert_eq!(store.record_device_cert(&ns, &short), Ok(true));
+        for i in 1..MAX_RECORDED_DEVICES {
+            let wire = cert(
+                &format!("/home/bob/member/d{i}/KEY/k/NDNCERT/v=1"),
+                t - HOUR,
+                t + HOUR,
+            )
+            .await;
+            assert_eq!(store.record_device_cert(&ns, &wire), Ok(true));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let one = cert("/home/bob/member/one/KEY/k/NDNCERT/v=1", t - HOUR, t + HOUR).await;
+        assert_eq!(
+            store.record_device_cert(&ns, &one),
+            Ok(true),
+            "the expired key makes room"
+        );
+        let names = recorded(&store);
+        assert_eq!(names.len(), MAX_RECORDED_DEVICES);
+        assert!(!names.contains(&n("/home/bob/member/old/KEY/k/NDNCERT/v=1")));
+        let two = cert("/home/bob/member/two/KEY/k/NDNCERT/v=1", t - HOUR, t + HOUR).await;
+        let refused = store.record_device_cert(&ns, &two).unwrap_err();
+        assert!(refused.contains("full"), "{refused}");
+    }
 }

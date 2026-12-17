@@ -1008,7 +1008,14 @@ the recovered root also grants to every unrevoked admin or member device
 named by the certificates it holds or fetches under the context. The
 recovery itself has no network, so it grants only the recovered root's own
 delivery key; the catch-up pass at the recovered root's first start grants
-the rest, and later passes grant those not yet reachable.
+the rest, and later passes grant those not yet reachable. Each node keeps
+a durable record of the admin and member device certificates it vouched
+for (and the CA certificates their chains rest on), for that pass: one
+certificate per key, the newest valid now (a renewal replaces it, an
+expired one is never recorded); a device key a version it adopts revokes
+is dropped from it in the same pass as the packets below. At 1024 keys per
+namespace, expired certificates make room first; still full, a new key is
+refused with a logged reason.
 
 **Devices and serving.** An admin or member device makes its delivery key
 at enrolment, or at its first start on this version, and serves it signed by
@@ -1037,8 +1044,9 @@ once. An upstream that stays silent is not fallen back from (the
 Interest times out and the consumer retries). The encryption packets it
 keeps are served the same way, on a route `<ns>/32=enc` held behind every
 upstream path by the same rule (an entry there exists only beside an
-upstream route at `<ns>/32=enc`, such as a relay's CA route to the root
-device, or where nothing covers it; otherwise they answer through `<ns>`):
+upstream route at `<ns>/32=enc`, or where nothing covers it; otherwise they
+answer through `<ns>`, where a link to the CA's device stands behind every
+upstream path too, never in a longer entry of its own):
 a packet it does not keep is fetched from upstream, never Nacked here
 while an upstream route stands. A grant set lists one `<r>`
 per device (a device paired again replaces its earlier entry), at most
@@ -1047,7 +1055,10 @@ larger one is refused, and the root device rotates the key before its set
 would grow past that.
 
 **Pairing and escrow.** A joiner sends `ENC_DELIVERY` in NEW; the CA
-answers with a grant in SUCCESS ([pairing.md](pairing.md)). An opt-in
+answers with a grant in SUCCESS ([pairing.md](pairing.md)). The joiner
+opens that grant alone (one fetch of the key's certificate) before it
+stores its own certificate, then follows the rest of the namespace's
+encryption packets on a task, so no walk of them delays the enrolment. An opt-in
 escrow on a word or file kit adds a code-4 entry and grants to it, for the
 current key and every held past key ([recovery-kit.md](recovery-kit.md)).
 A recovery with that kit derives the escrow secret for one call

@@ -879,11 +879,12 @@ pub async fn install(
         adopted_context,
         mut context_check,
     } = enrolling;
-    // The person-key grant SUCCESS carried opens first, while the path the
-    // enrolment came over stands: once the certificate is stored a host
-    // lists the membership, and once the identity is activated it remakes
-    // the enrollment link and tells the request issued; the device holds
-    // the key by then.
+    // The person-key grant SUCCESS carried opens first, alone (one
+    // certificate fetch), while the path the enrolment came over stands:
+    // once the certificate is stored a host lists the membership, and once
+    // the identity is activated it remakes the enrollment link and tells
+    // the request issued; the device holds the key by then. The rest of the
+    // namespace's encryption packets are followed on a task.
     p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
     if let Err(e) = vault.store_certificate(key, &issued.data) {
         discard(vault, key);

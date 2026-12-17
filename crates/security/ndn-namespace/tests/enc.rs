@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ndn_app::EngineAppExt as _;
@@ -854,6 +854,60 @@ async fn e5_the_pairing_grant_opens_before_the_certificate_is_stored() {
     root.stop().await;
 }
 
+/// A node joined to `engine` that never answers an Interest `engine` routes
+/// to it under `prefix` (cost 0); when it first heard one.
+fn silent(engine: &ForwarderEngine, prefix: &Name) -> Arc<std::sync::Mutex<Option<Instant>>> {
+    let id = engine.faces().alloc_id();
+    let (face, handle) = InProcFace::new(id, 64);
+    engine.add_face(face, CancellationToken::new());
+    engine.fib().add_nexthop(prefix, id, 0);
+    let heard = Arc::new(std::sync::Mutex::new(None));
+    let first = Arc::clone(&heard);
+    tokio::spawn(async move {
+        while handle.recv().await.is_some() {
+            first.lock().unwrap().get_or_insert_with(Instant::now);
+        }
+    });
+    heard
+}
+
+/// Review D2: the enrolment stores its certificate once the grant SUCCESS
+/// carried opens (one certificate fetch), never after the whole follow of
+/// the namespace's encryption packets: an upstream that stays silent for
+/// the grant sets delays nothing before the certificate is durable.
+#[tokio::test(flavor = "multi_thread")]
+async fn d2_the_certificate_is_stored_without_waiting_for_the_full_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    let heard = silent(phone.p.engine(), &grants_of(&key));
+    let stored = Arc::new(std::sync::Mutex::new(None));
+    let (pib, seen, wanted) = (phone.vault.root.clone(), Arc::clone(&stored), key.clone());
+    *phone.vault.on_store.lock().unwrap() = Some(Box::new(move || {
+        let keys = EncKeys::open(Arc::new(
+            FilePib::create(&pib, None, ndn_security::keeper::KeyStore::File).unwrap(),
+        ));
+        let held = keys.held().unwrap().iter().any(|(k, _)| *k == wanted);
+        *seen.lock().unwrap() = Some((Instant::now(), held));
+    }));
+    phone.enroll(root.invite("member")).await;
+    let (at, held) = stored.lock().unwrap().expect("the certificate is stored");
+    assert!(
+        held,
+        "the member holds {key} from SUCCESS when it is stored"
+    );
+    let first_silent = *heard.lock().unwrap();
+    assert!(
+        first_silent.is_none_or(|t| at < t + Duration::from_millis(1500)),
+        "stored {:?} after the silent upstream was first asked: the enrolment waited for the full follow",
+        first_silent.map(|t| at - t)
+    );
+    root.stop().await;
+}
+
 /// e2, p3, p4: revoking a member rotates the key in the same version, the
 /// old one revoked; the grants go to the root device and the admin only;
 /// the admin adopts N+1, fetches the set and opens its grant, holding old
@@ -1277,6 +1331,22 @@ async fn r2_packets_signed_by_a_key_revoked_later_are_purged() {
         stored_enc_names(&pib).contains(&fake_name)
     })
     .await;
+    // Review D3: the record of the namespace's devices holds the admin's key.
+    let recorded = |pib: &Path| -> Vec<Name> {
+        PibContextStore::new(pib)
+            .recorded_device_certs(&ns())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|w| Data::decode(w).ok())
+            .filter_map(|d| ndn_security::Certificate::decode(&d).ok())
+            .map(|c| c.key_name())
+            .collect()
+    };
+    ndn_namespace::enc_device::record_devices(&phone.p);
+    assert!(
+        recorded(&pib).contains(&laptop_key),
+        "the phone records the admin's device key"
+    );
 
     // A version revoking the admin: the set goes.
     phone.p.engine().fib().remove_prefix(&set_prefix);
@@ -1284,6 +1354,10 @@ async fn r2_packets_signed_by_a_key_revoked_later_are_purged() {
     phone.refresh().await;
     until("the phone purges the revoked admin's set", || {
         !stored_enc_names(&pib).contains(&fake_name)
+    })
+    .await;
+    until("the phone forgets the revoked admin's recorded key", || {
+        !recorded(&pib).contains(&laptop_key)
     })
     .await;
     drop_upstream(phone.p.engine());
