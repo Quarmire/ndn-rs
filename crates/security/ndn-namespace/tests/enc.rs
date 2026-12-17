@@ -1369,6 +1369,52 @@ async fn r2_packets_signed_by_a_key_revoked_later_are_purged() {
     root.stop().await;
 }
 
+/// Review F2: a root device's record of the namespace's devices loses a
+/// device key the held context revokes (a root never follows, so the
+/// follower's purge never runs there).
+#[tokio::test(flavor = "multi_thread")]
+async fn f2_a_root_devices_record_loses_a_revoked_key() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let phone_key = phone
+        .vault
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&phone.identity))
+        .unwrap();
+    let phone_cert = phone.vault.issued_certificate(&phone_key).unwrap().unwrap();
+    let cache = root.engine.security().unwrap().cert_cache_arc();
+    cache.insert(Certificate::decode(&Data::decode(phone_cert).unwrap()).unwrap());
+    let recorded = || -> Vec<Name> {
+        PibContextStore::new(&root.pib)
+            .recorded_device_certs(&ns())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|w| Data::decode(w).ok())
+            .filter_map(|d| Certificate::decode(&d).ok())
+            .map(|c| c.key_name())
+            .collect()
+    };
+    ndn_namespace::enc_device::record_devices(&root.p);
+    assert!(
+        recorded().contains(&phone_key),
+        "the root records the phone"
+    );
+
+    revoke(&root, &phone.identity, &root.running()).await;
+    assert!(root.held().is_revoked(&phone_key));
+    ndn_namespace::enc_device::record_devices(&root.p);
+    assert!(
+        !recorded().contains(&phone_key),
+        "the root's record loses the revoked key"
+    );
+    root.stop().await;
+}
+
 /// e6: a CanBePrefix Interest for the key's name answers its certificate
 /// (X25519 SPKI), never a grant or a set, after a rotation and a pairing.
 #[tokio::test(flavor = "multi_thread")]

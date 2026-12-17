@@ -331,8 +331,9 @@ pub(crate) fn kept(p: &Participant, ctx: &SignedTrustContext) {
 /// does not revoke, and the namespace's CA certificates their chains rest on
 /// ([`ContextStore::record_device_cert`]): the devices a root device
 /// recovered on this node grants the person key to, validated through the
-/// earlier CA's certificate when nothing serves it any more. How many were
-/// newly recorded.
+/// earlier CA's certificate when nothing serves it any more. Each device
+/// key a held version revokes leaves the record ([`forget_revoked_devices`]),
+/// on a root device too. How many were newly recorded.
 pub fn record_devices(p: &Participant) -> usize {
     let Some(mgr) = p.engine().security() else {
         return 0;
@@ -357,8 +358,33 @@ pub fn record_devices(p: &Participant) -> usize {
                 }
             }
         }
+        forget_revoked_devices(p.store(), ns, &ctx);
     }
     recorded
+}
+
+/// Drop from `store`'s record of `ns`'s devices
+/// ([`ContextStore::record_device_cert`]) each device key `ctx` revokes;
+/// the CA certificates recorded stay, for the chains of the devices an
+/// earlier CA certified.
+fn forget_revoked_devices(store: &dyn ContextStore, ns: &Name, ctx: &SignedTrustContext) {
+    let recorded = store.recorded_device_certs(ns).unwrap_or_default();
+    for key in recorded
+        .into_iter()
+        .filter_map(|wire| Data::decode(wire).ok())
+        .filter_map(|data| ndn_security::Certificate::decode(&data).ok())
+        .map(|cert| cert.key_name())
+        .filter(|key| is_target_role(ns, key) && ctx.is_revoked(key))
+    {
+        match store.forget_device_key(ns, &key) {
+            Ok(()) => {
+                tracing::info!(target: "security", key = %key, "a revoked device key is no longer recorded")
+            }
+            Err(e) => {
+                tracing::warn!(target: "security", key = %key, error = %e, "a revoked device key is still recorded; the root's catch-up pass refuses it as revoked")
+            }
+        }
+    }
 }
 
 /// Keep [`record_devices`] current: at once, then each time the engine
@@ -411,28 +437,10 @@ impl Follower {
     /// Drop, from the store and from serving, every packet kept for `ns`
     /// that rests on a key `ctx` revokes ([`crate::publish::enc::revoked_by`]):
     /// a grant set an admin signed before its revocation never shadows the
-    /// root's sets afterwards. The record of the namespace's devices
-    /// ([`ContextStore::record_device_cert`]) drops each device key `ctx`
-    /// revokes; the CA certificates recorded stay, for the chains of the
-    /// devices an earlier CA certified.
+    /// root's sets afterwards. The record of the namespace's devices drops
+    /// each device key `ctx` revokes ([`forget_revoked_devices`]).
     fn purge(&self, ns: &Name, ctx: &SignedTrustContext) {
-        let recorded = self.store.recorded_device_certs(ns).unwrap_or_default();
-        for key in recorded
-            .into_iter()
-            .filter_map(|wire| Data::decode(wire).ok())
-            .filter_map(|data| ndn_security::Certificate::decode(&data).ok())
-            .map(|cert| cert.key_name())
-            .filter(|key| is_target_role(ns, key) && ctx.is_revoked(key))
-        {
-            match self.store.forget_device_key(ns, &key) {
-                Ok(()) => {
-                    tracing::info!(target: "security", key = %key, "a revoked device key is no longer recorded")
-                }
-                Err(e) => {
-                    tracing::warn!(target: "security", key = %key, error = %e, "a revoked device key is still recorded; the root's catch-up pass refuses it as revoked")
-                }
-            }
-        }
+        forget_revoked_devices(self.store.as_ref(), ns, ctx);
         let revoked: Vec<Name> = self
             .store
             .stored_enc_packets(ns)
