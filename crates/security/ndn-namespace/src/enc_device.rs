@@ -332,7 +332,7 @@ pub(crate) fn kept(p: &Participant, ctx: &SignedTrustContext) {
 /// ([`ContextStore::record_device_cert`]): the devices a root device
 /// recovered on this node grants the person key to, validated through the
 /// earlier CA's certificate when nothing serves it any more. Each device
-/// key a held version revokes leaves the record ([`forget_revoked_devices`]),
+/// key a held version revokes leaves the record (`forget_revoked_devices`),
 /// on a root device too. How many were newly recorded.
 pub fn record_devices(p: &Participant) -> usize {
     let Some(mgr) = p.engine().security() else {
