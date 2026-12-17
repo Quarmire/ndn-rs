@@ -99,6 +99,11 @@ Interest. It is sent to those faces itself, with its own token (`AskAnswerers`).
 face that joined within the aggregation window, or re-asked with the same name, would
 receive the first asker's answer. Retransmissions from the same face are handled as for
 any entry. Cost: a local producer sees every duplicate Interest from distinct local faces.
+The same holds when two local faces ask at once and the second passes the PIT check before
+the first's strategy pass has sent anything: the second is tagged a new local downstream,
+and when a nexthop answers its own Interests it is forwarded as an own ask. Either pass,
+in either order, sends to such a face unless that face already has this very Interest's
+nonce; a pending Interest there never stands in for another local asker's.
 A downstream on a network face aggregates as in NFD: a private answer means nothing
 across a network face, and a remote sender varying its face (a new on-demand UDP face per
 source port) must not multiply an in-process producer's work. A producer that answers a
