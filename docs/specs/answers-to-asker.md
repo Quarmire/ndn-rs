@@ -127,7 +127,11 @@ correctness does not depend on it.
 - **ndn-mgmt:** every answer goes through a `Reply { handle, token }` and
   `InProcHandle::answer`. A `Reply` without a token is not sent; the handler logs "no answer
   token for <name>: the engine issues one on every Interest to management; not answering".
-  Notification streams publish without a token and stay public.
+  Notification streams publish without a token and stay public. The later segments of a
+  multi-segment dataset are held for the face the dataset Interest came from and served to
+  it alone; another face asking for one gets a 403 Nack Data (the version is the daemon's
+  clock in milliseconds, so it is guessable, and a segment Interest names no verb to
+  authorize).
 - **ndn-app:** a `Responder` has two ways to reply. `Responder::answer` sends a private
   answer with the Interest's token and the marker, and fails with an error when the
   Interest carried no token (the face does not receive tokens: enable `ANSWER_TOKENS` on
