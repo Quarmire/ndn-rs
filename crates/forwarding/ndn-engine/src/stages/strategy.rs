@@ -362,8 +362,22 @@ impl StrategyStage {
         // out-record commit below checks against.
         let arrival = ctx.arrival;
         // An Interest asked on its own (`OwnAskTag`) is a first Interest:
-        // nothing seen, nothing suppressed.
-        let own_ask = ctx.tags.get::<crate::stages::pit::OwnAskTag>().is_some();
+        // nothing seen, nothing suppressed. So is a new local downstream that
+        // passed the PIT check while nothing went upstream yet, when a
+        // nexthop answers its own Interests: another pass may be sending
+        // there, and that Interest's answer is not this one's.
+        let own_ask = ctx.tags.get::<crate::stages::pit::OwnAskTag>().is_some()
+            || (ctx
+                .tags
+                .get::<crate::stages::pit::NewLocalDownstreamTag>()
+                .is_some()
+                && strategy_fib.as_ref().is_some_and(|fib| {
+                    fib.nexthops.iter().any(|nh| {
+                        self.face_table
+                            .get(nh.face_id)
+                            .is_some_and(|f| f.receives_answer_tokens())
+                    })
+                }));
         let (seen, suppressed_faces, entry_retx_suppressed) = ctx
             .pit_token
             .filter(|_| !own_ask)
@@ -497,7 +511,10 @@ impl StrategyStage {
                     // Interest. In NFD's serial order one of the two would
                     // have found the other's out-record and been suppressed;
                     // the Interest pending there brings the Data that
-                    // satisfies this downstream as well.
+                    // satisfies this downstream as well. Not so at a face
+                    // that answers its own Interests, for a local
+                    // downstream: its pending Interest's answer is another
+                    // asker's, so only this Interest's own nonce is skipped.
                     let interest_nonce = match &ctx.packet {
                         DecodedPacket::Interest(i) => i.nonce(),
                         _ => None,
@@ -509,13 +526,7 @@ impl StrategyStage {
                             effective_faces
                                 .into_iter()
                                 .filter(|fid| {
-                                    // An own ask goes to a face that answers
-                                    // its own Interests even when the face
-                                    // holds an out-record of the entry: that
-                                    // pending Interest's answer is another
-                                    // asker's. Elsewhere the pending Interest
-                                    // brings Data for this downstream too.
-                                    let own_token = own_ask
+                                    let own_token = in_face_scope == FaceScope::Local
                                         && self
                                             .face_table
                                             .get(*fid)
@@ -1052,6 +1063,38 @@ mod concurrent_pass_tests {
         assert_eq!(verdict(&a), format!("Send{:?}", [B]));
         let b = rig.strategy.process(b).await;
         assert_eq!(verdict(&b), "Nack(NoRoute)");
+    }
+
+    /// Two local askers of one name at a producer that answers its own
+    /// Interests, both past the PIT check before either pass: each is asked
+    /// of the producer with its own Interest (its own answer token), in
+    /// either pass order. Suppressed, one asker would wait out its lifetime:
+    /// the producer's private answer is the other's.
+    #[tokio::test]
+    async fn concurrent_local_askers_of_an_answering_producer_are_each_sent() {
+        let kinds = [
+            (A, FaceKind::App),
+            (B, FaceKind::App),
+            (UPSTREAM, FaceKind::App),
+        ];
+        for b_first in [false, true] {
+            let rig = rig_with_faces("/race/answerer", UPSTREAM, &kinds);
+            let a = rig.arrive(A, rig.t0).await;
+            let b = rig.arrive(B, rig.t1).await;
+            let (first, second) = if b_first { (b, a) } else { (a, b) };
+            let first = rig.strategy.process(first).await;
+            let second = rig.strategy.process(second).await;
+            assert_eq!(
+                verdict(&first),
+                format!("Send{:?}", [UPSTREAM]),
+                "b_first={b_first}"
+            );
+            assert_eq!(
+                verdict(&second),
+                format!("Send{:?}", [UPSTREAM]),
+                "the second asker was suppressed (b_first={b_first})"
+            );
+        }
     }
 
     /// Non-local askers of an in-process producer aggregate as in NFD: the

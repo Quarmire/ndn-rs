@@ -34,6 +34,13 @@ pub const MAX_INTEREST_LIFETIME: std::time::Duration = std::time::Duration::from
 /// its own answer token.
 pub struct OwnAskTag;
 
+/// Tag on an Interest from a new local downstream of an entry nothing was
+/// sent upstream for yet (another Interest's strategy pass may be running).
+/// The strategy forwards it as with [`OwnAskTag`] when a nexthop answers its
+/// own Interests: whatever the other pass sends there brings that Interest's
+/// private answer, not this one's.
+pub struct NewLocalDownstreamTag;
+
 /// Checks the PIT for a pending Interest:
 /// - duplicate nonce → `Drop(LoopDetected)`
 /// - same-name entry → aggregate as new in-record, `Drop(Suppressed)`
@@ -195,6 +202,10 @@ impl PitCheckStage {
             /// any Interest is (strategy, NextHopFaceId), so a token-receiving
             /// face it goes to issues it its own answer token.
             AskAnswerers,
+            /// A new downstream on a local face while nothing went upstream
+            /// yet: re-forwarded as `ReForward`, tagged so the strategy asks a
+            /// token-receiving nexthop on its own (`NewLocalDownstreamTag`).
+            NewLocalDownstream,
         }
         // Atomic check-and-insert: holding the per-shard write lock across
         // lookup and insert prevents two concurrent same-name Interests on
@@ -328,7 +339,15 @@ impl PitCheckStage {
                     // strategy's retransmission suppression sees the first's
                     // out-records once they exist. A same-face duplicate still
                     // aggregates.
-                    CheckResult::ReForward
+                    //
+                    // A local one is tagged: another pass may be sending to a
+                    // face that answers its own Interests, whose answer would
+                    // not be this downstream's.
+                    if ingress_local {
+                        CheckResult::NewLocalDownstream
+                    } else {
+                        CheckResult::ReForward
+                    }
                 } else {
                     CheckResult::Aggregated
                 }
@@ -375,6 +394,11 @@ impl PitCheckStage {
             CheckResult::AskAnswerers => {
                 trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="ask-answerers", "pit op");
                 ctx.tags.insert(OwnAskTag);
+                Action::Continue(ctx)
+            }
+            CheckResult::NewLocalDownstream => {
+                trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="new-local-downstream", "pit op");
+                ctx.tags.insert(NewLocalDownstreamTag);
                 Action::Continue(ctx)
             }
         }
