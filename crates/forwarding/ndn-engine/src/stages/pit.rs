@@ -170,11 +170,16 @@ impl PitCheckStage {
             }
         }
 
-        let is_point_to_point = self
+        let (is_point_to_point, ingress_local) = self
             .face_table
             .get(ctx.face_id)
-            .map(|f| f.link_type() == ndn_transport::LinkType::PointToPoint)
-            .unwrap_or(false);
+            .map(|f| {
+                (
+                    f.link_type() == ndn_transport::LinkType::PointToPoint,
+                    f.scope() == ndn_transport::FaceScope::Local,
+                )
+            })
+            .unwrap_or((false, false));
 
         enum CheckResult {
             Loop,
@@ -285,6 +290,11 @@ impl PitCheckStage {
                     entry.upstream_lost = false;
                     CheckResult::ReForward
                 } else if new_downstream
+                    // Local askers only: an answer is private to a local
+                    // face; a network downstream aggregates as in NFD, so a
+                    // remote sender cannot multiply an in-process
+                    // producer's work by varying its face.
+                    && ingress_local
                     && entry.out_records.iter().any(|o| {
                         self.face_table
                             .get(FaceId(o.face_id))

@@ -94,11 +94,16 @@ with a warning; its producer cannot answer it privately.
 ## 4. No aggregation toward an answering face
 
 If a PIT entry already holds an out-record to a token-receiving face, an Interest from a
-**new** downstream face does not join the pending Interest. It is sent to those faces
-itself, with its own token (`AskAnswerers`). Otherwise a face that joined within the
-aggregation window, or re-asked with the same name, would receive the first asker's answer.
-Retransmissions from the same face are handled as for any entry. Cost: a local producer
-sees every duplicate Interest from distinct faces.
+**new** downstream face on a **local** face (`FaceScope::Local`) does not join the pending
+Interest. It is sent to those faces itself, with its own token (`AskAnswerers`). Otherwise a
+face that joined within the aggregation window, or re-asked with the same name, would
+receive the first asker's answer. Retransmissions from the same face are handled as for
+any entry. Cost: a local producer sees every duplicate Interest from distinct local faces.
+A downstream on a network face aggregates as in NFD: a private answer means nothing
+across a network face, and a remote sender varying its face (a new on-demand UDP face per
+source port) must not multiply an in-process producer's work. A producer that answers a
+network name privately therefore reaches only the asker whose token it echoes; network
+names are answered with `respond`.
 
 ## 5. Matching a private answer
 

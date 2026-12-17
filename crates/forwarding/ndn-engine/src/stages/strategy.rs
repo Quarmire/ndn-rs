@@ -890,7 +890,7 @@ mod concurrent_pass_tests {
     use ndn_packet::encode::{InterestBuilder, encode_data_unsigned};
     use ndn_packet::{Data, Interest};
     use ndn_strategy::BestRouteStrategy;
-    use ndn_transport::FaceId;
+    use ndn_transport::{FaceId, FaceKind};
 
     const A: FaceId = FaceId(1);
     const B: FaceId = FaceId(2);
@@ -909,9 +909,19 @@ mod concurrent_pass_tests {
 
     /// Best-route, with `route` the only nexthop for `name`.
     fn rig(name: &str, route: FaceId) -> Rig {
+        rig_with_faces(name, route, &[])
+    }
+
+    /// As [`rig`], with in-process faces of `kinds` in the face table (an
+    /// in-process kind receives answer tokens; a network kind stands in for a
+    /// network peer).
+    fn rig_with_faces(name: &str, route: FaceId, kinds: &[(FaceId, FaceKind)]) -> Rig {
         let name: Name = name.parse().unwrap();
         let pit = Arc::new(Pit::new());
         let face_table = Arc::new(ndn_transport::FaceTable::new());
+        for &(id, kind) in kinds {
+            face_table.insert(ndn_face_local::InProcFace::new_kind(id, 4, kind).0);
+        }
         let fib = Arc::new(Fib::new());
         fib.add_nexthop(&name, route, 0);
         let runtime = ndn_runtime::default_runtime();
@@ -950,15 +960,20 @@ mod concurrent_pass_tests {
         /// An Interest for the name from `face`, arrived at `arrival`, past
         /// the PIT check and on its way to the strategy.
         async fn arrive(&self, face: FaceId, arrival: u64) -> PacketContext {
+            match self.check_arrival(face, arrival).await {
+                Action::Continue(ctx) => ctx,
+                other => panic!("PIT check: {}", verdict(&other)),
+            }
+        }
+
+        /// The PIT check's verdict on an Interest for the name from `face`.
+        async fn check_arrival(&self, face: FaceId, arrival: u64) -> Action {
             let wire = InterestBuilder::new(self.name.clone()).build();
             let interest = Interest::decode(wire.clone()).unwrap();
             let mut ctx = PacketContext::new(wire, face, arrival);
             ctx.name = Some(Arc::clone(&interest.name));
             ctx.packet = DecodedPacket::Interest(Box::new(interest));
-            match self.check.process(ctx).await {
-                Action::Continue(ctx) => ctx,
-                other => panic!("PIT check: {}", verdict(&other)),
-            }
+            self.check.process(ctx).await
         }
 
         /// The downstreams the upstream's Data reaches.
@@ -1037,5 +1052,34 @@ mod concurrent_pass_tests {
         assert_eq!(verdict(&a), format!("Send{:?}", [B]));
         let b = rig.strategy.process(b).await;
         assert_eq!(verdict(&b), "Nack(NoRoute)");
+    }
+
+    /// Non-local askers of an in-process producer aggregate as in NFD: the
+    /// producer is asked once.
+    #[tokio::test]
+    async fn non_local_askers_of_an_answering_producer_aggregate() {
+        let rig = rig_with_faces(
+            "/net/x/1",
+            UPSTREAM,
+            &[
+                (A, FaceKind::Udp),
+                (B, FaceKind::Udp),
+                (UPSTREAM, FaceKind::App),
+            ],
+        );
+        let a = rig.arrive(A, rig.t0).await;
+        let a = rig.strategy.process(a).await;
+        assert_eq!(verdict(&a), format!("Send{:?}", [UPSTREAM]));
+        // Aggregated at the PIT check, or suppressed by the strategy.
+        let b = match rig.check_arrival(B, rig.t1).await {
+            Action::Continue(b) => rig.strategy.process(b).await,
+            other => other,
+        };
+        assert_eq!(
+            verdict(&b),
+            "Drop(Suppressed)",
+            "a non-local asker was sent to the producer again"
+        );
+        assert_eq!(rig.data_reaches(), [A, B]);
     }
 }
