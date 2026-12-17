@@ -9,8 +9,20 @@ pub const BIT_LOCAL_FIELDS: u64 = 1 << 0;
 pub const BIT_LP_RELIABILITY: u64 = 1 << 1;
 pub const BIT_CONGESTION_MARKING: u64 = 1 << 2;
 
-/// Mask of bits defined by NFD; bits outside are rejected by `faces/update`.
+/// Mask of bits defined by NFD.
 pub const NFD_FLAG_BITS: u64 = BIT_LOCAL_FIELDS | BIT_LP_RELIABILITY | BIT_CONGESTION_MARKING;
+
+/// ndn-rs extension bit, outside NFD's: the face answers its own Interests,
+/// so the forwarder issues it a per-Interest answer token (LP `PitToken`
+/// 0x62) on every Interest it sends there, and narrows delivery of a Data
+/// from it that echoes a token with the `PrivateAnswer` marker to the one
+/// asker. Accepted only by the passthrough link service of a local stream
+/// face (Unix, shared memory, app); it grants nothing else (no
+/// `NextHopFaceId`, no `IncomingFaceId`). See `docs/specs/answers-to-asker.md`.
+pub const BIT_ANSWER_TOKENS: u64 = 1 << 16;
+
+/// Every bit `faces/update` may set; bits outside are masked off.
+pub const FACE_FLAG_BITS: u64 = NFD_FLAG_BITS | BIT_ANSWER_TOKENS;
 
 /// Snapshot of per-face ingress options returned by
 /// [`LinkService::snapshot`](crate::link_service::LinkService::snapshot)
@@ -71,6 +83,8 @@ pub enum FaceOption {
     /// `Some(n)` clamps to the transport's hard maximum; `None` reverts to default.
     EffectiveMtu(Option<u64>),
     Persistency(FacePersistency),
+    /// [`BIT_ANSWER_TOKENS`]: issue per-Interest answer tokens to this face.
+    AnswerTokens(bool),
 }
 
 impl FaceOption {
@@ -85,6 +99,7 @@ impl FaceOption {
             FaceOption::DefaultCongestionThreshold(_) => "def-cong-threshold",
             FaceOption::EffectiveMtu(_) => "mtu",
             FaceOption::Persistency(_) => "persistency",
+            FaceOption::AnswerTokens(_) => "answer-tokens",
         }
     }
 }
@@ -170,7 +185,7 @@ mod tests {
     fn face_option_apply_default_errors() {
         use crate::link_service::{LinkService, PassthroughLinkService};
 
-        let ls = PassthroughLinkService;
+        let ls = PassthroughLinkService::default();
         for opt in [
             FaceOption::LocalFields(true),
             FaceOption::LpReliability(true),

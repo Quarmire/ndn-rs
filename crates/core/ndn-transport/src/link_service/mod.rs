@@ -147,6 +147,13 @@ pub trait LinkService: Send + Sync + 'static {
         Err(FaceOptionError::NotSupportedByTransport { option: opt.name() })
     }
 
+    /// Whether the `ANSWER_TOKENS` option is on: the forwarder issues this
+    /// face per-Interest answer tokens LP-framed as `PitToken`. Only the
+    /// passthrough service of a local stream face takes the option.
+    fn answer_tokens_enabled(&self) -> bool {
+        false
+    }
+
     /// Typed snapshot for the `faces/list` writer.
     fn snapshot(&self) -> FaceOptions {
         FaceOptions::default()
@@ -195,7 +202,15 @@ pub trait LinkService: Send + Sync + 'static {
 /// directions and forwards `source` provenance via
 /// `Transport::send_bytes_with_source` — the in-process counterpart to
 /// NDNLPv2 `IncomingFaceId`.
-pub struct PassthroughLinkService;
+///
+/// Its one option is `ANSWER_TOKENS` ([`FaceOption::AnswerTokens`]): with it
+/// on, the forwarder issues every Interest it sends here an answer token
+/// (LP-framed as `PitToken` 0x62) and narrows a marked answer from here to
+/// its asker. See `docs/specs/answers-to-asker.md`.
+#[derive(Debug, Default)]
+pub struct PassthroughLinkService {
+    answer_tokens: std::sync::atomic::AtomicBool,
+}
 
 impl LinkService for PassthroughLinkService {
     fn send<'a>(
@@ -224,6 +239,25 @@ impl LinkService for PassthroughLinkService {
 
     fn lp_encodes(&self) -> bool {
         false
+    }
+
+    /// The one option a local stream face takes: `ANSWER_TOKENS`. It grants
+    /// nothing else (no `NextHopFaceId`, no `IncomingFaceId`). Every other
+    /// option is refused.
+    fn apply(&self, opt: FaceOption) -> Result<(), FaceOptionError> {
+        match opt {
+            FaceOption::AnswerTokens(on) => {
+                self.answer_tokens
+                    .store(on, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            _ => Err(FaceOptionError::NotSupportedByTransport { option: opt.name() }),
+        }
+    }
+
+    fn answer_tokens_enabled(&self) -> bool {
+        self.answer_tokens
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -683,7 +717,7 @@ pub fn default_link_service_for_kind(kind: FaceKind) -> std::sync::Arc<dyn LinkS
     if kind.uses_lp_framing() {
         std::sync::Arc::new(LpLinkService::new())
     } else {
-        std::sync::Arc::new(PassthroughLinkService)
+        std::sync::Arc::new(PassthroughLinkService::default())
     }
 }
 
@@ -731,12 +765,34 @@ mod tests {
 
     #[test]
     fn passthrough_does_not_lp_encode() {
-        assert!(!PassthroughLinkService.lp_encodes());
+        assert!(!PassthroughLinkService::default().lp_encodes());
     }
 
     #[test]
     fn lp_link_service_lp_encodes() {
         assert!(LpLinkService::new().lp_encodes());
+    }
+
+    /// `ANSWER_TOKENS` is the one option the passthrough service takes; the
+    /// LP service of a network face refuses it, and taking it grants nothing
+    /// else on the passthrough service (LocalFields stays refused).
+    #[test]
+    fn only_the_passthrough_service_takes_answer_tokens() {
+        let ls = PassthroughLinkService::default();
+        assert!(!ls.answer_tokens_enabled(), "off by default");
+        assert_eq!(ls.apply(FaceOption::AnswerTokens(true)), Ok(()));
+        assert!(ls.answer_tokens_enabled());
+        assert!(ls.apply(FaceOption::LocalFields(true)).is_err());
+        assert_eq!(ls.apply(FaceOption::AnswerTokens(false)), Ok(()));
+        assert!(!ls.answer_tokens_enabled());
+        let lp = LpLinkService::new();
+        assert_eq!(
+            lp.apply(FaceOption::AnswerTokens(true)),
+            Err(FaceOptionError::NotSupportedByTransport {
+                option: "answer-tokens"
+            })
+        );
+        assert!(!lp.answer_tokens_enabled());
     }
 
     #[tokio::test]
@@ -758,7 +814,7 @@ mod tests {
             sent: Arc::clone(&lp_capture),
         };
 
-        PassthroughLinkService
+        PassthroughLinkService::default()
             .send(&raw_tx, pkt.clone(), None)
             .await
             .unwrap();
@@ -1134,7 +1190,7 @@ mod fragment_reliability_tests {
     async fn a_marked_frame_passes_the_passthrough_service_unchanged() {
         let marked = Bytes::from_static(&[crate::side::SIDE_MARKER, 0x20, 9, 9, 9]);
         let tx = Inbound::new([marked.clone()]);
-        let frame = PassthroughLinkService.recv(&tx).await.unwrap();
+        let frame = PassthroughLinkService::default().recv(&tx).await.unwrap();
         assert_eq!(frame.wire, marked);
     }
 

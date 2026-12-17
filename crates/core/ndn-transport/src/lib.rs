@@ -11,6 +11,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(missing_docs)]
 
+pub mod answer_token;
 pub mod any_map;
 pub mod congestion;
 pub mod face;
@@ -50,6 +51,7 @@ pub const DEFAULT_FACE_SOCKET: &str = "/run/nfd/nfd.sock";
 #[cfg(windows)]
 pub const DEFAULT_FACE_SOCKET: &str = r"\\.\pipe\ndn";
 
+pub use answer_token::AnswerToken;
 pub use any_map::AnyMap;
 pub use congestion::CongestionController;
 pub use face::{
@@ -59,8 +61,8 @@ pub use face::{
 pub use face_event::{FaceEvent, FaceLifecycleSink};
 pub use face_factory::{FaceFactory, FaceParams};
 pub use face_options::{
-    BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceOption, FaceOptionError,
-    FaceOptions, NFD_FLAG_BITS,
+    BIT_ANSWER_TOKENS, BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY,
+    FACE_FLAG_BITS, FaceOption, FaceOptionError, FaceOptions, NFD_FLAG_BITS,
 };
 pub use face_pair_table::FacePairTable;
 pub use face_sink::FaceSink;

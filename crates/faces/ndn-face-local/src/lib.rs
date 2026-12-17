@@ -12,8 +12,8 @@ use tokio::sync::{Mutex, mpsc};
 
 use ndn_transport::face::ScopePolicy;
 use ndn_transport::{
-    FaceError, FaceId, FaceKind, FacePersistency, FaceTrust, MtuError, PersistencyError, SideClass,
-    SideRefused, Transport,
+    AnswerToken, FaceError, FaceId, FaceKind, FacePersistency, FaceTrust, MtuError,
+    PersistencyError, SideClass, SideRefused, Transport,
 };
 
 /// How many side frames an app's side inbox holds before the face refuses more
@@ -61,6 +61,10 @@ impl SideGauge {
 pub struct TaggedBytes {
     pub wire: Bytes,
     pub source_face: Option<FaceId>,
+    /// The answer token the forwarder issued for this Interest (set on every
+    /// Interest it forwards to an in-process face). A producer answers this
+    /// Interest privately with [`InProcHandle::answer`].
+    pub pit_token: Option<AnswerToken>,
 }
 
 /// In-process NDN face backed by a pair of `tokio::sync::mpsc` channels.
@@ -175,6 +179,7 @@ impl Transport for InProcFace {
             .send(TaggedBytes {
                 wire: pkt,
                 source_face: None,
+                pit_token: None,
             })
             .await
             .map_err(|_| FaceError::Closed)
@@ -277,6 +282,30 @@ impl Transport for InProcFace {
             .send(TaggedBytes {
                 wire: pkt,
                 source_face: Some(source),
+                pit_token: None,
+            })
+            .await
+            .map_err(|_| FaceError::Closed)
+    }
+
+    /// An in-process face of an in-process kind answers its own Interests,
+    /// so it takes tokens; one stamped with a network kind stands in for a
+    /// network peer and, like one, takes none.
+    fn takes_answer_tokens(&self) -> bool {
+        self.kind.scope_policy() == ScopePolicy::AlwaysLocal
+    }
+
+    async fn send_interest_with_token(
+        &self,
+        pkt: Bytes,
+        source: FaceId,
+        token: AnswerToken,
+    ) -> Result<(), FaceError> {
+        self.app_tx
+            .send(TaggedBytes {
+                wire: pkt,
+                source_face: Some(source),
+                pit_token: Some(token),
             })
             .await
             .map_err(|_| FaceError::Closed)
@@ -308,6 +337,13 @@ impl InProcHandle {
     /// peels it before the NDN pipeline and the engine's side table routes it.
     pub async fn send(&self, pkt: Bytes) -> Result<(), FaceError> {
         self.face_tx.send(pkt).await.map_err(|_| FaceError::Closed)
+    }
+
+    /// Answer the Interest `token` names with `data` (a bare Data), so the
+    /// forwarder delivers it to that asker only: the Data goes LP-framed with
+    /// the token, the `PrivateAnswer` marker and `CachePolicy` NoCache.
+    pub async fn answer(&self, data: Bytes, token: AnswerToken) -> Result<(), FaceError> {
+        self.send(token.frame_answer(&data)).await
     }
 
     /// [`send`](Self::send) that never waits: [`FaceError::Full`] when the face's queue has no
@@ -608,5 +644,36 @@ mod tests {
         assert!(!ready.is_finished(), "no room yet");
         assert_eq!(face.recv_bytes().await.unwrap(), test_pkt(1));
         assert!(ready.await.unwrap().is_ok());
+    }
+
+    /// An Interest sent with a token reaches the app with the token beside
+    /// the unchanged bytes; other sends carry none.
+    #[tokio::test]
+    async fn the_token_travels_beside_the_bytes() {
+        let (face, handle) = InProcFace::new(FaceId(1), 4);
+        assert!(face.takes_answer_tokens());
+        let token = ndn_transport::AnswerToken::new(7, 9);
+        face.send_interest_with_token(test_pkt(3), FaceId(5), token)
+            .await
+            .unwrap();
+        let got = handle.recv_tagged().await.unwrap();
+        assert_eq!(got.wire, test_pkt(3));
+        assert_eq!(got.source_face, Some(FaceId(5)));
+        assert_eq!(got.pit_token, Some(token));
+        face.send_bytes_with_source(test_pkt(4), FaceId(5))
+            .await
+            .unwrap();
+        assert_eq!(handle.recv_tagged().await.unwrap().pit_token, None);
+    }
+
+    /// `answer` sends the Data LP-framed with the token, the private-answer
+    /// marker and NoCache.
+    #[tokio::test]
+    async fn answer_frames_the_token_and_marker() {
+        let (face, handle) = InProcFace::new(FaceId(1), 4);
+        let token = ndn_transport::AnswerToken::new(7, 9);
+        handle.answer(test_pkt(6), token).await.unwrap();
+        let wire = face.recv_bytes().await.unwrap();
+        assert_eq!(wire, token.frame_answer(&test_pkt(6)));
     }
 }

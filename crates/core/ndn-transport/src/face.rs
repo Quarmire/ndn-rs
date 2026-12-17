@@ -614,6 +614,35 @@ impl Face {
             .await
     }
 
+    /// Whether the transport carries answer tokens beside the bytes (an
+    /// in-process face). See [`Transport::takes_answer_tokens`].
+    ///
+    /// [`Transport::takes_answer_tokens`]: crate::Transport::takes_answer_tokens
+    pub fn takes_answer_tokens(&self) -> bool {
+        self.transport.takes_answer_tokens()
+    }
+
+    /// Whether the forwarder issues this face answer tokens: an in-process
+    /// face always ([`takes_answer_tokens`](Self::takes_answer_tokens)), a
+    /// local stream face when its `ANSWER_TOKENS` option is on.
+    pub fn receives_answer_tokens(&self) -> bool {
+        self.takes_answer_tokens() || self.link_service.answer_tokens_enabled()
+    }
+
+    /// Send an Interest with its answer token beside the bytes. Only an
+    /// in-process transport carries a token this way; it never goes through
+    /// LP framing, so the link service is not involved.
+    pub async fn send_interest_with_token(
+        &self,
+        pkt: Bytes,
+        source: FaceId,
+        token: crate::AnswerToken,
+    ) -> Result<(), FaceError> {
+        self.transport
+            .send_interest_with_token(pkt, source, token)
+            .await
+    }
+
     /// Send a packet's already-framed NDNLPv2 fragment burst (all to the same
     /// peer) through the link service, which batches the egress syscall where
     /// the transport supports it (`sendmmsg`).

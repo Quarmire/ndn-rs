@@ -12,6 +12,7 @@ use bytes::Bytes;
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::answer_token::AnswerToken;
 use crate::face::{FaceAddr, FaceError, FaceId, FaceKind, FacePersistency, FaceTrust, LinkType};
 use crate::side::{SideClass, SideFeedback, SideRefused};
 
@@ -321,6 +322,27 @@ pub trait Transport: Send + Sync + 'static {
         self.send_bytes(wire)
     }
 
+    /// Whether this transport carries an [`AnswerToken`] beside the bytes
+    /// ([`send_interest_with_token`](Transport::send_interest_with_token)).
+    /// Only in-process transports do; the forwarder issues every Interest it
+    /// sends on such a face a token. Default `false`.
+    fn takes_answer_tokens(&self) -> bool {
+        false
+    }
+
+    /// Send an Interest with the answer token the forwarder issued for it,
+    /// beside the bytes (never in an LP header). The default drops the token;
+    /// a transport that overrides this also returns `true` from
+    /// [`takes_answer_tokens`](Transport::takes_answer_tokens).
+    fn send_interest_with_token(
+        &self,
+        wire: Bytes,
+        source: FaceId,
+        _token: AnswerToken,
+    ) -> impl Future<Output = Result<(), FaceError>> + Send {
+        self.send_bytes_with_source(wire, source)
+    }
+
     /// Send framed wire bytes to a specific link-layer peer. The default
     /// **ignores `addr`** and delegates to [`send_bytes`](Transport::send_bytes),
     /// so point-to-point transports (UDP unicast, TCP, Unix, InProc) need do
@@ -399,6 +421,15 @@ pub trait ErasedTransport: Send + Sync + 'static {
         &self,
         wire: Bytes,
         source: FaceId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + '_>>;
+
+    fn takes_answer_tokens(&self) -> bool;
+
+    fn send_interest_with_token(
+        &self,
+        wire: Bytes,
+        source: FaceId,
+        token: AnswerToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + '_>>;
 
     fn send_bytes_to(
@@ -514,6 +545,21 @@ impl<T: Transport> ErasedTransport for T {
         source: FaceId,
     ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + '_>> {
         Box::pin(Transport::send_bytes_with_source(self, wire, source))
+    }
+
+    fn takes_answer_tokens(&self) -> bool {
+        Transport::takes_answer_tokens(self)
+    }
+
+    fn send_interest_with_token(
+        &self,
+        wire: Bytes,
+        source: FaceId,
+        token: AnswerToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + '_>> {
+        Box::pin(Transport::send_interest_with_token(
+            self, wire, source, token,
+        ))
     }
 
     fn send_bytes_to(
