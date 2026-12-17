@@ -5,8 +5,8 @@
 use ndn_engine::ForwarderEngine;
 use ndn_mgmt_wire::{ControlParameters, ControlResponse, control_response::status};
 use ndn_transport::{
-    BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceId, FaceKind, FaceOption,
-    FaceOptionError, FacePersistency, FaceTrust, MtuError, PersistencyError,
+    BIT_ANSWER_TOKENS, BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceId,
+    FaceKind, FaceOption, FaceOptionError, FacePersistency, FaceTrust, MtuError, PersistencyError,
 };
 
 use super::super::common::is_management_face;
@@ -70,10 +70,11 @@ pub(super) fn faces_update(
     // Any refused bit short-circuits without mutating FaceState.
     if let (Some(flags), Some(mask)) = (params.flags, params.mask) {
         #[allow(clippy::type_complexity)]
-        let bit_opts: [(u64, fn(bool) -> FaceOption); 3] = [
+        let bit_opts: [(u64, fn(bool) -> FaceOption); 4] = [
             (BIT_LOCAL_FIELDS, FaceOption::LocalFields),
             (BIT_LP_RELIABILITY, FaceOption::LpReliability),
             (BIT_CONGESTION_MARKING, FaceOption::CongestionMarking),
+            (BIT_ANSWER_TOKENS, FaceOption::AnswerTokens),
         ];
         for (bit, ctor) in bit_opts {
             if mask & bit == 0 {

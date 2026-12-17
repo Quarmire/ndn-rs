@@ -4,8 +4,8 @@
 use ndn_engine::ForwarderEngine;
 use ndn_mgmt_wire::{ControlParameters, ControlResponse, control_response::status};
 use ndn_transport::{
-    BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceId, FaceOption,
-    FacePersistency,
+    BIT_ANSWER_TOKENS, BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceId,
+    FaceOption, FacePersistency,
 };
 // Only the native face-creation paths (UDP/TCP/… dialing) spawn faces with a
 // cancel token; wasm32 has no such transports here.
@@ -162,10 +162,11 @@ fn faces_create_idempotent(
     // instead of short-circuiting (mirrors faces/update layout).
     if let (Some(flags), Some(mask)) = (params.flags, params.mask) {
         #[allow(clippy::type_complexity)]
-        let bit_opts: [(u64, fn(bool) -> FaceOption); 3] = [
+        let bit_opts: [(u64, fn(bool) -> FaceOption); 4] = [
             (BIT_LOCAL_FIELDS, FaceOption::LocalFields),
             (BIT_LP_RELIABILITY, FaceOption::LpReliability),
             (BIT_CONGESTION_MARKING, FaceOption::CongestionMarking),
+            (BIT_ANSWER_TOKENS, FaceOption::AnswerTokens),
         ];
         // A refused bit is not committed: it stays as it was.
         let mut commit_mask = mask;
