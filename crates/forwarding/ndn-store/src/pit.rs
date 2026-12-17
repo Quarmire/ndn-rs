@@ -856,7 +856,7 @@ impl Pit {
         #[cfg(target_arch = "wasm32")]
         let out = {
             let mut entries = self.entries.lock().unwrap();
-            let emptied = entries.get_mut(token).is_some_and(take);
+            let emptied = entries.get_mut(token).is_some_and(&mut take);
             if emptied { entries.remove(token) } else { None }
         };
         if let Some(e) = out.as_ref() {
@@ -928,7 +928,7 @@ impl Pit {
         #[cfg(target_arch = "wasm32")]
         let out = {
             let mut entries = self.entries.lock().unwrap();
-            let emptied = entries.get_mut(token).is_some_and(take);
+            let emptied = entries.get_mut(token).is_some_and(&mut take);
             if emptied { entries.remove(token) } else { None }
         };
         if let Some(e) = out.as_ref() {
