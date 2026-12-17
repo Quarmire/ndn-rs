@@ -21,7 +21,7 @@ use ndn_face_local::InProcHandle;
 use ndn_ipc::ForwarderClient;
 use ndn_packet::Name;
 use ndn_packet::lp::{LpHeaders, LpPacket, encode_lp_with_headers, is_lp_packet};
-use ndn_transport::{FaceId, SideClass, SideRefused};
+use ndn_transport::{AnswerToken, FaceId, SideClass, SideRefused};
 
 use crate::AppError;
 use crate::demux::Replies;
@@ -36,6 +36,13 @@ use crate::demux::Replies;
 pub struct LpInfo {
     pub incoming_face_id: Option<FaceId>,
     pub congestion_mark: Option<u64>,
+    /// The answer token the forwarder issued for this Interest
+    /// (`docs/specs/answers-to-asker.md`): beside the bytes on an in-process
+    /// face, as the LP `PitToken` on a stream face with `ANSWER_TOKENS`.
+    /// [`Responder::answer`](crate::Responder::answer) echoes it so the Data
+    /// goes to this asker only. `None` on a face that receives no tokens, or
+    /// when the `PitToken` is not a kind-`0x01` answer token.
+    pub answer_token: Option<AnswerToken>,
 }
 
 impl LpInfo {
@@ -44,6 +51,7 @@ impl LpInfo {
         Self {
             incoming_face_id: lp.incoming_face_id.map(FaceId),
             congestion_mark: lp.congestion_mark,
+            answer_token: lp.pit_token.as_deref().and_then(AnswerToken::parse),
         }
     }
 }
@@ -552,10 +560,14 @@ impl Connection for InProcConnection {
     async fn recv_with_meta(&self) -> Option<(Bytes, LpInfo)> {
         let tagged = self.handle.recv_tagged().await?;
         let mut lp = lp_info_from_wire(&tagged.wire);
-        // In-process delivery carries the ingress face in the tag-bag (the
-        // NFD IncomingFaceIdTag equivalent), not on the bare wire.
+        // In-process delivery carries the ingress face and the answer token
+        // in the tag-bag (the NFD IncomingFaceIdTag equivalent), not on the
+        // bare wire.
         if lp.incoming_face_id.is_none() {
             lp.incoming_face_id = tagged.source_face;
+        }
+        if lp.answer_token.is_none() {
+            lp.answer_token = tagged.pit_token;
         }
         Some((tagged.wire, lp))
     }

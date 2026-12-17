@@ -12,7 +12,8 @@
 //! [`DemuxConnection`] wraps an inner [`Connection`] and owns the single
 //! `recv` loop, routing each inbound packet:
 //!
-//! - a **bare Interest** whose name falls under a registered serve prefix
+//! - an **Interest** (bare, or LP-framed with its answer token kept for the
+//!   [`Responder`]) whose name falls under a registered serve prefix
 //!   (longest match wins) → that prefix's serve channel;
 //! - a **Data or Nack answering a pending Interest** → every [`Replies`]
 //!   stream that registered that Interest ([`Replies::expect`]);
@@ -63,9 +64,9 @@ use crate::error::AppError;
 use crate::responder::Responder;
 use crate::rt::Instant;
 
-/// What a serve receives: the Interest and the face it arrived over at the forwarder, when the
-/// connection says ([`Connection::recv_with_meta`]).
-type Served = (Bytes, Option<FaceId>);
+/// What a serve receives: the Interest, its bare wire, and what the connection said of it
+/// ([`Connection::recv_with_meta`]: the face it arrived over, its answer token).
+type Served = (Interest, Bytes, LpInfo);
 type Serves = Arc<SyncMutex<Vec<(Name, mpsc::UnboundedSender<Served>)>>>;
 type Pending = Arc<SyncMutex<PendingTable>>;
 
@@ -292,17 +293,30 @@ pub struct DemuxConnection {
     fallback: Mutex<mpsc::UnboundedReceiver<Bytes>>,
 }
 
+/// The Interest `pkt` carries, with its bare wire: `pkt` itself, or the
+/// fragment of an NDNLPv2 frame that is no Nack (a stream face with
+/// `ANSWER_TOKENS` frames every Interest to carry its `PitToken`, which the
+/// caller reads into [`LpInfo::answer_token`]). `None` for anything else.
+pub(crate) fn inbound_interest(pkt: &Bytes) -> Option<(Interest, Bytes)> {
+    let wire = if is_lp_packet(pkt) {
+        let lp = LpPacket::decode(pkt.clone()).ok()?;
+        if lp.nack.is_some() {
+            return None;
+        }
+        lp.fragment?
+    } else {
+        pkt.clone()
+    };
+    Some((Interest::decode(wire.clone()).ok()?, wire))
+}
+
 /// Pick the longest registered serve prefix that is a prefix of `name`, dropping
 /// closed channels lazily. Returns a cloned sender to use outside the lock.
-fn route(serves: &Serves, pkt: &Bytes) -> Option<mpsc::UnboundedSender<Served>> {
-    if is_lp_packet(pkt) {
-        return None;
-    }
-    let interest = Interest::decode(pkt.clone()).ok()?;
+fn route(serves: &Serves, name: &Name) -> Option<mpsc::UnboundedSender<Served>> {
     let guard = serves.lock();
     guard
         .iter()
-        .filter(|(p, tx)| !tx.is_closed() && interest.name.has_prefix(p))
+        .filter(|(p, tx)| !tx.is_closed() && name.has_prefix(p))
         .max_by_key(|(p, _)| p.len())
         .map(|(_, tx)| tx.clone())
 }
@@ -322,8 +336,10 @@ impl DemuxConnection {
                 while let Some((pkt, lp)) = inner.recv_with_meta().await {
                     // Serve Interest → its handler; else the streams awaiting
                     // the Interest it answers; else the fallback recv queue.
-                    if let Some(tx) = route(&serves, &pkt) {
-                        let _ = tx.send((pkt, lp.incoming_face_id));
+                    if let Some((interest, wire)) = inbound_interest(&pkt)
+                        && let Some(tx) = route(&serves, &interest.name)
+                    {
+                        let _ = tx.send((interest, wire, lp));
                     } else if let Some(pkt) = route_reply(&pending, pkt)
                         && fb_tx.send(pkt).is_err()
                     {
@@ -368,12 +384,9 @@ impl DemuxConnection {
     {
         let mut rx = self.register(prefix.clone());
         self.inner.register_prefix(&prefix).await?;
-        while let Some((raw, ingress)) = rx.recv().await {
-            let Ok(interest) = Interest::decode(raw.clone()) else {
-                continue;
-            };
+        while let Some((interest, wire, lp)) = rx.recv().await {
             let responder =
-                Responder::new(self.clone() as Arc<dyn Connection>, raw, None).arriving(ingress);
+                Responder::new(self.clone() as Arc<dyn Connection>, wire, None).arriving(lp);
             handler(interest, responder).await;
         }
         Ok(())
@@ -392,12 +405,9 @@ impl DemuxConnection {
         let mut rx = self.register(prefix.clone());
         let me = Arc::clone(self);
         crate::rt::spawn(async move {
-            while let Some((raw, ingress)) = rx.recv().await {
-                let Ok(interest) = Interest::decode(raw.clone()) else {
-                    continue;
-                };
+            while let Some((interest, wire, lp)) = rx.recv().await {
                 let responder =
-                    Responder::new(me.clone() as Arc<dyn Connection>, raw, None).arriving(ingress);
+                    Responder::new(me.clone() as Arc<dyn Connection>, wire, None).arriving(lp);
                 // Spawn each handler instead of awaiting it: serving a segmented
                 // object signs + responds to one Interest per call, and a serial
                 // loop caps producer throughput at one (sign + send) at a time —

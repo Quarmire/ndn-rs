@@ -68,6 +68,16 @@ pub enum AppError {
     /// never sent unsigned instead.
     #[error("data not sent: {0}")]
     Signing(#[source] ndn_security::TrustError),
+    /// [`Responder::answer`](crate::Responder::answer) had no answer token
+    /// to echo, so nothing was sent: the forwarder issues one only on an
+    /// Interest it sends to a face that answers its own Interests. Never
+    /// replaced by a public reply.
+    #[error(
+        "not answered: this Interest carries no answer token, because the face it arrived \
+         on does not receive answer tokens; enable ANSWER_TOKENS on the producer's face \
+         (faces/update) or serve over an in-process face, or reply publicly with respond"
+    )]
+    NoAnswerToken,
 }
 
 impl AppError {

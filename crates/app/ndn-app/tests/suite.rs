@@ -9,6 +9,8 @@
 //! unchanged — run them explicitly:
 //!   cargo test -p ndn-app --release --test suite -- --ignored local_throughput --nocapture
 
+#[path = "answers_to_asker.rs"]
+mod answers_to_asker;
 #[path = "demux.rs"]
 mod demux;
 #[path = "detached_engine.rs"]

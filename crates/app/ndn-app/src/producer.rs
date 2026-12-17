@@ -21,6 +21,7 @@ use crate::AppError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::connection::IpcConnection;
 use crate::connection::{Connection, InProcConnection};
+use crate::demux::inbound_interest;
 use crate::responder::Responder;
 use crate::signing::DataSigner;
 
@@ -139,26 +140,23 @@ impl Producer {
         }
     }
 
-    /// Handler must call [`Responder::respond`],
-    /// [`Responder::respond_bytes`], or [`Responder::nack`]. Dropping
-    /// the `Responder` silently discards the Interest.
+    /// Handler must call [`Responder::respond`], [`Responder::respond_bytes`],
+    /// [`Responder::answer`], [`Responder::answer_bytes`], or
+    /// [`Responder::nack`]. Dropping the `Responder` silently discards the
+    /// Interest. Each Interest is read with [`Connection::recv_with_meta`], so
+    /// the `Responder` knows the face it arrived over and the answer token the
+    /// forwarder issued for it (an LP-framed Interest is unwrapped).
     pub async fn serve<F, Fut>(&self, handler: F) -> Result<(), AppError>
     where
         F: Fn(Interest, Responder) -> Fut + Send + Sync,
         Fut: Future<Output = ()> + Send,
     {
-        loop {
-            let raw = match self.conn.recv().await {
-                Some(b) => b,
-                None => break,
+        while let Some((raw, lp)) = self.conn.recv_with_meta().await {
+            let Some((interest, wire)) = inbound_interest(&raw) else {
+                continue;
             };
-
-            let interest = match Interest::decode(raw.clone()) {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
-
-            let responder = Responder::new(Arc::clone(&self.conn), raw, self.signer.clone());
+            let responder =
+                Responder::new(Arc::clone(&self.conn), wire, self.signer.clone()).arriving(lp);
             handler(interest, responder).await;
         }
         Ok(())
@@ -432,19 +430,16 @@ impl Router {
 
     /// Serve until the connection closes, dispatching each Interest to its
     /// matched handler. The handler must answer via the [`Responder`]
-    /// (dropping it discards the Interest).
+    /// (dropping it discards the Interest), which carries the Interest's
+    /// answer token as in [`Producer::serve`].
     pub async fn serve(self) -> Result<(), AppError> {
-        loop {
-            let raw = match self.conn.recv().await {
-                Some(b) => b,
-                None => break,
-            };
-            let interest = match Interest::decode(raw.clone()) {
-                Ok(i) => i,
-                Err(_) => continue,
+        while let Some((raw, lp)) = self.conn.recv_with_meta().await {
+            let Some((interest, wire)) = inbound_interest(&raw) else {
+                continue;
             };
             if let Some(handler) = self.match_handler(&interest.name) {
-                let responder = Responder::new(Arc::clone(&self.conn), raw, self.signer.clone());
+                let responder =
+                    Responder::new(Arc::clone(&self.conn), wire, self.signer.clone()).arriving(lp);
                 handler(interest, responder).await;
             }
         }
@@ -614,5 +609,141 @@ mod router_tests {
         let refusals = refusals.lock().clone();
         assert_eq!(refusals.len(), 1);
         assert!(refusals[0].contains("follows /b"), "{}", refusals[0]);
+    }
+
+    /// An Interest LP-framed with a PitToken, as a stream face with
+    /// `ANSWER_TOKENS` delivers it.
+    fn framed_interest(name: &str, token: ndn_transport::AnswerToken) -> Bytes {
+        ndn_packet::lp::encode_lp_with_headers(
+            &InterestBuilder::new(name.parse::<Name>().unwrap()).build(),
+            &ndn_packet::lp::LpHeaders {
+                pit_token: Some(Bytes::copy_from_slice(token.as_bytes())),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn recording(q: Vec<Bytes>) -> Arc<RecordingConn> {
+        Arc::new(RecordingConn {
+            q: Mutex::new(VecDeque::from(q)),
+            sent: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The answer is the Data LP-framed with exactly `token`'s answer frame.
+    fn assert_answered(sent: &Bytes, token: ndn_transport::AnswerToken, name: &str) {
+        let lp = ndn_packet::lp::LpPacket::decode(sent.clone()).expect("an LP frame");
+        assert_eq!(lp.pit_token.as_deref(), Some(token.as_bytes()));
+        assert!(lp.private_answer, "no PrivateAnswer marker");
+        let data = ndn_packet::Data::decode(lp.fragment.clone().unwrap()).unwrap();
+        assert_eq!(data.name.to_string(), name);
+        assert_eq!(*sent, token.frame_answer(lp.fragment.as_ref().unwrap()));
+    }
+
+    /// `Producer::serve` unwraps an LP-framed Interest and `answer` echoes its
+    /// token with the marker; `answer_bytes` sends a pre-built Data the same way.
+    #[tokio::test]
+    async fn producer_answer_echoes_the_token_with_the_marker() {
+        let t1 = ndn_transport::AnswerToken::new(1, 11);
+        let t2 = ndn_transport::AnswerToken::new(2, 22);
+        let conn = recording(vec![
+            framed_interest("/p/a", t1),
+            framed_interest("/p/b", t2),
+        ]);
+        Producer::new(conn.clone(), "/p".parse().unwrap())
+            .serve(|i: Interest, r: Responder| async move {
+                let name = (*i.name).clone();
+                if name.to_string() == "/p/a" {
+                    r.answer(name, "x").await.unwrap();
+                } else {
+                    let wire = ndn_packet::encode::DataBuilder::new(name, b"y").build();
+                    r.answer_bytes(wire).await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        let sent = conn.sent.lock().clone();
+        assert_eq!(sent.len(), 2);
+        assert_answered(&sent[0], t1, "/p/a");
+        assert_answered(&sent[1], t2, "/p/b");
+    }
+
+    /// A `Router` serve carries the token to its handler's `Responder`.
+    #[tokio::test]
+    async fn router_answer_echoes_the_token() {
+        let t = ndn_transport::AnswerToken::new(3, 33);
+        let conn = recording(vec![framed_interest("/app/x", t)]);
+        Producer::new(conn.clone(), "/app".parse().unwrap())
+            .route(
+                ndn_packet::name!("/x"),
+                |i: Interest, r: Responder| async move {
+                    r.answer((*i.name).clone(), "x").await.unwrap();
+                },
+            )
+            .serve()
+            .await
+            .unwrap();
+        let sent = conn.sent.lock().clone();
+        assert_eq!(sent.len(), 1);
+        assert_answered(&sent[0], t, "/app/x");
+    }
+
+    /// Without a token `answer` and `answer_bytes` send nothing and say why
+    /// and what to do; never a public reply instead.
+    #[tokio::test]
+    async fn answer_without_a_token_refuses() {
+        let conn = recording(vec![
+            InterestBuilder::new("/p/a".parse::<Name>().unwrap()).build(),
+            InterestBuilder::new("/p/b".parse::<Name>().unwrap()).build(),
+        ]);
+        let errors: Arc<Mutex<Vec<AppError>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&errors);
+        Producer::new(conn.clone(), "/p".parse().unwrap())
+            .serve(move |i: Interest, r: Responder| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    assert_eq!(r.answer_token(), None);
+                    let name = (*i.name).clone();
+                    let res = if name.to_string() == "/p/a" {
+                        r.answer(name, "x").await
+                    } else {
+                        let wire = ndn_packet::encode::DataBuilder::new(name, b"y").build();
+                        r.answer_bytes(wire).await
+                    };
+                    seen.lock().push(res.unwrap_err());
+                }
+            })
+            .await
+            .unwrap();
+        assert!(conn.sent.lock().is_empty(), "something was sent");
+        let errors = std::mem::take(&mut *errors.lock());
+        assert_eq!(errors.len(), 2);
+        for e in errors {
+            assert!(matches!(e, AppError::NoAnswerToken), "{e}");
+            let msg = e.to_string();
+            assert!(msg.contains("ANSWER_TOKENS"), "{msg}");
+            assert!(msg.contains("in-process"), "{msg}");
+        }
+    }
+
+    /// `respond` stays a plain public reply even when the Interest carries a token.
+    #[tokio::test]
+    async fn respond_ignores_the_token() {
+        let t = ndn_transport::AnswerToken::new(4, 44);
+        let conn = recording(vec![framed_interest("/p/a", t)]);
+        Producer::new(conn.clone(), "/p".parse().unwrap())
+            .serve(|i: Interest, r: Responder| async move {
+                assert_eq!(r.answer_token(), Some(t));
+                r.respond((*i.name).clone(), "x").await.unwrap();
+            })
+            .await
+            .unwrap();
+        let sent = conn.sent.lock().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            !ndn_packet::lp::is_lp_packet(&sent[0]),
+            "respond LP-framed its reply"
+        );
+        ndn_packet::Data::decode(sent[0].clone()).expect("a bare Data");
     }
 }
