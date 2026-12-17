@@ -711,10 +711,13 @@ mod tests {
         let store = PibContextStore::new(dir.path());
         let ns = n("/home/bob");
         let t = now();
+        // Valid when recorded even on a loaded machine; expired once the
+        // record is full, waited for below by the clock, not a fixed sleep.
+        let short_until = t + 2_000_000_000;
         let short = cert(
             "/home/bob/member/old/KEY/k/NDNCERT/v=1",
             t - HOUR,
-            t + 500_000_000,
+            short_until,
         )
         .await;
         assert_eq!(store.record_device_cert(&ns, &short), Ok(true));
@@ -727,7 +730,9 @@ mod tests {
             .await;
             assert_eq!(store.record_device_cert(&ns, &wire), Ok(true));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        while now() <= short_until {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         let one = cert("/home/bob/member/one/KEY/k/NDNCERT/v=1", t - HOUR, t + HOUR).await;
         assert_eq!(
             store.record_device_cert(&ns, &one),
