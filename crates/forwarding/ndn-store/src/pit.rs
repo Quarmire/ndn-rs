@@ -207,20 +207,26 @@ pub struct OutRecord {
     /// The reason this upstream's Nack for the Interest gave (NFD `OutRecord::setIncomingNack`);
     /// `None` while it has not Nacked. Sending the Interest to the upstream again clears it.
     pub nacked: Option<ndn_packet::NackReason>,
-    /// The nonces of the Interests sent to this upstream whose in-records
-    /// still wait (one per ask; bounded by the in-records). A face that
-    /// answers its own Interests is asked once per downstream, each with its
-    /// own nonce, and its Nack answers that one ask
-    /// ([`Pit::take_nacked_ask`]).
-    pub asks: SmallVec<[u32; 2]>,
+    /// Whether this upstream answers its own Interests: it is asked once per
+    /// downstream, each with that downstream's nonce ([`PitEntry::add_ask`]).
+    pub answers_own: bool,
+    /// For an upstream that answers its own Interests, the last ask sent to it
+    /// for each downstream face, as (downstream face, nonce): its Nack answers
+    /// that one ask ([`Pit::take_nacked_ask`]). Bounded by the downstream
+    /// faces; empty for any other upstream.
+    pub asks: SmallVec<[(u64, u32); 2]>,
 }
 
 /// What a Nack for one ask did ([`Pit::take_nacked_ask`]).
 #[derive(Debug)]
 pub enum NackedAsk {
-    /// Another ask to the upstream is still pending: the Nack answered this
-    /// one alone, whose in-record (of the entry named) was taken out.
+    /// Another ask to the upstream is still pending and no other upstream
+    /// serves this one: the Nack answered it alone, and its in-record (of the
+    /// entry named) was taken out.
     Taken(Arc<Name>, InRecord),
+    /// Another ask to the upstream is still pending, and another upstream
+    /// that has not Nacked still serves this one: the ask waits on it.
+    Held,
     /// It was the last pending ask: the upstream's out-record is Nacked and
     /// the entry is left whole.
     Last,
@@ -400,19 +406,27 @@ impl PitEntry {
                 existing.last_nonce = nonce;
                 existing.sent_at = sent_at;
                 existing.nacked = None;
-                let in_records = &self.in_records;
-                existing
-                    .asks
-                    .retain(|n| *n != nonce && in_records.iter().any(|r| r.nonce == *n));
-                existing.asks.push(nonce);
             }
             None => self.out_records.push(OutRecord {
                 face_id,
                 last_nonce: nonce,
                 sent_at,
                 nacked: None,
-                asks: smallvec::smallvec![nonce],
+                answers_own: false,
+                asks: SmallVec::new(),
             }),
+        }
+    }
+
+    /// [`Self::add_out_record`] for an upstream that answers its own
+    /// Interests, asked with `nonce` for the in-record from `downstream`: the
+    /// ask replaces that downstream's previous one ([`OutRecord::asks`]).
+    pub fn add_ask(&mut self, face_id: u64, downstream: u64, nonce: u32, sent_at: u64) {
+        self.add_out_record(face_id, nonce, sent_at);
+        if let Some(out) = self.out_records.iter_mut().find(|r| r.face_id == face_id) {
+            out.answers_own = true;
+            out.asks.retain(|(d, _)| *d != downstream);
+            out.asks.push((downstream, nonce));
         }
     }
 
@@ -852,14 +866,17 @@ impl Pit {
     }
 
     /// A Nack from `upstream`, a face that answers its own Interests, for the
-    /// ask it was sent with `nonce`, under one shard lock. While another ask
-    /// to `upstream` is still pending, the Nack answers this ask alone: the
-    /// in-record with that nonce is taken out ([`NackedAsk::Taken`]), and the
-    /// entry with it if no in-record remains (the observer is told). For the
-    /// last pending ask the upstream has answered the entry: its out-record
-    /// is marked Nacked with `reason` and nothing is taken
-    /// ([`NackedAsk::Last`]). `None`, leaving the entry as it is, when `nonce`
-    /// names no pending in-record asked of `upstream`.
+    /// ask it was sent with `nonce`, under one shard lock. The ask is dropped.
+    /// For the last pending ask to `upstream` the upstream has answered the
+    /// entry: its out-record is marked Nacked with `reason` and nothing is
+    /// taken ([`NackedAsk::Last`]). While another ask to it is pending, the
+    /// Nack answers this ask alone: if another upstream that has not Nacked
+    /// still serves it (one that answers its own Interests and was asked for
+    /// it, or any other) it waits on that one ([`NackedAsk::Held`]);
+    /// otherwise its in-record is taken out ([`NackedAsk::Taken`]), and the
+    /// entry with it if no in-record remains (the observer is told). `None`,
+    /// leaving the entry as it is, when `nonce` names no pending in-record
+    /// asked of `upstream`.
     pub fn take_nacked_ask(
         &self,
         token: &PitToken,
@@ -875,16 +892,28 @@ impl Pit {
             let Some(out) = e
                 .out_records
                 .iter_mut()
-                .find(|r| r.face_id == upstream && r.asks.contains(&nonce))
+                .find(|r| r.face_id == upstream && r.asks.iter().any(|(_, n)| *n == nonce))
             else {
                 return false;
             };
+            out.asks.retain(|(_, n)| *n != nonce);
             let in_records = &e.in_records;
-            out.asks
-                .retain(|n| *n != nonce && in_records.iter().any(|r| r.nonce == *n));
-            if out.asks.is_empty() {
+            let others_pending = out
+                .asks
+                .iter()
+                .any(|(_, n)| in_records.iter().any(|r| r.nonce == *n));
+            if !others_pending {
                 out.nacked = Some(reason);
                 outcome = Some(NackedAsk::Last);
+                return false;
+            }
+            let served = e.out_records.iter().any(|o| {
+                o.face_id != upstream
+                    && o.nacked.is_none()
+                    && (!o.answers_own || o.asks.iter().any(|(_, n)| *n == nonce))
+            });
+            if served {
+                outcome = Some(NackedAsk::Held);
                 return false;
             }
             let record = e.in_records.remove(i);
@@ -1573,6 +1602,33 @@ mod retx_suppression_tests {
         assert_eq!(e.out_records.len(), 2, "one record per upstream, renewed");
         let r3 = e.out_records.iter().find(|r| r.face_id == 3).unwrap();
         assert_eq!((r3.last_nonce, r3.sent_at), (11, 500), "renewed, not stale");
+    }
+
+    /// An upstream that answers its own Interests keeps one ask per downstream face: a
+    /// downstream asking again with a new nonce replaces its previous ask.
+    #[test]
+    fn asks_are_one_per_downstream_face() {
+        let mut e = entry();
+        for nonce in 0..8 {
+            e.add_ask(3, 1, nonce, 100);
+        }
+        e.add_ask(3, 2, 99, 100);
+        assert_eq!(e.out_records[0].asks.to_vec(), vec![(1, 7), (2, 99)]);
+    }
+
+    /// Asks are kept for an upstream that answers its own Interests only: a send to any
+    /// other upstream stays O(1), however many in-records the entry holds.
+    #[test]
+    fn an_upstream_without_answer_tokens_keeps_no_asks() {
+        let mut e = entry();
+        for nonce in 0..8 {
+            e.add_in_record(1, nonce, u64::MAX, None, Selector::default());
+            e.add_out_record(3, nonce, 100);
+        }
+        assert!(
+            e.out_records[0].asks.is_empty(),
+            "asks kept for a non-token upstream"
+        );
     }
 
     /// An upstream that Nacked and is sent the Interest again has not Nacked this one: were its

@@ -415,8 +415,9 @@ impl PacketDispatcher {
             // that downstream's nonce (answers-to-asker.md), so its Nack answers that one ask:
             // it is accepted only with the nonce of a pending in-record asked of this face.
             // While another ask to the face is pending, only that in-record is released and
-            // told, and the other askers wait on; the Nack to the last pending ask is the
-            // face's answer to the entry, handled as any upstream's below.
+            // told, unless another upstream that has not Nacked still serves it, and the other
+            // askers wait on; the Nack to the last pending ask is the face's answer to the
+            // entry, handled as any upstream's below.
             let taken = nack_nonce.and_then(|nonce| {
                 self.strategy
                     .pit
@@ -427,6 +428,11 @@ impl PacketDispatcher {
                 Some((_, ndn_store::NackedAsk::Taken(entry_name, record))) => {
                     self.nack_in_record(&entry_name, &record, upstream_reason)
                         .await;
+                    return;
+                }
+                Some((_, ndn_store::NackedAsk::Held)) => {
+                    debug!(target: t::FWD_PIT, face=%ctx.face_id, name=%name,
+                           "nack held: another upstream still serves this ask");
                     return;
                 }
                 Some((nonce, ndn_store::NackedAsk::Last)) => nonce,
@@ -642,7 +648,11 @@ impl PacketDispatcher {
                             ask.parameters.as_ref(),
                         );
                         self.strategy.pit.with_entry_mut(&token, |e| {
-                            e.add_out_record(face_id.0, sent_nonce, now)
+                            if answers_own {
+                                e.add_ask(face_id.0, ask.face.0, sent_nonce, now)
+                            } else {
+                                e.add_out_record(face_id.0, sent_nonce, now)
+                            }
                         });
                         if let Some(state) = self.face_states.get(face_id) {
                             state.counters.out_interests.fetch_add(1, Ordering::Relaxed);

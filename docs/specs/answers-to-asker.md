@@ -105,13 +105,17 @@ Interest and a private answer satisfies only one. A failover to any other face r
 entry's Interest once, from the face of the in-record it was sent for.
 
 A Nack from a token-receiving face answers one ask, not the entry. The face's out-record
-keeps the nonce of each ask sent to it whose in-record still waits, and the Nack is accepted
-only when its Interest carries one of them. While another ask to that face is still
-pending, only the in-record with the Nack's nonce is released and told the Nack; the other
-askers keep waiting on the face, and the out-record is not marked Nacked. The Nack to the
-last pending ask is the face's answer to the entry and is handled as any upstream's (the
-strategy's failover, then the entry's Nack once every upstream has Nacked). A Nack from any
-other face keeps NFD's per-entry handling.
+keeps the last ask sent to it for each downstream face (that downstream's nonce; a new ask
+from the same downstream replaces it, so the record is bounded by the downstream faces), and
+the Nack is accepted only when its Interest carries the nonce of an ask whose in-record
+still waits. The Nack to the last pending ask to that face is the face's answer to the entry
+and is handled as any upstream's (the strategy's failover, then the entry's Nack once every
+upstream has Nacked). While another ask to the face is still pending, the out-record is not
+marked Nacked and the Nack answers this ask alone: if another upstream that has not Nacked
+still serves it (a token-receiving face asked for it, or any other upstream, whose Interest
+serves every in-record) it keeps waiting; otherwise only its in-record is released and told
+the Nack. A Nack from any other face keeps NFD's per-entry handling, and only a send to a
+token-receiving face keeps asks.
 
 ## 4. No aggregation toward an answering face
 

@@ -466,6 +466,50 @@ async fn a_producers_nack_to_an_earlier_asker_reaches_it() {
     rig.shutdown.shutdown().await;
 }
 
+/// Two producers are asked for V and for B (multicast). One Nacks V's ask
+/// while the other still serves it: V is not Nacked, and gets the other's
+/// private answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nack_from_one_producer_leaves_an_ask_another_still_serves() {
+    let rig = rig_with(Some(ndn_strategy::MulticastStrategy::new())).await;
+    rig.engine.fib().add_nexthop(&n("/p"), FaceId(BACKUP), 0);
+    rig.asker.send(interest("/p/both")).await.unwrap();
+    let v = recv_tagged(&rig.producer, 1000)
+        .await
+        .expect("V reaches the producer");
+    let v_at_backup = recv_tagged(&rig.backup, 1000)
+        .await
+        .expect("V reaches the backup");
+    rig.other.send(interest("/p/both")).await.unwrap();
+    recv_tagged(&rig.producer, 1000)
+        .await
+        .expect("B reaches the producer");
+    recv_tagged(&rig.backup, 1000)
+        .await
+        .expect("B reaches the backup");
+    let i = Interest::decode(payload(&v_at_backup.wire)).unwrap();
+    rig.backup
+        .send(encode_lp_nack(NackReason::NoRoute, i.raw()))
+        .await
+        .unwrap();
+    assert!(
+        recv(&rig.asker, 300).await.is_none(),
+        "V was Nacked while the producer still served it"
+    );
+    rig.producer
+        .answer(
+            encode_data_unsigned(&n("/p/both"), b"for-v"),
+            v.pit_token.unwrap(),
+        )
+        .await
+        .unwrap();
+    let at_v = recv(&rig.asker, 1000)
+        .await
+        .expect("V's answer was dropped");
+    assert_eq!(content(&at_v).as_deref(), Some(&b"for-v"[..]));
+    rig.shutdown.shutdown().await;
+}
+
 /// A strategy that forwards every Interest to `PRODUCER` after a delay.
 struct ForwardAfterStrategy {
     name: Name,

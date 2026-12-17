@@ -250,9 +250,14 @@ impl StrategyStage {
             return;
         };
         let Some(nonce) = i.nonce() else { return };
+        let answering = self.answering_only(faces.iter().copied().collect());
         self.pit.with_entry_mut(&token, |entry| {
             for face in faces {
-                entry.add_out_record(face.0, nonce, ctx.arrival);
+                if answering.contains(face) {
+                    entry.add_ask(face.0, ctx.face_id.0, nonce, ctx.arrival);
+                } else {
+                    entry.add_out_record(face.0, nonce, ctx.arrival);
+                }
             }
         });
     }
@@ -603,11 +608,12 @@ impl StrategyStage {
                             effective_faces
                                 .into_iter()
                                 .filter(|fid| {
-                                    let own_token = in_face_scope == FaceScope::Local
-                                        && self
-                                            .face_table
-                                            .get(*fid)
-                                            .is_some_and(|f| f.receives_answer_tokens());
+                                    let answers_own = self
+                                        .face_table
+                                        .get(*fid)
+                                        .is_some_and(|f| f.receives_answer_tokens());
+                                    let own_token =
+                                        in_face_scope == FaceScope::Local && answers_own;
                                     let skip = self.pit.with_entry_mut(&token, |entry| {
                                         let skip = entry
                                             .out_records
@@ -622,7 +628,9 @@ impl StrategyStage {
                                                             or.sent_at,
                                                         )))
                                             });
-                                        if !skip {
+                                        if !skip && answers_own {
+                                            entry.add_ask(fid.0, ctx.face_id.0, nonce, now);
+                                        } else if !skip {
                                             entry.add_out_record(fid.0, nonce, now);
                                         }
                                         skip
@@ -699,8 +707,13 @@ impl StrategyStage {
                                 // The scheduled send makes the face an upstream
                                 // of the entry: its Nack is accepted.
                                 if let (Some(token), Some(nonce)) = (pit_token, sent_nonce) {
+                                    let answers_own = face.receives_answer_tokens();
                                     pit.with_entry_mut(&token, |e| {
-                                        e.add_out_record(face_id.0, nonce, arrival)
+                                        if answers_own {
+                                            e.add_ask(face_id.0, in_face.0, nonce, arrival)
+                                        } else {
+                                            e.add_out_record(face_id.0, nonce, arrival)
+                                        }
                                     });
                                 }
                                 // Sent as the strategy's `Send` would be: from
