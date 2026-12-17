@@ -1,60 +1,77 @@
 //! Control-response and status-dataset wire helpers.
 //!
+//! - [`Reply`] — where an answer goes: the management face and the answer
+//!   token of the Interest it answers; every answer is sent through it.
 //! - `send_response` / `build_mgmt_response_wire` — encode a
 //!   `ControlResponse`, signing it when a host signer is wired.
 //! - `build_segmented_dataset` + `send_dataset` — segment a status
 //!   dataset per ndn-cxx `mgmt/status-dataset-context.cpp`.
 //! - `HeldDatasets` — the segments of a multi-segment dataset, served by
-//!   exact name after the first answers the dataset Interest (ndn-cxx
-//!   `mgmt/dispatcher.cpp` keeps them in an in-memory storage the same way).
+//!   exact name, to the face the first segment answered only, after the
+//!   first answers the dataset Interest (ndn-cxx `mgmt/dispatcher.cpp` keeps
+//!   them in an in-memory storage the same way).
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_face_local::InProcHandle;
 use ndn_packet::{
-    CachePolicyType, LpHeaders, Name, NameComponent,
+    Name, NameComponent,
     encode::{DataBuilder, encode_data_unsigned},
-    lp::encode_lp_with_headers,
     meta_info::ContentType,
 };
+use ndn_transport::{AnswerToken, FaceId};
 
 use ndn_mgmt_wire::{ControlResponse, control_response::status};
 
-/// Send a management Data to the engine marked `CachePolicy = NoCache`: no
-/// management answer is kept in a Content Store. An answer can carry a
-/// secret only its asker may see (`ca/pair-make` answers the pairing code,
-/// `ca/invite-create` the invite token); a cached copy would answer any
-/// face's CanBePrefix Interest without the operator check. Every answer is
-/// computed for its own command, so nothing is lost by not caching it.
-pub(crate) async fn send_uncached(
-    handle: &InProcHandle,
-    data: Bytes,
-) -> Result<(), ndn_transport::FaceError> {
-    let headers = LpHeaders {
-        cache_policy: Some(CachePolicyType::NoCache),
-        ..LpHeaders::default()
-    };
-    handle.send(encode_lp_with_headers(&data, &headers)).await
+/// Where a management answer goes: the management face, and the answer token
+/// the forwarder issued on the Interest it answers.
+///
+/// Every answer is sent with its token through [`InProcHandle::answer`]
+/// (PitToken, the private-answer marker, `CachePolicy = NoCache`), so the
+/// forwarder hands it to that Interest alone and never keeps it in a Content
+/// Store. An answer can carry a secret only its asker may see (`ca/pair-make`
+/// answers the pairing code, `ca/invite-create` the invite token); without
+/// the token it would reach every face whose pending Interest its name
+/// matches — a CanBePrefix subscriber under `/localhost/nfd`, another face
+/// that sent the same Interest. A `Reply` without a token is therefore not
+/// sent at all.
+#[derive(Clone)]
+pub(crate) struct Reply {
+    pub(crate) handle: Arc<InProcHandle>,
+    pub(crate) token: Option<AnswerToken>,
+}
+
+impl Reply {
+    /// Send `data`, the answer at `name`, to the asking Interest only.
+    pub(crate) async fn send(&self, name: &Name, data: Bytes) {
+        let Some(token) = self.token else {
+            tracing::warn!(
+                target: "mgmt",
+                name = %name,
+                "no answer token for {name}: the engine issues one on every Interest to \
+                 management; not answering"
+            );
+            return;
+        };
+        if let Err(e) = self.handle.answer(data, token).await {
+            tracing::warn!(target: "mgmt", name = %name, error = %e, "nfd-mgmt: failed to send an answer; the management face is closed or full, the asker will time out and may ask again");
+        }
+    }
 }
 
 pub(crate) async fn send_response(
-    handle: &InProcHandle,
+    reply: &Reply,
     name: &Name,
     resp: &ControlResponse,
     signer: Option<&dyn ndn_security::Signer>,
 ) {
     let content = resp.encode();
     let data = build_mgmt_response_wire(name, &content, signer);
-    let data_len = data.len();
-    tracing::debug!(target: "mgmt", name = %name, status = resp.status_code, bytes = data_len, "nfd-mgmt: sending Control Data response");
-    if let Err(e) = send_uncached(handle, data).await {
-        tracing::warn!(target: "mgmt", error = %e, "nfd-mgmt: failed to send Data response");
-    } else {
-        tracing::debug!(target: "mgmt", name = %name, bytes = data_len, "nfd-mgmt: Control Data response queued to engine");
-    }
+    tracing::debug!(target: "mgmt", name = %name, status = resp.status_code, bytes = data.len(), "nfd-mgmt: sending Control Data response");
+    reply.send(name, data).await;
 }
 
 /// Encode a management control-response Data packet, signing with
@@ -160,6 +177,13 @@ const HELD_DATASET_MAX_BYTES: usize = 64 << 20;
 /// exact name (`<dataset>/v=<version>/seg=<k>`), and [`answer`](Self::answer)
 /// serves them from here — the dataset is not computed again, so every
 /// segment of a version belongs to the same snapshot.
+///
+/// A held dataset is bound to the face its first segment answered: only that
+/// face is served the rest. Whether a face may read a dataset is decided on
+/// the dataset Interest (a trust-admin dataset such as `ca/list-approvals`
+/// only for a local operator); a later segment is the same answer, so it goes
+/// to the same face. A segment Interest names no verb to authorize, and the
+/// version is the daemon's clock in milliseconds, which any face can guess.
 #[derive(Default)]
 pub(crate) struct HeldDatasets {
     inner: Mutex<HeldInner>,
@@ -175,6 +199,8 @@ struct HeldInner {
 struct HeldDataset {
     /// `<dataset>/v=<version>`.
     versioned: Name,
+    /// The face the first segment answered: the only one served the rest.
+    asker: FaceId,
     segments: Vec<Bytes>,
     bytes: usize,
     held_until: web_time::Instant,
@@ -213,13 +239,14 @@ impl HeldDatasets {
         version
     }
 
-    fn hold(&self, versioned: Name, segments: Vec<Bytes>) {
+    fn hold(&self, versioned: Name, asker: FaceId, segments: Vec<Bytes>) {
         let now = web_time::Instant::now();
         let bytes = segments.iter().map(Bytes::len).sum();
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.bytes += bytes;
         inner.datasets.push_back(HeldDataset {
             versioned,
+            asker,
             segments,
             bytes,
             held_until: now + HELD_DATASET_LIFETIME,
@@ -227,15 +254,19 @@ impl HeldDatasets {
         inner.expire(now);
     }
 
-    /// The answer to an Interest for one segment of a dataset version —
-    /// a name ending in a version and a segment component, which no command
-    /// name does: the held segment, or, once the version is gone (expired,
-    /// or never this daemon's), a Data of ContentType Nack at that name
-    /// carrying a 404 `ControlResponse`, so the reader fails at once instead
-    /// of waiting out its Interest. `None` for any other name.
+    /// The answer to an Interest from face `from` for one segment of a
+    /// dataset version — a name ending in a version and a segment component,
+    /// which no command name does: the held segment when `from` is the face
+    /// the dataset was answered to; a Data of ContentType Nack at that name
+    /// carrying a 403 `ControlResponse` when it is another face (or none is
+    /// known); or, once the version is gone (expired, or never this
+    /// daemon's), a Nack Data carrying a 404 `ControlResponse`, so the reader
+    /// fails at once instead of waiting out its Interest. `None` for any
+    /// other name.
     pub(crate) fn answer(
         &self,
         name: &Name,
+        from: Option<FaceId>,
         signer: Option<&dyn ndn_security::Signer>,
     ) -> Option<Bytes> {
         let (seg, versioned) = segment_of(name)?;
@@ -246,19 +277,34 @@ impl HeldDatasets {
                 .datasets
                 .iter()
                 .find(|d| d.versioned.components() == versioned)
-                .and_then(|d| usize::try_from(seg).ok().and_then(|i| d.segments.get(i)))
-                .cloned()
+                .map(|d| {
+                    (Some(d.asker) == from).then(|| {
+                        usize::try_from(seg)
+                            .ok()
+                            .and_then(|i| d.segments.get(i))
+                            .cloned()
+                    })
+                })
         };
-        Some(held.unwrap_or_else(|| {
-            let resp = ControlResponse::error(
+        let refusal = match held {
+            Some(Some(Some(segment))) => return Some(segment),
+            Some(None) => {
+                tracing::warn!(target: "mgmt.security", name = %name, from = ?from, "nfd-mgmt: a held dataset segment asked for by a face it was not answered to; refused");
+                ControlResponse::error(
+                    status::UNAUTHORIZED,
+                    "this dataset version was answered to another face: read the dataset \
+                     yourself, by its name, and fetch its segments on the same face",
+                )
+            }
+            Some(Some(None)) | None => ControlResponse::error(
                 status::NOT_FOUND,
                 "this dataset version is no longer held: read the dataset again",
-            );
-            let builder = DataBuilder::new(name.clone(), &resp.encode())
-                .content_type(ContentType::Nack)
-                .freshness(Duration::ZERO);
-            sign_segment(builder, signer)
-        }))
+            ),
+        };
+        let builder = DataBuilder::new(name.clone(), &refusal.encode())
+            .content_type(ContentType::Nack)
+            .freshness(Duration::ZERO);
+        Some(sign_segment(builder, signer))
     }
 }
 
@@ -286,11 +332,15 @@ fn seg_to_nni(v: u64) -> Vec<u8> {
     }
 }
 
-/// Answer a dataset Interest named `name`: segment 0 goes out now; when the
-/// dataset spans more, every segment is held in `held` for exact-name fetch.
+/// Answer a dataset Interest named `name` from face `asker`: segment 0 goes
+/// out now; when the dataset spans more, every segment is held in `held` for
+/// exact-name fetch by `asker` alone. With no asker face known, the rest is
+/// not held (it could not be bound to anyone): the reader's segment-1
+/// Interest is answered "no longer held".
 pub(crate) async fn send_dataset(
-    handle: &InProcHandle,
+    reply: &Reply,
     name: &Name,
+    asker: Option<FaceId>,
     content: Bytes,
     signer: Option<&dyn ndn_security::Signer>,
     held: &HeldDatasets,
@@ -299,11 +349,19 @@ pub(crate) async fn send_dataset(
     let segments = build_segmented_dataset(name, version, &content, signer);
     let first = segments[0].clone();
     if segments.len() > 1 {
-        held.hold(name.clone().append_version(version), segments);
+        match asker {
+            Some(face) => held.hold(name.clone().append_version(version), face, segments),
+            None => tracing::warn!(
+                target: "mgmt",
+                name = %name,
+                "nfd-mgmt: no source face known for this dataset Interest, so its later \
+                 segments cannot be bound to the asker; not holding them (the reader gets \
+                 \"no longer held\"): the engine records the source face of every Interest \
+                 to management"
+            ),
+        }
     }
-    if let Err(e) = send_uncached(handle, first).await {
-        tracing::warn!(target: "engine", error = %e, "nfd-mgmt: failed to send dataset segment");
-    }
+    reply.send(name, first).await;
 }
 
 #[cfg(test)]
@@ -376,10 +434,13 @@ mod e04_tests {
     }
 
     /// Every segment of a held version is served by exact name, byte for
-    /// byte; a version no longer held is answered at once with a Nack Data;
-    /// any other name is not a segment fetch.
+    /// byte, to the face it was answered to; another face (or an unknown
+    /// one) is refused with a 403 Nack Data; a version no longer held is
+    /// answered at once with a 404 Nack Data; any other name is not a
+    /// segment fetch.
     #[test]
-    fn held_segments_answer_exact_names() {
+    fn held_segments_answer_exact_names_to_the_asker_only() {
+        let asker = Some(FaceId(3));
         let held = HeldDatasets::default();
         let base: Name = "/localhost/nfd/rib/list".parse().unwrap();
         let version = held.next_version();
@@ -391,11 +452,34 @@ mod e04_tests {
             None,
         );
         let versioned = base.clone().append_version(version);
-        held.hold(versioned.clone(), segments.clone());
+        held.hold(versioned.clone(), FaceId(3), segments.clone());
 
         for (k, wire) in segments.iter().enumerate() {
             let name = versioned.clone().append_segment(k as u64);
-            assert_eq!(held.answer(&name, None).as_ref(), Some(wire), "seg={k}");
+            assert_eq!(
+                held.answer(&name, asker, None).as_ref(),
+                Some(wire),
+                "seg={k}"
+            );
+        }
+
+        let nack_status = |wire: Bytes, name: &Name| {
+            let data = Data::decode(wire).unwrap();
+            assert_eq!(*data.name, *name);
+            assert_eq!(
+                data.meta_info().map(|m| m.content_type),
+                Some(ContentType::Nack)
+            );
+            ControlResponse::decode(data.content().unwrap().clone())
+                .unwrap()
+                .status_code
+        };
+        let seg1 = versioned.clone().append_segment(1);
+        for other in [Some(FaceId(4)), None] {
+            let wire = held
+                .answer(&seg1, other, None)
+                .expect("a segment name is answered");
+            assert_eq!(nack_status(wire, &seg1), status::UNAUTHORIZED, "{other:?}");
         }
 
         for gone in [
@@ -403,23 +487,16 @@ mod e04_tests {
             base.clone().append_version(version + 7).append_segment(1),
         ] {
             let wire = held
-                .answer(&gone, None)
+                .answer(&gone, asker, None)
                 .expect("a segment name is answered");
-            let data = Data::decode(wire).unwrap();
-            assert_eq!(*data.name, gone);
-            assert_eq!(
-                data.meta_info().map(|m| m.content_type),
-                Some(ContentType::Nack)
-            );
-            let resp = ControlResponse::decode(data.content().unwrap().clone()).unwrap();
-            assert_eq!(resp.status_code, status::NOT_FOUND);
+            assert_eq!(nack_status(wire, &gone), status::NOT_FOUND);
         }
 
         assert!(
-            held.answer(&base, None).is_none(),
+            held.answer(&base, asker, None).is_none(),
             "the dataset name itself"
         );
         let unversioned = base.clone().append_segment(1);
-        assert!(held.answer(&unversioned, None).is_none());
+        assert!(held.answer(&unversioned, asker, None).is_none());
     }
 }

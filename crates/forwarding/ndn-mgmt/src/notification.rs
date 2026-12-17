@@ -231,7 +231,7 @@ async fn serve_one<T: NotificationEvent>(
         Some(s) => s,
         None => match stream.newest() {
             Some(wire) => {
-                let _ = crate::wire::send_uncached(&handle, wire).await;
+                publish(&handle, wire).await;
                 return;
             }
             None => stream.current_seq() + 1,
@@ -248,7 +248,7 @@ async fn serve_one<T: NotificationEvent>(
         tokio::pin!(published);
         published.as_mut().enable();
         if let Some(wire) = stream.answer(requested) {
-            let _ = crate::wire::send_uncached(&handle, wire).await;
+            publish(&handle, wire).await;
             return;
         }
         tokio::select! {
@@ -257,6 +257,23 @@ async fn serve_one<T: NotificationEvent>(
             _ = &mut deadline => return,
             _ = &mut published => {}
         }
+    }
+}
+
+/// Send a notification Data without an answer token: notifications are
+/// public, every subscriber whose Interest the name matches is served. Marked
+/// `CachePolicy = NoCache`, as every management Data, so a long-poll is
+/// answered by the stream, never by a Content Store copy.
+async fn publish(handle: &ndn_face_local::InProcHandle, wire: bytes::Bytes) {
+    let headers = ndn_packet::LpHeaders {
+        cache_policy: Some(ndn_packet::CachePolicyType::NoCache),
+        ..ndn_packet::LpHeaders::default()
+    };
+    if let Err(e) = handle
+        .send(ndn_packet::lp::encode_lp_with_headers(&wire, &headers))
+        .await
+    {
+        tracing::warn!(target: "mgmt", error = %e, "nfd-mgmt: failed to publish a notification; the stream's face is closed or full, the subscriber asks again");
     }
 }
 

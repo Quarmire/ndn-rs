@@ -36,6 +36,8 @@ mod ipc_seam;
 mod local_operator_commands;
 #[path = "localhop_modules.rs"]
 mod localhop_modules;
+#[path = "mgmt_answers_to_asker.rs"]
+mod mgmt_answers_to_asker;
 #[path = "mgmt_responses_uncached.rs"]
 mod mgmt_responses_uncached;
 #[path = "ndnsd_adapter.rs"]

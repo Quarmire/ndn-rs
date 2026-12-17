@@ -21,10 +21,10 @@ use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
 const OTHER_FACE_ID: FaceId = FaceId(7500);
-const SECRET: &str = "abandon ability able about above absent";
+pub(crate) const SECRET: &str = "abandon ability able about above absent";
 
 /// A CA backend whose `pair-make` answers a code holding [`SECRET`].
-struct OneCode;
+pub(crate) struct OneCode;
 
 #[async_trait::async_trait]
 impl TrustAdminMgmtBackend for OneCode {

@@ -72,7 +72,7 @@ use auth::{
     is_public_dataset_verb, local_command_auth, localhop_allows, resolve_control_parameters,
     trust_change,
 };
-use wire::{HeldDatasets, send_dataset, send_response};
+use wire::{HeldDatasets, Reply, send_dataset, send_response};
 
 /// Response from a management command dispatch.
 ///
@@ -1034,6 +1034,12 @@ pub async fn run_ndn_mgmt_handler(
         let source_face = tagged
             .source_face
             .or_else(|| engine.source_face_id(&interest));
+        // Every answer to this Interest goes through `reply`: with the
+        // Interest's answer token, to that Interest alone.
+        let reply = Reply {
+            handle: Arc::clone(&handle),
+            token: tagged.pit_token,
+        };
         tracing::debug!(
             target: "engine",
             source_face = ?source_face,
@@ -1041,15 +1047,15 @@ pub async fn run_ndn_mgmt_handler(
             "nfd-mgmt: received command"
         );
 
-        // A segment of a dataset answered before: served as it was built,
-        // ahead of any command parsing (no command name ends in a version
-        // and a segment).
-        if let Some(segment) =
-            held_datasets.answer(&interest.name, mgmt_handles.response_signer().as_deref())
-        {
-            if let Err(e) = wire::send_uncached(&handle, segment).await {
-                tracing::warn!(target: "engine", error = %e, "nfd-mgmt: failed to send dataset segment");
-            }
+        // A segment of a dataset answered before: served as it was built, to
+        // the face the dataset was answered to only, ahead of any command
+        // parsing (no command name ends in a version and a segment).
+        if let Some(segment) = held_datasets.answer(
+            &interest.name,
+            source_face,
+            mgmt_handles.response_signer().as_deref(),
+        ) {
+            reply.send(&interest.name, segment).await;
             continue;
         }
 
@@ -1058,7 +1064,7 @@ pub async fn run_ndn_mgmt_handler(
             None => {
                 let resp = ControlResponse::error(status::BAD_PARAMS, "invalid command name");
                 send_response(
-                    &handle,
+                    &reply,
                     &interest.name,
                     &resp,
                     mgmt_handles.response_signer().as_deref(),
@@ -1115,7 +1121,7 @@ pub async fn run_ndn_mgmt_handler(
                 .with("operation", operation),
             );
             send_response(
-                &handle,
+                &reply,
                 &interest.name,
                 &resp,
                 mgmt_handles.response_signer().as_deref(),
@@ -1145,7 +1151,7 @@ pub async fn run_ndn_mgmt_handler(
                 ),
             );
             send_response(
-                &handle,
+                &reply,
                 &interest.name,
                 &resp,
                 mgmt_handles.response_signer().as_deref(),
@@ -1166,7 +1172,7 @@ pub async fn run_ndn_mgmt_handler(
                 );
                 let resp = refusal_response(&refusal);
                 send_response(
-                    &handle,
+                    &reply,
                     &interest.name,
                     &resp,
                     mgmt_handles.response_signer().as_deref(),
@@ -1185,7 +1191,7 @@ pub async fn run_ndn_mgmt_handler(
                             "localhop registration disabled (no trust anchor configured)",
                         );
                         send_response(
-                            &handle,
+                            &reply,
                             &interest.name,
                             &resp,
                             mgmt_handles.response_signer().as_deref(),
@@ -1225,7 +1231,7 @@ pub async fn run_ndn_mgmt_handler(
                         );
                         let resp = refusal_response(&refusal);
                         send_response(
-                            &handle,
+                            &reply,
                             &interest.name,
                             &resp,
                             mgmt_handles.response_signer().as_deref(),
@@ -1265,7 +1271,7 @@ pub async fn run_ndn_mgmt_handler(
             {
                 let resp = refusal_response(&refusal);
                 send_response(
-                    &handle,
+                    &reply,
                     &interest.name,
                     &resp,
                     mgmt_handles.response_signer().as_deref(),
@@ -1287,7 +1293,7 @@ pub async fn run_ndn_mgmt_handler(
                 tracing::warn!(target: "engine", name = %interest.name, %reason, "nfd-mgmt: rejecting");
                 let resp = ControlResponse::error(status::BAD_PARAMS, reason);
                 send_response(
-                    &handle,
+                    &reply,
                     &interest.name,
                     &resp,
                     mgmt_handles.response_signer().as_deref(),
@@ -1330,7 +1336,7 @@ pub async fn run_ndn_mgmt_handler(
         match resp {
             MgmtResponse::Control(cr) => {
                 send_response(
-                    &handle,
+                    &reply,
                     &interest.name,
                     &cr,
                     mgmt_handles.response_signer().as_deref(),
@@ -1339,8 +1345,9 @@ pub async fn run_ndn_mgmt_handler(
             }
             MgmtResponse::Dataset(bytes) => {
                 send_dataset(
-                    &handle,
+                    &reply,
                     &interest.name,
+                    source_face,
                     bytes,
                     mgmt_handles.response_signer().as_deref(),
                     &held_datasets,
@@ -1348,7 +1355,6 @@ pub async fn run_ndn_mgmt_handler(
                 .await;
             }
             MgmtResponse::Deferred(pending) => {
-                let handle = Arc::clone(&handle);
                 let name = Arc::clone(&interest.name);
                 let signer = mgmt_handles.command_response_signer.clone();
                 let answer = async move {
@@ -1356,7 +1362,7 @@ pub async fn run_ndn_mgmt_handler(
                     // Signed by the key current when the answer is ready
                     // (an enrollment may have just switched it).
                     let signer = signer.map(|s| s.current());
-                    send_response(&handle, &name, &cr, signer.as_deref()).await;
+                    send_response(&reply, &name, &cr, signer.as_deref()).await;
                 };
                 #[cfg(not(target_arch = "wasm32"))]
                 tokio::spawn(answer);
@@ -1365,7 +1371,6 @@ pub async fn run_ndn_mgmt_handler(
                 answer.await;
             }
             MgmtResponse::DeferredDataset(pending) => {
-                let handle = Arc::clone(&handle);
                 let name = Arc::clone(&interest.name);
                 let signer = mgmt_handles.command_response_signer.clone();
                 let held_datasets = Arc::clone(&held_datasets);
@@ -1374,10 +1379,17 @@ pub async fn run_ndn_mgmt_handler(
                     let signer = signer.map(|s| s.current());
                     match result {
                         Ok(bytes) => {
-                            send_dataset(&handle, &name, bytes, signer.as_deref(), &held_datasets)
-                                .await
+                            send_dataset(
+                                &reply,
+                                &name,
+                                source_face,
+                                bytes,
+                                signer.as_deref(),
+                                &held_datasets,
+                            )
+                            .await
                         }
-                        Err(cr) => send_response(&handle, &name, &cr, signer.as_deref()).await,
+                        Err(cr) => send_response(&reply, &name, &cr, signer.as_deref()).await,
                     }
                 };
                 #[cfg(not(target_arch = "wasm32"))]

@@ -57,9 +57,24 @@ each. The last segment carries `FinalBlockId`. A reader fetches the rest by
 exact name, `…/v=<n>/seg=1` up to the `FinalBlockId`, and joins the
 contents in order. The daemon holds every segment of a multi-segment
 dataset for 10 s after answering, so each segment comes from one snapshot.
-A segment of a version no longer held is answered at once with a Data of
-ContentType Nack carrying a 404 `ControlResponse`: read the dataset again.
-`MgmtClient` reads every dataset this way.
+The segments are held for the face the dataset was answered to, and only
+that face is served them: the dataset Interest is where management decides
+who may read a dataset, and a later segment is the same answer. Another
+face asking for a held segment is answered with a Data of ContentType Nack
+carrying a 403 `ControlResponse`: read the dataset yourself. A segment of a
+version no longer held is answered at once with a Data of ContentType Nack
+carrying a 404 `ControlResponse`: read the dataset again. `MgmtClient`
+reads every dataset this way.
+
+Every answer goes to the asking Interest alone. Management answers with the
+answer token the forwarder issued on that Interest (`InProcHandle::answer`:
+PitToken, the private-answer marker, `CachePolicy = NoCache`), so the
+forwarder delivers it to that Interest only: never to a CanBePrefix
+subscriber under `/localhost/nfd`, nor to another face that sent the same
+Interest. An Interest that reached management without a token is not
+answered (the log says `no answer token for <name>`). Notification streams
+(`…/notifications`) are public: they publish without a token, to every
+subscriber.
 
 ## Selected verbs
 

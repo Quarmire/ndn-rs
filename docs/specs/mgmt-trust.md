@@ -110,6 +110,24 @@ Every other management command over a face without
 credentials is decided by its signature, and a `/localhop` command is
 always signed.
 
+**An answer reaches the asking Interest only.** A trust-admin answer can
+carry a secret only its asker may see (`ca/pair-make` answers the pairing
+code, `ca/invite-create` the invite token, `ca/list-approvals` the pending
+requests). Management answers every command with the answer token the
+forwarder issued on the Interest (a `Reply`: the management face and the
+token; it sends through `InProcHandle::answer`, which adds the PitToken, the
+private-answer marker and `CachePolicy = NoCache`), so the forwarder hands
+the answer to that Interest alone: a CanBePrefix subscriber under
+`/localhost/nfd`, or another face that sent the operator's very Interest,
+gets nothing of it, and gets its own refusal for its own Interest. A
+command that arrives with no token is not answered: management logs
+`no answer token for <name>: the engine issues one on every Interest to
+management; not answering`. The later segments of a multi-segment dataset
+are served only to the face its first segment was answered to (another face
+is answered a 403 Nack Data), so the gate the dataset Interest passed is the
+gate for every segment. Notifications (`…/notifications`) carry no token and
+are public.
+
 | verb | ControlParameters | answer (JSON in the status text) |
 |---|---|---|
 | `context-adopt` | Uri: an `ndn-trust://anchor` link; ContextLineage (0xB2, ndn-rs extension, in ApplicationParameters): present — even empty — only when an introduction asks for the adoption (invite.md §12 `adopt`), each version a ContextData (0xB4) inside it, oldest first: the link's inline context is then adopted with no network, a self-certifying namespace not held from that lineage checked against its name, under a durable offline mark later confirmed by name, and refused (`genesis-fork`) when this node recorded a fork of it (`ndn_namespace::keep::adopt_introduced`, trust-context.md §4.5.3); absent for a link from a QR code or a URI. The daemon takes a lineage from any peer its trust-admin gate admits, not only for introductions it ran itself: the gate is the guarantee (a trust-admin can make the node trust any namespace by an inline link anyway) | `AdoptedContextInfo` |
