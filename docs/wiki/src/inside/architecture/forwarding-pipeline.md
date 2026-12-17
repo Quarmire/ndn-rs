@@ -54,9 +54,10 @@ path:
    detection (nonce + dead-nonce-list) happen.
    One more exception: when the entry was already sent to a face that answers
    its own Interests (an in-process producer, or a local stream face with
-   `ANSWER_TOKENS`), an Interest from a new downstream face is not aggregated
-   but sent to that face itself with its own answer token, so each asker can
-   be answered privately (`docs/specs/answers-to-asker.md`).
+   `ANSWER_TOKENS`), an Interest from a new downstream on a local face is not
+   aggregated but sent to that face itself with its own answer token, so each
+   asker can be answered privately; a network downstream aggregates as in NFD
+   (`docs/specs/answers-to-asker.md`).
 4. **Strategy** — a fresh (un-aggregated) Interest is handed to the strategy
    registered for its longest-matching prefix. The strategy reads the FIB entry
    and returns a `ForwardingAction`: forward to some faces, forward after a

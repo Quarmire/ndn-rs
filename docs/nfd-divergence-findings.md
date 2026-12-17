@@ -146,10 +146,14 @@ NFD only echoes a PitToken it received; it issues none and matches Data by
 name alone. ndn-rs issues its own 13-octet answer token (kind `0x01`, PIT
 key, nonce) as `PitToken` on every Interest it sends to a face that answers
 its own Interests (in-process producers; Unix/Shm/App faces with the ndn-rs
-`ANSWER_TOKENS` face flag, bit 16), does **not** aggregate a new downstream's
-Interest onto an entry already sent to such a face, and delivers a Data from
-it that carries the token **and** the `PrivateAnswer` marker (LP 0x0371) only
-to the Interest the token names, never caching it. Local faces only; packet
+`ANSWER_TOKENS` face flag, bit 16, which only that face or the management face
+may change), does **not** aggregate a new local downstream's Interest onto an
+entry already sent to such a face (network downstreams aggregate as in NFD),
+resends a Nack failover to such a face once per waiting in-record, and delivers
+a Data from it that carries the token **and** the `PrivateAnswer` marker (LP
+0x0371) only to the Interest the token names, never caching it, passing the
+marker on toward a downstream whose token is kind `0x01`. A marked Data that
+fails those checks is dropped, never matched by name. Local faces only; packet
 semantics do not change, and Data without the marker is matched as in NFD.
 Spec: [specs/answers-to-asker.md](specs/answers-to-asker.md).
 

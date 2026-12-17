@@ -132,9 +132,13 @@ else. Otherwise it drops the Data with one of three reasons:
 
 | Drop reason | When | What the producer or asker does |
 |---|---|---|
-| `AnswerTokenStale` | no such entry, or no in-record with that nonce (expired, answered, or retransmitted with a new nonce) | the asker asks again; its new Interest gets its own token |
+| `AnswerTokenStale` | no such entry, or no in-record with that nonce (expired or answered) | the asker asks again; its new Interest gets its own token |
 | `AnswerTokenNotIssued` | the entry has no out-record to the face the Data came from; or (at decode, §2) the marker came without a kind-`0x01` token or from a face not receiving tokens now | a producer must echo only the `PitToken` of an Interest it received; a producer on a stream face keeps `ANSWER_TOKENS` on while it answers |
 | `AnswerTokenNameMismatch` | the entry's key is neither the Data's name (with or without its implicit digest, or the full name) nor, for a CanBePrefix in-record, a proper prefix of it | a producer must answer an Interest with Data that matches it |
+
+A retransmission from the same face with a new nonce adds an in-record beside the old one
+(the face is no new downstream), so the old in-record stays until it expires or is
+answered: an answer to the old token still reaches that face, and is not `AnswerTokenStale`.
 
 Name checks compare key hashes under both discriminators, since a subscription entry's
 stored name keeps its digest component. A stale answer is not unsolicited Data: no

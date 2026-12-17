@@ -233,14 +233,19 @@ its name satisfies, including another face's persistent CanBePrefix
 subscription under `/localhost/nfd`. The forwarder therefore issues each
 Interest it sends to a face that answers its own Interests a per-Interest
 answer token (LP `PitToken`, carrying the PIT key and the asker's nonce), does
-not aggregate other faces' Interests toward that face, and delivers a Data
-that echoes the token with the `PrivateAnswer` marker (LP 0x0371) to that one
-Interest only, never caching it. A token naming no pending Interest, an entry
-not asked of the answering face, or an entry the Data name cannot satisfy is
-dropped (`AnswerTokenStale`, `AnswerTokenNotIssued`,
-`AnswerTokenNameMismatch`). The marker is required so a chained forwarder that
-merely echoes tokens narrows nothing. ndn-mgmt answers only with a token. The
-normative rules are in `docs/specs/answers-to-asker.md`.
+not aggregate other local faces' Interests toward that face, and delivers a
+Data that echoes the token with the `PrivateAnswer` marker (LP 0x0371) to that
+one Interest only, never caching it. A token naming no pending Interest, an
+entry not asked of the answering face, or an entry the Data name cannot satisfy
+is dropped (`AnswerTokenStale`, `AnswerTokenNotIssued`,
+`AnswerTokenNameMismatch`); so is a marked Data with no answer token or from a
+face not receiving tokens at that moment, which is never matched by name
+instead. Only a face itself (or the management face) may change its
+`ANSWER_TOKENS`. The marker is required so a chained forwarder that merely
+echoes tokens narrows nothing; an ndn-rs forwarder passes the marker on to a
+downstream that asked with its own answer token, so privacy holds along a
+chain. ndn-mgmt answers only with a token. The normative rules are in
+`docs/specs/answers-to-asker.md`.
 
 ### Local refusal
 
