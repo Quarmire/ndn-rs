@@ -56,6 +56,26 @@ impl CsLookupStage {
     }
 }
 
+/// Whether a CS hit for the Interest in `ctx` answers it. A hit happens with
+/// a PIT entry already installed, holding this Interest's in-record: the hit
+/// takes that in-record ([`ndn_store::Pit::take_in_record`]), and the entry
+/// with it if no other downstream waits, or later Interests for this name
+/// would aggregate onto an entry nothing will ever satisfy. When the
+/// in-record is gone, a PIT match answered this Interest between the PIT
+/// check and this lookup (and put the Data in the CS): the hit answers
+/// nothing, and the entry at the key (another Interest's by now) is left.
+pub(crate) fn take_hit_in_record(pit: &ndn_store::Pit, ctx: &PacketContext) -> bool {
+    let Some(token) = ctx.pit_token else {
+        return true;
+    };
+    match &ctx.packet {
+        DecodedPacket::Interest(i) => i
+            .nonce()
+            .is_some_and(|nonce| pit.take_in_record(&token, ctx.face_id.0, nonce)),
+        _ => false,
+    }
+}
+
 pub struct CsInsertStage {
     pub cs: Arc<dyn ErasedContentStore>,
     pub admission: Arc<dyn CsAdmissionPolicy>,

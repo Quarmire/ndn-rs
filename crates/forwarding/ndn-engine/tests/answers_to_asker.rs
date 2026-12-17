@@ -401,6 +401,71 @@ async fn a_nack_failover_to_a_producer_asks_for_every_waiting_downstream() {
     rig.shutdown.shutdown().await;
 }
 
+/// The producer Nacks the Interest it was asked with nonce `of`.
+async fn nack_ask(rig: &Rig, of: &TaggedBytes) {
+    let i = Interest::decode(payload(&of.wire)).unwrap();
+    rig.producer
+        .send(encode_lp_nack(NackReason::NoRoute, i.raw()))
+        .await
+        .unwrap();
+}
+
+fn is_nack(wire: &Bytes) -> bool {
+    LpPacket::decode(wire.clone()).is_ok_and(|lp| lp.nack.is_some())
+}
+
+/// The producer, the only nexthop, refuses B's ask: only B is Nacked, and V,
+/// asked of it first, still gets its private answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_producers_nack_to_one_asker_leaves_the_other_waiting() {
+    let rig = rig().await;
+    let v = ask(&rig, &rig.asker, "/p/one").await;
+    let b = ask(&rig, &rig.other, "/p/one").await;
+    nack_ask(&rig, &b).await;
+    let at_b = recv(&rig.other, 1000).await.expect("B gets the Nack");
+    assert!(is_nack(&at_b), "B got something other than a Nack");
+    assert!(
+        recv(&rig.asker, 300).await.is_none(),
+        "V was told of B's Nack"
+    );
+    rig.producer
+        .answer(
+            encode_data_unsigned(&n("/p/one"), b"for-v"),
+            v.pit_token.unwrap(),
+        )
+        .await
+        .unwrap();
+    let at_v = recv(&rig.asker, 1000)
+        .await
+        .expect("V's answer was dropped");
+    assert_eq!(content(&at_v).as_deref(), Some(&b"for-v"[..]));
+    rig.shutdown.shutdown().await;
+}
+
+/// The producer's Nack to V, asked of it before B, reaches V.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_producers_nack_to_an_earlier_asker_reaches_it() {
+    let rig = rig().await;
+    let v = ask(&rig, &rig.asker, "/p/two").await;
+    let b = ask(&rig, &rig.other, "/p/two").await;
+    nack_ask(&rig, &v).await;
+    let at_v = recv(&rig.asker, 1000).await.expect("V's Nack was dropped");
+    assert!(is_nack(&at_v), "V got something other than a Nack");
+    assert!(recv(&rig.other, 300).await.is_none(), "B was told V's Nack");
+    rig.producer
+        .answer(
+            encode_data_unsigned(&n("/p/two"), b"for-b"),
+            b.pit_token.unwrap(),
+        )
+        .await
+        .unwrap();
+    let at_b = recv(&rig.other, 1000)
+        .await
+        .expect("B's answer was dropped");
+    assert_eq!(content(&at_b).as_deref(), Some(&b"for-b"[..]));
+    rig.shutdown.shutdown().await;
+}
+
 /// A strategy that forwards every Interest to `PRODUCER` after a delay.
 struct ForwardAfterStrategy {
     name: Name,

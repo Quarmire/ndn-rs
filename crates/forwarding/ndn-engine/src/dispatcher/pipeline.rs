@@ -299,28 +299,9 @@ impl PacketDispatcher {
         let ctx = match self.cs_lookup.process(ctx).await {
             Action::Continue(ctx) => ctx,
             Action::Satisfy(ctx) => {
-                // A hit now happens with a PIT entry already installed. Erase
-                // it before answering: leaving it would make later Interests
-                // for this name aggregate onto an entry that nothing will ever
-                // satisfy, stalling the consumer until the lifetime expires.
-                // The entry must still hold this Interest's in-record: between
-                // the PIT check and this lookup a Data can match the entry
-                // (answering this Interest) and enter the CS, and this hit
-                // would answer it a second time.
-                if let Some(token) = ctx.pit_token {
-                    let nonce = match &ctx.packet {
-                        DecodedPacket::Interest(i) => i.nonce(),
-                        _ => None,
-                    };
-                    let pending = self.strategy.pit.remove(&token).is_some_and(|(_, e)| {
-                        e.in_records
-                            .iter()
-                            .any(|r| r.face_id == ctx.face_id.0 && Some(r.nonce) == nonce)
-                    });
-                    if !pending {
-                        trace!(target: t::FWD_CS, face=%ctx.face_id, "cs hit for an Interest the PIT match already answered; not answered again");
-                        return;
-                    }
+                if !crate::stages::cs::take_hit_in_record(&self.strategy.pit, &ctx) {
+                    trace!(target: t::FWD_CS, face=%ctx.face_id, "cs hit for an Interest the PIT match already answered; not answered again");
+                    return;
                 }
                 self.satisfy(ctx).await;
                 return;
@@ -415,32 +396,7 @@ impl PacketDispatcher {
 
         // PIT key is the bare Interest name; selectors live on each in-record.
         let token = PitToken::from_interest(&nack.interest.name);
-
-        // A Nack speaks for an upstream: it is accepted only from a face the
-        // Interest was forwarded to (an out-record of this entry) and only
-        // with the nonce that out-record last sent (NFD `onIncomingNack`).
-        // Any other face naming a pending Interest would otherwise end a
-        // fetch with a reason of its own choosing, or steer the failover.
         let nack_nonce = nack.interest.nonce();
-        let origin = self.strategy.pit.with_entry(&token, |e| {
-            match e.out_records.iter().find(|r| r.face_id == ctx.face_id.0) {
-                None => Err("no out-record"),
-                Some(r) if Some(r.last_nonce) != nack_nonce => Err("nonce differs"),
-                Some(r) => Ok(r.last_nonce),
-            }
-        });
-        let nonce = match origin {
-            None => {
-                debug!(target: t::FWD_PIT, face=%ctx.face_id, name=%name, "nack for unknown PIT entry, dropping");
-                return;
-            }
-            Some(Err(why)) => {
-                debug!(target: t::FWD_PIT, face=%ctx.face_id, name=%name, reason=why,
-                       "nack dropped: only a face this Interest was forwarded to, echoing the nonce it was sent, may Nack it");
-                return;
-            }
-            Some(Ok(nonce)) => nonce,
-        };
 
         // Only a program face (a forwarder on this host reached over its Unix socket, an
         // in-process peer) may say it refused the Data; from anyone else, a loopback TCP face
@@ -449,17 +405,72 @@ impl PacketDispatcher {
             Some(r) if r.refusal().is_none() || self.is_program_face(ctx.face_id) => r,
             _ => ndn_packet::NackReason::NoRoute,
         };
-        // The upstream has answered: its out-record says so, for the strategy that waits on
-        // the others and for the fallback below.
-        self.strategy.pit.with_entry_mut(&token, |e| {
-            if let Some(r) = e
-                .out_records
-                .iter_mut()
-                .find(|r| r.face_id == ctx.face_id.0)
-            {
-                r.nacked = Some(upstream_reason);
+
+        let nonce = if self
+            .face_table
+            .get(ctx.face_id)
+            .is_some_and(|f| f.receives_answer_tokens())
+        {
+            // A face that answers its own Interests is asked once per downstream, each with
+            // that downstream's nonce (answers-to-asker.md), so its Nack answers that one ask:
+            // it is accepted only with the nonce of a pending in-record asked of this face.
+            // While another ask to the face is pending, only that in-record is released and
+            // told, and the other askers wait on; the Nack to the last pending ask is the
+            // face's answer to the entry, handled as any upstream's below.
+            let taken = nack_nonce.and_then(|nonce| {
+                self.strategy
+                    .pit
+                    .take_nacked_ask(&token, ctx.face_id.0, nonce, upstream_reason)
+                    .map(|taken| (nonce, taken))
+            });
+            match taken {
+                Some((_, ndn_store::NackedAsk::Taken(entry_name, record))) => {
+                    self.nack_in_record(&entry_name, &record, upstream_reason)
+                        .await;
+                    return;
+                }
+                Some((nonce, ndn_store::NackedAsk::Last)) => nonce,
+                None => {
+                    debug!(target: t::FWD_PIT, face=%ctx.face_id, name=%name,
+                           "nack dropped: it names no pending Interest asked of this face");
+                    return;
+                }
             }
-        });
+        } else {
+            // A Nack speaks for an upstream: it is accepted only from a face the
+            // Interest was forwarded to (an out-record of this entry) and only
+            // with the nonce that out-record last sent (NFD `onIncomingNack`).
+            // Any other face naming a pending Interest would otherwise end a
+            // fetch with a reason of its own choosing, or steer the failover.
+            // The upstream has answered: its out-record says so, for the
+            // strategy that waits on the others and for the fallback below.
+            let origin = self.strategy.pit.with_entry_mut(&token, |e| {
+                match e
+                    .out_records
+                    .iter_mut()
+                    .find(|r| r.face_id == ctx.face_id.0)
+                {
+                    None => Err("no out-record"),
+                    Some(r) if Some(r.last_nonce) != nack_nonce => Err("nonce differs"),
+                    Some(r) => {
+                        r.nacked = Some(upstream_reason);
+                        Ok(r.last_nonce)
+                    }
+                }
+            });
+            match origin {
+                None => {
+                    debug!(target: t::FWD_PIT, face=%ctx.face_id, name=%name, "nack for unknown PIT entry, dropping");
+                    return;
+                }
+                Some(Err(why)) => {
+                    debug!(target: t::FWD_PIT, face=%ctx.face_id, name=%name, reason=why,
+                           "nack dropped: only a face this Interest was forwarded to, echoing the nonce it was sent, may Nack it");
+                    return;
+                }
+                Some(Ok(nonce)) => nonce,
+            }
+        };
 
         let fib_entry_arc = self.strategy.fib.lpm(&name);
         let fib_entry_ref = fib_entry_arc.as_deref();
@@ -666,19 +677,7 @@ impl PacketDispatcher {
             // are told the least severe reason among them (NFD `ProcessNackTraditional`) instead
             // of timing out.
             ForwardingAction::Nack(_) | ForwardingAction::Suppress => {
-                let all_nacked = self.strategy.pit.with_entry(&token, |e| {
-                    e.out_records
-                        .iter()
-                        .map(|r| r.nacked)
-                        .collect::<Option<smallvec::SmallVec<[ndn_packet::NackReason; 4]>>>()
-                        .and_then(|all| all.into_iter().min_by_key(nack_severity))
-                });
-                match all_nacked.flatten() {
-                    Some(reason) => self.nack_downstreams(&token, reason).await,
-                    None => {
-                        debug!(target: t::FWD_STRATEGY, "nack held: an upstream may still answer")
-                    }
-                }
+                self.nack_downstreams(&token).await
             }
             ForwardingAction::ForwardAfter { .. } | ForwardingAction::Broadcast => {
                 debug!(target: t::FWD_STRATEGY, "nack suppressed by strategy");
@@ -686,41 +685,66 @@ impl PacketDispatcher {
         }
     }
 
-    /// Take the PIT entry `token` and tell every downstream that waited on it the Nack
-    /// `upstream_reason`, each with its own Interest and PitToken back.
-    async fn nack_downstreams(&self, token: &PitToken, upstream_reason: ndn_packet::NackReason) {
-        let Some((_, entry)) = self.strategy.pit.remove(token) else {
+    /// Once every upstream of the PIT entry `token` has Nacked, take the entry and tell every
+    /// downstream that waited on it the least severe reason among them, each with its own
+    /// Interest and PitToken back. The check and the removal are one step: between two, a
+    /// Data could answer the entry and a new Interest install another at the same key, and
+    /// that one would be taken and Nacked.
+    async fn nack_downstreams(&self, token: &PitToken) {
+        let all_nacked = |e: &ndn_store::PitEntry| {
+            e.out_records
+                .iter()
+                .map(|r| r.nacked)
+                .collect::<Option<smallvec::SmallVec<[ndn_packet::NackReason; 4]>>>()
+                .and_then(|all| all.into_iter().min_by_key(nack_severity))
+        };
+        let Some(entry) = self
+            .strategy
+            .pit
+            .remove_if(token, |e| all_nacked(e).is_some())
+        else {
+            debug!(target: t::FWD_STRATEGY, "nack held: an upstream may still answer");
+            return;
+        };
+        let Some(upstream_reason) = all_nacked(&entry) else {
             return;
         };
         let mut told: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
         for r in &entry.in_records {
-            let face_id = FaceId(r.face_id);
             if told.contains(&r.face_id) {
                 continue;
             }
             told.push(r.face_id);
-            if !self.nacks_allowed_on_face(face_id) {
-                debug!(target: t::FWD_STRATEGY, face=%face_id, "nack propagation suppressed on multi-access/ad-hoc in-record face");
-                continue;
-            }
-            // A refusal is told to local downstreams only (see `refuse`); a non-local one
-            // learns that this path has nothing usable, as from any other upstream.
-            let reason = if upstream_reason.refusal().is_some() && !self.is_local_face(face_id) {
-                ndn_packet::NackReason::NoRoute
-            } else {
-                upstream_reason
-            };
-            // Each downstream gets its own Interest (its nonce, selectors and parameters) and
-            // its PitToken back, as a refusal this node makes does.
-            let interest = ndn_packet::Nack::interest_wire(
-                &entry.name,
-                &r.selector,
-                r.nonce,
-                r.parameters.as_ref(),
-            );
-            self.nack_downstream(face_id, interest, r.lp_pit_token.clone(), reason)
-                .await;
+            self.nack_in_record(&entry.name, r, upstream_reason).await;
         }
+    }
+
+    /// Tell the downstream of in-record `r` of the entry `name` the upstream's Nack
+    /// `upstream_reason`, with its own Interest and PitToken back.
+    async fn nack_in_record(
+        &self,
+        name: &ndn_packet::Name,
+        r: &ndn_store::InRecord,
+        upstream_reason: ndn_packet::NackReason,
+    ) {
+        let face_id = FaceId(r.face_id);
+        if !self.nacks_allowed_on_face(face_id) {
+            debug!(target: t::FWD_STRATEGY, face=%face_id, "nack propagation suppressed on multi-access/ad-hoc in-record face");
+            return;
+        }
+        // A refusal is told to local downstreams only (see `refuse`); a non-local one
+        // learns that this path has nothing usable, as from any other upstream.
+        let reason = if upstream_reason.refusal().is_some() && !self.is_local_face(face_id) {
+            ndn_packet::NackReason::NoRoute
+        } else {
+            upstream_reason
+        };
+        // Each downstream gets its own Interest (its nonce, selectors and parameters) and
+        // its PitToken back, as a refusal this node makes does.
+        let interest =
+            ndn_packet::Nack::interest_wire(name, &r.selector, r.nonce, r.parameters.as_ref());
+        self.nack_downstream(face_id, interest, r.lp_pit_token.clone(), reason)
+            .await;
     }
 
     async fn data_pipeline(&self, mut ctx: PacketContext) {

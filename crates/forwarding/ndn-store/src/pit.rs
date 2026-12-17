@@ -207,6 +207,23 @@ pub struct OutRecord {
     /// The reason this upstream's Nack for the Interest gave (NFD `OutRecord::setIncomingNack`);
     /// `None` while it has not Nacked. Sending the Interest to the upstream again clears it.
     pub nacked: Option<ndn_packet::NackReason>,
+    /// The nonces of the Interests sent to this upstream whose in-records
+    /// still wait (one per ask; bounded by the in-records). A face that
+    /// answers its own Interests is asked once per downstream, each with its
+    /// own nonce, and its Nack answers that one ask
+    /// ([`Pit::take_nacked_ask`]).
+    pub asks: SmallVec<[u32; 2]>,
+}
+
+/// What a Nack for one ask did ([`Pit::take_nacked_ask`]).
+#[derive(Debug)]
+pub enum NackedAsk {
+    /// Another ask to the upstream is still pending: the Nack answered this
+    /// one alone, whose in-record (of the entry named) was taken out.
+    Taken(Arc<Name>, InRecord),
+    /// It was the last pending ask: the upstream's out-record is Nacked and
+    /// the entry is left whole.
+    Last,
 }
 
 pub struct PitEntry {
@@ -383,12 +400,18 @@ impl PitEntry {
                 existing.last_nonce = nonce;
                 existing.sent_at = sent_at;
                 existing.nacked = None;
+                let in_records = &self.in_records;
+                existing
+                    .asks
+                    .retain(|n| *n != nonce && in_records.iter().any(|r| r.nonce == *n));
+                existing.asks.push(nonce);
             }
             None => self.out_records.push(OutRecord {
                 face_id,
                 last_nonce: nonce,
                 sent_at,
                 nacked: None,
+                asks: smallvec::smallvec![nonce],
             }),
         }
     }
@@ -762,6 +785,127 @@ impl Pit {
             self.notify_remove(e);
         }
         out
+    }
+
+    /// Remove the entry at `token` if `pred` holds for it, under one shard
+    /// lock: a check then a separate remove would race a new entry inserted
+    /// at the same key in between, and remove that one. Returns the removed
+    /// entry (the observer is told).
+    pub fn remove_if(
+        &self,
+        token: &PitToken,
+        pred: impl FnOnce(&PitEntry) -> bool,
+    ) -> Option<PitEntry> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = self
+            .entries
+            .remove_if(token, |_, e| pred(e))
+            .map(|(_, e)| e);
+        #[cfg(target_arch = "wasm32")]
+        let out = {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.get(token).is_some_and(pred) {
+                entries.remove(token)
+            } else {
+                None
+            }
+        };
+        if let Some(e) = out.as_ref() {
+            self.notify_remove(e);
+        }
+        out
+    }
+
+    /// Take the in-record of the Interest from `face_id` with `nonce` out of
+    /// the entry at `token`, under one shard lock: `face_id`'s in-records go,
+    /// and the entry with them if no in-record remains (the observer is told).
+    /// Returns whether that in-record was there; when it is not (a PIT match
+    /// already answered it, or the entry at `token` is another Interest's) the
+    /// entry is left as it is.
+    pub fn take_in_record(&self, token: &PitToken, face_id: u64, nonce: u32) -> bool {
+        let mut present = false;
+        let mut take = |e: &mut PitEntry| {
+            present = e
+                .in_records
+                .iter()
+                .any(|r| r.face_id == face_id && r.nonce == nonce);
+            if present {
+                e.in_records.retain(|r| r.face_id != face_id);
+            }
+            present && e.in_records.is_empty()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = self
+            .entries
+            .remove_if_mut(token, |_, e| take(e))
+            .map(|(_, e)| e);
+        #[cfg(target_arch = "wasm32")]
+        let out = {
+            let mut entries = self.entries.lock().unwrap();
+            let emptied = entries.get_mut(token).is_some_and(take);
+            if emptied { entries.remove(token) } else { None }
+        };
+        if let Some(e) = out.as_ref() {
+            self.notify_remove(e);
+        }
+        present
+    }
+
+    /// A Nack from `upstream`, a face that answers its own Interests, for the
+    /// ask it was sent with `nonce`, under one shard lock. While another ask
+    /// to `upstream` is still pending, the Nack answers this ask alone: the
+    /// in-record with that nonce is taken out ([`NackedAsk::Taken`]), and the
+    /// entry with it if no in-record remains (the observer is told). For the
+    /// last pending ask the upstream has answered the entry: its out-record
+    /// is marked Nacked with `reason` and nothing is taken
+    /// ([`NackedAsk::Last`]). `None`, leaving the entry as it is, when `nonce`
+    /// names no pending in-record asked of `upstream`.
+    pub fn take_nacked_ask(
+        &self,
+        token: &PitToken,
+        upstream: u64,
+        nonce: u32,
+        reason: ndn_packet::NackReason,
+    ) -> Option<NackedAsk> {
+        let mut outcome = None;
+        let mut take = |e: &mut PitEntry| {
+            let Some(i) = e.in_records.iter().position(|r| r.nonce == nonce) else {
+                return false;
+            };
+            let Some(out) = e
+                .out_records
+                .iter_mut()
+                .find(|r| r.face_id == upstream && r.asks.contains(&nonce))
+            else {
+                return false;
+            };
+            let in_records = &e.in_records;
+            out.asks
+                .retain(|n| *n != nonce && in_records.iter().any(|r| r.nonce == *n));
+            if out.asks.is_empty() {
+                out.nacked = Some(reason);
+                outcome = Some(NackedAsk::Last);
+                return false;
+            }
+            let record = e.in_records.remove(i);
+            outcome = Some(NackedAsk::Taken(Arc::clone(&e.name), record));
+            e.in_records.is_empty()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = self
+            .entries
+            .remove_if_mut(token, |_, e| take(e))
+            .map(|(_, e)| e);
+        #[cfg(target_arch = "wasm32")]
+        let out = {
+            let mut entries = self.entries.lock().unwrap();
+            let emptied = entries.get_mut(token).is_some_and(take);
+            if emptied { entries.remove(token) } else { None }
+        };
+        if let Some(e) = out.as_ref() {
+            self.notify_remove(e);
+        }
+        outcome
     }
 
     /// Drain expired PIT entries with their full entry state. Forwarders use

@@ -2626,3 +2626,148 @@ mod answer_tests {
         assert!(pit.contains(&key));
     }
 }
+
+/// A CS hit takes only its own Interest's in-record
+/// ([`crate::stages::cs::take_hit_in_record`]), with the stages called in the
+/// order the parallel pipeline can interleave them.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cs_hit_tests {
+    use super::*;
+    use crate::stages::cs::{CsInsertStage, CsLookupStage, take_hit_in_record};
+    use ndn_packet::encode::{DataBuilder, InterestBuilder};
+    use ndn_packet::{Data, Interest, Name, Selector};
+    use ndn_store::{AdmitAllPolicy, LruCs, PersistentState};
+
+    const A: u64 = 1;
+    const C: u64 = 2;
+    const UP: u64 = 9;
+
+    fn check_stage(pit: &Arc<Pit>) -> PitCheckStage {
+        PitCheckStage {
+            pit: Arc::clone(pit),
+            face_table: Arc::new(ndn_transport::FaceTable::new()),
+            dead_nonce_list: None,
+            validator: None,
+            replay_guard: None,
+        }
+    }
+
+    fn interest_ctx(name: &Name, face: u64) -> PacketContext {
+        let wire = InterestBuilder::new(name.clone()).build();
+        let interest = Interest::decode(wire.clone()).unwrap();
+        let mut ctx = PacketContext::new(wire, FaceId(face), 0);
+        ctx.name = Some(Arc::clone(&interest.name));
+        ctx.packet = DecodedPacket::Interest(Box::new(interest));
+        ctx
+    }
+
+    async fn pit_check(check: &PitCheckStage, name: &Name, face: u64) -> PacketContext {
+        match check.process(interest_ctx(name, face)).await {
+            Action::Continue(ctx) => ctx,
+            _ => panic!("the Interest from face {face} passes the PIT check"),
+        }
+    }
+
+    /// The CS lookup and, on a hit, whether it answers: the faces it sends to.
+    async fn cs_lookup(lookup: &CsLookupStage, pit: &Pit, ctx: PacketContext) -> Vec<FaceId> {
+        match lookup.process(ctx).await {
+            Action::Satisfy(ctx) if take_hit_in_record(pit, &ctx) => ctx.out_faces.to_vec(),
+            Action::Satisfy(_) => Vec::new(),
+            _ => panic!("the CS holds the Data"),
+        }
+    }
+
+    /// A passes the PIT check; D matches A's entry and enters the CS; C
+    /// passes the PIT check with a new entry; A's CS lookup hits, then C's.
+    /// A gets D once (from the match), C once (from its hit).
+    #[tokio::test]
+    async fn a_late_hit_for_an_answered_interest_leaves_the_next_askers_entry() {
+        let pit = Arc::new(Pit::new());
+        let cs = Arc::new(LruCs::new(1024 * 1024));
+        let check = check_stage(&pit);
+        let matcher = PitMatchStage {
+            pit: Arc::clone(&pit),
+            dead_nonce_list: None,
+        };
+        let insert = CsInsertStage {
+            cs: Arc::clone(&cs) as Arc<dyn ndn_store::ErasedContentStore>,
+            admission: Arc::new(AdmitAllPolicy),
+            admit_unverified: false,
+        };
+        let lookup = CsLookupStage {
+            cs: Arc::clone(&cs) as Arc<dyn ndn_store::ErasedContentStore>,
+            validator: None,
+        };
+        let name: Name = "/m1/race".parse().unwrap();
+
+        let a = pit_check(&check, &name, A).await;
+
+        let wire = DataBuilder::new(name.clone(), b"d")
+            .freshness(std::time::Duration::from_secs(60))
+            .build();
+        let mut d = PacketContext::new(wire.clone(), FaceId(UP), 0);
+        d.name = Some(Arc::new(name.clone()));
+        d.packet = DecodedPacket::Data(Box::new(Data::decode(wire).unwrap()));
+        let Action::Continue(mut d) = matcher.process(d) else {
+            panic!("D matches A's entry");
+        };
+        assert_eq!(d.out_faces.to_vec(), vec![FaceId(A)], "the match answers A");
+        d.verified = true;
+        insert.process(d).await;
+
+        let c = pit_check(&check, &name, C).await;
+
+        assert!(
+            cs_lookup(&lookup, &pit, a).await.is_empty(),
+            "A's late hit answered A a second time"
+        );
+        assert_eq!(
+            cs_lookup(&lookup, &pit, c).await,
+            vec![FaceId(C)],
+            "C's hit did not answer C"
+        );
+        assert!(
+            !pit.contains(&PitToken::from_interest(&name)),
+            "C's answered entry stayed"
+        );
+    }
+
+    /// A hit answers its own asker only: another downstream waiting on the
+    /// entry and a persistent subscriber keep their in-records.
+    #[tokio::test]
+    async fn a_hit_keeps_the_other_downstreams_in_records() {
+        let pit = Arc::new(Pit::new());
+        let name: Name = "/m1/keep".parse().unwrap();
+        let token = PitToken::from_interest(&name);
+        let mut asker = interest_ctx(&name, A);
+        let DecodedPacket::Interest(i) = &asker.packet else {
+            unreachable!()
+        };
+        let nonce = i.nonce().unwrap();
+        let now = now_ns();
+        let mut entry = PitEntry::new(Arc::new(name.clone()), now, 4000);
+        entry.add_in_record(A, nonce, now + 4_000_000_000, None, Selector::default());
+        entry.add_in_record(C, 77, now + 4_000_000_000, None, Selector::default());
+        entry.add_in_record_with_persistent(
+            3,
+            88,
+            now + 4_000_000_000,
+            None,
+            Selector::default(),
+            Some(PersistentState {
+                data_count_remaining: 4,
+                reap_at: now + 60_000_000_000,
+                subscription_id: None,
+            }),
+            None,
+        );
+        pit.insert(token, entry);
+        asker.pit_token = Some(token);
+
+        assert!(take_hit_in_record(&pit, &asker), "the hit answers A");
+        let left: Vec<u64> = pit
+            .with_entry(&token, |e| e.in_records.iter().map(|r| r.face_id).collect())
+            .expect("the hit removed the entry other downstreams wait on");
+        assert_eq!(left, vec![C, 3]);
+    }
+}

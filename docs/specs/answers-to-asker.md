@@ -104,6 +104,15 @@ downstreams that aggregated behind a face issued no tokens were all waiting on o
 Interest and a private answer satisfies only one. A failover to any other face resends the
 entry's Interest once, from the face of the in-record it was sent for.
 
+A Nack from a token-receiving face answers one ask, not the entry. The face's out-record
+keeps the nonce of each ask sent to it whose in-record still waits, and the Nack is accepted
+only when its Interest carries one of them. While another ask to that face is still
+pending, only the in-record with the Nack's nonce is released and told the Nack; the other
+askers keep waiting on the face, and the out-record is not marked Nacked. The Nack to the
+last pending ask is the face's answer to the entry and is handled as any upstream's (the
+strategy's failover, then the entry's Nack once every upstream has Nacked). A Nack from any
+other face keeps NFD's per-entry handling.
+
 ## 4. No aggregation toward an answering face
 
 If a PIT entry already holds an out-record to a token-receiving face, an Interest from a

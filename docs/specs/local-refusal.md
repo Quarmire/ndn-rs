@@ -274,7 +274,10 @@ A forwarder that receives a Nack carrying `170`–`176` from an upstream handles
    pending fetch with a reason of its own choosing, or steer the failover. Every way the
    forwarder sends an Interest upstream (the strategy's choice, a `NextHopFaceId` pin, a
    scheduled forward, a reflexive reverse route) makes the face an upstream by recording an
-   out-record, so its Nack is accepted.
+   out-record, so its Nack is accepted. A face that answers its own Interests is asked once
+   per downstream, each with that downstream's nonce: its Nack is accepted with the nonce of
+   any ask to it whose in-record still waits, and while another ask to it is pending it
+   releases and Nacks only that in-record ([answers-to-asker.md §3](answers-to-asker.md)).
 2. The forwarding strategy sees the refusal as **NoRoute**: that upstream has nothing usable,
    and another upstream might. This also applies to any reason code the forwarder does not
    know. If the strategy retries another upstream, no Nack goes downstream. The Interest sent
