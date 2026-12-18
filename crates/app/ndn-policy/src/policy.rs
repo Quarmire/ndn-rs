@@ -738,11 +738,11 @@ impl Policy {
         let signer = match self.inner.trust.authenticate(&wire).await {
             TrustVerdict::Ok(s) => s,
             TrustVerdict::Unproven(want) => {
-                self.pend(&wire, &name, &w, face, want.clone(), env.signer);
+                self.pend(&wire, &name, &w, face, want.clone(), env.signer)?;
                 return Ok(Admitted::Pending { want });
             }
             TrustVerdict::Refused(e) if lagging(&e) => {
-                self.pend(&wire, &name, &w, face, Vec::new(), env.signer);
+                self.pend(&wire, &name, &w, face, Vec::new(), env.signer)?;
                 Self::evidence_push(&mut self.st(), name.clone(), e.clone());
                 return Ok(Admitted::Pending { want: Vec::new() });
             }
@@ -761,7 +761,8 @@ impl Policy {
     }
 
     /// Keep an unproven copy, within the quotas; the oldest unpinned copy of the same
-    /// source goes first.
+    /// source goes first. `RetryLater` 32 when nothing unpinned can make room: the copy is
+    /// not kept.
     fn pend(
         &self,
         wire: &Bytes,
@@ -770,7 +771,7 @@ impl Policy {
         face: Option<u64>,
         want: Vec<Name>,
         claimed: [u8; 32],
-    ) {
+    ) -> Result<(), Refused> {
         let trust_gen = self.inner.trust.generation(&claimed);
         let mut st = self.st();
         st.pending.retain(|p| p.wire != *wire);
@@ -819,8 +820,8 @@ impl Policy {
                         32,
                         format!("{name}: the pending set is full of pinned copies"),
                     );
-                    Self::evidence_push(&mut st, name.clone(), e);
-                    return;
+                    Self::evidence_push(&mut st, name.clone(), e.clone());
+                    return Err(e);
                 };
                 let old = st.pending.remove(i).map(|p| p.name);
                 if let Some(old) = old {
@@ -844,6 +845,7 @@ impl Policy {
             claimed,
             trust_gen,
         });
+        Ok(())
     }
 
     /// A fetch of `name` failed: the pending copies awaiting it are dropped to the evidence

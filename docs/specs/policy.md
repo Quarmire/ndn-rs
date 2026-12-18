@@ -66,7 +66,9 @@ policy versions.
    whose step 2 is `Unproven` wait in the **pending set** (4,096 copies, 64 MiB; 256 copies and
    4 MiB per `W` and per face) and are retried when the key's or context's generation moves
    (`Admitted::Pending`); a failed fetch they await drops them to the evidence ring
-   (`Policy::fetch_failed`). A Name a pending judge or a hold awaits is pinned.
+   (`Policy::fetch_failed`). A Name a pending judge or a hold awaits is pinned; the oldest
+   unpinned copy of a full quota goes first, and a copy no unpinned copy can make room for
+   is refused `RetryLater` 32 (not kept).
 2. **Authentic signer** (`Trust::authenticate`, through `Validator::authenticate_durable`):
    the signature verifies under an anchored walk, K is certified under the context governing
    `W`, the schema permits K for the Name, and the signer digest in `O_WSEQ` equals K's

@@ -1121,3 +1121,27 @@ async fn pa41_a_pending_copy_a_judge_awaits_is_pinned() {
     d.policy.refresh().await.unwrap();
     assert!(valid(&d.judge(&bd).await));
 }
+
+/// L8: a copy the pending set cannot keep (its source's quota is all pinned) is refused
+/// `RetryLater` 32, not reported kept.
+#[tokio::test]
+async fn pa42_a_copy_the_pending_set_drops_is_refused() {
+    let f = flow().await;
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.policy.set_caps(Caps {
+        pending_per_source: 1,
+        ..Caps::DEFAULT
+    });
+    let (p2, _, _) = awaited(&f, &d).await;
+    let g = ghosts(&f, 1).remove(0);
+    let e = d.admit(&g).await.unwrap_err();
+    assert!(is(&e, ndn_refusal::NextStep::RetryLater, 32), "{e:?}");
+    let pending: Vec<Name> = d
+        .policy
+        .st()
+        .pending
+        .iter()
+        .map(|x| x.name.clone())
+        .collect();
+    assert_eq!(pending, vec![p2.name().clone()]);
+}
