@@ -713,6 +713,19 @@ impl Policy {
         let env = envelope(&wire)?;
         let name = env.name.name().clone();
         let w = env.name.writer();
+        // D3.6: only a key of the owner's person signs a pol version. A copy whose KeyLocator
+        // names a key outside W's namespace can never be one, whatever it verifies under, so it
+        // is refused here: no authority work, and no pending slot under W's quota (step 2
+        // would park it as a lagging-context copy).
+        if env.kind == KIND_POL
+            && let Ok(data) = ndn_packet::Data::decode(wire.clone())
+            && let Some(key) = data.sig_info().and_then(|s| s.key_locator_name())
+            && !key.has_prefix(&w)
+        {
+            let e = refusal::not_owner(&name);
+            Self::evidence_push(&mut self.st(), name, e.clone());
+            return Err(e);
+        }
         // A pol body is read now: a malformed one, or one over the wire limit, is refused
         // before storage (FixRequest 36 / 41; A4).
         if env.kind == KIND_POL

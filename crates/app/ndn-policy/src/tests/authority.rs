@@ -636,6 +636,40 @@ async fn ps2_readmit_by_rid_and_from() {
     assert!(valid(&d.judge(&b1).await));
 }
 
+/// D3.6 at admission (po20): a well-formed `pol` copy at `O`'s Name, continuing `O`'s version,
+/// whose KeyLocator names a key outside `O`'s namespace — a writer's, adding a friend — is
+/// refused 43 before step 2, every time: it is never parked in the pending set (whose per-`W`
+/// quota is `O`'s) as a lagging-context copy, and nothing of it is held.
+#[tokio::test]
+async fn pa40_a_writers_pol_copy_at_the_owners_name_is_refused_at_admission() {
+    let s = setup().await;
+    let wire = raw(
+        &s.pp.bob.signer(),
+        &Raw {
+            prefix: super::prefix(&n("/o"), b"pol", &oid(&n("/o"), "photos")),
+            kind: KIND_POL,
+            parents: vec![s.pv.name().clone()],
+            policy: None,
+            digest: s.pp.bob.digest(),
+            lane: 0,
+            seq: 1,
+            wprev: None,
+            value: body(&[&s.pp.bob, &s.pp.carol]).encode().to_vec(),
+        },
+    );
+    let v = ndn_packet::Data::decode(wire.clone()).unwrap().name;
+    s.d.take(&[s.pv_wire()]).await;
+    for _ in 0..2 {
+        let e = s.d.admit(&wire).await.unwrap_err();
+        assert!(is(&e, FixRequest, 43), "{e:?}");
+    }
+    assert!(s.d.objects.store().copies(&v).unwrap().is_empty());
+    assert_eq!(
+        s.d.policy.policy_heads(&s.p).await.unwrap(),
+        vec![s.pv.clone()]
+    );
+}
+
 #[tokio::test]
 async fn ps3_a_look_alike_policy_changes_nothing() {
     let s = setup().await;
