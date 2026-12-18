@@ -628,7 +628,7 @@ pub fn check_cut(
             revoking: adding.iter().map(Name::to_string).collect(),
         });
     }
-    check_cut_names(cut)?;
+    check_cut_names(ctx.namespace(), cut)?;
     if cut.key_digest().is_none() {
         return Err(BumpError::CutWithoutKeyDigest {
             key: key.to_string(),
@@ -643,23 +643,36 @@ pub fn check_cut(
 }
 
 /// Refuse `cut` unless every name it lists (range prefixes, exact names,
-/// tip prefixes) is in its key's device log ([`device_log_of`]).
-pub(crate) fn check_cut_names(cut: &RevocationCut) -> Result<(), BumpError> {
+/// tip prefixes) is in its key's device log ([`device_log_of`]). An exact
+/// name may also be a `pol` version of `namespace` (`<namespace>/32=pol/…`):
+/// the policy owner's revoke flow lists its checkpoint versions there
+/// (SHAPES-DATA-CORE §13.3 D3.9 step 4). Those are signed by unrevoked
+/// keys, so the listing re-admits nothing the revoked key signed;
+/// `ndn-policy` reads it as the hold's manifest.
+pub(crate) fn check_cut_names(namespace: &Name, cut: &RevocationCut) -> Result<(), BumpError> {
     let key = cut.key();
     let log = device_log_of(key);
-    let listed = cut
+    let pol = namespace
+        .clone()
+        .append_component(NameComponent::keyword(Bytes::from_static(b"pol")));
+    let outside = |name: &Name| BumpError::CutOutsideLog {
+        key: key.to_string(),
+        name: name.to_string(),
+        log: log.to_string(),
+    };
+    let prefixes = cut
         .ranges()
         .iter()
         .map(|r| &r.prefix)
-        .chain(cut.exact())
         .chain(cut.tips().iter().map(|t| &t.prefix));
-    for name in listed {
+    for name in prefixes {
         if !name.has_prefix(&log) {
-            return Err(BumpError::CutOutsideLog {
-                key: key.to_string(),
-                name: name.to_string(),
-                log: log.to_string(),
-            });
+            return Err(outside(name));
+        }
+    }
+    for name in cut.exact() {
+        if !name.has_prefix(&log) && !name.has_prefix(&pol) {
+            return Err(outside(name));
         }
     }
     Ok(())

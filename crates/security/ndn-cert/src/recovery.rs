@@ -1583,7 +1583,7 @@ fn carried_cut_faults(ctx: &SignedTrustContext) -> Vec<DroppedCut> {
                     cut.key()
                 )
             } else {
-                crate::context_update::check_cut_names(cut)
+                crate::context_update::check_cut_names(ctx.namespace(), cut)
                     .err()?
                     .to_string()
             };

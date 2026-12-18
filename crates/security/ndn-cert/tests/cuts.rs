@@ -840,6 +840,64 @@ async fn a_cut_of_tips_needs_no_manifest() {
     ));
 }
 
+/// The full name of a packet under `prefix`: `<prefix>/note/<digest>`.
+fn full_under(prefix: &Name, digest: u8) -> Name {
+    prefix
+        .clone()
+        .append("note")
+        .append_implicit_digest([digest; 32])
+}
+
+/// The policy owner's revoke flow publishes the revocation of one of its
+/// keys listing its checkpoint versions by full name (SHAPES-DATA-CORE
+/// §13.3 D3.9 step 4, the manifest `ndn-policy`'s `ContextRevocations`
+/// reads): an exact name under the namespace's `32=pol` is listed beside
+/// the device log. Under another keyword, under another namespace's
+/// `32=pol`, or as a tip there, it is still refused.
+#[tokio::test]
+async fn a_cut_lists_its_namespaces_policy_versions_exactly() {
+    let root_dev = RootDevice::new().await;
+    let v1 = root_dev.held();
+    let ctx = open(&v1);
+    let adding = [phone()];
+    let keyword = |ns: &str, kw: &'static [u8]| {
+        n(ns).append_component(NameComponent::keyword(Bytes::from_static(kw)))
+    };
+
+    let mut cut = tip_cut_of(&phone(), 4, PHONE_SEED);
+    let checkpoint = full_under(&keyword("/home/bob", b"pol"), 9);
+    assert!(cut.readmit(checkpoint.clone()).unwrap());
+    ndn_cert::check_cut(&ctx, &adding, &cut).unwrap();
+    let v2 = revoke_with(&root_dev, &v1, &phone(), &cut).await;
+    let carried = open(&v2);
+    assert_eq!(
+        carried.revocation_cut(&phone()).map(|c| c.exact().to_vec()),
+        Some(vec![checkpoint])
+    );
+
+    for outside in [
+        full_under(&keyword("/home/bob", b"obj"), 9),
+        full_under(&keyword("/home/alice", b"pol"), 9),
+    ] {
+        let mut cut = tip_cut_of(&phone(), 4, PHONE_SEED);
+        assert!(cut.readmit(outside.clone()).unwrap());
+        assert!(
+            matches!(
+                ndn_cert::check_cut(&ctx, &adding, &cut),
+                Err(BumpError::CutOutsideLog { .. })
+            ),
+            "{outside}"
+        );
+    }
+    let mut tip_there = RevocationCut::new(phone());
+    tip_there.add_tip(&keyword("/home/bob", b"pol"), 3, [3; 32]);
+    tip_there.set_key_digest(public_key_digest(&public_key(PHONE_SEED)));
+    assert!(matches!(
+        ndn_cert::check_cut(&ctx, &adding, &tip_there),
+        Err(BumpError::CutOutsideLog { .. })
+    ));
+}
+
 /// A tip names a log of the revoked key's own device: one under another
 /// device's log, outside the log, or above it is refused before anything is
 /// signed, with the name, the log, and what to do — in a revocation, and
