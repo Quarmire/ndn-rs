@@ -817,6 +817,28 @@ impl Policy {
             .chain(st.auth.values().filter_map(|a| a.hold.clone()).flatten())
             .chain(st.pins.iter().cloned())
             .collect();
+        // A pin may come from anyone's data naming the copy (V6), so pinned copies are
+        // protected only up to half of each quota, the oldest first: junk pinned by an
+        // attacker cannot hold every slot a source's (or the device's) legitimate copies need.
+        let protected: HashSet<Name> = {
+            let half = |n: usize| n.div_ceil(2);
+            let mut per_source: HashMap<&Name, usize> = HashMap::new();
+            let mut all = 0usize;
+            st.pending
+                .iter()
+                .filter(|p| pinned.contains(&p.name))
+                .filter(|p| {
+                    let c = per_source.entry(&p.w).or_default();
+                    let keep = *c < half(caps.pending_per_source) && all < half(caps.pending);
+                    if keep {
+                        *c += 1;
+                        all += 1;
+                    }
+                    keep
+                })
+                .map(|p| p.name.clone())
+                .collect()
+        };
         let over = |st: &State, f: &dyn Fn(&Pending) -> bool, n: usize, b: usize| {
             let (c, o) = st
                 .pending
@@ -846,7 +868,7 @@ impl Policy {
                 let Some(i) = st
                     .pending
                     .iter()
-                    .position(|p| f(p) && !pinned.contains(&p.name))
+                    .position(|p| f(p) && !protected.contains(&p.name))
                 else {
                     let e = refusal::refused(
                         ndn_refusal::NextStep::RetryLater,

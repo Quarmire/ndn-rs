@@ -1190,6 +1190,47 @@ async fn pa42_a_copy_the_pending_set_drops_is_refused() {
     assert_eq!(pending, vec![p2.name().clone()]);
 }
 
+/// V6: junk an attacker pins (its own data names the junk as `pv`, so judging that data
+/// pins it) cannot hold every slot of `/o`'s pending quota: a legitimate lagging copy of
+/// `/o` still waits.
+#[tokio::test]
+async fn pa56_attacker_pins_cannot_fill_a_source_s_quota() {
+    let f = flow().await;
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.policy.set_caps(Caps {
+        pending_per_source: 4,
+        ..Caps::DEFAULT
+    });
+    let mallory = Pen::new(&f.pp.mallory);
+    let ghost = Key::new("/o/admin/ghost/KEY/7", 77);
+    for i in 0..4u64 {
+        let g = raw(
+            &ghost.signer(),
+            &Raw {
+                prefix: super::prefix(&n("/o"), b"pol", &oid(&n("/o"), "photos")),
+                kind: KIND_POL,
+                parents: vec![f.pv.name().clone()],
+                policy: None,
+                digest: ghost.digest(),
+                lane: 0,
+                seq: i + 1,
+                wprev: None,
+                value: body(&[&f.pp.mallory]).encode().to_vec(),
+            },
+        );
+        d.admit(&g).await.unwrap();
+        let gv =
+            VersionName::parse(Name::clone(&ndn_packet::Data::decode(g).unwrap().name)).unwrap();
+        let (md, mw) = mallory
+            .data(&gv, &oid(&n("/mallory"), &format!("m{i}")), b"m")
+            .await;
+        d.take(&[mw]).await;
+        assert_eq!(unproven(&d.judge(&md).await), vec![gv.name().clone()]);
+    }
+    let (p2, _, _) = awaited(&f, &d).await;
+    assert!(d.policy.st().pending.iter().any(|x| x.name == *p2.name()));
+}
+
 /// L7 (build note 14) through `Policy`: a put killed between the ledger's `signed` record
 /// and the store apply is stored again by `Policy::open`, through `admit`; a replay that
 /// `admit` refuses keeps its ledger record (retried at the next open), its reason in the
