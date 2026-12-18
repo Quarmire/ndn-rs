@@ -459,3 +459,59 @@ None of it is dropped:
 - The naming hash is needed before the first chunk is encoded.
 - A piece Name can hold other contents (`insert` admits any Data), so its arrival list
   stays.
+
+### Stage 3: `m1`, the real write path
+
+Measured by ndn-sim's `store_cost` (stage 3 commit 8) over ndn-rs `c406a988`: release,
+200 rounds, interleaved round robin, on an AMD EPYC 7532 32-Core Processor (64 threads,
+`lscpu`), loadavg 20.77 / 18.51 / 13.29 before, 19.27 / 18.26 / 13.26 after. Medians and p99
+in µs; under this load judge by medians.
+
+- **m1** is the real write path, timed as one sample: `Objects::put` (signing through
+  `LocalSigner`, every version on one `LocalLedger` claim of the policy's stream, under an
+  in-force version of the writer's own policy), `Policy::admit` of its wire, `Policy::judge`
+  (`Valid`), `Policy::heads` of its object (it is the winner), `Objects::value`. Its parts
+  are timed inside the same sample.
+- **stage-2 path** is `Objects::put` + `value` on objects with no `Policy`: no admission,
+  judge or heads. The ledger is in it (stage 2's inline reservation is gone).
+- **ledger reserve** is `LocalLedger::reserve` of one position on a claim of its own, timed
+  alone; `put` pays it once per version. The ledger's `signed` record is one `apply` inside
+  `put`, not timed apart.
+- **heap** is `Heap::put` (`durable: Some(false)`) + `kept`.
+
+| Store | Size | heap put+kept | stage-2 path | m1 total | m1 put | m1 admit | m1 judge | m1 heads | m1 value |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| MemoryStore | 1 KiB | 76.7 / 153.5 | 112.3 / 198.7 | 708.8 / 1,429.4 | 105.1 / 243.1 | 247.5 / 563.4 | 237.8 / 363.8 | 110.2 / 133.5 | 7.3 / 17.5 |
+| MemoryStore | 64 KiB | 267.9 / 388.2 | 413.4 / 607.1 | 973.1 / 1,563.6 | 281.2 / 417.6 | 226.4 / 493.4 | 227.8 / 410.2 | 109.6 / 141.8 | 121.4 / 161.6 |
+| MemoryStore | 1 MiB | 3,206.0 / 9,896.2 | 5,671.8 / 14,399.1 | 6,292.6 / 12,345.7 | 3,391.9 / 9,627.2 | 234.6 / 386.2 | 233.0 / 352.5 | 110.1 / 125.4 | 2,305.6 / 2,906.5 |
+| fjall | 1 KiB | 102.0 / 3,884.4 | 158.9 / 2,313.6 | 784.1 / 3,004.7 | 155.5 / 2,352.0 | 264.0 / 492.1 | 240.6 / 364.8 | 111.1 / 126.0 | 10.7 / 18.2 |
+| fjall | 64 KiB | 358.6 / 514.7 | 580.8 / 9,389.3 | 1,162.3 / 6,492.4 | 412.5 / 5,742.2 | 246.2 / 442.7 | 232.3 / 411.0 | 110.0 / 124.8 | 154.2 / 209.0 |
+| fjall | 1 MiB | 4,530.6 / 15,587.0 | 7,551.1 / 26,866.0 | 7,900.9 / 14,228.1 | 4,550.3 / 9,304.3 | 262.7 / 679.8 | 240.1 / 760.7 | 110.6 / 195.2 | 2,764.1 / 3,535.2 |
+
+`ledger reserve`: MemoryStore 4.9 / 13.9, fjall 20.8 / 105,007.8 (the fjall p99 is
+consistent with the synced write of a new `R`, one per 64 positions, under load; not
+profiled). `Store::insert` + `fetch` of 1 KiB: MemoryStore 9.8 / 54.7, fjall 41.3 / 89.1.
+
+Ratios to heap, medians:
+
+| Store | Size | m1 total | stage-2 path | m1 put + value (no authority) |
+|---|---|---:|---:|---:|
+| MemoryStore | 1 KiB | 9.24× | 1.46× | 1.47× |
+| MemoryStore | 64 KiB | 3.63× | 1.54× | 1.50× |
+| MemoryStore | 1 MiB | 1.96× | 1.77× | 1.78× |
+| fjall | 1 KiB | 7.69× | 1.56× | 1.63× |
+| fjall | 64 KiB | 3.24× | 1.62× | 1.58× |
+| fjall | 1 MiB | 1.74× | 1.67× | 1.61× |
+
+The authority's work (admit + judge + heads) is about 0.56–0.62 ms per version on both
+stores, the same at every size; it dominates m1 at 1 KiB and 64 KiB. Heap's `put` + `kept`
+does no per-version judge.
+
+**Q5 (SHAPES-DATA-CORE §13.3) is open: the owner's decision.** The recommendation reads
+"restate the gate, unless m1 shows 64 KiB above 1.5× heap". Evaluated: m1 at 64 KiB is 3.63×
+(MemoryStore) and 3.24× (fjall) heap, above 1.5×, so the recommendation's own condition for
+restating the gate does not hold. Most of that excess is the authority's fixed ≈ 0.6 ms, which
+a piece redesign would not remove; the piece path alone (m1 put + value) is 1.50× and 1.58×.
+Against the restated gate's "≤ 2× heap" for values over 64 KiB, m1 is inside at 1 MiB (1.96×,
+1.74×) and outside at 64 KiB (3.63×, 3.24×). Until the owner decides, nothing outside ndn-sim
+depends on the piece format.
