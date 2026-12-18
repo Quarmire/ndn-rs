@@ -60,6 +60,9 @@ pub trait Trust: Send + Sync {
     /// Whether this device marked the key with this digest: a durable suspect mark lists
     /// the digest (D3.9's flow marks every key first).
     fn marked(&self, key_digest: &[u8; 32]) -> bool;
+    /// The self-certifying person namespace (`/user/<0xA1: …>`) `name` lies in, when no
+    /// held context covers it: it is adopted only by name, from its genesis.
+    fn unheld_namespace(&self, name: &Name) -> Option<Name>;
 }
 
 /// [`Trust`] over [`Validator::authenticate_durable`], with no fetcher: a missing
@@ -251,5 +254,9 @@ impl Trust for ValidatorTrust {
         self.validator
             .suspect_marks()
             .is_some_and(|m| m.suspected_digest(key_digest).is_some())
+    }
+
+    fn unheld_namespace(&self, name: &Name) -> Option<Name> {
+        self.validator.keyring().unheld_personal_namespace(name)
     }
 }

@@ -766,9 +766,11 @@ impl Policy {
                 return Ok(Admitted::Pending { want });
             }
             TrustVerdict::Refused(e) if lagging(&e) => {
-                self.pend(&wire, &name, &w, face, Vec::new(), env.signer)?;
+                // ndf_7: a listed writer's unheld self-certifying context is adopted by name.
+                let want = self.context_want(&w).await.unwrap_or_default();
+                self.pend(&wire, &name, &w, face, want.clone(), env.signer)?;
                 Self::evidence_push(&mut self.st(), name.clone(), e.clone());
-                return Ok(Admitted::Pending { want: Vec::new() });
+                return Ok(Admitted::Pending { want });
             }
             TrustVerdict::Refused(e) => {
                 Self::evidence_push(&mut self.st(), name, e.clone());

@@ -147,6 +147,9 @@ impl Trust for Counted {
     fn marked(&self, key_digest: &[u8; 32]) -> bool {
         self.inner.marked(key_digest)
     }
+    fn unheld_namespace(&self, name: &Name) -> Option<Name> {
+        self.inner.unheld_namespace(name)
+    }
 }
 
 impl TestSigner {

@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use bytes::Bytes;
 use ndn_object::{KIND_DATA_MIN, KIND_POL, VersionName};
-use ndn_packet::Name;
+use ndn_packet::{Name, NameComponent};
 use ndn_refusal::Refused;
 use ndn_security::RecordBound;
+use ndn_security::trust_context::TRUST_CONTEXT_KEYWORD;
 use ndn_sync::StoreOp;
 use sha2::{Digest, Sha256};
 
@@ -79,16 +81,56 @@ impl Policy {
         verdict
     }
 
+    /// ndf_7: the Names that adopt writer `w`'s trust context by name — its genesis
+    /// (`<W>/32=trust-context/v=1`) and the RDR metadata naming its newest version — when
+    /// `w` is a self-certifying person namespace no held context covers and some in-force
+    /// `pol` version held here lists `w` as a writer. Anything else adopts nothing.
+    pub(crate) async fn context_want(&self, w: &Name) -> Option<Vec<Name>> {
+        let ns = self.inner.trust.unheld_namespace(w)?;
+        // The held pol versions listing ns, by policy; then whether one of them is in force.
+        let listing: Vec<(PolicyId, Name)> = {
+            let st = self.st();
+            st.vers
+                .iter()
+                .filter(|(_, x)| {
+                    x.kind == KIND_POL
+                        && matches!(&x.body, Body::Full(b) if b.writers.contains(&ns))
+                })
+                .filter_map(|(n, x)| Some((x.policy_id()?, n.clone())))
+                .collect()
+        };
+        let mut listed = false;
+        for (p, n) in listing {
+            if self.ensure_auth(&p).await.is_ok()
+                && self
+                    .st()
+                    .auth
+                    .get(&p)
+                    .is_some_and(|a| a.inforce.contains(&n))
+            {
+                listed = true;
+                break;
+            }
+        }
+        let kw = |k: &'static [u8]| NameComponent::keyword(Bytes::from_static(k));
+        let ctx = ns.append_component(kw(TRUST_CONTEXT_KEYWORD));
+        listed.then(|| {
+            vec![
+                ctx.clone().append_component(NameComponent::version(1)),
+                ctx.append_component(kw(b"metadata")),
+            ]
+        })
+    }
+
     async fn judge_once(&self, v: &VersionName, ensured: Option<&PolicyId>) -> Verdict {
         let name = v.name().clone();
         if !self.st().vers.contains_key(&name) {
             let _ = self.index_stored(&name, false).await;
         }
         let Some(ver) = self.st().vers.get(&name).cloned() else {
-            return Verdict::Unproven {
-                want: vec![name],
-                why: None,
-            };
+            let mut want = self.context_want(&v.writer()).await.unwrap_or_default();
+            want.push(name);
+            return Verdict::Unproven { want, why: None };
         };
         let Some(p) = ver.policy_id() else {
             return Verdict::Refused(refusal::not_in_force(&name, &name));

@@ -80,7 +80,10 @@ policy versions.
    key the context revokes, or a lapsed or suspected key, `AskOwner` 38; no held context
    certifies the key, or its namespace is not adopted, `AskOwner` 33; schema refuses
    `AskOwner` 34; a missing certificate or context `Unproven` (≤ 4 Names on `V`'s own chain).
-   Only 33 and 34 wait as lagging.
+   Only 33 and 34 wait as lagging. ndf_7 gate: when `W` is a self-certifying namespace not
+   held and a held in-force `pol` version lists `W` as a writer, `judge` of an unheld `V`
+   (and a pending copy) wants `<W>/32=trust-context/v=1` and `<W>/32=trust-context/32=metadata`
+   first, adopted by name from the genesis; otherwise nothing of `W` is wanted.
 3. **Own namespace.** `Signer.person` = `W`, else `FixRequest` 38. A `pol` version whose
    signer is not `O` is refused 43 at admission (step 5's rule, before storage).
 4. **Policy reference** (non-`pol`): `O_POLICY` names `Pv`; `p` = (`Pv`'s `W`, `pid`). During

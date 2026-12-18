@@ -751,3 +751,68 @@ async fn pj10_only_a_lagging_context_waits() {
     let e = d.admit(&w).await.unwrap_err();
     assert!(is(&e, FixRequest, 37), "{e:?}");
 }
+
+/// A version Name under writer `w` that no device holds.
+fn unheld_version(w: &Name) -> VersionName {
+    let o = super::world::oid(w, "d");
+    VersionName::parse(
+        prefix(w, b"obj", &o).append_component(ndn_packet::NameComponent::new(
+            162,
+            Bytes::from(vec![1; 32]),
+        )),
+    )
+    .unwrap()
+}
+
+/// ndf_7: judging an unheld version whose writer is an unheld self-certifying namespace
+/// listed as a writer by an in-force `pol` version held here wants that namespace's
+/// context by name (genesis, then the newest's metadata) before the version; an unlisted
+/// one wants only the version, and its context is never taken except from its genesis.
+#[tokio::test]
+async fn pj11_a_listed_self_certifying_writer_s_context_is_wanted() {
+    set_clock(1_000);
+    let pp = people();
+    let d = Device::new(&pp, &pp.k3).await;
+    let owner = Device::new(&pp, &pp.k2).await;
+    let dave = ndn_security::self_certifying::self_certifying_name(&[9; 32]);
+    let eve = ndn_security::self_certifying::self_certifying_name(&[8; 32]);
+    let mut b = body(&[&pp.bob]);
+    b.writers.push(dave.clone());
+    b.writers.sort();
+    let (_, pv) = owner.create(&oid(&n("/o"), "photos"), b).await;
+    d.take(&[owner.wire(pv.name())]).await;
+    d.policy.refresh().await.unwrap();
+    let ctx = |ns: &Name| {
+        ns.clone()
+            .append_component(ndn_packet::NameComponent::keyword(Bytes::from_static(
+                b"trust-context",
+            )))
+    };
+    let v = unheld_version(&dave);
+    match d.judge(&v).await {
+        Verdict::Unproven { want, .. } => assert_eq!(
+            want,
+            vec![
+                ctx(&dave).append_component(ndn_packet::NameComponent::version(1)),
+                ctx(&dave).append_component(ndn_packet::NameComponent::keyword(
+                    Bytes::from_static(b"metadata")
+                )),
+                v.name().clone(),
+            ]
+        ),
+        other => panic!("{other:?}"),
+    }
+    let u = unheld_version(&eve);
+    match d.judge(&u).await {
+        Verdict::Unproven { want, .. } => assert_eq!(want, vec![u.name().clone()], "not listed"),
+        other => panic!("{other:?}"),
+    }
+    // A context for Dave not from its genesis is refused.
+    let forged = std::sync::Arc::new(
+        ndn_security::SignedTrustContext::hierarchical(dave.clone()).with_version(2),
+    );
+    assert!(matches!(
+        d.keyring.adopt(forged),
+        Err(ndn_security::AdoptRefusal::GenesisRequired { .. })
+    ));
+}
