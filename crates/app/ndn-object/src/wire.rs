@@ -625,7 +625,9 @@ pub struct Envelope {
 
 /// The Data, Name and `OBJECT` of a version copy: admissible, decoded, its `VersionDigest`
 /// and the Name–`OBJECT` rules checked (no signature, no authority).
-pub(crate) fn read_version(wire: &Bytes) -> Result<(ndn_packet::Data, VersionName, Object), Refused> {
+pub(crate) fn read_version(
+    wire: &Bytes,
+) -> Result<(ndn_packet::Data, VersionName, Object), Refused> {
     let data = crate::store::admissible(wire)?;
     let v = VersionName::parse((*data.name).clone())?;
     let empty = Bytes::new();

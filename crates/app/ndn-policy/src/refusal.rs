@@ -12,12 +12,57 @@ pub(crate) fn refused(class: NextStep, n: u8, why: String) -> Refused {
     }
 }
 
+/// `FixRequest` 34: a version drops a writer without a removal, or a parent's entry.
+pub(crate) fn dropped(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        34,
+        format!(
+            "{why}; a policy version carries every removal entry and readmit of its parents \
+             byte-identical and removes a writer only with a P_REMOVE entry: restore it"
+        ),
+    )
+}
+
 /// `FixRequest` 36: a malformed `POLICY` or `CUT`, or a bound broken.
 pub(crate) fn malformed(why: impl std::fmt::Display) -> Refused {
     refused(
         NextStep::FixRequest,
         36,
         format!("{why}; the POLICY is not well-formed or breaks a bound (policy.md, Wire): fix it"),
+    )
+}
+
+/// `FixRequest` 37: the signature does not verify.
+pub(crate) fn bad_signature(name: &Name, why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        37,
+        format!("{name}: the signature does not verify ({why}); drop the copy and fetch another"),
+    )
+}
+
+/// `FixRequest` 38: a key writes outside its own namespace.
+pub(crate) fn not_own(name: &Name, person: &Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        38,
+        format!(
+            "{name} is signed by a key of {person}, who writes only under its own namespace; \
+             refuse the version"
+        ),
+    )
+}
+
+/// `FixRequest` 39: `WPREV` is not a lower position of the same stream.
+pub(crate) fn bad_chain(name: &Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        39,
+        format!(
+            "{name}: its WPREV is not a lower position of its own stream; a WPREV names the \
+             previous version of the same key, policy and lane: refuse the version"
+        ),
     )
 }
 
@@ -33,6 +78,51 @@ pub(crate) fn readmit_unnamed(person: &Name) -> Refused {
     )
 }
 
+/// `FixRequest` 42: a `removal_cut` bound that cannot be used.
+pub(crate) fn bad_bound(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        42,
+        format!("{why}; give a bound by stream positions (upto) instead"),
+    )
+}
+
+/// `FixRequest` 43: a `pol`, `acl`, `key` or `cap` version not signed by the owner.
+pub(crate) fn not_owner(name: &Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        43,
+        format!(
+            "{name} is a pol, acl, key or cap version not signed by a device of the policy's \
+             owner; only the owner signs those: refuse it"
+        ),
+    )
+}
+
+/// `FixRequest` 46: the signer digest in `O_WSEQ` is not the verifying key's.
+pub(crate) fn wrong_signer(name: &Name, why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        46,
+        format!(
+            "{name}: {why}; a version names the Ed25519 key that signs it in O_WSEQ: refuse \
+             the copy"
+        ),
+    )
+}
+
+/// `FixRequest` 47: `ratify` with more than 16 keys, or with its own key among them.
+pub(crate) fn too_many_keys(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        47,
+        format!(
+            "{why}; ratify takes at most the 16 keys one checkpoint names, signed by a key \
+             outside them: revoke more in several runs, each published before the next"
+        ),
+    )
+}
+
 /// `Upgrade` 32: an unknown critical field or role.
 pub(crate) fn upgrade(why: impl std::fmt::Display) -> Refused {
     refused(
@@ -40,4 +130,131 @@ pub(crate) fn upgrade(why: impl std::fmt::Display) -> Refused {
         32,
         format!("{why}; upgrade ndn-policy to read it"),
     )
+}
+
+/// `RetryLater` 32: the policy is at its storage cap.
+pub(crate) fn at_cap(name: &Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        32,
+        format!(
+            "{name}: its policy holds the most pol envelopes of unrevoked keys; try again \
+             after the owner revokes a key, or start a new policy"
+        ),
+    )
+}
+
+/// `RetryLater` 33: the proof fetch budget is spent.
+pub(crate) fn budget_spent(name: &Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        33,
+        format!(
+            "proving {name} needed more than 256 unheld links on one path; judge again when a \
+             link on its path arrives"
+        ),
+    )
+}
+
+/// `FixLocal` 34: a revocation source cannot read.
+pub(crate) fn source_unreadable(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixLocal,
+        34,
+        format!("a revocation source cannot read ({why}); repair it, then judge again"),
+    )
+}
+
+/// `FixLocal` 1: a local record cannot be read, or a local operation failed.
+pub(crate) fn local(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixLocal,
+        1,
+        format!("{why}; repair the local store and reopen"),
+    )
+}
+
+/// `AskOwner` 33: the key is not of `W`'s context.
+pub(crate) fn foreign_key(name: &Name, why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        33,
+        format!(
+            "{name}: its key is not certified under the trust context governing its writer \
+             ({why}); ask the owner for the current context"
+        ),
+    )
+}
+
+/// `AskOwner` 34: the schema refuses the key for the Name (`SchemaRefused`).
+pub(crate) fn schema_refused(name: &Name, why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        34,
+        format!(
+            "{name}: the schema does not permit its key for this Name ({why}); ask the owner \
+             to give the key a role that may write it"
+        ),
+    )
+}
+
+/// `AskOwner` 35: the named policy version is not in force.
+pub(crate) fn not_in_force(name: &Name, pv: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        35,
+        format!(
+            "{name} names the policy version {pv}, which is not in force; ask the owner for a \
+             version in force"
+        ),
+    )
+}
+
+/// `AskOwner` 36: the oid is outside the policy's scope.
+pub(crate) fn out_of_scope(name: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        36,
+        format!("{name} is outside the scope of its policy; ask the owner to widen it"),
+    )
+}
+
+/// `AskOwner` 37: not a writer (`NotWriter`).
+pub(crate) fn not_writer(name: &Name, w: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        37,
+        format!("{name}: {w} is not a writer of its policy; ask the owner to add them"),
+    )
+}
+
+/// `AskOwner` 38: the key is revoked and the position outside its cut (`Revoked`).
+pub(crate) fn revoked(name: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        38,
+        format!(
+            "{name} is signed by a revoked key, outside what its revocation keeps; ask the \
+             owner whether it was theirs"
+        ),
+    )
+}
+
+/// `AskOwner` 39: the writer is removed and the position outside the cut (`Removed`).
+pub(crate) fn removed(name: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        39,
+        format!(
+            "{name}: its writer is removed from the policy and the version is outside the \
+             removal's cut; ask the owner to readmit them"
+        ),
+    )
+}
+
+/// Whether `e` only reflects this device's lagging context (`AskOwner` 33 or 34): such a
+/// copy waits in the pending set (AuthReview18 M1).
+pub(crate) fn lagging(e: &Refused) -> bool {
+    e.reason == Reason::new(NextStep::AskOwner, 33)
+        || e.reason == Reason::new(NextStep::AskOwner, 34)
 }

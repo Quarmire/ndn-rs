@@ -39,7 +39,11 @@ async fn oa2_admitted_since_tails_every_stored_version_durably() {
         .await
         .unwrap();
     let (names, next) = a.admitted_since(start);
-    assert_eq!(names, vec![p.name().clone(), d.name().clone()], "versions, not pieces");
+    assert_eq!(
+        names,
+        vec![p.name().clone(), d.name().clone()],
+        "versions, not pieces"
+    );
     // The same bytes again add nothing.
     a.admit(s.fetch(p.name()).unwrap().unwrap()).unwrap();
     assert_eq!(a.admitted_since(next), (Vec::new(), next));

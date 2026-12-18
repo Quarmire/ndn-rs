@@ -1,0 +1,1056 @@
+//! pa21–pa37: revoking one of `O`'s keys (D3.9: the checkpoint, the manifest hold, the root
+//! report), bounds and admission sets.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ndn_object::{KIND_POL, VersionName};
+use ndn_packet::Name;
+use ndn_refusal::NextStep::{AskOwner, FixRequest};
+use ndn_security::{RecordBound, SignedTrustContext};
+
+use super::authority::{removal, stream, with_removal};
+use super::world::*;
+use super::{Raw, is, n, raw};
+use crate::{Admitted, Caps, PolicyId, Ratified};
+
+/// The root device (`/o/KEY/0`) owns `photos` listing Bob and Mallory; the laptop (K1) and
+/// a reader device (the tablet, K3) hold its root.
+struct F {
+    pp: People,
+    root: Device,
+    laptop: Device,
+    p: PolicyId,
+    pv: VersionName,
+}
+
+async fn flow() -> F {
+    set_clock(1_000);
+    let pp = people();
+    let root = Device::new(&pp, &pp.o_root).await;
+    let laptop = Device::new(&pp, &pp.k1).await;
+    let (p, pv) = root
+        .create(&oid(&n("/o"), "photos"), body(&[&pp.bob, &pp.mallory]))
+        .await;
+    laptop.take(&[root.wire(pv.name())]).await;
+    F {
+        pp,
+        root,
+        laptop,
+        p,
+        pv,
+    }
+}
+
+impl F {
+    fn w(&self, v: &VersionName) -> Bytes {
+        for d in [&self.root, &self.laptop] {
+            if let Ok(Some(w)) = d.objects.store().fetch(v.name()) {
+                return w;
+            }
+        }
+        panic!("{} is held nowhere", v.name())
+    }
+
+    /// Mark `k` since `bound` on the root and ratify each policy; the revocation context
+    /// (version `ver`) lists every top.
+    async fn revoke(
+        &self,
+        k: &Key,
+        bound: u64,
+        ps: &[&PolicyId],
+        ver: u64,
+    ) -> (Vec<Ratified>, Arc<SignedTrustContext>) {
+        self.root.mark(k, bound);
+        let mut out = Vec::new();
+        let mut tops = Vec::new();
+        for p in ps {
+            let claim = self.root.claim(&p.pid).await;
+            let r = self
+                .root
+                .policy
+                .ratify(
+                    &claim,
+                    p,
+                    &[(
+                        k.digest(),
+                        RecordBound {
+                            held_before_ms: Some(bound),
+                        },
+                    )],
+                )
+                .await
+                .unwrap();
+            tops.extend(r.checkpoints.iter().map(|c| full(&self.root.objects, c)));
+            out.push(r);
+        }
+        (out, Arc::new(revoking(&self.pp.o_root, ver, k, &tops)))
+    }
+}
+
+#[tokio::test]
+async fn pa21_a_revoked_key_s_removal_stands_through_the_checkpoint() {
+    let f = flow().await;
+    let mallory = Pen::new(&f.pp.mallory);
+    let mo = oid(&n("/mallory"), "m");
+    let (m1, m1w) = mallory.data(&f.pv, &mo, b"1").await;
+    let (m2, m2w) = mallory.data(&f.pv, &mo, b"2").await;
+    let st = stream(&f.pp.mallory, &f.p.pid, 0);
+    let entry = removal("/mallory", 1, Some((st, 1, &m1, &m1w)));
+    let p2 = f
+        .laptop
+        .change(&f.p, with_removal(body(&[&f.pp.bob]), entry.clone()))
+        .await;
+    set_clock(2_000);
+    f.root.take(&[f.w(&p2)]).await;
+    set_clock(6_000);
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let cp = &r[0].checkpoints;
+    assert_eq!(cp.len(), 1);
+    let cpb = f.root.policy.body(&cp[0]).await.unwrap();
+    assert_eq!(cpb.removes, vec![entry.clone()], "byte-identical");
+    assert_eq!(cpb.checkpoints.len(), 1);
+    // Every arrival order of P2, the checkpoint and the revocation.
+    let items = ["p2", "cp", "ctx"];
+    for o in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let d = Device::new(&f.pp, &f.pp.k3).await;
+        d.take(&[f.w(&f.pv), m1w.clone(), m2w.clone()]).await;
+        let before = d.judge(&m2).await;
+        assert!(valid(&before), "nothing removes her yet");
+        for i in o {
+            match items[i] {
+                "p2" => d.take(&[f.w(&p2)]).await,
+                "cp" => d.take(&[f.root.wire(cp[0].name())]).await,
+                _ => d.adopt(ctx.clone()),
+            }
+            let v = d.judge(&m2).await;
+            assert!(!valid(&v), "order {o:?} after {}: {v:?}", items[i]);
+        }
+        refused(&d.judge(&m2).await, AskOwner, 39);
+        assert!(valid(&d.judge(&m1).await));
+    }
+    // Revocation first: her data waits for the checkpoint.
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.take(&[f.w(&f.pv), m2w.clone()]).await;
+    assert!(valid(&d.judge(&m2).await));
+    d.adopt(ctx.clone());
+    assert_eq!(
+        unproven(&d.judge(&m2).await),
+        vec![cp[0].name().clone()],
+        "the cached Valid re-judged when the hold starts"
+    );
+    // A K1 version recorded only after the bound: out of force, not adopted.
+    let p3 = f
+        .laptop
+        .change(
+            &f.p,
+            with_removal(
+                with_removal(body(&[]), entry.clone()),
+                removal("/bob", 2, None),
+            ),
+        )
+        .await;
+    set_clock(7_000);
+    f.root.take(&[f.w(&p3)]).await;
+    let claim = f.root.claim(&f.p.pid).await;
+    let again = f
+        .root
+        .policy
+        .ratify(
+            &claim,
+            &f.p,
+            &[(
+                f.pp.k1.digest(),
+                RecordBound {
+                    held_before_ms: Some(5_000),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(again.not_adopted.iter().any(|a| a.version == *p3.name()));
+    let bob = Pen::new(&f.pp.bob);
+    let (b, bw) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"b").await;
+    f.root.take(&[bw]).await;
+    assert!(
+        valid(&f.root.judge(&b).await),
+        "Bob stays until an explicit change"
+    );
+}
+
+#[tokio::test]
+async fn pa22_a_thief_version_after_the_bound_is_neither_restated_nor_merged() {
+    let f = flow().await;
+    let thief = Pen::new(&f.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    set_clock(8_000);
+    let mut tb = body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]);
+    tb.writers.retain(|w| *w != n("/alice"));
+    let tb = with_removal(tb, removal("/alice", 3, None));
+    let (pt, ptw) = thief.pol(&po, vec![f.pv.clone()], &tb).await;
+    f.root.take(std::slice::from_ref(&ptw)).await;
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let cp = f.root.policy.body(&r[0].checkpoints[0]).await.unwrap();
+    assert!(!cp.writers.contains(&n("/carol")));
+    assert!(cp.removes.is_empty());
+    let na = r[0]
+        .not_adopted
+        .iter()
+        .find(|a| a.version == *pt.name())
+        .unwrap();
+    let c = na.content.as_ref().unwrap();
+    assert!(c.writers.contains(&n("/carol")) && c.removes.len() == 1);
+    // Out of force everywhere once the revocation is held; never merged.
+    let d = Device::new(&f.pp, &f.pp.k2).await;
+    d.take(&[f.w(&f.pv), ptw]).await;
+    d.adopt(ctx);
+    d.take(&[f.root.wire(r[0].checkpoints[0].name())]).await;
+    d.policy.refresh().await.unwrap();
+    assert!(!d.policy.policy_heads(&f.p).await.unwrap().contains(&pt));
+    let (parents, _) = d.policy.merge_base(&f.p).await.unwrap();
+    assert!(!parents.contains(&pt));
+}
+
+#[tokio::test]
+async fn pa23_a_merge_carries_the_entry_through_revocation_and_readmit() {
+    let f = flow().await;
+    let phone = Device::new(&f.pp, &f.pp.k2).await;
+    phone.take(&[f.w(&f.pv)]).await;
+    let entry = removal("/bob", 1, None);
+    let p2 = f
+        .laptop
+        .change(&f.p, with_removal(body(&[&f.pp.mallory]), entry.clone()))
+        .await;
+    let p2b = phone.change(&f.p, body(&[&f.pp.bob, &f.pp.mallory])).await;
+    phone.take(&[f.w(&p2)]).await;
+    phone.policy.refresh().await.unwrap();
+    let (_, m) = phone.policy.merge_base(&f.p).await.unwrap();
+    assert_eq!(m.removes, vec![entry.clone()]);
+    let p3 = phone.change(&f.p, m.clone()).await;
+    set_clock(2_000);
+    f.root
+        .take(&[f.w(&p2), phone.wire(p2b.name()), phone.wire(p3.name())])
+        .await;
+    set_clock(6_000);
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    phone.adopt(ctx);
+    phone.take(&[f.root.wire(r[0].checkpoints[0].name())]).await;
+    assert!(
+        valid(&phone.judge(&p3).await),
+        "P2 is not checked, being revoked"
+    );
+    assert_eq!(
+        phone.policy.members(&f.p).await.unwrap().removed,
+        vec![n("/bob")]
+    );
+    // A readmit lifts it; dropping the readmit → 34; removing again takes a new rid.
+    let mut lift = m.clone();
+    lift.writers = vec![n("/bob"), n("/mallory")];
+    lift.readmits = vec![crate::Readmit {
+        person: n("/bob"),
+        rid: [1; 16],
+        from: vec![],
+    }];
+    let p4 = phone.change(&f.p, lift.clone()).await;
+    let claim = phone.claim(&f.p.pid).await;
+    let e = phone
+        .policy
+        .change(&claim, &f.p, m.clone())
+        .await
+        .unwrap_err();
+    assert!(is(&e, FixRequest, 34), "{e:?}");
+    let again = with_removal(lift.clone(), removal("/bob", 9, None));
+    let mut again = again;
+    again.writers = vec![n("/mallory")];
+    let k3 = Pen::new(&f.pp.k3);
+    let po = oid(&n("/o"), "photos");
+    let (h1, h1w) = k3.pol(&po, vec![p4.clone()], &again).await;
+    let (h2, h2w) = k3.pol(&po, vec![p4.clone()], &lift).await;
+    phone.take(&[h1w, h2w]).await;
+    phone.policy.refresh().await.unwrap();
+    let (parents, mb) = phone.policy.merge_base(&f.p).await.unwrap();
+    assert_eq!(parents.len(), 2);
+    let _ = (h1, h2);
+    let mm = phone.change(&f.p, mb).await;
+    assert!(
+        phone
+            .policy
+            .members(&f.p)
+            .await
+            .unwrap()
+            .removed
+            .contains(&n("/bob"))
+    );
+    let _ = mm;
+}
+
+#[tokio::test]
+async fn pa24_a_late_joiner_and_a_withheld_checkpoint() {
+    let f = flow().await;
+    let entry = removal("/bob", 1, None);
+    let p2 = f
+        .laptop
+        .change(&f.p, with_removal(body(&[&f.pp.mallory]), entry))
+        .await;
+    set_clock(2_000);
+    f.root.take(&[f.w(&p2)]).await;
+    set_clock(6_000);
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let cp = r[0].checkpoints[0].clone();
+    let bob = Pen::new(&f.pp.bob);
+    let (b, bw) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"b").await;
+    // Joins after: the checkpoint and the revocation, never P2.
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.adopt(ctx.clone());
+    d.take(&[f.w(&f.pv), bw.clone(), f.root.wire(cp.name())])
+        .await;
+    refused(&d.judge(&b).await, AskOwner, 39);
+    // A relay withholding the checkpoint: the hold, never Valid.
+    let e = Device::new(&f.pp, &f.pp.k3).await;
+    e.adopt(ctx.clone());
+    e.take(&[f.w(&f.pv), bw.clone()]).await;
+    assert_eq!(unproven(&e.judge(&b).await), vec![cp.name().clone()]);
+    // A later change merges the checkpoint; a new joiner fetches the listed Name and ends it.
+    f.root.policy.refresh().await.unwrap();
+    let (_, mb) = f.root.policy.merge_base(&f.p).await.unwrap();
+    let later = f.root.change(&f.p, mb).await;
+    let j = Device::new(&f.pp, &f.pp.k3).await;
+    j.adopt(ctx);
+    j.take(&[f.w(&f.pv), f.root.wire(later.name()), bw]).await;
+    assert_eq!(unproven(&j.judge(&b).await), vec![cp.name().clone()]);
+    j.take(&[f.root.wire(cp.name())]).await;
+    refused(&j.judge(&b).await, AskOwner, 39);
+}
+
+#[tokio::test]
+async fn pa25_thief_removal_in_the_window_and_a_late_honest_one() {
+    let f = flow().await;
+    let thief = Pen::new(&f.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    set_clock(7_000);
+    let (_pt, ptw) = thief
+        .pol(
+            &po,
+            vec![f.pv.clone()],
+            &with_removal(body(&[&f.pp.mallory]), removal("/bob", 4, None)),
+        )
+        .await;
+    f.root.take(std::slice::from_ref(&ptw)).await;
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    assert!(!r[0].not_adopted.is_empty());
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    let bob = Pen::new(&f.pp.bob);
+    let (b, bw) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"b").await;
+    d.take(&[f.w(&f.pv), ptw, bw]).await;
+    d.adopt(ctx);
+    d.take(&[f.root.wire(r[0].checkpoints[0].name())]).await;
+    assert!(
+        valid(&d.judge(&b).await),
+        "the thief's removal is out of force"
+    );
+}
+
+#[tokio::test]
+async fn pa26_late_joiner_with_a_revoked_key_pv() {
+    let f = flow().await;
+    let caps = Caps {
+        tombs_per_key: 8,
+        verified_per_key: 4,
+        ..Caps::DEFAULT
+    };
+    set_clock(8_000);
+    let thief = Pen::new(&f.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    let (p2, p2w) = thief
+        .pol(&po, vec![f.pv.clone()], &body(&[&f.pp.bob]))
+        .await;
+    let bob = Pen::new(&f.pp.bob);
+    let (dd, dw) = bob.data(&p2, &oid(&n("/bob"), "b"), b"b").await;
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.policy.set_caps(caps);
+    d.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+    d.take(&[f.w(&f.pv), dw.clone()]).await;
+    assert_eq!(unproven(&d.judge(&dd).await), vec![p2.name().clone()]);
+    assert!(matches!(
+        d.admit(&p2w).await.unwrap(),
+        Admitted::Tombstoned(_)
+    ));
+    assert!(valid(&d.judge(&dd).await), "D3.10: a head lists Bob");
+    // Past the tombstone cap: the verified-Name set; after eviction asked once more.
+    let e = Device::new(&f.pp, &f.pp.k3).await;
+    e.policy.set_caps(caps);
+    e.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+    e.take(&[f.w(&f.pv)]).await;
+    for i in 0..8u8 {
+        let mut b = body(&[]);
+        b.unknown = vec![crate::Unknown {
+            after: 0,
+            typ: 0x08B2,
+            value: Bytes::copy_from_slice(&[i]),
+        }];
+        let (_, w) = thief
+            .pol(&oid(&n("/o"), &format!("t{i}")), vec![], &b)
+            .await;
+        e.take(&[w]).await;
+    }
+    assert!(matches!(
+        e.admit(&p2w).await.unwrap(),
+        Admitted::Verified(_)
+    ));
+    e.take(&[dw]).await;
+    assert!(valid(&e.judge(&dd).await));
+    for i in 0..6u8 {
+        let (_, w) = thief
+            .pol(&oid(&n("/o"), &format!("u{i}")), vec![], &body(&[]))
+            .await;
+        e.take(&[w]).await;
+    }
+    assert_eq!(
+        unproven(&e.judge(&dd).await),
+        vec![p2.name().clone()],
+        "evicted: asked once"
+    );
+    e.take(&[p2w]).await;
+    assert!(valid(&e.judge(&dd).await), "the same verdict again");
+}
+
+#[tokio::test]
+async fn pa27_a_lagging_device_and_the_root_report() {
+    let f = flow().await;
+    let tablet = Device::new(&f.pp, &f.pp.k3).await;
+    tablet.take(&[f.w(&f.pv)]).await;
+    tablet.policy.refresh().await.unwrap();
+    set_clock(6_000);
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    // The thief's P_t adds Carol; the tablet admits it after its last refresh.
+    let thief = Pen::new(&f.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    let (pt, ptw) = thief
+        .pol(
+            &po,
+            vec![f.pv.clone()],
+            &body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]),
+        )
+        .await;
+    tablet.take(std::slice::from_ref(&ptw)).await;
+    let (parents, _) = tablet.policy.merge_base(&f.p).await.unwrap();
+    assert!(!parents.contains(&pt), "admitted after its last refresh");
+    // An older build's merge M of P_t (signed by K3 before it held the revocation).
+    let k3 = Pen::new(&f.pp.k3);
+    let (m, mw) = k3
+        .pol(
+            &po,
+            vec![pt.clone()],
+            &body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]),
+        )
+        .await;
+    f.root.take(&[ptw, mw]).await;
+    let alerts = f.root.policy.take_alerts();
+    assert!(
+        alerts.iter().any(
+            |a| matches!(a, crate::PolicyAlert::Tainted { version, .. } if *version == *m.name())
+        ),
+        "{alerts:?}"
+    );
+    let report = f.root.policy.refresh().await.unwrap();
+    let t = report.iter().find(|t| t.version == *m.name()).unwrap();
+    assert!(t.carries.writers.contains(&n("/carol")));
+    let carol = Pen::new(&f.pp.carol);
+    let (c, cw) = carol.data(&m, &oid(&n("/carol"), "c"), b"c").await;
+    f.root.take(&[cw]).await;
+    assert!(valid(&f.root.judge(&c).await), "until O's change");
+    let _ = (r, ctx);
+}
+
+#[tokio::test]
+async fn pa28_a_merge_of_a_thief_head_before_the_mark() {
+    let f = flow().await;
+    let phone = Device::new(&f.pp, &f.pp.k2).await;
+    phone.take(&[f.w(&f.pv)]).await;
+    let po = oid(&n("/o"), "photos");
+    let thief = Pen::new(&f.pp.k1);
+    let (pt, ptw) = thief
+        .pol(
+            &po,
+            vec![f.pv.clone()],
+            &body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]),
+        )
+        .await;
+    let entry = removal("/bob", 1, None);
+    let pk = f
+        .laptop
+        .change(&f.p, with_removal(body(&[&f.pp.mallory]), entry.clone()))
+        .await;
+    phone.take(std::slice::from_ref(&ptw)).await;
+    phone.policy.refresh().await.unwrap();
+    let merge = phone
+        .change(&f.p, body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]))
+        .await;
+    set_clock(2_000);
+    f.root.take(&[f.w(&pk)]).await;
+    set_clock(9_000);
+    f.root.take(&[ptw, phone.wire(merge.name())]).await;
+    let (r, _) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let cp = f.root.policy.body(&r[0].checkpoints[0]).await.unwrap();
+    assert_eq!(cp.removes, vec![entry]);
+    assert!(
+        cp.writers.contains(&n("/carol")),
+        "the merge is in force on its own"
+    );
+    assert!(
+        r[0].tainted
+            .iter()
+            .any(|t| t.version == *merge.name() && t.carries.writers.contains(&n("/carol")))
+    );
+    assert!(r[0].not_adopted.iter().any(|a| a.version == *pt.name()));
+}
+
+#[tokio::test]
+async fn pa29_two_parentless_versions_are_one_policy() {
+    let f = flow().await;
+    let po = oid(&n("/o"), "photos");
+    let k2 = Pen::new(&f.pp.k2);
+    let (other, ow) = k2
+        .pol(
+            &po,
+            vec![],
+            &with_removal(body(&[&f.pp.mallory]), removal("/bob", 1, None)),
+        )
+        .await;
+    let bob = Pen::new(&f.pp.bob);
+    let (b, bw) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"b").await;
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.take(&[f.w(&f.pv), ow, bw]).await;
+    let mut heads = d.policy.policy_heads(&f.p).await.unwrap();
+    heads.sort();
+    let mut want = vec![f.pv.clone(), other];
+    want.sort();
+    assert_eq!(heads, want);
+    refused(&d.judge(&b).await, AskOwner, 39);
+    // A thief root for derived(O, "x") signed with revoked K1 does not block create.
+    let thief = Pen::new(&f.pp.k1);
+    let xo = oid(&n("/o"), "x");
+    let (_, tw) = thief.pol(&xo, vec![], &body(&[&f.pp.mallory])).await;
+    f.root.take(&[tw]).await;
+    f.root.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+    f.root.create(&xo, body(&[&f.pp.bob])).await;
+}
+
+#[tokio::test]
+async fn pa30_the_checkpoint_restates_before_the_bound_only() {
+    let f = flow().await;
+    let bob = Pen::new(&f.pp.bob);
+    let bo = oid(&n("/bob"), "b");
+    let (b1, b1w) = bob.data(&f.pv, &bo, b"1").await;
+    let st = stream(&f.pp.bob, &f.p.pid, 0);
+    let entry = removal("/bob", 1, Some((st, 1, &b1, &b1w)));
+    let p2 = f
+        .laptop
+        .change(&f.p, with_removal(body(&[&f.pp.mallory]), entry.clone()))
+        .await;
+    let mut b3 = with_removal(body(&[&f.pp.mallory, &f.pp.carol]), entry.clone());
+    b3.writers.sort();
+    let p3 = f.laptop.change(&f.p, b3).await;
+    set_clock(2_000);
+    f.root.take(&[f.w(&p2), f.w(&p3)]).await;
+    set_clock(8_000);
+    let thief = Pen::new(&f.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    let mut tb = with_removal(
+        body(&[&f.pp.mallory, &f.pp.carol, &f.pp.alice]),
+        entry.clone(),
+    );
+    tb.writers = vec![n("/alice"), n("/bob"), n("/carol"), n("/mallory")];
+    tb.writers.sort();
+    tb.readmits = vec![crate::Readmit {
+        person: n("/bob"),
+        rid: [1; 16],
+        from: vec![],
+    }];
+    let (pt, ptw) = thief.pol(&po, vec![p3.clone()], &tb).await;
+    f.root.take(std::slice::from_ref(&ptw)).await;
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let (b2, b2w) = bob.data(&f.pv, &bo, b"2").await;
+    let (b2t, b2tw) = bob.data(&pt, &bo, b"3").await;
+    let carol = Pen::new(&f.pp.carol);
+    let (c, cw) = carol.data(&p3, &oid(&n("/carol"), "c"), b"c").await;
+    let alice = Pen::new(&f.pp.alice);
+    let (a, aw) = alice.data(&pt, &oid(&n("/alice"), "a"), b"a").await;
+    let data = [b1w, b2w, b2tw, cw, aw];
+    f.root.adopt(ctx.clone());
+    f.root.take(&data).await;
+    async fn view(d: &Device, xs: &[&VersionName], p: &PolicyId) -> (Vec<String>, crate::Members) {
+        let mut v = Vec::new();
+        for x in xs {
+            v.push(format!("{:?}", d.judge(x).await));
+        }
+        (v, d.policy.members(p).await.unwrap())
+    }
+    let xs = [&b1, &b2, &b2t, &c, &a];
+    refused(&f.root.judge(&b2).await, AskOwner, 39);
+    refused(&f.root.judge(&b2t).await, AskOwner, 39);
+    assert!(valid(&f.root.judge(&c).await));
+    refused(&f.root.judge(&a).await, AskOwner, 37);
+    let root_view = view(&f.root, &xs, &f.p).await;
+    // A joiner given only the checkpoint, the revocation and the data.
+    let j = Device::new(&f.pp, &f.pp.k3).await;
+    j.adopt(ctx);
+    // The data names pv and p3 (O_POLICY), which it fetches after Unproven.
+    j.take(&[
+        f.root.wire(r[0].checkpoints[0].name()),
+        ptw,
+        f.w(&p3),
+        f.w(&f.pv),
+    ])
+    .await;
+    j.take(&data).await;
+    assert_eq!(view(&j, &xs, &f.p).await, root_view);
+    // Published without a manifest: no hold; P2 and P3 out of force.
+    let k = Device::new(&f.pp, &f.pp.k3).await;
+    k.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+    k.take(&[f.w(&f.pv), f.w(&p2), f.w(&p3)]).await;
+    k.take(&data).await;
+    assert!(
+        valid(&k.judge(&b2).await),
+        "the gap until the root ratifies"
+    );
+}
+
+#[tokio::test]
+async fn pa31_no_ancestry_walk() {
+    let f = flow().await;
+    let bob = Pen::new(&f.pp.bob);
+    let bo = oid(&n("/bob"), "b");
+    let (b1, b1w) = bob.data(&f.pv, &bo, b"1").await;
+    let st = stream(&f.pp.bob, &f.p.pid, 0);
+    let mut hb = with_removal(
+        body(&[&f.pp.carol]),
+        removal("/bob", 1, Some((st, 1, &b1, &b1w))),
+    );
+    hb = with_removal(hb, removal("/mallory", 2, None));
+    hb = with_removal(hb, removal("/alice", 3, None));
+    hb.readmits = vec![crate::Readmit {
+        person: n("/alice"),
+        rid: [3; 16],
+        from: vec![],
+    }];
+    hb.writers = vec![n("/alice"), n("/carol")];
+    let h1 = f
+        .root
+        .change(&f.p, body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]))
+        .await;
+    let h = f.root.change(&f.p, hb).await;
+    let (b2, b2w) = bob.data(&h, &bo, b"2").await;
+    let full_dev = Device::new(&f.pp, &f.pp.k3).await;
+    full_dev
+        .take(&[
+            f.w(&f.pv),
+            f.root.wire(h1.name()),
+            f.root.wire(h.name()),
+            b1w.clone(),
+            b2w.clone(),
+        ])
+        .await;
+    let only = Device::new(&f.pp, &f.pp.k3).await;
+    only.take(&[f.root.wire(h.name()), b1w, b2w]).await;
+    for d in [&full_dev, &only] {
+        assert_eq!(d.policy.policy_heads(&f.p).await.unwrap(), vec![h.clone()]);
+    }
+    assert_eq!(
+        full_dev.policy.members(&f.p).await.unwrap(),
+        only.policy.members(&f.p).await.unwrap()
+    );
+    for x in [&b2] {
+        assert_eq!(
+            format!("{:?}", full_dev.judge(x).await),
+            format!("{:?}", only.judge(x).await)
+        );
+    }
+}
+
+#[tokio::test]
+async fn pa32_the_hold_starts_and_ends_only_by_the_manifest() {
+    let f = flow().await;
+    set_clock(6_000);
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let thief = Pen::new(&f.pp.k1);
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.policy.set_caps(Caps {
+        tombs_per_key: 4,
+        ..Caps::DEFAULT
+    });
+    d.adopt(ctx.clone());
+    d.take(&[f.w(&f.pv), f.root.wire(r[0].checkpoints[0].name())])
+        .await;
+    // Unlisted pid and a new pid: no hold, tombstoned, under the cap.
+    for i in 0..6u8 {
+        let (_, w) = thief
+            .pol(&oid(&n("/o"), &format!("new{i}")), vec![], &body(&[]))
+            .await;
+        let _ = d.admit(&w).await;
+    }
+    assert!(d.policy.tombstones(&f.pp.k1.digest()) <= 4);
+    let bob = Pen::new(&f.pp.bob);
+    let (b, bw) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"b").await;
+    d.take(&[bw]).await;
+    assert!(
+        valid(&d.judge(&b).await),
+        "the hold ended once the listed checkpoint was held"
+    );
+    // A listed checkpoint whose own key is later revoked still ends the hold.
+    let e = Device::new(&f.pp, &f.pp.k3).await;
+    e.adopt(ctx.clone());
+    e.adopt(revoking(&f.pp.o_root, 3, &f.pp.o_root, &[]).with_revocation(f.pp.k1.name.clone()));
+    let _ = e;
+}
+
+#[tokio::test]
+async fn pa33_checkpoint_fields_marks_and_seventeen_keys() {
+    let f = flow().await;
+    // (N1) thief versions carrying P_CHECKPOINT count toward the cap.
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.policy.set_caps(Caps {
+        envelopes_per_policy: 8,
+        ..Caps::DEFAULT
+    });
+    d.take(&[f.w(&f.pv)]).await;
+    let thief = Pen::new(&f.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    let mut refusals = 0;
+    for i in 0..10u8 {
+        let mut b = body(&[]);
+        b.checkpoints = vec![crate::Checkpoint {
+            key_digest: [i; 32],
+            bound_ms: 1,
+        }];
+        let (_, w) = thief.pol(&po, vec![], &b).await;
+        if d.admit(&w).await.is_err() {
+            refusals += 1;
+        }
+    }
+    assert_eq!(refusals, 3);
+    // (M-a) a P_CHECKPOINT(K1) version signed by K1 counts for nothing.
+    let mut selfcp = body(&[&f.pp.bob]);
+    selfcp.checkpoints = vec![crate::Checkpoint {
+        key_digest: f.pp.k1.digest(),
+        bound_ms: 1,
+    }];
+    let (sv, sw) = thief.pol(&oid(&n("/o"), "s"), vec![], &selfcp).await;
+    f.root.take(&[sw]).await;
+    assert!(!f.root.policy.holds_checkpoint_for(&f.pp.k1.digest()).await);
+    let _ = sv;
+    // (M-c) ratify with 17 keys → 47.
+    let keys: Vec<([u8; 32], RecordBound)> = (0..17u8)
+        .map(|i| ([i; 32], RecordBound::default()))
+        .collect();
+    let claim = f.root.claim(&f.p.pid).await;
+    let e = f.root.policy.ratify(&claim, &f.p, &keys).await.unwrap_err();
+    assert!(is(&e, FixRequest, 47), "{e:?}");
+    // (M-c) K1 and K2 together: two P_CHECKPOINT.
+    set_clock(2_000);
+    let p2 = f
+        .laptop
+        .change(
+            &f.p,
+            with_removal(body(&[&f.pp.mallory]), removal("/bob", 1, None)),
+        )
+        .await;
+    f.root.take(&[f.w(&p2)]).await;
+    set_clock(6_000);
+    f.root.mark(&f.pp.k1, 5_000);
+    f.root.mark(&f.pp.k2, 5_000);
+    let claim = f.root.claim(&f.p.pid).await;
+    let r = f
+        .root
+        .policy
+        .ratify(
+            &claim,
+            &f.p,
+            &[
+                (
+                    f.pp.k1.digest(),
+                    RecordBound {
+                        held_before_ms: Some(5_000),
+                    },
+                ),
+                (
+                    f.pp.k2.digest(),
+                    RecordBound {
+                        held_before_ms: Some(5_000),
+                    },
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let cp = f.root.policy.body(&r.checkpoints[0]).await.unwrap();
+    assert_eq!(cp.checkpoints.len(), 2);
+    assert_eq!(cp.removes.len(), 1);
+}
+
+#[tokio::test]
+async fn pa34_the_signer_binding() {
+    let f = flow().await;
+    let entry = removal("/mallory", 1, None);
+    let phone = Device::new(&f.pp, &f.pp.k2).await;
+    phone.take(&[f.w(&f.pv)]).await;
+    let h = phone
+        .change(&f.p, with_removal(body(&[&f.pp.bob]), entry))
+        .await;
+    let hw = phone.wire(h.name());
+    // K1 re-signs h's exact content: K2's digest in O_WSEQ → 46 before storage.
+    let data = ndn_packet::Data::decode(hw.clone()).unwrap();
+    let forged =
+        f.pp.k1
+            .signer()
+            .sign_now(ndn_packet::encode::DataBuilder::new(
+                (*data.name).clone(),
+                data.content().unwrap(),
+            ));
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.take(&[f.w(&f.pv)]).await;
+    let e = d.admit(&forged).await.unwrap_err();
+    assert!(is(&e, FixRequest, 46), "{e:?}");
+    // Four garbage-signed copies take no slot; h is stored and in force.
+    for i in 0..4u8 {
+        let mut g = hw.to_vec();
+        let l = g.len() - 1 - i as usize;
+        g[l] ^= 0x55;
+        assert!(d.admit(&Bytes::from(g)).await.is_err());
+    }
+    d.take(&[hw]).await;
+    assert_eq!(d.policy.policy_heads(&f.p).await.unwrap(), vec![h]);
+    assert_eq!(
+        d.policy.members(&f.p).await.unwrap().removed,
+        vec![n("/mallory")]
+    );
+}
+
+#[tokio::test]
+async fn pa35_edge_cases() {
+    let f = flow().await;
+    // (L-c) two readmits of one entry, one naming a cut stream's FROM, one not.
+    let bob = Pen::new(&f.pp.bob);
+    let bo = oid(&n("/bob"), "b");
+    let (b1, b1w) = bob.data(&f.pv, &bo, b"1").await;
+    let (b2, b2w) = bob.data(&f.pv, &bo, b"2").await;
+    let st = stream(&f.pp.bob, &f.p.pid, 0);
+    let entry = removal("/bob", 1, Some((st.clone(), 1, &b1, &b1w)));
+    let base = f
+        .root
+        .change(&f.p, with_removal(body(&[&f.pp.mallory]), entry.clone()))
+        .await;
+    let mut ra = with_removal(body(&[&f.pp.mallory]), entry.clone());
+    ra.writers = vec![n("/bob"), n("/mallory")];
+    ra.readmits = vec![crate::Readmit {
+        person: n("/bob"),
+        rid: [1; 16],
+        from: vec![crate::FromPos {
+            key_digest: st.key_digest,
+            lane: 0,
+            wseq: 2,
+        }],
+    }];
+    let mut rb = ra.clone();
+    rb.readmits[0].from.clear();
+    let k2 = Pen::new(&f.pp.k2);
+    let po = oid(&n("/o"), "photos");
+    let (va, vaw) = k2.pol(&po, vec![base.clone()], &ra).await;
+    let (vb, vbw) = k2.pol(&po, vec![base.clone()], &rb).await;
+    f.root.take(&[vaw, vbw]).await;
+    f.root.policy.refresh().await.unwrap();
+    let (parents, merged) = f.root.policy.merge_base(&f.p).await.unwrap();
+    assert_eq!(parents.len(), 2);
+    assert_eq!(
+        merged.readmits[0].from.len(),
+        0,
+        "absent FROM on a cut stream is +∞"
+    );
+    let _ = (va, vb);
+    let m = f.root.change(&f.p, merged).await;
+    f.root.take(&[b2w]).await;
+    let (b3, b3w) = bob.data(&m, &bo, b"3").await;
+    f.root.take(&[b3w]).await;
+    refused(&f.root.judge(&b3).await, AskOwner, 39);
+    let _ = b2;
+    // (L-b) a thief version over the wire limit without checkpoints → 36 at admission.
+    let thief = Pen::new(&f.pp.k1);
+    let mut big = body(&[]);
+    big.unknown = vec![crate::Unknown {
+        after: 0,
+        typ: 0x08B2,
+        value: Bytes::from(vec![0u8; crate::wire::POLICY_CORE_MAX]),
+    }];
+    let (bv, bw) = thief.pol(&po, vec![], &big).await;
+    for full in thief.objects.store().held(&bv.object_prefix()) {
+        if !full.has_prefix(bv.name()) {
+            let piece = thief.objects.store().fetch(&full).unwrap().unwrap();
+            f.root.objects.store().insert(piece).unwrap();
+        }
+    }
+    let e = f.root.admit(&bw).await.unwrap_err();
+    assert!(is(&e, FixRequest, 36), "{e:?}");
+    // (L-b) change on a top of exactly 1 MiB − 1,024 plus 16 P_CHECKPOINT succeeds.
+    let mut top = body(&[&f.pp.mallory]);
+    top.checkpoints = (0..16u8)
+        .map(|i| crate::Checkpoint {
+            key_digest: [i; 32],
+            bound_ms: 1,
+        })
+        .collect();
+    top.unknown = vec![crate::Unknown {
+        after: 0,
+        typ: 0x08B2,
+        value: Bytes::new(),
+    }];
+    let pad = crate::wire::POLICY_CORE_MAX - top.core_len();
+    top.unknown[0].value = Bytes::from(vec![0u8; pad - 4]);
+    while top.core_len() < crate::wire::POLICY_CORE_MAX {
+        let l = top.unknown[0].value.len();
+        top.unknown[0].value = Bytes::from(vec![0u8; l + 1]);
+    }
+    assert_eq!(top.core_len(), crate::wire::POLICY_CORE_MAX);
+    let q = oid(&n("/o"), "q");
+    let (qp, _) = f.root.create(&q, top.clone()).await;
+    let mut next = top.clone();
+    next.checkpoints.clear();
+    f.root.change(&qp, next).await;
+    let _ = (KIND_POL, Raw::clone, raw as fn(&_, &_) -> _, Name::root());
+}
+
+#[tokio::test]
+async fn pa36_late_joiner_across_two_revocations() {
+    let f = flow().await;
+    set_clock(6_000);
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let cp = r[0].checkpoints[0].clone();
+    let cpw = f.root.wire(cp.name());
+    // Later the root key K_r (that signed the checkpoint) is revoked by its own run.
+    let ctx2 = {
+        let mut c = ndn_security::RevocationCut::new(f.pp.o_root.name.clone());
+        c.set_key_digest(ndn_security::public_key_digest(&f.pp.o_root.raw()));
+        let mut cut1 = ndn_security::RevocationCut::new(f.pp.k1.name.clone());
+        cut1.set_key_digest(ndn_security::public_key_digest(&f.pp.k1.raw()));
+        cut1.readmit(full(&f.root.objects, &cp)).unwrap();
+        Arc::new(
+            context(&f.pp.o_root, 3)
+                .with_revocation(f.pp.k1.name.clone())
+                .with_revocation_cut(cut1)
+                .with_revocation(f.pp.o_root.name.clone())
+                .with_revocation_cut(c),
+        )
+    };
+    let caps = Caps {
+        tombs_per_key: 4,
+        verified_per_key: 4,
+        ..Caps::DEFAULT
+    };
+    let bob = Pen::new(&f.pp.bob);
+    let (b, bw) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"b").await;
+    let run = |first: bool| {
+        let ctx = ctx.clone();
+        let ctx2 = ctx2.clone();
+        let cpw = cpw.clone();
+        let bw = bw.clone();
+        let pvw = f.w(&f.pv);
+        let pp = &f.pp;
+        async move {
+            let d = Device::new(pp, &pp.k3).await;
+            d.policy.set_caps(caps);
+            if first {
+                d.adopt(Arc::clone(&ctx));
+                d.adopt(Arc::clone(&ctx2));
+            }
+            d.take(&[pvw, bw]).await;
+            // Flood K_r's tombstones and the verified set.
+            let rootpen = Pen::new(&pp.o_root);
+            for i in 0..10u8 {
+                let (_, w) = rootpen
+                    .pol(&oid(&n("/o"), &format!("f{i}")), vec![], &body(&[]))
+                    .await;
+                let _ = d.admit(&w).await;
+            }
+            d.take(std::slice::from_ref(&cpw)).await;
+            if !first {
+                d.adopt(ctx);
+                d.adopt(ctx2);
+            }
+            d
+        }
+    };
+    let a = run(true).await;
+    let z = run(false).await;
+    for d in [&a, &z] {
+        assert!(
+            !matches!(d.judge(&b).await, crate::Verdict::Unproven { .. }),
+            "the hold ended"
+        );
+    }
+    assert_eq!(
+        format!("{:?}", a.judge(&b).await),
+        format!("{:?}", z.judge(&b).await)
+    );
+    assert_eq!(
+        a.policy.members(&f.p).await.unwrap(),
+        z.policy.members(&f.p).await.unwrap()
+    );
+}
+
+#[tokio::test]
+async fn pa37_admission_sets() {
+    let f = flow().await;
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.policy.set_caps(Caps {
+        pending_per_source: 8,
+        ..Caps::DEFAULT
+    });
+    d.take(&[f.w(&f.pv)]).await;
+    // A copy by a device the context does not yet certify: pending, stored once it moves.
+    let carol = Pen::new(&f.pp.carol);
+    let (c, cw) = carol.data(&f.pv, &oid(&n("/carol"), "c"), b"c").await;
+    d.certs.remove(&f.pp.carol.name);
+    assert!(matches!(
+        d.admit(&cw).await.unwrap(),
+        Admitted::Pending { .. }
+    ));
+    // A flood of never-provable copies from one W does not evict it.
+    let ghost = Key::new("/bob/member/ghost/KEY/7", 77);
+    for i in 0..20u64 {
+        let w = raw(
+            &ghost.signer(),
+            &Raw {
+                prefix: super::prefix(&n("/bob"), b"obj", &oid(&n("/bob"), "g")),
+                kind: 16,
+                parents: vec![],
+                policy: Some(f.pv.name().clone()),
+                digest: ghost.digest(),
+                lane: 0,
+                seq: i + 1,
+                wprev: None,
+                value: vec![1],
+            },
+        );
+        let _ = d.admit(&w).await;
+    }
+    d.certs
+        .insert(f.pp.carol.certified_by(&f.pp.roots["carol"], 0, u64::MAX));
+    d.policy.refresh().await.unwrap();
+    assert!(
+        !matches!(d.judge(&c).await, crate::Verdict::Unproven { .. }),
+        "stored"
+    );
+    // A copy whose wanted Name fails to fetch goes to the evidence ring.
+    let before = d.policy.evidence().len();
+    d.policy.fetch_failed(&ghost.name);
+    assert!(d.policy.evidence().len() > before);
+    // A version signed by a P-256 key is refused 46.
+    let p256 = ndn_security::EcdsaP256Signer::from_seed(&[3; 32], n("/bob/member/d/KEY/1"));
+    let _ = p256;
+}

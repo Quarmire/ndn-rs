@@ -1,0 +1,2104 @@
+//! `Policy`: the only admission path on a device running `ndn-policy` (step 2 before
+//! storage), the held-version index, policy authority (A1–A5) and the owner's verbs
+//! (`create`, `change`, `ratify`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ndn_object::{
+    Draft, KIND_DATA_MIN, KIND_POL, ObjectRoot, Objects, Oid, Value, VersionName, envelope,
+};
+use ndn_packet::{Data, Name, NameComponent, tlv_type};
+use ndn_refusal::Refused;
+use ndn_security::{RecordBound, signed_region_digest};
+use ndn_signer::{Claim, StreamKey};
+use ndn_sync::{DataStore, StoreOp};
+use parking_lot::{Mutex, MutexGuard};
+use sha2::{Digest, Sha256};
+
+use crate::lineage::{beyond, carries, fits, union};
+use crate::records::{R, W, key, scan, signer_r, signer_w, stream_r, stream_w};
+use crate::refusal::{self, lagging};
+use crate::revocation::{Revocation, RevocationSource};
+use crate::trust::{Signer, Trust, TrustVerdict};
+use crate::wire::{CHECKPOINTS_MAX, Checkpoint, PolicyBody, PolicyId};
+
+/// The most parents of one version.
+const PARENTS: usize = ndn_object::PARENTS_MAX;
+
+/// The bounds of one device (A4, §4.1 step 1, C3, H5). Tests shrink them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Caps {
+    /// Full `pol` envelopes of unrevoked keys per (`O`, `pid`).
+    pub envelopes_per_policy: usize,
+    /// Tombstones per (`O`, revoked key).
+    pub tombs_per_key: usize,
+    /// Verified Names per (`O`, revoked key).
+    pub verified_per_key: usize,
+    /// Names pinned for pending judges.
+    pub pins: usize,
+    /// The pending set: copies and octets per device.
+    pub pending: usize,
+    pub pending_bytes: usize,
+    /// … and per `W` and per face.
+    pub pending_per_source: usize,
+    pub pending_bytes_per_source: usize,
+    /// Unheld links per (cut, tip) before a walk asks for nothing more.
+    pub budget: usize,
+    /// Held steps per `judge` call.
+    pub steps: usize,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps::DEFAULT
+    }
+}
+
+impl Caps {
+    pub(crate) const DEFAULT: Caps = Caps {
+        envelopes_per_policy: 65_536,
+        tombs_per_key: 65_536,
+        verified_per_key: 4_096,
+        pins: 4_096,
+        pending: 4_096,
+        pending_bytes: 64 << 20,
+        pending_per_source: 256,
+        pending_bytes_per_source: 4 << 20,
+        budget: 256,
+        steps: 65_536,
+    };
+}
+
+/// The evidence ring's bound, and the alert queue's.
+const EVIDENCE_MAX: usize = 64;
+const ALERTS_MAX: usize = 64;
+
+/// What `admit` came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admitted {
+    /// Authenticated and stored (as `Objects::admit` said).
+    Stored(ndn_object::Admitted),
+    /// A revoked key's `pol` version, kept as a tombstone (A4).
+    Tombstoned(VersionName),
+    /// Past the tombstone cap: authenticated, only its Name kept (A4).
+    Verified(VersionName),
+    /// Step 2 is `Unproven`, or refused only by this device's lagging context: kept in the
+    /// pending set until these are held or the context moves.
+    Pending { want: Vec<Name> },
+}
+
+/// What the caller should look at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyAlert {
+    Equivocation {
+        stream: StreamKey,
+        wseq: u64,
+        names: [Name; 2],
+    },
+    BadChain {
+        name: Name,
+    },
+    /// Over 4,096 withdrawals were queued and not taken.
+    Lagged,
+    /// Root device only: an in-force version with an ancestor signed by a checkpointed key
+    /// outside `Kpre` (A2).
+    Tainted {
+        policy: PolicyId,
+        version: Name,
+    },
+}
+
+/// The members of a policy (S5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Members {
+    pub writers: Vec<Name>,
+    pub removed: Vec<Name>,
+}
+
+/// A root-report entry: `version` carries `carries` because of a version signed by a
+/// checkpointed key outside `Kpre` among its held ancestors (A2, R3l).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tainted {
+    pub policy: PolicyId,
+    pub version: Name,
+    pub carries: PolicyBody,
+}
+
+/// Content of a revoked key's version a checkpoint does not carry; `None`: only a
+/// tombstone is held ("content unavailable").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotAdopted {
+    pub version: Name,
+    pub content: Option<PolicyBody>,
+}
+
+/// What `ratify` signed and reports (D3.9).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ratified {
+    pub checkpoints: Vec<VersionName>,
+    pub not_adopted: Vec<NotAdopted>,
+    pub tainted: Vec<Tainted>,
+    pub record_full: Vec<[u8; 32]>,
+}
+
+/// A held version's body.
+#[derive(Clone, Debug)]
+pub(crate) enum Body {
+    /// A data-kind version, or an `acl`, `key` or `cap` one (no `POLICY`).
+    Plain,
+    Full(Arc<PolicyBody>),
+    /// A revoked key's `pol` envelope reduced to its header (A4).
+    Tomb,
+    /// A `pol` value in pieces not held here.
+    Unread,
+}
+
+/// One held version (every authenticated copy at its Name is by one key).
+#[derive(Clone, Debug)]
+pub(crate) struct Ver {
+    pub v: VersionName,
+    pub kind: u64,
+    pub parents: Vec<Name>,
+    pub policy: Option<Name>,
+    pub stream: StreamKey,
+    pub wseq: u64,
+    pub wprev: Option<Name>,
+    pub signer: Signer,
+    /// (implicit digest, signed-region digest) per authenticated copy.
+    pub copies: Vec<([u8; 32], [u8; 32])>,
+    pub at: u64,
+    pub body: Body,
+    /// Step 2 as last re-run, and the trust generation it ran at.
+    pub auth: Result<(), Refused>,
+    pub auth_gen: u64,
+}
+
+impl Ver {
+    /// The policy a version belongs to: its own for `pol`, else its `Pv`'s.
+    pub(crate) fn policy_id(&self) -> Option<PolicyId> {
+        if self.kind == KIND_POL {
+            return Some(PolicyId::of(&self.v));
+        }
+        let pv = VersionName::parse(self.policy.clone()?).ok()?;
+        Some(PolicyId::of(&pv))
+    }
+
+    fn record(&self) -> Bytes {
+        let mut w = W::new()
+            .name(1, self.v.name())
+            .u64(2, self.kind)
+            .u64(5, self.wseq)
+            .u64(6, self.at);
+        for p in &self.parents {
+            w = w.name(3, p);
+        }
+        if let Some(p) = &self.policy {
+            w = w.name(4, p);
+        }
+        if let Some(p) = &self.wprev {
+            w = w.name(7, p);
+        }
+        w = stream_w(w, 8, &self.stream);
+        w = signer_w(w, &self.signer);
+        for (i, s) in &self.copies {
+            let mut c = i.to_vec();
+            c.extend_from_slice(s);
+            w = w.bytes(9, &c);
+        }
+        match &self.body {
+            Body::Plain => w.bytes(10, &[0]),
+            Body::Full(b) => w.bytes(10, &[1]).bytes(11, &b.encode()),
+            Body::Tomb => w.bytes(10, &[2]),
+            Body::Unread => w.bytes(10, &[3]),
+        }
+        .finish()
+    }
+
+    fn from_record(name: &Name, v: &Bytes) -> Result<Ver, Refused> {
+        let r = R::of(v, name)?;
+        let bad = || refusal::local(format_args!("the index record of {name} is damaged"));
+        let vn = VersionName::parse(r.name(1).ok_or_else(bad)?).map_err(|_| bad())?;
+        let body = match r.one(10).and_then(|b| b.first().copied()) {
+            Some(0) => Body::Plain,
+            Some(1) => Body::Full(Arc::new(
+                PolicyBody::decode(r.one(11).ok_or_else(bad)?, &PolicyId::of(&vn))
+                    .map_err(|_| bad())?,
+            )),
+            Some(2) => Body::Tomb,
+            Some(3) => Body::Unread,
+            _ => return Err(bad()),
+        };
+        Ok(Ver {
+            kind: r.u64(2).ok_or_else(bad)?,
+            parents: r.names(3),
+            policy: r.name(4),
+            wseq: r.u64(5).ok_or_else(bad)?,
+            at: r.u64(6).ok_or_else(bad)?,
+            wprev: r.name(7),
+            stream: stream_r(&r, 8).ok_or_else(bad)?,
+            signer: signer_r(&r).ok_or_else(bad)?,
+            copies: r
+                .all(9)
+                .filter(|c| c.len() == 64)
+                .map(|c| {
+                    let mut a = [0u8; 32];
+                    let mut b = [0u8; 32];
+                    a.copy_from_slice(&c[..32]);
+                    b.copy_from_slice(&c[32..]);
+                    (a, b)
+                })
+                .collect(),
+            body,
+            v: vn,
+            auth: Ok(()),
+            auth_gen: 0,
+        })
+    }
+}
+
+/// A verified Name (past the tombstone cap): authenticated as its signer, nothing else.
+#[derive(Clone, Debug)]
+pub(crate) struct Verified {
+    pub signer: Signer,
+    pub owner: Name,
+    pub at: u64,
+}
+
+/// A copy waiting for step 2.
+#[derive(Clone, Debug)]
+pub(crate) struct Pending {
+    pub wire: Bytes,
+    pub name: Name,
+    pub w: Name,
+    pub face: Option<u64>,
+    pub want: Vec<Name>,
+    pub claimed: [u8; 32],
+    pub trust_gen: u64,
+}
+
+/// A pending-set quota: which copies it counts, and its count and octet bounds.
+type Quota<'a> = (&'a dyn Fn(&Pending) -> bool, usize, usize);
+
+/// Per policy: what A1–A3 and the hold came to (A5).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Auth {
+    /// Per signing key: its trust and source generations when last computed.
+    pub fp: BTreeMap<[u8; 32], Vec<u64>>,
+    /// Per signing key: why its versions are out of force (revoked, or a source unreadable).
+    pub revoked: HashMap<[u8; 32], Option<Refused>>,
+    pub st7: HashMap<Name, Result<(), Refused>>,
+    pub inforce: BTreeSet<Name>,
+    pub heads: Option<Vec<VersionName>>,
+    /// The manifest Names not yet held (the hold), when one applies.
+    pub hold: Option<Vec<Name>>,
+    pub epoch: u64,
+    /// Versions admitted since the last computation.
+    pub dirty: Vec<Name>,
+    pub full_unrevoked: usize,
+}
+
+/// A ratify run's keys and its `Kpre`, for the root report.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Run {
+    pub keys: BTreeSet<[u8; 32]>,
+    pub kpre: HashSet<Name>,
+}
+
+/// A cached verdict and what it depends on.
+#[derive(Clone, Debug)]
+pub(crate) struct Cached {
+    pub verdict: crate::Verdict,
+    pub fp: Vec<u64>,
+    pub awaits: Vec<Name>,
+    pub until: Option<u64>,
+    /// The version's stream generation (`State::stream_gen`): C2/C3 read only that stream.
+    pub stream_gen: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub vers: HashMap<Name, Ver>,
+    pub pols: HashMap<PolicyId, BTreeSet<Name>>,
+    pub children: HashMap<Name, BTreeSet<Name>>,
+    pub wprev_of: HashMap<Name, BTreeSet<Name>>,
+    pub streams: HashMap<StreamKey, BTreeMap<u64, BTreeSet<Name>>>,
+    /// Bumped on every version or copy indexed into, or removed from, the stream.
+    pub stream_gen: HashMap<StreamKey, u64>,
+    pub oids: HashMap<(Vec<u8>, Name), BTreeSet<Name>>,
+    pub verified: HashMap<Name, Verified>,
+    pub vset: HashMap<(Name, [u8; 32]), VecDeque<Name>>,
+    pub tombs: HashMap<(Name, [u8; 32]), usize>,
+    pub auth: HashMap<PolicyId, Auth>,
+    pub cache: HashMap<Name, Cached>,
+    pub chain: HashMap<Name, BTreeSet<[u8; 32]>>,
+    /// Per (cut, tip): the links asked, and the link the walk stopped at once the budget was spent.
+    pub budget: HashMap<[u8; 32], (BTreeSet<Name>, Option<Name>)>,
+    pub pins: VecDeque<Name>,
+    pub pending: VecDeque<Pending>,
+    pub evidence: VecDeque<(Name, Refused)>,
+    pub alerts: VecDeque<PolicyAlert>,
+    pub held_ended: HashSet<([u8; 32], PolicyId)>,
+    pub flags: HashMap<Name, BTreeSet<[u8; 32]>>,
+    pub tainted: BTreeMap<Name, PolicyId>,
+    pub runs: Vec<Run>,
+    pub at: u64,
+    pub refreshed_at: u64,
+    pub cursor: u64,
+    pub caps: Caps,
+    pub walk_steps: u64,
+}
+
+pub(crate) struct Inner {
+    pub objects: Arc<Objects>,
+    pub records: Arc<dyn DataStore>,
+    pub trust: Arc<dyn Trust>,
+    pub sources: Vec<Arc<dyn RevocationSource>>,
+    pub root: bool,
+    pub st: Mutex<State>,
+}
+
+/// Writer authority over one device's `Objects` (`docs/specs/policy.md`).
+pub struct Policy {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Policy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Policy").finish_non_exhaustive()
+    }
+}
+
+/// The oid a `pid` names: its 16-octet root, then readable components.
+pub(crate) fn oid_of(pid: &Name) -> Result<Oid, Refused> {
+    let c = pid.components();
+    let root = c
+        .first()
+        .filter(|r| r.value.len() == 16)
+        .ok_or_else(|| refusal::malformed("a pid begins with a 16-octet root"))?;
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&root.value);
+    Ok(Oid {
+        root: ObjectRoot(b),
+        readable: c[1..].to_vec(),
+    })
+}
+
+/// A version Name without a trailing implicit digest.
+pub(crate) fn bare(n: &Name) -> Name {
+    match n.components().last() {
+        Some(c) if c.typ == tlv_type::IMPLICIT_SHA256 => {
+            Name::from_components(n.components()[..n.len() - 1].iter().cloned())
+        }
+        _ => n.clone(),
+    }
+}
+
+fn sha(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().into()
+}
+
+impl Policy {
+    /// Open the policy layer over `objects` (opened with `Objects::open_unreplayed`), its
+    /// local `records`, step 2's `trust` and the revocation sources. Every version the
+    /// ledger recorded and the store lost is admitted again here, through [`admit`]
+    /// (L7).
+    ///
+    /// [`admit`]: Policy::admit
+    pub async fn open(
+        objects: Arc<Objects>,
+        records: Arc<dyn DataStore>,
+        trust: Arc<dyn Trust>,
+        revocations: Vec<Arc<dyn RevocationSource>>,
+    ) -> Result<Self, Refused> {
+        let root = trust.root_key(&objects.key_digest());
+        let mut st = State {
+            caps: Caps::DEFAULT,
+            ..State::default()
+        };
+        let ds = &*records;
+        for (name, v) in scan(ds, "idx")? {
+            let ver = Ver::from_record(&name, &v)?;
+            st.at = st.at.max(ver.at);
+            index(&mut st, ver);
+        }
+        for (name, v) in scan(ds, "vset")? {
+            let r = R::of(&v, &name)?;
+            let (Some(owner), Some(signer), Some(at)) = (r.name(1), signer_r(&r), r.u64(2)) else {
+                return Err(refusal::local(format_args!(
+                    "the vset record of {name} is damaged"
+                )));
+            };
+            st.vset
+                .entry((owner.clone(), signer.key_digest))
+                .or_default()
+                .push_back(name.clone());
+            st.at = st.at.max(at);
+            st.verified.insert(name, Verified { signer, owner, at });
+        }
+        // Oldest admitted first, as before the restart: eviction takes from the front.
+        for q in st.vset.values_mut() {
+            let mut v: Vec<Name> = q.drain(..).collect();
+            v.sort_by_key(|x| st.verified.get(x).map_or(0, |e| e.at));
+            q.extend(v);
+        }
+        for (name, v) in scan(ds, "chain")? {
+            st.chain.insert(
+                name,
+                v.chunks_exact(32)
+                    .map(|c| c.try_into().unwrap_or([0; 32]))
+                    .collect(),
+            );
+        }
+        for (name, v) in scan(ds, "held")? {
+            let r = R::of(&v, &name)?;
+            if let (Some(d), Some(owner), Some(pid)) = (r.d32(1), r.name(2), r.name(3)) {
+                st.held_ended.insert((d, PolicyId { owner, pid }));
+            }
+        }
+        for (name, v) in scan(ds, "flag")? {
+            st.flags.insert(
+                name,
+                v.chunks_exact(32)
+                    .map(|c| c.try_into().unwrap_or([0; 32]))
+                    .collect(),
+            );
+        }
+        for (name, v) in scan(ds, "tainted")? {
+            let r = R::of(&v, &name)?;
+            if let (Some(owner), Some(pid)) = (r.name(1), r.name(2)) {
+                st.tainted.insert(name, PolicyId { owner, pid });
+            }
+        }
+        for (name, v) in scan(ds, "run")? {
+            let r = R::of(&v, &name)?;
+            st.runs.push(Run {
+                keys: r
+                    .all(1)
+                    .filter_map(|d| <[u8; 32]>::try_from(d.as_ref()).ok())
+                    .collect(),
+                kpre: r.names(2).into_iter().collect(),
+            });
+        }
+        st.cursor = ds
+            .get(&key("cursor", None))
+            .and_then(|v| <[u8; 8]>::try_from(v.as_ref()).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0);
+        let p = Policy {
+            inner: Arc::new(Inner {
+                objects,
+                records,
+                trust,
+                sources: revocations,
+                root,
+                st: Mutex::new(st),
+            }),
+        };
+        // L7: the ledger's records, through admission.
+        let pend = p.inner.objects.ledger().pending_all()?;
+        let mut done = Vec::new();
+        for (s, w, wire) in pend {
+            match p.admit(wire).await {
+                Ok(Admitted::Pending { .. }) => {}
+                _ => done.push((s, w)),
+            }
+        }
+        p.inner.objects.replayed(&done);
+        Ok(p)
+    }
+
+    pub(crate) fn st(&self) -> MutexGuard<'_, State> {
+        self.inner.st.lock()
+    }
+
+    /// Shrink the bounds (tests).
+    #[cfg(test)]
+    pub(crate) fn set_caps(&self, caps: Caps) {
+        self.st().caps = caps;
+    }
+
+    /// Steps walked by judges so far (tests).
+    #[cfg(test)]
+    pub(crate) fn walk_steps(&self) -> u64 {
+        self.st().walk_steps
+    }
+
+    /// Tombstones kept for revoked `key` across all owners (tests).
+    #[cfg(test)]
+    pub(crate) fn tombstones(&self, key: &[u8; 32]) -> usize {
+        self.st()
+            .tombs
+            .iter()
+            .filter(|((_, k), _)| k == key)
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    /// The copies that failed step 2 lately (64 at most): Name and reason.
+    pub fn evidence(&self) -> Vec<(Name, Refused)> {
+        self.st().evidence.iter().cloned().collect()
+    }
+
+    /// The alerts since the last call (at most 64).
+    pub fn take_alerts(&self) -> Vec<PolicyAlert> {
+        self.st().alerts.drain(..).collect()
+    }
+
+    pub(crate) fn alert(st: &mut State, a: PolicyAlert) {
+        if st.alerts.contains(&a) {
+            return;
+        }
+        if st.alerts.len() >= ALERTS_MAX {
+            st.alerts.pop_front();
+        }
+        st.alerts.push_back(a);
+    }
+
+    fn evidence_push(st: &mut State, name: Name, e: Refused) {
+        if st.evidence.len() >= EVIDENCE_MAX {
+            st.evidence.pop_front();
+        }
+        st.evidence.push_back((name, e));
+    }
+
+    fn put_record(&self, ops: Vec<StoreOp>) {
+        if !ops.is_empty() {
+            self.inner.records.apply(ops);
+        }
+    }
+
+    /// Every source's answer for `signer`'s versions of `w`.
+    pub(crate) fn revocations(
+        &self,
+        signer: &Signer,
+        w: &Name,
+    ) -> Vec<Result<Revocation, Refused>> {
+        self.inner
+            .sources
+            .iter()
+            .map(|s| s.revocation(signer, w))
+            .collect()
+    }
+
+    /// Whether any source revokes `signer` for `w` (an unreadable source revokes).
+    pub(crate) fn revoked_any(&self, signer: &Signer, w: &Name) -> bool {
+        self.key_state(signer, w).is_some()
+    }
+
+    /// Why `signer`'s versions of `w` are out of force, if they are: the first unreadable
+    /// source (`FixLocal` 34), else a revocation (`AskOwner` 38).
+    pub(crate) fn key_state(&self, signer: &Signer, w: &Name) -> Option<Refused> {
+        let rs = self.revocations(signer, w);
+        if let Some(Err(e)) = rs.iter().find(|r| r.is_err()) {
+            return Some(refusal::source_unreadable(&e.why));
+        }
+        rs.iter()
+            .any(|r| matches!(r, Ok(Revocation::Revoked { .. })))
+            .then(|| refusal::revoked(&signer.key))
+    }
+
+    /// The generations a verdict signed by `key` depends on: trust, then each source's.
+    pub(crate) fn key_fp(&self, key: &[u8; 32]) -> Vec<u64> {
+        std::iter::once(self.inner.trust.generation(key))
+            .chain(self.inner.sources.iter().map(|s| s.generation(key)))
+            .collect()
+    }
+
+    /// The manifest Names listed for `owner`'s policies, by revoked key, bare.
+    pub(crate) fn manifests(&self, owner: &Name) -> crate::Manifest {
+        self.inner
+            .sources
+            .iter()
+            .filter_map(|s| s.manifest(owner).ok())
+            .flatten()
+            .map(|(d, ns)| (d, ns.iter().map(bare).collect()))
+            .collect()
+    }
+
+    fn listed(&self, owner: &Name, name: &Name) -> bool {
+        self.manifests(owner)
+            .iter()
+            .any(|(_, ns)| ns.contains(name))
+    }
+
+    /// Admit one copy (the only entry): decode, step 2 before storage, then store and index.
+    pub async fn admit(&self, wire: Bytes) -> Result<Admitted, Refused> {
+        self.admit_from(wire, None).await
+    }
+
+    /// As [`admit`](Self::admit), counting the copy against `face`'s pending quota.
+    pub async fn admit_from(&self, wire: Bytes, face: Option<u64>) -> Result<Admitted, Refused> {
+        let first = self.admit_one(wire, face).await;
+        let mut woke: Vec<Name> = match &first {
+            Ok(Admitted::Stored(a)) => vec![stored_name(a).clone()],
+            Ok(Admitted::Tombstoned(v) | Admitted::Verified(v)) => vec![v.name().clone()],
+            _ => Vec::new(),
+        };
+        while let Some(n) = woke.pop() {
+            let ready: Vec<Pending> = {
+                let mut st = self.st();
+                let (r, keep): (Vec<_>, Vec<_>) =
+                    st.pending.drain(..).partition(|p| p.want.contains(&n));
+                st.pending = keep.into();
+                r
+            };
+            for p in ready {
+                if let Ok(Admitted::Stored(a)) = self.admit_one(p.wire, p.face).await {
+                    woke.push(stored_name(&a).clone());
+                }
+            }
+        }
+        first
+    }
+
+    async fn admit_one(&self, wire: Bytes, face: Option<u64>) -> Result<Admitted, Refused> {
+        let env = envelope(&wire)?;
+        let name = env.name.name().clone();
+        let w = env.name.writer();
+        // A pol body is read now: a malformed one, or one over the wire limit, is refused
+        // before storage (FixRequest 36 / 41; A4).
+        if env.kind == KIND_POL
+            && let Some(v) = &env.inline
+            && let Err(e) = PolicyBody::decode(v, &PolicyId::of(&env.name))
+        {
+            Self::evidence_push(&mut self.st(), name, e.clone());
+            return Err(e);
+        }
+        let signer = match self.inner.trust.authenticate(&wire).await {
+            TrustVerdict::Ok(s) => s,
+            TrustVerdict::Unproven(want) => {
+                self.pend(&wire, &name, &w, face, want.clone(), env.signer);
+                return Ok(Admitted::Pending { want });
+            }
+            TrustVerdict::Refused(e) if lagging(&e) => {
+                self.pend(&wire, &name, &w, face, Vec::new(), env.signer);
+                Self::evidence_push(&mut self.st(), name.clone(), e.clone());
+                return Ok(Admitted::Pending { want: Vec::new() });
+            }
+            TrustVerdict::Refused(e) => {
+                Self::evidence_push(&mut self.st(), name, e.clone());
+                return Err(e);
+            }
+        };
+        // D3.6: a pol version not signed by its owner's device costs no authority work.
+        if env.kind == KIND_POL && signer.person != w {
+            let e = refusal::not_owner(&name);
+            Self::evidence_push(&mut self.st(), name, e.clone());
+            return Err(e);
+        }
+        self.store(wire, env, signer, false).await
+    }
+
+    /// Keep an unproven copy, within the quotas; the oldest unpinned copy of the same
+    /// source goes first.
+    fn pend(
+        &self,
+        wire: &Bytes,
+        name: &Name,
+        w: &Name,
+        face: Option<u64>,
+        want: Vec<Name>,
+        claimed: [u8; 32],
+    ) {
+        let trust_gen = self.inner.trust.generation(&claimed);
+        let mut st = self.st();
+        st.pending.retain(|p| p.wire != *wire);
+        let caps = st.caps;
+        let pinned: HashSet<Name> = st
+            .pending
+            .iter()
+            .flat_map(|p| p.want.iter().cloned())
+            .chain(st.auth.values().filter_map(|a| a.hold.clone()).flatten())
+            .collect();
+        let over = |st: &State, f: &dyn Fn(&Pending) -> bool, n: usize, b: usize| {
+            let (c, o) = st
+                .pending
+                .iter()
+                .filter(|p| f(p))
+                .fold((0, 0), |(c, o), p| (c + 1, o + p.wire.len()));
+            c + 1 > n || o + wire.len() > b
+        };
+        let by_source = |p: &Pending| p.w == *w;
+        let by_face = |p: &Pending| face.is_some() && p.face == face;
+        let any = |_: &Pending| true;
+        let quotas: [Quota<'_>; 3] = [
+            (
+                &by_source,
+                caps.pending_per_source,
+                caps.pending_bytes_per_source,
+            ),
+            (
+                &by_face,
+                caps.pending_per_source,
+                caps.pending_bytes_per_source,
+            ),
+            (&any, caps.pending, caps.pending_bytes),
+        ];
+        for (f, n, b) in &quotas {
+            while over(&st, *f, *n, *b) {
+                let Some(i) = st
+                    .pending
+                    .iter()
+                    .position(|p| f(p) && !pinned.contains(&p.name))
+                else {
+                    let e = refusal::refused(
+                        ndn_refusal::NextStep::RetryLater,
+                        32,
+                        format!("{name}: the pending set is full of pinned copies"),
+                    );
+                    Self::evidence_push(&mut st, name.clone(), e);
+                    return;
+                };
+                let old = st.pending.remove(i).map(|p| p.name);
+                if let Some(old) = old {
+                    let e = refusal::refused(
+                        ndn_refusal::NextStep::RetryLater,
+                        32,
+                        format!(
+                            "{old}: evicted from the pending set by newer copies of its source"
+                        ),
+                    );
+                    Self::evidence_push(&mut st, old, e);
+                }
+            }
+        }
+        st.pending.push_back(Pending {
+            wire: wire.clone(),
+            name: name.clone(),
+            w: w.clone(),
+            face,
+            want,
+            claimed,
+            trust_gen,
+        });
+    }
+
+    /// A fetch of `name` failed: the pending copies awaiting it are dropped to the evidence
+    /// ring.
+    pub fn fetch_failed(&self, name: &Name) {
+        let mut st = self.st();
+        let (gone, keep): (Vec<_>, Vec<_>) =
+            st.pending.drain(..).partition(|p| p.want.contains(name));
+        st.pending = keep.into();
+        for p in gone {
+            let e = refusal::refused(
+                ndn_refusal::NextStep::RetryLater,
+                33,
+                format!(
+                    "{}: the Name it waits for, {name}, could not be fetched",
+                    p.name
+                ),
+            );
+            Self::evidence_push(&mut st, p.name, e);
+        }
+    }
+
+    /// Store an authenticated copy (or keep a tombstone or verified Name) and index it.
+    async fn store(
+        &self,
+        wire: Bytes,
+        env: ndn_object::Envelope,
+        signer: Signer,
+        own_ratify: bool,
+    ) -> Result<Admitted, Refused> {
+        let name = env.name.name().clone();
+        let w = env.name.writer();
+        let pid = match (&env.policy, env.kind) {
+            (_, KIND_POL) => env.name.pid(),
+            (Some(p), _) => VersionName::parse(p.clone())?.pid(),
+            (None, _) => env.name.pid(),
+        };
+        let data =
+            Data::decode(wire.clone()).map_err(|_| refusal::bad_signature(&name, "not a Data"))?;
+        let copy = (data.implicit_digest(), signed_region_digest(&data));
+        let p = PolicyId::of(&env.name);
+        if env.kind == KIND_POL {
+            let revoked = self.revoked_any(&signer, &w);
+            let listed = self.listed(&w, &name);
+            let held = self.st().vers.contains_key(&name);
+            if revoked && !held {
+                return Ok(self.keep_revoked(env, signer, copy, listed));
+            }
+            if !revoked && !listed && !own_ratify && !held {
+                self.ensure_auth(&p).await?;
+                let st = self.st();
+                let n = st.auth.get(&p).map_or(0, |a| a.full_unrevoked);
+                if n >= st.caps.envelopes_per_policy {
+                    return Err(refusal::at_cap(&name));
+                }
+            }
+        }
+        let admitted = self.inner.objects.admit(wire)?;
+        if let ndn_object::Admitted::Equivocation(_) = admitted {
+            let mut st = self.st();
+            let a = PolicyAlert::Equivocation {
+                stream: StreamKey {
+                    key_digest: signer.key_digest,
+                    pid: pid.clone(),
+                    lane: env.lane,
+                },
+                wseq: env.seq,
+                names: [name.clone(), name.clone()],
+            };
+            Self::alert(&mut st, a);
+        }
+        let body = if env.kind == KIND_POL {
+            match self.read_body(&env.name, env.inline.as_ref()).await {
+                Ok(b) => b,
+                Err(e) => {
+                    // Refused after all: the copy takes no slot.
+                    let full = name.clone().append_implicit_digest(copy.0);
+                    let _ = self
+                        .inner
+                        .objects
+                        .store()
+                        .forget(&full, ndn_object::Forget::Whole);
+                    Self::evidence_push(&mut self.st(), name.clone(), e.clone());
+                    return Err(e);
+                }
+            }
+        } else {
+            Body::Plain
+        };
+        let auth_gen = self.inner.trust.generation(&signer.key_digest);
+        let mut st = self.st();
+        st.at += 1;
+        let at = st.at;
+        let ver = match st.vers.get(&name) {
+            Some(old) => {
+                let mut v = old.clone();
+                if !v.copies.contains(&copy) {
+                    v.copies.push(copy);
+                }
+                if matches!(v.body, Body::Unread | Body::Tomb) && matches!(body, Body::Full(_)) {
+                    v.body = body;
+                }
+                v
+            }
+            None => Ver {
+                v: env.name.clone(),
+                kind: env.kind,
+                parents: env.parents.clone(),
+                policy: env.policy.clone(),
+                stream: StreamKey {
+                    key_digest: signer.key_digest,
+                    pid,
+                    lane: env.lane,
+                },
+                wseq: env.seq,
+                wprev: env.wprev.clone(),
+                signer,
+                copies: vec![copy],
+                at,
+                body,
+                auth: Ok(()),
+                auth_gen,
+            },
+        };
+        self.persist(&ver);
+        let is_pol = ver.kind == KIND_POL;
+        index(&mut st, ver);
+        if is_pol {
+            st.auth
+                .entry(p.clone())
+                .or_default()
+                .dirty
+                .push(name.clone());
+        }
+        // A new held envelope ends what awaited it.
+        st.pins.retain(|n| *n != name);
+        drop(st);
+        if is_pol && self.inner.root {
+            self.flag_new(&name);
+        }
+        Ok(Admitted::Stored(admitted))
+    }
+
+    /// A revoked key's `pol` version: a tombstone under the per-(`O`, key) cap, else a
+    /// verified Name; manifest-listed Names are never counted.
+    fn keep_revoked(
+        &self,
+        env: ndn_object::Envelope,
+        signer: Signer,
+        copy: ([u8; 32], [u8; 32]),
+        listed: bool,
+    ) -> Admitted {
+        let name = env.name.name().clone();
+        let owner = env.name.writer();
+        let p = PolicyId::of(&env.name);
+        let mut st = self.st();
+        let k = (owner.clone(), signer.key_digest);
+        let n = st.tombs.get(&k).copied().unwrap_or(0);
+        if listed || n < st.caps.tombs_per_key {
+            st.at += 1;
+            let ver = Ver {
+                v: env.name.clone(),
+                kind: env.kind,
+                parents: env.parents.clone(),
+                policy: None,
+                stream: StreamKey {
+                    key_digest: signer.key_digest,
+                    pid: env.name.pid(),
+                    lane: env.lane,
+                },
+                wseq: env.seq,
+                wprev: env.wprev.clone(),
+                signer,
+                copies: vec![copy],
+                at: st.at,
+                body: Body::Tomb,
+                auth: Ok(()),
+                auth_gen: 0,
+            };
+            if !listed {
+                *st.tombs.entry(k).or_default() += 1;
+            }
+            self.persist(&ver);
+            index(&mut st, ver);
+            st.auth.entry(p).or_default().dirty.push(name.clone());
+            st.pins.retain(|x| *x != name);
+            return Admitted::Tombstoned(env.name);
+        }
+        self.verify_name(&mut st, &name, owner, signer, &p);
+        Admitted::Verified(env.name)
+    }
+
+    /// Put `name` in the verified-Name set of (`owner`, its key); the oldest unlisted,
+    /// unpinned Name goes past the bound.
+    fn verify_name(&self, st: &mut State, name: &Name, owner: Name, signer: Signer, p: &PolicyId) {
+        st.at += 1;
+        let at = st.at;
+        let k = (owner.clone(), signer.key_digest);
+        let v = W::new().name(1, &owner).u64(2, at);
+        let v = signer_w(v, &signer).finish();
+        let mut ops = vec![StoreOp::Insert(key("vset", Some(name)), v)];
+        st.verified.insert(
+            name.clone(),
+            Verified {
+                signer,
+                owner: owner.clone(),
+                at,
+            },
+        );
+        let q = st.vset.entry(k.clone()).or_default();
+        q.retain(|x| x != name);
+        q.push_back(name.clone());
+        let cap = st.caps.verified_per_key;
+        let pins: HashSet<Name> = st.pins.iter().cloned().collect();
+        let listed: HashSet<Name> = self
+            .manifests(&owner)
+            .into_iter()
+            .flat_map(|(_, n)| n)
+            .collect();
+        let mut evicted = Vec::new();
+        if let Some(q) = st.vset.get_mut(&k) {
+            while q.len() > cap {
+                let Some(i) = q
+                    .iter()
+                    .position(|x| !pins.contains(x) && !listed.contains(x))
+                else {
+                    break;
+                };
+                if let Some(x) = q.remove(i) {
+                    evicted.push(x);
+                }
+            }
+        }
+        for x in evicted {
+            st.verified.remove(&x);
+            ops.push(StoreOp::Remove(key("vset", Some(&x))));
+            if let Ok(v) = VersionName::parse(x) {
+                st.auth.entry(PolicyId::of(&v)).or_default().epoch += 1;
+            }
+        }
+        st.pins.retain(|x| x != name);
+        // The verdicts of data naming the policy's versions move with the set.
+        st.auth.entry(p.clone()).or_default().epoch += 1;
+        self.put_record(ops);
+    }
+
+    /// A `pol` version's body: decoded, or `Unread` while its pieces are not held; a value
+    /// that does not decode is refused (36 or 41).
+    async fn read_body(&self, v: &VersionName, inline: Option<&Bytes>) -> Result<Body, Refused> {
+        let p = PolicyId::of(v);
+        let value = match inline {
+            Some(b) => b.clone(),
+            None => match self.inner.objects.value(v, None).await {
+                Ok(Value::Plain(b)) => b,
+                Ok(Value::Sealed { .. }) => {
+                    return Err(refusal::malformed("a pol version's value is sealed"));
+                }
+                Err(_) => return Ok(Body::Unread),
+            },
+        };
+        Ok(Body::Full(Arc::new(PolicyBody::decode(&value, &p)?)))
+    }
+
+    pub(crate) fn persist(&self, v: &Ver) {
+        self.inner
+            .records
+            .insert(key("idx", Some(v.v.name())), v.record());
+    }
+
+    /// Index a version this device stored itself (an own `put`, or one `refresh` found).
+    pub(crate) async fn index_stored(&self, name: &Name, own_ratify: bool) -> Result<(), Refused> {
+        if self.st().vers.contains_key(name) {
+            return Ok(());
+        }
+        let Some(wire) = self.inner.objects.store().fetch(name)? else {
+            return Ok(());
+        };
+        let env = envelope(&wire)?;
+        match self.inner.trust.authenticate(&wire).await {
+            TrustVerdict::Ok(s) => {
+                self.store(wire, env, s, own_ratify).await?;
+                Ok(())
+            }
+            TrustVerdict::Refused(e) => Err(e),
+            TrustVerdict::Unproven(_) => Ok(()),
+        }
+    }
+
+    /// Index what was stored meanwhile (own puts, L7 replays), retry the pending set, and
+    /// return the root report's undismissed entries (elsewhere empty).
+    pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused> {
+        let cursor = self.st().cursor;
+        let (names, next) = self.inner.objects.admitted_since(cursor);
+        for n in names {
+            if let Err(e) = self.index_stored(&n, false).await {
+                tracing::debug!(name = %n, why = %e.why, "stored version not indexed");
+            }
+        }
+        {
+            let mut st = self.st();
+            st.cursor = next;
+        }
+        self.inner.records.insert(
+            key("cursor", None),
+            Bytes::copy_from_slice(&next.to_be_bytes()),
+        );
+        // Pending copies whose key's generation moved, or whose wants are held.
+        let retry: Vec<Pending> = {
+            let mut st = self.st();
+            let held: HashSet<Name> = st.vers.keys().cloned().collect();
+            let trust = &self.inner.trust;
+            let (r, keep): (Vec<_>, Vec<_>) = st.pending.drain(..).partition(|p| {
+                trust.generation(&p.claimed) != p.trust_gen
+                    || p.want.iter().any(|n| held.contains(n))
+            });
+            st.pending = keep.into();
+            r
+        };
+        for p in retry {
+            let _ = self.admit_from(p.wire, p.face).await;
+        }
+        let tainted = {
+            let mut st = self.st();
+            st.refreshed_at = st.at;
+            st.tainted.clone()
+        };
+        let mut out = Vec::new();
+        for (v, p) in tainted {
+            if let Some(carries) = self.carries_beyond(&v) {
+                out.push(Tainted {
+                    policy: p,
+                    version: v,
+                    carries,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Dismiss a root-report entry.
+    pub fn dismiss(&self, version: &Name) {
+        self.st().tainted.remove(version);
+        self.inner.records.remove(&key("tainted", Some(version)));
+    }
+
+    /// The decoded body of a held `pol` version.
+    pub async fn body(&self, v: &VersionName) -> Result<PolicyBody, Refused> {
+        match self.st().vers.get(v.name()).map(|x| x.body.clone()) {
+            Some(Body::Full(b)) => Ok((*b).clone()),
+            _ => Err(refusal::local(format_args!(
+                "{} is not held here with its body",
+                v.name()
+            ))),
+        }
+    }
+
+    /// Bring the authority of `p` up to date (A5): re-run step 2 for versions whose key's
+    /// trust generation moved, then recompute what moved.
+    pub(crate) async fn ensure_auth(&self, p: &PolicyId) -> Result<(), Refused> {
+        let stale: Vec<(Name, Bytes, u64)> = {
+            let st = self.st();
+            st.pols
+                .get(p)
+                .into_iter()
+                .flatten()
+                .filter_map(|n| st.vers.get(n))
+                .filter(|v| !matches!(v.body, Body::Tomb))
+                .filter_map(|v| {
+                    let g = self.inner.trust.generation(&v.signer.key_digest);
+                    (g != v.auth_gen).then_some((v.v.name().clone(), g))
+                })
+                .filter_map(|(n, g)| {
+                    let w = self.inner.objects.store().fetch(&n).ok().flatten()?;
+                    Some((n, w, g))
+                })
+                .collect()
+        };
+        let mut moved = false;
+        for (n, w, g) in stale {
+            let r = match self.inner.trust.authenticate(&w).await {
+                TrustVerdict::Ok(_) => Ok(()),
+                TrustVerdict::Refused(e) => Err(e),
+                TrustVerdict::Unproven(_) => Err(refusal::foreign_key(&n, "its chain is not held")),
+            };
+            let mut st = self.st();
+            if let Some(v) = st.vers.get_mut(&n) {
+                moved |= v.auth.is_ok() != r.is_ok();
+                v.auth = r;
+                v.auth_gen = g;
+            }
+        }
+        self.recompute(p, moved);
+        Ok(())
+    }
+
+    /// A1–A3 and the hold of `p`: in full when a signing key's generations moved, else for
+    /// the versions admitted since (O(parents) each).
+    fn recompute(&self, p: &PolicyId, force: bool) {
+        let keys: BTreeMap<[u8; 32], Signer> = {
+            let st = self.st();
+            st.pols
+                .get(p)
+                .into_iter()
+                .flatten()
+                .filter_map(|n| st.vers.get(n))
+                .map(|v| (v.signer.key_digest, v.signer.clone()))
+                .collect()
+        };
+        let fp: BTreeMap<[u8; 32], Vec<u64>> = keys.keys().map(|k| (*k, self.key_fp(k))).collect();
+        let hold = self.hold_of(p);
+        let full = {
+            let st = self.st();
+            match st.auth.get(p) {
+                None => true,
+                Some(a) => force || a.fp.keys().any(|k| fp.get(k) != a.fp.get(k)),
+            }
+        };
+        let revoked: HashMap<[u8; 32], Option<Refused>> = if full {
+            keys.iter()
+                .map(|(k, s)| (*k, self.key_state(s, &p.owner)))
+                .collect()
+        } else {
+            let st = self.st();
+            let old = st
+                .auth
+                .get(p)
+                .map(|a| a.revoked.clone())
+                .unwrap_or_default();
+            drop(st);
+            keys.iter()
+                .map(|(k, s)| {
+                    (
+                        *k,
+                        old.get(k)
+                            .cloned()
+                            .unwrap_or_else(|| self.key_state(s, &p.owner)),
+                    )
+                })
+                .collect()
+        };
+        if full {
+            self.convert(p, &revoked);
+        }
+        let mut st = self.st();
+        let mut a = st.auth.remove(p).unwrap_or_default();
+        let before = (a.inforce.clone(), a.hold.clone());
+        let names: Vec<Name> = if full {
+            st.pols.get(p).into_iter().flatten().cloned().collect()
+        } else {
+            // The admitted versions, their children and the versions naming them by WPREV.
+            let mut n: BTreeSet<Name> = BTreeSet::new();
+            for d in a.dirty.drain(..) {
+                n.insert(d.clone());
+                for x in st.wprev_of.get(&d).into_iter().flatten() {
+                    n.insert(x.clone());
+                    n.extend(st.children.get(x).into_iter().flatten().cloned());
+                }
+                n.extend(st.children.get(&d).into_iter().flatten().cloned());
+            }
+            n.into_iter().collect()
+        };
+        a.dirty.clear();
+        if full {
+            a.st7.clear();
+            a.inforce.clear();
+        }
+        for n in &names {
+            let r = st7(&st, &revoked, n);
+            if let Err(e) = &r
+                && e.reason == ndn_refusal::Reason::new(ndn_refusal::NextStep::FixRequest, 39)
+            {
+                Self::alert(&mut st, PolicyAlert::BadChain { name: n.clone() });
+            }
+            if r.is_ok() {
+                a.inforce.insert(n.clone());
+            } else {
+                a.inforce.remove(n);
+            }
+            a.st7.insert(n.clone(), r);
+        }
+        a.full_unrevoked = st
+            .pols
+            .get(p)
+            .into_iter()
+            .flatten()
+            .filter_map(|n| st.vers.get(n))
+            .filter(|v| matches!(v.body, Body::Full(_) | Body::Unread))
+            .filter(|v| {
+                revoked
+                    .get(&v.signer.key_digest)
+                    .is_none_or(Option::is_none)
+            })
+            .count();
+        a.revoked = revoked;
+        a.fp = fp;
+        a.hold = hold.clone();
+        if (a.inforce.clone(), a.hold.clone()) != before {
+            a.epoch += 1;
+            a.heads = None;
+        }
+        st.auth.insert(p.clone(), a);
+    }
+
+    /// Reduce the held envelopes of `p` signed by revoked keys to tombstones (in admission
+    /// order; past the cap, verified Names), and drop those of keys no longer revoked. The
+    /// root device keeps the bodies (for `ratify`'s `Kpre` and `not_adopted`).
+    fn convert(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
+        let mut st = self.st();
+        let mut vs: Vec<(u64, Name, [u8; 32], bool)> = st
+            .pols
+            .get(p)
+            .into_iter()
+            .flatten()
+            .filter_map(|n| st.vers.get(n))
+            .map(|v| {
+                (
+                    v.at,
+                    v.v.name().clone(),
+                    v.signer.key_digest,
+                    matches!(v.body, Body::Tomb),
+                )
+            })
+            .collect();
+        vs.sort();
+        let mut ops = Vec::new();
+        for (_, n, k, tomb) in vs {
+            let is_revoked = revoked.get(&k).is_some_and(Option::is_some);
+            if tomb && !is_revoked {
+                // No longer revoked: the tombstone goes; the body is fetched when wanted.
+                unindex(&mut st, &n);
+                if let Some(c) = st.tombs.get_mut(&(p.owner.clone(), k)) {
+                    *c = c.saturating_sub(1);
+                }
+                ops.push(StoreOp::Remove(key("idx", Some(&n))));
+                continue;
+            }
+            if tomb || !is_revoked || self.inner.root {
+                continue;
+            }
+            let listed = self.listed(&p.owner, &n);
+            let cnt = st.tombs.get(&(p.owner.clone(), k)).copied().unwrap_or(0);
+            let full = st.vers.get(&n).and_then(|v| {
+                v.copies
+                    .first()
+                    .map(|c| v.v.name().clone().append_implicit_digest(c.0))
+            });
+            if let Some(f) = full {
+                let _ = self
+                    .inner
+                    .objects
+                    .store()
+                    .forget(&f, ndn_object::Forget::Whole);
+            }
+            if listed || cnt < st.caps.tombs_per_key {
+                if !listed {
+                    *st.tombs.entry((p.owner.clone(), k)).or_default() += 1;
+                }
+                if let Some(v) = st.vers.get_mut(&n) {
+                    v.body = Body::Tomb;
+                    let rec = v.record();
+                    ops.push(StoreOp::Insert(key("idx", Some(&n)), rec));
+                }
+            } else if let Some(v) = st.vers.get(&n).cloned() {
+                unindex(&mut st, &n);
+                ops.push(StoreOp::Remove(key("idx", Some(&n))));
+                drop(st);
+                self.verify_name(&mut self.st(), &n, p.owner.clone(), v.signer, p);
+                st = self.st();
+            }
+        }
+        if !revoked.values().any(Option::is_some) {
+            let gone: Vec<Name> = st
+                .verified
+                .iter()
+                .filter(|(_, v)| v.owner == p.owner)
+                .map(|(n, _)| n.clone())
+                .filter(|n| n.has_prefix(&p.owner))
+                .collect();
+            for n in gone {
+                if let Some(v) = st.verified.get(&n)
+                    && !self.revoked_any(&v.signer.clone(), &p.owner)
+                {
+                    st.verified.remove(&n);
+                    ops.push(StoreOp::Remove(key("vset", Some(&n))));
+                }
+            }
+        }
+        drop(st);
+        self.put_record(ops);
+    }
+
+    /// D3.9's hold of `p`: the Names a held revocation's manifest lists under `p` not yet
+    /// held, tombstoned or verified; once all are, a durable record ends it for good.
+    fn hold_of(&self, p: &PolicyId) -> Option<Vec<Name>> {
+        let mut prefix = p
+            .owner
+            .clone()
+            .append_component(NameComponent::keyword(Bytes::from_static(b"pol")));
+        for c in p.pid.components() {
+            prefix = prefix.append_component(c.clone());
+        }
+        let mut want = Vec::new();
+        for (d, names) in self.manifests(&p.owner) {
+            let listed: Vec<Name> = names
+                .into_iter()
+                .filter(|n| n.has_prefix(&prefix) && n.len() == prefix.len() + 1)
+                .collect();
+            if listed.is_empty() {
+                continue;
+            }
+            let mut st = self.st();
+            if st.held_ended.contains(&(d, p.clone())) {
+                continue;
+            }
+            let missing: Vec<Name> = listed
+                .into_iter()
+                .filter(|n| !st.vers.contains_key(n) && !st.verified.contains_key(n))
+                .collect();
+            if missing.is_empty() {
+                st.held_ended.insert((d, p.clone()));
+                drop(st);
+                let v = W::new()
+                    .bytes(1, &d)
+                    .name(2, &p.owner)
+                    .name(3, &p.pid)
+                    .finish();
+                let k =
+                    Name::root().append_component(NameComponent::generic(Bytes::copy_from_slice(
+                        &sha(&[&d, &p.owner.encode_to_tlv(), &p.pid.encode_to_tlv()]),
+                    )));
+                self.inner.records.insert(key("held", Some(&k)), v);
+            } else {
+                want.extend(missing);
+            }
+        }
+        (!want.is_empty()).then(|| {
+            want.sort();
+            want.dedup();
+            want
+        })
+    }
+
+    /// The in-force versions of `p` no in-force version names as parent (A2).
+    pub async fn policy_heads(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
+        self.ensure_auth(p).await?;
+        Ok(self.heads_of(p))
+    }
+
+    pub(crate) fn heads_of(&self, p: &PolicyId) -> Vec<VersionName> {
+        let mut st = self.st();
+        if let Some(h) = st.auth.get(p).and_then(|a| a.heads.clone()) {
+            return h;
+        }
+        let Some(a) = st.auth.get(p) else {
+            return Vec::new();
+        };
+        let mut heads: Vec<VersionName> = a
+            .inforce
+            .iter()
+            .filter(|n| {
+                !st.children
+                    .get(*n)
+                    .into_iter()
+                    .flatten()
+                    .any(|c| a.inforce.contains(c))
+            })
+            .filter_map(|n| st.vers.get(n).map(|v| v.v.clone()))
+            .collect();
+        heads.sort();
+        if let Some(a) = st.auth.get_mut(p) {
+            a.heads = Some(heads.clone());
+        }
+        heads
+    }
+
+    /// The authority generation of `p` (A5).
+    #[cfg(test)]
+    pub(crate) async fn authority_generation(&self, p: &PolicyId) -> u64 {
+        let _ = self.ensure_auth(p).await;
+        self.st().auth.get(p).map_or(0, |a| a.epoch)
+    }
+
+    /// The bodies of `p`'s heads.
+    pub(crate) fn head_bodies(&self, p: &PolicyId) -> Vec<(VersionName, Arc<PolicyBody>)> {
+        let heads = self.heads_of(p);
+        let st = self.st();
+        heads
+            .into_iter()
+            .filter_map(|h| match st.vers.get(h.name()).map(|v| &v.body) {
+                Some(Body::Full(b)) => Some((h, Arc::clone(b))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// S5: the writers over the heads, minus persons with an entry some head does not lift;
+    /// `O` always. Empty during a hold.
+    pub async fn members(&self, p: &PolicyId) -> Result<Members, Refused> {
+        self.ensure_auth(p).await?;
+        if self.st().auth.get(p).is_some_and(|a| a.hold.is_some()) {
+            return Ok(Members::default());
+        }
+        let bodies = self.head_bodies(p);
+        let removed: BTreeSet<Name> = bodies
+            .iter()
+            .flat_map(|(_, b)| {
+                b.removes
+                    .iter()
+                    .filter(|e| !b.lifts(e))
+                    .map(|e| e.person.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut writers: BTreeSet<Name> = bodies
+            .iter()
+            .flat_map(|(_, b)| b.writers.iter().cloned())
+            .filter(|w| !removed.contains(w))
+            .collect();
+        writers.insert(p.owner.clone());
+        Ok(Members {
+            writers: writers.into_iter().collect(),
+            removed: removed.into_iter().collect(),
+        })
+    }
+
+    /// Whether an in-force version carrying `P_CHECKPOINT(key)`, signed by a key outside its
+    /// own checkpoint set, is held (A2).
+    pub(crate) async fn holds_checkpoint_for(&self, key: &[u8; 32]) -> bool {
+        let ps: Vec<PolicyId> = self.st().pols.keys().cloned().collect();
+        for p in ps {
+            if self.ensure_auth(&p).await.is_err() {
+                continue;
+            }
+            let st = self.st();
+            let Some(a) = st.auth.get(&p) else { continue };
+            for n in &a.inforce {
+                if let Some(v) = st.vers.get(n)
+                    && let Body::Full(b) = &v.body
+                    && b.checkpoints.iter().any(|c| c.key_digest == *key)
+                    && !b
+                        .checkpoints
+                        .iter()
+                        .any(|c| c.key_digest == v.signer.key_digest)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The parents `change` would name for `p` (A2's gate: heads this device signed or
+    /// admitted before its last refresh, none signed by a key a held checkpoint covers;
+    /// canonical order, ≤ 8, while the union fits) and their union.
+    pub async fn merge_base(
+        &self,
+        p: &PolicyId,
+    ) -> Result<(Vec<VersionName>, PolicyBody), Refused> {
+        self.ensure_auth(p).await?;
+        let heads = self.head_bodies(p);
+        let own = self.inner.objects.key_digest();
+        let mut eligible = Vec::new();
+        for (h, b) in heads {
+            let (at, k) = {
+                let st = self.st();
+                let v = &st.vers[h.name()];
+                (v.at, v.signer.key_digest)
+            };
+            let refreshed = self.st().refreshed_at;
+            if (k == own || at <= refreshed) && !self.holds_checkpoint_for(&k).await {
+                eligible.push((h, b));
+            }
+        }
+        eligible.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut parents: Vec<VersionName> = Vec::new();
+        let mut bodies: Vec<Arc<PolicyBody>> = Vec::new();
+        for (h, b) in eligible {
+            if parents.len() >= PARENTS {
+                break;
+            }
+            let mut tried: Vec<&PolicyBody> = bodies.iter().map(|x| &**x).collect();
+            tried.push(&b);
+            if fits(&union(&tried, Vec::new())) {
+                parents.push(h);
+                bodies.push(b);
+            }
+        }
+        let refs: Vec<&PolicyBody> = bodies.iter().map(|x| &**x).collect();
+        Ok((parents, union(&refs, Vec::new())))
+    }
+
+    /// A new policy `(O, oid.pid())` with `body`, signed under `claim`; refused while an
+    /// in-force version of it is held (A3).
+    pub async fn create(
+        &self,
+        claim: &Claim,
+        oid: Oid,
+        body: PolicyBody,
+    ) -> Result<PolicyId, Refused> {
+        let p = PolicyId {
+            owner: self.inner.objects.writer().clone(),
+            pid: oid.pid(),
+        };
+        self.ensure_auth(&p).await?;
+        if self
+            .st()
+            .auth
+            .get(&p)
+            .is_some_and(|a| !a.inforce.is_empty())
+        {
+            return Err(refusal::dropped(format_args!(
+                "the policy {} already has a version in force; change it instead",
+                p.pid
+            )));
+        }
+        let b = PolicyBody::decode(&body.encode(), &p)?;
+        self.sign(claim, &p, Vec::new(), &b, false).await?;
+        Ok(p)
+    }
+
+    /// A version of `p` with `body` over A2's parents (`merge_base`); refused locally (34)
+    /// when it does not carry them (D3.4), and (36) when it does not encode.
+    pub async fn change(
+        &self,
+        claim: &Claim,
+        p: &PolicyId,
+        body: PolicyBody,
+    ) -> Result<VersionName, Refused> {
+        let b = PolicyBody::decode(&body.encode(), p)?;
+        if !b.checkpoints.is_empty() {
+            return Err(refusal::malformed("only ratify writes P_CHECKPOINT"));
+        }
+        let (parents, _) = self.merge_base(p).await?;
+        for q in &parents {
+            if let Body::Full(qb) = &self.st().vers[q.name()].body {
+                carries(&b, qb)?;
+            }
+        }
+        self.sign(claim, p, parents, &b, false).await
+    }
+
+    /// Sign and index one `pol` version.
+    async fn sign(
+        &self,
+        claim: &Claim,
+        p: &PolicyId,
+        parents: Vec<VersionName>,
+        b: &PolicyBody,
+        own_ratify: bool,
+    ) -> Result<VersionName, Refused> {
+        let v = self
+            .inner
+            .objects
+            .put(Draft {
+                oid: Some(oid_of(&p.pid)?),
+                kind: KIND_POL,
+                parents,
+                policy: None,
+                claim: claim.clone(),
+                value: Value::Plain(b.encode()),
+            })
+            .await?;
+        self.index_stored(v.name(), own_ratify).await?;
+        self.ensure_auth(p).await?;
+        Ok(v)
+    }
+
+    /// D3.9: restate what the keys `revoking` signed before their bounds, under this
+    /// device's key, as checkpoint versions of `p`; report what is not restated.
+    pub async fn ratify(
+        &self,
+        claim: &Claim,
+        p: &PolicyId,
+        revoking: &[([u8; 32], RecordBound)],
+    ) -> Result<Ratified, Refused> {
+        if revoking.len() > CHECKPOINTS_MAX {
+            return Err(refusal::too_many_keys(format_args!(
+                "{} keys",
+                revoking.len()
+            )));
+        }
+        let own = self.inner.objects.key_digest();
+        let ks: BTreeSet<[u8; 32]> = revoking.iter().map(|(k, _)| *k).collect();
+        if ks.contains(&own) {
+            return Err(refusal::too_many_keys(
+                "this device's own key is among them",
+            ));
+        }
+        self.ensure_auth(p).await?;
+        // Kpre: p's versions of a key in 𝒦 recorded before its bound and its mark.
+        let mut kpre: BTreeSet<Name> = BTreeSet::new();
+        let mut cps = Vec::new();
+        let mut record_full = Vec::new();
+        for (k, bound) in revoking {
+            let signer = {
+                let st = self.st();
+                st.vers
+                    .values()
+                    .find(|v| v.signer.key_digest == *k)
+                    .map(|v| v.signer.clone())
+            };
+            let Some(signer) = signer else {
+                cps.push(Checkpoint {
+                    key_digest: *k,
+                    bound_ms: bound.held_before_ms.unwrap_or(0),
+                });
+                continue;
+            };
+            let (cands, ms) = self.inner.trust.recorded(&signer.key, *bound)?;
+            cps.push(Checkpoint {
+                key_digest: *k,
+                bound_ms: ms,
+            });
+            if self.inner.trust.record_full(&signer.key) {
+                record_full.push(*k);
+            }
+            let st = self.st();
+            for c in cands {
+                let n = bare(&c.full_name);
+                if st.pols.get(p).is_some_and(|s| s.contains(&n))
+                    && matches!(st.vers.get(&n).map(|v| &v.body), Some(Body::Full(_)))
+                {
+                    kpre.insert(n);
+                }
+            }
+        }
+        cps.sort();
+        // H: the heads with every version of a key in 𝒦 out of force.
+        let (h, kpre_tops, outside) = {
+            let st = self.st();
+            let a = st.auth.get(p).cloned().unwrap_or_default();
+            let inforce: BTreeSet<Name> = a
+                .inforce
+                .iter()
+                .filter(|n| !ks.contains(&st.vers[*n].signer.key_digest))
+                .cloned()
+                .collect();
+            let h: Vec<Name> = inforce
+                .iter()
+                .filter(|n| {
+                    !st.children
+                        .get(*n)
+                        .into_iter()
+                        .flatten()
+                        .any(|c| inforce.contains(c))
+                })
+                .cloned()
+                .collect();
+            let tops: Vec<Name> = kpre
+                .iter()
+                .filter(|n| {
+                    !st.children
+                        .get(*n)
+                        .into_iter()
+                        .flatten()
+                        .any(|c| kpre.contains(c))
+                })
+                .cloned()
+                .collect();
+            let outside: Vec<Name> = st
+                .pols
+                .get(p)
+                .into_iter()
+                .flatten()
+                .filter(|n| ks.contains(&st.vers[*n].signer.key_digest) && !kpre.contains(*n))
+                .cloned()
+                .collect();
+            (h, tops, outside)
+        };
+        let mut sources: Vec<Name> = h.clone();
+        sources.sort();
+        let mut kt = kpre_tops.clone();
+        kt.sort();
+        sources.extend(kt);
+        let body_of = |n: &Name| -> Option<Arc<PolicyBody>> {
+            match &self.st().vers.get(n)?.body {
+                Body::Full(b) => Some(Arc::clone(b)),
+                _ => None,
+            }
+        };
+        let mut out = Ratified {
+            record_full,
+            ..Ratified::default()
+        };
+        // Plan the whole tree: groups of ≤ 8 sources whose union fits, then pairwise merges.
+        let mut groups: Vec<Vec<Name>> = Vec::new();
+        for s in &sources {
+            let Some(b) = body_of(s) else { continue };
+            let fits_in = |g: &Vec<Name>| {
+                g.len() < PARENTS && {
+                    let mut bs: Vec<Arc<PolicyBody>> = g.iter().filter_map(&body_of).collect();
+                    bs.push(Arc::clone(&b));
+                    let refs: Vec<&PolicyBody> = bs.iter().map(|x| &**x).collect();
+                    fits(&union(&refs, cps.clone()))
+                }
+            };
+            match groups.iter_mut().find(|g| fits_in(g)) {
+                Some(g) => g.push(s.clone()),
+                None => groups.push(vec![s.clone()]),
+            }
+        }
+        let mut tops: Vec<(Vec<Name>, PolicyBody)> = groups
+            .into_iter()
+            .map(|g| {
+                let bs: Vec<Arc<PolicyBody>> = g.iter().filter_map(&body_of).collect();
+                let refs: Vec<&PolicyBody> = bs.iter().map(|x| &**x).collect();
+                let u = union(&refs, cps.clone());
+                (g, u)
+            })
+            .collect();
+        let mut signed: Vec<(VersionName, PolicyBody)> = Vec::new();
+        for (g, u) in tops.drain(..) {
+            let parents: Vec<VersionName> = g
+                .iter()
+                .filter_map(|n| VersionName::parse(n.clone()).ok())
+                .collect();
+            let v = self.sign(claim, p, parents, &u, true).await?;
+            signed.push((v, u));
+        }
+        loop {
+            signed.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut merged = false;
+            'pairs: for i in 0..signed.len() {
+                for j in i + 1..signed.len() {
+                    let u = union(&[&signed[i].1, &signed[j].1], cps.clone());
+                    if fits(&u) {
+                        let parents = vec![signed[i].0.clone(), signed[j].0.clone()];
+                        let v = self.sign(claim, p, parents, &u, true).await?;
+                        signed.remove(j);
+                        signed.remove(i);
+                        signed.push((v, u));
+                        merged = true;
+                        break 'pairs;
+                    }
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+        out.checkpoints = signed.iter().map(|(v, _)| v.clone()).collect();
+        out.checkpoints.sort();
+        // Not adopted: what a key in 𝒦 signed outside Kpre, and source disagreements.
+        let all: Vec<&PolicyBody> = signed.iter().map(|(_, b)| b).collect();
+        let carried = union(&all, Vec::new());
+        for n in &outside {
+            out.not_adopted.push(NotAdopted {
+                version: n.clone(),
+                content: body_of(n).map(|b| beyond(&b, &carried)),
+            });
+        }
+        let first = sources.first().and_then(&body_of);
+        for s in sources.iter().skip(1) {
+            if let (Some(f), Some(b)) = (&first, body_of(s))
+                && (b.scope != f.scope || b.acl != f.acl || b.keep != f.keep)
+            {
+                out.not_adopted.push(NotAdopted {
+                    version: s.clone(),
+                    content: Some(beyond(&b, f)),
+                });
+            }
+        }
+        // The root report: a durable flag on every held version with an ancestor signed by
+        // a key in 𝒦 outside Kpre (one pass over the edges), and `tainted` for H.
+        let run = Run {
+            keys: ks.clone(),
+            kpre: kpre.iter().cloned().collect(),
+        };
+        {
+            let mut w = W::new();
+            for k in &run.keys {
+                w = w.bytes(1, k);
+            }
+            for n in &run.kpre {
+                w = w.name(2, n);
+            }
+            let id = Name::root().append_component(NameComponent::generic(Bytes::copy_from_slice(
+                &sha(&[
+                    &p.owner.encode_to_tlv(),
+                    &p.pid.encode_to_tlv(),
+                    &ks.iter().flatten().copied().collect::<Vec<u8>>(),
+                ]),
+            )));
+            self.inner.records.insert(key("run", Some(&id)), w.finish());
+            self.st().runs.push(run);
+        }
+        let names: Vec<Name> = self
+            .st()
+            .pols
+            .get(p)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        for n in &names {
+            self.flag_new(n);
+        }
+        for t in &h {
+            let has = self
+                .st()
+                .flags
+                .get(t)
+                .is_some_and(|f| f.iter().any(|k| ks.contains(k)));
+            if has && let Some(carries) = self.carries_beyond(t) {
+                out.tainted.push(Tainted {
+                    policy: p.clone(),
+                    version: t.clone(),
+                    carries,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Root device: flag `n` from its held parents (a parent signed by a checkpointed key
+    /// outside that run's `Kpre`, or flagged), push the flags to its held descendants, and
+    /// report every in-force flagged version once (A2).
+    pub(crate) fn flag_new(&self, n: &Name) {
+        let mut queue = vec![n.clone()];
+        let mut ops = Vec::new();
+        let mut report = Vec::new();
+        {
+            let mut st = self.st();
+            if st.runs.is_empty() {
+                return;
+            }
+            while let Some(x) = queue.pop() {
+                let Some(v) = st.vers.get(&x) else { continue };
+                let mut f: BTreeSet<[u8; 32]> = st.flags.get(&x).cloned().unwrap_or_default();
+                let before = f.len();
+                for q in &v.parents {
+                    let Some(qv) = st.vers.get(q) else { continue };
+                    f.extend(st.flags.get(q).into_iter().flatten().copied());
+                    for r in &st.runs {
+                        if r.keys.contains(&qv.signer.key_digest) && !r.kpre.contains(q) {
+                            f.insert(qv.signer.key_digest);
+                        }
+                    }
+                }
+                if f.len() != before || (x == *n && !f.is_empty()) {
+                    ops.push(StoreOp::Insert(
+                        key("flag", Some(&x)),
+                        Bytes::from(f.iter().flatten().copied().collect::<Vec<u8>>()),
+                    ));
+                    st.flags.insert(x.clone(), f);
+                    report.push(x.clone());
+                    queue.extend(st.children.get(&x).into_iter().flatten().cloned());
+                }
+            }
+        }
+        self.put_record(ops);
+        for x in report {
+            let p = {
+                let st = self.st();
+                st.vers.get(&x).and_then(Ver::policy_id)
+            };
+            let Some(p) = p else { continue };
+            let inforce = self
+                .st()
+                .auth
+                .get(&p)
+                .is_some_and(|a| a.inforce.contains(&x) || a.dirty.contains(&x));
+            if inforce && !self.st().tainted.contains_key(&x) {
+                let mut st = self.st();
+                st.tainted.insert(x.clone(), p.clone());
+                Self::alert(
+                    &mut st,
+                    PolicyAlert::Tainted {
+                        policy: p.clone(),
+                        version: x.clone(),
+                    },
+                );
+                drop(st);
+                self.inner.records.insert(
+                    key("tainted", Some(&x)),
+                    W::new().name(1, &p.owner).name(2, &p.pid).finish(),
+                );
+            }
+        }
+    }
+
+    /// What flagged `v` carries that its unflagged held parents do not.
+    fn carries_beyond(&self, v: &Name) -> Option<PolicyBody> {
+        let st = self.st();
+        let ver = st.vers.get(v)?;
+        let Body::Full(b) = &ver.body else {
+            return None;
+        };
+        let clean: Vec<Arc<PolicyBody>> = ver
+            .parents
+            .iter()
+            .filter(|q| st.flags.get(*q).is_none_or(|f| f.is_empty()))
+            .filter_map(|q| match &st.vers.get(q)?.body {
+                Body::Full(qb) => {
+                    let signer = st.vers[q].signer.key_digest;
+                    (!st.runs
+                        .iter()
+                        .any(|r| r.keys.contains(&signer) && !r.kpre.contains(q)))
+                    .then(|| Arc::clone(qb))
+                }
+                _ => None,
+            })
+            .collect();
+        let refs: Vec<&PolicyBody> = clean.iter().map(|x| &**x).collect();
+        let base = union(&refs, Vec::new());
+        Some(beyond(b, &base))
+    }
+}
+
+/// The Name an `ndn_object::Admitted` speaks of.
+fn stored_name(a: &ndn_object::Admitted) -> &Name {
+    match a {
+        ndn_object::Admitted::New(v)
+        | ndn_object::Admitted::Same(v)
+        | ndn_object::Admitted::Equivocation(v) => v.name(),
+    }
+}
+
+/// Add `v` to the in-memory index.
+pub(crate) fn index(st: &mut State, v: Ver) {
+    let name = v.v.name().clone();
+    if let Some(p) = v.policy_id().filter(|_| v.kind == KIND_POL) {
+        st.pols.entry(p).or_default().insert(name.clone());
+        for q in &v.parents {
+            st.children
+                .entry(q.clone())
+                .or_default()
+                .insert(name.clone());
+        }
+    }
+    if v.kind >= KIND_DATA_MIN {
+        st.oids
+            .entry((v.v.keyword().to_vec(), v.v.pid()))
+            .or_default()
+            .insert(name.clone());
+    }
+    if let Some(w) = &v.wprev {
+        st.wprev_of
+            .entry(w.clone())
+            .or_default()
+            .insert(name.clone());
+    }
+    st.streams
+        .entry(v.stream.clone())
+        .or_default()
+        .entry(v.wseq)
+        .or_default()
+        .insert(name.clone());
+    *st.stream_gen.entry(v.stream.clone()).or_default() += 1;
+    st.verified.remove(&name);
+    st.vers.insert(name, v);
+}
+
+/// Remove `name` from the in-memory index.
+pub(crate) fn unindex(st: &mut State, name: &Name) {
+    let Some(v) = st.vers.remove(name) else {
+        return;
+    };
+    *st.stream_gen.entry(v.stream.clone()).or_default() += 1;
+    if let Some(p) = v.policy_id().filter(|_| v.kind == KIND_POL)
+        && let Some(s) = st.pols.get_mut(&p)
+    {
+        s.remove(name);
+    }
+    for q in &v.parents {
+        if let Some(c) = st.children.get_mut(q) {
+            c.remove(name);
+        }
+    }
+    if let Some(w) = &v.wprev
+        && let Some(c) = st.wprev_of.get_mut(w)
+    {
+        c.remove(name);
+    }
+    if let Some(s) = st.streams.get_mut(&v.stream)
+        && let Some(at) = s.get_mut(&v.wseq)
+    {
+        at.remove(name);
+    }
+}
+
+/// Steps 1–3, 5 and 6 (`WPREV`, key revocation) of a held `pol` version.
+fn basic(st: &State, revoked: &HashMap<[u8; 32], Option<Refused>>, v: &Ver) -> Result<(), Refused> {
+    v.auth.clone()?;
+    if let Some(wp) = &v.wprev
+        && let Some(t) = st.vers.get(wp)
+        && (t.stream != v.stream || t.wseq >= v.wseq)
+    {
+        return Err(refusal::bad_chain(v.v.name()));
+    }
+    if let Some(Some(e)) = revoked.get(&v.signer.key_digest) {
+        return Err(if e.reason.next() == ndn_refusal::NextStep::FixLocal {
+            e.clone()
+        } else {
+            refusal::revoked(v.v.name())
+        });
+    }
+    if matches!(v.body, Body::Tomb) {
+        return Err(refusal::revoked(v.v.name()));
+    }
+    Ok(())
+}
+
+/// Step 7 of a held `pol` version: `basic`, then D3.4 against its held parents that pass
+/// `basic` (one level).
+fn st7(st: &State, revoked: &HashMap<[u8; 32], Option<Refused>>, n: &Name) -> Result<(), Refused> {
+    let Some(v) = st.vers.get(n) else {
+        return Err(refusal::local(format_args!("{n} is not held")));
+    };
+    basic(st, revoked, v)?;
+    let Body::Full(b) = &v.body else {
+        return Err(refusal::local(format_args!(
+            "{n}: its value is in pieces not held here; fetch them with Objects::value"
+        )));
+    };
+    for q in &v.parents {
+        if let Some(qv) = st.vers.get(q)
+            && basic(st, revoked, qv).is_ok()
+            && let Body::Full(qb) = &qv.body
+        {
+            carries(b, qb)?;
+        }
+    }
+    Ok(())
+}

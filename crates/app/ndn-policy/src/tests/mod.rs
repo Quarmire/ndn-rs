@@ -15,7 +15,13 @@ use ndn_signer::{BoxFuture, Claim, PacketSigner, StreamLedger};
 use ndn_sync::{DataStore, MemoryStore};
 use ndn_tlv::TlvWriter;
 
+mod authority;
+mod checkpoint;
+mod cut;
+mod judge;
+mod revocation;
 mod wire;
+mod world;
 
 pub(crate) fn n(s: &str) -> Name {
     s.parse().unwrap()
@@ -167,31 +173,77 @@ impl Author {
         wprev: Option<Name>,
         value: &[u8],
     ) -> Bytes {
-        let value_of = |n: &Name| n.encode_to_tlv().slice(name_header(n)..);
-        let mut w = TlvWriter::new();
-        w.write_nested(OBJECT, |w| {
-            w.write_tlv(O_KIND, &[kind as u8]);
-            for p in &parents {
-                w.write_tlv(O_PARENT, &value_of(p));
-            }
-            if let Some(p) = &policy {
-                w.write_tlv(O_POLICY, &value_of(p));
-            }
-            let mut ws = [0u8; 42];
-            ws[..32].copy_from_slice(&signer);
-            ws[32..34].copy_from_slice(&lane.to_be_bytes());
-            ws[34..].copy_from_slice(&seq.to_be_bytes());
-            w.write_tlv(O_WSEQ, &ws);
-            if let Some(p) = &wprev {
-                w.write_tlv(O_WPREV, &value_of(p));
-            }
-            w.write_tlv(O_INLINE, value);
-        });
-        let content = w.finish();
-        let vd = version_digest(&prefix, &content);
-        let name = prefix.append_component(NameComponent::new(162, Bytes::copy_from_slice(&vd)));
-        self.signer.sign_now(DataBuilder::new(name, &content))
+        raw(
+            &self.signer,
+            &Raw {
+                prefix,
+                kind,
+                parents,
+                policy,
+                digest: signer,
+                lane,
+                seq,
+                wprev,
+                value: value.to_vec(),
+            },
+        )
     }
+}
+
+/// An `OBJECT` envelope's fields, for building one by hand.
+#[derive(Clone)]
+pub(crate) struct Raw {
+    pub prefix: Name,
+    pub kind: u64,
+    pub parents: Vec<Name>,
+    pub policy: Option<Name>,
+    pub digest: [u8; 32],
+    pub lane: u16,
+    pub seq: u64,
+    pub wprev: Option<Name>,
+    pub value: Vec<u8>,
+}
+
+/// The envelope `r`, signed by `signer` (no ledger, no check).
+pub(crate) fn raw(signer: &TestSigner, r: &Raw) -> Bytes {
+    let value_of = |n: &Name| n.encode_to_tlv().slice(name_header(n)..);
+    let mut w = TlvWriter::new();
+    w.write_nested(OBJECT, |w| {
+        w.write_tlv(O_KIND, &[r.kind as u8]);
+        for p in &r.parents {
+            w.write_tlv(O_PARENT, &value_of(p));
+        }
+        if let Some(p) = &r.policy {
+            w.write_tlv(O_POLICY, &value_of(p));
+        }
+        let mut ws = [0u8; 42];
+        ws[..32].copy_from_slice(&r.digest);
+        ws[32..34].copy_from_slice(&r.lane.to_be_bytes());
+        ws[34..].copy_from_slice(&r.seq.to_be_bytes());
+        w.write_tlv(O_WSEQ, &ws);
+        if let Some(p) = &r.wprev {
+            w.write_tlv(O_WPREV, &value_of(p));
+        }
+        w.write_tlv(O_INLINE, &r.value);
+    });
+    let content = w.finish();
+    let vd = version_digest(&r.prefix, &content);
+    let name = r
+        .prefix
+        .clone()
+        .append_component(NameComponent::new(162, Bytes::copy_from_slice(&vd)));
+    signer.sign_now(DataBuilder::new(name, &content))
+}
+
+/// `/<w>/32=<kw>/<oid…>`.
+pub(crate) fn prefix(w: &Name, kw: &'static [u8], oid: &ndn_object::Oid) -> Name {
+    Name::from_components(
+        w.components()
+            .iter()
+            .cloned()
+            .chain([NameComponent::new(32, Bytes::from_static(kw))])
+            .chain(oid.pid().components().iter().cloned()),
+    )
 }
 
 /// The header length of a Name TLV (type and length octets).

@@ -1,0 +1,216 @@
+//! Step 2 of §4.1: the authentic signer (`Trust`), over the validator's durable path.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ndn_object::{KIND_DATA_MIN, envelope};
+use ndn_packet::{Data, Name, SignatureType};
+use ndn_refusal::Refused;
+use ndn_security::{
+    Candidate, RecordBound, TrustError, ValidationResult, Validator, public_key_digest,
+};
+use ndn_signer::BoxFuture;
+
+use crate::refusal;
+
+/// The key that verified a version, as step 2 found it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Signer {
+    /// The key Name (`<device>/KEY/<id>`).
+    pub key: Name,
+    /// SHA-256 of the raw Ed25519 key: the digest `O_WSEQ`, cuts and records name.
+    pub key_digest: [u8; 32],
+    /// The device: the key Name before `KEY`.
+    pub device: Name,
+    /// The person: the namespace of the trust context that certifies the key.
+    pub person: Name,
+    /// Whether the key is an anchor of that context.
+    pub root: bool,
+}
+
+/// What step 2 came to.
+#[derive(Clone, Debug)]
+pub enum TrustVerdict {
+    Ok(Signer),
+    Refused(Refused),
+    /// Fetch these (at most 4, on the version's KeyLocator chain or its writer's context).
+    Unproven(Vec<Name>),
+}
+
+/// The authentic-signer check and what the policy layer reads of the trust state.
+pub trait Trust: Send + Sync {
+    /// Step 2 for one copy: signature under an anchored walk, the key certified by the
+    /// context governing the writer, the schema, and the `O_WSEQ` signer digest. No
+    /// revocation, no marks.
+    fn authenticate<'a>(&'a self, data: &'a Bytes) -> BoxFuture<'a, TrustVerdict>;
+    /// Moves whenever step 2 may change for that key (its chain, its context; schema and
+    /// anchor changes move all).
+    fn generation(&self, key_digest: &[u8; 32]) -> u64;
+    /// The clock (ms since the Unix epoch).
+    fn now_ms(&self) -> u64;
+    /// The next time the clock alone may change step 2 for this key (a future NotBefore, or
+    /// a NotAfter not yet passed).
+    fn recheck_at(&self, key_digest: &[u8; 32]) -> Option<u64>;
+    /// Stage 1c's first-verified records of `key` under `bound` (data and authority), and
+    /// the bound in ms they were cut at.
+    fn recorded(&self, key: &Name, bound: RecordBound) -> Result<(Vec<Candidate>, u64), Refused>;
+    /// Whether the key's authority record cap was reached.
+    fn record_full(&self, key: &Name) -> bool;
+    /// Whether the key is an anchor (a root key) of a held context.
+    fn root_key(&self, key_digest: &[u8; 32]) -> bool;
+}
+
+/// [`Trust`] over [`Validator::authenticate_durable`], with no fetcher: a missing
+/// certificate is `Unproven`. It records `pol`, `acl`, `key` and `cap` versions as stage
+/// 1c authority records (`Validator::record_verified`) when they pass.
+pub struct ValidatorTrust {
+    validator: Arc<Validator>,
+    clock: fn() -> u64,
+}
+
+impl ValidatorTrust {
+    pub fn new(validator: Arc<Validator>, clock: fn() -> u64) -> Self {
+        ValidatorTrust { validator, clock }
+    }
+}
+
+impl std::fmt::Debug for ValidatorTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatorTrust").finish_non_exhaustive()
+    }
+}
+
+/// The key Name before its `KEY` component.
+pub(crate) fn device_of(key: &Name) -> Name {
+    let c = key.components();
+    let at = c
+        .iter()
+        .rposition(|c| c.value.as_ref() == b"KEY")
+        .unwrap_or(c.len());
+    Name::from_components(c[..at].iter().cloned())
+}
+
+fn map(name: &Name, e: &TrustError) -> Refused {
+    match e {
+        TrustError::InvalidSignature | TrustError::InvalidKey => refusal::bad_signature(name, e),
+        TrustError::UnsupportedSignatureType { .. } | TrustError::NotPublicKeySignature { .. } => {
+            refusal::wrong_signer(name, format_args!("it is not Ed25519-signed ({e})"))
+        }
+        TrustError::SchemaMismatch | TrustError::CertNotAuthorized { .. } => {
+            refusal::schema_refused(name, e)
+        }
+        _ => refusal::foreign_key(name, e),
+    }
+}
+
+impl Trust for ValidatorTrust {
+    fn authenticate<'a>(&'a self, wire: &'a Bytes) -> BoxFuture<'a, TrustVerdict> {
+        Box::pin(async move {
+            let env = match envelope(wire) {
+                Ok(e) => e,
+                Err(e) => return TrustVerdict::Refused(e),
+            };
+            let name = env.name.name().clone();
+            let Ok(data) = Data::decode(wire.clone()) else {
+                return TrustVerdict::Refused(refusal::bad_signature(&name, "not a Data"));
+            };
+            if data.sig_info().map(|s| s.sig_type) != Some(SignatureType::SignatureEd25519) {
+                return TrustVerdict::Refused(refusal::wrong_signer(
+                    &name,
+                    "it is not signed by an Ed25519 key",
+                ));
+            }
+            let (r, missing) = self.validator.authenticate_durable(&data).await;
+            let safe = match r {
+                ValidationResult::Valid(safe) => safe,
+                ValidationResult::Pending => {
+                    return TrustVerdict::Unproven(
+                        missing.map(|m| vec![(*m).clone()]).unwrap_or_default(),
+                    );
+                }
+                ValidationResult::Invalid(e) => return TrustVerdict::Refused(map(&name, &e)),
+            };
+            let (Some(key), Some(digest)) = (safe.signer().cloned(), safe.signer_key_digest())
+            else {
+                return TrustVerdict::Refused(refusal::wrong_signer(
+                    &name,
+                    "no key signs it (a digest or a local trust)",
+                ));
+            };
+            if digest != env.signer {
+                return TrustVerdict::Refused(refusal::wrong_signer(
+                    &name,
+                    "the signer digest in O_WSEQ is not the verifying key's",
+                ));
+            }
+            let keyring = self.validator.keyring();
+            let person = match keyring.held_for(&key) {
+                Some(ctx) => ctx.namespace().clone(),
+                None => {
+                    return TrustVerdict::Refused(refusal::foreign_key(
+                        &name,
+                        "no held context certifies the key",
+                    ));
+                }
+            };
+            if env.kind < KIND_DATA_MIN {
+                // Stage 1c's authority record; a store failure keeps it for this run only.
+                if let Err(e) = self.validator.record_verified(&safe) {
+                    tracing::warn!(name = %name, why = %e.why, "authority record not written");
+                }
+            }
+            TrustVerdict::Ok(Signer {
+                device: device_of(&key),
+                root: keyring.is_anchor(&key),
+                key,
+                key_digest: digest,
+                person,
+            })
+        })
+    }
+
+    fn generation(&self, key_digest: &[u8; 32]) -> u64 {
+        self.validator.generation(key_digest)
+    }
+
+    fn now_ms(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn recheck_at(&self, key_digest: &[u8; 32]) -> Option<u64> {
+        let c = self.validator.cert_cache().get_by_key_digest(key_digest)?;
+        let now = self.now_ms();
+        if now < c.valid_from {
+            Some(c.valid_from)
+        } else if c.valid_until != u64::MAX && now < c.valid_until {
+            Some(c.valid_until)
+        } else {
+            None
+        }
+    }
+
+    fn recorded(&self, key: &Name, bound: RecordBound) -> Result<(Vec<Candidate>, u64), Refused> {
+        let marks = self.validator.suspect_marks().ok_or_else(|| {
+            refusal::local("no suspect marks are attached to the validator, so no record exists")
+        })?;
+        let ms = bound
+            .held_before_ms
+            .or_else(|| marks.suspected(key))
+            .unwrap_or(0);
+        Ok((marks.cut_candidates(key, bound)?, ms))
+    }
+
+    fn record_full(&self, key: &Name) -> bool {
+        self.validator
+            .suspect_marks()
+            .is_some_and(|m| m.authority_full(key))
+    }
+
+    fn root_key(&self, key_digest: &[u8; 32]) -> bool {
+        self.validator.keyring().contexts().iter().any(|c| {
+            c.anchors()
+                .iter()
+                .any(|a| public_key_digest(&a.public_key) == *key_digest)
+        })
+    }
+}

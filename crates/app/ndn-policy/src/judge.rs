@@ -1,0 +1,571 @@
+//! `judge` (§4.1, steps in order; the first failing step decides), the verdict cache, the
+//! cut walk (C2, C3) and the cut builders (C4, K3).
+
+use std::collections::{BTreeSet, HashSet};
+
+use ndn_object::{KIND_DATA_MIN, KIND_POL, VersionName};
+use ndn_packet::Name;
+use ndn_refusal::Refused;
+use ndn_security::RecordBound;
+use ndn_sync::StoreOp;
+use sha2::{Digest, Sha256};
+
+use crate::cut::{CutBound, Kept, RemovalCut, cuts_from, cuts_of, fit};
+use crate::lineage::lifts;
+use crate::policy::{Body, Cached, Policy, State, Ver, bare};
+use crate::records::key;
+use crate::refusal;
+use crate::revocation::Revocation;
+use crate::trust::TrustVerdict;
+use crate::wire::{Cut, POLICY_CORE_MAX, PolicyBody, PolicyId};
+
+/// What `judge` came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Valid,
+    Refused(Refused),
+    /// Fetch `want` (then `Policy::admit`) and judge again; `why` is the refusal it would
+    /// otherwise be. Never cached.
+    Unproven {
+        want: Vec<Name>,
+        why: Option<Refused>,
+    },
+}
+
+/// What a cut does for a version (C2).
+enum Pass {
+    Yes,
+    No,
+    Want(Vec<Name>, Option<Refused>),
+}
+
+fn tip_id(t: &crate::wire::Tip) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(t.name.encode_to_tlv());
+    h.update(t.signed_digest);
+    h.finalize().into()
+}
+
+/// Whether scope `s` covers the oid `pid` (an empty scope covers all).
+fn covers(scope: &[Name], pid: &Name) -> bool {
+    scope.iter().any(|s| pid.has_prefix(s))
+}
+
+impl Policy {
+    /// Judge a held version (§4.1). Never sends an Interest: anything missing is `Unproven`.
+    pub async fn judge(&self, v: &VersionName) -> Verdict {
+        let name = v.name().clone();
+        if !self.st().vers.contains_key(&name) {
+            let _ = self.index_stored(&name, false).await;
+        }
+        let Some(ver) = self.st().vers.get(&name).cloned() else {
+            return Verdict::Unproven {
+                want: vec![name],
+                why: None,
+            };
+        };
+        let Some(p) = ver.policy_id() else {
+            return Verdict::Refused(refusal::not_in_force(&name, &name));
+        };
+        if let Err(e) = self.ensure_auth(&p).await {
+            return Verdict::Refused(e);
+        }
+        if ver.kind == KIND_POL {
+            let st = self.st();
+            return match st.auth.get(&p).and_then(|a| a.st7.get(&name)) {
+                Some(Ok(())) => Verdict::Valid,
+                Some(Err(_)) if matches!(ver.body, Body::Unread) => Verdict::Unproven {
+                    want: vec![name],
+                    why: None,
+                },
+                Some(Err(e)) => Verdict::Refused(e.clone()),
+                None => Verdict::Unproven {
+                    want: vec![name],
+                    why: None,
+                },
+            };
+        }
+        let mut fp = self.key_fp(&ver.signer.key_digest);
+        fp.push(self.st().auth.get(&p).map_or(0, |a| a.epoch));
+        let now = self.inner.trust.now_ms();
+        // Read before judging: an admission meanwhile leaves the entry stale-marked.
+        let stream_gen = self.st().stream_gen.get(&ver.stream).copied().unwrap_or(0);
+        {
+            let st = self.st();
+            if let Some(c) = st.cache.get(&name)
+                && c.fp == fp
+                && c.stream_gen == stream_gen
+                && c.until.is_none_or(|u| now < u)
+                && c.awaits.iter().all(|a| !st.vers.contains_key(a))
+            {
+                return c.verdict.clone();
+            }
+        }
+        // Step 2, again: its inputs moved since admission.
+        let wire = match self.inner.objects.store().fetch(&name) {
+            Ok(Some(w)) => w,
+            _ => {
+                return Verdict::Unproven {
+                    want: vec![name],
+                    why: None,
+                };
+            }
+        };
+        let until = self.inner.trust.recheck_at(&ver.signer.key_digest);
+        let (verdict, awaits) = match self.inner.trust.authenticate(&wire).await {
+            TrustVerdict::Unproven(want) => (Verdict::Unproven { want, why: None }, Vec::new()),
+            TrustVerdict::Refused(e) => (Verdict::Refused(e), Vec::new()),
+            TrustVerdict::Ok(_) => self.steps(&ver, &p),
+        };
+        let mut st = self.st();
+        match &verdict {
+            Verdict::Unproven { want, .. } => {
+                for w in want {
+                    if st.pins.len() >= st.caps.pins {
+                        st.pins.pop_front();
+                    }
+                    st.pins.push_back(w.clone());
+                }
+            }
+            _ => {
+                st.cache.insert(
+                    name,
+                    Cached {
+                        verdict: verdict.clone(),
+                        fp,
+                        awaits,
+                        until,
+                        stream_gen,
+                    },
+                );
+            }
+        }
+        verdict
+    }
+
+    /// Steps 3–6 of a held non-`pol` version of `p`: the verdict and the unheld Names it
+    /// would change with.
+    fn steps(&self, v: &Ver, p: &PolicyId) -> (Verdict, Vec<Name>) {
+        let name = v.v.name();
+        let w = v.v.writer();
+        let refused = |e: Refused| (Verdict::Refused(e), Vec::new());
+        // 3. Own namespace.
+        if v.signer.person != w {
+            return refused(refusal::not_own(name, &v.signer.person));
+        }
+        // 4. Policy reference.
+        let Some(pv) = v.policy.clone() else {
+            return refused(refusal::not_in_force(name, name));
+        };
+        if let Some(want) = self.st().auth.get(p).and_then(|a| a.hold.clone()) {
+            return (Verdict::Unproven { want, why: None }, Vec::new());
+        }
+        let (in_force, pv_signer, pv_body) = {
+            let st = self.st();
+            match st.vers.get(&pv) {
+                Some(x) => (
+                    st.auth.get(p).is_some_and(|a| a.inforce.contains(&pv)),
+                    Some((x.signer.clone(), x.auth.is_ok())),
+                    match &x.body {
+                        Body::Full(b) => Some(b.clone()),
+                        _ => None,
+                    },
+                ),
+                None => (
+                    false,
+                    st.verified.get(&pv).map(|x| (x.signer.clone(), true)),
+                    None,
+                ),
+            }
+        };
+        let refs: Vec<std::sync::Arc<PolicyBody>>;
+        let mut d310 = false;
+        if in_force {
+            refs = pv_body.into_iter().collect();
+        } else {
+            let Some((ps, authentic)) = pv_signer else {
+                return (
+                    Verdict::Unproven {
+                        want: vec![pv],
+                        why: None,
+                    },
+                    Vec::new(),
+                );
+            };
+            let ks = self.key_state(&ps, &p.owner);
+            if let Some(e) = &ks
+                && e.reason.next() == ndn_refusal::NextStep::FixLocal
+            {
+                return refused(e.clone());
+            }
+            if !(authentic && ps.person == p.owner && ks.is_some()) {
+                // A local failure that put Pv out of force is what to fix first.
+                let local = self
+                    .st()
+                    .auth
+                    .get(p)
+                    .and_then(|a| a.st7.get(&pv).cloned())
+                    .and_then(Result::err)
+                    .filter(|e| e.reason.next() == ndn_refusal::NextStep::FixLocal);
+                return refused(local.unwrap_or_else(|| refusal::not_in_force(name, &pv)));
+            }
+            // D3.10: judged against the policy's heads.
+            refs = self.head_bodies(p).into_iter().map(|(_, b)| b).collect();
+            if refs.is_empty() {
+                return refused(refusal::not_in_force(name, &pv));
+            }
+            d310 = true;
+        }
+        let scope: Vec<Name> = refs.iter().flat_map(|b| b.scope.iter().cloned()).collect();
+        if !covers(&scope, &v.v.pid()) {
+            return refused(refusal::out_of_scope(name));
+        }
+        // 5. Who may sign this kind.
+        let mut awaits = Vec::new();
+        if v.kind < KIND_DATA_MIN {
+            if w != p.owner {
+                return refused(refusal::not_owner(name));
+            }
+        } else if w != p.owner && !refs.iter().any(|b| b.writers.contains(&w)) {
+            let entries: Vec<(crate::wire::Removal, bool)> = if d310 {
+                refs.iter()
+                    .flat_map(|b| {
+                        b.removes
+                            .iter()
+                            .filter(|e| e.person == w)
+                            .map(|e| (e.clone(), b.lifts(e)))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if entries.is_empty() {
+                return refused(refusal::not_writer(name, &w));
+            }
+            let mut pass = false;
+            let mut want = None;
+            for (e, _) in &entries {
+                match self.any_cut(v, &e.cuts) {
+                    Pass::Yes => pass = true,
+                    Pass::Want(n, why) => want = Some((n, why)),
+                    Pass::No => {}
+                }
+            }
+            if !pass {
+                let lifted = entries.iter().all(|(_, l)| *l);
+                let why = if lifted {
+                    refusal::not_writer(name, &w)
+                } else {
+                    refusal::removed(name)
+                };
+                return match want {
+                    Some((n, budget)) => (
+                        Verdict::Unproven {
+                            want: n,
+                            why: budget.or(Some(why)),
+                        },
+                        Vec::new(),
+                    ),
+                    None => refused(why),
+                };
+            }
+        }
+        // 6. Stream position: WPREV.
+        if let Some(wp) = &v.wprev {
+            let mut st = self.st();
+            match st.vers.get(wp) {
+                Some(t) if t.stream == v.stream && t.wseq < v.wseq => {}
+                Some(_) => {
+                    Self::alert(&mut st, crate::PolicyAlert::BadChain { name: name.clone() });
+                    return refused(refusal::bad_chain(name));
+                }
+                None => awaits.push(wp.clone()),
+            }
+        }
+        // Key revocation: every revoking source must pass.
+        for r in self.revocations(&v.signer, &w) {
+            match r {
+                Err(e) => return refused(refusal::source_unreadable(e.why)),
+                Ok(Revocation::NotRevoked) => {}
+                Ok(Revocation::Revoked { cuts, exact }) => {
+                    if v.kind < KIND_DATA_MIN {
+                        return refused(refusal::revoked(name));
+                    }
+                    let full: Vec<Name> = v
+                        .copies
+                        .iter()
+                        .map(|(i, _)| name.clone().append_implicit_digest(*i))
+                        .collect();
+                    if full.iter().any(|f| exact.contains(f)) {
+                        continue;
+                    }
+                    match self.any_cut(v, &cuts) {
+                        Pass::Yes => {}
+                        Pass::No => return refused(refusal::revoked(name)),
+                        Pass::Want(n, budget) => {
+                            return (
+                                Verdict::Unproven {
+                                    want: n,
+                                    why: budget.or(Some(refusal::revoked(name))),
+                                },
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Sticky removal (S2): every pair of R(p).
+        if v.kind >= KIND_DATA_MIN {
+            let lane = (v.stream.key_digest, v.stream.lane);
+            for (_, h) in self.head_bodies(p) {
+                for e in h.removes.iter().filter(|e| e.person == w) {
+                    if lifts(&h, e, lane, v.wseq) {
+                        continue;
+                    }
+                    match self.any_cut(v, &e.cuts) {
+                        Pass::Yes => {}
+                        Pass::No => return refused(refusal::removed(name)),
+                        Pass::Want(n, budget) => {
+                            return (
+                                Verdict::Unproven {
+                                    want: n,
+                                    why: budget.or(Some(refusal::removed(name))),
+                                },
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        (Verdict::Valid, awaits)
+    }
+
+    /// The best of `cuts` for `v`: any passing passes; else the first that wants something.
+    fn any_cut(&self, v: &Ver, cuts: &[Cut]) -> Pass {
+        let mut st = self.st();
+        let mut ops = Vec::new();
+        let mut want = None;
+        let mut out = Pass::No;
+        for c in cuts {
+            match pass(&mut st, v, c, &mut ops) {
+                Pass::Yes => {
+                    out = Pass::Yes;
+                    break;
+                }
+                Pass::Want(n, why) if want.is_none() => want = Some((n, why)),
+                _ => {}
+            }
+        }
+        drop(st);
+        if !ops.is_empty() {
+            self.inner.records.apply(ops);
+        }
+        match (out, want) {
+            (Pass::Yes, _) => Pass::Yes,
+            (_, Some((n, why))) => Pass::Want(n, why),
+            _ => Pass::No,
+        }
+    }
+
+    /// C4: a cut of `person`'s held data versions under `p` within `bound`; tips and streams
+    /// past the wire's room are dropped and named.
+    pub async fn removal_cut(
+        &self,
+        p: &PolicyId,
+        person: &Name,
+        bound: CutBound,
+    ) -> Result<RemovalCut, Refused> {
+        self.ensure_auth(p).await?;
+        let vs: Vec<Ver> = {
+            let st = self.st();
+            st.vers
+                .values()
+                .filter(|v| v.kind >= KIND_DATA_MIN && v.signer.person == *person)
+                .filter(|v| v.policy_id().as_ref() == Some(p))
+                .cloned()
+                .collect()
+        };
+        let recorded: Option<HashSet<Name>> = match bound.held_before_ms {
+            None => None,
+            Some(ms) => {
+                let keys: BTreeSet<Name> = vs.iter().map(|v| v.signer.key.clone()).collect();
+                if keys.is_empty() {
+                    return Err(refusal::bad_bound(format_args!(
+                        "{person} has no version here recorded before {ms}"
+                    )));
+                }
+                let mut all = HashSet::new();
+                for k in keys {
+                    let (cands, _) = self
+                        .inner
+                        .trust
+                        .recorded(
+                            &k,
+                            RecordBound {
+                                held_before_ms: Some(ms),
+                            },
+                        )
+                        .map_err(|e| {
+                            refusal::bad_bound(format_args!("{k} has no record ({})", e.why))
+                        })?;
+                    if cands.is_empty() {
+                        return Err(refusal::bad_bound(format_args!(
+                            "{k} has no first-verified record before {ms}"
+                        )));
+                    }
+                    all.extend(cands.iter().map(|c| bare(&c.full_name)));
+                }
+                Some(all)
+            }
+        };
+        let kept: Vec<Kept> = vs
+            .into_iter()
+            .filter(|v| {
+                bound.upto.is_empty()
+                    || bound
+                        .upto
+                        .iter()
+                        .any(|(s, u)| *s == v.stream && v.wseq <= *u)
+            })
+            .filter(|v| recorded.as_ref().is_none_or(|r| r.contains(v.v.name())))
+            .map(|v| Kept {
+                stream: v.stream.clone(),
+                wseq: v.wseq,
+                name: v.v.name().clone(),
+                signed_digest: v.copies.first().map(|c| c.1).unwrap_or([0; 32]),
+                wprev: v.wprev.clone(),
+            })
+            .collect();
+        let (_, base) = self.merge_base(p).await?;
+        let entry = person.encode_to_tlv().len() + 16 + 8;
+        let room = POLICY_CORE_MAX.saturating_sub(base.core_len() + entry);
+        Ok(fit(cuts_from(kept), room))
+    }
+
+    /// K3: K2's cuts of `key` (its stage 1c records under `bound`), for a trust-context
+    /// version at pin 9.
+    pub async fn revocation_cut(
+        &self,
+        key: &Name,
+        bound: RecordBound,
+    ) -> Result<Vec<Cut>, Refused> {
+        let (cands, _) = self.inner.trust.recorded(key, bound)?;
+        let Some(d) = cands.first().map(|c| c.key_digest) else {
+            return Ok(Vec::new());
+        };
+        Ok(cuts_of(&self.inner.objects, &cands, &d).0)
+    }
+}
+
+/// C2/C3: whether `v` passes cut `c`: its position lies in a run, and it is a tip of that
+/// run by Name and signed-region digest, or a data-kind version reached from one by
+/// `WPREV` through held envelopes of its stream, each step strictly lower.
+fn pass(st: &mut State, v: &Ver, c: &Cut, ops: &mut Vec<StoreOp>) -> Pass {
+    if c.stream != v.stream {
+        return Pass::No;
+    }
+    let Some(&(a, b)) = c.runs.iter().find(|(a, b)| (*a..=*b).contains(&v.wseq)) else {
+        return Pass::No;
+    };
+    let name = v.v.name().clone();
+    let mut want: Option<(Vec<Name>, Option<Refused>)> = None;
+    let caps = st.caps;
+    let mut steps = 0usize;
+    for t in c
+        .tips
+        .iter()
+        .filter(|t| (a..=b).contains(&t.wseq) && t.wseq >= v.wseq)
+    {
+        let tid = tip_id(t);
+        if st.chain.get(&name).is_some_and(|s| s.contains(&tid)) {
+            return Pass::Yes;
+        }
+        if t.name == name {
+            if v.copies.iter().any(|(_, s)| *s == t.signed_digest) {
+                return Pass::Yes;
+            }
+            continue;
+        }
+        if v.kind < KIND_DATA_MIN {
+            continue;
+        }
+        let tip_held = st.vers.get(&t.name).filter(|x| {
+            x.stream == v.stream
+                && x.wseq == t.wseq
+                && x.copies.iter().any(|(_, s)| *s == t.signed_digest)
+        });
+        let Some(tip) = tip_held.cloned() else {
+            if !st.vers.contains_key(&t.name) && want.is_none() {
+                want = Some(ask(st, tid, &t.name, caps.budget));
+            }
+            continue;
+        };
+        let mut path = vec![t.name.clone()];
+        let mut cur = tip;
+        loop {
+            steps += 1;
+            st.walk_steps += 1;
+            if steps > caps.steps {
+                want.get_or_insert((Vec::new(), None));
+                break;
+            }
+            let Some(prev) = cur.wprev.clone() else { break };
+            match st.vers.get(&prev) {
+                Some(x) if x.stream == v.stream && x.wseq < cur.wseq => {
+                    if prev == name {
+                        path.push(prev);
+                        for e in &path {
+                            let set = st.chain.entry(e.clone()).or_default();
+                            if set.insert(tid) {
+                                ops.push(StoreOp::Insert(
+                                    key("chain", Some(e)),
+                                    bytes::Bytes::from(
+                                        set.iter().flatten().copied().collect::<Vec<u8>>(),
+                                    ),
+                                ));
+                            }
+                        }
+                        return Pass::Yes;
+                    }
+                    if x.wseq < v.wseq {
+                        break;
+                    }
+                    path.push(prev);
+                    cur = x.clone();
+                }
+                Some(_) => break,
+                None => {
+                    if want.is_none() {
+                        want = Some(ask(st, tid, &prev, caps.budget));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    match want {
+        Some((n, why)) => Pass::Want(n, why),
+        None => Pass::No,
+    }
+}
+
+/// Ask for an unheld link on the path of (cut, tip) `tid`, within the fetch budget. A spent
+/// budget stays spent while the walk stops at the same link; once that link arrives by any
+/// route the walk stops further down and the budget starts again (C3).
+fn ask(st: &mut State, tid: [u8; 32], link: &Name, budget: usize) -> (Vec<Name>, Option<Refused>) {
+    let (asked, stuck) = st.budget.entry(tid).or_default();
+    if stuck.as_ref().is_some_and(|s| s != link) {
+        asked.clear();
+        *stuck = None;
+    }
+    if asked.contains(link) || asked.len() < budget {
+        asked.insert(link.clone());
+        (vec![link.clone()], None)
+    } else {
+        *stuck = Some(link.clone());
+        (Vec::new(), Some(refusal::budget_spent(link)))
+    }
+}

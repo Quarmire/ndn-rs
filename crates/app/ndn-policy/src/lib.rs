@@ -2,13 +2,32 @@
 //!
 //! The `POLICY` wire (0x08AF, 0x08B1–0x08BF) is a `pol` version's value: the scope, the full
 //! writer list and the complete standing removal set of a policy (owner `O`, `pid`).
+//! [`Policy`] is the only admission path on a device running it: every copy is
+//! authenticated ([`Trust`], step 2) before it is stored, and [`Policy::judge`] decides a
+//! held version by §4.1's steps in order. Authority never walks ancestors: a `pol` version
+//! is in force on its own content and its held parents (one level).
 
+mod cut;
+mod judge;
+mod lineage;
+mod policy;
+mod records;
 mod refusal;
+mod revocation;
+mod trust;
 pub mod wire;
 
+pub use cut::{CutBound, RemovalCut};
+pub use judge::Verdict;
+pub use policy::{Admitted, Members, NotAdopted, Policy, PolicyAlert, Ratified, Tainted};
+pub use revocation::{ContextRevocations, Manifest, MarkRevocations, Revocation, RevocationSource};
+pub use trust::{Signer, Trust, TrustVerdict, ValidatorTrust};
 pub use wire::{
     Checkpoint, Cut, FromPos, Keep, PolicyBody, PolicyId, Readmit, Removal, Tip, Unknown,
 };
+
+#[cfg(test)]
+pub(crate) use policy::Caps;
 
 #[cfg(test)]
 mod tests;
