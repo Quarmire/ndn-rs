@@ -267,9 +267,15 @@ pub(crate) struct Phone {
 }
 
 pub(crate) async fn phone(dir: &Path) -> Phone {
+    phone_with(dir, ndn_security::SecurityProfile::Disabled).await
+}
+
+/// [`phone`], its engine validating by `profile` (ndn-agent's first-contact node runs
+/// `SecurityProfile::Default`).
+async fn phone_with(dir: &Path, profile: ndn_security::SecurityProfile) -> Phone {
     let mgr = Arc::new(SecurityManager::new());
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
-        .security_profile(ndn_security::SecurityProfile::Disabled)
+        .security_profile(profile)
         .security(Arc::clone(&mgr))
         .build()
         .await
@@ -1581,4 +1587,98 @@ async fn an_unreadable_stored_link_is_refused_at_the_ca() {
     assert_eq!(refused.code, code::CA_STORE_UNREADABLE.code, "{refused:?}");
     assert_eq!(restarted.host.pairing().answer(&name).await, None);
     restarted.stop().await;
+}
+
+/// FROM-FILE-NG-14: a member device that holds its encryption keys before it pairs (as ndn-agent's
+/// pairing does) holds the namespace's current person key when the join returns, and agrees with
+/// it: the grant SUCCESS carried is opened before the certificate is installed (§13.1d, D2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paired_member_holds_the_current_person_key_when_the_join_returns() {
+    let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (laptop, ns) = person_laptop(user_dir.path(), 1, false).await;
+    // The laptop as the running root device: its encryption duties and own certificates served.
+    let cancel = CancellationToken::new();
+    let tasks = tokio_util::task::TaskTracker::new();
+    let store = PibContextStore::new(user_dir.path());
+    let face_id = laptop.engine.faces().alloc_id();
+    let (face, publisher) = crate::publish::prepare(&store, face_id);
+    laptop.engine.add_face(face, cancel.child_token());
+    let published = publisher.spawn(&laptop.engine, cancel.child_token(), &tasks);
+    let pib = FilePib::open(user_dir.path(), None).unwrap();
+    let own: Vec<Bytes> = pib
+        .list_keys()
+        .unwrap()
+        .iter()
+        .filter_map(|k| pib.get_issued_cert(k).ok().flatten())
+        .collect();
+    let keyring = laptop.engine.security().unwrap().keyring().clone();
+    let _ = ndn_cert::load_persisted_contexts(user_dir.path(), &keyring);
+    let _own = crate::publish::OwnCertificates::spawn(
+        &laptop.engine,
+        own,
+        &[],
+        &keyring,
+        cancel.child_token(),
+        &tasks,
+    );
+    let enc = laptop.host.run_enc(published);
+    enc.started().await;
+    let (ctx, _) = ndn_cert::read_stored_context(user_dir.path(), &ns)
+        .unwrap()
+        .expect("the namespace is kept");
+    let current = ctx
+        .keys_with_role(ndn_security::KeyRole::PERSON_ENCRYPTION)
+        .next()
+        .expect("the namespace lists a person key")
+        .clone();
+
+    let made = laptop.make().await;
+    // As ndn-agent's first-contact node: its engine validates by the default security profile.
+    let phone = phone_with(phone_dir.path(), ndn_security::SecurityProfile::Default).await;
+    let keys = || {
+        ndn_security::EncKeys::open(Arc::new(
+            FilePib::create(
+                &phone.vault.root,
+                None,
+                ndn_security::keeper::KeyStore::File,
+            )
+            .unwrap(),
+        ))
+    };
+    phone
+        .p
+        .hold_enc_keys(keys(), &phone.vault)
+        .await
+        .expect("encryption keys held");
+    let paired = pair_by_code(&laptop, &phone, &made.code).await;
+    let Joined::Enrolled { .. } = paired
+        .joined
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason))
+    else {
+        panic!("enrolled")
+    };
+    let after = keys();
+    let held: Vec<Name> = after.held().unwrap().into_iter().map(|(k, _)| k).collect();
+    assert!(
+        held.contains(&current),
+        "the paired member holds {current} when the join returns; it holds {held:?}"
+    );
+    let (phone_ctx, _) = ndn_cert::read_stored_context(&phone.vault.root, &ns)
+        .unwrap()
+        .expect("the phone keeps the context");
+    let history = ndn_security::EncHistory::from_contexts(&[phone_ctx]);
+    let eph = ndn_security::RecipientKey::from_bytes([7u8; 32]).public();
+    after
+        .agree(
+            ndn_security::AgreeKey::Current,
+            &history,
+            &eph,
+            b"salt",
+            b"info",
+        )
+        .unwrap_or_else(|r| panic!("it agrees with the current key: {}", r.why));
+    phone.shutdown.shutdown().await;
+    drop(enc);
+    cancel.cancel();
+    laptop.stop().await;
 }
