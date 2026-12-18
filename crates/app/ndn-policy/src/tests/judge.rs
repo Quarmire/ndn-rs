@@ -627,7 +627,7 @@ async fn pj9_equivocation_per_stream_position() {
     };
     let (a, aw) = mk(&bo);
     let (b, bw) = mk(&bo2);
-    d.take(&[aw.clone()]).await;
+    d.take(std::slice::from_ref(&aw)).await;
     let _ = d.policy.take_alerts();
     d.take(&[bw]).await;
     let stream = ndn_signer::StreamKey {
