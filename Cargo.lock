@@ -2040,6 +2040,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-policy"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ed25519-dalek",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-sync",
+ "ndn-tlv",
+ "parking_lot",
+ "proptest",
+ "sha2 0.11.0",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ndn-refusal"
 version = "0.1.0"
 

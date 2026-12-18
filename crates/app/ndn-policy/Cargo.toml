@@ -1,0 +1,36 @@
+[package]
+name = "ndn-policy"
+description = "Writer authority over ndn-object versions: per-version validity, policy versions under one owner, sticky removal, cuts, revocation sources and heads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-object   = { path = "../ndn-object" }
+ndn-signer   = { path = "../../security/ndn-signer" }
+ndn-refusal  = { path = "../../core/ndn-refusal" }
+ndn-security = { workspace = true }
+ndn-tlv      = { workspace = true, features = ["std"] }
+ndn-sync     = { workspace = true }
+bytes        = { workspace = true, features = ["std"] }
+sha2         = { workspace = true }
+parking_lot  = { workspace = true }
+tracing      = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ndn-packet = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ndn-packet = { workspace = true, features = ["std-wasm"] }
+
+[dev-dependencies]
+tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+ed25519-dalek = { version = "2" }
+proptest      = { workspace = true }
+
+[lints]
+workspace = true

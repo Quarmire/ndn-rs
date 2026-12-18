@@ -38,6 +38,7 @@ members = [
     "crates/core/ndn-refusal",
     "crates/security/ndn-signer",
     "crates/app/ndn-object",
+    "crates/app/ndn-policy",
     "crates/forwarding/ndn-mgmt",
     "crates/platform/ndn-observability",
     "examples/hello-node",
@@ -88,6 +89,7 @@ default-members = [
     "crates/core/ndn-refusal",
     "crates/security/ndn-signer",
     "crates/app/ndn-object",
+    "crates/app/ndn-policy",
     "crates/forwarding/ndn-mgmt",
     "crates/platform/ndn-observability",
 ]
