@@ -201,7 +201,7 @@ async fn pj2_authentic_signer() {
     let e = d.admit(&flip_last(&w)).await.unwrap_err();
     assert!(is(&e, FixRequest, 37), "bad signature: {e:?}");
     // A key named under /bob whose chain ends at a self-signed key /bob's context does not
-    // anchor: not of /bob's context.
+    // anchor: anyone can make one, so it is refused, not kept as lagging (L2).
     let bo = oid(&n("/bob"), "m");
     let fake = Key::new("/bob/KEY/77", 77);
     let m = Key::new("/bob/member/m/KEY/5", 45);
@@ -217,10 +217,8 @@ async fn pj2_authentic_signer() {
         1,
         None,
     );
-    let r = d.admit(&mw).await.unwrap();
-    assert!(matches!(r, crate::Admitted::Pending { .. }), "{r:?}");
-    let last = d.policy.evidence().pop().unwrap().1;
-    assert!(is(&last, AskOwner, 33), "another person's key: {last:?}");
+    let e = d.admit(&mw).await.unwrap_err();
+    assert!(is(&e, FixRequest, 37), "a self-made chain: {e:?}");
     // A guest key on 32=obj: the schema refuses it.
     let (_, gw) = by_hand(
         &s.pp.guest,
@@ -680,4 +678,74 @@ async fn pj9_equivocation_per_stream_position() {
         !d.objects.take_alerts().is_empty(),
         "ndn-object's own alert"
     );
+}
+
+/// L2: only "no held context certifies the key" and a missing adoption are this device's
+/// lagging context (`AskOwner` 33, pending); a self-made key's chain, a cycle, a chain too
+/// deep or a context without anchors is refused (37), a non-signing key 46, a revoked,
+/// suspected or lapsed key 38.
+#[tokio::test]
+async fn pj10_only_a_lagging_context_waits() {
+    use ndn_security::TrustError as T;
+    let name = n("/o/x");
+    let s = |x: &str| x.to_string();
+    for (e, class, k) in [
+        (
+            T::PersonalNamespaceNotHeld {
+                name: s("/a"),
+                namespace: s("/a"),
+            },
+            AskOwner,
+            33,
+        ),
+        (
+            T::UntrustedSelfSigned {
+                cert: s("/c"),
+                namespace: s("/o"),
+            },
+            FixRequest,
+            37,
+        ),
+        (T::ChainCycle { name: s("/c") }, FixRequest, 37),
+        (T::ChainTooDeep { limit: 5 }, FixRequest, 37),
+        (T::NoTrustAnchors { namespace: s("/o") }, FixRequest, 37),
+        (T::NotASigningKey, FixRequest, 46),
+        (
+            T::Revoked {
+                name: s("/k"),
+                why: T::REVOKED,
+            },
+            AskOwner,
+            38,
+        ),
+        (
+            T::Lapsed {
+                name: s("/k"),
+                not_after: 1,
+                now: 2,
+            },
+            AskOwner,
+            38,
+        ),
+    ] {
+        let r = crate::trust::map(&name, &e);
+        assert!(is(&r, class, k), "{e:?} → {r:?}");
+    }
+    // A version under a self-made key: refused, not pending.
+    let st = setup().await;
+    let d = &st.d;
+    let forger = Key::new("/o/admin/forge/KEY/99", 99);
+    d.certs.insert(forger.certified_by(&forger, 0, u64::MAX));
+    let (_, w) = by_hand(
+        &forger,
+        &n("/o"),
+        b"obj",
+        &oid(&n("/o"), "photos"),
+        KIND_DATA_MIN,
+        Some(&st.pv),
+        1,
+        None,
+    );
+    let e = d.admit(&w).await.unwrap_err();
+    assert!(is(&e, FixRequest, 37), "{e:?}");
 }

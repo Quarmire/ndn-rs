@@ -72,9 +72,13 @@ policy versions.
    `W`, the schema permits K for the Name, and the signer digest in `O_WSEQ` equals K's
    `public_key_digest` (SHA-256 of the raw Ed25519 key; SPKI unwrapped at construction).
    Revocations and marks are not applied here (step 6), so an expired but unrevoked key's
-   earlier data stays valid. Failures: bad signature `FixRequest` 37; digest mismatch or a
-   non-Ed25519 key `FixRequest` 46; key not of `W`'s context `AskOwner` 33; schema refuses
+   earlier data stays valid. Failures: bad signature, or a chain that ends at a self-signed
+   key no held context anchors, cycles, runs too deep or meets a context without anchors
+   `FixRequest` 37; digest mismatch, a non-Ed25519 or a non-signing key `FixRequest` 46; a
+   key the context revokes, or a lapsed or suspected key, `AskOwner` 38; no held context
+   certifies the key, or its namespace is not adopted, `AskOwner` 33; schema refuses
    `AskOwner` 34; a missing certificate or context `Unproven` (≤ 4 Names on `V`'s own chain).
+   Only 33 and 34 wait as lagging.
 3. **Own namespace.** `Signer.person` = `W`, else `FixRequest` 38. A `pol` version whose
    signer is not `O` is refused 43 at admission (step 5's rule, before storage).
 4. **Policy reference** (non-`pol`): `O_POLICY` names `Pv`; `p` = (`Pv`'s `W`, `pid`). During

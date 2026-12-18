@@ -90,16 +90,39 @@ pub(crate) fn device_of(key: &Name) -> Name {
     Name::from_components(c[..at].iter().cloned())
 }
 
-fn map(name: &Name, e: &TrustError) -> Refused {
+/// Step 2's refusal for `e`. Only what a context this device does not yet hold may change
+/// (no held context certifies the key, a namespace not adopted, a certificate not held,
+/// the schema) is `AskOwner` 33/34 and waits as lagging; everything else is permanent.
+pub(crate) fn map(name: &Name, e: &TrustError) -> Refused {
     match e {
-        TrustError::InvalidSignature | TrustError::InvalidKey => refusal::bad_signature(name, e),
+        TrustError::InvalidSignature
+        | TrustError::InvalidKey
+        | TrustError::UntrustedSelfSigned { .. }
+        | TrustError::ChainCycle { .. }
+        | TrustError::ChainTooDeep { .. }
+        | TrustError::NoTrustAnchors { .. } => refusal::bad_signature(name, e),
         TrustError::UnsupportedSignatureType { .. } | TrustError::NotPublicKeySignature { .. } => {
             refusal::wrong_signer(name, format_args!("it is not Ed25519-signed ({e})"))
         }
+        TrustError::NotASigningKey => refusal::wrong_signer(name, e),
         TrustError::SchemaMismatch | TrustError::CertNotAuthorized { .. } => {
             refusal::schema_refused(name, e)
         }
-        _ => refusal::foreign_key(name, e),
+        TrustError::Revoked { .. } | TrustError::Lapsed { .. } | TrustError::Suspected { .. } => {
+            refusal::refused(
+                ndn_refusal::NextStep::AskOwner,
+                38,
+                format!("{name}: {e}; ask the owner whether it was theirs"),
+            )
+        }
+        TrustError::CertNotFound { .. }
+        | TrustError::PersonalNamespaceNotHeld { .. }
+        | TrustError::ExpectedContextRefused { .. } => refusal::foreign_key(name, e),
+        TrustError::KeyStore(_)
+        | TrustError::KeyStoreRefused(_)
+        | TrustError::NoSigningIdentity { .. } => {
+            refusal::local(format_args!("{name}: step 2 failed locally ({e})"))
+        }
     }
 }
 
