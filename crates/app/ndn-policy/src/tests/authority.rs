@@ -222,12 +222,37 @@ async fn pa3_a_readmit_lifts_forward_only_and_only_in_its_head() {
 
 #[tokio::test]
 async fn pa4_a_thief_flood_and_the_storage_cap() {
-    let s = setup().await;
-    let caps = Caps {
+    thief_flood(Caps {
         envelopes_per_policy: 40,
         tombs_per_key: 64,
         ..Caps::DEFAULT
-    };
+    })
+    .await;
+}
+
+/// pa4 at the spec's caps (65,536 envelopes per policy): release mode only. Run with
+/// `cargo test --release -p ndn-policy --lib -- --ignored default_caps`.
+#[tokio::test]
+#[ignore = "release mode at Caps::DEFAULT: cargo test --release -p ndn-policy --lib -- --ignored default_caps"]
+async fn pa4_at_default_caps() {
+    thief_flood(Caps::DEFAULT).await;
+}
+
+/// A body made distinct by `i` (an unknown non-critical field).
+fn distinct(mut b: PolicyBody, i: u32) -> PolicyBody {
+    b.unknown = vec![crate::Unknown {
+        after: 0,
+        typ: 0x08B2,
+        value: Bytes::copy_from_slice(&i.to_be_bytes()),
+    }];
+    b
+}
+
+/// pa4 under `caps`: a thief flood up to the envelope cap, its revocation, the honest head,
+/// unrevoked keys at the cap, writer-signed `pol` versions.
+async fn thief_flood(caps: Caps) {
+    let s = setup().await;
+    let cap = caps.envelopes_per_policy as u32;
     let root = Device::new(&s.pp, &s.pp.o_root).await;
     let d = &s.d;
     for dev in [&root, d] {
@@ -236,29 +261,25 @@ async fn pa4_a_thief_flood_and_the_storage_cap() {
     }
     let po = oid(&n("/o"), "photos");
     let thief = Pen::new(&s.pp.k1);
-    let mut flood = Vec::new();
-    for i in 0..44u8 {
-        let mut b = body(&[&s.pp.mallory]);
-        b.unknown = vec![crate::Unknown {
-            after: 0,
-            typ: 0x08B2,
-            value: Bytes::copy_from_slice(&[i]),
-        }];
-        flood.push(thief.pol(&po, vec![], &b).await.1);
-    }
     let mut taken = 0;
-    for w in &flood {
-        match d.admit(w).await {
+    for i in 0..cap + 4 {
+        let (_, w) = thief
+            .pol(&po, vec![], &distinct(body(&[&s.pp.mallory]), i))
+            .await;
+        match d.admit(&w).await {
             Ok(_) => taken += 1,
             Err(e) => assert!(is(&e, RetryLater, 32), "{e:?}"),
         }
     }
-    assert_eq!(taken, 39, "the cap (the honest root is one)");
+    assert_eq!(taken, cap - 1, "the cap (the honest root is one)");
     // Revoked: K1's envelopes leave the count and become tombstones.
     let ctx = revoking(&s.pp.o_root, 2, &s.pp.k1, &[]);
     d.adopt(ctx);
     assert!(d.policy.policy_heads(&s.p).await.unwrap().contains(&s.pv));
-    assert_eq!(d.policy.tombstones(&s.pp.k1.digest()), 39);
+    assert_eq!(
+        d.policy.tombstones(&s.pp.k1.digest()),
+        (taken as usize).min(caps.tombs_per_key)
+    );
     // An honest head and room again.
     let h = s.owner.change(&s.p, body(&[&s.pp.bob])).await;
     d.take(&[s.owner.wire(h.name())]).await;
@@ -266,14 +287,8 @@ async fn pa4_a_thief_flood_and_the_storage_cap() {
     // Unrevoked keys at the cap: RetryLater 32 and no in-force change.
     let k3 = Pen::new(&s.pp.k3);
     let mut refused_at_cap = 0;
-    for i in 0..41u8 {
-        let mut b = body(&[&s.pp.bob]);
-        b.unknown = vec![crate::Unknown {
-            after: 0,
-            typ: 0x08B2,
-            value: Bytes::copy_from_slice(&[i]),
-        }];
-        let (_, w) = k3.pol(&po, vec![], &b).await;
+    for i in 0..cap + 1 {
+        let (_, w) = k3.pol(&po, vec![], &distinct(body(&[&s.pp.bob]), i)).await;
         if let Err(e) = d.admit(&w).await {
             assert!(is(&e, RetryLater, 32), "{e:?}");
             refused_at_cap += 1;

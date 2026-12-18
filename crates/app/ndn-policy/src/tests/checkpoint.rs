@@ -711,31 +711,52 @@ async fn pa32_the_hold_starts_and_ends_only_by_the_manifest() {
     let _ = e;
 }
 
-#[tokio::test]
-async fn pa33_checkpoint_fields_marks_and_seventeen_keys() {
-    let f = flow().await;
-    // (N1) thief versions carrying P_CHECKPOINT count toward the cap.
+/// pa33's (N1): thief versions carrying `P_CHECKPOINT` count toward the envelope cap of
+/// `caps`: two past it are refused, with the honest root's slot, three.
+async fn checkpoint_flood(f: &F, caps: Caps) {
     let d = Device::new(&f.pp, &f.pp.k3).await;
-    d.policy.set_caps(Caps {
-        envelopes_per_policy: 8,
-        ..Caps::DEFAULT
-    });
+    d.policy.set_caps(caps);
     d.take(&[f.w(&f.pv)]).await;
     let thief = Pen::new(&f.pp.k1);
     let po = oid(&n("/o"), "photos");
     let mut refusals = 0;
-    for i in 0..10u8 {
+    for i in 0..caps.envelopes_per_policy as u32 + 2 {
         let mut b = body(&[]);
+        let mut key_digest = [0xEE; 32];
+        key_digest[..4].copy_from_slice(&i.to_be_bytes());
         b.checkpoints = vec![crate::Checkpoint {
-            key_digest: [i; 32],
+            key_digest,
             bound_ms: 1,
         }];
         let (_, w) = thief.pol(&po, vec![], &b).await;
-        if d.admit(&w).await.is_err() {
+        if let Err(e) = d.admit(&w).await {
+            assert!(is(&e, ndn_refusal::NextStep::RetryLater, 32), "{e:?}");
             refusals += 1;
         }
     }
     assert_eq!(refusals, 3);
+}
+
+/// pa33's (N1) at the spec's caps: release mode only. Run with
+/// `cargo test --release -p ndn-policy --lib -- --ignored default_caps`.
+#[tokio::test]
+#[ignore = "release mode at Caps::DEFAULT: cargo test --release -p ndn-policy --lib -- --ignored default_caps"]
+async fn pa33_at_default_caps() {
+    checkpoint_flood(&flow().await, Caps::DEFAULT).await;
+}
+
+#[tokio::test]
+async fn pa33_checkpoint_fields_marks_and_seventeen_keys() {
+    let f = flow().await;
+    checkpoint_flood(
+        &f,
+        Caps {
+            envelopes_per_policy: 8,
+            ..Caps::DEFAULT
+        },
+    )
+    .await;
+    let thief = Pen::new(&f.pp.k1);
     // (M-a) a P_CHECKPOINT(K1) version signed by K1 counts for nothing.
     let mut selfcp = body(&[&f.pp.bob]);
     selfcp.checkpoints = vec![crate::Checkpoint {
