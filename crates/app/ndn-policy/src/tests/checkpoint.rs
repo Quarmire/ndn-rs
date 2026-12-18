@@ -1050,9 +1050,32 @@ async fn pa37_admission_sets() {
     let before = d.policy.evidence().len();
     d.policy.fetch_failed(&ghost.name);
     assert!(d.policy.evidence().len() > before);
-    // A version signed by a P-256 key is refused 46.
-    let p256 = ndn_security::EcdsaP256Signer::from_seed(&[3; 32], n("/bob/member/d/KEY/1"));
-    let _ = p256;
+    // A version signed by a P-256 key, under Bob's key Name and digest, is refused 46.
+    use ndn_security::Signer as _;
+    let p256 =
+        ndn_security::EcdsaP256Signer::from_seed(&[3; 32], n("/bob/member/d/KEY/1")).unwrap();
+    let w = super::raw_by(
+        &Raw {
+            prefix: super::prefix(&n("/bob"), b"obj", &oid(&n("/bob"), "p")),
+            kind: 16,
+            parents: vec![],
+            policy: Some(f.pv.name().clone()),
+            digest: f.pp.bob.digest(),
+            lane: 0,
+            seq: 1,
+            wprev: None,
+            value: vec![1],
+        },
+        |b| {
+            b.sign_sync(
+                ndn_packet::SignatureType::SignatureSha256WithEcdsa,
+                Some(&f.pp.bob.name),
+                |r| p256.sign_sync(r).unwrap(),
+            )
+        },
+    );
+    let e = d.admit(&w).await.unwrap_err();
+    assert!(is(&e, FixRequest, 46), "{e:?}");
 }
 
 /// A `pol` version of `photos` signed by the laptop (K1), with D, Bob's data under it, held
