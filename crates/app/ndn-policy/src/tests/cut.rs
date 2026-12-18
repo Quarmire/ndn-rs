@@ -317,3 +317,36 @@ async fn pk5_a_cut_over_300_streams_fits_and_names_what_it_drops() {
     );
     assert!(b.core_len() <= crate::wire::POLICY_CORE_MAX);
 }
+
+/// L5 (C4): a removal cut keeps only the person's valid versions, and a bound with neither
+/// `held_before_ms` nor `upto` is refused 42.
+#[tokio::test]
+async fn pk6_removal_cut_keeps_only_valid_versions() {
+    let s = setup().await;
+    let d = &s.d;
+    d.take(&[s.pv_wire()]).await;
+    // Carol is no writer: her held version is refused 37.
+    let carol = Pen::new(&s.pp.carol);
+    let (c, cw) = carol.data(&s.pv, &oid(&n("/carol"), "c"), b"c").await;
+    d.take(&[cw]).await;
+    refused(&d.judge(&c).await, AskOwner, 37);
+    let none = d
+        .policy
+        .removal_cut(
+            &s.p,
+            &n("/carol"),
+            CutBound {
+                held_before_ms: None,
+                upto: vec![(stream(&s.pp.carol, &s.p.pid, 0), 10)],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(none.cuts.is_empty(), "{none:?}");
+    let e = d
+        .policy
+        .removal_cut(&s.p, &n("/bob"), CutBound::default())
+        .await
+        .unwrap_err();
+    assert!(is(&e, FixRequest, 42), "{e:?}");
+}

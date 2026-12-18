@@ -154,7 +154,8 @@ cached. A verdict is a pure function of the held set, trust and source state and
   at is held by any route, when the budget starts again. ≤ 65,536 held steps per `judge`.
 - **C4 `removal_cut(p, person, bound)`.** The bound keeps versions at or below `bound.upto`
   per stream, and with `held_before_ms` only those stage 1c recorded before it (no record →
-  `FixRequest` 42). Per stream, kept valid data versions of the person under `p` that no other
+  `FixRequest` 42; neither `held_before_ms` nor `upto` → `FixRequest` 42). Only versions
+  `judge` finds `Valid` are kept. Per stream, kept data versions of the person under `p` that no other
   kept version names by `WPREV` are tips; runs = [1, tip wseq], coalesced. If the entry would
   break the wire bounds, tips are dropped lowest `WSEQ` first, then streams lowest key digest
   first; `RemovalCut.dropped` names them, and what is dropped is refused.

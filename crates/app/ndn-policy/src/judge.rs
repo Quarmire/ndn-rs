@@ -383,14 +383,20 @@ impl Policy {
         }
     }
 
-    /// C4: a cut of `person`'s held data versions under `p` within `bound`; tips and streams
-    /// past the wire's room are dropped and named.
+    /// C4: a cut of `person`'s held valid data versions under `p` within `bound`; tips and
+    /// streams past the wire's room are dropped and named. A bound with neither
+    /// `held_before_ms` nor `upto` bounds nothing: `FixRequest` 42.
     pub async fn removal_cut(
         &self,
         p: &PolicyId,
         person: &Name,
         bound: CutBound,
     ) -> Result<RemovalCut, Refused> {
+        if bound.held_before_ms.is_none() && bound.upto.is_empty() {
+            return Err(refusal::bad_bound(
+                "a removal cut needs held_before_ms or upto; neither bounds it",
+            ));
+        }
         self.ensure_auth(p).await?;
         let vs: Vec<Ver> = {
             let st = self.st();
@@ -434,7 +440,7 @@ impl Policy {
                 Some(all)
             }
         };
-        let kept: Vec<Kept> = vs
+        let within: Vec<Ver> = vs
             .into_iter()
             .filter(|v| {
                 bound.upto.is_empty()
@@ -444,14 +450,20 @@ impl Policy {
                         .any(|(s, u)| *s == v.stream && v.wseq <= *u)
             })
             .filter(|v| recorded.as_ref().is_none_or(|r| r.contains(v.v.name())))
-            .map(|v| Kept {
-                stream: v.stream.clone(),
-                wseq: v.wseq,
-                name: v.v.name().clone(),
-                signed_digest: v.copies.first().map(|c| c.1).unwrap_or([0; 32]),
-                wprev: v.wprev.clone(),
-            })
             .collect();
+        // C4's validity filter: a held but refused version is never a tip.
+        let mut kept: Vec<Kept> = Vec::with_capacity(within.len());
+        for v in within {
+            if self.judge_in(&v.v, Some(p)).await == Verdict::Valid {
+                kept.push(Kept {
+                    stream: v.stream.clone(),
+                    wseq: v.wseq,
+                    name: v.v.name().clone(),
+                    signed_digest: v.copies.first().map(|c| c.1).unwrap_or([0; 32]),
+                    wprev: v.wprev.clone(),
+                });
+            }
+        }
         let (_, base) = self.merge_base(p).await?;
         let entry = person.encode_to_tlv().len() + 16 + 8;
         let room = POLICY_CORE_MAX.saturating_sub(base.core_len() + entry);
