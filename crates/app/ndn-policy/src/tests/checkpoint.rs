@@ -1054,3 +1054,70 @@ async fn pa37_admission_sets() {
     let p256 = ndn_security::EcdsaP256Signer::from_seed(&[3; 32], n("/bob/member/d/KEY/1"));
     let _ = p256;
 }
+
+/// A `pol` version of `photos` signed by the laptop (K1), with D, Bob's data under it, held
+/// by a reader that lacks K1's certificate; `p2` is what D's judge awaits.
+async fn awaited(f: &F, d: &Device) -> (VersionName, VersionName, Bytes) {
+    let p2 = f
+        .laptop
+        .change(&f.p, body(&[&f.pp.bob, &f.pp.mallory]))
+        .await;
+    let bob = Pen::new(&f.pp.bob);
+    let (bd, bdw) = bob.data(&p2, &oid(&n("/bob"), "b"), b"b").await;
+    d.certs.remove(&f.pp.k1.name);
+    d.take(&[f.w(&f.pv), bdw]).await;
+    assert_eq!(unproven(&d.judge(&bd).await), vec![p2.name().clone()]);
+    let w = f.w(&p2);
+    assert!(matches!(
+        d.admit(&w).await.unwrap(),
+        Admitted::Pending { .. }
+    ));
+    (p2, bd, w)
+}
+
+/// Never-provable copies from `/o` (a key no certificate is held for).
+fn ghosts(f: &F, n_: u64) -> Vec<Bytes> {
+    let ghost = Key::new("/o/admin/ghost/KEY/7", 77);
+    (0..n_)
+        .map(|i| {
+            raw(
+                &ghost.signer(),
+                &Raw {
+                    prefix: super::prefix(&n("/o"), b"obj", &oid(&n("/o"), "g")),
+                    kind: 16,
+                    parents: vec![],
+                    policy: Some(f.pv.name().clone()),
+                    digest: ghost.digest(),
+                    lane: 0,
+                    seq: i + 1,
+                    wprev: None,
+                    value: vec![1],
+                },
+            )
+        })
+        .collect()
+}
+
+/// L1 (build note 12): a pending copy a judge awaits is pinned against a flood from its
+/// source.
+#[tokio::test]
+async fn pa41_a_pending_copy_a_judge_awaits_is_pinned() {
+    let f = flow().await;
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.policy.set_caps(Caps {
+        pending_per_source: 4,
+        ..Caps::DEFAULT
+    });
+    let (p2, bd, _) = awaited(&f, &d).await;
+    for w in ghosts(&f, 6) {
+        let _ = d.admit(&w).await;
+    }
+    assert!(
+        d.policy.st().pending.iter().any(|x| x.name == *p2.name()),
+        "the awaited copy stays"
+    );
+    d.certs
+        .insert(f.pp.k1.certified_by(&f.pp.o_root, 0, u64::MAX));
+    d.policy.refresh().await.unwrap();
+    assert!(valid(&d.judge(&bd).await));
+}

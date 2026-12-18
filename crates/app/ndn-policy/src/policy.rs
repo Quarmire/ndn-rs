@@ -775,11 +775,13 @@ impl Policy {
         let mut st = self.st();
         st.pending.retain(|p| p.wire != *wire);
         let caps = st.caps;
+        // Pinned: what a pending copy, a hold or a pending judge awaits (build note 12).
         let pinned: HashSet<Name> = st
             .pending
             .iter()
             .flat_map(|p| p.want.iter().cloned())
             .chain(st.auth.values().filter_map(|a| a.hold.clone()).flatten())
+            .chain(st.pins.iter().cloned())
             .collect();
         let over = |st: &State, f: &dyn Fn(&Pending) -> bool, n: usize, b: usize| {
             let (c, o) = st
