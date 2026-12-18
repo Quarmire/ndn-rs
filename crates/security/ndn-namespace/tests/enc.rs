@@ -2029,6 +2029,7 @@ fn recover_request(
         recertify: Recertify::No,
         keeper: None,
         key_store: Some(ndn_security::keeper::KeyStore::File),
+        without_escrow: false,
     }
 }
 
@@ -2863,13 +2864,21 @@ impl KitThenLoss {
         &self,
         pib: &Path,
         prefixes: Vec<Name>,
+        without_escrow: bool,
     ) -> Result<ndn_namespace::root::recover::Recovered, RootError> {
         let (mut running, _engine) = replacement(pib, None).await;
         running.hub = Some(FirstContact {
             hub: self.hub_engine.clone(),
             prefixes,
         });
-        if !self.link.is_self_certifying() {
+        let held = running
+            .p
+            .as_ref()
+            .unwrap()
+            .keyring()
+            .version_of(&ns())
+            .is_some();
+        if !self.link.is_self_certifying() && !held {
             let Ok(Reach::Running(session)) = running.reach().await else {
                 unreachable!()
             };
@@ -2887,6 +2896,7 @@ impl KitThenLoss {
             endpoints: vec!["127.0.0.1:9".parse().unwrap()],
         };
         request.from_held = false;
+        request.without_escrow = without_escrow;
         ndn_namespace::root::recover::recover(request, &running, &secrets).await
     }
 }
@@ -2961,7 +2971,7 @@ async fn r52_an_escrow_kit_with_no_rotation_recovers_onto_an_empty_computer() {
             .await;
             s.lose_every_device().await;
             let new = tempfile::tempdir().unwrap();
-            s.recover_onto(new.path(), ndn_cert::recovery_prefixes(&ns()))
+            s.recover_onto(new.path(), ndn_cert::recovery_prefixes(&ns()), false)
                 .await
                 .unwrap_or_else(|e| panic!("{kind:?} {format:?}: {e:?}"));
             assert_eq!(
@@ -3000,7 +3010,7 @@ async fn r52_an_escrow_recovery_reaching_no_escrow_grant_is_refused() {
         s.lose_every_device().await;
         let new = tempfile::tempdir().unwrap();
         let refused = s
-            .recover_onto(new.path(), vec![ndn_cert::rdr_prefix(&ns())])
+            .recover_onto(new.path(), vec![ndn_cert::rdr_prefix(&ns())], false)
             .await
             .err()
             .unwrap_or_else(|| panic!("{kind:?}: recovered while opening nothing"));
@@ -3012,6 +3022,24 @@ async fn r52_an_escrow_recovery_reaching_no_escrow_grant_is_refused() {
             refused.refusal.reason.contains(&s.key.to_string()),
             "{kind:?}: names the key: {}",
             refused.refusal.reason
+        );
+        let no_escrow_secret = |pib: &Path| {
+            EncKeys::open(Arc::new(FilePib::open(pib, None).unwrap()))
+                .held()
+                .unwrap_or_default()
+                .iter()
+                .all(|(k, _)| !ndn_security::is_escrow_key_name(&ns(), k))
+        };
+        assert!(no_escrow_secret(new.path()), "{kind:?}: refused");
+        // Told what is missing, the person recovers without escrow: it
+        // proceeds, opening nothing through escrow.
+        s.recover_onto(new.path(), vec![ndn_cert::rdr_prefix(&ns())], true)
+            .await
+            .unwrap_or_else(|e| panic!("{kind:?}: without escrow: {e:?}"));
+        assert!(no_escrow_secret(new.path()), "{kind:?}: without escrow");
+        assert!(
+            agreed(new.path(), std::slice::from_ref(&s.key))[0].is_err(),
+            "{kind:?}: the old key stays closed"
         );
     }
 }

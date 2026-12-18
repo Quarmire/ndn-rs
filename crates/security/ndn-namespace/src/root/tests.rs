@@ -1106,6 +1106,7 @@ async fn a_recovery_is_refused_only_where_the_namespace_root_is_held() {
         recertify: recover::Recertify::No,
         keeper: None,
         key_store: Some(ndn_security::KeyStore::File),
+        without_escrow: false,
     };
     let here = recover::recover(request("/a"), &Device::NotRunning, &secrets)
         .await

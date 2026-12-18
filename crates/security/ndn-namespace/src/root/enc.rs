@@ -61,6 +61,11 @@ pub const FILE_KIT_ESCROW_WARNING: &str =
 /// What a word kit made with escrow warns, at creation and in a form.
 pub const WORD_KIT_ESCROW_WARNING: &str =
     "anyone with these words can open everything sealed to you";
+/// What a recovery made without escrow (`RecoverRequest::without_escrow`)
+/// says, when the person chooses it and when it is done.
+pub const WITHOUT_ESCROW_WARNING: &str = "nothing was opened through escrow: what was shared with \
+     you, sealed to your old keys, stays closed until a recovery that reaches your escrow \
+     packets (your Hub, or another device that kept them)";
 
 /// The warning a kit of `format` made with escrow shows; `None` for a
 /// YubiKey kit, which takes no escrow (`escrow-unsupported-kit`).
@@ -1077,7 +1082,8 @@ pub(crate) async fn escrow_opening(
                 "this device keeps, and could fetch from the nodes the recovery reached, no \
                  valid {}; nothing was signed. Connect this device to a node that keeps {ns}'s \
                  encryption packets (your Hub, or another device that kept {ns}) and recover \
-                 again",
+                 again; or recover without escrow, and what was sealed to your old keys stays \
+                 closed",
                 what.join(", ")
             ),
         )

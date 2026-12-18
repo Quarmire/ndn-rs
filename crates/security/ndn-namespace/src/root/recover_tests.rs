@@ -509,6 +509,7 @@ fn request(pib: &Path, kit: KitSpec, namespace: Option<Name>, from: RecoverFrom)
         recertify: Recertify::No,
         keeper: None,
         key_store: Some(ndn_security::KeyStore::File),
+        without_escrow: false,
     }
 }
 

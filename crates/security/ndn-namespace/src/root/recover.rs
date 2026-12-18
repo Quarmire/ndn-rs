@@ -200,6 +200,13 @@ pub struct RecoverRequest {
     pub keeper: Option<std::sync::Arc<dyn ndn_security::SecretKeeper>>,
     /// Where the PIB keeps new keys (as [`super::init::InitRequest::key_store`]).
     pub key_store: Option<ndn_security::KeyStore>,
+    /// Recover with a kit made with escrow without opening anything
+    /// through escrow: the person's choice once told what
+    /// `escrow-grants-missing` named. The recovery proceeds and keeps no
+    /// escrow secret; what was sealed to the old person keys stays closed
+    /// until a recovery that reaches the escrow packets
+    /// ([`super::enc::WITHOUT_ESCROW_WARNING`]). Default `false`.
+    pub without_escrow: bool,
 }
 
 /// The question a compromised recovery asks before certifying the keys
@@ -392,6 +399,7 @@ pub async fn recover(
         recertify: recertify_choice,
         keeper,
         key_store,
+        without_escrow,
     } = request;
     // A cut file is checked before anything is asked: bounded at or before
     // the loss time, so it cannot accept what a thief wrote after it, and
@@ -516,6 +524,7 @@ pub async fn recover(
         &cuts,
         at,
         &cut_files,
+        without_escrow,
     )
     .await;
     let (recovered, enc) = match prepared {
@@ -980,6 +989,7 @@ async fn prepare(
     cuts: &[RevocationCut],
     at: Option<u64>,
     cut_files: &[CutFile],
+    without_escrow: bool,
 ) -> Result<(RecoveredNamespace, Option<super::enc::EncRotated>), RootError> {
     let mismatch = || {
         RootError::new(
@@ -1026,6 +1036,10 @@ async fn prepare(
     // nothing of it.
     let seed = opened.seed.take();
     let escrow = match &seed {
+        Some(_) if without_escrow => {
+            tracing::warn!(target: "security", %namespace, "recovering without escrow, as the person chose: {}", super::enc::WITHOUT_ESCROW_WARNING);
+            None
+        }
         Some(seed) => super::enc::escrow_opening(pib, &held, seed, &kit_public).await?,
         None => None,
     };
