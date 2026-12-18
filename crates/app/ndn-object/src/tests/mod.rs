@@ -1,5 +1,5 @@
-//! Unit tests (`docs/specs/object.md`, Tests): st1–st7, pc1, w1–w4, p1–p6. c1 is
-//! `tests/corpus.rs`.
+//! Unit tests (`docs/specs/object.md`, Tests): st1–st7, pc1, w1–w4, p1–p6, lg1–lg14, lc1–lc8.
+//! c1 is `tests/corpus.rs`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,8 +12,10 @@ use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_signer::{BoxFuture, PacketSigner};
 use ndn_sync::{DataStore, MemoryStore, StoreOp};
 
-use crate::{Draft, ObjectRoot, Objects, Oid, Store, Value, VersionName};
+use crate::{Draft, LocalLedger, ObjectRoot, Objects, Oid, Store, Value, VersionName};
 
+mod ledger;
+mod ledger_crash;
 mod pieces;
 mod put;
 mod review;
@@ -247,13 +249,17 @@ pub(crate) fn test_store() -> (Arc<TestStore>, Store) {
 
 pub(crate) const WRITER: &str = "/alice/laptop";
 pub(crate) const KEY: &str = "/alice/laptop/KEY/k1";
+/// The instance the draft helpers claim as.
+pub(crate) const INSTANCE: [u8; 16] = [1; 16];
 
+/// An `Objects` for `/alice/laptop` on `store` through a fresh `LocalLedger` that knows `own`.
 pub(crate) fn objects(
     store: &Store,
     signer: Arc<dyn PacketSigner>,
     own: [u8; 32],
 ) -> Result<Objects, Refused> {
-    Objects::open(store.clone(), n(WRITER), signer, own)
+    let ledger = LocalLedger::open(store.clone(), &[own])?;
+    Objects::open(Arc::new(ledger), n(WRITER), signer, own)
 }
 
 /// An `Objects` for `/alice/laptop` on `store` with the default test key.
@@ -272,26 +278,40 @@ pub(crate) fn readable(oid: &str) -> Oid {
     }
 }
 
-/// A root policy draft.
-pub(crate) fn pol_draft(oid: &str) -> Draft {
+/// `o`'s claim (as [`INSTANCE`]) on the stream of `pid`.
+pub(crate) async fn claim_on(o: &Objects, pid: &Name) -> ndn_signer::Claim {
+    use ndn_signer::StreamLedger;
+    o.ledger()
+        .claim(o.key_digest(), pid, INSTANCE)
+        .await
+        .unwrap()
+}
+
+/// A root policy draft, on its own stream.
+pub(crate) async fn pol_draft(o: &Objects, oid: &str) -> Draft {
     Draft {
         oid: Some(readable(oid)),
         kind: crate::KIND_POL,
         parents: vec![],
         policy: None,
-        lane: 0,
+        claim: claim_on(o, &readable(oid).pid()).await,
         value: Value::Plain(Bytes::from_static(b"policy")),
     }
 }
 
-/// A data draft under `policy`.
-pub(crate) fn data_draft(oid: &str, policy: &VersionName, value: Vec<u8>) -> Draft {
+/// A data draft under `policy`, on the policy's stream.
+pub(crate) async fn data_draft(
+    o: &Objects,
+    oid: &str,
+    policy: &VersionName,
+    value: Vec<u8>,
+) -> Draft {
     Draft {
         oid: Some(readable(oid)),
         kind: 16,
         parents: vec![],
         policy: Some(policy.clone()),
-        lane: 0,
+        claim: claim_on(o, &policy.pid()).await,
         value: Value::Plain(Bytes::from(value)),
     }
 }

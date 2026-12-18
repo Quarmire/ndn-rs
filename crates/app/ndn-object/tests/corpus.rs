@@ -1,16 +1,17 @@
 //! c1: the frozen wire corpus. A fixed Ed25519 key, fixed roots and values give one inline
-//! envelope (a root `pol` version) and one blob envelope (a data version under it), compared
-//! whole. Envelopes carry no SignatureTime (`DataBuilder` writes none).
+//! envelope (a root `pol` version, lane 0 of its own stream) and one blob envelope (a data
+//! version under it, on lane 1), compared whole: `O_WSEQ` carries the signer key digest, lane
+//! and seq (42 octets). Envelopes carry no SignatureTime (`DataBuilder` writes none).
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use ed25519_dalek::{Signer as _, SigningKey};
-use ndn_object::{Draft, KIND_POL, ObjectRoot, Objects, Oid, Store, Value};
+use ndn_object::{Draft, KIND_POL, LocalLedger, ObjectRoot, Objects, Oid, Store, Value};
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Name, NameComponent, SignatureType};
 use ndn_refusal::{NextStep, Reason, Refused};
-use ndn_signer::{BoxFuture, PacketSigner};
+use ndn_signer::{BoxFuture, PacketSigner, StreamLedger};
 use ndn_sync::{DataStore, MemoryStore};
 
 const SEED: [u8; 32] = [0x42; 32];
@@ -99,21 +100,37 @@ async fn c1_frozen_envelopes() {
         sk: SigningKey::from_bytes(&SEED),
     };
     let own = signer.sk.verifying_key().to_bytes();
-    let objects =
-        Objects::open(store.clone(), name("/corpus/device"), Arc::new(signer), own).unwrap();
+    let ledger = Arc::new(LocalLedger::open(store.clone(), &[own]).unwrap());
+    let objects = Objects::open(
+        ledger.clone(),
+        name("/corpus/device"),
+        Arc::new(signer),
+        own,
+    )
+    .unwrap();
     let oid = |id: &str| Oid {
         root: ObjectRoot::derived(&name("/corpus/device"), id.as_bytes()),
         readable: vec![NameComponent::generic(Bytes::copy_from_slice(
             id.as_bytes(),
         ))],
     };
+    let pid = oid("policy").pid();
+    let lane0 = ledger
+        .claim(objects.key_digest(), &pid, [1; 16])
+        .await
+        .unwrap();
+    let lane1 = ledger
+        .claim(objects.key_digest(), &pid, [2; 16])
+        .await
+        .unwrap();
+    assert_eq!((lane0.stream.lane, lane1.stream.lane), (0, 1));
     let pol = objects
         .put(Draft {
             oid: Some(oid("policy")),
             kind: KIND_POL,
             parents: vec![],
             policy: None,
-            lane: 0,
+            claim: lane0,
             value: Value::Plain(Bytes::from_static(b"corpus policy")),
         })
         .await
@@ -125,7 +142,7 @@ async fn c1_frozen_envelopes() {
             kind: 16,
             parents: vec![],
             policy: Some(pol.clone()),
-            lane: 1,
+            claim: lane1,
             value: Value::Plain(Bytes::from(blob)),
         })
         .await

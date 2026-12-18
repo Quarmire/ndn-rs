@@ -3,22 +3,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::{NextStep, Reason, Refused};
-use ndn_signer::PacketSigner;
+use ndn_signer::{Claim, PacketSigner, Signed, StreamKey, StreamLedger};
 use ndn_sync::StoreOp;
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
+use crate::ledger::{LocalLedger, key_digest};
 use crate::net::Net;
 use crate::pieces::{Assembler, Piece, PieceError, Pieces, join, split};
 use crate::refusal;
-use crate::reserve::{Last, StreamId, clean_key, load, read_clean, read_stream, write_ops};
 use crate::store::{Inserted, Store, admissible, key, read};
 use crate::wire::{
     Blob, Body, Carried, INLINE_MAX, KIND_POL, Object, ObjectRoot, Oid, PARENTS_MAX, POL,
@@ -28,8 +27,6 @@ use crate::wire::{
 
 /// The most drafts in one `put_many`.
 const BATCH_MAX: usize = 64;
-/// How far `R` moves at a time.
-const RESERVE_STEP: u64 = 64;
 /// The alert queue's bound.
 const ALERTS_MAX: usize = 64;
 /// Joins at once per `Objects`.
@@ -59,12 +56,15 @@ impl Value {
 /// What `put` signs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Draft {
-    /// `None`: a new object with a fresh random root (required for a sealed one).
+    /// `None`: a new object with a fresh random root (required for a sealed one; a `pol`
+    /// draft names its oid, since its stream is its own `pid`).
     pub oid: Option<Oid>,
     pub kind: u64,
     pub parents: Vec<VersionName>,
+    /// The governing `pol` version; `None` for a `pol` draft (it carries no `O_POLICY`).
     pub policy: Option<VersionName>,
-    pub lane: u16,
+    /// The claim on this draft's stream: this key's digest, the policy's `pid`, a lane.
+    pub claim: Claim,
     pub value: Value,
 }
 
@@ -80,11 +80,10 @@ pub enum Admitted {
 /// What the caller should look at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Alert {
-    /// An own version, validly signed, at or above this stream's next position: this device
+    /// An own version, validly signed, at or above its stream's next position: this device
     /// was restored from an old copy. Later versions sign above `seen`.
     RolledBack {
-        policy: Name,
-        lane: u16,
+        stream: StreamKey,
         reserved: u64,
         seen: u64,
     },
@@ -96,69 +95,21 @@ pub enum Alert {
     },
 }
 
-#[derive(Debug)]
-struct Stream {
-    /// `R` behind a returned sync: positions up to it may be signed.
-    r: u64,
-    /// The highest `R` written (synced or not); a write never goes below it.
-    written: u64,
-    /// The next position to sign.
-    next: u64,
-    last: Last,
-    /// The next version names no `WPREV` (unclean open).
-    gap: bool,
-    /// The highest own position seen elsewhere: never signed at or below.
-    floor: u64,
-}
-
-impl Stream {
-    /// A stream as its durable records leave it (`None`: never written).
-    fn from_records(rec: Option<(u64, Last)>, unclean: bool) -> Stream {
-        match rec {
-            Some((r, last)) => Stream {
-                r,
-                written: r,
-                next: r.max(last.wseq) + 1,
-                last,
-                gap: unclean,
-                floor: 0,
-            },
-            None => Stream {
-                r: 0,
-                written: 0,
-                next: 1,
-                last: Last::default(),
-                gap: false,
-                floor: 0,
-            },
-        }
-    }
-}
-
-struct Slot {
-    /// Held from position through signing to `apply`.
-    order: tokio::sync::Mutex<()>,
-    st: Mutex<Stream>,
-}
-
 /// Open writers: (DataStore pointer, signer key).
 static WRITERS: Mutex<Vec<(usize, Name)>> = parking_lot::const_mutex(Vec::new());
 
 struct Inner {
     store: Store,
+    ledger: Arc<LocalLedger>,
     writer: Name,
     signer: Arc<dyn PacketSigner>,
     own: [u8; 32],
-    /// The streams used since open, each read from its own records by key when first used.
-    streams: Mutex<HashMap<StreamId, Arc<Slot>>>,
-    /// No `clean` record was found at open.
-    unclean: bool,
+    /// `key_digest(own)`: the signer digest every own version carries in `O_WSEQ`.
+    digest: [u8; 32],
+    /// Per stream used since open: held from reservation through signing to `apply`.
+    order: Mutex<HashMap<StreamKey, Arc<tokio::sync::Mutex<()>>>>,
     /// Taken shared by every `put`, exclusively by `close`.
     closing: tokio::sync::RwLock<()>,
-    /// A failed sync: every later `put` refuses until reopened.
-    failed: Mutex<Option<String>>,
-    /// The `clean` record is in the store: remove it, durably, before signing.
-    clean_on_disk: AtomicBool,
     alerts: Mutex<(VecDeque<Alert>, u64)>,
     joins: Semaphore,
     registered: (usize, Name),
@@ -187,7 +138,7 @@ impl std::fmt::Debug for Objects {
 struct Ready {
     kind: u64,
     prefix: Name,
-    stream: StreamId,
+    claim: Claim,
     parents: Vec<Name>,
     policy: Option<Name>,
     value: Carried,
@@ -226,34 +177,27 @@ async fn all<F: Future>(fs: Vec<F>) -> Vec<F::Output> {
     out.into_iter().flatten().collect()
 }
 
-/// The store's blocking `sync`, on the blocking pool unless it returns at once.
-async fn sync(store: &Store) -> Result<(), Refused> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if !store.ds().sync_is_immediate() {
-        let s = store.clone();
-        return tokio::task::spawn_blocking(move || s.sync())
-            .await
-            .map_err(|e| refusal::local(format_args!("the store's sync did not finish ({e})")))?;
-    }
-    store.sync()
-}
-
 impl Objects {
-    /// The writer `writer` of `store`, signing through `signer`, whose public key is
-    /// `own_ed25519` (to recognise its own versions restored elsewhere). A second open of one
-    /// store for one key in this process is `FixLocal` 3; damaged stream records `FixLocal` 1.
+    /// The writer `writer` of `ledger`'s store, signing through `signer`, whose public key
+    /// is `own_ed25519` (its digest goes in every `O_WSEQ`; the ledger must know the key).
+    /// Versions the ledger recorded and the store lost are stored again here (L7). A second
+    /// open of one store for one key in this process is `FixLocal` 3.
     pub fn open(
-        store: Store,
+        ledger: Arc<LocalLedger>,
         writer: Name,
         signer: Arc<dyn PacketSigner>,
         own_ed25519: [u8; 32],
     ) -> Result<Self, Refused> {
+        let digest = key_digest(&own_ed25519);
+        if !ledger.knows(&digest) {
+            return Err(refusal::local(
+                "the ledger does not hold this key, so it cannot verify its versions; open the \
+                 LocalLedger with this public key",
+            ));
+        }
+        let store = ledger.store().clone();
         let ptr = Arc::as_ptr(store.ds()) as *const u8 as usize;
         let registered = (ptr, signer.key().clone());
-        let ds = &**store.ds();
-        let clean = read_clean(ds)?;
-        // A scan only finds damage early; every stream is read by key when first used.
-        load(ds, signer.key())?;
         {
             let mut w = WRITERS.lock();
             if w.contains(&registered) {
@@ -261,22 +205,43 @@ impl Objects {
             }
             w.push(registered.clone());
         }
-        Ok(Objects {
+        let o = Objects {
             inner: Arc::new(Inner {
                 store,
+                ledger,
                 writer,
                 signer,
                 own: own_ed25519,
-                streams: Mutex::new(HashMap::new()),
-                unclean: !clean,
+                digest,
+                order: Mutex::new(HashMap::new()),
                 closing: tokio::sync::RwLock::new(()),
-                failed: Mutex::new(None),
-                clean_on_disk: AtomicBool::new(clean),
                 alerts: Mutex::new((VecDeque::new(), 0)),
                 joins: Semaphore::new(JOINS_MAX),
                 registered,
             }),
-        })
+        };
+        o.replay()?;
+        Ok(o)
+    }
+
+    /// Store every version the ledger recorded and the store does not hold, in one `apply`
+    /// that clears their records (L7).
+    fn replay(&self) -> Result<(), Refused> {
+        let pend = self.inner.ledger.pending_all()?;
+        if pend.is_empty() {
+            return Ok(());
+        }
+        let done: Vec<(StreamKey, u64)> = pend.iter().map(|(s, w, _)| (s.clone(), *w)).collect();
+        let extra = self.inner.ledger.stored(&done);
+        let wires = pend.into_iter().map(|(_, _, w)| w).collect();
+        let (_, displaced) = self
+            .inner
+            .store
+            .commit(Vec::new(), Vec::new(), wires, extra)?;
+        for (name, first, other) in displaced {
+            self.alert(Alert::Equivocation { name, first, other });
+        }
+        Ok(())
     }
 
     /// The store this writes.
@@ -284,20 +249,19 @@ impl Objects {
         &self.inner.store
     }
 
-    /// The slot of `s`, its state read from the stream's records by key the first time.
-    fn slot(&self, s: &StreamId) -> Result<Arc<Slot>, Refused> {
-        if let Some(slot) = self.inner.streams.lock().get(s) {
-            return Ok(Arc::clone(slot));
-        }
-        // Read outside the shared lock; the first slot inserted wins.
-        let rec = read_stream(&**self.inner.store.ds(), self.inner.signer.key(), s)?;
-        let fresh = Arc::new(Slot {
-            order: tokio::sync::Mutex::new(()),
-            st: Mutex::new(Stream::from_records(rec, self.inner.unclean)),
-        });
-        Ok(Arc::clone(
-            self.inner.streams.lock().entry(s.clone()).or_insert(fresh),
-        ))
+    /// The ledger this signs through.
+    pub fn ledger(&self) -> &Arc<LocalLedger> {
+        &self.inner.ledger
+    }
+
+    /// The digest of this writer's key, as its streams and `O_WSEQ` name it.
+    pub fn key_digest(&self) -> [u8; 32] {
+        self.inner.digest
+    }
+
+    /// The order lock of stream `s`.
+    fn order(&self, s: &StreamKey) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(self.inner.order.lock().entry(s.clone()).or_default())
     }
 
     /// Queue an alert. At the bound the oldest equivocation goes; a `RolledBack` never does.
@@ -321,15 +285,6 @@ impl Objects {
     /// The alerts since the last call (at most 64; older ones were dropped and counted).
     pub fn take_alerts(&self) -> Vec<Alert> {
         self.inner.alerts.lock().0.drain(..).collect()
-    }
-
-    fn fail(&self, e: Refused) -> Refused {
-        *self.inner.failed.lock() = Some(e.why.clone());
-        e
-    }
-
-    async fn sync(&self) -> Result<(), Refused> {
-        sync(&self.inner.store).await.map_err(|e| self.fail(e))
     }
 
     /// Sign and store one version; never touches the network.
@@ -376,10 +331,19 @@ impl Objects {
                 p.name()
             )));
         }
-        if d.policy.is_none() && d.kind != KIND_POL {
-            return Err(refusal::malformed(
-                "a draft names no policy (only a root pol version names none)",
-            ));
+        match (&d.policy, d.kind) {
+            (None, k) if k != KIND_POL => {
+                return Err(refusal::malformed(
+                    "a draft names no policy (only a pol version names none)",
+                ));
+            }
+            (Some(p), KIND_POL) => {
+                return Err(refusal::malformed(format_args!(
+                    "a pol draft names the policy {}; a pol version carries no O_POLICY",
+                    p.name()
+                )));
+            }
+            _ => {}
         }
         let sealed = matches!(d.value, Value::Sealed { .. });
         let mut new_root = None;
@@ -387,14 +351,7 @@ impl Objects {
             self.sealed_oid(&d)?
         } else {
             match d.oid.clone() {
-                Some(oid) => {
-                    if d.parents.iter().any(|p| p.root() != oid.root) {
-                        return Err(refusal::malformed(
-                            "a parent is a version of another object",
-                        ));
-                    }
-                    oid
-                }
+                Some(oid) => oid,
                 None if d.parents.is_empty() => Oid {
                     root: ObjectRoot::random()?,
                     readable: Vec::new(),
@@ -409,14 +366,33 @@ impl Objects {
         if sealed && d.parents.is_empty() {
             new_root = Some(oid.root);
         }
+        if let Some(p) = d.parents.iter().find(|p| {
+            p.keyword() != keyword
+                || p.root() != oid.root
+                || p.readable() != oid.readable.as_slice()
+                || (keyword == POL && p.writer() != self.inner.writer)
+        }) {
+            return Err(refusal::malformed(format_args!(
+                "parent {} is not an earlier version of this object (same keyword and oid, \
+                 and for pol the same writer); name only those",
+                p.name()
+            )));
+        }
         let prefix = object_prefix(&self.inner.writer, keyword, &oid);
-        let stream = StreamId {
-            policy: match &d.policy {
-                Some(p) => p.object_prefix(),
-                None => prefix.clone(),
+        let stream = StreamKey {
+            key_digest: self.inner.digest,
+            pid: match &d.policy {
+                Some(p) => p.pid(),
+                None => oid.pid(),
             },
-            lane: d.lane,
+            lane: d.claim.stream.lane,
         };
+        if stream != d.claim.stream {
+            return Err(refusal::not_claimed(format_args!(
+                "the draft's stream (this key, pid {}) is not its claim's (pid {})",
+                stream.pid, d.claim.stream.pid
+            )));
+        }
         let (bytes, acl) = match d.value {
             Value::Plain(b) => (b, None),
             Value::Sealed { acl, ct } => (ct, Some(acl)),
@@ -430,7 +406,7 @@ impl Objects {
         Ok(Ready {
             kind: d.kind,
             prefix,
-            stream,
+            claim: d.claim,
             parents: d.parents.iter().map(|p| p.name().clone()).collect(),
             policy: d.policy.map(|p| p.name().clone()),
             value: match acl {
@@ -498,106 +474,68 @@ impl Objects {
         })
     }
 
-    fn check_failed(&self) -> Result<(), Refused> {
-        match self.inner.failed.lock().clone() {
-            Some(why) => Err(refusal::local(format_args!(
-                "an earlier sync failed ({why}); nothing is signed until the store is reopened"
-            ))),
-            None => Ok(()),
-        }
-    }
-
     async fn put_inner(&self, ds: Vec<Draft>, many: bool) -> Result<Vec<VersionName>, Refused> {
-        self.check_failed()?;
+        let ledger = &self.inner.ledger;
+        ledger.check_failed()?;
         let ready = ds
             .into_iter()
             .map(|d| self.prepare(d))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut ids: Vec<StreamId> = ready.iter().map(|r| r.stream.clone()).collect();
-        ids.sort();
-        ids.dedup();
-        let slots = ids
-            .iter()
-            .map(|s| self.slot(s))
-            .collect::<Result<Vec<_>, _>>()?;
-        let _open = self.inner.closing.read().await;
-        let mut order = Vec::with_capacity(slots.len());
-        for s in &slots {
-            order.push(s.order.lock().await);
+        // One claim per stream, in stream order (the order locks are taken in it).
+        let mut claims: Vec<Claim> = Vec::new();
+        for r in &ready {
+            match claims.iter().find(|c| c.stream == r.claim.stream) {
+                Some(c) if *c != r.claim => {
+                    return Err(refusal::not_claimed(
+                        "two drafts of one batch name two claims on one stream",
+                    ));
+                }
+                Some(_) => {}
+                None => claims.push(r.claim.clone()),
+            }
         }
-        self.check_failed()?;
-        let at = |s: &StreamId| ids.binary_search(s).unwrap_or_default();
-        let key = self.inner.signer.key();
-        if self.inner.clean_on_disk.load(Ordering::SeqCst) {
-            self.inner.store.ds().remove(&clean_key());
-            self.sync().await?;
-            self.inner.clean_on_disk.store(false, Ordering::SeqCst);
+        claims.sort_by(|a, b| a.stream.cmp(&b.stream));
+        let at = |s: &StreamKey| {
+            claims
+                .iter()
+                .position(|c| c.stream == *s)
+                .unwrap_or_default()
+        };
+        let locks: Vec<_> = claims.iter().map(|c| self.order(&c.stream)).collect();
+        let _open = self.inner.closing.read().await;
+        let mut order = Vec::with_capacity(locks.len());
+        for l in &locks {
+            order.push(l.lock().await);
         }
         loop {
-            let mut want: Vec<u64> = slots.iter().map(|s| s.st.lock().next).collect();
-            let mut pos = Vec::with_capacity(ready.len());
-            for r in &ready {
-                let i = at(&r.stream);
-                pos.push(want[i]);
-                want[i] += 1;
+            // Positions, durable before anything is signed (L3).
+            let mut res = Vec::with_capacity(claims.len());
+            for c in &claims {
+                let n = ready.iter().filter(|r| r.claim.stream == c.stream).count();
+                res.push(ledger.reserve(c, n as u8).await?);
             }
-            // Reservations: written under the stream's lock, never below an R written (by a
-            // put or a rollback), then synced before anything is signed.
-            let mut synced = Vec::new();
-            for (i, s) in slots.iter().enumerate() {
-                let mut st = s.st.lock();
-                let top = want[i] - 1;
-                if top <= st.r {
-                    continue;
-                }
-                if top > st.written {
-                    let r = st.written + (top - st.written).div_ceil(RESERVE_STEP) * RESERVE_STEP;
-                    self.inner
-                        .store
-                        .ds()
-                        .apply(write_ops(key, &ids[i], r, &st.last).into());
-                    st.written = r;
-                }
-                synced.push((i, st.written));
-            }
-            if !synced.is_empty() {
-                self.sync().await?;
-                for (i, r) in synced {
-                    let mut st = slots[i].st.lock();
-                    st.r = st.r.max(r);
-                }
-            }
-            let passed = |w: u64, i: usize| w <= slots[i].st.lock().floor;
-            if ready
-                .iter()
-                .zip(&pos)
-                .any(|(r, &w)| passed(w, at(&r.stream)))
-            {
-                continue;
-            }
-            // The envelopes, WPREV chained through the batch.
-            let mut prev: Vec<Option<Name>> = slots
-                .iter()
-                .map(|s| {
-                    let st = s.st.lock();
-                    if st.gap { None } else { st.last.name.clone() }
-                })
-                .collect();
+            // The envelopes, WPREV chained through the batch (L5).
+            let mut next: Vec<u64> = res.iter().map(|r| r.first).collect();
+            let mut prev: Vec<Option<Name>> = res.iter().map(|r| r.wprev.clone()).collect();
             let mut builders = Vec::with_capacity(ready.len());
             let mut names = Vec::with_capacity(ready.len());
-            for (r, &w) in ready.iter().zip(&pos) {
-                let i = at(&r.stream);
+            let mut pos = Vec::with_capacity(ready.len());
+            for r in &ready {
+                let i = at(&r.claim.stream);
                 let o = Object {
                     kind: r.kind,
                     parents: r.parents.clone(),
                     policy: r.policy.clone(),
-                    lane: r.stream.lane,
-                    seq: w,
+                    signer: self.inner.digest,
+                    lane: r.claim.stream.lane,
+                    seq: next[i],
                     wprev: prev[i].clone(),
                     value: r.value.clone(),
                 };
                 let content = encode_object(&o);
                 let name = version_name(r.prefix.clone(), &content);
+                pos.push(next[i]);
+                next[i] += 1;
                 prev[i] = Some(name.clone());
                 builders.push(DataBuilder::new(name.clone(), &content));
                 names.push(VersionName::parse(name)?);
@@ -608,49 +546,59 @@ impl Objects {
                 let b = builders.pop().unwrap_or_else(|| unreachable!());
                 vec![self.inner.signer.sign(b).await?]
             };
-            // Commit under the stream locks, unless a sync failed meanwhile, or an own version
-            // admitted meanwhile passed a position (then position and sign again).
-            let mut guards: Vec<_> = slots.iter().map(|s| s.st.lock()).collect();
-            self.check_failed()?;
-            if ready
-                .iter()
-                .zip(&pos)
-                .any(|(r, &w)| w <= guards[at(&r.stream)].floor)
-            {
-                continue;
-            }
+            // Pieces first: content-addressed, so a kill before the versions leaves a
+            // recorded version's value whole (L7).
             let pieces: Vec<Piece> = ready
                 .iter()
                 .flat_map(|r| r.pieces.iter().flat_map(|p| p.packets.iter().cloned()))
                 .collect();
-            let mut extra = Vec::new();
-            let mut lasts: Vec<Option<Last>> = vec![None; slots.len()];
-            for ((r, &w), v) in ready.iter().zip(&pos).zip(&names) {
-                lasts[at(&r.stream)] = Some(Last {
+            if !pieces.is_empty() {
+                self.inner
+                    .store
+                    .commit(pieces, Vec::new(), Vec::new(), Vec::new())?;
+            }
+            let mut batches: Vec<(Claim, Vec<Signed>)> =
+                claims.iter().map(|c| (c.clone(), Vec::new())).collect();
+            let mut done = Vec::with_capacity(ready.len());
+            for ((r, &w), (v, wire)) in ready.iter().zip(&pos).zip(names.iter().zip(&signed)) {
+                batches[at(&r.claim.stream)].1.push(Signed {
                     wseq: w,
-                    name: Some(v.name().clone()),
+                    name: v.name().clone(),
+                    wire: wire.clone(),
                 });
+                done.push((r.claim.stream.clone(), w));
+            }
+            // Recorded before stored (L6), in one apply over every stream.
+            let ops = match ledger.signed_ops(&batches) {
+                Ok(ops) => ops,
+                Err(e) if e.reason == Reason::new(NextStep::FixRequest, 35) => {
+                    // An own version admitted meanwhile passed a position (L8): position
+                    // and sign again.
+                    let mut passed = false;
+                    for (c, r) in claims.iter().zip(&res) {
+                        passed |= ledger.last_wseq(&c.stream)? >= r.first;
+                    }
+                    if passed {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            self.inner.store.ds().apply(ops);
+            let mut extra = ledger.stored(&done);
+            for r in &ready {
                 if let Some(root) = &r.new_root {
                     extra.push(StoreOp::Insert(roots_key(root), Bytes::from_static(&[1])));
                 }
             }
-            for (i, last) in lasts.iter().enumerate() {
-                if let Some(last) = last {
-                    extra.extend(write_ops(key, &ids[i], guards[i].written, last));
-                }
-            }
-            let (_, displaced) = self.inner.store.commit(pieces, Vec::new(), signed, extra)?;
+            let (_, displaced) = self
+                .inner
+                .store
+                .commit(Vec::new(), Vec::new(), signed, extra)?;
             for (name, first, other) in displaced {
                 self.alert(Alert::Equivocation { name, first, other });
             }
-            for (g, last) in guards.iter_mut().zip(lasts) {
-                if let Some(last) = last {
-                    g.next = last.wseq + 1;
-                    g.last = last;
-                    g.gap = false;
-                }
-            }
-            drop(guards);
             drop(order);
             return Ok(names);
         }
@@ -675,16 +623,20 @@ impl Objects {
             .is_some_and(|k| *k == *self.inner.signer.key());
         let own = if v.writer() == self.inner.writer
             && own_key
+            && o.signer == self.inner.digest
             && ndn_crypto_core::verify_data_ed25519(&wire, &self.inner.own)
         {
-            let stream = StreamId {
-                policy: match &o.policy {
-                    Some(p) => VersionName::parse(p.clone())?.object_prefix(),
-                    None => v.object_prefix(),
+            let stream = StreamKey {
+                key_digest: self.inner.digest,
+                pid: match &o.policy {
+                    Some(p) => VersionName::parse(p.clone())?.pid(),
+                    None => v.pid(),
                 },
                 lane: o.lane,
             };
-            Some((self.slot(&stream)?, stream))
+            // Reads the stream's records now, so damage refuses before storing.
+            self.inner.ledger.last_wseq(&stream)?;
+            Some(stream)
         } else {
             None
         };
@@ -700,43 +652,16 @@ impl Objects {
                 Admitted::Equivocation(v.clone())
             }
         };
-        if let Some((slot, stream)) = own {
-            self.rolled_back(&slot, &stream, &v, &o);
+        if let Some(stream) = own
+            && let Some(reserved) = self.inner.ledger.seen(&stream, o.seq, v.name())?
+        {
+            self.alert(Alert::RolledBack {
+                stream,
+                reserved,
+                seen: o.seq,
+            });
         }
         Ok(admitted)
-    }
-
-    /// An own, validly signed version at `o.seq`: if at or above the stream's next position,
-    /// move the stream above it. `R ≥ seen + 64` and `last` are written at once, under the
-    /// stream's lock and never below what was written; they are made durable by the sync
-    /// every `put` makes before it signs a position past the synced `R`, so no blocking sync
-    /// runs here.
-    fn rolled_back(&self, slot: &Slot, stream: &StreamId, v: &VersionName, o: &Object) {
-        let mut st = slot.st.lock();
-        let seen = o.seq;
-        if seen < st.next {
-            return;
-        }
-        self.alert(Alert::RolledBack {
-            policy: stream.policy.clone(),
-            lane: o.lane,
-            reserved: st.written,
-            seen,
-        });
-        let r = st.written.max(seen + RESERVE_STEP);
-        if seen > st.last.wseq {
-            st.last = Last {
-                wseq: seen,
-                name: Some(v.name().clone()),
-            };
-        }
-        self.inner
-            .store
-            .ds()
-            .apply(write_ops(self.inner.signer.key(), stream, r, &st.last).into());
-        st.written = r;
-        st.next = seen + 1;
-        st.floor = st.floor.max(seen);
     }
 
     /// The first held copy of `v` whose `VersionDigest` checks.
@@ -908,15 +833,7 @@ impl Objects {
     /// `put` runs meanwhile.
     pub async fn close(&self) -> Result<(), Refused> {
         let _closing = self.inner.closing.write().await;
-        self.check_failed()?;
-        self.sync().await?;
-        self.inner
-            .store
-            .ds()
-            .insert(clean_key(), Bytes::from_static(&[1]));
-        self.sync().await?;
-        self.inner.clean_on_disk.store(true, Ordering::SeqCst);
-        Ok(())
+        self.inner.ledger.close().await
     }
 }
 

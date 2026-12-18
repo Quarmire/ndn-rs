@@ -10,7 +10,7 @@ use ndn_refusal::NextStep;
 use ndn_sync::{DataStore, StoreOp};
 
 use super::*;
-use crate::reserve::{Last, StreamId, write_ops};
+use crate::ledger::{Last, stream_ops};
 use crate::store::key;
 use crate::wire::sha256;
 use crate::{Forget, Inserted, VERSION_DIGEST, pieces_base};
@@ -168,11 +168,14 @@ fn st3_one_name_one_content_at_version_names() {
 async fn st4_forget_value_removes_pieces() {
     let (ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     // Two versions of one object with one payload share pieces.
     let big = vec![5u8; 5000];
-    let v1 = a.put(data_draft("shared", &p, big.clone())).await.unwrap();
-    let mut d2 = data_draft("shared", &p, big.clone());
+    let v1 = a
+        .put(data_draft(&a, "shared", &p, big.clone()).await)
+        .await
+        .unwrap();
+    let mut d2 = data_draft(&a, "shared", &p, big.clone()).await;
     d2.parents = vec![v1.clone()];
     let v2 = a.put(d2).await.unwrap();
     s.forget(v1.name(), Forget::Value).unwrap();
@@ -184,7 +187,7 @@ async fn st4_forget_value_removes_pieces() {
     );
 
     let v3 = a
-        .put(data_draft("alone", &p, vec![6u8; 5000]))
+        .put(data_draft(&a, "alone", &p, vec![6u8; 5000]).await)
         .await
         .unwrap();
     let base = pieces_base(&v3.object_prefix(), &sha256(&[6u8; 5000]));
@@ -227,7 +230,10 @@ async fn st4_forget_value_removes_pieces() {
         "other bytes do not clear the record"
     );
 
-    let inline = a.put(data_draft("small", &p, vec![1u8; 10])).await.unwrap();
+    let inline = a
+        .put(data_draft(&a, "small", &p, vec![1u8; 10]).await)
+        .await
+        .unwrap();
     let applies = ts.applies();
     let len = ts.mem.len();
     s.forget(inline.name(), Forget::Value).unwrap();
@@ -312,11 +318,12 @@ fn st7_corrupt_records_are_never_absent() {
     );
 
     let signer = TestSigner::new(7, KEY);
-    let stream = StreamId {
-        policy: n("/alice/laptop/p"),
+    let stream = ndn_signer::StreamKey {
+        key_digest: crate::key_digest(&signer.public()),
+        pid: n("/p"),
         lane: 0,
     };
-    let [reserve, last] = write_ops(signer.key(), &stream, 64, &Last::default());
+    let [reserve, last] = stream_ops(&stream, 64, &Last::default());
     let (StoreOp::Insert(rk, rv), StoreOp::Insert(lk, lv)) = (reserve, last) else {
         unreachable!()
     };
@@ -335,7 +342,7 @@ fn st7_corrupt_records_are_never_absent() {
     let e = alice_open(&s).unwrap_err();
     assert!(
         is(&e, NextStep::FixLocal, 1),
-        "reserve/ without last/ refuses open: {e}"
+        "R without last refuses open: {e}"
     );
     let (ts, s) = test_store();
     ts.insert(key("clean", []), Bytes::from_static(&[9]));

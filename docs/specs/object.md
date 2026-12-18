@@ -1,9 +1,11 @@
 # Object (`ndn-object`)
 
 Status: normative. Crate: `crates/app/ndn-object`. Refounding stage 2 (M1a store, M1b
-version format). It judges no authority, computes no heads, decrypts nothing and announces
-nothing: those are later stages. It depends on no part of `ndn-heap`; heap's code that it
-needed (key layout, pieces, TLV primitives, reservation) was copied, and heap is unchanged.
+version format), and stage 3's writer ledger (`LocalLedger`, SHAPES-DATA-CORE §13.3 D3.1,
+D3.2, L1–L10). It judges no authority, computes no heads, decrypts nothing and announces
+nothing: those are `ndn-policy` and later stages. It depends on no part of `ndn-heap`; heap's
+code that it needed (key layout, pieces, TLV primitives, reservation) was copied, and heap is
+unchanged.
 
 The key words MUST, MUST NOT, SHOULD and MAY are as in RFC 2119.
 
@@ -11,8 +13,8 @@ The key words MUST, MUST NOT, SHOULD and MAY are as in RFC 2119.
 
 - **M1a** (`Store`, `Net`): any signed Data, stored at its full name and served and fetched
   byte for byte. It checks no signature and parses no Content.
-- **M1b** (`Objects`): object versions in the `OBJECT` envelope, signed through an
-  `ndn_signer::PacketSigner`, with a durable sequence per stream.
+- **M1b** (`Objects`, `LocalLedger`): object versions in the `OBJECT` envelope, signed
+  through an `ndn_signer::PacketSigner` at positions a durable per-stream ledger issues once.
 
 ## 2. Wire
 
@@ -24,9 +26,9 @@ Odd numbers are critical; the even numbers 0x0866–0x0876 are reserved for addi
 | name comp. 162 | `VersionDigest` | exactly 32 octets: SHA-256( Name TLV of the version Name without its last component ‖ the Data's whole Content TLV-VALUE ) |
 | 0x0865 | `OBJECT` | the Data's Content is exactly one `OBJECT` |
 | 0x0867 | `O_KIND` | NonNegativeInteger. 1 `pol`, 2 `acl`, 3 `key`, 4 `cap`; ≥ 16 a data kind (keyword `obj`); 0 and 5–15 reserved |
-| 0x0869 | `O_PARENT` | 0–8 times; a Name's TLV-VALUE that parses as a version Name with the same root |
-| 0x086B | `O_POLICY` | 0 or 1; a Name's TLV-VALUE parsing as a version Name with keyword `pol`. Required unless `O_KIND` = 1 |
-| 0x086D | `O_WSEQ` | exactly 10 octets: lane u16 BE ‖ seq u64 BE, 1 ≤ seq ≤ 2^63 |
+| 0x0869 | `O_PARENT` | 0–8 times; a Name's TLV-VALUE that parses as a version Name with the same keyword and the same oid (root ‖ readable), and for a `pol` version the same `W` |
+| 0x086B | `O_POLICY` | a `pol` version carries none; every other kind exactly one, a Name's TLV-VALUE parsing as a version Name with keyword `pol` |
+| 0x086D | `O_WSEQ` | exactly 42 octets: signer key digest (32; SHA-256 of the raw Ed25519 key) ‖ lane u16 BE ‖ seq u64 BE, 1 ≤ seq ≤ 2^63 |
 | 0x086F | `O_WPREV` | 0 or 1; a Name's TLV-VALUE parsing as a version Name |
 | 0x0871 | `O_INLINE` | the value, 0–1,024 octets |
 | 0x0873 | `O_BLOB` | exactly 72 octets: size u64 BE ‖ payload SHA-256 (32) ‖ implicit digest of the manifest root piece (32); 1,025 ≤ size ≤ 64 MiB |
@@ -41,7 +43,9 @@ Decoding rules:
 3. An unknown **odd** type, or a reserved kind, is `Upgrade` 1.
 4. A field out of order, a field repeated beyond its count, a required field missing,
    trailing bytes, or a Content that is not exactly one `OBJECT` is `FixRequest` 5. So is an
-   `O_INLINE` over 1,024 octets, more than 8 parents, or a seq of 0.
+   `O_INLINE` over 1,024 octets, more than 8 parents, a seq of 0, an `O_WSEQ` of another
+   length than 42 (stage 2's 10-octet form included), an `O_POLICY` on a `pol` version, or a
+   parent of another keyword, oid or (for `pol`) writer.
 5. The writer computes the `VersionDigest` over the Content as it encoded it. A reader
    recomputes it; a mismatch is `BadDigest` (`FixRequest` 3), and the version is not stored.
 
@@ -124,9 +128,12 @@ holding its Name TLV.
 | `forgot/<full name>` | 1 octet: 1 value forgotten, 2 whole copy forgotten |
 | `keep` | 1 octet: 0 `Everything` |
 | `roots/<root>` | 1 octet 1: a root `put` drew for a sealed object |
-| `reserve/<key>/<policy prefix>/<lane u16>` | `R`, u64 BE |
-| `last/<key>/<policy prefix>/<lane u16>` | last position u64 BE ‖ Name TLV of the version there (0 and the empty Name before the first version) |
-| `clean` | 1 octet 1: written by `Objects::close`, removed (and synced) before the next signature |
+| `ledger/r/<stream>` | `R`, u64 BE (`<stream>` = key digest ‖ `pid` Name TLV ‖ lane u16, three components) |
+| `ledger/last/<stream>` | last position u64 BE ‖ Name TLV of the version there (0 and the empty Name before the first version) |
+| `ledger/claim/<stream>` | epoch u64 ‖ instance (16) ‖ live u8 |
+| `ledger/open/<stream>/<first u64>` | n u8 ‖ epoch u64: an open reservation |
+| `ledger/pend/<stream>/<wseq u64>` | the wire of a version `signed` and not yet stored |
+| `clean` | 1 octet 1: written by `close`, removed (and synced) before the next reservation |
 
 Rules:
 
@@ -169,8 +176,9 @@ Rules:
 6. `insert_many` is one `DataStore::apply`, and one refused Data refuses all. Ops are ordered
    pieces, then envelopes (as given), then index records, then the caller's records. On a
    store without an atomic `apply`, a prefix of the batch is still a consistent state.
-7. A record under `at/`, `forgot/`, `reserve/`, `last/`, `clean` or `keep` that cannot be
-   read is never taken for absent: it is `FixLocal` 1, naming the key.
+7. A record under `at/`, `forgot/`, `ledger/`, `clean` or `keep` that cannot be read is
+   never taken for absent: it is `FixLocal` 1, naming the key. A store holding stage 2's
+   `reserve/` or `last/` records is refused at open (`FixLocal` 1, "stage-2 layout").
 
 ## 5. Net
 
@@ -204,15 +212,27 @@ impl Net {
 
 ```rust
 pub struct VersionName;  // parse(Name) -> Result<Self, Refused>, name(), writer(), keyword(),
-                         // root(), readable(), object_prefix(), digest()
+                         // root(), readable(), object_prefix(), pid(), digest(); Oid::pid()
 pub enum Value { Plain(Bytes), Sealed { acl: Name, ct: Bytes } }
 pub struct Draft { pub oid: Option<Oid>, pub kind: u64, pub parents: Vec<VersionName>,
-                   pub policy: Option<VersionName>, pub lane: u16, pub value: Value }
+                   pub policy: Option<VersionName>, pub claim: Claim, pub value: Value }
 pub enum Admitted { New(VersionName), Same(VersionName), Equivocation(VersionName) }
-pub enum Alert { RolledBack { policy: Name, lane: u16, reserved: u64, seen: u64 },
+pub enum Alert { RolledBack { stream: StreamKey, reserved: u64, seen: u64 },
                  Equivocation { name: Name, first: [u8; 32], other: [u8; 32] } }
+pub fn key_digest(ed25519: &[u8; 32]) -> [u8; 32];   // SHA-256 of the raw key
+impl LocalLedger {   // also impl ndn_signer::StreamLedger (claim, reserve, signed, release)
+    pub fn open(store: Store, keys: &[[u8; 32]]) -> Result<Self, Refused>;
+    pub fn signed_ops(&self, batches: &[(Claim, Vec<Signed>)]) -> Result<Vec<StoreOp>, Refused>;
+    pub fn stored(&self, done: &[(StreamKey, u64)]) -> Vec<StoreOp>;
+    pub fn pending_all(&self) -> Result<Vec<(StreamKey, u64, Bytes)>, Refused>;
+    pub fn seen(&self, s: &StreamKey, wseq: u64, name: &Name) -> Result<Option<u64>, Refused>;
+    pub async fn revoke_instance(&self, instance: [u8; 16]) -> Result<(), Refused>;
+    pub async fn close(&self) -> Result<(), Refused>;
+}
 impl Objects {
-    pub fn open(store: Store, writer: Name, signer: Arc<dyn PacketSigner>, own_ed25519: [u8; 32]) -> Result<Self, Refused>;
+    pub fn open(ledger: Arc<LocalLedger>, writer: Name, signer: Arc<dyn PacketSigner>, own_ed25519: [u8; 32]) -> Result<Self, Refused>;
+    pub fn ledger(&self) -> &Arc<LocalLedger>;
+    pub fn key_digest(&self) -> [u8; 32];
     pub fn store(&self) -> &Store;
     pub async fn put(&self, d: Draft) -> Result<VersionName, Refused>;
     pub async fn put_many(&self, ds: Vec<Draft>) -> Result<Vec<VersionName>, Refused>;
@@ -229,8 +249,12 @@ impl Objects {
 - `oid: None` is a new object with a fresh random root and no readable component. This is
   required for a new sealed object.
 - `Some` is a readable or derived id.
-- A plain continuation names its parents and the same `oid`. Parents of another root, or
-  parents without an `oid`, are `FixRequest` 5.
+- A plain continuation names its parents and the same `oid`. A parent of another keyword or
+  oid (or, for `pol`, another writer), or parents without an `oid`, are `FixRequest` 5.
+- A `pol` draft names its `oid` (its stream is its own `pid`) and no `policy`.
+- `claim` is a live claim (`LocalLedger`, `StreamLedger::claim`) on the draft's stream: this
+  key's digest, the `pid` of its `O_POLICY` (its own for `pol`), a lane. Any other stream is
+  `FixRequest` 32, before the signer is called (L1).
 
 Rules:
 
@@ -239,7 +263,10 @@ Rules:
      pieces; a sealed `ct` goes the same way, inside `O_SEALED`.
    - It computes `vd` and signs through `PacketSigner::sign`. `put_many` makes one
      `sign_many`, all or nothing.
-   - It stores pieces, envelope and the stream's `last` record in **one** `apply`. Its own
+   - It reserves the drafts' positions per claim (synced before signing), stores the pieces,
+     signs, records the signed versions through `LocalLedger::signed_ops` in **one** `apply`
+     over every stream (L6), then stores the envelopes in one `apply` that also clears their
+     `pend/` records (L7). Its own
      envelope is made the **first** copy at its Name: a copy placed there earlier is a
      forgery (only this writer signs there), so it moves behind, and the last copy is dropped
      past the bound of 4. Each displaced copy raises `Alert::Equivocation`.
@@ -251,48 +278,45 @@ Rules:
 2. **One writer per store and key.** A process-wide registry keyed by the `DataStore` pointer
    and the signer key refuses a second `open` (`FixLocal` 3). The entry is released when the
    `Objects` drops.
-   - A stream is serialized: its lock is held from position through signing to `apply`.
-   - The sticky failure is checked on entry, again once the stream locks are held, and
-     again just before the commit.
-3. **Streams and WSEQ.** A stream is (signer key, policy object prefix, lane). The policy
-   object prefix is the `O_POLICY` Name without `vd`, or, for a `pol` version with no
-   policy, its own object prefix. So a new version of a policy continues its stream.
-   - A position `w` is signed only if `w ≤ R` and a returned sync covers `R`.
-   - When the next position would pass `R`, `R` grows by steps of 64. `reserve/` and `last/`
-     are written in one `apply`, under the stream's state lock, never below an `R` already
-     written (by a `put` or a rollback), and synced **before** signing. The in-memory `R`
-     moves only after the sync returned `Ok`. Writing both records together means one is
-     never present without the other except by damage.
-   - A failed sync is sticky: every later `put` refuses `FixLocal` 1 until reopened, and
-     nothing is signed.
-   - Each stream is read from its own records **by key** the first time it is used. `open`
-     scans only to find damage early; a stream the scan lists but whose records read as
-     absent is `FixLocal` 1. It resumes at `max(R, last.wseq) + 1`. One record without the
-     other is `FixLocal` 1.
-   - `WPREV` is `last.Name`. It is absent at a stream's first version. After an **unclean**
-     open (no `clean` record), it is absent for each stream's next version: a stated gap,
-     since a power loss may have taken a version a peer saw.
-   - `put_many` chains `WPREV` through the drafts of one stream.
+   - A stream is serialized: its lock is held from reservation through signing to `apply`.
+   - The ledger's sticky failure is checked on entry and by every ledger verb.
+3. **Streams and WSEQ** (the ledger, SHAPES-DATA-CORE §13.3 L1–L10). A stream is (SHA-256 of
+   the signing key, `pid`, lane); `pid` is the policy's `ObjectRoot` ‖ readable components,
+   with no writer and no `vd`, so every version of a policy and every version under it share
+   the stream space of one key (D3.2).
+   - **Claims** (L2): an instance's live claim on (key, `pid`) is returned unchanged; else the
+     lowest lane no live claim holds, at its previous epoch + 1, synced. `open` moves every
+     live claim's epoch once. 16 live claims per instance (the least recently used without an
+     open reservation is released; else `RetryLater` 35); all lanes live `RetryLater` 34. A
+     verb with another epoch or instance is `FixLocal` 32 and writes nothing.
+   - **Reservations** (L3, L4): `reserve(c, n)`, `n` in 1..=64 (`FixRequest` 33), at most 4
+     open per claim (`RetryLater` 36), past 2^63 `FixLocal` 33. When the last position passes
+     the synced `R`, `R` = last + 64 (never below an `R` written) is written with `last` and
+     synced **before** `reserve` returns. A failed sync is sticky (`FixLocal` 1). Each stream
+     is read by key when first used; it resumes at `max(R, last.wseq) + 1`.
+   - **`signed`** (L5, L6) verifies every version under the claim's key, its signer digest,
+     lane and `pid`, its position in an open reservation above `last`, and `WPREV` = `last`
+     (`FixRequest` 35); then records `pend/` and `last` in one `apply`.
+   - `WPREV` is `last.Name`, chained through `put_many`. It is absent at a stream's first
+     version and, after an **unclean** open, for each stream's next version (a stated gap),
+     unless `open` replayed that stream's `pend/` records up to its `last`.
+   - **Replay** (L7): `Objects::open` stores every `pend/` version again in one `apply` that
+     clears the records.
 4. **`admit`** decodes the Data and its `OBJECT`, then checks in this order: the `vd`
    (`BadDigest`), the keyword against the kind (`BadKind`), the sealed-id rule, and the field
-   rules (parents of the same root, policy a `pol` version, `WPREV` a version), and for an
+   rules (parents of the same keyword and oid, policy a `pol` version, `WPREV` a version), and for an
    own version reads its stream's records. Only then does it `Store::insert`, so it never
    refuses after storing. It raises `Alert::Equivocation` on `Equivocation`.
    - It checks **no authority**.
    - A refused version is not stored.
 5. **RolledBack** (authenticated) is raised only when all of these hold for an admitted
-   version: `W` is this writer, its KeyLocator Name is the signer's key, and its signature
-   verifies with `own_ed25519` (`ndn_crypto_core::verify_data_ed25519`).
-   - At `seen` ≥ the stream's next position, it raises `Alert::RolledBack`.
-   - It writes `R ≥ seen + 64` (never below an `R` written) and `last` = (seen, Name) when
-     `seen` > `last.wseq`, at once, under the stream's state lock. It runs no blocking sync:
-     the records are made durable by the sync every `put` makes before it signs a position
-     past the synced `R`. A crash before that loses the records, but nothing was signed in
-     between.
-   - No later `put` signs at or below `seen`. A `put` checks the stream before signing and
-     again before its commit. A rollback that lands while the signer is working makes it
-     discard that signature (never stored) and sign again above `seen`.
-   - Anything else changes no reservation.
+   version: `W` is this writer, its KeyLocator Name is the signer's key, its `O_WSEQ` digest is
+   this key's, and its signature verifies with `own_ed25519`.
+   - It calls `LocalLedger::seen` (L8): at `seen` ≥ the stream's next position, `R ≥ seen + 64`
+     and `last` are written at once (synced by the next `reserve`), reservations `last`
+     passed close, and it raises `Alert::RolledBack`. A jump past `R + 2^32` still moves `R`.
+   - A rollback that lands while the signer works makes `signed` refuse; `put` reserves and
+     signs again above `seen` (the discarded signature is never stored).
 6. **`value`**:
    - The envelope is the first held copy at `v`'s Name whose `VersionDigest` checks; other
      copies are passed over. With none: with `net`, it is fetched; offline, a mismatching
@@ -319,7 +343,7 @@ Rules:
 9. **Alerts:** a queue bounded at 64; at the bound the oldest `Equivocation` is dropped,
    counted and logged. A `RolledBack` alert is never dropped.
 10. **`close`:** excludes every `put` while it runs and refuses (`FixLocal` 1) after a
-    failed sync; otherwise sync, write `clean`, sync.
+    failed sync; otherwise the ledger syncs, writes `clean`, syncs.
 
 ## 7. Reasons
 
@@ -341,6 +365,14 @@ Each refusal is an `ndn_refusal::Refused` whose `why` names what was wrong and w
 | store record unreadable, sync failed (sticky), random source failed | `FixLocal` 1 | restore the store from a copy / repair the storage and reopen |
 | stored piece damaged, no network | `FixLocal` 2 | read the value again with a network to replace it |
 | a second writer on one store | `FixLocal` 3 | use the `Objects` already open |
+| draft's stream ≠ its claim's (L1) | `FixRequest` 32 | claim the stream of this key and this policy's pid |
+| reservation `n` outside 1..=64 | `FixRequest` 33 | reserve 1 to 64 |
+| `signed` version that does not verify, of another signer digest, lane or `pid`, outside an open reservation, not above `last`, or with another `WPREV` | `FixRequest` 35 | sign only at a reserved position above the last, with the reservation's `WPREV` |
+| all lanes of a (key, `pid`) live | `RetryLater` 34 | retry once a writer releases one |
+| 16 live claims, each with an open reservation | `RetryLater` 35 | sign or release one |
+| 4 open reservations of a claim | `RetryLater` 36 | sign them or release the claim |
+| claim lapsed (epoch or instance) | `FixLocal` 32 | claim again |
+| stream exhausted at 2^63 | `FixLocal` 33 | claim a new lane |
 | signer refusal | passed through unchanged | the signer's own |
 
 ## 8. Residuals (stated)
@@ -353,6 +385,11 @@ Each refusal is an `ndn_refusal::Refused` whose `why` names what was wrong and w
 - **R2c.** A store without an atomic `apply` keeps only a prefix of a batch. The order of
   rule 6 keeps every prefix consistent, but `put_many`'s all-or-none holds only on an atomic
   store (`MemoryStore`, `BackendStore`).
+- **R3-ledger.** `put` stores a blob's pieces before it records the signed version, so a
+  replayed version is whole; a kill between them leaves unreferenced pieces, which a forget
+  of the version Name does not reach. A replayed stream (its `pend/` records reach its
+  `last`) keeps `WPREV` after an unclean open; a power loss that took a later `signed`
+  record together with every later store write is not told apart from a kill there.
 - **Blocking reads.** `DataStore` reads and `apply` are synchronous. `serve`, `value` and
   `admit` call them on the calling task; only `sync` is moved off it (`spawn_blocking`).
 
@@ -362,10 +399,12 @@ Unit tests, written first and seen failing:
 
 - st1–st7 (store);
 - pc1 (pieces);
-- w1–w4 (wire, digest, kind, sealed ids);
+- w1–w5 (wire, digest, kind, sealed ids, parents);
 - p1–p6 (put, failed sync, `put_many`, `RolledBack`, concurrency and one writer, damaged
   piece and `Net` over an in-process face);
-- c1 (`tests/corpus`, frozen envelopes under a fixed Ed25519 key).
+- lg1–lg14, lc1–lc8 (the ledger, SHAPES-DATA-CORE §13.3; `src/tests/ledger*.rs`);
+- c1 (`tests/corpus`, frozen envelopes under a fixed Ed25519 key; 42-octet `O_WSEQ` since
+  stage 3).
 
 Conformance ob1–ob10, fng1, fng2 and fng4 run in ndn-sim's `ndn-data-conformance`
 (`Objects` beside `Spaces`).

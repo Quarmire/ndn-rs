@@ -6,17 +6,19 @@
 //!
 //! **M1b** ([`Objects`]): the `OBJECT` version envelope at
 //! `/<W>/32=<kw>/<root>/<readable…>/162=<VersionDigest>`, signed through a
-//! [`ndn_signer::PacketSigner`], with a durable per-stream sequence (`O_WSEQ`) that a crash
-//! never lets it sign twice. It judges no authority (stage 3).
+//! [`ndn_signer::PacketSigner`], at positions of a writer stream (`O_WSEQ`: signer key digest,
+//! lane, seq) that the [`LocalLedger`] never issues twice, across a crash. It judges no
+//! authority (that is `ndn-policy`).
 
+mod ledger;
 mod net;
 mod objects;
 mod pieces;
 mod refusal;
-mod reserve;
 mod store;
 mod wire;
 
+pub use ledger::{LocalLedger, key_digest};
 pub use net::{Net, REPLY_MAX};
 pub use objects::{Admitted, Alert, Draft, Objects, Value};
 pub use pieces::{CHUNK, FANOUT, PieceKind, piece_name, pieces_base};

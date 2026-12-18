@@ -19,7 +19,7 @@ pub const O_KIND: u64 = 0x0867;
 pub const O_PARENT: u64 = 0x0869;
 /// `O_POLICY`: the governing `pol` version Name's TLV-VALUE.
 pub const O_POLICY: u64 = 0x086B;
-/// `O_WSEQ`: lane u16 BE ‖ seq u64 BE.
+/// `O_WSEQ`: signer key digest (32) ‖ lane u16 BE ‖ seq u64 BE, exactly 42 octets.
 pub const O_WSEQ: u64 = 0x086D;
 /// `O_WPREV`: the previous version Name of the stream.
 pub const O_WPREV: u64 = 0x086F;
@@ -132,6 +132,13 @@ pub struct Oid {
     pub readable: Vec<NameComponent>,
 }
 
+impl Oid {
+    /// The object id as a Name: `ObjectRoot` ‖ readable components (a policy's `pid`).
+    pub fn pid(&self) -> Name {
+        Name::from_components(std::iter::once(self.root.component()).chain(self.readable.clone()))
+    }
+}
+
 /// A version Name: `/<W>/32=<kw>/<root>/<readable…>/162=<vd>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VersionName {
@@ -212,6 +219,12 @@ impl VersionName {
         Name::from_components(comps[..comps.len() - 1].iter().cloned())
     }
 
+    /// The object id as a Name: root ‖ readable components (for a `pol` version, its `pid`).
+    pub fn pid(&self) -> Name {
+        let comps = self.name.components();
+        Name::from_components(comps[self.kw_at + 1..comps.len() - 1].iter().cloned())
+    }
+
     /// The `VersionDigest`.
     pub fn digest(&self) -> [u8; 32] {
         let mut d = [0u8; 32];
@@ -279,6 +292,8 @@ pub(crate) struct Object {
     pub kind: u64,
     pub parents: Vec<Name>,
     pub policy: Option<Name>,
+    /// SHA-256 of the signing key (the `O_SIGNER` binding inside `O_WSEQ`).
+    pub signer: [u8; 32],
     pub lane: u16,
     pub seq: u64,
     pub wprev: Option<Name>,
@@ -326,9 +341,10 @@ pub(crate) fn encode_object(o: &Object) -> Bytes {
         if let Some(p) = &o.policy {
             w.write_tlv(O_POLICY, &name_value(p));
         }
-        let mut ws = [0u8; 10];
-        ws[..2].copy_from_slice(&o.lane.to_be_bytes());
-        ws[2..].copy_from_slice(&o.seq.to_be_bytes());
+        let mut ws = [0u8; 42];
+        ws[..32].copy_from_slice(&o.signer);
+        ws[32..34].copy_from_slice(&o.lane.to_be_bytes());
+        ws[34..].copy_from_slice(&o.seq.to_be_bytes());
         w.write_tlv(O_WSEQ, &ws);
         if let Some(p) = &o.wprev {
             w.write_tlv(O_WPREV, &name_value(p));
@@ -478,15 +494,17 @@ pub(crate) fn decode_object(content: &Bytes) -> Result<Object, Refused> {
                 }
             }
             O_WSEQ => {
-                if v.len() != 10 {
-                    return Err(refusal::malformed("O_WSEQ is not 10 octets"));
+                if v.len() != 42 {
+                    return Err(refusal::malformed("O_WSEQ is not 42 octets"));
                 }
-                let lane = u16::from_be_bytes([v[0], v[1]]);
-                let seq = u64::from_be_bytes(v[2..].try_into().unwrap_or_default());
+                let mut signer = [0u8; 32];
+                signer.copy_from_slice(&v[..32]);
+                let lane = u16::from_be_bytes([v[32], v[33]]);
+                let seq = u64::from_be_bytes(v[34..].try_into().unwrap_or_default());
                 if !(1..=1 << 63).contains(&seq) {
                     return Err(refusal::malformed("O_WSEQ's seq is outside 1 to 2^63"));
                 }
-                if wseq.replace((lane, seq)).is_some() {
+                if wseq.replace((signer, lane, seq)).is_some() {
                     return Err(twice());
                 }
             }
@@ -510,15 +528,24 @@ pub(crate) fn decode_object(content: &Bytes) -> Result<Object, Refused> {
     let missing = |what: &str| refusal::malformed(format_args!("OBJECT has no {what}"));
     let kind = kind.ok_or_else(|| missing("O_KIND"))?;
     keyword_of(kind)?;
-    let (lane, seq) = wseq.ok_or_else(|| missing("O_WSEQ"))?;
+    let (signer, lane, seq) = wseq.ok_or_else(|| missing("O_WSEQ"))?;
     let value = value.ok_or_else(|| missing("value"))?;
-    if policy.is_none() && kind != KIND_POL {
-        return Err(missing("O_POLICY (only a root pol version names none)"));
+    match (&policy, kind) {
+        (None, k) if k != KIND_POL => {
+            return Err(missing("O_POLICY (only a pol version names none)"));
+        }
+        (Some(_), KIND_POL) => {
+            return Err(refusal::malformed(
+                "a pol version carries an O_POLICY; a pol version is its own policy",
+            ));
+        }
+        _ => {}
     }
     Ok(Object {
         kind,
         parents,
         policy,
+        signer,
         lane,
         seq,
         wprev,
@@ -528,7 +555,8 @@ pub(crate) fn decode_object(content: &Bytes) -> Result<Object, Refused> {
 
 /// The rules between a version's Name and its `OBJECT`: keyword and kind agree (`BadKind`),
 /// a sealed version has no readable component (`FixRequest` 6), parents are versions of the
-/// same root, the policy a `pol` version and `WPREV` a version (`FixRequest` 5).
+/// same keyword and object id (and, for `pol`, the same writer), the policy a `pol` version
+/// and `WPREV` a version (`FixRequest` 5).
 pub(crate) fn check_object(v: &VersionName, o: &Object) -> Result<(), Refused> {
     if keyword_of(o.kind)? != v.keyword() {
         return Err(refusal::bad_kind(v.keyword(), o.kind));
@@ -540,11 +568,7 @@ pub(crate) fn check_object(v: &VersionName, o: &Object) -> Result<(), Refused> {
         )));
     }
     for p in &o.parents {
-        if VersionName::parse(p.clone())?.root() != v.root() {
-            return Err(refusal::malformed(format_args!(
-                "parent {p} has another root"
-            )));
-        }
+        check_parent(v, &VersionName::parse(p.clone())?)?;
     }
     if let Some(p) = &o.policy
         && VersionName::parse(p.clone())?.keyword() != POL
@@ -555,6 +579,29 @@ pub(crate) fn check_object(v: &VersionName, o: &Object) -> Result<(), Refused> {
     }
     if let Some(p) = &o.wprev {
         VersionName::parse(p.clone())?;
+    }
+    Ok(())
+}
+
+/// A parent `p` of `v` has `v`'s keyword and object id (root ‖ readable), and for a `pol`
+/// version also `v`'s writer, so no version makes a device fetch another's Names
+/// (`FixRequest` 5).
+pub(crate) fn check_parent(v: &VersionName, p: &VersionName) -> Result<(), Refused> {
+    let bad = |why: &str| {
+        refusal::malformed(format_args!(
+            "parent {} {why} than {}; name only earlier versions of the same object",
+            p.name(),
+            v.name()
+        ))
+    };
+    if p.keyword() != v.keyword() {
+        return Err(bad("has another keyword"));
+    }
+    if p.root() != v.root() || p.readable() != v.readable() {
+        return Err(bad("is of another object"));
+    }
+    if v.keyword() == POL && p.writer() != v.writer() {
+        return Err(bad("is a pol version of another writer"));
     }
     Ok(())
 }

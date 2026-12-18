@@ -1,4 +1,4 @@
-//! w1–w4: the envelope, its digest, keyword and kind, sealed ids.
+//! w1–w5: the envelope, its digest, keyword and kind, sealed ids, parents.
 
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
@@ -47,8 +47,9 @@ fn kind16() -> Vec<u8> {
 fn policy() -> Vec<u8> {
     tlv(O_POLICY, &name_value(&pol_name()))
 }
+/// An `O_WSEQ` of 42 octets: a signer digest no test key has, lane 0, `seq`.
 fn wseq(seq: u64) -> Vec<u8> {
-    let mut v = vec![0, 0];
+    let mut v = vec![0; 34];
     v.extend_from_slice(&seq.to_be_bytes());
     tlv(O_WSEQ, &v)
 }
@@ -104,6 +105,7 @@ fn w1_object_codec() {
             kind: 16,
             parents: vec![parent.clone(), parent.clone()],
             policy: Some(pol.clone()),
+            signer: [6; 32],
             lane: 3,
             seq: 9,
             wprev: Some(pol.clone()),
@@ -170,6 +172,20 @@ fn w1_object_codec() {
     let mut trailing = obj(&[kind16(), policy(), wseq(1), inline(3)]).to_vec();
     trailing.extend_from_slice(&tlv(0x0866, b"x"));
     fails(Bytes::from(trailing), NextStep::FixRequest, 5, "trailing");
+    let mut stage_2 = vec![0, 0];
+    stage_2.extend_from_slice(&1u64.to_be_bytes());
+    fails(
+        obj(&[kind16(), policy(), tlv(O_WSEQ, &stage_2), inline(3)]),
+        NextStep::FixRequest,
+        5,
+        "a 10-octet (stage-2) O_WSEQ",
+    );
+    fails(
+        obj(&[tlv(O_KIND, &[1]), policy(), wseq(1), inline(3)]),
+        NextStep::FixRequest,
+        5,
+        "a pol version carrying O_POLICY",
+    );
     fails(
         obj(&[kind16(), policy(), wseq(1), inline(1025)]),
         NextStep::FixRequest,
@@ -195,10 +211,10 @@ fn w1_object_codec() {
 async fn w2_version_digest_is_checked() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     for len in [10, 1025] {
         let v = a
-            .put(data_draft(&format!("v{len}"), &p, vec![1u8; len]))
+            .put(data_draft(&a, &format!("v{len}"), &p, vec![1u8; len]).await)
             .await
             .unwrap();
         let wire = s.fetch(v.name()).unwrap().unwrap();
@@ -221,7 +237,10 @@ async fn w2_version_digest_is_checked() {
     // A changed Content, and a changed object prefix, under the same vd.
     let (_ts2, s2) = test_store();
     let b = objects(&s2, Arc::new(TestSigner::new(8, "/bob/KEY/k")), [0; 32]).unwrap();
-    let v = a.put(data_draft("w", &p, b"value".to_vec())).await.unwrap();
+    let v = a
+        .put(data_draft(&a, "w", &p, b"value".to_vec()).await)
+        .await
+        .unwrap();
     let content = Data::decode(s.fetch(v.name()).unwrap().unwrap())
         .unwrap()
         .content()
@@ -257,7 +276,8 @@ fn w3_keyword_and_kind_agree() {
     let kws: [(&'static [u8], u64); 5] = [(OBJ, 16), (POL, 1), (ACL, 2), (KW_KEY, 3), (CAP, 4)];
     for (kw, own) in kws {
         for (_, kind) in kws {
-            let content = obj(&[tlv(O_KIND, &[kind as u8]), policy(), wseq(1), inline(3)]);
+            let pol_field = if kind == 1 { vec![] } else { policy() };
+            let content = obj(&[tlv(O_KIND, &[kind as u8]), pol_field, wseq(1), inline(3)]);
             let wire = signed_version(kw, b"k", &content, &signer);
             let got = a.admit(wire);
             let label = String::from_utf8_lossy(kw);
@@ -288,12 +308,12 @@ fn w3_keyword_and_kind_agree() {
 async fn w4_sealed_ids_are_opaque() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     let sealed = Value::Sealed {
         acl: n("/alice/acl"),
         ct: Bytes::from_static(b"ciphertext"),
     };
-    let mut d = data_draft("readable", &p, vec![]);
+    let mut d = data_draft(&a, "readable", &p, vec![]).await;
     d.value = sealed.clone();
     let e = a.put(d).await.unwrap_err();
     assert!(
@@ -305,6 +325,7 @@ async fn w4_sealed_ids_are_opaque() {
         kind: 16,
         parents: vec![],
         policy: Some(p.name().clone()),
+        signer: crate::key_digest(&TestSigner::new(7, KEY).public()),
         lane: 0,
         seq: 1,
         wprev: None,
@@ -326,13 +347,13 @@ async fn w4_sealed_ids_are_opaque() {
     );
 
     // A plain object, continued as sealed: its root is not known as sealed.
-    let mut plain = data_draft("x", &p, b"plain".to_vec());
+    let mut plain = data_draft(&a, "x", &p, b"plain".to_vec()).await;
     plain.oid = Some(Oid {
         root: ObjectRoot([9; 16]),
         readable: vec![],
     });
     let pv = a.put(plain).await.unwrap();
-    let mut cont = data_draft("x", &p, vec![]);
+    let mut cont = data_draft(&a, "x", &p, vec![]).await;
     cont.oid = None;
     cont.parents = vec![pv];
     cont.value = sealed.clone();
@@ -343,12 +364,12 @@ async fn w4_sealed_ids_are_opaque() {
     );
 
     // A new sealed object, continued: allowed.
-    let mut first = data_draft("x", &p, vec![]);
+    let mut first = data_draft(&a, "x", &p, vec![]).await;
     first.oid = None;
     first.value = sealed.clone();
     let sv = a.put(first).await.unwrap();
     assert!(sv.readable().is_empty());
-    let mut next = data_draft("x", &p, vec![]);
+    let mut next = data_draft(&a, "x", &p, vec![]).await;
     next.oid = None;
     next.parents = vec![sv.clone()];
     next.value = sealed;
@@ -356,5 +377,70 @@ async fn w4_sealed_ids_are_opaque() {
         a.put(next).await.unwrap().root(),
         sv.root(),
         "a sealed continuation keeps the root"
+    );
+}
+
+/// A version Name of `writer` under keyword `kw` for root `[3; 16]` and `readable`.
+fn named(writer: &str, kw: &'static [u8], readable: &[u8]) -> Name {
+    let oid = Oid {
+        root: ObjectRoot([3u8; 16]),
+        readable: vec![NameComponent::generic(Bytes::copy_from_slice(readable))],
+    };
+    object_prefix(&n(writer), kw, &oid).append_component(NameComponent::new(
+        VERSION_DIGEST,
+        Bytes::from(vec![8u8; 32]),
+    ))
+}
+
+/// w5 (§13.3, Names): every parent has the version's keyword and oid, and a `pol` version's
+/// parents its writer; else `FixRequest` 5, at admit and at put.
+#[tokio::test]
+async fn w5_parents_name_the_same_object() {
+    let (_ts, s) = test_store();
+    let a = alice(&s);
+    let signer = TestSigner::new(7, KEY);
+    let cases: [(&'static [u8], Name, &str); 4] = [
+        (OBJ, named(WRITER, OBJ, b"other"), "another oid"),
+        (OBJ, named(WRITER, POL, b"k"), "another keyword"),
+        (
+            POL,
+            named("/bob/phone", POL, b"k"),
+            "a pol parent of another writer",
+        ),
+        (OBJ, named(WRITER, OBJ, b"k"), "the same object"),
+    ];
+    for (kw, parent, what) in cases {
+        let o = Object {
+            kind: if kw == POL { 1 } else { 16 },
+            parents: vec![parent],
+            policy: (kw != POL).then(pol_name),
+            signer: [0; 32],
+            lane: 0,
+            seq: 1,
+            wprev: None,
+            value: Carried::Plain(Body::Inline(Bytes::from_static(b"v"))),
+        };
+        let got = a.admit(signed_version(kw, b"k", &encode_object(&o), &signer));
+        if what == "the same object" {
+            assert!(got.is_ok(), "{what}: {got:?}");
+        } else {
+            let e = got.unwrap_err();
+            assert!(is(&e, NextStep::FixRequest, 5), "{what}: {e}");
+        }
+    }
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let mut d = data_draft(&a, "d", &p, vec![1]).await;
+    d.parents = vec![p.clone()];
+    let e = a.put(d).await.unwrap_err();
+    assert!(
+        is(&e, NextStep::FixRequest, 5),
+        "put: a pol parent of obj: {e}"
+    );
+    let mut q = pol_draft(&a, "p").await;
+    q.policy = Some(p);
+    let e = a.put(q).await.unwrap_err();
+    assert!(
+        is(&e, NextStep::FixRequest, 5),
+        "put: a pol draft naming a policy: {e}"
     );
 }

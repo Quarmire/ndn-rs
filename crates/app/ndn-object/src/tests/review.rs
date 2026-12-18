@@ -14,7 +14,7 @@ use ndn_sync::DataStore;
 use ndn_transport::{FaceId, Transport};
 
 use super::*;
-use crate::reserve::{StreamId, clean_key, load};
+use crate::ledger::{clean_key, read_stream};
 use crate::store::key;
 use crate::wire::{
     Body, Carried, OBJ, Object, decode_object, encode_object, object_prefix, sha256, version_name,
@@ -34,6 +34,7 @@ fn own(p: &VersionName, lane: u16, seq: u64, signer: &TestSigner) -> Bytes {
         kind: 16,
         parents: vec![],
         policy: Some(p.name().clone()),
+        signer: crate::key_digest(&signer.public()),
         lane,
         seq,
         wprev: None,
@@ -44,11 +45,24 @@ fn own(p: &VersionName, lane: u16, seq: u64, signer: &TestSigner) -> Bytes {
     signer.sign_now(DataBuilder::new(name, &content))
 }
 
-fn stream(p: &VersionName, lane: u16) -> StreamId {
-    StreamId {
-        policy: p.object_prefix(),
+fn stream(p: &VersionName, lane: u16) -> ndn_signer::StreamKey {
+    ndn_signer::StreamKey {
+        key_digest: crate::key_digest(&TestSigner::new(7, KEY).public()),
+        pid: p.pid(),
         lane,
     }
+}
+
+/// A claim on lane 1 of `p`'s stream (instance 2; the draft helpers' instance holds lane 0).
+async fn lane_1(a: &Objects, p: &VersionName) -> ndn_signer::Claim {
+    use ndn_signer::StreamLedger;
+    let c = a
+        .ledger()
+        .claim(a.key_digest(), &p.pid(), [2; 16])
+        .await
+        .unwrap();
+    assert_eq!(c.stream.lane, 1);
+    c
 }
 
 #[tokio::test]
@@ -56,17 +70,17 @@ async fn h1_a_store_that_cannot_scan_never_restarts_a_stream() {
     let ts = Arc::new(TestStore::default());
     let s = Store::open(Arc::new(NoScan(ts.clone())) as Arc<dyn DataStore>).unwrap();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
-    a.put(data_draft("d", &p, vec![1])).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    a.put(data_draft(&a, "d", &p, vec![1]).await).await.unwrap();
     drop(a);
     let a = alice(&s);
-    let d = a.put(data_draft("d", &p, vec![2])).await.unwrap();
+    let d = a.put(data_draft(&a, "d", &p, vec![2]).await).await.unwrap();
     assert!(
         seq_of(&s, &d) > 64,
         "reopened without a scan, the stream resumes above R: {}",
         seq_of(&s, &d)
     );
-    let (r, _) = load(&*ts, &n(KEY)).unwrap()[&stream(&p, 0)].clone();
+    let (r, _) = read_stream(&*ts, &stream(&p, 0)).unwrap().unwrap();
     assert!(r >= 128, "R never goes down: {r}");
 }
 
@@ -74,15 +88,13 @@ async fn h1_a_store_that_cannot_scan_never_restarts_a_stream() {
 async fn h2_a_rollback_during_a_reservation_never_lowers_r() {
     let (ts, s) = test_store();
     let a = Arc::new(alice(&s));
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let mut d = data_draft(&a, "d", &p, vec![1]).await;
+    d.claim = lane_1(&a, &p).await;
     ts.hold_next_sync();
     let put = {
-        let (a, p) = (a.clone(), p.clone());
-        tokio::spawn(async move {
-            let mut d = data_draft("d", &p, vec![1]);
-            d.lane = 1;
-            a.put(d).await
-        })
+        let a = a.clone();
+        tokio::spawn(async move { a.put(d).await })
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     a.admit(own(&p, 1, 200, &TestSigner::new(7, KEY))).unwrap();
@@ -93,7 +105,7 @@ async fn h2_a_rollback_during_a_reservation_never_lowers_r() {
         "the put signs above the rollback: {}",
         seq_of(&s, &v)
     );
-    let (r, last) = load(&*ts, &n(KEY)).unwrap()[&stream(&p, 1)].clone();
+    let (r, last) = read_stream(&*ts, &stream(&p, 1)).unwrap().unwrap();
     assert!(
         r >= 264 && last.wseq > 200,
         "the durable records never go below it: R {r}, last {}",
@@ -101,8 +113,8 @@ async fn h2_a_rollback_during_a_reservation_never_lowers_r() {
     );
     drop(a);
     let a = alice(&s);
-    let mut d = data_draft("d", &p, vec![2]);
-    d.lane = 1;
+    let mut d = data_draft(&a, "d", &p, vec![2]).await;
+    d.claim = lane_1(&a, &p).await;
     let v = a.put(d).await.unwrap();
     assert!(
         seq_of(&s, &v) > 264,
@@ -115,7 +127,7 @@ async fn h2_a_rollback_during_a_reservation_never_lowers_r() {
 async fn h3_bytes_after_the_data_are_refused() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     let wire = s.fetch(p.name()).unwrap().unwrap();
     let mut longer = wire.to_vec();
     longer.push(0);
@@ -145,8 +157,11 @@ fn l4_a_data_name_ending_in_an_implicit_digest_is_refused() {
 async fn m1_value_takes_the_copy_its_digest_names() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
-    let v = a.put(data_draft("d", &p, b"real".to_vec())).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let v = a
+        .put(data_draft(&a, "d", &p, b"real".to_vec()).await)
+        .await
+        .unwrap();
     let wire = s.fetch(v.name()).unwrap().unwrap();
     let (_tb, sb) = test_store();
     let b = objects(&sb, Arc::new(TestSigner::new(8, "/bob/KEY/k")), [0; 32]).unwrap();
@@ -167,11 +182,12 @@ async fn m2_put_makes_its_own_copy_first() {
     let signer = TestSigner::new(7, KEY);
     let public = signer.public();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     let o = Object {
         kind: 16,
         parents: vec![],
         policy: Some(p.name().clone()),
+        signer: crate::key_digest(&public),
         lane: 0,
         seq: 2,
         wprev: Some(p.name().clone()),
@@ -183,7 +199,10 @@ async fn m2_put_makes_its_own_copy_first() {
         s.insert(DataBuilder::new(name.clone(), &[i]).sign_digest_sha256())
             .unwrap();
     }
-    let v = a.put(data_draft("d", &p, b"x".to_vec())).await.unwrap();
+    let v = a
+        .put(data_draft(&a, "d", &p, b"x".to_vec()).await)
+        .await
+        .unwrap();
     assert_eq!(v.name(), &name, "the predicted name");
     let first = s.fetch(&name).unwrap().unwrap();
     assert!(
@@ -207,17 +226,19 @@ async fn m3_a_failed_sync_stops_a_put_already_signing() {
         entered: Default::default(),
         go: Default::default(),
     });
-    let a = Arc::new(objects(&s, signer.clone(), [0; 32]).unwrap());
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let own = TestSigner::new(7, KEY).public();
+    let a = Arc::new(objects(&s, signer.clone(), own).unwrap());
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let q = pol_draft(&a, "q").await;
     signer.hold.store(true, Ordering::SeqCst);
     let waiting = {
         let (a, p) = (a.clone(), p.clone());
-        tokio::spawn(async move { a.put(data_draft("w", &p, vec![1])).await })
+        tokio::spawn(async move { a.put(data_draft(&a, "w", &p, vec![1]).await).await })
     };
     signer.entered.notified().await;
     signer.hold.store(false, Ordering::SeqCst);
     ts.fail_sync.store(true, Ordering::SeqCst);
-    let e = a.put(pol_draft("q")).await.unwrap_err();
+    let e = a.put(q).await.unwrap_err();
     assert!(
         is(&e, NextStep::FixLocal, 1),
         "the other stream's sync fails: {e}"
@@ -236,8 +257,11 @@ async fn m3_a_failed_sync_stops_a_put_already_signing() {
 async fn m4_forget_value_is_not_pinned_by_other_copies() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
-    let v = a.put(data_draft("b", &p, vec![4; 5000])).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let v = a
+        .put(data_draft(&a, "b", &p, vec![4; 5000]).await)
+        .await
+        .unwrap();
     let wire = s.fetch(v.name()).unwrap().unwrap();
     let mut other_sig = wire.to_vec();
     let last = other_sig.len() - 1;
@@ -262,8 +286,9 @@ async fn m4_forget_value_is_not_pinned_by_other_copies() {
 async fn l1_close_after_a_failed_sync_refuses() {
     let (ts, s) = test_store();
     let a = alice(&s);
+    let d = pol_draft(&a, "p").await;
     ts.fail_sync.store(true, Ordering::SeqCst);
-    a.put(pol_draft("p")).await.unwrap_err();
+    a.put(d).await.unwrap_err();
     ts.fail_sync.store(false, Ordering::SeqCst);
     let e = a.close().await.unwrap_err();
     assert!(is(&e, NextStep::FixLocal, 1), "close refuses: {e}");
@@ -274,7 +299,7 @@ async fn l1_close_after_a_failed_sync_refuses() {
 async fn l3_a_rollback_alert_is_never_evicted() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     a.admit(own(&p, 0, 50, &TestSigner::new(7, KEY))).unwrap();
     for seed in 100..=164u8 {
         a.admit(own(&p, 0, 2, &TestSigner::new(seed, KEY))).unwrap();
@@ -304,8 +329,11 @@ fn l5_copies_refuses_a_corrupt_list() {
 async fn l5_objects_fetch_waits_past_a_wrong_copy() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
-    let v = a.put(data_draft("d", &p, b"real".to_vec())).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let v = a
+        .put(data_draft(&a, "d", &p, b"real".to_vec()).await)
+        .await
+        .unwrap();
     let honest = s.fetch(v.name()).unwrap().unwrap();
     let liar = DataBuilder::new(v.name().clone(), b"lie").sign_digest_sha256();
     let (face, handle) = InProcFace::new(FaceId(9), 64);
@@ -335,12 +363,12 @@ async fn l5_objects_fetch_waits_past_a_wrong_copy() {
 async fn p5b_admit_racing_concurrent_puts() {
     let (ts, s) = test_store();
     let a = Arc::new(alice(&s));
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     let mut tasks = Vec::new();
     for i in 0..16u8 {
         let (a, p) = (a.clone(), p.clone());
         tasks.push(tokio::spawn(async move {
-            a.put(data_draft(&format!("c{i}"), &p, vec![i]))
+            a.put(data_draft(&a, &format!("c{i}"), &p, vec![i]).await)
                 .await
                 .unwrap()
         }));
@@ -355,9 +383,12 @@ async fn p5b_admit_racing_concurrent_puts() {
     sorted.dedup();
     assert_eq!(sorted.len(), 16, "distinct: {seqs:?}");
     assert!(!sorted.contains(&100), "none at the seen position");
-    let after = a.put(data_draft("after", &p, vec![0])).await.unwrap();
+    let after = a
+        .put(data_draft(&a, "after", &p, vec![0]).await)
+        .await
+        .unwrap();
     assert!(seq_of(&s, &after) > 100);
-    let (r, last) = load(&*ts, &n(KEY)).unwrap()[&stream(&p, 0)].clone();
+    let (r, last) = read_stream(&*ts, &stream(&p, 0)).unwrap().unwrap();
     assert!(r >= 164 && last.wseq > 100, "R {r}, last {}", last.wseq);
 }
 
@@ -365,8 +396,11 @@ async fn p5b_admit_racing_concurrent_puts() {
 async fn r2_m1_a_valid_looking_envelope_does_not_pin_pieces() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
-    let v = a.put(data_draft("b", &p, vec![4; 5000])).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let v = a
+        .put(data_draft(&a, "b", &p, vec![4; 5000]).await)
+        .await
+        .unwrap();
     // A stranger's vd-valid envelope under the same prefix naming the same payload.
     let content = Data::decode(s.fetch(v.name()).unwrap().unwrap())
         .unwrap()
@@ -391,8 +425,11 @@ async fn r2_m1_a_valid_looking_envelope_does_not_pin_pieces() {
 async fn r2_m2_vd_bad_copies_take_no_slot() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
-    let v = a.put(data_draft("d", &p, b"real".to_vec())).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let v = a
+        .put(data_draft(&a, "d", &p, b"real".to_vec()).await)
+        .await
+        .unwrap();
     let honest = s.fetch(v.name()).unwrap().unwrap();
     let (_tb, sb) = test_store();
     let b = objects(&sb, Arc::new(TestSigner::new(8, "/bob/KEY/k")), [0; 32]).unwrap();
@@ -422,10 +459,11 @@ impl DataStore for HidesReserve {
         self.0.insert(name, wire)
     }
     fn get(&self, name: &ndn_packet::Name) -> Option<Bytes> {
-        let hidden = name
-            .components()
-            .get(2)
-            .is_some_and(|c| matches!(c.value.as_ref(), b"reserve" | b"last"));
+        let comps = name.components();
+        let hidden = comps.get(2).is_some_and(|c| c.value.as_ref() == b"ledger")
+            && comps
+                .get(3)
+                .is_some_and(|c| matches!(c.value.as_ref(), b"r" | b"last"));
         if hidden { None } else { self.0.get(name) }
     }
     fn scan_under(
@@ -450,7 +488,7 @@ impl DataStore for HidesReserve {
 async fn r2_open_refuses_a_listed_stream_it_cannot_read() {
     let (ts, s) = test_store();
     let a = alice(&s);
-    a.put(pol_draft("p")).await.unwrap();
+    a.put(pol_draft(&a, "p").await).await.unwrap();
     drop(a);
     let hs = Store::open(Arc::new(HidesReserve(ts)) as Arc<dyn DataStore>).unwrap();
     let e = alice_try(&hs).unwrap_err();
@@ -467,12 +505,9 @@ fn alice_try(s: &Store) -> Result<Objects, ndn_refusal::Refused> {
 async fn r2_admit_refuses_before_storing() {
     let (ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     // Damage the records of lane 5's stream, not yet used.
-    let [reserve, _] = crate::reserve::write_ops(&n(KEY), &stream(&p, 5), 64, &Default::default());
-    let ndn_sync::StoreOp::Insert(rk, _) = reserve else {
-        unreachable!()
-    };
+    let rk = crate::ledger::rec_key("r", &stream(&p, 5), None);
     ts.insert(rk, Bytes::from_static(&[1, 2, 3]));
     let wire = own(&p, 5, 9, &TestSigner::new(7, KEY));
     let name = Data::decode(wire.clone()).unwrap().name.as_ref().clone();

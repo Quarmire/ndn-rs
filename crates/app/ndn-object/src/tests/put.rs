@@ -15,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::wire::signed_version;
 use super::*;
-use crate::reserve::load;
 use crate::wire::{Body, Carried, OBJ, Object, decode_object, encode_object, sha256};
 use crate::{Alert, Forget, Net};
 
@@ -28,9 +27,15 @@ fn envelope(s: &Store, v: &VersionName) -> Object {
 async fn p1_wseq_wprev_and_reopen() {
     let (ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
-    let d1 = a.put(data_draft("d", &p, vec![1; 1024])).await.unwrap();
-    let d2 = a.put(data_draft("d", &p, vec![2; 1025])).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let d1 = a
+        .put(data_draft(&a, "d", &p, vec![1; 1024]).await)
+        .await
+        .unwrap();
+    let d2 = a
+        .put(data_draft(&a, "d", &p, vec![2; 1025]).await)
+        .await
+        .unwrap();
     let (op, o1, o2) = (envelope(&s, &p), envelope(&s, &d1), envelope(&s, &d2));
     assert!(
         op.seq < o1.seq && o1.seq < o2.seq,
@@ -50,7 +55,7 @@ async fn p1_wseq_wprev_and_reopen() {
         matches!(o2.value, Carried::Plain(Body::Blob(_))),
         "1,025 octets in pieces"
     );
-    let mut p2 = pol_draft("p");
+    let mut p2 = pol_draft(&a, "p").await;
     p2.parents = vec![p.clone()];
     let pv2 = a.put(p2).await.unwrap();
     assert_eq!(
@@ -62,7 +67,7 @@ async fn p1_wseq_wprev_and_reopen() {
     a.close().await.unwrap();
     drop(a);
     let a = alice(&s);
-    let d3 = a.put(data_draft("d", &p, vec![3])).await.unwrap();
+    let d3 = a.put(data_draft(&a, "d", &p, vec![3]).await).await.unwrap();
     let o3 = envelope(&s, &d3);
     assert!(o3.seq > 64, "a clean reopen resumes above R: {}", o3.seq);
     assert_eq!(
@@ -73,7 +78,7 @@ async fn p1_wseq_wprev_and_reopen() {
 
     drop(a);
     let a = alice(&s);
-    let d4 = a.put(data_draft("d", &p, vec![4])).await.unwrap();
+    let d4 = a.put(data_draft(&a, "d", &p, vec![4]).await).await.unwrap();
     let o4 = envelope(&s, &d4);
     assert!(
         o4.seq > 128,
@@ -90,18 +95,19 @@ async fn p1_wseq_wprev_and_reopen() {
 #[tokio::test]
 async fn p2_failed_sync_is_sticky_and_signs_nothing() {
     let (ts, s) = test_store();
+    let signer = Arc::new(CountingSigner::new(TestSigner::new(7, KEY)));
+    let a = objects(&s, signer.clone(), TestSigner::new(7, KEY).public()).unwrap();
+    let d = pol_draft(&a, "p").await;
     ts.fail_sync
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let signer = Arc::new(CountingSigner::new(TestSigner::new(7, KEY)));
-    let a = objects(&s, signer.clone(), [0; 32]).unwrap();
-    let e = a.put(pol_draft("p")).await.unwrap_err();
+    let e = a.put(d.clone()).await.unwrap_err();
     assert!(
         is(&e, NextStep::FixLocal, 1),
         "a failed sync is FixLocal 1: {e}"
     );
     ts.fail_sync
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    let e = a.put(pol_draft("p")).await.unwrap_err();
+    let e = a.put(d).await.unwrap_err();
     assert!(
         is(&e, NextStep::FixLocal, 1),
         "a failed sync is sticky: {e}"
@@ -116,13 +122,15 @@ async fn p2_failed_sync_is_sticky_and_signs_nothing() {
 #[tokio::test]
 async fn p3_put_many_all_or_nothing() {
     let (ts, s) = test_store();
-    let a = objects(&s, Arc::new(RefuseSecond(TestSigner::new(7, KEY))), [0; 32]).unwrap();
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let refusing = TestSigner::new(7, KEY);
+    let own = refusing.public();
+    let a = objects(&s, Arc::new(RefuseSecond(refusing)), own).unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     let held = s.held(&n(WRITER));
     let e = a
         .put_many(vec![
-            data_draft("a", &p, vec![1]),
-            data_draft("b", &p, vec![2]),
+            data_draft(&a, "a", &p, vec![1]).await,
+            data_draft(&a, "b", &p, vec![2]).await,
         ])
         .await
         .unwrap_err();
@@ -135,9 +143,10 @@ async fn p3_put_many_all_or_nothing() {
     drop(a);
 
     let a = alice(&s);
-    let many: Vec<Draft> = (0..65)
-        .map(|i| data_draft(&format!("m{i}"), &p, vec![1]))
-        .collect();
+    let mut many: Vec<Draft> = Vec::new();
+    for i in 0..65 {
+        many.push(data_draft(&a, &format!("m{i}"), &p, vec![1]).await);
+    }
     assert!(
         is(
             &a.put_many(many).await.unwrap_err(),
@@ -148,24 +157,30 @@ async fn p3_put_many_all_or_nothing() {
     );
     let half = 33 << 20;
     let big = vec![
-        data_draft("x", &p, vec![0; half]),
-        data_draft("y", &p, vec![0; half]),
+        data_draft(&a, "x", &p, vec![0; half]).await,
+        data_draft(&a, "y", &p, vec![0; half]).await,
     ];
     assert!(
         is(&a.put_many(big).await.unwrap_err(), NextStep::FixRequest, 7),
         "over 64 MiB"
     );
-    a.put(data_draft("warm", &p, vec![1])).await.unwrap();
+    a.put(data_draft(&a, "warm", &p, vec![1]).await)
+        .await
+        .unwrap();
     let applies = ts.applies();
     let vs = a
         .put_many(vec![
-            data_draft("a", &p, vec![1]),
-            data_draft("b", &p, vec![2]),
-            data_draft("c", &p, vec![3]),
+            data_draft(&a, "a", &p, vec![1]).await,
+            data_draft(&a, "b", &p, vec![2]).await,
+            data_draft(&a, "c", &p, vec![3]).await,
         ])
         .await
         .unwrap();
-    assert_eq!(ts.applies(), applies + 1, "success is one apply");
+    assert_eq!(
+        ts.applies(),
+        applies + 3,
+        "one apply each: the reservation, the signed record (L6), the versions"
+    );
     assert_eq!(
         envelope(&s, &vs[1]).wprev.as_ref(),
         Some(vs[0].name()),
@@ -179,6 +194,7 @@ fn own_version(p: &VersionName, seq: u64, signer: &TestSigner, writer: &str) -> 
         kind: 16,
         parents: vec![],
         policy: Some(p.name().clone()),
+        signer: crate::key_digest(&signer.public()),
         lane: 0,
         seq,
         wprev: None,
@@ -201,7 +217,7 @@ fn own_version(p: &VersionName, seq: u64, signer: &TestSigner, writer: &str) -> 
 async fn p4_rolled_back_only_when_authenticated() {
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     let forger = TestSigner::new(99, KEY);
     let other_key = TestSigner::new(7, "/alice/laptop/KEY/k2");
     for (wire, what) in [
@@ -215,7 +231,7 @@ async fn p4_rolled_back_only_when_authenticated() {
         a.admit(wire).unwrap();
         assert!(a.take_alerts().is_empty(), "{what}: no alert");
     }
-    let d = a.put(data_draft("d", &p, vec![1])).await.unwrap();
+    let d = a.put(data_draft(&a, "d", &p, vec![1]).await).await.unwrap();
     assert_eq!(envelope(&s, &d).seq, 2, "nothing changed the reservation");
 
     a.admit(own_version(&p, 50, &TestSigner::new(7, KEY), WRITER))
@@ -224,16 +240,19 @@ async fn p4_rolled_back_only_when_authenticated() {
     assert_eq!(
         alerts,
         vec![Alert::RolledBack {
-            policy: p.object_prefix(),
-            lane: 0,
-            reserved: 64,
+            stream: ndn_signer::StreamKey {
+                key_digest: a.key_digest(),
+                pid: p.pid(),
+                lane: 0
+            },
+            reserved: 65,
             seen: 50
         }],
         "an own, validly signed version above the next position is RolledBack"
     );
     drop(a);
     let a = alice(&s);
-    let d = a.put(data_draft("d", &p, vec![2])).await.unwrap();
+    let d = a.put(data_draft(&a, "d", &p, vec![2]).await).await.unwrap();
     assert!(
         envelope(&s, &d).seq > 50,
         "after a reopen the next put still signs above it"
@@ -242,14 +261,14 @@ async fn p4_rolled_back_only_when_authenticated() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p5_concurrent_puts_and_one_writer() {
-    let (ts, s) = test_store();
+    let (_ts, s) = test_store();
     let a = Arc::new(alice(&s));
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     let mut tasks = Vec::new();
     for i in 0..16 {
         let (a, p) = (a.clone(), p.clone());
         tasks.push(tokio::spawn(async move {
-            a.put(data_draft(&format!("c{i}"), &p, vec![i as u8]))
+            a.put(data_draft(&a, &format!("c{i}"), &p, vec![i as u8]).await)
                 .await
                 .unwrap()
         }));
@@ -262,12 +281,15 @@ async fn p5_concurrent_puts_and_one_writer() {
     sorted.sort();
     sorted.dedup();
     assert_eq!(sorted.len(), 16, "distinct WSEQs: {seqs:?}");
-    let streams = load(&*ts, &n(KEY)).unwrap();
-    let (_, last) = &streams[&crate::reserve::StreamId {
-        policy: p.object_prefix(),
-        lane: 0,
-    }];
-    assert_eq!(last.wseq, *sorted.last().unwrap(), "last is the highest");
+    let last = a
+        .ledger()
+        .last_wseq(&ndn_signer::StreamKey {
+            key_digest: a.key_digest(),
+            pid: p.pid(),
+            lane: 0,
+        })
+        .unwrap();
+    assert_eq!(last, *sorted.last().unwrap(), "last is the highest");
     let e = alice_again(&s).unwrap_err();
     assert!(
         is(&e, NextStep::FixLocal, 3),
@@ -294,8 +316,11 @@ fn node() -> (Node, InProcFace) {
 async fn p6_damaged_piece_and_net_fetch() {
     let (ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
-    let v = a.put(data_draft("big", &p, vec![8; 6000])).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let v = a
+        .put(data_draft(&a, "big", &p, vec![8; 6000]).await)
+        .await
+        .unwrap();
     let chunk = s
         .held(&v.object_prefix())
         .into_iter()
@@ -401,7 +426,7 @@ async fn p7_value_refuses_a_payload_its_blob_does_not_name() {
     use crate::wire::Blob;
     let (_ts, s) = test_store();
     let a = alice(&s);
-    let p = a.put(pol_draft("p")).await.unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
     let oid = Oid {
         root: ObjectRoot([5; 16]),
         readable: vec![],
@@ -431,6 +456,7 @@ async fn p7_value_refuses_a_payload_its_blob_does_not_name() {
         kind: 16,
         parents: vec![],
         policy: Some(p.name().clone()),
+        signer: crate::key_digest(&TestSigner::new(7, KEY).public()),
         lane: 0,
         seq: 1,
         wprev: None,

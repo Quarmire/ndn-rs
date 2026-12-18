@@ -155,3 +155,86 @@ pub(crate) fn second_writer() -> Refused {
         "this store already has a writer for this key in this process; use that Objects".into(),
     )
 }
+
+// -- The writer ledger (SHAPES-DATA-CORE §13.3: 32–63 in each class) ------------------------
+
+/// `FixRequest` 32: a draft whose stream is not its claim's.
+pub(crate) fn not_claimed(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        32,
+        format!(
+            "{why}; claim the stream of this key and this policy's pid, and put the draft with \
+             that claim"
+        ),
+    )
+}
+
+/// `FixRequest` 33: a reservation of `n` outside 1 to 64.
+pub(crate) fn bad_count(n: u8) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        33,
+        format!("a reservation of {n} positions is outside 1 to 64; reserve 1 to 64"),
+    )
+}
+
+/// `FixRequest` 35: a version `signed` cannot record.
+pub(crate) fn not_recordable(name: &Name, why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        35,
+        format!(
+            "{name} {why}; sign only at a reserved position above the stream's last, with WPREV \
+             = the reservation's, under the claim's key"
+        ),
+    )
+}
+
+/// `RetryLater` 34: every lane of a (key, pid) is live.
+pub(crate) fn lanes_full() -> Refused {
+    refused(
+        NextStep::RetryLater,
+        34,
+        "every lane of this key and pid is claimed; retry once a writer releases one".into(),
+    )
+}
+
+/// `RetryLater` 35: an instance's 16 live claims all hold open reservations.
+pub(crate) fn claims_full() -> Refused {
+    refused(
+        NextStep::RetryLater,
+        35,
+        "this instance holds 16 live claims, each with an open reservation; sign or release \
+         one, then claim again"
+            .into(),
+    )
+}
+
+/// `RetryLater` 36: a claim's 4 open reservations.
+pub(crate) fn reservations_full() -> Refused {
+    refused(
+        NextStep::RetryLater,
+        36,
+        "this claim has 4 open reservations; sign them (or release the claim) and reserve again"
+            .into(),
+    )
+}
+
+/// `FixLocal` 32: a claim that lapsed (another epoch or instance).
+pub(crate) fn lapsed() -> Refused {
+    refused(
+        NextStep::FixLocal,
+        32,
+        "the claim lapsed (released, revoked, or taken at a later epoch); claim again".into(),
+    )
+}
+
+/// `FixLocal` 33: a stream at 2^63.
+pub(crate) fn exhausted() -> Refused {
+    refused(
+        NextStep::FixLocal,
+        33,
+        "the stream is exhausted at 2^63; claim a new lane".into(),
+    )
+}

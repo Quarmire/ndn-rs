@@ -22,6 +22,7 @@ getrandom       = { workspace = true }
 parking_lot     = { workspace = true }
 tokio-util      = { workspace = true }
 tracing         = { workspace = true }
+web-time        = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ndn-packet = { workspace = true, features = ["std"] }
@@ -41,6 +42,8 @@ ed25519-dalek  = { version = "2" }
 # An in-process face pair: `Net` over two `Node`s and a hand-driven link (p6).
 ndn-face-local = { workspace = true }
 ndn-transport  = { workspace = true }
+# lc5's fixed-seed kill points.
+proptest       = { workspace = true }
 
 [lints]
 workspace = true
