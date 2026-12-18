@@ -17,6 +17,7 @@ use crate::{Draft, LocalLedger, ObjectRoot, Objects, Oid, Store, Value, VersionN
 mod ledger;
 mod ledger_crash;
 mod pieces;
+mod policy_api;
 mod put;
 mod review;
 mod store;

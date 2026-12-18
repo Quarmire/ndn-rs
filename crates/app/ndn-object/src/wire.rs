@@ -605,3 +605,57 @@ pub(crate) fn check_parent(v: &VersionName, p: &VersionName) -> Result<(), Refus
     }
     Ok(())
 }
+
+/// A version as a judge reads it: its Name and every `OBJECT` field; the value only when it
+/// is plain and inline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    pub name: VersionName,
+    pub kind: u64,
+    pub parents: Vec<Name>,
+    pub policy: Option<Name>,
+    /// The signer key digest of `O_WSEQ`.
+    pub signer: [u8; 32],
+    pub lane: u16,
+    pub seq: u64,
+    pub wprev: Option<Name>,
+    pub inline: Option<Bytes>,
+    pub sealed: bool,
+}
+
+/// The Data, Name and `OBJECT` of a version copy: admissible, decoded, its `VersionDigest`
+/// and the Name–`OBJECT` rules checked (no signature, no authority).
+pub(crate) fn read_version(wire: &Bytes) -> Result<(ndn_packet::Data, VersionName, Object), Refused> {
+    let data = crate::store::admissible(wire)?;
+    let v = VersionName::parse((*data.name).clone())?;
+    let empty = Bytes::new();
+    let content = data.content().unwrap_or(&empty);
+    let o = decode_object(content)?;
+    if version_digest(&v.object_prefix(), content) != v.digest() {
+        return Err(refusal::bad_digest(v.name()));
+    }
+    check_object(&v, &o)?;
+    Ok((data, v, o))
+}
+
+/// Read a version copy as [`Objects::admit`](crate::Objects::admit) does before storing it.
+pub fn envelope(wire: &Bytes) -> Result<Envelope, Refused> {
+    let (_, name, o) = read_version(wire)?;
+    let (inline, sealed) = match o.value {
+        Carried::Plain(Body::Inline(b)) => (Some(b), false),
+        Carried::Plain(Body::Blob(_)) => (None, false),
+        Carried::Sealed { .. } => (None, true),
+    };
+    Ok(Envelope {
+        name,
+        kind: o.kind,
+        parents: o.parents,
+        policy: o.policy,
+        signer: o.signer,
+        lane: o.lane,
+        seq: o.seq,
+        wprev: o.wprev,
+        inline,
+        sealed,
+    })
+}

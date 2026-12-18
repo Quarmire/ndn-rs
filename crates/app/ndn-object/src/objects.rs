@@ -21,7 +21,7 @@ use crate::refusal;
 use crate::store::{Inserted, Store, admissible, key, read};
 use crate::wire::{
     Blob, Body, Carried, INLINE_MAX, KIND_POL, Object, ObjectRoot, Oid, PARENTS_MAX, POL,
-    VALUE_MAX, VersionName, check_object, decode_object, encode_object, keyword_of, object_prefix,
+    VALUE_MAX, VersionName, decode_object, encode_object, keyword_of, object_prefix, read_version,
     sha256, version_digest, version_name,
 };
 
@@ -188,6 +188,20 @@ impl Objects {
         signer: Arc<dyn PacketSigner>,
         own_ed25519: [u8; 32],
     ) -> Result<Self, Refused> {
+        let o = Self::open_unreplayed(ledger, writer, signer, own_ed25519)?;
+        o.replay()?;
+        Ok(o)
+    }
+
+    /// As [`open`](Self::open), but the versions the ledger recorded and the store lost are
+    /// left to the caller (`ndn-policy` admits each through its own judge, then calls
+    /// [`replayed`](Self::replayed); L7).
+    pub fn open_unreplayed(
+        ledger: Arc<LocalLedger>,
+        writer: Name,
+        signer: Arc<dyn PacketSigner>,
+        own_ed25519: [u8; 32],
+    ) -> Result<Self, Refused> {
         let digest = key_digest(&own_ed25519);
         if !ledger.knows(&digest) {
             return Err(refusal::local(
@@ -205,7 +219,7 @@ impl Objects {
             }
             w.push(registered.clone());
         }
-        let o = Objects {
+        Ok(Objects {
             inner: Arc::new(Inner {
                 store,
                 ledger,
@@ -219,9 +233,23 @@ impl Objects {
                 joins: Semaphore::new(JOINS_MAX),
                 registered,
             }),
-        };
-        o.replay()?;
-        Ok(o)
+        })
+    }
+
+    /// Clear the ledger's records of versions the caller stored again after
+    /// [`open_unreplayed`](Self::open_unreplayed) (one `apply`).
+    pub fn replayed(&self, done: &[(StreamKey, u64)]) {
+        let ops = self.inner.ledger.stored(done);
+        if !ops.is_empty() {
+            self.inner.store.ds().apply(ops);
+        }
+    }
+
+    /// The version Names stored since the admission sequence number `seq` (own puts, L7
+    /// replays and admissions alike, in order; pieces and repeated bytes are not listed), and
+    /// the number to pass next time. The sequence is durable.
+    pub fn admitted_since(&self, seq: u64) -> (Vec<Name>, u64) {
+        self.inner.store.admitted_since(seq)
     }
 
     /// Store every version the ledger recorded and the store does not hold, in one `apply`
@@ -255,6 +283,11 @@ impl Objects {
     }
 
     /// The digest of this writer's key, as its streams and `O_WSEQ` name it.
+    /// The writer `W` this writes as.
+    pub fn writer(&self) -> &Name {
+        &self.inner.writer
+    }
+
     pub fn key_digest(&self) -> [u8; 32] {
         self.inner.digest
     }
@@ -607,15 +640,7 @@ impl Objects {
     /// Decode, check (no authority) and store a version; raise `Equivocation` and
     /// `RolledBack` alerts.
     pub fn admit(&self, wire: Bytes) -> Result<Admitted, Refused> {
-        let data = admissible(&wire)?;
-        let v = VersionName::parse((*data.name).clone())?;
-        let empty = Bytes::new();
-        let content = data.content().unwrap_or(&empty);
-        let o = decode_object(content)?;
-        if version_digest(&v.object_prefix(), content) != v.digest() {
-            return Err(refusal::bad_digest(v.name()));
-        }
-        check_object(&v, &o)?;
+        let (data, v, o) = read_version(&wire)?;
         // Everything that can refuse runs before the version is stored.
         let own_key = data
             .sig_info()

@@ -194,6 +194,8 @@ struct Plan {
     /// Per Name: its `at/` key (built once) and its copy list.
     at: BTreeMap<Name, (Name, Digests)>,
     displaced: Vec<Displaced>,
+    /// Versions stored for the first time at their Name and digest, in order.
+    admitted: Vec<Name>,
 }
 
 impl Plan {
@@ -242,6 +244,22 @@ struct Shared {
     keep: Mutex<KeepPolicy>,
     /// Held from reading the index through `apply`, so two writers never lose a copy.
     write: Mutex<()>,
+    /// The next admission sequence number (`adm/`, durable in `adm-next`).
+    adm: Mutex<u64>,
+}
+
+/// `adm/<seq u64>`: the version Name stored at admission sequence `seq`.
+fn adm_key(seq: u64) -> Name {
+    key(
+        "adm",
+        [NameComponent::generic(Bytes::copy_from_slice(
+            &seq.to_be_bytes(),
+        ))],
+    )
+}
+
+fn adm_next_key() -> Name {
+    key("adm-next", [])
 }
 
 /// The M1a store over one [`DataStore`]. Cloning shares it.
@@ -257,19 +275,35 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
-    /// Open the store over `inner`; an unreadable retention record is `FixLocal` 1.
+    /// Open the store over `inner`; an unreadable retention or sequence record is `FixLocal` 1.
     pub fn open(inner: Arc<dyn DataStore>) -> Result<Self, Refused> {
         let keep = read(&*inner, &key("keep", []), "retention record", |v| {
             (v.as_ref() == [0]).then_some(KeepPolicy::Everything)
         })?
         .unwrap_or(KeepPolicy::Everything);
+        let adm = read(&*inner, &adm_next_key(), "admission sequence record", |v| {
+            <[u8; 8]>::try_from(v.as_ref()).ok().map(u64::from_be_bytes)
+        })?
+        .unwrap_or(0);
         Ok(Store {
             inner: Arc::new(Shared {
                 ds: inner,
                 keep: Mutex::new(keep),
                 write: Mutex::new(()),
+                adm: Mutex::new(adm),
             }),
         })
+    }
+
+    /// The version Names stored at admission sequence `seq` and after, and the next number.
+    pub(crate) fn admitted_since(&self, seq: u64) -> (Vec<Name>, u64) {
+        let next = *self.inner.adm.lock();
+        let ds = &*self.inner.ds;
+        let names = (seq..next)
+            .filter_map(|i| ds.get(&adm_key(i)))
+            .filter_map(|v| Name::decode(v).ok())
+            .collect();
+        (names, next)
     }
 
     pub(crate) fn ds(&self) -> &Arc<dyn DataStore> {
@@ -319,10 +353,27 @@ impl Store {
             }
         }
         ops.extend(plan.records);
+        // The admission sequence: every version newly stored here, in order.
+        let mut adm = self.inner.adm.lock();
+        let mut next = *adm;
+        for name in plan.admitted {
+            let value = name.encode_to_tlv();
+            let mut r = ndn_tlv::TlvReader::new(value.clone());
+            let inner = r.read_tlv().map(|(_, v)| v).unwrap_or(value);
+            ops.push(StoreOp::Insert(adm_key(next), inner));
+            next += 1;
+        }
+        if next != *adm {
+            ops.push(StoreOp::Insert(
+                adm_next_key(),
+                Bytes::copy_from_slice(&next.to_be_bytes()),
+            ));
+        }
         ops.extend(extra);
         if !ops.is_empty() {
             ds.apply(ops);
         }
+        *adm = next;
         Ok((out, plan.displaced))
     }
 
@@ -358,12 +409,16 @@ impl Store {
         let list = plan.list(ds, &name)?;
         if own {
             let earlier: Vec<[u8; 32]> = list.iter().copied().filter(|d| *d != digest).collect();
+            let held = list.len() != earlier.len();
             list.retain(|d| *d != digest);
             list.insert(0, digest);
             let dropped = (list.len() > VERSION_COPIES_MAX)
                 .then(|| list.pop())
                 .flatten();
             plan.data.push(StoreOp::Insert(full, wire));
+            if !held && is_version {
+                plan.admitted.push(name.clone());
+            }
             if let Some(d) = dropped {
                 plan.data.push(StoreOp::Remove(full_name(&name, &d)));
             }
@@ -411,6 +466,9 @@ impl Store {
         }
         list.push(digest);
         plan.data.push(StoreOp::Insert(full, wire));
+        if is_version {
+            plan.admitted.push(name);
+        }
         Ok(Inserted::New)
     }
 
