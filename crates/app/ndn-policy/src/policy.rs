@@ -353,6 +353,8 @@ pub(crate) struct State {
     pub verified: HashMap<Name, Verified>,
     pub vset: HashMap<(Name, [u8; 32]), VecDeque<Name>>,
     pub tombs: HashMap<(Name, [u8; 32]), usize>,
+    /// The tombstones `tombs` counts, with their (owner, key) (durable `tomb` records).
+    pub counted: HashMap<Name, (Name, [u8; 32])>,
     pub auth: HashMap<PolicyId, Auth>,
     pub cache: HashMap<Name, Cached>,
     pub chain: HashMap<Name, BTreeSet<[u8; 32]>>,
@@ -466,6 +468,24 @@ impl Policy {
             let ver = Ver::from_record(&name, &v)?;
             st.at = st.at.max(ver.at);
             index(&mut st, ver);
+        }
+        for (name, v) in scan(ds, "tomb")? {
+            let r = R::of(&v, &name)?;
+            let (Some(owner), Some(k)) = (r.name(1), r.d32(2)) else {
+                return Err(refusal::local(format_args!(
+                    "the tomb record of {name} is damaged"
+                )));
+            };
+            if st
+                .vers
+                .get(&name)
+                .is_some_and(|v| matches!(v.body, Body::Tomb))
+            {
+                count_tomb(&mut st, &name, &owner, k);
+            } else {
+                // No longer a tombstone: the count follows.
+                ds.apply(vec![StoreOp::Remove(key("tomb", Some(&name)))]);
+            }
         }
         for (name, v) in scan(ds, "vset")? {
             if st.vers.contains_key(&name) {
@@ -998,6 +1018,7 @@ impl Policy {
         let mut st = self.st();
         st.at += 1;
         let at = st.at;
+        let mut upgraded = false;
         let ver = match st.vers.get(&name) {
             Some(old) => {
                 let mut v = old.clone();
@@ -1005,6 +1026,7 @@ impl Policy {
                     v.copies.push(copy);
                 }
                 if matches!(v.body, Body::Unread | Body::Tomb) && matches!(body, Body::Full(_)) {
+                    upgraded = matches!(v.body, Body::Tomb);
                     v.body = body;
                 }
                 v
@@ -1031,7 +1053,10 @@ impl Policy {
         };
         self.persist(&ver);
         let is_pol = ver.kind == KIND_POL;
-        let unverified = index(&mut st, ver);
+        let mut ops: Vec<StoreOp> = index(&mut st, ver).into_iter().collect();
+        if upgraded {
+            ops.extend(uncount_tomb(&mut st, &name));
+        }
         if is_pol {
             st.auth
                 .entry(p.clone())
@@ -1042,7 +1067,7 @@ impl Policy {
         // A new held envelope ends what awaited it.
         st.pins.retain(|n| *n != name);
         drop(st);
-        self.put_record(unverified.into_iter().collect());
+        self.put_record(ops);
         if is_pol && self.root_of(&p.owner) {
             self.flag_new(&name);
         }
@@ -1085,12 +1110,13 @@ impl Policy {
                 auth: Ok(()),
                 auth_gen: 0,
             };
+            let mut ops: Vec<StoreOp> = Vec::new();
             if !listed {
-                *st.tombs.entry(k).or_default() += 1;
+                ops.push(count_tomb(&mut st, &name, &k.0, k.1));
             }
             self.persist(&ver);
-            let unverified = index(&mut st, ver);
-            self.put_record(unverified.into_iter().collect());
+            ops.extend(index(&mut st, ver));
+            self.put_record(ops);
             st.auth.entry(p).or_default().dirty.push(name.clone());
             st.pins.retain(|x| *x != name);
             return Admitted::Tombstoned(env.name);
@@ -1550,9 +1576,7 @@ impl Policy {
             if tomb && !is_revoked {
                 // No longer revoked: the tombstone goes; the body is fetched when wanted.
                 unindex(&mut st, &n);
-                if let Some(c) = st.tombs.get_mut(&(p.owner.clone(), k)) {
-                    *c = c.saturating_sub(1);
-                }
+                ops.extend(uncount_tomb(&mut st, &n));
                 ops.push(StoreOp::Remove(key("idx", Some(&n))));
                 continue;
             }
@@ -1573,7 +1597,7 @@ impl Policy {
             }
             if listed || cnt < st.caps.tombs_per_key {
                 if !listed {
-                    *st.tombs.entry((p.owner.clone(), k)).or_default() += 1;
+                    ops.push(count_tomb(&mut st, &n, &p.owner, k));
                 }
                 set_body(&mut st, &n, Body::Tomb);
                 if let Some(v) = st.vers.get(&n) {
@@ -2288,6 +2312,30 @@ fn stored_name(a: &ndn_object::Admitted) -> &Name {
         | ndn_object::Admitted::Same(v)
         | ndn_object::Admitted::Equivocation(v) => v.name(),
     }
+}
+
+/// Count `name`'s tombstone against (`owner`, `k`): the durable record of the count.
+pub(crate) fn count_tomb(st: &mut State, name: &Name, owner: &Name, k: [u8; 32]) -> StoreOp {
+    if st
+        .counted
+        .insert(name.clone(), (owner.clone(), k))
+        .is_none()
+    {
+        *st.tombs.entry((owner.clone(), k)).or_default() += 1;
+    }
+    StoreOp::Insert(
+        key("tomb", Some(name)),
+        W::new().name(1, owner).bytes(2, &k).finish(),
+    )
+}
+
+/// Uncount `name`'s tombstone, if it was counted: the record to remove.
+pub(crate) fn uncount_tomb(st: &mut State, name: &Name) -> Option<StoreOp> {
+    let k = st.counted.remove(name)?;
+    if let Some(c) = st.tombs.get_mut(&k) {
+        *c = c.saturating_sub(1);
+    }
+    Some(StoreOp::Remove(key("tomb", Some(name))))
 }
 
 /// Take `name` out of the verified set and its (owner, key) queue: the record to remove.

@@ -1,6 +1,7 @@
 //! Local records (never served), under `/localhost/ndn-policy/<kind>/<Name TLV>` of the
 //! `records` store: `idx` (each held version or tombstone, A4), `vset` (the verified-Name
-//! set), `chain` (the per-stream chain index, C3), `held` (a hold ended, D3.9), `flag` and
+//! set), `tomb` (a counted tombstone, A4), `chain` (the per-stream chain index, C3), `held`
+//! (a hold ended, D3.9), `flag` and
 //! `tainted` (the root report, A2), `done` (a ratify run done for a policy), `cursor` (the
 //! `Objects::admitted_since` position indexed).
 

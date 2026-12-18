@@ -1705,3 +1705,39 @@ async fn pa55_a_conflicting_kpre_entry_stays_apart() {
         "K1's entry is carried by a checkpoint or reported"
     );
 }
+
+/// The per-(`O`, key) tombstone count follows the counted tombstones: it survives a
+/// restart, and a tombstone upgraded to a body once the key is no longer revoked leaves it
+/// (S3Verify I2).
+#[tokio::test]
+async fn pa57_the_tomb_count_follows_the_tombs() {
+    let f = flow().await;
+    let r = Raw {
+        prefix: super::prefix(&n("/o"), b"pol", &oid(&n("/o"), "photos")),
+        kind: KIND_POL,
+        parents: vec![f.pv.name().clone()],
+        policy: None,
+        digest: f.pp.k1.digest(),
+        lane: 0,
+        seq: 1,
+        wprev: None,
+        value: body(&[&f.pp.carol]).encode().to_vec(),
+    };
+    let a = raw(&f.pp.k1.signer(), &r);
+    let k1 = f.pp.k1.digest();
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.take(&[f.w(&f.pv), a.clone()]).await;
+    d.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+    d.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(d.policy.tombstones(&k1), 1);
+    let certs = Arc::clone(&d.certs);
+    let d = d.restart(certs).await;
+    assert_eq!(d.policy.tombstones(&k1), 1, "the count survives a restart");
+    d.adopt(context(&f.pp.o_root, 3));
+    d.admit(&a).await.unwrap();
+    assert_eq!(
+        d.policy.tombstones(&k1),
+        0,
+        "a tombstone upgraded to its body is no longer counted"
+    );
+}

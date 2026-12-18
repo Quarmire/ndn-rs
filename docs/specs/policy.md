@@ -298,7 +298,8 @@ does not count, and no certificate cache is read). `Trust::marked(digest)` reads
 suspect mark's own digests (`SuspectMarks::suspected_digest`), so a restart keeps it. Records
 (`records`, local, never served) live under
 `/localhost/ndn-policy/<kind>/<Name TLV>`: `idx` (each held version or tombstone), `vset` (the
-verified-Name set), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
+verified-Name set), `tomb` (a tombstone counted against its (`O`, key) cap; listed ones are
+not), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
 `tainted` (the root report), `done` (a `ratify` run done for a policy), `cursor` (the
 `Objects::admitted_since` position indexed). The verdict cache is in memory.
 
