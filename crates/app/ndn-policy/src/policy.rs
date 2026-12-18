@@ -289,6 +289,8 @@ type Quota<'a> = (&'a dyn Fn(&Pending) -> bool, usize, usize);
 pub(crate) struct Auth {
     /// Per signing key: its trust and source generations when last computed.
     pub fp: BTreeMap<[u8; 32], Vec<u64>>,
+    /// Per signing key: the trust generation step 2 last ran at for its versions.
+    pub trust_gen: BTreeMap<[u8; 32], u64>,
     /// Per signing key: why its versions are out of force (revoked, or a source unreadable).
     pub revoked: HashMap<[u8; 32], Option<Refused>>,
     pub st7: HashMap<Name, Result<(), Refused>>,
@@ -296,10 +298,24 @@ pub(crate) struct Auth {
     pub heads: Option<Vec<VersionName>>,
     /// The manifest Names not yet held (the hold), when one applies.
     pub hold: Option<Vec<Name>>,
+    /// The sources' manifest generations the hold was computed at.
+    pub hold_fp: Vec<u64>,
+    /// The verified set moved since the hold was computed.
+    pub hold_stale: bool,
     pub epoch: u64,
     /// Versions admitted since the last computation.
     pub dirty: Vec<Name>,
-    pub full_unrevoked: usize,
+    /// Whether A1–A3 ran in full once (the index alone is rebuilt on open).
+    pub computed: bool,
+}
+
+/// The held `pol` versions of one policy signed by one key (A4, A5).
+#[derive(Clone, Debug)]
+pub(crate) struct PolKey {
+    pub signer: Signer,
+    pub names: BTreeSet<Name>,
+    /// Those with a body (full or unread), counted against the envelope cap.
+    pub full: usize,
 }
 
 /// A ratify run's keys and its `Kpre`, for the root report.
@@ -324,6 +340,8 @@ pub(crate) struct Cached {
 pub(crate) struct State {
     pub vers: HashMap<Name, Ver>,
     pub pols: HashMap<PolicyId, BTreeSet<Name>>,
+    /// Per policy, its held `pol` versions by signing key.
+    pub pol_keys: HashMap<PolicyId, BTreeMap<[u8; 32], PolKey>>,
     pub children: HashMap<Name, BTreeSet<Name>>,
     pub wprev_of: HashMap<Name, BTreeSet<Name>>,
     pub streams: HashMap<StreamKey, BTreeMap<u64, BTreeSet<Name>>>,
@@ -363,6 +381,10 @@ pub(crate) struct State {
     /// Full authority recomputations so far (tests).
     #[cfg(test)]
     pub full_recomputes: u64,
+    #[cfg(test)]
+    pub auth_checks: u64,
+    #[cfg(test)]
+    pub auth_visits: u64,
 }
 
 pub(crate) struct Inner {
@@ -548,6 +570,13 @@ impl Policy {
     #[cfg(test)]
     pub(crate) fn full_recomputes(&self) -> u64 {
         self.st().full_recomputes
+    }
+
+    /// `ensure_auth` calls, and `pol` versions their checks visited, so far (tests).
+    #[cfg(test)]
+    pub(crate) fn auth_cost(&self) -> (u64, u64) {
+        let st = self.st();
+        (st.auth_checks, st.auth_visits)
     }
 
     /// Tombstones kept for revoked `key` across all owners (tests).
@@ -849,7 +878,7 @@ impl Policy {
             if !revoked && !listed && !own_ratify && !held {
                 self.ensure_auth(&p).await?;
                 let st = self.st();
-                let n = st.auth.get(&p).map_or(0, |a| a.full_unrevoked);
+                let n = full_unrevoked(&st, &p);
                 if n >= st.caps.envelopes_per_policy {
                     return Err(refusal::at_cap(&name));
                 }
@@ -1035,12 +1064,16 @@ impl Policy {
             st.verified.remove(&x);
             ops.push(StoreOp::Remove(key("vset", Some(&x))));
             if let Ok(v) = VersionName::parse(x) {
-                st.auth.entry(PolicyId::of(&v)).or_default().epoch += 1;
+                let a = st.auth.entry(PolicyId::of(&v)).or_default();
+                a.epoch += 1;
+                a.hold_stale = true;
             }
         }
         st.pins.retain(|x| x != name);
         // The verdicts of data naming the policy's versions move with the set.
-        st.auth.entry(p.clone()).or_default().epoch += 1;
+        let a = st.auth.entry(p.clone()).or_default();
+        a.epoch += 1;
+        a.hold_stale = true;
         self.put_record(ops);
     }
 
@@ -1154,79 +1187,140 @@ impl Policy {
         }
     }
 
-    /// Bring the authority of `p` up to date (A5): re-run step 2 for versions whose key's
-    /// trust generation moved, then recompute what moved.
+    /// Bring the authority of `p` up to date (A5): re-run step 2 for the versions of each
+    /// key whose trust generation moved, then recompute what moved. With nothing moved this
+    /// costs O(signing keys of `p`), whatever the number of its versions.
     pub(crate) async fn ensure_auth(&self, p: &PolicyId) -> Result<(), Refused> {
-        let stale: Vec<(Name, Bytes, u64)> = {
+        #[cfg(test)]
+        {
+            self.st().auth_checks += 1;
+        }
+        let moved_keys: Vec<([u8; 32], u64)> = {
             let st = self.st();
-            st.pols
+            let memo = st.auth.get(p).map(|a| &a.trust_gen);
+            st.pol_keys
                 .get(p)
                 .into_iter()
                 .flatten()
-                .filter_map(|n| st.vers.get(n))
-                .filter(|v| !matches!(v.body, Body::Tomb))
-                .filter_map(|v| {
-                    let g = self.inner.trust.generation(&v.signer.key_digest);
-                    (g != v.auth_gen).then_some((v.v.name().clone(), g))
-                })
-                .filter_map(|(n, g)| {
-                    let w = self.inner.objects.store().fetch(&n).ok().flatten()?;
-                    Some((n, w, g))
+                .filter_map(|(k, _)| {
+                    let g = self.inner.trust.generation(k);
+                    (memo.and_then(|m| m.get(k)) != Some(&g)).then_some((*k, g))
                 })
                 .collect()
         };
         let mut moved = false;
-        for (n, w, g) in stale {
-            let r = match self.inner.trust.authenticate(&w).await {
-                TrustVerdict::Ok(_) => Ok(()),
-                TrustVerdict::Refused(e) => Err(e),
-                TrustVerdict::Unproven(_) => Err(refusal::foreign_key(&n, "its chain is not held")),
+        for (k, g) in moved_keys {
+            let stale: Vec<(Name, Bytes)> = {
+                #[allow(unused_mut)]
+                let mut st = self.st();
+                let names: Vec<Name> = st
+                    .pol_keys
+                    .get(p)
+                    .and_then(|m| m.get(&k))
+                    .map(|m| m.names.iter().cloned().collect())
+                    .unwrap_or_default();
+                #[cfg(test)]
+                {
+                    st.auth_visits += names.len() as u64;
+                }
+                names
+                    .into_iter()
+                    .filter(|n| {
+                        st.vers
+                            .get(n)
+                            .is_some_and(|v| !matches!(v.body, Body::Tomb) && v.auth_gen != g)
+                    })
+                    .filter_map(|n| {
+                        let w = self.inner.objects.store().fetch(&n).ok().flatten()?;
+                        Some((n, w))
+                    })
+                    .collect()
             };
-            let mut st = self.st();
-            if let Some(v) = st.vers.get_mut(&n) {
-                moved |= v.auth.is_ok() != r.is_ok();
-                v.auth = r;
-                v.auth_gen = g;
+            for (n, w) in stale {
+                let r = match self.inner.trust.authenticate(&w).await {
+                    TrustVerdict::Ok(_) => Ok(()),
+                    TrustVerdict::Refused(e) => Err(e),
+                    TrustVerdict::Unproven(_) => {
+                        Err(refusal::foreign_key(&n, "its chain is not held"))
+                    }
+                };
+                let mut st = self.st();
+                if let Some(v) = st.vers.get_mut(&n) {
+                    moved |= v.auth.is_ok() != r.is_ok();
+                    v.auth = r;
+                    v.auth_gen = g;
+                }
             }
+            self.st()
+                .auth
+                .entry(p.clone())
+                .or_default()
+                .trust_gen
+                .insert(k, g);
         }
         self.recompute(p, moved);
         Ok(())
     }
 
     /// A1–A3 and the hold of `p`: in full when a signing key's generations moved, else for
-    /// the versions admitted since (O(parents) each).
+    /// the versions admitted since (O(parents) each); nothing when nothing moved. The hold
+    /// is recomputed only when a manifest may have moved, or while it holds and what it
+    /// waits for may have arrived.
     fn recompute(&self, p: &PolicyId, force: bool) {
-        let keys: BTreeMap<[u8; 32], Signer> = {
+        let keys: Vec<([u8; 32], Signer)> = {
             let st = self.st();
-            st.pols
+            st.pol_keys
                 .get(p)
                 .into_iter()
                 .flatten()
-                .filter_map(|n| st.vers.get(n))
-                .map(|v| (v.signer.key_digest, v.signer.clone()))
+                .map(|(k, m)| (*k, m.signer.clone()))
                 .collect()
         };
-        let fp: BTreeMap<[u8; 32], Vec<u64>> = keys.keys().map(|k| (*k, self.key_fp(k))).collect();
-        let hold = self.hold_of(p);
-        let full = {
+        let fp: BTreeMap<[u8; 32], Vec<u64>> =
+            keys.iter().map(|(k, _)| (*k, self.key_fp(k))).collect();
+        let hold_fp: Vec<u64> = self
+            .inner
+            .sources
+            .iter()
+            .map(|s| s.manifest_generation())
+            .collect();
+        let (full, hold_due) = {
             let st = self.st();
             match st.auth.get(p) {
-                None => true,
-                Some(a) => force || a.fp.keys().any(|k| fp.get(k) != a.fp.get(k)),
+                None => (true, true),
+                Some(a) => {
+                    let full =
+                        force || !a.computed || a.fp.keys().any(|k| fp.get(k) != a.fp.get(k));
+                    let hold_due = full
+                        || a.hold_fp != hold_fp
+                        || (a.hold.is_some() && (a.hold_stale || !a.dirty.is_empty()));
+                    if !full
+                        && !hold_due
+                        && a.dirty.is_empty()
+                        && fp.keys().all(|k| a.fp.contains_key(k))
+                    {
+                        return;
+                    }
+                    (full, hold_due)
+                }
             }
+        };
+        let hold = if hold_due {
+            self.hold_of(p)
+        } else {
+            self.st().auth.get(p).and_then(|a| a.hold.clone())
         };
         let revoked: HashMap<[u8; 32], Option<Refused>> = if full {
             keys.iter()
                 .map(|(k, s)| (*k, self.key_state(s, &p.owner)))
                 .collect()
         } else {
-            let st = self.st();
-            let old = st
+            let old = self
+                .st()
                 .auth
                 .get(p)
                 .map(|a| a.revoked.clone())
                 .unwrap_or_default();
-            drop(st);
             keys.iter()
                 .map(|(k, s)| {
                     (
@@ -1247,7 +1341,8 @@ impl Policy {
         }
         let mut st = self.st();
         let mut a = st.auth.remove(p).unwrap_or_default();
-        let before = (a.inforce.clone(), a.hold.clone());
+        let old = full.then(|| std::mem::take(&mut a.inforce));
+        let mut changed = false;
         let names: Vec<Name> = if full {
             st.pols.get(p).into_iter().flatten().cloned().collect()
         } else {
@@ -1263,10 +1358,13 @@ impl Policy {
             }
             n.into_iter().collect()
         };
+        #[cfg(test)]
+        {
+            st.auth_visits += names.len() as u64;
+        }
         a.dirty.clear();
         if full {
             a.st7.clear();
-            a.inforce.clear();
         }
         for n in &names {
             let r = st7(&st, &revoked, n);
@@ -1276,29 +1374,25 @@ impl Policy {
                 Self::alert(&mut st, PolicyAlert::BadChain { name: n.clone() });
             }
             if r.is_ok() {
-                a.inforce.insert(n.clone());
+                changed |= a.inforce.insert(n.clone());
             } else {
-                a.inforce.remove(n);
+                changed |= a.inforce.remove(n);
             }
             a.st7.insert(n.clone(), r);
         }
-        a.full_unrevoked = st
-            .pols
-            .get(p)
-            .into_iter()
-            .flatten()
-            .filter_map(|n| st.vers.get(n))
-            .filter(|v| matches!(v.body, Body::Full(_) | Body::Unread))
-            .filter(|v| {
-                revoked
-                    .get(&v.signer.key_digest)
-                    .is_none_or(Option::is_none)
-            })
-            .count();
         a.revoked = revoked;
         a.fp = fp;
-        a.hold = hold.clone();
-        if (a.inforce.clone(), a.hold.clone()) != before {
+        a.computed = true;
+        if let Some(old) = old {
+            changed = old != a.inforce;
+        }
+        if hold_due {
+            changed |= a.hold != hold;
+            a.hold = hold;
+            a.hold_fp = hold_fp;
+            a.hold_stale = false;
+        }
+        if changed {
             a.epoch += 1;
             a.heads = None;
         }
@@ -1359,10 +1453,9 @@ impl Policy {
                 if !listed {
                     *st.tombs.entry((p.owner.clone(), k)).or_default() += 1;
                 }
-                if let Some(v) = st.vers.get_mut(&n) {
-                    v.body = Body::Tomb;
-                    let rec = v.record();
-                    ops.push(StoreOp::Insert(key("idx", Some(&n)), rec));
+                set_body(&mut st, &n, Body::Tomb);
+                if let Some(v) = st.vers.get(&n) {
+                    ops.push(StoreOp::Insert(key("idx", Some(&n)), v.record()));
                 }
             } else if let Some(v) = st.vers.get(&n).cloned() {
                 unindex(&mut st, &n);
@@ -2049,7 +2142,75 @@ pub(crate) fn index(st: &mut State, v: Ver) {
         .insert(name.clone());
     *st.stream_gen.entry(v.stream.clone()).or_default() += 1;
     st.verified.remove(&name);
+    if let Some(old) = st.vers.remove(&name) {
+        pol_key(st, &old, false);
+    }
+    pol_key(st, &v, true);
     st.vers.insert(name, v);
+}
+
+/// Count `v` into (or out of) its policy's per-key index.
+fn pol_key(st: &mut State, v: &Ver, add: bool) {
+    if v.kind != KIND_POL {
+        return;
+    }
+    let p = PolicyId::of(&v.v);
+    let body = usize::from(matches!(v.body, Body::Full(_) | Body::Unread));
+    let name = v.v.name();
+    let k = v.signer.key_digest;
+    if add {
+        let m = st
+            .pol_keys
+            .entry(p)
+            .or_default()
+            .entry(k)
+            .or_insert_with(|| PolKey {
+                signer: v.signer.clone(),
+                names: BTreeSet::new(),
+                full: 0,
+            });
+        if m.names.insert(name.clone()) {
+            m.full += body;
+        }
+        return;
+    }
+    let Some(keys) = st.pol_keys.get_mut(&p) else {
+        return;
+    };
+    if let Some(m) = keys.get_mut(&k)
+        && m.names.remove(name)
+    {
+        m.full -= body;
+        if m.names.is_empty() {
+            keys.remove(&k);
+        }
+    }
+    if keys.is_empty() {
+        st.pol_keys.remove(&p);
+    }
+}
+
+/// Replace the body of the held version `name`, keeping the per-key counts.
+fn set_body(st: &mut State, name: &Name, body: Body) {
+    let Some(mut v) = st.vers.remove(name) else {
+        return;
+    };
+    pol_key(st, &v, false);
+    v.body = body;
+    pol_key(st, &v, true);
+    st.vers.insert(name.clone(), v);
+}
+
+/// The `pol` envelopes of `p` with a body signed by keys unrevoked when last computed (A4).
+fn full_unrevoked(st: &State, p: &PolicyId) -> usize {
+    let revoked = st.auth.get(p).map(|a| &a.revoked);
+    st.pol_keys
+        .get(p)
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| revoked.and_then(|r| r.get(*k)).is_none_or(Option::is_none))
+        .map(|(_, m)| m.full)
+        .sum()
 }
 
 /// Remove `name` from the in-memory index.
@@ -2067,6 +2228,7 @@ pub(crate) fn unindex(st: &mut State, name: &Name) {
     {
         s.remove(name);
     }
+    pol_key(st, &v, false);
     for q in &v.parents {
         if let Some(c) = st.children.get_mut(q) {
             c.remove(name);

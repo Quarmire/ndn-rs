@@ -54,12 +54,17 @@ fn covers(scope: &[Name], pid: &Name) -> bool {
 impl Policy {
     /// Judge a held version (§4.1). Never sends an Interest: anything missing is `Unproven`.
     pub async fn judge(&self, v: &VersionName) -> Verdict {
-        let verdict = self.judge_once(v).await;
+        self.judge_in(v, None).await
+    }
+
+    /// `judge`, with the authority of `ensured` already brought up to date by the caller.
+    pub(crate) async fn judge_in(&self, v: &VersionName, ensured: Option<&PolicyId>) -> Verdict {
+        let verdict = self.judge_once(v, ensured).await;
         crate::heads::note(&mut self.st(), v.name(), &verdict);
         verdict
     }
 
-    async fn judge_once(&self, v: &VersionName) -> Verdict {
+    async fn judge_once(&self, v: &VersionName, ensured: Option<&PolicyId>) -> Verdict {
         let name = v.name().clone();
         if !self.st().vers.contains_key(&name) {
             let _ = self.index_stored(&name, false).await;
@@ -73,7 +78,9 @@ impl Policy {
         let Some(p) = ver.policy_id() else {
             return Verdict::Refused(refusal::not_in_force(&name, &name));
         };
-        if let Err(e) = self.ensure_auth(&p).await {
+        if ensured != Some(&p)
+            && let Err(e) = self.ensure_auth(&p).await
+        {
             return Verdict::Refused(e);
         }
         if ver.kind == KIND_POL {

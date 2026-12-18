@@ -33,6 +33,8 @@ pub trait RevocationSource: Send + Sync {
     fn generation(&self, key_digest: &[u8; 32]) -> u64;
     /// Per revoked key of `w`: its exact Names under `/<w>/32=pol/` (D3.9's manifest).
     fn manifest(&self, w: &Name) -> Result<Manifest, Refused>;
+    /// Moves whenever `manifest`'s answer may change (D3.9's hold, A5).
+    fn manifest_generation(&self) -> u64;
 }
 
 /// D3.9's manifest of `w`: per revoked key (by digest), its exact listed Names.
@@ -104,6 +106,10 @@ impl RevocationSource for MarkRevocations {
     fn manifest(&self, _w: &Name) -> Result<Manifest, Refused> {
         Ok(Vec::new())
     }
+
+    fn manifest_generation(&self) -> u64 {
+        0
+    }
 }
 
 /// K4: the trust context governing `w`, through the validator's keyring: a revoked key's
@@ -166,5 +172,9 @@ impl RevocationSource for ContextRevocations {
             })
             .filter(|(_, n)| !n.is_empty())
             .collect())
+    }
+
+    fn manifest_generation(&self) -> u64 {
+        self.keyring.generation()
     }
 }

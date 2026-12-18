@@ -101,6 +101,9 @@ impl RevocationSource for Fixed {
     fn manifest(&self, _: &Name) -> Result<crate::Manifest, Refused> {
         Ok(Vec::new())
     }
+    fn manifest_generation(&self) -> u64 {
+        1
+    }
 }
 
 #[tokio::test]

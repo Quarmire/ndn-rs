@@ -447,6 +447,48 @@ async fn pa38_a_mark_elsewhere_and_data_admissions() {
     );
 }
 
+/// M3: with many `pol` versions of `p`, a judge with nothing moved visits none of them, a
+/// heads read checks `p`'s authority once, and a `pol` admission visits O(parents).
+#[tokio::test]
+async fn pa39_authority_cost_does_not_grow_with_pol_versions() {
+    let s = setup().await;
+    let d = &s.d;
+    d.take(&[s.pv_wire()]).await;
+    for _ in 0..30 {
+        let v = s.owner.change(&s.p, body(&[&s.pp.bob])).await;
+        d.take(&[s.owner.wire(v.name())]).await;
+    }
+    let bo = oid(&n("/bob"), "x");
+    let mut vs = Vec::new();
+    for i in 0..10u8 {
+        let (v, w) = s.bob.data(&s.pv, &bo, &[i]).await;
+        d.take(&[w]).await;
+        vs.push(v);
+    }
+    assert!(valid(&d.judge(&vs[0]).await));
+    let (_, visits) = d.policy.auth_cost();
+    assert!(valid(&d.judge(&vs[1]).await));
+    assert_eq!(
+        d.policy.auth_cost().1,
+        visits,
+        "a judge visits no pol version"
+    );
+    let (checks, visits) = d.policy.auth_cost();
+    let h = d.policy.heads(&s.p, &bo.pid()).await.unwrap();
+    assert_eq!(h.all.len(), 10);
+    let (c2, v2) = d.policy.auth_cost();
+    assert_eq!(c2 - checks, 1, "one authority check per heads read");
+    assert_eq!(v2, visits);
+    let v = s.owner.change(&s.p, body(&[&s.pp.bob])).await;
+    d.take(&[s.owner.wire(v.name())]).await;
+    let _ = d.policy.policy_heads(&s.p).await.unwrap();
+    assert!(
+        d.policy.auth_cost().1 - v2 < 10,
+        "a pol admission visits its parents and children, not every version: {}",
+        d.policy.auth_cost().1 - v2
+    );
+}
+
 #[tokio::test]
 async fn pa8_merge_trees_and_heads_that_cannot_merge() {
     let s = setup().await;

@@ -294,7 +294,7 @@ impl Policy {
                 .collect()
         };
         for v in &held {
-            self.judge(v).await;
+            self.judge_in(v, Some(p)).await;
         }
         let st = self.st();
         if st.auth.get(p).is_some_and(|a| a.hold.is_some()) {
