@@ -114,6 +114,40 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-security` `EncKeys::agree`, `EncKeys::grant` | `UseOtherDevice` 1 | `agree-key-not-held`: a well-formed name of the person's keys, or an id, not held on this device; another device of the person may hold it (also `grant` of a key not held) |
 | `ndn-security` `EncKeys` | `FixLocal` 5 | `enc-store-failed`: the PIB secret store failed (or the RNG) |
 | `ndn-security` `EncKeys` | `FixRequest` 12 | `enc-key-held`: generate, import or apply a grant for a name already held with another secret (held keys are never replaced) |
+| `ndn-object` `LocalLedger` | `FixRequest` 32 | a draft whose stream is not its claim's |
+| `ndn-object` `LocalLedger` | `FixRequest` 33 | a reservation of `n` outside 1..=64 |
+| `ndn-object` `LocalLedger` | `FixRequest` 35 | `signed` outside an open reservation, not above `last`, or a wrong `WPREV` |
+| `ndn-object` `LocalLedger` | `RetryLater` 34 | every lane of the (key, pid) is live |
+| `ndn-object` `LocalLedger` | `RetryLater` 35 | 16 live claims for this instance |
+| `ndn-object` `LocalLedger` | `RetryLater` 36 | 4 open reservations on the claim |
+| `ndn-object` `LocalLedger` | `FixLocal` 32 | the claim lapsed (another epoch or instance) |
+| `ndn-object` `LocalLedger` | `FixLocal` 33 | the stream is exhausted (2^63) |
+| `ndn-policy` | `FixRequest` 34 | dropping a writer without a removal, or a parent's removal entry (D3.4) |
+| `ndn-policy` | `FixRequest` 36 | a malformed `POLICY` or `CUT`, a bound broken, over a size limit |
+| `ndn-policy` | `FixRequest` 37 | the signature does not verify |
+| `ndn-policy` | `FixRequest` 38 | a version outside its signer's own namespace |
+| `ndn-policy` | `FixRequest` 39 | `WPREV` not a lower position of the same stream |
+| `ndn-policy` | `FixRequest` 40, 44, 45 | retired; never reused |
+| `ndn-policy` | `FixRequest` 41 | a `P_READMIT` naming no `P_REMOVE` entry of its version |
+| `ndn-policy` | `FixRequest` 42 | a `removal_cut` bound it cannot use (a key with no record) |
+| `ndn-policy` | `FixRequest` 43 | a `pol`, `acl`, `key` or `cap` version not signed by the policy's owner |
+| `ndn-policy` | `FixRequest` 46 | the signer digest in `O_WSEQ` is not the verifying key's, or the key is not Ed25519 |
+| `ndn-policy` | `FixRequest` 47 | `ratify` of more than 16 keys at once |
+| `ndn-policy` | `Upgrade` 32 | an unknown critical `POLICY` field or writer role |
+| `ndn-policy` | `RetryLater` 32 | the policy is at its storage cap |
+| `ndn-policy` | `RetryLater` 33 | a proof's fetch budget is spent (in `Unproven.why`) |
+| `ndn-policy` | `FixLocal` 34 | a revocation source cannot read |
+| `ndn-policy` | `AskOwner` 33 | the key is not of the writer's trust context |
+| `ndn-policy` | `AskOwner` 34 | the schema refuses the key for the Name |
+| `ndn-policy` | `AskOwner` 35 | the named policy version is not in force |
+| `ndn-policy` | `AskOwner` 36 | the oid is outside the policy's scope |
+| `ndn-policy` | `AskOwner` 37 | not a writer of the policy |
+| `ndn-policy` | `AskOwner` 38 | the key is revoked and the position is outside its cut |
+| `ndn-policy` | `AskOwner` 39 | the writer is removed and the position is outside the cut |
+
+Numbers are global per class. **32–63 in each class** belong to the refounding's object
+layer: `ndn-object`'s stream ledger and `ndn-policy` ([object.md](object.md),
+[policy.md](policy.md)); other modules take numbers below 32 or from 64.
 
 Every `Refused.why` from `person_enc` begins with its code and `": "`.
 

@@ -1,0 +1,359 @@
+# Policy (`ndn-policy`)
+
+`ndn-policy` (refounding stage 3, M4) decides who may write an `ndn-object` object. A
+**policy** is a chain of `pol` versions signed by one owner person `O`; each version names the
+scope it governs, its full writer list and its complete standing removal set. Every other
+version (`obj` and later data kinds, `acl`, `key`, `cap`) names the `pol` version it writes
+under (`O_POLICY`), and `Policy::judge` decides it by the steps of §2 in order.
+
+It depends on `ndn-object` (envelopes, store, `Objects::admitted_since`), `ndn-signer`
+(`StreamLedger`, `StreamKey`), `ndn-security` (the validator's durable path, per-key
+generations, stage 1c's suspect marks and records) and `ndn-refusal`. It depends on no part of
+`ndn-heap` (`cargo tree -i ndn-heap -e all` shows no edge); the head rank (§7) and the cut
+builder (§4) are copied from heap's §10.1 and `revocation.rs`, not shared. It builds for
+wasm32 and never sends an Interest: anything missing is `Unproven { want }` and the caller
+fetches it (`Objects::fetch`, then `Policy::admit`) and judges again.
+
+The stream ledger (one writer per stream position, reservations, `WPREV`, the ticket) is
+specified in [signer.md](signer.md) §4a (L1–L10) and [object.md](object.md) §6; this note uses
+it by reference. The design and its reviews are SHAPES-DATA-CORE §13.3.
+
+## 1. Wire
+
+A `pol` version is an `ndn-object` version (`/<O>/32=pol/<pid>/162=<vd>`, `pid` = 16-octet
+`ObjectRoot` ‖ 0+ readable components) whose value (`O_INLINE`, or `O_BLOB` pieces) is exactly
+one `POLICY`. A `pol` version carries no `O_POLICY`; its parents are earlier `pol` versions of
+the same `W` and oid (object.md). Its stream is (signing key digest, its own `pid`, lane).
+
+Fields appear **in the table's order, not type-number order**. Odd numbers are critical, even
+numbers reserved for additive skippable fields.
+
+| Type | Name | Value |
+|---|---|---|
+| 0x08B1 | `POLICY` | exactly one per `pol` value, ≤ 1 MiB; ≤ 1 MiB − 1,024 octets once its `P_CHECKPOINT` fields are left out |
+| 0x08B3 | `P_SCOPE` | 1–64. A Name TLV-VALUE: an oid prefix (`ObjectRoot` then readable components); empty = every oid |
+| 0x08B5 | `P_WRITER` | 0–1,024, sorted by person, no duplicate, never `O`. Name TLV (person) ‖ role u8 = 2 (`writer`); another role → `Upgrade` 32 |
+| 0x08B7 | `P_ACL` | 0–1. A Name TLV-VALUE parsing as an `acl` version Name (judged at stage 4) |
+| 0x08B9 | `P_REMOVE` | 0–256, sorted by (person, `rid`), no duplicate, never `O`. Name TLV (person) ‖ `rid` 16 ‖ 0–64 `CUT`. The version's complete standing removal set |
+| 0x08BB | `P_READMIT` | 0–256, sorted by (person, `rid`), no duplicate. Name TLV (person) ‖ `rid` 16 ‖ 0–256 × `FROM` (key digest 32 ‖ lane u16 ‖ wseq u64). Lifts the entry (person, `rid`) of the same version, forward only |
+| 0x08BD | `P_KEEP` | 0–1. k u8 (1–8) ‖ proof validity s u32 ‖ flags u8 (bit 0 disposable). Decoded; used at stage 4 |
+| 0x08AF | `P_CHECKPOINT` | 0–16, after `P_KEEP`, sorted, no duplicate. Revoked key digest 32 ‖ `bound` u64 (ms). Written only by `ratify` (§6) |
+| 0x08BF | `CUT` | key digest 32 ‖ lane u16 ‖ runs u16 (0–1,024) × (from u64 ‖ to u64; 1 ≤ from ≤ to; ascending, disjoint) ‖ tips u16 (0–256) × (wseq u64 ‖ signed-region SHA-256 32 ‖ Name TLV). The `pid` is the enclosing policy's; every tip's wseq lies in a run |
+
+- Unknown even fields are skipped and kept; unknown odd → `Upgrade` 32.
+- Out of order, over a count, a bound broken, trailing bytes, over either size limit, `O` in
+  `P_WRITER` or `P_REMOVE`, or a person in `P_WRITER` with an entry the version does not lift
+  → `FixRequest` 36. A `P_READMIT` naming no entry of its version → `FixRequest` 41.
+- `O_WSEQ` (object.md) is 42 octets: signer key digest 32 ‖ lane u16 ‖ seq u64. Step 2 binds
+  the digest to the key that verified the version.
+- `create`, `change` and `ratify` refuse locally, before signing, what does not encode or what
+  `judge` would refuse. The frozen corpus is `tests/corpus.rs` (c1).
+
+**Identity.** A policy is `PolicyId { owner: O, pid }`: every `pol` version under
+`/<O>/32=pol/<pid>` belongs to it, so two parentless versions with one `pid` are two heads of
+one policy. A look-alike under another `W` is another policy and never counts for `O`'s.
+Streams are keyed on `pid` without `W`, so a cut (by key digest) names a writer's streams across
+policy versions.
+
+## 2. Validity (`judge`, normative; the first failing step decides)
+
+`judge(V)` for a held version `V` at `/<W>/32=<kw>/<oid>/<vd>` signed by key K:
+
+1. **Decoded and authenticated before storage.** `Policy::admit` is the only admission path on
+   a device running `ndn-policy`, for every kind. It decodes (`Objects`) and runs step 2
+   before the copy is stored. A copy failing step 2 takes no copy slot; it goes to a 64-entry
+   evidence ring (`Policy::evidence`). `AskOwner` 33/34 copies (a lagging context) and copies
+   whose step 2 is `Unproven` wait in the **pending set** (4,096 copies, 64 MiB; 256 copies and
+   4 MiB per `W` and per face) and are retried when the key's or context's generation moves
+   (`Admitted::Pending`); a failed fetch they await drops them to the evidence ring
+   (`Policy::fetch_failed`). A Name a pending judge or a hold awaits is pinned.
+2. **Authentic signer** (`Trust::authenticate`, through `Validator::authenticate_durable`):
+   the signature verifies under an anchored walk, K is certified under the context governing
+   `W`, the schema permits K for the Name, and the signer digest in `O_WSEQ` equals K's
+   `public_key_digest` (SHA-256 of the raw Ed25519 key; SPKI unwrapped at construction).
+   Revocations and marks are not applied here (step 6), so an expired but unrevoked key's
+   earlier data stays valid. Failures: bad signature `FixRequest` 37; digest mismatch or a
+   non-Ed25519 key `FixRequest` 46; key not of `W`'s context `AskOwner` 33; schema refuses
+   `AskOwner` 34; a missing certificate or context `Unproven` (≤ 4 Names on `V`'s own chain).
+3. **Own namespace.** `Signer.person` = `W`, else `FixRequest` 38. A `pol` version whose
+   signer is not `O` is refused 43 at admission (step 5's rule, before storage).
+4. **Policy reference** (non-`pol`): `O_POLICY` names `Pv`; `p` = (`Pv`'s `W`, `pid`). During
+   the hold (§6) → `Unproven { want: the listed Names not yet held }`. `Pv` unheld (and not a
+   verified Name) → `Unproven { want: [Pv] }`. `Pv` in force (A1): the reference set is {`Pv`}.
+   `Pv` authenticated as `O` by a key now revoked (held, tombstoned or verified): the reference
+   set is `policy_heads(p)` (D3.10; empty → `AskOwner` 35). Otherwise `AskOwner` 35. The
+   scope of `Pv` (under D3.10 the union of the heads' scopes) must cover the oid, else
+   `AskOwner` 36.
+5. **Who may sign this kind.** Data: `W` = `O` or `W` ∈ `P_WRITER` of a member of the
+   reference set; under D3.10 also a person no head lists but a head removes, only for a
+   version a cut of that entry passes; else `AskOwner` 37. `acl`, `key`, `cap`, `pol`: `W` =
+   `O`, else `FixRequest` 43. Siblings' lists never add a writer.
+6. **Stream position** (`s` = (K's digest, `pid`, lane), `w` = `WSEQ`):
+   - `WPREV`, when held, resolves among copies that verify under K; it must be a version of `s`
+     at a lower `WSEQ`, else `FixRequest` 39 and `PolicyAlert::BadChain`.
+   - **Key revocation** (every source, §5): a data version must be in `exact` or pass a cut
+     naming `s` (C2); a `pol`, `acl`, `key` or `cap` version of a revoked key is refused. Every
+     revoking source must pass, else `AskOwner` 38; an unreadable source → `FixLocal` 34.
+   - **Sticky removal** (data): S2, else `AskOwner` 39.
+   - A proof walk needing an unheld envelope → `Unproven { want }` (C3).
+7. **`pol` versions** are `Valid` iff steps 1–3, 5 and 6 (`WPREV`, key revocation) pass and
+   D3.4 holds against their held parents that pass the same steps (one level).
+8. Sealed values: the `ACL_REF` check is stage 4's (R3a).
+
+**Cache.** `Valid` and `Refused` are cached per Name, keyed on the trust and source generations
+of the signing key, the policy's authority generation, the stream's generation, the Names the
+verdict awaited, and the earliest validity deadline (`Trust::recheck_at`). `Unproven` is never
+cached. A verdict is a pure function of the held set, trust and source state and the clock.
+
+## 3. Authority (rules A)
+
+- **A1 In force.** A `pol` version of `p` is in force iff some held copy at its Name is `Valid`
+  (step 7). No ancestor is walked, no root sought; an unheld parent never withholds anything.
+- **A2 Heads.** `policy_heads(p)` = in-force versions no in-force version of `p` names as
+  parent. `change` merges, in canonical Name order, ≤ 8 heads that fit one version, among heads
+  this device signed or admitted (`Objects::admitted_since`) before its last successful
+  `refresh`; heads signed by a key marked when admitted after the mark are never merged; while
+  a checkpoint for K is held, `change` never names a K-signed parent. Only `ratify` names a
+  parent signed by a marked or revoked key. On the root device, the **root report** flags every
+  in-force version with an ancestor signed by a checkpointed key outside `Kpre`
+  (`PolicyAlert::Tainted`, `refresh` returns the undismissed ones, `dismiss` clears one); it
+  never signs.
+- **A3 Standing removals.** `R(p)` = (head, entry) for every in-force head and each of its
+  `P_REMOVE` entries, with that head's readmit. Any pair refuses (S2). A version carries its
+  complete set (D3.4: dropping a writer needs a removal; a parent's entries are carried
+  byte-identical), so heads alone are read. Removal is by `O` only; `P_READMIT` is forward
+  only.
+- **A4 Bounds.** Per version as on the wire; ≤ 256 removals per head ever (`change` refuses a
+  257th, `FixRequest` 36; merges that would exceed it stay apart). Per (`O`, `pid`) ≤ 65,536
+  full `pol` envelopes of keys unrevoked now, beyond → `RetryLater` 32 (exempt: manifest Names
+  and the root's own `ratify` output). A revoked key's envelopes become **tombstones** (≤ 65,536
+  per (`O`, key)), past that a **verified-Name set** of 4,096 per (`O`, key), oldest out (manifest
+  Names never evicted; awaited Names pinned, ≤ 4,096 pins). Data naming a tombstone or a
+  verified Name is judged by D3.10.
+- **A5 Memo.** Per policy: the in-force set, in-force child counts, `R(p)`, the hold state;
+  updated in O(parents) per `pol` admission and per generation change of a key that signed one.
+  The **authority generation** moves whenever any of these changes, so a cached verdict never
+  outlives the start of a hold.
+
+## 4. Cuts (rules C)
+
+- **C1 Shape** as the `CUT` row.
+- **C2 Passing.** `V` at (s, w) passes cut `C` naming `s` iff `w` lies in a run of `C` and `V`
+  is reached from a tip `T` with `T.wseq` in that run: `V` is `T` (same Name and signed-region
+  digest), or `V` is a data version reached by `WPREV` from `T` through held envelopes of `s`,
+  each step to a strictly lower `WSEQ`. `pol`, `acl`, `key`, `cap` versions of a revoked key
+  never pass a cut or `exact`.
+- **C3 Walk.** By Name within one stream; never follows `O_PARENT`; stops at an absent `WPREV`.
+  Links resolve through any held envelope. A per-stream chain index records which tips reach
+  each envelope. An unheld link → `Unproven { want: [it] }`. Budget: 256 unheld links per
+  (cut, tip), then `Unproven { want: [], why: RetryLater 33 }` until the link the walk stopped
+  at is held by any route, when the budget starts again. ≤ 65,536 held steps per `judge`.
+- **C4 `removal_cut(p, person, bound)`.** The bound keeps versions at or below `bound.upto`
+  per stream, and with `held_before_ms` only those stage 1c recorded before it (no record →
+  `FixRequest` 42). Per stream, kept valid data versions of the person under `p` that no other
+  kept version names by `WPREV` are tips; runs = [1, tip wseq], coalesced. If the entry would
+  break the wire bounds, tips are dropped lowest `WSEQ` first, then streams lowest key digest
+  first; `RemovalCut.dropped` names them, and what is dropped is refused.
+- **C5** `KeepPolicy` stays `Everything` in stage 3.
+
+## 5. Sticky removal (rules S) and revocation sources (rules K)
+
+- **S1** The in-force versions of `p` are a pure function of the held set; their removals are
+  `R(p)`.
+- **S2** For each (`h`, {`R`, `rid`, cuts}) ∈ `R(p)`, a data version by `R` naming any `Pv` of
+  `p` is refused iff no cut of the entry passes it and `h`'s readmit does not lift it, whatever
+  the relation of `Pv` to `h`. A removal whose cuts name no stream of K refuses all of K's
+  streams. An `Unproven` walk leaves `V` `Unproven { why: Removed }`, never `Valid`.
+- **S3 Readmit.** `P_READMIT {R, rid, FROM*}` in `h` lifts `h`'s entry for `V` iff `V`'s
+  (stream, `WSEQ`) is at or above the `FROM` for its stream; a stream with no `FROM` is lifted
+  from 1 only if no cut of the entry names it. It lifts nothing in another head.
+- **S4 Unproven** arises only from authenticated references: `O_POLICY`, the hold's manifest
+  Names, and the cut walk for the version being proven. An unheld `O_PARENT` never makes
+  anything `Unproven`.
+- **S5 `members(p)`** = the union of `P_WRITER` over the heads, minus persons with an entry some
+  head does not lift (`removed`); `O` always. Empty during the hold.
+
+`RevocationSource::revocation(signer, W)` answers `NotRevoked` or `Revoked { cuts, exact }`;
+`generation(key_digest)` moves with its answer; `manifest(W)` lists, per revoked key of `W`,
+the checkpoint Names of its revocation.
+
+- **K1** A source answers by key Name and digest, from records about `W` only.
+- **K2 `MarkRevocations`**: a marked key is revoked with cuts built from stage 1c's
+  `cut_candidates` (held data envelopes grouped by stream; tips = candidates no other names by
+  `WPREV`; runs [1, tip]); other non-`OBJECT` candidates go to `exact`; `pol`, `acl`, `key`,
+  `cap` candidates nowhere. No record keeps nothing. If the context already revokes the key's
+  digest for `W`, K2 answers `NotRevoked` and the context's `exact` decides.
+- **K3** `revocation_cut(key, bound)` returns K2's cuts for publication at pin 9.
+- **K4 `ContextRevocations`**: a key the context governing `W` revokes is `Revoked { cuts: [],
+  exact }`; the log-keyed `CutRange`/`CutTip` are not read until pin 9 (R3d). `exact`
+  re-admits data only. `manifest(W)` = the `exact` Names under `/<W>/32=pol/`.
+- **K5** Policy removals are not a revocation source; they are S2.
+- **K6** Sources are kept apart, and all must pass.
+
+## 6. Revoking one of `O`'s keys: the checkpoint (D3.9, D3.10)
+
+Once a revocation of K is held (any source), no `pol`, `acl`, `key` or `cap` version signed by
+K is in force. What K signed honestly survives only as content an unrevoked key restates in a
+**checkpoint**: an in-force `pol` version carrying `P_CHECKPOINT`(K) and signed by a key outside
+its own `P_CHECKPOINT` set. The revoke flow runs on `O`'s root device
+([trust-context.md](trust-context.md) §3.3.12a): mark every key of the revocation, re-issue
+K's recorded `acl`/`key`/`cap` heads, call `Policy::ratify(claim, p, keys with bounds)` for
+every policy `O` owns (≤ 16 keys per run, more → `FixRequest` 47), then publish the
+checkpoints and the revocation whose `exact` list carries every checkpoint top first (the
+**manifest**).
+
+`ratify` restates the heads (K-signed versions out of force) and `Kpre` (K's versions stage 1c
+recorded before `bound(K)`): removals and readmits as their union, writers as their union minus
+removed persons, scope/`P_ACL`/`P_KEEP` from the first source. It plans a tree of ≤ 8 parents
+per version under the size limit, signs it, and returns `Ratified { checkpoints, not_adopted,
+tainted, record_full }`. It re-signs nothing new: what is not restated is listed in
+`not_adopted` for an explicit `change`.
+
+**The hold.** A device holding a context revocation whose manifest lists checkpoint Names under
+`p` judges every non-`pol` version under `p` `Unproven { want: [the listed Names not yet held]
+}` and reports nothing from `members(p)` and `heads(p, …)` until every listed Name is held,
+tombstoned or verified. Its end is recorded durably per (revocation, `p`). A mark alone starts
+no hold; a revocation published without the flow lists nothing (R3e).
+
+**D3.10.** Data naming a `Pv` authenticated as `O` by a key now revoked is judged against the
+in-force heads (step 4), so a revoked key's policy version neither grants nor strands.
+
+## 7. Heads of an object (rules H)
+
+`Policy::heads(p, oid) -> Heads { winner, all, missing_parents, omitted }` (`#[non_exhaustive]`),
+with `oid` = `ObjectRoot` ‖ readable components.
+
+- **H1** `valid` = held versions of the oid whose verdict is `Valid` and whose `Pv` is in force
+  in `p` (D3.8: a stranger's look-alike policy never adds to or hides `p`'s heads); one per Name,
+  ranked by the highest signed-region digest of its copies. `heads` = `valid` minus every Name
+  an `O_PARENT` of a valid version names. Only valid edges count; withdrawal restores parents.
+- **H2 Order** (heap §10.1): rank = (signed-region SHA-256, device name in NDN canonical order,
+  `WSEQ`), highest first; `winner` is the first. A pure function of `valid`, independent of
+  arrival order and duplication. A display rule; never a merge.
+- **H3 `all`**: heads in rank order, at most 256: first each writer's highest 8, then the rest
+  by rank; `omitted` counts the heads left out.
+- **H4 `missing_parents`**: Names named by `O_PARENT` of valid versions that are neither valid
+  nor held and refused; at most 8 per writer (round robin over writers) and 64 in all.
+- **H5 Cost.** Per (p, oid): the valid set, per Name the writers of valid versions naming it,
+  the heads ordered by rank and the not-valid named Names per writer, updated on each verdict
+  `judge` reaches in O(parents). A read judges each held version of the oid (cache hits when
+  nothing moved) and assembles `Heads` in O(heads). A version that stops being valid queues
+  (p, oid) once for `take_withdrawn`; past 4,096 queued, `PolicyAlert::Lagged`. The valid set
+  is memory only; a read after restart rebuilds it from the judged versions.
+
+## 8. API
+
+```rust
+impl Policy {
+    pub async fn open(objects, records, trust, revocations) -> Result<Self, Refused>;
+    pub async fn admit(&self, wire: Bytes) -> Result<Admitted, Refused>;  // the only entry
+    pub async fn admit_from(&self, wire: Bytes, face: Option<u64>) -> Result<Admitted, Refused>;
+    pub fn fetch_failed(&self, name: &Name);
+    pub async fn judge(&self, v: &VersionName) -> Verdict;  // Valid | Refused | Unproven { want, why }
+    pub async fn create(&self, claim, oid, body) -> Result<PolicyId, Refused>;
+    pub async fn change(&self, claim, p, body) -> Result<VersionName, Refused>;
+    pub async fn merge_base(&self, p) -> Result<(Vec<VersionName>, PolicyBody), Refused>;
+    pub async fn ratify(&self, claim, p, revoking: &[([u8; 32], RecordBound)]) -> Result<Ratified, Refused>;
+    pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused>;
+    pub fn dismiss(&self, version: &Name);
+    pub async fn body(&self, v: &VersionName) -> Result<PolicyBody, Refused>;
+    pub async fn policy_heads(&self, p) -> Result<Vec<VersionName>, Refused>;
+    pub async fn heads(&self, p, oid: &Name) -> Result<Heads, Refused>;
+    pub async fn members(&self, p) -> Result<Members, Refused>;
+    pub async fn removal_cut(&self, p, person, bound: CutBound) -> Result<RemovalCut, Refused>;
+    pub async fn revocation_cut(&self, key, bound: RecordBound) -> Result<Vec<Cut>, Refused>;
+    pub fn take_withdrawn(&self) -> Vec<(PolicyId, Name)>;  // ≤ 4,096, oldest first
+    pub fn take_alerts(&self) -> Vec<PolicyAlert>;          // ≤ 64
+    pub fn evidence(&self) -> Vec<(Name, Refused)>;         // ≤ 64
+}
+```
+
+`PolicyAlert` = `Equivocation`, `BadChain`, `Lagged`, `Tainted` (root device only).
+`Admitted` = `Stored`, `Tombstoned`, `Verified`, `Pending { want }`. `Trust` is implemented by
+`ValidatorTrust` over the validator's durable path; the root device's key set is
+`Trust::root_key`. Records (`records`, local, never served) live under
+`/localhost/ndn-policy/<kind>/<Name TLV>`: `idx` (each held version or tombstone), `vset` (the
+verified-Name set), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
+`tainted` (the root report), `done` (a `ratify` run done for a policy), `cursor` (the
+`Objects::admitted_since` position indexed). The verdict cache is in memory.
+
+## 9. Reasons
+
+`ndn-policy` and the stream ledger take numbers 32–63 in each class
+([next-step.md](next-step.md) §6: numbers are global per class).
+
+| Reason | Class, n |
+|---|---|
+| draft's stream ≠ claim (ledger) | `FixRequest` 32 |
+| `n` out of 1..=64 (ledger) | `FixRequest` 33 |
+| dropping a writer without a removal, or a parent's removal entry (D3.4) | `FixRequest` 34 |
+| `signed` outside an open reservation, not above `last`, or a wrong `WPREV` (ledger) | `FixRequest` 35 |
+| malformed `POLICY`/`CUT`, a bound broken, over a size limit | `FixRequest` 36 |
+| signature does not verify | `FixRequest` 37 |
+| writes outside its own namespace | `FixRequest` 38 |
+| `WPREV` not a lower position of the same stream | `FixRequest` 39 |
+| (retired: a policy is (`O`, `pid`)) | `FixRequest` 40 |
+| `P_READMIT` naming no `P_REMOVE` entry of its version | `FixRequest` 41 |
+| `removal_cut` bound unusable | `FixRequest` 42 |
+| a `pol`, `acl`, `key` or `cap` version not signed by the owner | `FixRequest` 43 |
+| (retired: `ratify` reports tainted versions instead) | `FixRequest` 44 |
+| (retired: the retroactive readmit is deferred to pin 9) | `FixRequest` 45 |
+| signer digest in `O_WSEQ` ≠ the verifying key, or not Ed25519 | `FixRequest` 46 |
+| `ratify` with more than 16 keys | `FixRequest` 47 |
+| unknown critical field or role | `Upgrade` 32 |
+| policy at its storage cap | `RetryLater` 32 |
+| proof fetch budget spent (in `Unproven.why`) | `RetryLater` 33 |
+| all lanes live (ledger) | `RetryLater` 34 |
+| 16 live claims for this instance (ledger) | `RetryLater` 35 |
+| 4 open reservations (ledger) | `RetryLater` 36 |
+| claim lapsed (ledger) | `FixLocal` 32 |
+| stream exhausted (ledger) | `FixLocal` 33 |
+| revocation source unreadable | `FixLocal` 34 |
+| key not of `W`'s context | `AskOwner` 33 |
+| schema refuses the key for the Name | `AskOwner` 34 |
+| named policy version not in force | `AskOwner` 35 |
+| oid outside the policy's scope | `AskOwner` 36 |
+| not a writer | `AskOwner` 37 |
+| key revoked, position outside its cut | `AskOwner` 38 |
+| writer removed, position outside the cut | `AskOwner` 39 |
+
+## 10. Residuals (stated)
+
+- R3a sealed versions are judged without `ACL_REF` until stage 4.
+- R3b a power loss before a sync states a gap (ledger L5).
+- R3c a cut too large for the wire drops the lowest tips, then streams; what it drops is refused.
+- R3d `ContextRevocations` reads only `exact` until pin 9.
+- R3e verdicts, `members()` and `heads` are the holder's view. A removal stands once the device
+  holds any head carrying it; a fetch-latency window remains for removals it has not heard of
+  (`take_withdrawn` reports what a later arrival withdraws). A revocation with a manifest
+  freezes each listed policy until the listed Names are held (fail-closed); one published
+  without the flow leaves the revoked key's restated content out of force until `ratify` runs
+  (fail-open for those removals in that gap).
+- R3f the forwarder's suspect gate still refuses to forward honest pre-mark versions K2 accepts.
+- R3g scope narrowing and `P_ACL` changes are not sticky.
+- R3j a version reached by `WPREV` from a recorded tip passes K2 without having been held
+  before the mark.
+- R3k the durable path checks validity periods only for DataRequiresCut roles.
+- R3l a K-signed version recorded before the bound is restated like `O`'s own; an unrevoked
+  key's merge of a thief head stays in force, and the root report lists it.
+- R3m one person governs a policy.
+- R3n ≤ 256 removals per head in a policy's life and ≤ 65,536 full envelopes of unrevoked keys
+  per policy; past either the person starts a new policy.
+- R3o no retroactive readmit before pin 9.
+- R3p honest K content the root device did not record before the bound is listed in
+  `not_adopted`, not restated.
+- R3q a key's `pol` envelopes are kept in full until a revocation of it is held.
+- R3r thief removals signed before the mark are permanent once an honest merge carries them.
+- R3s manifest Names count against the revocation's `exact` bound; unlisted tops have no hold.
+- R3t holders without `ndn-policy` keep stage 2's 4-copy slot rule.
+- R3u a revoked key's holder can fill a Name's 4 slots with SignatureInfo variants of its own
+  version on a late joiner.
+- The verdict cache and the heads' valid sets are in memory; tombstones are `idx` records with
+  a tomb flag (SHAPES-DATA-CORE §13.3, Build deviations).
+
+## 11. Tests
+
+Unit tests in `src/tests/` (wire pw1–pw2, judge pj1–pj8, authority pa1–pa8 and pa21–pa37,
+sticky removal ps1–ps4, cuts pk1–pk5, sources rv1–rv6, heads ph1–ph7 with proptest under fixed
+seeds) and the frozen corpus c1 (`tests/corpus.rs`). The ndn-sim harness (po*, fng5, ndf_2,
+ndf_6/ndf_7 halves) is stage 3 commit 7.

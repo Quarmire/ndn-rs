@@ -821,6 +821,33 @@ A tip costs its prefix Name plus 43 octets with a one-octet sequence number
 however long the log is: a cut over many logs fits the context where a
 manifest of every entry would not.
 
+#### 3.3.12a Revoking a key that signed policy versions (`ndn-policy`)
+
+[policy.md](policy.md) §6. Once a device holds a revocation of an owner's key K, from a
+context or a suspect mark, no `pol`, `acl`, `key` or `cap` version K signed is in force; an
+`exact` list or a cut re-admits data only. The revoke flow (ndn-agent's revoke verb; before
+stage 7 the root-device tool) runs on the owner's root device, with the encryption-key
+rotation:
+
+1. mark every key of the revocation (`Validator::suspect`, `since` = each key's loss time);
+2. re-issue under an unrevoked key K's `acl`, `key` and `cap` heads recorded before the bound;
+3. for every policy the owner holds, call `Policy::ratify` with the set of keys (≤ 16 per
+   run), which signs the policy's checkpoint versions with a key outside the set;
+4. publish the re-issues and checkpoints, then the new context version, whose RevocationCut
+   for K carries the full Name of every checkpoint top first in its CutExact list (the
+   **manifest**). A device holding that revocation judges data under a listed policy
+   `Unproven` until it holds every listed Name (the hold). A revocation published without the
+   flow lists no checkpoint, starts no hold, and leaves K's policy content out of force until
+   the flow runs.
+
+**Validator API used by `ndn-policy`** (additive): `Validator::authenticate_durable(&Data)`
+walks the durable path without the signer's own revocation and the suspect gate (the policy
+layer asks its revocation sources); `Validator::generation(key_digest)` moves on that key's
+certificates cached or dropped, any keyring change and any mark or lift, never on another
+key's certificate; `Validator::record_verified(&SafeData)` writes stage 1c's first-verified
+record for a `pol`, `acl`, `key` or `cap` version among its signer's authority records (their
+own cap per key), which `ratify` reads as the bound's evidence.
+
 #### 3.3.13 DataRequiresCut (`0x0434`)
 
 ```
