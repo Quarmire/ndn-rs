@@ -1296,6 +1296,41 @@ async fn pa44_authority_follows_the_clock() {
     );
 }
 
+/// A re-authentication that passes before the key's NotAfter while the clock crosses it
+/// still records the edge, so authority lapses with the clock (S3Verify V2).
+#[tokio::test]
+async fn pa52_an_edge_crossed_during_re_authentication_still_lapses() {
+    let s = super::judge::setup().await;
+    let d = &s.d;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    set_clock(now);
+    d.adopt(context(&s.pp.o_root, 2).with_data_requires_cut("admin"));
+    d.certs.insert(
+        s.pp.k2
+            .certified_by(&s.pp.o_root, 0, (now + 1_500) * 1_000_000),
+    );
+    d.take(&[s.pv_wire()]).await;
+    assert_eq!(
+        d.policy.policy_heads(&s.p).await.unwrap(),
+        vec![s.pv.clone()]
+    );
+    // The key's generation moves; its re-authentication passes, and the clock passes the
+    // edge meanwhile.
+    d.adopt(context(&s.pp.o_root, 3).with_data_requires_cut("admin"));
+    set_clock_on_auth(now + 2_000);
+    d.policy.policy_heads(&s.p).await.unwrap();
+    set_clock_on_auth(0);
+    std::thread::sleep(std::time::Duration::from_millis(2_000));
+    set_clock(now + 2_000);
+    assert!(
+        d.policy.policy_heads(&s.p).await.unwrap().is_empty(),
+        "lapsed"
+    );
+}
+
 /// The root device is the key with `KeyRole::ROOT_DEVICE` in `O`'s held context, not an
 /// anchor key: the laptop (K1) holding the role keeps K2's marked body for `ratify`; the
 /// anchor device without it reduces the body to a tombstone.

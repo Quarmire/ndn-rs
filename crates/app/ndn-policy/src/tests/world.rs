@@ -30,6 +30,8 @@ use crate::{
 
 thread_local! {
     static NOW: Cell<u64> = const { Cell::new(1_000) };
+    /// When non-zero, each `authenticate` moves the clock here (a step 2 that spans an edge).
+    static ON_AUTH: Cell<u64> = const { Cell::new(0) };
 }
 
 pub(crate) fn clock() -> u64 {
@@ -38,6 +40,11 @@ pub(crate) fn clock() -> u64 {
 
 pub(crate) fn set_clock(ms: u64) {
     NOW.with(|c| c.set(ms));
+}
+
+/// Every `authenticate` through `Counted` sets the clock to `ms` (0: off).
+pub(crate) fn set_clock_on_auth(ms: u64) {
+    ON_AUTH.with(|c| c.set(ms));
 }
 
 /// A key: its Name and Ed25519 seed.
@@ -120,7 +127,15 @@ impl Trust for Counted {
         data: &'a Bytes,
     ) -> ndn_signer::BoxFuture<'a, crate::TrustVerdict> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.authenticate(data)
+        let fut = self.inner.authenticate(data);
+        Box::pin(async move {
+            let r = fut.await;
+            match ON_AUTH.with(Cell::get) {
+                0 => {}
+                ms => set_clock(ms),
+            }
+            r
+        })
     }
     fn generation(&self, key_digest: &[u8; 32]) -> u64 {
         self.inner.generation(key_digest)

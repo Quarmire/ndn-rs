@@ -759,16 +759,19 @@ impl Policy {
             Self::evidence_push(&mut self.st(), name, e.clone());
             return Err(e);
         }
+        // Read before step 2: a change meanwhile leaves the result stale, never current.
+        let g = self.inner.trust.generation(&env.signer);
+        let claimed = (env.signer, g);
         let signer = match self.inner.trust.authenticate(&wire).await {
             TrustVerdict::Ok(s) => s,
             TrustVerdict::Unproven(want) => {
-                self.pend(&wire, &name, &w, face, want.clone(), env.signer)?;
+                self.pend(&wire, &name, &w, face, want.clone(), claimed)?;
                 return Ok(Admitted::Pending { want });
             }
             TrustVerdict::Refused(e) if lagging(&e) => {
                 // ndf_7: a listed writer's unheld self-certifying context is adopted by name.
                 let want = self.context_want(&w).await.unwrap_or_default();
-                self.pend(&wire, &name, &w, face, want.clone(), env.signer)?;
+                self.pend(&wire, &name, &w, face, want.clone(), claimed)?;
                 Self::evidence_push(&mut self.st(), name.clone(), e.clone());
                 return Ok(Admitted::Pending { want });
             }
@@ -783,7 +786,7 @@ impl Policy {
             Self::evidence_push(&mut self.st(), name, e.clone());
             return Err(e);
         }
-        self.store(wire, env, signer, false).await
+        self.store(wire, env, signer, false, g).await
     }
 
     /// Keep an unproven copy, within the quotas; the oldest unpinned copy of the same
@@ -796,9 +799,8 @@ impl Policy {
         w: &Name,
         face: Option<u64>,
         want: Vec<Name>,
-        claimed: [u8; 32],
+        (claimed, trust_gen): ([u8; 32], u64),
     ) -> Result<(), Refused> {
-        let trust_gen = self.inner.trust.generation(&claimed);
         let mut st = self.st();
         st.pending.retain(|p| p.wire != *wire);
         let caps = st.caps;
@@ -901,6 +903,7 @@ impl Policy {
         env: ndn_object::Envelope,
         signer: Signer,
         own_ratify: bool,
+        auth_gen: u64,
     ) -> Result<Admitted, Refused> {
         let name = env.name.name().clone();
         let w = env.name.writer();
@@ -957,7 +960,6 @@ impl Policy {
         } else {
             Body::Plain
         };
-        let auth_gen = self.inner.trust.generation(&signer.key_digest);
         let mut st = self.st();
         st.at += 1;
         let at = st.at;
@@ -1150,9 +1152,10 @@ impl Policy {
             return Ok(());
         };
         let env = envelope(&wire)?;
+        let g = self.inner.trust.generation(&env.signer);
         match self.inner.trust.authenticate(&wire).await {
             TrustVerdict::Ok(s) => {
-                self.store(wire, env, s, own_ratify).await?;
+                self.store(wire, env, s, own_ratify, g).await?;
                 Ok(())
             }
             TrustVerdict::Refused(e) => Err(e),
@@ -1271,6 +1274,8 @@ impl Policy {
         };
         let mut moved = false;
         for (k, g, edge_passed) in moved_keys {
+            // The edge is read before step 2 runs: an edge passed meanwhile re-runs it.
+            let edge = self.inner.trust.recheck_at(&k);
             let stale: Vec<(Name, Bytes)> = {
                 #[allow(unused_mut)]
                 let mut st = self.st();
@@ -1312,7 +1317,6 @@ impl Policy {
                     v.auth_gen = g;
                 }
             }
-            let edge = self.inner.trust.recheck_at(&k);
             self.st()
                 .auth
                 .entry(p.clone())
