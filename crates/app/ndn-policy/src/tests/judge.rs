@@ -552,10 +552,10 @@ async fn pj7_every_cache_input_moves_the_verdict_and_nothing_else_does() {
         .insert(s.pp.alice.certified_by(&s.pp.roots["alice"], 0, u64::MAX));
     d.policy.refresh().await.unwrap();
     refused(&d.judge(&a).await, AskOwner, 37);
-    // The clock passing valid_until_ms re-judges.
+    // The clock passing valid_until (ns; the policy clock is in ms) re-judges.
     let calls = d.trust_calls.load(Ordering::SeqCst);
     d.certs
-        .insert(s.pp.bob.certified_by(&s.pp.roots["bob"], 0, 9_000));
+        .insert(s.pp.bob.certified_by(&s.pp.roots["bob"], 0, 9_000_000_000));
     assert!(valid(&d.judge(&v).await));
     let mid = d.trust_calls.load(Ordering::SeqCst);
     assert!(mid > calls);
@@ -587,8 +587,10 @@ async fn pj8_want_is_bounded_and_a_future_not_before_is_rejudged() {
     // A certificate valid only from 5,000: re-judged when the clock passes it.
     let (v, w) = s.bob.data(&s.pv, &oid(&n("/bob"), "x"), b"x").await;
     d.take(&[w]).await;
-    d.certs
-        .insert(s.pp.bob.certified_by(&s.pp.roots["bob"], 5_000, u64::MAX));
+    d.certs.insert(
+        s.pp.bob
+            .certified_by(&s.pp.roots["bob"], 5_000_000_000, u64::MAX),
+    );
     let first = d.judge(&v).await;
     let calls = d.trust_calls.load(Ordering::SeqCst);
     let _ = d.judge(&v).await;

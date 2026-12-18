@@ -1243,3 +1243,34 @@ async fn pa43_open_replays_own_versions_through_admission() {
         third.policy.evidence()
     );
 }
+
+/// L3 (A5): policy authority reads the clock: a `pol` version whose key's role is listed in
+/// `DataRequiresCut` leaves force once its certificate lapses, with no generation moved.
+/// The validator lapses keys by the system clock, so the certificate ends 1.5 s from now
+/// (certificate validity is in ns, the policy clock in ms).
+#[tokio::test]
+async fn pa44_authority_follows_the_clock() {
+    let s = super::judge::setup().await;
+    let d = &s.d;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    set_clock(now);
+    d.adopt(context(&s.pp.o_root, 2).with_data_requires_cut("admin"));
+    d.certs.insert(
+        s.pp.k2
+            .certified_by(&s.pp.o_root, 0, (now + 1_500) * 1_000_000),
+    );
+    d.take(&[s.pv_wire()]).await;
+    assert_eq!(
+        d.policy.policy_heads(&s.p).await.unwrap(),
+        vec![s.pv.clone()]
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2_000));
+    set_clock(now + 2_000);
+    assert!(
+        d.policy.policy_heads(&s.p).await.unwrap().is_empty(),
+        "lapsed"
+    );
+}

@@ -289,8 +289,9 @@ type Quota<'a> = (&'a dyn Fn(&Pending) -> bool, usize, usize);
 pub(crate) struct Auth {
     /// Per signing key: its trust and source generations when last computed.
     pub fp: BTreeMap<[u8; 32], Vec<u64>>,
-    /// Per signing key: the trust generation step 2 last ran at for its versions.
-    pub trust_gen: BTreeMap<[u8; 32], u64>,
+    /// Per signing key: the trust generation step 2 last ran at for its versions, and the
+    /// key's next validity edge (ms) then, past which step 2 runs again (A5).
+    pub trust_gen: BTreeMap<[u8; 32], (u64, Option<u64>)>,
     /// Per signing key: why its versions are out of force (revoked, or a source unreadable).
     pub revoked: HashMap<[u8; 32], Option<Refused>>,
     pub st7: HashMap<Name, Result<(), Refused>>,
@@ -1217,7 +1218,10 @@ impl Policy {
         {
             self.st().auth_checks += 1;
         }
-        let moved_keys: Vec<([u8; 32], u64)> = {
+        // A key whose trust generation moved, or whose next validity edge the clock passed
+        // (A5), has its versions' step 2 run again.
+        let now = self.inner.trust.now_ms();
+        let moved_keys: Vec<([u8; 32], u64, bool)> = {
             let st = self.st();
             let memo = st.auth.get(p).map(|a| &a.trust_gen);
             st.pol_keys
@@ -1226,12 +1230,17 @@ impl Policy {
                 .flatten()
                 .filter_map(|(k, _)| {
                     let g = self.inner.trust.generation(k);
-                    (memo.and_then(|m| m.get(k)) != Some(&g)).then_some((*k, g))
+                    match memo.and_then(|m| m.get(k)) {
+                        Some((mg, edge)) if *mg == g => {
+                            edge.is_some_and(|u| now >= u).then_some((*k, g, true))
+                        }
+                        _ => Some((*k, g, false)),
+                    }
                 })
                 .collect()
         };
         let mut moved = false;
-        for (k, g) in moved_keys {
+        for (k, g, edge_passed) in moved_keys {
             let stale: Vec<(Name, Bytes)> = {
                 #[allow(unused_mut)]
                 let mut st = self.st();
@@ -1248,9 +1257,9 @@ impl Policy {
                 names
                     .into_iter()
                     .filter(|n| {
-                        st.vers
-                            .get(n)
-                            .is_some_and(|v| !matches!(v.body, Body::Tomb) && v.auth_gen != g)
+                        st.vers.get(n).is_some_and(|v| {
+                            !matches!(v.body, Body::Tomb) && (edge_passed || v.auth_gen != g)
+                        })
                     })
                     .filter_map(|n| {
                         let w = self.inner.objects.store().fetch(&n).ok().flatten()?;
@@ -1273,12 +1282,13 @@ impl Policy {
                     v.auth_gen = g;
                 }
             }
+            let edge = self.inner.trust.recheck_at(&k);
             self.st()
                 .auth
                 .entry(p.clone())
                 .or_default()
                 .trust_gen
-                .insert(k, g);
+                .insert(k, (g, edge));
         }
         self.recompute(p, moved);
         Ok(())

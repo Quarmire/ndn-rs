@@ -201,12 +201,15 @@ impl Trust for ValidatorTrust {
     }
 
     fn recheck_at(&self, key_digest: &[u8; 32]) -> Option<u64> {
+        // Certificate validity is in ns, the policy clock in ms: an edge rounds up, so a
+        // re-judge at it sees the certificate's state past the edge.
+        let ms = |ns: u64| ns.div_ceil(1_000_000);
         let c = self.validator.cert_cache().get_by_key_digest(key_digest)?;
         let now = self.now_ms();
-        if now < c.valid_from {
-            Some(c.valid_from)
-        } else if c.valid_until != u64::MAX && now < c.valid_until {
-            Some(c.valid_until)
+        if now < ms(c.valid_from) {
+            Some(ms(c.valid_from))
+        } else if c.valid_until != u64::MAX && now < ms(c.valid_until) {
+            Some(ms(c.valid_until))
         } else {
             None
         }
