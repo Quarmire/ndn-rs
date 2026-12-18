@@ -350,3 +350,40 @@ async fn pk6_removal_cut_keeps_only_valid_versions() {
         .unwrap_err();
     assert!(is(&e, FixRequest, 42), "{e:?}");
 }
+
+/// L7 (C3): the held-step bound is per `judge` call, across every cut it walks.
+#[tokio::test]
+async fn pk7_the_step_bound_is_per_judge() {
+    let s = setup().await;
+    let d = &s.d;
+    let bo = oid(&n("/bob"), "x");
+    let mut vs = Vec::new();
+    for i in 0..20u8 {
+        vs.push(s.bob.data(&s.pv, &bo, &[i]).await);
+    }
+    let st = stream(&s.pp.bob, &s.p.pid, 0);
+    let cut = |w: u64, (v, wire): &(VersionName, Bytes)| Cut {
+        stream: st.clone(),
+        runs: vec![(1, w)],
+        tips: vec![tip(v, w, wire)],
+    };
+    let mut e2 = entry(vec![cut(19, &vs[18])]);
+    e2.rid = [2; 16];
+    let b = with_removal(with_removal(body(&[]), entry(vec![cut(20, &vs[19])])), e2);
+    let r = s.owner.change(&s.p, b).await;
+    d.take(&[s.pv_wire(), s.owner.wire(r.name())]).await;
+    for (_, w) in &vs {
+        d.take(std::slice::from_ref(w)).await;
+    }
+    d.policy.set_caps(crate::Caps {
+        steps: 25,
+        ..crate::Caps::DEFAULT
+    });
+    let steps = d.policy.walk_steps();
+    let v = d.judge(&vs[0].0).await;
+    assert!(
+        matches!(v, Verdict::Unproven { .. }),
+        "two walks of 19 and 18 steps exceed 25: {v:?}"
+    );
+    assert!(d.policy.walk_steps() - steps <= 26);
+}

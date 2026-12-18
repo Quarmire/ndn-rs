@@ -46,6 +46,21 @@ fn tip_id(t: &crate::wire::Tip) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// The fetch budget's key: the (cut, tip) pair (C3), so one tip under two cuts or entries
+/// spends two budgets.
+fn budget_id(c: &Cut, tid: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(tid);
+    h.update(c.stream.key_digest);
+    h.update(c.stream.pid.encode_to_tlv());
+    h.update(c.stream.lane.to_be_bytes());
+    for (a, b) in &c.runs {
+        h.update(a.to_be_bytes());
+        h.update(b.to_be_bytes());
+    }
+    h.finalize().into()
+}
+
 /// Whether scope `s` covers the oid `pid` (an empty scope covers all).
 fn covers(scope: &[Name], pid: &Name) -> bool {
     scope.iter().any(|s| pid.has_prefix(s))
@@ -162,6 +177,8 @@ impl Policy {
         let name = v.v.name();
         let w = v.v.writer();
         let refused = |e: Refused| (Verdict::Refused(e), Vec::new());
+        // C3: held steps walked by this judge, across every cut.
+        let mut steps = 0usize;
         // 3. Own namespace.
         if v.signer.person != w {
             return refused(refusal::not_own(name, &v.signer.person));
@@ -259,7 +276,7 @@ impl Policy {
             let mut pass = false;
             let mut want = None;
             for (e, _) in &entries {
-                match self.any_cut(v, &e.cuts) {
+                match self.any_cut(v, &e.cuts, &mut steps) {
                     Pass::Yes => pass = true,
                     Pass::Want(n, why) => want = Some((n, why)),
                     Pass::No => {}
@@ -313,7 +330,7 @@ impl Policy {
                     if full.iter().any(|f| exact.contains(f)) {
                         continue;
                     }
-                    match self.any_cut(v, &cuts) {
+                    match self.any_cut(v, &cuts, &mut steps) {
                         Pass::Yes => {}
                         Pass::No => return refused(refusal::revoked(name)),
                         Pass::Want(n, budget) => {
@@ -337,7 +354,7 @@ impl Policy {
                     if lifts(&h, e, lane, v.wseq) {
                         continue;
                     }
-                    match self.any_cut(v, &e.cuts) {
+                    match self.any_cut(v, &e.cuts, &mut steps) {
                         Pass::Yes => {}
                         Pass::No => return refused(refusal::removed(name)),
                         Pass::Want(n, budget) => {
@@ -357,13 +374,13 @@ impl Policy {
     }
 
     /// The best of `cuts` for `v`: any passing passes; else the first that wants something.
-    fn any_cut(&self, v: &Ver, cuts: &[Cut]) -> Pass {
+    fn any_cut(&self, v: &Ver, cuts: &[Cut], steps: &mut usize) -> Pass {
         let mut st = self.st();
         let mut ops = Vec::new();
         let mut want = None;
         let mut out = Pass::No;
         for c in cuts {
-            match pass(&mut st, v, c, &mut ops) {
+            match pass(&mut st, v, c, &mut ops, steps) {
                 Pass::Yes => {
                     out = Pass::Yes;
                     break;
@@ -488,7 +505,7 @@ impl Policy {
 /// C2/C3: whether `v` passes cut `c`: its position lies in a run, and it is a tip of that
 /// run by Name and signed-region digest, or a data-kind version reached from one by
 /// `WPREV` through held envelopes of its stream, each step strictly lower.
-fn pass(st: &mut State, v: &Ver, c: &Cut, ops: &mut Vec<StoreOp>) -> Pass {
+fn pass(st: &mut State, v: &Ver, c: &Cut, ops: &mut Vec<StoreOp>, steps: &mut usize) -> Pass {
     if c.stream != v.stream {
         return Pass::No;
     }
@@ -498,13 +515,13 @@ fn pass(st: &mut State, v: &Ver, c: &Cut, ops: &mut Vec<StoreOp>) -> Pass {
     let name = v.v.name().clone();
     let mut want: Option<(Vec<Name>, Option<Refused>)> = None;
     let caps = st.caps;
-    let mut steps = 0usize;
     for t in c
         .tips
         .iter()
         .filter(|t| (a..=b).contains(&t.wseq) && t.wseq >= v.wseq)
     {
         let tid = tip_id(t);
+        let bid = budget_id(c, &tid);
         if st.chain.get(&name).is_some_and(|s| s.contains(&tid)) {
             return Pass::Yes;
         }
@@ -524,16 +541,16 @@ fn pass(st: &mut State, v: &Ver, c: &Cut, ops: &mut Vec<StoreOp>) -> Pass {
         });
         let Some(tip) = tip_held.cloned() else {
             if !st.vers.contains_key(&t.name) && want.is_none() {
-                want = Some(ask(st, tid, &t.name, caps.budget));
+                want = Some(ask(st, bid, &t.name, caps.budget));
             }
             continue;
         };
         let mut path = vec![t.name.clone()];
         let mut cur = tip;
         loop {
-            steps += 1;
+            *steps += 1;
             st.walk_steps += 1;
-            if steps > caps.steps {
+            if *steps > caps.steps {
                 want.get_or_insert((Vec::new(), None));
                 break;
             }
@@ -564,7 +581,7 @@ fn pass(st: &mut State, v: &Ver, c: &Cut, ops: &mut Vec<StoreOp>) -> Pass {
                 Some(_) => break,
                 None => {
                     if want.is_none() {
-                        want = Some(ask(st, tid, &prev, caps.budget));
+                        want = Some(ask(st, bid, &prev, caps.budget));
                     }
                     break;
                 }
@@ -580,8 +597,8 @@ fn pass(st: &mut State, v: &Ver, c: &Cut, ops: &mut Vec<StoreOp>) -> Pass {
 /// Ask for an unheld link on the path of (cut, tip) `tid`, within the fetch budget. A spent
 /// budget stays spent while the walk stops at the same link; once that link arrives by any
 /// route the walk stops further down and the budget starts again (C3).
-fn ask(st: &mut State, tid: [u8; 32], link: &Name, budget: usize) -> (Vec<Name>, Option<Refused>) {
-    let (asked, stuck) = st.budget.entry(tid).or_default();
+fn ask(st: &mut State, bid: [u8; 32], link: &Name, budget: usize) -> (Vec<Name>, Option<Refused>) {
+    let (asked, stuck) = st.budget.entry(bid).or_default();
     if stuck.as_ref().is_some_and(|s| s != link) {
         asked.clear();
         *stuck = None;
