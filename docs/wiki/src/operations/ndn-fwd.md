@@ -118,6 +118,14 @@ the anchor configured in step 2). Read-only datasets (`*/list`,
 > misplaced key is now rejected at startup with an `unknown field` error
 > rather than being silently ignored.
 
+> **Use a dedicated operator key, not a person's or a namespace's root.** The
+> forwarder checks only that a command's key chains to an anchor in this PIB. It
+> does not read that namespace's trust context, so it never learns of a
+> revocation: a lost or removed device could go on managing this forwarder until
+> its certificate expires. The same holds for `localhop_trust_anchor_pib`.
+> To withdraw an operator, remove its anchor from the PIB and restart the
+> forwarder.
+
 ## Faces and prefixes
 
 Apps register their own prefixes via the IPC face. The operator

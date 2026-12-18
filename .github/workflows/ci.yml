@@ -8,9 +8,10 @@ name: CI
 # targets; rustup auto-installs it on first cargo invocation, so jobs need no
 # explicit toolchain action (the MSRV job overrides deliberately).
 
+# Work lands on the working branch first, so CI runs there too.
 on:
   push:
-    branches: [main]
+    branches: [main, fwd-config-strategy-choices]
   pull_request:
     branches: [main]
   workflow_dispatch:
