@@ -318,3 +318,47 @@ fn builders_are_send_and_small() {
     assert!(std::mem::size_of::<DataBuilder>() <= 256);
     assert!(std::mem::size_of::<InterestBuilder>() <= 256);
 }
+
+/// l0: `ticket_input`'s layout (L9), and `StreamKey`'s order (key digest, `pid`, lane).
+#[test]
+fn l0_ticket_input_layout_and_stream_key_order() {
+    use crate::{Claim, Reservation, StreamKey, ticket_input};
+    let pid = name("/r/doc");
+    let r = Reservation {
+        claim: Claim {
+            stream: StreamKey {
+                key_digest: [0xAB; 32],
+                pid: pid.clone(),
+                lane: 0x0102,
+            },
+            epoch: 0x0304,
+            instance: [0xCD; 16],
+        },
+        first: 0x0506,
+        n: 7,
+        wprev: Some(name("/ignored/by/the/ticket")),
+        not_after_ms: 0x0809,
+    };
+    let mut want = b"ndn-signer/ticket/1".to_vec();
+    want.extend_from_slice(&[0xAB; 32]);
+    want.extend_from_slice(&pid.encode_to_tlv());
+    want.extend_from_slice(&0x0102u16.to_be_bytes());
+    want.extend_from_slice(&0x0304u64.to_be_bytes());
+    want.extend_from_slice(&0x0506u64.to_be_bytes());
+    want.push(7);
+    want.extend_from_slice(&[0xCD; 16]);
+    want.extend_from_slice(&0x0809u64.to_be_bytes());
+    assert_eq!(ticket_input(&r), want);
+    let mut other = r.clone();
+    other.wprev = None;
+    assert_eq!(ticket_input(&other), want, "the ticket binds no WPREV");
+
+    let k = |d: u8, p: &str, lane: u16| StreamKey {
+        key_digest: [d; 32],
+        pid: name(p),
+        lane,
+    };
+    assert!(k(1, "/z", 9) < k(2, "/a", 0), "key digest first");
+    assert!(k(1, "/a", 9) < k(1, "/b", 0), "then pid");
+    assert!(k(1, "/a", 1) < k(1, "/a", 2), "then lane");
+}

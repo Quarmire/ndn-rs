@@ -155,3 +155,26 @@ fn c1_reason_wire() {
         assert_eq!((reason.next(), reason.n()), (class, 0));
     }
 }
+
+/// c2: `ticket_input` (L9) for a fixed reservation, byte for byte.
+#[test]
+fn c2_ticket_input() {
+    use ndn_signer::{Claim, Reservation, StreamKey, ticket_input};
+    let r = Reservation {
+        claim: Claim {
+            stream: StreamKey {
+                key_digest: [0x11; 32],
+                pid: name("/ndn-signer/corpus/pid"),
+                lane: 3,
+            },
+            epoch: 2,
+            instance: [0x22; 16],
+        },
+        first: 65,
+        n: 64,
+        wprev: None,
+        not_after_ms: SIGNATURE_TIME_MS + 60_000,
+    };
+    let fresh = ticket_input(&r);
+    assert_eq!(hex(&fresh), hex(&frozen("ticket.hex", &fresh)));
+}
