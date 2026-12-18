@@ -1168,3 +1168,78 @@ async fn pa42_a_copy_the_pending_set_drops_is_refused() {
         .collect();
     assert_eq!(pending, vec![p2.name().clone()]);
 }
+
+/// L7 (build note 14) through `Policy`: a put killed between the ledger's `signed` record
+/// and the store apply is stored again by `Policy::open`, through `admit`; a replay that
+/// `admit` refuses keeps its ledger record (retried at the next open), its reason in the
+/// evidence ring (L8).
+#[tokio::test]
+async fn pa43_open_replays_own_versions_through_admission() {
+    let s = super::judge::setup().await;
+    let crash = Arc::new(Crash::new());
+    let b = Device::on_store(&s.pp, &s.pp.bob, crash.clone()).await;
+    b.take(&[s.pv_wire()]).await;
+    let bo = oid(&n("/bob"), "x");
+    // Put on `d`, the write that stores the envelope lost.
+    async fn lost_put(
+        d: &Device,
+        crash: &Crash,
+        pv: &VersionName,
+        bo: &ndn_object::Oid,
+    ) -> VersionName {
+        let claim = d.claim(&pv.pid()).await;
+        let draft = |i: u8| ndn_object::Draft {
+            oid: Some(bo.clone()),
+            kind: ndn_object::KIND_DATA_MIN,
+            parents: vec![],
+            policy: Some(pv.clone()),
+            claim: claim.clone(),
+            value: ndn_object::Value::Plain(Bytes::from(vec![i])),
+        };
+        d.objects.put(draft(0)).await.unwrap();
+        let w0 = crash.writes();
+        d.objects.put(draft(1)).await.unwrap();
+        let used = crash.writes() - w0;
+        crash.die_at(crash.writes() + used - 1);
+        let v = d.objects.put(draft(2)).await.unwrap();
+        crash.die_at(u64::MAX);
+        v
+    }
+    let lost = lost_put(&b, &crash, &s.pv, &bo).await;
+    let (keyring, certs, records) = (b.keyring.clone(), b.certs.clone(), b.records.clone());
+    drop(b);
+    let reopen = || {
+        Device::with(
+            &s.pp.bob,
+            keyring.clone(),
+            certs.clone(),
+            crash.clone(),
+            records.clone(),
+            vec![],
+        )
+    };
+    let again = reopen().await;
+    assert!(again.objects.store().fetch(lost.name()).unwrap().is_some());
+    assert!(valid(&again.judge(&lost).await));
+    assert!(again.objects.ledger().pending_all().unwrap().is_empty());
+    // Refused at the replay: Bob's key's chain now ends at a self-made certificate.
+    let lost2 = lost_put(&again, &crash, &s.pv, &oid(&n("/bob"), "y")).await;
+    assert!(again.objects.store().fetch(lost2.name()).unwrap().is_none());
+    drop(again);
+    certs.insert(s.pp.bob.certified_by(&s.pp.bob, 0, u64::MAX));
+    let third = reopen().await;
+    assert_eq!(
+        third.objects.ledger().pending_all().unwrap().len(),
+        1,
+        "kept"
+    );
+    assert!(
+        third
+            .policy
+            .evidence()
+            .iter()
+            .any(|(x, _)| x == lost2.name()),
+        "{:?}",
+        third.policy.evidence()
+    );
+}

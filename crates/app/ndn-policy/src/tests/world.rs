@@ -192,6 +192,64 @@ impl DataStore for Counting {
     }
 }
 
+/// An objects store that drops every write from the `die_at`-th on: a process killed in
+/// the middle of a put (lc2's crash, for `Policy::open`'s replay).
+pub(crate) struct Crash {
+    inner: MemoryStore,
+    writes: AtomicU64,
+    die_at: AtomicU64,
+}
+
+impl Crash {
+    pub(crate) fn new() -> Crash {
+        Crash {
+            inner: MemoryStore::new(),
+            writes: AtomicU64::new(0),
+            die_at: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// Drop every write from the `n`-th (counting from 0) on; `u64::MAX` revives.
+    pub(crate) fn die_at(&self, n: u64) {
+        self.die_at.store(n, Ordering::SeqCst);
+    }
+
+    fn live(&self) -> bool {
+        self.writes.fetch_add(1, Ordering::SeqCst) < self.die_at.load(Ordering::SeqCst)
+    }
+}
+
+impl DataStore for Crash {
+    fn insert(&self, name: Name, wire: Bytes) {
+        if self.live() {
+            self.inner.insert(name, wire)
+        }
+    }
+    fn get(&self, name: &Name) -> Option<Bytes> {
+        self.inner.get(name)
+    }
+    fn scan_under(&self, prefix: &Name, limit: usize) -> Vec<(Name, Bytes)> {
+        self.inner.scan_under(prefix, limit)
+    }
+    fn remove(&self, name: &Name) {
+        if self.live() {
+            self.inner.remove(name)
+        }
+    }
+    fn apply(&self, ops: Vec<StoreOp>) {
+        if self.live() {
+            self.inner.apply(ops)
+        }
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+}
+
 /// The persons and their keys.
 pub(crate) struct People {
     pub o_root: Key,
@@ -286,7 +344,7 @@ pub(crate) struct Device {
     pub validator: Arc<Validator>,
     pub marks: Arc<SuspectMarks>,
     pub records: Arc<Counting>,
-    pub ds: Arc<MemoryStore>,
+    pub ds: Arc<dyn DataStore>,
     pub policy: Policy,
     pub trust_calls: Arc<AtomicU64>,
     instance: u8,
@@ -295,6 +353,11 @@ pub(crate) struct Device {
 impl Device {
     /// A device of `key` knowing every person's context (version 1) and device keys.
     pub(crate) async fn new(people: &People, key: &Key) -> Device {
+        Self::on_store(people, key, Arc::new(MemoryStore::new())).await
+    }
+
+    /// As `new`, over the objects store `ds`.
+    pub(crate) async fn on_store(people: &People, key: &Key, ds: Arc<dyn DataStore>) -> Device {
         let keyring = Arc::new(Keyring::new());
         for root in people.roots.values() {
             keyring.adopt(Arc::new(context(root, 1))).unwrap();
@@ -307,7 +370,7 @@ impl Device {
             key,
             keyring,
             certs,
-            Arc::new(MemoryStore::new()),
+            ds,
             Arc::new(Counting::default()),
             Vec::new(),
         )
@@ -318,7 +381,7 @@ impl Device {
         key: &Key,
         keyring: Arc<Keyring>,
         certs: Arc<CertCache>,
-        ds: Arc<MemoryStore>,
+        ds: Arc<dyn DataStore>,
         records: Arc<Counting>,
         extra: Vec<Arc<dyn RevocationSource>>,
     ) -> Device {
@@ -335,7 +398,7 @@ impl Device {
         )
         .unwrap();
         validator.attach_suspect_marks(Arc::clone(&marks)).unwrap();
-        let store = Store::open(Arc::clone(&ds) as Arc<dyn DataStore>).unwrap();
+        let store = Store::open(Arc::clone(&ds)).unwrap();
         let signer = key.signer();
         let ledger = Arc::new(LocalLedger::open(store, &[signer.public()]).unwrap());
         let objects = Arc::new(

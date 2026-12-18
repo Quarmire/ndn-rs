@@ -539,13 +539,16 @@ impl Policy {
                 st: Mutex::new(st),
             }),
         };
-        // L7: the ledger's records, through admission.
+        // L7: the ledger's records, through admission. Only a stored (or kept) version clears
+        // its record; one pending or refused stays recorded, retried at the next open, so the
+        // lane's last Name is never forgotten (B6.5); `admit` put the reason in the evidence.
         let pend = p.inner.objects.ledger().pending_all()?;
         let mut done = Vec::new();
         for (s, w, wire) in pend {
-            match p.admit(wire).await {
-                Ok(Admitted::Pending { .. }) => {}
-                _ => done.push((s, w)),
+            if let Ok(Admitted::Stored(_) | Admitted::Tombstoned(_) | Admitted::Verified(_)) =
+                p.admit(wire).await
+            {
+                done.push((s, w));
             }
         }
         p.inner.objects.replayed(&done);

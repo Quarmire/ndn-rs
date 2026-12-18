@@ -252,6 +252,9 @@ with `oid` = `ObjectRoot` ‖ readable components.
 
 ```rust
 impl Policy {
+    // Replays the ledger's recorded own versions the store lost through `admit` (L7); a
+    // record clears only once its version is stored, so a refused or pending one is retried
+    // at the next open (its reason in `evidence`).
     pub async fn open(objects, records, trust, revocations) -> Result<Self, Refused>;
     pub async fn admit(&self, wire: Bytes) -> Result<Admitted, Refused>;  // the only entry
     pub async fn admit_from(&self, wire: Bytes, face: Option<u64>) -> Result<Admitted, Refused>;
