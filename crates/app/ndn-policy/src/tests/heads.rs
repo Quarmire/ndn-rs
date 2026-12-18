@@ -448,3 +448,36 @@ async fn ph7_missing_parents_are_bounded_per_writer() {
     assert_eq!(from_bob, 8, "at most 8 per writer");
     assert!(h.missing_parents.len() <= 64);
 }
+
+/// M2 (§4.5, H5): a shown head is withdrawn at the next `refresh` when authority moves (the
+/// owner removes its writer) or its writer's key is revoked, with no `judge` or `heads` call
+/// on that object.
+#[tokio::test]
+async fn ph8_authority_moves_withdraw_without_a_read() {
+    use super::authority::{removal, with_removal};
+    let s = super::judge::setup().await;
+    let d = &s.d;
+    let other = Device::new(&s.pp, &s.pp.k1).await;
+    let bo = oid(&n("/bob"), "x");
+    let (_, bw) = s.bob.data(&s.pv, &bo, b"x").await;
+    for dev in [d, &other] {
+        dev.take(&[s.pv_wire(), bw.clone()]).await;
+        assert_eq!(
+            dev.policy.heads(&s.p, &bo.pid()).await.unwrap().all.len(),
+            1
+        );
+        assert!(dev.policy.take_withdrawn().is_empty());
+    }
+    // The owner removes Bob.
+    let r = s
+        .owner
+        .change(&s.p, with_removal(body(&[]), removal("/bob", 1, None)))
+        .await;
+    d.take(&[s.owner.wire(r.name())]).await;
+    d.policy.refresh().await.unwrap();
+    assert_eq!(d.policy.take_withdrawn(), vec![(s.p.clone(), bo.pid())]);
+    // Bob's key revoked by his context.
+    other.adopt(revoking(&s.pp.roots["bob"], 2, &s.pp.bob, &[]));
+    other.policy.refresh().await.unwrap();
+    assert_eq!(other.policy.take_withdrawn(), vec![(s.p.clone(), bo.pid())]);
+}

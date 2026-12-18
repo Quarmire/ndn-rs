@@ -375,6 +375,8 @@ pub(crate) struct State {
     /// `take_withdrawn`'s queue and its members.
     pub withdrawn: VecDeque<(PolicyId, Name)>,
     pub withdrawn_set: HashSet<(PolicyId, Name)>,
+    /// Per policy with valid versions: what their verdicts read (M2).
+    pub watch: HashMap<PolicyId, crate::heads::Watch>,
     /// ph4: every rank digest equal.
     #[cfg(test)]
     pub tie: bool,
@@ -1119,8 +1121,10 @@ impl Policy {
         }
     }
 
-    /// Index what was stored meanwhile (own puts, L7 replays), retry the pending set, and
-    /// return the root report's undismissed entries (elsewhere empty).
+    /// Index what was stored meanwhile (own puts, L7 replays), retry the pending set,
+    /// re-judge the valid versions whose authority or writer key moved (withdrawing those
+    /// refused now, §4.5), and return the root report's undismissed entries (elsewhere
+    /// empty).
     pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused> {
         let cursor = self.st().cursor;
         let (names, next) = self.inner.objects.admitted_since(cursor);
@@ -1151,6 +1155,16 @@ impl Policy {
         };
         for p in retry {
             let _ = self.admit_from(p.wire, p.face).await;
+        }
+        let ps: BTreeSet<PolicyId> = {
+            let mut st = self.st();
+            let ps: BTreeSet<PolicyId> = st.heads.keys().map(|(p, _)| p.clone()).collect();
+            st.watch.retain(|p, _| ps.contains(p));
+            ps
+        };
+        for p in ps {
+            self.ensure_auth(&p).await?;
+            self.recheck(&p).await;
         }
         let tainted = {
             let mut st = self.st();
