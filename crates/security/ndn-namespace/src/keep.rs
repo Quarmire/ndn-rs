@@ -213,7 +213,12 @@ pub fn keep(
     // of it. The version holds for this run whether or not it is stored:
     // the host is told of it, and of what it changes about the device's
     // membership, either way.
-    let stored = store_and_publish(p, ctx, data);
+    let follow = if how == ContextChange::Adopt {
+        Follow::ByCaller
+    } else {
+        Follow::Spawned
+    };
+    let stored = store_and_publish(p, ctx, data, follow);
     crate::membership::kept(p, ctx, how);
     Ok(Kept { stored, ca })
 }
@@ -235,7 +240,7 @@ pub fn keep_walked(
     if p.keyring().version_of(ctx.namespace()).is_none() {
         return Err(forgotten_meanwhile(ctx));
     }
-    store_and_publish(p, ctx, data)
+    store_and_publish(p, ctx, data, Follow::ByCaller)
 }
 
 /// The refusal of keeping `ctx`, whose namespace was forgotten
@@ -261,6 +266,7 @@ fn store_and_publish(
     p: &Participant,
     ctx: &SignedTrustContext,
     data: &Data,
+    follow: Follow,
 ) -> Result<String, TrustRefusal> {
     let not_stored = |e: String| {
         refuse(
@@ -290,6 +296,10 @@ fn store_and_publish(
         }
     }
     let stored = p.store().persist(ctx, data).map_err(not_stored)?;
+    // The root device serves every encryption packet its operations signed
+    // for this version (durable, then served) before the version is
+    // announced: a node that takes the version finds them all.
+    crate::enc_device::publish_outbox(p, ctx);
     if let Some(publisher) = p.publisher() {
         publisher.publish(ctx, data);
     }
@@ -299,10 +309,24 @@ fn store_and_publish(
     // The manifests of its cuts: served from the store, the missing ones
     // fetched by full name.
     crate::cut_manifests::keep(p.engine(), &p.store, p.publisher(), ctx);
-    // Its person encryption packets: the root device publishes what its
-    // operations signed; any other node fetches and keeps them.
-    crate::enc_device::kept(p, ctx);
+    // Any other node fetches and keeps the version's encryption packets: on
+    // a task, or awaited by the adoption that kept it.
+    if follow == Follow::Spawned {
+        crate::enc_device::kept(p, ctx.namespace());
+    }
     Ok(stored)
+}
+
+/// How keeping a version follows its encryption packets on a node other
+/// than the root device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    /// On a task, logged ([`crate::enc_device::kept`]).
+    Spawned,
+    /// Not here: an adoption awaits it once kept ([`adopt_link`],
+    /// [`adopt_introduced`]); a walked version leaves it to the version it
+    /// leads to.
+    ByCaller,
 }
 
 /// Keep a context adopted into the keyring by link: stored and published,
@@ -357,10 +381,29 @@ pub fn keep_adopted(
 /// keep it: stored and published. Every fetch an adoption makes
 /// ([`AnchorLink::fetches`]) goes to the forwarders serving the namespace,
 /// not to this device's own publisher, and never takes a pointer this
-/// device cached.
+/// device cached. The namespace's encryption packets are then fetched,
+/// validated and kept before it answers ([`crate::enc_device`]).
 pub async fn adopt_link(
     p: &Participant,
     link: &AnchorLink,
+) -> Result<AdoptedContextInfo, TrustRefusal> {
+    adopt_link_following(p, link, Follow::ByCaller).await
+}
+
+/// [`adopt_link`] on the way to an enrolment: the encryption packets are
+/// followed on a task, so the enrolment (whose SUCCESS carries its grant)
+/// never waits for them.
+pub(crate) async fn adopt_link_to_enroll(
+    p: &Participant,
+    link: &AnchorLink,
+) -> Result<AdoptedContextInfo, TrustRefusal> {
+    adopt_link_following(p, link, Follow::Spawned).await
+}
+
+async fn adopt_link_following(
+    p: &Participant,
+    link: &AnchorLink,
+    follow: Follow,
 ) -> Result<AdoptedContextInfo, TrustRefusal> {
     let _one_change = p.context_change.lock().await;
     // A fetched context must come from the forwarders serving the
@@ -392,7 +435,16 @@ pub async fn adopt_link(
         // adoption of it (a fork recorded included) is answered.
         clear_marks_of(p, &link.namespace);
     }
-    keep_adopted(p, &adopted, &link.expected_fingerprint)
+    let kept = keep_adopted(p, &adopted, &link.expected_fingerprint)?;
+    drop(_one_change);
+    match follow {
+        // Its encryption packets, fetched over the routes it was adopted
+        // over and validated, are kept before the adoption answers: a
+        // recovery that adopted the namespace opens what its network serves.
+        Follow::ByCaller => crate::enc_device::follow_adopted(p, &link.namespace).await,
+        Follow::Spawned => crate::enc_device::kept(p, &link.namespace),
+    }
+    Ok(kept)
 }
 
 /// Remove every offline mark of `namespace` (under `context_change`); what
@@ -507,7 +559,11 @@ pub async fn adopt_introduced(
         );
         adopt_refusal(&e)
     })?;
-    keep_adopted(p, &adopted, &link.expected_fingerprint)
+    let kept = keep_adopted(p, &adopted, &link.expected_fingerprint)?;
+    // Adopted with no network: its encryption packets are followed on a
+    // task, whenever the network serves them.
+    crate::enc_device::kept(p, &link.namespace);
+    Ok(kept)
 }
 
 /// Keep `update`, adopted into the keyring by a refresh or from the

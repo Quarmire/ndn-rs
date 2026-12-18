@@ -427,6 +427,20 @@ impl RecoverySeed {
         keys.open_escrowed(&ndn_security::RecoverySeedRef(&self.0), escrow_key, grants)
     }
 
+    /// The person keys [`Self::open_escrowed`] would keep from `grants`,
+    /// keeping nothing ([`ndn_security::EncKeys::escrow_opens`]).
+    pub fn escrow_opens(
+        &self,
+        escrow_key: &Name,
+        grants: &[(Data, ndn_security::PersonEncKey)],
+    ) -> Result<Vec<Name>, ndn_refusal::Refused> {
+        ndn_security::EncKeys::escrow_opens(
+            &ndn_security::RecoverySeedRef(&self.0),
+            escrow_key,
+            grants,
+        )
+    }
+
     fn pkcs8(&self) -> Result<Zeroizing<Vec<u8>>, RecoveryError> {
         ndn_security::safebag::ed25519_seed_to_pkcs8(&self.0)
             .map(Zeroizing::new)

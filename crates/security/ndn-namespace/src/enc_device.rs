@@ -278,25 +278,29 @@ fn route_to(engine: &ForwarderEngine, ns: &Name) -> Vec<u64> {
     faces
 }
 
-/// Check every namespace this device holds a delivery key in: it holds the
-/// current person key, else it fetches the grants and opens its own. What
-/// still does not hold it, with why (`enc-grant-missing`, `enc-*`).
+/// Check every namespace this node keeps (the root device's aside): it
+/// keeps the certificate of every person and escrow key the held version
+/// lists and the grants the newest set it keeps of each names, and, holding
+/// a delivery key of it, holds the current person key; else it follows the
+/// namespace once (each fetch bounded by its Interest lifetime), and what
+/// it still lacks waits for the next check. What still does not hold the
+/// current key, with why (`enc-grant-missing`, `enc-*`).
 pub async fn ensure_current(p: &Participant) -> Vec<(Name, Refused)> {
     let follower = Follower::of(p);
-    let Some(keys) = &follower.keys else {
-        return Vec::new();
-    };
-    let held = keys.held().unwrap_or_default();
+    let held = follower
+        .keys
+        .as_ref()
+        .and_then(|keys| keys.held().ok())
+        .unwrap_or_default();
     let mut missing = Vec::new();
     for ctx in p.keyring().contexts() {
         let ns = ctx.namespace();
-        if p.ca_for(ns).is_some() || !held.iter().any(|(k, _)| is_delivery_of(ns, k)) {
+        if p.ca_for(ns).is_some() {
             continue;
         }
-        let Some(current) = listed(&ctx) else {
-            continue;
-        };
-        if held.iter().any(|(k, _)| *k == current) {
+        let lacks_key = held.iter().any(|(k, _)| is_delivery_of(ns, k))
+            && listed(&ctx).is_some_and(|current| !held.iter().any(|(k, _)| *k == current));
+        if !lacks_key && follower.keeps_all_listed(ns, &ctx) {
             continue;
         }
         if let Err(e) = follower.follow(ns).await {
@@ -306,24 +310,48 @@ pub async fn ensure_current(p: &Participant) -> Vec<(Name, Refused)> {
     missing
 }
 
-/// After `ctx` was kept (stored and published) on `p`: the root device
-/// publishes its outbox; any other node keeps the namespace's encryption
-/// packets and opens its grant (on a task: logged).
-pub(crate) fn kept(p: &Participant, ctx: &SignedTrustContext) {
-    let ns = ctx.namespace().clone();
-    if p.ca_for(&ns).is_some() {
-        crate::root::enc::drain(p.store(), p.publisher(), &ns);
+/// Before `ctx` is published on `p`: the root device of its namespace
+/// moves what its operations signed out of the outbox (durable for
+/// serving first) and serves it, so the version is announced only once
+/// every packet it lists is servable.
+pub(crate) fn publish_outbox(p: &Participant, ctx: &SignedTrustContext) {
+    let ns = ctx.namespace();
+    if p.ca_for(ns).is_some() {
+        crate::root::enc::drain(p.store(), p.publisher(), ns);
+    }
+}
+
+/// After a version of `ns` was kept on `p`, a node other than its root
+/// device keeps the namespace's encryption packets and opens its grant, on
+/// a task (logged).
+pub(crate) fn kept(p: &Participant, ns: &Name) {
+    if p.ca_for(ns).is_some() {
         return;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
     let follower = Follower::of(p);
+    let ns = ns.clone();
     runtime.spawn(async move {
         if let Err(e) = follower.follow(&ns).await {
             tracing::warn!(target: "security", namespace = %ns, error = %e, "this device does not hold the person encryption key yet; the root device's catch-up pass grants it");
         }
     });
+}
+
+/// [`kept`], awaited: once `ns` is adopted by link, its encryption packets
+/// are fetched over the routes it was adopted over, validated and kept
+/// before the adoption answers (each fetch bounded by its Interest
+/// lifetime). What is not kept is logged; the next [`ensure_current`]
+/// follows again.
+pub(crate) async fn follow_adopted(p: &Participant, ns: &Name) {
+    if p.ca_for(ns).is_some() {
+        return;
+    }
+    if let Err(e) = Follower::of(p).follow(ns).await {
+        tracing::warn!(target: "security", namespace = %ns, error = %e, "this device does not hold the person encryption key yet; the root device's catch-up pass grants it");
+    }
 }
 
 /// Record, in `p`'s store, the certificate of every admin and member device
@@ -603,6 +631,43 @@ impl Follower {
             .contexts()
             .into_iter()
             .find(|c| c.namespace() == ns)
+    }
+
+    /// Whether this node keeps the certificate of every person and escrow
+    /// key `ctx` lists, and of each person key the grants the newest set it
+    /// keeps names (the escrow grants among them).
+    fn keeps_all_listed(&self, ns: &Name, ctx: &SignedTrustContext) -> bool {
+        let kept: Vec<Data> = self
+            .store
+            .stored_enc_packets(ns)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|wire| Data::decode(wire).ok())
+            .collect();
+        let keeps = |name: &Name| kept.iter().any(|d| *d.name == *name);
+        ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION)
+            .chain(ctx.keys_with_role(KeyRole::ESCROW))
+            .all(|key| {
+                if !kept.iter().any(|d| d.name.has_prefix(key)) {
+                    return false;
+                }
+                if ndn_security::is_escrow_key_name(ns, key) {
+                    return true;
+                }
+                let sets = set_prefix(ns, key);
+                let Some(set) = kept
+                    .iter()
+                    .filter(|d| d.name.has_prefix(&sets))
+                    .max_by(|a, b| a.name.cmp(&b.name))
+                else {
+                    return false;
+                };
+                set.content()
+                    .cloned()
+                    .unwrap_or_default()
+                    .chunks(16)
+                    .all(|r| keeps(&crate::root::enc::grant_name_of(ns, key, r)))
+            })
     }
 
     /// Keep the certificates, grant sets and grants of every person and

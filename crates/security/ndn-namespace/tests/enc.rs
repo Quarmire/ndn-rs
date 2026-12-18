@@ -119,10 +119,21 @@ impl SecretSource for Secrets {
     }
 }
 
-/// The running device on a PIB: a participant, or nothing running.
+/// The running device on a PIB: a participant, or nothing running. `hub`:
+/// the engine a recovery's first contact links to, routing `prefixes` there
+/// (as a daemon's `dial-recovery` does) until the recovery unroutes them.
 struct Running {
     pib: PathBuf,
     p: Option<Arc<Participant>>,
+    hub: Option<FirstContact>,
+}
+
+/// What a recovery's first contact reaches: the Hub's engine, and the
+/// prefixes routed toward it.
+#[derive(Clone)]
+struct FirstContact {
+    hub: ForwarderEngine,
+    prefixes: Vec<Name>,
 }
 
 #[async_trait::async_trait]
@@ -136,6 +147,7 @@ impl RunningDevice for Running {
             Some(p) => Reach::Running(Box::new(Session {
                 pib: self.pib.clone(),
                 p: Arc::clone(p),
+                hub: self.hub.clone(),
             })),
             None => Reach::NotRunning {
                 error: "nothing listens".into(),
@@ -147,6 +159,7 @@ impl RunningDevice for Running {
 struct Session {
     pib: PathBuf,
     p: Arc<Participant>,
+    hub: Option<FirstContact>,
 }
 
 fn refused(refusal: TrustRefusal) -> RootError {
@@ -200,13 +213,28 @@ impl DeviceSession for Session {
         _namespace: &Name,
         endpoints: &[std::net::SocketAddr],
     ) -> Result<Vec<RecoveryLink>, RootError> {
+        if let Some(contact) = &self.hub {
+            let face = join(self.p.engine(), &contact.prefixes, &contact.hub, &[]);
+            return Ok(vec![RecoveryLink(face.0.to_string())]);
+        }
         Ok(endpoints
             .iter()
             .map(|e| RecoveryLink(e.to_string()))
             .collect())
     }
 
-    async fn unroute(&self, _namespace: &Name, _links: &[RecoveryLink]) {}
+    async fn unroute(&self, _namespace: &Name, links: &[RecoveryLink]) {
+        let Some(contact) = &self.hub else {
+            return;
+        };
+        let fib = self.p.engine().fib();
+        for RecoveryLink(face) in links {
+            let face = ndn_transport::FaceId(face.parse().unwrap());
+            for prefix in &contact.prefixes {
+                fib.remove_nexthop(prefix, face);
+            }
+        }
+    }
 }
 
 // ── a device's keys ────────────────────────────────────────────────────────
@@ -352,8 +380,13 @@ fn participant(
 }
 
 /// Join `a` and `b` by one face each; `a` routes `to_b` toward `b`, `b`
-/// routes `to_a` toward `a`.
-fn join(a: &ForwarderEngine, to_b: &[Name], b: &ForwarderEngine, to_a: &[Name]) {
+/// routes `to_a` toward `a`. `a`'s face.
+fn join(
+    a: &ForwarderEngine,
+    to_b: &[Name],
+    b: &ForwarderEngine,
+    to_a: &[Name],
+) -> ndn_transport::FaceId {
     let cancel = CancellationToken::new();
     let a_id = a.faces().alloc_id();
     let (a_face, a_handle) = InProcFace::new(a_id, 256);
@@ -376,6 +409,7 @@ fn join(a: &ForwarderEngine, to_b: &[Name], b: &ForwarderEngine, to_a: &[Name]) 
     for name in to_a {
         b.fib().add_nexthop(name, b_id, 0);
     }
+    a_id
 }
 
 /// Remove `engine`'s upstream routes of the namespace (the link to a
@@ -517,6 +551,7 @@ impl Root {
         Running {
             pib: self.pib.clone(),
             p: Some(Arc::clone(&self.p)),
+            hub: None,
         }
     }
 
@@ -1500,6 +1535,7 @@ async fn e10_grants_signed_while_the_daemon_is_stopped_publish_at_its_next_start
     let stopped = Running {
         pib: dir.path().to_path_buf(),
         p: None,
+        hub: None,
     };
     let plan =
         ndn_namespace::root::revoke::plan(dir.path(), None, &phone_key_holder.identity, None, None)
@@ -1843,6 +1879,7 @@ async fn e7_e8_escrow_refusals_and_warnings() {
     let none = Running {
         pib: dir.path().to_path_buf(),
         p: None,
+        hub: None,
     };
     let before = read_stored_context(dir.path(), &ns())
         .unwrap()
@@ -1966,6 +2003,7 @@ async fn replacement(
         Running {
             pib: pib.to_path_buf(),
             p: Some(p),
+            hub: None,
         },
         engine,
     )
@@ -2505,6 +2543,7 @@ async fn i5_a_context_listing_a_key_without_rule_g_still_recovers() {
     let none = Running {
         pib: dir.path().to_path_buf(),
         p: None,
+        hub: None,
     };
     let kit = ndn_namespace::root::kit::create(
         kit(dir.path(), KitFormat::Words, false),
@@ -2552,6 +2591,7 @@ async fn i6_renewal_reissues_the_escrow_certificate_too() {
     let none = Running {
         pib: dir.path().to_path_buf(),
         p: None,
+        hub: None,
     };
     let made = ndn_namespace::root::kit::create(
         kit(dir.path(), KitFormat::Words, true),
@@ -2663,6 +2703,308 @@ fn keeps_all(from: &Path, to: &Path) -> bool {
     !want.is_empty() && want.is_subset(&kept_enc_names(to))
 }
 
+/// R52: Bob's namespace of `kind`, with a kit of `format` made with escrow
+/// and no rotation after it, and his Hub: a node that adopted his context
+/// before the kit and took the kit's version by a refresh, as in normal
+/// operation (no route, wait or fetch made for the test). With
+/// `version_alone`, the Hub reached only the root's trust contexts while it
+/// took the version (its follow then fetched nothing), and reaches all of
+/// the root again afterwards. `key`: the person key, `before`: what the
+/// root device's `agree` answered for it.
+struct KitThenLoss {
+    root: Option<Root>,
+    root_dir: TempDir,
+    hub_dir: TempDir,
+    hub: Arc<Participant>,
+    hub_engine: ForwarderEngine,
+    _kit_dir: TempDir,
+    words: String,
+    kit: KitSpec,
+    envelope: ndn_trust_envelope::TrustEnvelope,
+    link: ndn_cert::AnchorLink,
+    key: Name,
+    escrow: Name,
+    before: Vec<Result<[u8; 32], String>>,
+}
+
+async fn kit_then_loss(kind: Kind, format: KitFormat, version_alone: bool) -> KitThenLoss {
+    let dir = tempfile::tempdir().unwrap();
+    let made = init_as(dir.path(), kind).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+    let hub_dir = tempfile::tempdir().unwrap();
+    let (hub, hub_engine) = replacement(hub_dir.path(), Some(&root.engine)).await;
+    let hub_p = hub.p.clone().unwrap();
+    let link = ndn_cert::AnchorLink::from_envelope(&made.fingerprint_link).unwrap();
+    ndn_namespace::keep::adopt_link(&hub_p, &link)
+        .await
+        .expect("the hub adopts");
+    let kit_dir = tempfile::tempdir().unwrap();
+    let mut request = kit(dir.path(), format, true);
+    let kit_spec = match format {
+        KitFormat::File => {
+            let path = kit_dir.path().join("bob.kit");
+            request.out = Some(path.clone());
+            KitSpec::File(path)
+        }
+        _ => KitSpec::Words,
+    };
+    let made_kit = ndn_namespace::root::kit::create(
+        request,
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("an escrow kit");
+    assert!(made_kit.enc.is_none(), "the kit rotates nothing");
+    let heard = version_alone.then(|| {
+        // The Hub reaches the root's trust contexts alone: everything else
+        // under the namespace is Nacked at once, and heard.
+        drop_upstream(&hub_engine);
+        join(
+            &hub_engine,
+            &[ndn_cert::rdr_prefix(&ns())],
+            &root.engine,
+            &[],
+        );
+        hearing_nacker(&hub_engine, &ns())
+    });
+    ndn_namespace::refresh::refresh_contexts(&hub_p, Some(ns()))
+        .await
+        .expect("the hub refreshes");
+    assert_eq!(
+        hub_p.keyring().version_of(&ns()),
+        Some(made_kit.version),
+        "the hub took the kit's version"
+    );
+    if let Some((nacker, heard)) = heard {
+        // Its follow asked for the person key's grant set and the escrow
+        // key's certificate, its last fetches (each Nacked): it is over.
+        // Then the Hub reaches the root again.
+        let set = grants_of(&key).append_component(ndn_packet::NameComponent::keyword(
+            Bytes::from_static(b"set"),
+        ));
+        let escrow = made_kit.escrow.clone().expect("escrow listed");
+        until(
+            "the hub's follow asked for the grant set and escrow certificate",
+            || {
+                let heard = heard.lock();
+                heard.iter().any(|n| n.has_prefix(&set))
+                    && heard.iter().any(|n| n.has_prefix(&escrow))
+            },
+        )
+        .await;
+        hub_engine.fib().remove_nexthop(&ns(), nacker);
+        join(&hub_engine, &[ns()], &root.engine, &[]);
+    }
+    let before = agreed(dir.path(), std::slice::from_ref(&key));
+    assert!(before[0].is_ok(), "the root device agrees: {before:?}");
+    KitThenLoss {
+        root: Some(root),
+        root_dir: dir,
+        hub_dir,
+        hub: hub_p,
+        hub_engine,
+        _kit_dir: kit_dir,
+        words: made_kit
+            .words
+            .as_ref()
+            .map(|w| w.to_words().to_string())
+            .unwrap_or_default(),
+        kit: kit_spec,
+        envelope: made.fingerprint_link.clone(),
+        link,
+        key,
+        escrow: made_kit.escrow.clone().expect("escrow listed"),
+        before,
+    }
+}
+
+/// [`nacker`] under `prefix`, recording the name of every Interest it
+/// Nacks.
+fn hearing_nacker(
+    engine: &ForwarderEngine,
+    prefix: &Name,
+) -> (ndn_transport::FaceId, Arc<Mutex<Vec<Name>>>) {
+    let id = engine.faces().alloc_id();
+    let (face, handle) = InProcFace::new(id, 64);
+    engine.add_face(face, CancellationToken::new());
+    engine.fib().add_nexthop(prefix, id, 0);
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let producer = ndn_app::Producer::from_handle(handle, prefix.clone());
+    let record = Arc::clone(&heard);
+    tokio::spawn(async move {
+        let _ = producer
+            .serve(move |interest, responder| {
+                record.lock().push((*interest.name).clone());
+                async move {
+                    let _ = responder.nack(ndn_packet::NackReason::NoRoute).await;
+                }
+            })
+            .await;
+    });
+    (id, heard)
+}
+
+impl KitThenLoss {
+    /// Every device of Bob is lost: the root stops, and the Hub's link to
+    /// it goes down with it.
+    async fn lose_every_device(&mut self) {
+        self.root.take().unwrap().stop().await;
+        drop_upstream(&self.hub_engine);
+    }
+
+    /// Recover onto the empty directory `pib` over the network: a new
+    /// computer whose only route is the recovery's first contact with the
+    /// Hub, routing `prefixes`. An ordinary namespace's link is adopted
+    /// first over the same first contact, as the person's agent does.
+    async fn recover_onto(
+        &self,
+        pib: &Path,
+        prefixes: Vec<Name>,
+    ) -> Result<ndn_namespace::root::recover::Recovered, RootError> {
+        let (mut running, _engine) = replacement(pib, None).await;
+        running.hub = Some(FirstContact {
+            hub: self.hub_engine.clone(),
+            prefixes,
+        });
+        if !self.link.is_self_certifying() {
+            let Ok(Reach::Running(session)) = running.reach().await else {
+                unreachable!()
+            };
+            let links = session.route(&ns(), &[]).await.unwrap();
+            ndn_namespace::keep::adopt_link(running.p.as_ref().unwrap(), &self.link)
+                .await
+                .expect("the new computer adopts the link");
+            session.unroute(&ns(), &links).await;
+        }
+        let secrets = Secrets::default();
+        *secrets.words.lock() = Some(self.words.clone());
+        let mut request = recover_request(pib, OldRoot::Destroyed, &self.envelope);
+        request.kit = self.kit.clone();
+        request.from = RecoverFrom::Network {
+            endpoints: vec!["127.0.0.1:9".parse().unwrap()],
+        };
+        request.from_held = false;
+        ndn_namespace::root::recover::recover(request, &running, &secrets).await
+    }
+}
+
+/// R52 (gap 1): once the root device has published the version listing
+/// the escrow key, with no rotation after it, the Hub keeps the escrow
+/// key's certificate and every grant the root serves (the escrow grants
+/// among them): taken as it takes the version, and, when its follow then
+/// reached nothing, by the next periodic check ([`ensure_current`]), which
+/// follows a namespace whose held version lists a key whose packets this
+/// node lacks.
+///
+/// [`ensure_current`]: ndn_namespace::enc_device::ensure_current
+#[tokio::test(flavor = "multi_thread")]
+async fn r52_the_hub_keeps_the_escrow_packets_with_no_rotation() {
+    for kind in KINDS {
+        let mut s = kit_then_loss(kind, KitFormat::Words, false).await;
+        let (root, hub) = (
+            s.root_dir.path().to_path_buf(),
+            s.hub_dir.path().to_path_buf(),
+        );
+        let escrow = s.escrow.clone();
+        until(
+            "the hub keeps every packet the root serves, the escrow certificate among them",
+            || keeps_all(&root, &hub) && kept_enc_names(&hub).iter().any(|n| n.has_prefix(&escrow)),
+        )
+        .await;
+        s.lose_every_device().await;
+
+        let mut s = kit_then_loss(kind, KitFormat::Words, true).await;
+        let (root, hub) = (
+            s.root_dir.path().to_path_buf(),
+            s.hub_dir.path().to_path_buf(),
+        );
+        assert!(
+            !kept_enc_names(&hub).iter().any(|n| n.has_prefix(&s.escrow)),
+            "{kind:?}: the hub's follow reached nothing as it took the version"
+        );
+        let missing = ndn_namespace::enc_device::ensure_current(&s.hub).await;
+        assert!(missing.is_empty(), "{kind:?}: {missing:?}");
+        assert!(
+            keeps_all(&root, &hub) && kept_enc_names(&hub).iter().any(|n| n.has_prefix(&s.escrow)),
+            "{kind:?}: the periodic check kept every packet the root serves: {:?} of {:?}",
+            kept_enc_names(&hub),
+            kept_enc_names(&root)
+        );
+        // Holding them all, the next check fetches nothing again.
+        drop_upstream(&s.hub_engine);
+        let heard = hearing_nacker(&s.hub_engine, &ns()).1;
+        ndn_namespace::enc_device::ensure_current(&s.hub).await;
+        assert!(heard.lock().is_empty(), "{kind:?}: {:?}", heard.lock());
+        s.lose_every_device().await;
+    }
+}
+
+/// R52: a kit made with escrow, every device lost with no rotation in
+/// between, recovered onto an empty computer over the network (its only
+/// route the recovery's first contact with the Hub): `agree` with the old
+/// person key answers what the root device answered before. Both
+/// namespace kinds, word and file kits.
+#[tokio::test(flavor = "multi_thread")]
+async fn r52_an_escrow_kit_with_no_rotation_recovers_onto_an_empty_computer() {
+    for kind in KINDS {
+        for format in [KitFormat::Words, KitFormat::File] {
+            let mut s = kit_then_loss(kind, format, false).await;
+            let hub = s.hub_dir.path().to_path_buf();
+            let escrow = s.escrow.clone();
+            // What the Hub takes in normal operation, by state.
+            until("the hub keeps the escrow certificate", || {
+                kept_enc_names(&hub).iter().any(|n| n.has_prefix(&escrow))
+            })
+            .await;
+            s.lose_every_device().await;
+            let new = tempfile::tempdir().unwrap();
+            s.recover_onto(new.path(), ndn_cert::recovery_prefixes(&ns()))
+                .await
+                .unwrap_or_else(|e| panic!("{kind:?} {format:?}: {e:?}"));
+            assert_eq!(
+                agreed(new.path(), std::slice::from_ref(&s.key)),
+                s.before,
+                "{kind:?} {format:?}: agree answers as before the loss"
+            );
+        }
+    }
+}
+
+/// R52: a recovery with an escrow kit whose network serves no escrow grant
+/// (its first contact routes the trust contexts alone) is refused, naming
+/// what is missing, rather than recovering while opening nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn r52_an_escrow_recovery_reaching_no_escrow_grant_is_refused() {
+    for kind in KINDS {
+        let mut s = kit_then_loss(kind, KitFormat::Words, false).await;
+        let hub = s.hub_dir.path().to_path_buf();
+        let escrow = s.escrow.clone();
+        until("the hub keeps the escrow certificate", || {
+            kept_enc_names(&hub).iter().any(|n| n.has_prefix(&escrow))
+        })
+        .await;
+        s.lose_every_device().await;
+        let new = tempfile::tempdir().unwrap();
+        let refused = s
+            .recover_onto(new.path(), vec![ndn_cert::rdr_prefix(&ns())])
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{kind:?}: recovered while opening nothing"));
+        assert_eq!(
+            refused.refusal.code, "escrow-grants-missing",
+            "{kind:?}: {refused:?}"
+        );
+        assert!(
+            refused.refusal.reason.contains(&s.key.to_string()),
+            "{kind:?}: names the key: {}",
+            refused.refusal.reason
+        );
+    }
+}
+
 /// e7 (escrow off): a kit made without escrow opens no grant.
 #[tokio::test(flavor = "multi_thread")]
 async fn e7_a_kit_without_escrow_lists_no_escrow_key() {
@@ -2671,6 +3013,7 @@ async fn e7_a_kit_without_escrow_lists_no_escrow_key() {
     let none = Running {
         pib: dir.path().to_path_buf(),
         p: None,
+        hub: None,
     };
     let made = ndn_namespace::root::kit::create(
         kit(dir.path(), KitFormat::Words, false),

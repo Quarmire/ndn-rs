@@ -66,6 +66,17 @@ pub fn rdr_prefix(namespace: &Name) -> Name {
         )))
 }
 
+/// The prefixes a recovery's first contact with a Hub endpoint routes over
+/// its link, for as long as the recovery runs: the whole namespace — its
+/// trust contexts (`<ns>/32=trust-context`), its encryption packets
+/// (`<ns>/32=enc`: person and escrow certificates, grant sets, grants) and
+/// the issuer certificates they validate through (the CA's and the admin
+/// devices', under `<ns>`). Hints only: everything fetched over it is
+/// validated before it is kept.
+pub fn recovery_prefixes(namespace: &Name) -> Vec<Name> {
+    vec![namespace.clone()]
+}
+
 /// The RDR metadata name: `/<namespace>/32=trust-context/32=metadata`. The
 /// versioned context itself is named by [`SignedTrustContext::rdr_name`].
 pub fn rdr_metadata_name(namespace: &Name) -> Name {

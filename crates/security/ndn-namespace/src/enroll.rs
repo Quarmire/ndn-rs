@@ -419,7 +419,7 @@ pub async fn ensure_context(
             &from_invite
         }
     };
-    crate::keep::adopt_link(p, anchor).await.map(Some)
+    crate::keep::adopt_link_to_enroll(p, anchor).await.map(Some)
 }
 
 /// What enrollment in `namespace` needs an admin's approval for: what its

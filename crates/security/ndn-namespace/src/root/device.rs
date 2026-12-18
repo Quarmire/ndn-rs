@@ -78,10 +78,12 @@ pub trait DeviceSession: Send + Sync {
     /// adopted, undone when the recovery is refused after it.
     async fn forget(&self, namespace: &Name) -> Result<(), RootError>;
 
-    /// Route `namespace`'s trust contexts toward `endpoints` (the person's
-    /// Hub, a file kit's `Endpoints`: R42 QUIC link addresses): a link to
-    /// each of them dialled as a first contact, and a route of
-    /// `<ns>/32=trust-context` over each. Hints only: what is fetched over
+    /// Route `namespace` toward `endpoints` (the person's Hub, a file kit's
+    /// `Endpoints`: R42 QUIC link addresses): a link to each of them dialled
+    /// as a first contact, and a route of each of
+    /// [`ndn_cert::recovery_prefixes`] over each (the namespace: its trust
+    /// contexts, its encryption packets and their issuers, which the
+    /// adoption keeps before it answers). Hints only: what is fetched over
     /// them verifies on its own. The links made, for [`Self::unroute`];
     /// refused when none links.
     async fn route(

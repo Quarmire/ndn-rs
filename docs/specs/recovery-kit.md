@@ -428,7 +428,16 @@ key without a cut and rotates the person encryption key. A recovery with the
 escrow kit derives the escrow secret for that call only, never storing it on
 any device (`RecoverySeed::open_escrowed`), opens every verified grant
 addressed to the escrow key whose secret matches its key's certificate, and
-keeps those keys as retired. Creation, in the CLI and the TUI, prints exactly: for a file
+keeps those keys as retired. The grants and certificates it opens with are
+those the recovering device keeps: a device that adopts the namespace by
+link (`keep::adopt_link`, which a recovery's adoption from the network goes
+through) fetches, validates and keeps the namespace's encryption packets
+before the adoption answers, over the routes it adopted over — a recovery's
+first contact routes `ndn_cert::recovery_prefixes` (the whole namespace:
+`<ns>/32=trust-context`, `<ns>/32=enc` and the issuer certificates under
+`<ns>`). Escrow not opening the current person key, or the escrow key's
+certificate not at hand, refuses the recovery before anything is signed
+(`escrow-grants-missing`, naming what is missing). Creation, in the CLI and the TUI, prints exactly: for a file
 kit "anyone with this file and its passphrase can open everything sealed to
 you"; for a word kit "anyone with these words can open everything sealed to
 you".

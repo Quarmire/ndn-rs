@@ -1014,6 +1014,7 @@ pub(crate) async fn escrow_opening(
             named.push((key.clone(), None));
         }
     }
+    let keys: Vec<Name> = named.iter().map(|(k, _)| k.clone()).collect();
     let mut grants: Vec<(Data, ndn_security::PersonEncKey)> = Vec::new();
     for (key, listing) in named {
         let Some(person) = resolve_kept(&key, listing, &kept, &validator).await else {
@@ -1055,6 +1056,44 @@ pub(crate) async fn escrow_opening(
             cert = Some(candidate.raw().clone());
             break;
         }
+    }
+    // Escrow must open the key the held version lists, and its certificate
+    // must be at hand (every later rotation grants to it): else nothing is
+    // signed, and the refusal names what is missing.
+    let opens = seed.escrow_opens(escrow, &grants).map_err(refused)?;
+    let missing: Vec<&Name> = keys.iter().filter(|k| !opens.contains(k)).collect();
+    let current_missing = listed(held).is_some_and(|current| !opens.contains(&current));
+    if current_missing || cert.is_none() {
+        let mut what: Vec<String> = missing
+            .iter()
+            .map(|k| format!("a grant of {k} sealed to {escrow}"))
+            .collect();
+        if cert.is_none() {
+            what.push(format!("the certificate of {escrow}"));
+        }
+        return Err(RootError::new(
+            code::ESCROW_GRANTS_MISSING,
+            format!(
+                "this device keeps, and could fetch from the nodes the recovery reached, no \
+                 valid {}; nothing was signed. Connect this device to a node that keeps {ns}'s \
+                 encryption packets (your Hub, or another device that kept {ns}) and recover \
+                 again",
+                what.join(", ")
+            ),
+        )
+        .with("namespace", ns)
+        .with("escrow", escrow)
+        .with(
+            "missing",
+            missing
+                .iter()
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ));
+    }
+    if !missing.is_empty() {
+        tracing::warn!(target: "security", namespace = %ns, missing = ?missing, "escrow opens the current person key, not every earlier one: their grants to escrow were not found");
     }
     Ok(Some(EscrowOpening {
         namespace: ns.clone(),
@@ -1225,13 +1264,19 @@ impl RootGrants {
             .into_iter()
             .find(|c| c.namespace() == ns)
         else {
-            return Ok(None);
+            return Err(local(
+                "the CA's forwarder holds no context of its namespace, so no grant is sealed; \
+                 load the namespace's contexts into the engine's keyring before the CA runs its \
+                 encryption duties",
+                ns,
+            ));
         };
         if !has_rule_g(&ctx) {
             tracing::info!(target: "security", code = code::ENC_SCHEMA_OUTDATED.code, namespace = %ns, "no grant at pairing: the namespace's schema predates the encryption key; update the schema to list one");
             return Ok(None);
         }
         let Some(key) = listed(&ctx) else {
+            tracing::info!(target: "security", namespace = %ns, "no grant at pairing: the held version lists no person encryption key yet; the root device's next pass makes one");
             return Ok(None);
         };
         let device = device_signer(&self.pib, ns)?;
@@ -1558,17 +1603,19 @@ impl Inner {
     }
 }
 
-/// The validator a check of person encryption packets walks with: the
-/// engine's own when it has one, else one over `keyring` that fetches
-/// missing certificates through `engine` (its faces live until `cancel`).
+/// The validator a check of person encryption packets walks with: one over
+/// `keyring` (the participant's contexts) and the engine's certificate
+/// cache, fetching missing certificates through `engine` (its faces live
+/// until `cancel`). Never the forwarder's own validator: a validating
+/// engine (SecurityProfile::Default, as a host's first-contact node runs)
+/// judges by its pipeline's state, not the contexts this check holds, and
+/// a grant SUCCESS carried then never opened before the enrolment returned
+/// (FROM-FILE-NG-14).
 pub(crate) fn validator(
     engine: &ForwarderEngine,
     keyring: &Arc<Keyring>,
     cancel: &CancellationToken,
 ) -> Arc<ndn_security::Validator> {
-    if let Some(v) = engine.validator() {
-        return v;
-    }
     let cache = engine
         .security()
         .map(|mgr| mgr.cert_cache_arc())

@@ -1192,7 +1192,12 @@ each start and after each rotation a catch-up pass grants the current key to
 admin and member devices that lack it; after a recovery that includes the
 devices named by the certificates the trust context holds, which are not
 re-paired. `escrow-unsupported-kit`, `escrow-exists`, `enc-delivery-role`
-and `enc-schema-outdated` are `RootError` codes.
+and `enc-schema-outdated` are `RootError` codes, and so is
+`escrow-grants-missing`: a recovery with an escrow kit that keeps, and could
+fetch over its routes, no grant of the current person key sealed to the
+escrow key, or not the escrow key's certificate (params `namespace`,
+`escrow`, `missing`); nothing is signed, and the person connects to a node
+that keeps the namespace's encryption packets and recovers again.
 
 **Namespaces.** A PIB can hold the roots of several namespaces, one root store
 each. Every operation acts on one namespace and changes only its root, held

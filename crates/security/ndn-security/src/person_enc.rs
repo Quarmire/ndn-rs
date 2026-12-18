@@ -672,6 +672,41 @@ impl EncKeys {
         escrow_key: &Name,
         grants: &[(Data, PersonEncKey)],
     ) -> Result<Vec<Name>, Refused> {
+        let mut kept = Vec::new();
+        for (key, secret) in Self::escrow_secrets(seed, escrow_key, grants)? {
+            self.keep_new(&key, &secret)?;
+            if !kept.contains(&key) {
+                kept.push(key);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The person keys [`Self::open_escrowed`] would keep from `grants`,
+    /// keeping nothing: each secret opened is dropped at once. A recovery
+    /// checks with it, before it signs anything, that escrow opens what it
+    /// must.
+    pub fn escrow_opens(
+        seed: &RecoverySeedRef<'_>,
+        escrow_key: &Name,
+        grants: &[(Data, PersonEncKey)],
+    ) -> Result<Vec<Name>, Refused> {
+        let mut keys: Vec<Name> = Self::escrow_secrets(seed, escrow_key, grants)?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// Each of `grants` that opens with the escrow key of `seed`, as its
+    /// person key and the secret it wraps.
+    fn escrow_secrets(
+        seed: &RecoverySeedRef<'_>,
+        escrow_key: &Name,
+        grants: &[(Data, PersonEncKey)],
+    ) -> Result<Vec<(Name, RecipientKey)>, Refused> {
         let Some(ns) = enc_prefix(escrow_key, ESCROW) else {
             return Err(refuse(
                 ENC_MISNAMED,
@@ -679,25 +714,20 @@ impl EncKeys {
             ));
         };
         let recipient = RecipientKey::from_bytes(*seed.escrow_secret());
-        let mut kept = Vec::new();
+        let mut opened = Vec::new();
         for (grant, cert) in grants {
             if enc_prefix(&cert.key, KEY_COMPONENT) != Some(ns) {
                 tracing::debug!(target: "ndn::security", key = %cert.key, escrow = %escrow_key, "escrow grant of another namespace skipped");
                 continue;
             }
-            let secret = match open_checked(grant, cert, || Ok(recipient.clone())) {
-                Ok(secret) => secret,
+            match open_checked(grant, cert, || Ok(recipient.clone())) {
+                Ok(secret) => opened.push((cert.key.clone(), secret)),
                 Err(why) => {
                     tracing::debug!(target: "ndn::security", grant = %grant.name, why = %why.why, "escrow grant skipped");
-                    continue;
                 }
-            };
-            self.keep_new(&cert.key, &secret)?;
-            if !kept.contains(&cert.key) {
-                kept.push(cert.key.clone());
             }
         }
-        Ok(kept)
+        Ok(opened)
     }
 
     /// A new delivery key `<device>/32=enc/<id>` for the device identity

@@ -929,6 +929,13 @@ pub mod code {
     /// kit first. Params: `namespace`, `escrow`.
     pub const ESCROW_EXISTS: RefusalCode =
         RefusalCode::new("escrow-exists", 409, false, NextStep::FixRequest);
+    /// A recovery with a kit made with escrow found no grant sealed to its
+    /// escrow key for a key the namespace lists (none kept, none fetched
+    /// from the nodes the recovery reached): nothing is signed. Reach a
+    /// node that keeps the namespace's encryption packets (the person's
+    /// Hub) and recover again. Params: `namespace`, `escrow`, `missing`.
+    pub const ESCROW_GRANTS_MISSING: RefusalCode =
+        RefusalCode::new("escrow-grants-missing", 409, true, NextStep::RetryLater);
     /// A delivery key under a guest or node device: only admin and member
     /// devices receive the person's encryption key. Params: `device`.
     pub const ENC_DELIVERY_ROLE: RefusalCode =

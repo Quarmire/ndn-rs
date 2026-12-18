@@ -206,6 +206,12 @@ pub fn prepare(store: &dyn ContextStore, face_id: FaceId) -> (InProcFace, Contex
             }
             Err(e) => not_published(&store.location(), &e),
         }
+        // What a root operation signed while this device was stopped is
+        // served from the first moment, with the version listing it: moved
+        // out of the outbox before the stored packets are read.
+        if let Err(e) = store.take_enc_outbox(ctx.namespace()) {
+            not_published(&store.location(), &e);
+        }
         match store.stored_enc_packets(ctx.namespace()) {
             Ok(packets) => {
                 for wire in &packets {

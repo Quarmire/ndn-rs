@@ -280,7 +280,7 @@ impl DeviceSession for Session {
 
     /// Each endpoint is a kit's Hub endpoint (its R42 QUIC link address): the
     /// daemon dials every one as a first contact (`links/dial-recovery`),
-    /// routing only the namespace's RDR prefix over each link — one source
+    /// routing [`ndn_cert::recovery_prefixes`] over each link — one source
     /// that answers cannot alone stall or withhold what the others serve.
     /// None linking is refused with each one's answer.
     async fn route(
