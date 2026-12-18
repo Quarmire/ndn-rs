@@ -436,7 +436,8 @@ async fn adopt_link_following(
         clear_marks_of(p, &link.namespace);
     }
     let kept = keep_adopted(p, &adopted, &link.expected_fingerprint)?;
-    drop(_one_change);
+    // `context_change` is held through the follow: a forget never lands
+    // while it still keeps packets of the namespace.
     match follow {
         // Its encryption packets, fetched over the routes it was adopted
         // over and validated, are kept before the adoption answers: a
