@@ -97,6 +97,7 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-security` `SuspectMarks` | `FixRequest` 5 | `Validator::suspect` of a trust anchor's key (a root is replaced by a new context version) |
 | `ndn-security` `SuspectMarks` | `FixRequest` 6 | `suspect` with `since` after this device's clock |
 | `ndn-security` `SuspectMarks` | `FixRequest` 7 | `cut_candidates` over records of two public keys of the key |
+| `ndn-security` `Validator::record_verified` | `FixRequest` 13 | a packet with no signer whose key verified it (a digest, or trusted locally); `FixLocal` 4 and 3 as for `SuspectMarks` |
 | `ndn-security` `person_enc` | `AskOwner` 1 | `enc-no-key`: the context lists no person encryption key (KeyRole 3) |
 | `ndn-security` `person_enc` | `AskOwner` 2 | `enc-ambiguous`: the context lists two or more KeyRole 3 entries |
 | `ndn-security` `person_enc` | `AskOwner` 3 | `enc-misnamed`: a listed or certified name of the wrong shape |

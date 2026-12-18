@@ -253,6 +253,10 @@ struct Held {
     /// needing a cut); see
     /// [`revocation_epoch`](Keyring::revocation_epoch).
     revocation_epoch: AtomicU64,
+    /// The [`edit_stamp`](crate::trust_context::edit_stamp) of the last
+    /// adoption or forget, raised first to the edit stamp of a context it
+    /// replaces or drops; see [`generation`](Keyring::generation).
+    changed: AtomicU64,
     /// No anchors, an empty schema: judges every name in a person's
     /// namespace not held, and accepts none of them.
     unheld: Arc<SignedTrustContext>,
@@ -322,6 +326,7 @@ impl Keyring {
                 revocation_listeners: RwLock::new(Vec::new()),
                 adoption_listeners: RwLock::new(Vec::new()),
                 revocation_epoch: AtomicU64::new(0),
+                changed: AtomicU64::new(0),
                 unheld: Arc::new(SignedTrustContext::deny_all()),
             }),
             ambient,
@@ -482,6 +487,7 @@ impl Keyring {
                 revoked
             }
         };
+        self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
         Ok(())
@@ -509,10 +515,12 @@ impl Keyring {
             Some(held) if held.version() >= ctx.version() => return Err(Some(held.version())),
             Some(mut held) => {
                 let revoked = newly_refused(Some(held.as_ref()), &ctx);
+                self.keep_stamp(&held);
                 *held = Arc::clone(&ctx);
                 revoked
             }
         };
+        self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
         Ok(())
@@ -539,10 +547,12 @@ impl Keyring {
             }
             Some(mut held) => {
                 let revoked = newly_refused(Some(held.as_ref()), &ctx);
+                self.keep_stamp(&held);
                 *held = Arc::clone(&ctx);
                 revoked
             }
         };
+        self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
         Ok(())
@@ -607,6 +617,43 @@ impl Keyring {
         self.held.revocation_epoch.load(Ordering::SeqCst)
     }
 
+    /// Moves on every change of what this keyring judges by: an adoption
+    /// (a namespace newly held, or an update, so every change of a
+    /// revocation, cut or exact list), a forget, and a local edit of a
+    /// context it judges by (a schema set, an anchor added) — never on a
+    /// no-op re-adoption. Only ever moves up; one atomic load per context.
+    /// Shared by the views of the keyring for its held contexts; a view's
+    /// own ambient or scoped context counts in that view only. Read it
+    /// before judging; a verdict stamped with the generation read then is
+    /// stale once it moved.
+    pub fn generation(&self) -> u64 {
+        let mut generation = self
+            .held
+            .changed
+            .load(Ordering::SeqCst)
+            .max(self.ambient.edited());
+        if let Some(scoped) = &self.scoped {
+            generation = generation.max(scoped.edited());
+        }
+        for r in self.held.contexts.iter() {
+            generation = generation.max(r.value().edited());
+        }
+        generation
+    }
+
+    /// Keep the edit stamp of `old`, a context about to be replaced or
+    /// dropped, so the generation does not go down meanwhile.
+    fn keep_stamp(&self, old: &SignedTrustContext) {
+        self.held.changed.fetch_max(old.edited(), Ordering::SeqCst);
+    }
+
+    /// After a change of the held contexts: the generation moves.
+    fn stamp_change(&self) {
+        self.held
+            .changed
+            .fetch_max(crate::trust_context::edit_stamp(), Ordering::SeqCst);
+    }
+
     fn notify_revoked(&self, ctx: &Arc<SignedTrustContext>, revoked: &[Name]) {
         if revoked.is_empty() {
             return;
@@ -633,7 +680,18 @@ impl Keyring {
 
     /// Drop a context by namespace; returns whether one was removed.
     pub fn forget(&self, namespace: &Name) -> bool {
-        self.held.contexts.remove(namespace).is_some()
+        let forgotten = self
+            .held
+            .contexts
+            .remove_if(namespace, |_, old| {
+                self.keep_stamp(old);
+                true
+            })
+            .is_some();
+        if forgotten {
+            self.stamp_change();
+        }
+        forgotten
     }
 
     /// All adopted (non-ambient) contexts.

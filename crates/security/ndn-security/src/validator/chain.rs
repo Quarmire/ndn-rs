@@ -10,7 +10,7 @@ use crate::safe_data::TrustPath;
 use crate::verifier::{DIGEST_NO_SIGNER, not_public_key, verify_by_sig_type};
 use crate::{SafeData, TrustError, VerifyOutcome};
 
-use super::durable::{SignerRule, pick_verifying, signer_rule};
+use super::durable::{Rule, SignerRule, pick_verifying, signer_rule};
 use super::{
     ChainTrace, ChainTraceStep, InterestValidationOutcome, TraceFailure, TraceRuleApplied,
     ValidationResult, Validator, now_ns, own_certificate,
@@ -131,7 +131,7 @@ impl Validator {
     /// its issuer's key, until a trust anchor terminates the walk. Missing
     /// certificates are fetched via the `CertFetcher` if configured.
     pub async fn validate_chain(&self, data: &Data) -> ValidationResult {
-        let (result, _missing) = self.validate_chain_inner(data, true, false).await;
+        let (result, _missing) = self.validate_chain_inner(data, true, Rule::Live).await;
         self.bump_for_result(&result);
         result
     }
@@ -147,7 +147,7 @@ impl Validator {
         &self,
         data: &Data,
     ) -> (ValidationResult, Option<Arc<Name>>) {
-        let (result, missing) = self.validate_chain_inner(data, false, false).await;
+        let (result, missing) = self.validate_chain_inner(data, false, Rule::Live).await;
         self.bump_for_result(&result);
         (result, missing)
     }
@@ -189,7 +189,7 @@ impl Validator {
     /// For Data only: signed Interests, commands and trust-context adoption
     /// stay live ([`Self::validate_interest_chain`], [`Self::validate_chain`]).
     pub async fn validate_durable(&self, data: &Data) -> ValidationResult {
-        let (result, _missing) = self.validate_chain_inner(data, true, true).await;
+        let (result, _missing) = self.validate_chain_inner(data, true, Rule::Durable).await;
         self.bump_for_result(&result);
         result
     }
@@ -205,12 +205,12 @@ impl Validator {
         &self,
         data: &Data,
     ) -> (ValidationResult, Option<Arc<Name>>) {
-        let (result, missing) = self.validate_chain_inner(data, false, true).await;
+        let (result, missing) = self.validate_chain_inner(data, false, Rule::Durable).await;
         self.bump_for_result(&result);
         (result, missing)
     }
 
-    fn bump_for_result(&self, result: &ValidationResult) {
+    pub(super) fn bump_for_result(&self, result: &ValidationResult) {
         match result {
             ValidationResult::Valid(_) => self.bump_verified(),
             ValidationResult::Invalid(_) => self.bump_rejected(),
@@ -218,11 +218,11 @@ impl Validator {
         }
     }
 
-    async fn validate_chain_inner(
+    pub(super) async fn validate_chain_inner(
         &self,
         data: &Data,
         fetch: bool,
-        durable: bool,
+        rule: Rule,
     ) -> (ValidationResult, Option<Arc<Name>>) {
         let result = |r: ValidationResult| (r, None);
         // An adoption in progress decides its own context Data (and nothing
@@ -291,14 +291,17 @@ impl Validator {
                 sig_info.sig_type,
                 fetch,
                 Some(data),
-                durable,
+                rule,
                 false,
             )
             .await
         {
             WalkOutcome::Trusted(walked) => {
                 // The suspect gate; a walk that reached an anchor records.
-                if let Err(refused) = self.gate_data(data, &walked.keys, walked.anchored) {
+                // An authentication leaves the marks to its caller.
+                if rule != Rule::Authentic
+                    && let Err(refused) = self.gate_data(data, &walked.keys, walked.anchored)
+                {
                     return result(ValidationResult::Invalid(refused));
                 }
                 let Ok(inner) = Data::decode(data.raw().clone()) else {
@@ -392,7 +395,7 @@ impl Validator {
                 sig_info.sig_type,
                 true,
                 None,
-                false,
+                Rule::Live,
                 false,
             )
             .await
@@ -459,7 +462,7 @@ impl Validator {
                 sig_info.sig_type,
                 false,
                 None,
-                false,
+                Rule::Live,
                 false,
             )
             .await
@@ -530,12 +533,13 @@ impl Validator {
     /// for its caller to fetch. A fetching walk also walks once more after
     /// dropping unverified certificates an earlier walk fetched.
     ///
-    /// `durable` (Data only, see [`Self::validate_durable`]): no
-    /// ValidityPeriod is checked, a key resolves to any of its certificates
-    /// that verifies the signature (the newest NotBefore first), and a
-    /// revocation of the packet's own signer is excused by its key's cut, or
-    /// else, for a key with a cut, reported once the rest of the chain checks
-    /// out ([`revocation_of`]).
+    /// `rule` (Data only, see [`Self::validate_durable`]): under the durable
+    /// rules no ValidityPeriod is checked, a key resolves to any of its
+    /// certificates that verifies the signature (the newest NotBefore
+    /// first), and a revocation of the packet's own signer is excused by its
+    /// key's cut, or else, for a key with a cut, reported once the rest of
+    /// the chain checks out ([`revocation_of`]); [`Rule::Authentic`] leaves
+    /// that revocation unjudged.
     ///
     /// [`SignedTrustContext::authorizes_hop`]: crate::SignedTrustContext::authorizes_hop
     #[allow(clippy::too_many_arguments)]
@@ -548,7 +552,7 @@ impl Validator {
         first_sig_type: SignatureType,
         fetch: bool,
         packet: Option<&Data>,
-        durable: bool,
+        rule: Rule,
         cert_walk: bool,
     ) -> WalkOutcome {
         let mut walks = 0;
@@ -564,7 +568,7 @@ impl Validator {
                     first_sig_type,
                     fetch,
                     packet,
-                    durable,
+                    rule,
                     cert_walk,
                     &mut again,
                 )
@@ -597,14 +601,16 @@ impl Validator {
         first_sig_type: SignatureType,
         fetch: bool,
         packet: Option<&Data>,
-        durable: bool,
+        rule: Rule,
         cert_walk: bool,
         again: &mut bool,
     ) -> WalkOutcome {
         let ctx = self.keyring.context_for(context_name);
         let authoritative = ctx.schema_is_authoritative();
         // Durable walks are for Data; a walk without a packet is live.
-        let durable = durable && packet.is_some();
+        let durable = rule != Rule::Live && packet.is_some();
+        // Whether the packet's own signer's revocation is judged here.
+        let own_revocation = rule != Rule::Authentic;
         let require_anchor = self.anchor_required(context_name);
 
         let now = now_ns();
@@ -731,9 +737,11 @@ impl Validator {
             // context bump (no re-bootstrap). A durable walk leaves the
             // packet's own signer, when its key has a cut, to the durable
             // rule once the certificate that verifies the packet is known.
-            match revocation_of(&ctx, &current_key_name, signed_packet(depth).is_some()) {
-                Revocation::Clear | Revocation::ByCut => {}
-                Revocation::Refused(refused) => fail!(WalkOutcome::Invalid(refused)),
+            if own_revocation || signed_packet(depth).is_none() {
+                match revocation_of(&ctx, &current_key_name, signed_packet(depth).is_some()) {
+                    Revocation::Clear | Revocation::ByCut => {}
+                    Revocation::Refused(refused) => fail!(WalkOutcome::Invalid(refused)),
+                }
             }
 
             // Anchors match by key: a KeyLocator naming the anchor's key or any
@@ -766,6 +774,7 @@ impl Validator {
                                     &anchor,
                                     fetch,
                                     require_anchor,
+                                    own_revocation,
                                 )
                                 .await
                             {
@@ -888,9 +897,11 @@ impl Validator {
             // A KeyLocator naming the key resolves to one of its certificates;
             // a revocation naming that certificate refuses it too (left to
             // the durable rule as the key's own revocation above).
-            match revocation_of(&ctx, &cert.name, signed_packet(depth).is_some()) {
-                Revocation::Clear | Revocation::ByCut => {}
-                Revocation::Refused(refused) => fail!(WalkOutcome::Invalid(refused)),
+            if own_revocation || signed_packet(depth).is_none() {
+                match revocation_of(&ctx, &cert.name, signed_packet(depth).is_some()) {
+                    Revocation::Clear | Revocation::ByCut => {}
+                    Revocation::Refused(refused) => fail!(WalkOutcome::Invalid(refused)),
+                }
             }
             // Data that merely shares the certificate name shape is no
             // certificate (an admin's NDNCERT decision
@@ -940,7 +951,15 @@ impl Validator {
             // public key verifies it is known.
             if verifies && let Some(p) = signed_packet(depth) {
                 match self
-                    .durable_signer(&ctx, p, &current_key_name, &cert, fetch, require_anchor)
+                    .durable_signer(
+                        &ctx,
+                        p,
+                        &current_key_name,
+                        &cert,
+                        fetch,
+                        require_anchor,
+                        own_revocation,
+                    )
                     .await
                 {
                     SignerRule::Clear => {}
@@ -1411,6 +1430,9 @@ impl Validator {
     /// the anchors ([`Self::vouch_renewal`]), and the verdict waits for a
     /// certificate that walk names missing. One that reaches for no anchor
     /// fetches a current certificate and trusts it as resolved.
+    /// `revocation`: whether the signer's revocation is judged
+    /// ([`signer_rule`]).
+    #[allow(clippy::too_many_arguments)]
     async fn durable_signer(
         &self,
         ctx: &crate::SignedTrustContext,
@@ -1419,6 +1441,7 @@ impl Validator {
         verifying: &Certificate,
         fetch: bool,
         require_anchor: bool,
+        revocation: bool,
     ) -> SignerRule {
         let fetcher = self.cert_fetcher.get().filter(|_| fetch);
         let rule = || {
@@ -1430,6 +1453,7 @@ impl Validator {
                 verifying,
                 now_ns(),
                 !require_anchor,
+                revocation,
             )
         };
         let mut renewal_asked = false;
@@ -1516,7 +1540,7 @@ impl Validator {
                         cert.sig_type,
                         fetch,
                         None,
-                        false,
+                        Rule::Live,
                         true,
                     )
                     .await;

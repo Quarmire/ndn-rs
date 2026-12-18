@@ -445,6 +445,72 @@ impl Validator {
         self.keyring.revocation_epoch() + self.suspects.get().map_or(0, |m| m.epoch())
     }
 
+    /// The generation of what authenticates a key with
+    /// [`public_key_digest`](crate::public_key_digest) `key_digest`
+    /// ([`Self::authenticate_durable`]): it moves on every certificate of
+    /// that public key cached or dropped
+    /// ([`CertCache::key_generation`]), every change of the keyring
+    /// ([`Keyring::generation`]: an adoption, an update with its revocations
+    /// and exact lists, a forget, a schema or anchor edit), and every mark
+    /// or lift ([`SuspectMarks::epoch`](crate::SuspectMarks::epoch)) —
+    /// never on a certificate of another public key. Only ever moves up. A
+    /// verdict about that key's packets stamped with the generation read
+    /// before judging is stale once it moved.
+    pub fn generation(&self, key_digest: &[u8; 32]) -> u64 {
+        self.keyring.generation()
+            + self.cert_cache.key_generation(key_digest)
+            + self.suspects.get().map_or(0, |m| m.epoch())
+    }
+
+    /// Record `safe`, a packet this validator authenticated, as first
+    /// verified now in the attached marks' first-verified record, among its
+    /// signer's **authority records**: kept apart from the records the
+    /// suspect gate makes of Data, under their own cap of
+    /// [`AUTHORITY_RECORDS_PER_KEY`](crate::SuspectMarks::AUTHORITY_RECORDS_PER_KEY)
+    /// per key, and listed by
+    /// [`cut_candidates`](crate::SuspectMarks::cut_candidates) with them. For
+    /// a policy layer's own versions (`pol`, `acl`, `key`, `cap`), which a
+    /// data flood of the key must not crowd out. [`Recorded`] says whether
+    /// it was recorded; a full cap stays told by
+    /// [`authority_full`](crate::SuspectMarks::authority_full).
+    ///
+    /// Refusals: no marks attached, `FixLocal` 4; a packet with no signer
+    /// (a digest, or trusted locally), `FixRequest` 13; the store failed,
+    /// `FixLocal` 3 (recorded for this run only).
+    ///
+    /// [`Recorded`]: crate::Recorded
+    pub fn record_verified(
+        &self,
+        safe: &crate::SafeData,
+    ) -> Result<crate::Recorded, ndn_refusal::Refused> {
+        use ndn_refusal::NextStep;
+        let name = &safe.data().name;
+        let Some(marks) = self.suspects.get() else {
+            return Err(crate::suspect::refusal(
+                NextStep::FixLocal,
+                4,
+                format!(
+                    "{name} cannot be recorded: no suspect store attached to this validator; the \
+                     host attaches one at start"
+                ),
+            ));
+        };
+        let (Some(key), Some(key_digest)) = (safe.signer(), safe.signer_key_digest()) else {
+            return Err(crate::suspect::refusal(
+                NextStep::FixRequest,
+                13,
+                format!(
+                    "{name} names no signer whose key verified it (a digest, or trusted \
+                     locally): only a packet authenticated under a key is recorded"
+                ),
+            ));
+        };
+        if !self.anchor_required(name) {
+            return Ok(crate::Recorded::Unanchored);
+        }
+        marks.record_authority(key, key_digest, safe.data())
+    }
+
     /// The suspect gate on a `Valid` Data result: `keys` are the signer
     /// (the key of the certificate or anchor that verified it) then the keys
     /// above it, each with its public-key digest; `record`: the walk reached

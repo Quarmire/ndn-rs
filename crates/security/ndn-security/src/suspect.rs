@@ -106,10 +106,36 @@ pub(crate) fn store_failed(why: String) -> Refused {
     refusal(NextStep::FixLocal, 3, why)
 }
 
+/// What [`Validator::record_verified`](crate::Validator::record_verified)
+/// did with an authenticated packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    /// Recorded now: first verified here.
+    New,
+    /// Already recorded (same name and signed region).
+    Held,
+    /// Not recorded: the key's authority records are at
+    /// [`SuspectMarks::AUTHORITY_RECORDS_PER_KEY`] (or a byte or key cap);
+    /// [`SuspectMarks::authority_full`] tells it from then on.
+    Full,
+    /// Not recorded: the key is marked suspected; what it signs from now on
+    /// is never first verified before the mark.
+    Marked,
+    /// Not recorded: the key is under no watched prefix.
+    Unwatched,
+    /// Not recorded: the validator does not walk this name to a trust
+    /// anchor (accept-signed), so nothing vouches it was verified.
+    Unanchored,
+}
+
 /// Bounds on what the marks keep.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Caps {
     pub per_key: usize,
+    /// [`SuspectMarks::AUTHORITY_RECORDS_PER_KEY`]; the other caps bound
+    /// the authority records apart from the data records, with the same
+    /// values.
+    pub authority_per_key: usize,
     pub keys: usize,
     pub total: usize,
     pub marks: usize,
@@ -120,6 +146,7 @@ pub(crate) struct Caps {
 impl Caps {
     pub(crate) const DEFAULT: Caps = Caps {
         per_key: SuspectMarks::RECORDS_PER_KEY,
+        authority_per_key: SuspectMarks::AUTHORITY_RECORDS_PER_KEY,
         keys: SuspectMarks::RECORD_KEYS_MAX,
         total: SuspectMarks::RECORDS_MAX,
         marks: SuspectMarks::MARKS_MAX,
@@ -140,14 +167,87 @@ pub(crate) fn record_size(name_tlv_len: usize) -> usize {
     name_tlv_len + 3 * 32 + 2 * 8
 }
 
+/// The key a store keeps `key`'s authority records under: the key name and
+/// a keyword component no key or certificate name carries, so a store
+/// keeps them apart from the data records (each under its own caps) and
+/// they load back into their own pool.
+fn authority_key(key: &Name) -> Name {
+    key.clone().append_component(authority_marker())
+}
+
+/// The last component of [`authority_key`].
+fn authority_marker() -> ndn_packet::NameComponent {
+    ndn_packet::NameComponent::keyword(bytes::Bytes::from_static(b"authority-records"))
+}
+
+/// A stored record's key: the signer's key name, and whether it is an
+/// authority record ([`authority_key`]).
+fn stored_key(key: Name) -> (Name, bool) {
+    match key.components().split_last() {
+        Some((last, rest)) if *last == authority_marker() => {
+            (Name::from_components(rest.iter().cloned()), true)
+        }
+        _ => (key, false),
+    }
+}
+
+/// One set of records (the data records, or the authority records) under
+/// its caps.
+#[derive(Default)]
+struct Pool {
+    records: HashMap<Name, KeyRecords>,
+    total: usize,
+    bytes: usize,
+}
+
+impl Pool {
+    /// Whether `(name, signed)` of `key` is held.
+    fn holds(&self, key: &Name, id: &(Name, [u8; 32])) -> bool {
+        self.records
+            .get(key)
+            .is_some_and(|r| r.recs.contains_key(id))
+    }
+
+    /// Insert `rec` (`size` octets) of `key` unless a cap is hit (`Err`);
+    /// `per_key` records at most for one key.
+    fn insert(
+        &mut self,
+        key: &Name,
+        rec: FirstVerified,
+        size: usize,
+        caps: &Caps,
+        per_key: usize,
+    ) -> Result<(), ()> {
+        let held = self.records.get(key);
+        let (count, bytes) = held.map_or((0, 0), |r| (r.recs.len(), r.bytes));
+        if self.total >= caps.total
+            || self.bytes + size > caps.total_bytes
+            || (held.is_none() && self.records.len() >= caps.keys)
+            || count >= per_key
+            || bytes + size > caps.per_key_bytes
+        {
+            return Err(());
+        }
+        let recs = self.records.entry(key.clone()).or_default();
+        recs.recs.insert((rec.name.clone(), rec.signed_digest), rec);
+        recs.bytes += size;
+        self.total += 1;
+        self.bytes += size;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct State {
     marks: BTreeMap<Name, MarkEntry>,
     /// Marked key by each public-key digest its mark lists.
     by_digest: HashMap<[u8; 32], Name>,
-    records: HashMap<Name, KeyRecords>,
-    total: usize,
-    bytes: usize,
+    /// Records the gate made of Data.
+    data: Pool,
+    /// Records [`SuspectMarks::record_authority`] made.
+    authority: Pool,
+    /// Keys whose authority records hit a cap.
+    authority_full: HashSet<Name>,
     next_seq: u64,
 }
 
@@ -178,39 +278,6 @@ impl State {
                 .and_then(|d| self.by_digest.get(d))
                 .and_then(|k| self.marks.get(k))
         })
-    }
-
-    /// Whether `(name, signed)` of `key` is held.
-    fn holds(&self, key: &Name, id: &(Name, [u8; 32])) -> bool {
-        self.records
-            .get(key)
-            .is_some_and(|r| r.recs.contains_key(id))
-    }
-
-    /// Insert `rec` (`size` octets) of `key` unless a cap is hit (`Err`).
-    fn insert(
-        &mut self,
-        key: &Name,
-        rec: FirstVerified,
-        size: usize,
-        caps: &Caps,
-    ) -> Result<(), ()> {
-        let held = self.records.get(key);
-        let (count, bytes) = held.map_or((0, 0), |r| (r.recs.len(), r.bytes));
-        if self.total >= caps.total
-            || self.bytes + size > caps.total_bytes
-            || (held.is_none() && self.records.len() >= caps.keys)
-            || count >= caps.per_key
-            || bytes + size > caps.per_key_bytes
-        {
-            return Err(());
-        }
-        let recs = self.records.entry(key.clone()).or_default();
-        recs.recs.insert((rec.name.clone(), rec.signed_digest), rec);
-        recs.bytes += size;
-        self.total += 1;
-        self.bytes += size;
-        Ok(())
     }
 }
 
@@ -278,6 +345,10 @@ impl SuspectMarks {
     /// Records kept per key; past it, nothing new of the key is recorded
     /// (the oldest are kept).
     pub const RECORDS_PER_KEY: usize = 65_536;
+    /// Authority records ([`Validator::record_verified`](crate::Validator::record_verified))
+    /// kept per key, apart from [`Self::RECORDS_PER_KEY`]; past it, nothing
+    /// new of the key is recorded and [`Self::authority_full`] says so.
+    pub const AUTHORITY_RECORDS_PER_KEY: usize = 65_536;
     /// Keys with records.
     pub const RECORD_KEYS_MAX: usize = 256;
     /// Records in all.
@@ -331,10 +402,22 @@ impl SuspectMarks {
                 continue;
             }
             last = last.max(Some(rec.seq));
+            let (key, authority) = stored_key(key);
+            let (pool, per_key) = if authority {
+                (&mut state.authority, caps.authority_per_key)
+            } else {
+                (&mut state.data, caps.per_key)
+            };
             let id = (rec.name.clone(), rec.signed_digest);
-            if !state.holds(&key, &id) {
+            if !pool.holds(&key, &id) {
                 let size = record_size(rec.name.encode_to_tlv().len());
-                full |= state.insert(&key, rec, size, &caps).is_err();
+                if pool.insert(&key, rec, size, &caps, per_key).is_err() {
+                    if authority {
+                        state.authority_full.insert(key);
+                    } else {
+                        full = true;
+                    }
+                }
             }
         }
         // `last < u64::MAX`, so this never overflows.
@@ -510,9 +593,16 @@ impl SuspectMarks {
             .collect()
     }
 
-    /// Whether a cap stopped a record (logged once).
+    /// Whether a cap stopped a data record (logged once).
     pub fn record_full(&self) -> bool {
         self.full.load(Ordering::Relaxed)
+    }
+
+    /// Whether a cap stopped an authority record of `key` (a key or
+    /// certificate name): [`Self::AUTHORITY_RECORDS_PER_KEY`], or a byte or
+    /// key cap. From then on its record is incomplete.
+    pub fn authority_full(&self, key: &Name) -> bool {
+        self.lock().authority_full.contains(&key_name_of(key))
     }
 
     /// Moves on every mark and lift; starts at 1.
@@ -521,7 +611,8 @@ impl SuspectMarks {
     }
 
     /// The records of `key` under `bound` (and, when it is marked, before
-    /// its mark), by full name: what a revocation cut may re-admit.
+    /// its mark), data and authority records alike, by full name: what a
+    /// revocation cut may re-admit.
     pub fn cut_candidates(
         &self,
         key: &Name,
@@ -545,10 +636,9 @@ impl SuspectMarks {
             }
         };
         let before_seq = mark.map_or(u64::MAX, |m| m.seq);
-        let mut out: Vec<Candidate> = state
-            .records
-            .get(&key)
+        let mut out: Vec<Candidate> = [&state.data, &state.authority]
             .into_iter()
+            .filter_map(|pool| pool.records.get(&key))
             .flat_map(|recs| recs.recs.values())
             .filter(|r| r.at_ms < before_ms && r.seq < before_seq)
             .map(|r| Candidate {
@@ -570,6 +660,7 @@ impl SuspectMarks {
             ));
         }
         out.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+        out.dedup();
         Ok(out)
     }
 
@@ -660,11 +751,11 @@ impl SuspectMarks {
                 if revoked {
                     return Ok(());
                 }
-                let held = state
-                    .records
-                    .get(signer.key)
-                    .and_then(|recs| recs.recs.get(&id))
-                    .is_some_and(|r| {
+                let held = [&state.data, &state.authority]
+                    .into_iter()
+                    .filter_map(|pool| pool.records.get(signer.key))
+                    .filter_map(|recs| recs.recs.get(&id))
+                    .any(|r| {
                         Some(&r.key_digest) == signer.digest
                             && r.seq < m.seq
                             && r.at_ms < m.since_ms
@@ -678,7 +769,7 @@ impl SuspectMarks {
             let (Some(key_digest), Some((name, size))) = (recordable, copied) else {
                 return Ok(());
             };
-            if state.holds(signer.key, &id) {
+            if state.data.holds(signer.key, &id) {
                 return Ok(());
             }
             let seq = state.next_seq;
@@ -692,7 +783,8 @@ impl SuspectMarks {
             };
             let fits = seq < u64::MAX
                 && state
-                    .insert(signer.key, rec.clone(), size, &self.caps)
+                    .data
+                    .insert(signer.key, rec.clone(), size, &self.caps, self.caps.per_key)
                     .is_ok();
             if fits {
                 state.next_seq = seq + 1;
@@ -716,6 +808,85 @@ impl SuspectMarks {
             }
         }
         Ok(())
+    }
+
+    /// Record `data`, authenticated with the key `key` whose public-key
+    /// digest is `key_digest`, as first verified now among the key's authority
+    /// records, under their own caps
+    /// ([`Self::AUTHORITY_RECORDS_PER_KEY`]): [`Validator::record_verified`](crate::Validator::record_verified).
+    /// Nothing for a key under no watched prefix, or marked. The record is
+    /// in the store (to be made durable with the others before a mark)
+    /// before `Ok(Recorded::New)`; a store failure keeps it for this run
+    /// only (`FixLocal` 3).
+    pub(crate) fn record_authority(
+        &self,
+        key: &Name,
+        key_digest: [u8; 32],
+        data: &Data,
+    ) -> Result<Recorded, Refused> {
+        if !self.watches(key) {
+            return Ok(Recorded::Unwatched);
+        }
+        let signed = crate::signed_region_digest(data);
+        // Copied out of the packet's buffer, as the gate's records are.
+        let tlv = data.name.encode_to_tlv();
+        let name = Name::decode_from_tlv(bytes::Bytes::copy_from_slice(&tlv))
+            .unwrap_or_else(|_| data.name.as_ref().clone());
+        let size = record_size(tlv.len());
+        let at_ms = (self.clock)();
+        let id = (data.name.as_ref().clone(), signed);
+        // As in the gate: `suspect` syncs the records only once no record
+        // is between its insert and its append.
+        let _appends = self.appends.read().unwrap_or_else(PoisonError::into_inner);
+        let rec = {
+            let mut state = self.lock();
+            if state.mark_of(key, Some(&key_digest)).is_some() {
+                return Ok(Recorded::Marked);
+            }
+            if state.authority.holds(key, &id) {
+                return Ok(Recorded::Held);
+            }
+            let seq = state.next_seq;
+            if seq == u64::MAX {
+                return Err(store_failed(format!(
+                    "{} cannot be recorded: the suspect store's order of events is exhausted \
+                     (a corrupt store); move <pib>/suspect aside",
+                    data.name
+                )));
+            }
+            let rec = FirstVerified {
+                name,
+                implicit_digest: data.implicit_digest(),
+                signed_digest: signed,
+                key_digest,
+                at_ms,
+                seq,
+            };
+            let per_key = self.caps.authority_per_key;
+            if state
+                .authority
+                .insert(key, rec.clone(), size, &self.caps, per_key)
+                .is_err()
+            {
+                if state.authority_full.insert(key.clone()) {
+                    tracing::warn!(key = %key,
+                        "authority records full for this key: nothing new of it is recorded");
+                }
+                return Ok(Recorded::Full);
+            }
+            state.next_seq = seq + 1;
+            rec
+        };
+        self.store
+            .put_record(&authority_key(key), &rec)
+            .map(|()| Recorded::New)
+            .map_err(|e| {
+                store_failed(format!(
+                    "{} of {key} is recorded as first verified for this run only: the suspect \
+                     store failed ({e}); repair the store",
+                    rec.name
+                ))
+            })
     }
 }
 

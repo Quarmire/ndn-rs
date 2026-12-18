@@ -1349,6 +1349,17 @@ pub struct SignedTrustContext {
     /// Device roles whose keys' Data needs a cut once their certificate
     /// lapsed ([`tlv::DATA_REQUIRES_CUT`]), sorted, without duplicates.
     data_requires_cut: Vec<String>,
+    /// The [`edit_stamp`] of this context's last local edit (a schema set,
+    /// an anchor added); 0 while never edited. Local, never on the wire:
+    /// the keyring's [`generation`](crate::Keyring::generation) reads it.
+    edited: std::sync::atomic::AtomicU64,
+}
+
+/// A fresh stamp, greater than every one taken before in this process:
+/// what a keyring's generation is made of, so that it only ever moves up.
+pub(crate) fn edit_stamp() -> u64 {
+    static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    STAMPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
 impl SignedTrustContext {
@@ -1371,6 +1382,7 @@ impl SignedTrustContext {
             link_policy: None,
             relays: Vec::new(),
             data_requires_cut: Vec::new(),
+            edited: Default::default(),
         }
     }
 
@@ -1695,12 +1707,29 @@ impl SignedTrustContext {
         &self.anchors
     }
 
+    /// Add `cert` as an anchor of this context, if valid now. An Ed25519
+    /// key given as SPKI is held raw, so an anchor's
+    /// [`public_key_digest`] is its raw key's.
     pub fn add_anchor(&self, cert: Certificate) -> bool {
         if !cert.is_valid_now() {
             return false;
         }
+        let cert = cert.normalised();
         self.anchors.insert(Arc::clone(&cert.name), cert);
+        self.mark_edited();
         true
+    }
+
+    /// Stamp a local edit ([`edit_stamp`]).
+    fn mark_edited(&self) {
+        self.edited
+            .store(edit_stamp(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The stamp of this context's last local edit (a schema set, an anchor
+    /// added); 0 while never edited.
+    pub(crate) fn edited(&self) -> u64 {
+        self.edited.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether `name` (a key name or a certificate name) names an anchor of
@@ -1744,6 +1773,7 @@ impl SignedTrustContext {
 
     pub fn set_schema(&self, schema: TrustSchema) {
         *self.schema.write().expect("schema RwLock poisoned") = schema;
+        self.mark_edited();
     }
 
     pub fn schema_snapshot(&self) -> TrustSchema {
@@ -1758,7 +1788,9 @@ impl SignedTrustContext {
     }
 
     pub(crate) fn with_schema_mut<R>(&self, f: impl FnOnce(&mut TrustSchema) -> R) -> R {
-        f(&mut self.schema.write().expect("schema RwLock poisoned"))
+        let r = f(&mut self.schema.write().expect("schema RwLock poisoned"));
+        self.mark_edited();
+        r
     }
 
     /// Authorization decision for a `(data_name, key_name)` pair: the
@@ -2242,6 +2274,7 @@ impl SignedTrustContext {
             link_policy,
             relays,
             data_requires_cut,
+            edited: Default::default(),
         })
     }
 

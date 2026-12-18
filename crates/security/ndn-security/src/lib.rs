@@ -27,6 +27,8 @@ pub mod confidentiality;
 pub mod custodian;
 pub mod cut_manifest;
 pub mod did;
+#[cfg(test)]
+mod durable_api_tests;
 pub mod error;
 #[cfg(feature = "ndnsec-compat")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ndnsec-compat")))]
@@ -107,8 +109,8 @@ pub use signer::{
 pub use signing_info::{SignatureInfoOverrides, SignerSelection, SigningInfo};
 pub use spki::{X25519_SPKI_LEN, X25519_SPKI_PREFIX, is_x25519_spki, unwrap_x25519, wrap_x25519};
 pub use suspect::{
-    Candidate, FirstVerified, MarkEntry, MemorySuspectStore, RecordBound, Stored, SuspectMarks,
-    SuspectStore,
+    Candidate, FirstVerified, MarkEntry, MemorySuspectStore, RecordBound, Recorded, Stored,
+    SuspectMarks, SuspectStore,
 };
 pub use trust_context::{
     AdvertisedRelay, ContextExplanation, CutRange, CutTip, EnrollmentHint, KeyRole, LinkPolicy,

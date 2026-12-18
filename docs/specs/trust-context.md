@@ -2393,6 +2393,33 @@ vouched certificate named under the marked key but certifying another key
 (issued by another, unmarked key of the same identity) puts that key in the
 mark too; the owner checks the mark's keys.
 
+### 6.8 Durable authentication for a policy layer
+
+Additive API for a layer that judges revocation itself (SHAPES-DATA-CORE §13.3,
+`ndn-policy`'s step 2); heap does not call it.
+
+- `Validator::authenticate_durable(&Data) -> (ValidationResult, Option<Arc<Name>>)`:
+  the durable walk of §6.3 (signature, chain to the anchors of the context governing
+  the name, schema and hierarchy, certificate authorization, revoked issuers,
+  DataRequiresCut) **without** the revocation or cut of the packet's own signer and
+  **without** the suspect gate (§6.7). Never fetches: `(Pending, Some(name))` names
+  what to fetch. `SafeData::signer_key_digest` is `public_key_digest` of the raw
+  32-octet Ed25519 key: anchors (`add_anchor`) and cached certificates
+  (`CertCache::insert*`) unwrap an SPKI key when they take it.
+- `Keyring::generation()` moves on every adoption, update (so every revocation, cut
+  or exact-list change), forget, and schema or anchor edit of a context it judges
+  by; never on a no-op re-adoption, and never down.
+- `Validator::generation(key_digest)` = the keyring's generation + the certificate
+  cache's count for that public key (each certificate of it cached or dropped) + the
+  marks' epoch. A certificate of another public key never moves it (P7-5).
+- `Validator::record_verified(&SafeData) -> Result<Recorded, Refused>` records an
+  authenticated packet in §6.7's first-verified record as an **authority record**:
+  kept apart from the gate's Data records (stored under the key name plus the
+  keyword `authority-records`), at most `AUTHORITY_RECORDS_PER_KEY` (65,536) per
+  key; `cut_candidates` lists both. Not for a marked or unwatched key; past the cap
+  `Recorded::Full`, and `SuspectMarks::authority_full(key)` stays true. Refusals:
+  no marks attached `FixLocal` 4, no signer `FixRequest` 13, store `FixLocal` 3.
+
 ## 7. Publication (RDR)
 
 A node that keeps contexts SHOULD publish them. ndn-fwd does so unless

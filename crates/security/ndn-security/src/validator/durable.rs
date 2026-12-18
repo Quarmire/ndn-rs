@@ -21,6 +21,18 @@ use crate::verifier::{VerifyOutcome, verify_public_key_signature};
 /// clear.
 const MAX_CHAIN: usize = 8;
 
+/// Which rule a Data walk judges by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// Every certificate valid now ([`Validator::validate_chain`](super::Validator::validate_chain)).
+    Live,
+    /// The durable rule ([`Validator::validate_durable`](super::Validator::validate_durable)).
+    Durable,
+    /// The durable rule without the revocation of the packet's own signer
+    /// and without the suspect gate ([`Validator::authenticate_durable`](super::Validator::authenticate_durable)).
+    Authentic,
+}
+
 /// The durable rule on the packet's own signer, once the certificate (or
 /// anchor) whose public key verified the packet is known.
 pub(crate) enum SignerRule {
@@ -111,6 +123,11 @@ fn cut_admits(
 ///   have served, with a later validity, never renews a lapsed key for a
 ///   walk that must reach an anchor (trust-context.md §6.5).
 /// - Otherwise clear: no validity period counts.
+///
+/// `revocation`: whether the signer's revocation is judged here; without
+/// it (an authentication that leaves revocation to its caller) only the
+/// DataRequiresCut rule applies.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn signer_rule(
     ctx: &SignedTrustContext,
     certs: &CertCache,
@@ -119,11 +136,12 @@ pub(crate) fn signer_rule(
     verifying: &Certificate,
     now: u64,
     unverified: bool,
+    revocation: bool,
 ) -> SignerRule {
     let key = key_name_of(locator);
     let revoked = [locator, verifying.name.as_ref()]
         .into_iter()
-        .find(|n| ctx.is_revoked(n));
+        .find(|n| revocation && ctx.is_revoked(n));
     if let Some(revoked) = revoked {
         let refused = |why| {
             SignerRule::Refused(TrustError::Revoked {
@@ -280,7 +298,7 @@ pub fn chain_clear(ctx: &SignedTrustContext, certs: &CertCache, data: &Data) -> 
         };
         if depth == 0 {
             if !matches!(
-                signer_rule(ctx, certs, data, &key, &verifying, now, false),
+                signer_rule(ctx, certs, data, &key, &verifying, now, false, true),
                 SignerRule::Clear
             ) {
                 return false;
@@ -309,4 +327,32 @@ pub fn chain_clear(ctx: &SignedTrustContext, certs: &CertCache, data: &Data) -> 
         sig_type = verifying.sig_type;
     }
     false
+}
+
+impl super::Validator {
+    /// Authenticate Data by the durable rule for a layer that judges
+    /// revocation itself (a policy layer's step 2, SHAPES-DATA-CORE §13.3):
+    /// the walk of [`Self::validate_durable`] — signature, chain to the
+    /// anchors of the context governing the name, schema and hierarchy,
+    /// certificate authorization, revoked issuers, no ValidityPeriod but a
+    /// DataRequiresCut role's — **without** the revocation of the packet's
+    /// own signer (with or without a cut) and **without** the suspect gate,
+    /// so a key revoked or marked since still authenticates what it signed;
+    /// the caller asks its revocation sources. Nothing is recorded.
+    ///
+    /// Never fetches: `(Pending, Some(name))` names the certificate (or
+    /// cut-manifest packet) to fetch before authenticating again. A `Valid`
+    /// result carries the signer's key name and its
+    /// [`public_key_digest`] ([`SafeData::signer`](crate::SafeData::signer),
+    /// [`SafeData::signer_key_digest`](crate::SafeData::signer_key_digest)).
+    pub async fn authenticate_durable(
+        &self,
+        data: &Data,
+    ) -> (super::ValidationResult, Option<Arc<Name>>) {
+        let (result, missing) = self
+            .validate_chain_inner(data, false, Rule::Authentic)
+            .await;
+        self.bump_for_result(&result);
+        (result, missing)
+    }
 }

@@ -1,0 +1,492 @@
+//! The durable authentication API for a policy layer (SHAPES-DATA-CORE
+//! §13.3 commit 2): `Validator::authenticate_durable`, `Keyring::generation`,
+//! the per-key `Validator::generation`, `Validator::record_verified`, and
+//! the raw-key digest of an SPKI anchor (pa34's last clause).
+
+use std::cell::Cell;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ndn_packet::encode::DataBuilder;
+use ndn_packet::{Data, Name, SignatureType};
+use ndn_refusal::NextStep;
+
+use crate::suspect::Caps;
+use crate::{
+    CertCache, Certificate, Ed25519Signer, Keyring, MemorySuspectStore, RecordBound, Recorded,
+    SafeData, SignedTrustContext, Signer, SuspectMarks, TrustError, TrustSchema, ValidationResult,
+    Validator,
+};
+
+thread_local! {
+    static NOW: Cell<u64> = const { Cell::new(1_000) };
+}
+
+fn clock() -> u64 {
+    NOW.with(Cell::get)
+}
+
+fn n(s: &str) -> Name {
+    s.parse().unwrap()
+}
+
+struct Key {
+    name: Name,
+    signer: Ed25519Signer,
+}
+
+impl Key {
+    fn new(name: &str, seed: u8) -> Self {
+        let name = n(name);
+        let signer = Ed25519Signer::from_seed(&[seed; 32], name.clone());
+        Self { name, signer }
+    }
+
+    fn raw(&self) -> [u8; 32] {
+        self.signer.public_key_bytes()
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        crate::public_key_digest(&self.raw())
+    }
+
+    fn anchor_with(&self, public_key: Bytes) -> Certificate {
+        Certificate {
+            name: Arc::new(self.name.clone()),
+            public_key,
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: None,
+            sig_value: None,
+            sig_type: SignatureType::SignatureEd25519,
+        }
+    }
+
+    fn anchor(&self) -> Certificate {
+        self.anchor_with(Bytes::copy_from_slice(&self.raw()))
+    }
+
+    fn data(&self, name: &str, content: &[u8]) -> Data {
+        let wire = DataBuilder::new(n(name), content).sign_sync(
+            SignatureType::SignatureEd25519,
+            Some(&self.name),
+            |region| self.signer.sign_sync(region).unwrap(),
+        );
+        Data::decode(wire).unwrap()
+    }
+
+    /// This key's certificate (version `v`), issued by `issuer`.
+    fn certified_by_v(&self, issuer: &Key, v: u64) -> Certificate {
+        let name = self.name.clone().append("NA").append_version(v);
+        let wire = DataBuilder::new(name, &self.raw()).sign_sync(
+            SignatureType::SignatureEd25519,
+            Some(&issuer.name),
+            |region| issuer.signer.sign_sync(region).unwrap(),
+        );
+        Certificate::decode(&Data::decode(wire).unwrap()).unwrap()
+    }
+
+    fn certified_by(&self, issuer: &Key) -> Certificate {
+        self.certified_by_v(issuer, 1)
+    }
+}
+
+const A: &str = "/home/bob/member/d/a";
+const B: &str = "/home/bob/member/d/b";
+const C: &str = "/home/bob/member/d/c";
+const D: &str = "/home/bob/member/d/d";
+
+fn context(root: &Key, version: u64) -> SignedTrustContext {
+    let ctx = SignedTrustContext::hierarchical(n("/home/bob"))
+        .with_ca_endpoint(n("/home/bob/CA"))
+        .with_version(version);
+    assert!(ctx.add_anchor(root.anchor()));
+    ctx
+}
+
+/// Bob's node: `/home/bob` anchored at `root`, the device key `dev`
+/// certified by the root, marks over `store` watching `watched`.
+struct World {
+    root: Key,
+    dev: Key,
+    keyring: Arc<Keyring>,
+    certs: Arc<CertCache>,
+    v: Validator,
+    store: Arc<MemorySuspectStore>,
+    marks: Arc<SuspectMarks>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self::with(vec![n("/home/bob")], Caps::DEFAULT)
+    }
+
+    fn with(watched: Vec<Name>, caps: Caps) -> Self {
+        NOW.with(|c| c.set(1_000));
+        let root = Key::new("/home/bob/KEY/0", 10);
+        let dev = Key::new("/home/bob/member/d/KEY/4", 12);
+        let keyring = Arc::new(Keyring::new());
+        keyring.adopt(Arc::new(context(&root, 1))).unwrap();
+        let certs = Arc::new(CertCache::new());
+        certs.insert(dev.certified_by(&root));
+        let v = Validator::with_keyring(Arc::clone(&keyring), Arc::clone(&certs), None, 5);
+        let store = Arc::new(MemorySuspectStore::new());
+        let marks = SuspectMarks::open_with_caps(
+            Arc::clone(&store) as Arc<dyn crate::SuspectStore>,
+            watched,
+            clock,
+            caps,
+        )
+        .unwrap();
+        v.attach_suspect_marks(Arc::clone(&marks)).unwrap();
+        Self {
+            root,
+            dev,
+            keyring,
+            certs,
+            v,
+            store,
+            marks,
+        }
+    }
+
+    /// Adopt `/home/bob` v2 made by `f` from v1's content.
+    fn update(&self, f: impl FnOnce(SignedTrustContext) -> SignedTrustContext) {
+        let held = self.keyring.held(&n("/home/bob")).unwrap();
+        let next = f(context(&self.root, held.version() + 1));
+        self.keyring
+            .adopt_update_from(&held, Arc::new(next))
+            .unwrap();
+    }
+
+    async fn safe(&self, data: &Data) -> SafeData {
+        match self.v.authenticate_durable(data).await {
+            (ValidationResult::Valid(safe), None) => *safe,
+            (r, missing) => panic!("{} not authenticated: {r:?} {missing:?}", data.name),
+        }
+    }
+}
+
+fn verdict(r: &ValidationResult) -> String {
+    match r {
+        ValidationResult::Valid(_) => "valid".into(),
+        ValidationResult::Invalid(e) => e.to_string(),
+        ValidationResult::Pending => "pending".into(),
+    }
+}
+
+#[tokio::test]
+async fn ad1_a_revoked_signer_still_authenticates() {
+    let w = World::new();
+    let a = w.dev.data(A, b"a");
+    w.update(|c| c.with_revocation(w.dev.name.clone()));
+    let durable = w.v.validate_durable(&a).await;
+    assert!(
+        matches!(
+            durable,
+            ValidationResult::Invalid(TrustError::Revoked { .. })
+        ),
+        "the durable rule refuses it: {}",
+        verdict(&durable)
+    );
+    let safe = w.safe(&a).await;
+    assert_eq!(safe.signer(), Some(&w.dev.name));
+    assert_eq!(safe.signer_key_digest(), Some(w.dev.digest()));
+}
+
+#[tokio::test]
+async fn ad2_the_suspect_gate_is_not_applied() {
+    let w = World::new();
+    NOW.with(|c| c.set(2_000));
+    w.v.suspect(&w.dev.name, 2_000).unwrap();
+    let b = w.dev.data(B, b"b");
+    let durable = w.v.validate_durable(&b).await;
+    assert!(
+        matches!(
+            durable,
+            ValidationResult::Invalid(TrustError::Suspected { .. })
+        ),
+        "{}",
+        verdict(&durable)
+    );
+    assert_eq!(w.safe(&b).await.signer_key_digest(), Some(w.dev.digest()));
+}
+
+#[tokio::test]
+async fn ad3_a_missing_certificate_is_named_never_fetched() {
+    let w = World::new();
+    let other = Key::new("/home/bob/member/e/KEY/5", 13);
+    let (r, missing) =
+        w.v.authenticate_durable(&other.data("/home/bob/member/e/x", b"x"))
+            .await;
+    assert!(matches!(r, ValidationResult::Pending), "{}", verdict(&r));
+    assert_eq!(missing.as_deref(), Some(&other.name));
+}
+
+#[tokio::test]
+async fn ad4_chain_schema_and_issuer_revocation_still_refuse() {
+    let w = World::new();
+    // The hierarchy floor: the device key signs nothing outside its identity.
+    let (r, _) =
+        w.v.authenticate_durable(&w.dev.data("/home/bob/member/z/a", b"a"))
+            .await;
+    assert!(
+        matches!(r, ValidationResult::Invalid(TrustError::SchemaMismatch)),
+        "{}",
+        verdict(&r)
+    );
+    // A forged signature.
+    let mut forged = w.dev.data(A, b"a").raw().to_vec();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    let (r, _) =
+        w.v.authenticate_durable(&Data::decode(Bytes::from(forged)).unwrap())
+            .await;
+    assert!(matches!(r, ValidationResult::Invalid(_)), "{}", verdict(&r));
+    // An issuer on the chain revoked: refused, the signer's own excuse
+    // does not reach above it.
+    let mid = Key::new("/home/bob/member/KEY/7", 14);
+    let leaf = Key::new("/home/bob/member/f/KEY/8", 15);
+    w.certs.insert(mid.certified_by(&w.root));
+    w.certs.insert(leaf.certified_by(&mid));
+    let c = leaf.data("/home/bob/member/f/c", b"c");
+    assert_eq!(
+        w.safe(&c).await.signer_key_digest(),
+        Some(leaf.digest()),
+        "the chain checks out before the revocation"
+    );
+    w.update(|ctx| ctx.with_revocation(mid.name.clone()));
+    let (r, _) = w.v.authenticate_durable(&c).await;
+    assert!(
+        matches!(r, ValidationResult::Invalid(TrustError::Revoked { .. })),
+        "{}",
+        verdict(&r)
+    );
+}
+
+#[tokio::test]
+async fn pa34_an_spki_anchor_yields_the_raw_key_digest() {
+    let w = World::new();
+    let ctx = SignedTrustContext::hierarchical(n("/home/ann")).with_version(1);
+    let ann = Key::new("/home/ann/KEY/0", 20);
+    let spki = crate::spki::wrap_ed25519(&ann.raw());
+    assert!(ctx.add_anchor(ann.anchor_with(spki.clone())));
+    w.keyring.adopt(Arc::new(ctx)).unwrap();
+    let safe = w.safe(&ann.data("/home/ann/x", b"x")).await;
+    assert_eq!(
+        safe.signer_key_digest(),
+        Some(ann.digest()),
+        "SHA-256 of the raw 32-octet key, not of the SPKI"
+    );
+    // A certificate cached with its key as SPKI: the same digest as raw.
+    let dev = Key::new("/home/ann/d/KEY/1", 21);
+    let mut cert = dev.certified_by(&ann);
+    cert.public_key = crate::spki::wrap_ed25519(&dev.raw());
+    w.certs.insert(cert);
+    let safe = w.safe(&dev.data("/home/ann/d/x", b"x")).await;
+    assert_eq!(safe.signer_key_digest(), Some(dev.digest()));
+}
+
+/// `now` is above `g`, which becomes `now`.
+fn moved(g: &mut u64, now: u64, what: &str) {
+    assert!(now > *g, "{what} moves the generation ({g} -> {now})");
+    *g = now;
+}
+
+#[tokio::test]
+async fn g1_the_keyring_generation_moves_on_every_change() {
+    let root = Key::new("/home/bob/KEY/0", 10);
+    let keyring = Keyring::new();
+    let mut g = keyring.generation();
+    let v1 = Arc::new(context(&root, 1));
+    keyring.adopt(Arc::clone(&v1)).unwrap();
+    moved(&mut g, keyring.generation(), "an adoption");
+    keyring.adopt(Arc::clone(&v1)).unwrap();
+    assert_eq!(keyring.generation(), g, "re-adopting the held version");
+    let v2 = Arc::new(context(&root, 2).with_revocation(n("/home/bob/member/d/KEY/4")));
+    keyring.adopt_update_from(&v1, Arc::clone(&v2)).unwrap();
+    moved(
+        &mut g,
+        keyring.generation(),
+        "an exact-list change (an update)",
+    );
+    v2.set_schema(TrustSchema::new());
+    moved(&mut g, keyring.generation(), "a held context's schema");
+    keyring.ambient().set_schema(TrustSchema::new());
+    moved(&mut g, keyring.generation(), "the ambient schema");
+    assert!(
+        keyring
+            .ambient()
+            .add_anchor(Key::new("/x/KEY/1", 30).anchor())
+    );
+    moved(&mut g, keyring.generation(), "an anchor added");
+    let view = keyring.with_ambient_view(Arc::new(SignedTrustContext::hierarchical(Name::root())));
+    view.adopt(Arc::new(
+        SignedTrustContext::hierarchical(n("/home/ann")).with_version(1),
+    ))
+    .unwrap();
+    moved(&mut g, keyring.generation(), "an adoption through a view");
+    assert!(keyring.forget(&n("/home/bob")));
+    moved(&mut g, keyring.generation(), "a forget");
+    assert!(!keyring.forget(&n("/home/bob")));
+    assert_eq!(keyring.generation(), g, "forgetting nothing");
+    // A forgotten context edited no longer moves it, and nothing goes back.
+    v2.set_schema(TrustSchema::new());
+    assert_eq!(keyring.generation(), g);
+}
+
+#[tokio::test]
+async fn g2_a_key_generation_moves_for_its_key_alone() {
+    let w = World::new();
+    let d = w.dev.digest();
+    let other = Key::new("/home/bob/member/e/KEY/5", 13);
+    let mut g = w.v.generation(&d);
+    let g_other = w.v.generation(&other.digest());
+    // P7-5: a certificate of another key moves nothing of this one.
+    w.certs.insert(other.certified_by(&w.root));
+    assert_eq!(w.v.generation(&d), g, "another key's certificate");
+    assert!(w.v.generation(&other.digest()) > g_other, "its own key's");
+    w.certs.insert(w.dev.certified_by_v(&w.root, 2));
+    moved(&mut g, w.v.generation(&d), "a certificate of the key");
+    w.update(|c| c);
+    moved(&mut g, w.v.generation(&d), "its context's adoption");
+    w.update(|c| c.with_revocation(other.name.clone()));
+    moved(&mut g, w.v.generation(&d), "an exact-list change");
+    w.keyring
+        .held(&n("/home/bob"))
+        .unwrap()
+        .set_schema(TrustSchema::new());
+    moved(&mut g, w.v.generation(&d), "a schema change");
+    NOW.with(|c| c.set(2_000));
+    w.v.suspect(&other.name, 2_000).unwrap();
+    moved(&mut g, w.v.generation(&d), "a mark");
+}
+
+#[tokio::test]
+async fn r1_record_verified_writes_the_first_verified_record() {
+    let w = World::new();
+    let a = w.dev.data(A, b"a");
+    let safe = w.safe(&a).await;
+    assert_eq!(w.v.record_verified(&safe), Ok(Recorded::New));
+    assert_eq!(w.v.record_verified(&safe), Ok(Recorded::Held));
+    let bound = RecordBound {
+        held_before_ms: Some(5_000),
+    };
+    let cands = w.marks.cut_candidates(&w.dev.name, bound).unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(
+        cands[0].full_name,
+        a.name
+            .as_ref()
+            .clone()
+            .append_implicit_digest(a.implicit_digest())
+    );
+    assert_eq!(cands[0].key_digest, w.dev.digest());
+    // Durable across a restart, as stage 1c's record.
+    let again = SuspectMarks::open(
+        Arc::new(MemorySuspectStore::with(w.store.stored())),
+        vec![n("/home/bob")],
+        clock,
+    )
+    .unwrap();
+    assert_eq!(again.cut_candidates(&w.dev.name, bound).unwrap(), cands);
+}
+
+#[tokio::test]
+async fn r2_the_authority_cap_is_separate_and_tells_when_full() {
+    let caps = Caps {
+        per_key: 1,
+        authority_per_key: 2,
+        ..Caps::DEFAULT
+    };
+    let w = World::with(vec![n("/home/bob")], caps);
+    // Data verified through the gate fills the data cap.
+    for name in [A, B] {
+        let r = w.v.validate_durable(&w.dev.data(name, b"x")).await;
+        assert!(matches!(r, ValidationResult::Valid(_)), "{}", verdict(&r));
+    }
+    assert!(w.marks.record_full(), "the data cap is full");
+    assert!(!w.marks.authority_full(&w.dev.name));
+    let c = w.safe(&w.dev.data(C, b"c")).await;
+    let d = w.safe(&w.dev.data(D, b"d")).await;
+    let e = w.safe(&w.dev.data("/home/bob/member/d/e", b"e")).await;
+    assert_eq!(w.v.record_verified(&c), Ok(Recorded::New));
+    assert_eq!(w.v.record_verified(&d), Ok(Recorded::New));
+    assert_eq!(w.v.record_verified(&e), Ok(Recorded::Full));
+    assert!(w.marks.authority_full(&w.dev.name), "the key's cap is full");
+    let bound = RecordBound {
+        held_before_ms: Some(5_000),
+    };
+    assert_eq!(
+        w.marks.cut_candidates(&w.dev.name, bound).unwrap().len(),
+        3,
+        "one data record and two authority records"
+    );
+    // Reloaded, each record counts in its own pool again.
+    let again = SuspectMarks::open_with_caps(
+        Arc::new(MemorySuspectStore::with(w.store.stored())),
+        vec![n("/home/bob")],
+        clock,
+        caps,
+    )
+    .unwrap();
+    assert_eq!(again.cut_candidates(&w.dev.name, bound).unwrap().len(), 3);
+    assert!(!again.record_full(), "nothing past a cap at load");
+}
+
+#[tokio::test]
+async fn r3_what_record_verified_does_not_record() {
+    let w = World::new();
+    let a = w.safe(&w.dev.data(A, b"a")).await;
+    NOW.with(|c| c.set(2_000));
+    w.v.suspect(&w.dev.name, 2_000).unwrap();
+    assert_eq!(w.v.record_verified(&a), Ok(Recorded::Marked));
+
+    let elsewhere = World::with(vec![n("/elsewhere")], Caps::DEFAULT);
+    let a = elsewhere.safe(&elsewhere.dev.data(A, b"a")).await;
+    assert_eq!(elsewhere.v.record_verified(&a), Ok(Recorded::Unwatched));
+    assert!(elsewhere.store.stored().records.is_empty());
+
+    // A digest names no signer: nothing verified it.
+    let digest = Data::decode(DataBuilder::new(n(A), b"x").sign_sync(
+        SignatureType::DigestSha256,
+        None,
+        |region| {
+            use sha2::Digest;
+            Bytes::copy_from_slice(&sha2::Sha256::digest(region))
+        },
+    ))
+    .unwrap();
+    let safe = elsewhere.safe(&digest).await;
+    let refused = elsewhere.v.record_verified(&safe).unwrap_err();
+    assert_eq!(
+        (refused.next(), refused.reason.n()),
+        (NextStep::FixRequest, 13)
+    );
+
+    // No marks attached.
+    let bare = Validator::with_keyring(
+        Arc::clone(&elsewhere.keyring),
+        Arc::clone(&elsewhere.certs),
+        None,
+        5,
+    );
+    let refused = bare.record_verified(&a).unwrap_err();
+    assert_eq!(
+        (refused.next(), refused.reason.n()),
+        (NextStep::FixLocal, 4)
+    );
+}
+
+#[tokio::test]
+async fn r4_a_store_failure_is_reported() {
+    let w = World::new();
+    let a = w.safe(&w.dev.data(A, b"a")).await;
+    w.store.set_failing(true);
+    let refused = w.v.record_verified(&a).unwrap_err();
+    assert_eq!(
+        (refused.next(), refused.reason.n()),
+        (NextStep::FixLocal, 3)
+    );
+}
