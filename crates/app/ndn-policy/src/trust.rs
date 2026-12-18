@@ -7,7 +7,7 @@ use ndn_object::{KIND_DATA_MIN, envelope};
 use ndn_packet::{Data, Name, SignatureType};
 use ndn_refusal::Refused;
 use ndn_security::{
-    Candidate, RecordBound, TrustError, ValidationResult, Validator, public_key_digest,
+    Candidate, KeyRole, RecordBound, TrustError, ValidationResult, Validator, public_key_digest,
 };
 use ndn_signer::BoxFuture;
 
@@ -56,8 +56,11 @@ pub trait Trust: Send + Sync {
     fn recorded(&self, key: &Name, bound: RecordBound) -> Result<(Vec<Candidate>, u64), Refused>;
     /// Whether the key's authority record cap was reached.
     fn record_full(&self, key: &Name) -> bool;
-    /// Whether the key is an anchor (a root key) of a held context.
-    fn root_key(&self, key_digest: &[u8; 32]) -> bool;
+    /// Whether the key with this digest is one of `owner`'s root devices: it has
+    /// `KeyRole::ROOT_DEVICE` in the trust context held for `owner` (the root report and
+    /// the bodies kept for `ratify`, A2/A4). Read from that signed context, never from
+    /// whether the key is an anchor.
+    fn root_device(&self, owner: &Name, key_digest: &[u8; 32]) -> bool;
 }
 
 /// [`Trust`] over [`Validator::authenticate_durable`], with no fetcher: a missing
@@ -232,11 +235,25 @@ impl Trust for ValidatorTrust {
             .is_some_and(|m| m.authority_full(key))
     }
 
-    fn root_key(&self, key_digest: &[u8; 32]) -> bool {
-        self.validator.keyring().contexts().iter().any(|c| {
-            c.anchors()
-                .iter()
-                .any(|a| public_key_digest(&a.public_key) == *key_digest)
-        })
+    fn root_device(&self, owner: &Name, key_digest: &[u8; 32]) -> bool {
+        let Some(ctx) = self.validator.keyring().held_for(owner) else {
+            return false;
+        };
+        // The key's Names: its vouched certificate's, and an anchor's of that context.
+        let certified = self
+            .validator
+            .cert_cache()
+            .get_by_key_digest(key_digest)
+            .map(|c| c.key_name());
+        let anchored: Vec<Name> = ctx
+            .anchors()
+            .iter()
+            .filter(|a| public_key_digest(&a.public_key) == *key_digest)
+            .map(|a| a.key_name())
+            .collect();
+        certified
+            .into_iter()
+            .chain(anchored)
+            .any(|k| ctx.has_key_role(&k, KeyRole::ROOT_DEVICE))
     }
 }

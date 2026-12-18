@@ -1274,3 +1274,37 @@ async fn pa44_authority_follows_the_clock() {
         "lapsed"
     );
 }
+
+/// The root device is the key with `KeyRole::ROOT_DEVICE` in `O`'s held context, not an
+/// anchor key: the laptop (K1) holding the role keeps K2's marked body for `ratify`; the
+/// anchor device without it reduces the body to a tombstone.
+#[tokio::test]
+async fn pa45_the_root_device_is_the_key_with_the_root_device_role() {
+    set_clock(1_000);
+    let pp = people();
+    let anchor = Device::new(&pp, &pp.o_root).await;
+    let laptop = Device::new(&pp, &pp.k1).await;
+    let po = oid(&n("/o"), "photos");
+    let (p, pv) = anchor.create(&po, body(&[&pp.bob])).await;
+    let (_, kw) = Pen::new(&pp.k2)
+        .pol(&po, vec![pv.clone()], &body(&[&pp.bob, &pp.carol]))
+        .await;
+    laptop.take(&[anchor.wire(pv.name())]).await;
+    let roles = Arc::new(context_roles(&pp.o_root, 2, &[&pp.k1]));
+    for d in [&anchor, &laptop] {
+        d.take(std::slice::from_ref(&kw)).await;
+        d.adopt(Arc::clone(&roles));
+        d.mark(&pp.k2, 500);
+        d.policy.policy_heads(&p).await.unwrap();
+    }
+    assert_eq!(
+        laptop.policy.tombstones(&pp.k2.digest()),
+        0,
+        "the laptop holds the role: K2's body is kept for ratify"
+    );
+    assert_eq!(
+        anchor.policy.tombstones(&pp.k2.digest()),
+        1,
+        "an anchor key without the role is not the root device"
+    );
+}

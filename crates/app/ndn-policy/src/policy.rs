@@ -395,7 +395,6 @@ pub(crate) struct Inner {
     pub records: Arc<dyn DataStore>,
     pub trust: Arc<dyn Trust>,
     pub sources: Vec<Arc<dyn RevocationSource>>,
-    pub root: bool,
     pub st: Mutex<State>,
 }
 
@@ -456,7 +455,6 @@ impl Policy {
         trust: Arc<dyn Trust>,
         revocations: Vec<Arc<dyn RevocationSource>>,
     ) -> Result<Self, Refused> {
-        let root = trust.root_key(&objects.key_digest());
         let mut st = State {
             caps: Caps::DEFAULT,
             ..State::default()
@@ -536,7 +534,6 @@ impl Policy {
                 records,
                 trust,
                 sources: revocations,
-                root,
                 st: Mutex::new(st),
             }),
         };
@@ -558,6 +555,14 @@ impl Policy {
 
     pub(crate) fn st(&self) -> MutexGuard<'_, State> {
         self.inner.st.lock()
+    }
+
+    /// Whether this device is `owner`'s root device: its own key has
+    /// `KeyRole::ROOT_DEVICE` in `owner`'s held trust context (`Trust::root_device`).
+    pub(crate) fn root_of(&self, owner: &Name) -> bool {
+        self.inner
+            .trust
+            .root_device(owner, &self.inner.objects.key_digest())
     }
 
     /// Shrink the bounds (tests).
@@ -975,7 +980,7 @@ impl Policy {
         // A new held envelope ends what awaited it.
         st.pins.retain(|n| *n != name);
         drop(st);
-        if is_pol && self.inner.root {
+        if is_pol && self.root_of(&p.owner) {
             self.flag_new(&name);
         }
         Ok(Admitted::Stored(admitted))
@@ -1435,6 +1440,7 @@ impl Policy {
     /// order; past the cap, verified Names), and drop those of keys no longer revoked. The
     /// root device keeps the bodies (for `ratify`'s `Kpre` and `not_adopted`).
     fn convert(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
+        let root = self.root_of(&p.owner);
         let mut st = self.st();
         let mut vs: Vec<(u64, Name, [u8; 32], bool)> = st
             .pols
@@ -1464,7 +1470,7 @@ impl Policy {
                 ops.push(StoreOp::Remove(key("idx", Some(&n))));
                 continue;
             }
-            if tomb || !is_revoked || self.inner.root {
+            if tomb || !is_revoked || root {
                 continue;
             }
             let listed = self.listed(&p.owner, &n);

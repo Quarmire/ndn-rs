@@ -141,8 +141,8 @@ impl Trust for Counted {
     fn record_full(&self, key: &Name) -> bool {
         self.inner.record_full(key)
     }
-    fn root_key(&self, key_digest: &[u8; 32]) -> bool {
-        self.inner.root_key(key_digest)
+    fn root_device(&self, owner: &Name, key_digest: &[u8; 32]) -> bool {
+        self.inner.root_device(owner, key_digest)
     }
 }
 
@@ -326,10 +326,19 @@ pub(crate) fn schema_of(roles: &[&str]) -> TrustSchema {
     s
 }
 
+/// `root`'s context: `root` is the anchor and its person's root device.
 pub(crate) fn context(root: &Key, version: u64) -> SignedTrustContext {
-    let ctx = SignedTrustContext::hierarchical(root.person())
-        .with_version(version)
-        .schema_authoritative();
+    context_roles(root, version, &[root])
+}
+
+/// `root`'s context with `KeyRole::ROOT_DEVICE` on `devices` only.
+pub(crate) fn context_roles(root: &Key, version: u64, devices: &[&Key]) -> SignedTrustContext {
+    let ctx = devices.iter().fold(
+        SignedTrustContext::hierarchical(root.person())
+            .with_version(version)
+            .schema_authoritative(),
+        |c, d| c.with_key_role(ndn_security::KeyRole::ROOT_DEVICE, d.name.clone()),
+    );
     assert!(ctx.add_anchor(root.anchor()));
     ctx.set_schema(schema());
     ctx
