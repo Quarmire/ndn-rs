@@ -910,3 +910,16 @@ fn r2_a_corrupt_mark_seq_refuses_open() {
     assert_eq!(reason(&e), (NextStep::FixLocal, 3));
     assert!(e.why.contains("marks"), "{}", e.why);
 }
+
+/// Marking an already-marked key again keeps the digests its durable mark lists, even when
+/// the certificate cache no longer holds the key's certificate (a restart): the union,
+/// never replaced by none.
+#[tokio::test]
+async fn v17_re_marking_keeps_the_mark_s_digests() {
+    let w = World::new();
+    w.v.suspect(&w.dev.name, 1_000).unwrap();
+    w.certs.remove(&w.dev.name);
+    w.v.suspect(&w.dev.name, 900).unwrap();
+    assert!(w.marks.suspected_digest(&w.dev.digest()).is_some());
+    assert_eq!(w.store.stored().marks[0].public_keys, vec![w.dev.digest()]);
+}

@@ -464,8 +464,9 @@ impl SuspectMarks {
 
     /// Mark `key` (a key or certificate name) suspected since `since_ms`,
     /// with its public-key digests `public_keys` (at most
-    /// [`Self::MARK_KEYS_MAX`]); a key already marked gets the new `since`
-    /// and a new place in the order of events. The mark is in force at
+    /// [`Self::MARK_KEYS_MAX`]); a key already marked gets the new `since`,
+    /// a new place in the order of events, and keeps the digests its mark
+    /// already lists (the union). The mark is in force at
     /// once; then the records are made durable and the marks written, each
     /// tried whatever the other did. A store failure leaves the mark for
     /// this run (`FixLocal` 3).
@@ -496,21 +497,6 @@ impl SuspectMarks {
                 ),
             ));
         }
-        let mut public_keys = public_keys;
-        public_keys.sort_unstable();
-        public_keys.dedup();
-        if public_keys.len() > Self::MARK_KEYS_MAX {
-            return Err(refusal(
-                NextStep::FixRequest,
-                4,
-                format!(
-                    "{key} would be marked with {} public keys, more than the {} a mark keeps: \
-                     revoke the key's certificates instead",
-                    public_keys.len(),
-                    Self::MARK_KEYS_MAX
-                ),
-            ));
-        }
         let key = key_name_of(key);
         let _persist = self.persist.lock().unwrap_or_else(PoisonError::into_inner);
         let marks = {
@@ -523,6 +509,26 @@ impl SuspectMarks {
                         "{} keys are already marked suspected, the most this device keeps: \
                          revoke or unsuspect one of them first",
                         state.marks.len()
+                    ),
+                ));
+            }
+            // A key marked already keeps every digest its mark lists: the union, never
+            // replaced by fewer (a restart's certificate cache may no longer hold them).
+            let mut public_keys = public_keys;
+            if let Some(old) = state.marks.get(&key) {
+                public_keys.extend_from_slice(&old.public_keys);
+            }
+            public_keys.sort_unstable();
+            public_keys.dedup();
+            if public_keys.len() > Self::MARK_KEYS_MAX {
+                return Err(refusal(
+                    NextStep::FixRequest,
+                    4,
+                    format!(
+                        "{key} would be marked with {} public keys, more than the {} a mark \
+                         keeps: revoke the key's certificates instead",
+                        public_keys.len(),
+                        Self::MARK_KEYS_MAX
                     ),
                 ));
             }
