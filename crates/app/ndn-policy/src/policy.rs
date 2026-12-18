@@ -468,6 +468,11 @@ impl Policy {
             index(&mut st, ver);
         }
         for (name, v) in scan(ds, "vset")? {
+            if st.vers.contains_key(&name) {
+                // Held since: no longer a verified Name.
+                ds.apply(vec![StoreOp::Remove(key("vset", Some(&name)))]);
+                continue;
+            }
             let r = R::of(&v, &name)?;
             let (Some(owner), Some(signer), Some(at)) = (r.name(1), signer_r(&r), r.u64(2)) else {
                 return Err(refusal::local(format_args!(
@@ -919,11 +924,19 @@ impl Policy {
         if env.kind == KIND_POL {
             let revoked = self.revoked_any(&signer, &w);
             let listed = self.listed(&w, &name);
-            let (held, tomb) = {
+            let (held, tomb, verified) = {
                 let st = self.st();
                 let v = st.vers.get(&name);
-                (v.is_some(), v.is_some_and(|v| matches!(v.body, Body::Tomb)))
+                (
+                    v.is_some(),
+                    v.is_some_and(|v| matches!(v.body, Body::Tomb)),
+                    st.verified.contains_key(&name),
+                )
             };
+            if revoked && verified {
+                // Already in the verified set: nothing moves, nothing is written.
+                return Ok(Admitted::Verified(env.name));
+            }
             if revoked && !held {
                 return Ok(self.keep_revoked(env, signer, copy, listed));
             }
@@ -996,7 +1009,7 @@ impl Policy {
         };
         self.persist(&ver);
         let is_pol = ver.kind == KIND_POL;
-        index(&mut st, ver);
+        let unverified = index(&mut st, ver);
         if is_pol {
             st.auth
                 .entry(p.clone())
@@ -1007,6 +1020,7 @@ impl Policy {
         // A new held envelope ends what awaited it.
         st.pins.retain(|n| *n != name);
         drop(st);
+        self.put_record(unverified.into_iter().collect());
         if is_pol && self.root_of(&p.owner) {
             self.flag_new(&name);
         }
@@ -1053,7 +1067,8 @@ impl Policy {
                 *st.tombs.entry(k).or_default() += 1;
             }
             self.persist(&ver);
-            index(&mut st, ver);
+            let unverified = index(&mut st, ver);
+            self.put_record(unverified.into_iter().collect());
             st.auth.entry(p).or_default().dirty.push(name.clone());
             st.pins.retain(|x| *x != name);
             return Admitted::Tombstoned(env.name);
@@ -1562,8 +1577,7 @@ impl Policy {
                 if let Some(v) = st.verified.get(&n)
                     && !self.revoked_any(&v.signer.clone(), &p.owner)
                 {
-                    st.verified.remove(&n);
-                    ops.push(StoreOp::Remove(key("vset", Some(&n))));
+                    ops.extend(unverify(&mut st, &n));
                 }
             }
         }
@@ -2239,8 +2253,18 @@ fn stored_name(a: &ndn_object::Admitted) -> &Name {
     }
 }
 
-/// Add `v` to the in-memory index.
-pub(crate) fn index(st: &mut State, v: Ver) {
+/// Take `name` out of the verified set and its (owner, key) queue: the record to remove.
+pub(crate) fn unverify(st: &mut State, name: &Name) -> Option<StoreOp> {
+    let v = st.verified.remove(name)?;
+    if let Some(q) = st.vset.get_mut(&(v.owner, v.signer.key_digest)) {
+        q.retain(|x| x != name);
+    }
+    Some(StoreOp::Remove(key("vset", Some(name))))
+}
+
+/// Add `v` to the in-memory index; a verified Name it was is taken out of the set (the
+/// record to remove is returned).
+pub(crate) fn index(st: &mut State, v: Ver) -> Option<StoreOp> {
     let name = v.v.name().clone();
     if let Some(p) = v.policy_id().filter(|_| v.kind == KIND_POL) {
         st.pols.entry(p).or_default().insert(name.clone());
@@ -2282,12 +2306,13 @@ pub(crate) fn index(st: &mut State, v: Ver) {
         );
     }
     *st.stream_gen.entry(v.stream.clone()).or_default() += 1;
-    st.verified.remove(&name);
+    let unverified = unverify(st, &name);
     if let Some(old) = st.vers.remove(&name) {
         pol_key(st, &old, false);
     }
     pol_key(st, &v, true);
     st.vers.insert(name, v);
+    unverified
 }
 
 /// Count `v` into (or out of) its policy's per-key index.

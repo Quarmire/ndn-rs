@@ -1331,6 +1331,39 @@ async fn pa52_an_edge_crossed_during_re_authentication_still_lapses() {
     );
 }
 
+/// A re-sent copy of a Name in the verified set is answered from the set: no epoch move,
+/// no write, no requeue (S3Verify V3).
+#[tokio::test]
+async fn pa53_a_re_sent_verified_name_moves_nothing() {
+    let f = flow().await;
+    set_clock(8_000);
+    let thief = Pen::new(&f.pp.k1);
+    let e = Device::new(&f.pp, &f.pp.k3).await;
+    e.policy.set_caps(Caps {
+        tombs_per_key: 2,
+        verified_per_key: 4,
+        ..Caps::DEFAULT
+    });
+    e.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+    e.take(&[f.w(&f.pv)]).await;
+    let mut ws = Vec::new();
+    for i in 0..3u8 {
+        let (v, w) = thief
+            .pol(&oid(&n("/o"), &format!("t{i}")), vec![], &body(&[]))
+            .await;
+        e.take(std::slice::from_ref(&w)).await;
+        ws.push((v, w));
+    }
+    let (v, w) = &ws[2];
+    assert!(e.policy.st().verified.contains_key(v.name()));
+    let p = PolicyId::of(v);
+    let epoch = || e.policy.st().auth.get(&p).map_or(0, |a| a.epoch);
+    let (before, writes) = (epoch(), e.records.writes());
+    assert!(matches!(e.admit(w).await.unwrap(), Admitted::Verified(_)));
+    assert_eq!(epoch(), before, "the epoch does not move");
+    assert_eq!(e.records.writes(), writes, "nothing is written");
+}
+
 /// The root device is the key with `KeyRole::ROOT_DEVICE` in `O`'s held context, not an
 /// anchor key: the laptop (K1) holding the role keeps K2's marked body for `ratify`; the
 /// anchor device without it reduces the body to a tombstone.
