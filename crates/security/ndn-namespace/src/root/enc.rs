@@ -1621,12 +1621,17 @@ pub(crate) fn validator(
         .map(|mgr| mgr.cert_cache_arc())
         .unwrap_or_else(|| Arc::new(ndn_security::CertCache::new()));
     let fetcher = ndn_app::engine_cert_fetcher(engine, Arc::clone(&cache), cancel.clone());
-    Arc::new(ndn_security::Validator::with_keyring(
+    let validator = Arc::new(ndn_security::Validator::with_keyring(
         Arc::clone(keyring),
         cache,
         Some(fetcher),
         8,
-    ))
+    ));
+    // The keys this device suspects are refused here as by its engine.
+    if let Some(marks) = engine.validator().and_then(|v| v.suspect_marks().cloned()) {
+        let _ = validator.attach_suspect_marks(marks);
+    }
+    validator
 }
 
 /// Fetch `name` through `engine` (MustBeFresh; CanBePrefix as `prefix`

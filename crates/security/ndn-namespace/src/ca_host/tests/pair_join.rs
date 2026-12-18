@@ -1594,6 +1594,19 @@ async fn an_unreadable_stored_link_is_refused_at_the_ca() {
 /// it: the grant SUCCESS carried is opened before the certificate is installed (§13.1d, D2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paired_member_holds_the_current_person_key_when_the_join_returns() {
+    pair_holding_keys(false).await;
+}
+
+/// Review F5 (R52): the grant SUCCESS carried, signed by an admin key this device's engine
+/// suspects, is not applied: the encryption validator judges by the engine's suspect marks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_signed_by_a_suspected_key_is_not_applied() {
+    pair_holding_keys(true).await;
+}
+
+/// Pair a member holding its encryption keys first; with `suspect`, the phone's engine suspects
+/// every admin key of the laptop's PIB (the grant's signer) before it pairs.
+async fn pair_holding_keys(suspect: bool) {
     let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (laptop, ns) = person_laptop(user_dir.path(), 1, false).await;
     // The laptop as the running root device: its encryption duties and own certificates served.
@@ -1650,6 +1663,26 @@ async fn a_paired_member_holds_the_current_person_key_when_the_join_returns() {
         .hold_enc_keys(keys(), &phone.vault)
         .await
         .expect("encryption keys held");
+    if suspect {
+        let marks = ndn_security::SuspectMarks::open(
+            Arc::new(crate::PibSuspectStore::new(&phone.vault.root)),
+            vec![ns.clone()],
+            ndn_security::SuspectMarks::wall_clock_ms,
+        )
+        .unwrap();
+        let validator = phone.p.engine().validator().expect("a validating engine");
+        validator.attach_suspect_marks(Arc::clone(&marks)).unwrap();
+        let admins: Vec<Name> = pib
+            .list_keys()
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.components().iter().any(|c| c.value.as_ref() == b"admin"))
+            .collect();
+        assert!(!admins.is_empty(), "the laptop has an admin key");
+        for key in &admins {
+            marks.suspect(key, 0, Vec::new()).unwrap();
+        }
+    }
     let paired = pair_by_code(&laptop, &phone, &made.code).await;
     let Joined::Enrolled { .. } = paired
         .joined
@@ -1659,6 +1692,17 @@ async fn a_paired_member_holds_the_current_person_key_when_the_join_returns() {
     };
     let after = keys();
     let held: Vec<Name> = after.held().unwrap().into_iter().map(|(k, _)| k).collect();
+    if suspect {
+        assert!(
+            !held.contains(&current),
+            "a grant signed by a suspected key is not applied; it holds {held:?}"
+        );
+        phone.shutdown.shutdown().await;
+        drop(enc);
+        cancel.cancel();
+        laptop.stop().await;
+        return;
+    }
     assert!(
         held.contains(&current),
         "the paired member holds {current} when the join returns; it holds {held:?}"
