@@ -6,9 +6,7 @@ use bytes::Bytes;
 use ndn_object::{KIND_DATA_MIN, envelope};
 use ndn_packet::{Data, Name, SignatureType};
 use ndn_refusal::Refused;
-use ndn_security::{
-    Candidate, KeyRole, RecordBound, TrustError, ValidationResult, Validator, public_key_digest,
-};
+use ndn_security::{Candidate, KeyRole, RecordBound, TrustError, ValidationResult, Validator};
 use ndn_signer::BoxFuture;
 
 use crate::refusal;
@@ -24,8 +22,6 @@ pub struct Signer {
     pub device: Name,
     /// The person: the namespace of the trust context that certifies the key.
     pub person: Name,
-    /// Whether the key is an anchor of that context.
-    pub root: bool,
 }
 
 /// What step 2 came to.
@@ -56,13 +52,13 @@ pub trait Trust: Send + Sync {
     fn recorded(&self, key: &Name, bound: RecordBound) -> Result<(Vec<Candidate>, u64), Refused>;
     /// Whether the key's authority record cap was reached.
     fn record_full(&self, key: &Name) -> bool;
-    /// Whether the key with this digest is one of `owner`'s root devices: it has
+    /// Whether this device is one of `owner`'s root devices: its own key Name has
     /// `KeyRole::ROOT_DEVICE` in the trust context held for `owner` (the root report and
     /// the bodies kept for `ratify`, A2/A4). Read from that signed context, never from
-    /// whether the key is an anchor.
-    fn root_device(&self, owner: &Name, key_digest: &[u8; 32]) -> bool;
-    /// Whether this device marked the key with this digest (stage 1c's suspect marks,
-    /// through its vouched certificate's key Name): D3.9's flow marks every key first.
+    /// whether the key is an anchor or from a certificate cache.
+    fn root_device(&self, owner: &Name) -> bool;
+    /// Whether this device marked the key with this digest: a durable suspect mark lists
+    /// the digest (D3.9's flow marks every key first).
     fn marked(&self, key_digest: &[u8; 32]) -> bool;
 }
 
@@ -71,12 +67,19 @@ pub trait Trust: Send + Sync {
 /// 1c authority records (`Validator::record_verified`) when they pass.
 pub struct ValidatorTrust {
     validator: Arc<Validator>,
+    /// This device's own key Name (the key its `Objects` signs with).
+    own: Name,
     clock: fn() -> u64,
 }
 
 impl ValidatorTrust {
-    pub fn new(validator: Arc<Validator>, clock: fn() -> u64) -> Self {
-        ValidatorTrust { validator, clock }
+    /// `own` is this device's key Name, the key its `Objects` signs with.
+    pub fn new(validator: Arc<Validator>, own: Name, clock: fn() -> u64) -> Self {
+        ValidatorTrust {
+            validator,
+            own,
+            clock,
+        }
     }
 }
 
@@ -190,7 +193,6 @@ impl Trust for ValidatorTrust {
             }
             TrustVerdict::Ok(Signer {
                 device: device_of(&key),
-                root: keyring.is_anchor(&key),
                 key,
                 key_digest: digest,
                 person,
@@ -238,35 +240,16 @@ impl Trust for ValidatorTrust {
             .is_some_and(|m| m.authority_full(key))
     }
 
-    fn root_device(&self, owner: &Name, key_digest: &[u8; 32]) -> bool {
-        let Some(ctx) = self.validator.keyring().held_for(owner) else {
-            return false;
-        };
-        // The key's Names: its vouched certificate's, and an anchor's of that context.
-        let certified = self
-            .validator
-            .cert_cache()
-            .get_by_key_digest(key_digest)
-            .map(|c| c.key_name());
-        let anchored: Vec<Name> = ctx
-            .anchors()
-            .iter()
-            .filter(|a| public_key_digest(&a.public_key) == *key_digest)
-            .map(|a| a.key_name())
-            .collect();
-        certified
-            .into_iter()
-            .chain(anchored)
-            .any(|k| ctx.has_key_role(&k, KeyRole::ROOT_DEVICE))
+    fn root_device(&self, owner: &Name) -> bool {
+        self.validator
+            .keyring()
+            .held_for(owner)
+            .is_some_and(|ctx| ctx.has_key_role(&self.own, KeyRole::ROOT_DEVICE))
     }
 
     fn marked(&self, key_digest: &[u8; 32]) -> bool {
-        let Some(marks) = self.validator.suspect_marks() else {
-            return false;
-        };
         self.validator
-            .cert_cache()
-            .get_by_key_digest(key_digest)
-            .is_some_and(|c| marks.suspected(&c.key_name()).is_some())
+            .suspect_marks()
+            .is_some_and(|m| m.suspected_digest(key_digest).is_some())
     }
 }

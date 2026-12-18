@@ -577,9 +577,7 @@ impl Policy {
     /// Whether this device is `owner`'s root device: its own key has
     /// `KeyRole::ROOT_DEVICE` in `owner`'s held trust context (`Trust::root_device`).
     pub(crate) fn root_of(&self, owner: &Name) -> bool {
-        self.inner
-            .trust
-            .root_device(owner, &self.inner.objects.key_digest())
+        self.inner.trust.root_device(owner)
     }
 
     /// Shrink the bounds (tests).

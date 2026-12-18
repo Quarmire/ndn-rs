@@ -141,8 +141,8 @@ impl Trust for Counted {
     fn record_full(&self, key: &Name) -> bool {
         self.inner.record_full(key)
     }
-    fn root_device(&self, owner: &Name, key_digest: &[u8; 32]) -> bool {
-        self.inner.root_device(owner, key_digest)
+    fn root_device(&self, owner: &Name) -> bool {
+        self.inner.root_device(owner)
     }
     fn marked(&self, key_digest: &[u8; 32]) -> bool {
         self.inner.marked(key_digest)
@@ -357,6 +357,8 @@ pub(crate) struct Device {
     pub marks: Arc<SuspectMarks>,
     pub records: Arc<Counting>,
     pub ds: Arc<dyn DataStore>,
+    /// The suspect marks' durable store (kept across a restart).
+    pub suspects: Arc<dyn SuspectStore>,
     pub policy: Policy,
     pub trust_calls: Arc<AtomicU64>,
     instance: u8,
@@ -397,6 +399,37 @@ impl Device {
         records: Arc<Counting>,
         extra: Vec<Arc<dyn RevocationSource>>,
     ) -> Device {
+        let suspects = Arc::new(MemorySuspectStore::new()) as Arc<dyn SuspectStore>;
+        Self::with_marks(key, keyring, certs, ds, records, extra, suspects).await
+    }
+
+    /// This device restarted: the same stores, keyring and marks, and `certs` as its
+    /// (fresh, in-memory) certificate cache.
+    pub(crate) async fn restart(self, certs: Arc<CertCache>) -> Device {
+        let Device {
+            key,
+            keyring,
+            ds,
+            records,
+            suspects,
+            policy,
+            objects,
+            ..
+        } = self;
+        drop(policy);
+        drop(objects);
+        Self::with_marks(&key, keyring, certs, ds, records, Vec::new(), suspects).await
+    }
+
+    async fn with_marks(
+        key: &Key,
+        keyring: Arc<Keyring>,
+        certs: Arc<CertCache>,
+        ds: Arc<dyn DataStore>,
+        records: Arc<Counting>,
+        extra: Vec<Arc<dyn RevocationSource>>,
+        suspects: Arc<dyn SuspectStore>,
+    ) -> Device {
         let validator = Arc::new(Validator::with_keyring(
             Arc::clone(&keyring),
             Arc::clone(&certs),
@@ -404,7 +437,7 @@ impl Device {
             5,
         ));
         let marks = SuspectMarks::open(
-            Arc::new(MemorySuspectStore::new()) as Arc<dyn SuspectStore>,
+            Arc::clone(&suspects),
             vec![n("/o"), n("/bob"), n("/carol"), n("/mallory"), n("/alice")],
             clock,
         )
@@ -424,7 +457,7 @@ impl Device {
         );
         let trust_calls = Arc::new(AtomicU64::new(0));
         let trust = Arc::new(Counted {
-            inner: ValidatorTrust::new(Arc::clone(&validator), clock),
+            inner: ValidatorTrust::new(Arc::clone(&validator), key.name.clone(), clock),
             calls: Arc::clone(&trust_calls),
         }) as Arc<dyn Trust>;
         let mut sources: Vec<Arc<dyn RevocationSource>> = vec![
@@ -453,6 +486,7 @@ impl Device {
             marks,
             records,
             ds,
+            suspects,
             policy,
             trust_calls,
             instance: 1,

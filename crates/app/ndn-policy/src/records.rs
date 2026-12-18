@@ -109,7 +109,6 @@ pub(crate) fn signer_w(w: W, s: &Signer) -> W {
         .bytes(21, &s.key_digest)
         .name(22, &s.device)
         .name(23, &s.person)
-        .bytes(24, &[u8::from(s.root)])
 }
 
 pub(crate) fn signer_r(r: &R) -> Option<Signer> {
@@ -118,7 +117,6 @@ pub(crate) fn signer_r(r: &R) -> Option<Signer> {
         key_digest: r.d32(21)?,
         device: r.name(22)?,
         person: r.name(23)?,
-        root: r.one(24)?.first() == Some(&1),
     })
 }
 

@@ -287,10 +287,12 @@ impl Policy {
 
 `PolicyAlert` = `Equivocation`, `BadChain`, `Lagged`, `Tainted` (root device only).
 `Admitted` = `Stored`, `Tombstoned`, `Verified`, `Pending { want }`. `Trust` is implemented by
-`ValidatorTrust` over the validator's durable path. A device is `O`'s **root device** iff its
-own signing key has `KeyRole::ROOT_DEVICE` in `O`'s held trust context
-(`Trust::root_device(O, key digest)`; being an anchor does not count). Records (`records`,
-local, never served) live under
+`ValidatorTrust` over the validator's durable path (`ValidatorTrust::new(validator, own key
+Name, clock)`). A device is `O`'s **root device** iff its own key Name has
+`KeyRole::ROOT_DEVICE` in `O`'s held trust context (`Trust::root_device(O)`; being an anchor
+does not count, and no certificate cache is read). `Trust::marked(digest)` reads the durable
+suspect mark's own digests (`SuspectMarks::suspected_digest`), so a restart keeps it. Records
+(`records`, local, never served) live under
 `/localhost/ndn-policy/<kind>/<Name TLV>`: `idx` (each held version or tombstone), `vset` (the
 verified-Name set), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
 `tainted` (the root report), `done` (a `ratify` run done for a policy), `cursor` (the

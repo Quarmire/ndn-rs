@@ -1520,3 +1520,41 @@ async fn pa50_tombstones_forget_every_copy_and_are_never_undone() {
     d.policy.policy_heads(&f.p).await.unwrap();
     assert_eq!(d.policy.tombstones(&f.pp.k1.digest()), 1, "no second count");
 }
+
+/// The root restarts between the mark and `ratify`, with a fresh certificate cache (K1's
+/// certificate is never vouched again through a marked key): the durable mark still keeps
+/// K1's bodies for `ratify`, and `ratify` takes K1 (V1).
+#[tokio::test]
+async fn pa51_a_root_restart_between_mark_and_ratify() {
+    let f = flow().await;
+    let p2 = f
+        .laptop
+        .change(&f.p, body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]))
+        .await;
+    set_clock(2_000);
+    f.root.take(&[f.w(&p2)]).await;
+    set_clock(6_000);
+    f.root.mark(&f.pp.k1, 5_000);
+    let root = f
+        .root
+        .restart(Arc::new(ndn_security::CertCache::new()))
+        .await;
+    let f = F { root, ..f };
+    f.root.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(
+        f.root.policy.tombstones(&f.pp.k1.digest()),
+        0,
+        "the restarted root still keeps K1's marked body for ratify"
+    );
+    let claim = f.root.claim(&f.p.pid).await;
+    let bound = RecordBound {
+        held_before_ms: Some(5_000),
+    };
+    let r = f
+        .root
+        .policy
+        .ratify(&claim, &f.p, &[(f.pp.k1.digest(), bound)])
+        .await
+        .unwrap();
+    assert_eq!(r.checkpoints.len(), 1);
+}

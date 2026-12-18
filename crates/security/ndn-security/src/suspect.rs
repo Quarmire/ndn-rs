@@ -584,6 +584,14 @@ impl SuspectMarks {
         self.lock().marks.get(&key_name_of(key)).map(|m| m.since_ms)
     }
 
+    /// Since when the key with this public-key digest is suspected, if a mark lists the
+    /// digest (the durable mark's own digests, not a certificate cache).
+    pub fn suspected_digest(&self, digest: &[u8; 32]) -> Option<u64> {
+        let st = self.lock();
+        let key = st.by_digest.get(digest)?;
+        st.marks.get(key).map(|m| m.since_ms)
+    }
+
     /// Every marked key with its `since`, sorted by key.
     pub fn suspects(&self) -> Vec<(Name, u64)> {
         self.lock()
