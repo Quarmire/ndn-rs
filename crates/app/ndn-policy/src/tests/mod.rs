@@ -18,6 +18,7 @@ use ndn_tlv::TlvWriter;
 mod authority;
 mod checkpoint;
 mod cut;
+mod heads;
 mod judge;
 mod revocation;
 mod wire;

@@ -48,6 +48,8 @@ pub(crate) struct Caps {
     pub budget: usize,
     /// Held steps per `judge` call.
     pub steps: usize,
+    /// Withdrawn (`PolicyId`, oid) pairs queued for `take_withdrawn` (H5).
+    pub withdrawn: usize,
 }
 
 impl Default for Caps {
@@ -68,6 +70,7 @@ impl Caps {
         pending_bytes_per_source: 4 << 20,
         budget: 256,
         steps: 65_536,
+        withdrawn: 4_096,
     };
 }
 
@@ -326,7 +329,8 @@ pub(crate) struct State {
     pub streams: HashMap<StreamKey, BTreeMap<u64, BTreeSet<Name>>>,
     /// Bumped on every version or copy indexed into, or removed from, the stream.
     pub stream_gen: HashMap<StreamKey, u64>,
-    pub oids: HashMap<(Vec<u8>, Name), BTreeSet<Name>>,
+    /// Data-kind versions per oid (root ‖ readable), for `heads`.
+    pub oids: HashMap<Name, BTreeSet<Name>>,
     pub verified: HashMap<Name, Verified>,
     pub vset: HashMap<(Name, [u8; 32]), VecDeque<Name>>,
     pub tombs: HashMap<(Name, [u8; 32]), usize>,
@@ -348,6 +352,14 @@ pub(crate) struct State {
     pub cursor: u64,
     pub caps: Caps,
     pub walk_steps: u64,
+    /// The valid set per (`PolicyId`, oid) (H5).
+    pub heads: HashMap<(PolicyId, Name), crate::heads::HeadSet>,
+    /// `take_withdrawn`'s queue and its members.
+    pub withdrawn: VecDeque<(PolicyId, Name)>,
+    pub withdrawn_set: HashSet<(PolicyId, Name)>,
+    /// ph4: every rank digest equal.
+    #[cfg(test)]
+    pub tie: bool,
 }
 
 pub(crate) struct Inner {
@@ -2008,10 +2020,7 @@ pub(crate) fn index(st: &mut State, v: Ver) {
         }
     }
     if v.kind >= KIND_DATA_MIN {
-        st.oids
-            .entry((v.v.keyword().to_vec(), v.v.pid()))
-            .or_default()
-            .insert(name.clone());
+        st.oids.entry(v.v.pid()).or_default().insert(name.clone());
     }
     if let Some(w) = &v.wprev {
         st.wprev_of
@@ -2035,6 +2044,10 @@ pub(crate) fn unindex(st: &mut State, name: &Name) {
     let Some(v) = st.vers.remove(name) else {
         return;
     };
+    crate::heads::forget(st, &v);
+    if let Some(s) = st.oids.get_mut(&v.v.pid()) {
+        s.remove(name);
+    }
     *st.stream_gen.entry(v.stream.clone()).or_default() += 1;
     if let Some(p) = v.policy_id().filter(|_| v.kind == KIND_POL)
         && let Some(s) = st.pols.get_mut(&p)

@@ -582,6 +582,22 @@ async fn ps3_a_look_alike_policy_changes_nothing() {
     let (mv, mw) = mallory.data(&mp, &oid(&n("/mallory"), "m"), b"m").await;
     d.take(&[mw]).await;
     assert!(valid(&d.judge(&mv).await), "under her own policy");
+    // D3.8: Mallory's versions of `O`'s oid, under her look-alike, never enter `O`'s heads.
+    let (bv, bw) = s.bob.data(&s.pv, &po, b"b").await;
+    let (mo, mow) = mallory
+        .put(&mp, &po, KIND_DATA_MIN, vec![bv.clone()], 1, b"m")
+        .await;
+    d.take(&[bw, mow]).await;
+    assert!(valid(&d.judge(&mo).await), "valid under her own policy");
+    assert_eq!(d.policy.heads(&s.p, &po.pid()).await.unwrap().all, vec![bv]);
+    assert_eq!(
+        d.policy
+            .heads(&PolicyId::of(&mp), &po.pid())
+            .await
+            .unwrap()
+            .all,
+        vec![mo]
+    );
 }
 
 #[tokio::test]

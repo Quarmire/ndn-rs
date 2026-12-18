@@ -54,6 +54,12 @@ fn covers(scope: &[Name], pid: &Name) -> bool {
 impl Policy {
     /// Judge a held version (§4.1). Never sends an Interest: anything missing is `Unproven`.
     pub async fn judge(&self, v: &VersionName) -> Verdict {
+        let verdict = self.judge_once(v).await;
+        crate::heads::note(&mut self.st(), v.name(), &verdict);
+        verdict
+    }
+
+    async fn judge_once(&self, v: &VersionName) -> Verdict {
         let name = v.name().clone();
         if !self.st().vers.contains_key(&name) {
             let _ = self.index_stored(&name, false).await;

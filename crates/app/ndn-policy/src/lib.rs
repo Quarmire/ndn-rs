@@ -8,6 +8,7 @@
 //! is in force on its own content and its held parents (one level).
 
 mod cut;
+mod heads;
 mod judge;
 mod lineage;
 mod policy;
@@ -16,8 +17,8 @@ mod refusal;
 mod revocation;
 mod trust;
 pub mod wire;
-
 pub use cut::{CutBound, RemovalCut};
+pub use heads::Heads;
 pub use judge::Verdict;
 pub use policy::{Admitted, Members, NotAdopted, Policy, PolicyAlert, Ratified, Tainted};
 pub use revocation::{ContextRevocations, Manifest, MarkRevocations, Revocation, RevocationSource};
