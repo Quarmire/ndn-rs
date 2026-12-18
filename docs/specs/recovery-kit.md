@@ -437,7 +437,14 @@ first contact routes `ndn_cert::recovery_prefixes` (the whole namespace:
 `<ns>/32=trust-context`, `<ns>/32=enc` and the issuer certificates under
 `<ns>`). Escrow not opening the current person key, or the escrow key's
 certificate not at hand, refuses the recovery before anything is signed
-(`escrow-grants-missing`, naming what is missing). Creation, in the CLI and the TUI, prints exactly: for a file
+(`escrow-grants-missing`, naming what is missing). The person may then choose
+`RecoverRequest::without_escrow` (`ndn-fwd recover --without-escrow`): the
+recovery proceeds, opens nothing through escrow and keeps no escrow secret,
+and says that what was sealed to the old keys stays closed until a recovery
+that reaches the escrow packets. Residual: the first answer to a name is the
+one taken, so one endpoint can shadow a newer grant set with an older valid
+one; that surfaces as `escrow-grants-missing`, which the person can get past
+this way. Creation, in the CLI and the TUI, prints exactly: for a file
 kit "anyone with this file and its passphrase can open everything sealed to
 you"; for a word kit "anyone with these words can open everything sealed to
 you".
