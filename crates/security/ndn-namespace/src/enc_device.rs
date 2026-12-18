@@ -310,15 +310,13 @@ pub async fn ensure_current(p: &Participant) -> Vec<(Name, Refused)> {
     missing
 }
 
-/// Before `ctx` is published on `p`: the root device of its namespace
-/// moves what its operations signed out of the outbox (durable for
-/// serving first) and serves it, so the version is announced only once
-/// every packet it lists is servable.
+/// Before `ctx` is published on `p`: what root operations on this PIB
+/// signed for its namespace moves out of the outbox (durable for serving
+/// first) and is served, so the version is announced only once every
+/// packet it lists is servable — on a recovered root device too, before
+/// its CA runs. A store no root operation wrote into keeps no outbox.
 pub(crate) fn publish_outbox(p: &Participant, ctx: &SignedTrustContext) {
-    let ns = ctx.namespace();
-    if p.ca_for(ns).is_some() {
-        crate::root::enc::drain(p.store(), p.publisher(), ns);
-    }
+    crate::root::enc::drain(p.store(), p.publisher(), ctx.namespace());
 }
 
 /// After a version of `ns` was kept on `p`, a node other than its root

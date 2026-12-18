@@ -875,7 +875,10 @@ fn version_of(data: &ndn_packet::Data) -> u64 {
 /// this recovery first ([`ndn_cert::persist_recovery_adoption`]): a
 /// recovery stopped before its first version is handed over leaves the
 /// mark, and the next one forgets what was adopted ([`undo_unfinished`]).
-/// A refused adoption adopted nothing: its mark goes again.
+/// A refused adoption adopted nothing: its mark goes again. An exchange
+/// that failed (`device-failed`: no answer, which a device that adopted
+/// may still have kept) leaves the mark, so the next recovery forgets
+/// first whatever was adopted.
 async fn adopt_marked(
     session: &dyn DeviceSession,
     pib_dir: &Path,
@@ -884,7 +887,7 @@ async fn adopt_marked(
     let namespace = adoption.namespace();
     ndn_cert::persist_recovery_adoption(pib_dir, namespace)?;
     let adopted = session.adopt(adoption).await;
-    if adopted.is_err()
+    if adopted.as_ref().is_err_and(|e| !e.is(code::DEVICE_FAILED))
         && let Err(e) = ndn_cert::remove_recovery_adoption(pib_dir, namespace)
     {
         tracing::warn!(target: "security", %namespace, error = %e, "the recovery-adoption mark of a refused adoption was not removed: the next recovery forgets the namespace first");

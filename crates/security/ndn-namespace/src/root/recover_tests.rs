@@ -322,6 +322,9 @@ struct Device {
     routed: Arc<Mutex<bool>>,
     /// The links a recovery took down again ([`DeviceSession::unroute`]).
     unrouted: Arc<Mutex<Vec<RecoveryLink>>>,
+    /// The device adopts, but its answer never reaches the recovery (a
+    /// timed-out exchange: `device-failed`).
+    adopt_answer_lost: bool,
 }
 
 /// Where the Hub takes faces.
@@ -356,6 +359,7 @@ impl Device {
             hub: hub.map(|dir| (hub_addr(), dir.to_path_buf())),
             routed: Arc::new(Mutex::new(false)),
             unrouted: Arc::new(Mutex::new(Vec::new())),
+            adopt_answer_lost: false,
         }
     }
 
@@ -396,6 +400,7 @@ impl RunningDevice for Device {
             hub: self.hub.clone(),
             routed: Arc::clone(&self.routed),
             unrouted: Arc::clone(&self.unrouted),
+            adopt_answer_lost: self.adopt_answer_lost,
         })))
     }
 }
@@ -406,6 +411,7 @@ struct Session {
     hub: Option<(SocketAddr, PathBuf)>,
     routed: Arc<Mutex<bool>>,
     unrouted: Arc<Mutex<Vec<RecoveryLink>>>,
+    adopt_answer_lost: bool,
 }
 
 #[async_trait::async_trait]
@@ -437,7 +443,14 @@ impl DeviceSession for Session {
             Some(lineage) => crate::keep::adopt_introduced(&self.p, &link, &lineage).await,
             None => crate::keep::adopt_link(&self.p, &link).await,
         };
-        adopted.map(|info| info.version).map_err(refused)
+        let version = adopted.map(|info| info.version).map_err(refused)?;
+        if self.adopt_answer_lost {
+            return Err(RootError::new(
+                code::DEVICE_FAILED,
+                "an exchange with the running device failed",
+            ));
+        }
+        Ok(version)
     }
 
     async fn forget(&self, namespace: &Name) -> Result<(), RootError> {
@@ -591,6 +604,53 @@ async fn recover_into_empty_pib_from_hub() {
         ndn_cert::RootStore::open_for(&pib, &line.ns)
             .unwrap()
             .is_some()
+    );
+    device.stop().await;
+}
+
+/// Review F1 (R52): the device adopted the namespace from the network but
+/// its answer was lost (`device-failed`, e.g. a timed-out exchange): the
+/// recovery-adoption mark stays, so the next recovery forgets that copy
+/// first and again jumps and is compromised, never taking the stranger's
+/// copy as held.
+#[tokio::test]
+async fn a_lost_adoption_answer_keeps_the_recovery_adoption_mark() {
+    let line = Line::new(5).await;
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 5);
+    let mut device = Device::new(b.path(), Some(hub.path())).await;
+    device.adopt_answer_lost = true;
+    let refused = recover(
+        request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub()),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .err()
+    .expect("the lost answer refuses this recovery");
+    assert!(
+        ndn_cert::recovery_adoption_kept(b.path(), &line.ns).unwrap(),
+        "the mark stays: {:?}",
+        refused.refusal
+    );
+    device.adopt_answer_lost = false;
+    let done = recover(
+        request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub()),
+        &device,
+        &secrets(&line),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert!(
+        matches!(
+            done.source,
+            NewestSource::Network {
+                jumped_to: Some(_),
+                ..
+            }
+        ),
+        "{:?}",
+        done.source
     );
     device.stop().await;
 }

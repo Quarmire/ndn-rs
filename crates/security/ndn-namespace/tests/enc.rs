@@ -2969,6 +2969,17 @@ async fn r52_an_escrow_kit_with_no_rotation_recovers_onto_an_empty_computer() {
                 s.before,
                 "{kind:?} {format:?}: agree answers as before the loss"
             );
+            // Review F2: the recovered device, running no CA yet, served
+            // what the recovery signed before it announced the versions:
+            // nothing is left in its outbox.
+            let left = PibContextStore::new(new.path())
+                .take_enc_outbox(&ns())
+                .unwrap();
+            assert!(
+                left.is_empty(),
+                "{kind:?} {format:?}: {} packets left in the outbox",
+                left.len()
+            );
         }
     }
 }
