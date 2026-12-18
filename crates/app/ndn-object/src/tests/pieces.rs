@@ -51,7 +51,12 @@ fn pc1_split_join_verify_and_lazy_reads() {
             |full| map.get(full).cloned(),
             |full| map.contains_key(full),
         );
-        assert_eq!(got.unwrap(), payload, "size {size} joins back");
+        let (joined, digest) = got.unwrap();
+        assert_eq!(joined, payload, "size {size} joins back");
+        assert_eq!(
+            digest, blob.payload,
+            "size {size}: the digest computed while joining"
+        );
 
         // A tampered chunk and a tampered node are refused.
         for chunk in [true, false] {

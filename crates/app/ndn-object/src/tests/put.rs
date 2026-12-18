@@ -391,3 +391,61 @@ async fn p6_damaged_piece_and_net_fetch() {
     cancel.cancel();
     srv.await.unwrap().unwrap();
 }
+
+/// A writer-signed envelope whose `O_BLOB` names a payload digest its own tree does not hold:
+/// every piece checks against the root, and `value` still refuses it (the payload check is
+/// made as the payload is joined, never skipped).
+#[tokio::test]
+async fn p7_value_refuses_a_payload_its_blob_does_not_name() {
+    use crate::pieces::{PieceKind, piece_name, pieces_base};
+    use crate::wire::Blob;
+    let (_ts, s) = test_store();
+    let a = alice(&s);
+    let p = a.put(pol_draft("p")).await.unwrap();
+    let oid = Oid {
+        root: ObjectRoot([5; 16]),
+        readable: vec![],
+    };
+    let prefix = crate::wire::object_prefix(&n("/bob/phone"), OBJ, &oid);
+    let payload = vec![9u8; 5000];
+    let claimed = sha256(b"another payload");
+    let base = pieces_base(&prefix, &claimed);
+    let mut pieces = Vec::new();
+    let mut digests = Vec::new();
+    for (i, c) in payload.chunks(crate::CHUNK).enumerate() {
+        let w =
+            DataBuilder::new(piece_name(&base, PieceKind::Chunk(i as u64)), c).sign_digest_sha256();
+        digests.push(sha256(&w));
+        pieces.push(w);
+    }
+    let root = DataBuilder::new(piece_name(&base, PieceKind::Manifest(0)), &digests.concat())
+        .sign_digest_sha256();
+    let blob = Blob {
+        size: payload.len() as u64,
+        payload: claimed,
+        root: sha256(&root),
+    };
+    pieces.push(root);
+    s.insert_many(pieces).unwrap();
+    let o = Object {
+        kind: 16,
+        parents: vec![],
+        policy: Some(p.name().clone()),
+        lane: 0,
+        seq: 1,
+        wprev: None,
+        value: Carried::Plain(Body::Blob(blob)),
+    };
+    let content = encode_object(&o);
+    let name = crate::wire::version_name(prefix, &content);
+    let wire = TestSigner::new(8, "/bob/phone/KEY/k1").sign_now(DataBuilder::new(name, &content));
+    let v = VersionName::parse((*Data::decode(wire.clone()).unwrap().name).clone()).unwrap();
+    a.admit(wire).unwrap();
+    let e = a.value(&v, None).await.unwrap_err();
+    assert_eq!(
+        reason(&e).0,
+        NextStep::FixRequest,
+        "a payload its O_BLOB does not name is refused: {e:?}"
+    );
+    assert!(e.why.contains("O_BLOB"), "{e:?}");
+}

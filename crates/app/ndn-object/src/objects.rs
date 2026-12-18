@@ -812,7 +812,7 @@ impl Objects {
             .await
             .map_err(|_| refusal::local("the join limiter closed"))?;
         let prefix = v.object_prefix();
-        let payload = match (self.join_local(&prefix, &blob), net) {
+        let (payload, digest) = match (self.join_local(&prefix, &blob), net) {
             (Ok(p), _) => p,
             (Err(PieceError::Shape { name, why }), _) => {
                 return Err(refusal::malformed(format_args!("piece {name}: {why}")));
@@ -839,7 +839,7 @@ impl Objects {
                 );
             }
         };
-        if sha256(&payload) != blob.payload {
+        if digest != blob.payload {
             return Err(refusal::malformed(
                 "the joined payload is not the one O_BLOB names",
             ));
@@ -851,7 +851,8 @@ impl Objects {
         })
     }
 
-    fn join_local(&self, prefix: &Name, blob: &Blob) -> Result<Vec<u8>, PieceError> {
+    /// The payload joined from the store and its SHA-256, computed as it was joined.
+    fn join_local(&self, prefix: &Name, blob: &Blob) -> Result<(Vec<u8>, [u8; 32]), PieceError> {
         let ds = self.inner.store.ds();
         join(prefix, blob, |full| ds.get(full), |full| ds.contains(full))
     }

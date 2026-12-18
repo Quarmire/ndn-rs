@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Name, NameComponent};
+use sha2::{Digest, Sha256};
 
 use crate::wire::{Blob, VALUE_MAX, kw, sha256};
 
@@ -359,15 +360,16 @@ impl Assembler {
 
 /// The payload from its pieces as `get` finds them by full name (piece name ‖ the digest its
 /// parent lists), every node and chunk checked against that digest and the root against
-/// `blob.root`. The chunks are read only once `has` says every one is held, so a value with a
-/// piece missing costs the nodes read and nothing of its size; the output is allocated once
-/// and each piece's name is built once.
+/// `blob.root`, and the payload's SHA-256, fed each chunk as it is copied out (the caller
+/// checks it against `blob.payload`). The chunks are read only once `has` says every one is
+/// held, so a value with a piece missing costs the nodes read and nothing of its size; the
+/// output is allocated once and each piece's name is built once.
 pub(crate) fn join(
     object_prefix: &Name,
     blob: &Blob,
     get: impl Fn(&Name) -> Option<Bytes>,
     has: impl Fn(&Name) -> bool,
-) -> Result<Vec<u8>, PieceError> {
+) -> Result<(Vec<u8>, [u8; 32]), PieceError> {
     let base = pieces_base(object_prefix, &blob.payload);
     let shape = Shape::of(blob.size.min(VALUE_MAX));
     let mut wanted = BTreeMap::from([(PieceKind::Manifest(0), blob.root)]);
@@ -397,12 +399,15 @@ pub(crate) fn join(
         chunks.push((i, name, full, expected));
     }
     let mut out = Vec::with_capacity(blob.size as usize);
+    let mut payload = Sha256::new();
     for (i, name, full, expected) in chunks {
         let wire = get(&full).ok_or_else(|| PieceError::Incomplete {
             missing: name.clone(),
             digest: expected,
         })?;
-        out.extend_from_slice(&open_chunk(&name, &shape, i, &wire, &expected)?);
+        let content = open_chunk(&name, &shape, i, &wire, &expected)?;
+        payload.update(&content);
+        out.extend_from_slice(&content);
     }
-    Ok(out)
+    Ok((out, payload.finalize().into()))
 }
