@@ -1415,3 +1415,87 @@ async fn pa48_ratify_refuses_a_key_not_marked() {
         "{e:?}"
     );
 }
+
+/// The root keeps a marked key's held bodies only until the flow is done for every policy
+/// `O` owns (the per-(run, p) done records), then converts them; a key revoked by a context
+/// but never marked here keeps no body (L6, A4, R3q).
+#[tokio::test]
+async fn pa49_the_root_converts_once_the_flow_is_done() {
+    let f = flow().await;
+    let po = oid(&n("/o"), "photos");
+    let p2 = f
+        .laptop
+        .change(&f.p, body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]))
+        .await;
+    let (_, k2w) = Pen::new(&f.pp.k2)
+        .pol(
+            &po,
+            vec![f.pv.clone()],
+            &body(&[&f.pp.bob, &f.pp.mallory, &f.pp.alice]),
+        )
+        .await;
+    set_clock(2_000);
+    f.root.take(&[f.w(&p2), k2w]).await;
+    set_clock(6_000);
+    f.root.mark(&f.pp.k1, 5_000);
+    f.root.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(
+        f.root.policy.tombstones(&f.pp.k1.digest()),
+        0,
+        "kept for ratify until the flow is done"
+    );
+    f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    f.root.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(
+        f.root.policy.tombstones(&f.pp.k1.digest()),
+        1,
+        "the flow is done for every policy O owns: K1's body goes"
+    );
+    f.root.adopt(revoking(&f.pp.o_root, 3, &f.pp.k2, &[]));
+    f.root.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(
+        f.root.policy.tombstones(&f.pp.k2.digest()),
+        1,
+        "K2 is revoked, never marked here: no body kept"
+    );
+}
+
+/// Conversion forgets every held copy; a revoked key's re-sent copy of a tombstoned Name
+/// stays a tombstone, and the tombstone count does not grow (L6).
+#[tokio::test]
+async fn pa50_tombstones_forget_every_copy_and_are_never_undone() {
+    let f = flow().await;
+    let r = Raw {
+        prefix: super::prefix(&n("/o"), b"pol", &oid(&n("/o"), "photos")),
+        kind: KIND_POL,
+        parents: vec![f.pv.name().clone()],
+        policy: None,
+        digest: f.pp.k1.digest(),
+        lane: 0,
+        seq: 1,
+        wprev: None,
+        value: body(&[&f.pp.carol]).encode().to_vec(),
+    };
+    let a = raw(&f.pp.k1.signer(), &r);
+    let b = super::raw_by(&r, |b| {
+        f.pp.k1
+            .signer()
+            .sign_now(b.freshness(std::time::Duration::from_secs(1)))
+    });
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.take(&[f.w(&f.pv), a.clone(), b]).await;
+    let name = Name::clone(&ndn_packet::Data::decode(a.clone()).unwrap().name);
+    assert_eq!(d.objects.store().copies(&name).unwrap().len(), 2);
+    d.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+    d.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(d.policy.tombstones(&f.pp.k1.digest()), 1);
+    assert!(
+        d.objects.store().copies(&name).unwrap().is_empty(),
+        "every copy forgotten"
+    );
+    assert!(matches!(d.admit(&a).await, Ok(Admitted::Tombstoned(_))));
+    assert!(d.objects.store().copies(&name).unwrap().is_empty());
+    d.adopt(revoking(&f.pp.o_root, 3, &f.pp.k1, &[]));
+    d.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(d.policy.tombstones(&f.pp.k1.digest()), 1, "no second count");
+}

@@ -134,8 +134,12 @@ cached. A verdict is a pure function of the held set, trust and source state and
   full `pol` envelopes of keys unrevoked now, beyond → `RetryLater` 32 (exempt: manifest Names
   and the root's own `ratify` output). A revoked key's envelopes become **tombstones** (≤ 65,536
   per (`O`, key)), past that a **verified-Name set** of 4,096 per (`O`, key), oldest out (manifest
-  Names never evicted; awaited Names pinned, ≤ 4,096 pins). Data naming a tombstone or a
-  verified Name is judged by D3.10.
+  Names never evicted; awaited Names pinned, ≤ 4,096 pins). Conversion forgets every held copy;
+  a re-sent copy of a tombstoned Name stays a tombstone (no second count). `O`'s root device
+  keeps the bodies of a key it marked, held at the mark, until a `done` record (one per
+  `ratify` run and `p`) names that key for every policy `O` owns, then converts them; a key
+  revoked but not marked there keeps no body. Data naming a tombstone or a verified Name is
+  judged by D3.10.
 - **A5 Memo.** Per policy: the in-force set, in-force child counts, `R(p)`, the hold state;
   updated in O(parents) per `pol` admission and per generation change of a key that signed one.
   The **authority generation** moves whenever any of these changes, so a cached verdict never

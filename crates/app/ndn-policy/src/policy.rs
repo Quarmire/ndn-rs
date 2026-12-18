@@ -366,6 +366,8 @@ pub(crate) struct State {
     pub flags: HashMap<Name, BTreeSet<[u8; 32]>>,
     pub tainted: BTreeMap<Name, PolicyId>,
     pub runs: Vec<Run>,
+    /// Per key, the policies a `ratify` run naming it is done for (the `done` records).
+    pub done: HashMap<[u8; 32], HashSet<PolicyId>>,
     pub at: u64,
     pub refreshed_at: u64,
     pub cursor: u64,
@@ -522,6 +524,21 @@ impl Policy {
                     .collect(),
                 kpre: r.names(2).into_iter().collect(),
             });
+        }
+        for (name, v) in scan(ds, "done")? {
+            let r = R::of(&v, &name)?;
+            let (Some(owner), Some(pid)) = (r.name(2), r.name(3)) else {
+                return Err(refusal::local(format_args!(
+                    "the done record {name} is damaged"
+                )));
+            };
+            let p = PolicyId { owner, pid };
+            for k in r
+                .all(1)
+                .filter_map(|d| <[u8; 32]>::try_from(d.as_ref()).ok())
+            {
+                st.done.entry(k).or_default().insert(p.clone());
+            }
         }
         st.cursor = ds
             .get(&key("cursor", None))
@@ -899,9 +916,17 @@ impl Policy {
         if env.kind == KIND_POL {
             let revoked = self.revoked_any(&signer, &w);
             let listed = self.listed(&w, &name);
-            let held = self.st().vers.contains_key(&name);
+            let (held, tomb) = {
+                let st = self.st();
+                let v = st.vers.get(&name);
+                (v.is_some(), v.is_some_and(|v| matches!(v.body, Body::Tomb)))
+            };
             if revoked && !held {
                 return Ok(self.keep_revoked(env, signer, copy, listed));
+            }
+            if revoked && tomb {
+                // A revoked key's tombstone stays one: a re-sent copy is never stored again.
+                return Ok(Admitted::Tombstoned(env.name));
             }
             if !revoked && !listed && !own_ratify && !held {
                 self.ensure_auth(&p).await?;
@@ -1437,11 +1462,31 @@ impl Policy {
     }
 
     /// Reduce the held envelopes of `p` signed by revoked keys to tombstones (in admission
-    /// order; past the cap, verified Names), and drop those of keys no longer revoked. The
-    /// root device keeps the bodies (for `ratify`'s `Kpre` and `not_adopted`).
+    /// order; past the cap, verified Names, every copy forgotten), and drop those of keys
+    /// no longer revoked. `O`'s root device keeps the bodies of a key it marked until the
+    /// flow naming that key is done for every policy `O` owns (`ratify`'s `Kpre` and
+    /// `not_adopted`, A4); a body arriving after the mark is a tombstone already (`store`).
     fn convert(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
-        let root = self.root_of(&p.owner);
+        let marked: Vec<[u8; 32]> = if self.root_of(&p.owner) {
+            revoked
+                .iter()
+                .filter(|(k, r)| r.is_some() && self.inner.trust.marked(k))
+                .map(|(k, _)| *k)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut st = self.st();
+        let kept: HashSet<[u8; 32]> = marked
+            .into_iter()
+            .filter(|k| {
+                let done = st.done.get(k);
+                !st.pols
+                    .keys()
+                    .filter(|q| q.owner == p.owner)
+                    .all(|q| done.is_some_and(|d| d.contains(q)))
+            })
+            .collect();
         let mut vs: Vec<(u64, Name, [u8; 32], bool)> = st
             .pols
             .get(p)
@@ -1470,22 +1515,20 @@ impl Policy {
                 ops.push(StoreOp::Remove(key("idx", Some(&n))));
                 continue;
             }
-            if tomb || !is_revoked || root {
+            if tomb || !is_revoked || kept.contains(&k) {
                 continue;
             }
             let listed = self.listed(&p.owner, &n);
             let cnt = st.tombs.get(&(p.owner.clone(), k)).copied().unwrap_or(0);
-            let full = st.vers.get(&n).and_then(|v| {
-                v.copies
-                    .first()
-                    .map(|c| v.v.name().clone().append_implicit_digest(c.0))
-            });
-            if let Some(f) = full {
-                let _ = self
-                    .inner
-                    .objects
-                    .store()
-                    .forget(&f, ndn_object::Forget::Whole);
+            if let Some(v) = st.vers.get(&n) {
+                for c in &v.copies {
+                    let f = v.v.name().clone().append_implicit_digest(c.0);
+                    let _ = self
+                        .inner
+                        .objects
+                        .store()
+                        .forget(&f, ndn_object::Forget::Whole);
+                }
             }
             if listed || cnt < st.caps.tombs_per_key {
                 if !listed {
@@ -2020,6 +2063,12 @@ impl Policy {
             keys: ks.clone(),
             kpre: kpre.iter().cloned().collect(),
         };
+        let id =
+            Name::root().append_component(NameComponent::generic(Bytes::copy_from_slice(&sha(&[
+                &p.owner.encode_to_tlv(),
+                &p.pid.encode_to_tlv(),
+                &ks.iter().flatten().copied().collect::<Vec<u8>>(),
+            ]))));
         {
             let mut w = W::new();
             for k in &run.keys {
@@ -2028,13 +2077,6 @@ impl Policy {
             for n in &run.kpre {
                 w = w.name(2, n);
             }
-            let id = Name::root().append_component(NameComponent::generic(Bytes::copy_from_slice(
-                &sha(&[
-                    &p.owner.encode_to_tlv(),
-                    &p.pid.encode_to_tlv(),
-                    &ks.iter().flatten().copied().collect::<Vec<u8>>(),
-                ]),
-            )));
             self.inner.records.insert(key("run", Some(&id)), w.finish());
             self.st().runs.push(run);
         }
@@ -2062,6 +2104,29 @@ impl Policy {
                     carries,
                 });
             }
+        }
+        // The run is done for p: durable, then the root converts what it kept for it (A4).
+        let mut w = W::new();
+        for k in &ks {
+            w = w.bytes(1, k);
+        }
+        self.inner.records.insert(
+            key("done", Some(&id)),
+            w.name(2, &p.owner).name(3, &p.pid).finish(),
+        );
+        let owned: Vec<PolicyId> = {
+            let mut st = self.st();
+            for k in &ks {
+                st.done.entry(*k).or_default().insert(p.clone());
+            }
+            st.pols
+                .keys()
+                .filter(|q| q.owner == p.owner)
+                .cloned()
+                .collect()
+        };
+        for q in &owned {
+            self.recompute(q, true);
         }
         Ok(out)
     }
