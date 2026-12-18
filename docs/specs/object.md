@@ -301,7 +301,8 @@ Rules:
    - A blob is joined from the store:
      - every piece is checked against its parent's digest;
      - the root is checked against `O_BLOB.root`;
-     - the payload is checked against `O_BLOB`'s payload digest.
+     - the payload is checked against `O_BLOB`'s payload digest, hashed as it is joined (one
+       pass).
    - Chunks are read only once all are known to be held.
    - With `net`, missing or damaged pieces are fetched by name and implicit digest
      (`Assembler`, 16 at a time) from whichever node answers. They are inserted as proven,
@@ -372,24 +373,50 @@ Conformance ob1–ob10, fng1, fng2 and fng4 run in ndn-sim's `ndn-data-conforman
 ## Store cost
 
 Measured by ndn-sim's `store_cost` binary (`ndn-data-conformance`, release, 200 rounds,
-interleaved round robin) on an AMD EPYC 7532 (64 threads) under load: loadavg 52.95 / 49.98 /
-47.48 before, 52.94 / 50.08 / 47.54 after, from other builds on the same machine. Medians and
-p99 in µs; the p99 under this load is noisy.
+interleaved round robin) on an AMD EPYC 7532 (64 threads), before and after the change below in
+one session, under load from other builds: loadavg 48.22 / 40.91 / 32.80 → 47.25 / 40.94 / 32.90
+for the first run, 29.39 / 46.42 / 43.07 → 29.44 / 46.15 / 43.00 for the second. The load
+moved between the runs, so compare each run's ndn-object with its heap. Medians and p99 in µs;
+the p99 under this load is noisy, judge by medians.
 
-| Store | Operation | Median | p99 |
-|---|---|---:|---:|
-| MemoryStore | `Store::insert` + `fetch` by name, 1 KiB Data (signed before timing) | 17.6 | 35.3 |
-| MemoryStore | `Objects::put` + `value`, 1 KiB (inline) | 85.4 | 143.3 |
-| MemoryStore | heap `put` + `kept`, 1 KiB inline (`durable: Some(false)`) | 101.3 | 179.6 |
-| MemoryStore | `Objects::put` + `value`, 1 MiB (pieces) | 6,820.6 | 15,367.3 |
-| MemoryStore | heap `put` + `kept`, 1 MiB blob | 3,780.3 | 8,643.0 |
-| fjall | `Store::insert` + `fetch`, 1 KiB | 95.5 | 249.3 |
-| fjall | `Objects::put` + `value`, 1 KiB | 120.2 | 241.3 |
-| fjall | heap `put` + `kept`, 1 KiB | 145.7 | 272.3 |
-| fjall | `Objects::put` + `value`, 1 MiB | 9,811.4 | 49,567.3 |
-| fjall | heap `put` + `kept`, 1 MiB | 5,561.9 | 15,306.9 |
+| Store | Operation | Before: median | p99 | After: median | p99 |
+|---|---|---:|---:|---:|---:|
+| MemoryStore | `Store::insert` + `fetch` by name, 1 KiB Data (signed before timing) | 21.7 | 48.3 | 10.2 | 25.3 |
+| MemoryStore | `Objects::put` + `value`, 1 KiB (inline) | 101.5 | 176.7 | 61.5 | 119.6 |
+| MemoryStore | heap `put` + `kept`, 1 KiB inline (`durable: Some(false)`) | 120.1 | 212.9 | 71.8 | 147.8 |
+| MemoryStore | `Objects::put` + `value`, 1 MiB (pieces) | 6,918.2 | 23,015.0 | 5,857.1 | 16,156.6 |
+| MemoryStore | heap `put` + `kept`, 1 MiB blob | 3,865.7 | 10,328.1 | 3,282.7 | 7,193.3 |
+| fjall | `Store::insert` + `fetch`, 1 KiB | 127.0 | 341.9 | 45.7 | 138.4 |
+| fjall | `Objects::put` + `value`, 1 KiB | 137.6 | 280.9 | 88.8 | 206.5 |
+| fjall | heap `put` + `kept`, 1 KiB | 159.3 | 278.9 | 95.1 | 299.6 |
+| fjall | `Objects::put` + `value`, 1 MiB | 10,177.1 | 23,141.0 | 8,416.3 | 31,363.2 |
+| fjall | heap `put` + `kept`, 1 MiB | 5,850.3 | 13,156.2 | 4,741.7 | 8,270.1 |
 
-At 1 KiB ndn-object is at or below heap. At 1 MiB it costs about 1.8× heap. The difference is
-work this specification requires and heap's blob does not do: the payload SHA-256 that names
-the pieces and that `value` checks (two passes over the payload, ≈0.7 ms each), and the
-per-piece copy list (`at/`, Store rule 2) read and written for each of the 257 pieces.
+At 1 KiB ndn-object is below heap. At 1 MiB it costs about 1.8× heap, before and after
+(MemoryStore 1.79× → 1.78×, fjall 1.74× → 1.77×, within the noise).
+
+Profile of 1 MiB, by phase (a throwaway harness, medians in µs, MemoryStore / fjall):
+
+- `put`: the cut, 2,400–3,950 / 2,600; of it the payload SHA-256 670, 257 DigestSha256
+  signatures ≈ 1,100 (their SHA-256 ≈ 700), 257 implicit digests 700, and on MemoryStore
+  ≈ 300 page faults for the retained wires. Envelope encode, sign and reserve: 150. The one
+  `apply`: 1,300 / 5,000; of it 257 `at/` reads 260 / 480, 257 `at/` writes 410 / 820, the
+  piece writes 310 / 2,950.
+- `value`: envelope 20 / 45; the join (257 reads, a digest check per piece, the copy out)
+  2,250 / 2,100; the payload check 700 before, folded into the join after (saving ≈ 50, the
+  second pass over memory; the hashing stays).
+
+The difference from heap is work this specification requires and heap's blob does not do.
+`put` hashes the payload three times (the payload SHA-256 that names the pieces, then each
+piece's signature and implicit digest), heap's twice. `value` hashes it twice (each piece's
+digest, the payload digest `O_BLOB` names), heap's `kept` once. Those two passes are ≈ 1.35
+ms. The per-piece copy list (`at/`, Store rule 2) adds ≈ 0.7 ms on MemoryStore and ≈ 1.3 ms
+on fjall.
+
+None of it is dropped:
+
+- The payload check is not implied by the piece digests: a writer can sign an `O_BLOB`
+  whose payload digest disagrees with its own tree.
+- The naming hash is needed before the first chunk is encoded.
+- A piece Name can hold other contents (`insert` admits any Data), so its arrival list
+  stays.
