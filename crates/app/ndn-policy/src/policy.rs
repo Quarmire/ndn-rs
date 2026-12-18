@@ -886,20 +886,8 @@ impl Policy {
                 }
             }
         }
+        // A second copy at this Name is ndn-object's own `Alert::Equivocation` (M1).
         let admitted = self.inner.objects.admit(wire)?;
-        if let ndn_object::Admitted::Equivocation(_) = admitted {
-            let mut st = self.st();
-            let a = PolicyAlert::Equivocation {
-                stream: StreamKey {
-                    key_digest: signer.key_digest,
-                    pid: pid.clone(),
-                    lane: env.lane,
-                },
-                wseq: env.seq,
-                names: [name.clone(), name.clone()],
-            };
-            Self::alert(&mut st, a);
-        }
         let body = if env.kind == KIND_POL {
             match self.read_body(&env.name, env.inline.as_ref()).await {
                 Ok(b) => b,
@@ -2148,12 +2136,27 @@ pub(crate) fn index(st: &mut State, v: Ver) {
             .or_default()
             .insert(name.clone());
     }
-    st.streams
+    let at = st
+        .streams
         .entry(v.stream.clone())
         .or_default()
         .entry(v.wseq)
-        .or_default()
-        .insert(name.clone());
+        .or_default();
+    // §4.6 (M4): another version at this (stream, `WSEQ`) is equivocation; both stay held
+    // as evidence. Re-indexing a held version (another copy, a body change) is not.
+    let other = at.iter().find(|x| **x != name).cloned();
+    if at.insert(name.clone())
+        && let Some(old) = other
+    {
+        Policy::alert(
+            st,
+            PolicyAlert::Equivocation {
+                stream: v.stream.clone(),
+                wseq: v.wseq,
+                names: [old, name.clone()],
+            },
+        );
+    }
     *st.stream_gen.entry(v.stream.clone()).or_default() += 1;
     st.verified.remove(&name);
     if let Some(old) = st.vers.remove(&name) {

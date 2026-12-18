@@ -603,3 +603,81 @@ async fn pj8_want_is_bounded_and_a_future_not_before_is_rejudged() {
     );
     let _: Option<Verdict> = None;
 }
+
+/// M4 (§4.6): two versions at one (stream, `WSEQ`) raise `Equivocation` naming both, both
+/// kept as evidence; a second copy at one Name is ndn-object's alert, not this one.
+#[tokio::test]
+async fn pj9_equivocation_per_stream_position() {
+    let s = setup().await;
+    let d = &s.d;
+    d.take(&[s.pv_wire()]).await;
+    let bo = oid(&n("/bob"), "x");
+    let bo2 = oid(&n("/bob"), "y");
+    let mk = |o: &Oid| {
+        by_hand(
+            &s.pp.bob,
+            &n("/bob"),
+            b"obj",
+            o,
+            KIND_DATA_MIN,
+            Some(&s.pv),
+            5,
+            None,
+        )
+    };
+    let (a, aw) = mk(&bo);
+    let (b, bw) = mk(&bo2);
+    d.take(&[aw.clone()]).await;
+    let _ = d.policy.take_alerts();
+    d.take(&[bw]).await;
+    let stream = ndn_signer::StreamKey {
+        key_digest: s.pp.bob.digest(),
+        pid: s.pv.pid(),
+        lane: 0,
+    };
+    assert_eq!(
+        d.policy.take_alerts(),
+        vec![crate::PolicyAlert::Equivocation {
+            stream,
+            wseq: 5,
+            names: [a.name().clone(), b.name().clone()],
+        }]
+    );
+    for v in [&a, &b] {
+        assert!(
+            d.objects.store().fetch(v.name()).unwrap().is_some(),
+            "both kept"
+        );
+    }
+    // Another copy at a's Name (other signed bytes): no stream-position alert.
+    let other = super::raw_by(
+        &Raw {
+            prefix: prefix(&n("/bob"), b"obj", &bo),
+            kind: KIND_DATA_MIN,
+            parents: Vec::new(),
+            policy: Some(s.pv.name().clone()),
+            digest: s.pp.bob.digest(),
+            lane: 0,
+            seq: 5,
+            wprev: None,
+            value: b"v".to_vec(),
+        },
+        |b| {
+            s.pp.bob
+                .signer()
+                .sign_now(b.freshness(std::time::Duration::from_secs(1)))
+        },
+    );
+    assert_ne!(other, aw);
+    d.take(&[other]).await;
+    assert!(
+        !d.policy
+            .take_alerts()
+            .iter()
+            .any(|x| matches!(x, crate::PolicyAlert::Equivocation { .. })),
+    );
+    assert!(
+        !d.objects.take_alerts().is_empty(),
+        "ndn-object's own alert"
+    );
+}

@@ -207,6 +207,12 @@ pub(crate) struct Raw {
 
 /// The envelope `r`, signed by `signer` (no ledger, no check).
 pub(crate) fn raw(signer: &TestSigner, r: &Raw) -> Bytes {
+    raw_by(r, |b| signer.sign_now(b))
+}
+
+/// The envelope `r`, signed by `sign` over its builder (another signature type, or another
+/// copy at the same Name).
+pub(crate) fn raw_by(r: &Raw, sign: impl FnOnce(DataBuilder) -> Bytes) -> Bytes {
     let value_of = |n: &Name| n.encode_to_tlv().slice(name_header(n)..);
     let mut w = TlvWriter::new();
     w.write_nested(OBJECT, |w| {
@@ -233,7 +239,7 @@ pub(crate) fn raw(signer: &TestSigner, r: &Raw) -> Bytes {
         .prefix
         .clone()
         .append_component(NameComponent::new(162, Bytes::copy_from_slice(&vd)));
-    signer.sign_now(DataBuilder::new(name, &content))
+    sign(DataBuilder::new(name, &content))
 }
 
 /// `/<w>/32=<kw>/<oid…>`.
