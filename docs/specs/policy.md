@@ -211,10 +211,13 @@ checkpoints and the revocation whose `exact` list carries every checkpoint top f
 
 `ratify` restates the heads (K-signed versions out of force) and `Kpre` (K's versions stage 1c
 recorded before `bound(K)`): removals and readmits as their union, writers as their union minus
-removed persons, scope/`P_ACL`/`P_KEEP` from the first source. It plans a tree of ≤ 8 parents
-per version under the size limit, signs it, and returns `Ratified { checkpoints, not_adopted,
-tainted, record_full }`. It re-signs nothing new: what is not restated is listed in
-`not_adopted` for an explicit `change`.
+removed persons, scope/`P_ACL`/`P_KEEP` from the first source. Every key must be marked on this
+device first (else `FixRequest` 47, naming the key). It plans a tree of ≤ 8 parents per
+version; a version joins a group only if its union fits every per-version bound (`FROM` ≤ 256
+per readmit included) and carries each parent in `H` byte-identical (D3.4), so heads with
+conflicting same-(person, rid) entries stay apart, and nothing `judge` would refuse is signed.
+It signs the tree and returns `Ratified { checkpoints, not_adopted, tainted, record_full }`. It
+re-signs nothing new: what is not restated is listed in `not_adopted` for an explicit `change`.
 
 **The hold.** A device holding a context revocation whose manifest lists checkpoint Names under
 `p` judges every non-`pol` version under `p` `Unproven { want: [the listed Names not yet held]
@@ -311,7 +314,7 @@ verified-Name set), `chain` (the per-stream chain index), `held` (a hold ended),
 | (retired: `ratify` reports tainted versions instead) | `FixRequest` 44 |
 | (retired: the retroactive readmit is deferred to pin 9) | `FixRequest` 45 |
 | signer digest in `O_WSEQ` ≠ the verifying key, or not Ed25519 | `FixRequest` 46 |
-| `ratify` with more than 16 keys | `FixRequest` 47 |
+| `ratify` with more than 16 keys, its own key, or a key not marked | `FixRequest` 47 |
 | unknown critical field or role | `Upgrade` 32 |
 | policy at its storage cap | `RetryLater` 32 |
 | proof fetch budget spent (in `Unproven.why`) | `RetryLater` 33 |
