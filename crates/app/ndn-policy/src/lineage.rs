@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use ndn_packet::Name;
 use ndn_refusal::Refused;
 
-use crate::refusal::dropped;
+use crate::refusal::{dropped, malformed};
 use crate::wire::{
-    Checkpoint, FromPos, POLICY_CORE_MAX, PolicyBody, READMITS_MAX, REMOVES_MAX, Readmit, Removal,
-    WRITERS_MAX,
+    Checkpoint, FROM_MAX, FromPos, POLICY_CORE_MAX, PolicyBody, READMITS_MAX, REMOVES_MAX, Readmit,
+    Removal, WRITERS_MAX,
 };
 
 /// A stream of a policy's writers, as `FROM` names it: (key digest, lane).
@@ -162,12 +162,26 @@ pub(crate) fn union(bodies: &[&PolicyBody], checkpoints: Vec<Checkpoint>) -> Pol
     out
 }
 
-/// Whether a version with `b` fits the per-version bounds (A4).
+/// Whether a version with `b` fits the per-version bounds (A4), each readmit's `FROM`
+/// list (≤ 256) included.
 pub(crate) fn fits(b: &PolicyBody) -> bool {
     b.removes.len() <= REMOVES_MAX
         && b.readmits.len() <= READMITS_MAX
+        && b.readmits.iter().all(|r| r.from.len() <= FROM_MAX)
         && b.writers.len() <= WRITERS_MAX
         && b.core_len() <= POLICY_CORE_MAX
+}
+
+/// What `ratify` checks before it signs a version with body `u` (§13.3: it refuses locally
+/// what `judge` would refuse): `u` fits (else `FixRequest` 36) and carries every parent
+/// signed by an unrevoked key, `unrevoked` (D3.4, else `FixRequest` 34).
+pub(crate) fn restates(u: &PolicyBody, unrevoked: &[&PolicyBody]) -> Result<(), Refused> {
+    if !fits(u) {
+        return Err(malformed(
+            "the checkpoint's union is over a per-version bound",
+        ));
+    }
+    unrevoked.iter().try_for_each(|p| carries(u, p))
 }
 
 /// What `v` carries that `base` does not: writers added, removal and readmit entries,

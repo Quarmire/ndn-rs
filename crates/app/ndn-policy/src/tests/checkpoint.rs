@@ -1308,3 +1308,110 @@ async fn pa45_the_root_device_is_the_key_with_the_root_device_role() {
         "an anchor key without the role is not the root device"
     );
 }
+
+/// The checkpoints of `r` are exactly the heads of `p` on the root (each in force).
+async fn checkpoints_are_heads(f: &F, r: &Ratified) {
+    let mut heads = f.root.policy.policy_heads(&f.p).await.unwrap();
+    heads.sort();
+    assert_eq!(
+        heads, r.checkpoints,
+        "every checkpoint the manifest lists is in force, and they are the heads"
+    );
+}
+
+/// Two unrevoked heads carry (Bob, rid 1) with different cuts: `ratify` keeps them apart,
+/// since a union keeping one entry fails D3.4 against the other parent (L4).
+#[tokio::test]
+async fn pa46_ratify_keeps_heads_with_conflicting_entries_apart() {
+    let f = flow().await;
+    let phone = Device::new(&f.pp, &f.pp.k2).await;
+    phone.take(&[f.w(&f.pv)]).await;
+    let bob = Pen::new(&f.pp.bob);
+    let (b1, b1w) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"1").await;
+    let st = stream(&f.pp.bob, &f.p.pid, 0);
+    let pl = f
+        .laptop
+        .change(
+            &f.p,
+            with_removal(body(&[&f.pp.mallory]), removal("/bob", 1, None)),
+        )
+        .await;
+    let pp2 = phone
+        .change(
+            &f.p,
+            with_removal(
+                body(&[&f.pp.mallory]),
+                removal("/bob", 1, Some((st, 1, &b1, &b1w))),
+            ),
+        )
+        .await;
+    f.root.take(&[f.w(&pl), phone.wire(pp2.name())]).await;
+    set_clock(6_000);
+    let (r, _) = f.revoke(&f.pp.k3, 5_000, &[&f.p], 2).await;
+    checkpoints_are_heads(&f, &r[0]).await;
+    assert_eq!(
+        r[0].checkpoints.len(),
+        2,
+        "the conflicting heads stay apart"
+    );
+}
+
+/// Two heads readmit (Bob, rid 1) from 129 streams each: their union's 258 `FROM` is over
+/// 256, so `ratify` keeps them apart (L4).
+#[tokio::test]
+async fn pa47_ratify_keeps_a_union_over_256_from_apart() {
+    let f = flow().await;
+    let phone = Device::new(&f.pp, &f.pp.k2).await;
+    phone.take(&[f.w(&f.pv)]).await;
+    let e = removal("/bob", 1, None);
+    let readmitting = |d: u8| {
+        let mut b = body(&[&f.pp.bob, &f.pp.mallory]);
+        b.removes = vec![e.clone()];
+        b.readmits = vec![crate::Readmit {
+            person: n("/bob"),
+            rid: e.rid,
+            from: (0..129u16)
+                .map(|lane| crate::FromPos {
+                    key_digest: [d; 32],
+                    lane,
+                    wseq: 2,
+                })
+                .collect(),
+        }];
+        b
+    };
+    let pl = f.laptop.change(&f.p, readmitting(1)).await;
+    let pp2 = phone.change(&f.p, readmitting(2)).await;
+    // Bodies this large are in pieces: carry them with the envelopes.
+    f.root.carry(&f.laptop.objects, &pl).await;
+    f.root.carry(&phone.objects, &pp2).await;
+    assert_eq!(
+        f.root.policy.policy_heads(&f.p).await.unwrap().len(),
+        2,
+        "both readmitting heads are in force"
+    );
+    set_clock(6_000);
+    let (r, _) = f.revoke(&f.pp.k3, 5_000, &[&f.p], 2).await;
+    checkpoints_are_heads(&f, &r[0]).await;
+    assert_eq!(r[0].checkpoints.len(), 2, "the union does not fit");
+}
+
+/// `ratify` refuses a key this device has not marked (build note 8), with the reason.
+#[tokio::test]
+async fn pa48_ratify_refuses_a_key_not_marked() {
+    let f = flow().await;
+    let claim = f.root.claim(&f.p.pid).await;
+    let bound = RecordBound {
+        held_before_ms: Some(5_000),
+    };
+    let e = f
+        .root
+        .policy
+        .ratify(&claim, &f.p, &[(f.pp.k2.digest(), bound)])
+        .await
+        .unwrap_err();
+    assert!(
+        is(&e, FixRequest, 47) && e.why.contains("not marked"),
+        "{e:?}"
+    );
+}

@@ -61,6 +61,9 @@ pub trait Trust: Send + Sync {
     /// the bodies kept for `ratify`, A2/A4). Read from that signed context, never from
     /// whether the key is an anchor.
     fn root_device(&self, owner: &Name, key_digest: &[u8; 32]) -> bool;
+    /// Whether this device marked the key with this digest (stage 1c's suspect marks,
+    /// through its vouched certificate's key Name): D3.9's flow marks every key first.
+    fn marked(&self, key_digest: &[u8; 32]) -> bool;
 }
 
 /// [`Trust`] over [`Validator::authenticate_durable`], with no fetcher: a missing
@@ -255,5 +258,15 @@ impl Trust for ValidatorTrust {
             .into_iter()
             .chain(anchored)
             .any(|k| ctx.has_key_role(&k, KeyRole::ROOT_DEVICE))
+    }
+
+    fn marked(&self, key_digest: &[u8; 32]) -> bool {
+        let Some(marks) = self.validator.suspect_marks() else {
+            return false;
+        };
+        self.validator
+            .cert_cache()
+            .get_by_key_digest(key_digest)
+            .is_some_and(|c| marks.suspected(&c.key_name()).is_some())
     }
 }

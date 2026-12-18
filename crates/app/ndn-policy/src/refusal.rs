@@ -123,6 +123,18 @@ pub(crate) fn too_many_keys(why: impl std::fmt::Display) -> Refused {
     )
 }
 
+/// `FixRequest` 47: `ratify` with a key this device has not marked (build note 8).
+pub(crate) fn unmarked_key(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        47,
+        format!(
+            "{why}; the revoke flow marks every key of the revocation before ratify: mark it \
+             (Validator::suspect), then ratify again"
+        ),
+    )
+}
+
 /// `Upgrade` 32: an unknown critical field or role.
 pub(crate) fn upgrade(why: impl std::fmt::Display) -> Refused {
     refused(

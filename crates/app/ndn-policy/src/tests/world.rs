@@ -144,6 +144,9 @@ impl Trust for Counted {
     fn root_device(&self, owner: &Name, key_digest: &[u8; 32]) -> bool {
         self.inner.root_device(owner, key_digest)
     }
+    fn marked(&self, key_digest: &[u8; 32]) -> bool {
+        self.inner.marked(key_digest)
+    }
 }
 
 impl TestSigner {

@@ -17,7 +17,7 @@ use ndn_sync::{DataStore, StoreOp};
 use parking_lot::{Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 
-use crate::lineage::{beyond, carries, fits, union};
+use crate::lineage::{beyond, carries, fits, restates, union};
 use crate::records::{R, W, key, scan, signer_r, signer_w, stream_r, stream_w};
 use crate::refusal::{self, lagging};
 use crate::revocation::{Revocation, RevocationSource};
@@ -1821,6 +1821,15 @@ impl Policy {
                 "this device's own key is among them",
             ));
         }
+        if let Some(k) = ks.iter().find(|k| !self.inner.trust.marked(k)) {
+            return Err(refusal::unmarked_key(format_args!(
+                "the key {} is not marked on this device",
+                k[..8]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            )));
+        }
         self.ensure_auth(p).await?;
         // Kpre: p's versions of a key in 𝒦 recorded before its bound and its mark.
         let mut kpre: BTreeSet<Name> = BTreeSet::new();
@@ -1917,34 +1926,44 @@ impl Policy {
             record_full,
             ..Ratified::default()
         };
-        // Plan the whole tree: groups of ≤ 8 sources whose union fits, then pairwise merges.
+        // H's members (sorted, first in `sources`) are the unrevoked parents a checkpoint
+        // must carry (D3.4); `Kpre` tops are revoked.
+        let in_h = |n: &Name| sources[..h.len()].binary_search(n).is_ok();
+        // The union a group would sign, checked as `judge` would check it.
+        let plan = |g: &[Name]| -> Result<PolicyBody, Refused> {
+            let bs: Vec<(bool, Arc<PolicyBody>)> = g
+                .iter()
+                .filter_map(|n| Some((in_h(n), body_of(n)?)))
+                .collect();
+            let refs: Vec<&PolicyBody> = bs.iter().map(|(_, x)| &**x).collect();
+            let u = union(&refs, cps.clone());
+            let unrevoked: Vec<&PolicyBody> =
+                bs.iter().filter(|(h, _)| *h).map(|(_, x)| &**x).collect();
+            restates(&u, &unrevoked)?;
+            Ok(u)
+        };
+        // Plan the whole tree: groups of ≤ 8 sources whose union fits and carries every
+        // unrevoked member (conflicting entries stay apart), then pairwise merges.
         let mut groups: Vec<Vec<Name>> = Vec::new();
         for s in &sources {
-            let Some(b) = body_of(s) else { continue };
-            let fits_in = |g: &Vec<Name>| {
+            if body_of(s).is_none() {
+                continue;
+            }
+            let joins = |g: &Vec<Name>| {
                 g.len() < PARENTS && {
-                    let mut bs: Vec<Arc<PolicyBody>> = g.iter().filter_map(&body_of).collect();
-                    bs.push(Arc::clone(&b));
-                    let refs: Vec<&PolicyBody> = bs.iter().map(|x| &**x).collect();
-                    fits(&union(&refs, cps.clone()))
+                    let mut with = g.clone();
+                    with.push(s.clone());
+                    plan(&with).is_ok()
                 }
             };
-            match groups.iter_mut().find(|g| fits_in(g)) {
+            match groups.iter_mut().find(|g| joins(g)) {
                 Some(g) => g.push(s.clone()),
                 None => groups.push(vec![s.clone()]),
             }
         }
-        let mut tops: Vec<(Vec<Name>, PolicyBody)> = groups
-            .into_iter()
-            .map(|g| {
-                let bs: Vec<Arc<PolicyBody>> = g.iter().filter_map(&body_of).collect();
-                let refs: Vec<&PolicyBody> = bs.iter().map(|x| &**x).collect();
-                let u = union(&refs, cps.clone());
-                (g, u)
-            })
-            .collect();
         let mut signed: Vec<(VersionName, PolicyBody)> = Vec::new();
-        for (g, u) in tops.drain(..) {
+        for g in groups {
+            let u = plan(&g)?;
             let parents: Vec<VersionName> = g
                 .iter()
                 .filter_map(|n| VersionName::parse(n.clone()).ok())
@@ -1958,7 +1977,7 @@ impl Policy {
             'pairs: for i in 0..signed.len() {
                 for j in i + 1..signed.len() {
                     let u = union(&[&signed[i].1, &signed[j].1], cps.clone());
-                    if fits(&u) {
+                    if restates(&u, &[&signed[i].1, &signed[j].1]).is_ok() {
                         let parents = vec![signed[i].0.clone(), signed[j].0.clone()];
                         let v = self.sign(claim, p, parents, &u, true).await?;
                         signed.remove(j);
