@@ -17,7 +17,7 @@ use ndn_sync::{DataStore, StoreOp};
 use parking_lot::{Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 
-use crate::lineage::{beyond, carries, fits, restates, union};
+use crate::lineage::{beyond, carries, fits, keeps_removals, restates, union};
 use crate::records::{R, W, key, scan, signer_r, signer_w, stream_r, stream_w};
 use crate::refusal::{self, lagging};
 use crate::revocation::{Revocation, RevocationSource};
@@ -1990,8 +1990,9 @@ impl Policy {
         // H's members (sorted, first in `sources`) are the unrevoked parents a checkpoint
         // must carry (D3.4); `Kpre` tops are revoked.
         let in_h = |n: &Name| sources[..h.len()].binary_search(n).is_ok();
-        // The union a group would sign, checked as `judge` would check it.
-        let plan = |g: &[Name]| -> Result<PolicyBody, Refused> {
+        // The union a group would sign, checked as `judge` would check it, carrying every
+        // member's removal entries byte-identical (a revoked source's too, V5).
+        let plan = |g: &[Name]| -> Option<PolicyBody> {
             let bs: Vec<(bool, Arc<PolicyBody>)> = g
                 .iter()
                 .filter_map(|n| Some((in_h(n), body_of(n)?)))
@@ -2000,11 +2001,11 @@ impl Policy {
             let u = union(&refs, cps.clone());
             let unrevoked: Vec<&PolicyBody> =
                 bs.iter().filter(|(h, _)| *h).map(|(_, x)| &**x).collect();
-            restates(&u, &unrevoked)?;
-            Ok(u)
+            (restates(&u, &unrevoked).is_ok() && keeps_removals(&u, &refs)).then_some(u)
         };
-        // Plan the whole tree: groups of ≤ 8 sources whose union fits and carries every
-        // unrevoked member (conflicting entries stay apart), then pairwise merges.
+        // Plan the whole tree before the first signature: groups of ≤ 8 sources whose union
+        // fits and carries every member (conflicting entries stay apart), then pairwise
+        // merges. A source no checkpoint can restate is reported, never a run cut short.
         let mut groups: Vec<Vec<Name>> = Vec::new();
         for s in &sources {
             if body_of(s).is_none() {
@@ -2014,7 +2015,7 @@ impl Policy {
                 g.len() < PARENTS && {
                     let mut with = g.clone();
                     with.push(s.clone());
-                    plan(&with).is_ok()
+                    plan(&with).is_some()
                 }
             };
             match groups.iter_mut().find(|g| joins(g)) {
@@ -2022,43 +2023,57 @@ impl Policy {
                 None => groups.push(vec![s.clone()]),
             }
         }
-        let mut signed: Vec<(VersionName, PolicyBody)> = Vec::new();
-        for g in groups {
-            let u = plan(&g)?;
-            let parents: Vec<VersionName> = g
-                .iter()
-                .filter_map(|n| VersionName::parse(n.clone()).ok())
-                .collect();
-            let v = self.sign(claim, p, parents, &u, true).await?;
-            signed.push((v, u));
+        // Each planned checkpoint: its parents (sources, or two planned checkpoints).
+        enum Of {
+            Sources(Vec<Name>),
+            Merge(usize, usize),
         }
+        let mut planned: Vec<(Of, PolicyBody)> = Vec::new();
+        let mut unfit: Vec<Name> = Vec::new();
+        for g in groups {
+            match plan(&g) {
+                Some(u) => planned.push((Of::Sources(g), u)),
+                None => unfit.extend(g),
+            }
+        }
+        let mut tops: Vec<usize> = (0..planned.len()).collect();
         loop {
-            signed.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut merged = false;
-            'pairs: for i in 0..signed.len() {
-                for j in i + 1..signed.len() {
-                    let u = union(&[&signed[i].1, &signed[j].1], cps.clone());
-                    if restates(&u, &[&signed[i].1, &signed[j].1]).is_ok() {
-                        let parents = vec![signed[i].0.clone(), signed[j].0.clone()];
-                        let v = self.sign(claim, p, parents, &u, true).await?;
-                        signed.remove(j);
-                        signed.remove(i);
-                        signed.push((v, u));
-                        merged = true;
+            let mut merge = None;
+            'pairs: for a in 0..tops.len() {
+                for b in a + 1..tops.len() {
+                    let (x, y) = (&planned[tops[a]].1, &planned[tops[b]].1);
+                    let u = union(&[x, y], cps.clone());
+                    if restates(&u, &[x, y]).is_ok() {
+                        merge = Some((a, b, u));
                         break 'pairs;
                     }
                 }
             }
-            if !merged {
-                break;
-            }
+            let Some((a, b, u)) = merge else { break };
+            let (i, j) = (tops[a], tops[b]);
+            tops.remove(b);
+            tops.remove(a);
+            planned.push((Of::Merge(i, j), u));
+            tops.push(planned.len() - 1);
         }
-        out.checkpoints = signed.iter().map(|(v, _)| v.clone()).collect();
+        let mut names: Vec<VersionName> = Vec::with_capacity(planned.len());
+        for (of, u) in &planned {
+            let parents = match of {
+                Of::Sources(g) => g
+                    .iter()
+                    .filter_map(|n| VersionName::parse(n.clone()).ok())
+                    .collect(),
+                Of::Merge(i, j) => vec![names[*i].clone(), names[*j].clone()],
+            };
+            names.push(self.sign(claim, p, parents, u, true).await?);
+        }
+        out.checkpoints = tops.iter().map(|&i| names[i].clone()).collect();
         out.checkpoints.sort();
-        // Not adopted: what a key in 𝒦 signed outside Kpre, and source disagreements.
-        let all: Vec<&PolicyBody> = signed.iter().map(|(_, b)| b).collect();
+        // Not adopted: what a key in 𝒦 signed outside Kpre, a source no checkpoint can
+        // restate, and source disagreements.
+        let all: Vec<&PolicyBody> = tops.iter().map(|&i| &planned[i].1).collect();
         let carried = union(&all, Vec::new());
-        for n in &outside {
+        for n in outside.iter().chain(&unfit) {
             out.not_adopted.push(NotAdopted {
                 version: n.clone(),
                 content: body_of(n).map(|b| beyond(&b, &carried)),

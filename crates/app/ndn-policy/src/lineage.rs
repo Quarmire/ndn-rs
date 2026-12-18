@@ -184,6 +184,15 @@ pub(crate) fn restates(u: &PolicyBody, unrevoked: &[&PolicyBody]) -> Result<(), 
     unrevoked.iter().try_for_each(|p| carries(u, p))
 }
 
+/// Whether `u` carries every removal entry of every source in `sources` byte-identical, a
+/// revoked source's too: a source whose entry `union` would drop (a conflicting
+/// same-(person, rid) entry) stays apart (build note 2: never dropped).
+pub(crate) fn keeps_removals(u: &PolicyBody, sources: &[&PolicyBody]) -> bool {
+    sources
+        .iter()
+        .all(|s| s.removes.iter().all(|e| u.removes.contains(e)))
+}
+
 /// What `v` carries that `base` does not: writers added, removal and readmit entries,
 /// and scope, `P_ACL` and `P_KEEP` where they differ (the root report and `not_adopted`).
 pub(crate) fn beyond(v: &PolicyBody, base: &PolicyBody) -> PolicyBody {

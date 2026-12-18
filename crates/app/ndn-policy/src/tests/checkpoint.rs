@@ -1626,3 +1626,41 @@ async fn pa51_a_root_restart_between_mark_and_ratify() {
         .unwrap();
     assert_eq!(r.checkpoints.len(), 1);
 }
+
+/// A revoked key's pre-bound removal entry that conflicts with an unrevoked head's entry
+/// for the same (person, rid) is never dropped: the two stay apart (S3Verify V5).
+#[tokio::test]
+async fn pa55_a_conflicting_kpre_entry_stays_apart() {
+    let f = flow().await;
+    let phone = Device::new(&f.pp, &f.pp.k2).await;
+    phone.take(&[f.w(&f.pv)]).await;
+    let bob = Pen::new(&f.pp.bob);
+    let (b1, b1w) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"1").await;
+    let st = stream(&f.pp.bob, &f.p.pid, 0);
+    set_clock(2_000);
+    let k1_entry = removal("/bob", 1, None);
+    let pl = f
+        .laptop
+        .change(&f.p, with_removal(body(&[&f.pp.mallory]), k1_entry.clone()))
+        .await;
+    let pp2 = phone
+        .change(
+            &f.p,
+            with_removal(
+                body(&[&f.pp.mallory]),
+                removal("/bob", 1, Some((st, 1, &b1, &b1w))),
+            ),
+        )
+        .await;
+    f.root.take(&[f.w(&pl), phone.wire(pp2.name())]).await;
+    set_clock(6_000);
+    let (r, _) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let st = f.root.policy.st();
+    assert!(
+        r[0].checkpoints.iter().any(|c| matches!(
+            &st.vers[c.name()].body,
+            crate::policy::Body::Full(b) if b.removes.contains(&k1_entry)
+        )) || r[0].not_adopted.iter().any(|x| &x.version == pl.name()),
+        "K1's entry is carried by a checkpoint or reported"
+    );
+}
