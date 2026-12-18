@@ -95,13 +95,10 @@ impl RevocationSource for MarkRevocations {
     }
 
     fn generation(&self, _key_digest: &[u8; 32]) -> u64 {
-        // The cuts read held envelopes: while any key is marked they move with admissions.
-        let held = if self.marks.suspects().is_empty() {
-            0
-        } else {
-            self.objects.admitted_since(u64::MAX).1
-        };
-        self.marks.epoch() + self.keyring.generation() + held
+        // Whether a key is revoked depends only on the marks and the keyring. Its cuts read
+        // held envelopes, but only of the stream a judged version lies on (C2), and every
+        // envelope indexed into that stream moves the verdict's stream generation already.
+        self.marks.epoch() + self.keyring.generation()
     }
 
     fn manifest(&self, _w: &Name) -> Result<Manifest, Refused> {

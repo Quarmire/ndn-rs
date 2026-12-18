@@ -413,6 +413,40 @@ async fn pa7_data_puts_do_not_move_authority() {
     assert!(d.policy.authority_generation(&s.p).await > g2);
 }
 
+/// M1: with a key marked anywhere, a data admission moves no other key's revocation
+/// generation, so it runs no full authority recompute and re-judges no other verdict.
+#[tokio::test]
+async fn pa38_a_mark_elsewhere_and_data_admissions() {
+    let s = setup().await;
+    let d = &s.d;
+    d.take(&[s.pv_wire()]).await;
+    let bo = oid(&n("/bob"), "x");
+    let (first, fw) = s
+        .bob
+        .put(&s.pv, &bo, KIND_DATA_MIN, Vec::new(), 2, b"other lane")
+        .await;
+    d.take(&[fw]).await;
+    d.mark(&s.pp.mallory, 500);
+    assert!(valid(&d.judge(&first).await));
+    let bob_fp = d.policy.key_fp(&s.pp.bob.digest());
+    let o_fp = d.policy.key_fp(&s.pp.k2.digest());
+    let full = d.policy.full_recomputes();
+    let calls = d.trust_calls.load(std::sync::atomic::Ordering::SeqCst);
+    for i in 0..20u32 {
+        let (_, w) = s.bob.data(&s.pv, &bo, &i.to_be_bytes()).await;
+        d.take(&[w]).await;
+    }
+    assert_eq!(d.policy.key_fp(&s.pp.bob.digest()), bob_fp);
+    assert_eq!(d.policy.key_fp(&s.pp.k2.digest()), o_fp);
+    assert!(valid(&d.judge(&first).await));
+    assert_eq!(d.policy.full_recomputes(), full, "no full recompute");
+    assert_eq!(
+        d.trust_calls.load(std::sync::atomic::Ordering::SeqCst) - calls,
+        20,
+        "only the admissions' own step 2: the cached verdict stands"
+    );
+}
+
 #[tokio::test]
 async fn pa8_merge_trees_and_heads_that_cannot_merge() {
     let s = setup().await;

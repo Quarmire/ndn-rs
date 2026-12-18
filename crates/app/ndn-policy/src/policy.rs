@@ -360,6 +360,9 @@ pub(crate) struct State {
     /// ph4: every rank digest equal.
     #[cfg(test)]
     pub tie: bool,
+    /// Full authority recomputations so far (tests).
+    #[cfg(test)]
+    pub full_recomputes: u64,
 }
 
 pub(crate) struct Inner {
@@ -539,6 +542,12 @@ impl Policy {
     #[cfg(test)]
     pub(crate) fn walk_steps(&self) -> u64 {
         self.st().walk_steps
+    }
+
+    /// Full authority recomputations so far (tests).
+    #[cfg(test)]
+    pub(crate) fn full_recomputes(&self) -> u64 {
+        self.st().full_recomputes
     }
 
     /// Tombstones kept for revoked `key` across all owners (tests).
@@ -1230,6 +1239,10 @@ impl Policy {
                 .collect()
         };
         if full {
+            #[cfg(test)]
+            {
+                self.st().full_recomputes += 1;
+            }
             self.convert(p, &revoked);
         }
         let mut st = self.st();
