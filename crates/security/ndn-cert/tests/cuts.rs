@@ -1228,11 +1228,26 @@ async fn list_role(root_dev: &RootDevice, held: &Data, role: KeyRole, key: &str)
         .unwrap()
 }
 
+/// The first grant set of `key`, at version 1.
+fn first_set(key: &str) -> Name {
+    let kid = key.rsplit('/').next().unwrap();
+    n(&format!("/home/bob/32=enc/32=grant/{kid}/32=set/v=1"))
+}
+
+/// `escrow` listed with the listed key's (`ENC_OLD`'s) first set.
+fn escrow_listing(escrow: &Name) -> ndn_cert::EscrowListing {
+    ndn_cert::EscrowListing {
+        key: escrow.clone(),
+        grant_set: first_set(ENC_OLD),
+    }
+}
+
 fn rotation(revoke: bool) -> EncRotation {
     EncRotation {
         new_key: n(ENC_NEW),
         retire: Some(n(ENC_OLD)),
         revoke,
+        grant_set: first_set(ENC_NEW),
     }
 }
 
@@ -1388,6 +1403,7 @@ async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
         new_key: n(ENC_NEW),
         retire: None,
         revoke: false,
+        grant_set: first_set(ENC_NEW),
     };
     let bump = schema_bump(r, &v3, &KeysToEnd::default(), Some(&first))
         .await
@@ -1450,18 +1466,24 @@ async fn removing_the_escrow_kit_ends_escrow_without_a_hint() {
     let seed = RecoverySeed::generate().unwrap();
     let kit = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
     let escrow = escrow_of(&kit);
-    let v2 = add_recovery_anchor(
-        root.as_ref(),
+    let listed = list_role(
+        &root_dev,
         &root_dev.held(),
+        KeyRole::PERSON_ENCRYPTION,
+        ENC_OLD,
+    )
+    .await;
+    let held = add_recovery_anchor(
+        root.as_ref(),
+        &listed,
         &kit,
-        Some(&escrow),
+        Some(&escrow_listing(&escrow)),
         &KeysToEnd::default(),
         None,
     )
     .await
     .unwrap()
     .data;
-    let held = list_role(&root_dev, &v2, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
     assert_eq!(open(&held).escrow_kit(), Some(kit.key_name()));
     let none = KeysToEnd::default();
     match remove_recovery_anchor(root.as_ref(), &held, &kit.key_name(), &none, None).await {
@@ -1503,11 +1525,18 @@ async fn a_compromised_recovery_ends_escrow_with_its_kit() {
         .await
         .unwrap()
         .data;
-    let v3 = add_recovery_anchor(root.as_ref(), &v2, &escrow_kit, Some(&escrow), &none, None)
-        .await
-        .unwrap()
-        .data;
-    let held = list_role(&root_dev, &v3, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
+    let v3 = list_role(&root_dev, &v2, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
+    let held = add_recovery_anchor(
+        root.as_ref(),
+        &v3,
+        &escrow_kit,
+        Some(&escrow_listing(&escrow)),
+        &none,
+        None,
+    )
+    .await
+    .unwrap()
+    .data;
     let new_root_mgr = SecurityManager::new();
     let new_root_key = n("/home/bob/KEY/root2");
     new_root_mgr.generate_ed25519(new_root_key.clone()).unwrap();

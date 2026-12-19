@@ -45,42 +45,26 @@ pub(crate) fn keyword(word: &'static [u8]) -> NameComponent {
 pub(crate) const MAX_SET_GRANTS: usize = 512;
 
 /// Whether `data` is a packet of `namespace` this node keeps and serves
-/// (once validated): a certificate `<ns>/32=enc/{KEY,ESCROW}/<id>/NDNCERT/v=<N>`
-/// with an X25519 SPKI, a grant `<ns>/32=enc/32=grant/<kid>/<r>` (`<r>` 16
-/// octets), or a grant set `<ns>/32=enc/32=grant/<kid>/32=set/v=<N>` of
-/// at most [`MAX_SET_GRANTS`] 16-octet `<r>`.
+/// (once validated): by its name ([`ndn_cert::enc_material`], the shape
+/// ndn-link's enrollment scope carries too) a certificate
+/// `<ns>/32=enc/{KEY,ESCROW}/<id>/NDNCERT/v=<N>` with an X25519 SPKI, a
+/// grant `<ns>/32=enc/32=grant/<kid>/<r>` (`<r>` 16 octets), or a grant set
+/// `<ns>/32=enc/32=grant/<kid>/32=set/v=<N>` of at most [`MAX_SET_GRANTS`]
+/// 16-octet `<r>`.
 pub(crate) fn admits(namespace: &Name, data: &Data) -> bool {
-    let name: &Name = &data.name;
-    let enc = prefix(namespace);
-    if !name.has_prefix(&enc) {
-        return false;
+    use ndn_cert::EncMaterial;
+    let content = data.content();
+    match ndn_cert::enc_material(namespace, &data.name) {
+        Some(EncMaterial::Grant) => true,
+        Some(EncMaterial::GrantSet) => {
+            let len = content.map_or(0, |c| c.len());
+            len.is_multiple_of(16) && len / 16 <= MAX_SET_GRANTS
+        }
+        Some(EncMaterial::Certificate) => {
+            content.is_some_and(|content| ndn_security::is_x25519_spki(content))
+        }
+        Some(EncMaterial::Key | EncMaterial::GrantSets) | None => false,
     }
-    let c = name.components();
-    let n = enc.len();
-    if c.get(n) == Some(&keyword(b"grant")) {
-        return match c.len() - n {
-            3 => c[n + 2].value.len() == 16,
-            4 => {
-                let content = data.content().map_or(0, |c| c.len());
-                c[n + 2] == keyword(b"set")
-                    && c[n + 3].as_version().is_some()
-                    && content.is_multiple_of(16)
-                    && content / 16 <= MAX_SET_GRANTS
-            }
-            _ => false,
-        };
-    }
-    if c.len() != n + 4 {
-        return false;
-    }
-    let key = Name::from_components(c[..n + 2].iter().cloned());
-    (ndn_security::is_enc_key_name(namespace, &key)
-        || ndn_security::is_escrow_key_name(namespace, &key))
-        && c[n + 2].value.as_ref() == ndn_security::cert_name::NDNCERT_ISSUER.as_bytes()
-        && c[n + 3].as_version().is_some()
-        && data
-            .content()
-            .is_some_and(|content| ndn_security::is_x25519_spki(content))
 }
 
 /// Whether `ctx` revokes what `data` (a packet kept for `ctx`'s namespace)
@@ -92,6 +76,38 @@ pub(crate) fn revoked_by(ctx: &ndn_security::SignedTrustContext, data: &Data) ->
     let signer = data.sig_info().and_then(|s| s.key_locator_name());
     signer.is_some_and(|locator| ctx.is_revoked(&locator))
         || (!data.name.has_prefix(&prefix(ctx.namespace())) && ctx.is_revoked(&data.name))
+}
+
+/// Whether `data`, when a grant or grant set of `namespace`, is signed by
+/// a root device key ([`KeyRole::ROOT_DEVICE`]) one of `versions` (the
+/// held and stored versions) lists: only the root device's admin key signs
+/// them (personal-namespace.md), while schema rule G admits any admin
+/// device. Any other packet: `true`.
+///
+/// [`KeyRole::ROOT_DEVICE`]: ndn_security::KeyRole::ROOT_DEVICE
+pub(crate) fn root_device_signed<'a>(
+    namespace: &Name,
+    versions: impl IntoIterator<Item = &'a ndn_security::SignedTrustContext>,
+    data: &Data,
+) -> bool {
+    use ndn_cert::EncMaterial;
+    if !matches!(
+        ndn_cert::enc_material(namespace, &data.name),
+        Some(EncMaterial::Grant | EncMaterial::GrantSet)
+    ) {
+        return true;
+    }
+    let Some(signer) = data
+        .sig_info()
+        .and_then(|s| s.key_locator_name())
+        .map(|l| ndn_security::cert_name::key_name_of(&l))
+    else {
+        return false;
+    };
+    versions.into_iter().any(|v| {
+        v.keys_with_role(ndn_security::KeyRole::ROOT_DEVICE)
+            .any(|k| *k == signer)
+    })
 }
 
 /// The encryption packets one namespace's node serves, by name.

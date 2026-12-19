@@ -312,6 +312,13 @@ impl KeyRole {
     /// The escrow key `<ns>/32=enc/ESCROW/<id>` of a recovery kit made with
     /// escrow: at most one. Never an anchor, never signing authority.
     pub const ESCROW: KeyRole = KeyRole(4);
+    /// The grant set `<ns>/32=enc/32=grant/<kid>/32=set/v=<N>` of the person
+    /// key (code 3) the version lists, current when the version was signed:
+    /// a node keeping the namespace's encryption packets keeps that set or a
+    /// newer one of the key, and its grants (the escrow grant among them).
+    /// Not a key name; at most one. Signed durable data, so a node learns a
+    /// newer set exists from the version, never by timing.
+    pub const GRANT_SET: KeyRole = KeyRole(5);
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -319,6 +326,7 @@ impl KeyRole {
             Self::ROOT_DEVICE => "root-device",
             Self::PERSON_ENCRYPTION => "person-encryption",
             Self::ESCROW => "escrow",
+            Self::GRANT_SET => "grant-set",
             _ => "unknown",
         }
     }

@@ -1133,6 +1133,18 @@ async fn finish(
     })
 }
 
+/// An escrow kit's key and the grant set that seals the listed person key
+/// to it ([`add_recovery_anchor`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscrowListing {
+    /// The escrow key `<ns>/32=enc/ESCROW/<id>` (stage 1d rule 10).
+    pub key: Name,
+    /// The grant set of the person key the version lists that names its
+    /// grant to `key`, which the root device signs at that version right
+    /// after the version ([`KeyRole::GRANT_SET`]).
+    pub grant_set: Name,
+}
+
 /// Version `N+1` of the held context `held` with the recovery key of
 /// `anchor` (its self-signed certificate) added as an anchor marked
 /// [`KeyRole::RECOVERY_ANCHOR`], signed by `signer` — an anchor key of
@@ -1141,16 +1153,17 @@ async fn finish(
 /// person encryption key by `enc` (required when it ends a key and the held
 /// version lists one: [`RecoveryError::EncRotation`]). `escrow`, an escrow
 /// kit's key (`<ns>/32=enc/ESCROW/<id>`, stage 1d rule 10), is listed as
-/// [`KeyRole::ESCROW`] in the same version: refused as
-/// [`RecoveryError::Escrow`] when `held` lists one already, the name is
-/// not of that shape, or it is not the key `anchor` derives
-/// (`ndn_security::escrow_key_name`). Everything else is carried over. Pure: nothing is
-/// adopted, stored or published.
+/// [`KeyRole::ESCROW`] in the same version, which names its grant set as
+/// [`KeyRole::GRANT_SET`]: refused as [`RecoveryError::Escrow`] when `held`
+/// lists one already, the name is not of that shape, it is not the key
+/// `anchor` derives (`ndn_security::escrow_key_name`), or the set is not
+/// one of the listed person key. Everything else is carried over. Pure:
+/// nothing is adopted, stored or published.
 pub async fn add_recovery_anchor(
     signer: &dyn Signer,
     held: &Data,
     anchor: &Certificate,
-    escrow: Option<&Name>,
+    escrow: Option<&EscrowListing>,
     ending: &KeysToEnd,
     enc: Option<&EncRotation>,
 ) -> Result<ContextBump, RecoveryError> {
@@ -1161,7 +1174,7 @@ pub async fn add_recovery_anchor(
         ));
     }
     let mut next = next.with_key_role(KeyRole::RECOVERY_ANCHOR, anchor.key_name());
-    if let Some(escrow) = escrow {
+    if let Some(EscrowListing { key: escrow, .. }) = escrow {
         if let Some(listed) = ctx.keys_with_role(KeyRole::ESCROW).next() {
             return Err(RecoveryError::Escrow(format!(
                 "{} lists the escrow key {listed} already (at most one): revoke its kit first",
@@ -1187,9 +1200,14 @@ pub async fn add_recovery_anchor(
         return Err(RecoveryError::AnchorNotValid(anchor.name.to_string()));
     }
     let ended = ending.to_add(&ctx).map_err(RecoveryError::Cut)?;
-    let next = ending
+    let mut next = ending
         .apply(&ctx, next, &ended, enc)
         .map_err(refused_bump)?;
+    if let Some(escrow) = escrow {
+        next = crate::context_update::with_grant_set(next, &escrow.grant_set).map_err(|why| {
+            RecoveryError::Escrow(format!("{why}: make the kit again; nothing was signed"))
+        })?;
+    }
     finish(signer, &ctx, next).await
 }
 

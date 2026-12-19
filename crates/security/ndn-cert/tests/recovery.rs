@@ -363,8 +363,22 @@ async fn new_kit_anchor() -> Certificate {
 #[tokio::test]
 async fn an_escrow_kit_lists_its_escrow_key_once() {
     let root_dev = RootDevice::new().await;
-    let (_, held) = root_dev.held();
+    let (ctx, held) = root_dev.held();
     let ns = n("/home/bob");
+    // The version lists a person key: an escrow kit's version names the
+    // grant set sealing it to the escrow key (R53).
+    let key = n("/home/bob/32=enc/KEY/0011223344556677");
+    let held = SignedTrustContext::decode_content(held.content().unwrap(), ctx.version() + 1)
+        .unwrap()
+        .with_key_role(KeyRole::PERSON_ENCRYPTION, key)
+        .sign_into_data_async(root_dev.root().await.as_ref())
+        .await
+        .unwrap();
+    let set = n("/home/bob/32=enc/32=grant/0011223344556677/32=set/v=1");
+    let listing = |key: Name, grant_set: &Name| ndn_cert::EscrowListing {
+        key,
+        grant_set: grant_set.clone(),
+    };
     let escrow_of = |anchor: &Certificate| {
         ndn_security::escrow_key_name(&ns, &anchor.public_key).expect("an Ed25519 anchor")
     };
@@ -375,7 +389,7 @@ async fn an_escrow_kit_lists_its_escrow_key_once() {
         root_dev.root().await.as_ref(),
         &held,
         &kit,
-        Some(&escrow_of(&other)),
+        Some(&listing(escrow_of(&other), &set)),
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -384,11 +398,29 @@ async fn an_escrow_kit_lists_its_escrow_key_once() {
         matches!(underived, Err(RecoveryError::Escrow(_))),
         "{underived:?}"
     );
+    // A set not of the listed key is refused: the version would point a
+    // node at another key's set.
+    let elsewhere = add_recovery_anchor(
+        root_dev.root().await.as_ref(),
+        &held,
+        &kit,
+        Some(&listing(
+            escrow.clone(),
+            &n("/home/bob/32=enc/32=grant/8899aabbccddeeff/32=set/v=1"),
+        )),
+        &ndn_cert::KeysToEnd::default(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(elsewhere, Err(RecoveryError::Escrow(_))),
+        "{elsewhere:?}"
+    );
     let bump = add_recovery_anchor(
         root_dev.root().await.as_ref(),
         &held,
         &kit,
-        Some(&escrow),
+        Some(&listing(escrow.clone(), &set)),
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -400,12 +432,18 @@ async fn an_escrow_kit_lists_its_escrow_key_once() {
         .cloned()
         .collect();
     assert_eq!(listed, vec![escrow.clone()]);
+    assert_eq!(
+        bump.context
+            .keys_with_role(KeyRole::GRANT_SET)
+            .collect::<Vec<_>>(),
+        vec![&set]
+    );
 
     let second = add_recovery_anchor(
         root_dev.root().await.as_ref(),
         &bump.data,
         &other,
-        Some(&escrow_of(&other)),
+        Some(&listing(escrow_of(&other), &set)),
         &ndn_cert::KeysToEnd::default(),
         None,
     )
@@ -418,7 +456,7 @@ async fn an_escrow_kit_lists_its_escrow_key_once() {
         root_dev.root().await.as_ref(),
         &held,
         &new_kit_anchor().await,
-        Some(&n("/home/bob/32=enc/KEY/0011223344556677")),
+        Some(&listing(n("/home/bob/32=enc/KEY/0011223344556677"), &set)),
         &ndn_cert::KeysToEnd::default(),
         None,
     )

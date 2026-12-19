@@ -104,12 +104,12 @@ pub use invites::{
 };
 pub use issued::{CaIssued, CaIssuedListing, HostCas, HostIssued, IssuedEntry};
 pub use namespace::{
-    ENC_CERT_VALIDITY_MS, ExistingGenesisKey, GENESIS_ROOT_CERT_VERSION,
+    ENC_CERT_VALIDITY_MS, EncMaterial, ExistingGenesisKey, GENESIS_ROOT_CERT_VERSION,
     GENESIS_ROOT_VALID_FROM_NS, GENESIS_ROOT_VALID_UNTIL_NS, GenesisCheck, GenesisKey,
     NamespaceInit, NamespaceInitError, PersistedNamespace, ValidityMode, ca_dir, ca_dir_of,
-    ca_key_name, certify_enc_key, device_key_name, init_namespace, init_namespace_in_pib,
-    init_namespace_in_pib_with, init_self_certifying, init_self_certifying_in_pib,
-    init_self_certifying_in_pib_with, root_key_name, sign_genesis,
+    ca_key_name, certify_enc_key, device_key_name, enc_material, init_namespace,
+    init_namespace_in_pib, init_namespace_in_pib_with, init_self_certifying,
+    init_self_certifying_in_pib, init_self_certifying_in_pib_with, root_key_name, sign_genesis,
 };
 pub use node_identity::{NodeIdentity, NodeIdentitySource, choose_node_identity};
 pub use offline_mark::{KitAloneMark, OfflineMark};
@@ -130,11 +130,12 @@ pub use protocol::{
     NewResponse, ProbeResponse, RevokeRequest, RevokeResponse, RevokeStatus,
 };
 pub use recovery::{
-    CutKeyCertificates, DroppedCut, FileKit, KitFormat, KitPublic, KitRefreshed, OldRoot,
-    RecoveredNamespace, RecoveryError, RecoveryPlan, RecoverySeed, RecoveryVersion, YubikeyKit,
-    add_recovery_anchor, kit_anchor, kit_lineage, kit_public, kit_written_date, recertify_cut_keys,
-    recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor, recovery_key_name,
-    recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor, seal_file_kit,
+    CutKeyCertificates, DroppedCut, EscrowListing, FileKit, KitFormat, KitPublic, KitRefreshed,
+    OldRoot, RecoveredNamespace, RecoveryError, RecoveryPlan, RecoverySeed, RecoveryVersion,
+    YubikeyKit, add_recovery_anchor, kit_anchor, kit_lineage, kit_public, kit_written_date,
+    recertify_cut_keys, recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor,
+    recovery_key_name, recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor,
+    seal_file_kit,
 };
 pub use renewal::{
     RENEWAL_CHALLENGE, RenewalError, issuing_ca_prefix, renew_certificate, renewal_proof_message,

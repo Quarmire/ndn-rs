@@ -1353,12 +1353,13 @@ fn stored_enc_names(pib: &Path) -> Vec<Name> {
         .collect()
 }
 
-/// Review R2: a grant set an admin signed while trusted (here at the
-/// highest version, shadowing the root's sets) is kept by an adopter, then
-/// purged from its store and from serving once it adopts a version that
-/// revokes that admin.
+/// Review R2, with F4: a grant set another admin device signed while
+/// trusted (here at the highest version, shadowing the root's sets) is
+/// never kept by an adopter (only the root device signs sets), before and
+/// after a version that revokes that admin; the admin's recorded device
+/// key goes with the revocation.
 #[tokio::test(flavor = "multi_thread")]
-async fn r2_packets_signed_by_a_key_revoked_later_are_purged() {
+async fn r2_an_admins_set_is_never_kept_and_its_revoked_key_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     init(dir.path()).await;
     let root = Root::start(dir.path()).await;
@@ -1396,14 +1397,15 @@ async fn r2_packets_signed_by_a_key_revoked_later_are_purged() {
     let fake_name = (*Data::decode(fake.clone()).unwrap().name).clone();
     mallory(phone.p.engine(), &set_prefix, fake);
 
-    // A version the phone follows: it keeps the admin's set.
+    // A version the phone follows: it does not keep the admin's set.
     revoke(&root, &tv.identity, &root.running()).await;
     phone.refresh().await;
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
     let pib = phone.vault.root.clone();
-    until("the phone keeps the admin's set", || {
-        stored_enc_names(&pib).contains(&fake_name)
-    })
-    .await;
+    assert!(
+        !stored_enc_names(&pib).contains(&fake_name),
+        "the phone keeps the admin's set"
+    );
     // Review D3: the record of the namespace's devices holds the admin's key.
     let recorded = |pib: &Path| -> Vec<Name> {
         PibContextStore::new(pib)
@@ -1421,14 +1423,14 @@ async fn r2_packets_signed_by_a_key_revoked_later_are_purged() {
         "the phone records the admin's device key"
     );
 
-    // A version revoking the admin: the set goes.
+    // A version revoking the admin: its recorded key goes.
     phone.p.engine().fib().remove_prefix(&set_prefix);
     revoke(&root, &laptop.identity, &root.running()).await;
     phone.refresh().await;
-    until("the phone purges the revoked admin's set", || {
-        !stored_enc_names(&pib).contains(&fake_name)
-    })
-    .await;
+    assert!(
+        !stored_enc_names(&pib).contains(&fake_name),
+        "the phone keeps the revoked admin's set"
+    );
     until("the phone forgets the revoked admin's recorded key", || {
         !recorded(&pib).contains(&laptop_key)
     })
@@ -1439,6 +1441,70 @@ async fn r2_packets_signed_by_a_key_revoked_later_are_purged() {
         served.is_none_or(|d| version_of(&d) != u64::MAX),
         "the purged set is still served"
     );
+    root.stop().await;
+}
+
+/// Review F4: only the root device's key (KeyRole::ROOT_DEVICE) signs
+/// grants and grant sets. A set of the current key at the highest
+/// version, signed by another certified, unrevoked admin device of the
+/// namespace, is neither kept nor served by a follower; the root's set is
+/// kept and delivers the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn f4_a_grant_set_signed_by_an_admin_other_than_the_root_device_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let tv = Device::new(&root.engine, "/home/bob/member/tv", true).await;
+    tv.enroll(root.invite("member")).await;
+    revoke(&root, &tv.identity, &root.running()).await;
+    let new = current(&root.held());
+    let set_prefix = grants_of(&new).append_component(ndn_packet::NameComponent::keyword(
+        Bytes::from_static(b"set"),
+    ));
+    let under = laptop.identity.clone().append("KEY");
+    let laptop_key = laptop
+        .vault
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&under))
+        .expect("the admin's device key");
+    assert!(
+        !root
+            .held()
+            .keys_with_role(KeyRole::ROOT_DEVICE)
+            .any(|k| *k == laptop_key),
+        "the laptop is not the root device"
+    );
+    let signer = laptop.vault.signer(&laptop_key).unwrap();
+    let fake =
+        ndn_packet::encode::DataBuilder::new(set_prefix.clone().append_version(u64::MAX), &[])
+            .sign_fallible(signer.sig_type(), Some(&laptop_key), |region| {
+                let (s, region) = (Arc::clone(&signer), region.to_vec());
+                async move { s.sign(&region).await }
+            })
+            .await
+            .unwrap();
+    let fake_name = (*Data::decode(fake.clone()).unwrap().name).clone();
+    mallory(phone.p.engine(), &set_prefix, fake);
+    phone.refresh().await;
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    let pib = phone.vault.root.clone();
+    assert!(
+        !stored_enc_names(&pib).contains(&fake_name),
+        "the admin's set is kept: {:?}",
+        stored_enc_names(&pib)
+    );
+
+    phone.p.engine().fib().remove_prefix(&set_prefix);
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    assert!(phone.holds(&new), "the root's set delivers the key");
+    let served = phone.fetch(set_prefix, true).await.expect("a set served");
+    assert_ne!(version_of(&served), u64::MAX, "the admin's set is served");
     root.stop().await;
 }
 
@@ -2707,11 +2773,10 @@ fn keeps_all(from: &Path, to: &Path) -> bool {
 /// R52: Bob's namespace of `kind`, with a kit of `format` made with escrow
 /// and no rotation after it, and his Hub: a node that adopted his context
 /// before the kit and took the kit's version by a refresh, as in normal
-/// operation (no route, wait or fetch made for the test). With
-/// `version_alone`, the Hub reached only the root's trust contexts while it
-/// took the version (its follow then fetched nothing), and reaches all of
-/// the root again afterwards. `key`: the person key, `before`: what the
-/// root device's `agree` answered for it.
+/// operation (no route, wait or fetch made for the test). How much of the
+/// root the Hub reached while it took the version is `reach`
+/// ([`HubReach`]); afterwards it reaches all of the root again. `key`: the
+/// person key, `before`: what the root device's `agree` answered for it.
 struct KitThenLoss {
     root: Option<Root>,
     root_dir: TempDir,
@@ -2728,7 +2793,19 @@ struct KitThenLoss {
     before: Vec<Result<[u8; 32], String>>,
 }
 
-async fn kit_then_loss(kind: Kind, format: KitFormat, version_alone: bool) -> KitThenLoss {
+/// What the Hub reached of the root while it took the kit's version.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HubReach {
+    /// All of it.
+    All,
+    /// Only the root's trust contexts: its follow fetched nothing.
+    VersionAlone,
+    /// Everything but the person key's grant sets: it kept the escrow
+    /// certificate and still the set from before the kit (R53 gap 2).
+    StaleSet,
+}
+
+async fn kit_then_loss(kind: Kind, format: KitFormat, reach: HubReach) -> KitThenLoss {
     let dir = tempfile::tempdir().unwrap();
     let made = init_as(dir.path(), kind).await;
     let root = Root::start(dir.path()).await;
@@ -2759,18 +2836,27 @@ async fn kit_then_loss(kind: Kind, format: KitFormat, version_alone: bool) -> Ki
     .await
     .expect("an escrow kit");
     assert!(made_kit.enc.is_none(), "the kit rotates nothing");
-    let heard = version_alone.then(|| {
+    let set = grants_of(&key).append_component(ndn_packet::NameComponent::keyword(
+        Bytes::from_static(b"set"),
+    ));
+    let heard = match reach {
+        HubReach::All => None,
         // The Hub reaches the root's trust contexts alone: everything else
         // under the namespace is Nacked at once, and heard.
-        drop_upstream(&hub_engine);
-        join(
-            &hub_engine,
-            &[ndn_cert::rdr_prefix(&ns())],
-            &root.engine,
-            &[],
-        );
-        hearing_nacker(&hub_engine, &ns())
-    });
+        HubReach::VersionAlone => {
+            drop_upstream(&hub_engine);
+            join(
+                &hub_engine,
+                &[ndn_cert::rdr_prefix(&ns())],
+                &root.engine,
+                &[],
+            );
+            Some(hearing_nacker(&hub_engine, &ns()))
+        }
+        // Every Interest for the person key's grant sets is Nacked at once,
+        // and heard; the rest reaches the root.
+        HubReach::StaleSet => Some(hearing_nacker(&hub_engine, &set)),
+    };
     ndn_namespace::refresh::refresh_contexts(&hub_p, Some(ns()))
         .await
         .expect("the hub refreshes");
@@ -2780,24 +2866,35 @@ async fn kit_then_loss(kind: Kind, format: KitFormat, version_alone: bool) -> Ki
         "the hub took the kit's version"
     );
     if let Some((nacker, heard)) = heard {
-        // Its follow asked for the person key's grant set and the escrow
-        // key's certificate, its last fetches (each Nacked): it is over.
-        // Then the Hub reaches the root again.
-        let set = grants_of(&key).append_component(ndn_packet::NameComponent::keyword(
-            Bytes::from_static(b"set"),
-        ));
+        // Its follow asked for the person key's grant set (and, reaching
+        // only the contexts, the escrow key's certificate), its last
+        // fetches (each Nacked): it is over. Then the Hub reaches the root
+        // again.
         let escrow = made_kit.escrow.clone().expect("escrow listed");
         until(
             "the hub's follow asked for the grant set and escrow certificate",
             || {
                 let heard = heard.lock();
                 heard.iter().any(|n| n.has_prefix(&set))
-                    && heard.iter().any(|n| n.has_prefix(&escrow))
+                    && (reach == HubReach::StaleSet || heard.iter().any(|n| n.has_prefix(&escrow)))
             },
         )
         .await;
-        hub_engine.fib().remove_nexthop(&ns(), nacker);
-        join(&hub_engine, &[ns()], &root.engine, &[]);
+        match reach {
+            HubReach::StaleSet => {
+                hub_engine.fib().remove_nexthop(&set, nacker);
+                until("the hub keeps the escrow certificate", || {
+                    kept_enc_names(hub_dir.path())
+                        .iter()
+                        .any(|n| n.has_prefix(&escrow))
+                })
+                .await;
+            }
+            _ => {
+                hub_engine.fib().remove_nexthop(&ns(), nacker);
+                join(&hub_engine, &[ns()], &root.engine, &[]);
+            }
+        }
     }
     let before = agreed(dir.path(), std::slice::from_ref(&key));
     assert!(before[0].is_ok(), "the root device agrees: {before:?}");
@@ -2913,7 +3010,7 @@ impl KitThenLoss {
 #[tokio::test(flavor = "multi_thread")]
 async fn r52_the_hub_keeps_the_escrow_packets_with_no_rotation() {
     for kind in KINDS {
-        let mut s = kit_then_loss(kind, KitFormat::Words, false).await;
+        let mut s = kit_then_loss(kind, KitFormat::Words, HubReach::All).await;
         let (root, hub) = (
             s.root_dir.path().to_path_buf(),
             s.hub_dir.path().to_path_buf(),
@@ -2926,7 +3023,7 @@ async fn r52_the_hub_keeps_the_escrow_packets_with_no_rotation() {
         .await;
         s.lose_every_device().await;
 
-        let mut s = kit_then_loss(kind, KitFormat::Words, true).await;
+        let mut s = kit_then_loss(kind, KitFormat::Words, HubReach::VersionAlone).await;
         let (root, hub) = (
             s.root_dir.path().to_path_buf(),
             s.hub_dir.path().to_path_buf(),
@@ -2952,6 +3049,85 @@ async fn r52_the_hub_keeps_the_escrow_packets_with_no_rotation() {
     }
 }
 
+/// R53 gap 2: a Hub that took the kit's version and the escrow key's
+/// certificate but still keeps the grant set from before the kit (the new
+/// one did not reach it) learns from the version itself that a newer set
+/// exists: the version names the grant set current when it was signed
+/// (KeyRole 5), so the periodic check ([`ensure_current`]) follows it and
+/// keeps that set and its grants, the escrow grant among them. Nothing is
+/// timed: the check runs once.
+///
+/// [`ensure_current`]: ndn_namespace::enc_device::ensure_current
+#[tokio::test(flavor = "multi_thread")]
+async fn r53_a_hub_keeping_a_stale_grant_set_follows_the_version_to_the_newest() {
+    for kind in KINDS {
+        let mut s = kit_then_loss(kind, KitFormat::Words, HubReach::StaleSet).await;
+        let (root, hub) = (
+            s.root_dir.path().to_path_buf(),
+            s.hub_dir.path().to_path_buf(),
+        );
+        let missing = ndn_namespace::enc_device::ensure_current(&s.hub).await;
+        assert!(missing.is_empty(), "{kind:?}: {missing:?}");
+        assert!(
+            keeps_all(&root, &hub),
+            "{kind:?}: the check followed the version to the newest set and its grants: {:?} of \
+             {:?}",
+            kept_enc_names(&hub),
+            kept_enc_names(&root)
+        );
+        s.lose_every_device().await;
+    }
+}
+
+/// R53 review F2: a node answering the newest-set Interest with a forged
+/// set at the highest version does not stop a Hub keeping a stale set from
+/// following the version: the forged set fails validation, so the Hub
+/// fetches the set the version names by its exact name (routed to the root
+/// here) and keeps it and its grants.
+#[tokio::test(flavor = "multi_thread")]
+async fn r53_a_forged_newest_set_does_not_hide_the_named_one() {
+    let mut s = kit_then_loss(KINDS[0], KitFormat::Words, HubReach::StaleSet).await;
+    let (root, hub) = (
+        s.root_dir.path().to_path_buf(),
+        s.hub_dir.path().to_path_buf(),
+    );
+    let sets = grants_of(&s.key).append_component(ndn_packet::NameComponent::keyword(
+        Bytes::from_static(b"set"),
+    ));
+    let ctx = s
+        .hub
+        .keyring()
+        .contexts()
+        .into_iter()
+        .find(|c| *c.namespace() == ns())
+        .unwrap();
+    let named = ctx
+        .keys_with_role(KeyRole::GRANT_SET)
+        .next()
+        .expect("the kit's version names a grant set")
+        .clone();
+    assert!(named.has_prefix(&sets), "{named} names a set of {}", s.key);
+    mallory(
+        &s.hub_engine,
+        &sets,
+        forged(sets.clone().append_version(u64::MAX), &[7u8; 16]).await,
+    );
+    join(
+        &s.hub_engine,
+        std::slice::from_ref(&named),
+        &s.root.as_ref().unwrap().engine,
+        &[],
+    );
+    ndn_namespace::enc_device::ensure_current(&s.hub).await;
+    assert!(
+        kept_enc_names(&hub).contains(&named) && keeps_all(&root, &hub),
+        "the hub followed the version to {named} and its grants: {:?} of {:?}",
+        kept_enc_names(&hub),
+        kept_enc_names(&root)
+    );
+    s.lose_every_device().await;
+}
+
 /// R52: a kit made with escrow, every device lost with no rotation in
 /// between, recovered onto an empty computer over the network (its only
 /// route the recovery's first contact with the Hub): `agree` with the old
@@ -2961,7 +3137,7 @@ async fn r52_the_hub_keeps_the_escrow_packets_with_no_rotation() {
 async fn r52_an_escrow_kit_with_no_rotation_recovers_onto_an_empty_computer() {
     for kind in KINDS {
         for format in [KitFormat::Words, KitFormat::File] {
-            let mut s = kit_then_loss(kind, format, false).await;
+            let mut s = kit_then_loss(kind, format, HubReach::All).await;
             let hub = s.hub_dir.path().to_path_buf();
             let escrow = s.escrow.clone();
             // What the Hub takes in normal operation, by state.
@@ -3000,7 +3176,7 @@ async fn r52_an_escrow_kit_with_no_rotation_recovers_onto_an_empty_computer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn r52_an_escrow_recovery_reaching_no_escrow_grant_is_refused() {
     for kind in KINDS {
-        let mut s = kit_then_loss(kind, KitFormat::Words, false).await;
+        let mut s = kit_then_loss(kind, KitFormat::Words, HubReach::All).await;
         let hub = s.hub_dir.path().to_path_buf();
         let escrow = s.escrow.clone();
         until("the hub keeps the escrow certificate", || {

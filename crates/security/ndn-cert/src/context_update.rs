@@ -377,11 +377,45 @@ fn revocations_with_cuts(
 /// none: the first key, at `schema update`); `revoke` also puts `retire` in
 /// the Revocation, without a cut (a device revoke, a compromised recovery,
 /// the escrow kit's end), else it is only retired (a destroyed recovery).
+/// `grant_set` is the new key's first grant set
+/// (`<ns>/32=enc/32=grant/<kid of new_key>/32=set/v=<N>`), which the root
+/// device signs at that version right after the version: the version names
+/// it ([`KeyRole::GRANT_SET`](ndn_security::KeyRole::GRANT_SET)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncRotation {
     pub new_key: Name,
     pub retire: Option<Name>,
     pub revoke: bool,
+    pub grant_set: Name,
+}
+
+/// `next` naming `set` as the grant set current at its signing
+/// ([`KeyRole::GRANT_SET`](ndn_security::KeyRole::GRANT_SET)), in place of
+/// any it named: refused (why) unless `set` is a grant set
+/// `<ns>/32=enc/32=grant/<kid>/32=set/v=<N>` of the person key `next`
+/// lists.
+pub(crate) fn with_grant_set(
+    next: SignedTrustContext,
+    set: &Name,
+) -> Result<SignedTrustContext, String> {
+    use ndn_security::KeyRole;
+    let ns = next.namespace().clone();
+    let Some(key) = next.keys_with_role(KeyRole::PERSON_ENCRYPTION).next() else {
+        return Err(format!(
+            "{ns}'s version lists no person encryption key, so it names no grant set ({set})"
+        ));
+    };
+    let of_key = crate::enc_material(&ns, set) == Some(crate::EncMaterial::GrantSet)
+        && set.components().get(ns.len() + 2) == key.components().last();
+    if !of_key {
+        return Err(format!(
+            "{set} is not a grant set {ns}/32=enc/32=grant/<kid>/32=set/v=<N> of the listed key \
+             {key}"
+        ));
+    }
+    Ok(next
+        .without_key_roles(|role, _| role == KeyRole::GRANT_SET)
+        .with_key_role(KeyRole::GRANT_SET, set.clone()))
 }
 
 /// `next` (the version after `ctx`) revoking `added` with `cuts` beside
@@ -534,7 +568,7 @@ pub(crate) fn with_enc_rotation(
     {
         next = next.with_revocation(old.clone());
     }
-    Ok(next)
+    with_grant_set(next, &rotation.grant_set).map_err(refuse)
 }
 
 impl KeysToEnd {

@@ -32,8 +32,8 @@ use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::{EncKeys, KeyRole, Keyring, SignedTrustContext, Signer};
 
 use crate::publish::PublishedContexts;
-use crate::publish::enc::{admits, keyword};
-use crate::root::enc::{fetch, is_grant_of, is_target_role, listed, set_prefix};
+use crate::publish::enc::{admits, keyword, root_device_signed};
+use crate::root::enc::{fetch, is_grant_of, is_target_role, listed, set_prefix, set_version};
 use crate::{ContextStore, KeyVault, Participant, TrustRefusal};
 
 /// The [`EncKeys`] a host handed its participant, once it did.
@@ -553,10 +553,12 @@ impl Follower {
 
     /// Keep and serve `data` when it is a packet of `ns` this node keeps
     /// ([`admits`]) and it validates under the held context (grants and
-    /// sets: signed by an admin key, schema rule G; certificates: through
-    /// the CA to an anchor), with the issuer certificates on its chain
-    /// (served under `<ns>` behind every upstream route). Whether it was
-    /// kept. Nothing unvalidated is ever kept or served.
+    /// sets: signed by an admin key, schema rule G, that is the root
+    /// device's key a held or stored version lists, [`root_device_signed`];
+    /// certificates: through the CA to an anchor), with the issuer
+    /// certificates on its chain (served under `<ns>` behind every upstream
+    /// route). Whether it was kept. Nothing unvalidated is ever kept or
+    /// served.
     async fn keep(&self, ns: &Name, data: &Data, validator: &ndn_security::Validator) -> bool {
         if !admits(ns, data) {
             tracing::debug!(target: "security", name = %data.name, "a packet of the wrong shape under the encryption prefix is not kept");
@@ -572,6 +574,18 @@ impl Follower {
                 return false;
             }
         };
+        let mut versions: Vec<Arc<SignedTrustContext>> = self
+            .store
+            .stored_versions(ns)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.read.ok().map(|(c, _)| Arc::new(c)))
+            .collect();
+        versions.extend(self.held(ns));
+        if !root_device_signed(ns, versions.iter().map(|v| v.as_ref()), data) {
+            tracing::warn!(target: "security", name = %data.name, signer = ?data.sig_info().and_then(|s| s.key_locator_name()), "a grant or grant set not signed by the root device's key (KeyRole::ROOT_DEVICE) of a held version is neither kept nor served: only the root device signs them; if this admin device is lost or stolen, revoke it on the root device");
+            return false;
+        }
         let mut wires = vec![data.raw().clone()];
         if let Some(mgr) = self.engine.security() {
             wires.extend(
@@ -633,7 +647,8 @@ impl Follower {
 
     /// Whether this node keeps the certificate of every person and escrow
     /// key `ctx` lists, and of each person key the grants the newest set it
-    /// keeps names (the escrow grants among them).
+    /// keeps names (the escrow grants among them), that set being the one
+    /// `ctx` names ([`KeyRole::GRANT_SET`]) or a newer one.
     fn keeps_all_listed(&self, ns: &Name, ctx: &SignedTrustContext) -> bool {
         let kept: Vec<Data> = self
             .store
@@ -660,6 +675,10 @@ impl Follower {
                 else {
                     return false;
                 };
+                if named_set(ctx, &sets).is_some_and(|named| set_version(&set.name) < Some(named.1))
+                {
+                    return false;
+                }
                 set.content()
                     .cloned()
                     .unwrap_or_default()
@@ -713,13 +732,30 @@ impl Follower {
                 if ndn_security::is_escrow_key_name(ns, key) {
                     continue;
                 }
-                let Some(set) = fetch(&self.engine, set_prefix(ns, key), true).await else {
+                // The newest set reached, kept once it validated; when none
+                // validated or it is older than the set the held version
+                // names, that one, by its exact name. A set that did not
+                // validate decides nothing; a valid older one still names
+                // grants to keep (and the check stays incomplete).
+                let sets = set_prefix(ns, key);
+                let mut set = None;
+                if let Some(newest) = fetch(&self.engine, sets.clone(), true).await
+                    && self.keep(ns, &newest, &validator).await
+                {
+                    set = Some(newest);
+                }
+                if let Some((named, at)) = named_set(&ctx, &sets)
+                    && set
+                        .as_ref()
+                        .is_none_or(|s: &Data| set_version(&s.name) < Some(at))
+                    && let Some(exact) = fetch(&self.engine, named.clone(), false).await
+                    && self.keep(ns, &exact, &validator).await
+                {
+                    set = Some(exact);
+                }
+                let Some(set) = set else {
                     continue;
                 };
-                // Only a set that validated names grants to fetch.
-                if !self.keep(ns, &set, &validator).await {
-                    continue;
-                }
                 let content = set.content().cloned().unwrap_or_default();
                 for r in content.chunks(16) {
                     let name = crate::root::enc::grant_name_of(ns, key, r);
@@ -786,6 +822,15 @@ impl Follower {
         }
         Err(last)
     }
+}
+
+/// The grant set under `sets` (`<ns>/32=enc/32=grant/<kid>/32=set`) `ctx`
+/// names as current when it was signed ([`KeyRole::GRANT_SET`]), with its
+/// version.
+fn named_set<'a>(ctx: &'a SignedTrustContext, sets: &Name) -> Option<(&'a Name, u64)> {
+    ctx.keys_with_role(KeyRole::GRANT_SET)
+        .filter(|s| s.has_prefix(sets) && s.len() == sets.len() + 1)
+        .find_map(|s| Some((s, set_version(s)?)))
 }
 
 fn now_ms() -> u64 {

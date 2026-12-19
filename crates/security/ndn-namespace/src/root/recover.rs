@@ -1049,11 +1049,13 @@ async fn prepare(
     let rotation = match super::enc::listed(&held) {
         Some(current) => {
             let (key, public) = super::enc::new_key(pib, namespace)?;
+            let grant_set = super::enc::next_set(pib.root(), namespace, &key, 0)?;
             Some((
                 ndn_cert::EncRotation {
                     new_key: key,
                     retire: Some(current),
                     revoke: old_root == OldRoot::Compromised,
+                    grant_set,
                 },
                 public,
             ))

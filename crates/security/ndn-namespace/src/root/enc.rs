@@ -562,12 +562,37 @@ fn granted(pib_dir: &Path, ns: &Name, key: &Name) -> Result<Vec<Name>, RootError
         .map_err(|e| local("a grant set cannot be read", e))
 }
 
+/// The grant set of `key` a version about to be signed names
+/// ([`KeyRole::GRANT_SET`]): the next set of `key`, at a version after the
+/// set kept and after `after`. It is signed at exactly that version right
+/// after the version ([`list_grants`] with `at`), unless another set of
+/// the key is signed between; that one is newer, and lists every grant
+/// the named one would have (a node keeps the named set or a newer one).
+pub(crate) fn next_set(
+    pib_dir: &Path,
+    ns: &Name,
+    key: &Name,
+    after: u64,
+) -> Result<Name, RootError> {
+    let state = SetState::read(&set_path(pib_dir, ns, key))
+        .map_err(|e| local("a grant set cannot be read", e))?;
+    let version = now_ms().max(state.version + 1).max(after + 1);
+    Ok(set_prefix(ns, key).append_version(version))
+}
+
+/// The version a grant set `set` is named at.
+pub(crate) fn set_version(set: &Name) -> Option<u64> {
+    set.components().last()?.as_version()
+}
+
 /// Put `sealed` (grants of `key`) in the outbox, then a new version of
 /// `key`'s grant set listing them beside every grant listed before, one
 /// per device (a device's earlier entry is replaced) — read, changed,
 /// signed and written under `<kid>.lock`, so no concurrent change
 /// (another task, or a root operation in another process) drops an `<r>`.
-/// The lock is a blocking file lock, so the whole read-modify-write runs on
+/// The set's version is `at` (a version named it, [`next_set`]) unless
+/// the kept set is at or past it, then the next. The lock is a blocking
+/// file lock, so the whole read-modify-write runs on
 /// a blocking thread: a runtime worker never waits on it, and the signature
 /// it waits for is made on that thread. How many grants were added.
 async fn list_grants(
@@ -576,6 +601,7 @@ async fn list_grants(
     key: &Name,
     sealed: Vec<Sealed>,
     device: &Arc<dyn Signer>,
+    at: Option<u64>,
 ) -> Result<usize, RootError> {
     if sealed.is_empty() {
         return Ok(0);
@@ -626,7 +652,7 @@ async fn list_grants(
         state
             .entries
             .extend(sealed.into_iter().map(|s| (s.r, s.recipient)));
-        state.version = now_ms().max(state.version + 1);
+        state.version = at.unwrap_or_else(now_ms).max(state.version + 1);
         let content: Vec<u8> = state.entries.iter().flat_map(|(r, _)| *r).collect();
         let set = runtime.block_on(sign_packet(
             &device,
@@ -773,10 +799,12 @@ pub(crate) async fn rotate(
     excluded: &[Name],
 ) -> Result<Prepared, RootError> {
     let (key, public) = new_key(pib, ctx.namespace())?;
+    let grant_set = next_set(pib.root(), ctx.namespace(), &key, 0)?;
     let rotation = EncRotation {
         new_key: key,
         retire,
         revoke,
+        grant_set,
     };
     certify_and_seal(pib, ctx, rotation, &public, excluded).await
 }
@@ -797,7 +825,10 @@ pub(crate) async fn commit(pib: &FilePib, prepared: Prepared) -> EncRotated {
         tracing::error!(target: "security", key = %rotation.new_key, error = %e, "the new encryption key's certificate was not kept: renew it from the root device");
     }
     let grants = match device_signer(pib, &namespace) {
-        Ok(device) => list_grants(pib_dir, &namespace, &rotation.new_key, sealed, &device).await,
+        Ok(device) => {
+            let at = set_version(&rotation.grant_set);
+            list_grants(pib_dir, &namespace, &rotation.new_key, sealed, &device, at).await
+        }
         Err(e) => Err(e),
     }
     .unwrap_or_else(|e| {
@@ -855,16 +886,20 @@ async fn grant_missing(
     }
     let device = device_signer(pib, ns)?;
     let sealed = seal(&enc_keys(pib), &device, ns, key, &missing).await?;
-    list_grants(pib_dir, ns, key, sealed, &device).await
+    list_grants(pib_dir, ns, key, sealed, &device, None).await
 }
 
 /// Grant every key the root device holds of `ns` (current, retired and
-/// revoked) to the escrow key `escrow` (public `public`); how many.
+/// revoked) to the escrow key `escrow` (public `public`), the grant set of
+/// the key `named` names at the version the escrow's version named, that
+/// key first; a key that fails stops no other. How many; the first
+/// failure once every key was tried.
 pub(crate) async fn grant_to_escrow(
     pib: &FilePib,
     ns: &Name,
     escrow: &Name,
     public: &[u8; 32],
+    named: Option<(&Name, u64)>,
 ) -> Result<usize, RootError> {
     let keys = enc_keys(pib);
     let device = device_signer(pib, ns)?;
@@ -872,22 +907,46 @@ pub(crate) async fn grant_to_escrow(
         recipient: escrow.clone(),
         public: *public,
     }];
-    let mut total = 0;
-    for (key, _) in keys.held().map_err(refused)? {
-        if !ndn_security::is_enc_key_name(ns, &key) || ndn_security::is_escrow_key_name(ns, &key) {
-            continue;
+    let mut held: Vec<Name> = keys
+        .held()
+        .map_err(refused)?
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| {
+            ndn_security::is_enc_key_name(ns, key) && !ndn_security::is_escrow_key_name(ns, key)
+        })
+        .collect();
+    held.sort_by_key(|key| named.is_none_or(|(k, _)| k != key));
+    let (mut total, mut first) = (0, None);
+    for key in held {
+        let at = named.and_then(|(k, at)| (*k == key).then_some(at));
+        let granted = match seal(&keys, &device, ns, &key, &target).await {
+            Ok(sealed) => list_grants(pib.root(), ns, &key, sealed, &device, at).await,
+            Err(e) => Err(e),
+        };
+        match granted {
+            Ok(n) => total += n,
+            Err(e) => {
+                tracing::error!(target: "security", key = %key, error = %e.refusal.reason, "this key was not granted to the escrow key");
+                first.get_or_insert(e);
+            }
         }
-        let sealed = seal(&keys, &device, ns, &key, &target).await?;
-        total += list_grants(pib.root(), ns, &key, sealed, &device).await?;
     }
-    Ok(total)
+    match first {
+        Some(e) => Err(e),
+        None => Ok(total),
+    }
 }
 
 /// The escrow key of a kit made with escrow: `seed`'s ([`ndn_cert::RecoverySeed::escrow_key`]),
 /// named after its recovery key `kit_public`, certified before the version
-/// listing it is signed. The root device never holds its secret.
+/// listing it is signed, with the grant set of the person key that version
+/// lists (`listed`) that seals it to the escrow key, after the set at
+/// `after` (a rotation's in the same version). The root device never holds
+/// its secret.
 pub(crate) struct Escrow {
-    pub(crate) name: Name,
+    pub(crate) listing: ndn_cert::EscrowListing,
+    listed: Name,
     public: [u8; 32],
     cert: Bytes,
 }
@@ -897,13 +956,20 @@ pub(crate) async fn make_escrow(
     ns: &Name,
     seed: &ndn_cert::RecoverySeed,
     kit_public: &[u8],
+    listed: &Name,
+    after: u64,
 ) -> Result<Escrow, RootError> {
     let name = ndn_security::escrow_key_name(ns, kit_public)
         .ok_or_else(|| local("the kit's key is not an Ed25519 key", "no escrow key name"))?;
     let public = seed.escrow_key();
     let cert = certify(pib, ns, &name, &public).await?;
+    let grant_set = next_set(pib.root(), ns, listed, after)?;
     Ok(Escrow {
-        name,
+        listing: ndn_cert::EscrowListing {
+            key: name,
+            grant_set,
+        },
+        listed: listed.clone(),
         public,
         cert: cert.raw().clone(),
     })
@@ -911,15 +977,18 @@ pub(crate) async fn make_escrow(
 
 /// After the version listing `escrow` is signed: its certificate kept and
 /// published, and every key the root device holds granted to it (the
-/// warning covers the past). How many grants; what fails is logged.
+/// warning covers the past), the listed key's grant set at the version the
+/// version names. How many grants; what fails is logged.
 pub(crate) async fn commit_escrow(pib: &FilePib, ns: &Name, escrow: &Escrow) -> usize {
+    let name = &escrow.listing.key;
     if let Err(e) = keep_certificate(pib.root(), ns, &escrow.cert) {
-        tracing::error!(target: "security", key = %escrow.name, error = %e, "the escrow key's certificate was not kept");
+        tracing::error!(target: "security", key = %name, error = %e, "the escrow key's certificate was not kept");
     }
-    grant_to_escrow(pib, ns, &escrow.name, &escrow.public)
+    let named = set_version(&escrow.listing.grant_set).map(|at| (&escrow.listed, at));
+    grant_to_escrow(pib, ns, name, &escrow.public, named)
         .await
         .unwrap_or_else(|e| {
-            tracing::error!(target: "security", key = %escrow.name, error = %e.refusal.reason, "the grants to the escrow key were not all made");
+            tracing::error!(target: "security", key = %name, error = %e.refusal.reason, "the grants to the escrow key were not all made");
             0
         })
 }
@@ -1026,6 +1095,10 @@ pub(crate) async fn escrow_opening(
             continue;
         };
         for grant in kept.iter().filter(|d| is_grant_of(ns, &key, &d.name)) {
+            if !packets::root_device_signed(ns, versions.iter().map(|v| v.as_ref()), grant) {
+                tracing::warn!(target: "security", grant = %grant.name, "a kept grant not signed by the root device's key (KeyRole::ROOT_DEVICE) of a held version is not opened: only the root device signs grants; revoke the admin device that signed it");
+                continue;
+            }
             match validator.validate_chain(grant).await {
                 ndn_security::ValidationResult::Valid(_) => {
                     if let Ok(grant) = Data::decode(grant.raw().clone()) {
@@ -1292,7 +1365,7 @@ impl RootGrants {
         }];
         let sealed = seal(&enc_keys(&self.pib), &device, ns, &key, &target).await?;
         let grant = sealed.first().map(|s| s.wire.clone());
-        list_grants(self.pib.root(), ns, &key, sealed, &device).await?;
+        list_grants(self.pib.root(), ns, &key, sealed, &device, None).await?;
         drain(
             &PibContextStore::new(self.pib.root()),
             Some(&self.published),
@@ -1694,9 +1767,16 @@ mod tests {
             (3, "/home/bob/member/phone/32=enc/cc"),
             (4, "/home/bob/member/phone/32=enc/cc"),
         ] {
-            list_grants(dir.path(), &ns, &key, vec![sealed(r, recipient)], &device)
-                .await
-                .unwrap();
+            list_grants(
+                dir.path(),
+                &ns,
+                &key,
+                vec![sealed(r, recipient)],
+                &device,
+                None,
+            )
+            .await
+            .unwrap();
         }
         let listed = granted(dir.path(), &ns, &key).unwrap();
         assert_eq!(listed.len(), 2, "{listed:?}");

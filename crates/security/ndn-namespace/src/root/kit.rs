@@ -347,9 +347,24 @@ pub async fn create(
     let anchor = recovery_anchor(Arc::clone(&signer)).await?;
     drop(signer);
     let key = anchor.key_name();
+    // The version names the grant set sealing the person key it lists to
+    // the escrow key: after the rotation's first set, when it rotates.
     let escrowed = match (&seed, escrow) {
         (Some(seed), true) => {
-            Some(super::enc::make_escrow(&pib, &namespace, seed, &anchor.public_key).await?)
+            let (listed, after) = match &rotation {
+                Some(r) => (
+                    r.rotation.new_key.clone(),
+                    super::enc::set_version(&r.rotation.grant_set).unwrap_or(0),
+                ),
+                None => (
+                    super::enc::listed(&ctx).expect("checked above: a key is listed"),
+                    0,
+                ),
+            };
+            Some(
+                super::enc::make_escrow(&pib, &namespace, seed, &anchor.public_key, &listed, after)
+                    .await?,
+            )
         }
         _ => None,
     };
@@ -398,7 +413,7 @@ pub async fn create(
             root.as_ref(),
             &held_data,
             &anchor,
-            escrowed.as_ref().map(|e| &e.name),
+            escrowed.as_ref().map(|e| &e.listing),
             &to_end,
             rotation.as_ref().map(|r| &r.rotation),
         )
@@ -468,7 +483,7 @@ pub async fn create(
         root_key: store.key_name().clone(),
         ended: ending,
         handed,
-        escrow: escrowed.map(|e| e.name),
+        escrow: escrowed.map(|e| e.listing.key),
         enc,
     })
 }

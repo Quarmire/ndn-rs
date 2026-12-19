@@ -978,6 +978,89 @@ pub async fn certify_enc_key(
     Data::decode(wire).map_err(|e| CertError::InvalidRequest(format!("certificate of {key}: {e}")))
 }
 
+/// What a name under a namespace's `<ns>/32=enc` is, by its shape alone
+/// ([`enc_material`]): the namespace's sealed encryption material a
+/// recovery fetches, every node that adopts the namespace keeps and
+/// serves, and a stranger's first contact carries (R53). A delivery key
+/// (`<ns>/<role>/<device>/32=enc/<id>`) is its device's, never this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncMaterial {
+    /// A person or escrow key `<ns>/32=enc/{KEY,ESCROW}/<id>`: what a
+    /// CanBePrefix Interest for its newest certificate names.
+    Key,
+    /// Its certificate `<key>/NDNCERT/v=<N>`.
+    Certificate,
+    /// `<ns>/32=enc/32=grant/<kid>/32=set`: what a CanBePrefix Interest
+    /// for the newest grant set of a key names.
+    GrantSets,
+    /// A grant set `<ns>/32=enc/32=grant/<kid>/32=set/v=<N>`.
+    GrantSet,
+    /// A grant `<ns>/32=enc/32=grant/<kid>/<r>` (`<r>` 16 octets).
+    Grant,
+}
+
+/// The shape of `name` when it is `ns`'s sealed encryption material
+/// ([`EncMaterial`]); `None` for anything else, under `<ns>/32=enc` or not.
+/// The one name-shape rule ndn-namespace keeps and serves these packets
+/// by, and ndn-link's enrollment scope carries them by.
+pub fn enc_material(ns: &Name, name: &Name) -> Option<EncMaterial> {
+    let enc = ndn_packet::NameComponent::keyword(bytes::Bytes::from_static(b"enc"));
+    let keyword =
+        |w: &'static [u8]| ndn_packet::NameComponent::keyword(bytes::Bytes::from_static(w));
+    if !name.has_prefix(ns) {
+        return None;
+    }
+    let rest = &name.components()[ns.len()..];
+    if rest.first() != Some(&enc) {
+        return None;
+    }
+    let rest = &rest[1..];
+    if rest.first() == Some(&keyword(b"grant")) {
+        // `<kid>` is a person key's id: `<ns>/32=enc/KEY/<kid>` is a key name.
+        let kid_ok = |kid: &ndn_packet::NameComponent| {
+            let key = ns
+                .clone()
+                .append_component(enc.clone())
+                .append("KEY")
+                .append_component(kid.clone());
+            ndn_security::is_enc_key_name(ns, &key)
+        };
+        let set = keyword(b"set");
+        return match rest {
+            [_, kid, s] if kid_ok(kid) && *s == set => Some(EncMaterial::GrantSets),
+            [_, kid, s, v] if kid_ok(kid) && *s == set && v.as_version().is_some() => {
+                Some(EncMaterial::GrantSet)
+            }
+            [_, kid, r]
+                if kid_ok(kid)
+                    && r.typ == ndn_packet::tlv_type::NAME_COMPONENT
+                    && r.value.len() == 16 =>
+            {
+                Some(EncMaterial::Grant)
+            }
+            _ => None,
+        };
+    }
+    if rest.len() < 2 {
+        return None;
+    }
+    let key = Name::from_components(name.components()[..ns.len() + 3].iter().cloned());
+    if !ndn_security::is_enc_key_name(ns, &key) && !ndn_security::is_escrow_key_name(ns, &key) {
+        return None;
+    }
+    match &rest[2..] {
+        [] => Some(EncMaterial::Key),
+        [issuer, v]
+            if issuer.typ == ndn_packet::tlv_type::NAME_COMPONENT
+                && issuer.value.as_ref() == ndn_security::cert_name::NDNCERT_ISSUER.as_bytes()
+                && v.as_version().is_some() =>
+        {
+            Some(EncMaterial::Certificate)
+        }
+        _ => None,
+    }
+}
+
 /// How a node enforces validity, given whether it has a reliable clock (N4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidityMode {
