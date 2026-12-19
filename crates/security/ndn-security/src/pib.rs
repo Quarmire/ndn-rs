@@ -289,6 +289,10 @@ impl FilePib {
                     self.secret_item(&name)?
                 };
                 let _lock = self.lock_item(&item)?;
+                // Deleted (or a refused write undone) since the listing.
+                if !item.dir.is_dir() {
+                    continue;
+                }
                 if let Custody::Absent = custody_in(&item.dir, item.plain)? {
                     secure_fs::shred_file(&item.dir.join(sealed))?;
                     shred_leftovers(&item.dir, plain)?;
@@ -424,18 +428,25 @@ impl FilePib {
     /// the caller. The directory comes first so that
     /// [`protect_all`](Self::protect_all), which records the keeper policy
     /// before walking the directories, sees every writer that read the old
-    /// policy. A refusal removes a directory made here.
+    /// policy. A refusal undoes what this call made: the `name.uri` it
+    /// wrote, and the directory when it made it and nothing else (a
+    /// certificate stored meanwhile) is in it.
     fn open_item(&self, item: &Item<'_>) -> Result<KeyStore, PibError> {
         let made = !item.dir.exists();
         secure_fs::create_private_dir_all(&item.dir)?;
-        let store = secure_fs::write_private(&item.dir.join("name.uri"), name_to_uri(item.name))
+        let uri = item.dir.join("name.uri");
+        let named = uri.exists();
+        let store = secure_fs::write_private(&uri, name_to_uri(item.name))
             .map_err(PibError::from)
             .and_then(|()| self.new_item_store(item.name));
-        if store.is_err()
-            && made
-            && let Err(e) = std::fs::remove_dir_all(&item.dir)
-        {
-            tracing::warn!(target: "security", name = %item.name, error = %e, "could not remove the directory of a refused write");
+        if store.is_err() {
+            if !named && let Err(e) = std::fs::remove_file(&uri) {
+                tracing::warn!(target: "security", name = %item.name, error = %e, "could not remove the name of a refused write");
+            }
+            // Not empty: another call stored something there; it stays.
+            if made {
+                let _ = std::fs::remove_dir(&item.dir);
+            }
         }
         store
     }
@@ -445,6 +456,10 @@ impl FilePib {
     /// Read under the item's shared lock: never a write half done.
     pub fn secret(&self, name: &Name) -> Result<Option<Zeroizing<Vec<u8>>>, PibError> {
         let item = self.secret_item(name)?;
+        // No directory: no write has begun, and none is locked for.
+        if !item.dir.exists() {
+            return Ok(None);
+        }
         let _lock = self.lock_item_as(&item, false)?;
         self.read_secret(&item)
     }
@@ -621,10 +636,10 @@ impl FilePib {
     /// them; [`Self::export_safebag`] wraps them under a passphrase.
     pub fn export_pkcs8(&self, key_name: &Name) -> Result<Zeroizing<Vec<u8>>, PibError> {
         let item = self.key_item(key_name)?;
-        let _lock = self.lock_item_as(&item, false)?;
         if !item.dir.exists() {
             return Err(PibError::KeyNotFound(name_to_uri(key_name)));
         }
+        let _lock = self.lock_item_as(&item, false)?;
         match custody_in(&item.dir, KEY_PLAIN)? {
             Custody::Absent => Err(PibError::KeyNotFound(name_to_uri(key_name))),
             Custody::File => read_file_key(&item.dir),
@@ -883,10 +898,10 @@ impl FilePib {
     /// Each public reader or writer takes it once and never takes another
     /// while holding it. Lock files are never removed: removing one would
     /// let a waiter hold a lock on the unlinked file while a newcomer locks
-    /// a new one. A reader too needs the PIB writable, to create the file.
+    /// a new one. A reader opens an existing lock file read-only (a
+    /// read-only PIB still answers); the first locker of an item creates it.
     fn lock_item_as(&self, item: &Item<'_>, exclusive: bool) -> Result<std::fs::File, PibError> {
         let locks = self.root.join(LOCKS_DIR);
-        secure_fs::create_private_dir_all(&locks)?;
         let sub = if item.is_key { "keys" } else { SECRETS_DIR };
         let path = locks.join(format!("{sub}-{}", name_hash(item.name)));
         let failed = |e: std::io::Error| {
@@ -900,14 +915,29 @@ impl FilePib {
                 ),
             ))
         };
-        let mut open = std::fs::OpenOptions::new();
-        open.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open.mode(secure_fs::PRIVATE_FILE_MODE);
-        }
-        let file = open.open(&path).map_err(failed)?;
+        let existing = if exclusive {
+            None
+        } else {
+            match std::fs::File::open(&path) {
+                Ok(file) => Some(file),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(failed(e)),
+            }
+        };
+        let file = match existing {
+            Some(file) => file,
+            None => {
+                secure_fs::create_private_dir_all(&locks).map_err(failed)?;
+                let mut open = std::fs::OpenOptions::new();
+                open.read(true).write(true).create(true).truncate(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open.mode(secure_fs::PRIVATE_FILE_MODE);
+                }
+                open.open(&path).map_err(failed)?
+            }
+        };
         if exclusive {
             file.lock()
         } else {
@@ -1312,7 +1342,13 @@ fn item_custody(item: &Item<'_>) -> Result<Option<KeyCustody>, PibError> {
 /// (`.<file>.<pid>.<n>.tmp`, [`secure_fs::write_private`]).
 fn leftovers(dir: &Path, plain: &[&str]) -> Result<Vec<PathBuf>, PibError> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // Removed since it was listed (a deleted item): nothing left over.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
         let path = entry?.path();
         let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
             continue;
@@ -1741,6 +1777,40 @@ mod tests {
             Some(KeyCustody::OsKeyring)
         );
         assert_eq!(pib.secret(&name).unwrap().unwrap().as_slice(), &[7u8; 32]);
+    }
+
+    /// Looking up a name nothing is kept under writes nothing: no lock file
+    /// per name asked for, and a read-only PIB answers `None`.
+    #[test]
+    fn reading_an_absent_item_writes_nothing() {
+        let (dir, pib) = tmp_pib();
+        assert!(pib.secret(&key_name("/alice/none")).unwrap().is_none());
+        assert!(pib.export_pkcs8(&key_name("/alice/none")).is_err());
+        assert!(!dir.path().join(LOCKS_DIR).exists());
+    }
+
+    /// A refused key write leaves a directory it found as it was: the
+    /// certificate stored there stays and no name appears in `list_keys`.
+    #[test]
+    fn a_refused_key_write_leaves_a_found_directory_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let pib = FilePib::create(dir.path(), None, KeyStore::OsKeyring).unwrap();
+        let name = key_name("/alice/KEY/k");
+        let signer = Ed25519Signer::from_seed(&[4; 32], name.clone());
+        let cert = Certificate {
+            name: Arc::new(name.clone()),
+            public_key: Bytes::copy_from_slice(&signer.public_key_bytes()),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: None,
+            sig_value: None,
+            sig_type: ndn_packet::SignatureType::SignatureEd25519,
+        };
+        pib.store_cert(&name, &cert).unwrap();
+        assert!(pib.generate_ed25519(&name).is_err(), "no keeper: refused");
+        assert!(pib.get_cert(&name).is_ok(), "the certificate stays");
+        assert!(pib.list_keys().unwrap().is_empty(), "no name without a key");
     }
 
     fn now_ns() -> u64 {
