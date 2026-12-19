@@ -16,7 +16,9 @@ use crate::refusal;
 pub struct Signer {
     /// The key Name (`<device>/KEY/<id>`).
     pub key: Name,
-    /// SHA-256 of the raw Ed25519 key: the digest `O_WSEQ`, cuts and records name.
+    /// SHA-256 of the raw Ed25519 key: the digest `O_WSEQ`, cuts and records name. Step 2
+    /// verified the copy's signature under exactly this key (`Objects::admit_authenticated`
+    /// relies on it).
     pub key_digest: [u8; 32],
     /// The device: the key Name before `KEY`.
     pub device: Name,

@@ -176,6 +176,35 @@ pub(crate) struct Ver {
     /// Step 2 as last re-run, and the trust generation it ran at.
     pub auth: Result<(), Refused>,
     pub auth_gen: u64,
+    /// Admission's step 2 of the copy stored last, for the judge to reuse (§13.3a
+    /// change 3). In memory only: never in the index record.
+    pub step2: Option<Step2>,
+}
+
+/// What a step 2 that authenticated a copy read before it ran (§13.3a change 3).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Step2Read {
+    /// `Trust::generation` of the signer digest in `O_WSEQ`.
+    pub trust_gen: u64,
+    /// `Trust::recheck_at` of that digest: the signer's next validity edge.
+    pub until: Option<u64>,
+}
+
+/// A copy's step 2 passed at admission: its implicit digest and what that step 2 read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Step2 {
+    pub copy: [u8; 32],
+    pub read: Step2Read,
+}
+
+impl Step2 {
+    /// Whether step 2 of `wire`, judged now at the signer's trust generation `trust_gen`,
+    /// is this one's: the same copy, the generation unmoved, the validity edge not reached.
+    pub(crate) fn holds_for(&self, wire: &Bytes, trust_gen: u64, now: u64) -> bool {
+        self.read.trust_gen == trust_gen
+            && self.read.until.is_none_or(|u| now < u)
+            && Data::decode(wire.clone()).is_ok_and(|d| d.implicit_digest() == self.copy)
+    }
 }
 
 impl Ver {
@@ -257,6 +286,7 @@ impl Ver {
             v: vn,
             auth: Ok(()),
             auth_gen: 0,
+            step2: None,
         })
     }
 }
@@ -786,6 +816,10 @@ impl Policy {
         }
         // Read before step 2: a change meanwhile leaves the result stale, never current.
         let g = self.inner.trust.generation(&env.signer);
+        let read = Step2Read {
+            trust_gen: g,
+            until: self.inner.trust.recheck_at(&env.signer),
+        };
         let claimed = (env.signer, g);
         let signer = match self.inner.trust.authenticate(&wire).await {
             TrustVerdict::Ok(s) => s,
@@ -811,7 +845,7 @@ impl Policy {
             Self::evidence_push(&mut self.st(), name, e.clone());
             return Err(e);
         }
-        self.store(wire, env, signer, false, g).await
+        self.store(wire, env, signer, false, read).await
     }
 
     /// Keep an unproven copy, within the quotas; the oldest unpinned copy of the same
@@ -944,13 +978,14 @@ impl Policy {
     }
 
     /// Store an authenticated copy (or keep a tombstone or verified Name) and index it.
+    /// `read`: what its step 2 read before it ran.
     async fn store(
         &self,
         wire: Bytes,
         env: ndn_object::Envelope,
         signer: Signer,
         own_ratify: bool,
-        auth_gen: u64,
+        read: Step2Read,
     ) -> Result<Admitted, Refused> {
         let name = env.name.name().clone();
         let w = env.name.writer();
@@ -996,7 +1031,11 @@ impl Policy {
             }
         }
         // A second copy at this Name is ndn-object's own `Alert::Equivocation` (M1).
-        let admitted = self.inner.objects.admit(wire)?;
+        // Step 2 verified the signature under `signer.key_digest` (§13.3a change 4).
+        let admitted = self
+            .inner
+            .objects
+            .admit_authenticated(wire, &signer.key_digest)?;
         let body = if env.kind == KIND_POL {
             match self.read_body(&env.name, env.inline.as_ref()).await {
                 Ok(b) => b,
@@ -1019,12 +1058,14 @@ impl Policy {
         st.at += 1;
         let at = st.at;
         let mut upgraded = false;
+        let step2 = Some(Step2 { copy: copy.0, read });
         let ver = match st.vers.get(&name) {
             Some(old) => {
                 let mut v = old.clone();
                 if !v.copies.contains(&copy) {
                     v.copies.push(copy);
                 }
+                v.step2 = step2;
                 if matches!(v.body, Body::Unread | Body::Tomb) && matches!(body, Body::Full(_)) {
                     upgraded = matches!(v.body, Body::Tomb);
                     v.body = body;
@@ -1048,7 +1089,8 @@ impl Policy {
                 at,
                 body,
                 auth: Ok(()),
-                auth_gen,
+                auth_gen: read.trust_gen,
+                step2,
             },
         };
         self.persist(&ver);
@@ -1109,6 +1151,7 @@ impl Policy {
                 body: Body::Tomb,
                 auth: Ok(()),
                 auth_gen: 0,
+                step2: None,
             };
             let mut ops: Vec<StoreOp> = Vec::new();
             if !listed {
@@ -1215,10 +1258,13 @@ impl Policy {
             return Ok(());
         };
         let env = envelope(&wire)?;
-        let g = self.inner.trust.generation(&env.signer);
+        let read = Step2Read {
+            trust_gen: self.inner.trust.generation(&env.signer),
+            until: self.inner.trust.recheck_at(&env.signer),
+        };
         match self.inner.trust.authenticate(&wire).await {
             TrustVerdict::Ok(s) => {
-                self.store(wire, env, s, own_ratify, g).await?;
+                self.store(wire, env, s, own_ratify, read).await?;
                 Ok(())
             }
             TrustVerdict::Refused(e) => Err(e),

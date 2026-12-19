@@ -171,7 +171,8 @@ impl Policy {
                 return c.verdict.clone();
             }
         }
-        // Step 2, again: its inputs moved since admission.
+        // Step 2 again, unless admission's step 2 of this copy still holds (§13.3a
+        // change 3): `fp[0]`, the signer's trust generation, and `now` were read above.
         let wire = match self.inner.objects.store().fetch(&name) {
             Ok(Some(w)) => w,
             _ => {
@@ -182,10 +183,16 @@ impl Policy {
             }
         };
         let until = self.inner.trust.recheck_at(&ver.signer.key_digest);
-        let (verdict, awaits) = match self.inner.trust.authenticate(&wire).await {
-            TrustVerdict::Unproven(want) => (Verdict::Unproven { want, why: None }, Vec::new()),
-            TrustVerdict::Refused(e) => (Verdict::Refused(e), Vec::new()),
-            TrustVerdict::Ok(_) => self.steps(&ver, &p),
+        let tv = match &ver.step2 {
+            Some(s) if s.holds_for(&wire, fp[0], now) => None,
+            _ => Some(self.inner.trust.authenticate(&wire).await),
+        };
+        let (verdict, awaits) = match tv {
+            Some(TrustVerdict::Unproven(want)) => {
+                (Verdict::Unproven { want, why: None }, Vec::new())
+            }
+            Some(TrustVerdict::Refused(e)) => (Verdict::Refused(e), Vec::new()),
+            Some(TrustVerdict::Ok(_)) | None => self.steps(&ver, &p),
         };
         let mut st = self.st();
         match &verdict {

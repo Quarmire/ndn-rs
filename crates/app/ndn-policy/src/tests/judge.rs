@@ -816,3 +816,53 @@ async fn pj11_a_listed_self_certifying_writer_s_context_is_wanted() {
         Err(ndn_security::AdoptRefusal::GenesisRequired { .. })
     ));
 }
+
+/// §13.3a change 3: the judge reuses admission's step 2 for the copy it authenticated
+/// only while the signer's trust generation and validity edge stand; a schema edit, a
+/// certificate cached for the key, or the clock passing the edge between admission and
+/// the first judge runs it again.
+#[tokio::test]
+async fn pj12_admission_step_2_is_reused_only_at_its_generation() {
+    let s = setup().await;
+    let d = &s.d;
+    d.take(&[s.pv_wire()]).await;
+    // Nothing moved: no second step 2 for the copy just admitted.
+    let (v, w) = s.bob.data(&s.pv, &oid(&n("/bob"), "x"), b"x").await;
+    d.take(&[w]).await;
+    let calls = d.trust_calls.load(Ordering::SeqCst);
+    assert!(valid(&d.judge(&v).await));
+    assert_eq!(
+        d.trust_calls.load(Ordering::SeqCst),
+        calls,
+        "admission's step 2 reused"
+    );
+    // A schema narrowing between admission and the first judge.
+    let (v2, w2) = s.bob.data(&s.pv, &oid(&n("/bob"), "y"), b"y").await;
+    d.take(&[w2]).await;
+    let ctx = context(&s.pp.roots["bob"], 2);
+    ctx.set_schema(schema_of(&["admin"]));
+    d.adopt(ctx);
+    refused(&d.judge(&v2).await, AskOwner, 34);
+    d.adopt(context(&s.pp.roots["bob"], 3));
+    // A certificate of the signer's key cached between admission and the first judge.
+    let (v3, w3) = s.bob.data(&s.pv, &oid(&n("/bob"), "z"), b"z").await;
+    d.take(&[w3]).await;
+    d.certs
+        .insert(s.pp.bob.certified_by(&s.pp.roots["bob"], 0, 9_000_000_000));
+    let calls = d.trust_calls.load(Ordering::SeqCst);
+    assert!(valid(&d.judge(&v3).await));
+    assert!(
+        d.trust_calls.load(Ordering::SeqCst) > calls,
+        "re-run after a certificate of the key"
+    );
+    // The clock passing the signer's validity edge between admission and the first judge.
+    let (v4, w4) = s.bob.data(&s.pv, &oid(&n("/bob"), "t"), b"t").await;
+    d.take(&[w4]).await;
+    set_clock(9_001);
+    let calls = d.trust_calls.load(Ordering::SeqCst);
+    let _ = d.judge(&v4).await;
+    assert!(
+        d.trust_calls.load(Ordering::SeqCst) > calls,
+        "re-run past the validity edge"
+    );
+}
