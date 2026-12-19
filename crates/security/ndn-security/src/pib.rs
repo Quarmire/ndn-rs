@@ -226,12 +226,14 @@ impl FilePib {
     /// copies in backups or snapshots.
     pub fn protect(&self, key_name: &Name) -> Result<(), PibError> {
         let item = self.key_item(key_name)?;
+        let _lock = self.lock_item(&item)?;
         self.protect_item(&item)
     }
 
     /// [`protect`](Self::protect) for the secret kept under `name`.
     pub fn protect_secret(&self, name: &Name) -> Result<(), PibError> {
         let item = self.secret_item(name)?;
+        let _lock = self.lock_item(&item)?;
         self.protect_item(&item)
     }
 
@@ -280,6 +282,7 @@ impl FilePib {
                 } else {
                     self.secret_item(&name)?
                 };
+                let _lock = self.lock_item(&item)?;
                 if let Custody::Absent = custody_in(&item.dir, item.plain)? {
                     secure_fs::shred_file(&item.dir.join(sealed))?;
                     shred_leftovers(&item.dir, plain)?;
@@ -350,6 +353,8 @@ impl FilePib {
     /// too, and its keeper entry is forgotten (when this process has the
     /// keeper; otherwise the entry stays, logged).
     pub fn delete_key(&self, key_name: &Name) -> Result<(), PibError> {
+        let item = self.key_item(key_name)?;
+        let _lock = self.lock_item(&item)?;
         if let Some(dir) = self.existing_key_dir(key_name) {
             self.forget_record(&dir, KEY_SERVICE, KEY_SEALED, key_name);
             for secret in KEY_PLAIN {
@@ -378,12 +383,36 @@ impl FilePib {
     /// owner-only in `secrets/<sha256>/secret`. Replaces what was kept
     /// under `name`.
     pub fn store_secret(&self, name: &Name, secret: &[u8]) -> Result<(), PibError> {
-        let store = self.new_item_store(name)?;
-        let dir = self.root.join(SECRETS_DIR).join(name_hash(name));
-        secure_fs::create_private_dir_all(&dir)?;
-        secure_fs::write_private(&dir.join("name.uri"), name_to_uri(name))?;
         let item = self.secret_item(name)?;
-        self.write_item(&item, store, secret, "")
+        let _lock = self.lock_item(&item)?;
+        self.write_secret(&item, secret)
+    }
+
+    /// Keep `secret` under `name` unless a secret is kept there already,
+    /// in one critical section against every other writer of `name`: answers
+    /// the secret kept already (`secret` is then not stored), else `None`
+    /// once `secret` is stored. A secret kept but not opening now is an
+    /// error, never replaced.
+    pub fn store_new_secret(
+        &self,
+        name: &Name,
+        secret: &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, PibError> {
+        let item = self.secret_item(name)?;
+        let _lock = self.lock_item(&item)?;
+        if let Some(held) = self.secret(name)? {
+            return Ok(Some(held));
+        }
+        self.write_secret(&item, secret)?;
+        Ok(None)
+    }
+
+    /// [`store_secret`](Self::store_secret) under `item`'s lock, held by the caller.
+    fn write_secret(&self, item: &Item<'_>, secret: &[u8]) -> Result<(), PibError> {
+        let store = self.new_item_store(item.name)?;
+        secure_fs::create_private_dir_all(&item.dir)?;
+        secure_fs::write_private(&item.dir.join("name.uri"), name_to_uri(item.name))?;
+        self.write_item(item, store, secret, "")
     }
 
     /// The secret kept under `name` ([`store_secret`](Self::store_secret)),
@@ -804,6 +833,43 @@ impl FilePib {
         })
     }
 
+    /// The write lock of `item`, held until the file answered is dropped: an
+    /// exclusive [`std::fs::File::lock`] (`flock` on unix) of
+    /// `<pib>/locks/<keys|secrets>-<sha256>`. It serializes every writer of
+    /// the item, threads of this process and other processes on this PIB
+    /// alike, so the three writes of a seal (sealed file, keeper entry,
+    /// record) are never interleaved with another's. Each public writer takes
+    /// it once and never takes another while holding it. Lock files are
+    /// never removed: removing one would let a waiter hold a lock on the
+    /// unlinked file while a newcomer locks a new one.
+    fn lock_item(&self, item: &Item<'_>) -> Result<std::fs::File, PibError> {
+        let locks = self.root.join(LOCKS_DIR);
+        secure_fs::create_private_dir_all(&locks)?;
+        let sub = if item.is_key { "keys" } else { SECRETS_DIR };
+        let path = locks.join(format!("{sub}-{}", name_hash(item.name)));
+        let failed = |e: std::io::Error| {
+            PibError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "could not lock {} to write {}: {e}; check that this user owns the PIB \
+                     and may write to it",
+                    path.display(),
+                    item.name
+                ),
+            ))
+        };
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(secure_fs::PRIVATE_FILE_MODE);
+        }
+        let file = open.open(&path).map_err(failed)?;
+        file.lock().map_err(failed)?;
+        Ok(file)
+    }
+
     /// The keeper entry of `name`: bound to this PIB's canonical path, so a
     /// PIB moved or copied elsewhere finds none.
     fn entry_for(&self, service: &str, name: &Name) -> KeeperEntry {
@@ -882,10 +948,11 @@ impl FilePib {
         pkcs8: &[u8],
         public_key: &[u8],
     ) -> Result<(), PibError> {
+        let item = self.key_item(key_name)?;
+        let _lock = self.lock_item(&item)?;
         let store = self.new_item_store(key_name)?;
         let dir = self.key_dir(key_name)?;
         secure_fs::write_private(&dir.join("name.uri"), name_to_uri(key_name))?;
-        let item = self.key_item(key_name)?;
         let public_key = base64::engine::general_purpose::STANDARD.encode(public_key);
         self.write_item(&item, store, pkcs8, &public_key)
     }
@@ -1123,6 +1190,9 @@ const KEY_SEALED: &str = "private.sealed";
 const SECRET_PLAIN: &[&str] = &[SECRET_FILE];
 /// A kept secret's sealed octets.
 const SECRET_SEALED: &str = "secret.sealed";
+/// `<pib>/locks/<keys|secrets>-<sha256>`: the write lock of one key or
+/// secret ([`FilePib::lock_item`]).
+const LOCKS_DIR: &str = "locks";
 
 /// One key or secret directory and its file names.
 struct Item<'a> {

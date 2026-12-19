@@ -621,20 +621,23 @@ impl EncKeys {
         Ok(Some(RecipientKey::from_bytes(arr)))
     }
 
-    /// Keep `secret` under `name` unless something is kept there already.
+    /// Keep `secret` under `name` unless something is kept there already:
+    /// the check and the store are one critical section of the PIB
+    /// ([`FilePib::store_new_secret`]), so concurrent keepers of one key
+    /// store it once and the others find it.
     fn keep_new(&self, name: &Name, secret: &RecipientKey) -> Result<(), Refused> {
-        if let Some(held) = self.secret(name)? {
-            if held.expose() == secret.expose() {
-                return Ok(());
-            }
-            return Err(refuse(
+        match self
+            .pib
+            .store_new_secret(name, secret.expose())
+            .map_err(store_failed)?
+        {
+            None => Ok(()),
+            Some(held) if held.as_slice() == secret.expose() => Ok(()),
+            Some(_) => Err(refuse(
                 ENC_KEY_HELD,
                 format_args!("{name} is held already and is never replaced; name a new key"),
-            ));
+            )),
         }
-        self.pib
-            .store_secret(name, secret.expose())
-            .map_err(store_failed)
     }
 
     /// A new person encryption key `<ns>/32=enc/KEY/<id>`, kept before `Ok`;

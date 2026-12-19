@@ -903,6 +903,63 @@ fn x7_custody_follows_the_pib() {
     );
 }
 
+/// Eight followers applying one grant at once keep one copy that opens: the
+/// check-then-store of each kept item is one critical section, so no writer's
+/// sealed file ends up under another's keychain entry.
+#[test]
+fn concurrent_grants_keep_one_key_that_opens() {
+    let key = alice_enc();
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = EncKeys::open(file_pib(&root_dir));
+    let public = root.generate(&key).unwrap();
+    let cert = Arc::new(person_key(&key, public));
+    let history = EncHistory::from_contexts(&[ctx_v(1, &key, &[])]);
+    let eph = x25519_public([3u8; 32]);
+    for round in 0..200 {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = Arc::new(MemoryKeeper::new());
+        let pib = Arc::new(
+            FilePib::create(dir.path().join("pib"), Some(keeper), KeyStore::OsKeyring).unwrap(),
+        );
+        let dev = Arc::new(EncKeys::open(pib));
+        let (delivery, delivery_pub) = dev.make_delivery(&n("/alice/member/phone")).unwrap();
+        let gname = grant_name(&key, 1);
+        let grant = Arc::new(grant_data(
+            &gname,
+            &root.grant(&key, &delivery_pub, &gname).unwrap(),
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (dev, grant, cert, delivery, barrier) = (
+                    Arc::clone(&dev),
+                    Arc::clone(&grant),
+                    Arc::clone(&cert),
+                    delivery.clone(),
+                    Arc::clone(&barrier),
+                );
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    dev.apply_grant(&grant, &cert, &delivery)
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap().unwrap(), key, "round {round}");
+        }
+        let held = dev
+            .held()
+            .unwrap_or_else(|e| panic!("round {round}: {}", e.why));
+        assert_eq!(
+            held.iter().filter(|(k, _)| *k == key).collect::<Vec<_>>(),
+            vec![&(key.clone(), KeyId::of(&public))],
+            "round {round}"
+        );
+        dev.agree(AgreeKey::Current, &history, &eph, b"", b"")
+            .unwrap_or_else(|e| panic!("round {round}: {}", e.why));
+    }
+}
+
 #[test]
 fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
     let dir = tempfile::tempdir().unwrap();
