@@ -39,7 +39,9 @@ pub enum TrustVerdict {
 pub trait Trust: Send + Sync {
     /// Step 2 for one copy: signature under an anchored walk, the key certified by the
     /// context governing the writer, the schema, and the `O_WSEQ` signer digest. No
-    /// revocation, no marks.
+    /// revocation, no marks. `Ok(s)` only when the copy's signature verified under the
+    /// key whose SHA-256 is `s.key_digest`: the policy hands that to
+    /// `Objects::admit_authenticated`, which then does not verify it again.
     fn authenticate<'a>(&'a self, data: &'a Bytes) -> BoxFuture<'a, TrustVerdict>;
     /// Moves whenever step 2 may change for that key (its chain, its context; schema and
     /// anchor changes move all).

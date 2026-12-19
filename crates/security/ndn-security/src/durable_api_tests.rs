@@ -363,6 +363,36 @@ async fn g2_a_key_generation_moves_for_its_key_alone() {
     moved(&mut g, w.v.generation(&d), "a mark");
 }
 
+/// AuthReview (§13.3a): a certificate dropped, or displaced under its name by another
+/// copy, may have been on any key's chain (an issuer): every key's generation moves.
+/// The displaced copy's own key moves too.
+#[tokio::test]
+async fn g3_a_dropped_or_displaced_certificate_moves_every_key() {
+    let w = World::new();
+    let d = w.dev.digest();
+    let issuer = Key::new("/home/bob/member/e/KEY/5", 13);
+    let first = issuer.certified_by(&w.root);
+    w.certs.insert(first.clone());
+    let mut g = w.v.generation(&d);
+    let g_issuer = w.v.generation(&issuer.digest());
+    let mut second = Key::new("/home/bob/member/e/KEY/5", 14).certified_by(&w.root);
+    second.name = Arc::clone(&first.name);
+    w.certs.insert(second);
+    assert!(
+        w.v.generation(&issuer.digest()) > g_issuer,
+        "the displaced copy's key"
+    );
+    moved(&mut g, w.v.generation(&d), "a certificate displaced");
+    w.certs.insert(w.certs.get(&first.name).unwrap());
+    assert_eq!(
+        w.v.generation(&d),
+        g,
+        "the same copy again displaces nothing"
+    );
+    assert!(w.certs.remove(&first.name).is_some());
+    moved(&mut g, w.v.generation(&d), "a certificate dropped");
+}
+
 #[tokio::test]
 async fn r1_record_verified_writes_the_first_verified_record() {
     let w = World::new();

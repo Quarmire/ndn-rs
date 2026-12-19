@@ -233,6 +233,9 @@ pub struct CertCache {
     /// a certificate of that public key was cached or dropped
     /// ([`key_generation`](Self::key_generation)).
     generations: DashMap<[u8; 32], u64>,
+    /// How many times any certificate was dropped, or displaced under its
+    /// name by another copy ([`dropped`](Self::dropped)).
+    dropped: std::sync::atomic::AtomicU64,
 }
 
 impl CertCache {
@@ -245,6 +248,7 @@ impl CertCache {
             manifests: crate::cut_manifest::CutManifests::default(),
             vouched: tokio::sync::watch::channel(0).0,
             generations: DashMap::new(),
+            dropped: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -393,8 +397,12 @@ impl CertCache {
         let digest: [u8; 32] = Sha256::digest(&cert.public_key).into();
         self.by_digest.insert(digest, cert.key_name());
         self.index(&cert);
-        self.unverified.remove(&cert.name);
-        let new = self.local.insert(Arc::clone(&cert.name), cert).is_none();
+        let unverified = self.unverified.remove(&cert.name).map(|(_, c)| c);
+        let local = self.local.insert(Arc::clone(&cert.name), cert.clone());
+        let new = local.is_none();
+        for old in unverified.iter().chain(local.iter()) {
+            self.displaced(old, &cert);
+        }
         self.moved(&digest);
         if new {
             self.vouched.send_modify(|n| *n = n.wrapping_add(1));
@@ -414,7 +422,9 @@ impl CertCache {
         let cert = cert.normalised();
         self.index(&cert);
         let digest = crate::public_key_digest(&cert.public_key);
-        self.unverified.insert(Arc::clone(&cert.name), cert);
+        if let Some(old) = self.unverified.insert(Arc::clone(&cert.name), cert.clone()) {
+            self.displaced(&old, &cert);
+        }
         self.moved(&digest);
         true
     }
@@ -427,9 +437,26 @@ impl CertCache {
         self.generations.get(digest).map_or(0, |g| *g.value())
     }
 
+    /// How many times any certificate was dropped from this cache, or
+    /// displaced under its name by another copy: what a chain walked through
+    /// it (as an issuer of any key) may rest on. Only ever moves up.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// After a certificate of `digest` was cached or dropped.
     fn moved(&self, digest: &[u8; 32]) {
         *self.generations.entry(*digest).or_default() += 1;
+    }
+
+    /// `old`, held under `new`'s name, was replaced by `new`: unless it is the
+    /// same copy, it is dropped.
+    fn displaced(&self, old: &Certificate, new: &Certificate) {
+        if !same_copy(old, new) {
+            self.moved(&crate::public_key_digest(&old.public_key));
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Vouch for `cert`, which a walk just verified up to a trust anchor:
@@ -524,6 +551,8 @@ impl CertCache {
             self.by_digest.remove_if(&digest, |_, k| *k == key_name);
         }
         self.moved(&digest);
+        self.dropped
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
