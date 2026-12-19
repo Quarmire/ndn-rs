@@ -188,6 +188,33 @@ impl SigMemo {
         r
     }
 
+    /// Whether this signature verifies (`verify_public_key_signature`),
+    /// answered from the memo when it verified before; kept when it does.
+    pub(super) fn verifies(
+        &self,
+        sig_type: ndn_packet::SignatureType,
+        region: &[u8],
+        sig_value: &[u8],
+        public_key: &[u8],
+    ) -> bool {
+        let key = Self::key(sig_type.code(), region, sig_value, public_key);
+        if self.lock().contains(&key) {
+            return true;
+        }
+        let valid = matches!(
+            crate::verifier::verify_public_key_signature(sig_type, region, sig_value, public_key),
+            Ok(crate::verifier::VerifyOutcome::Valid)
+        );
+        if valid {
+            let mut set = self.lock();
+            if set.len() >= Self::MAX {
+                set.clear();
+            }
+            set.insert(key);
+        }
+        valid
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<[u8; 32]>> {
         self.0
             .lock()

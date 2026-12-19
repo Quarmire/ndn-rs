@@ -29,7 +29,8 @@
 //! certificate itself) is not served, and is withdrawn once a context
 //! version revoking it is adopted — unless the version revokes its key with
 //! a revocation cut: a reader verifies the packets the cut accepts with
-//! that certificate, so it stays served ([`stops_serving`]).
+//! that certificate, so it stays served ([`stops_serving`]). One whose
+//! issuer the context revokes is never served: no cut excuses an issuer.
 
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -88,7 +89,16 @@ impl OwnCertificates {
             .unwrap_or_default();
         for wire in stored.into_iter().chain(running) {
             match Data::decode(wire.clone()) {
-                Ok(cert) if stops_serving(&keyring.context_for(&cert.name), &cert.name) => {
+                Ok(cert)
+                    if stops_serving(
+                        &keyring.context_for(&cert.name),
+                        &cert.name,
+                        Certificate::decode(&cert)
+                            .ok()
+                            .and_then(|c| c.issuer)
+                            .as_deref(),
+                    ) =>
+                {
                     tracing::info!(
                         target: "security",
                         certificate = %cert.name,
@@ -106,7 +116,7 @@ impl OwnCertificates {
         let weak = Arc::downgrade(&own);
         keyring.on_revocation(move |ctx, _| {
             if let Some(own) = weak.upgrade() {
-                own.withdraw_where(|name| stops_serving(ctx, name));
+                own.withdraw_where(|cert| stops_serving(ctx, &cert.name, cert.issuer.as_deref()));
             }
         });
         let served = Arc::downgrade(&own);
@@ -188,7 +198,7 @@ impl OwnCertificates {
         }
     }
 
-    fn withdraw_where(&self, revoked: impl Fn(&Name) -> bool) {
+    fn withdraw_where(&self, revoked: impl Fn(&Certificate) -> bool) {
         let mut certs = self.certs.write().unwrap_or_else(PoisonError::into_inner);
         let withdrawn = certs.remove_where(revoked);
         for name in &withdrawn {
@@ -248,12 +258,17 @@ impl OwnCertificates {
     }
 }
 
-/// Whether a device stops serving the certificate `cert` once it holds
-/// `ctx`: `ctx` revokes it (its key, or the certificate itself) without a
-/// revocation cut for its key. A key revoked with a cut keeps its
-/// certificates served — they authorize only the packets the cut accepts.
-fn stops_serving(ctx: &SignedTrustContext, cert: &Name) -> bool {
-    ctx.is_revoked(cert) && ctx.revocation_cut(&key_name_of(cert)).is_none()
+/// Whether a device stops serving the certificate `cert`, issued by
+/// `issuer`, once it holds `ctx`: `ctx` revokes it (its key, or the
+/// certificate itself) without a revocation cut for its key, or revokes its
+/// issuer's key (another key's). A key revoked with a cut keeps its
+/// certificates served — they authorize only the packets the cut accepts —
+/// but never one under a revoked issuer, which authorizes nothing and, held
+/// by a peer, would hide a re-certification under a new issuer.
+fn stops_serving(ctx: &SignedTrustContext, cert: &Name, issuer: Option<&Name>) -> bool {
+    let issuer_revoked = issuer
+        .is_some_and(|issuer| key_name_of(issuer) != key_name_of(cert) && ctx.is_revoked(issuer));
+    issuer_revoked || (ctx.is_revoked(cert) && ctx.revocation_cut(&key_name_of(cert)).is_none())
 }
 
 /// The certificate Data the engine's key store caches for `key`: every
@@ -294,15 +309,42 @@ mod tests {
             .with_revocation(bare_key.clone());
         assert!(!stops_serving(
             &ctx,
-            &cut_key.clone().append("NDNCERT").append("v1")
+            &cut_key.clone().append("NDNCERT").append("v1"),
+            None
         ));
         assert!(stops_serving(
             &ctx,
-            &bare_key.clone().append("NDNCERT").append("v1")
+            &bare_key.clone().append("NDNCERT").append("v1"),
+            None
         ));
         assert!(!stops_serving(
             &ctx,
-            &n("/home/bob/member/laptop/KEY/l/NDNCERT/v1")
+            &n("/home/bob/member/laptop/KEY/l/NDNCERT/v1"),
+            None
+        ));
+    }
+
+    /// Q-A review 5: after a compromised recovery, the old (revoked) CA's
+    /// certificate of a key revoked with a cut is withdrawn — it chains
+    /// through a revoked issuer, so served it would hide the new CA's
+    /// re-certification from a peer asking by key name — while the
+    /// re-certification stays served.
+    #[test]
+    fn a_certificate_under_a_revoked_issuer_is_not_served() {
+        let cut_key = n("/home/bob/member/phone/KEY/k");
+        let mut cut = RevocationCut::new(cut_key.clone());
+        cut.add_seq(&n("/home/bob/member/phone/32=log/notes"), 3);
+        let old_ca = n("/home/bob/CA/KEY/ca");
+        let ctx = SignedTrustContext::hierarchical(n("/home/bob"))
+            .with_revocation(cut_key.clone())
+            .with_revocation_cut(cut)
+            .with_revocation(old_ca.clone());
+        let cert = |id: &str| cut_key.clone().append(id).append("v1");
+        assert!(stops_serving(&ctx, &cert("CA"), Some(&old_ca)));
+        assert!(!stops_serving(
+            &ctx,
+            &cert("CA2"),
+            Some(&n("/home/bob/CA/KEY/ca2"))
         ));
     }
 }

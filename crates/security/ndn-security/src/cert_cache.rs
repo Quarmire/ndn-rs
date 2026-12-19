@@ -408,7 +408,7 @@ impl CertCache {
         for old in unverified.iter().chain(local.iter()) {
             self.displaced(old, &cert);
         }
-        self.moved(&digest);
+        self.cached(&cert, &digest);
         if new {
             self.vouched.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -430,16 +430,55 @@ impl CertCache {
         if let Some(old) = self.unverified.insert(Arc::clone(&cert.name), cert.clone()) {
             self.displaced(&old, &cert);
         }
-        self.moved(&digest);
+        self.cached(&cert, &digest);
         true
     }
 
     /// How many times a certificate whose public key has
     /// [`public_key_digest`](crate::public_key_digest) `digest` was cached
-    /// (vouched for or unverified) or dropped: it moves for that key alone,
-    /// never for another key's certificate.
+    /// (vouched for or unverified) or dropped, or a certificate on a held
+    /// issuer chain above one of that public key was cached (it may move
+    /// which of the key's certificates a durable walk takes): it never
+    /// moves for a certificate of another key that issues nothing held.
     pub fn key_generation(&self, digest: &[u8; 32]) -> u64 {
         self.generations.get(digest).map_or(0, |g| *g.value())
+    }
+
+    /// After `cert`, whose public key has `digest`, was cached: its key
+    /// moves, and so does every held certificate's that `cert`'s key issues,
+    /// directly or through held certificates, within
+    /// [`MAX_CHAIN`](crate::cert_set::MAX_CHAIN) hops — a durable walk ranks
+    /// a key's certificates by where their issuer chains lead.
+    fn cached(&self, cert: &Certificate, digest: &[u8; 32]) {
+        self.moved(digest);
+        let mut issuers = vec![cert.key_name()];
+        let mut seen = issuers.clone();
+        for _ in 0..crate::cert_set::MAX_CHAIN {
+            if issuers.is_empty() {
+                break;
+            }
+            let mut subjects = Vec::new();
+            for held in self
+                .local
+                .iter()
+                .map(|e| e.value().clone())
+                .chain(self.unverified.iter().map(|e| e.value().clone()))
+            {
+                let issued = held.issuer.as_ref().is_some_and(|i| {
+                    let by = crate::cert_name::key_name_of(i);
+                    by != held.key_name() && issuers.contains(&by)
+                });
+                if issued {
+                    self.moved(&crate::public_key_digest(&held.public_key));
+                    let key = held.key_name();
+                    if !seen.contains(&key) {
+                        seen.push(key.clone());
+                        subjects.push(key);
+                    }
+                }
+            }
+            issuers = subjects;
+        }
     }
 
     /// How many times any certificate was dropped from this cache, or

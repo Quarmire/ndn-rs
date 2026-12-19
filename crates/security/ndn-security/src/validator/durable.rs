@@ -208,16 +208,19 @@ fn lapsed_at(
 ///
 /// Which one, among several of the verifying public key (re-certified
 /// under another issuer): newest NotBefore is a preference, never the
-/// verdict. One whose issuer chain is clear in `ctx`
-/// ([`issuer_chain_clear`]) first, then one vouched for, then the newest
-/// (NotBefore, then name). So a certificate under a revoked issuer — the
-/// old CA of a compromised recovery, even with a NotBefore its thief set
-/// in the future — never hides the re-certification under the new CA.
+/// verdict. One `ctx` does not revoke by name first, then by its issuer
+/// chain ([`Chain`]: clear, then not known, then through a revoked issuer,
+/// then self-signed or with no issuer), then one vouched for, then the
+/// newest (NotBefore, then name). So a certificate under a revoked issuer
+/// — the old CA of a compromised recovery, even with a NotBefore its thief
+/// set in the future — never hides the re-certification under the new CA.
 /// Each held certificate is ranked once; chains are followed only when
-/// several verify.
+/// several verify. `sigs`: the validator's memo of certificate signatures
+/// that verified, when there is one.
 pub(crate) fn pick_verifying(
     ctx: &SignedTrustContext,
     cache: &CertCache,
+    sigs: Option<&super::SigMemo>,
     certs: Vec<(Certificate, bool)>,
     region: &[u8],
     sig_value: &[u8],
@@ -248,74 +251,111 @@ pub(crate) fn pick_verifying(
         return Err(failure);
     };
     let verifying = certs.into_iter().filter(|(c, _)| c.public_key == key);
-    let mut memo = ClearMemo::new();
-    let mut ranked: Vec<(bool, Certificate, bool)> =
-        verifying.map(|(c, vouched)| (false, c, vouched)).collect();
+    let mut ranked: Vec<(bool, Chain, Certificate, bool)> = verifying
+        .map(|(c, vouched)| (false, Chain::Unknown, c, vouched))
+        .collect();
     if ranked.len() > 1 {
-        for (clear, c, _) in &mut ranked {
-            *clear = issuer_chain_clear(ctx, cache, c, &mut memo, 0);
+        let mut memo = ChainMemo::new();
+        for (kept, chain, c, _) in &mut ranked {
+            *kept = !ctx.is_revoked(&c.name);
+            *chain = issuer_chain(ctx, cache, sigs, c, &mut memo, 0);
         }
     }
     Ok(ranked
         .into_iter()
-        .max_by(|(ca, a, va), (cb, b, vb)| {
-            (ca, va, a.valid_from, a.name.as_ref()).cmp(&(cb, vb, b.valid_from, b.name.as_ref()))
+        .max_by(|(ka, ca, a, va), (kb, cb, b, vb)| {
+            (ka, ca, va, a.valid_from, a.name.as_ref()).cmp(&(
+                kb,
+                cb,
+                vb,
+                b.valid_from,
+                b.name.as_ref(),
+            ))
         })
-        .map(|(_, c, vouched)| (c, vouched)))
+        .map(|(_, _, c, vouched)| (c, vouched)))
 }
 
-/// Finished verdicts of [`issuer_chain_clear`] by certificate name, within
-/// one ranking: each held certificate is followed at most once.
-type ClearMemo = std::collections::HashMap<Arc<Name>, bool>;
+/// Where a certificate's issuer chain leads, as far as the cache holds it:
+/// the rank [`pick_verifying`] gives it, worst first. Only a ranking: the
+/// walk still judges the certificate it takes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Chain {
+    /// Self-signed, or no issuer named: nothing vouches for it but itself,
+    /// which anyone can mint.
+    Unanchored,
+    /// Every way up passes a revoked issuer or certificate, a certificate
+    /// that does not verify, a self-signed top, or a loop.
+    Blocked,
+    /// Not known: an issuer not held, or longer than [`MAX_CHAIN`].
+    Unknown,
+    /// Reaches an anchor of the context through no revoked issuer.
+    Clear,
+}
 
-/// Whether `cert`'s issuer chain is clear in `ctx`, as far as `cache` holds
-/// it: no issuer above it (self-signed, or none named); or its issuer is
-/// not revoked and is an anchor of `ctx` that verifies `cert`, or has a
-/// held certificate, not itself revoked, that verifies `cert` and whose
-/// issuer chain is clear — within [`MAX_CHAIN`] hops. `cert`'s own
-/// revocation is not judged here (the walk judges it). A certificate met
-/// again while its own chain is followed (a loop) is not clear, as the walk
-/// refuses a loop. Only a ranking: the walk still judges the certificate
-/// it takes.
-fn issuer_chain_clear(
+/// Finished [`issuer_chain`] results by certificate name within one
+/// ranking, with the depth each was reached at: one reached again no
+/// shallower is not followed again (each held certificate is followed at
+/// most once per depth, at most [`MAX_CHAIN`] times).
+type ChainMemo = std::collections::HashMap<Arc<Name>, (Chain, usize)>;
+
+/// [`Chain`] of `cert`'s issuer chain in `ctx`, reached `depth` hops up.
+/// `cert`'s own revocation is not judged here (the walk judges it).
+fn issuer_chain(
     ctx: &SignedTrustContext,
     cache: &CertCache,
+    sigs: Option<&super::SigMemo>,
     cert: &Certificate,
-    memo: &mut ClearMemo,
+    memo: &mut ChainMemo,
     depth: usize,
-) -> bool {
-    if let Some(&clear) = memo.get(&cert.name) {
-        return clear;
+) -> Chain {
+    if let Some(&(chain, at)) = memo.get(&cert.name)
+        && at <= depth
+    {
+        return chain;
     }
     let Some(issuer) = cert
         .issuer
         .as_ref()
         .filter(|issuer| key_name_of(issuer) != cert.key_name())
     else {
-        return true;
+        return Chain::Unanchored;
     };
-    if depth >= MAX_CHAIN || ctx.is_revoked(issuer) {
-        return false;
+    if ctx.is_revoked(issuer) {
+        return Chain::Blocked;
+    }
+    if depth >= MAX_CHAIN {
+        return Chain::Unknown;
     }
     let (Some(region), Some(sig_value)) = (&cert.signed_region, &cert.sig_value) else {
-        return false;
+        return Chain::Blocked;
     };
-    let verifies = |key: &[u8]| {
-        matches!(
+    let verifies = |key: &[u8]| match sigs {
+        Some(sigs) => sigs.verifies(cert.sig_type, region, sig_value, key),
+        None => matches!(
             verify_public_key_signature(cert.sig_type, region, sig_value, key),
             Ok(VerifyOutcome::Valid)
-        )
+        ),
     };
     if let Some(anchor) = ctx.anchor_for(issuer) {
-        return verifies(&anchor.public_key);
+        return if verifies(&anchor.public_key) {
+            Chain::Clear
+        } else {
+            Chain::Blocked
+        };
     }
-    // Not clear while followed: a loop back to it is not clear.
-    memo.insert(Arc::clone(&cert.name), false);
-    // `cert`'s signature is checked once per public key of the issuer.
+    let ups = cache.all(issuer);
+    if ups.is_empty() {
+        return Chain::Unknown;
+    }
+    // Blocked while followed: a loop back to it leads nowhere.
+    memo.insert(Arc::clone(&cert.name), (Chain::Blocked, depth));
+    // `cert`'s signature is checked once per public key of the issuer, and
+    // only under a certificate not revoked.
     let mut checked: Vec<(bytes::Bytes, bool)> = Vec::new();
-    let clear = cache.all(issuer).iter().any(|up| {
+    let mut best = Chain::Blocked;
+    for up in &ups {
         if ctx.is_revoked(&up.name) {
-            return false;
+            continue;
         }
         let verified = match checked.iter().find(|(key, _)| *key == up.public_key) {
             Some(&(_, verified)) => verified,
@@ -325,10 +365,18 @@ fn issuer_chain_clear(
                 verified
             }
         };
-        verified && issuer_chain_clear(ctx, cache, up, memo, depth + 1)
-    });
-    memo.insert(Arc::clone(&cert.name), clear);
-    clear
+        if !verified {
+            continue;
+        }
+        // A self-signed top short of an anchor vouches for nothing.
+        let above = issuer_chain(ctx, cache, sigs, up, memo, depth + 1).max(Chain::Blocked);
+        best = best.max(above);
+        if best == Chain::Clear {
+            break;
+        }
+    }
+    memo.insert(Arc::clone(&cert.name), (best, depth));
+    best
 }
 
 /// Whether `ctx` refuses nothing of `data`, as far as `certs` can tell: the
@@ -394,6 +442,7 @@ pub fn chain_clear(ctx: &SignedTrustContext, certs: &CertCache, data: &Data) -> 
             None => match pick_verifying(
                 ctx,
                 certs,
+                None,
                 certs.all_with_kind(&key),
                 &region,
                 &sig_value,

@@ -62,11 +62,11 @@ impl CertSet {
         self.certs.keys().any(|name| key_name_of(name) == *key)
     }
 
-    /// Remove every certificate whose name `remove` selects; their names.
-    pub fn remove_where(&mut self, remove: impl Fn(&Name) -> bool) -> Vec<Name> {
+    /// Remove every certificate `remove` selects; their names.
+    pub fn remove_where(&mut self, remove: impl Fn(&Certificate) -> bool) -> Vec<Name> {
         let mut removed = Vec::new();
-        self.certs.retain(|name, _| {
-            if remove(name) {
+        self.certs.retain(|name, held| {
+            if remove(&held.cert) {
                 removed.push(name.clone());
                 false
             } else {

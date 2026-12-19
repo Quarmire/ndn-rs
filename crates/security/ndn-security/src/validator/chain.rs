@@ -1430,6 +1430,7 @@ impl Validator {
         match pick_verifying(
             ctx,
             &self.cert_cache,
+            Some(&self.verified_sigs),
             certs,
             signed_region,
             sig_value,
@@ -3725,6 +3726,82 @@ mod tests {
                 assert_eq!(revoked_key(result), Some(n(CA)), "{result:?}");
             }
             assert!(!clear);
+        }
+
+        const CA2: &str = "/home/bob/CA/KEY/ca2";
+
+        /// Review 1 and 4: the re-certification held (unverified) without
+        /// the new CA's own certificate is still tried before the old CA's
+        /// (an issuer not held is unknown, not revoked): the walk names the
+        /// new CA's certificate missing instead of refusing for the old CA.
+        /// Caching it moves the phone key's generation and accepts.
+        #[tokio::test]
+        async fn a_re_certification_whose_issuer_is_not_held_is_tried_first() {
+            let bob = recovered(FUTURE, PAST, "CA2", false).await;
+            let ca2 = signer(CA2, 73);
+            let cache = bob.validator.cert_cache();
+            assert!(cache.insert_unverified(decoded(
+                &cert(&bob.phone, &ca2, "CA2", PAST, u64::MAX).await
+            )));
+            let inside = signed(log_name("notes", 2), b"v", &bob.phone);
+            let (result, missing) = bob.validator.validate_durable_cached(&inside).await;
+            assert_ne!(revoked_key(&result), Some(n(CA)), "{result:?}");
+            assert_eq!(missing.map(|m| key_name_of(&m)), Some(n(CA2)), "{result:?}");
+            let ctx = bob.validator.keyring().context_for(&inside.name);
+            assert!(!crate::chain_clear(&ctx, cache, &inside));
+            assert_eq!(cache.all(&n(PHONE)).len(), 2, "pending keeps it held");
+            let g = bob.validator.generation(&phone_key_digest());
+            let root = signer("/home/bob/KEY/root", 70);
+            cache.insert(decoded(&cert(&ca2, &root, "root", PAST, u64::MAX).await));
+            assert!(
+                bob.validator.generation(&phone_key_digest()) > g,
+                "the issuer's certificate cached moves the choice, so the generation"
+            );
+            let (results, clear) = verdicts(&bob, &inside).await;
+            for result in &results {
+                assert!(valid(result), "{result:?}");
+            }
+            assert!(clear);
+        }
+
+        /// Review 2: a self-signed copy of the phone's public key is never
+        /// ranked above the CA's certificate: in-cut Data under the revoked
+        /// old CA stays refused, by the validator and the Content Store
+        /// re-check alike.
+        #[tokio::test]
+        async fn a_self_signed_copy_does_not_outrank_the_ca_certificate() {
+            let bob = recovered(PAST, PAST, "A", false).await;
+            let copy = cert(&bob.phone, &bob.phone, "self", FUTURE, u64::MAX).await;
+            assert!(bob.validator.cert_cache().insert_unverified(decoded(&copy)));
+            let inside = signed(log_name("notes", 2), b"v", &bob.phone);
+            let (results, clear) = verdicts(&bob, &inside).await;
+            for result in &results {
+                assert!(!valid(result), "{result:?}");
+            }
+            assert!(!clear, "chain_clear passes what the validator refuses");
+        }
+
+        /// Review 3: an issuer's certificate revoked by name, newer than
+        /// another certificate of the same public key that is not, does not
+        /// hide it: the phone's Data chains through the one not revoked.
+        #[tokio::test]
+        async fn an_issuer_certificate_revoked_by_name_does_not_hide_another() {
+            let root = signer("/home/bob/KEY/root", 70);
+            let ca = signer(CA, 71);
+            let revoked = cert(&ca, &root, "root2", FUTURE, u64::MAX).await;
+            let revoked = decoded(&revoked);
+            let name = Name::clone(&revoked.name);
+            let bob = bob(u64::MAX, (PAST, u64::MAX), true, |c| {
+                c.with_revocation(name)
+            })
+            .await;
+            bob.validator.cert_cache().insert(revoked);
+            let data = signed(log_name("notes", 2), b"v", &bob.phone);
+            let (results, clear) = verdicts(&bob, &data).await;
+            for result in &results {
+                assert!(valid(result), "{result:?}");
+            }
+            assert!(clear);
         }
 
         /// The manifest listing the phone's honest entries notes/1 and
