@@ -1104,6 +1104,26 @@ device adopting a namespace by link keeps its encryption packets, fetched
 and validated, before the adoption answers (an enrolment's adoption follows
 on a task instead: its grant rides in SUCCESS).
 
+**The grant set a version names (R53).** A grant set changes without a new
+version (a device paired gets its grant in a new set), so "the newest set" is
+never knowable from timing. Each version that lists a person key and changes
+which grants matter to a recovery — one that rotates the key, and one that
+lists an escrow key — names, as KeyRole `5` (`grant-set`, at most one entry),
+the grant set `<ns>/32=enc/32=grant/<kid>/32=set/v=<N>` of the key it lists
+that the root device signs right after it (`EncRotation::grant_set`,
+`EscrowListing::grant_set`; `ndn-cert` refuses a set that is not of the
+listed key). That set seals the key to every target of the version, the
+escrow key among them; the root device reserves its version before signing
+and signs it at exactly that version, or, when another set of the key is
+signed between, at a newer one, which lists every grant the named one would.
+Other versions carry the entry over. A node keeping the namespace holds the
+named set or a newer one of the key, and every grant it names: at each check
+(`ensure_current`) a node whose newest kept set is older follows, fetching the
+newest set and, when that is still older, the named set by its exact name.
+Sets made after the version by pairings add only device grants, which ride in
+SUCCESS to their device; a recovery needs only what the named set lists. A
+node that does not know KeyRole `5` ignores it.
+
 **`agree`.** A held key answers `HKDF-SHA256(ss, salt, "ndn-agree-v1/" ‖
 info)`, never `ss`. It refuses a low-order or non-canonical ephemeral
 (`agree-bad-point`), salt over 64 or info over 256 octets
