@@ -640,6 +640,27 @@ impl Objects {
     /// Decode, check (no authority) and store a version; raise `Equivocation` and
     /// `RolledBack` alerts.
     pub fn admit(&self, wire: Bytes) -> Result<Admitted, Refused> {
+        self.admit_checked(wire, None)
+    }
+
+    /// As [`admit`](Self::admit), for a caller whose authentication already verified
+    /// `wire`'s signature under the Ed25519 key whose SHA-256 is `verified_under` (a
+    /// policy layer's step 2): when that is this writer's key, the own-version check
+    /// takes it instead of verifying the signature again; any other digest verifies as
+    /// `admit` does.
+    pub fn admit_authenticated(
+        &self,
+        wire: Bytes,
+        verified_under: &[u8; 32],
+    ) -> Result<Admitted, Refused> {
+        self.admit_checked(wire, Some(verified_under))
+    }
+
+    fn admit_checked(
+        &self,
+        wire: Bytes,
+        verified_under: Option<&[u8; 32]>,
+    ) -> Result<Admitted, Refused> {
         let (data, v, o) = read_version(&wire)?;
         // Everything that can refuse runs before the version is stored.
         let own_key = data
@@ -649,7 +670,8 @@ impl Objects {
         let own = if v.writer() == self.inner.writer
             && own_key
             && o.signer == self.inner.digest
-            && ndn_crypto_core::verify_data_ed25519(&wire, &self.inner.own)
+            && (verified_under == Some(&self.inner.digest)
+                || ndn_crypto_core::verify_data_ed25519(&wire, &self.inner.own))
         {
             let stream = StreamKey {
                 key_digest: self.inner.digest,
