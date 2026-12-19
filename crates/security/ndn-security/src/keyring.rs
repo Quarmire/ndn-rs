@@ -241,10 +241,17 @@ fn from_genesis(genesis: &Genesis, newest: &SignedTrustContext) -> bool {
         && (newest.version() != 1 || newest.encode_content() == genesis.context().encode_content())
 }
 
+/// Shards of the held-context map: a device holds a few contexts, written
+/// rarely and read on every judge.
+const HELD_SHARDS: usize = 4;
+
 /// What the views of one keyring share: the held contexts, the listeners,
 /// the revocation epoch, and the context that judges a person's names
 /// whose namespace is not held.
 struct Held {
+    /// [`HELD_SHARDS`] shards: [`generation`](Keyring::generation) and the
+    /// anchor checks iterate the map on every judge, and an iteration
+    /// read-locks every shard (the default is 4 × the CPUs).
     contexts: DashMap<Name, Arc<SignedTrustContext>>,
     revocation_listeners: RwLock<Vec<RevocationListener>>,
     adoption_listeners: RwLock<Vec<AdoptionListener>>,
@@ -322,7 +329,7 @@ impl Keyring {
     pub(crate) fn with_ambient(ambient: Arc<SignedTrustContext>) -> Self {
         Self {
             held: Arc::new(Held {
-                contexts: DashMap::new(),
+                contexts: DashMap::with_shard_amount(HELD_SHARDS),
                 revocation_listeners: RwLock::new(Vec::new()),
                 adoption_listeners: RwLock::new(Vec::new()),
                 revocation_epoch: AtomicU64::new(0),
