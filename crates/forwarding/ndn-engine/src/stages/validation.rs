@@ -1,7 +1,7 @@
 use portable_atomic::AtomicU64;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ndn_runtime::Runtime;
@@ -34,6 +34,9 @@ struct PendingEntry {
     needed_cert: Arc<Name>,
     deadline: Instant,
     byte_size: usize,
+    /// Whether a fetch of `needed_cert` was asked when it was parked (none
+    /// is when the validator has no fetcher).
+    fetched: bool,
 }
 
 enum DrainResult {
@@ -44,8 +47,9 @@ enum DrainResult {
     /// verdict on the Data.
     Absent(Box<PacketContext>, Arc<Name>),
     /// The entry's deadline passed with the awaited cert (the second name)
-    /// still missing: the Data (the first) is dropped.
-    Timeout(Arc<Name>, Arc<Name>),
+    /// still missing: the Data (the first) is dropped. `true`: a fetch of
+    /// the cert was asked.
+    Timeout(Arc<Name>, Arc<Name>, bool),
 }
 
 struct PendingQueue {
@@ -89,7 +93,13 @@ impl PendingQueue {
         now + self.default_timeout
     }
 
-    fn push(&mut self, ctx: PacketContext, needed_cert: Arc<Name>, deadline: Instant) {
+    fn push(
+        &mut self,
+        ctx: PacketContext,
+        needed_cert: Arc<Name>,
+        deadline: Instant,
+        fetched: bool,
+    ) {
         let byte_size = ctx.raw_bytes.len();
 
         while self.entries.len() >= self.max_entries
@@ -106,6 +116,7 @@ impl PendingQueue {
             ctx,
             needed_cert,
             deadline,
+            fetched,
             byte_size,
         });
     }
@@ -125,7 +136,7 @@ impl PendingQueue {
                     DecodedPacket::Data(d) => Arc::clone(&d.name),
                     _ => Arc::new(Name::root()),
                 };
-                results.push(DrainResult::Timeout(name, entry.needed_cert));
+                results.push(DrainResult::Timeout(name, entry.needed_cert, entry.fetched));
                 continue;
             }
 
@@ -210,6 +221,9 @@ pub struct ValidationStage {
     stats: Arc<ValidationStats>,
     /// Namespaces carried in transit, unvalidated (see [`crate::transit`]).
     transit: Arc<crate::transit::TransitPrefixes>,
+    /// The missing fetcher was warned of (once per stage: each parked Data
+    /// says so at debug).
+    unfetched_said: AtomicBool,
 }
 
 impl ValidationStage {
@@ -224,6 +238,7 @@ impl ValidationStage {
             runtime,
             stats: Arc::new(ValidationStats::default()),
             transit: Arc::default(),
+            unfetched_said: AtomicBool::new(false),
         }
     }
 
@@ -242,6 +257,7 @@ impl ValidationStage {
             runtime: ndn_runtime::default_runtime(),
             stats: Arc::new(ValidationStats::default()),
             transit: Arc::default(),
+            unfetched_said: AtomicBool::new(false),
         }
     }
 
@@ -252,16 +268,22 @@ impl ValidationStage {
     /// FIB and, where the fetcher can, also asked of `in_face`, the
     /// neighbour that delivered the Data waiting on it (a producer serves its
     /// own issuer chain). Never awaited on the pipeline.
-    fn request_cert(&self, validator: &Validator, cert_name: &Arc<Name>, in_face: FaceId) {
+    /// Whether a fetch was asked.
+    fn request_cert(&self, validator: &Validator, cert_name: &Arc<Name>, in_face: FaceId) -> bool {
         if let Some(fetcher) = validator.cert_fetcher() {
             let fetcher = Arc::clone(fetcher);
             let cn = Arc::clone(cert_name);
             self.runtime.spawn(Box::pin(async move {
                 let _ = fetcher.fetch_missing(&cn, Some(in_face.0)).await;
             }));
-        } else {
-            warn!(target: t::SECURITY, cert=%cert_name, "validation: {cert_name} is not cached and nothing fetches it: this forwarder's validator has no certificate fetcher, so no Interest for it is sent; the Data waiting on it is dropped at its deadline unless the certificate arrives another way. The host attaches a fetcher once it has built the engine (ndn_app::install_engine_cert_fetcher)");
+            return true;
         }
+        if !self.unfetched_said.swap(true, Ordering::Relaxed) {
+            warn!(target: t::SECURITY, cert=%cert_name, "validation: a certificate is not cached and nothing fetches it: this forwarder's validator has no certificate fetcher, so no Interest for a missing certificate is sent, and Data waiting on one is dropped at its deadline unless the certificate arrives another way. The host attaches a fetcher once it has built the engine (ndn_app::install_engine_cert_fetcher)");
+        } else {
+            debug!(target: t::SECURITY, cert=%cert_name, "validation: not cached, and nothing fetches it (no certificate fetcher)");
+        }
+        false
     }
 
     /// The running validation counters (security status / audit dashboard signal).
@@ -351,12 +373,12 @@ impl ValidationStage {
                 self.stats.pending.fetch_add(1, Ordering::Relaxed);
                 debug!(target: t::SECURITY, name=%name, cert=%cert_name, "validation: pending, awaiting certificate (queued)");
 
-                self.request_cert(validator, &cert_name, ctx.face_id);
+                let fetched = self.request_cert(validator, &cert_name, ctx.face_id);
 
                 let now = self.runtime.now();
                 let mut pending = self.pending.lock().await;
                 let deadline = pending.deadline_from(now);
-                pending.push(ctx, cert_name, deadline);
+                pending.push(ctx, cert_name, deadline, fetched);
                 Action::Drop(DropReason::ValidationPending)
             }
             // `validate_durable_cached` names the missing certificate of every
@@ -385,12 +407,12 @@ impl ValidationStage {
 
         for result in results {
             match result {
-                DrainResult::Timeout(name, cert) => {
+                DrainResult::Timeout(name, cert, fetched) => {
                     self.stats.dropped_timeout.fetch_add(1, Ordering::Relaxed);
-                    if validator.cert_fetcher().is_some() {
-                        warn!(target: t::SECURITY, name=%name, cert=%cert, "validation: DROPPED — cert fetch timed out: no source answered for {cert} before the Data's deadline");
+                    if fetched {
+                        warn!(target: t::SECURITY, name=%name, cert=%cert, "validation: DROPPED — cert fetch timed out: no source answered for the certificate before the Data's deadline");
                     } else {
-                        warn!(target: t::SECURITY, name=%name, cert=%cert, "validation: DROPPED — {cert} never came, and nothing fetched it: this forwarder's validator has no certificate fetcher (the host attaches one with ndn_app::install_engine_cert_fetcher)");
+                        warn!(target: t::SECURITY, name=%name, cert=%cert, "validation: DROPPED — the certificate never came, and nothing fetched it: this forwarder's validator had no certificate fetcher (the host attaches one with ndn_app::install_engine_cert_fetcher)");
                     }
                     actions.push(Action::Drop(DropReason::ValidationTimeout));
                 }
@@ -423,8 +445,8 @@ impl ValidationStage {
                         // deadline bounds the whole resolution).
                         (ValidationResult::Pending, Some(next)) if now < deadline => {
                             debug!(target: t::SECURITY, name=%data.name, cert=%next, "validation: next cert in chain missing, re-queuing");
-                            self.request_cert(validator, &next, ctx.face_id);
-                            self.pending.lock().await.push(ctx, next, deadline);
+                            let fetched = self.request_cert(validator, &next, ctx.face_id);
+                            self.pending.lock().await.push(ctx, next, deadline, fetched);
                         }
                         (ValidationResult::Pending, _) => {
                             self.stats.dropped_timeout.fetch_add(1, Ordering::Relaxed);
@@ -756,8 +778,9 @@ mod tests {
 
     /// R54: a validating forwarder its host gave no certificate fetcher sends
     /// no Interest for a signer's certificate it does not hold. The stage
-    /// says so when the Data is parked, and its drop names the certificate
-    /// that never came and why: never "cert fetch timed out", which sent the
+    /// warns of it once (not per parked Data: whoever answers this node's
+    /// Interests chooses how many), and each drop names the certificate that
+    /// never came and why: never "cert fetch timed out", which sent the
     /// search for the missing answer to the node that was never asked.
     #[tokio::test]
     async fn a_validator_without_a_fetcher_says_nothing_fetches_the_missing_certificate() {
@@ -794,30 +817,43 @@ mod tests {
             },
             ndn_runtime::default_runtime(),
         );
-        let action = stage
-            .process(ctx_for(signed_data("/t/ghost/0", &ghost)))
-            .await;
-        assert!(matches!(
-            action,
-            Action::Drop(DropReason::ValidationPending)
-        ));
+        for i in 0..3 {
+            let action = stage
+                .process(ctx_for(signed_data(&format!("/t/ghost/{i}"), &ghost)))
+                .await;
+            assert!(matches!(
+                action,
+                Action::Drop(DropReason::ValidationPending)
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
         let actions = stage.drain_pending().await;
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Drop(DropReason::ValidationTimeout)]
-        ));
+        assert_eq!(actions.len(), 3);
+        assert!(
+            actions
+                .iter()
+                .all(|a| matches!(a, Action::Drop(DropReason::ValidationTimeout)))
+        );
 
         let said = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        let cert = ghost.key_name().to_string();
+        let cert = format!("cert={}", ghost.key_name());
+        let warned: Vec<&str> = said
+            .lines()
+            .filter(|l| l.contains("is not cached and nothing fetches it"))
+            .collect();
         assert!(
-            said.contains(&format!("{cert} is not cached and nothing fetches it"))
-                && said.contains("install_engine_cert_fetcher"),
-            "parking names the certificate nothing fetches, and the fix: {said}"
+            warned.len() == 1
+                && warned[0].contains(&cert)
+                && warned[0].contains("install_engine_cert_fetcher"),
+            "warned once, naming the certificate and the fix: {said}"
         );
-        assert!(
-            said.contains(&format!("{cert} never came, and nothing fetched it")),
-            "the drop names the certificate and why: {said}"
+        let dropped = said
+            .lines()
+            .filter(|l| l.contains("never came, and nothing fetched it") && l.contains(&cert))
+            .count();
+        assert_eq!(
+            dropped, 3,
+            "each drop names the certificate and why: {said}"
         );
         assert!(!said.contains("cert fetch timed out"), "{said}");
     }
