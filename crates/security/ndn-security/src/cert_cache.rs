@@ -316,6 +316,11 @@ impl CertCache {
         )
     }
 
+    /// [`all`](Self::all), each with whether it is vouched for.
+    pub(crate) fn all_with_kind(&self, name: &Name) -> Vec<(Certificate, bool)> {
+        self.matching(name).collect()
+    }
+
     /// Whether a certificate vouched for is cached under `name` (see [`get`](Self::get)),
     /// whatever its validity period: a lookup in what is held, never a fetch, and never
     /// true for an unverified certificate, which anyone who is asked may have served.

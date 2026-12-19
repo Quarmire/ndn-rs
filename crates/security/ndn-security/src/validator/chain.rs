@@ -8,7 +8,7 @@ use crate::cert_cache::Certificate;
 use crate::cert_name::{is_cert_name, is_cert_of, is_reserved_non_cert, key_name_of};
 use crate::safe_data::TrustPath;
 use crate::verifier::{DIGEST_NO_SIGNER, not_public_key, verify_by_sig_type};
-use crate::{SafeData, TrustError, VerifyOutcome};
+use crate::{SafeData, SignedTrustContext, TrustError, VerifyOutcome};
 
 use super::durable::{Rule, SignerRule, pick_verifying, signer_rule};
 use super::{
@@ -823,12 +823,13 @@ impl Validator {
                 };
             }
 
-            // Live: the key's newest certificate valid now. Durable: its
-            // newest certificate of any validity that verifies the signature.
-            // One vouched for before an unverified one.
+            // Live: the key's newest certificate valid now. Durable: one of
+            // any validity that verifies the signature, ranked by
+            // `pick_verifying` (issuer chain clear first).
             let cached = if durable {
                 match self
                     .durable_cached(
+                        &ctx,
                         &current_key_name,
                         current_signed_region,
                         current_sig_value,
@@ -1403,43 +1404,44 @@ impl Validator {
     }
 
     /// A durable walk's certificate for `key` from the cache: of the cached
-    /// certificates `key` resolves to, valid now or not, the newest
-    /// (NotBefore, then name) whose public key verifies the current
-    /// signature, one vouched for before an unverified one. `Ok(None)` when
-    /// none is cached (resolve it otherwise). When some are cached and none
-    /// verifies, the newest — vouched for first — as the certificate the
-    /// signature failed under ([`Sig::Failed`]), as a live walk refuses a
-    /// signature its cached certificate does not verify. An error when a
-    /// signature cannot be checked at all.
+    /// certificates `key` resolves to, valid now or not, one whose public
+    /// key verifies the current signature, ranked by [`pick_verifying`]
+    /// (issuer chain clear in `ctx` first, then vouched for, then newest).
+    /// `Ok(None)` when none is cached (resolve it otherwise). When some are
+    /// cached and none verifies, the newest — vouched for first — as the
+    /// certificate the signature failed under ([`Sig::Failed`]), as a live
+    /// walk refuses a signature its cached certificate does not verify. An
+    /// error when a signature cannot be checked at all.
     async fn durable_cached(
         &self,
+        ctx: &SignedTrustContext,
         key: &Name,
         signed_region: &[u8],
         sig_value: &[u8],
         sig_type: SignatureType,
     ) -> Result<Option<(Certificate, Source, Sig)>, TrustError> {
-        let (vouched, unverified) = self.cert_cache.all_by_kind(key);
-        let mut failed = None;
-        for (certs, source) in [
-            (vouched, Source::Vouched),
-            (unverified, Source::Unverified { fetched: false }),
-        ] {
-            let newest = certs
-                .iter()
-                .max_by(|a, b| {
-                    (a.valid_from, a.name.as_ref()).cmp(&(b.valid_from, b.name.as_ref()))
-                })
-                .cloned();
-            match pick_verifying(certs, signed_region, sig_value, sig_type) {
-                Ok(Some(cert)) => return Ok(Some((cert, source, Sig::Verified))),
-                Ok(None) => {}
-                Err(TrustError::InvalidSignature) => {
-                    failed = failed.or(newest.map(|cert| (cert, source, Sig::Failed)));
-                }
-                Err(e) => return Err(e),
+        let certs = self.cert_cache.all_with_kind(key);
+        let newest = certs
+            .iter()
+            .max_by(|(a, va), (b, vb)| {
+                (va, a.valid_from, a.name.as_ref()).cmp(&(vb, b.valid_from, b.name.as_ref()))
+            })
+            .map(|(cert, vouched)| (cert.clone(), Source::of_cache(*vouched)));
+        match pick_verifying(
+            ctx,
+            &self.cert_cache,
+            certs,
+            signed_region,
+            sig_value,
+            sig_type,
+        ) {
+            Ok(Some((cert, vouched))) => Ok(Some((cert, Source::of_cache(vouched), Sig::Verified))),
+            Ok(None) => Ok(None),
+            Err(TrustError::InvalidSignature) => {
+                Ok(newest.map(|(cert, source)| (cert, source, Sig::Failed)))
             }
+            Err(e) => Err(e),
         }
-        Ok(failed)
     }
 
     /// The durable rule on the packet's own signer `locator`, verified by
@@ -3627,6 +3629,102 @@ mod tests {
             ] {
                 assert_eq!(revoked_key(&result), Some(n(PHONE)), "{result:?}");
             }
+        }
+
+        /// A compromised recovery: the old CA revoked, the phone revoked with
+        /// a cut bound to its key, and the phone's public key re-certified
+        /// by the new CA `/home/bob/CA/KEY/ca2` (issuer id `new_id`,
+        /// NotBefore `new_from`) beside the old CA's certificate of it
+        /// (issuer id `CA`, NotBefore `old_from`). `hold_new` unset: only
+        /// the old CA's certificate is held.
+        async fn recovered(old_from: u64, new_from: u64, new_id: &str, hold_new: bool) -> Bob {
+            let mut cut = phone_cut();
+            cut.set_key_digest(phone_key_digest());
+            let bob = bob(u64::MAX, (old_from, u64::MAX), true, |c| {
+                c.with_revocation(n(CA))
+                    .with_revocation(n(PHONE))
+                    .with_revocation_cut(cut)
+            })
+            .await;
+            if hold_new {
+                let root = signer("/home/bob/KEY/root", 70);
+                let ca2 = signer("/home/bob/CA/KEY/ca2", 73);
+                let cache = bob.validator.cert_cache();
+                cache.insert(decoded(&cert(&ca2, &root, "root", PAST, u64::MAX).await));
+                cache.insert(decoded(
+                    &cert(&bob.phone, &ca2, new_id, new_from, u64::MAX).await,
+                ));
+            }
+            bob
+        }
+
+        /// Every verdict the validator and the Content Store re-check give
+        /// `data`: Valid from each validator path, and `chain_clear`.
+        async fn verdicts(bob: &Bob, data: &Data) -> (Vec<ValidationResult>, bool) {
+            let ctx = bob.validator.keyring().context_for(&data.name);
+            let clear = crate::chain_clear(&ctx, bob.validator.cert_cache(), data);
+            let results = vec![
+                bob.validator.validate_durable(data).await,
+                bob.validator.validate_durable_cached(data).await.0,
+            ];
+            (results, clear)
+        }
+
+        /// Q-A: newest NotBefore is a preference, never the verdict. Holding
+        /// the old (revoked) CA's certificate and the new CA's
+        /// re-certification of one public key, in-cut Data is accepted
+        /// whichever ranks newer — equal NotBefore under both name orders,
+        /// and the thief's future NotBefore on the old one — and out-of-cut
+        /// Data stays refused; the Content Store re-check agrees.
+        #[tokio::test]
+        async fn any_held_certificate_that_chains_clear_accepts_in_cut_data() {
+            let old_name = n(PHONE).append("CA").append_version(1);
+            let mut orders = Vec::new();
+            let mut failures = Vec::new();
+            for (case, old_from, new_from, new_id) in [
+                ("equal NotBefore, new name lower", PAST, PAST, "A"),
+                ("equal NotBefore, new name higher", PAST, PAST, "ZZZ"),
+                ("old NotBefore in the future", FUTURE, PAST, "CA2"),
+            ] {
+                let bob = recovered(old_from, new_from, new_id, true).await;
+                orders.push(n(PHONE).append(new_id).append_version(1) > old_name);
+                let inside = signed(log_name("notes", 2), b"v", &bob.phone);
+                let (results, clear) = verdicts(&bob, &inside).await;
+                for result in &results {
+                    if !valid(result) {
+                        failures.push(format!("{case}: in-cut {result:?}"));
+                    }
+                }
+                if !clear {
+                    failures.push(format!("{case}: chain_clear refuses in-cut Data"));
+                }
+                let outside = signed(log_name("notes", 5), b"v", &bob.phone);
+                let (results, clear) = verdicts(&bob, &outside).await;
+                for result in &results {
+                    if revoked_key(result) != Some(n(PHONE)) {
+                        failures.push(format!("{case}: out-of-cut {result:?}"));
+                    }
+                }
+                if clear {
+                    failures.push(format!("{case}: chain_clear passes out-of-cut Data"));
+                }
+            }
+            assert_eq!(orders[..2], [false, true], "both name orders exercised");
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// With only the old (revoked) CA's certificate held, in-cut Data is
+        /// refused for the CA's revocation, by the validator and by the
+        /// Content Store re-check.
+        #[tokio::test]
+        async fn only_the_revoked_ca_certificate_held_refuses_in_cut_data() {
+            let bob = recovered(PAST, PAST, "A", false).await;
+            let inside = signed(log_name("notes", 2), b"v", &bob.phone);
+            let (results, clear) = verdicts(&bob, &inside).await;
+            for result in &results {
+                assert_eq!(revoked_key(result), Some(n(CA)), "{result:?}");
+            }
+            assert!(!clear);
         }
 
         /// The manifest listing the phone's honest entries notes/1 and
