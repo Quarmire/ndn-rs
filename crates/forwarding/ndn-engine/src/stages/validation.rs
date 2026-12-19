@@ -43,7 +43,9 @@ enum DrainResult {
     /// The awaited cert is known absent where it was fetched: a final
     /// verdict on the Data.
     Absent(Box<PacketContext>, Arc<Name>),
-    Timeout,
+    /// The entry's deadline passed with the awaited cert (the second name)
+    /// still missing: the Data (the first) is dropped.
+    Timeout(Arc<Name>, Arc<Name>),
 }
 
 struct PendingQueue {
@@ -119,7 +121,11 @@ impl PendingQueue {
                 let entry = self.entries.remove(i).unwrap();
                 self.total_bytes -= entry.byte_size;
                 debug!(target: t::SECURITY, "validation pending queue: timeout");
-                results.push(DrainResult::Timeout);
+                let name = match &entry.ctx.packet {
+                    DecodedPacket::Data(d) => Arc::clone(&d.name),
+                    _ => Arc::new(Name::root()),
+                };
+                results.push(DrainResult::Timeout(name, entry.needed_cert));
                 continue;
             }
 
@@ -253,6 +259,8 @@ impl ValidationStage {
             self.runtime.spawn(Box::pin(async move {
                 let _ = fetcher.fetch_missing(&cn, Some(in_face.0)).await;
             }));
+        } else {
+            warn!(target: t::SECURITY, cert=%cert_name, "validation: {cert_name} is not cached and nothing fetches it: this forwarder's validator has no certificate fetcher, so no Interest for it is sent; the Data waiting on it is dropped at its deadline unless the certificate arrives another way. The host attaches a fetcher once it has built the engine (ndn_app::install_engine_cert_fetcher)");
         }
     }
 
@@ -377,9 +385,13 @@ impl ValidationStage {
 
         for result in results {
             match result {
-                DrainResult::Timeout => {
+                DrainResult::Timeout(name, cert) => {
                     self.stats.dropped_timeout.fetch_add(1, Ordering::Relaxed);
-                    warn!(target: t::SECURITY, "validation: DROPPED — cert fetch timed out");
+                    if validator.cert_fetcher().is_some() {
+                        warn!(target: t::SECURITY, name=%name, cert=%cert, "validation: DROPPED — cert fetch timed out: no source answered for {cert} before the Data's deadline");
+                    } else {
+                        warn!(target: t::SECURITY, name=%name, cert=%cert, "validation: DROPPED — {cert} never came, and nothing fetched it: this forwarder's validator has no certificate fetcher (the host attaches one with ndn_app::install_engine_cert_fetcher)");
+                    }
                     actions.push(Action::Drop(DropReason::ValidationTimeout));
                 }
                 DrainResult::Absent(ctx, cert) => {
@@ -740,6 +752,74 @@ mod tests {
             1,
             "20 Data naming one missing cert must cost one fetch"
         );
+    }
+
+    /// R54: a validating forwarder its host gave no certificate fetcher sends
+    /// no Interest for a signer's certificate it does not hold. The stage
+    /// says so when the Data is parked, and its drop names the certificate
+    /// that never came and why: never "cert fetch timed out", which sent the
+    /// search for the missing answer to the node that was never asked.
+    #[tokio::test]
+    async fn a_validator_without_a_fetcher_says_nothing_fetches_the_missing_certificate() {
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+
+        let ghost = Ed25519Signer::from_seed(&[9; 32], n("/t/ghost/KEY/g/root/v1"));
+        let validator = Arc::new(Validator::new(TrustSchema::accept_all()));
+        let stage = ValidationStage::new(
+            Some(validator),
+            PendingQueueConfig {
+                timeout: Duration::from_millis(100),
+                ..PendingQueueConfig::default()
+            },
+            ndn_runtime::default_runtime(),
+        );
+        let action = stage
+            .process(ctx_for(signed_data("/t/ghost/0", &ghost)))
+            .await;
+        assert!(matches!(
+            action,
+            Action::Drop(DropReason::ValidationPending)
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let actions = stage.drain_pending().await;
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Drop(DropReason::ValidationTimeout)]
+        ));
+
+        let said = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let cert = ghost.key_name().to_string();
+        assert!(
+            said.contains(&format!("{cert} is not cached and nothing fetches it"))
+                && said.contains("install_engine_cert_fetcher"),
+            "parking names the certificate nothing fetches, and the fix: {said}"
+        );
+        assert!(
+            said.contains(&format!("{cert} never came, and nothing fetched it")),
+            "the drop names the certificate and why: {said}"
+        );
+        assert!(!said.contains("cert fetch timed out"), "{said}");
     }
 
     /// A cert whose fetch was answered that none is to be had where it was
