@@ -124,6 +124,9 @@ pub struct Validator {
     /// refused at once instead of waiting for a fetch whose answer this
     /// validator already refused.
     pub(super) refused_certs: DashMap<Name, (Certificate, u64)>,
+    /// Certificate signatures a walk verified, by their whole input
+    /// ([`SigMemo`]).
+    pub(super) verified_sigs: SigMemo,
     /// Monotonic counters bumped on terminal `Valid` / `Invalid` results;
     /// `Pending` is not counted (re-validation bumps when the cert lands).
     pub(super) verified_total: AtomicU64,
@@ -136,6 +139,66 @@ pub struct Validator {
     /// [`Self::attach_suspect_marks`]); never carried to a
     /// [`scoped_view`](Self::scoped_view).
     suspects: std::sync::OnceLock<Arc<crate::suspect::SuspectMarks>>,
+}
+
+/// Certificate signatures that verified, each by the SHA-256 of its whole
+/// input (signature type, public key, signature value, signed region): a
+/// pure function of the signed bytes and the key, so an entry never goes
+/// stale and needs no generation. Only `Valid` outcomes are kept; at
+/// [`Self::MAX`] entries the set is cleared whole.
+#[derive(Default)]
+pub(super) struct SigMemo(std::sync::Mutex<std::collections::HashSet<[u8; 32]>>);
+
+impl SigMemo {
+    /// Bound on the memoised signatures.
+    pub(super) const MAX: usize = 512;
+
+    fn key(sig_type: u64, region: &[u8], sig_value: &[u8], public_key: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for part in [&sig_type.to_be_bytes()[..], public_key, sig_value] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part);
+        }
+        h.update(region);
+        h.finalize().into()
+    }
+
+    /// `verify_by_sig_type`, answered from the memo when this exact
+    /// signature verified before.
+    pub(super) async fn verify(
+        &self,
+        sig_type: ndn_packet::SignatureType,
+        region: &[u8],
+        sig_value: &[u8],
+        public_key: &[u8],
+    ) -> Result<crate::verifier::VerifyOutcome, crate::TrustError> {
+        let key = Self::key(sig_type.code(), region, sig_value, public_key);
+        if self.lock().contains(&key) {
+            return Ok(crate::verifier::VerifyOutcome::Valid);
+        }
+        let r = crate::verifier::verify_by_sig_type(sig_type, region, sig_value, public_key).await;
+        if matches!(r, Ok(crate::verifier::VerifyOutcome::Valid)) {
+            let mut set = self.lock();
+            if set.len() >= Self::MAX {
+                set.clear();
+            }
+            set.insert(key);
+        }
+        r
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<[u8; 32]>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Entries held (tests).
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.lock().len()
+    }
 }
 
 impl Validator {
@@ -158,6 +221,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            verified_sigs: SigMemo::default(),
             suspects: std::sync::OnceLock::new(),
         }
     }
@@ -192,6 +256,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            verified_sigs: SigMemo::default(),
             suspects: std::sync::OnceLock::new(),
         }
     }
@@ -222,6 +287,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            verified_sigs: SigMemo::default(),
             suspects: std::sync::OnceLock::new(),
         }
     }
@@ -262,6 +328,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: self.refuse_without_anchors,
             refused_certs: DashMap::new(),
+            verified_sigs: SigMemo::default(),
             suspects: std::sync::OnceLock::new(),
         }
     }
@@ -1613,5 +1680,53 @@ mod tests {
             validator.validate(&data).await,
             ValidationResult::Invalid(_)
         ));
+    }
+
+    /// The memo answers only for the exact input that verified: other bytes,
+    /// another key or another signature verify again (and fail); a failure
+    /// is never kept; the set stays within its bound.
+    #[tokio::test]
+    async fn sig_memo_is_keyed_by_the_whole_input_and_bounded() {
+        use crate::verifier::VerifyOutcome;
+        let s = Ed25519Signer::from_seed(&[7; 32], name1("k"));
+        let other = Ed25519Signer::from_seed(&[8; 32], name1("o"));
+        let ty = ndn_packet::SignatureType::SignatureEd25519;
+        let region = b"signed region".to_vec();
+        let sig = s.sign(&region).await.unwrap();
+        let pk = s.public_key_bytes();
+        let memo = SigMemo::default();
+        assert!(matches!(
+            memo.verify(ty, &region, &sig, &pk).await,
+            Ok(VerifyOutcome::Valid)
+        ));
+        assert_eq!(memo.len(), 1);
+        assert!(matches!(
+            memo.verify(ty, &region, &sig, &pk).await,
+            Ok(VerifyOutcome::Valid)
+        ));
+        let mut altered = region.clone();
+        altered[0] ^= 1;
+        assert!(matches!(
+            memo.verify(ty, &altered, &sig, &pk).await,
+            Ok(VerifyOutcome::Invalid)
+        ));
+        assert!(!matches!(
+            memo.verify(ty, &region, &sig, &other.public_key_bytes())
+                .await,
+            Ok(VerifyOutcome::Valid)
+        ));
+        let mut bad = sig.to_vec();
+        bad[0] ^= 1;
+        assert!(!matches!(
+            memo.verify(ty, &region, &bad, &pk).await,
+            Ok(VerifyOutcome::Valid)
+        ));
+        assert_eq!(memo.len(), 1, "no failure is kept");
+        for i in 0..SigMemo::MAX + 3 {
+            let r = i.to_be_bytes();
+            let sig = s.sign(&r).await.unwrap();
+            memo.verify(ty, &r, &sig, &pk).await.unwrap();
+            assert!(memo.len() <= SigMemo::MAX);
+        }
     }
 }

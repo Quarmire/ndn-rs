@@ -756,13 +756,15 @@ impl Validator {
                 if let Some(refused) = hop_refused(&pending, &current_key_name, &anchor.name) {
                     fail!(refused);
                 }
-                return match verify_by_sig_type(
-                    current_sig_type,
-                    current_signed_region,
-                    current_sig_value,
-                    &anchor.public_key,
-                )
-                .await
+                return match self
+                    .verify_hop(
+                        depth,
+                        current_sig_type,
+                        current_signed_region,
+                        current_sig_value,
+                        &anchor.public_key,
+                    )
+                    .await
                 {
                     Ok(VerifyOutcome::Valid) => {
                         if let Some(p) = signed_packet(depth) {
@@ -923,13 +925,15 @@ impl Validator {
             let verifies = match sig {
                 Sig::Verified => true,
                 Sig::Failed => false,
-                Sig::Unchecked => match verify_by_sig_type(
-                    current_sig_type,
-                    current_signed_region,
-                    current_sig_value,
-                    &cert.public_key,
-                )
-                .await
+                Sig::Unchecked => match self
+                    .verify_hop(
+                        depth,
+                        current_sig_type,
+                        current_signed_region,
+                        current_sig_value,
+                        &cert.public_key,
+                    )
+                    .await
                 {
                     Ok(VerifyOutcome::Valid) => true,
                     Ok(VerifyOutcome::Invalid) => false,
@@ -1030,6 +1034,26 @@ impl Validator {
         fail!(WalkOutcome::Invalid(TrustError::ChainTooDeep {
             limit: self.max_chain,
         }));
+    }
+
+    /// The signature of a walk's hop `depth` under `public_key`: the packet's
+    /// own (depth 0) is verified; a certificate's (above it) through the
+    /// validator's [`SigMemo`](super::SigMemo).
+    async fn verify_hop(
+        &self,
+        depth: usize,
+        sig_type: SignatureType,
+        region: &[u8],
+        sig_value: &[u8],
+        public_key: &[u8],
+    ) -> Result<VerifyOutcome, TrustError> {
+        if depth == 0 {
+            verify_by_sig_type(sig_type, region, sig_value, public_key).await
+        } else {
+            self.verified_sigs
+                .verify(sig_type, region, sig_value, public_key)
+                .await
+        }
     }
 
     /// A walk reached an anchor: every unverified certificate it took — from
