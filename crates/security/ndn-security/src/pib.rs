@@ -237,14 +237,20 @@ impl FilePib {
         self.protect_item(&item)
     }
 
-    /// Protect every key and secret of the PIB that has plaintext on disk
-    /// (a file item, an interrupted move, a leftover), then record that new
-    /// ones go to the keeper (`protect --all`). Walks the item directories,
+    /// Record that new keys and secrets go to the keeper, then protect every
+    /// key and secret of the PIB that has plaintext on disk (a file item, an
+    /// interrupted move, a leftover) (`protect --all`). The policy comes
+    /// first: a writer reads it under its item's lock after making the
+    /// item's directory, so it either reads the new policy or made its
+    /// directory before this walk, which then waits for it and protects what
+    /// it wrote. Walks the item directories,
     /// not the names: a directory holding plaintext without a readable name
     /// is refused, never skipped; an item with nothing to open (a write
     /// that never committed) is skipped and its stale sealed file removed.
+    /// A failure leaves the policy recorded; run it again to protect the rest.
     pub fn protect_all(&self) -> Result<(), PibError> {
         self.keeper_probe_pib()?;
+        self.set_new_keys(KeyStore::OsKeyring)?;
         for (sub, is_key) in [("keys", true), (SECRETS_DIR, false)] {
             let base = self.root.join(sub);
             let entries = match std::fs::read_dir(&base) {
@@ -291,7 +297,7 @@ impl FilePib {
                 self.protect_item(&item)?;
             }
         }
-        self.set_new_keys(KeyStore::OsKeyring)
+        Ok(())
     }
 
     /// Generate a new Ed25519 key using a cryptographically random seed,
@@ -400,7 +406,7 @@ impl FilePib {
     ) -> Result<Option<Zeroizing<Vec<u8>>>, PibError> {
         let item = self.secret_item(name)?;
         let _lock = self.lock_item(&item)?;
-        if let Some(held) = self.secret(name)? {
+        if let Some(held) = self.read_secret(&item)? {
             return Ok(Some(held));
         }
         self.write_secret(&item, secret)?;
@@ -409,16 +415,43 @@ impl FilePib {
 
     /// [`store_secret`](Self::store_secret) under `item`'s lock, held by the caller.
     fn write_secret(&self, item: &Item<'_>, secret: &[u8]) -> Result<(), PibError> {
-        let store = self.new_item_store(item.name)?;
-        secure_fs::create_private_dir_all(&item.dir)?;
-        secure_fs::write_private(&item.dir.join("name.uri"), name_to_uri(item.name))?;
+        let store = self.open_item(item)?;
         self.write_item(item, store, secret, "")
+    }
+
+    /// Make `item`'s directory and name, then decide where its new contents
+    /// go ([`new_item_store`](Self::new_item_store)), under its lock held by
+    /// the caller. The directory comes first so that
+    /// [`protect_all`](Self::protect_all), which records the keeper policy
+    /// before walking the directories, sees every writer that read the old
+    /// policy. A refusal removes a directory made here.
+    fn open_item(&self, item: &Item<'_>) -> Result<KeyStore, PibError> {
+        let made = !item.dir.exists();
+        secure_fs::create_private_dir_all(&item.dir)?;
+        let store = secure_fs::write_private(&item.dir.join("name.uri"), name_to_uri(item.name))
+            .map_err(PibError::from)
+            .and_then(|()| self.new_item_store(item.name));
+        if store.is_err()
+            && made
+            && let Err(e) = std::fs::remove_dir_all(&item.dir)
+        {
+            tracing::warn!(target: "security", name = %item.name, error = %e, "could not remove the directory of a refused write");
+        }
+        store
     }
 
     /// The secret kept under `name` ([`store_secret`](Self::store_secret)),
     /// `None` if none is. A kept secret is opened through the keeper only.
+    /// Read under the item's shared lock: never a write half done.
     pub fn secret(&self, name: &Name) -> Result<Option<Zeroizing<Vec<u8>>>, PibError> {
         let item = self.secret_item(name)?;
+        let _lock = self.lock_item_as(&item, false)?;
+        self.read_secret(&item)
+    }
+
+    /// [`secret`](Self::secret) under `item`'s lock, held by the caller.
+    fn read_secret(&self, item: &Item<'_>) -> Result<Option<Zeroizing<Vec<u8>>>, PibError> {
+        let name = item.name;
         match custody_in(&item.dir, SECRET_PLAIN)? {
             Custody::Absent => Ok(None),
             Custody::File => Ok(Some(Zeroizing::new(std::fs::read(
@@ -431,7 +464,7 @@ impl FilePib {
                 secret: true,
             }
             .into()),
-            Custody::Record { record, .. } => self.open_recorded(&item, &record).map(Some),
+            Custody::Record { record, .. } => self.open_recorded(item, &record).map(Some),
         }
     }
 
@@ -588,6 +621,7 @@ impl FilePib {
     /// them; [`Self::export_safebag`] wraps them under a passphrase.
     pub fn export_pkcs8(&self, key_name: &Name) -> Result<Zeroizing<Vec<u8>>, PibError> {
         let item = self.key_item(key_name)?;
+        let _lock = self.lock_item_as(&item, false)?;
         if !item.dir.exists() {
             return Err(PibError::KeyNotFound(name_to_uri(key_name)));
         }
@@ -833,16 +867,24 @@ impl FilePib {
         })
     }
 
-    /// The write lock of `item`, held until the file answered is dropped: an
-    /// exclusive [`std::fs::File::lock`] (`flock` on unix) of
-    /// `<pib>/locks/<keys|secrets>-<sha256>`. It serializes every writer of
-    /// the item, threads of this process and other processes on this PIB
-    /// alike, so the three writes of a seal (sealed file, keeper entry,
-    /// record) are never interleaved with another's. Each public writer takes
-    /// it once and never takes another while holding it. Lock files are
-    /// never removed: removing one would let a waiter hold a lock on the
-    /// unlinked file while a newcomer locks a new one.
+    /// The write lock of `item` ([`lock_item_as`](Self::lock_item_as), exclusive).
     fn lock_item(&self, item: &Item<'_>) -> Result<std::fs::File, PibError> {
+        self.lock_item_as(item, true)
+    }
+
+    /// The lock of `item`, held until the file answered is dropped: a
+    /// [`std::fs::File::lock`] (`flock` on unix) of
+    /// `<pib>/locks/<keys|secrets>-<sha256>`, exclusive for a writer and
+    /// shared for a reader. It serializes every writer of the item against
+    /// the others and against readers, threads of this process and other
+    /// processes on this PIB alike, so the three writes of a seal (sealed
+    /// file, keeper entry, record) are never interleaved with another's and
+    /// a reader never sees one half done (nor a plaintext file mid-shred).
+    /// Each public reader or writer takes it once and never takes another
+    /// while holding it. Lock files are never removed: removing one would
+    /// let a waiter hold a lock on the unlinked file while a newcomer locks
+    /// a new one. A reader too needs the PIB writable, to create the file.
+    fn lock_item_as(&self, item: &Item<'_>, exclusive: bool) -> Result<std::fs::File, PibError> {
         let locks = self.root.join(LOCKS_DIR);
         secure_fs::create_private_dir_all(&locks)?;
         let sub = if item.is_key { "keys" } else { SECRETS_DIR };
@@ -851,7 +893,7 @@ impl FilePib {
             PibError::Io(std::io::Error::new(
                 e.kind(),
                 format!(
-                    "could not lock {} to write {}: {e}; check that this user owns the PIB \
+                    "could not lock {} to use {}: {e}; check that this user owns the PIB \
                      and may write to it",
                     path.display(),
                     item.name
@@ -866,7 +908,12 @@ impl FilePib {
             open.mode(secure_fs::PRIVATE_FILE_MODE);
         }
         let file = open.open(&path).map_err(failed)?;
-        file.lock().map_err(failed)?;
+        if exclusive {
+            file.lock()
+        } else {
+            file.lock_shared()
+        }
+        .map_err(failed)?;
         Ok(file)
     }
 
@@ -950,9 +997,7 @@ impl FilePib {
     ) -> Result<(), PibError> {
         let item = self.key_item(key_name)?;
         let _lock = self.lock_item(&item)?;
-        let store = self.new_item_store(key_name)?;
-        let dir = self.key_dir(key_name)?;
-        secure_fs::write_private(&dir.join("name.uri"), name_to_uri(key_name))?;
+        let store = self.open_item(&item)?;
         let public_key = base64::engine::general_purpose::STANDARD.encode(public_key);
         self.write_item(&item, store, pkcs8, &public_key)
     }
@@ -1641,6 +1686,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pib = FilePib::create(dir.path(), None, crate::keeper::KeyStore::File).unwrap();
         (dir, pib)
+    }
+
+    /// A reader of a secret waits for the writer of its item: the state in
+    /// between (here a file zeroed in place, as a shred leaves it mid-way)
+    /// is never read. Without the wait the reader answers the zeros at once.
+    #[test]
+    fn a_reader_never_sees_a_secret_mid_write() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (_dir, pib) = tmp_pib();
+        let name = key_name("/alice/secret");
+        pib.store_secret(&name, &[7; 32]).unwrap();
+        let item = pib.secret_item(&name).unwrap();
+        let lock = pib.lock_item(&item).unwrap();
+        let path = item.dir.join(SECRET_FILE);
+        std::fs::write(&path, [0u8; 32]).unwrap();
+        let (tx, rx) = channel();
+        let reader = {
+            let (pib, name) = (pib.clone(), name.clone());
+            std::thread::spawn(move || tx.send(pib.secret(&name).unwrap().unwrap().to_vec()))
+        };
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            got => panic!("the reader did not wait for the writer: {got:?}"),
+        }
+        secure_fs::write_private(&path, [7u8; 32]).unwrap();
+        drop(lock);
+        assert_eq!(rx.recv().unwrap(), vec![7u8; 32]);
+        reader.join().unwrap().unwrap();
+    }
+
+    /// `protect_all` racing a writer that decided on a file (the old
+    /// policy) waits for it and protects what it wrote: no plaintext is left
+    /// once `protect_all` returns with the keeper policy recorded.
+    #[test]
+    fn protect_all_protects_a_write_that_read_the_old_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper: Arc<dyn SecretKeeper> = Arc::new(crate::keeper::MemoryKeeper::new());
+        let pib = FilePib::create(dir.path(), Some(keeper), KeyStore::File).unwrap();
+        let name = key_name("/alice/secret");
+        let item = pib.secret_item(&name).unwrap();
+        let lock = pib.lock_item(&item).unwrap();
+        assert_eq!(pib.open_item(&item).unwrap(), KeyStore::File);
+        let protect = {
+            let pib = pib.clone();
+            std::thread::spawn(move || pib.protect_all())
+        };
+        pib.write_item(&item, KeyStore::File, &[7; 32], "").unwrap();
+        drop(lock);
+        protect.join().unwrap().unwrap();
+        assert_eq!(pib.new_keys().unwrap(), Some(KeyStore::OsKeyring));
+        assert_eq!(
+            pib.secret_custody(&name).unwrap(),
+            Some(KeyCustody::OsKeyring)
+        );
+        assert_eq!(pib.secret(&name).unwrap().unwrap().as_slice(), &[7u8; 32]);
     }
 
     fn now_ns() -> u64 {
