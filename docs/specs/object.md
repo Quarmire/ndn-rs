@@ -515,3 +515,42 @@ a piece redesign would not remove; the piece path alone (m1 put + value) is 1.50
 Against the restated gate's "≤ 2× heap" for values over 64 KiB, m1 is inside at 1 MiB (1.95×,
 1.71×) and outside at 64 KiB (3.30×, 2.94×). Until the owner decides, nothing outside ndn-sim
 depends on the piece format.
+
+#### After the policy-path pass (SHAPES-DATA-CORE §13.3a)
+
+The table above is the before. After (ndn-rs `39646196`: held-context map with 4 shards,
+memoised certificate-hop signatures, the judge reusing admission's step 2 at its trust
+generation, `Objects::admit_authenticated`, and the review fix moving every key's
+generation on a dropped certificate): same `store_cost`, release, 200 rounds, same machine
+(AMD EPYC 7532, 64 threads), loadavg 6.93 / 8.51 / 8.55 before, 6.64 / 8.40 / 8.51 after.
+The load is lower than the before run's; the phase profile (§13.3a) separates what the
+changes removed from what the load did.
+
+| Store | Size | heap put+kept | stage-2 path | m1 total | m1 put | m1 admit | m1 judge | m1 heads | m1 value |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| MemoryStore | 1 KiB | 68.0 / 146.6 | 115.7 / 174.3 | 242.4 / 545.6 | 103.0 / 220.0 | 105.7 / 245.0 | 17.6 / 44.6 | 6.8 / 16.0 | 6.8 / 15.4 |
+| MemoryStore | 64 KiB | 259.7 / 347.0 | 417.7 / 579.3 | 513.8 / 899.0 | 282.6 / 401.0 | 90.2 / 197.2 | 13.2 / 40.0 | 6.2 / 10.5 | 119.4 / 169.4 |
+| MemoryStore | 1 MiB | 3,233.7 / 10,450.1 | 5,740.0 / 13,653.9 | 5,949.4 / 12,773.8 | 3,449.3 / 9,615.4 | 96.5 / 215.1 | 15.0 / 57.3 | 6.8 / 15.7 | 2,366.9 / 3,680.7 |
+| fjall | 1 KiB | 90.8 / 178.7 | 164.1 / 11,016.7 | 317.0 / 6,082.4 | 154.4 / 5,827.7 | 123.5 / 269.0 | 20.9 / 49.8 | 7.0 / 16.3 | 9.6 / 23.1 |
+| fjall | 64 KiB | 354.5 / 515.1 | 587.2 / 7,175.2 | 711.9 / 5,153.9 | 414.8 / 4,641.5 | 111.3 / 228.2 | 17.6 / 72.3 | 6.6 / 16.0 | 152.7 / 203.5 |
+| fjall | 1 MiB | 4,618.0 / 11,415.7 | 7,717.3 / 25,676.9 | 7,548.2 / 12,800.0 | 4,590.7 / 9,826.4 | 125.4 / 273.2 | 19.4 / 52.6 | 7.1 / 16.4 | 2,821.8 / 4,569.0 |
+
+`ledger reserve`: MemoryStore 4.6 / 12.3, fjall 20.8 / 21,659.0. `Store::insert` + `fetch` of
+1 KiB: MemoryStore 9.8 / 58.3, fjall 40.3 / 93.4.
+
+Ratios to heap, medians, before → after:
+
+| Store | Size | m1 total | stage-2 path | m1 put + value (no authority) |
+|---|---|---:|---:|---:|
+| MemoryStore | 1 KiB | 7.53× → 3.56× | 1.39× → 1.70× | 1.36× → 1.61× |
+| MemoryStore | 64 KiB | 3.30× → 1.98× | 1.56× → 1.61× | 1.50× → 1.55× |
+| MemoryStore | 1 MiB | 1.95× → 1.84× | 1.79× → 1.78× | 1.80× → 1.80× |
+| fjall | 1 KiB | 6.45× → 3.49× | 1.51× → 1.81× | 1.61× → 1.81× |
+| fjall | 64 KiB | 2.94× → 2.01× | 1.62× → 1.66× | 1.57× → 1.60× |
+| fjall | 1 MiB | 1.71× → 1.63× | 1.65× → 1.67× | 1.58× → 1.61× |
+
+The authority's work (admit + judge + heads) is now ≈ 0.11–0.15 ms per version (was
+0.48–0.54 ms). 64 KiB is at ≈ 2× heap on both stores; 1 MiB did not regress. 1 KiB stays
+≈ 3.5×: the floor there is one Ed25519 signature in `put` plus two verifications of it (the
+ledger's `signed`, build note 14, and step 2 at admission), each a required check of a
+different layer, against heap's one signature.
