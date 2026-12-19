@@ -234,27 +234,21 @@ pub(crate) fn recipient_key(
     device: &Name,
 ) -> Result<RecipientKey, SealError> {
     let name = recipient_secret_name(device);
-    let kept = store.secret(&name).map_err(|e| SealError::Store {
+    let kept = match store.secret(&name) {
+        Ok(Some(kept)) => Ok(kept),
+        Ok(None) => store.keep_secret(name.clone(), RecipientKey::generate().expose()),
+        Err(e) => Err(e),
+    }
+    .map_err(|e| SealError::Store {
         name: name.clone(),
         reason: e.to_string(),
     })?;
-    if let Some(kept) = kept {
-        let mut secret =
-            <[u8; 32]>::try_from(kept.as_slice()).map_err(|_| SealError::BadSecret {
-                name,
-                len: kept.len(),
-            })?;
-        let key = RecipientKey::from_bytes(secret);
-        secret.zeroize();
-        return Ok(key);
-    }
-    let key = RecipientKey::generate();
-    store
-        .put_secret(name.clone(), key.expose())
-        .map_err(|e| SealError::Store {
-            name,
-            reason: e.to_string(),
-        })?;
+    let mut secret = <[u8; 32]>::try_from(kept.as_slice()).map_err(|_| SealError::BadSecret {
+        name,
+        len: kept.len(),
+    })?;
+    let key = RecipientKey::from_bytes(secret);
+    secret.zeroize();
     Ok(key)
 }
 
@@ -1005,6 +999,48 @@ mod tests {
         assert_ne!(other.public(), public, "one per device");
     }
 
+    /// Two key stores on one PIB (the agent and a CLI), each asked from
+    /// several threads at once, answer one recipient key: the one the PIB
+    /// keeps. A key answered but then replaced would publish a public half
+    /// no grant opens after a restart.
+    #[test]
+    fn concurrent_first_uses_answer_the_one_key_kept() {
+        use std::sync::{Arc, Barrier};
+        let identity = n("/alice");
+        let device = n("/alice/laptop");
+        for round in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            ndn_security::FilePib::create(dir.path(), None, ndn_security::KeyStore::File).unwrap();
+            let sms: Vec<_> = (0..2)
+                .map(|_| {
+                    Arc::new(
+                        SecurityManager::auto_init(&identity, dir.path(), None)
+                            .unwrap()
+                            .0,
+                    )
+                })
+                .collect();
+            let barrier = Arc::new(Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|i| {
+                    let (sm, barrier, device) = (
+                        Arc::clone(&sms[i % 2]),
+                        Arc::clone(&barrier),
+                        device.clone(),
+                    );
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        recipient_key(&sm, &device).unwrap().public()
+                    })
+                })
+                .collect();
+            let answered: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let (restarted, _) = SecurityManager::auto_init(&identity, dir.path(), None).unwrap();
+            let kept = recipient_key(&restarted, &device).unwrap().public();
+            assert!(answered.iter().all(|p| *p == kept), "round {round}");
+        }
+    }
+
     #[test]
     fn sealed_secrets_cover_the_heap_seal_key() {
         use ndn_security::keeper::{KeyStore, MemoryKeeper, SecretKeeper};
@@ -1061,7 +1097,7 @@ mod tests {
     fn a_recipient_secret_of_the_wrong_length_is_refused_not_replaced() {
         let sm = SecurityManager::new();
         let device = n("/alice/laptop");
-        sm.put_secret(recipient_secret_name(&device), &[1u8; 31])
+        sm.keep_secret(recipient_secret_name(&device), &[1u8; 31])
             .unwrap();
         let Err(err) = recipient_key(&sm, &device) else {
             panic!("a secret of 31 octets is not a recipient key");

@@ -186,7 +186,7 @@ impl SecurityManager {
         Arc::clone(&self.cert_cache)
     }
 
-    /// The secret kept under `name` ([`put_secret`](Self::put_secret)):
+    /// The secret kept under `name` ([`keep_secret`](Self::keep_secret)):
     /// key material that is not a signing key, such as a device's X25519
     /// recipient secret. Read from the PIB this manager was loaded from when
     /// this run has not kept it; `Ok(None)` when neither holds it. A secret
@@ -206,17 +206,29 @@ impl SecurityManager {
         Ok(Some(stored))
     }
 
-    /// Keep `secret` under `name` with the keys: in memory for this run,
-    /// and in the PIB this manager was loaded from
+    /// The secret kept under `name`, keeping `secret` there when none is:
+    /// in memory for this run, and in the PIB this manager was loaded from
     /// ([`from_pib`](Self::from_pib), [`auto_init`](Self::auto_init)), so a
-    /// later run reads it back. Fails only when the PIB cannot store it.
-    pub fn put_secret(&self, name: Name, secret: &[u8]) -> Result<(), TrustError> {
-        if let Some(pib) = &self.pib {
-            pib.store_secret(&name, secret)?;
+    /// later run reads it back. A secret kept already, by this run or by
+    /// another process on the PIB, is answered and never replaced: the PIB
+    /// checks and stores in one critical section
+    /// ([`FilePib::store_new_secret`](crate::pib::FilePib::store_new_secret)),
+    /// so concurrent first uses all answer the one secret kept. Fails when the
+    /// PIB cannot store `secret` or cannot open the one it holds.
+    pub fn keep_secret(
+        &self,
+        name: Name,
+        secret: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, TrustError> {
+        if let Some(s) = self.secrets.get(&name) {
+            return Ok(s.clone());
         }
-        self.secrets
-            .insert(name, zeroize::Zeroizing::new(secret.to_vec()));
-        Ok(())
+        let kept = match &self.pib {
+            Some(pib) => pib.store_new_secret(&name, secret)?,
+            None => None,
+        }
+        .unwrap_or_else(|| zeroize::Zeroizing::new(secret.to_vec()));
+        Ok(self.secrets.entry(name).or_insert(kept).clone())
     }
 
     /// Generate a new Ed25519 key pair from a random seed and store it.
@@ -673,7 +685,7 @@ impl SecurityManager {
 
     /// The node key `key_name` first, then the PIB's other signing
     /// identities, then its trust anchors; the PIB keeps the manager's
-    /// secrets ([`put_secret`](Self::put_secret)).
+    /// secrets ([`keep_secret`](Self::keep_secret)).
     fn from_pib_key(pib: &crate::pib::FilePib, key_name: &Name) -> Result<Self, TrustError> {
         let mut mgr = SecurityManager::new();
         mgr.pib = Some(pib.clone());
@@ -1293,7 +1305,12 @@ mod tests {
             SecurityManager::auto_init(&identity, crate::pib::file_keys_at(&pib_path), None)
                 .unwrap();
         assert_eq!(first.secret(&name).unwrap(), None);
-        first.put_secret(name.clone(), &[7; 32]).unwrap();
+        first.keep_secret(name.clone(), &[7; 32]).unwrap();
+        assert_eq!(
+            *first.keep_secret(name.clone(), &[8; 32]).unwrap(),
+            vec![7u8; 32],
+            "a kept secret is answered, never replaced"
+        );
         assert_eq!(
             first.secret(&name).unwrap().as_deref().map(Vec::as_slice),
             Some(&[7u8; 32][..])
@@ -1321,7 +1338,7 @@ mod tests {
             assert_eq!(mode & 0o077, 0, "owner-only");
         }
         let memory = SecurityManager::new();
-        memory.put_secret(name.clone(), &[1; 32]).unwrap();
+        memory.keep_secret(name.clone(), &[1; 32]).unwrap();
         assert!(memory.secret(&name).unwrap().is_some());
         assert!(SecurityManager::new().secret(&name).unwrap().is_none());
     }
