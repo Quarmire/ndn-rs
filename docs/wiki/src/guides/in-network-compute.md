@@ -127,7 +127,11 @@ When the consumer holds no routable name, use `function_reflexive` instead: the
 invocation Interest carries an unpredictable reflexive name, and the node
 Interests the parameters back along the reverse path the Interest arrived on, so
 the consumer answers without registering any prefix. This relies on the
-forwarders on the path supporting reflexive forwarding.
+forwarders on the path supporting reflexive forwarding. The reflexive name must
+have the reserved form `/rfx/<nonce…>` (`ndn_packet::random_reflexive_name`
+mints `/rfx/<16 random octets>`): a forwarder installs no reverse route for any
+other name — under `/localhost`, `/localhop`, or a routable prefix — nor where its
+FIB routes the name toward another face (W-RF-8).
 
 ## Testing
 

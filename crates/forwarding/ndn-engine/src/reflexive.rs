@@ -20,6 +20,13 @@
 //!   frees on satisfy.
 //! - **W-RF-4 per-face cap.** Installs beyond `max_per_face` are refused.
 //! - **W-RF-6 monotonic face identity.** Routes store a [`FaceId`], never recycled.
+//! - **W-RF-8 reserved form, no shadowing.** Only a name of the reserved form
+//!   `/rfx/<nonce…>` ([`is_reflexive_form`]) installs a reverse route — never a
+//!   name under `/localhost`, `/localhop` or a routable prefix — and none is
+//!   installed where the FIB holds an entry at or above the name toward another
+//!   face. A face held to rights (`Face::restricted`) installs one only where
+//!   its rights allow, checked and installed under the RIB's rights gate; a face
+//!   no longer in the face table installs none.
 
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
@@ -207,32 +214,40 @@ impl ReflexiveTable {
 
     /// Remove the route for `reflexive_name` (e.g. on satisfy). No-op if absent.
     pub fn remove(&self, reflexive_name: &Name) {
-        if let Some(route) = self.routes.get(reflexive_name) {
-            self.routes.remove(reflexive_name);
+        if let Some(route) = self.routes.remove_if(reflexive_name, |_| true) {
             self.decrement(route.face_id);
             self.live.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
-    /// Drop every route pointing at `face_id` (face teardown).
+    /// Drop every route pointing at `face_id` (face teardown). Each route is
+    /// counted out only by whoever actually removed it (a sweep may race).
     pub fn remove_face(&self, face_id: FaceId) {
-        let mut removed = 0;
         for (name, route) in self.routes.dump() {
-            if route.face_id == face_id {
-                self.routes.remove(&name);
-                removed += 1;
+            if route.face_id == face_id
+                && self
+                    .routes
+                    .remove_if(&name, |now| Arc::ptr_eq(now, &route))
+                    .is_some()
+            {
+                self.decrement(face_id);
+                self.live.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        self.per_face.remove(&face_id);
-        self.live.fetch_sub(removed, Ordering::Relaxed);
+        // Nothing of the face's is left (unless installed meanwhile).
+        self.per_face.remove_if(&face_id, |_, c| *c == 0);
     }
 
     /// Drop expired routes (as of `now_ns`, epoch ns). Returns the number removed.
     pub fn sweep(&self, now: u64) -> usize {
         let mut removed = 0;
         for (name, route) in self.routes.dump() {
-            if route.expiry_ns <= now {
-                self.routes.remove(&name);
+            if route.expiry_ns <= now
+                && self
+                    .routes
+                    .remove_if(&name, |current| Arc::ptr_eq(current, &route))
+                    .is_some()
+            {
                 self.decrement(route.face_id);
                 removed += 1;
             }
@@ -281,6 +296,19 @@ impl ReflexiveTable {
     }
 }
 
+/// Whether `name` has the reserved reflexive form (W-RF-8): a first generic
+/// component `rfx` and at least one component after it, as
+/// `ndn_packet::random_reflexive_name` mints (`/rfx/<16 random octets>`). A
+/// name of any other form — under `/localhost`, `/localhop`, or any routable
+/// prefix — installs no reverse route, so a reverse route can never take
+/// another producer's Interests.
+pub fn is_reflexive_form(name: &Name) -> bool {
+    let comps = name.components();
+    comps.len() >= 2
+        && comps[0].typ == ndn_packet::tlv_type::NAME_COMPONENT
+        && comps[0].value.as_ref() == b"rfx"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +323,37 @@ mod tests {
 
     fn name(s: &str) -> Name {
         s.parse().unwrap()
+    }
+
+    /// Sweeping, removing a face and re-installing at once never miscount:
+    /// each route is counted out exactly once, so the live count never wraps
+    /// and the table reads empty once nothing is left.
+    #[test]
+    fn racing_removals_count_each_route_once() {
+        let t = Arc::new(ReflexiveTable::new(cfg(1_000, Duration::from_secs(4))));
+        for round in 0..300u64 {
+            for i in 0..20 {
+                t.install(
+                    &name(&format!("/rfx/{round}/{i}")),
+                    FaceId(7),
+                    Duration::from_nanos(1),
+                    0,
+                );
+            }
+            let (a, b) = (Arc::clone(&t), Arc::clone(&t));
+            let sweeper = std::thread::spawn(move || {
+                a.sweep(u64::MAX);
+            });
+            let remover = std::thread::spawn(move || b.remove_face(FaceId(7)));
+            sweeper.join().unwrap();
+            remover.join().unwrap();
+            let live = t.status().live_routes;
+            assert_eq!(
+                live, 0,
+                "round {round}: live count {live} after every route went"
+            );
+            assert!(t.is_empty(), "round {round}: the table reads empty");
+        }
     }
 
     #[test]

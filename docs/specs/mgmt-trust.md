@@ -134,6 +134,9 @@ prune takes exclusively, so none survives a prune that follows a narrowing.
 not block long, must never call the prune or register a route on the same
 thread, and the host must release its own grant lock before calling the
 prune (holding it across deadlocks against the prune's calls to `allows`).
+Nor may `allows` wait on a thread that prunes or registers; it runs on the
+forwarder's async workers, so it never `block_on`s; an async host calls the
+synchronous prune through `spawn_blocking`.
 A face the forwarder opens for a restricted face inherits its rights; a
 face that does not exist may hold no route; a command from a face that
 closed before it was handled is refused `face-gone`. The Data

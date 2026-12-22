@@ -326,7 +326,7 @@ struct WithdrawnOnRead {
 impl FaceRegister for WithdrawnOnRead {
     fn allows(&self, name: &Name) -> bool {
         use std::sync::atomic::Ordering;
-        if !name.has_prefix(&n("/grant")) || self.gone.swap(true, Ordering::SeqCst) {
+        if !name.has_prefix(&n("/rfx/grant")) || self.gone.swap(true, Ordering::SeqCst) {
             return false;
         }
         let engine = self.engine.get().expect("set").clone();
@@ -361,13 +361,13 @@ async fn a_reflexive_route_racing_a_prune_does_not_survive_it() {
         FacePersistency::OnDemand,
     );
     let carrier = InterestBuilder::new(n("/prog/r"))
-        .reflexive_name(n("/grant/rfx"))
+        .reflexive_name(n("/rfx/grant/1"))
         .lifetime(Duration::from_secs(4))
         .build();
     racer_h.send(carrier).await.unwrap();
     assert!(recv(&net.program).await.is_some(), "the carrier went on");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    net.other.send(interest("/grant/rfx/x")).await.unwrap();
+    net.other.send(interest("/rfx/grant/1/x")).await.unwrap();
     assert!(
         recv(&racer_h).await.is_none(),
         "no reflexive route toward face {id} outlived the prune"
@@ -395,6 +395,58 @@ async fn a_fib_nexthop_beyond_rights_is_pruned() {
         hops,
         vec![PROGRAM],
         "only the restricted face's nexthop goes"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}
+
+/// Send `carrier` with ReflexiveName `rname` from `h` (its Interest routed to
+/// PROGRAM), then report whether a reverse route at `rname` was installed.
+async fn reflexive_installed(net: &Net, h: &InProcHandle, carrier: &str, rname: &str) -> bool {
+    let wire = InterestBuilder::new(n(carrier))
+        .reflexive_name(n(rname))
+        .lifetime(Duration::from_secs(4))
+        .build();
+    h.send(wire).await.unwrap();
+    let _ = recv(&net.program).await;
+    net.engine
+        .reflexive()
+        .lookup(&n(&format!("{rname}/probe")), 0)
+        .is_some()
+}
+
+/// Any face, a remote one included, installs no reverse route outside the
+/// reserved reflexive form `/rfx/<nonce…>`: not under `/localhost`, not over
+/// a routable prefix.
+#[tokio::test]
+async fn a_reflexive_name_must_have_the_reserved_form() {
+    let net = net().await;
+    let (remote, remote_h) = InProcFace::new_kind(FaceId(50), 64, ndn_transport::FaceKind::Udp);
+    net.engine.add_face(remote, CancellationToken::new());
+    assert!(
+        !reflexive_installed(&net, &remote_h, "/prog/a", "/localhost/nfd").await,
+        "a remote face installs no reverse route over /localhost/nfd"
+    );
+    assert!(
+        !reflexive_installed(&net, &net.other, "/prog/b", "/person/notes").await,
+        "nor over a routable prefix"
+    );
+    assert!(
+        reflexive_installed(&net, &net.other, "/prog/c", "/rfx/0123456789abcdef").await,
+        "the reserved form is installed"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}
+
+/// A reverse route never shadows a FIB entry toward another face.
+#[tokio::test]
+async fn a_reflexive_route_never_shadows_a_registered_prefix() {
+    let net = net().await;
+    net.engine.fib().add_nexthop(&n("/rfx/shared"), PROGRAM, 0);
+    assert!(
+        !reflexive_installed(&net, &net.other, "/prog/d", "/rfx/shared/x").await,
+        "a name under another face's registration is not taken"
     );
     net.shutdown.shutdown().await;
     drop(net.engine);

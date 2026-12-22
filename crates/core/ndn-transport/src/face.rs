@@ -293,6 +293,11 @@ pub enum FaceTrust {
 /// blocks new readers. Narrow the grants first, release the host's own grant
 /// lock, and only then call `prune_routes_beyond_rights`; holding that lock
 /// across the prune deadlocks against the prune's own calls to `allows`.
+/// Nor may `allows` wait on another thread that prunes or registers (a
+/// waiting writer blocks new readers, so that deadlocks too). It also runs on
+/// the forwarder's async worker threads, so it must never `block_on` or take
+/// a blocking lock another task holds across an await; and an async host
+/// calls the (synchronous) prune through `spawn_blocking`.
 pub trait FaceRegister: std::any::Any + Send + Sync {
     /// Whether the face may register `name` (beyond its local namespace).
     fn allows(&self, name: &ndn_packet::Name) -> bool;

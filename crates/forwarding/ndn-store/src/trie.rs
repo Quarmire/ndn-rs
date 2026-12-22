@@ -109,6 +109,13 @@ impl<V: Clone + Send + Sync + 'static> NameTrie<V> {
     }
 
     pub fn remove(&self, name: &Name) {
+        self.remove_if(name, |_| true);
+    }
+
+    /// Remove the value at `name` only if `doomed(&value)` holds, checked
+    /// under the leaf's write lock, and return it. A value replaced since the
+    /// caller looked is left alone (`None`).
+    pub fn remove_if(&self, name: &Name, doomed: impl FnOnce(&V) -> bool) -> Option<V> {
         // Remember the path so empty nodes can be pruned on the way back up.
         //
         // This used to clear `entry` and stop, leaving the node itself in its
@@ -128,21 +135,25 @@ impl<V: Clone + Send + Sync + 'static> NameTrie<V> {
                 node.children.get(component).map(Arc::clone)
             };
             match child {
-                None => return,
+                None => return None,
                 Some(c) => {
                     path.push((Arc::clone(&current), component.clone()));
                     current = c;
                 }
             }
         }
-        {
+        let taken = {
             let mut node = current.write().unwrap();
-            node.entry = None;
+            if !node.entry.as_ref().is_some_and(doomed) {
+                return None;
+            }
+            let taken = node.entry.take();
             if !node.children.is_empty() {
                 // Still needed as an interior node on some other name's path.
-                return;
+                return taken;
             }
-        }
+            taken
+        };
         drop(current);
         // Walk back up dropping nodes that now hold neither a value nor any
         // children. Stop at the first one that is still needed. Locks are
@@ -165,6 +176,7 @@ impl<V: Clone + Send + Sync + 'static> NameTrie<V> {
             }
             parent_node.children.remove(&component);
         }
+        taken
     }
 
     /// Total nodes currently allocated, excluding the root.

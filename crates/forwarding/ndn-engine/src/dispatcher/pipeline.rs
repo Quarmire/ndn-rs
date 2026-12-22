@@ -324,29 +324,42 @@ impl PacketDispatcher {
             && let Some(rname) = i.reflexive_name()
         {
             let lifetime = i.lifetime().unwrap_or(Duration::from_millis(4000));
+            let rname: &ndn_packet::Name = rname.as_ref();
+            // W-RF-8: only the reserved form `/rfx/<nonce…>` is a reflexive
+            // name (never `/localhost`, `/localhop` or a routable prefix), and a
+            // reverse route never shadows a FIB entry toward another face.
+            let reserved = crate::reflexive::is_reflexive_form(rname);
+            let shadows = reserved
+                && self
+                    .strategy
+                    .fib
+                    .lpm_with_depth(rname)
+                    .is_some_and(|(depth, entry)| {
+                        depth > 0 && entry.nexthops.iter().any(|h| h.face_id != ctx.face_id)
+                    });
             // A restricted face installs a reverse route only where its rights
-            // let it register: a reflexive name is a route like any other, and
-            // must not capture another producer's prefix. The check and the
-            // install run under the RIB's rights gate, so a prune of routes
-            // beyond rights never falls between them.
-            // An absent face (gone since this Interest was read) is refused.
+            // let it register. The check and the install run under the RIB's
+            // rights gate, so a prune of routes beyond rights never falls
+            // between them. An absent face (gone since this Interest was read)
+            // installs nothing.
             let face = self.face_table.get(ctx.face_id);
             let install = || {
                 self.reflexive
-                    .install(rname.as_ref(), ctx.face_id, lifetime, ctx.arrival)
+                    .install(rname, ctx.face_id, lifetime, ctx.arrival)
             };
             let installed = match face.as_ref().map(|f| f.rights()) {
+                _ if !reserved || shadows => None,
                 None => None,
                 Some(None) => Some(install()),
                 Some(Some(rights)) => self
                     .rib
-                    .under_rights_gate(|| rights.may_register(rname.as_ref()).then(install)),
+                    .under_rights_gate(|| rights.may_register(rname).then(install)),
             };
             match installed {
                 None => debug!(
                     target: t::FWD_PIPELINE,
                     face = %ctx.face_id,
-                    "reflexive route refused (beyond the face's rights)"
+                    "reflexive route refused (not the reserved /rfx form, shadows a FIB entry, the face is gone, or beyond its rights)"
                 ),
                 Some(false) => debug!(
                     target: t::FWD_PIPELINE,
@@ -992,7 +1005,7 @@ impl PacketDispatcher {
                     self.rib
                         .add_checked(&pa.announced_prefix, route, &self.strategy.fib, |p| {
                             face.as_ref()
-                                .is_none_or(|f| f.rights().is_none_or(|r| r.may_register(p)))
+                                .is_some_and(|f| f.rights().is_none_or(|r| r.may_register(p)))
                         });
                 if !learned {
                     debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: announcement beyond the face's rights, no route installed");
