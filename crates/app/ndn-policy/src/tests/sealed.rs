@@ -404,7 +404,8 @@ async fn a4_extended(caps: Caps) {
     ));
     assert_eq!(d.policy.tombstones_of(&pp.k1.digest(), KIND_KEY), 1);
     assert_eq!(d.policy.tombstones_of(&pp.k1.digest(), KIND_POL), 1);
-    // The root keeps K1's acl and key bodies until its run is done.
+    // The root keeps K1's acl and key bodies until its run is done: past `ratify` (RK4
+    // copies the key packets), until `reissued`.
     root.policy.refresh().await.unwrap();
     assert!(valid(&root.policy.authenticated_owner(&kp).await));
     let claim = root.claim(&p.pid).await;
@@ -426,6 +427,11 @@ async fn a4_extended(caps: Caps) {
             .recorded_kind(&pp.k1.digest(), RecordBound::default(), KIND_KEY)
             .contains(kp.name())
     );
+    assert!(
+        valid(&root.policy.authenticated_owner(&kp).await),
+        "after ratify the root still holds K1's key body"
+    );
+    root.policy.reissued(&[pp.k1.digest()]).unwrap();
     assert!(matches!(
         root.policy.authenticated_owner(&kp).await,
         Verdict::Unproven { .. }
@@ -510,4 +516,19 @@ async fn pa39_a4_extended_to_acl_and_key() {
 #[ignore = "release mode at Caps::DEFAULT: cargo test --release -p ndn-policy --lib -- --ignored default_caps"]
 async fn pa39_at_default_caps() {
     a4_extended(Caps::DEFAULT).await;
+}
+
+/// pa38, P1: a merge whose parents name `A′` and another list `B` passes with `P_ACL` = `A′`
+/// when `A′` supersedes `B` (a list supersedes itself; RK5's second round); a parent
+/// without a list still counts as different, so `A′` must then be reached too.
+#[test]
+fn pa38_a_list_supersedes_itself() {
+    use crate::lineage::{supersedes, to_reach};
+    let (a, b) = (n("/o/a"), n("/o/b"));
+    let parents = |x: &Name| (*x == a).then(|| vec![b.clone()]);
+    let both: std::collections::BTreeSet<Option<&Name>> =
+        [Some(&a), Some(&b)].into_iter().collect();
+    assert!(supersedes(&a, &to_reach(&a, &both), parents));
+    let missing: std::collections::BTreeSet<Option<&Name>> = [None, Some(&a)].into_iter().collect();
+    assert!(!supersedes(&a, &to_reach(&a, &missing), parents));
 }

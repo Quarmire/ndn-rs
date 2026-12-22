@@ -1146,18 +1146,8 @@ impl EncKeys {
             return Err(bad_point("the list version's tag key"));
         }
         // U4: candidates in order, person keys of the namespace only.
-        let mut candidates: Vec<Name> = Vec::new();
-        if let Some(ns) = &history.namespace {
-            let listed = history.current.iter().chain(&history.known).cloned();
-            let held = self.held()?.into_iter().map(|(k, _)| k);
-            for k in listed.chain(held) {
-                if is_enc_key_name(ns, &k) && !candidates.contains(&k) {
-                    candidates.push(k);
-                }
-            }
-        }
         let mut found = None;
-        for k in candidates {
+        for k in self.candidates(history)? {
             let Some(secret) = self.secret(&k)? else {
                 continue;
             };
@@ -1193,6 +1183,48 @@ impl EncKeys {
         })?;
         tracing::debug!(target: "ndn::security", key = %key, "unwrap");
         Ok((key, ck))
+    }
+
+    /// U4's candidates, in order: `history.current`, `history.known`, then any other held key
+    /// `<history.namespace>/32=enc/KEY/<id>`; never a delivery or escrow key.
+    fn candidates(&self, history: &EncHistory) -> Result<Vec<Name>, Refused> {
+        let mut out: Vec<Name> = Vec::new();
+        if let Some(ns) = &history.namespace {
+            let listed = history.current.iter().chain(&history.known).cloned();
+            let held = self.held()?.into_iter().map(|(k, _)| k);
+            for k in listed.chain(held) {
+                if is_enc_key_name(ns, &k) && !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The reader tags (D4.5) of U4's held candidates under the list version's tag key
+    /// `t_pub`, in U4's order: where this person's key packets under that version would lie
+    /// (`/<O>/32=key/<lid>/<A vd>/<B>`). Only this person's private keys are used, so it tests
+    /// no other person. `FixRequest` 14 for a non-canonical or low-order `t_pub`.
+    pub fn reader_tags(
+        &self,
+        history: &EncHistory,
+        t_pub: &[u8; 32],
+    ) -> Result<Vec<[u8; READER_TAG_LEN]>, Refused> {
+        if !point_shape_ok(t_pub) {
+            return Err(bad_point("the list version's tag key"));
+        }
+        let mut out = Vec::new();
+        for k in self.candidates(history)? {
+            let Some(secret) = self.secret(&k)? else {
+                continue;
+            };
+            let shared = MontgomeryPoint(*t_pub).mul_clamped(*secret.expose());
+            out.push(
+                tag_of(&shared, t_pub, &secret.public())
+                    .ok_or_else(|| bad_point("the list version's tag key"))?,
+            );
+        }
+        Ok(out)
     }
 
     /// U4's refusal when no candidate's tag matches.

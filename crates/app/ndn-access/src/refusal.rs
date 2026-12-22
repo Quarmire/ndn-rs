@@ -151,11 +151,91 @@ pub(crate) fn no_list(why: impl std::fmt::Display) -> Refused {
     )
 }
 
-/// A failure of this device (`FixLocal` 1): the random source or the store.
+/// `FixLocal` 64: a failure of this device (the random source, its own store, its own
+/// context missing).
 pub(crate) fn local(why: impl std::fmt::Display) -> Refused {
     refused(
         NextStep::FixLocal,
-        1,
+        64,
         format!("{why}; repair this device's platform or store and try again"),
+    )
+}
+
+/// `RetryLater` 68: no in-force head of the policy may be merged yet (each was admitted after
+/// this device's last `Policy::refresh`, A2's gate).
+pub(crate) fn refresh_first(pid: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        68,
+        format!(
+            "no head of the policy {pid} may be merged yet: each arrived after this device's \
+             last refresh; call Policy::refresh, then try again"
+        ),
+    )
+}
+
+/// `RetryLater` 67: something this call needs is not held here yet (a reader's context or
+/// key certificate, the policy); names what to fetch.
+pub(crate) fn not_held(want: &[ndn_packet::Name]) -> Refused {
+    let names: Vec<String> = want.iter().map(ToString::to_string).collect();
+    refused(
+        NextStep::RetryLater,
+        67,
+        format!(
+            "{} not held here yet; fetch it, then call wrap_pending (or try again)",
+            names.join(", ")
+        ),
+    )
+}
+
+/// `AskOwner` 67: a reader only some of the merged lists carry; the person confirms them
+/// by listing them in the next `change_list` (L5, RK5).
+pub(crate) fn confirm(person: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        67,
+        format!(
+            "confirm: {person} was added by only some of the merged lists, so it is not \
+             listed; list it in change_list to add it"
+        ),
+    )
+}
+
+/// `RetryLater` 2 (`enc-grant-missing`, ndn-security's reason): this device does not hold its
+/// person's current key.
+pub(crate) fn grant_missing(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        2,
+        format!(
+            "enc-grant-missing: {why}; the root device grants the person's current key at its \
+             next catch-up, then try again"
+        ),
+    )
+}
+
+/// `UseOtherDevice` 1: a list version only another device of the person can open (L4).
+pub(crate) fn other_device(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::UseOtherDevice,
+        1,
+        format!("{why}; do this on a device that holds the key it is wrapped to"),
+    )
+}
+
+/// `AskOwner` 68: a listed reader whose recorded key Name is empty or no longer their
+/// current key; `wrap_pending` never wraps to another key (L3).
+pub(crate) fn confirm_key(
+    person: &ndn_packet::Name,
+    recorded: &ndn_packet::Name,
+    current: &ndn_packet::Name,
+) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        68,
+        format!(
+            "{person}'s packet is recorded for the key {recorded:?} but their current key is \
+             {current}; call change_list to list them again"
+        ),
     )
 }

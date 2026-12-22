@@ -4,15 +4,274 @@
 //! version (`/<O>/32=acl/<lid>/162=<vd>`) carries a fresh tag key and its reader list sealed
 //! under a fresh content key (CK), and one key packet per reader
 //! (`/<O>/32=key/<lid>/<A vd>/<B>/162=<vd>`) wraps that CK to the reader person's KeyRole-3
-//! key. `P_ACL` names the current list version; values are sealed under it.
+//! key. `P_ACL` names the current list version; values are sealed under it ([`Access::seal`])
+//! and opened through a [`KeyOpener`] ([`Access::open_value`]). [`LocalOpener`] is the
+//! in-process opener (U0–U6). Hold proofs let a holder forget a payload others keep.
 
+mod keys;
+mod lists;
+mod opener;
 mod refusal;
+mod rekey;
+mod seal;
 pub mod wire;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ndn_object::{Draft, Envelope, Objects, Value, VersionName, envelope};
+use ndn_packet::Name;
+use ndn_policy::{Policy, PolicyBody, PolicyId, Verdict};
+use ndn_refusal::{NextStep, Reason, Refused};
+use ndn_signer::{Claim, KeyOpener, OpenedKey, PacketSigner, StreamLedger, Unwrapped};
+use parking_lot::Mutex;
+
+pub use keys::{KeyAnswer, PersonKeys, Reader, ValidatorPersonKeys};
+pub use lists::REFRESH;
+pub use lists::{Changed, Readers};
+pub use opener::LocalOpener;
+pub use rekey::Reissued;
+pub use seal::{Opened, Sealed};
 pub use wire::{
-    Acl, AskName, From, KeyName, ListName, ReaderEntry, ReaderList, held_answer,
-    key_list_prefix, lid_of, list_prefix,
+    Acl, AskName, From, KeyName, ListName, ReaderEntry, ReaderList, held_answer, key_list_prefix,
+    lid_of, list_prefix,
 };
+
+/// The most drafts signed in one `put_many`.
+const BATCH: usize = 64;
+
+/// What a step that may wait came to: a value, or the Names to fetch first.
+pub(crate) enum Got<T> {
+    Yes(T),
+    Want(Vec<Name>),
+}
+
+/// Access lists, sealing and hold proofs for one device (`docs/specs/access.md`).
+pub struct Access {
+    pub(crate) policy: Arc<Policy>,
+    pub(crate) objects: Arc<Objects>,
+    pub(crate) signer: Arc<dyn PacketSigner>,
+    pub(crate) keys: Arc<dyn PersonKeys>,
+    pub(crate) opener: Arc<dyn KeyOpener>,
+    instance: [u8; 16],
+    claims: Mutex<HashMap<Name, Claim>>,
+}
+
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Access")
+            .field("person", self.objects.writer())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Access {
+    /// Access over this device's `policy` and `objects`; `signer` signs `HELD` answers and
+    /// proof asks, `keys` resolves readers' keys, `opener` opens this person's key packets.
+    pub fn open(
+        policy: Arc<Policy>,
+        objects: Arc<Objects>,
+        signer: Arc<dyn PacketSigner>,
+        keys: Arc<dyn PersonKeys>,
+        opener: Arc<dyn KeyOpener>,
+    ) -> Result<Self, Refused> {
+        let mut instance = [0u8; 16];
+        getrandom::getrandom(&mut instance)
+            .map_err(|e| refusal::local(format_args!("the system random source failed ({e})")))?;
+        Ok(Access {
+            policy,
+            objects,
+            signer,
+            keys,
+            opener,
+            instance,
+            claims: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// This device's person (the writer of its versions).
+    pub(crate) fn person(&self) -> &Name {
+        self.objects.writer()
+    }
+
+    /// This device's claim on the stream (its key, `pid`), taken once.
+    pub(crate) async fn claim(&self, pid: &Name) -> Result<Claim, Refused> {
+        if let Some(c) = self.claims.lock().get(pid) {
+            return Ok(c.clone());
+        }
+        let c = self
+            .objects
+            .ledger()
+            .claim(self.objects.key_digest(), pid, self.instance)
+            .await?;
+        self.claims.lock().insert(pid.clone(), c.clone());
+        Ok(c)
+    }
+
+    /// Sign `drafts` in order, in batches of ≤ 64, store them and admit each into the policy
+    /// (its own versions are judged like any other).
+    pub(crate) async fn put(&self, drafts: Vec<Draft>) -> Result<Vec<VersionName>, Refused> {
+        let mut out = Vec::with_capacity(drafts.len());
+        let mut it = drafts.into_iter().peekable();
+        while it.peek().is_some() {
+            let batch: Vec<Draft> = it.by_ref().take(BATCH).collect();
+            for v in self.objects.put_many(batch).await? {
+                let wire = self.wire(v.name())?.ok_or_else(|| {
+                    refusal::local(format_args!("{} was put and is not held", v.name()))
+                })?;
+                self.policy.admit(wire).await?;
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The held copy of the version Name `n`.
+    pub(crate) fn wire(&self, n: &Name) -> Result<Option<Bytes>, Refused> {
+        self.objects.store().fetch(n)
+    }
+
+    /// The envelope of the held version `n`.
+    pub(crate) fn envelope_of(&self, n: &Name) -> Result<Option<Envelope>, Refused> {
+        envelope_of(&self.objects, n)
+    }
+
+    /// `p`'s in-force heads and their bodies.
+    pub(crate) async fn heads(
+        &self,
+        p: &PolicyId,
+    ) -> Result<Vec<(VersionName, PolicyBody)>, Refused> {
+        let mut out = Vec::new();
+        for h in self.policy.policy_heads(p).await? {
+            let b = self.policy.body(&h).await?;
+            out.push((h, b));
+        }
+        Ok(out)
+    }
+
+    /// A list version's `ACL`, authenticated as its owner's (U3).
+    pub(crate) async fn list_value(&self, a: &ListName) -> Result<Got<Acl>, Refused> {
+        list_value(&self.policy, &self.objects, a).await
+    }
+
+    /// This person's key packet under list version `a`, opened (V3: the copies are tried in
+    /// order and the first that opens wins, so one unwrap when one copy is held). Every copy
+    /// under every tag is tried (RK4 re-signs at the same prefix, so an out-of-force copy may
+    /// sit beside an in-force one): the first `Key`; else, if any copy was `Unproven`, the
+    /// union of their wants; else the last refusal. `Ok(None)` when no packet under any of
+    /// this person's tags is held here; `tags` names them.
+    pub(crate) async fn open_own(
+        &self,
+        a: &ListName,
+        acl: &Acl,
+    ) -> Result<(Option<Got<OpenedKey>>, Vec<[u8; 16]>), Refused> {
+        let tags = self.opener.tags(&acl.tag_key).await?;
+        let mut want: Vec<Name> = Vec::new();
+        let mut unproven = false;
+        let mut refused = None;
+        for tag in &tags {
+            let prefix = a.key_prefix(tag);
+            for full in self.objects.store().held(&prefix) {
+                if full.len() != prefix.len() + 2 {
+                    continue;
+                }
+                let Some(wire) = self.objects.store().fetch(&full)? else {
+                    continue;
+                };
+                match self.opener.unwrap(&wire).await {
+                    Ok(Unwrapped::Key(k)) => return Ok((Some(Got::Yes(k)), tags)),
+                    Ok(Unwrapped::Unproven { want: w }) => {
+                        unproven = true;
+                        for n in w {
+                            if !want.contains(&n) {
+                                want.push(n);
+                            }
+                        }
+                    }
+                    Err(e) => refused = Some(e),
+                }
+            }
+        }
+        if unproven {
+            return Ok((Some(Got::Want(want)), tags));
+        }
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        Ok((None, tags))
+    }
+
+    /// Open list version `a` with this person's packet: its CK and reader list. `Err` with
+    /// `none` when no packet of this person is held under it.
+    pub(crate) async fn open_list(
+        &self,
+        a: &ListName,
+        none: impl FnOnce(&[[u8; 16]]) -> Refused,
+    ) -> Result<Got<(OpenedKey, Acl, ReaderList)>, Refused> {
+        let acl = match self.list_value(a).await? {
+            Got::Yes(acl) => acl,
+            Got::Want(w) => return Ok(Got::Want(w)),
+        };
+        let ck = match self.open_own(a, &acl).await? {
+            (Some(Got::Yes(ck)), _) => ck,
+            (Some(Got::Want(w)), _) => return Ok(Got::Want(w)),
+            (None, tags) => return Err(none(&tags)),
+        };
+        let rl = acl.open(&ck, a)?;
+        Ok(Got::Yes((ck, acl, rl)))
+    }
+
+    /// The distinct `P_ACL`s of `heads`, `None` for a head without one.
+    pub(crate) fn acls(heads: &[(VersionName, PolicyBody)]) -> Vec<Option<Name>> {
+        let mut out: Vec<Option<Name>> = heads.iter().map(|(_, b)| b.acl.clone()).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// This device holds the person key whose X25519 public is `public`: a random tag key's
+    /// tag for it is among this person's tags (the opener computes them from private keys).
+    pub(crate) async fn holds_key(&self, public: &[u8; 32]) -> Result<bool, Refused> {
+        let t = ndn_security::RecipientKey::generate();
+        let want = ndn_security::reader_tag_for(t.expose(), public)?;
+        Ok(self.opener.tags(&t.public()).await?.contains(&want))
+    }
+}
+
+/// Whether `e` is `class` `n`.
+pub(crate) fn is(e: &Refused, class: NextStep, n: u8) -> bool {
+    e.reason == Reason::new(class, n)
+}
+
+/// The envelope of the held version `n`.
+pub(crate) fn envelope_of(objects: &Objects, n: &Name) -> Result<Option<Envelope>, Refused> {
+    objects.store().fetch(n)?.map(|w| envelope(&w)).transpose()
+}
+
+/// A list version's `ACL`, authenticated as its owner's (U3: steps 1–3 and 5, held whole).
+pub(crate) async fn list_value(
+    policy: &Policy,
+    objects: &Objects,
+    a: &ListName,
+) -> Result<Got<Acl>, Refused> {
+    let v = VersionName::parse(a.name())?;
+    match policy.authenticated_owner(&v).await {
+        Verdict::Valid => {}
+        Verdict::Unproven { want, .. } => return Ok(Got::Want(want)),
+        Verdict::Refused(e) => return Err(e),
+    }
+    match objects.value(&v, None).await {
+        Ok(Value::Plain(b)) => Ok(Got::Yes(Acl::decode(&b)?)),
+        Ok(Value::Sealed { .. }) => Err(refusal::malformed(format_args!(
+            "the list version {} carries a sealed value",
+            a.name()
+        ))),
+        // Pieces not held, or forgotten: fetch the version whole (`Objects::value`).
+        Err(e) if e.reason.next() == NextStep::RetryLater => Ok(Got::Want(vec![a.name()])),
+        Err(e) => Err(e),
+    }
+}
 
 #[cfg(test)]
 mod tests;

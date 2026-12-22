@@ -383,6 +383,13 @@ async fn ko1_opener_object_safe_and_round_trip() {
                 })
             })
         }
+
+        fn tags<'a>(
+            &'a self,
+            _t_pub: &'a [u8; 32],
+        ) -> crate::BoxFuture<'a, Result<Vec<[u8; 16]>, ndn_refusal::Refused>> {
+            Box::pin(async move { Ok(vec![[1; 16]]) })
+        }
     }
     let want = vec![name("/alice/32=acl/l/162=v")];
     let opener: Box<dyn KeyOpener> = Box::new(Waits(want.clone()));

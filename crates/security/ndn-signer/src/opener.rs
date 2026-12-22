@@ -36,6 +36,18 @@ impl OpenedKey {
     pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Bytes {
         self.0.seal(plaintext, aad).to_bytes()
     }
+
+    /// This key wrapped to the reader key `reader` bound to `aad`, as a key packet's
+    /// `WRAPPED` ([`ndn_security::wrap_key_packet`]): how an owner gives a reader a content
+    /// key it holds (a pending reader, history) without the key leaving this type.
+    /// `FixRequest` 14 for a non-canonical or low-order `reader`.
+    pub fn wrap_to(
+        &self,
+        reader: &[u8; 32],
+        aad: &[u8],
+    ) -> Result<[u8; ndn_security::WRAPPED_LEN], Refused> {
+        ndn_security::wrap_key_packet(reader, &self.0, aad)
+    }
 }
 
 fn tampered(e: ConfidentialityError) -> Refused {
@@ -63,4 +75,10 @@ pub enum Unwrapped {
 pub trait KeyOpener: Send + Sync {
     /// Opens `key_packet` to its content key, or says what to fetch first, or refuses.
     fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> BoxFuture<'a, Result<Unwrapped, Refused>>;
+
+    /// This person's reader tags under a list version's tag key `t_pub`, in the order
+    /// `unwrap` tries its keys: the `<B>` components under which its key packets lie, so a
+    /// caller fetches and unwraps exactly its own packet. Computed from the person's private
+    /// keys only; a tag of another person is never testable here.
+    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> BoxFuture<'a, Result<Vec<[u8; 16]>, Refused>>;
 }

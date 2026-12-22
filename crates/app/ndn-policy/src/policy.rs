@@ -433,6 +433,9 @@ pub(crate) struct State {
     pub runs: Vec<Run>,
     /// Per key, the policies a `ratify` run naming it is done for (the `done` records).
     pub done: HashMap<[u8; 32], HashSet<PolicyId>>,
+    /// Keys whose run's key packets RK4 re-signed (the `rsd` records): the root's kept
+    /// `acl` and `key` bodies of such a key go.
+    pub reissued: HashSet<[u8; 32]>,
     pub at: u64,
     pub refreshed_at: u64,
     pub cursor: u64,
@@ -637,6 +640,12 @@ impl Policy {
             {
                 st.done.entry(k).or_default().insert(p.clone());
             }
+        }
+        for (name, v) in scan(ds, "rsd")? {
+            let k = <[u8; 32]>::try_from(v.as_ref()).map_err(|_| {
+                refusal::local(format_args!("the reissued record {name} is damaged"))
+            })?;
+            st.reissued.insert(k);
         }
         st.cursor = ds
             .get(&key("cursor", None))
@@ -1495,6 +1504,12 @@ impl Policy {
         }
     }
 
+    /// The `P_ACL` of the held `pol` version `v`, read from its body or its tombstone (A4
+    /// keeps it): RK5 reads the lists of sources a revoked key signed.
+    pub fn acl_of(&self, v: &VersionName) -> Option<Name> {
+        self.st().vers.get(v.name()).and_then(|x| x.acl.clone())
+    }
+
     /// Bring the authority of `p` up to date (A5): re-run step 2 for the versions of each
     /// key whose trust generation moved, then recompute what moved. With nothing moved this
     /// costs O(signing keys of `p`), whatever the number of its versions.
@@ -1738,6 +1753,11 @@ impl Policy {
             Vec::new()
         };
         let mut st = self.st();
+        let rk4: HashSet<[u8; 32]> = marked
+            .iter()
+            .filter(|k| !st.reissued.contains(*k))
+            .copied()
+            .collect();
         let kept: HashSet<[u8; 32]> = marked
             .into_iter()
             .filter(|k| {
@@ -1781,7 +1801,8 @@ impl Policy {
                 ops.push(StoreOp::Remove(key("idx", Some(&n))));
                 continue;
             }
-            if tomb || !is_revoked || kept.contains(&k) {
+            // `acl` and `key` bodies stay past `ratify` until RK4 re-signed them (`reissued`).
+            if tomb || !is_revoked || kept.contains(&k) || (kind != KIND_POL && rk4.contains(&k)) {
                 continue;
             }
             if kind == KIND_ACL
@@ -1897,6 +1918,13 @@ impl Policy {
     pub async fn policy_heads(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
         self.ensure_auth(p).await?;
         Ok(self.heads_of(p))
+    }
+
+    /// Every policy a held `pol` version belongs to, sorted (ndn-access's L6 walks them).
+    pub fn policies(&self) -> Vec<PolicyId> {
+        let mut out: Vec<PolicyId> = self.st().pols.keys().cloned().collect();
+        out.sort();
+        out
     }
 
     /// Every held data-kind version (kind ≥ 16, not a tombstone) whose `O_POLICY` is a
@@ -2121,10 +2149,10 @@ impl Policy {
         if lists.len() < 2 {
             return Ok(());
         }
-        let named: BTreeSet<Name> = lists.into_iter().flatten().cloned().collect();
         let Some(a) = acl.and_then(|a| VersionName::parse(a.clone()).ok()) else {
             return Err(refusal::lists_differ("the version names no list"));
         };
+        let named = crate::lineage::to_reach(a.name(), &lists);
         let of_list = |x: &Name| -> Option<Vec<Name>> {
             let v = st.vers.get(x)?;
             (v.kind == KIND_ACL
@@ -2472,6 +2500,28 @@ impl Policy {
             self.recompute(q, true);
         }
         Ok(out)
+    }
+
+    /// RK4 is done for the run keys `keys` (ndn-access's `reissue` re-signed their key
+    /// packets): durable, then the root converts the `acl` and `key` bodies it kept for RK4
+    /// to tombstones (A4).
+    pub fn reissued(&self, keys: &[[u8; 32]]) -> Result<(), Refused> {
+        for k in keys {
+            let id =
+                Name::root().append_component(NameComponent::generic(Bytes::copy_from_slice(k)));
+            self.inner
+                .records
+                .insert(key("rsd", Some(&id)), Bytes::copy_from_slice(k));
+        }
+        let all: Vec<PolicyId> = {
+            let mut st = self.st();
+            st.reissued.extend(keys.iter().copied());
+            st.pols.keys().cloned().collect()
+        };
+        for q in &all {
+            self.recompute(q, true);
+        }
+        Ok(())
     }
 
     /// Root device: flag `n` from its held parents (a parent signed by a checkpointed key

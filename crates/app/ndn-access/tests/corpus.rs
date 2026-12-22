@@ -39,7 +39,10 @@ fn c1_acl() {
     assert_eq!(rl.own_key, "/alice/32=enc/KEY/%01".parse::<Name>().unwrap());
     assert_eq!(rl.readers.len(), 1);
     assert_eq!(rl.readers[0].person, "/bob".parse::<Name>().unwrap());
-    assert_eq!(rl.readers[0].key, "/bob/32=enc/KEY/%02".parse::<Name>().unwrap());
+    assert_eq!(
+        rl.readers[0].key,
+        "/bob/32=enc/KEY/%02".parse::<Name>().unwrap()
+    );
     assert_eq!(rl.readers[0].from, From::Current);
 }
 
@@ -79,7 +82,10 @@ fn c1_held() {
     let h = decode_held(&wire).unwrap();
     assert_eq!(encode_held(&h), wire);
     let again = held_answer(&[0x77; 16], 5000, |i| {
-        Ok(Bytes::from(vec![i as u8 + 1; if i == 0 { 4096 } else { 904 }]))
+        Ok(Bytes::from(vec![
+            i as u8 + 1;
+            if i == 0 { 4096 } else { 904 }
+        ]))
     })
     .unwrap();
     assert_eq!(again, h);

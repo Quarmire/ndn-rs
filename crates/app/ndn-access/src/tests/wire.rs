@@ -69,7 +69,9 @@ fn aw1_round_trips() {
             entry("/dave", "/dave/32=enc/KEY/2", From::History),
         ],
     );
-    rs.readers[0].unknown.push((0x08A2, Bytes::from_static(b"kept")));
+    rs.readers[0]
+        .unknown
+        .push((0x08A2, Bytes::from_static(b"kept")));
     let a = Acl::seal(&ck, &list().prefix(), &rs).unwrap();
     assert_eq!(a.tag_key, t.public());
     let wire = a.encode();
@@ -117,7 +119,10 @@ fn aw1_bounds_and_order() {
     let fr = |b: Bytes| Acl::decode(&b);
     // Order, repeats, absence, trailing bytes.
     assert_reason(
-        fr(acl_of(&[tlv(A_READERS, &a.readers), tlv(A_TAG_KEY, &a.tag_key)])),
+        fr(acl_of(&[
+            tlv(A_READERS, &a.readers),
+            tlv(A_TAG_KEY, &a.tag_key),
+        ])),
         NextStep::FixRequest,
         66,
     );
@@ -130,7 +135,11 @@ fn aw1_bounds_and_order() {
         NextStep::FixRequest,
         66,
     );
-    assert_reason(fr(acl_of(&[tlv(A_TAG_KEY, &a.tag_key)])), NextStep::FixRequest, 66);
+    assert_reason(
+        fr(acl_of(&[tlv(A_TAG_KEY, &a.tag_key)])),
+        NextStep::FixRequest,
+        66,
+    );
     let mut trail = a.encode().to_vec();
     trail.push(0);
     assert_reason(fr(trail.into()), NextStep::FixRequest, 66);
@@ -143,11 +152,20 @@ fn aw1_bounds_and_order() {
         );
     }
     assert_reason(
-        fr(acl_of(&[tlv(A_TAG_KEY, &a.tag_key), tlv(A_READERS, &[0; 27])])),
+        fr(acl_of(&[
+            tlv(A_TAG_KEY, &a.tag_key),
+            tlv(A_READERS, &[0; 27]),
+        ])),
         NextStep::FixRequest,
         66,
     );
-    assert!(fr(acl_of(&[tlv(A_TAG_KEY, &a.tag_key), tlv(A_READERS, &[0; 28])])).is_ok());
+    assert!(
+        fr(acl_of(&[
+            tlv(A_TAG_KEY, &a.tag_key),
+            tlv(A_READERS, &[0; 28])
+        ]))
+        .is_ok()
+    );
     // Low-order and non-canonical tag keys.
     let mut p = [0xffu8; 32];
     p[0] = 0xed;
@@ -172,12 +190,24 @@ fn aw1_bounds_and_order() {
     );
     // WRAPPED and HELD ±1, wrong type, trailing.
     for len in [WRAPPED_LEN - 1, WRAPPED_LEN + 1] {
-        assert_reason(decode_wrapped(&tlv(WRAPPED, &vec![1; len])), NextStep::FixRequest, 66);
+        assert_reason(
+            decode_wrapped(&tlv(WRAPPED, &vec![1; len])),
+            NextStep::FixRequest,
+            66,
+        );
     }
     for len in [31, 33] {
-        assert_reason(decode_held(&tlv(HELD, &vec![1; len])), NextStep::FixRequest, 66);
+        assert_reason(
+            decode_held(&tlv(HELD, &vec![1; len])),
+            NextStep::FixRequest,
+            66,
+        );
     }
-    assert_reason(decode_wrapped(&tlv(HELD, &[1; 92])), NextStep::FixRequest, 66);
+    assert_reason(
+        decode_wrapped(&tlv(HELD, &[1; 92])),
+        NextStep::FixRequest,
+        66,
+    );
     let mut w2 = tlv(WRAPPED, &[1; 92]);
     w2.push(0);
     assert_reason(decode_wrapped(&w2), NextStep::FixRequest, 66);
@@ -221,7 +251,11 @@ fn aw1_readers_rules() {
         assert_reason(seal_raw(&raw(&rs, &s)), NextStep::FixRequest, 66);
     }
     let other = RecipientKey::generate();
-    assert_reason(seal_raw(&raw(&[b.clone()], other.expose())), NextStep::FixRequest, 66);
+    assert_reason(
+        seal_raw(&raw(std::slice::from_ref(&b), other.expose())),
+        NextStep::FixRequest,
+        66,
+    );
     // A_FROM 3, A_FROM of 2 octets.
     let mut v = TlvWriter::new();
     v.write_raw(&b.person.encode_to_tlv());
@@ -240,8 +274,16 @@ fn aw1_readers_rules() {
         rs
     };
     assert!(seal_raw(&raw(&many(READERS_MAX), &s)).is_ok());
-    assert_reason(seal_raw(&raw(&many(READERS_MAX + 1), &s)), NextStep::FixRequest, 66);
-    assert_reason(readers(&t, many(READERS_MAX + 1)).encode(), NextStep::FixRequest, 66);
+    assert_reason(
+        seal_raw(&raw(&many(READERS_MAX + 1), &s)),
+        NextStep::FixRequest,
+        66,
+    );
+    assert_reason(
+        readers(&t, many(READERS_MAX + 1)).encode(),
+        NextStep::FixRequest,
+        66,
+    );
     // Under another CK or another list's prefix: refused 66.
     let a = Acl::seal(&ck, &list().prefix(), &ok).unwrap();
     let other = OpenedKey::new(ContentKey::generate());
@@ -272,12 +314,18 @@ fn aw2_names() {
     };
     let ln = l.name();
     assert_eq!(ListName::parse(&ln).unwrap(), l);
-    assert_eq!(ln.to_string(), ListName::parse(&ln).unwrap().name().to_string());
+    assert_eq!(
+        ln.to_string(),
+        ListName::parse(&ln).unwrap().name().to_string()
+    );
     // A readable component makes it no list version.
     let with = l
         .prefix()
         .append_component(NameComponent::generic(Bytes::from_static(b"x")))
-        .append_component(NameComponent::new(VERSION_DIGEST, Bytes::from_static(&[3; 32])));
+        .append_component(NameComponent::new(
+            VERSION_DIGEST,
+            Bytes::from_static(&[3; 32]),
+        ));
     assert_reason(ListName::parse(&with), NextStep::FixRequest, 66);
 
     let k = KeyName {
@@ -295,10 +343,17 @@ fn aw2_names() {
         if extra {
             nn = nn.append_component(NameComponent::generic(Bytes::from_static(b"4th")));
         }
-        nn.append_component(NameComponent::new(VERSION_DIGEST, Bytes::from_static(&[5; 32])))
+        nn.append_component(NameComponent::new(
+            VERSION_DIGEST,
+            Bytes::from_static(&[5; 32]),
+        ))
     };
     assert!(KeyName::parse(&comps(false, 32, 16)).is_ok());
-    for bad in [comps(true, 32, 16), comps(false, 31, 16), comps(false, 32, 17)] {
+    for bad in [
+        comps(true, 32, 16),
+        comps(false, 31, 16),
+        comps(false, 32, 17),
+    ] {
         assert_reason(KeyName::parse(&bad), NextStep::FixRequest, 64);
     }
     assert_reason(KeyName::parse(&ln), NextStep::FixRequest, 64);
@@ -307,7 +362,10 @@ fn aw2_names() {
     let v = ndn_object::VersionName::parse(
         n("/bob/32=obj")
             .append_component(NameComponent::generic(Bytes::from_static(&[1; 16])))
-            .append_component(NameComponent::new(VERSION_DIGEST, Bytes::from_static(&[2; 32]))),
+            .append_component(NameComponent::new(
+                VERSION_DIGEST,
+                Bytes::from_static(&[2; 32]),
+            )),
     )
     .unwrap();
     let a = AskName {
@@ -317,9 +375,10 @@ fn aw2_names() {
     };
     let an = a.name();
     assert_eq!(AskName::parse(&an).unwrap(), a);
-    let signed = an
-        .clone()
-        .append_component(NameComponent::new(tlv_type::PARAMETERS_SHA256, Bytes::from_static(&[0; 32])));
+    let signed = an.clone().append_component(NameComponent::new(
+        tlv_type::PARAMETERS_SHA256,
+        Bytes::from_static(&[0; 32]),
+    ));
     assert_eq!(AskName::parse(&signed).unwrap(), a);
     let junk = an.append_component(NameComponent::generic(Bytes::from_static(b"x")));
     assert_reason(AskName::parse(&junk), NextStep::FixRequest, 66);
@@ -332,12 +391,16 @@ fn aw1_held_answer_index() {
     let h1 = held_answer(&nonce, payload.len() as u64, |i| {
         assert!(i < 4);
         let s = (i as usize) * 4096;
-        Ok(Bytes::copy_from_slice(&payload[s..(s + 4096).min(payload.len())]))
+        Ok(Bytes::copy_from_slice(
+            &payload[s..(s + 4096).min(payload.len())],
+        ))
     })
     .unwrap();
     let h2 = held_answer(&[2u8; 16], payload.len() as u64, |i| {
         let s = (i as usize) * 4096;
-        Ok(Bytes::copy_from_slice(&payload[s..(s + 4096).min(payload.len())]))
+        Ok(Bytes::copy_from_slice(
+            &payload[s..(s + 4096).min(payload.len())],
+        ))
     })
     .unwrap();
     assert_ne!(h1, h2);

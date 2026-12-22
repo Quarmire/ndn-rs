@@ -133,7 +133,9 @@ impl ReaderEntry {
         let key = read_name(&mut r, "an A_READER's key Name")?;
         let (t, f) = r.read_tlv().map_err(tlv_err("A_FROM"))?;
         if t != A_FROM || f.len() != 1 {
-            return Err(malformed("an A_READER's third field is not a 1-octet A_FROM"));
+            return Err(malformed(
+                "an A_READER's third field is not a 1-octet A_FROM",
+            ));
         }
         let from = From::of(f[0])?;
         let mut unknown = Vec::new();
@@ -206,7 +208,9 @@ impl ReaderList {
     /// Decode the plaintext of the list version of `owner` whose `A_TAG_KEY` is `t_pub`.
     pub fn decode(plain: &[u8], owner: &Name, t_pub: &[u8; 32]) -> Result<ReaderList, Refused> {
         if plain.len() < 32 {
-            return Err(malformed("A_READERS' plaintext is shorter than its tag-key secret"));
+            return Err(malformed(
+                "A_READERS' plaintext is shorter than its tag-key secret",
+            ));
         }
         let mut t = [0u8; 32];
         t.copy_from_slice(&plain[..32]);
@@ -487,8 +491,10 @@ impl ListName {
 
     /// The full Name.
     pub fn name(&self) -> Name {
-        self.prefix()
-            .append_component(NameComponent::new(VERSION_DIGEST, Bytes::copy_from_slice(&self.vd)))
+        self.prefix().append_component(NameComponent::new(
+            VERSION_DIGEST,
+            Bytes::copy_from_slice(&self.vd),
+        ))
     }
 
     /// `/<O>/32=key/<lid>/<A vd>`: the key packets made with this version.
@@ -520,10 +526,7 @@ impl KeyName {
         let v = VersionName::parse(n.clone())
             .map_err(|_| not_key_packet(format_args!("{n} is not a version Name")))?;
         let r = v.readable();
-        if v.keyword() != KW_KEY
-            || r.len() != 2
-            || r[0].value.len() != 32
-            || r[1].value.len() != 16
+        if v.keyword() != KW_KEY || r.len() != 2 || r[0].value.len() != 32 || r[1].value.len() != 16
         {
             return Err(not_key_packet(format_args!(
                 "{n} is not /<O>/32=key/<lid>/<A vd 32>/<B 16>/162=<vd>"
@@ -551,8 +554,10 @@ impl KeyName {
 
     /// The full Name.
     pub fn name(&self) -> Name {
-        self.prefix()
-            .append_component(NameComponent::new(VERSION_DIGEST, Bytes::copy_from_slice(&self.vd)))
+        self.prefix().append_component(NameComponent::new(
+            VERSION_DIGEST,
+            Bytes::copy_from_slice(&self.vd),
+        ))
     }
 }
 

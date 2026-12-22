@@ -1,0 +1,885 @@
+//! The owner's lists (L1–L7, `let_go`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bytes::Bytes;
+use ndn_object::{Draft, KIND_ACL, KIND_KEY, ObjectRoot, Oid, Value, VersionName};
+use ndn_packet::{Name, NameComponent};
+use ndn_policy::{CutBound, PolicyBody, PolicyId, Removal, Verdict};
+use ndn_refusal::{NextStep, Refused};
+use ndn_security::{ContentKey, PersonEncKey, RecipientKey, reader_tag_for};
+use ndn_signer::OpenedKey;
+
+use crate::keys::{KeyAnswer, Reader};
+use crate::wire::{
+    Acl, From, ListName, ReaderEntry, ReaderList, encode_wrapped, lid_of, list_prefix,
+};
+use crate::{Access, Got, is, refusal};
+
+/// The most history packets one call wraps (L4).
+pub(crate) const HISTORY_MAX: usize = 4096;
+/// The most list versions L5 walks to tell a list's additions (P1's 64 steps).
+const SUPERSEDE_STEPS: usize = 64;
+/// L7's bounded freshness: a listed person's context is refreshed at least this often (ms),
+/// off the seal path, by whoever runs [`Access::refresh_targets`].
+pub const REFRESH: u64 = 600_000;
+
+/// What a list change made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    /// The list version.
+    pub version: VersionName,
+    /// The policy version naming it as `P_ACL`.
+    pub policy: VersionName,
+    /// Readers with no packet yet, and why (L3); "confirm" entries (`AskOwner` 67) for
+    /// additions only some merged list carried (L5, RK5); list versions no key here opens
+    /// (`UseOtherDevice` 1, L4).
+    pub pending: Vec<(Name, Refused)>,
+    /// History packets left for `wrap_pending` (L4).
+    pub history_pending: u32,
+}
+
+/// L5: the readers of `p`'s current lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Readers {
+    /// Listed by every list the in-force heads name (their intersection).
+    pub agreed: Vec<Reader>,
+    /// Added by only some of them: for the person to confirm (never counted as readers).
+    pub confirm: Vec<Reader>,
+}
+
+/// One reader's packet to write: the person, its tag and key.
+struct Packet {
+    person: Name,
+    tag: [u8; 16],
+    public: [u8; 32],
+}
+
+/// A list version to write: its readers' entries and packets, its fresh CK and tag key.
+pub(crate) struct Plan {
+    pub entries: Vec<ReaderEntry>,
+    packets: Vec<Packet>,
+    pub pending: Vec<(Name, Refused)>,
+    own: PersonEncKey,
+    t: RecipientKey,
+    ck: OpenedKey,
+}
+
+fn generic(b: &[u8]) -> NameComponent {
+    NameComponent::generic(Bytes::copy_from_slice(b))
+}
+
+impl Access {
+    /// `p` is this device's person's (else `AskOwner` 65).
+    pub(crate) fn owner_only(&self, p: &PolicyId) -> Result<(), Refused> {
+        if &p.owner != self.person() {
+            return Err(refusal::not_owner(format_args!(
+                "{} owns the policy {}, not {}",
+                p.owner,
+                p.pid,
+                self.person()
+            )));
+        }
+        Ok(())
+    }
+
+    /// This person's current key, held on this device (L1, L2; else `RetryLater` 2).
+    pub(crate) async fn own_current(&self) -> Result<PersonEncKey, Refused> {
+        let me = self.person().clone();
+        let k = match self.keys.current(&me).await {
+            KeyAnswer::Key(k) => k,
+            KeyAnswer::Unproven(w) => {
+                return Err(refusal::grant_missing(format_args!(
+                    "this person's current key is not resolved here (want {})",
+                    w.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            KeyAnswer::Refused(e) => {
+                return Err(refusal::grant_missing(format_args!(
+                    "this person's current key does not resolve ({})",
+                    e.why
+                )));
+            }
+        };
+        if !self.holds_key(&k.public).await? {
+            return Err(refusal::grant_missing(format_args!(
+                "{} is listed and not held on this device",
+                k.key
+            )));
+        }
+        Ok(k)
+    }
+
+    /// L2's readers: one packet per reader whose key resolves, the rest pending (L3).
+    pub(crate) async fn plan(
+        &self,
+        readers: &[Reader],
+        own: PersonEncKey,
+    ) -> Result<Plan, Refused> {
+        let me = self.person().clone();
+        let mut by: BTreeMap<Name, From> = BTreeMap::new();
+        for r in readers {
+            if r.person == me {
+                return Err(refusal::malformed(
+                    "the list's owner is never one of its readers; it reads through its own packet",
+                ));
+            }
+            by.insert(r.person.clone(), r.from);
+        }
+        let t = RecipientKey::generate();
+        let ck = OpenedKey::new(ContentKey::generate());
+        let mut entries = Vec::with_capacity(by.len());
+        let mut packets = Vec::with_capacity(by.len() + 1);
+        let mut pending = Vec::new();
+        for (person, from) in by {
+            let listed = || {
+                self.keys
+                    .held(&person)
+                    .and_then(|c| c.person_enc_listing().ok())
+                    .map(|l| l.key)
+                    .unwrap_or_else(Name::root)
+            };
+            match self.keys.current(&person).await {
+                KeyAnswer::Key(k) => match reader_tag_for(t.expose(), &k.public) {
+                    Ok(tag) => {
+                        entries.push(ReaderEntry {
+                            person: person.clone(),
+                            key: k.key.clone(),
+                            from,
+                            unknown: Vec::new(),
+                        });
+                        packets.push(Packet {
+                            person,
+                            tag,
+                            public: k.public,
+                        });
+                    }
+                    Err(e) => {
+                        entries.push(ReaderEntry {
+                            person: person.clone(),
+                            key: k.key.clone(),
+                            from,
+                            unknown: Vec::new(),
+                        });
+                        pending.push((person, e));
+                    }
+                },
+                KeyAnswer::Unproven(w) => {
+                    entries.push(ReaderEntry {
+                        person: person.clone(),
+                        key: listed(),
+                        from,
+                        unknown: Vec::new(),
+                    });
+                    pending.push((person, refusal::not_held(&w)));
+                }
+                KeyAnswer::Refused(e) => {
+                    entries.push(ReaderEntry {
+                        person: person.clone(),
+                        key: listed(),
+                        from,
+                        unknown: Vec::new(),
+                    });
+                    pending.push((person, e));
+                }
+            }
+        }
+        Ok(Plan {
+            entries,
+            packets,
+            pending,
+            own,
+            t,
+            ck,
+        })
+    }
+
+    /// Write list version `A` of `p` (parents `parents`, `O_POLICY` = `pv`) and its packets;
+    /// readers whose wrap fails join `pending`. Returns `A` and the plan's CK.
+    pub(crate) async fn write_version(
+        &self,
+        p: &PolicyId,
+        pv: &VersionName,
+        parents: Vec<VersionName>,
+        mut plan: Plan,
+    ) -> Result<(VersionName, Plan), Refused> {
+        let lid = lid_of(p);
+        let me = self.person().clone();
+        let rl = ReaderList {
+            t: *plan.t.expose(),
+            own_key: plan.own.key.clone(),
+            readers: plan.entries.clone(),
+        };
+        let acl = Acl::seal(&plan.ck, &list_prefix(&me, &lid), &rl)?;
+        drop(rl);
+        let claim = self.claim(&pv.pid()).await?;
+        let a = self
+            .put(vec![Draft {
+                oid: Some(Oid {
+                    root: lid,
+                    readable: Vec::new(),
+                }),
+                kind: KIND_ACL,
+                parents,
+                policy: Some(pv.clone()),
+                claim: claim.clone(),
+                value: Value::Plain(acl.encode()),
+            }])
+            .await?
+            .remove(0);
+        let list = ListName::parse(a.name())?;
+        // The packets: O's first (its failure fails the change), then the readers'.
+        let mut drafts = Vec::with_capacity(plan.packets.len() + 1);
+        let own_tag = reader_tag_for(plan.t.expose(), &plan.own.public)?;
+        let w = plan
+            .ck
+            .wrap_to(&plan.own.public, &list.key_prefix(&own_tag).encode_to_tlv())?;
+        drafts.push(key_draft(&list, lid, &own_tag, &w, pv, &claim));
+        for pk in &plan.packets {
+            match plan
+                .ck
+                .wrap_to(&pk.public, &list.key_prefix(&pk.tag).encode_to_tlv())
+            {
+                Ok(w) => drafts.push(key_draft(&list, lid, &pk.tag, &w, pv, &claim)),
+                Err(e) => plan.pending.push((pk.person.clone(), e)),
+            }
+        }
+        self.put(drafts).await?;
+        Ok((a, plan))
+    }
+
+    /// L1: a new list for `p` (it has none), then the policy change naming it.
+    pub async fn create_list(
+        &self,
+        p: &PolicyId,
+        readers: Vec<Reader>,
+    ) -> Result<Changed, Refused> {
+        self.owner_only(p)?;
+        let heads = self.heads(p).await?;
+        if heads.is_empty() {
+            return Err(refusal::not_held(std::slice::from_ref(&p.owner)));
+        }
+        if heads.iter().any(|(_, b)| b.acl.is_some()) {
+            return Err(refusal::malformed(format_args!(
+                "the policy {} already has an access list; call change_list",
+                p.pid
+            )));
+        }
+        let own = self.own_current().await?;
+        self.change_with(p, &heads, &readers, own, Vec::new(), None, |_| Ok(()))
+            .await
+    }
+
+    /// L2: a new list version of `p` with exactly `readers`, a fresh CK and tag key.
+    pub async fn change_list(
+        &self,
+        p: &PolicyId,
+        readers: Vec<Reader>,
+    ) -> Result<Changed, Refused> {
+        self.owner_only(p)?;
+        let heads = self.heads(p).await?;
+        let own = self.own_current().await?;
+        let parents = self.open_heads_lists(&heads).await?;
+        self.change_with(p, &heads, &readers, own, parents, None, |_| Ok(()))
+            .await
+    }
+
+    /// `let_go`: one policy change carrying `person`'s removal and a list without them.
+    pub async fn let_go(
+        &self,
+        p: &PolicyId,
+        person: &Name,
+        bound: CutBound,
+    ) -> Result<Changed, Refused> {
+        self.owner_only(p)?;
+        let heads = self.heads(p).await?;
+        let own = self.own_current().await?;
+        let parents = self.open_heads_lists(&heads).await?;
+        let readers: Vec<Reader> = if parents.is_empty() {
+            Vec::new()
+        } else {
+            self.readers(p)
+                .await?
+                .agreed
+                .into_iter()
+                .filter(|r| &r.person != person)
+                .collect()
+        };
+        let cut = self.policy.removal_cut(p, person, bound).await?;
+        let mut rid = [0u8; 16];
+        getrandom::getrandom(&mut rid)
+            .map_err(|e| refusal::local(format_args!("the system random source failed ({e})")))?;
+        let removal = Removal {
+            person: person.clone(),
+            rid,
+            cuts: cut.cuts,
+        };
+        self.change_with(p, &heads, &readers, own, parents, None, move |b| {
+            // A removed person is no writer of the version that removes them.
+            b.writers.retain(|w| *w != removal.person);
+            b.removes.push(removal);
+            b.removes
+                .sort_by(|x, y| (&x.person, x.rid).cmp(&(&y.person, y.rid)));
+            Ok(())
+        })
+        .await
+    }
+
+    /// Open this person's packet under every `P_ACL` the heads name (L2: a device that has
+    /// not adopted its person's newest key never wraps a new CK); the list versions are the
+    /// new version's parents.
+    pub(crate) async fn open_heads_lists(
+        &self,
+        heads: &[(VersionName, PolicyBody)],
+    ) -> Result<Vec<VersionName>, Refused> {
+        let mut parents = Vec::new();
+        for acl in Access::acls(heads).into_iter().flatten() {
+            let a = ListName::parse(&acl)?;
+            match self
+                .open_list(&a, |_| {
+                    refusal::grant_missing(format_args!(
+                        "no packet of this person under {acl} is held here"
+                    ))
+                })
+                .await
+            {
+                Ok(Got::Yes(_)) => {}
+                Ok(Got::Want(w)) => {
+                    return Err(refusal::grant_missing(format_args!(
+                        "{acl} cannot be opened yet (want {})",
+                        w.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+                Err(e) if e.reason.next() == NextStep::RetryLater => return Err(e),
+                Err(e) => {
+                    return Err(refusal::grant_missing(format_args!(
+                        "{acl} does not open here ({})",
+                        e.why
+                    )));
+                }
+            }
+            parents.push(VersionName::parse(acl)?);
+        }
+        Ok(parents)
+    }
+
+    /// L2's body: the list version, its packets, history (L4), then the policy change
+    /// setting `P_ACL` (with `edit` applied to the merged body).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn change_with(
+        &self,
+        p: &PolicyId,
+        heads: &[(VersionName, PolicyBody)],
+        readers: &[Reader],
+        own: PersonEncKey,
+        parents: Vec<VersionName>,
+        acl_for: Option<&VersionName>,
+        edit: impl FnOnce(&mut PolicyBody) -> Result<(), Refused>,
+    ) -> Result<Changed, Refused> {
+        let pv = heads
+            .first()
+            .map(|(h, _)| h.clone())
+            .ok_or_else(|| refusal::not_held(std::slice::from_ref(&p.owner)))?;
+        // A2's gate: the policy change merges only heads admitted before the last refresh;
+        // with none eligible nothing is signed.
+        if self.policy.merge_base(p).await?.0.is_empty() {
+            return Err(refusal::refresh_first(&p.pid));
+        }
+        let plan = self.plan(readers, own).await?;
+        let previous: BTreeSet<Name> = self.listed_now(heads).await;
+        let (a, plan) = self.write_version(p, &pv, parents, plan).await?;
+        let list = ListName::parse(a.name())?;
+        let mut pending = plan.pending.clone();
+        // L4: history for readers newly added with Current or History.
+        let mut budget = HISTORY_MAX;
+        let mut history_pending = 0u32;
+        for e in &plan.entries {
+            if e.from == From::Now || previous.contains(&e.person) || e.key.is_empty() {
+                continue;
+            }
+            let (more, left) = self
+                .wrap_history(p, &pv, &list, e, &mut budget, &mut pending)
+                .await?;
+            let _ = more;
+            history_pending += left;
+        }
+        drop(plan);
+        // The policy change last, so P_ACL never names a list whose packets are unsigned.
+        let (_, mut body) = self.policy.merge_base(p).await?;
+        body.acl = Some(acl_for.unwrap_or(&a).name().clone());
+        edit(&mut body)?;
+        let claim = self.claim(&pv.pid()).await?;
+        let policy = self.policy.change(&claim, p, body).await?;
+        Ok(Changed {
+            version: a,
+            policy,
+            pending,
+            history_pending,
+        })
+    }
+
+    /// H1's heads among `p`'s held data versions: `Valid`, and no `Valid` held version of the
+    /// same object names it as `O_PARENT` (never the capped `Heads::all`).
+    pub(crate) async fn data_heads(
+        &self,
+        p: &PolicyId,
+    ) -> Result<Vec<(VersionName, ndn_object::Envelope)>, Refused> {
+        let mut valid = Vec::new();
+        for v in self.policy.held_data(p).await? {
+            if self.policy.judge(&v).await == Verdict::Valid
+                && let Some(env) = self.envelope_of(v.name())?
+            {
+                valid.push((v, env));
+            }
+        }
+        let named: BTreeSet<Name> = valid
+            .iter()
+            .flat_map(|(_, e)| e.parents.iter().cloned())
+            .collect();
+        Ok(valid
+            .into_iter()
+            .filter(|(v, _)| !named.contains(v.name()))
+            .collect())
+    }
+
+    /// The persons the heads' current lists name (to tell an addition, L4); empty when
+    /// none opens here.
+    async fn listed_now(&self, heads: &[(VersionName, PolicyBody)]) -> BTreeSet<Name> {
+        let mut out = BTreeSet::new();
+        for acl in Access::acls(heads).into_iter().flatten() {
+            let Ok(a) = ListName::parse(&acl) else {
+                continue;
+            };
+            if let Ok(Got::Yes((_, _, rl))) =
+                self.open_list(&a, |_| refusal::grant_missing("")).await
+            {
+                out.extend(rl.readers.iter().map(|e| e.person.clone()));
+            }
+        }
+        out
+    }
+
+    /// The earlier list versions a reader added with `e.from` receives (L4): `Current`, the
+    /// `ACL_REF`s of the valid data heads held under `p`; `History`, every earlier version of
+    /// the list held here. `list` itself is never among them.
+    pub(crate) async fn history_of(
+        &self,
+        p: &PolicyId,
+        list: &ListName,
+        from: From,
+    ) -> Result<Vec<ListName>, Refused> {
+        let mut out: BTreeSet<ListName> = BTreeSet::new();
+        match from {
+            From::Now => {}
+            From::Current => {
+                for (v, env) in self.data_heads(p).await? {
+                    let _ = v;
+                    if let Some(acl) = env.acl
+                        && let Ok(a) = ListName::parse(&acl)
+                    {
+                        out.insert(a);
+                    }
+                }
+            }
+            From::History => {
+                for full in self.objects.store().held(&list.prefix()) {
+                    let bare =
+                        Name::from_components(full.components()[..full.len() - 1].iter().cloned());
+                    if let Ok(a) = ListName::parse(&bare) {
+                        out.insert(a);
+                    }
+                }
+            }
+        }
+        out.remove(list);
+        Ok(out.into_iter().filter(|a| a.lid == list.lid).collect())
+    }
+
+    /// Wrap the CKs of `e`'s history versions to their key (≤ the budget); returns the
+    /// count made and the count left.
+    async fn wrap_history(
+        &self,
+        p: &PolicyId,
+        pv: &VersionName,
+        list: &ListName,
+        e: &ReaderEntry,
+        budget: &mut usize,
+        pending: &mut Vec<(Name, Refused)>,
+    ) -> Result<(u32, u32), Refused> {
+        let public = match self.keys.current(&e.person).await {
+            KeyAnswer::Key(k) if k.key == e.key => k.public,
+            _ => return Ok((0, 0)),
+        };
+        let claim = self.claim(&pv.pid()).await?;
+        let mut drafts = Vec::new();
+        let mut left = 0u32;
+        for old in self.history_of(p, list, e.from).await? {
+            let got = self
+                .open_list(&old, |_| {
+                    refusal::other_device(format_args!(
+                        "no person key held on this device opens {}",
+                        old.name()
+                    ))
+                })
+                .await;
+            let (ck, _, rl) = match got {
+                Ok(Got::Yes(x)) => x,
+                Ok(Got::Want(w)) => {
+                    pending.push((old.name(), refusal::not_held(&w)));
+                    continue;
+                }
+                Err(err) => {
+                    pending.push((old.name(), err));
+                    continue;
+                }
+            };
+            let tag = reader_tag_for(&rl.t, &public)?;
+            if !self.objects.store().held(&old.key_prefix(&tag)).is_empty() {
+                continue;
+            }
+            if *budget == 0 {
+                left += 1;
+                continue;
+            }
+            let w = ck.wrap_to(&public, &old.key_prefix(&tag).encode_to_tlv())?;
+            drafts.push(key_draft(&old, old.lid, &tag, &w, pv, &claim));
+            *budget -= 1;
+        }
+        let made = drafts.len() as u32;
+        self.put(drafts).await?;
+        Ok((made, left))
+    }
+
+    /// L3, L4: wrap the current list's CK to listed readers that lack a packet, only to the
+    /// key Name the version records while it is still their current, unrevoked key; then the
+    /// history packets left.
+    pub async fn wrap_pending(&self, p: &PolicyId) -> Result<Changed, Refused> {
+        self.owner_only(p)?;
+        let heads = self.heads(p).await?;
+        let acls = Access::acls(&heads);
+        let a = match acls.as_slice() {
+            [Some(a)] => a.clone(),
+            [None] | [] => return Err(refusal::no_list(format_args!("{}", p.pid))),
+            _ => {
+                return Err(refusal::lists_disagree(format_args!(
+                    "the heads of {} name different lists",
+                    p.pid
+                )));
+            }
+        };
+        let pv = heads[0].0.clone();
+        let list = ListName::parse(&a)?;
+        let (ck, _, rl) = match self
+            .open_list(&list, |_| {
+                refusal::grant_missing(format_args!("no packet of this person under {a}"))
+            })
+            .await?
+        {
+            Got::Yes(x) => x,
+            Got::Want(w) => return Err(refusal::not_held(&w)),
+        };
+        let claim = self.claim(&pv.pid()).await?;
+        let mut pending = Vec::new();
+        let mut drafts = Vec::new();
+        for e in &rl.readers {
+            let current = match self.keys.current(&e.person).await {
+                KeyAnswer::Key(k) => k,
+                KeyAnswer::Unproven(w) => {
+                    pending.push((e.person.clone(), refusal::not_held(&w)));
+                    continue;
+                }
+                KeyAnswer::Refused(err) => {
+                    pending.push((e.person.clone(), err));
+                    continue;
+                }
+            };
+            if e.key.is_empty() || current.key != e.key {
+                pending.push((
+                    e.person.clone(),
+                    refusal::confirm_key(&e.person, &e.key, &current.key),
+                ));
+                continue;
+            }
+            let tag = match reader_tag_for(&rl.t, &current.public) {
+                Ok(t) => t,
+                Err(err) => {
+                    pending.push((e.person.clone(), err));
+                    continue;
+                }
+            };
+            if !self.objects.store().held(&list.key_prefix(&tag)).is_empty() {
+                continue;
+            }
+            match ck.wrap_to(&current.public, &list.key_prefix(&tag).encode_to_tlv()) {
+                Ok(w) => drafts.push(key_draft(&list, list.lid, &tag, &w, &pv, &claim)),
+                Err(err) => pending.push((e.person.clone(), err)),
+            }
+        }
+        drop(ck);
+        self.put(drafts).await?;
+        let mut budget = HISTORY_MAX;
+        let mut history_pending = 0;
+        for e in &rl.readers {
+            if e.from == From::Now || e.key.is_empty() {
+                continue;
+            }
+            let (_, left) = self
+                .wrap_history(p, &pv, &list, e, &mut budget, &mut pending)
+                .await?;
+            history_pending += left;
+        }
+        Ok(Changed {
+            version: VersionName::parse(a)?,
+            policy: pv,
+            pending,
+            history_pending,
+        })
+    }
+
+    /// L5: the intersection of the readers every current list names, and additions only
+    /// some name (to confirm): a reader one list adds over its own `O_PARENT` lists. A
+    /// reader a concurrent change removed is in neither. A list this device cannot open is
+    /// an error (fail closed).
+    pub async fn readers(&self, p: &PolicyId) -> Result<Readers, Refused> {
+        let heads = self.heads(p).await?;
+        let mut sets: Vec<BTreeMap<Name, From>> = Vec::new();
+        let mut added: BTreeSet<Name> = BTreeSet::new();
+        for acl in Access::acls(&heads) {
+            let Some(acl) = acl else {
+                sets.push(BTreeMap::new());
+                continue;
+            };
+            let a = ListName::parse(&acl)?;
+            match self
+                .list_readers(&a, |_| {
+                    refusal::seal_not_a_reader(format_args!("no packet of yours under {acl}"))
+                })
+                .await?
+            {
+                Got::Yes((set, add)) => {
+                    sets.push(set);
+                    added.extend(add);
+                }
+                Got::Want(w) => return Err(refusal::not_held(&w)),
+            }
+        }
+        Ok(intersect(&sets, &added))
+    }
+
+    /// List version `a`'s readers, and those of them no list version it supersedes lists
+    /// (its additions): its `O_PARENT`s, and through a parent with an empty reader list (an
+    /// RK5 link) that one's, ≤ 64 versions. A parent that does not open here lists no one.
+    pub(crate) async fn list_readers(
+        &self,
+        a: &ListName,
+        none: impl FnOnce(&[[u8; 16]]) -> Refused,
+    ) -> Result<Got<(BTreeMap<Name, From>, BTreeSet<Name>)>, Refused> {
+        let set: BTreeMap<Name, From> = match self.open_list(a, none).await? {
+            Got::Yes((_, _, rl)) => rl
+                .readers
+                .iter()
+                .map(|e| (e.person.clone(), e.from))
+                .collect(),
+            Got::Want(w) => return Ok(Got::Want(w)),
+        };
+        let mut before: BTreeSet<Name> = BTreeSet::new();
+        let mut queue: Vec<Name> = self
+            .envelope_of(&a.name())?
+            .map(|e| e.parents)
+            .unwrap_or_default();
+        let mut seen: BTreeSet<Name> = BTreeSet::new();
+        while let Some(q) = queue.pop() {
+            if seen.len() >= SUPERSEDE_STEPS || !seen.insert(q.clone()) {
+                continue;
+            }
+            let Ok(ql) = ListName::parse(&q) else {
+                continue;
+            };
+            if let Ok(Got::Yes((_, _, rl))) =
+                self.open_list(&ql, |_| refusal::grant_missing("")).await
+            {
+                if rl.readers.is_empty() {
+                    if let Some(env) = self.envelope_of(&q)? {
+                        queue.extend(env.parents);
+                    }
+                } else {
+                    before.extend(rl.readers.iter().map(|e| e.person.clone()));
+                }
+            }
+        }
+        let added = set
+            .keys()
+            .filter(|p| !before.contains(*p))
+            .cloned()
+            .collect();
+        Ok(Got::Yes((set, added)))
+    }
+
+    /// L7: whether `p`'s current list is stale (any current list, when heads disagree).
+    pub async fn stale(&self, p: &PolicyId) -> Result<bool, Refused> {
+        let heads = self.heads(p).await?;
+        for acl in Access::acls(&heads).into_iter().flatten() {
+            let a = ListName::parse(&acl)?;
+            match self.stale_list(&a).await? {
+                Got::Yes(true) => return Ok(true),
+                Got::Yes(false) => {}
+                Got::Want(w) => return Err(refusal::not_held(&w)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// L7 for one list version: its signer is revoked (by any source), or a key Name its
+    /// `A_READERS` records (`O`'s or a reader's) is revoked in that person's newest held
+    /// context. Name comparisons only.
+    pub(crate) async fn stale_list(&self, a: &ListName) -> Result<Got<bool>, Refused> {
+        let v = VersionName::parse(a.name())?;
+        match self.policy.judge(&v).await {
+            Verdict::Refused(e) if is(&e, NextStep::AskOwner, 38) => return Ok(Got::Yes(true)),
+            _ => {}
+        }
+        let rl = match self
+            .open_list(a, |_| {
+                refusal::seal_not_a_reader(format_args!("no packet of yours under {}", a.name()))
+            })
+            .await?
+        {
+            Got::Yes((_, _, rl)) => rl,
+            Got::Want(w) => return Ok(Got::Want(w)),
+        };
+        Ok(Got::Yes(self.stale_names(&a.owner, &rl)))
+    }
+
+    /// Whether a key Name `rl` records is revoked in its person's newest held context.
+    pub(crate) fn stale_names(&self, owner: &Name, rl: &ReaderList) -> bool {
+        let revoked = |person: &Name, key: &Name| {
+            !key.is_empty() && self.keys.held(person).is_some_and(|c| c.is_revoked(key))
+        };
+        revoked(owner, &rl.own_key) || rl.readers.iter().any(|e| revoked(&e.person, &e.key))
+    }
+
+    /// The persons whose contexts L7's bounded freshness refreshes at least once per
+    /// [`REFRESH`]: `O` and every reader listed with a key Name in the
+    /// current lists this device opens, each once across all lists.
+    pub async fn refresh_targets(&self) -> Result<Vec<Name>, Refused> {
+        let mut out = BTreeSet::new();
+        for p in self.policy.policies() {
+            let Ok(heads) = self.heads(&p).await else {
+                continue;
+            };
+            for acl in Access::acls(&heads).into_iter().flatten() {
+                let Ok(a) = ListName::parse(&acl) else {
+                    continue;
+                };
+                if let Ok(Got::Yes((_, _, rl))) =
+                    self.open_list(&a, |_| refusal::grant_missing("")).await
+                {
+                    out.insert(a.owner.clone());
+                    out.extend(
+                        rl.readers
+                            .iter()
+                            .filter(|e| !e.key.is_empty())
+                            .map(|e| e.person.clone()),
+                    );
+                }
+            }
+        }
+        out.remove(self.person());
+        Ok(out.into_iter().collect())
+    }
+
+    /// L6: the prefixes this device registers: `/<O>/32=key/<lid>` and `/<O>/32=acl/<lid>`
+    /// of each list of each policy its person owns, writes under, or reads.
+    pub async fn serve_prefixes(&self) -> Result<Vec<Name>, Refused> {
+        let me = self.person().clone();
+        let mut out = BTreeSet::new();
+        for p in self.policy.policies() {
+            let Ok(heads) = self.heads(&p).await else {
+                continue;
+            };
+            let acls: Vec<Name> = Access::acls(&heads).into_iter().flatten().collect();
+            if acls.is_empty() {
+                continue;
+            }
+            let mine = p.owner == me
+                || self
+                    .policy
+                    .members(&p)
+                    .await
+                    .is_ok_and(|m| m.writers.contains(&me));
+            let reads = || async {
+                for acl in &acls {
+                    if let Ok(a) = ListName::parse(acl)
+                        && let Ok(Got::Yes(_)) =
+                            self.open_list(&a, |_| refusal::grant_missing("")).await
+                    {
+                        return true;
+                    }
+                }
+                false
+            };
+            if mine || reads().await {
+                let lid = lid_of(&p);
+                out.insert(crate::wire::key_list_prefix(&p.owner, &lid));
+                out.insert(list_prefix(&p.owner, &lid));
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+}
+
+/// L5's intersection, and the additions (`added`) not in it, to confirm.
+pub(crate) fn intersect(sets: &[BTreeMap<Name, From>], added: &BTreeSet<Name>) -> Readers {
+    let Some(first) = sets.first() else {
+        return Readers::default();
+    };
+    let mut agreed = Vec::new();
+    let mut all: BTreeMap<Name, From> = BTreeMap::new();
+    for s in sets {
+        for (p, f) in s {
+            all.entry(p.clone()).or_insert(*f);
+        }
+    }
+    for (p, f) in first {
+        if sets.iter().all(|s| s.contains_key(p)) {
+            agreed.push(Reader {
+                person: p.clone(),
+                from: *f,
+            });
+        }
+    }
+    let confirm = all
+        .into_iter()
+        .filter(|(p, _)| added.contains(p) && !agreed.iter().any(|r| &r.person == p))
+        .map(|(person, from)| Reader { person, from })
+        .collect();
+    Readers { agreed, confirm }
+}
+
+/// A key packet draft at `/<O>/32=key/<lid>/<A vd>/<B>`.
+pub(crate) fn key_draft(
+    list: &ListName,
+    lid: ObjectRoot,
+    tag: &[u8; 16],
+    wrapped: &[u8; 92],
+    pv: &VersionName,
+    claim: &ndn_signer::Claim,
+) -> Draft {
+    Draft {
+        oid: Some(Oid {
+            root: lid,
+            readable: vec![generic(&list.vd), generic(tag)],
+        }),
+        kind: KIND_KEY,
+        parents: Vec::new(),
+        policy: Some(pv.clone()),
+        claim: claim.clone(),
+        value: Value::Plain(encode_wrapped(wrapped)),
+    }
+}

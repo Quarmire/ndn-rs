@@ -1,6 +1,12 @@
 use ndn_refusal::{NextStep, Reason, Refused};
 
+mod keys;
+mod lists;
+mod opener;
+mod rekey;
+mod seal;
 mod wire;
+mod world;
 
 /// Assert `r` is refused with `class` `n`.
 #[track_caller]

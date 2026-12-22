@@ -1,0 +1,663 @@
+//! al1–al5: the owner's lists (L1–L7, `let_go`).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use ndn_object::{Value, VersionName, envelope};
+use ndn_packet::Name;
+use ndn_policy::{CutBound, Verdict};
+use ndn_refusal::NextStep::{AskOwner, FixRequest, RetryLater};
+use ndn_security::wrap_x25519;
+use ndn_signer::KeyOpener;
+
+use super::assert_reason;
+use super::world::*;
+use crate::wire::{From, ListName, key_list_prefix, list_prefix};
+
+fn persons(c: &[(Name, ndn_refusal::Refused)]) -> BTreeSet<Name> {
+    c.iter().map(|(p, _)| p.clone()).collect()
+}
+
+fn set(xs: &[Name]) -> BTreeSet<Name> {
+    xs.iter().cloned().collect()
+}
+
+#[tokio::test]
+async fn al1_create_and_change() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let (p, _) = laptop.create("photos", &[]).await;
+    let rs = readers(&[w.ns("bob"), w.ns("carol")]);
+    // L1: A in force, one packet per reader and O's, then the policy change.
+    let c1 = laptop.access.create_list(&p, rs.clone()).await.unwrap();
+    let a1 = c1.version.name().clone();
+    assert_eq!(laptop.policy.judge(&c1.version).await, Verdict::Valid);
+    assert!(c1.pending.is_empty());
+    assert_eq!(packets(&laptop, &a1).len(), 3);
+    assert_eq!(laptop.acls(&p).await, vec![Some(a1.clone())]);
+    assert_eq!(laptop.head(&p).await, c1.policy);
+    // L2: a new t and CK; parents = the heads' lists.
+    let c2 = laptop.access.change_list(&p, rs.clone()).await.unwrap();
+    let a2 = c2.version.name().clone();
+    assert_eq!(laptop.acls(&p).await, vec![Some(a2.clone())]);
+    let (acl1, acl2) = (list_acl(&laptop, &a1).await, list_acl(&laptop, &a2).await);
+    assert_ne!(acl1.tag_key, acl2.tag_key, "a fresh tag key");
+    let (_, w1) = own_packet(&laptop, &*laptop.opener, &a1).await.unwrap();
+    let ck1 = unwrapped(&*laptop.opener, &w1).await;
+    let (l1, l2) = (ListName::parse(&a1).unwrap(), ListName::parse(&a2).unwrap());
+    acl1.open(&ck1, &l1).unwrap();
+    assert!(acl2.open(&ck1, &l2).is_err(), "the two CKs differ");
+    assert_eq!(
+        envelope(&laptop.wire(&a2)).unwrap().parents,
+        vec![a1.clone()]
+    );
+    // A device whose own current key is not held: RetryLater 2, nothing signed.
+    let tablet = w
+        .device_with(
+            "alice",
+            "tablet",
+            Opts {
+                enc: Some(Vec::new()),
+                ..Opts::default()
+            },
+        )
+        .await;
+    tablet.take(&laptop, &w.ns("alice")).await;
+    let (p2, _) = tablet.create("notes", &[]).await;
+    let before = tablet.versions(&w.ns("alice"));
+    assert_reason(
+        tablet.access.change_list(&p, rs.clone()).await,
+        RetryLater,
+        2,
+    );
+    assert_reason(tablet.access.create_list(&p2, rs).await, RetryLater, 2);
+    assert_eq!(tablet.versions(&w.ns("alice")), before, "nothing signed");
+}
+
+/// al1's crash: the device dies at every write of a `change_list`; after its restart
+/// `P_ACL` names the old list or a new one with every packet, and some crash leaves the
+/// new list version stored with `P_ACL` on the old list.
+#[tokio::test]
+async fn al1_a_crash_before_the_policy_change_leaves_the_old_list() {
+    let w = World::new().await;
+    let mut before_change = false;
+    for k in 0.. {
+        let crash = Arc::new(Crash::new());
+        let laptop = w.device_on("alice", "laptop", crash.clone()).await;
+        let (p, _) = laptop.create("photos", &[]).await;
+        let c1 = laptop
+            .access
+            .create_list(&p, readers(&[w.ns("bob")]))
+            .await
+            .unwrap();
+        let a1 = c1.version.name().clone();
+        let base = crash.writes();
+        crash.die_at(base + k);
+        let _ = laptop
+            .access
+            .change_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+            .await;
+        let total = crash.writes();
+        crash.die_at(u64::MAX);
+        let d = laptop.restart().await;
+        let acls = d.acls(&p).await;
+        assert_eq!(acls.len(), 1, "{acls:?}");
+        let a = acls[0].clone().unwrap();
+        let lists = d.versions(&ListName::parse(&a1).unwrap().prefix());
+        if a == a1 {
+            if lists.len() > 1 {
+                before_change = true;
+            }
+        } else {
+            assert_eq!(
+                packets(&d, &a).len(),
+                3,
+                "P_ACL never names a list missing packets"
+            );
+        }
+        if base + k >= total {
+            break;
+        }
+    }
+    assert!(
+        before_change,
+        "no crash fell between the packets and the policy change"
+    );
+}
+
+#[tokio::test]
+async fn al2_unresolved_readers_and_wrap_pending() {
+    set_clock(10_000_000);
+    let mut w = World::new().await;
+    let carol_pub = w.p("carol").enc_now().public();
+    let dave_pub = w.p("dave").enc_now().public();
+    // Carol's newest certificate expired; Dave's certified key is of low order.
+    w.certify("carol", 0, &wrap_x25519(&carol_pub), 5_000_000 * 1_000_000)
+        .await;
+    w.certify("dave", 0, &wrap_x25519(&[0u8; 32]), u64::MAX)
+        .await;
+    let laptop = w.device("alice", "laptop").await;
+    let (p, _) = laptop.create("photos", &[]).await;
+    let rs = readers(&[w.ns("bob"), w.ns("carol"), w.ns("dave")]);
+    let c1 = laptop.access.create_list(&p, rs.clone()).await.unwrap();
+    let a1 = c1.version.name().clone();
+    assert_eq!(persons(&c1.pending), set(&[w.ns("carol"), w.ns("dave")]));
+    let dave_why = &c1
+        .pending
+        .iter()
+        .find(|(p, _)| *p == w.ns("dave"))
+        .unwrap()
+        .1;
+    assert_eq!(dave_why.reason, ndn_refusal::Reason::new(FixRequest, 14));
+    assert_eq!(packets(&laptop, &a1).len(), 2, "Bob's and O's");
+    let rl = reader_list(&laptop, &a1).await;
+    for e in &rl.readers {
+        let p = e.person.to_string();
+        let p = p.trim_start_matches('/');
+        assert_eq!(
+            e.key,
+            w.p(p).enc_now().key,
+            "the listed key Name is recorded"
+        );
+    }
+    // Carol renews: wrap_pending wraps the same CK under the same A.
+    let renewed = w
+        .certify("carol", 0, &wrap_x25519(&carol_pub), u64::MAX)
+        .await;
+    laptop.insert(&[renewed]);
+    let r = laptop.access.wrap_pending(&p).await.unwrap();
+    assert_eq!(r.version, c1.version);
+    assert_eq!(persons(&r.pending), set(&[w.ns("dave")]));
+    assert_eq!(packets(&laptop, &a1).len(), 3);
+    let carol = w.device("carol", "d").await;
+    carol.take(&laptop, &w.ns("alice")).await;
+    let (_, cw) = own_packet(&carol, &*carol.opener, &a1).await.unwrap();
+    let ck = unwrapped(&*carol.opener, &cw).await;
+    list_acl(&carol, &a1)
+        .await
+        .open(&ck, &ListName::parse(&a1).unwrap())
+        .expect("A's own CK");
+    // A further change; then Dave's key is fixed: wrapped under the new A only.
+    let c2 = laptop.access.change_list(&p, rs).await.unwrap();
+    let a2 = c2.version.name().clone();
+    assert_eq!(persons(&c2.pending), set(&[w.ns("dave")]));
+    let fixed = w
+        .certify("dave", 0, &wrap_x25519(&dave_pub), u64::MAX)
+        .await;
+    laptop.insert(&[fixed]);
+    let old = packets(&laptop, &a1);
+    let r = laptop.access.wrap_pending(&p).await.unwrap();
+    assert!(r.pending.is_empty(), "{:?}", r.pending);
+    assert_eq!(packets(&laptop, &a1), old, "never under the old A");
+    assert_eq!(packets(&laptop, &a2).len(), 4);
+    let _ = dave_pub;
+}
+
+#[tokio::test]
+async fn al3_history_current_and_whole() {
+    let extra: Vec<String> = (0..241).map(|i| format!("r{i:03}")).collect();
+    let w = World::with(&extra, 0).await;
+    let laptop = w.device("alice", "laptop").await;
+    let bob = w.device("bob", "laptop").await;
+    let (p, _) = laptop.create("photos", &[w.ns("bob")]).await;
+    let bob_only = readers(&[w.ns("bob")]);
+    let c1 = laptop
+        .access
+        .create_list(&p, bob_only.clone())
+        .await
+        .unwrap();
+    bob.take(&laptop, &w.ns("alice")).await;
+    let y1 = bob.put_sealed(&laptop.head(&p).await, b"y1").await;
+    let c2 = laptop
+        .access
+        .change_list(&p, bob_only.clone())
+        .await
+        .unwrap();
+    bob.take(&laptop, &w.ns("alice")).await;
+    let _x1 = bob.put_sealed(&laptop.head(&p).await, b"x1").await;
+    let c3 = laptop
+        .access
+        .change_list(&p, bob_only.clone())
+        .await
+        .unwrap();
+    bob.take(&laptop, &w.ns("alice")).await;
+    // Y continues under A3: the heads name A2 (X) and A3 (Y), never A1.
+    let pv = laptop.head(&p).await;
+    let root = y1.root();
+    let y2 = match bob.access.seal(&pv, root, b"y2").await.unwrap() {
+        crate::Sealed::Value(v) => v,
+        other => panic!("{other:?}"),
+    };
+    bob.put(&pv, Some(sealed_oid(root)), vec![y1.clone()], y2)
+        .await
+        .unwrap();
+    laptop.take(&bob, &w.ns("bob")).await;
+    // Carol from Current.
+    let with_carol = vec![
+        crate::Reader {
+            person: w.ns("bob"),
+            from: From::Now,
+        },
+        crate::Reader {
+            person: w.ns("carol"),
+            from: From::Current,
+        },
+    ];
+    let c4 = laptop
+        .access
+        .change_list(&p, with_carol.clone())
+        .await
+        .unwrap();
+    let carol = w.device("carol", "d").await;
+    carol.take(&laptop, &w.ns("alice")).await;
+    let mut lists = vec![&c1, &c2, &c3, &c4];
+    let mut got = Vec::new();
+    for c in &lists {
+        got.push(
+            own_packet(&carol, &*carol.opener, c.version.name())
+                .await
+                .is_some(),
+        );
+    }
+    assert_eq!(
+        got,
+        vec![false, true, true, true],
+        "Current: the heads' ACL_REFs"
+    );
+    // Dave from History: every earlier version.
+    let mut with_dave = with_carol.clone();
+    with_dave.push(crate::Reader {
+        person: w.ns("dave"),
+        from: From::History,
+    });
+    let c5 = laptop
+        .access
+        .change_list(&p, with_dave.clone())
+        .await
+        .unwrap();
+    lists.push(&c5);
+    let dave = w.device("dave", "d").await;
+    dave.take(&laptop, &w.ns("alice")).await;
+    for c in &lists {
+        assert!(
+            own_packet(&dave, &*dave.opener, c.version.name())
+                .await
+                .is_some()
+        );
+    }
+    // 17 earlier versions; 241 readers from History: 4,097 packets, one left pending.
+    for _ in 0..12 {
+        laptop
+            .access
+            .change_list(&p, with_dave.clone())
+            .await
+            .unwrap();
+    }
+    let l = ListName::parse(c1.version.name()).unwrap();
+    assert_eq!(laptop.versions(&l.prefix()).len(), 17);
+    let mut all = with_dave;
+    all.extend(readers_from(
+        &extra.iter().map(|e| w.ns(e)).collect::<Vec<_>>(),
+        From::History,
+    ));
+    let big = laptop.access.change_list(&p, all).await.unwrap();
+    assert_eq!(big.history_pending, 1);
+    let r = laptop.access.wrap_pending(&p).await.unwrap();
+    assert_eq!(r.history_pending, 0);
+    let made: usize = laptop
+        .versions(&l.prefix())
+        .iter()
+        .map(|a| packets(&laptop, a).len())
+        .sum();
+    // Packets: every version's own and readers', plus 241 × 17 history packets.
+    assert!(made >= 241 * 17);
+}
+
+#[tokio::test]
+async fn al4_concurrent_lists_intersect_and_serving() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = laptop.create("photos", &[w.ns("mallory")]).await;
+    laptop
+        .access
+        .create_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    tablet.take(&laptop, &w.ns("alice")).await;
+    // Offline: the laptop removes Carol, the tablet adds Dave.
+    let cl = laptop
+        .access
+        .change_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    let ct = tablet
+        .access
+        .change_list(&p, readers(&[w.ns("bob"), w.ns("carol"), w.ns("dave")]))
+        .await
+        .unwrap();
+    // The root sees both before any merge (for the ratify case below).
+    let phone = w.device("alice", "phone").await;
+    phone.take(&laptop, &w.ns("alice")).await;
+    phone.take(&tablet, &w.ns("alice")).await;
+    laptop.take(&tablet, &w.ns("alice")).await;
+    let r = laptop.access.readers(&p).await.unwrap();
+    let names = |rs: &[crate::Reader]| rs.iter().map(|r| r.person.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&r.agreed), vec![w.ns("bob")]);
+    assert_eq!(
+        names(&r.confirm),
+        vec![w.ns("dave")],
+        "Carol's removal stands"
+    );
+    // An ordinary change merging the two lists → 49.
+    let (_, mut body) = laptop.policy.merge_base(&p).await.unwrap();
+    body.acl = Some(cl.version.name().clone());
+    let claim = laptop.claim(&p.pid).await;
+    assert_reason(laptop.policy.change(&claim, &p, body).await, FixRequest, 49);
+    // change_list merges without Carol.
+    let m = laptop
+        .access
+        .change_list(&p, r.agreed.clone())
+        .await
+        .unwrap();
+    assert_eq!(laptop.acls(&p).await, vec![Some(m.version.name().clone())]);
+    assert_eq!(listed(&laptop, m.version.name()).await, vec![w.ns("bob")]);
+    let parents: BTreeSet<Name> = envelope(&laptop.wire(m.version.name()))
+        .unwrap()
+        .parents
+        .into_iter()
+        .collect();
+    assert_eq!(
+        parents,
+        set(&[cl.version.name().clone(), ct.version.name().clone()])
+    );
+
+    // The same through ratify (P1): the root's checkpoint restates one list; RK5's
+    // change_list on it takes the intersection over the sources.
+    set_clock(3_000_000);
+    let gone = w.p("alice").device("tablet").clone();
+    let tops = ratify(&phone, &gone, 2_000_000, &[&p]).await;
+    assert_eq!(
+        phone.acls(&p).await.len(),
+        1,
+        "the checkpoint restates one list"
+    );
+    let re = phone
+        .access
+        .reissue(&[run(&gone, 2_000_000)])
+        .await
+        .unwrap();
+    assert!(!re.resigned.is_empty());
+    let e2 = w.new_enc("alice").await;
+    phone.spec.pib.store_secret(&e2.key, &e2.secret).unwrap();
+    phone.insert(&[w.p("alice").certs.last().unwrap().clone()]);
+    let old = w.p("alice").enc_now().public();
+    let cert = e2.key.clone().append("NDNCERT").append_version(1);
+    let out = phone
+        .access
+        .reversion(&e2.person_key(cert), &[old])
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    let a = out[0].version.name().clone();
+    assert_eq!(
+        listed(&phone, &a).await,
+        vec![w.ns("bob")],
+        "the intersection"
+    );
+    let confirm: Vec<Name> = out[0]
+        .pending
+        .iter()
+        .filter(|(_, e)| crate::is(e, AskOwner, 67))
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert_eq!(confirm, vec![w.ns("dave")]);
+    assert_eq!(
+        phone.acls(&p).await,
+        vec![Some(a)],
+        "every head names A′ (P1 passed)"
+    );
+    let _ = tops;
+
+    // L6: owner, writer, reader, stranger.
+    let lid = crate::lid_of(&p);
+    let want = vec![
+        key_list_prefix(&w.ns("alice"), &lid),
+        list_prefix(&w.ns("alice"), &lid),
+    ];
+    let mut want_sorted = want.clone();
+    want_sorted.sort();
+    assert_eq!(laptop.access.serve_prefixes().await.unwrap(), want_sorted);
+    let mallory = w.device("mallory", "d").await;
+    let bob = w.device("bob", "laptop").await;
+    let stranger = w.device("dave", "d").await;
+    for d in [&mallory, &bob, &stranger] {
+        d.take(&laptop, &w.ns("alice")).await;
+    }
+    assert_eq!(
+        mallory.access.serve_prefixes().await.unwrap(),
+        want_sorted,
+        "writer"
+    );
+    assert_eq!(
+        bob.access.serve_prefixes().await.unwrap(),
+        want_sorted,
+        "reader"
+    );
+    assert!(
+        stranger.access.serve_prefixes().await.unwrap().is_empty(),
+        "stranger"
+    );
+}
+
+#[tokio::test]
+async fn al5_stale_lists_and_let_go() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let carol = w.device("carol", "d").await;
+    let (p, _) = laptop.create("photos", &[w.ns("carol")]).await;
+    let rs = readers(&[w.ns("bob"), w.ns("carol")]);
+    let c1 = laptop.access.create_list(&p, rs.clone()).await.unwrap();
+    let alice = w.ns("alice");
+    only_own(&laptop, &carol, &alice, c1.version.name()).await;
+    let pv = laptop.head(&p).await;
+    let root = carol.objects.reserve_sealed_root().unwrap();
+    assert!(!carol.access.stale(&p).await.unwrap());
+    // Bob's context revokes his code-3 key and lists a new one.
+    let old_bob = w.p("bob").enc_now().key.clone();
+    w.new_enc("bob").await;
+    let ctx = w.publish("bob", |b| {
+        b.revoked.push(old_bob.clone());
+        b.listed = 1;
+    });
+    carol.adopt(&ctx);
+    assert!(
+        carol.access.stale(&p).await.unwrap(),
+        "from A_READERS alone"
+    );
+    assert_reason(carol.access.seal(&pv, root, b"x").await, RetryLater, 66);
+    laptop.adopt(&ctx);
+    laptop.insert(&[w.p("bob").certs.last().unwrap().clone()]);
+    let c2 = laptop.access.change_list(&p, rs.clone()).await.unwrap();
+    only_own(&laptop, &carol, &alice, c2.version.name()).await;
+    assert!(!carol.access.stale(&p).await.unwrap());
+    let pv = laptop.head(&p).await;
+    let sealed = carol.access.seal(&pv, root, b"x").await.unwrap();
+    let crate::Sealed::Value(value @ Value::Sealed { .. }) = sealed else {
+        panic!("{sealed:?}");
+    };
+    let cv = carol
+        .put(&pv, Some(sealed_oid(root)), Vec::new(), value)
+        .await
+        .unwrap();
+    laptop.take(&carol, &w.ns("carol")).await;
+    let ce = envelope(&carol.wire(cv.name())).unwrap();
+    let upto = vec![(
+        ndn_signer::StreamKey {
+            key_digest: ce.signer,
+            pid: pv.pid(),
+            lane: ce.lane,
+        },
+        ce.seq,
+    )];
+
+    // let_go: one policy version with the removal and the new list.
+    let pol = pv.object_prefix();
+    let before = laptop.versions(&pol).len();
+    let g = laptop
+        .access
+        .let_go(
+            &p,
+            &w.ns("carol"),
+            CutBound {
+                held_before_ms: None,
+                upto,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(laptop.versions(&pol).len(), before + 1);
+    let body = laptop.policy.body(&g.policy).await.unwrap();
+    assert_eq!(body.acl.as_ref(), Some(g.version.name()));
+    assert!(body.removes.iter().any(|r| r.person == w.ns("carol")));
+    assert_eq!(listed(&laptop, g.version.name()).await, vec![w.ns("bob")]);
+}
+
+/// al5's second half: a list version Alice's offline laptop wrapped to her old key reaches
+/// the root after `N+1`: stale, re-versioned by the root (which holds the manifest's tops,
+/// its own); RK5's lists are not stale.
+#[tokio::test]
+async fn al5_a_lagging_laptop_s_list_is_re_versioned_and_rk5_s_are_not() {
+    let mut w = World::new().await;
+    let phone = w.device("alice", "phone").await;
+    let laptop = w.device("alice", "laptop").await;
+    let (p, _) = phone.create("photos", &[]).await;
+    let (p2, _) = phone.create("notes", &[]).await;
+    for q in [&p, &p2] {
+        phone
+            .access
+            .create_list(q, readers(&[w.ns("bob")]))
+            .await
+            .unwrap();
+    }
+    laptop.take(&phone, &w.ns("alice")).await;
+    // The root's run (the tablet revoked): RK3, RK4, RK5 with E′, then N+1.
+    set_clock(3_000_000);
+    let tablet = w.p("alice").device("tablet").clone();
+    let tops = ratify(&phone, &tablet, 2_000_000, &[&p, &p2]).await;
+    phone
+        .access
+        .reissue(&[run(&tablet, 2_000_000)])
+        .await
+        .unwrap();
+    let old = w.p("alice").enc_now().clone();
+    let e2 = w.new_enc("alice").await;
+    phone.spec.pib.store_secret(&e2.key, &e2.secret).unwrap();
+    phone.insert(&[w.p("alice").certs.last().unwrap().clone()]);
+    let cert = e2.key.clone().append("NDNCERT").append_version(1);
+    let rk5 = phone
+        .access
+        .reversion(&e2.person_key(cert), &[old.public()])
+        .await
+        .unwrap();
+    assert_eq!(rk5.len(), 2);
+    let ctx = w.revoke_device("alice", "tablet", &tops, |a| {
+        a.revoked.push(old.key.clone());
+        a.listed = 1;
+    });
+    phone.adopt(&ctx);
+    // The laptop, offline, changes `photos`' list wrapped to the old key.
+    let lag = laptop
+        .access
+        .change_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        reader_list(&laptop, lag.version.name()).await.own_key,
+        old.key
+    );
+    phone.take(&laptop, &w.ns("alice")).await;
+    let stale = |a: &VersionName| {
+        let l = ListName::parse(a.name()).unwrap();
+        let phone = &phone;
+        async move {
+            match phone.access.stale_list(&l).await.unwrap() {
+                crate::Got::Yes(b) => b,
+                crate::Got::Want(w) => panic!("{w:?}"),
+            }
+        }
+    };
+    assert!(stale(&lag.version).await);
+    for c in &rk5 {
+        assert!(!stale(&c.version).await, "RK5's lists are fresh");
+    }
+    assert!(phone.access.stale(&p).await.unwrap());
+    assert!(!phone.access.stale(&p2).await.unwrap(), "never forked");
+    let readers_now = phone.access.readers(&p).await.unwrap().agreed;
+    let again = phone.access.change_list(&p, readers_now).await.unwrap();
+    assert!(!phone.access.stale(&p).await.unwrap());
+    assert_eq!(
+        phone.acls(&p).await,
+        vec![Some(again.version.name().clone())]
+    );
+    assert_eq!(
+        reader_list(&phone, again.version.name()).await.own_key,
+        e2.key
+    );
+}
+
+/// `carol` takes everything `laptop` holds of `alice` but the key packets under list
+/// version `a` other than her own.
+async fn only_own(laptop: &Dev, carol: &Dev, alice: &Name, a: &Name) {
+    let l = ListName::parse(a).unwrap();
+    let acl = list_acl(laptop, a).await;
+    let mine = carol.opener.tags(&acl.tag_key).await.unwrap()[0];
+    let names: Vec<Name> = laptop
+        .objects
+        .store()
+        .held(alice)
+        .into_iter()
+        .filter(|f| !f.has_prefix(&l.keys_prefix()) || f.has_prefix(&l.key_prefix(&mine)))
+        .collect();
+    assert!(carol.sync_names(laptop, &names).await.is_empty());
+    carol.refresh().await;
+}
+
+/// al1: a device whose heads arrived after its last refresh (A2's gate leaves no parent
+/// to merge) is refused RetryLater 68 before anything is signed; after a refresh it
+/// changes the list.
+#[tokio::test]
+async fn al1_change_before_refresh_is_refused_68() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = laptop.create("photos", &[]).await;
+    laptop
+        .access
+        .create_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    // The tablet admits the heads without a refresh.
+    assert!(tablet.sync(&laptop, &w.ns("alice")).await.is_empty());
+    let before = tablet.versions(&w.ns("alice"));
+    assert_reason(
+        tablet
+            .access
+            .change_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+            .await,
+        RetryLater,
+        68,
+    );
+    assert_eq!(
+        tablet.versions(&w.ns("alice")),
+        before,
+        "no acl or key version"
+    );
+    tablet.refresh().await;
+    let c = tablet
+        .access
+        .change_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    assert_eq!(tablet.acls(&p).await, vec![Some(c.version.name().clone())]);
+}

@@ -188,6 +188,22 @@ pub(crate) fn merge_keep(bodies: &[&PolicyBody]) -> Option<Keep> {
         })
 }
 
+/// P1's lists `a` must reach from `parents_lists` (the parents' `P_ACL`s, `None` for a
+/// parent without one): every named list but `a` itself, which a list supersedes, except
+/// when a parent names none (a missing list counts as different, so `a` must then be
+/// reached as well).
+pub(crate) fn to_reach(a: &Name, parents_lists: &BTreeSet<Option<&Name>>) -> BTreeSet<Name> {
+    let mut named: BTreeSet<Name> = parents_lists
+        .iter()
+        .flatten()
+        .map(|n| (*n).clone())
+        .collect();
+    if !parents_lists.contains(&None) {
+        named.remove(a);
+    }
+    named
+}
+
 /// P1: whether list version `a` supersedes every list in `named`: each is reached from `a`
 /// through `O_PARENT` edges (one or more) within [`SUPERSEDE_STEPS`]. `parents_of` gives the
 /// parents of a held list version of `a`'s list, `None` for anything else, so the walk is
