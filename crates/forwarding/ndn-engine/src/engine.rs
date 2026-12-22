@@ -698,20 +698,35 @@ impl ForwarderEngine {
     /// before that is either added before this runs (and removed by it) or
     /// checked again and refused. Returns how many RIB routes were removed.
     pub fn prune_routes_beyond_rights(&self) -> usize {
-        let removed = self.inner.rib.prune(&self.inner.fib, |prefix, face| {
-            !self.face_may_register(face, prefix)
-        });
-        for face in self.inner.face_table.face_ids() {
-            if self
-                .inner
-                .face_table
-                .get(face)
-                .is_some_and(|f| f.rights().is_some())
-            {
-                self.inner.reflexive.remove_face(face);
-            }
-        }
-        removed
+        self.inner.rib.prune(
+            &self.inner.fib,
+            |prefix, face| !self.face_may_register(face, prefix),
+            || {
+                for face in self.inner.face_table.face_ids() {
+                    if self
+                        .inner
+                        .face_table
+                        .get(face)
+                        .is_some_and(|f| f.rights().is_some())
+                    {
+                        self.inner.reflexive.remove_face(face);
+                    }
+                }
+                // Nexthops written straight to the FIB (not through the RIB).
+                for (prefix, entry) in self.inner.fib.dump() {
+                    for hop in &entry.nexthops {
+                        let restricted = self
+                            .inner
+                            .face_table
+                            .get(hop.face_id)
+                            .is_some_and(|f| f.rights().is_some());
+                        if restricted && !self.face_may_register(hop.face_id, &prefix) {
+                            self.inner.fib.remove_nexthop(&prefix, hop.face_id);
+                        }
+                    }
+                }
+            },
+        )
     }
 
     /// Whether `face` may hold a route at `name`: an existing face without

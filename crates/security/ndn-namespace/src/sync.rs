@@ -643,10 +643,23 @@ impl Routes {
                 .lpm_with_depth(prefix)
                 .filter(|(depth, _)| *depth == prefix.len())
                 .is_some_and(|(_, entry)| entry.nexthops.iter().any(|hop| hop.face_id == face));
-            if !routed {
+            // A face opened for another program (a restricted face) holds no
+            // route its rights do not allow: the group's Sync Interests and
+            // Data are not routed to it on its say-so.
+            // Checked and added under the RIB's rights gate, so a prune of
+            // routes beyond rights never falls between them.
+            let rib = self.engine.rib();
+            rib.under_rights_gate(|| {
+                if routed {
+                    return;
+                }
+                if !self.engine.face_may_register(face, prefix) {
+                    tracing::debug!(target: "security", prefix = %prefix, face = face.0, "trust-context sync group not routed over a face beyond its rights");
+                    return;
+                }
                 fib.add_nexthop(prefix, face, MEMBER_COST);
                 tracing::debug!(target: "security", prefix = %prefix, face = face.0, "trust-context sync group routed over a face");
-            }
+            });
         }
     }
 
@@ -1255,6 +1268,93 @@ mod tests {
             routed_over(up2).await,
             "a member's Sync Interest must take the namespace's routes up again"
         );
+
+        cancel.cancel();
+        down.shutdown().await;
+    }
+
+    /// A face opened for another program (a restricted face) that sends a
+    /// group's Sync Interest is not given the group's routes: it may hold no
+    /// route its rights do not allow (SHAPES-R56 §7.5), while an ordinary
+    /// member's face is routed as before.
+    #[tokio::test]
+    async fn a_restricted_face_is_not_routed_the_group() {
+        struct Nothing;
+        impl ndn_transport::FaceRegister for Nothing {
+            fn allows(&self, _: &Name) -> bool {
+                false
+            }
+        }
+        let (root_dev, relay) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ns: Name = "/home/bob".parse().unwrap();
+        let pib =
+            FilePib::create(root_dev.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+        let init = ndn_cert::init_namespace_in_pib(
+            &pib,
+            &ns,
+            "desk",
+            false,
+            &ndn_cert::NewRootStore::File,
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let (engine, down) = engine().await;
+        let keyring = Keyring::new();
+        ndn_cert::adopt_with_tofu(
+            &keyring,
+            &init.init.context_data,
+            &ns,
+            &ndn_cert::anchor_fingerprint(&init.init.anchor),
+        )
+        .unwrap();
+        let _relay = node_with(&engine, keyring, relay.path(), &cancel, quick());
+
+        let app_id = engine.faces().alloc_id();
+        let (app, app_h) = InProcFace::new_kind(app_id, FACE_BUFFER, FaceKind::App);
+        let rights = ndn_transport::FaceRights {
+            manage: false,
+            register: Arc::new(Nothing),
+            local: Some("/localhost/com.evil".parse().unwrap()),
+        };
+        engine.add_composed_face(
+            ndn_transport::Face::from_transport(app).restricted(rights),
+            cancel.child_token(),
+            ndn_transport::FacePersistency::OnDemand,
+        );
+        let member_id = engine.faces().alloc_id();
+        let (member, member_h) = InProcFace::new_kind(member_id, FACE_BUFFER, FaceKind::Udp);
+        engine.add_face(member, cancel.child_token());
+
+        let prefix = group::group_prefix(&ns);
+        let sync = || {
+            ndn_packet::encode::InterestBuilder::new(
+                prefix
+                    .clone()
+                    .append_version(quick().dialect.sync_version()),
+            )
+            // Short-lived, so the next one is not aggregated into it.
+            .lifetime(Duration::from_millis(50))
+            .build()
+        };
+        let routed = |face: FaceId| {
+            engine
+                .fib()
+                .lpm_with_depth(&prefix)
+                .filter(|(depth, _)| *depth == prefix.len())
+                .is_some_and(|(_, e)| e.nexthops.iter().any(|hop| hop.face_id == face))
+        };
+        // Each sent until its face is routed or 3 s pass: the node routes
+        // only once it has started. The member first, as the yardstick.
+        for (h, id) in [(&member_h, member_id), (&app_h, app_id)] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !routed(id) && tokio::time::Instant::now() < deadline {
+                h.send(sync()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        assert!(routed(member_id), "a member's face is routed the group");
+        assert!(!routed(app_id), "a restricted face is not");
 
         cancel.cancel();
         down.shutdown().await;

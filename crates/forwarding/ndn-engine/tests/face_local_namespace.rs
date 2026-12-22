@@ -315,3 +315,87 @@ async fn rights_follow_inherited_faces_and_absent_faces_hold_nothing() {
     net.shutdown.shutdown().await;
     drop(net.engine);
 }
+
+/// A grant that withdraws itself and prunes from another thread at its first
+/// reading, then answers yes: the reading's install and the prune race.
+struct WithdrawnOnRead {
+    engine: std::sync::OnceLock<ForwarderEngine>,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FaceRegister for WithdrawnOnRead {
+    fn allows(&self, name: &Name) -> bool {
+        use std::sync::atomic::Ordering;
+        if !name.has_prefix(&n("/grant")) || self.gone.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let engine = self.engine.get().expect("set").clone();
+        std::thread::spawn(move || {
+            engine.prune_routes_beyond_rights();
+        });
+        // Without the rights gate, the prune finishes here, before the install.
+        std::thread::sleep(Duration::from_millis(200));
+        true
+    }
+}
+
+/// A reflexive route installed on a grant withdrawn meanwhile does not
+/// survive the prune that follows the withdrawal: the check and install, and
+/// the prune, never interleave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reflexive_route_racing_a_prune_does_not_survive_it() {
+    let net = net().await;
+    let register = Arc::new(WithdrawnOnRead {
+        engine: Default::default(),
+        gone: Default::default(),
+    });
+    register.engine.set(net.engine.clone()).ok().unwrap();
+    let (racer, racer_h) = InProcFace::new(FaceId(41), 64);
+    let id = net.engine.add_composed_face(
+        Face::from_transport(racer).restricted(FaceRights {
+            manage: false,
+            register,
+            local: None,
+        }),
+        CancellationToken::new(),
+        FacePersistency::OnDemand,
+    );
+    let carrier = InterestBuilder::new(n("/prog/r"))
+        .reflexive_name(n("/grant/rfx"))
+        .lifetime(Duration::from_secs(4))
+        .build();
+    racer_h.send(carrier).await.unwrap();
+    assert!(recv(&net.program).await.is_some(), "the carrier went on");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    net.other.send(interest("/grant/rfx/x")).await.unwrap();
+    assert!(
+        recv(&racer_h).await.is_none(),
+        "no reflexive route toward face {id} outlived the prune"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}
+
+/// A nexthop written straight to the FIB toward a restricted face (as
+/// `fib/add-nexthop` or a sync group's route does) is removed by the prune
+/// once its rights no longer allow it.
+#[tokio::test]
+async fn a_fib_nexthop_beyond_rights_is_pruned() {
+    let net = net().await;
+    net.engine.fib().add_nexthop(&n("/elsewhere"), PRODUCER, 0);
+    net.engine.fib().add_nexthop(&n("/elsewhere"), PROGRAM, 0);
+    net.engine.prune_routes_beyond_rights();
+    let hops: Vec<FaceId> = net
+        .engine
+        .fib()
+        .lpm(&n("/elsewhere"))
+        .map(|e| e.nexthops.iter().map(|h| h.face_id).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        hops,
+        vec![PROGRAM],
+        "only the restricted face's nexthop goes"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}

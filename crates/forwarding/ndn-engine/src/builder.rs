@@ -1235,7 +1235,11 @@ mod tests {
     #[tokio::test]
     async fn reflexive_route_installed_on_ingress() {
         use ndn_packet::encode::InterestBuilder;
+        // A real face: a reflexive route is installed only for a face that
+        // is there (an absent one may hold no route).
+        let (face, _h) = ndn_face_local::InProcFace::new(ndn_transport::FaceId(42), 8);
         let (engine, handle) = EngineBuilder::new(EngineConfig::default())
+            .face(face)
             .build()
             .await
             .unwrap();

@@ -326,26 +326,34 @@ impl PacketDispatcher {
             let lifetime = i.lifetime().unwrap_or(Duration::from_millis(4000));
             // A restricted face installs a reverse route only where its rights
             // let it register: a reflexive name is a route like any other, and
-            // must not capture another producer's prefix.
-            let within_rights = self
-                .face_table
-                .get(ctx.face_id)
-                .is_none_or(|f| f.rights().is_none_or(|r| r.may_register(rname.as_ref())));
-            if !within_rights {
-                debug!(
+            // must not capture another producer's prefix. The check and the
+            // install run under the RIB's rights gate, so a prune of routes
+            // beyond rights never falls between them.
+            // An absent face (gone since this Interest was read) is refused.
+            let face = self.face_table.get(ctx.face_id);
+            let install = || {
+                self.reflexive
+                    .install(rname.as_ref(), ctx.face_id, lifetime, ctx.arrival)
+            };
+            let installed = match face.as_ref().map(|f| f.rights()) {
+                None => None,
+                Some(None) => Some(install()),
+                Some(Some(rights)) => self
+                    .rib
+                    .under_rights_gate(|| rights.may_register(rname.as_ref()).then(install)),
+            };
+            match installed {
+                None => debug!(
                     target: t::FWD_PIPELINE,
                     face = %ctx.face_id,
                     "reflexive route refused (beyond the face's rights)"
-                );
-            } else if !self
-                .reflexive
-                .install(rname.as_ref(), ctx.face_id, lifetime, ctx.arrival)
-            {
-                debug!(
+                ),
+                Some(false) => debug!(
                     target: t::FWD_PIPELINE,
                     face = %ctx.face_id,
                     "reflexive route refused (per-face cap or face collision)"
-                );
+                ),
+                Some(true) => {}
             }
         }
 

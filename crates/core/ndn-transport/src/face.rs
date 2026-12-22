@@ -280,6 +280,19 @@ pub enum FaceTrust {
 /// forwarder knows nothing of why: the implementation is its owner's (a
 /// phone's grants to an app, say), who may recover its own type from a
 /// face's rights by upcasting to [`Any`](std::any::Any).
+///
+/// # The host's rule
+///
+/// [`allows`](Self::allows) is called with the forwarder's RIB rights lock
+/// held: shared while a route is checked and added (a registration, a
+/// reflexive or self-learned route), exclusive while
+/// `ForwarderEngine::prune_routes_beyond_rights` runs (once per route). So it
+/// must answer from the host's own state without blocking long, and must
+/// never, on the same thread, call `prune_routes_beyond_rights` or anything
+/// that registers a route: the lock is not re-entrant, and a waiting prune
+/// blocks new readers. Narrow the grants first, release the host's own grant
+/// lock, and only then call `prune_routes_beyond_rights`; holding that lock
+/// across the prune deadlocks against the prune's own calls to `allows`.
 pub trait FaceRegister: std::any::Any + Send + Sync {
     /// Whether the face may register `name` (beyond its local namespace).
     fn allows(&self, name: &ndn_packet::Name) -> bool;

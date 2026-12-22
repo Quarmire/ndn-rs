@@ -124,7 +124,19 @@ or one its `FaceRegister` allows now, and read the public datasets; such a
 registration needs no signature. Everything else, trust verbs included, is
 refused `face-not-allowed`. When what its `FaceRegister` allows narrows, the
 host calls `ForwarderEngine::prune_routes_beyond_rights`, which removes the
-routes of every restricted face that its rights no longer allow. The Data
+routes of every restricted face that its rights no longer allow, and their
+reflexive routes. Every route toward a restricted face — `rib/register`,
+`fib/add-nexthop`, a ReflexiveName, a self-learned PrefixAnnouncement, the
+trust-context sync group's routes — asks its rights first; the RIB's routes
+and the reflexive ones are checked and added under one RIB lock that the
+prune takes exclusively, so none survives a prune that follows a narrowing.
+**The host's rule:** `FaceRegister::allows` runs under that lock, so it must
+not block long, must never call the prune or register a route on the same
+thread, and the host must release its own grant lock before calling the
+prune (holding it across deadlocks against the prune's calls to `allows`).
+A face the forwarder opens for a restricted face inherits its rights; a
+face that does not exist may hold no route; a command from a face that
+closed before it was handled is refused `face-gone`. The Data
 such a face answers under its local namespace is taken unvalidated from that
 face only, delivered only to faces reading that namespace
 (`Face::reading_local`), and neither cached nor forwarded elsewhere; every

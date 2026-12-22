@@ -227,11 +227,18 @@ impl Rib {
         true
     }
 
-    /// Remove every route for which `beyond(prefix, face)` holds, with no
-    /// [`add_checked`](Self::add_checked) between its check and its
-    /// addition meanwhile, and install the changed prefixes into `fib`.
-    /// Returns how many routes were removed.
-    pub fn prune(&self, fib: &Fib, beyond: impl Fn(&Name, FaceId) -> bool) -> usize {
+    /// Remove every route for which `beyond(prefix, face)` holds, then run
+    /// `also` (the engine drops other routes held on rights, e.g. reflexive
+    /// ones), all with no [`add_checked`](Self::add_checked) or
+    /// [`under_rights_gate`](Self::under_rights_gate) section in between,
+    /// and install the changed prefixes into `fib`. Returns how many RIB
+    /// routes were removed.
+    pub fn prune(
+        &self,
+        fib: &Fib,
+        beyond: impl Fn(&Name, FaceId) -> bool,
+        also: impl FnOnce(),
+    ) -> usize {
         let _gate = self
             .rights_gate
             .write()
@@ -251,7 +258,18 @@ impl Rib {
                 self.apply_to_fib(&prefix, fib);
             }
         }
+        also();
         removed
+    }
+
+    /// Run `f` (a check of a face's rights and the route it rests on, kept
+    /// outside the RIB) with no [`prune`](Self::prune) in between.
+    pub fn under_rights_gate<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _gate = self
+            .rights_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f()
     }
 
     pub fn remove(&self, prefix: &Name, face_id: FaceId, origin: u64) -> bool {
