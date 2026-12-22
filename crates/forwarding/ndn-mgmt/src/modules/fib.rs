@@ -52,6 +52,22 @@ fn fib_add_nexthop(
     };
     let cost = params.cost.unwrap_or(0) as u32;
 
+    // A restricted (or absent) face holds no nexthop its rights do not allow.
+    if !engine.face_may_register(face_id, &name) {
+        return crate::refusal_response(
+            &ndn_cert::report::TrustRefusal::new(
+                ndn_cert::report::code::FACE_NOT_ALLOWED,
+                format!(
+                    "refused: face {} does not exist, or was opened for another program whose \
+                     rights do not allow a route at {name}. Name an existing face, or a prefix \
+                     its rights allow.",
+                    face_id.0
+                ),
+            )
+            .with("operation", "fib/add-nexthop")
+            .with("name", name.to_string()),
+        );
+    }
     engine.fib().add_nexthop(&name, face_id, cost);
     tracing::info!(target: "mgmt.fib", prefix = %name, face = face_id.0, cost, "fib/add-nexthop");
 

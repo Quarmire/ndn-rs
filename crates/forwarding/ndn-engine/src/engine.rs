@@ -714,13 +714,14 @@ impl ForwarderEngine {
         removed
     }
 
-    /// Whether `face` may hold a route at `name`: always, unless it is a
-    /// restricted face whose rights do not allow the name now.
+    /// Whether `face` may hold a route at `name`: an existing face without
+    /// rights always; a restricted face where its rights allow the name now;
+    /// an absent face never (a route to it would wait for whoever gets its id).
     pub fn face_may_register(&self, face: FaceId, name: &ndn_packet::Name) -> bool {
         self.inner
             .face_table
             .get(face)
-            .is_none_or(|f| f.rights().is_none_or(|r| r.may_register(name)))
+            .is_some_and(|f| f.rights().is_none_or(|r| r.may_register(name)))
     }
 
     /// Build and add a face from a **data record**: look up the registered
@@ -838,7 +839,16 @@ impl ForwarderEngine {
             ),
             None => (ndn_transport::FaceTrust::Validated, true),
         };
-        let composed = ndn_transport::Face::from_transport(face).with_trust_at_most(trust);
+        // A face opened for a restricted face is held to the same rights.
+        let rights = self
+            .inner
+            .face_table
+            .get(from)
+            .and_then(|f| f.rights().cloned());
+        let mut composed = ndn_transport::Face::from_transport(face).with_trust_at_most(trust);
+        if let Some(rights) = rights {
+            composed = composed.restricted(rights);
+        }
         let face_id = self.inner.face_table.insert_arc(Arc::new(composed));
         let wired = self
             .inner

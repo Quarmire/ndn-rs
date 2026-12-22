@@ -285,3 +285,33 @@ async fn a_restricted_face_learns_no_route_beyond_its_rights() {
     net.shutdown.shutdown().await;
     drop(net.engine);
 }
+
+/// A face the forwarder opens for a restricted face keeps its rights, and a
+/// face that does not exist may hold no route.
+#[tokio::test]
+async fn rights_follow_inherited_faces_and_absent_faces_hold_nothing() {
+    let net = net().await;
+    let (extra, _h) = InProcFace::new(FaceId(40), 8);
+    let id = net.engine.add_face_inheriting(
+        extra,
+        CancellationToken::new(),
+        FacePersistency::OnDemand,
+        PRODUCER,
+    );
+    let face = net.engine.faces().get(id).unwrap();
+    assert!(
+        face.rights().is_some(),
+        "the inherited face is restricted too"
+    );
+    drop(face);
+    assert!(
+        !net.engine
+            .face_may_register(id, &n("/localhost/ndn-person/signer"))
+    );
+    assert!(
+        !net.engine.face_may_register(FaceId(9_999), &n("/person")),
+        "an absent face may hold no route"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}
