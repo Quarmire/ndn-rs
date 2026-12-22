@@ -6,7 +6,7 @@
 //! [`LocalSigner`] refuses one whose first component is a Name TLV, since that region would
 //! verify as a Data. The region primitive stays [`ndn_security::Signer`]; [`LocalSigner`] wraps
 //! one. An agent-side signer (stage 7) implements the same trait and adds the scope rules of
-//! signer.md.
+//! signer.md. [`KeyOpener`] opens key packets to an [`OpenedKey`] for readers.
 
 use std::pin::Pin;
 
@@ -20,6 +20,9 @@ pub use ledger::{Claim, Reservation, Signed, StreamKey, StreamLedger, ticket_inp
 
 mod local;
 pub use local::LocalSigner;
+
+mod opener;
+pub use opener::{KeyOpener, OpenedKey, Unwrapped};
 
 #[cfg(any(test, feature = "test-kit"))]
 mod counting;

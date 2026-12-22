@@ -362,3 +362,49 @@ fn l0_ticket_input_layout_and_stream_key_order() {
     assert!(k(1, "/a", 9) < k(1, "/b", 0), "then pid");
     assert!(k(1, "/a", 1) < k(1, "/a", 2), "then lane");
 }
+
+/// ko1: `KeyOpener` is object safe; `seal`/`open` round trip under one AAD; another AAD or a
+/// damaged byte is `FixRequest` 67; `Unwrapped::Unproven` carries `want`. (`OpenedKey` is not
+/// `Clone`: the compile-fail doc test on `OpenedKey`.)
+#[tokio::test(flavor = "current_thread")]
+async fn ko1_opener_object_safe_and_round_trip() {
+    use crate::{KeyOpener, OpenedKey, Unwrapped};
+    use ndn_security::ContentKey;
+
+    struct Waits(Vec<Name>);
+    impl KeyOpener for Waits {
+        fn unwrap<'a>(
+            &'a self,
+            _key_packet: &'a Bytes,
+        ) -> crate::BoxFuture<'a, Result<Unwrapped, ndn_refusal::Refused>> {
+            Box::pin(async move {
+                Ok(Unwrapped::Unproven {
+                    want: self.0.clone(),
+                })
+            })
+        }
+    }
+    let want = vec![name("/alice/32=acl/l/162=v")];
+    let opener: Box<dyn KeyOpener> = Box::new(Waits(want.clone()));
+    match opener.unwrap(&Bytes::from_static(b"kp")).await.unwrap() {
+        Unwrapped::Unproven { want: got } => assert_eq!(got, want),
+        Unwrapped::Key(_) => panic!("expected Unproven"),
+    }
+
+    let key = OpenedKey::new(ContentKey::generate());
+    let sealed = key.seal(b"value", b"aad");
+    assert_eq!(sealed.len(), 12 + 16 + 5, "nonce ‖ tag ‖ ct");
+    assert_eq!(key.open(&sealed, b"aad").unwrap(), b"value");
+
+    let tampered = Reason::new(NextStep::FixRequest, 67);
+    assert_eq!(key.open(&sealed, b"other").unwrap_err().reason, tampered);
+    let mut damaged = sealed.to_vec();
+    damaged[20] ^= 1;
+    assert_eq!(key.open(&damaged, b"aad").unwrap_err().reason, tampered);
+    assert_eq!(
+        key.open(&sealed[..27], b"aad").unwrap_err().reason,
+        tampered
+    );
+    let other = OpenedKey::new(ContentKey::generate());
+    assert_eq!(other.open(&sealed, b"aad").unwrap_err().reason, tampered);
+}
