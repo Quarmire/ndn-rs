@@ -48,6 +48,18 @@ pub enum Forget {
 pub enum KeepPolicy {
     /// Everything, until forgotten by hand.
     Everything,
+    /// Everything, until forgotten by hand; permits forgetting values no head carries
+    /// (`ndn-access`'s retention). The store forgets nothing by itself under it.
+    Heads,
+}
+
+/// A copy forgotten here, and the nodes that said they hold it (empty when forgotten by
+/// hand): `fetch` answers `RetryLater` 1 for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forgotten {
+    /// The full name.
+    pub name: Name,
+    pub holders: Vec<Name>,
 }
 
 const LOCAL: [&[u8]; 2] = [b"localhost", b"ndn-object"];
@@ -162,21 +174,36 @@ fn read_list(ds: &dyn DataStore, key: &Name) -> Result<Vec<[u8; 32]>, Refused> {
     Ok(list.unwrap_or_default())
 }
 
-fn read_forgot(ds: &dyn DataStore, full: &Name) -> Result<Option<Forget>, Refused> {
+/// A forget record: how, then the holders' Name TLVs.
+fn read_forgot(ds: &dyn DataStore, full: &Name) -> Result<Option<(Forget, Vec<Name>)>, Refused> {
     read(ds, &forgot_key(full), "forget record", |v| {
-        match v.as_ref() {
-            [1] => Some(Forget::Value),
-            [2] => Some(Forget::Whole),
-            _ => None,
+        let how = match v.first()? {
+            1 => Forget::Value,
+            2 => Forget::Whole,
+            _ => return None,
+        };
+        let mut r = ndn_tlv::TlvReader::new(v.slice(1..));
+        let mut holders = Vec::new();
+        while !r.is_empty() {
+            let (t, body) = r.read_tlv().ok()?;
+            if t != tlv_type::NAME {
+                return None;
+            }
+            holders.push(Name::decode(body).ok()?);
         }
+        Some((how, holders))
     })
 }
 
-fn forgot_value(how: Forget) -> Bytes {
-    Bytes::from_static(match how {
-        Forget::Value => &[1],
-        Forget::Whole => &[2],
-    })
+fn forgot_value(how: Forget, holders: &[Name]) -> Bytes {
+    let mut v = vec![match how {
+        Forget::Value => 1u8,
+        Forget::Whole => 2,
+    }];
+    for h in holders {
+        v.extend_from_slice(&h.encode_to_tlv());
+    }
+    Bytes::from(v)
 }
 
 /// A list of digests as read from the store, and as the batch leaves it.
@@ -262,6 +289,17 @@ fn adm_next_key() -> Name {
     key("adm-next", [])
 }
 
+/// A copy and its forget record as `fetch` reads them.
+enum Read {
+    /// The copy, not forgotten whole.
+    Copy(Bytes),
+    /// No copy, forgotten whole: the holders.
+    Forgotten(Vec<Name>),
+    /// They disagree (a copy listed but not read, or a record without its removal), or
+    /// neither is there; `record`: a forget record was read.
+    Disagree { record: bool },
+}
+
 /// The M1a store over one [`DataStore`]. Cloning shares it.
 #[derive(Clone)]
 pub struct Store {
@@ -278,7 +316,11 @@ impl Store {
     /// Open the store over `inner`; an unreadable retention or sequence record is `FixLocal` 1.
     pub fn open(inner: Arc<dyn DataStore>) -> Result<Self, Refused> {
         let keep = read(&*inner, &key("keep", []), "retention record", |v| {
-            (v.as_ref() == [0]).then_some(KeepPolicy::Everything)
+            match v.as_ref() {
+                [0] => Some(KeepPolicy::Everything),
+                [1] => Some(KeepPolicy::Heads),
+                _ => None,
+            }
         })?
         .unwrap_or(KeepPolicy::Everything);
         let adm = read(&*inner, &adm_next_key(), "admission sequence record", |v| {
@@ -490,23 +532,52 @@ impl Store {
             .map(|d| full_name(name, d)))
     }
 
-    /// Exactly the octets at a full name, or the first copy at a bare name (rule 4).
+    /// Exactly the octets at a full name, or the first copy at a bare name (rule 4). Reads
+    /// the copy, then the forget record; when they disagree (a copy listed but not read, or
+    /// a record without its removal) a `forget` or a re-arrival ran between the reads, so
+    /// both are read again under the write lock `insert` and `forget` take.
     pub fn fetch(&self, name: &Name) -> Result<Option<Bytes>, Refused> {
         let Some(full) = self.resolve(name)? else {
             return Ok(None);
         };
-        let ds = &*self.inner.ds;
-        if read_forgot(ds, &full)? == Some(Forget::Whole) {
-            return Err(refusal::forgotten(name));
-        }
-        match ds.get(&full) {
-            Some(w) => Ok(Some(w)),
-            None if &full != name => Err(refusal::corrupt(
+        let unlocked = self.read_copy(&full)?;
+        let (full, read) = match unlocked {
+            Read::Disagree { .. } => {
+                let _w = self.inner.write.lock();
+                let Some(full) = self.resolve(name)? else {
+                    return Ok(None);
+                };
+                let read = self.read_copy(&full)?;
+                (full, read)
+            }
+            read => (full, read),
+        };
+        match read {
+            Read::Copy(w) => Ok(Some(w)),
+            Read::Forgotten(holders) => Err(refusal::forgotten(name, &holders)),
+            Read::Disagree { record: true } => Err(refusal::corrupt(
+                &forgot_key(&full),
+                "forget record that disagrees with the copy",
+            )),
+            Read::Disagree { record: false } if &full != name => Err(refusal::corrupt(
                 &at_key(name),
                 "copy list naming a copy not held",
             )),
-            None => Ok(None),
+            Read::Disagree { record: false } => Ok(None),
         }
+    }
+
+    /// The copy at `full`, then its forget record.
+    fn read_copy(&self, full: &Name) -> Result<Read, Refused> {
+        let ds = &*self.inner.ds;
+        let copy = ds.get(full);
+        Ok(match (copy, read_forgot(ds, full)?) {
+            (Some(w), None | Some((Forget::Value, _))) => Read::Copy(w),
+            (None, Some((Forget::Whole, holders))) => Read::Forgotten(holders),
+            (_, record) => Read::Disagree {
+                record: record.is_some(),
+            },
+        })
     }
 
     /// Every digest the copy list of `name` names, forgotten or not, in arrival order.
@@ -525,6 +596,17 @@ impl Store {
 
     /// Forget one copy (a bare name: its first) by hand (rule 5), in one `apply`.
     pub fn forget(&self, name: &Name, how: Forget) -> Result<(), Refused> {
+        self.forget_recorded(name, how, &[])
+    }
+
+    /// Forget the value of one copy as [`forget`](Self::forget) with [`Forget::Value`],
+    /// recording `holders` (the nodes that said they hold it), which `fetch`'s `Forgotten`
+    /// and [`forgotten`](Self::forgotten) name.
+    pub fn forget_value_held_by(&self, name: &Name, holders: &[Name]) -> Result<(), Refused> {
+        self.forget_recorded(name, Forget::Value, holders)
+    }
+
+    fn forget_recorded(&self, name: &Name, how: Forget, holders: &[Name]) -> Result<(), Refused> {
         let ds = &*self.inner.ds;
         let _w = self.inner.write.lock();
         let Some(full) = self.resolve(name)? else {
@@ -547,7 +629,7 @@ impl Store {
                     if ds.contains(&pfull) {
                         records.push(StoreOp::Insert(
                             forgot_key(&pfull),
-                            forgot_value(Forget::Whole),
+                            forgot_value(Forget::Whole, holders),
                         ));
                         removes.push(StoreOp::Remove(pfull));
                     }
@@ -559,7 +641,10 @@ impl Store {
             Forget::Value => {}
             Forget::Whole => removes.push(StoreOp::Remove(full.clone())),
         }
-        records.push(StoreOp::Insert(forgot_key(&full), forgot_value(how)));
+        records.push(StoreOp::Insert(
+            forgot_key(&full),
+            forgot_value(how, holders),
+        ));
         records.extend(removes);
         ds.apply(records);
         Ok(())
@@ -574,6 +659,7 @@ impl Store {
     pub fn set_retention(&self, p: KeepPolicy) -> Result<(), Refused> {
         let code = match p {
             KeepPolicy::Everything => 0u8,
+            KeepPolicy::Heads => 1,
         };
         self.inner
             .ds
@@ -598,14 +684,37 @@ impl Store {
             .collect()
     }
 
-    /// How the copy at `full` was forgotten, if it was.
-    pub(crate) fn forgotten(&self, full: &Name) -> Result<Option<Forget>, Refused> {
-        read_forgot(&*self.inner.ds, full)
+    /// The forget record of the copy at full name `full`, if it was forgotten.
+    pub fn forgotten(&self, full: &Name) -> Result<Option<Forgotten>, Refused> {
+        Ok(
+            read_forgot(&*self.inner.ds, full)?.map(|(_, holders)| Forgotten {
+                name: full.clone(),
+                holders,
+            }),
+        )
+    }
+
+    /// Whether a writer holds the write lock (the or3 hook runs nothing under it).
+    #[cfg(test)]
+    pub(crate) fn writing(&self) -> bool {
+        self.inner.write.is_locked()
     }
 
     /// Remove the forget record of `full` (its value was fetched again whole).
     pub(crate) fn unforget(&self, full: &Name) {
         self.inner.ds.remove(&forgot_key(full));
+    }
+
+    /// Under the write lock: when the record at `key` is exactly `from` (`None`: absent),
+    /// write `to` and say so (a one-time claim on a record).
+    pub(crate) fn swap_record(&self, key: &Name, from: Option<&[u8]>, to: &'static [u8]) -> bool {
+        let _w = self.inner.write.lock();
+        let ds = &*self.inner.ds;
+        if ds.get(key).as_deref() == from {
+            ds.insert(key.clone(), Bytes::from_static(to));
+            return true;
+        }
+        false
     }
 
     /// The durability barrier (blocking); a failure is `FixLocal` 1.

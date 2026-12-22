@@ -1,4 +1,5 @@
-//! Unit tests (`docs/specs/object.md`, Tests): st1–st7, pc1, w1–w4, p1–p6, lg1–lg14, lc1–lc8.
+//! Unit tests (`docs/specs/object.md`, Tests): st1–st7, pc1, w1–w4, p1–p6, lg1–lg14, lc1–lc8,
+//! or1–or3.
 //! c1 is `tests/corpus.rs`.
 
 use std::sync::Arc;
@@ -19,6 +20,7 @@ mod ledger_crash;
 mod pieces;
 mod policy_api;
 mod put;
+mod retention;
 mod review;
 mod store;
 mod wire;

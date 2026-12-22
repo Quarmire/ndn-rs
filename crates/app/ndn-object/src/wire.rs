@@ -620,7 +620,8 @@ pub struct Envelope {
     pub seq: u64,
     pub wprev: Option<Name>,
     pub inline: Option<Bytes>,
-    pub sealed: bool,
+    /// The `ACL_REF` of a sealed version; `None` for a plain one.
+    pub acl: Option<Name>,
 }
 
 /// The Data, Name and `OBJECT` of a version copy: admissible, decoded, its `VersionDigest`
@@ -643,10 +644,10 @@ pub(crate) fn read_version(
 /// Read a version copy as [`Objects::admit`](crate::Objects::admit) does before storing it.
 pub fn envelope(wire: &Bytes) -> Result<Envelope, Refused> {
     let (_, name, o) = read_version(wire)?;
-    let (inline, sealed) = match o.value {
-        Carried::Plain(Body::Inline(b)) => (Some(b), false),
-        Carried::Plain(Body::Blob(_)) => (None, false),
-        Carried::Sealed { .. } => (None, true),
+    let (inline, acl) = match o.value {
+        Carried::Plain(Body::Inline(b)) => (Some(b), None),
+        Carried::Plain(Body::Blob(_)) => (None, None),
+        Carried::Sealed { acl, .. } => (None, Some(acl)),
     };
     Ok(Envelope {
         name,
@@ -658,6 +659,6 @@ pub fn envelope(wire: &Bytes) -> Result<Envelope, Refused> {
         seq: o.seq,
         wprev: o.wprev,
         inline,
-        sealed,
+        acl,
     })
 }

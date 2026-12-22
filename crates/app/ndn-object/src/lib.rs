@@ -22,7 +22,7 @@ pub use ledger::{LocalLedger, key_digest};
 pub use net::{Net, REPLY_MAX};
 pub use objects::{Admitted, Alert, Draft, Objects, Value};
 pub use pieces::{CHUNK, FANOUT, PieceKind, piece_name, pieces_base};
-pub use store::{Forget, Inserted, KeepPolicy, Store, VERSION_COPIES_MAX};
+pub use store::{Forget, Forgotten, Inserted, KeepPolicy, Store, VERSION_COPIES_MAX};
 pub use wire::{
     Envelope, INLINE_MAX, KIND_ACL, KIND_CAP, KIND_DATA_MIN, KIND_KEY, KIND_POL, O_BATCH, O_BLOB,
     O_INLINE, O_KIND, O_PARENT, O_POLICY, O_SEALED, O_WPREV, O_WSEQ, OBJECT, ObjectRoot, Oid,

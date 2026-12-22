@@ -146,6 +146,11 @@ struct Ready {
     new_root: Option<ObjectRoot>,
 }
 
+/// `roots/<root>`: a sealed root used by a version written here.
+const ROOT_USED: &[u8] = &[1];
+/// `roots/<root>`: a sealed root reserved by `reserve_sealed_root`, no version written yet.
+const ROOT_RESERVED: &[u8] = &[2];
+
 fn roots_key(root: &ObjectRoot) -> Name {
     key(
         "roots",
@@ -451,8 +456,26 @@ impl Objects {
         })
     }
 
-    /// The id of a sealed draft: a fresh random root for a new object; for a continuation the
-    /// parents' one root, known here as sealed (`roots/`, or every held parent sealed).
+    /// Draw a random root for a new sealed object and record it in `roots/` as reserved: one
+    /// parentless sealed `put` may then name it (`oid: Some(Oid { root, readable: [] })`), so
+    /// the writer knows the root before `put`. A failed random source is `FixLocal` 1.
+    pub fn reserve_sealed_root(&self) -> Result<ObjectRoot, Refused> {
+        loop {
+            let root = ObjectRoot::random()?;
+            // A drawn root already recorded (2^-128) is drawn again, never handed out twice.
+            if self
+                .inner
+                .store
+                .swap_record(&roots_key(&root), None, ROOT_RESERVED)
+            {
+                return Ok(root);
+            }
+        }
+    }
+
+    /// The id of a sealed draft: a fresh random root for a new object, or a reserved unused
+    /// one it names (used up here); for a continuation the parents' one root, known here as
+    /// sealed (`roots/`, or every held parent sealed).
     fn sealed_oid(&self, d: &Draft) -> Result<Oid, Refused> {
         if d.oid.as_ref().is_some_and(|o| !o.readable.is_empty()) {
             return Err(refusal::sealed_id(
@@ -460,11 +483,24 @@ impl Objects {
             ));
         }
         let Some(first) = d.parents.first() else {
-            if d.oid.is_some() {
-                return Err(refusal::sealed_id("a new sealed object was given a root"));
-            }
+            let root = match &d.oid {
+                None => ObjectRoot::random()?,
+                Some(o) => {
+                    if !self.inner.store.swap_record(
+                        &roots_key(&o.root),
+                        Some(ROOT_RESERVED),
+                        ROOT_USED,
+                    ) {
+                        return Err(refusal::sealed_id(
+                            "a new sealed object names a root not reserved here, or one \
+                             already used (take one from reserve_sealed_root)",
+                        ));
+                    }
+                    o.root
+                }
+            };
             return Ok(Oid {
-                root: ObjectRoot::random()?,
+                root,
                 readable: Vec::new(),
             });
         };
@@ -478,7 +514,7 @@ impl Objects {
         }
         let ds = &**self.inner.store.ds();
         let known = read(ds, &roots_key(&root), "sealed-root record", |v| {
-            (v.as_ref() == [1]).then_some(())
+            (v.as_ref() == ROOT_USED || v.as_ref() == ROOT_RESERVED).then_some(())
         })?
         .is_some();
         if !known {
@@ -622,7 +658,10 @@ impl Objects {
             let mut extra = ledger.stored(&done);
             for r in &ready {
                 if let Some(root) = &r.new_root {
-                    extra.push(StoreOp::Insert(roots_key(root), Bytes::from_static(&[1])));
+                    extra.push(StoreOp::Insert(
+                        roots_key(root),
+                        Bytes::from_static(ROOT_USED),
+                    ));
                 }
             }
             let (_, displaced) = self
@@ -722,7 +761,7 @@ impl Objects {
                 Ok(None) => {}
                 Err(e) if e.reason == Reason::new(NextStep::RetryLater, 1) => {
                     if matches!(found, VersionCopy::Absent) {
-                        found = VersionCopy::Forgotten;
+                        found = VersionCopy::Forgotten(e);
                     }
                 }
                 Err(e) => return Err(e),
@@ -755,7 +794,7 @@ impl Objects {
                 }
                 None => {
                     return Err(match other {
-                        VersionCopy::Forgotten => refusal::forgotten(v.name()),
+                        VersionCopy::Forgotten(e) => e,
                         VersionCopy::Mismatch => refusal::bad_digest(v.name()),
                         _ => refusal::incomplete(v.name()),
                     });
@@ -806,7 +845,7 @@ impl Objects {
                 return Err(
                     match (store.forgotten(&envelope)?, store.forgotten(&full)?) {
                         (None, None) => refusal::incomplete(&missing),
-                        _ => refusal::forgotten(&missing),
+                        (Some(f), None) | (_, Some(f)) => refusal::forgotten(&missing, &f.holders),
                     },
                 );
             }
@@ -887,7 +926,8 @@ impl Objects {
 /// What `version_copy` found.
 enum VersionCopy {
     Found(Bytes),
-    Forgotten,
+    /// Forgotten here: the store's `Forgotten` refusal.
+    Forgotten(Refused),
     Mismatch,
     Absent,
 }

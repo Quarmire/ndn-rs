@@ -20,7 +20,7 @@ async fn oa1_envelope_reads_a_version_whole_or_refuses() {
     assert_eq!(e.policy, None);
     assert_eq!(e.wprev, None);
     assert_eq!(e.inline.as_deref(), Some(&b"policy"[..]));
-    assert!(!e.sealed);
+    assert_eq!(e.acl, None);
     let mut bad = wire.to_vec();
     let at = bad.windows(6).position(|w| w == b"policy").unwrap();
     bad[at] ^= 1;

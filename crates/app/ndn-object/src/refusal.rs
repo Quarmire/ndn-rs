@@ -96,13 +96,17 @@ pub(crate) fn upgrade(why: String) -> Refused {
     )
 }
 
-/// `RetryLater` 1: `Forgotten`.
-pub(crate) fn forgotten(name: &Name) -> Refused {
-    refused(
-        NextStep::RetryLater,
-        1,
-        format!("{name} was forgotten here; fetch it again from another holder"),
-    )
+/// `RetryLater` 1: `Forgotten`, naming the nodes that said they hold it.
+pub(crate) fn forgotten(name: &Name, holders: &[Name]) -> Refused {
+    let mut why = format!("{name} was forgotten here; fetch it again from another holder");
+    if !holders.is_empty() {
+        why.push_str(" (held by");
+        for h in holders {
+            why.push_str(&format!(" {h}"));
+        }
+        why.push(')');
+    }
+    refused(NextStep::RetryLater, 1, why)
 }
 
 /// `RetryLater` 2: nobody answered.
