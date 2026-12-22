@@ -1509,6 +1509,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-access"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-policy",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-tlv",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ndn-app"
 version = "0.1.0"
 dependencies = [
@@ -2166,6 +2186,7 @@ dependencies = [
  "ndn-tlv",
  "portable-atomic",
  "redb",
+ "rusqlite",
  "tokio",
  "tracing",
 ]

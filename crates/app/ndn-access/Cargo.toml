@@ -1,0 +1,37 @@
+[package]
+name = "ndn-access"
+description = "Access per reader person (M3): access lists, key packets wrapped to each reader's person key, sealing and opening values, the core's KeyOpener, and hold proofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-object   = { path = "../ndn-object" }
+ndn-policy   = { path = "../ndn-policy" }
+ndn-signer   = { path = "../../security/ndn-signer" }
+ndn-refusal  = { path = "../../core/ndn-refusal" }
+ndn-security = { workspace = true }
+ndn-tlv      = { workspace = true, features = ["std"] }
+bytes        = { workspace = true, features = ["std"] }
+sha2         = { workspace = true }
+parking_lot  = { workspace = true }
+tracing      = { workspace = true }
+getrandom    = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ndn-packet = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ndn-packet = { workspace = true, features = ["std-wasm"] }
+getrandom  = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+ed25519-dalek = { version = "2" }
+
+[lints]
+workspace = true
