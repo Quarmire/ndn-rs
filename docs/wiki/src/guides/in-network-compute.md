@@ -130,8 +130,12 @@ the consumer answers without registering any prefix. This relies on the
 forwarders on the path supporting reflexive forwarding. The reflexive name must
 have the reserved form `/rfx/<nonce>`, exactly two components (`ndn_packet::random_reflexive_name`
 mints `/rfx/<16 random octets>`): a forwarder installs no reverse route for any
-other name — under `/localhost`, `/localhop`, or a routable prefix — nor where its
-FIB routes the name toward another face (W-RF-8).
+other name — under `/localhost`, `/localhop`, or a routable prefix. `/rfx` is
+reserved for reverse routes: the FIB and RIB hold no entry at or under it (a
+management registration there, the operator's included, is refused with an
+error; any other route write drops it), so a reverse route never shadows a
+FIB route at or below its name; the only route above it, a root default route
+`/`, yields to it by design (W-RF-8).
 
 ## Testing
 

@@ -156,7 +156,22 @@ impl Fib {
         self.trie.load().get(prefix)
     }
 
+    /// Nothing is ever held at or under `/rfx` (W-RF-8, `crate::reflexive`):
+    /// a reverse route there would shadow it by longest match, whichever
+    /// came first. Every writer that can add an entry asks this first and
+    /// leaves the FIB untouched (no copy, no change notice).
+    fn refuses(prefix: &Name) -> bool {
+        let refused = crate::reflexive::in_reflexive_namespace(prefix);
+        if refused {
+            tracing::debug!(%prefix, "FIB refuses an entry in the reflexive namespace /rfx");
+        }
+        refused
+    }
+
     pub fn add_nexthop(&self, prefix: &Name, face_id: FaceId, cost: u32) {
+        if Self::refuses(prefix) {
+            return;
+        }
         // `rcu` retries the closure on a concurrent swap, so the
         // read-modify-write is atomic (the prior trie did this per-leaf; the
         // engine-side get-then-insert here used to race).
@@ -201,6 +216,9 @@ impl Fib {
     }
 
     pub fn set_nexthops(&self, prefix: &Name, nexthops: Vec<FibNexthop>) {
+        if Self::refuses(prefix) {
+            return;
+        }
         self.trie.rcu(|cur| {
             let mut t = FibTrie::clone(cur);
             if nexthops.is_empty() {
@@ -224,6 +242,9 @@ impl Fib {
         prefix: &Name,
         update: impl Fn(&[FibNexthop]) -> Vec<FibNexthop>,
     ) -> Option<Arc<FibEntry>> {
+        if Self::refuses(prefix) {
+            return None;
+        }
         let before = self.trie.rcu(|cur| {
             let mut t = FibTrie::clone(cur);
             let current = t.get(prefix);
@@ -308,6 +329,35 @@ mod tests {
             NameComponent::generic(Bytes::from_static(a.as_bytes())),
             NameComponent::generic(Bytes::from_static(b.as_bytes())),
         ])
+    }
+
+    /// The FIB holds nothing at or under `/rfx` (W-RF-8): there a reverse
+    /// route would shadow it, at any depth.
+    #[test]
+    fn the_fib_holds_nothing_under_the_reflexive_namespace() {
+        let fib = Fib::new();
+        let deep: Name = "/rfx/a/b".parse().unwrap();
+        fib.add_nexthop(&name1("rfx"), FaceId(1), 0);
+        fib.add_nexthop(&name2("rfx", "a"), FaceId(1), 0);
+        fib.add_nexthop(&deep, FaceId(1), 0);
+        fib.set_nexthops(
+            &deep,
+            vec![FibNexthop {
+                face_id: FaceId(1),
+                cost: 0,
+            }],
+        );
+        fib.update_nexthops(&deep, |_| {
+            vec![FibNexthop {
+                face_id: FaceId(1),
+                cost: 0,
+            }]
+        });
+        assert!(fib.dump().is_empty(), "{:?}", fib.dump());
+        assert!(fib.lpm(&"/rfx/a/b/c".parse().unwrap()).is_none());
+        // A component merely spelled `rfx` deeper down is an ordinary name.
+        fib.add_nexthop(&name2("app", "rfx"), FaceId(1), 0);
+        assert!(fib.get(&name2("app", "rfx")).is_some());
     }
 
     #[test]

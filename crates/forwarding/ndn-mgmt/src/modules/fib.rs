@@ -11,7 +11,9 @@ use ndn_mgmt_wire::{
 };
 use ndn_transport::FaceId;
 
-use super::common::{is_management_face, is_reserved_name, resolve_face_id};
+use super::common::{
+    is_management_face, is_reserved_name, refuse_reflexive_namespace, resolve_face_id,
+};
 use crate::MgmtResponse;
 use crate::module::{MgmtContext, MgmtModule};
 
@@ -39,6 +41,9 @@ fn fib_add_nexthop(
         None => return ControlResponse::error(status::BAD_PARAMS, "Name is required"),
     };
 
+    if let Some(refusal) = refuse_reflexive_namespace(&name) {
+        return refusal;
+    }
     if is_reserved_name(&name) && !is_management_face(source_face, engine) {
         return ControlResponse::error(
             status::UNAUTHORIZED,

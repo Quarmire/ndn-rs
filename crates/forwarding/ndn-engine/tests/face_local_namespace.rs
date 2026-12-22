@@ -439,14 +439,29 @@ async fn a_reflexive_name_must_have_the_reserved_form() {
     drop(net.engine);
 }
 
-/// A reverse route never shadows a FIB entry toward another face.
+/// A reverse route never shadows a FIB entry toward another face, at, above
+/// or below its name: the FIB holds nothing under `/rfx`, whichever comes
+/// first.
 #[tokio::test]
 async fn a_reflexive_route_never_shadows_a_registered_prefix() {
     let net = net().await;
-    net.engine.fib().add_nexthop(&n("/rfx/shared"), PROGRAM, 0);
+    for prefix in ["/rfx", "/rfx/shared", "/rfx/shared/deeper"] {
+        net.engine.fib().add_nexthop(&n(prefix), PROGRAM, 0);
+        assert!(
+            net.engine.fib().get(&n(prefix)).is_none(),
+            "the FIB refuses {prefix}"
+        );
+    }
     assert!(
-        !reflexive_installed(&net, &net.other, "/prog/d", "/rfx/shared").await,
-        "a name under another face's registration is not taken"
+        reflexive_installed(&net, &net.other, "/prog/d", "/rfx/shared").await,
+        "with nothing to shadow the reverse route is installed"
+    );
+    net.engine
+        .fib()
+        .add_nexthop(&n("/rfx/shared/later"), PROGRAM, 0);
+    assert!(
+        net.engine.fib().lpm(&n("/rfx/shared/later/x")).is_none(),
+        "nor is a deeper entry added after the reverse route"
     );
     assert!(
         reflexive_installed(&net, &net.program, "/other/e", "/rfx/live").await,

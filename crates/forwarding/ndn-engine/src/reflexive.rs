@@ -22,9 +22,14 @@
 //! - **W-RF-6 monotonic face identity.** Routes store a [`FaceId`], never recycled.
 //! - **W-RF-8 reserved form, no shadowing.** Only a name of the reserved form
 //!   `/rfx/<nonce>` — exactly two components ([`is_reflexive_form`]) — installs a reverse route — never a
-//!   name under `/localhost`, `/localhop` or a routable prefix — and none is
-//!   installed where the FIB holds an entry at or above the name toward another
-//!   face. A face held to rights (`Face::restricted`) installs one only where
+//!   name under `/localhost`, `/localhop` or a routable prefix. The FIB and
+//!   the RIB hold no entry at or under `/rfx` ([`in_reflexive_namespace`]:
+//!   management registration answers with an error, every other RIB or FIB
+//!   write drops it), so a reverse route shadows no FIB entry at or below its
+//!   name, whichever was installed first; above it only the root default
+//!   route `/` can match, and a reverse route takes precedence over it by
+//!   design (W-RF-5). A face held to rights
+//!   (`Face::restricted`) installs one only where
 //!   its rights allow, checked and installed under the RIB's rights gate; a face
 //!   no longer in the face table installs none.
 
@@ -155,7 +160,9 @@ impl ReflexiveTable {
     /// for `min(lifetime, max_lifetime)`. Returns `false` if reflexive
     /// forwarding is disabled, the per-face cap is hit (W-RF-4), or a different
     /// face already holds this name (W-RF-1 backward-only). Refreshing an
-    /// existing route from the same face never counts against the cap.
+    /// existing route from the same face never counts against the cap. The
+    /// check and the insert are one step under the name's trie-leaf lock, so
+    /// a racing install, sweep, removal or flush can never miscount.
     pub fn install(
         &self,
         reflexive_name: &Name,
@@ -171,33 +178,36 @@ impl ReflexiveTable {
         let ttl = lifetime.min(max_lifetime);
         let expiry_ns = now_ns.saturating_add(ttl.as_nanos() as u64);
 
-        if let Some(existing) = self.routes.get(reflexive_name) {
-            if existing.face_id != face_id {
-                self.refused.fetch_add(1, Ordering::Relaxed);
-                return false;
+        let route = Arc::new(ReflexiveRoute { face_id, expiry_ns });
+        let installed = self.routes.update(reflexive_name, |slot| match slot {
+            Some(existing) if existing.face_id != face_id => false,
+            Some(existing) => {
+                *existing = route;
+                true
             }
-            self.routes.insert(
-                reflexive_name,
-                Arc::new(ReflexiveRoute { face_id, expiry_ns }),
-            );
-            return true;
-        }
-
-        let mut count = self.per_face.entry(face_id).or_insert(0);
-        if *count >= self.max_per_face.load(Ordering::Relaxed) {
+            None => {
+                let max = self.max_per_face.load(Ordering::Relaxed);
+                // A face refused at a zero cap leaves no `per_face` entry.
+                if max == 0 {
+                    return false;
+                }
+                let mut count = self.per_face.entry(face_id).or_insert(0);
+                if *count >= max {
+                    return false;
+                }
+                *count += 1;
+                // Counted before the leaf lock is let go, so no removal can
+                // count the route out before it is counted in.
+                self.live.fetch_add(1, Ordering::Relaxed);
+                self.installs.fetch_add(1, Ordering::Relaxed);
+                *slot = Some(route);
+                true
+            }
+        });
+        if !installed {
             self.refused.fetch_add(1, Ordering::Relaxed);
-            return false;
         }
-        *count += 1;
-        drop(count);
-
-        self.routes.insert(
-            reflexive_name,
-            Arc::new(ReflexiveRoute { face_id, expiry_ns }),
-        );
-        self.live.fetch_add(1, Ordering::Relaxed);
-        self.installs.fetch_add(1, Ordering::Relaxed);
-        true
+        installed
     }
 
     /// Longest-prefix-match `name` against the live reverse routes. Expired
@@ -253,20 +263,27 @@ impl ReflexiveTable {
             }
         }
         self.live.fetch_sub(removed, Ordering::Relaxed);
+        // A face whose routes are all gone keeps no entry (face ids are never
+        // reused, so these would otherwise pile up).
+        self.per_face.retain(|_, c| *c > 0);
         self.expired.fetch_add(removed as u64, Ordering::Relaxed);
         removed
     }
 
     /// Immediately drop *all* reverse routes (the management `flush` verb).
     /// Returns the number removed. Abrupt: breaks any in-flight handshakes.
+    /// Like [`sweep`](Self::sweep), it counts out only what it removed itself,
+    /// so a route installed or swept meanwhile is never miscounted.
     pub fn flush(&self) -> usize {
-        let all: Vec<Name> = self.routes.dump().into_iter().map(|(n, _)| n).collect();
-        let removed = all.len();
-        for name in all {
-            self.routes.remove(&name);
+        let mut removed = 0;
+        for (name, _) in self.routes.dump() {
+            if let Some(route) = self.routes.remove_if(&name, |_| true) {
+                self.decrement(route.face_id);
+                self.live.fetch_sub(1, Ordering::Relaxed);
+                removed += 1;
+            }
         }
-        self.per_face.clear();
-        self.live.store(0, Ordering::Relaxed);
+        self.per_face.retain(|_, c| *c > 0);
         removed
     }
 
@@ -305,10 +322,15 @@ impl ReflexiveTable {
 /// prefix — installs no reverse route, so a reverse route can never take
 /// another producer's Interests.
 pub fn is_reflexive_form(name: &Name) -> bool {
-    let comps = name.components();
-    comps.len() == 2
-        && comps[0].typ == ndn_packet::tlv_type::NAME_COMPONENT
-        && comps[0].value.as_ref() == b"rfx"
+    name.components().len() == 2 && in_reflexive_namespace(name)
+}
+
+/// Whether `name` is `/rfx` or under it: the reflexive namespace, where the
+/// FIB holds nothing (W-RF-8), so no reverse route ever shadows a FIB entry.
+pub fn in_reflexive_namespace(name: &Name) -> bool {
+    name.components().first().is_some_and(|c| {
+        c.typ == ndn_packet::tlv_type::NAME_COMPONENT && c.value.as_ref() == b"rfx"
+    })
 }
 
 #[cfg(test)]
@@ -355,6 +377,53 @@ mod tests {
                 "round {round}: live count {live} after every route went"
             );
             assert!(t.is_empty(), "round {round}: the table reads empty");
+        }
+    }
+
+    /// Two faces installing the same new name, a refresh racing a sweep, and
+    /// a flush during installs never leave the counts out of step with the
+    /// routes actually held: install checks and inserts in one step.
+    #[test]
+    fn racing_installs_keep_the_counts_true() {
+        let t = Arc::new(ReflexiveTable::new(cfg(1_000, Duration::from_secs(4))));
+        for round in 0..2_000u64 {
+            let rname = name(&format!("/rfx/{round}"));
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let workers: Vec<_> = (1..=3u64)
+                .map(|f| {
+                    let (t, b, rname) = (Arc::clone(&t), Arc::clone(&barrier), rname.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        match f {
+                            3 => {
+                                t.sweep(u64::MAX);
+                            }
+                            _ => {
+                                t.install(&rname, FaceId(f), Duration::from_nanos(1), 0);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for w in workers {
+                w.join().unwrap();
+            }
+            let held = t.routes.dump();
+            let live = t.status().live_routes;
+            assert_eq!(live, held.len(), "round {round}: live {live} vs held");
+            for f in [FaceId(1), FaceId(2)] {
+                let mine = held.iter().filter(|(_, r)| r.face_id == f).count();
+                assert_eq!(t.route_count(f), mine, "round {round}: face {f:?} count");
+            }
+            if round % 7 == 0 {
+                let flushed = t.flush();
+                assert_eq!(
+                    flushed,
+                    held.len(),
+                    "round {round}: flush counts what it removed"
+                );
+                assert!(t.is_empty());
+            }
         }
     }
 

@@ -185,8 +185,13 @@ impl Rib {
         }
     }
 
-    /// Returns `true` if the FIB should be recomputed for this prefix.
+    /// Returns `true` if the FIB should be recomputed for this prefix. A
+    /// prefix at or under `/rfx` is refused (`false`, nothing held): the FIB
+    /// holds nothing there (W-RF-8, `crate::reflexive`).
     pub fn add(&self, prefix: &Name, route: RibRoute) -> bool {
+        if crate::reflexive::in_reflexive_namespace(prefix) {
+            return false;
+        }
         let mut entry = self.routes.entry(prefix.clone()).or_default();
         let routes = entry.value_mut();
         if let Some(existing) = routes
@@ -206,8 +211,8 @@ impl Rib {
 
     /// Add `route` at `prefix` if `allowed(prefix)` says its face may hold
     /// it, asked and acted on with no [`prune`](Self::prune) in between, and
-    /// install the prefix's routes into `fib`. `false`: refused, nothing
-    /// changed.
+    /// install the prefix's routes into `fib`. `false`: refused (also for a
+    /// prefix at or under `/rfx`, see [`add`](Self::add)), nothing changed.
     pub fn add_checked(
         &self,
         prefix: &Name,
@@ -219,7 +224,7 @@ impl Rib {
             .rights_gate
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !allowed(prefix) {
+        if crate::reflexive::in_reflexive_namespace(prefix) || !allowed(prefix) {
             return false;
         }
         self.add(prefix, route);

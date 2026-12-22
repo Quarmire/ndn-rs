@@ -325,18 +325,11 @@ impl PacketDispatcher {
         {
             let lifetime = i.lifetime().unwrap_or(Duration::from_millis(4000));
             let rname: &ndn_packet::Name = rname.as_ref();
-            // W-RF-8: only the reserved form `/rfx/<nonce…>` is a reflexive
-            // name (never `/localhost`, `/localhop` or a routable prefix), and a
-            // reverse route never shadows a FIB entry toward another face.
+            // W-RF-8: only the reserved form `/rfx/<nonce>` is a reflexive
+            // name (never `/localhost`, `/localhop` or a routable prefix). The
+            // FIB holds nothing at or under `/rfx`, so a reverse route shadows
+            // no FIB entry at any depth, whichever came first.
             let reserved = crate::reflexive::is_reflexive_form(rname);
-            let shadows = reserved
-                && self
-                    .strategy
-                    .fib
-                    .lpm_with_depth(rname)
-                    .is_some_and(|(depth, entry)| {
-                        depth > 0 && entry.nexthops.iter().any(|h| h.face_id != ctx.face_id)
-                    });
             // A restricted face installs a reverse route only where its rights
             // let it register. The check and the install run under the RIB's
             // rights gate, so a prune of routes beyond rights never falls
@@ -348,7 +341,7 @@ impl PacketDispatcher {
                     .install(rname, ctx.face_id, lifetime, ctx.arrival)
             };
             let installed = match face.as_ref().map(|f| f.rights()) {
-                _ if !reserved || shadows => None,
+                _ if !reserved => None,
                 None => None,
                 Some(None) => Some(install()),
                 Some(Some(rights)) => self
@@ -359,7 +352,7 @@ impl PacketDispatcher {
                 None => debug!(
                     target: t::FWD_PIPELINE,
                     face = %ctx.face_id,
-                    "reflexive route refused (not the reserved /rfx form, shadows a FIB entry, the face is gone, or beyond its rights)"
+                    "reflexive route refused (not the reserved /rfx form, the face is gone, or beyond its rights)"
                 ),
                 Some(false) => debug!(
                     target: t::FWD_PIPELINE,
