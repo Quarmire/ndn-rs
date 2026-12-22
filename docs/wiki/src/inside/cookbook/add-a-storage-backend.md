@@ -193,7 +193,9 @@ Notes:
 
 Built-in engines: `MemoryBackend` (async, in-memory), `SyncMemoryBackend`
 (`sync` feature, `no_std` in-memory floor), `FjallBackend` (`fjall`, LSM),
-`RedbBackend` (`redb`, ACID B-tree), and `FlashLogBackend` (`flash`, over
+`RedbBackend` (`redb`, ACID B-tree), `SqliteBackend` (`sqlite`, bundled SQLite,
+one opener at a time; the engine that opens on Android, where std's file locks
+are unsupported), and `FlashLogBackend` (`flash`, over
 `embedded-storage::NorFlash`). To expose a KV engine as a name→wire store, wrap
 it in `NamedStore<B>` — `name_key(name)` encodes an NDN `Name` to a storage key
 whose byte-prefix ordering matches NDN component order.

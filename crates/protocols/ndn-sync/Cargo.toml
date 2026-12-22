@@ -16,11 +16,13 @@ default = []
 # `Backend` is a spawn_blocking wrapper we don't need), so this bridges without
 # changing the `DataStore` trait — no downstream `impl DataStore` breaks. Off by
 # default so the base crate stays dependency-light and wasm-safe; the in-memory
-# `SyncMemoryBackend` needs no extra deps, `store-fjall` / `store-redb` add the
-# on-disk engines (native only).
+# `SyncMemoryBackend` needs no extra deps, `store-fjall` / `store-redb` /
+# `store-sqlite` add the on-disk engines (native only; `store-sqlite` is the one
+# that opens on Android).
 persistent-store = ["dep:ndn-storage"]
 store-fjall = ["persistent-store", "ndn-storage/fjall"]
 store-redb = ["persistent-store", "ndn-storage/redb"]
+store-sqlite = ["persistent-store", "ndn-storage/sqlite"]
 
 # Protocol logic is target-agnostic; only the driver loops' spawn/timer differ
 # (see src/rt.rs). The crate builds for wasm32 so SVS/PSync run in the browser.
@@ -70,8 +72,8 @@ proptest = { workspace = true }
 # The durability conformance test (tests/durability.rs) runs `BackendStore`
 # over both on-disk engines in every `cargo test`, without feature flags: the
 # crate's own store features plus the engines they bridge to.
-ndn-sync = { path = ".", features = ["store-fjall", "store-redb"] }
-ndn-storage = { workspace = true, features = ["sync", "named", "fjall", "redb"] }
+ndn-sync = { path = ".", features = ["store-fjall", "store-redb", "store-sqlite"] }
+ndn-storage = { workspace = true, features = ["sync", "named", "fjall", "redb", "sqlite"] }
 tempfile = "3.20"
 # The power-loss case mirrors renames through an LD_PRELOAD shim, which sees
 # only calls made through libc; rustix (under tempfile, which fjall uses to

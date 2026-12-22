@@ -1,5 +1,5 @@
 //! Durability conformance of the persistent [`DataStore`] (`BackendStore`)
-//! over both on-disk engines, fjall and redb — the two guarantees of the
+//! over the three on-disk engines, fjall, redb and sqlite — the two guarantees of the
 //! trait's `# Durability` section, each checked against a real process kill.
 //!
 //! Every case runs its writer in a child process: this test binary re-executed
@@ -106,12 +106,12 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ndn_packet::Name;
-use ndn_storage::{FjallBackend, RedbBackend, SyncBackend, WriteOp, name_key};
+use ndn_storage::{FjallBackend, RedbBackend, SqliteBackend, SyncBackend, WriteOp, name_key};
 use ndn_sync::StoreOp;
 use ndn_sync::store::BackendStore;
 use ndn_sync::svsync::DataStore;
 
-/// Names the child's engine (`fjall` / `redb`); absent in a normal run.
+/// Names the child's engine (`fjall` / `redb` / `sqlite`); absent in a normal run.
 const ENV_ENGINE: &str = "NDN_DURABILITY_ENGINE";
 /// The directory the child keeps its stores in.
 const ENV_DIR: &str = "NDN_DURABILITY_DIR";
@@ -125,6 +125,7 @@ const CHILD_SILENCE: Duration = Duration::from_secs(120);
 enum Engine {
     Fjall,
     Redb,
+    Sqlite,
 }
 
 impl Engine {
@@ -132,6 +133,7 @@ impl Engine {
         match self {
             Engine::Fjall => "fjall",
             Engine::Redb => "redb",
+            Engine::Sqlite => "sqlite",
         }
     }
 
@@ -139,24 +141,27 @@ impl Engine {
         match s {
             "fjall" => Engine::Fjall,
             "redb" => Engine::Redb,
-            other => panic!("{ENV_ENGINE}={other:?} names no engine; use fjall or redb"),
+            "sqlite" => Engine::Sqlite,
+            other => panic!("{ENV_ENGINE}={other:?} names no engine; use fjall, redb or sqlite"),
         }
     }
 
     /// Where store `name` lives under `dir`: a directory for fjall, a file
-    /// for redb.
+    /// for redb and sqlite.
     fn path(self, dir: &Path, name: &str) -> PathBuf {
         match self {
             Engine::Fjall => dir.join(name),
             Engine::Redb => dir.join(format!("{name}.redb")),
+            Engine::Sqlite => dir.join(format!("{name}.sqlite")),
         }
     }
 }
 
-/// A `BackendStore` over either engine.
+/// A `BackendStore` over any engine.
 enum Store {
     Fjall(BackendStore<FjallBackend>),
     Redb(BackendStore<RedbBackend>),
+    Sqlite(BackendStore<SqliteBackend>),
 }
 
 impl Store {
@@ -164,6 +169,7 @@ impl Store {
         Ok(match engine {
             Engine::Fjall => Store::Fjall(BackendStore::open_fjall(path)?),
             Engine::Redb => Store::Redb(BackendStore::open_redb(path)?),
+            Engine::Sqlite => Store::Sqlite(BackendStore::open_sqlite(path)?),
         })
     }
 
@@ -171,6 +177,7 @@ impl Store {
         match self {
             Store::Fjall(s) => s,
             Store::Redb(s) => s,
+            Store::Sqlite(s) => s,
         }
     }
 
@@ -178,6 +185,7 @@ impl Store {
         match self {
             Store::Fjall(s) => s.backend(),
             Store::Redb(s) => s.backend(),
+            Store::Sqlite(s) => s.backend(),
         }
     }
 
@@ -415,6 +423,11 @@ fn kill_9_keeps_every_returned_write_fjall() {
 #[test]
 fn kill_9_keeps_every_returned_write_redb() {
     kill_9_keeps_every_returned_write(Engine::Redb);
+}
+
+#[test]
+fn kill_9_keeps_every_returned_write_sqlite() {
+    kill_9_keeps_every_returned_write(Engine::Sqlite);
 }
 
 // ------------------------------------------------------------- case 2 ----
@@ -869,6 +882,11 @@ fn power_loss_keeps_everything_before_sync_redb() {
     power_loss_keeps_everything_before_sync(Engine::Redb);
 }
 
+#[test]
+fn power_loss_keeps_everything_before_sync_sqlite() {
+    power_loss_keeps_everything_before_sync(Engine::Sqlite);
+}
+
 // -------------------------------------------------- cases d4 and d5 ----
 //
 // Batches (`DataStore::apply`, `SyncBackend::write_batch`): the writes of a
@@ -1016,6 +1034,11 @@ fn a_batch_that_returned_survives_kill_9_apply_redb() {
     a_batch_that_returned_survives_kill_9(Engine::Redb, "apply");
 }
 
+#[test]
+fn a_batch_that_returned_survives_kill_9_apply_sqlite() {
+    a_batch_that_returned_survives_kill_9(Engine::Sqlite, "apply");
+}
+
 /// d4: so does a `SyncBackend::write_batch` made on the backend itself.
 #[test]
 fn a_batch_that_returned_survives_kill_9_backend_fjall() {
@@ -1025,6 +1048,11 @@ fn a_batch_that_returned_survives_kill_9_backend_fjall() {
 #[test]
 fn a_batch_that_returned_survives_kill_9_backend_redb() {
     a_batch_that_returned_survives_kill_9(Engine::Redb, "backend");
+}
+
+#[test]
+fn a_batch_that_returned_survives_kill_9_backend_sqlite() {
+    a_batch_that_returned_survives_kill_9(Engine::Sqlite, "backend");
 }
 
 /// How many changes a d5 batch holds: enough that writing one takes
@@ -1168,6 +1196,11 @@ fn a_kill_in_the_middle_of_a_batch_leaves_all_or_none_fjall() {
 #[test]
 fn a_kill_in_the_middle_of_a_batch_leaves_all_or_none_redb() {
     a_kill_in_the_middle_of_a_batch_leaves_all_or_none(Engine::Redb, &via());
+}
+
+#[test]
+fn a_kill_in_the_middle_of_a_batch_leaves_all_or_none_sqlite() {
+    a_kill_in_the_middle_of_a_batch_leaves_all_or_none(Engine::Sqlite, &via());
 }
 
 /// The way d5 hands its batches over: `apply`, unless the environment names

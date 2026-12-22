@@ -69,7 +69,7 @@ use crate::svsync::{DataStore, StoreOp};
 
 /// A [`DataStore`] backed by any `ndn-storage` [`SyncBackend`]
 /// ([`SyncMemoryBackend`](ndn_storage::SyncMemoryBackend), `FjallBackend`,
-/// `RedbBackend`). Names are encoded to storage keys with [`name_key`], so a
+/// `RedbBackend`, `SqliteBackend`). Names are encoded to storage keys with [`name_key`], so a
 /// publication name is a byte-prefix of its segments and `CanBePrefix`
 /// (`find_under`) is a prefix scan. See the [module docs](self) for what it
 /// keeps across a kill and a power loss.
@@ -162,6 +162,15 @@ impl BackendStore<ndn_storage::RedbBackend> {
     /// Open (or create) a persistent redb-backed store at `path`.
     pub fn open_redb(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
         ndn_storage::RedbBackend::open(path).map(Self::new)
+    }
+}
+
+#[cfg(feature = "store-sqlite")]
+impl BackendStore<ndn_storage::SqliteBackend> {
+    /// Open (or create) a persistent SQLite-backed store in the file at `path`
+    /// (the engine that opens on Android, where std's file locks are unsupported).
+    pub fn open_sqlite(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        ndn_storage::SqliteBackend::open(path).map(Self::new)
     }
 }
 

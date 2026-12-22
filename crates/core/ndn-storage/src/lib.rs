@@ -1562,6 +1562,273 @@ mod redb_backend {
     }
 }
 
+#[cfg(feature = "sqlite")]
+pub use sqlite_backend::SqliteBackend;
+
+#[cfg(feature = "sqlite")]
+mod sqlite_backend {
+    use super::{Backend, Bytes, StorageError, StorageResult, SyncBackend, WriteOp, async_trait};
+    use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    const SCAN_BOUNDED: &str = "SELECT k, v FROM kv WHERE k >= ?1 AND k < ?2 ORDER BY k LIMIT ?3";
+    const SCAN_OPEN: &str = "SELECT k, v FROM kv WHERE k >= ?1 ORDER BY k LIMIT ?2";
+    const PUT: &str = "INSERT OR REPLACE INTO kv (k, v) VALUES (?1, ?2)";
+    const DELETE: &str = "DELETE FROM kv WHERE k = ?1";
+
+    /// On-disk [`Backend`] over [SQLite](https://sqlite.org) (bundled through
+    /// `rusqlite`): one `WITHOUT ROWID` table of BLOB keys, which SQLite orders
+    /// by `memcmp`, so key order and prefix scans are byte order.
+    ///
+    /// It exists for targets where std's `File::lock` is unsupported (Android),
+    /// which fjall's and redb's file locks need: SQLite locks through POSIX
+    /// `fcntl` locks of its own. The database runs with
+    /// `locking_mode=EXCLUSIVE`, so **one opener at a time** holds it, as fjall
+    /// and redb allow one: a second [`open`](Self::open) of the same file, from
+    /// this process or another, is refused until the first is dropped; and the
+    /// WAL index lives in the opener's memory, not in a `-shm` file.
+    ///
+    /// # Durability
+    ///
+    /// `journal_mode=WAL` with `synchronous=FULL`: every `put`, `delete` and
+    /// [`write_batch`](SyncBackend::write_batch) is one transaction whose WAL
+    /// frames SQLite fsyncs before the call returns, so a returned write
+    /// survives `kill -9` and a power loss, and a batch lands whole or not at
+    /// all (a torn WAL tail fails its checksums and is ignored at the next
+    /// open). [`sync`](SyncBackend::sync) has nothing left to flush. Like redb,
+    /// a hot single-write loop is fsync-bound; group writes in a batch.
+    #[derive(Clone)]
+    pub struct SqliteBackend {
+        conn: Arc<Mutex<Connection>>,
+    }
+
+    impl SqliteBackend {
+        /// Open (or create) the store in the SQLite file at `path`, then fsync
+        /// its directory so a file created here is still named there after a
+        /// power loss. Refused, saying why, if another opener holds the file.
+        pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+            let path = path.as_ref();
+            let conn = Connection::open(path).map_err(|e| opening(path, e))?;
+            // EXCLUSIVE before WAL: the WAL index then lives in memory (no
+            // `-shm` file) and the first access below takes the lock for good.
+            conn.pragma_update(None, "locking_mode", "EXCLUSIVE")
+                .map_err(|e| opening(path, e))?;
+            let mode: String = conn
+                .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+                .map_err(|e| opening(path, e))?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err(std::io::Error::other(format!(
+                    "sqlite store {} could not use write-ahead logging (journal mode {mode}): \
+                     it needs a file on a local disk; move it to one",
+                    path.display()
+                )));
+            }
+            conn.pragma_update(None, "synchronous", "FULL")
+                .map_err(|e| opening(path, e))?;
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS kv (k BLOB PRIMARY KEY NOT NULL, v BLOB NOT NULL) \
+                 WITHOUT ROWID",
+            )
+            .map_err(|e| opening(path, e))?;
+            #[cfg(unix)]
+            {
+                let dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                std::fs::File::open(dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| {
+                        std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "sqlite store {} opened, but fsync of its directory {} failed \
+                                 ({e}); a new store could vanish in a power loss: check the disk",
+                                path.display(),
+                                dir.display()
+                            ),
+                        )
+                    })?;
+            }
+            Ok(Self {
+                conn: Arc::new(Mutex::new(conn)),
+            })
+        }
+
+        fn conn(&self) -> MutexGuard<'_, Connection> {
+            // A panic while holding the lock left no transaction open: an
+            // unfinished `Transaction` rolls back when it is dropped.
+            self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// An open's failure in words: a busy or locked file is another opener.
+    fn opening(path: &Path, e: rusqlite::Error) -> std::io::Error {
+        let busy = matches!(
+            e.sqlite_error_code(),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        );
+        if busy {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "sqlite store {} is open in another process or another handle of this one \
+                     ({e}): close that one first",
+                    path.display()
+                ),
+            )
+        } else {
+            std::io::Error::other(format!(
+                "sqlite store {} could not be opened ({e}): check the path and the disk",
+                path.display()
+            ))
+        }
+    }
+
+    /// The least key greater than every key starting with `prefix`, or `None`
+    /// when no such key exists (`prefix` is empty or all `0xff`).
+    fn successor(prefix: &[u8]) -> Option<Vec<u8>> {
+        let last = prefix.iter().rposition(|&b| b != 0xff)?;
+        let mut up = prefix[..=last].to_vec();
+        up[last] += 1;
+        Some(up)
+    }
+
+    fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Bytes, Bytes)> {
+        let k = r.get_ref(0)?.as_blob()?;
+        let v = r.get_ref(1)?.as_blob()?;
+        Ok((Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)))
+    }
+
+    impl SyncBackend for SqliteBackend {
+        fn get(&self, key: &[u8]) -> StorageResult<Option<Bytes>> {
+            let conn = self.conn();
+            let mut st = conn
+                .prepare_cached("SELECT v FROM kv WHERE k = ?1")
+                .map_err(StorageError::backend)?;
+            st.query_row([key], |r| {
+                Ok(Bytes::copy_from_slice(r.get_ref(0)?.as_blob()?))
+            })
+            .optional()
+            .map_err(StorageError::backend)
+        }
+        fn contains(&self, key: &[u8]) -> StorageResult<bool> {
+            let conn = self.conn();
+            let mut st = conn
+                .prepare_cached("SELECT 1 FROM kv WHERE k = ?1")
+                .map_err(StorageError::backend)?;
+            st.exists([key]).map_err(StorageError::backend)
+        }
+        fn put(&self, key: &[u8], value: Bytes) -> StorageResult<()> {
+            let conn = self.conn();
+            let mut st = conn.prepare_cached(PUT).map_err(StorageError::backend)?;
+            st.execute(params![key, value.as_ref()])
+                .map(drop)
+                .map_err(StorageError::backend)
+        }
+        fn delete(&self, key: &[u8]) -> StorageResult<()> {
+            let conn = self.conn();
+            let mut st = conn.prepare_cached(DELETE).map_err(StorageError::backend)?;
+            st.execute([key]).map(drop).map_err(StorageError::backend)
+        }
+        fn scan_prefix(&self, prefix: &[u8], limit: usize) -> StorageResult<Vec<(Bytes, Bytes)>> {
+            // SQLite reads a negative LIMIT as none.
+            let limit = if limit == 0 {
+                -1
+            } else {
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            };
+            let conn = self.conn();
+            let rows = match successor(prefix) {
+                Some(up) => {
+                    let mut st = conn
+                        .prepare_cached(SCAN_BOUNDED)
+                        .map_err(StorageError::backend)?;
+                    st.query_map(params![prefix, up, limit], row)
+                        .and_then(Iterator::collect)
+                }
+                None => {
+                    let mut st = conn
+                        .prepare_cached(SCAN_OPEN)
+                        .map_err(StorageError::backend)?;
+                    st.query_map(params![prefix, limit], row)
+                        .and_then(Iterator::collect)
+                }
+            };
+            rows.map_err(StorageError::backend)
+        }
+        fn write_batch(&self, ops: Vec<WriteOp>) -> StorageResult<()> {
+            let mut conn = self.conn();
+            let txn = conn.transaction().map_err(StorageError::backend)?;
+            {
+                let mut put = txn.prepare_cached(PUT).map_err(StorageError::backend)?;
+                let mut delete = txn.prepare_cached(DELETE).map_err(StorageError::backend)?;
+                for op in &ops {
+                    match op {
+                        WriteOp::Put(k, v) => put.execute(params![k, v.as_ref()]),
+                        WriteOp::Delete(k) => delete.execute([k]),
+                    }
+                    .map_err(StorageError::backend)?;
+                }
+            }
+            // All ops or none: a failure above drops `txn`, which rolls back.
+            txn.commit().map_err(StorageError::backend)
+        }
+        fn name(&self) -> &'static str {
+            "sqlite"
+        }
+        /// Nothing left to flush: with `synchronous=FULL` every write's WAL
+        /// frames were fsynced before it returned (and
+        /// [`open`](SqliteBackend::open) fsynced the file's directory).
+        fn sync(&self) -> StorageResult<()> {
+            Ok(())
+        }
+    }
+
+    // The async surface: a thin `spawn_blocking` wrapper over the sync core.
+    #[async_trait]
+    impl Backend for SqliteBackend {
+        async fn get(&self, key: Vec<u8>) -> StorageResult<Option<Bytes>> {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || SyncBackend::get(&this, &key))
+                .await
+                .map_err(StorageError::backend)?
+        }
+        async fn put(&self, key: Vec<u8>, value: Bytes) -> StorageResult<()> {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || SyncBackend::put(&this, &key, value))
+                .await
+                .map_err(StorageError::backend)?
+        }
+        async fn delete(&self, key: Vec<u8>) -> StorageResult<()> {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || SyncBackend::delete(&this, &key))
+                .await
+                .map_err(StorageError::backend)?
+        }
+        async fn scan_prefix(
+            &self,
+            prefix: Vec<u8>,
+            limit: usize,
+        ) -> StorageResult<Vec<(Bytes, Bytes)>> {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || SyncBackend::scan_prefix(&this, &prefix, limit))
+                .await
+                .map_err(StorageError::backend)?
+        }
+        async fn write_batch(&self, ops: Vec<WriteOp>) -> StorageResult<()> {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || SyncBackend::write_batch(&this, ops))
+                .await
+                .map_err(StorageError::backend)?
+        }
+        fn name(&self) -> &'static str {
+            "sqlite"
+        }
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -2130,6 +2397,136 @@ mod tests {
         ));
         sync_conformance(&RedbBackend::open(&path).unwrap());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A fresh path for a sqlite store, removed by the caller.
+    #[cfg(feature = "sqlite")]
+    fn sqlite_path(tag: &str) -> std::path::PathBuf {
+        use portable_atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "ndn-storage-sqlite-{tag}-{}-{}.sqlite",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn remove_sqlite(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let _ = std::fs::remove_file(wal);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_backend_conformance_and_persistence() {
+        let path = sqlite_path("async");
+        {
+            let b = SqliteBackend::open(&path).unwrap();
+            conformance(&b).await;
+            batch_conformance(&b).await;
+            Backend::put(&b, b"/persist".to_vec(), Bytes::from_static(b"survives"))
+                .await
+                .unwrap();
+        }
+        {
+            let b = SqliteBackend::open(&path).unwrap();
+            assert_eq!(
+                Backend::get(&b, b"/persist".to_vec())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(&b"survives"[..])
+            );
+        }
+        remove_sqlite(&path);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_sync_facet_conformance() {
+        let path = sqlite_path("sync");
+        sync_conformance(&SqliteBackend::open(&path).unwrap());
+        remove_sqlite(&path);
+    }
+
+    /// Keys compare as bytes, and a prefix ending in `0xff` (whose successor
+    /// carries into the octet before it) scans exactly what starts with it.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_scans_prefixes_by_bytes() {
+        let path = sqlite_path("bytes");
+        let b = SqliteBackend::open(&path).unwrap();
+        for k in [
+            &[0x01, 0xff][..],
+            &[0x01, 0xff, 0x00],
+            &[0x01, 0xff, 0xff, 0x07],
+            &[0x02],
+            &[0xff],
+            &[0xff, 0xff],
+            &[0x01, 0xfe, 0xff],
+        ] {
+            SyncBackend::put(&b, k, Bytes::copy_from_slice(k)).unwrap();
+        }
+        let keys = |prefix: &[u8], limit| -> Vec<Vec<u8>> {
+            SyncBackend::scan_prefix(&b, prefix, limit)
+                .unwrap()
+                .into_iter()
+                .map(|(k, v)| {
+                    assert_eq!(k, v);
+                    k.to_vec()
+                })
+                .collect()
+        };
+        assert_eq!(
+            keys(&[0x01, 0xff], 0),
+            vec![
+                vec![0x01, 0xff],
+                vec![0x01, 0xff, 0x00],
+                vec![0x01, 0xff, 0xff, 0x07]
+            ]
+        );
+        assert_eq!(keys(&[0xff], 0), vec![vec![0xff], vec![0xff, 0xff]]);
+        assert_eq!(keys(&[0xff, 0xff], 0), vec![vec![0xff, 0xff]]);
+        assert_eq!(keys(&[], 0).len(), 7);
+        assert_eq!(keys(&[], 2), vec![vec![0x01, 0xfe, 0xff], vec![0x01, 0xff]]);
+        assert_eq!(
+            SyncBackend::first_under(&b, &[0x01])
+                .unwrap()
+                .unwrap()
+                .0
+                .as_ref(),
+            &[0x01, 0xfe, 0xff]
+        );
+        drop(b);
+        remove_sqlite(&path);
+    }
+
+    /// One opener at a time: a second open of the same file, in this process or
+    /// another, is refused with words that say why, and succeeds once the first
+    /// is dropped.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_refuses_a_second_opener() {
+        let path = sqlite_path("lock");
+        let first = SqliteBackend::open(&path).unwrap();
+        SyncBackend::put(&first, b"k", Bytes::from_static(b"v")).unwrap();
+        let err = SqliteBackend::open(&path)
+            .err()
+            .expect("a second opener is refused");
+        let words = err.to_string();
+        assert!(words.contains("is open in another"), "{words}");
+        drop(first);
+        let again = SqliteBackend::open(&path).unwrap();
+        assert_eq!(
+            SyncBackend::get(&again, b"k").unwrap().as_deref(),
+            Some(&b"v"[..])
+        );
+        drop(again);
+        remove_sqlite(&path);
     }
 
     /// `SyncAsAsync` bridges a sync engine into the async named layer (so an embedded
