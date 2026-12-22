@@ -4,15 +4,26 @@ use std::sync::{Arc, RwLock};
 use ndn_packet::{Name, NameComponent};
 
 /// Concurrent name trie mapping name prefixes to values. Per-node `RwLock`
-/// lets readers descend without holding parent locks. Used by both the FIB
-/// and the `StrategyTable`.
+/// lets readers descend without holding parent locks. Used by the
+/// `StrategyTable` and the reflexive table.
+///
+/// Writers also hold one lock at a time, so a removal can prune a node that
+/// an insert has already stepped into. A pruned node is marked `detached`
+/// under its own write lock while its parent's is held, and a writer that
+/// finds its node detached starts its descent over: no write ever lands in
+/// a node that is no longer reachable. Readers ignore the mark; a pruned
+/// node is empty, so a reader that reaches one simply finds nothing.
 pub struct NameTrie<V: Clone + Send + Sync + 'static> {
-    root: Arc<RwLock<TrieNode<V>>>,
+    root: Link<V>,
 }
+
+type Link<V> = Arc<RwLock<TrieNode<V>>>;
 
 struct TrieNode<V> {
     entry: Option<V>,
-    children: HashMap<NameComponent, Arc<RwLock<TrieNode<V>>>>,
+    children: HashMap<NameComponent, Link<V>>,
+    /// Pruned from its parent; never written again.
+    detached: bool,
 }
 
 impl<V> TrieNode<V> {
@@ -20,7 +31,12 @@ impl<V> TrieNode<V> {
         Self {
             entry: None,
             children: HashMap::new(),
+            detached: false,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entry.is_none() && self.children.is_empty()
     }
 }
 
@@ -74,38 +90,47 @@ impl<V: Clone + Send + Sync + 'static> NameTrie<V> {
     }
 
     pub fn insert(&self, name: &Name, value: V) {
-        let mut current = Arc::clone(&self.root);
-        for component in name.components() {
-            let child = {
-                let mut node = current.write().unwrap();
-                node.children
-                    .entry(component.clone())
-                    .or_insert_with(|| Arc::new(RwLock::new(TrieNode::new())))
-                    .clone()
-            };
-            current = child;
-        }
-        let mut node = current.write().unwrap();
-        node.entry = Some(value);
+        self.update(name, |entry| *entry = Some(value));
     }
 
     /// Atomic read-modify-write at the leaf, holding the leaf's write lock
     /// across `f`. `f` receives `&mut Option<V>`: `Some` for an existing
-    /// entry, `None` for a vacant leaf; mutating to `None` clears the entry.
-    pub fn update<F: FnOnce(&mut Option<V>)>(&self, name: &Name, f: F) {
-        let mut current = Arc::clone(&self.root);
-        for component in name.components() {
-            let child = {
+    /// entry, `None` for a vacant leaf; mutating to `None` clears the entry
+    /// (and a leaf left empty is pruned, so a refused write leaks no node).
+    pub fn update<R>(&self, name: &Name, f: impl FnOnce(&mut Option<V>) -> R) -> R {
+        'descent: loop {
+            let mut path: Vec<(Link<V>, NameComponent)> =
+                Vec::with_capacity(name.components().len());
+            let mut current = Arc::clone(&self.root);
+            for component in name.components() {
+                let child = {
+                    let mut node = current.write().unwrap();
+                    if node.detached {
+                        continue 'descent;
+                    }
+                    node.children
+                        .entry(component.clone())
+                        .or_insert_with(|| Arc::new(RwLock::new(TrieNode::new())))
+                        .clone()
+                };
+                #[cfg(test)]
+                step_hook::fire();
+                path.push((current, component.clone()));
+                current = child;
+            }
+            let (result, emptied) = {
                 let mut node = current.write().unwrap();
-                node.children
-                    .entry(component.clone())
-                    .or_insert_with(|| Arc::new(RwLock::new(TrieNode::new())))
-                    .clone()
+                if node.detached {
+                    continue 'descent;
+                }
+                let result = f(&mut node.entry);
+                (result, node.is_empty())
             };
-            current = child;
+            if emptied {
+                prune(path);
+            }
+            return result;
         }
-        let mut node = current.write().unwrap();
-        f(&mut node.entry);
     }
 
     pub fn remove(&self, name: &Name) {
@@ -127,7 +152,7 @@ impl<V: Clone + Send + Sync + 'static> NameTrie<V> {
         // hard memory exhaustion in about three days (2.9 GB RSS on a 3.7 GB
         // node with no swap), while the CS itself sat correctly at its 64 MB
         // cap -- the entry count plateaued and RSS kept climbing to 45x it.
-        let mut path: Vec<(Arc<RwLock<TrieNode<V>>>, NameComponent)> = Vec::new();
+        let mut path: Vec<(Link<V>, NameComponent)> = Vec::with_capacity(name.components().len());
         let mut current = Arc::clone(&self.root);
         for component in name.components() {
             let child = {
@@ -137,44 +162,22 @@ impl<V: Clone + Send + Sync + 'static> NameTrie<V> {
             match child {
                 None => return None,
                 Some(c) => {
-                    path.push((Arc::clone(&current), component.clone()));
+                    path.push((current, component.clone()));
                     current = c;
                 }
             }
         }
-        let taken = {
+        let (taken, emptied) = {
             let mut node = current.write().unwrap();
+            // A detached node is empty, so it is never `doomed` here.
             if !node.entry.as_ref().is_some_and(doomed) {
                 return None;
             }
             let taken = node.entry.take();
-            if !node.children.is_empty() {
-                // Still needed as an interior node on some other name's path.
-                return taken;
-            }
-            taken
+            (taken, node.is_empty())
         };
-        drop(current);
-        // Walk back up dropping nodes that now hold neither a value nor any
-        // children. Stop at the first one that is still needed. Locks are
-        // always taken parent-then-child here, the same order every descent
-        // uses, so this cannot deadlock against a concurrent lookup; a reader
-        // already holding an Arc to a pruned node keeps it alive and simply
-        // finds nothing.
-        for (parent, component) in path.into_iter().rev() {
-            let mut parent_node = parent.write().unwrap();
-            let prunable = match parent_node.children.get(&component) {
-                Some(child) => match child.try_read() {
-                    Ok(c) => c.entry.is_none() && c.children.is_empty(),
-                    // Somebody is working in that subtree; leave it.
-                    Err(_) => false,
-                },
-                None => false,
-            };
-            if !prunable {
-                break;
-            }
-            parent_node.children.remove(&component);
+        if emptied {
+            prune(path);
         }
         taken
     }
@@ -205,6 +208,30 @@ impl<V: Clone + Send + Sync + 'static> Default for NameTrie<V> {
     }
 }
 
+/// Walk back up `path` (each parent with the component leading down)
+/// dropping nodes that hold neither a value nor any children, stopping at the
+/// first one still needed. Each node is checked and marked `detached` under
+/// its own write lock while its parent's is held, so a writer that stepped
+/// into it before the prune sees the mark and starts over. Locks go
+/// parent-then-child, the order every descent uses, and no descent holds two
+/// at once, so this cannot deadlock.
+fn prune<V>(path: Vec<(Link<V>, NameComponent)>) {
+    for (parent, component) in path.into_iter().rev() {
+        let mut parent_node = parent.write().unwrap();
+        let Some(child) = parent_node.children.get(&component) else {
+            break;
+        };
+        {
+            let mut child_node = child.write().unwrap();
+            if !child_node.is_empty() {
+                break;
+            }
+            child_node.detached = true;
+        }
+        parent_node.children.remove(&component);
+    }
+}
+
 fn dump_subtree<V: Clone + Send + Sync + 'static>(
     node: &Arc<RwLock<TrieNode<V>>>,
     path: &mut Vec<NameComponent>,
@@ -227,11 +254,59 @@ fn dump_subtree<V: Clone + Send + Sync + 'static>(
     }
 }
 
+/// Test-only seam: runs once on the inserting thread between releasing a
+/// node's lock and taking its child's, the window a concurrent prune hits.
+#[cfg(test)]
+mod step_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn set(f: impl FnOnce() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn fire() {
+        if let Some(f) = HOOK.with(|h| h.borrow_mut().take()) {
+            f();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
     use ndn_packet::{Name, NameComponent};
+
+    /// An insert that has stepped into a node which a concurrent removal
+    /// then prunes must not write into the detached node: the entry would
+    /// be unreachable, i.e. lost.
+    #[test]
+    fn an_insert_never_lands_in_a_node_pruned_under_it() {
+        let trie: Arc<NameTrie<u32>> = Arc::new(NameTrie::new());
+        let ab = name(&["a", "b"]);
+        let abc = name(&["a", "b", "c"]);
+        trie.insert(&ab, 1);
+        // The insert of /a/b/c has just let go of the root; before it locks
+        // /a, the removal of /a/b prunes /a/b and /a, now empty.
+        let remover = Arc::clone(&trie);
+        let doomed = ab.clone();
+        step_hook::set(move || remover.remove(&doomed));
+        trie.insert(&abc, 2);
+        assert_eq!(trie.get(&abc), Some(2), "the inserted entry was lost");
+        assert_eq!(trie.lpm(&name(&["a", "b", "c", "d"])), Some(2));
+
+        // Same for `update`.
+        let remover = Arc::clone(&trie);
+        let doomed = abc.clone();
+        let abd = name(&["a", "b", "d"]);
+        step_hook::set(move || remover.remove(&doomed));
+        trie.update(&abd, |e| *e = Some(3));
+        assert_eq!(trie.get(&abd), Some(3), "the updated entry was lost");
+    }
 
     #[test]
     fn remove_prunes_empty_nodes_instead_of_leaking_them() {
