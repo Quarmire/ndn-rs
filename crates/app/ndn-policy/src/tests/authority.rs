@@ -388,11 +388,12 @@ async fn pa6_owner_kinds_never_pass_a_cut_or_exact() {
     let (acl, aclw) = k1.put(&s.pv, &oo, KIND_ACL, vec![], 1, b"acl").await;
     let (tip, tipw) = k1.put(&s.pv, &oo, KIND_DATA_MIN, vec![], 1, b"tip").await;
     d.take(&[aclw, tipw]).await;
+    // Its full name, read before A4 reduces the revoked key's acl to a tombstone.
+    let f = full(&d.objects, &acl);
     d.mark(&s.pp.k1, 900);
     let _ = (tip, laptop);
     refused(&d.judge(&acl).await, AskOwner, 38);
     // Named in a context revocation's exact list: still out of force.
-    let f = full(&d.objects, &acl);
     d.adopt(revoking(&s.pp.o_root, 2, &s.pp.k1, &[f]));
     refused(&d.judge(&acl).await, AskOwner, 38);
 }

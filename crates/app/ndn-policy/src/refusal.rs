@@ -264,6 +264,64 @@ pub(crate) fn removed(name: &Name) -> Refused {
     )
 }
 
+/// `AskOwner` 40: sealed under a list the reference set does not name (`OldList`, J1).
+pub(crate) fn old_list(name: &Name, acl: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        40,
+        format!(
+            "{name} is sealed under {acl}, a list the policy no longer names; seal again under \
+             the current list"
+        ),
+    )
+}
+
+/// `AskOwner` 41: sealed under a policy with no list (J1).
+pub(crate) fn no_list(name: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        41,
+        format!(
+            "{name} is sealed, but its policy has no access list, so nothing under it is \
+             sealed; ask the owner to create the list, or write the value plain"
+        ),
+    )
+}
+
+/// `AskOwner` 42: a plain value under a policy version with a list (J1, Q14).
+pub(crate) fn plain_under_list(name: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        42,
+        format!("{name}: this collection is sealed; seal the value"),
+    )
+}
+
+/// `FixRequest` 48: `ACL_REF` is not a list version of the policy's owner (J1).
+pub(crate) fn not_owners_list(name: &Name, acl: &Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        48,
+        format!(
+            "{name} is sealed under {acl}, which is not a list version /<O>/32=acl/<lid>/162=<vd> \
+             of its policy's owner; refuse the version"
+        ),
+    )
+}
+
+/// `FixRequest` 49: a merge of heads naming different lists without a list version that
+/// supersedes them (P1).
+pub(crate) fn lists_differ(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        49,
+        format!(
+            "{why}: the heads name different lists; call change_list, which makes a list \
+             version superseding every one, and name it as P_ACL"
+        ),
+    )
+}
+
 /// Whether `e` only reflects this device's lagging context (`AskOwner` 33 or 34): such a
 /// copy waits in the pending set (AuthReview18 M1).
 pub(crate) fn lagging(e: &Refused) -> bool {

@@ -9,9 +9,13 @@ use ndn_refusal::Refused;
 
 use crate::refusal::{dropped, malformed};
 use crate::wire::{
-    Checkpoint, FROM_MAX, FromPos, POLICY_CORE_MAX, PolicyBody, READMITS_MAX, REMOVES_MAX, Readmit,
-    Removal, WRITERS_MAX,
+    Checkpoint, FROM_MAX, FromPos, Keep, POLICY_CORE_MAX, PolicyBody, READMITS_MAX, REMOVES_MAX,
+    Readmit, Removal, WRITERS_MAX,
 };
+
+/// P1's bound: the `O_PARENT` steps a superseding list version may be from each list it
+/// supersedes.
+pub(crate) const SUPERSEDE_STEPS: usize = 64;
 
 /// A stream of a policy's writers, as `FROM` names it: (key digest, lane).
 pub(crate) type Lane = ([u8; 32], u16);
@@ -99,8 +103,8 @@ pub(crate) fn carries(child: &PolicyBody, parent: &PolicyBody) -> Result<(), Ref
 
 /// The union `bodies` carry (a merge's or a checkpoint's content, D3.4, D3.9): every
 /// removal entry byte-identical (the first body's, where two disagree), every readmit with
-/// the highest `FROM` per stream, the writers minus persons with an unlifted entry, scope,
-/// `P_ACL` and `P_KEEP` of the first body; `checkpoints` as given.
+/// the highest `FROM` per stream, the writers minus persons with an unlifted entry, scope
+/// and `P_ACL` of the first body, `P_KEEP` by P2; `checkpoints` as given.
 pub(crate) fn union(bodies: &[&PolicyBody], checkpoints: Vec<Checkpoint>) -> PolicyBody {
     let mut removes: BTreeMap<(Name, [u8; 16]), Removal> = BTreeMap::new();
     for b in bodies {
@@ -145,7 +149,7 @@ pub(crate) fn union(bodies: &[&PolicyBody], checkpoints: Vec<Checkpoint>) -> Pol
     let mut out = PolicyBody {
         scope: bodies.first().map(|b| b.scope.clone()).unwrap_or_default(),
         acl: bodies.first().and_then(|b| b.acl.clone()),
-        keep: bodies.first().and_then(|b| b.keep),
+        keep: merge_keep(bodies),
         removes: removes.into_values().collect(),
         readmits: readmits.into_values().collect(),
         checkpoints,
@@ -160,6 +164,58 @@ pub(crate) fn union(bodies: &[&PolicyBody], checkpoints: Vec<Checkpoint>) -> Pol
         .filter(|w| !out.removes.iter().any(|e| &e.person == w && !out.lifts(e)))
         .collect();
     out
+}
+
+/// P2: `P_KEEP` of a merge or a checkpoint: disposable only if every body is, `k` the
+/// largest, validity the smallest; an absent one counts as k 1, s 600, not disposable.
+/// Absent when every body's is.
+pub(crate) fn merge_keep(bodies: &[&PolicyBody]) -> Option<Keep> {
+    if bodies.iter().all(|b| b.keep.is_none()) {
+        return None;
+    }
+    let absent = Keep {
+        k: 1,
+        validity_s: 600,
+        disposable: false,
+    };
+    bodies
+        .iter()
+        .map(|b| b.keep.unwrap_or(absent))
+        .reduce(|a, b| Keep {
+            k: a.k.max(b.k),
+            validity_s: a.validity_s.min(b.validity_s),
+            disposable: a.disposable && b.disposable,
+        })
+}
+
+/// P1: whether list version `a` supersedes every list in `named`: each is reached from `a`
+/// through `O_PARENT` edges (one or more) within [`SUPERSEDE_STEPS`]. `parents_of` gives the
+/// parents of a held list version of `a`'s list, `None` for anything else, so the walk is
+/// local and bounded.
+pub(crate) fn supersedes(
+    a: &Name,
+    named: &BTreeSet<Name>,
+    parents_of: impl Fn(&Name) -> Option<Vec<Name>>,
+) -> bool {
+    let mut left = named.clone();
+    let mut seen: BTreeSet<Name> = BTreeSet::new();
+    let mut frontier = vec![a.clone()];
+    for _ in 0..SUPERSEDE_STEPS {
+        let mut next = Vec::new();
+        for x in &frontier {
+            for q in parents_of(x).into_iter().flatten() {
+                if seen.insert(q.clone()) {
+                    left.remove(&q);
+                    next.push(q);
+                }
+            }
+        }
+        if left.is_empty() || next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    left.is_empty()
 }
 
 /// Whether a version with `b` fits the per-version bounds (A4), each readmit's `FROM`

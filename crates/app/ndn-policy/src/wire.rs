@@ -146,6 +146,13 @@ pub struct PolicyBody {
     pub unknown: Vec<Unknown>,
 }
 
+/// Whether `n` is a list-version Name of `owner`: `/<owner>/32=acl/<lid>/162=<vd>`, no
+/// readable component (D4.2; `P_ACL` at admission and J1 step 2).
+pub(crate) fn list_of(n: &Name, owner: &Name) -> bool {
+    VersionName::parse(n.clone())
+        .is_ok_and(|a| a.keyword() == b"acl" && a.readable().is_empty() && a.writer() == *owner)
+}
+
 fn name_value(n: &Name) -> Vec<u8> {
     let mut w = TlvWriter::new();
     for c in n.components() {
@@ -450,10 +457,14 @@ impl PolicyBody {
                         return Err(malformed("the POLICY has two P_ACL"));
                     }
                     let n = Name::decode(v).map_err(|_| malformed("P_ACL is not a Name"))?;
-                    match VersionName::parse(n.clone()) {
-                        Ok(a) if a.keyword() == b"acl" => b.acl = Some(n),
-                        _ => return Err(malformed("P_ACL does not name an acl version")),
+                    if !list_of(&n, &p.owner) {
+                        return Err(malformed(format_args!(
+                            "P_ACL {n} is not a list version /<O>/32=acl/<lid>/162=<vd> of the \
+                             policy's owner {}",
+                            p.owner
+                        )));
                     }
+                    b.acl = Some(n);
                 }
                 P_REMOVE => {
                     let mut r = TlvReader::new(v);

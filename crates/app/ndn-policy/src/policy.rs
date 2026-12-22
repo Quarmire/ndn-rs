@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_object::{
-    Draft, KIND_DATA_MIN, KIND_POL, ObjectRoot, Objects, Oid, Value, VersionName, envelope,
+    Draft, KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Objects, Oid, VERSION_DIGEST,
+    Value, VersionName, envelope,
 };
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_refusal::Refused;
@@ -17,7 +18,7 @@ use ndn_sync::{DataStore, StoreOp};
 use parking_lot::{Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 
-use crate::lineage::{beyond, carries, fits, keeps_removals, restates, union};
+use crate::lineage::{beyond, carries, fits, keeps_removals, restates, supersedes, union};
 use crate::records::{R, W, key, scan, signer_r, signer_w, stream_r, stream_w};
 use crate::refusal::{self, lagging};
 use crate::revocation::{Revocation, RevocationSource};
@@ -32,9 +33,9 @@ const PARENTS: usize = ndn_object::PARENTS_MAX;
 pub(crate) struct Caps {
     /// Full `pol` envelopes of unrevoked keys per (`O`, `pid`).
     pub envelopes_per_policy: usize,
-    /// Tombstones per (`O`, revoked key).
+    /// Tombstones per (`O`, revoked key), for each of `pol`, `acl` and `key` apart.
     pub tombs_per_key: usize,
-    /// Verified Names per (`O`, revoked key).
+    /// Verified Names per (`O`, revoked key), for each of `pol`, `acl` and `key` apart.
     pub verified_per_key: usize,
     /// Names pinned for pending judges.
     pub pins: usize,
@@ -83,7 +84,7 @@ const ALERTS_MAX: usize = 64;
 pub enum Admitted {
     /// Authenticated and stored (as `Objects::admit` said).
     Stored(ndn_object::Admitted),
-    /// A revoked key's `pol` version, kept as a tombstone (A4).
+    /// A revoked key's `pol`, `acl` or `key` version, kept as a tombstone (A4).
     Tombstoned(VersionName),
     /// Past the tombstone cap: authenticated, only its Name kept (A4).
     Verified(VersionName),
@@ -152,7 +153,7 @@ pub(crate) enum Body {
     /// A data-kind version, or an `acl`, `key` or `cap` one (no `POLICY`).
     Plain,
     Full(Arc<PolicyBody>),
-    /// A revoked key's `pol` envelope reduced to its header (A4).
+    /// A revoked key's `pol`, `acl` or `key` envelope reduced to its header (A4).
     Tomb,
     /// A `pol` value in pieces not held here.
     Unread,
@@ -173,6 +174,9 @@ pub(crate) struct Ver {
     pub copies: Vec<([u8; 32], [u8; 32])>,
     pub at: u64,
     pub body: Body,
+    /// A data-kind version's `ACL_REF` (sealed; `None`: plain), or a `pol` version's
+    /// `P_ACL`, kept in its tombstone (J1 reads it).
+    pub acl: Option<Name>,
     /// Step 2 as last re-run, and the trust generation it ran at.
     pub auth: Result<(), Refused>,
     pub auth_gen: u64,
@@ -232,6 +236,9 @@ impl Ver {
         if let Some(p) = &self.wprev {
             w = w.name(7, p);
         }
+        if let Some(a) = &self.acl {
+            w = w.name(12, a);
+        }
         w = stream_w(w, 8, &self.stream);
         w = signer_w(w, &self.signer);
         for (i, s) in &self.copies {
@@ -283,6 +290,7 @@ impl Ver {
                 })
                 .collect(),
             body,
+            acl: r.name(12),
             v: vn,
             auth: Ok(()),
             auth_gen: 0,
@@ -291,11 +299,32 @@ impl Ver {
     }
 }
 
+/// What A4's caps count apart: (`O`, revoked key, kind).
+pub(crate) type TombKey = (Name, [u8; 32], u64);
+
+/// The A4 kind a version Name's keyword gives (`acl`, `key`; anything else `pol`).
+pub(crate) fn kind_of(n: &Name) -> u64 {
+    match VersionName::parse(n.clone())
+        .as_ref()
+        .map(VersionName::keyword)
+    {
+        Ok(b"acl") => KIND_ACL,
+        Ok(b"key") => KIND_KEY,
+        _ => KIND_POL,
+    }
+}
+
+/// The kinds A4 reduces to tombstones and verified Names: `pol`, `acl` and `key`.
+pub(crate) fn a4_kind(kind: u64) -> bool {
+    (KIND_POL..=KIND_KEY).contains(&kind)
+}
+
 /// A verified Name (past the tombstone cap): authenticated as its signer, nothing else.
 #[derive(Clone, Debug)]
 pub(crate) struct Verified {
     pub signer: Signer,
     pub owner: Name,
+    pub kind: u64,
     pub at: u64,
 }
 
@@ -340,7 +369,7 @@ pub(crate) struct Auth {
     pub computed: bool,
 }
 
-/// The held `pol` versions of one policy signed by one key (A4, A5).
+/// The held `pol` (or `acl` and `key`) versions of one policy signed by one key (A4, A5).
 #[derive(Clone, Debug)]
 pub(crate) struct PolKey {
     pub signer: Signer,
@@ -381,10 +410,14 @@ pub(crate) struct State {
     /// Data-kind versions per oid (root ‖ readable), for `heads`.
     pub oids: HashMap<Name, BTreeSet<Name>>,
     pub verified: HashMap<Name, Verified>,
-    pub vset: HashMap<(Name, [u8; 32]), VecDeque<Name>>,
-    pub tombs: HashMap<(Name, [u8; 32]), usize>,
-    /// The tombstones `tombs` counts, with their (owner, key) (durable `tomb` records).
-    pub counted: HashMap<Name, (Name, [u8; 32])>,
+    pub vset: HashMap<TombKey, VecDeque<Name>>,
+    pub tombs: HashMap<TombKey, usize>,
+    /// The tombstones `tombs` counts, with their (owner, key, kind) (durable `tomb` records).
+    pub counted: HashMap<Name, TombKey>,
+    /// Per policy, its held `acl` and `key` versions by signing key (A4).
+    pub lists: HashMap<PolicyId, BTreeMap<[u8; 32], PolKey>>,
+    /// Per list version, the held key packets naming it by `<A vd>` (A4's references).
+    pub packets: HashMap<Name, BTreeSet<Name>>,
     pub auth: HashMap<PolicyId, Auth>,
     pub cache: HashMap<Name, Cached>,
     pub chain: HashMap<Name, BTreeSet<[u8; 32]>>,
@@ -506,12 +539,13 @@ impl Policy {
                     "the tomb record of {name} is damaged"
                 )));
             };
-            if st
+            if let Some(kind) = st
                 .vers
                 .get(&name)
-                .is_some_and(|v| matches!(v.body, Body::Tomb))
+                .filter(|v| matches!(v.body, Body::Tomb))
+                .map(|v| v.kind)
             {
-                count_tomb(&mut st, &name, &owner, k);
+                count_tomb(&mut st, &name, &owner, k, kind);
             } else {
                 // No longer a tombstone: the count follows.
                 ds.apply(vec![StoreOp::Remove(key("tomb", Some(&name)))]);
@@ -529,12 +563,21 @@ impl Policy {
                     "the vset record of {name} is damaged"
                 )));
             };
+            let kind = kind_of(&name);
             st.vset
-                .entry((owner.clone(), signer.key_digest))
+                .entry((owner.clone(), signer.key_digest, kind))
                 .or_default()
                 .push_back(name.clone());
             st.at = st.at.max(at);
-            st.verified.insert(name, Verified { signer, owner, at });
+            st.verified.insert(
+                name,
+                Verified {
+                    signer,
+                    owner,
+                    kind,
+                    at,
+                },
+            );
         }
         // Oldest admitted first, as before the restart: eviction takes from the front.
         for q in st.vset.values_mut() {
@@ -660,13 +703,22 @@ impl Policy {
         (st.auth_checks, st.auth_visits)
     }
 
-    /// Tombstones kept for revoked `key` across all owners (tests).
+    /// Tombstones kept for revoked `key` across all owners and kinds (tests).
     #[cfg(test)]
     pub(crate) fn tombstones(&self, key: &[u8; 32]) -> usize {
+        [KIND_POL, KIND_ACL, KIND_KEY]
+            .iter()
+            .map(|k| self.tombstones_of(key, *k))
+            .sum()
+    }
+
+    /// Tombstones of `kind` kept for revoked `key` across all owners (tests).
+    #[cfg(test)]
+    pub(crate) fn tombstones_of(&self, key: &[u8; 32], kind: u64) -> usize {
         self.st()
             .tombs
             .iter()
-            .filter(|((_, k), _)| k == key)
+            .filter(|((_, k, t), _)| k == key && *t == kind)
             .map(|(_, n)| n)
             .sum()
     }
@@ -989,18 +1041,21 @@ impl Policy {
     ) -> Result<Admitted, Refused> {
         let name = env.name.name().clone();
         let w = env.name.writer();
-        let pid = match (&env.policy, env.kind) {
-            (_, KIND_POL) => env.name.pid(),
-            (Some(p), _) => VersionName::parse(p.clone())?.pid(),
-            (None, _) => env.name.pid(),
+        // An acl, key, cap or data version belongs to the policy its O_POLICY names.
+        let pv = match &env.policy {
+            Some(x) if env.kind != KIND_POL => Some(VersionName::parse(x.clone())?),
+            _ => None,
         };
+        let pid = pv.as_ref().map_or_else(|| env.name.pid(), VersionName::pid);
+        let p = pv
+            .as_ref()
+            .map_or_else(|| PolicyId::of(&env.name), PolicyId::of);
         let data =
             Data::decode(wire.clone()).map_err(|_| refusal::bad_signature(&name, "not a Data"))?;
         let copy = (data.implicit_digest(), signed_region_digest(&data));
-        let p = PolicyId::of(&env.name);
-        if env.kind == KIND_POL {
+        if a4_kind(env.kind) {
             let revoked = self.revoked_any(&signer, &w);
-            let listed = self.listed(&w, &name);
+            let listed = env.kind == KIND_POL && self.listed(&w, &name);
             let (held, tomb, verified) = {
                 let st = self.st();
                 let v = st.vers.get(&name);
@@ -1010,18 +1065,23 @@ impl Policy {
                     st.verified.contains_key(&name),
                 )
             };
-            if revoked && verified {
+            // A revoked key's list version keeps its body when recorded before the key's
+            // bound or named by an authenticated reference (checked again at every copy, so
+            // a tombstone's next copy is taken whole once a reference arrives).
+            let whole =
+                revoked && env.kind == KIND_ACL && self.keeps_list(&p, &name, &signer).await;
+            if revoked && verified && !whole {
                 // Already in the verified set: nothing moves, nothing is written.
                 return Ok(Admitted::Verified(env.name));
             }
-            if revoked && !held {
-                return Ok(self.keep_revoked(env, signer, copy, listed));
+            if revoked && !held && !whole {
+                return Ok(self.keep_revoked(env, signer, copy, listed, &p, pid));
             }
-            if revoked && tomb {
+            if revoked && tomb && !whole {
                 // A revoked key's tombstone stays one: a re-sent copy is never stored again.
                 return Ok(Admitted::Tombstoned(env.name));
             }
-            if !revoked && !listed && !own_ratify && !held {
+            if env.kind == KIND_POL && !revoked && !listed && !own_ratify && !held {
                 self.ensure_auth(&p).await?;
                 let st = self.st();
                 let n = full_unrevoked(&st, &p);
@@ -1066,8 +1126,13 @@ impl Policy {
                     v.copies.push(copy);
                 }
                 v.step2 = step2;
-                if matches!(v.body, Body::Unread | Body::Tomb) && matches!(body, Body::Full(_)) {
+                if matches!(v.body, Body::Unread | Body::Tomb)
+                    && !matches!(body, Body::Unread | Body::Tomb)
+                {
                     upgraded = matches!(v.body, Body::Tomb);
+                    if let Body::Full(b) = &body {
+                        v.acl = b.acl.clone();
+                    }
                     v.body = body;
                 }
                 v
@@ -1087,6 +1152,11 @@ impl Policy {
                 signer,
                 copies: vec![copy],
                 at,
+                acl: match &body {
+                    Body::Full(b) => b.acl.clone(),
+                    _ if env.kind == KIND_POL => None,
+                    _ => env.acl.clone(),
+                },
                 body,
                 auth: Ok(()),
                 auth_gen: read.trust_gen,
@@ -1116,20 +1186,29 @@ impl Policy {
         Ok(Admitted::Stored(admitted))
     }
 
-    /// A revoked key's `pol` version: a tombstone under the per-(`O`, key) cap, else a
-    /// verified Name; manifest-listed Names are never counted.
+    /// A revoked key's `pol`, `acl` or `key` version: a tombstone under the per-(`O`, key,
+    /// kind) cap, else a verified Name; manifest-listed Names are never counted. A `pol`
+    /// tombstone keeps its `P_ACL` (J1).
     fn keep_revoked(
         &self,
         env: ndn_object::Envelope,
         signer: Signer,
         copy: ([u8; 32], [u8; 32]),
         listed: bool,
+        p: &PolicyId,
+        pid: Name,
     ) -> Admitted {
         let name = env.name.name().clone();
         let owner = env.name.writer();
-        let p = PolicyId::of(&env.name);
+        let is_pol = env.kind == KIND_POL;
+        let acl = env
+            .inline
+            .as_ref()
+            .filter(|_| is_pol)
+            .and_then(|v| PolicyBody::decode(v, p).ok())
+            .and_then(|b| b.acl);
         let mut st = self.st();
-        let k = (owner.clone(), signer.key_digest);
+        let k = (owner.clone(), signer.key_digest, env.kind);
         let n = st.tombs.get(&k).copied().unwrap_or(0);
         if listed || n < st.caps.tombs_per_key {
             st.at += 1;
@@ -1137,10 +1216,10 @@ impl Policy {
                 v: env.name.clone(),
                 kind: env.kind,
                 parents: env.parents.clone(),
-                policy: None,
+                policy: if is_pol { None } else { env.policy.clone() },
                 stream: StreamKey {
                     key_digest: signer.key_digest,
-                    pid: env.name.pid(),
+                    pid,
                     lane: env.lane,
                 },
                 wseq: env.seq,
@@ -1149,31 +1228,89 @@ impl Policy {
                 copies: vec![copy],
                 at: st.at,
                 body: Body::Tomb,
+                acl,
                 auth: Ok(()),
                 auth_gen: 0,
                 step2: None,
             };
             let mut ops: Vec<StoreOp> = Vec::new();
             if !listed {
-                ops.push(count_tomb(&mut st, &name, &k.0, k.1));
+                ops.push(count_tomb(&mut st, &name, &k.0, k.1, k.2));
             }
             self.persist(&ver);
             ops.extend(index(&mut st, ver));
             self.put_record(ops);
-            st.auth.entry(p).or_default().dirty.push(name.clone());
+            if is_pol {
+                st.auth
+                    .entry(p.clone())
+                    .or_default()
+                    .dirty
+                    .push(name.clone());
+            }
             st.pins.retain(|x| *x != name);
             return Admitted::Tombstoned(env.name);
         }
-        self.verify_name(&mut st, &name, owner, signer, &p);
+        self.verify_name(&mut st, &name, owner, signer, p, env.kind);
         Admitted::Verified(env.name)
     }
 
-    /// Put `name` in the verified-Name set of (`owner`, its key); the oldest unlisted,
-    /// unpinned Name goes past the bound.
-    fn verify_name(&self, st: &mut State, name: &Name, owner: Name, signer: Signer, p: &PolicyId) {
+    /// A4: whether a revoked key's list version `a` of `p` keeps its body: this device
+    /// recorded it before its key's bound, or an authenticated reference names it.
+    async fn keeps_list(&self, p: &PolicyId, a: &Name, signer: &Signer) -> bool {
+        if self.pre_bound(signer, a) {
+            return true;
+        }
+        self.ensure_auth(p).await.is_ok() && self.referenced(&self.st(), p, a)
+    }
+
+    /// Whether stage 1c's record shows `a` verified under `signer` before its mark.
+    fn pre_bound(&self, signer: &Signer, a: &Name) -> bool {
+        self.inner
+            .trust
+            .recorded(&signer.key, RecordBound::default())
+            .is_ok_and(|(cands, _)| cands.iter().any(|c| bare(&c.full_name) == *a))
+    }
+
+    /// Whether an authenticated reference names list version `a` of `p`: the `P_ACL` of an
+    /// in-force version, or the `<A vd>` of a held in-force key packet (steps 3–5 and 7 on
+    /// the held envelope, step 2 having passed at its admission).
+    fn referenced(&self, st: &State, p: &PolicyId, a: &Name) -> bool {
+        let Some(auth) = st.auth.get(p) else {
+            return false;
+        };
+        let in_force_acl = auth
+            .inforce
+            .iter()
+            .any(|n| st.vers.get(n).is_some_and(|v| v.acl.as_ref() == Some(a)));
+        in_force_acl
+            || st.packets.get(a).into_iter().flatten().any(|k| {
+                st.vers.get(k).is_some_and(|kv| {
+                    !matches!(kv.body, Body::Tomb)
+                        && kv.v.writer() == p.owner
+                        && kv.signer.person == p.owner
+                        && kv
+                            .policy
+                            .as_ref()
+                            .is_some_and(|pv| auth.inforce.contains(pv))
+                        && self.key_state(&kv.signer, &p.owner).is_none()
+                })
+            })
+    }
+
+    /// Put `name` (of `kind`) in the verified-Name set of (`owner`, its key, `kind`); the
+    /// oldest unlisted, unpinned Name goes past the bound.
+    fn verify_name(
+        &self,
+        st: &mut State,
+        name: &Name,
+        owner: Name,
+        signer: Signer,
+        p: &PolicyId,
+        kind: u64,
+    ) {
         st.at += 1;
         let at = st.at;
-        let k = (owner.clone(), signer.key_digest);
+        let k = (owner.clone(), signer.key_digest, kind);
         let v = W::new().name(1, &owner).u64(2, at);
         let v = signer_w(v, &signer).finish();
         let mut ops = vec![StoreOp::Insert(key("vset", Some(name)), v)];
@@ -1182,6 +1319,7 @@ impl Policy {
             Verified {
                 signer,
                 owner: owner.clone(),
+                kind,
                 at,
             },
         );
@@ -1212,17 +1350,22 @@ impl Policy {
         for x in evicted {
             st.verified.remove(&x);
             ops.push(StoreOp::Remove(key("vset", Some(&x))));
-            if let Ok(v) = VersionName::parse(x) {
+            if kind == KIND_POL
+                && let Ok(v) = VersionName::parse(x)
+            {
                 let a = st.auth.entry(PolicyId::of(&v)).or_default();
                 a.epoch += 1;
                 a.hold_stale = true;
             }
         }
         st.pins.retain(|x| x != name);
-        // The verdicts of data naming the policy's versions move with the set.
-        let a = st.auth.entry(p.clone()).or_default();
-        a.epoch += 1;
-        a.hold_stale = true;
+        // The verdicts of data naming the policy's versions move with its set (judge reads
+        // only `pol` verified Names).
+        if kind == KIND_POL {
+            let a = st.auth.entry(p.clone()).or_default();
+            a.epoch += 1;
+            a.hold_stale = true;
+        }
         self.put_record(ops);
     }
 
@@ -1442,14 +1585,16 @@ impl Policy {
     /// is recomputed only when a manifest may have moved, or while it holds and what it
     /// waits for may have arrived.
     fn recompute(&self, p: &PolicyId, force: bool) {
+        // The keys of p's pol versions and of its acl and key versions (A4 converts both).
         let keys: Vec<([u8; 32], Signer)> = {
             let st = self.st();
-            st.pol_keys
-                .get(p)
-                .into_iter()
-                .flatten()
-                .map(|(k, m)| (*k, m.signer.clone()))
-                .collect()
+            let mut keys: BTreeMap<[u8; 32], Signer> = BTreeMap::new();
+            for m in [st.pol_keys.get(p), st.lists.get(p)].into_iter().flatten() {
+                for (k, x) in m {
+                    keys.entry(*k).or_insert_with(|| x.signer.clone());
+                }
+            }
+            keys.into_iter().collect()
         };
         let fp: BTreeMap<[u8; 32], Vec<u64>> =
             keys.iter().map(|(k, _)| (*k, self.key_fp(k))).collect();
@@ -1574,11 +1719,14 @@ impl Policy {
         st.auth.insert(p.clone(), a);
     }
 
-    /// Reduce the held envelopes of `p` signed by revoked keys to tombstones (in admission
-    /// order; past the cap, verified Names, every copy forgotten), and drop those of keys
-    /// no longer revoked. `O`'s root device keeps the bodies of a key it marked until the
-    /// flow naming that key is done for every policy `O` owns (`ratify`'s `Kpre` and
-    /// `not_adopted`, A4); a body arriving after the mark is a tombstone already (`store`).
+    /// Reduce the held `pol`, `acl` and `key` envelopes of `p` signed by revoked keys to
+    /// tombstones (in admission order, each kind under its own cap; past it, verified Names,
+    /// every copy forgotten), and drop those of keys no longer revoked. A list version
+    /// recorded before its key's bound or named by an authenticated reference keeps its
+    /// body. `O`'s root device keeps the bodies of a key it marked until the flow naming
+    /// that key is done for every policy `O` owns (`ratify`'s `Kpre` and `not_adopted`, A4;
+    /// the re-signing of key packets); a body arriving after the mark is a tombstone
+    /// already (`store`).
     fn convert(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
         let marked: Vec<[u8; 32]> = if self.root_of(&p.owner) {
             revoked
@@ -1600,11 +1748,17 @@ impl Policy {
                     .all(|q| done.is_some_and(|d| d.contains(q)))
             })
             .collect();
-        let mut vs: Vec<(u64, Name, [u8; 32], bool)> = st
+        let mut vs: Vec<(u64, Name, [u8; 32], bool, u64)> = st
             .pols
             .get(p)
             .into_iter()
             .flatten()
+            .chain(
+                st.lists
+                    .get(p)
+                    .into_iter()
+                    .flat_map(|m| m.values().flat_map(|x| x.names.iter())),
+            )
             .filter_map(|n| st.vers.get(n))
             .map(|v| {
                 (
@@ -1612,12 +1766,13 @@ impl Policy {
                     v.v.name().clone(),
                     v.signer.key_digest,
                     matches!(v.body, Body::Tomb),
+                    v.kind,
                 )
             })
             .collect();
         vs.sort();
         let mut ops = Vec::new();
-        for (_, n, k, tomb) in vs {
+        for (_, n, k, tomb, kind) in vs {
             let is_revoked = revoked.get(&k).is_some_and(Option::is_some);
             if tomb && !is_revoked {
                 // No longer revoked: the tombstone goes; the body is fetched when wanted.
@@ -1629,8 +1784,18 @@ impl Policy {
             if tomb || !is_revoked || kept.contains(&k) {
                 continue;
             }
-            let listed = self.listed(&p.owner, &n);
-            let cnt = st.tombs.get(&(p.owner.clone(), k)).copied().unwrap_or(0);
+            if kind == KIND_ACL
+                && let Some(s) = st.vers.get(&n).map(|v| v.signer.clone())
+                && (self.pre_bound(&s, &n) || self.referenced(&st, p, &n))
+            {
+                continue;
+            }
+            let listed = kind == KIND_POL && self.listed(&p.owner, &n);
+            let cnt = st
+                .tombs
+                .get(&(p.owner.clone(), k, kind))
+                .copied()
+                .unwrap_or(0);
             if let Some(v) = st.vers.get(&n) {
                 for c in &v.copies {
                     let f = v.v.name().clone().append_implicit_digest(c.0);
@@ -1643,7 +1808,7 @@ impl Policy {
             }
             if listed || cnt < st.caps.tombs_per_key {
                 if !listed {
-                    ops.push(count_tomb(&mut st, &n, &p.owner, k));
+                    ops.push(count_tomb(&mut st, &n, &p.owner, k, kind));
                 }
                 set_body(&mut st, &n, Body::Tomb);
                 if let Some(v) = st.vers.get(&n) {
@@ -1653,7 +1818,7 @@ impl Policy {
                 unindex(&mut st, &n);
                 ops.push(StoreOp::Remove(key("idx", Some(&n))));
                 drop(st);
-                self.verify_name(&mut self.st(), &n, p.owner.clone(), v.signer, p);
+                self.verify_name(&mut self.st(), &n, p.owner.clone(), v.signer, p, kind);
                 st = self.st();
             }
         }
@@ -1732,6 +1897,21 @@ impl Policy {
     pub async fn policy_heads(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
         self.ensure_auth(p).await?;
         Ok(self.heads_of(p))
+    }
+
+    /// Every held data-kind version (kind ≥ 16, not a tombstone) whose `O_POLICY` is a
+    /// version of `p`, sorted; read from the in-memory index, never the store.
+    pub async fn held_data(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
+        let st = self.st();
+        let mut out: Vec<VersionName> = st
+            .vers
+            .values()
+            .filter(|v| v.kind >= KIND_DATA_MIN && !matches!(v.body, Body::Tomb))
+            .filter(|v| v.policy_id().as_ref() == Some(p))
+            .map(|v| v.v.clone())
+            .collect();
+        out.sort();
+        Ok(out)
     }
 
     pub(crate) fn heads_of(&self, p: &PolicyId) -> Vec<VersionName> {
@@ -1907,7 +2087,8 @@ impl Policy {
     }
 
     /// A version of `p` with `body` over A2's parents (`merge_base`); refused locally (34)
-    /// when it does not carry them (D3.4), and (36) when it does not encode.
+    /// when it does not carry them (D3.4), (36) when it does not encode, and (49) when the
+    /// parents name different lists and its `P_ACL` does not supersede them (P1).
     pub async fn change(
         &self,
         claim: &Claim,
@@ -1924,7 +2105,44 @@ impl Policy {
                 carries(&b, qb)?;
             }
         }
+        self.lists_merge(&parents, b.acl.as_ref())?;
         self.sign(claim, p, parents, &b, false).await
+    }
+
+    /// P1: where `parents` name different `P_ACL`s (a missing one counting as different),
+    /// `acl` must name a held list version superseding every one they name.
+    fn lists_merge(&self, parents: &[VersionName], acl: Option<&Name>) -> Result<(), Refused> {
+        let st = self.st();
+        let lists: BTreeSet<Option<&Name>> = parents
+            .iter()
+            .filter_map(|q| st.vers.get(q.name()))
+            .map(|v| v.acl.as_ref())
+            .collect();
+        if lists.len() < 2 {
+            return Ok(());
+        }
+        let named: BTreeSet<Name> = lists.into_iter().flatten().cloned().collect();
+        let Some(a) = acl.and_then(|a| VersionName::parse(a.clone()).ok()) else {
+            return Err(refusal::lists_differ("the version names no list"));
+        };
+        let of_list = |x: &Name| -> Option<Vec<Name>> {
+            let v = st.vers.get(x)?;
+            (v.kind == KIND_ACL
+                && !matches!(v.body, Body::Tomb)
+                && v.v.writer() == a.writer()
+                && v.v.root() == a.root())
+            .then(|| v.parents.clone())
+        };
+        if supersedes(a.name(), &named, of_list) {
+            Ok(())
+        } else {
+            Err(refusal::lists_differ(format_args!(
+                "{} is not a held list version superseding every list the parents name \
+                 (within {} O_PARENT steps)",
+                a.name(),
+                crate::lineage::SUPERSEDE_STEPS
+            )))
+        }
     }
 
     /// Sign and index one `pol` version.
@@ -2174,7 +2392,7 @@ impl Policy {
         let first = sources.first().and_then(&body_of);
         for s in sources.iter().skip(1) {
             if let (Some(f), Some(b)) = (&first, body_of(s))
-                && (b.scope != f.scope || b.acl != f.acl || b.keep != f.keep)
+                && (b.scope != f.scope || b.acl != f.acl)
             {
                 out.not_adopted.push(NotAdopted {
                     version: s.clone(),
@@ -2360,14 +2578,18 @@ fn stored_name(a: &ndn_object::Admitted) -> &Name {
     }
 }
 
-/// Count `name`'s tombstone against (`owner`, `k`): the durable record of the count.
-pub(crate) fn count_tomb(st: &mut State, name: &Name, owner: &Name, k: [u8; 32]) -> StoreOp {
-    if st
-        .counted
-        .insert(name.clone(), (owner.clone(), k))
-        .is_none()
-    {
-        *st.tombs.entry((owner.clone(), k)).or_default() += 1;
+/// Count `name`'s tombstone (of `kind`) against (`owner`, `k`, `kind`): the durable record
+/// of the count (the kind is the indexed version's own).
+pub(crate) fn count_tomb(
+    st: &mut State,
+    name: &Name,
+    owner: &Name,
+    k: [u8; 32],
+    kind: u64,
+) -> StoreOp {
+    let tk = (owner.clone(), k, kind);
+    if st.counted.insert(name.clone(), tk.clone()).is_none() {
+        *st.tombs.entry(tk).or_default() += 1;
     }
     StoreOp::Insert(
         key("tomb", Some(name)),
@@ -2384,10 +2606,11 @@ pub(crate) fn uncount_tomb(st: &mut State, name: &Name) -> Option<StoreOp> {
     Some(StoreOp::Remove(key("tomb", Some(name))))
 }
 
-/// Take `name` out of the verified set and its (owner, key) queue: the record to remove.
+/// Take `name` out of the verified set and its (owner, key, kind) queue: the record to
+/// remove.
 pub(crate) fn unverify(st: &mut State, name: &Name) -> Option<StoreOp> {
     let v = st.verified.remove(name)?;
-    if let Some(q) = st.vset.get_mut(&(v.owner, v.signer.key_digest)) {
+    if let Some(q) = st.vset.get_mut(&(v.owner, v.signer.key_digest, v.kind)) {
         q.retain(|x| x != name);
     }
     Some(StoreOp::Remove(key("vset", Some(name))))
@@ -2440,10 +2663,73 @@ pub(crate) fn index(st: &mut State, v: Ver) -> Option<StoreOp> {
     let unverified = unverify(st, &name);
     if let Some(old) = st.vers.remove(&name) {
         pol_key(st, &old, false);
+        list_key(st, &old, false);
     }
     pol_key(st, &v, true);
+    list_key(st, &v, true);
     st.vers.insert(name, v);
     unverified
+}
+
+/// The list version a key packet names by `<A vd>`: `/<O>/32=acl/<lid>/162=<A vd>`.
+fn packet_list(v: &VersionName) -> Option<Name> {
+    let vd = v.readable().first().filter(|c| c.value.len() == 32)?;
+    Some(
+        v.writer()
+            .append_component(NameComponent::keyword(Bytes::from_static(b"acl")))
+            .append_component(NameComponent::generic(Bytes::copy_from_slice(&v.root().0)))
+            .append_component(NameComponent::new(VERSION_DIGEST, vd.value.clone())),
+    )
+}
+
+/// Count an `acl` or `key` version into (or out of) its policy's per-key index, and a key
+/// packet into (or out of) the references of the list version it names (A4).
+fn list_key(st: &mut State, v: &Ver, add: bool) {
+    if v.kind != KIND_ACL && v.kind != KIND_KEY {
+        return;
+    }
+    let Some(p) = v.policy_id() else {
+        return;
+    };
+    let name = v.v.name();
+    let k = v.signer.key_digest;
+    let a = (v.kind == KIND_KEY).then(|| packet_list(&v.v)).flatten();
+    if add {
+        st.lists
+            .entry(p)
+            .or_default()
+            .entry(k)
+            .or_insert_with(|| PolKey {
+                signer: v.signer.clone(),
+                names: BTreeSet::new(),
+                full: 0,
+            })
+            .names
+            .insert(name.clone());
+        if let Some(a) = a {
+            st.packets.entry(a).or_default().insert(name.clone());
+        }
+        return;
+    }
+    if let Some(keys) = st.lists.get_mut(&p) {
+        if let Some(m) = keys.get_mut(&k) {
+            m.names.remove(name);
+            if m.names.is_empty() {
+                keys.remove(&k);
+            }
+        }
+        if keys.is_empty() {
+            st.lists.remove(&p);
+        }
+    }
+    if let Some(a) = a
+        && let Some(s) = st.packets.get_mut(&a)
+    {
+        s.remove(name);
+        if s.is_empty() {
+            st.packets.remove(&a);
+        }
+    }
 }
 
 /// Count `v` into (or out of) its policy's per-key index.
@@ -2526,6 +2812,7 @@ pub(crate) fn unindex(st: &mut State, name: &Name) {
         s.remove(name);
     }
     pol_key(st, &v, false);
+    list_key(st, &v, false);
     for q in &v.parents {
         if let Some(c) = st.children.get_mut(q) {
             c.remove(name);

@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use bytes::Bytes;
-use ndn_object::{KIND_DATA_MIN, KIND_POL, VersionName};
+use ndn_object::{KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, VersionName};
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::Refused;
 use ndn_security::RecordBound;
@@ -19,7 +19,7 @@ use crate::records::key;
 use crate::refusal;
 use crate::revocation::Revocation;
 use crate::trust::TrustVerdict;
-use crate::wire::{Cut, POLICY_CORE_MAX, PolicyBody, PolicyId};
+use crate::wire::{Cut, POLICY_CORE_MAX, PolicyBody, PolicyId, list_of};
 
 /// What `judge` came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,6 +155,15 @@ impl Policy {
                 },
             };
         }
+        if self
+            .st()
+            .vers
+            .get(&name)
+            .is_some_and(|x| matches!(x.body, Body::Tomb))
+        {
+            // A4: a revoked key's acl or key envelope reduced to its Name.
+            return Verdict::Refused(refusal::revoked(&name));
+        }
         let mut fp = self.key_fp(&ver.signer.key_digest);
         fp.push(self.st().auth.get(&p).map_or(0, |a| a.epoch));
         let now = self.inner.trust.now_ms();
@@ -239,7 +248,9 @@ impl Policy {
         if let Some(want) = self.st().auth.get(p).and_then(|a| a.hold.clone()) {
             return (Verdict::Unproven { want, why: None }, Vec::new());
         }
-        let (in_force, pv_signer, pv_body) = {
+        // Pv's own P_ACL (body or tombstone; `None` inside: it has none), unless Pv is
+        // known only as a verified Name (J1).
+        let (in_force, pv_signer, pv_body, pv_acl) = {
             let st = self.st();
             match st.vers.get(&pv) {
                 Some(x) => (
@@ -249,10 +260,12 @@ impl Policy {
                         Body::Full(b) => Some(b.clone()),
                         _ => None,
                     },
+                    Some(x.acl.clone()),
                 ),
                 None => (
                     false,
                     st.verified.get(&pv).map(|x| (x.signer.clone(), true)),
+                    None,
                     None,
                 ),
             }
@@ -295,9 +308,13 @@ impl Policy {
             }
             d310 = true;
         }
-        let scope: Vec<Name> = refs.iter().flat_map(|b| b.scope.iter().cloned()).collect();
-        if !covers(&scope, &v.v.pid()) {
-            return refused(refusal::out_of_scope(name));
+        // Scope applies to data kinds only: acl and key versions are bound to their policy
+        // by P_ACL (D4.2).
+        if v.kind >= KIND_DATA_MIN {
+            let scope: Vec<Name> = refs.iter().flat_map(|b| b.scope.iter().cloned()).collect();
+            if !covers(&scope, &v.v.pid()) {
+                return refused(refusal::out_of_scope(name));
+            }
         }
         // 5. Who may sign this kind.
         let mut awaits = Vec::new();
@@ -418,6 +435,12 @@ impl Policy {
                     }
                 }
             }
+        }
+        // 8. Sealed values (J1): Names only, no fetch.
+        if v.kind >= KIND_DATA_MIN
+            && let Some(e) = sealed_step(v, &p.owner, &refs, d310, pv_acl.as_ref())
+        {
+            return refused(e);
         }
         (Verdict::Valid, awaits)
     }
@@ -549,6 +572,139 @@ impl Policy {
         };
         Ok(cuts_of(&self.inner.objects, &cands, &d).0)
     }
+
+    /// Whether `v` is `O`'s `acl` or `key` version, authenticated: held with its body,
+    /// steps 1–3 and 5, no revocation and no in-force test (D4.7, U3). `Unproven { want:
+    /// [v] }` while it is not held with its body (A4's conversions brought up to date
+    /// first).
+    pub async fn authenticated_owner(&self, v: &VersionName) -> Verdict {
+        let name = v.name();
+        if !self.st().vers.contains_key(name) {
+            let _ = self.index_stored(name, false).await;
+        }
+        let p = self.st().vers.get(name).and_then(Ver::policy_id);
+        if let Some(p) = &p
+            && let Err(e) = self.ensure_auth(p).await
+        {
+            return Verdict::Refused(e);
+        }
+        let ver = self.st().vers.get(name).cloned();
+        let unheld = || Verdict::Unproven {
+            want: vec![name.clone()],
+            why: None,
+        };
+        let Some(ver) = ver.filter(|x| !matches!(x.body, Body::Tomb)) else {
+            return unheld();
+        };
+        let Ok(Some(wire)) = self.inner.objects.store().fetch(name) else {
+            return unheld();
+        };
+        let g = self.inner.trust.generation(&ver.signer.key_digest);
+        let now = self.inner.trust.now_ms();
+        if !ver.step2.is_some_and(|s| s.holds_for(&wire, g, now)) {
+            match self.inner.trust.authenticate(&wire).await {
+                TrustVerdict::Ok(_) => {}
+                TrustVerdict::Unproven(want) => return Verdict::Unproven { want, why: None },
+                TrustVerdict::Refused(e) => return Verdict::Refused(e),
+            }
+        }
+        let w = v.writer();
+        if ver.signer.person != w {
+            return Verdict::Refused(refusal::not_own(name, &ver.signer.person));
+        }
+        let owner = ver.policy_id().map(|p| p.owner);
+        if !(ver.kind == KIND_ACL || ver.kind == KIND_KEY) || owner.as_ref() != Some(&w) {
+            return Verdict::Refused(refusal::not_owner(name));
+        }
+        Verdict::Valid
+    }
+
+    /// The versions of `kind` stage 1c's record shows the key with digest `key_digest`
+    /// signed before `bound` (as `ratify`'s `Kpre`), bare Names; empty when no held version
+    /// names that key or it has no record.
+    pub fn recorded_kind(&self, key_digest: &[u8; 32], bound: RecordBound, kind: u64) -> Vec<Name> {
+        let signer = self
+            .st()
+            .vers
+            .values()
+            .find(|v| v.signer.key_digest == *key_digest)
+            .map(|v| v.signer.key.clone());
+        let Some(k) = signer else {
+            return Vec::new();
+        };
+        let Ok((cands, _)) = self.inner.trust.recorded(&k, bound) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Name> = cands
+            .iter()
+            .filter(|c| c.key_digest == *key_digest)
+            .map(|c| bare(&c.full_name))
+            .filter(|n| {
+                VersionName::parse(n.clone()).is_ok_and(|x| x.keyword() == keyword_of(kind))
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// The keyword of `kind`'s versions.
+fn keyword_of(kind: u64) -> &'static [u8] {
+    match kind {
+        KIND_POL => b"pol",
+        KIND_ACL => b"acl",
+        KIND_KEY => b"key",
+        ndn_object::KIND_CAP => b"cap",
+        _ => b"obj",
+    }
+}
+
+/// J1 for data-kind version `v` of the policy of `owner`: `refs` is the reference set
+/// (Pv's body, or under D3.10 the heads'), `pv_acl` Pv's own `P_ACL` when Pv is held
+/// (body or tombstone).
+fn sealed_step(
+    v: &Ver,
+    owner: &Name,
+    refs: &[std::sync::Arc<PolicyBody>],
+    d310: bool,
+    pv_acl: Option<&Option<Name>>,
+) -> Option<Refused> {
+    let name = v.v.name();
+    // Under D3.10 the reference set is the heads and Pv's own list (R4k: none when Pv is
+    // only a verified Name).
+    let own = if d310 {
+        pv_acl.and_then(Option::as_ref)
+    } else {
+        None
+    };
+    let mut members = refs.iter().map(|b| b.acl.as_ref()).chain(own.map(Some));
+    let Some(a) = &v.acl else {
+        // 1. Plain: the named Pv must have no list (a verified-only Pv: any head's).
+        let named = match (d310, pv_acl) {
+            (true, Some(own)) => own.is_some(),
+            _ => refs.iter().any(|b| b.acl.is_some()),
+        };
+        return named.then(|| refusal::plain_under_list(name));
+    };
+    // 2. ACL_REF is a list version of the policy's owner.
+    if !list_of(a, owner) {
+        return Some(refusal::not_owners_list(name, a));
+    }
+    // 3. Some member of the reference set names it.
+    let mut any = false;
+    for m in members.by_ref() {
+        match m {
+            Some(x) if x == a => return None,
+            Some(_) => any = true,
+            None => {}
+        }
+    }
+    Some(if any {
+        refusal::old_list(name, a)
+    } else {
+        refusal::no_list(name)
+    })
 }
 
 /// C2/C3: whether `v` passes cut `c`: its position lies in a run, and it is a tip of that
