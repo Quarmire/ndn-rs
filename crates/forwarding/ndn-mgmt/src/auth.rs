@@ -705,8 +705,21 @@ pub(crate) fn face_rights_check(
     let Some(fid) = source_face else {
         return RightsCheck::Unrestricted;
     };
+    // A face gone by now can no longer show its rights: nothing is granted
+    // on them (it may have been a restricted face).
     let Some(face) = engine.faces().get(fid) else {
-        return RightsCheck::Unrestricted;
+        return RightsCheck::Refused(
+            TrustRefusal::new(
+                code::FACE_GONE,
+                format!(
+                    "refused: the face this command arrived on (face {}) closed before the \
+                     command was handled, so what it may do can no longer be checked. \
+                     Connect again and send the command again.",
+                    fid.0
+                ),
+            )
+            .with("face", fid.0),
+        );
     };
     let Some(rights) = face.rights().filter(|r| !r.manage) else {
         return RightsCheck::Unrestricted;
@@ -867,6 +880,30 @@ mod trust_admin_tests {
     use super::*;
 
     const DAEMON: u32 = 990;
+
+    /// A command whose face is gone by the time it is handled is refused:
+    /// its rights can no longer be read, so nothing is granted on them.
+    #[tokio::test]
+    async fn a_command_from_a_gone_face_is_refused() {
+        let (engine, shutdown) =
+            ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
+                .build()
+                .await
+                .expect("engine build");
+        let check = face_rights_check(
+            Some(FaceId(9_999)),
+            &engine,
+            b"rib",
+            b"register",
+            false,
+            || None,
+        );
+        assert!(
+            matches!(&check, RightsCheck::Refused(r) if r.is(code::FACE_GONE)),
+            "{check:?}"
+        );
+        shutdown.shutdown().await;
+    }
 
     fn peer(uid: u32, gid: u32) -> Option<PeerCredentials> {
         Some(PeerCredentials {

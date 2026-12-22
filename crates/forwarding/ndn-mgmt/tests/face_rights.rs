@@ -302,3 +302,79 @@ async fn a_restricted_fd_face_carries_no_credentials() {
     cancel.cancel();
     shutdown.shutdown().await;
 }
+
+/// A grant whose first reading (management's check of the command)
+/// withdraws itself and prunes from another thread, as a host's
+/// `disallow_sign` would while the registration is in flight.
+struct Withdrawn {
+    grant: Name,
+    reads: std::sync::atomic::AtomicUsize,
+    engine: std::sync::OnceLock<ForwarderEngine>,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FaceRegister for Withdrawn {
+    fn allows(&self, name: &Name) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.gone.load(Ordering::SeqCst) || !name.has_prefix(&self.grant) {
+            return false;
+        }
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            let engine = self.engine.get().expect("set").clone();
+            let gone = Arc::clone(&self.gone);
+            std::thread::spawn(move || {
+                gone.store(true, Ordering::SeqCst);
+                engine.prune_routes_beyond_rights();
+            });
+            // The prune runs after this check and before the route is added.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        true
+    }
+}
+
+/// A registration racing the withdrawal of its grant leaves no route: the
+/// prune that follows the withdrawal waits for it, or it finds the grant gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_racing_a_withdrawal_leaves_no_route() {
+    let (leaf, leaf_h) = InProcFace::new(LEAF, 64);
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .build()
+        .await
+        .expect("engine build");
+    let register = Arc::new(Withdrawn {
+        grant: n("/person/apps/com.ex"),
+        reads: Default::default(),
+        engine: Default::default(),
+        gone: Default::default(),
+    });
+    register.engine.set(engine.clone()).ok().unwrap();
+    let rights = FaceRights {
+        manage: false,
+        register: register.clone(),
+        local: None,
+    };
+    let cancel = CancellationToken::new();
+    engine.add_composed_face(
+        Face::from_transport(leaf).restricted(rights),
+        cancel.clone(),
+        FacePersistency::OnDemand,
+    );
+    tokio::spawn(mount_management(
+        &engine,
+        cancel.clone(),
+        Arc::new(ndn_config::ForwarderConfig::default()),
+        None,
+        handles(),
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = status(&leaf_h, "rib", "register", named("/person/apps/com.ex/a")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        routes_on(&engine, LEAF),
+        Vec::<Name>::new(),
+        "no route outlives the grant it rested on"
+    );
+    cancel.cancel();
+    shutdown.shutdown().await;
+}

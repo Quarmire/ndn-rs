@@ -80,6 +80,10 @@ pub struct Rib {
     written: DashMap<Name, Vec<FaceId>>,
     up: broadcast::Sender<RouteUp>,
     readvertise: Mutex<Readvertise>,
+    /// Orders a route checked against its face's rights ([`Self::add_checked`])
+    /// with a prune of routes beyond rights ([`Self::prune`]): a check and
+    /// its addition are never split by a prune.
+    rights_gate: std::sync::RwLock<()>,
 }
 
 /// The readvertised prefixes and where they are announced (NFD
@@ -99,6 +103,7 @@ impl Rib {
             written: DashMap::new(),
             up: broadcast::channel(ROUTE_EVENTS).0,
             readvertise: Mutex::new(Readvertise::default()),
+            rights_gate: std::sync::RwLock::new(()),
         }
     }
 
@@ -197,6 +202,56 @@ impl Rib {
             routes.push(route);
             true
         }
+    }
+
+    /// Add `route` at `prefix` if `allowed(prefix)` says its face may hold
+    /// it, asked and acted on with no [`prune`](Self::prune) in between, and
+    /// install the prefix's routes into `fib`. `false`: refused, nothing
+    /// changed.
+    pub fn add_checked(
+        &self,
+        prefix: &Name,
+        route: RibRoute,
+        fib: &Fib,
+        allowed: impl FnOnce(&Name) -> bool,
+    ) -> bool {
+        let _gate = self
+            .rights_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !allowed(prefix) {
+            return false;
+        }
+        self.add(prefix, route);
+        self.apply_to_fib(prefix, fib);
+        true
+    }
+
+    /// Remove every route for which `beyond(prefix, face)` holds, with no
+    /// [`add_checked`](Self::add_checked) between its check and its
+    /// addition meanwhile, and install the changed prefixes into `fib`.
+    /// Returns how many routes were removed.
+    pub fn prune(&self, fib: &Fib, beyond: impl Fn(&Name, FaceId) -> bool) -> usize {
+        let _gate = self
+            .rights_gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = 0;
+        for (prefix, routes) in self.dump() {
+            let mut changed = false;
+            for route in routes {
+                if beyond(&prefix, route.face_id)
+                    && self.remove(&prefix, route.face_id, route.origin)
+                {
+                    removed += 1;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.apply_to_fib(&prefix, fib);
+            }
+        }
+        removed
     }
 
     pub fn remove(&self, prefix: &Name, face_id: FaceId, origin: u64) -> bool {

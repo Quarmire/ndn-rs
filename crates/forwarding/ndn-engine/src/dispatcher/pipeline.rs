@@ -324,8 +324,20 @@ impl PacketDispatcher {
             && let Some(rname) = i.reflexive_name()
         {
             let lifetime = i.lifetime().unwrap_or(Duration::from_millis(4000));
-            // Anchor expiry to the packet's arrival (deterministic under a virtual runtime).
-            if !self
+            // A restricted face installs a reverse route only where its rights
+            // let it register: a reflexive name is a route like any other, and
+            // must not capture another producer's prefix.
+            let within_rights = self
+                .face_table
+                .get(ctx.face_id)
+                .is_none_or(|f| f.rights().is_none_or(|r| r.may_register(rname.as_ref())));
+            if !within_rights {
+                debug!(
+                    target: t::FWD_PIPELINE,
+                    face = %ctx.face_id,
+                    "reflexive route refused (beyond the face's rights)"
+                );
+            } else if !self
                 .reflexive
                 .install(rname.as_ref(), ctx.face_id, lifetime, ctx.arrival)
             {
@@ -959,18 +971,25 @@ impl PacketDispatcher {
                 // Origin prefix-ann (NFD ROUTE_ORIGIN_PREFIXANN = 129). Monotonic deadline
                 // via the runtime (deterministic under a virtual runtime). (ndn-lab slice 0c.)
                 let expires_at = pa.expiration.map(|d| self.runtime.now() + d);
-                self.rib.add(
-                    &pa.announced_prefix,
-                    crate::rib::RibRoute {
-                        face_id: ctx.face_id,
-                        origin: ndn_mgmt_wire::control_parameters::origin::PREFIX_ANN,
-                        cost: 0,
-                        flags: 0,
-                        expires_at,
-                    },
-                );
-                self.rib
-                    .apply_to_fib(&pa.announced_prefix, &self.strategy.fib);
+                let route = crate::rib::RibRoute {
+                    face_id: ctx.face_id,
+                    origin: ndn_mgmt_wire::control_parameters::origin::PREFIX_ANN,
+                    cost: 0,
+                    flags: 0,
+                    expires_at,
+                };
+                // A restricted face learns no route its rights do not allow.
+                let face = self.face_table.get(ctx.face_id);
+                let learned =
+                    self.rib
+                        .add_checked(&pa.announced_prefix, route, &self.strategy.fib, |p| {
+                            face.as_ref()
+                                .is_none_or(|f| f.rights().is_none_or(|r| r.may_register(p)))
+                        });
+                if !learned {
+                    debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: announcement beyond the face's rights, no route installed");
+                    return;
+                }
                 debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: route installed from PrefixAnnouncement");
             }
             _ => {

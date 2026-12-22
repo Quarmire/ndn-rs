@@ -692,29 +692,35 @@ impl ForwarderEngine {
     /// Remove every route of a restricted face (`Face::restricted`) whose name
     /// its rights no longer allow it to register (`FaceRights::may_register`,
     /// asked now), so Interests under a withdrawn prefix stop reaching it at
-    /// once. Call it after whatever its `FaceRegister` reads has narrowed.
-    /// Returns how many routes were removed.
+    /// once, and drop the restricted faces' reflexive routes (each comes back
+    /// with the face's next Interest that its rights allow). Call it after
+    /// whatever a `FaceRegister` reads has narrowed: a registration checked
+    /// before that is either added before this runs (and removed by it) or
+    /// checked again and refused. Returns how many RIB routes were removed.
     pub fn prune_routes_beyond_rights(&self) -> usize {
-        let mut removed = 0;
-        for (prefix, routes) in self.inner.rib.dump() {
-            let mut changed = false;
-            for route in routes {
-                let beyond = self
-                    .inner
-                    .face_table
-                    .get(route.face_id)
-                    .and_then(|f| f.rights().map(|r| !r.may_register(&prefix)))
-                    .unwrap_or(false);
-                if beyond && self.inner.rib.remove(&prefix, route.face_id, route.origin) {
-                    removed += 1;
-                    changed = true;
-                }
-            }
-            if changed {
-                self.inner.rib.apply_to_fib(&prefix, &self.inner.fib);
+        let removed = self.inner.rib.prune(&self.inner.fib, |prefix, face| {
+            !self.face_may_register(face, prefix)
+        });
+        for face in self.inner.face_table.face_ids() {
+            if self
+                .inner
+                .face_table
+                .get(face)
+                .is_some_and(|f| f.rights().is_some())
+            {
+                self.inner.reflexive.remove_face(face);
             }
         }
         removed
+    }
+
+    /// Whether `face` may hold a route at `name`: always, unless it is a
+    /// restricted face whose rights do not allow the name now.
+    pub fn face_may_register(&self, face: FaceId, name: &ndn_packet::Name) -> bool {
+        self.inner
+            .face_table
+            .get(face)
+            .is_none_or(|f| f.rights().is_none_or(|r| r.may_register(name)))
     }
 
     /// Build and add a face from a **data record**: look up the registered

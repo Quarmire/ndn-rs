@@ -68,7 +68,9 @@ fn rib_register(
         .expiration_period
         .map(|ms| engine.runtime().now() + Duration::from_millis(ms));
 
-    engine.rib().add(
+    // A restricted face's rights are asked again here, with no prune of
+    // routes beyond rights between this check and the addition.
+    let added = engine.rib().add_checked(
         &name,
         RibRoute {
             face_id,
@@ -77,8 +79,25 @@ fn rib_register(
             flags,
             expires_at,
         },
+        &engine.fib(),
+        |n| engine.face_may_register(face_id, n),
     );
-    engine.rib().apply_to_fib(&name, &engine.fib());
+    if !added {
+        return crate::refusal_response(
+            &ndn_cert::report::TrustRefusal::new(
+                ndn_cert::report::code::FACE_NOT_ALLOWED,
+                format!(
+                    "refused: face {} was opened for another program, and its rights do not \
+                     allow a route at {name} now (they never did, or its grant was just \
+                     withdrawn). Register a name its rights allow, or have the person grant \
+                     that prefix first.",
+                    face_id.0
+                ),
+            )
+            .with("operation", "rib/register")
+            .with("name", name.to_string()),
+        );
+    }
     // Readvertise locally-originated registrations into the routing plane so
     // remote nodes can reach this prefix (NFD rib/readvertise; no-op unless
     // `orig` is a local origin). The RIB withdraws it once its last local

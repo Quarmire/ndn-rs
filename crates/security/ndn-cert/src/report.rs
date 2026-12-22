@@ -680,6 +680,11 @@ pub mod code {
     /// any), `local` (the face's local namespace, if any).
     pub const FACE_NOT_ALLOWED: RefusalCode =
         RefusalCode::new("face-not-allowed", 403, false, NextStep::FixRequest);
+    /// A management command whose face was gone when it was handled: its
+    /// rights can no longer be read, so nothing is granted on them.
+    /// Params: `face` (the face id).
+    pub const FACE_GONE: RefusalCode =
+        RefusalCode::new("face-gone", 403, true, NextStep::RetryLater);
     /// The command must be signed by a key a command trust anchor vouches
     /// for, and none is configured.
     pub const COMMAND_NO_ANCHOR: RefusalCode =

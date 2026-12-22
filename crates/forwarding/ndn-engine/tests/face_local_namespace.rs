@@ -211,3 +211,77 @@ async fn another_apps_data_under_the_namespace_is_validated() {
     net.shutdown.shutdown().await;
     drop(net.engine);
 }
+
+/// A restricted face's Interest carrying a ReflexiveName outside its rights
+/// installs no reverse route: it cannot take over the Interests of another
+/// producer's prefix.
+#[tokio::test]
+async fn a_restricted_face_captures_no_prefix_by_a_reflexive_name() {
+    let net = net().await;
+    net.engine
+        .fib()
+        .add_nexthop(&n("/localhost/ndn-person/signer"), PROGRAM, 0);
+    let capture = InterestBuilder::new(n("/prog/q"))
+        .reflexive_name(n("/localhost/ndn-person/signer"))
+        .lifetime(Duration::from_secs(4))
+        .build();
+    net.producer.send(capture).await.unwrap();
+    assert!(
+        recv(&net.program).await.is_some(),
+        "the carrier Interest went on"
+    );
+    net.other
+        .send(interest("/localhost/ndn-person/signer/req"))
+        .await
+        .unwrap();
+    assert!(
+        recv(&net.program).await.is_some(),
+        "the signer's Interests still reach the signer"
+    );
+    assert!(
+        recv(&net.producer).await.is_none(),
+        "and never the restricted face"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}
+
+/// A PrefixAnnouncement a restricted face carries installs no route its
+/// rights do not allow, under the self-learning strategy.
+#[tokio::test]
+async fn a_restricted_face_learns_no_route_beyond_its_rights() {
+    use ndn_packet::NameComponent;
+    let net = net().await;
+    let sl = ndn_strategy::registry::create_by_name(b"self-learning").expect("self-learning");
+    net.engine.strategy_table().insert(&n("/"), sl);
+    let pa = DataBuilder::new(
+        n("/learned")
+            .append_component(NameComponent::keyword(Bytes::from_static(b"PA")))
+            .append_version(1),
+        b"",
+    )
+    .sign_digest_sha256();
+    net.reader.send(interest("/person/d")).await.unwrap();
+    assert!(recv(&net.producer).await.is_some());
+    let data = data("/person/d");
+    let mut w = ndn_tlv::TlvWriter::new();
+    w.write_nested(ndn_packet::tlv_type::LP_PACKET, |w| {
+        w.write_tlv(ndn_packet::tlv_type::LP_PREFIX_ANNOUNCEMENT, &pa);
+        w.write_tlv(ndn_packet::tlv_type::LP_FRAGMENT, &data);
+    });
+    net.producer.send(w.finish()).await.unwrap();
+    assert!(
+        recv(&net.reader).await.is_some(),
+        "the carrier Data was served"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !net.engine
+            .fib()
+            .lpm(&n("/learned/x"))
+            .is_some_and(|e| e.nexthops.iter().any(|h| h.face_id == PRODUCER)),
+        "no route beyond the face's rights was learned"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}

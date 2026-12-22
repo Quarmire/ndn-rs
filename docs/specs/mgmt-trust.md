@@ -205,6 +205,7 @@ in `cause` and carries its params too.
 | `trust-change-unidentified` | 403 | no | fix-local | `daemon_uid`, `groups` (`, `-separated trust-admin groups; empty: none), `transit_groups` (likewise; `transit` only) | the face carries no caller identity (not the local management socket) |
 | `trust-change-not-operator` | 403 | no | fix-local | `uid`, `daemon_uid`, `groups` | the caller is a local user who is no operator of this node |
 | `face-not-allowed` | 403 | no | fix-request | `operation` (`<module>/<verb>`), `name` (the command's Name, if any), `local` (the face's local namespace, if any) | the face was opened for another program and its rights allow neither this command nor this name |
+| `face-gone` | 403 | yes | retry-later | `face` (the face id) | the face the command arrived on closed before it was handled, so its rights cannot be checked |
 
 Every other signed management command goes through the command gate: on the
 local socket a local operator's unsigned command passes on its peer
