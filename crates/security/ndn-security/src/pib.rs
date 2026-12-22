@@ -938,12 +938,7 @@ impl FilePib {
                 open.open(&path).map_err(failed)?
             }
         };
-        if exclusive {
-            file.lock()
-        } else {
-            file.lock_shared()
-        }
-        .map_err(failed)?;
+        flock_item(&file, exclusive).map_err(failed)?;
         Ok(file)
     }
 
@@ -1249,6 +1244,42 @@ impl FilePib {
         let dir = self.root.join("anchors").join(name_hash(name));
         secure_fs::create_private_dir_all(&dir)?;
         Ok(dir)
+    }
+}
+
+/// Take `file`'s item lock: `flock(2)`, exclusive or shared as asked, waiting
+/// for it (`EINTR` retried). Through libc on every unix, because std's
+/// `File::lock` is unsupported on Android (it is `flock` itself on Linux and
+/// the BSDs, so the lock is the same one other processes on this PIB take).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn flock_item(file: &std::fs::File, exclusive: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    loop {
+        // SAFETY: `file` is an open descriptor for the whole call; flock
+        // touches no memory.
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Take `file`'s item lock through std, where there is no `flock(2)`.
+#[cfg(not(unix))]
+fn flock_item(file: &std::fs::File, exclusive: bool) -> std::io::Result<()> {
+    if exclusive {
+        file.lock()
+    } else {
+        file.lock_shared()
     }
 }
 
@@ -1722,6 +1753,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pib = FilePib::create(dir.path(), None, crate::keeper::KeyStore::File).unwrap();
         (dir, pib)
+    }
+
+    /// The item lock is a `flock(2)` lock taken through libc, the call Android
+    /// supports where std's `File::lock` does not: an exclusive holder keeps
+    /// out every other flocker, shared holders admit each other and keep out
+    /// an exclusive one, and a dropped file releases its lock.
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_item_lock_is_a_flock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let try_flock = |file: &std::fs::File, op: libc::c_int| {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a valid open descriptor; LOCK_NB never blocks.
+            unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) == 0 }
+        };
+        let held = open();
+        flock_item(&held, true).unwrap();
+        assert!(
+            !try_flock(&open(), libc::LOCK_SH),
+            "exclusive keeps out a reader"
+        );
+        drop(held);
+        let reader = open();
+        flock_item(&reader, false).unwrap();
+        let second = open();
+        flock_item(&second, false).unwrap();
+        assert!(
+            !try_flock(&open(), libc::LOCK_EX),
+            "readers keep out a writer"
+        );
+        drop((reader, second));
+        assert!(try_flock(&open(), libc::LOCK_EX), "dropped files release");
     }
 
     /// A reader of a secret waits for the writer of its item: the state in

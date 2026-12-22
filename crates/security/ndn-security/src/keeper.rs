@@ -238,8 +238,12 @@ pub fn inconsistent_text(key: &str, secret: bool) -> String {
 }
 
 /// The words of a keeper refusal for `subject` (a key or secret, or "the
-/// PIB …"), with what to do (SHAPES-R8 §3.4).
+/// PIB …"), with what to do (SHAPES-R8 §3.4). On Android the keeper is the
+/// Android Keystore and the ways out are the phone's (SHAPES-R56 §6.4).
 pub fn keeper_text(subject: &str, error: &KeeperError) -> String {
+    if cfg!(target_os = "android") {
+        return android_keeper_text(subject, error);
+    }
     match error {
         KeeperError::Locked { reason } => format!(
             "{subject} needs the OS keychain, which is locked ({reason}): unlock it (log in to \
@@ -264,6 +268,36 @@ pub fn keeper_text(subject: &str, error: &KeeperError) -> String {
             "the keychain entry {}/{} for {subject} is not one this PIB wrote ({reason}): \
              remove or repair that entry in the keychain, or enroll this device again",
             at.service, at.account
+        ),
+    }
+}
+
+/// [`keeper_text`] on Android. `Malformed`'s `reason` names the sealed file
+/// (the Android keeper's contract), so the words need not.
+fn android_keeper_text(subject: &str, error: &KeeperError) -> String {
+    match error {
+        KeeperError::Unreachable { reason } => format!(
+            "the Android Keystore is not reachable ({reason}) for {subject}: restart the phone \
+             and try again; if it stays, this phone cannot open your identity: recover with your \
+             recovery kit, or pair this phone again from another of your devices"
+        ),
+        KeeperError::Locked { reason } => format!(
+            "{subject} needs the Android Keystore, which is locked ({reason}): unlock the phone, \
+             then try again"
+        ),
+        KeeperError::Denied { reason } => format!(
+            "the Android Keystore refused this app {subject} ({reason}): this is a fault in the \
+             app or the phone; clear the app's storage and pair this phone again"
+        ),
+        KeeperError::Missing { .. } => format!(
+            "the key that sealed {subject} is gone from this phone's Keystore (the Keystore was \
+             reset, or the app's files came from a backup or another phone): this phone cannot \
+             open your identity; pair it again, or recover with your recovery kit, and remove \
+             the old copy of this phone from another of your devices"
+        ),
+        KeeperError::Malformed { reason, .. } => format!(
+            "the sealed copy of {subject} is damaged or belongs to another entry ({reason}): \
+             pair this phone again, or recover with your recovery kit"
         ),
     }
 }
@@ -561,5 +595,53 @@ mod tests {
         assert_eq!(open(&key, "/a", &sealed).unwrap().as_slice(), b"secret");
         assert!(open(&[2u8; 32], "/a", &sealed).is_none());
         assert!(open(&key, "/b", &sealed).is_none());
+    }
+
+    /// On Android every keeper refusal names the Android Keystore and the
+    /// phone's ways out, never the desktop's keyring (SHAPES-R56 §6.4).
+    #[test]
+    fn android_keeper_words_name_the_keystore() {
+        let at = KeeperEntry {
+            service: KEY_SERVICE.into(),
+            account: "/a/KEY/1 @ /files/person/pib".into(),
+        };
+        let reason = || "why".to_owned();
+        let cases = [
+            (
+                KeeperError::Unreachable { reason: reason() },
+                "the Android Keystore is not reachable (why) for the key: restart the phone and \
+                 try again; if it stays, this phone cannot open your identity: recover with your \
+                 recovery kit, or pair this phone again from another of your devices",
+            ),
+            (
+                KeeperError::Locked { reason: reason() },
+                "the key needs the Android Keystore, which is locked (why): unlock the phone, \
+                 then try again",
+            ),
+            (
+                KeeperError::Denied { reason: reason() },
+                "the Android Keystore refused this app the key (why): this is a fault in the app \
+                 or the phone; clear the app's storage and pair this phone again",
+            ),
+            (
+                KeeperError::Missing { at: at.clone() },
+                "the key that sealed the key is gone from this phone's Keystore (the Keystore was \
+                 reset, or the app's files came from a backup or another phone): this phone cannot \
+                 open your identity; pair it again, or recover with your recovery kit, and remove \
+                 the old copy of this phone from another of your devices",
+            ),
+            (
+                KeeperError::Malformed {
+                    at,
+                    reason: "/files/person-keeper/ab.ndnk: bad tag".into(),
+                },
+                "the sealed copy of the key is damaged or belongs to another entry \
+                 (/files/person-keeper/ab.ndnk: bad tag): pair this phone again, or recover with \
+                 your recovery kit",
+            ),
+        ];
+        for (error, words) in cases {
+            assert_eq!(android_keeper_text("the key", &error), words);
+        }
     }
 }
