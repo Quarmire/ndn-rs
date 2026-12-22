@@ -94,8 +94,8 @@ pub use manager::{
 };
 pub use person_enc::{
     AGREE_LABEL, AgreeKey, ESCROW_LABEL, EncGrant, EncHistory, EncKeys, EncListing, KeyId,
-    PersonEncKey, RecoverySeedRef, enc_key_name, escrow_key_name, is_enc_key_name,
-    is_escrow_key_name, resolve,
+    PersonEncKey, READER_TAG_LEN, RecoverySeedRef, WRAPPED_LEN, enc_key_name, escrow_key_name,
+    is_enc_key_name, is_escrow_key_name, reader_tag_for, resolve, wrap_key_packet, x25519_point_ok,
 };
 pub use pib::{FilePib, KeyCustody, PibError};
 pub use profile::SecurityProfile;

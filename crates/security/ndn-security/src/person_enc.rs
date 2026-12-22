@@ -27,7 +27,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::cert_name::{KEY_COMPONENT, NDNCERT_ISSUER, new_key_name};
-use crate::confidentiality::{RecipientKey, Sealed, wrap_secret_to};
+use crate::confidentiality::{
+    ContentKey, RecipientKey, Sealed, unwrap_ck, wrap_ck_to, wrap_secret_to, x25519_kek,
+};
 use crate::pib::{FilePib, PibError};
 use crate::trust_context::tlv::{ENC_GRANT, ENC_WRAP};
 use crate::{Certificate, KeyRole, SignedTrustContext, TrustError, ValidationResult, Validator};
@@ -73,6 +75,17 @@ const ENC_KEY_HELD: Code = ("enc-key-held", NextStep::FixRequest, 12);
 const AGREE_NO_KEY: Code = ("agree-no-key", NextStep::AskOwner, 7);
 const AGREE_KEY_NOT_HELD: Code = ("agree-key-not-held", NextStep::UseOtherDevice, 1);
 const ENC_STORE_FAILED: Code = ("enc-store-failed", NextStep::FixLocal, 5);
+const UNWRAP_NOT_A_READER: Code = ("unwrap-not-a-reader", NextStep::AskOwner, 8);
+const UNWRAP_BAD_POINT: Code = ("unwrap-bad-point", NextStep::FixRequest, 14);
+const UNWRAP_TAMPERED: Code = ("unwrap-tampered", NextStep::FixRequest, 15);
+
+/// Domain label of the reader tag (SHAPES-DATA-CORE §13.4 D4.5). Crate-private, as
+/// `X25519_KEK_LABEL`: nothing derives under it but [`reader_tag_for`] and [`EncKeys::unwrap`].
+pub(crate) const TAG_LABEL: &[u8] = b"ndn-access/reader-tag/1";
+/// Length of a reader tag `B`.
+pub const READER_TAG_LEN: usize = 16;
+/// Length of a key packet's `WRAPPED`: ephemeral (32) ‖ nonce (12) ‖ tag (16) ‖ wrapped CK (32).
+pub const WRAPPED_LEN: usize = WRAP_LEN;
 
 fn refuse((code, class, n): Code, why: impl std::fmt::Display) -> Refused {
     Refused {
@@ -996,6 +1009,235 @@ fn open_checked(
         ));
     }
     Ok(secret)
+}
+
+// ── key packets (§13.4: the reader tag, WRAPPED, U4–U6) ─────────────────
+
+/// Whether `p` is an X25519 public key a peer may send: bit 255 clear, u-coordinate canonical
+/// (below 2²⁵⁵ − 19) and not of low order. The one test of a received point: the tag, the
+/// key-packet wrap and unwrap apply it (their agreement with a clamped secret is all-zero
+/// exactly on a low-order point, so they test that result instead of multiplying twice), and
+/// decoders of a published point call it.
+pub fn x25519_point_ok(p: &[u8; 32]) -> bool {
+    // A clamped scalar is a multiple of the cofactor 8, so the product is the
+    // identity (u = 0) exactly when `p` has order dividing 8.
+    point_shape_ok(p) && MontgomeryPoint(*p).mul_clamped([0x55; 32]).0 != [0u8; 32]
+}
+
+/// Bit 255 clear and canonical: [`x25519_point_ok`] without the order test.
+fn point_shape_ok(p: &[u8; 32]) -> bool {
+    p[31] & 0x80 == 0 && is_canonical_u(p)
+}
+
+fn bad_point(what: impl std::fmt::Display) -> Refused {
+    refuse(
+        UNWRAP_BAD_POINT,
+        format_args!("{what} is non-canonical or of low order; a forged key"),
+    )
+}
+
+/// HKDF-SHA256(ikm = `shared`, salt = none, info = [`TAG_LABEL`] ‖ `t_pub` ‖ `reader`)[..16];
+/// `None` on an all-zero agreement (a low-order point).
+fn tag_of(
+    shared: &MontgomeryPoint,
+    t_pub: &[u8; 32],
+    reader: &[u8; 32],
+) -> Option<[u8; READER_TAG_LEN]> {
+    let shared = Zeroizing::new(shared.to_bytes());
+    if *shared == [0u8; 32] {
+        return None;
+    }
+    let mut out = [0u8; READER_TAG_LEN];
+    Hkdf::<Sha256>::new(None, shared.as_ref())
+        .expand_multi_info(&[TAG_LABEL, t_pub, reader], &mut out)
+        .expect("16 octets is a valid HKDF-SHA256 output length");
+    Some(out)
+}
+
+/// D4.5, owner side: the tag of reader key `reader` under the tag-key secret `t`.
+/// `FixRequest` 14 (`unwrap-bad-point`) if `reader` is non-canonical or of low order.
+///
+/// The reader side is crate-private ([`EncKeys::unwrap`] computes it from a held private
+/// half); no public function takes `t_pub` and a public key, so nobody can test a tag
+/// against a guessed reader:
+///
+/// ```compile_fail
+/// let _ = ndn_security::reader_tag(&[9u8; 32], &[9u8; 32]);
+/// ```
+pub fn reader_tag_for(t: &[u8; 32], reader: &[u8; 32]) -> Result<[u8; READER_TAG_LEN], Refused> {
+    if !point_shape_ok(reader) {
+        return Err(bad_point("the reader key"));
+    }
+    let t = RecipientKey::from_bytes(*t);
+    tag_of(
+        &MontgomeryPoint(*reader).mul_clamped(*t.expose()),
+        &t.public(),
+        reader,
+    )
+    .ok_or_else(|| bad_point("the reader key"))
+}
+
+/// A key packet's `WRAPPED`: `ck` wrapped to the reader key `reader` (`wrap_ck_to`, KEK label
+/// `X25519_KEK_LABEL`) binding `aad` (D4.4: the key packet's object prefix Name TLV), as
+/// ephemeral ‖ nonce ‖ tag ‖ wrapped CK. `FixRequest` 14 if `reader` is non-canonical or of
+/// low order.
+pub fn wrap_key_packet(
+    reader: &[u8; 32],
+    ck: &ContentKey,
+    aad: &[u8],
+) -> Result<[u8; WRAPPED_LEN], Refused> {
+    if !point_shape_ok(reader) {
+        return Err(bad_point("the reader key"));
+    }
+    let (eph, sealed) = wrap_ck_to(reader, ck, aad).map_err(|_| bad_point("the reader key"))?;
+    let mut out = [0u8; WRAPPED_LEN];
+    out[..32].copy_from_slice(&eph);
+    out[32..].copy_from_slice(&sealed.to_bytes());
+    Ok(out)
+}
+
+/// `B` of a key packet Name `/<O>/32=key/<lid>/<A vd>/<B>/162=<vd>`, and the Name's object
+/// prefix (without `162=<vd>`); `None` for another shape.
+fn key_packet_parts(name: &Name) -> Option<(&[u8; READER_TAG_LEN], Name)> {
+    let c = name.components();
+    let n = c.len();
+    if n < 6 {
+        return None;
+    }
+    let shaped = c[n - 1].typ == 162
+        && c[n - 5].typ == ndn_packet::tlv_type::KEYWORD
+        && c[n - 5].value.as_ref() == b"key"
+        && [(n - 4, 16), (n - 3, 32), (n - 2, READER_TAG_LEN)]
+            .iter()
+            .all(|&(i, len)| {
+                c[i].typ == ndn_packet::tlv_type::NAME_COMPONENT && c[i].value.len() == len
+            });
+    if !shaped {
+        return None;
+    }
+    let b = c[n - 2].value.as_ref().try_into().ok()?;
+    Some((b, Name::from_components(c[..n - 1].iter().cloned())))
+}
+
+impl EncKeys {
+    /// U4–U6 on a key packet whose Name and value the caller decoded and judged: the tag and the
+    /// AAD are built here from `name`; only person keys of `history.namespace` are tried, never
+    /// delivery or escrow keys. `own` is the newest held own context (the role and revocation of
+    /// the device key `device`). Answers the key used and the content key.
+    pub fn unwrap(
+        &self,
+        history: &EncHistory,
+        own: &SignedTrustContext,
+        device: &Name,
+        name: &Name,
+        t_pub: &[u8; 32],
+        wrapped: &[u8; WRAPPED_LEN],
+    ) -> Result<(Name, ContentKey), Refused> {
+        let Some((b, prefix)) = key_packet_parts(name) else {
+            return Err(refuse(
+                UNWRAP_TAMPERED,
+                format_args!(
+                    "{name} is not a key packet Name (/<O>/32=key/<lid>/<A vd>/<B>/162=<vd>); a \
+                     relabelled or damaged key packet"
+                ),
+            ));
+        };
+        if !point_shape_ok(t_pub) {
+            return Err(bad_point("the list version's tag key"));
+        }
+        // U4: candidates in order, person keys of the namespace only.
+        let mut candidates: Vec<Name> = Vec::new();
+        if let Some(ns) = &history.namespace {
+            let listed = history.current.iter().chain(&history.known).cloned();
+            let held = self.held()?.into_iter().map(|(k, _)| k);
+            for k in listed.chain(held) {
+                if is_enc_key_name(ns, &k) && !candidates.contains(&k) {
+                    candidates.push(k);
+                }
+            }
+        }
+        let mut found = None;
+        for k in candidates {
+            let Some(secret) = self.secret(&k)? else {
+                continue;
+            };
+            let shared = MontgomeryPoint(*t_pub).mul_clamped(*secret.expose());
+            let Some(tag) = tag_of(&shared, t_pub, &secret.public()) else {
+                return Err(bad_point("the list version's tag key"));
+            };
+            if tag == *b {
+                found = Some((k, secret));
+                break;
+            }
+        }
+        let Some((key, secret)) = found else {
+            return Err(self.no_candidate(own, device, name)?);
+        };
+        // U5, U6.
+        let eph: [u8; 32] = wrapped[..32].try_into().expect("92 octets");
+        let bad_eph = || bad_point(format_args!("the ephemeral key of {name}"));
+        if !point_shape_ok(&eph) {
+            return Err(bad_eph());
+        }
+        let shared = MontgomeryPoint(eph).mul_clamped(*secret.expose());
+        let kek = x25519_kek(&shared, &eph, &secret.public()).map_err(|_| bad_eph())?;
+        let sealed = Sealed::from_bytes(&wrapped[32..]).expect("60 octets");
+        let ck = unwrap_ck(&kek, &sealed, &prefix.encode_to_tlv()).map_err(|_| {
+            refuse(
+                UNWRAP_TAMPERED,
+                format_args!(
+                    "the key packet {name} does not open with {key}; a relabelled or damaged key \
+                     packet"
+                ),
+            )
+        })?;
+        tracing::debug!(target: "ndn::security", key = %key, "unwrap");
+        Ok((key, ck))
+    }
+
+    /// U4's refusal when no candidate's tag matches.
+    fn no_candidate(
+        &self,
+        own: &SignedTrustContext,
+        device: &Name,
+        name: &Name,
+    ) -> Result<Refused, Refused> {
+        let not_a_reader = || {
+            refuse(
+                UNWRAP_NOT_A_READER,
+                format_args!(
+                    "no person key held here is a reader of {name}; ask the list's owner to add you"
+                ),
+            )
+        };
+        if own.is_revoked(device) {
+            return Ok(not_a_reader());
+        }
+        match own.role_of(device) {
+            Some(b"admin" | b"member") => {
+                for k in own.keys_with_role(KeyRole::PERSON_ENCRYPTION) {
+                    if is_enc_key_name(own.namespace(), k) && self.secret(k)?.is_none() {
+                        return Ok(refuse(
+                            ENC_GRANT_MISSING,
+                            format_args!(
+                                "{k} is listed but not yet held on this device; the root device \
+                                 grants it at its next catch-up, then try again"
+                            ),
+                        ));
+                    }
+                }
+                Ok(not_a_reader())
+            }
+            Some(b"guest" | b"node") => Ok(refuse(
+                AGREE_KEY_NOT_HELD,
+                format_args!(
+                    "a guest or node device holds no person key, so it cannot open {name}; open \
+                     it on one of your admin or member devices"
+                ),
+            )),
+            _ => Ok(not_a_reader()),
+        }
+    }
 }
 
 /// Whether the little-endian u-coordinate (bit 255 clear) is below

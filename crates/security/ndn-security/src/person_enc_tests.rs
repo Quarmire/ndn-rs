@@ -1022,3 +1022,311 @@ fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
         3,
     );
 }
+
+// ── u1–u5: the reader tag and EncKeys::unwrap (§13.4) ───────────────────
+
+use crate::confidentiality::{ContentKey, X25519_KEK_LABEL};
+use crate::person_enc::TAG_LABEL;
+use crate::{WRAPPED_LEN, reader_tag_for, wrap_key_packet, x25519_point_ok};
+
+const OLD_ID: &str = "8899aabbccddeeff";
+
+fn alice_old() -> Name {
+    n(&format!("/alice/32=enc/KEY/{OLD_ID}"))
+}
+
+/// A key packet Name `/alice/32=key/<lid>/<A vd>/<B>/162=<vd>`.
+fn packet_name(b: &[u8; 16]) -> Name {
+    n("/alice")
+        .append_component(NameComponent::keyword(Bytes::from_static(b"key")))
+        .append_component(NameComponent::generic(Bytes::copy_from_slice(&[1u8; 16])))
+        .append_component(NameComponent::generic(Bytes::copy_from_slice(&[2u8; 32])))
+        .append_component(NameComponent::generic(Bytes::copy_from_slice(b)))
+        .append_component(NameComponent::new(162, Bytes::copy_from_slice(&[3u8; 32])))
+}
+
+fn aad(name: &Name) -> Bytes {
+    Name::from_components(name.components()[..name.len() - 1].iter().cloned()).encode_to_tlv()
+}
+
+/// The tag by hand: HKDF-SHA256(X25519(t, R), none, label ‖ t_pub ‖ R)[..16].
+fn tag_by_hand(t: [u8; 32], reader: &[u8; 32]) -> [u8; 16] {
+    let ss = curve25519_dalek::montgomery::MontgomeryPoint(*reader).mul_clamped(t);
+    let info = [TAG_LABEL, &x25519_public(t), reader].concat();
+    let mut out = [0u8; 16];
+    Hkdf::<Sha256>::new(None, ss.as_bytes())
+        .expand(&info, &mut out)
+        .unwrap();
+    out
+}
+
+struct Reader {
+    _dir: tempfile::TempDir,
+    pib: Arc<FilePib>,
+    keys: EncKeys,
+    history: EncHistory,
+    own: SignedTrustContext,
+}
+
+fn admin() -> Name {
+    n("/alice/admin/laptop/KEY/k")
+}
+
+/// Alice's device holding her retired key (v1) and current key (v2).
+fn reader() -> Reader {
+    let dir = tempfile::tempdir().unwrap();
+    let pib = file_pib(&dir);
+    let keys = EncKeys::open(Arc::clone(&pib));
+    keys.generate(&alice_old()).unwrap();
+    keys.generate(&alice_enc()).unwrap();
+    let own = ctx_v(2, &alice_enc(), &[]);
+    let history =
+        EncHistory::from_contexts(&[ctx_v(1, &alice_old(), &[]), ctx_v(2, &alice_enc(), &[])]);
+    Reader {
+        _dir: dir,
+        pib,
+        keys,
+        history,
+        own,
+    }
+}
+
+impl Reader {
+    fn public(&self, k: &Name) -> [u8; 32] {
+        let s: [u8; 32] = self.pib.secret(k).unwrap().unwrap()[..].try_into().unwrap();
+        x25519_public(s)
+    }
+
+    /// A key packet for `to` under tag key `t`: its Name and WRAPPED of `ck`.
+    fn packet(t: [u8; 32], to: &[u8; 32], ck: &ContentKey) -> (Name, [u8; WRAPPED_LEN]) {
+        let name = packet_name(&reader_tag_for(&t, to).unwrap());
+        let w = wrap_key_packet(to, ck, &aad(&name)).unwrap();
+        (name, w)
+    }
+
+    fn unwrap(
+        &self,
+        name: &Name,
+        t: [u8; 32],
+        w: &[u8; WRAPPED_LEN],
+    ) -> Result<(Name, ContentKey), Refused> {
+        self.keys.unwrap(
+            &self.history,
+            &self.own,
+            &admin(),
+            name,
+            &x25519_public(t),
+            w,
+        )
+    }
+}
+
+#[test]
+fn u1_tag_by_hand_and_unwrap_current_then_retired() {
+    let r = reader();
+    let t = [7u8; 32];
+    let ck = ContentKey::from_bytes([9u8; 32]);
+    for k in [alice_enc(), alice_old()] {
+        let public = r.public(&k);
+        assert_eq!(
+            reader_tag_for(&t, &public).unwrap(),
+            tag_by_hand(t, &public)
+        );
+        let (name, w) = Reader::packet(t, &public, &ck);
+        let (used, got) = r.unwrap(&name, t, &w).unwrap();
+        assert_eq!(used, k);
+        assert_eq!(got.expose(), ck.expose());
+    }
+    // A delivery key held here, and the escrow key: never candidates.
+    let (_, delivery) = r.keys.make_delivery(&n("/alice/admin/laptop")).unwrap();
+    let escrow = RecoverySeedRef(&[5u8; 32]).escrow_public();
+    for to in [delivery, escrow] {
+        let (name, w) = Reader::packet(t, &to, &ck);
+        refused(
+            r.unwrap(&name, t, &w).map(|x| x.0),
+            "unwrap-not-a-reader",
+            NextStep::AskOwner,
+            8,
+        );
+    }
+}
+
+fn x4_points() -> Vec<[u8; 32]> {
+    let ff = "ff".repeat(30);
+    let mut out = Vec::new();
+    for p in [
+        "00".repeat(32),
+        format!("01{}", "00".repeat(31)),
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800".to_string(),
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157".to_string(),
+        format!("ec{ff}7f"),
+        format!("ed{ff}7f"),
+        format!("ee{ff}7f"),
+    ] {
+        let u = hex32(&p);
+        let mut high = u;
+        high[31] |= 0x80;
+        out.extend([u, high]);
+    }
+    out
+}
+
+#[test]
+fn u2_bad_points_refuse_14() {
+    let r = reader();
+    let t = [7u8; 32];
+    let ck = ContentKey::from_bytes([9u8; 32]);
+    let points = x4_points();
+    assert_eq!(points.len(), 14);
+    let (name, good) = Reader::packet(t, &r.public(&alice_enc()), &ck);
+    for p in &points {
+        assert!(!x25519_point_ok(p));
+        let mut w = good;
+        w[..32].copy_from_slice(p);
+        refused(
+            r.unwrap(&name, t, &w).map(|x| x.0),
+            "unwrap-bad-point",
+            NextStep::FixRequest,
+            14,
+        );
+        refused(
+            reader_tag_for(&t, p),
+            "unwrap-bad-point",
+            NextStep::FixRequest,
+            14,
+        );
+        refused(
+            wrap_key_packet(p, &ck, b"x"),
+            "unwrap-bad-point",
+            NextStep::FixRequest,
+            14,
+        );
+    }
+    assert!(x25519_point_ok(&r.public(&alice_enc())));
+}
+
+#[test]
+fn u3_aad_changed_by_one_octet_refuses_15() {
+    let r = reader();
+    let t = [7u8; 32];
+    let ck = ContentKey::from_bytes([9u8; 32]);
+    let public = r.public(&alice_enc());
+    let (name, w) = Reader::packet(t, &public, &ck);
+    // Another <A vd> (one octet), same B: the AAD differs.
+    let c = name.components();
+    let mut vd = c[3].value.to_vec();
+    vd[0] ^= 1;
+    let moved = Name::from_components(
+        c[..3]
+            .iter()
+            .cloned()
+            .chain([NameComponent::generic(Bytes::from(vd))])
+            .chain(c[4..].iter().cloned()),
+    );
+    refused(
+        r.unwrap(&moved, t, &w).map(|x| x.0),
+        "unwrap-tampered",
+        NextStep::FixRequest,
+        15,
+    );
+    // The last component (the version digest) is outside the AAD.
+    let other_vd = Name::from_components(
+        c[..5]
+            .iter()
+            .cloned()
+            .chain([NameComponent::new(162, Bytes::copy_from_slice(&[4u8; 32]))]),
+    );
+    assert!(r.unwrap(&other_vd, t, &w).is_ok());
+}
+
+#[test]
+fn u4_no_candidate_by_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = EncKeys::open(file_pib(&dir));
+    keys.generate(&alice_old()).unwrap();
+    // The context lists alice_enc, which this device does not hold.
+    let own = ctx_v(2, &alice_enc(), &[]);
+    let history =
+        EncHistory::from_contexts(&[ctx_v(1, &alice_old(), &[]), ctx_v(2, &alice_enc(), &[])]);
+    let t = [7u8; 32];
+    let stranger = RecipientKey::from_bytes([66u8; 32]).public();
+    let ck = ContentKey::from_bytes([9u8; 32]);
+    let (name, w) = Reader::packet(t, &stranger, &ck);
+    let tp = x25519_public(t);
+    refused(
+        keys.unwrap(&history, &own, &admin(), &name, &tp, &w)
+            .map(|x| x.0),
+        "enc-grant-missing",
+        NextStep::RetryLater,
+        2,
+    );
+    let revoking = ctx_v(2, &alice_enc(), &[admin()]);
+    refused(
+        keys.unwrap(&history, &revoking, &admin(), &name, &tp, &w)
+            .map(|x| x.0),
+        "unwrap-not-a-reader",
+        NextStep::AskOwner,
+        8,
+    );
+    refused(
+        keys.unwrap(&history, &own, &n("/alice/guest/tv/KEY/k"), &name, &tp, &w)
+            .map(|x| x.0),
+        "agree-key-not-held",
+        NextStep::UseOtherDevice,
+        1,
+    );
+    // Every listed key held.
+    let r = reader();
+    refused(
+        r.unwrap(&name, t, &w).map(|x| x.0),
+        "unwrap-not-a-reader",
+        NextStep::AskOwner,
+        8,
+    );
+}
+
+#[test]
+fn u5_agree_never_yields_kek_or_tag() {
+    let r = reader();
+    let k = alice_enc();
+    let secret: [u8; 32] = r.pib.secret(&k).unwrap().unwrap()[..].try_into().unwrap();
+    let public = x25519_public(secret);
+    let t = [7u8; 32];
+    let t_pub = x25519_public(t);
+    let ck = ContentKey::from_bytes([9u8; 32]);
+    let (name, w) = Reader::packet(t, &public, &ck);
+    let eph: [u8; 32] = w[..32].try_into().unwrap();
+    let ss = curve25519_dalek::montgomery::MontgomeryPoint(eph).mul_clamped(secret);
+    let kek = crate::confidentiality::x25519_kek(&ss, &eph, &public).unwrap();
+    let tag = reader_tag_for(&t, &public).unwrap();
+    let kek_info = [X25519_KEK_LABEL, &eph, &public].concat();
+    let tag_info = [TAG_LABEL, &t_pub, &public].concat();
+    let infos: Vec<&[u8]> = vec![
+        b"",
+        X25519_KEK_LABEL,
+        &kek_info,
+        &tag_info,
+        &kek_info[13..],
+        &tag_info[13..],
+    ];
+    let random: [u8; 32] = Sha256::digest(b"u5").into();
+    let sealed = crate::Sealed {
+        nonce: w[32..44].try_into().unwrap(),
+        tag: w[44..60].try_into().unwrap(),
+        ciphertext: Bytes::copy_from_slice(&w[60..]),
+    };
+    for point in [eph, t_pub] {
+        for salt in [&[][..], &[0u8; 32][..], &random[..]] {
+            for info in &infos {
+                let (_, out) = r
+                    .keys
+                    .agree(AgreeKey::Current, &r.history, &point, salt, info)
+                    .unwrap();
+                assert_ne!(&*out, kek.expose());
+                assert_ne!(&out[..16], &tag[..]);
+                let as_kek = ContentKey::from_bytes(*out);
+                assert!(crate::unwrap_ck(&as_kek, &sealed, &aad(&name)).is_err());
+            }
+        }
+    }
+}
