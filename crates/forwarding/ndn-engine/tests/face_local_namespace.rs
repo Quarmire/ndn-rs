@@ -361,13 +361,13 @@ async fn a_reflexive_route_racing_a_prune_does_not_survive_it() {
         FacePersistency::OnDemand,
     );
     let carrier = InterestBuilder::new(n("/prog/r"))
-        .reflexive_name(n("/rfx/grant/1"))
+        .reflexive_name(n("/rfx/grant"))
         .lifetime(Duration::from_secs(4))
         .build();
     racer_h.send(carrier).await.unwrap();
     assert!(recv(&net.program).await.is_some(), "the carrier went on");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    net.other.send(interest("/rfx/grant/1/x")).await.unwrap();
+    net.other.send(interest("/rfx/grant/x")).await.unwrap();
     assert!(
         recv(&racer_h).await.is_none(),
         "no reflexive route toward face {id} outlived the prune"
@@ -445,8 +445,18 @@ async fn a_reflexive_route_never_shadows_a_registered_prefix() {
     let net = net().await;
     net.engine.fib().add_nexthop(&n("/rfx/shared"), PROGRAM, 0);
     assert!(
-        !reflexive_installed(&net, &net.other, "/prog/d", "/rfx/shared/x").await,
+        !reflexive_installed(&net, &net.other, "/prog/d", "/rfx/shared").await,
         "a name under another face's registration is not taken"
+    );
+    assert!(
+        reflexive_installed(&net, &net.program, "/other/e", "/rfx/live").await,
+        "a consumer's reverse route"
+    );
+    let _ = reflexive_installed(&net, &net.other, "/prog/f", "/rfx/live/params").await;
+    assert_eq!(
+        net.engine.reflexive().lookup(&n("/rfx/live/params/x"), 0),
+        Some(PROGRAM),
+        "a longer name under another consumer's live reverse route is not taken"
     );
     net.shutdown.shutdown().await;
     drop(net.engine);

@@ -128,7 +128,7 @@ invocation Interest carries an unpredictable reflexive name, and the node
 Interests the parameters back along the reverse path the Interest arrived on, so
 the consumer answers without registering any prefix. This relies on the
 forwarders on the path supporting reflexive forwarding. The reflexive name must
-have the reserved form `/rfx/<nonce…>` (`ndn_packet::random_reflexive_name`
+have the reserved form `/rfx/<nonce>`, exactly two components (`ndn_packet::random_reflexive_name`
 mints `/rfx/<16 random octets>`): a forwarder installs no reverse route for any
 other name — under `/localhost`, `/localhop`, or a routable prefix — nor where its
 FIB routes the name toward another face (W-RF-8).

@@ -21,7 +21,7 @@
 //! - **W-RF-4 per-face cap.** Installs beyond `max_per_face` are refused.
 //! - **W-RF-6 monotonic face identity.** Routes store a [`FaceId`], never recycled.
 //! - **W-RF-8 reserved form, no shadowing.** Only a name of the reserved form
-//!   `/rfx/<nonce…>` ([`is_reflexive_form`]) installs a reverse route — never a
+//!   `/rfx/<nonce>` — exactly two components ([`is_reflexive_form`]) — installs a reverse route — never a
 //!   name under `/localhost`, `/localhop` or a routable prefix — and none is
 //!   installed where the FIB holds an entry at or above the name toward another
 //!   face. A face held to rights (`Face::restricted`) installs one only where
@@ -297,14 +297,16 @@ impl ReflexiveTable {
 }
 
 /// Whether `name` has the reserved reflexive form (W-RF-8): a first generic
-/// component `rfx` and at least one component after it, as
+/// component `rfx` and exactly one component after it (a longer name would
+/// sit under another consumer's live `/rfx/<nonce>` and take its reverse
+/// Interests by longest match), as
 /// `ndn_packet::random_reflexive_name` mints (`/rfx/<16 random octets>`). A
 /// name of any other form — under `/localhost`, `/localhop`, or any routable
 /// prefix — installs no reverse route, so a reverse route can never take
 /// another producer's Interests.
 pub fn is_reflexive_form(name: &Name) -> bool {
     let comps = name.components();
-    comps.len() >= 2
+    comps.len() == 2
         && comps[0].typ == ndn_packet::tlv_type::NAME_COMPONENT
         && comps[0].value.as_ref() == b"rfx"
 }
