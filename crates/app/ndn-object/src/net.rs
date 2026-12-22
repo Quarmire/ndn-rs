@@ -101,34 +101,62 @@ impl Net {
         let interest = Interest::decode(wire.clone()).map_err(|e| {
             refusal::local(format_args!("an Interest for {name} did not encode ({e})"))
         })?;
+        self.send(name, wire, &interest, self.lifetime, |raw| {
+            digest.is_none_or(|d| sha256(raw) == d) && accept(raw)
+        })
+        .await
+    }
+
+    /// Send `interest` (an encoded Interest, signed or not) as it is and take the first
+    /// reply whose Name is the Interest's whole Name and that is at most [`REPLY_MAX`]
+    /// octets, waiting at most the Interest's lifetime (else `RetryLater` 2). Nothing is
+    /// stored.
+    pub async fn express(&self, interest: Bytes) -> Result<Bytes, Refused> {
+        let i = Interest::decode(interest.clone()).map_err(|e| {
+            refusal::local(format_args!("an Interest to express did not decode ({e})"))
+        })?;
+        let name = (*i.name).clone();
+        if is_local(&name) {
+            return Err(refusal::localhost(&name));
+        }
+        let wait = i.lifetime().unwrap_or(self.lifetime);
+        self.send(&name, interest, &i, wait, |_| true).await
+    }
+
+    /// Send `wire` (`interest` decoded) and wait up to `wait` for a reply named `name` that
+    /// `accept` takes.
+    async fn send(
+        &self,
+        name: &Name,
+        wire: Bytes,
+        interest: &Interest,
+        wait: Duration,
+        accept: impl Fn(&Bytes) -> bool,
+    ) -> Result<Bytes, Refused> {
         let conn = self.node.connection();
         let Some(mut replies) = conn.replies() else {
             return Err(refusal::local(
                 "the node's connection does not pair replies",
             ));
         };
-        replies.expect(&interest);
+        replies.expect(interest);
         conn.send(wire)
             .await
             .map_err(|_| refusal::timed_out(name))?;
-        let wait = async {
+        let listen = async {
             while let Some(reply) = replies.recv().await {
                 if let Reply::Data(data, _) = reply {
                     let raw = data.raw();
-                    if *data.name == *name
-                        && raw.len() <= REPLY_MAX
-                        && digest.is_none_or(|d| sha256(raw) == d)
-                        && accept(raw)
-                    {
+                    if *data.name == *name && raw.len() <= REPLY_MAX && accept(raw) {
                         return Some(raw.clone());
                     }
                     // Not the answer: keep listening for one until the lifetime ends.
-                    replies.expect(&interest);
+                    replies.expect(interest);
                 }
             }
             None
         };
-        match ndn_app::rt::timeout(self.lifetime, wait).await {
+        match ndn_app::rt::timeout(wait, listen).await {
             Ok(Some(wire)) => Ok(wire),
             _ => Err(refusal::timed_out(name)),
         }

@@ -4,10 +4,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_object::{KIND_DATA_MIN, envelope};
-use ndn_packet::{Data, Name, SignatureType};
+use ndn_packet::{Data, Interest, Name, SignatureType};
 use ndn_refusal::Refused;
-use ndn_security::{Candidate, KeyRole, RecordBound, TrustError, ValidationResult, Validator};
+use ndn_security::{
+    Candidate, Ed25519Verifier, KeyRole, RecordBound, TrustError, ValidationResult, Validator,
+    VerifyOutcome,
+};
 use ndn_signer::BoxFuture;
+use sha2::{Digest, Sha256};
 
 use crate::refusal;
 
@@ -43,6 +47,12 @@ pub trait Trust: Send + Sync {
     /// key whose SHA-256 is `s.key_digest`: the policy hands that to
     /// `Objects::admit_authenticated`, which then does not verify it again.
     fn authenticate<'a>(&'a self, data: &'a Bytes) -> BoxFuture<'a, TrustVerdict>;
+    /// The authentic signer of any packet that is not a version (hold proofs, HP1): a Data
+    /// through the validator's durable path (no `OBJECT` reading, no `O_WSEQ`), or a signed
+    /// Interest signed by an Ed25519 key whose certificate is held and valid now, whose
+    /// person's held context certifies it and does not revoke it. No schema walk: an
+    /// Interest is signed under another device's name.
+    fn authenticate_packet<'a>(&'a self, wire: &'a Bytes) -> BoxFuture<'a, TrustVerdict>;
     /// Moves whenever step 2 may change for that key (its chain, its context; schema and
     /// anchor changes move all).
     fn generation(&self, key_digest: &[u8; 32]) -> u64;
@@ -87,6 +97,106 @@ impl ValidatorTrust {
             own,
             clock,
         }
+    }
+
+    /// The signer of a Data that is not a version: the durable path only.
+    async fn packet_data(&self, wire: &Bytes) -> TrustVerdict {
+        let Ok(data) = Data::decode(wire.clone()) else {
+            return TrustVerdict::Refused(refusal::malformed("a Data that does not decode"));
+        };
+        let name = (*data.name).clone();
+        if data.sig_info().map(|s| s.sig_type) != Some(SignatureType::SignatureEd25519) {
+            return TrustVerdict::Refused(refusal::wrong_signer(
+                &name,
+                "it is not signed by an Ed25519 key",
+            ));
+        }
+        let (r, missing) = self.validator.authenticate_durable(&data).await;
+        let safe = match r {
+            ValidationResult::Valid(safe) => safe,
+            ValidationResult::Pending => {
+                return TrustVerdict::Unproven(
+                    missing.map(|m| vec![(*m).clone()]).unwrap_or_default(),
+                );
+            }
+            ValidationResult::Invalid(e) => return TrustVerdict::Refused(map(&name, &e)),
+        };
+        let (Some(key), Some(digest)) = (safe.signer().cloned(), safe.signer_key_digest()) else {
+            return TrustVerdict::Refused(refusal::wrong_signer(
+                &name,
+                "no key signs it (a digest or a local trust)",
+            ));
+        };
+        match self.validator.keyring().held_for(&key) {
+            Some(ctx) => TrustVerdict::Ok(Signer {
+                device: device_of(&key),
+                person: ctx.namespace().clone(),
+                key,
+                key_digest: digest,
+            }),
+            None => TrustVerdict::Refused(refusal::foreign_key(
+                &name,
+                "no held context certifies the key",
+            )),
+        }
+    }
+
+    /// The signer of a signed Interest: Ed25519 under the KeyLocator's key K, K's
+    /// certificate held and valid now, a held context certifying K and not revoking it.
+    fn packet_interest(&self, wire: &Bytes) -> TrustVerdict {
+        let Ok(i) = Interest::decode(wire.clone()) else {
+            return TrustVerdict::Refused(refusal::malformed("an Interest that does not decode"));
+        };
+        let name = (*i.name).clone();
+        let Some(si) = i.sig_info() else {
+            return TrustVerdict::Refused(refusal::bad_signature(&name, "it is not signed"));
+        };
+        if si.sig_type != SignatureType::SignatureEd25519 {
+            return TrustVerdict::Refused(refusal::wrong_signer(
+                &name,
+                "it is not signed by an Ed25519 key",
+            ));
+        }
+        let Some(key) = si.key_locator_name() else {
+            return TrustVerdict::Refused(refusal::wrong_signer(
+                &name,
+                "its KeyLocator names no key",
+            ));
+        };
+        let Some(cert) = self.validator.cert_cache().get(&key) else {
+            return TrustVerdict::Unproven(vec![(*key).clone()]);
+        };
+        let key = (*key).clone();
+        let Some(ctx) = self.validator.keyring().held_for(&key) else {
+            return TrustVerdict::Refused(refusal::foreign_key(
+                &name,
+                "no held context certifies the key",
+            ));
+        };
+        if ctx.is_revoked(&key) || ctx.is_revoked(&cert.name) {
+            return TrustVerdict::Refused(refusal::revoked(&name));
+        }
+        if !cert.is_valid_at(self.now_ms().saturating_mul(1_000_000)) {
+            return TrustVerdict::Refused(refusal::bad_signature(
+                &name,
+                "the key's certificate is not valid now",
+            ));
+        }
+        let (Some(region), Some(sig)) = (i.signed_region(), i.sig_value()) else {
+            return TrustVerdict::Refused(refusal::bad_signature(&name, "it is not signed"));
+        };
+        if Ed25519Verifier.verify_sync(&region, sig, &cert.public_key) != VerifyOutcome::Valid {
+            return TrustVerdict::Refused(refusal::bad_signature(
+                &name,
+                "the signature does not verify under the key's certificate",
+            ));
+        }
+        TrustVerdict::Ok(Signer {
+            device: device_of(&key),
+            person: ctx.namespace().clone(),
+            key,
+            key_digest: Sha256::digest(&cert.public_key).into(),
+        })
     }
 }
 
@@ -204,6 +314,18 @@ impl Trust for ValidatorTrust {
                 key_digest: digest,
                 person,
             })
+        })
+    }
+
+    fn authenticate_packet<'a>(&'a self, wire: &'a Bytes) -> BoxFuture<'a, TrustVerdict> {
+        Box::pin(async move {
+            match wire.first() {
+                Some(&0x06) => self.packet_data(wire).await,
+                Some(&0x05) => self.packet_interest(wire),
+                _ => TrustVerdict::Refused(refusal::malformed(
+                    "a packet to authenticate is neither a Data nor an Interest",
+                )),
+            }
         })
     }
 

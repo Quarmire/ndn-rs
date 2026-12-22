@@ -765,6 +765,30 @@ impl Policy {
         }
     }
 
+    /// The policy's clock (ms since the Unix epoch), `Trust::now_ms`.
+    pub fn now_ms(&self) -> u64 {
+        self.inner.trust.now_ms()
+    }
+
+    /// The authentic signer of a packet that is not a version (a hold-proof ask or answer):
+    /// [`Trust::authenticate_packet`], then every revocation source answering `NotRevoked`
+    /// for the signer's key under its person. `Unproven` is `RetryLater` 37 naming what to
+    /// fetch.
+    pub async fn authenticate_packet(&self, wire: &Bytes) -> Result<Signer, Refused> {
+        let s = match self.inner.trust.authenticate_packet(wire).await {
+            TrustVerdict::Ok(s) => s,
+            TrustVerdict::Refused(e) => return Err(e),
+            TrustVerdict::Unproven(want) => return Err(refusal::packet_unproven(&want)),
+        };
+        for r in self.revocations(&s, &s.person) {
+            match r? {
+                Revocation::NotRevoked => {}
+                Revocation::Revoked { .. } => return Err(refusal::revoked(&s.key)),
+            }
+        }
+        Ok(s)
+    }
+
     /// Every source's answer for `signer`'s versions of `w`.
     pub(crate) fn revocations(
         &self,

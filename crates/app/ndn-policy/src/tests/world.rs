@@ -137,6 +137,12 @@ impl Trust for Counted {
             r
         })
     }
+    fn authenticate_packet<'a>(
+        &'a self,
+        wire: &'a Bytes,
+    ) -> ndn_signer::BoxFuture<'a, crate::TrustVerdict> {
+        self.inner.authenticate_packet(wire)
+    }
     fn generation(&self, key_digest: &[u8; 32]) -> u64 {
         self.inner.generation(key_digest)
     }

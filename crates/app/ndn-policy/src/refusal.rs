@@ -168,6 +168,19 @@ pub(crate) fn budget_spent(name: &Name) -> Refused {
     )
 }
 
+/// `RetryLater` 37: a packet's signer cannot be proven with what is held; fetch `want`.
+pub(crate) fn packet_unproven(want: &[Name]) -> Refused {
+    let names: Vec<String> = want.iter().map(ToString::to_string).collect();
+    refused(
+        NextStep::RetryLater,
+        37,
+        format!(
+            "the packet's signer cannot be proven yet; fetch {} and ask again",
+            names.join(", ")
+        ),
+    )
+}
+
 /// `FixLocal` 34: a revocation source cannot read.
 pub(crate) fn source_unreadable(why: impl std::fmt::Display) -> Refused {
     refused(

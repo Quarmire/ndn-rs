@@ -8,6 +8,7 @@
 //! and opened through a [`KeyOpener`] ([`Access::open_value`]). [`LocalOpener`] is the
 //! in-process opener (U0–U6). Hold proofs let a holder forget a payload others keep.
 
+mod held;
 mod keys;
 mod lists;
 mod opener;
@@ -27,6 +28,7 @@ use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_signer::{Claim, KeyOpener, OpenedKey, PacketSigner, StreamLedger, Unwrapped};
 use parking_lot::Mutex;
 
+pub use held::{HoldProof, Pending};
 pub use keys::{KeyAnswer, PersonKeys, Reader, ValidatorPersonKeys};
 pub use lists::REFRESH;
 pub use lists::{Changed, Readers};
@@ -56,6 +58,7 @@ pub struct Access {
     pub(crate) opener: Arc<dyn KeyOpener>,
     instance: [u8; 16],
     claims: Mutex<HashMap<Name, Claim>>,
+    pub(crate) held: held::State,
 }
 
 impl std::fmt::Debug for Access {
@@ -87,6 +90,7 @@ impl Access {
             opener,
             instance,
             claims: Mutex::new(HashMap::new()),
+            held: held::State::default(),
         })
     }
 
