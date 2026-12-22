@@ -787,17 +787,26 @@ impl PacketDispatcher {
         // local app must not poison the shared CS or spoof another app's
         // namespace). When required, validation runs as for a validated face,
         // and fail-closes if no validator is configured.
-        let (scope, is_program) = self
+        let (scope, is_program, local) = self
             .face_table
             .get(ctx.face_id)
-            .map(|f| (f.scope(), f.trust() == FaceTrust::Program))
-            .unwrap_or((FaceScope::NonLocal, false));
+            .map(|f| {
+                // A restricted face's own local namespace (`FaceRights::local`).
+                let local = match (&ctx.packet, f.rights()) {
+                    (DecodedPacket::Data(data), Some(rights)) if rights.is_local(&data.name) => {
+                        rights.local.clone()
+                    }
+                    _ => None,
+                };
+                (f.scope(), f.trust() == FaceTrust::Program, local)
+            })
+            .unwrap_or((FaceScope::NonLocal, false, None));
         let require_program_validation = is_program
             && self
                 .face_states
                 .get(&ctx.face_id)
                 .is_some_and(|s| s.require_data_validation());
-        let validate = !is_program || require_program_validation;
+        let validate = local.is_none() && (!is_program || require_program_validation);
         // A Data that is validated may be refused: PIT match then keeps each
         // downstream's Interest, which the refusal Nack echoes.
         ctx.record_downstream = validate && self.validation.validator.is_some();
@@ -813,6 +822,21 @@ impl PacketDispatcher {
                 return;
             }
         };
+
+        // Data a restricted face answers under its own local namespace is
+        // unsigned by design: taken from that face only, unvalidated, it goes
+        // to the faces that read that namespace and to no other, and is
+        // neither cached nor learned from.
+        if let Some(local) = local {
+            if ctx.unsolicited {
+                debug!(target: t::FWD_PIT, face=%ctx.face_id, "unsolicited local data dropped");
+                return;
+            }
+            let mut ctx = ctx;
+            self.keep_local_readers(&mut ctx, &local);
+            self.dispatch_action(Action::Satisfy(ctx)).await;
+            return;
+        }
 
         // Unsolicited Data (no matching PIT entry) is never forwarded
         // (`out_faces` is empty). Whether it is *cached* is the
@@ -865,6 +889,30 @@ impl PacketDispatcher {
 
         let action = self.cs_insert.process(ctx).await;
         self.dispatch_action(action).await;
+    }
+
+    /// Narrow a local Data's downstreams to the faces that read `local`
+    /// (`Face::reading_local`), keeping each one's PIT token beside it.
+    fn keep_local_readers(&self, ctx: &mut PacketContext, local: &ndn_packet::Name) {
+        let mut kept = 0;
+        for i in 0..ctx.out_faces.len() {
+            let face = ctx.out_faces[i];
+            let reads = self
+                .face_table
+                .get(face)
+                .is_some_and(|f| f.reads_local() == Some(local));
+            if !reads {
+                debug!(target: t::FWD_PIT, face=%face, "local data withheld from a face that does not read its namespace");
+                continue;
+            }
+            ctx.out_faces[kept] = face;
+            if i < ctx.out_pit_tokens.len() {
+                ctx.out_pit_tokens.swap(kept, i);
+            }
+            kept += 1;
+        }
+        ctx.out_faces.truncate(kept);
+        ctx.out_pit_tokens.truncate(kept);
     }
 
     /// Self-learning route install (mirrors NFD self-learning-strategy +

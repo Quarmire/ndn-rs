@@ -673,6 +673,13 @@ pub mod code {
         false,
         NextStep::FixRequest,
     );
+    /// A management command on a face opened for another program (a face
+    /// with rights and no management right) that is neither a registration
+    /// on itself of a name its rights allow nor a public dataset read.
+    /// Params: `operation` (`module/verb`), `name` (the command's Name, if
+    /// any), `local` (the face's local namespace, if any).
+    pub const FACE_NOT_ALLOWED: RefusalCode =
+        RefusalCode::new("face-not-allowed", 403, false, NextStep::FixRequest);
     /// The command must be signed by a key a command trust anchor vouches
     /// for, and none is configured.
     pub const COMMAND_NO_ANCHOR: RefusalCode =

@@ -672,6 +672,95 @@ fn trust_admin_decision(caller: &Caller, set: &OperatorSet) -> Result<(), TrustR
     }
 }
 
+/// What a face's rights say of a command, checked before anything else.
+#[derive(Debug)]
+pub(crate) enum RightsCheck {
+    /// The face carries no rights, or may manage: decided as before.
+    Unrestricted,
+    /// A registration on itself of a name its rights allow: accepted with
+    /// no signature, as the face's rights are its authentication.
+    Registers,
+    /// A public dataset read: served as to anyone.
+    Reads,
+    /// Refused (`face-not-allowed`).
+    Refused(TrustRefusal),
+}
+
+/// Check a command against the rights of the face it arrived on
+/// (`ndn_transport::FaceRights`, read now). A face without the management
+/// right may only register or unregister, over `/localhost`, a name its
+/// rights allow on itself (no `FaceId`, or its own), and read the public
+/// datasets; everything else, trust verbs included, is refused here, before
+/// the trust-change gate and command authentication. `params` resolves the
+/// command's ControlParameters (asked only for a restricted face).
+pub(crate) fn face_rights_check(
+    source_face: Option<FaceId>,
+    engine: &ForwarderEngine,
+    module: &[u8],
+    verb: &[u8],
+    is_localhop: bool,
+    params: impl FnOnce() -> Option<ControlParameters>,
+) -> RightsCheck {
+    use ndn_mgmt_wire::nfd_command::{module as m, verb as v};
+    let Some(fid) = source_face else {
+        return RightsCheck::Unrestricted;
+    };
+    let Some(face) = engine.faces().get(fid) else {
+        return RightsCheck::Unrestricted;
+    };
+    let Some(rights) = face.rights().filter(|r| !r.manage) else {
+        return RightsCheck::Unrestricted;
+    };
+    if !is_localhop && is_public_dataset_verb(module, verb) {
+        return RightsCheck::Reads;
+    }
+    let params = params();
+    let name = params.as_ref().and_then(|p| p.name.as_ref());
+    let registers = !is_localhop
+        && module == m::RIB
+        && (verb == v::REGISTER || verb == v::UNREGISTER)
+        && params
+            .as_ref()
+            .is_none_or(|p| p.face_id.is_none_or(|f| f == fid.0))
+        && name.is_some_and(|n| rights.may_register(n));
+    if registers {
+        return RightsCheck::Registers;
+    }
+    let operation = format!(
+        "{}/{}",
+        String::from_utf8_lossy(module),
+        String::from_utf8_lossy(verb)
+    );
+    let local = rights
+        .local
+        .as_ref()
+        .map(|l| l.to_string())
+        .unwrap_or_default();
+    let own = if local.is_empty() {
+        String::new()
+    } else {
+        format!(" under its own namespace {local} or")
+    };
+    let what = match name {
+        Some(n) => format!("`{operation}` of {n}"),
+        None => format!("`{operation}`"),
+    };
+    RightsCheck::Refused(
+        TrustRefusal::new(
+            code::FACE_NOT_ALLOWED,
+            format!(
+                "refused: this face was opened for another program, which may only register \
+                 routes to itself{own} under the prefixes it is granted, over /localhost, and \
+                 read the public datasets; {what} is none of these. Register a name it may \
+                 register, or have the person grant it that prefix first."
+            ),
+        )
+        .with("operation", operation)
+        .with("name", name.map(|n| n.to_string()).unwrap_or_default())
+        .with("local", local),
+    )
+}
+
 /// How a command that is not a trust-changing verb is authenticated.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CommandAuth {

@@ -689,6 +689,34 @@ impl ForwarderEngine {
         }
     }
 
+    /// Remove every route of a restricted face (`Face::restricted`) whose name
+    /// its rights no longer allow it to register (`FaceRights::may_register`,
+    /// asked now), so Interests under a withdrawn prefix stop reaching it at
+    /// once. Call it after whatever its `FaceRegister` reads has narrowed.
+    /// Returns how many routes were removed.
+    pub fn prune_routes_beyond_rights(&self) -> usize {
+        let mut removed = 0;
+        for (prefix, routes) in self.inner.rib.dump() {
+            let mut changed = false;
+            for route in routes {
+                let beyond = self
+                    .inner
+                    .face_table
+                    .get(route.face_id)
+                    .and_then(|f| f.rights().map(|r| !r.may_register(&prefix)))
+                    .unwrap_or(false);
+                if beyond && self.inner.rib.remove(&prefix, route.face_id, route.origin) {
+                    removed += 1;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.inner.rib.apply_to_fib(&prefix, &self.inner.fib);
+            }
+        }
+        removed
+    }
+
     /// Build and add a face from a **data record**: look up the registered
     /// [`FaceFactory`](ndn_transport::FaceFactory) for `kind`, have it construct
     /// the face from `params`, and wire it into the running plane. Returns the

@@ -68,9 +68,9 @@ pub use ndn_mgmt_wire::{ControlInfo, ControlStats, ControlSurface};
 pub use notification::{NotificationEvent, NotificationStream};
 
 use auth::{
-    CommandAuth, authorize_command, authorize_trust_change, effective_require_signed,
-    is_public_dataset_verb, local_command_auth, localhop_allows, resolve_control_parameters,
-    trust_change,
+    CommandAuth, RightsCheck, authorize_command, authorize_trust_change, effective_require_signed,
+    face_rights_check, is_public_dataset_verb, local_command_auth, localhop_allows,
+    resolve_control_parameters, trust_change,
 };
 use wire::{HeldDatasets, Reply, send_dataset, send_response};
 
@@ -1091,6 +1091,47 @@ pub async fn run_ndn_mgmt_handler(
         // public. See `is_public_dataset_verb`.
         let is_public_read =
             !is_localhop_command && is_public_dataset_verb(&parsed.module, &parsed.verb);
+        // A face opened for another program is held to its rights first,
+        // before the trust-change gate and command authentication: without
+        // the management right it may only register its own names on itself
+        // and read the public datasets. See `auth::face_rights_check`.
+        let rights = face_rights_check(
+            source_face,
+            &engine,
+            &parsed.module,
+            &parsed.verb,
+            is_localhop_command,
+            || {
+                let in_app = interest
+                    .app_parameters()
+                    .and_then(|app| ControlParameters::decode(app.clone()).ok());
+                resolve_control_parameters(parsed.params.clone(), in_app)
+                    .ok()
+                    .flatten()
+            },
+        );
+        let rights_registers = match rights {
+            RightsCheck::Unrestricted | RightsCheck::Reads => false,
+            RightsCheck::Registers => true,
+            RightsCheck::Refused(refusal) => {
+                tracing::warn!(
+                    target: "mgmt.security",
+                    name = %interest.name,
+                    code = %refusal.code,
+                    reason = %refusal.reason,
+                    "nfd-mgmt: command beyond the face's rights refused"
+                );
+                let resp = refusal_response(&refusal);
+                send_response(
+                    &reply,
+                    &interest.name,
+                    &resp,
+                    mgmt_handles.response_signer().as_deref(),
+                )
+                .await;
+                continue;
+            }
+        };
         // Trust-changing verbs (adopting a trust context, enrolling) are
         // authorized by who is on the other end of the local management
         // socket — its peer credentials — instead of by a command signature:
@@ -1180,7 +1221,7 @@ pub async fn run_ndn_mgmt_handler(
                 .await;
                 continue;
             }
-        } else if !is_public_read {
+        } else if !is_public_read && !rights_registers {
             // `None`: the caller is already authenticated by its credentials.
             let signature_check = if is_localhop_command {
                 match mgmt_handles.localhop_command_validator.as_deref() {

@@ -55,8 +55,8 @@ pub use answer_token::AnswerToken;
 pub use any_map::AnyMap;
 pub use congestion::CongestionController;
 pub use face::{
-    CongestionPolicy, Face, FaceAddr, FaceError, FaceId, FaceKind, FacePersistency, FaceScope,
-    FaceTrust, LinkType, ip_face_uri,
+    CongestionPolicy, Face, FaceAddr, FaceError, FaceId, FaceKind, FacePersistency, FaceRegister,
+    FaceRights, FaceScope, FaceTrust, LinkType, ip_face_uri,
 };
 pub use face_event::{FaceEvent, FaceLifecycleSink};
 pub use face_factory::{FaceFactory, FaceParams};

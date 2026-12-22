@@ -1,0 +1,304 @@
+//! A face mounted with face rights (`Face::restricted`) and `manage: false` is
+//! refused every management command (`face-not-allowed`, checked before the
+//! trust-change gate and command authentication) except the registration on
+//! itself of a name its rights allow — under its local namespace or a prefix
+//! its `FaceRegister` allows, read at each command — and the public datasets.
+//! An allowed registration needs no signature even where signed commands are
+//! required. Routes its rights no longer allow are removed by
+//! `ForwarderEngine::prune_routes_beyond_rights`.
+#![cfg(unix)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_config::{ControlParameters, ControlResponse};
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine};
+use ndn_face_local::{InProcFace, InProcHandle};
+use ndn_mgmt::{MgmtHandles, mount_management};
+use ndn_packet::Name;
+use ndn_packet::encode::encode_interest;
+use ndn_transport::{Face, FaceId, FacePersistency, FaceRegister, FaceRights, FaceTrust};
+use tokio_util::sync::CancellationToken;
+
+const LEAF: FaceId = FaceId(7500);
+const OTHER: FaceId = FaceId(7501);
+
+/// The prefixes granted now, changed by the test between commands.
+#[derive(Default)]
+struct Grants(Mutex<Vec<Name>>);
+
+impl FaceRegister for Grants {
+    fn allows(&self, name: &Name) -> bool {
+        self.0.lock().unwrap().iter().any(|g| name.has_prefix(g))
+    }
+}
+
+fn n(s: &str) -> Name {
+    s.parse().unwrap()
+}
+
+fn handles() -> MgmtHandles {
+    MgmtHandles {
+        extra_modules: Vec::new(),
+        face_provisioners: Vec::new(),
+        control_surfaces: Vec::new(),
+        events: Default::default(),
+        security_is_ephemeral: true,
+        command_validator: None,
+        localhop_command_validator: None,
+        require_signed_commands: true,
+        command_replay_cache: None,
+        command_response_signer: None,
+        log_inspector: None,
+        coding_handler: None,
+        rate_limit_handler: None,
+        compute_handler: None,
+        webtransport_status_handler: None,
+        ble_handler: None,
+        approval_handler: None,
+        invite_handler: None,
+        trust_context_handler: None,
+        runtime_policy: None,
+    }
+}
+
+/// Send `/localhost/nfd/<module>/<verb>/<params>` on `h`; the answer's Data content.
+async fn command(h: &InProcHandle, module: &str, verb: &str, params: ControlParameters) -> Bytes {
+    let name = Name::root()
+        .append(b"localhost")
+        .append(b"nfd")
+        .append(module.as_bytes())
+        .append(verb.as_bytes())
+        .append(params.encode().as_ref());
+    h.send(encode_interest(&name, None)).await.expect("send");
+    let wire = tokio::time::timeout(Duration::from_secs(2), h.recv())
+        .await
+        .expect("an answer within 2 s")
+        .expect("an answer");
+    crate::support::mgmt_data(wire)
+        .unwrap()
+        .content()
+        .cloned()
+        .unwrap_or_default()
+}
+
+async fn status(
+    h: &InProcHandle,
+    module: &str,
+    verb: &str,
+    params: ControlParameters,
+) -> (u32, String) {
+    let cr =
+        ControlResponse::decode(command(h, module, verb, params).await).expect("a ControlResponse");
+    (cr.status_code as u32, cr.status_text.to_string())
+}
+
+fn named(name: &str) -> ControlParameters {
+    ControlParameters {
+        name: Some(n(name)),
+        ..Default::default()
+    }
+}
+
+fn routes_on(engine: &ForwarderEngine, face: FaceId) -> Vec<Name> {
+    let mut names: Vec<Name> = engine
+        .rib()
+        .dump()
+        .into_iter()
+        .filter(|(_, routes)| routes.iter().any(|r| r.face_id == face))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_face_without_manage_rights_registers_only_what_its_rights_allow() {
+    let (leaf, leaf_h) = InProcFace::new(LEAF, 64);
+    let (other, _other_h) = InProcFace::new(OTHER, 64);
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(other)
+        .build()
+        .await
+        .expect("engine build");
+    let grants = Arc::new(Grants::default());
+    grants.0.lock().unwrap().push(n("/person/apps/com.ex"));
+    let rights = FaceRights {
+        manage: false,
+        register: grants.clone(),
+        local: Some(n("/localhost/com.ex")),
+    };
+    let cancel = CancellationToken::new();
+    let id = engine.add_composed_face(
+        Face::from_transport(leaf).restricted(rights),
+        cancel.clone(),
+        FacePersistency::OnDemand,
+    );
+    assert_eq!(id, LEAF);
+    let face = engine.faces().get(LEAF).expect("the leaf's face");
+    assert_eq!(
+        face.trust(),
+        FaceTrust::Validated,
+        "a restricted face is never a program face"
+    );
+    assert!(
+        face.peer_credentials().is_none(),
+        "a restricted face is unidentified"
+    );
+    drop(face);
+    tokio::spawn(mount_management(
+        &engine,
+        cancel.clone(),
+        Arc::new(ndn_config::ForwarderConfig::default()),
+        None,
+        handles(),
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let refused = |(code, text): (u32, String), what: &str| {
+        assert_eq!(code, 403, "{what}: {text}");
+        assert!(text.contains("face-not-allowed"), "{what}: {text}");
+    };
+    // Another's prefix, the forwarder's own modules and every trust verb.
+    refused(
+        status(
+            &leaf_h,
+            "rib",
+            "register",
+            named("/localhost/ndn-person/signer"),
+        )
+        .await,
+        "a name outside its rights",
+    );
+    refused(
+        status(&leaf_h, "faces", "create", ControlParameters::default()).await,
+        "faces/create",
+    );
+    refused(
+        status(&leaf_h, "security", "transit", named("/person")).await,
+        "security/transit, before the trust-change gate",
+    );
+    refused(
+        status(
+            &leaf_h,
+            "security",
+            "context-adopt",
+            ControlParameters::default(),
+        )
+        .await,
+        "a trust verb",
+    );
+    refused(
+        status(&leaf_h, "ca", "approve", ControlParameters::default()).await,
+        "a CA verb",
+    );
+    // Its own namespace and its grant, unsigned, on itself.
+    assert_eq!(
+        status(&leaf_h, "rib", "register", named("/localhost/com.ex/x"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        status(&leaf_h, "rib", "register", named("/person/apps/com.ex/a"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        status(&leaf_h, "rib", "register", named("/person/apps/com.ex/b"))
+            .await
+            .0,
+        200
+    );
+    // Never on another face.
+    let mut elsewhere = named("/person/apps/com.ex/c");
+    elsewhere.face_id = Some(OTHER.0);
+    refused(
+        status(&leaf_h, "rib", "register", elsewhere).await,
+        "a route to another face",
+    );
+    assert_eq!(
+        status(&leaf_h, "rib", "unregister", named("/person/apps/com.ex/b"))
+            .await
+            .0,
+        200
+    );
+    // A public dataset is read.
+    let list: Name = "/localhost/nfd/faces/list".parse().unwrap();
+    leaf_h
+        .send(
+            ndn_packet::encode::InterestBuilder::new(list.clone())
+                .can_be_prefix()
+                .must_be_fresh()
+                .build(),
+        )
+        .await
+        .unwrap();
+    let wire = tokio::time::timeout(Duration::from_secs(2), leaf_h.recv())
+        .await
+        .expect("the dataset within 2 s")
+        .expect("the dataset");
+    let dataset = crate::support::mgmt_data(wire).unwrap();
+    assert!(
+        dataset.name.has_prefix(&list),
+        "the public datasets are read: {}",
+        dataset.name
+    );
+    let mut expected = vec![n("/localhost/com.ex/x"), n("/person/apps/com.ex/a")];
+    expected.sort();
+    assert_eq!(routes_on(&engine, LEAF), expected);
+
+    // The grant is withdrawn: read at the next command, and its routes go.
+    grants.0.lock().unwrap().clear();
+    refused(
+        status(&leaf_h, "rib", "register", named("/person/apps/com.ex/d")).await,
+        "a name under a withdrawn grant",
+    );
+    assert_eq!(engine.prune_routes_beyond_rights(), 1);
+    assert_eq!(routes_on(&engine, LEAF), vec![n("/localhost/com.ex/x")]);
+    assert!(
+        engine.fib().lpm(&n("/person/apps/com.ex/a/1")).is_none(),
+        "an Interest under the withdrawn grant no longer reaches the leaf"
+    );
+
+    cancel.cancel();
+    shutdown.shutdown().await;
+}
+
+/// `mount_restricted_app_face_from_fd`: a socketpair made inside this process
+/// carries this process's own credentials, yet the face is unidentified and
+/// validated, and carries its rights.
+#[tokio::test]
+async fn a_restricted_fd_face_carries_no_credentials() {
+    use std::os::fd::IntoRawFd;
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .build()
+        .await
+        .expect("engine build");
+    let (ours, _theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+    let rights = FaceRights {
+        manage: false,
+        register: Arc::new(Grants::default()),
+        local: Some(n("/localhost/com.ex")),
+    };
+    let cancel = CancellationToken::new();
+    let id = ndn_mgmt::listeners::mount_restricted_app_face_from_fd(
+        ours.into_raw_fd(),
+        &engine,
+        cancel.clone(),
+        rights,
+    )
+    .expect("mounted");
+    let face = engine.faces().get(id).expect("the face");
+    assert!(face.peer_credentials().is_none());
+    assert_eq!(face.trust(), FaceTrust::Validated);
+    assert_eq!(
+        face.rights().and_then(|r| r.local.clone()),
+        Some(n("/localhost/com.ex"))
+    );
+    drop(face);
+    cancel.cancel();
+    shutdown.shutdown().await;
+}

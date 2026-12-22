@@ -275,6 +275,56 @@ pub enum FaceTrust {
     Validated,
 }
 
+/// Which names a face may register routes for on itself, asked at each
+/// registration (so a change of what it allows takes effect at once). The
+/// forwarder knows nothing of why: the implementation is its owner's (a
+/// phone's grants to an app, say), who may recover its own type from a
+/// face's rights by upcasting to [`Any`](std::any::Any).
+pub trait FaceRegister: std::any::Any + Send + Sync {
+    /// Whether the face may register `name` (beyond its local namespace).
+    fn allows(&self, name: &ndn_packet::Name) -> bool;
+}
+
+/// What a face opened for another program may do on the forwarder beyond
+/// carrying packets. A face that carries rights ([`Face::restricted`]) is
+/// unidentified (no peer credentials) and never a program face, whatever
+/// its transport; a face without rights is governed by its credentials and
+/// command signatures as before.
+#[derive(Clone)]
+pub struct FaceRights {
+    /// May send management commands beyond registering its own names and
+    /// reading the public datasets.
+    pub manage: bool,
+    /// The names it may register on itself, besides `local`.
+    pub register: Arc<dyn FaceRegister>,
+    /// Its local namespace (`/localhost/<program>`): always registrable, and
+    /// the Data it answers under it is taken unvalidated, delivered only to
+    /// faces reading that namespace ([`Face::reading_local`]), and neither
+    /// cached nor forwarded to any other face.
+    pub local: Option<ndn_packet::Name>,
+}
+
+impl FaceRights {
+    /// Whether the face may register `name` on itself now.
+    pub fn may_register(&self, name: &ndn_packet::Name) -> bool {
+        self.is_local(name) || self.register.allows(name)
+    }
+
+    /// Whether `name` lies in the face's local namespace.
+    pub fn is_local(&self, name: &ndn_packet::Name) -> bool {
+        self.local.as_ref().is_some_and(|l| name.has_prefix(l))
+    }
+}
+
+impl std::fmt::Debug for FaceRights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FaceRights")
+            .field("manage", &self.manage)
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
+}
+
 /// How a [`FaceKind`]'s `FaceScope` is determined. NFD keeps locality
 /// (a property of the *remote endpoint*) separate from LP framing (a property
 /// of the *transport type*); this enum is the locality axis.
@@ -443,6 +493,10 @@ pub struct Face {
     /// ([`Transport::trust`]): what the transport's constructor knew of how
     /// the face was opened, never its peer's address.
     trust: FaceTrust,
+    /// What a face opened for another program may do ([`Face::restricted`]).
+    rights: Option<FaceRights>,
+    /// The local namespace whose Data this face receives ([`Face::reading_local`]).
+    reads_local: Option<ndn_packet::Name>,
 }
 
 impl Face {
@@ -454,7 +508,37 @@ impl Face {
             link_service,
             scope,
             trust,
+            rights: None,
+            reads_local: None,
         }
+    }
+
+    /// This face as one opened for another program, with `rights`: it is
+    /// unidentified (its transport's peer credentials are not reported, so
+    /// management never takes it for a local user) and validated (never a
+    /// program face), and management checks its rights before anything else.
+    pub fn restricted(mut self, rights: FaceRights) -> Self {
+        self.trust = FaceTrust::Validated;
+        self.rights = Some(rights);
+        self
+    }
+
+    /// This face as a reader of the local namespace `name`: it receives the
+    /// Data a restricted face answers under its [`FaceRights::local`] equal
+    /// to `name`, which no other face does.
+    pub fn reading_local(mut self, name: ndn_packet::Name) -> Self {
+        self.reads_local = Some(name);
+        self
+    }
+
+    /// The face's rights, when it was opened for another program.
+    pub fn rights(&self) -> Option<&FaceRights> {
+        self.rights.as_ref()
+    }
+
+    /// The local namespace this face reads, if any.
+    pub fn reads_local(&self) -> Option<&ndn_packet::Name> {
+        self.reads_local.as_ref()
     }
 
     /// Pair the transport with the default LinkService for its `FaceKind`
@@ -515,8 +599,12 @@ impl Face {
     }
 
     /// Credentials of the peer process, when the transport is a local
-    /// socket that captured them (see [`Transport::peer_credentials`]).
+    /// socket that captured them (see [`Transport::peer_credentials`]);
+    /// never for a restricted face.
     pub fn peer_credentials(&self) -> Option<PeerCredentials> {
+        if self.rights.is_some() {
+            return None;
+        }
         self.transport.peer_credentials()
     }
 

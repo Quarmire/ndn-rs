@@ -110,6 +110,27 @@ Every other management command over a face without
 credentials is decided by its signature, and a `/localhop` command is
 always signed.
 
+**A face opened for another program carries face rights, checked first.** A
+host that opens a face on another program's behalf (a phone's app mounting a
+socket another app handed it: `listeners::mount_restricted_app_face_from_fd`,
+or any `Face::restricted(FaceRights)`) mounts it *unidentified* — its peer
+credentials are never reported, so a `socketpair()` made in the host's own
+process cannot pass for a local operator — and *validated*, never a program
+face. Its `FaceRights` are read at each command, before the trust-change gate
+and the command gate: a face without `manage` may only register or
+unregister, over `/localhost` and on itself (no `FaceId`, or its own), a name
+under its local namespace (`FaceRights::local`, e.g. `/localhost/<package>`)
+or one its `FaceRegister` allows now, and read the public datasets; such a
+registration needs no signature. Everything else, trust verbs included, is
+refused `face-not-allowed`. When what its `FaceRegister` allows narrows, the
+host calls `ForwarderEngine::prune_routes_beyond_rights`, which removes the
+routes of every restricted face that its rights no longer allow. The Data
+such a face answers under its local namespace is taken unvalidated from that
+face only, delivered only to faces reading that namespace
+(`Face::reading_local`), and neither cached nor forwarded elsewhere; every
+other Data from it is validated. None of this names who the program is: the
+host's `FaceRegister` decides.
+
 **An answer reaches the asking Interest only.** A trust-admin answer can
 carry a secret only its asker may see (`ca/pair-make` answers the pairing
 code, `ca/invite-create` the invite token, `ca/list-approvals` the pending
@@ -183,6 +204,7 @@ in `cause` and carries its params too.
 | `trust-change-over-localhop` | 403 | no | use-other-device | `operation` (`<module>/<verb>`) | a trust change arrived over `/localhop`; trust changes are made on the node itself |
 | `trust-change-unidentified` | 403 | no | fix-local | `daemon_uid`, `groups` (`, `-separated trust-admin groups; empty: none), `transit_groups` (likewise; `transit` only) | the face carries no caller identity (not the local management socket) |
 | `trust-change-not-operator` | 403 | no | fix-local | `uid`, `daemon_uid`, `groups` | the caller is a local user who is no operator of this node |
+| `face-not-allowed` | 403 | no | fix-request | `operation` (`<module>/<verb>`), `name` (the command's Name, if any), `local` (the face's local namespace, if any) | the face was opened for another program and its rights allow neither this command nor this name |
 
 Every other signed management command goes through the command gate: on the
 local socket a local operator's unsigned command passes on its peer

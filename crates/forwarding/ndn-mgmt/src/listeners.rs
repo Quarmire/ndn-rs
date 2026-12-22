@@ -253,6 +253,29 @@ pub fn mount_app_face_from_fd(
     Ok(face_id)
 }
 
+/// Mount an already-connected fd handed over by **another program** as a
+/// `FaceKind::App` face held to `rights` ([`ndn_transport::Face::restricted`]):
+/// unidentified (a `socketpair()` made in this process would otherwise
+/// carry this process's own credentials, and its peer pass for a local
+/// operator), validated (never a program face), and refused every
+/// management command its rights do not allow. Returns the allocated
+/// [`FaceId`]. The face of the forwarder's own app is mounted with
+/// [`mount_app_face_from_fd`]. Unix only.
+#[cfg(unix)]
+pub fn mount_restricted_app_face_from_fd(
+    fd: std::os::fd::RawFd,
+    engine: &ForwarderEngine,
+    cancel: CancellationToken,
+    rights: ndn_transport::FaceRights,
+) -> std::io::Result<FaceId> {
+    let face_id = engine.faces().alloc_id();
+    let transport = ndn_face::local::ipc_face_from_raw_fd(face_id, FaceKind::App, fd)?;
+    let face = ndn_transport::Face::from_transport(transport).restricted(rights);
+    let id = engine.add_composed_face(face, cancel, ndn_transport::FacePersistency::OnDemand);
+    tracing::debug!(target: "face.system", face = %id, "mounted a restricted app face from fd");
+    Ok(id)
+}
+
 /// Resolve the configured `rx_sockets` knob to an actual socket count:
 /// `0` → auto (min(num_cpus, 4)); otherwise the configured value. Clamped to
 /// 1 on platforms without `SO_REUSEPORT` flow-balancing.

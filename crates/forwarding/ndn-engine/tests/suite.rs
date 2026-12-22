@@ -23,6 +23,8 @@ mod default_profile_without_manager;
 mod egress_scheduler;
 #[path = "face_factory.rs"]
 mod face_factory;
+#[path = "face_local_namespace.rs"]
+mod face_local_namespace;
 #[path = "face_trust.rs"]
 mod face_trust;
 #[path = "fib_shadow_diagnostic.rs"]

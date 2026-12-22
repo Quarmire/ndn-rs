@@ -1,0 +1,213 @@
+//! A restricted face (`Face::restricted`) is validated like any face that is
+//! not a program face, except for Data under its own local namespace
+//! (`FaceRights::local`): that Data is taken unvalidated from that face only,
+//! delivered only to faces that read that namespace (`Face::reading_local`),
+//! and neither cached nor forwarded to any other face.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine};
+use ndn_face_local::{InProcFace, InProcHandle};
+use ndn_packet::Name;
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_transport::{Face, FaceId, FacePersistency, FaceRegister, FaceRights};
+use tokio_util::sync::CancellationToken;
+
+const PRODUCER: FaceId = FaceId(11);
+const READER: FaceId = FaceId(12);
+const OTHER: FaceId = FaceId(13);
+const PROGRAM: FaceId = FaceId(14);
+
+struct Nothing;
+
+impl FaceRegister for Nothing {
+    fn allows(&self, _: &Name) -> bool {
+        false
+    }
+}
+
+fn n(s: &str) -> Name {
+    s.parse().unwrap()
+}
+
+async fn recv(h: &InProcHandle) -> Option<Bytes> {
+    tokio::time::timeout(Duration::from_millis(300), h.recv())
+        .await
+        .ok()
+        .flatten()
+}
+
+fn interest(name: &str) -> Bytes {
+    InterestBuilder::new(n(name))
+        .lifetime(Duration::from_secs(2))
+        .build()
+}
+
+fn data(name: &str) -> Bytes {
+    DataBuilder::new(n(name), b"payload").sign_digest_sha256()
+}
+
+/// A Data whose digest does not match: it fails validation.
+fn forged(name: &str) -> Bytes {
+    let mut wire = data(name).to_vec();
+    *wire.last_mut().unwrap() ^= 0xff;
+    Bytes::from(wire)
+}
+
+fn is_data(wire: &Bytes) -> bool {
+    wire.first() == Some(&0x06)
+}
+
+struct Net {
+    engine: ForwarderEngine,
+    shutdown: ndn_engine::ShutdownHandle,
+    producer: InProcHandle,
+    reader: InProcHandle,
+    other: InProcHandle,
+    program: InProcHandle,
+}
+
+async fn net() -> Net {
+    let (other, other_h) = InProcFace::new(OTHER, 64);
+    let (program, program_h) = InProcFace::new(PROGRAM, 64);
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(other)
+        .face(program)
+        .build()
+        .await
+        .expect("engine build");
+    let cancel = CancellationToken::new();
+    let (producer, producer_h) = InProcFace::new(PRODUCER, 64);
+    let rights = FaceRights {
+        manage: false,
+        register: Arc::new(Nothing),
+        local: Some(n("/localhost/com.a")),
+    };
+    engine.add_composed_face(
+        Face::from_transport(producer).restricted(rights),
+        cancel.clone(),
+        FacePersistency::OnDemand,
+    );
+    let (reader, reader_h) = InProcFace::new(READER, 64);
+    engine.add_composed_face(
+        Face::from_transport(reader).reading_local(n("/localhost/com.a")),
+        cancel,
+        FacePersistency::OnDemand,
+    );
+    engine
+        .fib()
+        .add_nexthop(&n("/localhost/com.a"), PRODUCER, 0);
+    engine.fib().add_nexthop(&n("/person"), PRODUCER, 0);
+    engine.fib().add_nexthop(&n("/prog"), PROGRAM, 0);
+    Net {
+        engine,
+        shutdown,
+        producer: producer_h,
+        reader: reader_h,
+        other: other_h,
+        program: program_h,
+    }
+}
+
+/// `asker` asks `name`, `answerer` (which must see the Interest) answers
+/// `answer`; whether `asker` gets a Data.
+async fn ask(asker: &InProcHandle, answerer: &InProcHandle, name: &str, answer: Bytes) -> bool {
+    asker.send(interest(name)).await.unwrap();
+    assert!(
+        recv(answerer).await.is_some(),
+        "the Interest for {name} reached its producer"
+    );
+    answerer.send(answer).await.unwrap();
+    recv(asker).await.as_ref().is_some_and(is_data)
+}
+
+#[tokio::test]
+async fn local_data_reaches_only_its_reader_and_is_never_cached() {
+    let net = net().await;
+    // Unsigned by design (here: a forged digest) under its own namespace.
+    assert!(
+        ask(
+            &net.reader,
+            &net.producer,
+            "/localhost/com.a/x",
+            forged("/localhost/com.a/x")
+        )
+        .await,
+        "the reader of the namespace gets the face's local Data"
+    );
+    assert!(
+        !ask(
+            &net.other,
+            &net.producer,
+            "/localhost/com.a/y",
+            data("/localhost/com.a/y")
+        )
+        .await,
+        "no other face gets it"
+    );
+    // Not cached: the same name asked again reaches the producer again.
+    net.reader
+        .send(interest("/localhost/com.a/x"))
+        .await
+        .unwrap();
+    assert!(
+        recv(&net.producer).await.is_some(),
+        "local Data was not cached"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}
+
+#[tokio::test]
+async fn the_restricted_face_is_validated_outside_its_namespace() {
+    let net = net().await;
+    assert!(
+        !ask(&net.reader, &net.producer, "/person/a", forged("/person/a")).await,
+        "a restricted face's Data that fails validation is dropped"
+    );
+    assert!(
+        ask(&net.reader, &net.producer, "/person/b", data("/person/b")).await,
+        "a restricted face's Data that validates is served"
+    );
+    assert!(
+        ask(&net.reader, &net.program, "/prog/a", forged("/prog/a")).await,
+        "the same forged Data from a program face is believed (the baseline)"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}
+
+/// Data under a face's local namespace from another restricted face (another
+/// app, with a namespace of its own) is no local Data: it is validated.
+#[tokio::test]
+async fn another_apps_data_under_the_namespace_is_validated() {
+    let net = net().await;
+    let (spoof, spoof_h) = InProcFace::new(FaceId(15), 64);
+    let rights = FaceRights {
+        manage: false,
+        register: Arc::new(Nothing),
+        local: Some(n("/localhost/com.b")),
+    };
+    let id = net.engine.add_composed_face(
+        Face::from_transport(spoof).restricted(rights),
+        CancellationToken::new(),
+        FacePersistency::OnDemand,
+    );
+    net.engine
+        .fib()
+        .add_nexthop(&n("/localhost/com.a/spoof"), id, 0);
+    assert!(
+        !ask(
+            &net.reader,
+            &spoof_h,
+            "/localhost/com.a/spoof/1",
+            forged("/localhost/com.a/spoof/1")
+        )
+        .await,
+        "a forged Data under another app's namespace is dropped"
+    );
+    net.shutdown.shutdown().await;
+    drop(net.engine);
+}

@@ -22,6 +22,8 @@ mod extra_modules;
 mod face_lifecycle_sink_publishes;
 #[path = "face_notification_semantic_events.rs"]
 mod face_notification_semantic_events;
+#[path = "face_rights.rs"]
+mod face_rights;
 #[path = "faces_create_idempotent.rs"]
 mod faces_create_idempotent;
 #[path = "faces_update_tier2.rs"]
