@@ -30,12 +30,19 @@ struct Rig {
 /// A validating forwarder, whose producer face it validates like a network
 /// face, holding no certificate and fetching none.
 async fn rig() -> Rig {
+    let validator = Validator::new(TrustSchema::hierarchical());
+    let profile = SecurityProfile::Custom(Arc::new(validator));
+    let rig = rig_with(profile, EngineConfig::default()).await;
+    rig.engine.set_require_data_validation(PRODUCER, true);
+    rig
+}
+
+async fn rig_with(profile: SecurityProfile, config: EngineConfig) -> Rig {
     let (judge_face, judge) = InProcFace::new(JUDGE, 16);
     let (other_face, other) = InProcFace::new(OTHER, 16);
     let (producer_face, producer) = InProcFace::new(PRODUCER, 16);
-    let validator = Validator::new(TrustSchema::hierarchical());
-    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
-        .security_profile(SecurityProfile::Custom(Arc::new(validator)))
+    let (engine, shutdown) = EngineBuilder::new(config)
+        .security_profile(profile)
         .face(judge_face)
         .face(other_face)
         .face(producer_face)
@@ -43,7 +50,6 @@ async fn rig() -> Rig {
         .await
         .expect("engine builds");
     engine.set_consumer_validates(JUDGE, true);
-    engine.set_require_data_validation(PRODUCER, true);
     engine.fib().add_nexthop(&name(), PRODUCER, 0);
     Rig {
         judge,
@@ -101,6 +107,62 @@ async fn unvalidated_data_reaches_the_judging_consumer_alone() {
     assert_eq!(data(&rig.other).await, None);
     assert!(rig.engine.cs().is_empty(), "nor is it cached");
     rig.shutdown.shutdown().await;
+}
+
+/// Nor is it cached by a forwarder that validates nothing and caches what it
+/// has not validated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn judged_data_is_not_cached_without_a_validator_either() {
+    let rig = rig_with(
+        SecurityProfile::Disabled,
+        EngineConfig {
+            cs_admit_unverified: true,
+            ..EngineConfig::default()
+        },
+    )
+    .await;
+    // The producer is then a network peer like any other.
+    let made = || {
+        DataBuilder::new(name(), b"x")
+            .freshness(Duration::from_secs(60))
+            .sign_digest_sha256()
+    };
+    let (face, peer) = InProcFace::new(FaceId(4), 16);
+    let peer_face = Networked(face);
+    rig.engine.add_face(peer_face, Default::default());
+    rig.engine.fib().remove_nexthop(&name(), PRODUCER);
+    rig.engine.fib().add_nexthop(&name(), FaceId(4), 0);
+    rig.judge.send(interest()).await.unwrap();
+    peer.recv().await.expect("the Interest");
+    peer.send(made()).await.unwrap();
+    assert_eq!(data(&rig.judge).await.as_deref(), Some(&b"x"[..]));
+    assert!(rig.engine.cs().is_empty());
+
+    // As it caches for the others.
+    rig.other.send(interest()).await.unwrap();
+    peer.recv().await.expect("the Interest");
+    peer.send(made()).await.unwrap();
+    assert_eq!(data(&rig.other).await.as_deref(), Some(&b"x"[..]));
+    assert!(!rig.engine.cs().is_empty());
+    rig.shutdown.shutdown().await;
+}
+
+/// An in-process pipe standing for a network link.
+struct Networked(InProcFace);
+
+impl Transport for Networked {
+    fn id(&self) -> FaceId {
+        self.0.id()
+    }
+    fn kind(&self) -> FaceKind {
+        FaceKind::Udp
+    }
+    async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
+        self.0.recv_bytes().await
+    }
+    async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
+        self.0.send_bytes(wire).await
+    }
 }
 
 /// A face of a remote peer: what is sent out of it comes to `sent`.

@@ -887,10 +887,7 @@ impl PacketDispatcher {
             ctx
         } else {
             let mut ctx = ctx;
-            if self.validation.validator.is_some()
-                && self.hand_to_judging_consumers(&mut ctx).await
-                && ctx.out_faces.is_empty()
-            {
+            if self.hand_to_judging_consumers(&mut ctx).await && ctx.out_faces.is_empty() {
                 return;
             }
             if require_program_validation && self.validation.validator.is_none() {
@@ -936,8 +933,8 @@ impl PacketDispatcher {
             .is_some_and(|s| s.consumer_validates())
     }
 
-    /// Hand Data about to be validated to those of its downstreams that
-    /// judge it themselves
+    /// Hand Data this forwarder would validate, had it a validator, to those
+    /// of its downstreams that judge it themselves
     /// ([`set_consumer_validates`](crate::ForwarderEngine::set_consumer_validates)),
     /// leaving the others in `ctx`. Whether there were any.
     async fn hand_to_judging_consumers(&self, ctx: &mut PacketContext) -> bool {
