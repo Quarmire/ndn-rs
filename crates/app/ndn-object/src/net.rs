@@ -39,6 +39,16 @@ fn answer(store: &Store, interest: &Interest) -> Option<Bytes> {
     store.fetch(&interest.name).ok().flatten()
 }
 
+/// Refuse to ask for a name of this host (`/localhost`, `/localhop`): names
+/// reach [`Net`] from versions and lists others wrote, and this host's
+/// management would take such an Interest for a command.
+fn of_the_network(name: &Name) -> Result<(), Refused> {
+    if name.is_host_scoped() {
+        return Err(refusal::localhost(name));
+    }
+    Ok(())
+}
+
 impl Net {
     /// Fetches with Interests of `lifetime`.
     pub fn new(node: Node, lifetime: Duration) -> Self {
@@ -90,9 +100,7 @@ impl Net {
         digest: Option<[u8; 32]>,
         accept: impl Fn(&Bytes) -> bool,
     ) -> Result<Bytes, Refused> {
-        if is_local(name) {
-            return Err(refusal::localhost(name));
-        }
+        of_the_network(name)?;
         let asked = match digest {
             Some(d) => name.clone().append_implicit_digest(d),
             None => name.clone(),
@@ -116,9 +124,7 @@ impl Net {
             refusal::local(format_args!("an Interest to express did not decode ({e})"))
         })?;
         let name = (*i.name).clone();
-        if is_local(&name) {
-            return Err(refusal::localhost(&name));
-        }
+        of_the_network(&name)?;
         let wait = i.lifetime().unwrap_or(self.lifetime);
         self.send(&name, interest, &i, wait, |_| true).await
     }

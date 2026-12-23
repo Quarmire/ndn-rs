@@ -150,7 +150,9 @@ Rules:
    `VERSION` (0x0891) packets and chunks. It checks no signature and parses no Content.
    - Not a Data, ContentType Nack (3), bytes after the Data TLV, or a Name ending in an
      ImplicitSha256 component: `FixRequest` 1.
-   - A Name under `/localhost`: `FixRequest` 2, for insert, fetch and serve alike.
+   - A Name under `/localhost`: `FixRequest` 2, for insert, fetch and serve alike. Net asks the
+     network for no Name under `/localhop` either (the same reason): both are this host's own,
+     and its management would take the Interest for a command.
 2. **Keyed by full name.** Every Data is stored at its full name, so many copies at one Name
    coexist. Per Name, `at/` keeps the arrival-ordered digest list.
    - The same bytes again are `Same`, with no write.
@@ -371,7 +373,7 @@ Each refusal is an `ndn_refusal::Refused` whose `why` names what was wrong and w
 | Reason | Class, n | Why (as the crate says it) |
 |---|---|---|
 | not a Data, or an application Nack | `FixRequest` 1 | only a signed Data packet (not a Nack) is stored or served |
-| name under `/localhost` | `FixRequest` 2 | that prefix holds this store's own records; use a name outside it |
+| name under `/localhost`, or under `/localhop` asked of the network | `FixRequest` 2 | those names are this host's own, and this store keeps its records there; use a name outside them |
 | `BadDigest` | `FixRequest` 3 | the VersionDigest is not the SHA-256 of the object prefix and Content: altered or misnamed; fetch it again from another holder |
 | `BadKind` | `FixRequest` 4 | the keyword disagrees with `O_KIND`; refuse the version |
 | malformed `OBJECT` or version Name, a piece of the wrong shape | `FixRequest` 5 | the packet is not a well-formed object version; refuse it |

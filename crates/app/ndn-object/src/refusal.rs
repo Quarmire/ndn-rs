@@ -21,13 +21,15 @@ pub(crate) fn not_data(why: &str) -> Refused {
     )
 }
 
-/// `FixRequest` 2: a name under `/localhost`.
+/// `FixRequest` 2: a name under `/localhost`, or one under `/localhop` asked
+/// of the network.
 pub(crate) fn localhost(name: &Name) -> Refused {
     refused(
         NextStep::FixRequest,
         2,
         format!(
-            "{name} is under /localhost, which holds this store's own records; use a name outside it"
+            "{name} is under /localhost or /localhop, whose names are this host's own (this \
+             store keeps its records there); use a name outside them"
         ),
     )
 }

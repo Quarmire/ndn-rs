@@ -933,7 +933,9 @@ fn parse_sync_interest(
 /// [`WireDialect::sync_version`] — as the group's driver reads it before
 /// it merges; `None` for any other Interest under the group's prefix,
 /// which carries no state of the group. It checks no signature: the
-/// group's [`SvsConfig::validator`] does.
+/// group's [`SvsConfig::validator`] does. An entry whose node lies under
+/// `/localhost` or `/localhop` is left out ([`Name::is_host_scoped`]): its
+/// publications would be fetched from this host's management.
 pub fn sync_interest_state(
     group: &Name,
     interest: &ndn_packet::Interest,
@@ -996,7 +998,12 @@ fn sync_interest_parts(
         cursor = rest;
     }
 
-    sv.map(|v| (v, mappings))
+    // A node's name begins the name its publications are fetched by, so one
+    // of this host's own names would be asked of its management.
+    sv.map(|mut v| {
+        v.retain(|e| !e.name.is_host_scoped());
+        (v, mappings)
+    })
 }
 
 #[cfg(test)]
@@ -1522,6 +1529,57 @@ mod tests {
             .expect("update");
         assert_eq!(upd.publisher, "/ndn/svs/peer");
         assert_eq!(upd.high_seq, 4);
+    }
+
+    /// A state vector names its nodes as its sender likes, and a node's name
+    /// begins the name of the Interest its publications are fetched with. A
+    /// node under `/localhost` or `/localhop` would make that Interest a
+    /// command to this host's management: it is not taken in, neither told
+    /// nor passed on to other peers.
+    #[tokio::test]
+    async fn a_node_named_under_localhost_is_not_taken_in() {
+        let group: Name = "/ndn/svs".parse().unwrap();
+        let config = SvsConfig {
+            sync_interval: Duration::from_millis(50),
+            jitter_ms: 0,
+            ..Default::default()
+        };
+        let (send_tx, mut send_rx) = mpsc::channel(64);
+        let (recv_tx, recv_rx) = mpsc::channel(16);
+        let local: Name = "/ndn/svs/me".parse().unwrap();
+        let mut handle = join_svs_group(group.clone(), local, send_tx, recv_rx, config);
+        recv_tx
+            .send(peer_sync_interest(
+                &group,
+                &[
+                    ("/localhost/nfd/rib/register/x", 1),
+                    ("/localhop/nfd/rib/register/x", 1),
+                    ("/ndn/svs/peer", 4),
+                ],
+            ))
+            .await
+            .unwrap();
+        let update = tokio::time::timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .expect("timed out")
+            .expect("update");
+        assert_eq!(update.publisher, "/ndn/svs/peer");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), handle.recv())
+                .await
+                .is_err(),
+            "the peer is the only node told of"
+        );
+        while let Ok(raw) = send_rx.try_recv() {
+            let interest = ndn_packet::Interest::decode(raw).unwrap();
+            let vector = V2
+                .decode_state_vector(interest.app_parameters().unwrap())
+                .expect("a state vector");
+            assert!(
+                vector.iter().all(|e| !e.name.is_host_scoped()),
+                "the group is told no such node"
+            );
+        }
     }
 
     #[tokio::test]

@@ -152,7 +152,10 @@ fn serve_stored(
 /// Serve the stored manifest packets of `ctx`'s cuts, then fetch every
 /// missing one by full name through `engine` — not from this device's own
 /// publisher — checking each against the digest that names it, store it in
-/// `store` and serve it, until every manifest is whole or a fetch fails.
+/// `store` and serve it, until every manifest is whole or a fetch fails. A
+/// packet named where nothing is fetched from
+/// ([`ndn_security::check_fetchable`]: the names are the context's signer's)
+/// is missing, and not asked for.
 pub async fn fetch_missing(
     engine: &ForwarderEngine,
     store: &dyn ContextStore,
@@ -179,6 +182,10 @@ pub async fn fetch_missing(
                 .push((full, "not a full name ending in a digest".to_owned()));
             continue;
         };
+        if let Err(why) = ndn_security::check_fetchable(&full) {
+            kept.missing.push((full, why.to_string()));
+            continue;
+        }
         let data = match consumer.fetch(full.clone()).await {
             Ok(data) => data,
             Err(e) => {
@@ -256,5 +263,42 @@ mod tests {
         assert!(roots(&ctx).is_empty(), "a tip cut has no manifest to keep");
         let ctx = ctx.with_revocation_cut(ranged);
         assert_eq!(roots(&ctx), vec![built.root]);
+    }
+
+    /// Who signs a trust context names its cut manifests: one named under
+    /// `/localhost` would command this device's management (`status/shutdown`
+    /// ignores the digest after it), so it is missing, and never asked for.
+    #[tokio::test]
+    async fn a_manifest_named_under_localhost_is_never_asked_for() {
+        let (engine, down) = ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
+            .build()
+            .await
+            .unwrap();
+        let id = engine.faces().alloc_id();
+        let (management, asked) = ndn_face::local::InProcFace::new(id, 8);
+        engine.add_face(management, CancellationToken::new());
+        engine.fib().add_nexthop(&n("/localhost/nfd"), id, 0);
+
+        let key = n("/a/member/tablet/KEY/t");
+        let notes = n("/a/member/tablet/32=log/notes");
+        let root = n("/localhost/nfd/status/shutdown").append_implicit_digest([9; 32]);
+        let mut cut = RevocationCut::new(key);
+        cut.add_run(&notes, 1, 1);
+        cut.set_manifest(root.clone()).unwrap();
+        let ctx = SignedTrustContext::hierarchical(n("/a")).with_revocation_cut(cut);
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::host::PibContextStore::new(dir.path());
+
+        let kept = fetch_missing(&engine, &store, None, &ctx);
+        tokio::pin!(kept);
+        let kept = tokio::select! {
+            kept = &mut kept => kept,
+            asked = asked.recv() => panic!("management was asked: {asked:?}"),
+        };
+        assert_eq!(kept.fetched, 0);
+        let (name, why) = &kept.missing[0];
+        assert_eq!(*name, root);
+        assert!(why.contains("/localhost"), "{why}");
+        down.shutdown().await;
     }
 }

@@ -698,7 +698,13 @@ where
             (ValidationResult::Pending, missing) => {
                 let Some(missing) = missing else { break };
                 // `missing` is a KeyLocator, normally a key name: ask for its
-                // newest certificate (`CanBePrefix`), never a stale cached one.
+                // newest certificate (`CanBePrefix`), never a stale cached one,
+                // and never by a name no certificate is fetched by.
+                ndn_security::check_fetchable(&missing).map_err(|why| {
+                    refused(format!(
+                        "the signer it or its chain names is unusable: {why}"
+                    ))
+                })?;
                 let interest = InterestBuilder::new((*missing).clone())
                     .can_be_prefix()
                     .must_be_fresh()

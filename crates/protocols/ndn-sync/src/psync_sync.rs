@@ -359,7 +359,9 @@ async fn psync_task(
 
 /// Apply names learned from a Sync Data reply (relay-capable, #4): advance
 /// the bounded set, emit a [`SyncUpdate`] per genuinely-new name, and let a
-/// resulting advance satisfy peers' held Interests (#3).
+/// resulting advance satisfy peers' held Interests (#3). A name under
+/// `/localhost` or `/localhop` is not learned ([`Name::is_host_scoped`]): its
+/// publication would be fetched from this host's management.
 #[allow(clippy::too_many_arguments)]
 async fn apply_learned(
     pb: &mut ProducerBase,
@@ -371,7 +373,7 @@ async fn apply_learned(
     config: &PSyncConfig,
 ) {
     let mut advanced = false;
-    for name in names {
+    for name in names.iter().filter(|n| !n.is_host_scoped()) {
         if let Some((rep_name, low, high)) = pb.apply(name, None) {
             advanced = true;
             let mapping = pb.mapping_for(name);
@@ -908,6 +910,41 @@ mod tests {
         let a: Name = "/a/b".parse().unwrap();
         let b: Name = "/a/c".parse().unwrap();
         assert_ne!(hash_name(&a), hash_name(&b));
+    }
+
+    /// A name learned from a peer's Sync Data is what its publications are
+    /// fetched by: one under `/localhost` or `/localhop` would command this
+    /// host's management, so it is not taken in.
+    #[tokio::test]
+    async fn a_name_under_localhost_is_not_learned() {
+        let config = PSyncConfig::default();
+        let mut pb = ProducerBase::new(config.ibf_count);
+        let (update_tx, mut update_rx) = mpsc::channel(8);
+        let (send, _sent) = mpsc::channel(8);
+        let names: Vec<Name> = [
+            "/localhost/nfd/rib/register/x",
+            "/localhop/nfd/rib/register/x",
+            "/peer/a",
+        ]
+        .iter()
+        .map(|n| n.parse::<Name>().unwrap().append([1u8]))
+        .collect();
+        apply_learned(
+            &mut pb,
+            &names,
+            &update_tx,
+            &mut BTreeMap::new(),
+            &send,
+            &mut BTreeMap::new(),
+            &config,
+        )
+        .await;
+        drop(update_tx);
+        let mut told = Vec::new();
+        while let Some(update) = update_rx.recv().await {
+            told.push(update.publisher);
+        }
+        assert_eq!(told, ["/peer/a"]);
     }
 
     #[tokio::test]

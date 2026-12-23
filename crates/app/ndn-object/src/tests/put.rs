@@ -475,3 +475,32 @@ async fn p7_value_refuses_a_payload_its_blob_does_not_name() {
     );
     assert!(e.why.contains("O_BLOB"), "{e:?}");
 }
+
+/// Names reach `Net` from versions, policies and members' lists others
+/// wrote. One under `/localhost` or `/localhop` is this host's own: its
+/// management answers there, and would take an ask signed by the device's
+/// key for a command of the device. Neither fetch nor express sends it.
+#[tokio::test]
+async fn p8_net_asks_for_no_name_of_this_host() {
+    let (node, face) = node();
+    let net = Net::new(node, Duration::from_millis(100));
+    for name in [
+        "/localhost/nfd/rib/register/x",
+        "/localhop/nfd/rib/register/x",
+    ] {
+        let name = n(name);
+        let ask = ndn_packet::encode::InterestBuilder::new(name.clone()).build();
+        for e in [
+            net.fetch(&name, None).await.unwrap_err(),
+            net.express(ask).await.unwrap_err(),
+        ] {
+            assert!(is(&e, NextStep::FixRequest, 2), "{name}: {e}");
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), face.recv_bytes())
+            .await
+            .is_err(),
+        "no Interest was sent"
+    );
+}

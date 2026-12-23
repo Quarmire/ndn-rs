@@ -588,14 +588,28 @@ where
 
 /// Fetch the certificate [`enroll`] reported as issued. The returned Data *is*
 /// the Certificate v2 object (decode it with `Certificate::decode`; its
-/// [`raw`](Data::raw) wire is what a SafeBag stores).
+/// [`raw`](Data::raw) wire is what a SafeBag stores). A name under
+/// `/localhost` or `/localhop` is refused, not fetched: the CA chose it, and
+/// this host's management answers there.
 pub async fn fetch_issued_cert<E>(exchange: &mut E, cert_name: &Name) -> Result<Data, CertError>
 where
     E: CaExchange + ?Sized,
 {
+    of_the_network(cert_name)?;
     exchange
         .express(InterestBuilder::new(cert_name.clone()).build())
         .await
+}
+
+/// Refuse the name of an issued certificate that is not one of the network.
+fn of_the_network(cert_name: &Name) -> Result<(), CertError> {
+    if cert_name.is_host_scoped() {
+        return Err(CertError::Name(format!(
+            "the CA says it issued {cert_name}: a name under /localhost or /localhop is this \
+             host's own, never a certificate's, and is not fetched"
+        )));
+    }
+    Ok(())
 }
 
 /// [`fetch_issued_cert`] steered to the CA at `ca_prefix` by a
@@ -613,6 +627,7 @@ pub async fn fetch_issued_cert_via<E>(
 where
     E: CaExchange + ?Sized,
 {
+    of_the_network(cert_name)?;
     exchange
         .express(
             InterestBuilder::new(cert_name.clone())
@@ -985,5 +1000,66 @@ mod tests {
             .map(|n| (**n).clone())
             .collect();
         assert_eq!(hint, vec!["/pg/CA".parse::<Name>().unwrap()]);
+    }
+
+    /// An exchange that answers nothing and counts what it is asked.
+    struct Asked(usize);
+    impl CaExchange for Asked {
+        async fn express(&mut self, _interest: Bytes) -> Result<Data, CertError> {
+            self.0 += 1;
+            Err(CertError::RequestNotFound("counted".into()))
+        }
+    }
+
+    /// The CA's answer names the certificate it issued: a name under
+    /// `/localhost` would command this host's management, and is refused
+    /// before any Interest.
+    #[tokio::test]
+    async fn an_issued_certificate_named_under_localhost_is_never_asked_for() {
+        let cert: Name = "/localhost/nfd/status/shutdown/KEY/k/NDNCERT/v=1"
+            .parse()
+            .unwrap();
+        let ca: Name = "/pg".parse().unwrap();
+        let mut asked = Asked(0);
+        for refused in [
+            fetch_issued_cert(&mut asked, &cert).await,
+            fetch_issued_cert_via(&mut asked, &ca, &cert).await,
+        ] {
+            let why = refused.err().expect("refused").to_string();
+            assert!(why.contains("/localhost"), "{why}");
+        }
+        assert_eq!(asked.0, 0);
+    }
+
+    /// A KeyLocator in a CA's answer is what the walk to the root asks for:
+    /// one under `/localhost` is refused, and never asked for.
+    #[tokio::test]
+    async fn an_issuer_named_under_localhost_is_never_asked_for() {
+        let ns: Name = "/pg".parse().unwrap();
+        let keyring = Arc::new(ndn_security::Keyring::new());
+        keyring
+            .adopt(Arc::new(ndn_security::SignedTrustContext::accept_all(
+                ns.clone(),
+            )))
+            .unwrap();
+        let locator: Name = "/localhost/nfd/status/shutdown/KEY/k".parse().unwrap();
+        let signer = ndn_security::Ed25519Signer::from_seed(&[5; 32], locator.clone());
+        let wire = ndn_packet::encode::DataBuilder::new("/pg/CA/x".parse::<Name>().unwrap(), b"")
+            .sign_sync(
+                ndn_packet::SignatureType::SignatureEd25519,
+                Some(&locator),
+                |region| signer.sign_sync(region).unwrap(),
+            );
+        let mut asked = Asked(0);
+        let refused =
+            crate::invite::check_chain(&Data::decode(wire).unwrap(), &keyring, &mut asked, &ns)
+                .await;
+        match refused {
+            Err(crate::invite::IssuedCheckError::Refused(why)) => {
+                assert!(why.contains("/localhost"), "{why}")
+            }
+            _ => panic!("the answer is refused"),
+        }
+        assert_eq!(asked.0, 0);
     }
 }
