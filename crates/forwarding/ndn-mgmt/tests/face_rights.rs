@@ -378,3 +378,123 @@ async fn a_registration_racing_a_withdrawal_leaves_no_route() {
     cancel.cancel();
     shutdown.shutdown().await;
 }
+
+const OPERATOR: FaceId = FaceId(7600);
+const PROGRAM: FaceId = FaceId(7601);
+const GONE: FaceId = FaceId(7602);
+const LATER: FaceId = FaceId(7700);
+
+/// The operator's face (unrestricted; unsigned commands accepted, as on a
+/// local operator's socket) and a running management.
+async fn operator_rig(
+    extra: Vec<InProcFace>,
+) -> (
+    ForwarderEngine,
+    ndn_engine::ShutdownHandle,
+    InProcHandle,
+    CancellationToken,
+) {
+    let (op, op_h) = InProcFace::new(OPERATOR, 64);
+    let mut builder = EngineBuilder::new(EngineConfig::default()).face(op);
+    for face in extra {
+        builder = builder.face(face);
+    }
+    let (engine, shutdown) = builder.build().await.expect("engine build");
+    let cancel = CancellationToken::new();
+    tokio::spawn(mount_management(
+        &engine,
+        cancel.clone(),
+        Arc::new(ndn_config::ForwarderConfig::default()),
+        None,
+        MgmtHandles {
+            require_signed_commands: false,
+            ..handles()
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    (engine, shutdown, op_h, cancel)
+}
+
+fn routed(name: &str, face: FaceId) -> ControlParameters {
+    ControlParameters {
+        face_id: Some(face.0),
+        ..named(name)
+    }
+}
+
+/// Face rights hold restricted faces only: the operator routes toward
+/// another program's ordinary face, a face that has closed, or an id no face
+/// has yet, as before them.
+#[tokio::test]
+async fn the_operator_routes_toward_any_ordinary_face_as_before() {
+    let (program, _program_h) = InProcFace::new(PROGRAM, 64);
+    let (gone, _gone_h) = InProcFace::new(GONE, 64);
+    let (engine, shutdown, op_h, cancel) = operator_rig(vec![program, gone]).await;
+    engine.remove_face(GONE);
+    for (verb_module, verb, name, face) in [
+        ("rib", "register", "/ng/program", PROGRAM),
+        ("rib", "register", "/ng/gone", GONE),
+        ("rib", "register", "/ng/later", LATER),
+        ("fib", "add-nexthop", "/ng/program-fib", PROGRAM),
+        ("fib", "add-nexthop", "/ng/gone-fib", GONE),
+    ] {
+        let (code, text) = status(&op_h, verb_module, verb, routed(name, face)).await;
+        assert_eq!(
+            code, 200,
+            "{verb_module}/{verb} {name} on face {}: {text}",
+            face.0
+        );
+    }
+    assert_eq!(routes_on(&engine, PROGRAM), vec![n("/ng/program")]);
+    cancel.cancel();
+    shutdown.shutdown().await;
+}
+
+/// A route the operator put toward an id before a restricted face took it
+/// does not outlive the face's arrival beyond its rights; one within them
+/// stays. The operator's route toward a restricted face is asked its rights.
+#[tokio::test]
+async fn a_restricted_face_arriving_at_a_routed_id_keeps_only_its_rights() {
+    let (engine, shutdown, op_h, cancel) = operator_rig(Vec::new()).await;
+    for name in ["/person", "/person/apps/com.ex/a"] {
+        assert_eq!(
+            status(&op_h, "rib", "register", routed(name, LATER))
+                .await
+                .0,
+            200
+        );
+    }
+    assert_eq!(
+        status(&op_h, "fib", "add-nexthop", routed("/ng/fib", LATER))
+            .await
+            .0,
+        200
+    );
+    let grants = Arc::new(Grants::default());
+    grants.0.lock().unwrap().push(n("/person/apps/com.ex"));
+    let (leaf, _leaf_h) = InProcFace::new(LATER, 64);
+    engine.add_composed_face(
+        Face::from_transport(leaf).restricted(FaceRights {
+            manage: false,
+            register: grants,
+            local: None,
+        }),
+        cancel.clone(),
+        FacePersistency::OnDemand,
+    );
+    assert_eq!(routes_on(&engine, LATER), vec![n("/person/apps/com.ex/a")]);
+    for beyond in ["/person/x", "/ng/fib/x"] {
+        assert!(
+            engine
+                .fib()
+                .lpm(&n(beyond))
+                .is_none_or(|e| e.nexthops.iter().all(|h| h.face_id != LATER)),
+            "{beyond} no longer reaches the restricted face"
+        );
+    }
+    let (code, text) = status(&op_h, "rib", "register", routed("/person/y", LATER)).await;
+    assert_eq!(code, 403, "{text}");
+    assert!(text.contains("face-not-allowed"), "{text}");
+    cancel.cancel();
+    shutdown.shutdown().await;
+}

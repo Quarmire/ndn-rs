@@ -85,7 +85,7 @@ fn rib_register(
             expires_at,
         },
         &engine.fib(),
-        |n| engine.face_may_register(face_id, n),
+        |n| engine.command_may_route(face_id, n, source_face),
     );
     if !added {
         return crate::refusal_response(

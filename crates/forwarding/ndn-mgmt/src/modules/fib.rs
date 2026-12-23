@@ -57,9 +57,9 @@ fn fib_add_nexthop(
     };
     let cost = params.cost.unwrap_or(0) as u32;
 
-    // A restricted (or absent) face holds no nexthop its rights do not allow.
+    // A restricted face holds no nexthop its rights do not allow.
     let added = engine.rib().under_rights_gate(|| {
-        engine.face_may_register(face_id, &name) && {
+        engine.command_may_route(face_id, &name, source_face) && {
             engine.fib().add_nexthop(&name, face_id, cost);
             true
         }
@@ -69,9 +69,9 @@ fn fib_add_nexthop(
             &ndn_cert::report::TrustRefusal::new(
                 ndn_cert::report::code::FACE_NOT_ALLOWED,
                 format!(
-                    "refused: face {} does not exist, or was opened for another program whose \
-                     rights do not allow a route at {name}. Name an existing face, or a prefix \
-                     its rights allow.",
+                    "refused: face {} was opened for another program, and its rights do not \
+                     allow a route at {name}. Name a prefix its rights allow, or have the \
+                     person grant that prefix first.",
                     face_id.0
                 ),
             )

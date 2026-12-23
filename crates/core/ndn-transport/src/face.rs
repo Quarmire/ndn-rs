@@ -286,13 +286,16 @@ pub enum FaceTrust {
 /// [`allows`](Self::allows) is called with the forwarder's RIB rights lock
 /// held: shared while a route is checked and added (a registration, a
 /// reflexive or self-learned route), exclusive while
-/// `ForwarderEngine::prune_routes_beyond_rights` runs (once per route). So it
-/// must answer from the host's own state without blocking long, and must
-/// never, on the same thread, call `prune_routes_beyond_rights` or anything
-/// that registers a route: the lock is not re-entrant, and a waiting prune
-/// blocks new readers. Narrow the grants first, release the host's own grant
-/// lock, and only then call `prune_routes_beyond_rights`; holding that lock
-/// across the prune deadlocks against the prune's own calls to `allows`.
+/// `ForwarderEngine::prune_routes_beyond_rights` runs (once per route) and
+/// while a restricted face is added (`add_composed_face`,
+/// `add_face_inheriting`, `mount_restricted_app_face_from_fd`: once per
+/// route already toward its id). So it must answer from the host's own state
+/// without blocking long, and must never, on the same thread, call
+/// `prune_routes_beyond_rights`, add a restricted face, or anything that
+/// registers a route: the lock is not re-entrant, and a waiting prune blocks
+/// new readers. Narrow the grants first, release the host's own grant lock,
+/// and only then call `prune_routes_beyond_rights` or add a restricted face;
+/// holding that lock across either deadlocks against their calls to `allows`.
 /// Nor may `allows` wait on another thread that prunes or registers (a
 /// waiting writer blocks new readers, so that deadlocks too). It also runs on
 /// the forwarder's async worker threads, so it must never `block_on` or take

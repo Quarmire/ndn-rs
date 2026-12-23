@@ -312,6 +312,16 @@ async fn rights_follow_inherited_faces_and_absent_faces_hold_nothing() {
         !net.engine.face_may_register(FaceId(9_999), &n("/person")),
         "an absent face may hold no route"
     );
+    assert!(
+        !net.engine
+            .command_may_route(FaceId(9_999), &n("/person"), Some(FaceId(9_999))),
+        "a face's own registration arriving after it closed adds no route"
+    );
+    assert!(
+        net.engine
+            .command_may_route(FaceId(9_999), &n("/person"), Some(FaceId(1))),
+        "another face (the operator) routes toward an absent face as before face rights"
+    );
     net.shutdown.shutdown().await;
     drop(net.engine);
 }

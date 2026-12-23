@@ -700,7 +700,7 @@ impl ForwarderEngine {
     pub fn prune_routes_beyond_rights(&self) -> usize {
         self.inner.rib.prune(
             &self.inner.fib,
-            |prefix, face| !self.face_may_register(face, prefix),
+            |prefix, face| !self.face_may_be_routed(face, prefix),
             || {
                 for face in self.inner.face_table.face_ids() {
                     if self
@@ -737,6 +737,65 @@ impl ForwarderEngine {
             .face_table
             .get(face)
             .is_some_and(|f| f.rights().is_none_or(|r| r.may_register(name)))
+    }
+
+    /// Whether a management command that arrived on `source` may route `name`
+    /// toward `face`: a face's own registration as [`Self::face_may_register`]
+    /// (so one arriving after its face closed adds nothing); a route toward
+    /// another face where `face_may_be_routed`: a restricted face where its
+    /// rights allow the name now, any other face, present or not, as before
+    /// face rights.
+    pub fn command_may_route(
+        &self,
+        face: FaceId,
+        name: &ndn_packet::Name,
+        source: Option<FaceId>,
+    ) -> bool {
+        if source == Some(face) {
+            self.face_may_register(face, name)
+        } else {
+            self.face_may_be_routed(face, name)
+        }
+    }
+
+    /// Whether a route at `name` toward `face` is within face rights: a
+    /// restricted face where its rights allow the name now; any other face,
+    /// present or not, as before face rights (a restricted face that later
+    /// takes an id keeps none of its routes beyond its rights: see
+    /// `insert_face`).
+    fn face_may_be_routed(&self, face: FaceId, name: &ndn_packet::Name) -> bool {
+        self.inner
+            .face_table
+            .get(face)
+            .is_none_or(|f| f.rights().is_none_or(|r| r.may_register(name)))
+    }
+
+    /// Insert `face` into the face table. A restricted face is inserted under
+    /// the RIB's rights gate after removing the routes already toward its id
+    /// (RIB, FIB-direct, reflexive) that its rights do not allow, so no route
+    /// put toward the id before the face arrived reaches it beyond them.
+    fn insert_face(&self, face: Arc<ndn_transport::Face>) -> FaceId {
+        let Some(rights) = face.rights().cloned() else {
+            return self.inner.face_table.insert_arc(face);
+        };
+        let id = face.id();
+        let mut inserted = id;
+        self.inner.rib.prune(
+            &self.inner.fib,
+            |prefix, f| f == id && !rights.may_register(prefix),
+            || {
+                for (prefix, entry) in self.inner.fib.dump() {
+                    if entry.nexthops.iter().any(|h| h.face_id == id)
+                        && !rights.may_register(&prefix)
+                    {
+                        self.inner.fib.remove_nexthop(&prefix, id);
+                    }
+                }
+                self.inner.reflexive.remove_face(id);
+                inserted = self.inner.face_table.insert_arc(face);
+            },
+        );
+        inserted
     }
 
     /// Build and add a face from a **data record**: look up the registered
@@ -799,7 +858,7 @@ impl ForwarderEngine {
         cancel: CancellationToken,
         persistency: FacePersistency,
     ) -> FaceId {
-        let face_id = self.inner.face_table.insert_arc(Arc::new(face));
+        let face_id = self.insert_face(Arc::new(face));
         let wired = self
             .inner
             .face_table
@@ -864,7 +923,7 @@ impl ForwarderEngine {
         if let Some(rights) = rights {
             composed = composed.restricted(rights);
         }
-        let face_id = self.inner.face_table.insert_arc(Arc::new(composed));
+        let face_id = self.insert_face(Arc::new(composed));
         let wired = self
             .inner
             .face_table
