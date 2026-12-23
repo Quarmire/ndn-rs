@@ -9,12 +9,19 @@
 //! Recent spans live in a bounded ring per [`SpanRetention`]; older
 //! spans drop out and Interests for them go unanswered. Operators who
 //! want longer retention layer a persistent CS over the same prefix.
+//!
+//! Under a prefix of this host (`/localhost/…`, the default) the spans are
+//! the forwarder's own state — other programs' names and signing keys — as
+//! management's datasets are: each answer goes to its asker alone and into no
+//! Content Store, and a face whose rights say it may not read the forwarder
+//! (`ndn_transport::FaceRights::reads`) is refused.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_engine::ForwarderEngine;
-use ndn_packet::encode::encode_data_unsigned;
+use ndn_packet::encode::{DataBuilder, encode_data_unsigned};
+use ndn_packet::meta_info::ContentType;
 use ndn_packet::{Interest, Name, NameComponent};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -198,8 +205,9 @@ impl SpanPublisher {
 
         let pub_ = self;
         let task_cancel = cancel.clone();
+        let engine = engine.clone();
         tokio::spawn(async move {
-            serve(pub_, handle, task_cancel).await;
+            serve(pub_, engine, handle, task_cancel).await;
         });
     }
 }
@@ -210,9 +218,11 @@ const RECENT_ENUM_LIMIT: usize = 256;
 
 async fn serve(
     publisher: Arc<SpanPublisher>,
+    engine: ForwarderEngine,
     handle: ndn_face_local::InProcHandle,
     cancel: CancellationToken,
 ) {
+    let own_state = publisher.prefix.is_host_scoped();
     loop {
         let tagged = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -224,17 +234,34 @@ async fn serve(
         let Ok(interest) = Interest::decode(tagged.wire) else {
             continue;
         };
-        if is_recent_query(&publisher.prefix, &interest.name) {
+        let answer = if own_state && !engine.face_may_read(tagged.source_face) {
+            tracing::warn!(
+                target: "mgmt.security",
+                name = %interest.name,
+                "spans refused to a face that may not read this forwarder"
+            );
+            DataBuilder::new(
+                (*interest.name).clone(),
+                b"face-not-allowed: this face was opened for another program, which may not read \
+                  this forwarder's own state; ask the program that opened it",
+            )
+            .content_type(ContentType::Nack)
+            .sign_digest_sha256()
+        } else if is_recent_query(&publisher.prefix, &interest.name) {
             let body = encode_recent(&publisher.recent_span_ids(RECENT_ENUM_LIMIT));
-            let data = encode_data_unsigned(&interest.name, &body);
-            let _ = handle.send(data).await;
-            continue;
-        }
-        let Some((trace_id, span_id)) = publisher.parse_name(&interest.name) else {
+            encode_data_unsigned(&interest.name, &body)
+        } else if let Some(wire) = publisher
+            .parse_name(&interest.name)
+            .and_then(|(trace_id, span_id)| publisher.lookup(&trace_id, &span_id))
+        {
+            wire
+        } else {
             continue;
         };
-        if let Some(wire) = publisher.lookup(&trace_id, &span_id) {
-            let _ = handle.send(wire).await;
+        if !own_state {
+            let _ = handle.send(answer).await;
+        } else if let Some(token) = tagged.pit_token {
+            let _ = handle.answer(answer, token).await;
         }
     }
 }

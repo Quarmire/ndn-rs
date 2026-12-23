@@ -1049,12 +1049,16 @@ pub async fn run_ndn_mgmt_handler(
 
         // A segment of a dataset answered before: served as it was built, to
         // the face the dataset was answered to only, ahead of any command
-        // parsing (no command name ends in a version and a segment).
-        if let Some(segment) = held_datasets.answer(
-            &interest.name,
-            source_face,
-            mgmt_handles.response_signer().as_deref(),
-        ) {
+        // parsing (no command name ends in a version and a segment). A face
+        // that may not read is not told whether one is held: it goes on to
+        // its refusal.
+        if engine.face_may_read(source_face)
+            && let Some(segment) = held_datasets.answer(
+                &interest.name,
+                source_face,
+                mgmt_handles.response_signer().as_deref(),
+            )
+        {
             reply.send(&interest.name, segment).await;
             continue;
         }

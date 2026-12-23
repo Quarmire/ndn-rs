@@ -79,6 +79,25 @@ impl ObservedState {
     }
 }
 
+/// Whether the sync group `group` takes in `name`, a node or publication a
+/// peer's state names: what it names is fetched under that name, so one of
+/// this host's own ([`Name::is_host_scoped`]) would be asked of its
+/// management. Such a name is taken in only where the group itself is under
+/// the same scope (NLSR's, `/localhop/<network>/nlsr/sync`), and never under
+/// `nfd` there, where management answers.
+pub(crate) fn takes_in(group: &Name, name: &Name) -> bool {
+    let (scope, rest) = match name.components() {
+        [scope, rest @ ..] if name.is_host_scoped() => (scope, rest),
+        _ => return true,
+    };
+    let taken = group.components().first() == Some(scope)
+        && rest.first().is_some_and(|c| c.value.as_ref() != b"nfd");
+    if !taken {
+        tracing::debug!(%group, %name, "sync: a peer's state names this host's own namespace; not taken in");
+    }
+    taken
+}
+
 #[derive(Clone, Debug)]
 pub struct SyncUpdate {
     pub publisher: String,

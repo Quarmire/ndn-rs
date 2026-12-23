@@ -47,6 +47,13 @@ fn sample_span(trace: u8, sp: u8) -> Span {
     }
 }
 
+/// The Data an answer carries: it comes in an LpPacket (it is its asker's
+/// alone, and no Content Store keeps it).
+fn answer(wire: Bytes) -> Data {
+    let lp = ndn_packet::lp::LpPacket::decode(wire).expect("an LpPacket");
+    Data::decode(lp.fragment.expect("a fragment")).expect("Data decode")
+}
+
 #[tokio::test]
 async fn publish_then_fetch_via_engine() {
     let (app_face, app_handle) = InProcFace::new(APP_FACE_ID, 64);
@@ -78,7 +85,7 @@ async fn publish_then_fetch_via_engine() {
         .await
         .expect("data within timeout")
         .expect("Data wire");
-    let data = Data::decode(wire).expect("Data decode");
+    let data = answer(wire);
     assert_eq!(*data.name, span_name);
     let content = data.content().cloned().expect("Data content");
 
@@ -121,7 +128,7 @@ async fn recent_endpoint_lists_cached_spans() {
         .await
         .expect("data within timeout")
         .expect("Data wire");
-    let data = Data::decode(wire).expect("Data decode");
+    let data = answer(wire);
     let body = data.content().cloned().expect("Content");
     let text = std::str::from_utf8(&body).expect("utf8");
     let lines: Vec<&str> = text.lines().collect();
@@ -129,6 +136,57 @@ async fn recent_endpoint_lists_cached_spans() {
     // Newest-first ordering.
     // 16 bytes of 0x02 → 32 hex chars.
     assert!(lines[0].starts_with("02020202020202020202020202020202/"));
+    cancel.cancel();
+}
+
+/// Under this host's own prefix the spans are the forwarder's state: a face
+/// opened for another program, without the right to read, is refused, and an
+/// answer another face asked for by the same name does not reach it.
+#[tokio::test]
+async fn a_face_that_may_not_read_gets_no_span() {
+    use ndn_transport::{Face, FacePersistency, FaceRights};
+    let (app_face, app_handle) = InProcFace::new(APP_FACE_ID, 64);
+    let (engine, _shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(app_face)
+        .build()
+        .await
+        .expect("engine build");
+    let cancel = CancellationToken::new();
+    let (blind_face, blind) = InProcFace::new(FaceId(10_001), 64);
+    engine.add_composed_face(
+        Face::from_transport(blind_face).restricted(FaceRights::none()),
+        cancel.clone(),
+        FacePersistency::OnDemand,
+    );
+    let publisher = SpanPublisher::new(obs_prefix(), SpanRetention::default());
+    ndn_observability::mount_observability(&engine, cancel.clone(), Arc::clone(&publisher));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let span = sample_span(0xAA, 0xBB);
+    publisher.publish(&span);
+
+    for name in [
+        obs_prefix().append("recent"),
+        publisher.span_name(&span.trace_id, &span.span_id),
+    ] {
+        // The operator's own read first: nothing of it is left in a cache.
+        for (who, handle) in [
+            ("app", &app_handle),
+            ("blind", &blind),
+            ("app", &app_handle),
+        ] {
+            handle
+                .send(InterestBuilder::new(name.clone()).build())
+                .await
+                .unwrap();
+            let wire = tokio::time::timeout(Duration::from_millis(500), handle.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{who}: an answer to {name}"))
+                .unwrap();
+            let content = answer(wire).content().cloned().unwrap();
+            let refused = content.starts_with(b"face-not-allowed");
+            assert_eq!(refused, who == "blind", "{who}: {name}: {content:?}");
+        }
+    }
     cancel.cancel();
 }
 

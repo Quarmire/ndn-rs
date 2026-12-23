@@ -305,7 +305,7 @@ async fn psync_task(
 
             // A spawned reassembly finished: learn its names like any reply.
             Some(names) = reasm_rx.recv() => {
-                apply_learned(&mut pb, &names, &update_tx, &mut pending, &send, &mut seg_store, &config).await;
+                apply_learned(&group, &mut pb, &names, &update_tx, &mut pending, &send, &mut seg_store, &config).await;
             }
 
             Some((pub_name, mapping)) = publish_rx.recv() => {
@@ -335,7 +335,7 @@ async fn psync_task(
                         }
                         _ => {
                             if let Some(names) = parse_sync_data_names(&raw) {
-                                apply_learned(&mut pb, &names, &update_tx, &mut pending, &send, &mut seg_store, &config).await;
+                                apply_learned(&group, &mut pb, &names, &update_tx, &mut pending, &send, &mut seg_store, &config).await;
                             }
                         }
                     }
@@ -359,11 +359,11 @@ async fn psync_task(
 
 /// Apply names learned from a Sync Data reply (relay-capable, #4): advance
 /// the bounded set, emit a [`SyncUpdate`] per genuinely-new name, and let a
-/// resulting advance satisfy peers' held Interests (#3). A name under
-/// `/localhost` or `/localhop` is not learned ([`Name::is_host_scoped`]): its
-/// publication would be fetched from this host's management.
+/// resulting advance satisfy peers' held Interests (#3). Only names the group
+/// [`takes_in`](crate::protocol::takes_in) are learned.
 #[allow(clippy::too_many_arguments)]
 async fn apply_learned(
+    group: &Name,
     pb: &mut ProducerBase,
     names: &[Name],
     update_tx: &mpsc::Sender<SyncUpdate>,
@@ -373,7 +373,7 @@ async fn apply_learned(
     config: &PSyncConfig,
 ) {
     let mut advanced = false;
-    for name in names.iter().filter(|n| !n.is_host_scoped()) {
+    for name in names.iter().filter(|n| crate::protocol::takes_in(group, n)) {
         if let Some((rep_name, low, high)) = pb.apply(name, None) {
             advanced = true;
             let mapping = pb.mapping_for(name);
@@ -912,24 +912,18 @@ mod tests {
         assert_ne!(hash_name(&a), hash_name(&b));
     }
 
-    /// A name learned from a peer's Sync Data is what its publications are
-    /// fetched by: one under `/localhost` or `/localhop` would command this
-    /// host's management, so it is not taken in.
-    #[tokio::test]
-    async fn a_name_under_localhost_is_not_learned() {
+    /// The publishers `group` learns of from a peer naming `names`.
+    async fn learned(group: &str, names: &[&str]) -> Vec<String> {
         let config = PSyncConfig::default();
         let mut pb = ProducerBase::new(config.ibf_count);
         let (update_tx, mut update_rx) = mpsc::channel(8);
         let (send, _sent) = mpsc::channel(8);
-        let names: Vec<Name> = [
-            "/localhost/nfd/rib/register/x",
-            "/localhop/nfd/rib/register/x",
-            "/peer/a",
-        ]
-        .iter()
-        .map(|n| n.parse::<Name>().unwrap().append([1u8]))
-        .collect();
+        let names: Vec<Name> = names
+            .iter()
+            .map(|n| n.parse::<Name>().unwrap().append([1u8]))
+            .collect();
         apply_learned(
+            &group.parse().unwrap(),
             &mut pb,
             &names,
             &update_tx,
@@ -944,7 +938,29 @@ mod tests {
         while let Some(update) = update_rx.recv().await {
             told.push(update.publisher);
         }
-        assert_eq!(told, ["/peer/a"]);
+        told
+    }
+
+    /// A name learned from a peer's Sync Data is what its publications are
+    /// fetched by: one under `/localhost` or `/localhop` would command this
+    /// host's management, so it is not taken in.
+    #[tokio::test]
+    async fn a_name_under_localhost_is_not_learned() {
+        let names = [
+            "/localhost/nfd/rib/register/x",
+            "/localhop/nfd/rib/register/x",
+            "/peer/a",
+        ];
+        assert_eq!(learned("/test/psync", &names).await, ["/peer/a"]);
+    }
+
+    /// NLSR's group and its LSAs are under `/localhop/<network>/nlsr`: they
+    /// are learned there, and management's names still are not.
+    #[tokio::test]
+    async fn an_nlsr_group_learns_its_lsas() {
+        let lsa = "/localhop/ndn/nlsr/LSA/r1/NAME";
+        let names = [lsa, "/localhop/nfd/rib/register/x"];
+        assert_eq!(learned("/localhop/ndn/nlsr/sync", &names).await, [lsa]);
     }
 
     #[tokio::test]

@@ -608,13 +608,13 @@ fn same_copy(a: &Certificate, b: &Certificate) -> bool {
 
 /// The key names a lookup for `name` can fall under: the key of a full
 /// certificate name or of a key name ([`crate::cert_name::key_name_of`]), and
-/// for `<key>/<issuer-id>` (a certificate name without its version) that key.
+/// for `<key>/<issuer-id>`
+/// ([`crate::cert_name::is_unversioned_cert_name`]) that key.
 fn key_candidates(name: &Name) -> Vec<Name> {
     let mut keys = vec![crate::cert_name::key_name_of(name)];
-    let comps = name.components();
-    if comps.len() >= 3 && comps[comps.len() - 3].value.as_ref() == b"KEY" {
+    if crate::cert_name::is_unversioned_cert_name(name) {
         keys.push(Name::from_components(
-            comps[..comps.len() - 1].iter().cloned(),
+            name.components()[..name.len() - 1].iter().cloned(),
         ));
     }
     keys

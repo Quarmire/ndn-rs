@@ -120,7 +120,7 @@ impl InviteLink {
             value: value.to_string(),
         };
         let ca: Name = ca_prefix.parse().map_err(|_| bad("CA prefix", ca_prefix))?;
-        if ca.is_empty() {
+        if ca.is_empty() || ca.is_host_scoped() {
             return Err(bad("CA prefix", ca_prefix));
         }
         let identity_prefix: Name = identity_namespace

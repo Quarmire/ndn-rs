@@ -469,7 +469,9 @@ impl AnchorLink {
             .ok_or(AdoptError::LinkMissing("namespace"))?;
         let namespace: Name = namespace
             .parse()
-            .map_err(|_| AdoptError::BadNamespace(namespace.to_string()))?;
+            .ok()
+            .filter(|name: &Name| !name.is_host_scoped())
+            .ok_or_else(|| AdoptError::BadNamespace(namespace.to_string()))?;
         let self_certifying = self_certifying_digest(&namespace)?;
         let expected_fingerprint = match (self_certifying, fingerprint) {
             (Some(digest), _) => digest,
@@ -1987,6 +1989,14 @@ mod tests {
                 fingerprint: Some([1; 32]),
                 version: None,
                 context_data: Some(Bytes::from_static(b"not a Data")),
+                context_content: None,
+            },
+            // Names this host's own management answers.
+            TrustEnvelope::Anchor {
+                namespace: Some("/localhost/nfd/status/shutdown".into()),
+                fingerprint: Some([1; 32]),
+                version: None,
+                context_data: None,
                 context_content: None,
             },
         ] {

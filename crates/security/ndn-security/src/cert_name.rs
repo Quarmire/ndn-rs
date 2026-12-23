@@ -90,6 +90,15 @@ pub fn is_key_name(name: &Name) -> bool {
     comps.len() >= 2 && marks_key(comps, comps.len() - 2)
 }
 
+/// Whether `name` is a certificate name without its version,
+/// `…/KEY/<key-id>/<issuer-id>` (`KEY` third from last, or an escrow key's
+/// `32=enc/ESCROW` there): a KeyLocator form some signers write, which
+/// resolves to that issuer's certificates of the key.
+pub fn is_unversioned_cert_name(name: &Name) -> bool {
+    let comps = name.components();
+    comps.len() >= 3 && marks_key(comps, comps.len() - 3)
+}
+
 /// The name of a certificate of `key_name` issued by `issuer_id` at
 /// `version`: `<key_name>/<issuer_id>/v=<version>`. A certificate-shaped
 /// `key_name` is first reduced to its key ([`key_name_of`]).
@@ -218,6 +227,22 @@ mod tests {
         assert!(!is_cert_name(&cert));
         assert_eq!(key_name_of(&cert), cert);
         assert!(is_cert_name(&n("/home/bob/x/KEY/k1/self/v=1")));
+    }
+
+    /// Each shape is told by where `KEY` stands, and by nothing else.
+    #[test]
+    fn an_unversioned_certificate_name_is_its_own_shape() {
+        let unversioned = n("/home/bob/KEY/k1/NDNCERT");
+        assert!(is_unversioned_cert_name(&unversioned));
+        assert!(!is_key_name(&unversioned) && !is_cert_name(&unversioned));
+        for other in ["/home/bob/KEY/k1", "/home/bob/KEY/k1/NDNCERT/v=7", "/KEY/k"] {
+            assert!(!is_unversioned_cert_name(&n(other)), "{other}");
+        }
+        let typed = n("/home/bob")
+            .append_component(NameComponent::keyword(Bytes::from_static(b"KEY")))
+            .append("k1")
+            .append("NDNCERT");
+        assert!(!is_unversioned_cert_name(&typed));
     }
 
     /// A person escrow key `<ns>/32=enc/ESCROW/<id>` is a key: its

@@ -1025,7 +1025,7 @@ mod tests {
             fetch_issued_cert(&mut asked, &cert).await,
             fetch_issued_cert_via(&mut asked, &ca, &cert).await,
         ] {
-            let why = refused.err().expect("refused").to_string();
+            let why = refused.expect_err("refused").to_string();
             assert!(why.contains("/localhost"), "{why}");
         }
         assert_eq!(asked.0, 0);

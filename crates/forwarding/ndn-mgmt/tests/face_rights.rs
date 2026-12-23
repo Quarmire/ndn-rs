@@ -739,3 +739,37 @@ async fn a_fragmented_command_is_held_to_the_rights() {
     cancel.cancel();
     shutdown.shutdown().await;
 }
+
+/// Nor is it told that a dataset was read: a later segment of one held for
+/// another face, and of one nobody read, are refused it alike.
+#[tokio::test]
+async fn a_face_that_may_not_read_is_not_told_a_dataset_is_held() {
+    let (_engine, shutdown, op, blind, cancel) = restricted_rig(BLIND, FaceRights::none()).await;
+    let list = n("/localhost/nfd/faces/list");
+    op.send(
+        ndn_packet::encode::InterestBuilder::new(list.clone())
+            .can_be_prefix()
+            .must_be_fresh()
+            .build(),
+    )
+    .await
+    .unwrap();
+    let read = drain(&op, Duration::from_millis(500)).await;
+    let held = (*read.first().expect("the dataset").name).clone();
+    for name in [held, list.append_version(1).append_segment(0)] {
+        blind.send(encode_interest(&name, None)).await.unwrap();
+        let told = drain(&blind, Duration::from_millis(300)).await;
+        let answer = told
+            .first()
+            .and_then(|d| ControlResponse::decode(d.content().cloned()?).ok())
+            .unwrap_or_else(|| panic!("{name}: a refusal"));
+        assert_eq!(answer.status_code, 403, "{name}: {}", answer.status_text);
+        assert!(
+            answer.status_text.contains("face-not-allowed"),
+            "{name}: {}",
+            answer.status_text
+        );
+    }
+    cancel.cancel();
+    shutdown.shutdown().await;
+}

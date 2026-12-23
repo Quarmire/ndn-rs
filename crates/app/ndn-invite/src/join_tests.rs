@@ -792,3 +792,32 @@ async fn the_inviter_of_a_code_is_read_without_dialling_or_asking() {
     );
     cancel.cancel();
 }
+
+/// A code names a device, and the join asks for names under it: one under
+/// `/localhost` or `/localhop` would command this device's own management
+/// with the first Interest, so the code is refused before anything is sent.
+#[tokio::test]
+async fn a_code_naming_a_device_of_this_host_is_a_bad_request() {
+    let offered = alice().await;
+    let calls = Arc::new(Calls::default());
+    let phone = bobs_phone(&calls).await;
+    for device in [
+        "/localhost/nfd/rib/register/x",
+        "/localhop/nfd/rib/register/x",
+    ] {
+        let Ok(TrustEnvelope::Intro(mut intro)) = TrustEnvelope::from_uri(&offered.code.link)
+        else {
+            panic!("an introduction link");
+        };
+        intro.offer = intro.offer.replace("/alice/laptop", device);
+        intro.namespace = None;
+        let words = offered.code.words.replace("/alice/laptop", device);
+        for code in [TrustEnvelope::Intro(intro).to_uri(), words] {
+            let got = phone.invites.inviter_of(&code);
+            let Err(InviteError::BadRequest { why }) = &got else {
+                panic!("{code}: {got:?}");
+            };
+            assert!(why.contains("/localhost"), "{why}");
+        }
+    }
+}

@@ -137,9 +137,11 @@ pub fn is_full_name(name: &Name) -> bool {
 ///   ([`Name::is_host_scoped`]), whatever its shape: this host's management
 ///   answers those, so the fetch would hand it a command of the sender's
 ///   choosing over a face of this host's own.
-/// - Only a key's name ([`is_key_name`](crate::is_key_name)), a
-///   certificate's ([`is_cert_name`](crate::is_cert_name)) or a full name
-///   ([`is_full_name`]).
+/// - Only a key's name ([`is_key_name`](crate::cert_name::is_key_name)), a
+///   certificate's ([`is_cert_name`](crate::cert_name::is_cert_name)), with
+///   or without its version
+///   ([`is_unversioned_cert_name`](crate::cert_name::is_unversioned_cert_name)),
+///   or a full name ([`is_full_name`]).
 ///
 /// The error is a miss ([`TrustError::CertNotFound`]) saying why. A
 /// certificate already held answers under any name (a legacy key-named one):
@@ -150,6 +152,7 @@ pub fn check_fetchable(name: &Name) -> Result<(), TrustError> {
          packet"
     } else if !(crate::cert_name::is_key_name(name)
         || crate::cert_name::is_cert_name(name)
+        || crate::cert_name::is_unversioned_cert_name(name)
         || is_full_name(name))
     {
         "it is neither a key name (…/KEY/<id>), a certificate name nor a full name, so no \
@@ -988,6 +991,7 @@ mod tests {
         // A certificate of the key, and a legacy key-named one, do answer.
         for (asked, answered) in [
             ("/a/KEY/k", "/a/KEY/k/NDNCERT/v=1"),
+            ("/a/KEY/k/NDNCERT", "/a/KEY/k/NDNCERT/v=1"),
             ("/a/KEY/k", "/a/KEY/k"),
         ] {
             let asked: Arc<Name> = Arc::new(asked.parse().unwrap());
@@ -1216,7 +1220,12 @@ mod tests {
             (n("/alice"), "neither a key"),
             (n("/alice/photo/7"), "neither a key"),
             (n("/alice/KEY"), "neither a key"),
-            (n("/alice/KEY/k1/self"), "neither a key"),
+            (
+                n("/localhost/nfd/status/shutdown/KEY/k1/self"),
+                "/localhost",
+            ),
+            (n("/localhop/nfd/rib/register/KEY/k1/self"), "/localhop"),
+            (n("/alice/KEY/k1/self/v=1/extra"), "neither a key"),
         ] {
             let name = Arc::new(name);
             for face in [None, Some(9)] {
@@ -1241,6 +1250,7 @@ mod tests {
 
         for name in [
             n("/alice/KEY/k1"),
+            n("/alice/KEY/k1/self"),
             n("/alice/KEY/k1/self/v=1"),
             n("/alice/localhost/KEY/k1"),
             n("/alice/cut").append_implicit_digest([9; 32]),

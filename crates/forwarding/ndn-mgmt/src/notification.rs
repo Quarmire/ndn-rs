@@ -19,7 +19,7 @@
 //! `DigestSha256` for v1; signed notifications are a follow-up.
 //!
 //! Each subscriber's Interest is answered on its own, with its answer token
-//! ([`Reply`]), as every management answer is. A stream is open to every
+//! (`Reply`), as every management answer is. A stream is open to every
 //! local face but one whose rights say it may not read this forwarder
 //! (`ndn_transport::FaceRights::reads`): that one is answered
 //! `face-not-allowed`, and hears no event by having an Interest pending

@@ -75,13 +75,24 @@ pub enum Notice<E> {
     Resync { next: u64 },
 }
 
-/// Parse the content of event number `seq`.
+/// Parse the content of event number `seq`. A refusal (a face that may not
+/// read this forwarder's streams) is [`ForwarderError::Command`] with its
+/// words.
 pub fn parse_notice<E: DeserializeOwned>(
     seq: u64,
     content: &[u8],
 ) -> Result<Notice<E>, ForwarderError> {
     let value: serde_json::Value =
-        serde_json::from_slice(content).map_err(|_| ForwarderError::MalformedResponse)?;
+        serde_json::from_slice(content).map_err(
+            |_| match ndn_mgmt_wire::ControlResponse::decode(bytes::Bytes::copy_from_slice(content))
+            {
+                Ok(refusal) => ForwarderError::Command {
+                    code: refusal.status_code,
+                    text: refusal.status_text,
+                },
+                Err(_) => ForwarderError::MalformedResponse,
+            },
+        )?;
     if value.get("kind").and_then(serde_json::Value::as_str) == Some(RESYNC_KIND) {
         let next = value
             .get("next")
@@ -208,5 +219,18 @@ mod tests {
         );
 
         assert!(parse_notice::<TrustEvent>(1, b"not json").is_err());
+    }
+
+    /// A stream refuses a face that may not read it with a ControlResponse:
+    /// the client passes on its code and words.
+    #[test]
+    fn a_refused_subscription_says_why() {
+        let refusal = ndn_mgmt_wire::ControlResponse::error(403, "face-not-allowed").encode();
+        match parse_notice::<TrustEvent>(1, &refusal) {
+            Err(ForwarderError::Command { code, text }) => {
+                assert_eq!((code, text.as_str()), (403, "face-not-allowed"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

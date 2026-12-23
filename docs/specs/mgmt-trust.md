@@ -164,16 +164,21 @@ a name under `/localhost` or `/localhop` that a received packet chose
 (`Name::is_host_scoped`):
 
 - a KeyLocator or a cut manifest's packet is fetched only by a key's,
-  certificate's or full name of the network (`ndn_security::check_fetchable`,
+  certificate's (with or without its version) or full name of the network
+  (`ndn_security::check_fetchable`,
   the one rule of every `CertFetcher` entry, the forwarder's validation stage
   and the certificate walks of ndn-cert and ndn-namespace); Data naming its
   signer otherwise is refused `unverifiable` at once;
-- a ReflexiveName is pulled only in its reserved form `/rfx/<nonce>`
-  (`ndn_engine::reflexive::is_reflexive_form`);
+- a ReflexiveName is asked under only in its reserved form `/rfx/<nonce>`
+  (`ndn_app::reverse_prefix`);
 - a name an answer points to (RDR metadata's versioned name, a compute
   thunk) is followed there only when it lies under the name that was asked
   (`ndn_app::check_followable`);
-- a sync state's node name there is not taken in.
+- a sync group takes in no node or publication named there, unless the group
+  is under the same scope (NLSR's, under `/localhop`), and never one under
+  `nfd`;
+- an anchor link, an invite or an introduction code naming its namespace, CA
+  or device there is refused.
 
 Behind that rule, the face the forwarder's certificate fetcher sends from
 holds `FaceRights::none()`, so management refuses it whatever it asks. (Its

@@ -93,13 +93,28 @@ fn space_owner(space: &Name) -> Option<Name> {
     (at > 0).then(|| Name::from_components(comps[..at].iter().cloned()))
 }
 
+/// Read a code ([`read_code`]) whose device is one of the network: a join asks
+/// for names under it before anything verifies the code, so one under
+/// `/localhost` or `/localhop` would command this device's own management.
+fn parse_code(code: &str, local_candidates: bool) -> Result<Parsed, InviteError> {
+    let parsed = read_code(code, local_candidates)?;
+    if parsed.device.is_host_scoped() {
+        return Err(bad(format!(
+            "the code names its device as {}: a name under /localhost or /localhop is each \
+             host's own, never another device's; ask for a new code",
+            parsed.device
+        )));
+    }
+    Ok(parsed)
+}
+
 /// Read a code: an `ndn-trust://intro/…` link (or its https mirror), the words form
 /// (an offer name, then 24 words), or a short code (a device name, perhaps a first
 /// contact, then 20 or 36 words: [`ShortCode`]). The number of words tells the last
 /// two apart. A link hint's loopback and link-local addresses are dropped unless
 /// `local_candidates` ([`IntroPolicy::local_candidates`](crate::IntroPolicy)); a
 /// short code's are refused.
-fn parse_code(code: &str, local_candidates: bool) -> Result<Parsed, InviteError> {
+fn read_code(code: &str, local_candidates: bool) -> Result<Parsed, InviteError> {
     let code = code.trim();
     // The device of an offer's name `<D>/32=intro/offer/<id>`.
     let offered =

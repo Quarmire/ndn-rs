@@ -73,8 +73,10 @@ forwarder delivers it to that Interest only: never to a CanBePrefix
 subscriber under `/localhost/nfd`, nor to another face that sent the same
 Interest. An Interest that reached management without a token is not
 answered (the log says `no answer token for <name>`). Notification streams
-(`…/notifications`) are public: they publish without a token, to every
-subscriber.
+(`…/notifications`) answer each subscriber's Interest the same way. Datasets
+and streams are open to every local face but one opened for another program
+without the right to read (`FaceRights::reads`, [management and trust](../../../specs/mgmt-trust.md)):
+that face is answered `face-not-allowed` (403).
 
 ## Selected verbs
 

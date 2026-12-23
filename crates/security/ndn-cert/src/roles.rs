@@ -222,7 +222,8 @@ pub fn sanitize_device_name(host: &str) -> Option<String> {
 /// ASCII (so it reads the same in LVS and native rule text) and not `KEY` —
 /// or exactly `/user/<0xA1: 32 bytes>`, a self-certifying namespace
 /// ([`ndn_security::self_certifying`]), whose schema names that component
-/// in its URI form.
+/// in its URI form. Never one under `/localhost` or `/localhop`: what is
+/// fetched for the namespace would be asked of this host's management.
 pub fn validate_namespace(namespace: &Name) -> Result<(), RoleError> {
     let err = |reason| RoleError::InvalidNamespace {
         namespace: namespace.to_string(),
@@ -230,6 +231,11 @@ pub fn validate_namespace(namespace: &Name) -> Result<(), RoleError> {
     };
     if namespace.is_empty() {
         return Err(err("it is the root name"));
+    }
+    if namespace.is_host_scoped() {
+        return Err(err(
+            "names under /localhost and /localhop are each host's own, answered by its management",
+        ));
     }
     let self_certifying = ndn_security::self_certifying::self_certifying_digest(namespace)
         .map_err(|_| {
@@ -656,7 +662,14 @@ mod tests {
     #[test]
     fn namespaces_must_be_plain() {
         validate_namespace(&n("/home/bob")).unwrap();
-        for bad in ["/", "/home/KEY", "/home/a%20b", "/home/v=1"] {
+        for bad in [
+            "/",
+            "/home/KEY",
+            "/home/a%20b",
+            "/home/v=1",
+            "/localhost/nfd/status/shutdown",
+            "/localhop/nfd",
+        ] {
             assert!(
                 matches!(
                     validate_namespace(&n(bad)),

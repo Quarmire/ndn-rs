@@ -739,6 +739,20 @@ impl ForwarderEngine {
             .is_some_and(|f| f.rights().is_none_or(|r| r.may_register(name)))
     }
 
+    /// Whether the face a request arrived on may read this forwarder's own
+    /// state (`FaceRights::reads`), asked by whatever serves it under
+    /// `/localhost/nfd`: this node's own requests (`None`) and a face without
+    /// rights always, a restricted face where its rights say so, a face gone
+    /// by now never (it may have been a restricted one).
+    pub fn face_may_read(&self, source: Option<FaceId>) -> bool {
+        source.is_none_or(|face| {
+            self.inner
+                .face_table
+                .get(face)
+                .is_some_and(|f| f.rights().is_none_or(|r| r.reads))
+        })
+    }
+
     /// Whether a management command that arrived on `source` may route `name`
     /// toward `face`: a face's own registration as [`Self::face_may_register`]
     /// (so one arriving after its face closed adds nothing); a route toward

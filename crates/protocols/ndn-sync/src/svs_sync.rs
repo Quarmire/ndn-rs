@@ -933,9 +933,9 @@ fn parse_sync_interest(
 /// [`WireDialect::sync_version`] — as the group's driver reads it before
 /// it merges; `None` for any other Interest under the group's prefix,
 /// which carries no state of the group. It checks no signature: the
-/// group's [`SvsConfig::validator`] does. An entry whose node lies under
-/// `/localhost` or `/localhop` is left out ([`Name::is_host_scoped`]): its
-/// publications would be fetched from this host's management.
+/// group's [`SvsConfig::validator`] does. An entry naming a node of this
+/// host's own namespace (`/localhost`, `/localhop`) is left out, unless the
+/// group is there too: its publications would be fetched from management.
 pub fn sync_interest_state(
     group: &Name,
     interest: &ndn_packet::Interest,
@@ -1001,7 +1001,7 @@ fn sync_interest_parts(
     // A node's name begins the name its publications are fetched by, so one
     // of this host's own names would be asked of its management.
     sv.map(|mut v| {
-        v.retain(|e| !e.name.is_host_scoped());
+        v.retain(|e| crate::protocol::takes_in(group, &e.name));
         (v, mappings)
     })
 }
@@ -1580,6 +1580,25 @@ mod tests {
                 "the group is told no such node"
             );
         }
+    }
+
+    /// A group that is itself on the link names its nodes there, and keeps
+    /// them — but for the names management answers.
+    #[test]
+    fn a_group_on_the_link_keeps_its_own_nodes() {
+        let group: Name = "/localhop/net/svs".parse().unwrap();
+        let raw = peer_sync_interest(
+            &group,
+            &[
+                ("/localhop/net/peer", 1),
+                ("/localhop/nfd/rib/register/x", 1),
+                ("/localhop", 1),
+                ("/localhost/net/peer", 1),
+            ],
+        );
+        let (vector, _) = parse_sync_interest(&group, &raw, V2).unwrap();
+        let names: Vec<String> = vector.iter().map(|e| e.name.to_string()).collect();
+        assert_eq!(names, ["/localhop/net/peer"]);
     }
 
     #[tokio::test]

@@ -316,10 +316,12 @@ pub struct FaceRights {
     /// May send management commands beyond registering its own names.
     pub manage: bool,
     /// May read this forwarder's management: its public datasets
-    /// (`faces/list`, `rib/list`, `security/identity-list`, …) and its
-    /// notification streams. They tell every face's address and every
-    /// program's prefixes, so an app that is only to carry packets and
-    /// register its own names has it `false`.
+    /// (`faces/list`, `rib/list`, `security/identity-list`, …), its
+    /// notification streams and its spans. They tell every face's address and
+    /// every program's prefixes, so an app that is only to carry packets and
+    /// register its own names has it `false`. What management serves to
+    /// operators or signers only (`security/memberships`, `ca/…`) is a
+    /// command, for `manage` to allow.
     pub reads: bool,
     /// The names it may register on itself, besides `local`.
     pub register: Arc<dyn FaceRegister>,
