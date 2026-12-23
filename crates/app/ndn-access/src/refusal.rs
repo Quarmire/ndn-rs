@@ -77,6 +77,21 @@ pub(crate) fn rotate_first(why: impl std::fmt::Display) -> Refused {
     )
 }
 
+/// `FixRequest` 71: RK6's readmission would not fit one trust-context version.
+pub(crate) fn too_many_readmits(count: usize, octets: usize, max: usize) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        71,
+        format!(
+            "too many policy and list versions signed by the lost key to keep before pin 9: \
+             the revocation cut would list {count} full Names ({octets} octets, at most {max} \
+             fit one context version); nothing was signed. Sign the revocation with RK3's \
+             checkpoints alone (the lost key's earlier versions then reach only devices that \
+             hold them already), or wait for pin 9's stream cuts, which keep them by tip"
+        ),
+    )
+}
+
 /// `Upgrade` 64: an unknown critical field in `ACL`.
 pub(crate) fn upgrade(typ: u64) -> Refused {
     refused(
@@ -183,6 +198,24 @@ pub(crate) fn not_held(want: &[ndn_packet::Name]) -> Refused {
         67,
         format!(
             "{} not held here yet; fetch it, then call wrap_pending (or try again)",
+            names.join(", ")
+        ),
+    )
+}
+
+/// `RetryLater` 67: `person`'s context was not refreshed within [`crate::REFRESH`], so
+/// `wrap_pending` wraps nothing to them (L3, "refreshed first"); names what to fetch.
+pub(crate) fn not_refreshed(person: &ndn_packet::Name) -> Refused {
+    let names: Vec<String> = crate::keys::context_want(person)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    refused(
+        NextStep::RetryLater,
+        67,
+        format!(
+            "{person}'s context was not refreshed recently; fetch {} with MustBeFresh, call \
+             Access::refreshed, then wrap_pending",
             names.join(", ")
         ),
     )

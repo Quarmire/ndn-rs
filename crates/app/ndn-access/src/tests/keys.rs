@@ -23,12 +23,10 @@ fn guesses(t_pub: &[u8; 32], lid: &[u8], avd: &[u8; 32], r: &[u8; 32]) -> Vec<[u
         }
         d.finalize()[..16].try_into().unwrap()
     };
-    let label: &[u8] = b"ndn-access/reader-tag/1";
     let mut out = vec![
         h(&[r]),
         h(&[t_pub, r]),
         h(&[r, t_pub]),
-        h(&[label, t_pub, r]),
         h(&[lid, r]),
         h(&[avd, r]),
         h(&[lid, avd, r]),
@@ -66,7 +64,7 @@ async fn ak1_reader_tags_link_nothing_and_the_aad_is_the_object_prefix() {
         // Only `t` (inside the sealed reader list) makes it: the owner side recomputes it.
         let rl = reader_list(&bob, c.version.name()).await;
         assert_eq!(
-            reader_tag_for(&rl.t, &w.p("bob").enc_now().public()).unwrap(),
+            reader_tag_for(rl.t.expose(), &w.p("bob").enc_now().public()).unwrap(),
             tag
         );
         tags.push(tag);
@@ -182,4 +180,21 @@ async fn ak2_a_relabelled_wrapped_refuses_15() {
         NextStep::FixRequest,
         15,
     );
+}
+
+/// A planted higher-version certificate of a reader's listed key that fails `resolve`
+/// (expired) does not hide the real one: certificates are tried newest first.
+#[tokio::test]
+async fn ak3_a_planted_newer_certificate_does_not_block_the_real_one() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let bob_pub = w.p("bob").enc_now().public();
+    let planted = w
+        .certify("bob", 0, &ndn_security::wrap_x25519(&bob_pub), 1)
+        .await;
+    laptop.insert(&[planted]);
+    match laptop.access.keys.current(&w.ns("bob")).await {
+        crate::keys::KeyAnswer::Key(k) => assert_eq!(k.public, bob_pub),
+        other => panic!("the real certificate resolves: {other:?}"),
+    }
 }

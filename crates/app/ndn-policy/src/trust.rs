@@ -7,8 +7,8 @@ use ndn_object::{KIND_DATA_MIN, envelope};
 use ndn_packet::{Data, Interest, Name, SignatureType};
 use ndn_refusal::Refused;
 use ndn_security::{
-    Candidate, Ed25519Verifier, KeyRole, RecordBound, TrustError, ValidationResult, Validator,
-    VerifyOutcome,
+    Candidate, Ed25519Verifier, InterestValidationOutcome, KeyRole, RecordBound, TrustError,
+    ValidationResult, Validator, VerifyOutcome,
 };
 use ndn_signer::BoxFuture;
 use sha2::{Digest, Sha256};
@@ -49,9 +49,10 @@ pub trait Trust: Send + Sync {
     fn authenticate<'a>(&'a self, data: &'a Bytes) -> BoxFuture<'a, TrustVerdict>;
     /// The authentic signer of any packet that is not a version (hold proofs, HP1): a Data
     /// through the validator's durable path (no `OBJECT` reading, no `O_WSEQ`), or a signed
-    /// Interest signed by an Ed25519 key whose certificate is held and valid now, whose
-    /// person's held context certifies it and does not revoke it. No schema walk: an
-    /// Interest is signed under another device's name.
+    /// Interest signed by an Ed25519 key whose chain walks, through certificates held, to
+    /// an anchor of its person's held context (that context certifies the key), whose
+    /// certificate is valid now and which that context does not revoke. No schema walk on
+    /// the Interest's own Name: an Interest is signed under another device's name.
     fn authenticate_packet<'a>(&'a self, wire: &'a Bytes) -> BoxFuture<'a, TrustVerdict>;
     /// Moves whenever step 2 may change for that key (its chain, its context; schema and
     /// anchor changes move all).
@@ -141,9 +142,13 @@ impl ValidatorTrust {
         }
     }
 
-    /// The signer of a signed Interest: Ed25519 under the KeyLocator's key K, K's
-    /// certificate held and valid now, a held context certifying K and not revoking it.
-    fn packet_interest(&self, wire: &Bytes) -> TrustVerdict {
+    /// The signer of a signed Interest: Ed25519 under the KeyLocator's key K, whose chain
+    /// walks, through certificates held (never fetched), to an anchor of the held context
+    /// governing K's device under that context's schema and certification rules (so the
+    /// context certifies K, not merely a Name under its namespace, and an unverified
+    /// certificate anyone may have served counts only once that walk vouches for it), valid
+    /// now, and neither K nor its certificate revoked by that context.
+    async fn packet_interest(&self, wire: &Bytes) -> TrustVerdict {
         let Ok(i) = Interest::decode(wire.clone()) else {
             return TrustVerdict::Refused(refusal::malformed("an Interest that does not decode"));
         };
@@ -163,9 +168,6 @@ impl ValidatorTrust {
                 "its KeyLocator names no key",
             ));
         };
-        let Some(cert) = self.validator.cert_cache().get(&key) else {
-            return TrustVerdict::Unproven(vec![(*key).clone()]);
-        };
         let key = (*key).clone();
         let Some(ctx) = self.validator.keyring().held_for(&key) else {
             return TrustVerdict::Refused(refusal::foreign_key(
@@ -173,22 +175,43 @@ impl ValidatorTrust {
                 "no held context certifies the key",
             ));
         };
-        if ctx.is_revoked(&key) || ctx.is_revoked(&cert.name) {
+        if ctx.is_revoked(&key) {
             return TrustVerdict::Refused(refusal::revoked(&name));
-        }
-        if !cert.is_valid_at(self.now_ms().saturating_mul(1_000_000)) {
-            return TrustVerdict::Refused(refusal::bad_signature(
-                &name,
-                "the key's certificate is not valid now",
-            ));
         }
         let (Some(region), Some(sig)) = (i.signed_region(), i.sig_value()) else {
             return TrustVerdict::Refused(refusal::bad_signature(&name, "it is not signed"));
         };
-        if Ed25519Verifier.verify_sync(&region, sig, &cert.public_key) != VerifyOutcome::Valid {
+        match self
+            .validator
+            .validate_interest_cached_as(&i, &device_of(&key))
+            .await
+        {
+            (InterestValidationOutcome::Valid, _) => {}
+            (InterestValidationOutcome::Pending, missing) => {
+                return TrustVerdict::Unproven(vec![missing.map_or(key, |m| (*m).clone())]);
+            }
+            (InterestValidationOutcome::Invalid(e), _) => {
+                return TrustVerdict::Refused(map(&name, &e));
+            }
+        }
+        // The walk verified the signature under a certificate of K it vouched for; one
+        // public key verifies it, so the first held certificate of K that does is that one.
+        let now = self.now_ms().saturating_mul(1_000_000);
+        let Some(cert) = self.validator.cert_cache().all(&key).into_iter().find(|c| {
+            Ed25519Verifier.verify_sync(&region, sig, &c.public_key) == VerifyOutcome::Valid
+        }) else {
             return TrustVerdict::Refused(refusal::bad_signature(
                 &name,
                 "the signature does not verify under the key's certificate",
+            ));
+        };
+        if ctx.is_revoked(&cert.name) {
+            return TrustVerdict::Refused(refusal::revoked(&name));
+        }
+        if !cert.is_valid_at(now) {
+            return TrustVerdict::Refused(refusal::bad_signature(
+                &name,
+                "the key's certificate is not valid now",
             ));
         }
         TrustVerdict::Ok(Signer {
@@ -321,7 +344,7 @@ impl Trust for ValidatorTrust {
         Box::pin(async move {
             match wire.first() {
                 Some(&0x06) => self.packet_data(wire).await,
-                Some(&0x05) => self.packet_interest(wire),
+                Some(&0x05) => self.packet_interest(wire).await,
                 _ => TrustVerdict::Refused(refusal::malformed(
                     "a packet to authenticate is neither a Data nor an Interest",
                 )),

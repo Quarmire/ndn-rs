@@ -1,19 +1,19 @@
-//! The owner's re-key on device revocation: RK4 (`reissue`) and RK5 (`reversion`). RK1–RK3,
-//! RK6 and RK7 are the root device's flow around them (ndn-namespace's run, and the sim
-//! driver at stage 4).
+//! The owner's re-key on device revocation: RK4 (`reissue`), RK5 (`reversion`) and RK6's
+//! readmission (`readmits`). RK1–RK3, RK6's signing and RK7 are the root device's flow
+//! around them (ndn-namespace's run, and the sim driver at stage 4).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ndn_object::{Draft, KIND_KEY, Oid, Value, VersionName};
+use ndn_object::{Draft, KIND_ACL, KIND_KEY, KIND_POL, Oid, Value, VersionName};
 use ndn_packet::Name;
-use ndn_policy::{PolicyBody, PolicyId};
-use ndn_refusal::Refused;
+use ndn_policy::{PolicyBody, PolicyId, Verdict};
+use ndn_refusal::{NextStep, Refused};
 use ndn_security::{PersonEncKey, RecordBound};
 
 use crate::keys::Reader;
 use crate::lists::{Changed, intersect};
 use crate::wire::{KeyName, ListName, key_list_prefix};
-use crate::{Access, Got, refusal};
+use crate::{Access, Got, is, refusal};
 
 /// What `reissue` did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +30,11 @@ const PARENTS: usize = 8;
 /// The most checkpoint versions RK5 walks down to RK3's sources, per policy.
 const SOURCES_MAX: usize = 4096;
 
+/// The most octets of CutExact entries RK6's cut may carry: one trust-context version is one
+/// packet (≈ 64 KiB), and the rest of it (anchors, revocations, schema, other cuts) needs
+/// room. ≈ 500 full Names of `pol` or `acl` versions.
+const READMIT_OCTETS: usize = 48 * 1024;
+
 /// A full Name without its implicit digest.
 fn bare(full: &Name) -> Name {
     match full.components().last() {
@@ -41,6 +46,42 @@ fn bare(full: &Name) -> Name {
 }
 
 impl Access {
+    /// RK6's readmission: the full Names `N+1`'s revocation cut lists by CutExact, so they
+    /// stay fetchable as content across forwarders holding `N+1` (D4.7): `checkpoints` (RK3's
+    /// tops, full Names, the hold's manifest), then every `pol` and `acl` version held here
+    /// that `Policy::recorded_kind` shows a key of the run signed before its bound. K4 keeps
+    /// the run keys' versions out of force; the listing only lets them cross. Refused
+    /// `FixRequest` 71, nothing signed, when the listing would not fit one context version.
+    pub fn readmits(
+        &self,
+        revoking: &[([u8; 32], RecordBound)],
+        checkpoints: &[Name],
+    ) -> Result<Vec<Name>, Refused> {
+        let mut seen: BTreeSet<Name> = checkpoints.iter().cloned().collect();
+        let mut out: Vec<Name> = checkpoints.to_vec();
+        let store = self.objects.store();
+        for (k, bound) in revoking {
+            for kind in [KIND_POL, KIND_ACL] {
+                for bare in self.policy.recorded_kind(k, *bound, kind) {
+                    for full in store.held(&bare) {
+                        if seen.insert(full.clone()) {
+                            out.push(full);
+                        }
+                    }
+                }
+            }
+        }
+        let octets: usize = out.iter().map(|n| n.encode_to_tlv().len() + 4).sum();
+        if octets > READMIT_OCTETS {
+            return Err(refusal::too_many_readmits(
+                out.len(),
+                octets,
+                READMIT_OCTETS,
+            ));
+        }
+        Ok(out)
+    }
+
     /// RK4: re-sign every key packet of this person that a key of the run signed before its
     /// bound, at the same prefix with its `WRAPPED` unchanged, naming an in-force head of its
     /// policy signed outside the run. No unwrap, no CK.
@@ -152,7 +193,8 @@ impl Access {
                 new_own.key
             )));
         }
-        let mut out = Vec::new();
+        // Every policy's readers first, so a wait signs nothing anywhere.
+        let mut work = Vec::new();
         for p in self.policy.policies().into_iter().filter(|p| p.owner == me) {
             let heads = self.heads(&p).await?;
             let tops: Vec<Name> = Access::acls(&heads).into_iter().flatten().collect();
@@ -169,15 +211,40 @@ impl Access {
             let mut added = BTreeSet::new();
             for s in &sources {
                 let a = ListName::parse(s)?;
-                // A source list no device here can open contributes no reader.
-                if let Ok(Got::Yes((set, add))) =
-                    self.list_readers(&a, |_| refusal::grant_missing("")).await
-                {
-                    sets.push(set);
-                    added.extend(add);
+                // Only a source a run key signed after its bound contributes no reader: its
+                // own packet was not adopted (RK4) and it is refused `AskOwner` 38, so no
+                // device here can open it. Dropping any other would enlarge the intersection
+                // and undo a concurrent removal (L5): a wait or another error fails.
+                let unopened = std::sync::atomic::AtomicBool::new(false);
+                let got = self
+                    .list_readers(&a, |_| {
+                        unopened.store(true, std::sync::atomic::Ordering::Relaxed);
+                        refusal::grant_missing(format_args!("no packet of this person under {s}"))
+                    })
+                    .await;
+                match got {
+                    Ok(Got::Yes((set, add))) => {
+                        sets.push(set);
+                        added.extend(add);
+                    }
+                    Ok(Got::Want(w)) => return Err(refusal::not_held(&w)),
+                    Err(e) if is(&e, NextStep::AskOwner, 38) => {}
+                    Err(e) => {
+                        let run_signed = unopened.load(std::sync::atomic::Ordering::Relaxed)
+                            && matches!(
+                                self.policy.judge(&VersionName::parse(s.clone())?).await,
+                                Verdict::Refused(r) if is(&r, NextStep::AskOwner, 38)
+                            );
+                        if !run_signed {
+                            return Err(e);
+                        }
+                    }
                 }
             }
-            let readers = intersect(&sets, &added);
+            work.push((p, heads, tops, intersect(&sets, &added)));
+        }
+        let mut out = Vec::new();
+        for (p, heads, tops, readers) in work {
             let pv = heads[0].0.clone();
             // Links: groups of ≤ 8 of the tops' lists, each a list version with only O's
             // packet; A′ names the links (or the lists, up to 8).

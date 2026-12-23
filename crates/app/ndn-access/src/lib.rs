@@ -58,6 +58,8 @@ pub struct Access {
     pub(crate) opener: Arc<dyn KeyOpener>,
     instance: [u8; 16],
     claims: Mutex<HashMap<Name, Claim>>,
+    /// When a caller last refreshed each person's context (`Access::refreshed`, ms; L3).
+    pub(crate) refreshed: Mutex<HashMap<Name, u64>>,
     pub(crate) held: held::State,
 }
 
@@ -90,6 +92,7 @@ impl Access {
             opener,
             instance,
             claims: Mutex::new(HashMap::new()),
+            refreshed: Mutex::new(HashMap::new()),
             held: held::State::default(),
         })
     }

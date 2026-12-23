@@ -198,7 +198,11 @@ async fn ao2_a_k_signed_list_version_still_gives_t_pub() {
         .await
         .unwrap();
     assert!(!re.resigned.is_empty(), "{re:?}");
-    let ctx = w.revoke_device("alice", "tablet", &tops, |_| {});
+    let listed = phone
+        .access
+        .readmits(&[run(&tablet_key, 2_000_000)], &tops)
+        .unwrap();
+    let ctx = w.revoke_device("alice", "tablet", &listed, |_| {});
     phone.adopt(&ctx);
     // The device that recorded A (before the revocation).
     bob.adopt(&ctx);

@@ -898,6 +898,57 @@ async fn a_cut_lists_its_namespaces_policy_versions_exactly() {
     ));
 }
 
+/// ac13 (SHAPES-DATA-CORE §13.4 RK6): the owner's re-key lists the reader
+/// list versions its revoked key signed before the bound by full name, so
+/// they still cross forwarders as content (D4.7). An exact name under the
+/// namespace's `32=acl` is accepted; a range or a tip there is refused, and
+/// `32=key` / `32=cap` names stay refused.
+#[tokio::test]
+async fn a_cut_lists_its_namespaces_acl_versions_exactly_only() {
+    let root_dev = RootDevice::new().await;
+    let ctx = open(&root_dev.held());
+    let adding = [phone()];
+    let keyword = |ns: &str, kw: &'static [u8]| {
+        n(ns).append_component(NameComponent::keyword(Bytes::from_static(kw)))
+    };
+
+    let mut cut = tip_cut_of(&phone(), 4, PHONE_SEED);
+    assert!(
+        cut.readmit(full_under(&keyword("/home/bob", b"acl"), 9))
+            .unwrap()
+    );
+    ndn_cert::check_cut(&ctx, &adding, &cut).unwrap();
+
+    for outside in [
+        full_under(&keyword("/home/bob", b"key"), 9),
+        full_under(&keyword("/home/bob", b"cap"), 9),
+        full_under(&keyword("/home/alice", b"acl"), 9),
+    ] {
+        let mut cut = tip_cut_of(&phone(), 4, PHONE_SEED);
+        assert!(cut.readmit(outside.clone()).unwrap());
+        assert!(
+            matches!(
+                ndn_cert::check_cut(&ctx, &adding, &cut),
+                Err(BumpError::CutOutsideLog { .. })
+            ),
+            "{outside}"
+        );
+    }
+    let acl = keyword("/home/bob", b"acl").append("l");
+    let mut tip_there = RevocationCut::new(phone());
+    tip_there.add_tip(&acl, 3, [3; 32]);
+    tip_there.set_key_digest(public_key_digest(&public_key(PHONE_SEED)));
+    let mut range_there = RevocationCut::new(phone());
+    range_there.add_run(&acl, 1, 3);
+    range_there.set_key_digest(public_key_digest(&public_key(PHONE_SEED)));
+    for cut in [tip_there, range_there] {
+        assert!(matches!(
+            ndn_cert::check_cut(&ctx, &adding, &cut),
+            Err(BumpError::CutOutsideLog { .. })
+        ));
+    }
+}
+
 /// A tip names a log of the revoked key's own device: one under another
 /// device's log, outside the log, or above it is refused before anything is
 /// signed, with the name, the log, and what to do — in a revocation, and

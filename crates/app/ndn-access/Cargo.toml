@@ -21,6 +21,7 @@ sha2         = { workspace = true }
 parking_lot  = { workspace = true }
 tracing      = { workspace = true }
 getrandom    = { workspace = true }
+zeroize      = "1.5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ndn-packet = { workspace = true, features = ["std"] }

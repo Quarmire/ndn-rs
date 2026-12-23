@@ -178,7 +178,8 @@ pub enum BumpError {
     },
     #[error(
         "the revocation cut of {key} names {name}, which is not in the key's device log {log}: \
-         a cut accepts only log entries its device published (`<device>/32=log/...`); make the \
+         a cut accepts only log entries its device published (`<device>/32=log/...`), and by \
+         exact full name only the namespace's `32=pol` and `32=acl` versions; make the \
          cut again from what the device holds verified (the data layer's `cut` of the key)"
     )]
     CutOutsideLog {
@@ -682,13 +683,22 @@ pub fn check_cut(
 /// the policy owner's revoke flow lists its checkpoint versions there
 /// (SHAPES-DATA-CORE §13.3 D3.9 step 4). Those are signed by unrevoked
 /// keys, so the listing re-admits nothing the revoked key signed;
-/// `ndn-policy` reads it as the hold's manifest.
+/// `ndn-policy` reads it as the hold's manifest. An exact name may also be
+/// an `acl` version of `namespace` (`<namespace>/32=acl/…`, §13.4 RK6):
+/// the owner's re-key lists the reader-list versions the revoked key signed
+/// before the bound, by full name only (never a range or a tip), so they
+/// still cross forwarders as content (D4.7). It puts none of them in force:
+/// ndn-policy's K4 keeps a list version of a revoked key out of force, and
+/// `recorded_kind` limits the listing to versions recorded before the bound.
 pub(crate) fn check_cut_names(namespace: &Name, cut: &RevocationCut) -> Result<(), BumpError> {
     let key = cut.key();
     let log = device_log_of(key);
-    let pol = namespace
-        .clone()
-        .append_component(NameComponent::keyword(Bytes::from_static(b"pol")));
+    let keyword = |kw: &'static [u8]| {
+        namespace
+            .clone()
+            .append_component(NameComponent::keyword(Bytes::from_static(kw)))
+    };
+    let (pol, acl) = (keyword(b"pol"), keyword(b"acl"));
     let outside = |name: &Name| BumpError::CutOutsideLog {
         key: key.to_string(),
         name: name.to_string(),
@@ -705,7 +715,7 @@ pub(crate) fn check_cut_names(namespace: &Name, cut: &RevocationCut) -> Result<(
         }
     }
     for name in cut.exact() {
-        if !name.has_prefix(&log) && !name.has_prefix(&pol) {
+        if !name.has_prefix(&log) && !name.has_prefix(&pol) && !name.has_prefix(&acl) {
             return Err(outside(name));
         }
     }

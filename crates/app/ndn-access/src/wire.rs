@@ -14,6 +14,7 @@ use ndn_security::RecipientKey;
 use ndn_signer::OpenedKey;
 use ndn_tlv::{TlvReader, TlvWriter};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::refusal::{malformed, not_key_packet, upgrade};
 
@@ -162,10 +163,10 @@ impl ReaderEntry {
 
 /// `A_READERS`' plaintext: the tag-key secret `t`, the key Name `O`'s own packet is wrapped
 /// to, then the readers sorted by person Name.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ReaderList {
-    /// The tag-key secret.
-    pub t: [u8; 32],
+    /// The tag-key secret (zeroized on drop).
+    pub t: RecipientKey,
     /// `O`'s key Name its own packet is wrapped to.
     pub own_key: Name,
     pub readers: Vec<ReaderEntry>,
@@ -180,29 +181,28 @@ impl std::fmt::Debug for ReaderList {
     }
 }
 
-/// Clear a secret this crate held for one call (V3).
-pub(crate) fn wipe(b: &mut [u8]) {
-    b.fill(0);
-    std::hint::black_box(b);
-}
-
-impl Drop for ReaderList {
-    fn drop(&mut self) {
-        wipe(&mut self.t);
+impl PartialEq for ReaderList {
+    fn eq(&self, o: &Self) -> bool {
+        self.t.expose() == o.t.expose() && self.own_key == o.own_key && self.readers == o.readers
     }
 }
 
+impl Eq for ReaderList {}
+
 impl ReaderList {
-    /// The plaintext octets.
-    pub fn encode(&self) -> Result<Vec<u8>, Refused> {
+    /// The plaintext octets, in zeroizing storage (V3): `t` is written straight into it.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, Refused> {
         self.check(None)?;
         let mut w = TlvWriter::new();
-        w.write_raw(&self.t);
         w.write_raw(&name_tlv(&self.own_key));
         for e in &self.readers {
             e.encode(&mut w);
         }
-        Ok(w.finish().to_vec())
+        let rest = w.finish();
+        let mut out = Zeroizing::new(Vec::with_capacity(32 + rest.len()));
+        out.extend_from_slice(self.t.expose());
+        out.extend_from_slice(&rest);
+        Ok(out)
     }
 
     /// Decode the plaintext of the list version of `owner` whose `A_TAG_KEY` is `t_pub`.
@@ -212,8 +212,9 @@ impl ReaderList {
                 "A_READERS' plaintext is shorter than its tag-key secret",
             ));
         }
-        let mut t = [0u8; 32];
+        let mut t = Zeroizing::new([0u8; 32]);
         t.copy_from_slice(&plain[..32]);
+        let t = RecipientKey::from_bytes(*t);
         let mut r = TlvReader::new(Bytes::copy_from_slice(&plain[32..]));
         let own_key = read_name(&mut r, "A_READERS' own key Name")?;
         let mut readers = Vec::new();
@@ -235,7 +236,7 @@ impl ReaderList {
             readers,
         };
         out.check(Some(owner))?;
-        if RecipientKey::from_bytes(out.t).public() != *t_pub {
+        if out.t.public() != *t_pub {
             return Err(malformed(
                 "A_READERS' tag-key secret is not the secret of the version's A_TAG_KEY",
             ));
@@ -282,25 +283,29 @@ pub struct Acl {
 impl Acl {
     /// Seal `readers` under `ck` for the list version whose object prefix is `prefix`.
     pub fn seal(ck: &OpenedKey, prefix: &Name, readers: &ReaderList) -> Result<Acl, Refused> {
-        let tag_key = RecipientKey::from_bytes(readers.t).public();
-        let mut plain = readers.encode()?;
-        let sealed = ck.seal(&plain, &name_tlv(prefix));
-        wipe(&mut plain);
+        let plain = readers.encode()?;
         Ok(Acl {
-            tag_key,
-            readers: sealed,
+            tag_key: readers.t.public(),
+            readers: ck.seal(&plain, &name_tlv(prefix)),
             unknown: Vec::new(),
         })
     }
 
-    /// Open `A_READERS` with `ck`; the AAD is the list version's object prefix Name TLV.
+    /// `A_READERS`' plaintext, opened with `ck` into zeroizing storage; the AAD is the list
+    /// version's object prefix Name TLV.
+    pub(crate) fn open_plain(
+        &self,
+        ck: &OpenedKey,
+        list: &ListName,
+    ) -> Result<Zeroizing<Vec<u8>>, Refused> {
+        ck.open(&self.readers, &name_tlv(&list.prefix()))
+            .map(Zeroizing::new)
+            .map_err(|_| malformed("A_READERS does not open under the version's content key"))
+    }
+
+    /// Open `A_READERS` with `ck` (into zeroizing storage) and decode it.
     pub fn open(&self, ck: &OpenedKey, list: &ListName) -> Result<ReaderList, Refused> {
-        let mut plain = ck
-            .open(&self.readers, &name_tlv(&list.prefix()))
-            .map_err(|_| malformed("A_READERS does not open under the version's content key"))?;
-        let out = ReaderList::decode(&plain, &list.owner, &self.tag_key);
-        wipe(&mut plain);
-        out
+        ReaderList::decode(&self.open_plain(ck, list)?, &list.owner, &self.tag_key)
     }
 
     /// The `ACL` TLV.

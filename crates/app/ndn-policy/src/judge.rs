@@ -308,9 +308,9 @@ impl Policy {
             }
             d310 = true;
         }
-        // Scope applies to data kinds only: acl and key versions are bound to their policy
-        // by P_ACL (D4.2).
-        if v.kind >= KIND_DATA_MIN {
+        // Scope applies to every kind but acl and key, which are bound to their policy by
+        // P_ACL (D4.2).
+        if v.kind != KIND_ACL && v.kind != KIND_KEY {
             let scope: Vec<Name> = refs.iter().flat_map(|b| b.scope.iter().cloned()).collect();
             if !covers(&scope, &v.v.pid()) {
                 return refused(refusal::out_of_scope(name));

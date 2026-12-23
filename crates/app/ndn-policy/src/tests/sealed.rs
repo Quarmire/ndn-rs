@@ -1,11 +1,11 @@
-//! pw3, pj9, pj10, pa38, pa39: access lists in `ndn-policy` (stage 4): `P_ACL`'s owner,
+//! pw3, pj9, pj10, pa58, pa59: access lists in `ndn-policy` (stage 4): `P_ACL`'s owner,
 //! the sealed-version step (J1), step 4's scope for data kinds only, lists and `P_KEEP` in
 //! merges (P1, P2), and A4 extended to `acl` and `key`.
 
 use bytes::Bytes;
 use ndn_object::{
-    Draft, KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Oid, VERSION_DIGEST, Value,
-    VersionName,
+    Draft, KIND_ACL, KIND_CAP, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Oid, VERSION_DIGEST,
+    Value, VersionName,
 };
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::NextStep::{AskOwner, FixRequest};
@@ -271,6 +271,18 @@ async fn pj10_scope_applies_to_data_kinds_only() {
     .await;
     assert!(!a.pid().has_prefix(&photos.pid()), "lid outside P_SCOPE");
     assert!(valid(&d.judge(&a).await), "acl outside scope");
+    // Only acl and key are exempt: a cap version outside scope is refused 36.
+    let cap = put(
+        &owner,
+        &pv,
+        Some(oid(&n("/o"), "caps")),
+        KIND_CAP,
+        Vec::new(),
+        Value::Plain(Bytes::from_static(b"c")),
+    )
+    .await;
+    let _ = d.admit(&owner.wire(cap.name())).await;
+    refused(&d.judge(&cap).await, AskOwner, 36);
     assert!(valid(&d.judge(&k).await), "key outside scope");
     let bob = Pen::new(&pp.bob);
     let (x, xw) = bob.data(&pv, &oid(&n("/bob"), "x"), b"x").await;
@@ -279,7 +291,7 @@ async fn pj10_scope_applies_to_data_kinds_only() {
 }
 
 #[tokio::test]
-async fn pa38_lists_and_keep_in_merges() {
+async fn pa58_lists_and_keep_in_merges() {
     let s = setup().await;
     let S { pp, owner, p, .. } = &s;
     let laptop = Device::new(pp, &pp.k1).await;
@@ -363,7 +375,7 @@ async fn pa38_lists_and_keep_in_merges() {
     assert_eq!(cb.keep, Some(keep(3, 300, false)));
 }
 
-/// pa39 under `caps`: a key-packet flood by a revoked key, the separate caps, the `acl`
+/// pa59 under `caps`: a key-packet flood by a revoked key, the separate caps, the `acl`
 /// bodies A4 keeps, the root's run bodies and `P_ACL` in `pol` tombstones.
 async fn a4_extended(caps: Caps) {
     let s = setup().await;
@@ -501,7 +513,7 @@ async fn a4_extended(caps: Caps) {
 }
 
 #[tokio::test]
-async fn pa39_a4_extended_to_acl_and_key() {
+async fn pa59_a4_extended_to_acl_and_key() {
     a4_extended(Caps {
         tombs_per_key: 64,
         verified_per_key: 16,
@@ -510,19 +522,19 @@ async fn pa39_a4_extended_to_acl_and_key() {
     .await;
 }
 
-/// pa39 at the spec's caps (70,000 key versions against 65,536): release mode only. Run
+/// pa59 at the spec's caps (70,000 key versions against 65,536): release mode only. Run
 /// with `cargo test --release -p ndn-policy --lib -- --ignored default_caps`.
 #[tokio::test]
 #[ignore = "release mode at Caps::DEFAULT: cargo test --release -p ndn-policy --lib -- --ignored default_caps"]
-async fn pa39_at_default_caps() {
+async fn pa59_at_default_caps() {
     a4_extended(Caps::DEFAULT).await;
 }
 
-/// pa38, P1: a merge whose parents name `A′` and another list `B` passes with `P_ACL` = `A′`
+/// pa58, P1: a merge whose parents name `A′` and another list `B` passes with `P_ACL` = `A′`
 /// when `A′` supersedes `B` (a list supersedes itself; RK5's second round); a parent
 /// without a list still counts as different, so `A′` must then be reached too.
 #[test]
-fn pa38_a_list_supersedes_itself() {
+fn pa58_a_list_supersedes_itself() {
     use crate::lineage::{supersedes, to_reach};
     let (a, b) = (n("/o/a"), n("/o/b"));
     let parents = |x: &Name| (*x == a).then(|| vec![b.clone()]);

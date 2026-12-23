@@ -33,7 +33,7 @@ fn entry(p: &str, key: &str, from: From) -> ReaderEntry {
 fn readers(t: &RecipientKey, mut rs: Vec<ReaderEntry>) -> ReaderList {
     rs.sort_by(|a, b| a.person.cmp(&b.person));
     ReaderList {
-        t: *t.expose(),
+        t: t.clone(),
         own_key: n("/alice/32=enc/KEY/o"),
         readers: rs,
     }
@@ -55,6 +55,21 @@ fn tlv(t: u64, v: &[u8]) -> Vec<u8> {
 
 fn acl_of(fields: &[Vec<u8>]) -> Bytes {
     tlv(ACL, &fields.concat()).into()
+}
+/// V3: the tag-key secret and the `A_READERS` plaintext stay in zeroizing storage end to end
+/// (type-level: the encoded and the opened plaintext are `Zeroizing`, `t` a `RecipientKey`).
+#[test]
+fn aw1_plaintexts_and_t_are_zeroizing() {
+    let t = RecipientKey::generate();
+    let rl = readers(&t, vec![entry("/bob", "/bob/32=enc/KEY/b", From::Now)]);
+    let _: &RecipientKey = &rl.t;
+    let plain: zeroize::Zeroizing<Vec<u8>> = rl.encode().unwrap();
+    let k = ck();
+    let acl = Acl::seal(&k, &list().prefix(), &rl).unwrap();
+    let opened: zeroize::Zeroizing<Vec<u8>> = acl.open_plain(&k, &list()).unwrap();
+    assert_eq!(*opened, *plain);
+    let back = acl.open(&k, &list()).unwrap();
+    assert_eq!(back.t.expose(), t.expose());
 }
 
 #[test]

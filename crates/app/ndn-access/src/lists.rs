@@ -209,7 +209,7 @@ impl Access {
         let lid = lid_of(p);
         let me = self.person().clone();
         let rl = ReaderList {
-            t: *plan.t.expose(),
+            t: plan.t.clone(),
             own_key: plan.own.key.clone(),
             readers: plan.entries.clone(),
         };
@@ -539,7 +539,7 @@ impl Access {
                     continue;
                 }
             };
-            let tag = reader_tag_for(&rl.t, &public)?;
+            let tag = reader_tag_for(rl.t.expose(), &public)?;
             if !self.objects.store().held(&old.key_prefix(&tag)).is_empty() {
                 continue;
             }
@@ -556,8 +556,26 @@ impl Access {
         Ok((made, left))
     }
 
+    /// Record that the caller refreshed `person`'s context just now (fetched it with
+    /// MustBeFresh and adopted the result): for [`REFRESH`], `wrap_pending` may wrap to the
+    /// key it lists (L3, "refreshed first"). In memory only.
+    pub fn refreshed(&self, person: &Name) {
+        let now = self.now();
+        self.refreshed.lock().insert(person.clone(), now);
+    }
+
+    /// Whether `person`'s context was refreshed within [`REFRESH`].
+    fn fresh(&self, person: &Name) -> bool {
+        let now = self.now();
+        self.refreshed
+            .lock()
+            .get(person)
+            .is_some_and(|t| now.saturating_sub(*t) <= REFRESH)
+    }
+
     /// L3, L4: wrap the current list's CK to listed readers that lack a packet, only to the
-    /// key Name the version records while it is still their current, unrevoked key; then the
+    /// key Name the version records while it is still their current, unrevoked key in a
+    /// context the caller refreshed within [`REFRESH`] ([`Access::refreshed`]); then the
     /// history packets left.
     pub async fn wrap_pending(&self, p: &PolicyId) -> Result<Changed, Refused> {
         self.owner_only(p)?;
@@ -606,7 +624,7 @@ impl Access {
                 ));
                 continue;
             }
-            let tag = match reader_tag_for(&rl.t, &current.public) {
+            let tag = match reader_tag_for(rl.t.expose(), &current.public) {
                 Ok(t) => t,
                 Err(err) => {
                     pending.push((e.person.clone(), err));
@@ -614,6 +632,11 @@ impl Access {
                 }
             };
             if !self.objects.store().held(&list.key_prefix(&tag)).is_empty() {
+                continue;
+            }
+            // L3 "refreshed first": wrap only to a key from a context refreshed recently.
+            if !self.fresh(&e.person) {
+                pending.push((e.person.clone(), refusal::not_refreshed(&e.person)));
                 continue;
             }
             match ck.wrap_to(&current.public, &list.key_prefix(&tag).encode_to_tlv()) {
@@ -627,6 +650,12 @@ impl Access {
         let mut history_pending = 0;
         for e in &rl.readers {
             if e.from == From::Now || e.key.is_empty() {
+                continue;
+            }
+            if !self.fresh(&e.person) {
+                if !pending.iter().any(|(p, _)| *p == e.person) {
+                    pending.push((e.person.clone(), refusal::not_refreshed(&e.person)));
+                }
                 continue;
             }
             let (_, left) = self

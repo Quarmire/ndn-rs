@@ -6,17 +6,18 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_object::{KeepPolicy, Value, VersionName, envelope};
-use ndn_packet::encode::DataBuilder;
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Name};
 use ndn_policy::{Keep, PolicyBody, PolicyId};
 use ndn_refusal::{NextStep, Refused};
+use ndn_security::{Certificate, Ed25519Signer};
 use ndn_signer::{LocalSigner, PacketSigner};
 
 use super::assert_reason;
 use super::world::*;
 use crate::HoldProof;
 use crate::held::rank;
-use crate::wire::{decode_held, encode_held};
+use crate::wire::{AskName, NONCE_LEN, decode_held, encode_held};
 
 /// A device Name from its key Name (`…/KEY/<i>` dropped).
 fn device_name(key: &Name) -> Name {
@@ -437,7 +438,7 @@ async fn ah3_ask_budget() {
     let count = || {
         bl.access
             .held
-            .evaluations
+            .judged
             .load(std::sync::atomic::Ordering::SeqCst)
     };
     let before = count();
@@ -453,4 +454,204 @@ async fn ah3_ask_budget() {
     set_clock(clock() + 60_000);
     let (ask, _) = al.access.ask(&v, &dev(&bl)).await.unwrap();
     assert!(bl.access.answer(&ask, 2).await.unwrap().is_some());
+
+    // 256 asks a minute per face, whatever keys they claim: the 257th, though from a key
+    // with budget left, gets no answer there; another face still answers it.
+    for i in 0..256u32 {
+        let key: ndn_packet::Name = format!("/junk{i}/KEY/1").parse().unwrap();
+        let junk = Ed25519Signer::from_seed(&[1u8; 32], key);
+        let ask = ask_signed(junk, &bl, &v, i as u8).await;
+        assert!(bl.access.answer(&ask, 9).await.unwrap().is_none());
+    }
+    let (ask, _) = al.access.ask(&v, &dev(&bl)).await.unwrap();
+    assert!(bl.access.answer(&ask, 9).await.unwrap().is_none());
+    assert!(bl.access.answer(&ask, 10).await.unwrap().is_some());
+}
+
+/// An ask for `v` to `holder`, signed by `signer` (whatever its certificate).
+async fn ask_signed(signer: Ed25519Signer, holder: &Dev, v: &VersionName, nonce: u8) -> Bytes {
+    let a = AskName {
+        holder: dev(holder),
+        version: v.clone(),
+        nonce: [nonce; NONCE_LEN],
+    };
+    LocalSigner::new(Arc::new(signer))
+        .sign_interest(
+            InterestBuilder::new(a.name())
+                .must_be_fresh()
+                .lifetime(Duration::from_secs(4)),
+        )
+        .await
+        .unwrap()
+}
+
+/// HP3 over F1: an ask signed by a key whose certificate is self-signed and held only
+/// unverified, under a holder's namespace, is not authenticated and gets no answer; a
+/// certified asker still does.
+#[tokio::test]
+async fn ah4_ask_by_an_unvouched_certificate() {
+    let w = World::new().await;
+    let al = w.device("alice", "laptop").await;
+    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let v = al
+        .put(
+            &pv,
+            Some(oid(al.person(), "doc")),
+            vec![],
+            payload(1, 9_000),
+        )
+        .await
+        .unwrap();
+    let bl = w.device("bob", "laptop").await;
+    bl.take(&al, &w.ns("alice")).await;
+
+    let k = n("/alice/admin/x/KEY/9");
+    let mallory = Ed25519Signer::from_seed(&[9u8; 32], k.clone());
+    let cert = ndn_security::encode_cert_data(
+        &k.clone().append("self").append_version(1),
+        &mallory.public_key_bytes(),
+        &mallory,
+        0,
+        u64::MAX,
+    )
+    .await
+    .unwrap();
+    let cert = Certificate::decode(&Data::decode(cert).unwrap()).unwrap();
+    assert!(bl.validator.cert_cache().insert_unverified(cert));
+    let ask = ask_signed(mallory, &bl, &v, 7).await;
+    assert!(bl.policy.authenticate_packet(&ask).await.is_err());
+    assert!(bl.access.answer(&ask, 1).await.unwrap().is_none());
+
+    let (ask, _) = al.access.ask(&v, &dev(&bl)).await.unwrap();
+    let s = bl.policy.authenticate_packet(&ask).await.unwrap();
+    assert_eq!(s.person, w.ns("alice"));
+    assert!(bl.access.answer(&ask, 1).await.unwrap().is_some());
+}
+
+/// HP3 over F5: a stranger's junk on one face claiming alice's key does not spend the
+/// budget of her asks on another face.
+#[tokio::test]
+async fn ah5_key_budget_per_face() {
+    let w = World::new().await;
+    let al = w.device("alice", "laptop").await;
+    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let v = al
+        .put(
+            &pv,
+            Some(oid(al.person(), "doc")),
+            vec![],
+            payload(1, 9_000),
+        )
+        .await
+        .unwrap();
+    let bl = w.device("bob", "laptop").await;
+    bl.take(&al, &w.ns("alice")).await;
+    for i in 0..64u8 {
+        let junk = Ed25519Signer::from_seed(&[1u8; 32], al.spec.key.name.clone());
+        let ask = ask_signed(junk, &bl, &v, i).await;
+        assert!(bl.access.answer(&ask, 1).await.unwrap().is_none());
+    }
+    let (ask, _) = al.access.ask(&v, &dev(&bl)).await.unwrap();
+    assert!(bl.access.answer(&ask, 2).await.unwrap().is_some());
+}
+
+/// HP1/HP3 over F6: the holder persons are memoised per policy heads and the payload held
+/// whole per (prefix, digest); a list change and a forget invalidate them.
+#[tokio::test]
+async fn ah6_holders_and_payload_memoised() {
+    let w = World::new().await;
+    let al = w.device("alice", "laptop").await;
+    let (p, pv) = al.create("photos", &[]).await;
+    al.access
+        .create_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    let v = al
+        .put(
+            &pv,
+            Some(oid(al.person(), "doc")),
+            vec![],
+            payload(1, 9_000),
+        )
+        .await
+        .unwrap();
+    let bl = w.device("bob", "laptop").await;
+    let cd = w.device("carol", "d").await;
+    bl.take(&al, &w.ns("alice")).await;
+    cd.take(&al, &w.ns("alice")).await;
+    let opens = || {
+        bl.access
+            .held
+            .evaluations
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let reads = || {
+        bl.access
+            .held
+            .wholes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+
+    let (ask, _) = cd.access.ask(&v, &dev(&bl)).await.unwrap();
+    assert!(bl.access.answer(&ask, 1).await.unwrap().is_some());
+    let (o1, r1) = (opens(), reads());
+    let (ask, _) = cd.access.ask(&v, &dev(&bl)).await.unwrap();
+    assert!(bl.access.answer(&ask, 1).await.unwrap().is_some());
+    assert_eq!(
+        (opens(), reads()),
+        (o1, r1),
+        "the second ask re-opened or re-read"
+    );
+
+    // A list change removing carol: her ask gets no answer.
+    al.access
+        .change_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    bl.take(&al, &w.ns("alice")).await;
+    let (ask, _) = cd.access.ask(&v, &dev(&bl)).await.unwrap();
+    assert!(bl.access.answer(&ask, 1).await.unwrap().is_none());
+    assert!(opens() > o1);
+    // The owner still is answered, from the payload memo.
+    let (ask, _) = al.access.ask(&v, &dev(&bl)).await.unwrap();
+    assert!(bl.access.answer(&ask, 1).await.unwrap().is_some());
+    assert_eq!(reads(), r1);
+
+    // A forget of the payload: no answer.
+    bl.objects
+        .store()
+        .forget_value_held_by(v.name(), &[])
+        .unwrap();
+    let (ask, _) = al.access.ask(&v, &dev(&bl)).await.unwrap();
+    assert!(bl.access.answer(&ask, 1).await.unwrap().is_none());
+}
+
+/// F10: `forgettable` computes the policy's data heads once, not once per version.
+#[tokio::test]
+async fn ah7_forgettable_linear() {
+    let w = World::new().await;
+    let al = w.device("alice", "laptop").await;
+    let (p, pv) = al.create("photos", &[]).await;
+    for i in 0..5u16 {
+        al.put(
+            &pv,
+            Some(oid(al.person(), &format!("doc{i}"))),
+            vec![],
+            payload(i, 9_000),
+        )
+        .await
+        .unwrap();
+    }
+    al.objects.store().set_retention(KeepPolicy::Heads).unwrap();
+    let runs = || {
+        al.access
+            .held
+            .head_runs
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = runs();
+    al.refresh().await;
+    assert_eq!(al.policy.held_data(&p).await.unwrap().len(), 5);
+    assert!(al.access.forgettable(&p).await.unwrap().is_empty());
+    assert_eq!(runs(), before + 1);
 }

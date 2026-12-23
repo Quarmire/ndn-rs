@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ndn_object::envelope;
 use ndn_packet::Name;
-use ndn_refusal::NextStep::{AskOwner, FixRequest};
+use ndn_refusal::NextStep::{AskOwner, FixRequest, RetryLater};
 
 use super::assert_reason;
 use super::world::*;
@@ -144,8 +144,10 @@ async fn ar1_reversion_reissue_and_the_revoked_tablet_s_change() {
         let parents = envelope(&phone.wire(a)).unwrap().parents;
         assert!(!parents.is_empty());
     }
-    // RK6: N+1 revokes K and E, lists E′.
-    let ctx = w.revoke_device("alice", "tablet", &tops, |a| {
+    // RK6: N+1 revokes K and E, lists E′, and readmits RK3's tops and K's pre-bound pol
+    // and acl versions.
+    let listed = phone.access.readmits(&[run(&k, 2_000_000)], &tops).unwrap();
+    let ctx = w.revoke_device("alice", "tablet", &listed, |a| {
         a.revoked.push(old.key.clone());
         a.listed = 1;
     });
@@ -175,6 +177,121 @@ async fn ar1_reversion_reissue_and_the_revoked_tablet_s_change() {
     assert!(re.resigned.contains(&resigned));
     unwrapped(&*bob.opener, &wire).await;
     let _ = bob_old;
+}
+
+/// RK5 never drops a source silently: a top's list version not held here (a laptop's
+/// removal of Carol, its policy version held but not its list) makes `reversion` refuse
+/// `RetryLater` 67 naming what to fetch, signing nothing; it never re-adds Carol from the
+/// list the removal superseded.
+#[tokio::test]
+async fn ar1_a_top_s_list_not_held_waits() {
+    let mut w = World::new().await;
+    let phone = w.device("alice", "phone").await;
+    let laptop = w.device("alice", "laptop").await;
+    let (p, _) = phone.create("photos", &[]).await;
+    phone
+        .access
+        .create_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    laptop.take(&phone, &w.ns("alice")).await;
+    let removal = laptop
+        .access
+        .change_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    let s1 = removal.version.name().clone();
+    let names: Vec<Name> = laptop
+        .objects
+        .store()
+        .held(&w.ns("alice"))
+        .into_iter()
+        .filter(|n| !n.has_prefix(&s1))
+        .collect();
+    let r = phone.sync_names(&laptop, &names).await;
+    assert!(r.is_empty(), "{r:?}");
+    phone.refresh().await;
+    assert_eq!(phone.acls(&p).await, vec![Some(s1.clone())]);
+    assert!(!phone.holds(&s1));
+    let old = w.p("alice").enc_now().clone();
+    let (_, e2k) = rotate(&mut w, &phone).await;
+    let before = phone.versions(&w.ns("alice"));
+    let e = phone
+        .access
+        .reversion(&e2k, &[old.public()])
+        .await
+        .expect_err("a source list not held: wait");
+    assert!(crate::is(&e, RetryLater, 67), "{e:?}");
+    assert!(format!("{e:?}").contains(&s1.to_string()), "{e:?}");
+    assert_eq!(phone.versions(&w.ns("alice")), before, "nothing signed");
+}
+
+/// `reversion`'s future is `Send` (callers spawn it on a multi-threaded runtime).
+#[allow(dead_code)]
+fn ar1_reversion_is_send(a: &crate::Access, k: &ndn_security::PersonEncKey) {
+    fn send<T: Send>(_: T) {}
+    send(a.reversion(k, &[]));
+}
+
+/// RK6's readmission: RK3's checkpoints and the `pol` and `acl` versions a run key signed
+/// before its bound, by full Name; nothing it signed after. A listing that would not fit
+/// one context version is refused `FixRequest` 71 before anything is signed.
+#[tokio::test]
+async fn ar1_rk6_readmits_pre_bound_pol_and_acl_versions_and_refuses_71_past_the_size() {
+    let w = World::new().await;
+    let phone = w.device("alice", "phone").await; // the root device
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = phone.create("photos", &[]).await;
+    phone
+        .access
+        .create_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    tablet.take(&phone, &w.ns("alice")).await;
+    let pre = tablet
+        .access
+        .change_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    phone.take(&tablet, &w.ns("alice")).await;
+    set_clock(2_500_000);
+    let late = tablet
+        .access
+        .change_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    phone.take(&tablet, &w.ns("alice")).await;
+    set_clock(3_000_000);
+    let k = w.p("alice").device("tablet").clone();
+    let tops = ratify(&phone, &k, 2_000_000, &[&p]).await;
+    let before = phone.versions(&w.ns("alice"));
+    let listed = phone.access.readmits(&[run(&k, 2_000_000)], &tops).unwrap();
+    let listed: BTreeSet<Name> = listed.iter().map(bare).collect();
+    for top in &tops {
+        assert!(listed.contains(&bare(top)), "checkpoint {top}");
+    }
+    for v in [&pre.version, &pre.policy] {
+        assert!(listed.contains(v.name()), "pre-bound {}", v.name());
+    }
+    for v in [&late.version, &late.policy] {
+        assert!(!listed.contains(v.name()), "post-bound {}", v.name());
+    }
+
+    let many: Vec<Name> = (0..2000u32)
+        .map(|i| {
+            let pad = "x".repeat(24);
+            format!("/alice/32=pol/{pad}{i}/{}", "%01".repeat(32))
+                .parse::<Name>()
+                .unwrap()
+                .append_implicit_digest([7; 32])
+        })
+        .collect();
+    assert_reason(
+        phone.access.readmits(&[run(&k, 2_000_000)], &many),
+        FixRequest,
+        71,
+    );
+    assert_eq!(phone.versions(&w.ns("alice")), before, "nothing signed");
 }
 
 /// The `PolicyId` a policy version belongs to.

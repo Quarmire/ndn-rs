@@ -843,6 +843,29 @@ impl Policy {
             .any(|(_, ns)| ns.contains(name))
     }
 
+    /// Whether the revocation cut of `key` (by key digest) lists `full`, a version's full
+    /// Name, exactly: a revoked key's `pol` version so listed keeps its body as content,
+    /// still out of force (SHAPES-DATA-CORE §13.4 RK6; A4 amended).
+    fn cut_keeps(&self, owner: &Name, key: &[u8; 32], full: &Name) -> bool {
+        self.inner
+            .sources
+            .iter()
+            .filter_map(|s| s.manifest(owner).ok())
+            .flatten()
+            .any(|(d, ns)| d == *key && ns.contains(full))
+    }
+
+    /// Whether a held revocation cut of `key` lists any `pol` version of `owner`: the
+    /// owner's run has signed RK6 for it.
+    fn cut_signed(&self, owner: &Name, key: &[u8; 32]) -> bool {
+        self.inner
+            .sources
+            .iter()
+            .filter_map(|s| s.manifest(owner).ok())
+            .flatten()
+            .any(|(d, _)| d == *key)
+    }
+
     /// Admit one copy (the only entry): decode, step 2 before storage, then store and index.
     pub async fn admit(&self, wire: Bytes) -> Result<Admitted, Refused> {
         self.admit_from(wire, None).await
@@ -1100,9 +1123,19 @@ impl Policy {
             };
             // A revoked key's list version keeps its body when recorded before the key's
             // bound or named by an authenticated reference (checked again at every copy, so
-            // a tombstone's next copy is taken whole once a reference arrives).
-            let whole =
-                revoked && env.kind == KIND_ACL && self.keeps_list(&p, &name, &signer).await;
+            // a tombstone's next copy is taken whole once a reference arrives); its `pol`
+            // version, when the key's revocation cut lists this copy's full Name (§13.4
+            // RK6). Either stays out of force (K4).
+            let whole = revoked
+                && match env.kind {
+                    KIND_ACL => self.keeps_list(&p, &name, &signer).await,
+                    KIND_POL => self.cut_keeps(
+                        &w,
+                        &signer.key_digest,
+                        &name.clone().append_implicit_digest(copy.0),
+                    ),
+                    _ => false,
+                };
             if revoked && verified && !whole {
                 // Already in the verified set: nothing moves, nothing is written.
                 return Ok(Admitted::Verified(env.name));
@@ -1762,10 +1795,12 @@ impl Policy {
     /// tombstones (in admission order, each kind under its own cap; past it, verified Names,
     /// every copy forgotten), and drop those of keys no longer revoked. A list version
     /// recorded before its key's bound or named by an authenticated reference keeps its
-    /// body. `O`'s root device keeps the bodies of a key it marked until the flow naming
+    /// body; so does a `pol` version whose full Name the key's revocation cut lists (§13.4
+    /// RK6). `O`'s root device keeps the bodies of a key it marked until the flow naming
     /// that key is done for every policy `O` owns (`ratify`'s `Kpre` and `not_adopted`, A4;
-    /// the re-signing of key packets); a body arriving after the mark is a tombstone
-    /// already (`store`).
+    /// the re-signing of key packets), and the key's pre-bound `pol` bodies until a held
+    /// revocation cut of the key lists `pol` versions (RK6 signed); a body arriving after
+    /// the mark is a tombstone already (`store`).
     fn convert(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
         let marked: Vec<[u8; 32]> = if self.root_of(&p.owner) {
             revoked
@@ -1780,6 +1815,11 @@ impl Policy {
         let rk4: HashSet<[u8; 32]> = marked
             .iter()
             .filter(|k| !st.reissued.contains(*k))
+            .copied()
+            .collect();
+        let rk6: HashSet<[u8; 32]> = marked
+            .iter()
+            .filter(|k| !self.cut_signed(&p.owner, k))
             .copied()
             .collect();
         let kept: HashSet<[u8; 32]> = marked
@@ -1829,9 +1869,17 @@ impl Policy {
             if tomb || !is_revoked || kept.contains(&k) || (kind != KIND_POL && rk4.contains(&k)) {
                 continue;
             }
-            if kind == KIND_ACL
-                && let Some(s) = st.vers.get(&n).map(|v| v.signer.clone())
-                && (self.pre_bound(&s, &n) || self.referenced(&st, p, &n))
+            if let Some(v) = st.vers.get(&n)
+                && match kind {
+                    KIND_ACL => self.pre_bound(&v.signer, &n) || self.referenced(&st, p, &n),
+                    KIND_POL => {
+                        (rk6.contains(&k) && self.pre_bound(&v.signer, &n))
+                            || v.copies.iter().any(|c| {
+                                self.cut_keeps(&p.owner, &k, &n.clone().append_implicit_digest(c.0))
+                            })
+                    }
+                    _ => false,
+                }
             {
                 continue;
             }

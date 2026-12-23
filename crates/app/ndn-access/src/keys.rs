@@ -79,16 +79,19 @@ impl ValidatorPersonKeys {
         self.validator.keyring().held(person)
     }
 
-    /// The newest held certificate `<key>/NDNCERT/v=<N>` of `key`.
-    fn cert(&self, key: &Name) -> Option<Data> {
+    /// The held certificates `<key>/NDNCERT/v=<N>` of `key`, newest first.
+    fn certs(&self, key: &Name) -> Vec<Data> {
         let store = self.objects.store();
-        let newest = store
+        let mut names: Vec<Name> = store
             .held(key)
             .into_iter()
             .filter(|n| n.len() == key.len() + 2 || n.len() == key.len() + 3)
-            .max()?;
-        let wire = store.fetch(&newest).ok()??;
-        Data::decode(wire).ok()
+            .collect();
+        names.sort_unstable_by(|a, b| b.cmp(a));
+        names
+            .into_iter()
+            .filter_map(|n| Data::decode(store.fetch(&n).ok()??).ok())
+            .collect()
     }
 }
 
@@ -102,17 +105,27 @@ impl PersonKeys for ValidatorPersonKeys {
                 Ok(l) => l,
                 Err(e) => return KeyAnswer::Refused(e),
             };
-            let Some(cert) = self.cert(&listing.key) else {
-                return KeyAnswer::Unproven(vec![listing.key]);
-            };
-            match ndn_security::resolve(&ctx, &cert, &self.validator, (self.clock)()).await {
-                // `reader_tag_for` refuses a non-canonical or low-order key (FixRequest 14), the
-                // one point test every tag and wrap passes through.
-                Ok(k) => match ndn_security::reader_tag_for(&[1; 32], &k.public) {
-                    Ok(_) => KeyAnswer::Key(k),
-                    Err(e) => KeyAnswer::Refused(e),
-                },
-                Err(e) => KeyAnswer::Refused(e),
+            // Newest first, the first `resolve` accepts: a planted newer copy that fails
+            // does not hide the real certificate.
+            let mut first_err = None;
+            for cert in self.certs(&listing.key) {
+                match ndn_security::resolve(&ctx, &cert, &self.validator, (self.clock)()).await {
+                    // `reader_tag_for` refuses a non-canonical or low-order key (FixRequest
+                    // 14), the one point test every tag and wrap passes through.
+                    Ok(k) => {
+                        return match ndn_security::reader_tag_for(&[1; 32], &k.public) {
+                            Ok(_) => KeyAnswer::Key(k),
+                            Err(e) => KeyAnswer::Refused(e),
+                        };
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => KeyAnswer::Refused(e),
+                None => KeyAnswer::Unproven(vec![listing.key]),
             }
         })
     }

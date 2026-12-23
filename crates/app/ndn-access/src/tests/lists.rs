@@ -131,7 +131,15 @@ async fn al2_unresolved_readers_and_wrap_pending() {
     let mut w = World::new().await;
     let carol_pub = w.p("carol").enc_now().public();
     let dave_pub = w.p("dave").enc_now().public();
-    // Carol's newest certificate expired; Dave's certified key is of low order.
+    // Carol's only certificate expired (an older valid one would resolve: certificates are
+    // tried newest first); Dave's certified key is of low order.
+    let carol_key = w.p("carol").enc_now().key.clone();
+    w.persons.get_mut("carol").unwrap().certs.retain(|c| {
+        !ndn_packet::Data::decode(c.clone())
+            .unwrap()
+            .name
+            .has_prefix(&carol_key)
+    });
     w.certify("carol", 0, &wrap_x25519(&carol_pub), 5_000_000 * 1_000_000)
         .await;
     w.certify("dave", 0, &wrap_x25519(&[0u8; 32]), u64::MAX)
@@ -165,6 +173,20 @@ async fn al2_unresolved_readers_and_wrap_pending() {
         .certify("carol", 0, &wrap_x25519(&carol_pub), u64::MAX)
         .await;
     laptop.insert(&[renewed]);
+    // L3 "refreshed first": Carol's context was not refreshed, so nothing is wrapped to her.
+    let r = laptop.access.wrap_pending(&p).await.unwrap();
+    let carol_why = &r
+        .pending
+        .iter()
+        .find(|(p, _)| *p == w.ns("carol"))
+        .expect("Carol stays pending")
+        .1;
+    assert_eq!(carol_why.reason, ndn_refusal::Reason::new(RetryLater, 67));
+    for n in crate::keys::context_want(&w.ns("carol")) {
+        assert!(carol_why.why.contains(&n.to_string()), "{carol_why:?}");
+    }
+    assert_eq!(packets(&laptop, &a1).len(), 2, "nothing wrapped to Carol");
+    laptop.access.refreshed(&w.ns("carol"));
     let r = laptop.access.wrap_pending(&p).await.unwrap();
     assert_eq!(r.version, c1.version);
     assert_eq!(persons(&r.pending), set(&[w.ns("dave")]));
@@ -185,6 +207,7 @@ async fn al2_unresolved_readers_and_wrap_pending() {
         .certify("dave", 0, &wrap_x25519(&dave_pub), u64::MAX)
         .await;
     laptop.insert(&[fixed]);
+    laptop.access.refreshed(&w.ns("dave"));
     let old = packets(&laptop, &a1);
     let r = laptop.access.wrap_pending(&p).await.unwrap();
     assert!(r.pending.is_empty(), "{:?}", r.pending);
@@ -302,6 +325,9 @@ async fn al3_history_current_and_whole() {
     ));
     let big = laptop.access.change_list(&p, all).await.unwrap();
     assert_eq!(big.history_pending, 1);
+    for e in &extra {
+        laptop.access.refreshed(&w.ns(e));
+    }
     let r = laptop.access.wrap_pending(&p).await.unwrap();
     assert_eq!(r.history_pending, 0);
     let made: usize = laptop
@@ -604,6 +630,48 @@ async fn al5_a_lagging_laptop_s_list_is_re_versioned_and_rk5_s_are_not() {
         reader_list(&phone, again.version.name()).await.own_key,
         e2.key
     );
+}
+
+/// al5, L7's first half alone: a list version whose signer is revoked is stale even when
+/// every key Name its `A_READERS` records is still current (the tablet's change, `E` not
+/// rotated).
+#[tokio::test]
+async fn al5_a_revoked_signer_s_list_is_stale() {
+    let mut w = World::new().await;
+    let phone = w.device("alice", "phone").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = phone.create("photos", &[]).await;
+    phone
+        .access
+        .create_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    tablet.take(&phone, &w.ns("alice")).await;
+    let by_tablet = tablet
+        .access
+        .change_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    phone.take(&tablet, &w.ns("alice")).await;
+    let l = ListName::parse(by_tablet.version.name()).unwrap();
+    let stale = || async {
+        match phone.access.stale_list(&l).await.unwrap() {
+            crate::Got::Yes(b) => b,
+            crate::Got::Want(w) => panic!("{w:?}"),
+        }
+    };
+    assert!(!stale().await);
+    assert_eq!(
+        reader_list(&phone, by_tablet.version.name()).await.own_key,
+        w.p("alice").enc_now().key,
+        "E stays current: only the signer makes it stale"
+    );
+    set_clock(3_000_000);
+    let tablet_key = w.p("alice").device("tablet").clone();
+    let tops = ratify(&phone, &tablet_key, 2_000_000, &[&p]).await;
+    let ctx = w.revoke_device("alice", "tablet", &tops, |_| {});
+    phone.adopt(&ctx);
+    assert!(stale().await, "its signer is revoked");
 }
 
 /// `carol` takes everything `laptop` holds of `alice` but the key packets under list

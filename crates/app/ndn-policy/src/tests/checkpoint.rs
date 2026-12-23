@@ -1574,12 +1574,19 @@ async fn pa49_the_root_converts_once_the_flow_is_done() {
         0,
         "kept for ratify until the flow is done"
     );
-    f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let (_, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    f.root.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(
+        f.root.policy.tombstones(&f.pp.k1.digest()),
+        0,
+        "the flow is done, but K1's pre-bound pol body stays until RK6's cut is held"
+    );
+    f.root.adopt(ctx);
     f.root.policy.policy_heads(&f.p).await.unwrap();
     assert_eq!(
         f.root.policy.tombstones(&f.pp.k1.digest()),
         1,
-        "the flow is done for every policy O owns: K1's body goes"
+        "RK6's cut lists only the checkpoints: K1's body goes"
     );
     f.root.adopt(revoking(&f.pp.o_root, 3, &f.pp.k2, &[]));
     f.root.policy.policy_heads(&f.p).await.unwrap();
@@ -1628,6 +1635,47 @@ async fn pa50_tombstones_forget_every_copy_and_are_never_undone() {
     d.adopt(revoking(&f.pp.o_root, 3, &f.pp.k1, &[]));
     d.policy.policy_heads(&f.p).await.unwrap();
     assert_eq!(d.policy.tombstones(&f.pp.k1.digest()), 1, "no second count");
+}
+
+/// §13.4 RK6 (A4 amended): a revoked key's `pol` version whose full Name the revocation
+/// cut lists keeps its body through conversion and on a later admit, and stays out of
+/// force (K4); one the cut does not list is tombstoned and every copy forgotten.
+#[tokio::test]
+async fn pa60_a_pol_version_the_cut_lists_keeps_its_body_out_of_force() {
+    let f = flow().await;
+    let po = oid(&n("/o"), "photos");
+    let thief = Pen::new(&f.pp.k1);
+    let (lv, lw) = thief
+        .pol(&po, vec![f.pv.clone()], &body(&[&f.pp.carol]))
+        .await;
+    let (uv, uw) = thief
+        .pol(&po, vec![f.pv.clone()], &body(&[&f.pp.mallory]))
+        .await;
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.take(&[f.w(&f.pv), lw.clone(), uw.clone()]).await;
+    let listed = full(&d.objects, &lv);
+    let ctx = || revoking(&f.pp.o_root, 2, &f.pp.k1, std::slice::from_ref(&listed));
+    d.adopt(ctx());
+    d.policy.policy_heads(&f.p).await.unwrap();
+    assert_eq!(
+        d.objects.store().copies(lv.name()).unwrap().len(),
+        1,
+        "listed: its body is kept"
+    );
+    assert!(
+        d.objects.store().copies(uv.name()).unwrap().is_empty(),
+        "not listed: forgotten"
+    );
+    assert_eq!(d.policy.tombstones(&f.pp.k1.digest()), 1);
+    assert!(!valid(&d.judge(&lv).await), "out of force");
+
+    // A device holding the revocation first keeps the listed copy it admits.
+    let e = Device::new(&f.pp, &f.pp.k3).await;
+    e.adopt(ctx());
+    e.take(&[f.w(&f.pv), lw, uw]).await;
+    assert_eq!(e.objects.store().copies(lv.name()).unwrap().len(), 1);
+    assert!(e.objects.store().copies(uv.name()).unwrap().is_empty());
+    assert!(!valid(&e.judge(&lv).await), "out of force");
 }
 
 /// The root restarts between the mark and `ratify`, with a fresh certificate cache (K1's

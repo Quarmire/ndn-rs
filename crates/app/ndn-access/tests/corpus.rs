@@ -35,7 +35,7 @@ fn c1_acl() {
     assert_eq!(acl.tag_key, t.public());
     let ck = OpenedKey::new(ContentKey::from_bytes([0x44; 32]));
     let rl = acl.open(&ck, &list()).unwrap();
-    assert_eq!(rl.t, [0x33; 32]);
+    assert_eq!(*rl.t.expose(), [0x33; 32]);
     assert_eq!(rl.own_key, "/alice/32=enc/KEY/%01".parse::<Name>().unwrap());
     assert_eq!(rl.readers.len(), 1);
     assert_eq!(rl.readers[0].person, "/bob".parse::<Name>().unwrap());

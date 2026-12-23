@@ -71,12 +71,33 @@ impl Pending {
 struct Budget {
     minute: u64,
     faces: HashMap<u64, u32>,
-    keys: HashMap<Name, u32>,
+    /// Per (face, claimed key): junk claiming a key on one face spends nothing of that
+    /// key's asks on another.
+    keys: HashMap<(u64, Name), u32>,
 }
 
 /// Per (object prefix, payload digest): proofs and the answers that made them (to re-check
 /// the answering key at `forget`).
 type Proofs = HashMap<(Name, [u8; 32]), Vec<(HoldProof, Bytes)>>;
+
+/// The readers L5 agrees on for one policy, read at these in-force heads (their Names).
+/// A list version's content is fixed by its Name, so the set holds while the heads are
+/// the same and every list they name is still authentic (re-checked on each use).
+struct Agreed {
+    heads: Vec<Name>,
+    persons: Vec<Name>,
+}
+
+/// A payload read whole and verified, and the full Names of its pieces held then: the
+/// pieces are content-addressed, so the same Names held are the same verified octets; a
+/// forget or a new copy changes them.
+struct Whole {
+    pieces: Vec<Name>,
+    octets: Bytes,
+}
+
+/// Payloads kept read whole; when full, one of them goes.
+const WHOLES_MAX: usize = 8;
 
 /// The hold-proof state of one `Access`.
 #[derive(Default)]
@@ -85,9 +106,20 @@ pub(crate) struct State {
     pub(crate) clock: Option<fn() -> u64>,
     budget: Mutex<Budget>,
     proofs: Mutex<Proofs>,
-    /// Holder evaluations made (ah3).
+    agreed: Mutex<HashMap<PolicyId, Agreed>>,
+    wholes_held: Mutex<HashMap<(Name, [u8; 32]), Whole>>,
+    /// Asks that reached holder evaluation (ah3).
+    #[cfg(test)]
+    pub(crate) judged: std::sync::atomic::AtomicU64,
+    /// Holder evaluations that opened the lists (ah6).
     #[cfg(test)]
     pub(crate) evaluations: std::sync::atomic::AtomicU64,
+    /// Payloads read whole and verified (ah6).
+    #[cfg(test)]
+    pub(crate) wholes: std::sync::atomic::AtomicU64,
+    /// Data-head computations made for HP5 (ah7).
+    #[cfg(test)]
+    pub(crate) head_runs: std::sync::atomic::AtomicU64,
 }
 
 /// A held version's payload facts.
@@ -155,7 +187,7 @@ impl State {
         let Some(key) = key else {
             return false;
         };
-        let k = b.keys.entry(key.clone()).or_default();
+        let k = b.keys.entry((face, key.clone())).or_default();
         if *k >= KEY_BUDGET {
             return false;
         }
@@ -183,7 +215,7 @@ impl Access {
             .unwrap_or_default()
     }
 
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         match self.held.clock {
             Some(c) => c(),
             None => self.policy.now_ms(),
@@ -217,25 +249,120 @@ impl Access {
 
     /// `v`'s whole payload, every piece verified by digest (ciphertext when sealed).
     async fn whole(&self, v: &VersionName) -> Result<Bytes, Refused> {
+        #[cfg(test)]
+        self.held
+            .wholes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(match self.objects.value(v, None).await? {
             Value::Plain(b) | Value::Sealed { ct: b, .. } => b,
         })
     }
 
+    /// [`whole`](Self::whole) of `v` (with facts `f`), read again only when the full Names
+    /// of its pieces held changed since it was last read and verified (a forget, a copy
+    /// inserted); `None` when it is not held whole.
+    async fn held_whole(&self, v: &VersionName, f: &Facts) -> Option<Bytes> {
+        let base = ndn_object::pieces_base(&f.prefix, &f.payload);
+        let store = self.objects.store();
+        let pieces = store.held(&base);
+        let key = (f.prefix.clone(), f.payload);
+        if let Some(w) = self.held.wholes_held.lock().get(&key)
+            && w.pieces == pieces
+        {
+            return Some(w.octets.clone());
+        }
+        let octets = self.whole(v).await.ok()?;
+        if octets.len() as u64 != f.size {
+            return None;
+        }
+        // Kept only when no piece changed while it was read.
+        if store.held(&base) == pieces {
+            let mut all = self.held.wholes_held.lock();
+            if all.len() >= WHOLES_MAX
+                && !all.contains_key(&key)
+                && let Some(k) = all.keys().next().cloned()
+            {
+                all.remove(&k);
+            }
+            all.insert(
+                key,
+                Whole {
+                    pieces,
+                    octets: octets.clone(),
+                },
+            );
+        }
+        Some(octets)
+    }
+
     /// HP1: the holder persons of `p`: `O`, the members, and the readers L5 agrees on (none
     /// when this device cannot open the list: fail closed).
     async fn holders(&self, p: &PolicyId) -> Result<BTreeSet<Name>, Refused> {
+        let mut out = BTreeSet::new();
+        out.insert(p.owner.clone());
+        out.extend(self.policy.members(p).await?.writers);
+        out.extend(self.agreed(p).await?);
+        Ok(out)
+    }
+
+    /// The readers L5 agrees on for `p`, memoised per the in-force heads' Names: reused
+    /// while the heads are the same and every list they name still authenticates as its
+    /// owner's (U3, judged now), else the lists are opened again. Empty when a list does not
+    /// open here (fail closed; never memoised).
+    async fn agreed(&self, p: &PolicyId) -> Result<Vec<Name>, Refused> {
+        let heads = self.heads(p).await?;
+        let names: Vec<Name> = heads.iter().map(|(h, _)| h.name().clone()).collect();
+        let memo = self
+            .held
+            .agreed
+            .lock()
+            .get(p)
+            .filter(|a| a.heads == names)
+            .map(|a| a.persons.clone());
+        if let Some(persons) = memo
+            && self.lists_authentic(&heads).await
+        {
+            return Ok(persons);
+        }
         #[cfg(test)]
         self.held
             .evaluations
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut out = BTreeSet::new();
-        out.insert(p.owner.clone());
-        out.extend(self.policy.members(p).await?.writers);
-        if let Ok(r) = self.readers(p).await {
-            out.extend(r.agreed.into_iter().map(|r| r.person));
+        let Ok(r) = self.readers(p).await else {
+            return Ok(Vec::new());
+        };
+        let persons: Vec<Name> = r.agreed.into_iter().map(|r| r.person).collect();
+        // Kept only when the heads did not move while the lists were read.
+        let now: Vec<Name> = self
+            .policy
+            .policy_heads(p)
+            .await?
+            .iter()
+            .map(|h| h.name().clone())
+            .collect();
+        if now == names {
+            self.held.agreed.lock().insert(
+                p.clone(),
+                Agreed {
+                    heads: names,
+                    persons: persons.clone(),
+                },
+            );
         }
-        Ok(out)
+        Ok(persons)
+    }
+
+    /// Whether every list the heads name authenticates now as its owner's (U3).
+    async fn lists_authentic(&self, heads: &[(VersionName, ndn_policy::PolicyBody)]) -> bool {
+        for acl in Access::acls(heads).into_iter().flatten() {
+            let Ok(v) = VersionName::parse(acl) else {
+                return false;
+            };
+            if self.policy.authenticated_owner(&v).await != Verdict::Valid {
+                return false;
+            }
+        }
+        true
     }
 
     /// `P_KEEP` over `p`'s in-force heads (P2; absent: k 1, 600 s, not disposable).
@@ -419,15 +546,16 @@ impl Access {
         let Some(f) = self.facts(&a.version)? else {
             return Ok(None);
         };
+        #[cfg(test)]
+        self.held
+            .judged
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if !self.holders(&f.p).await?.contains(&s.person) {
             return Ok(None);
         }
-        let Ok(octets) = self.whole(&a.version).await else {
+        let Some(octets) = self.held_whole(&a.version, &f).await else {
             return Ok(None);
         };
-        if octets.len() as u64 != f.size {
-            return Ok(None);
-        }
         let held = held_answer(&a.nonce, f.size, |i| Ok(chunk(&octets, i)))?;
         let data =
             DataBuilder::new((*i.name).clone(), &encode_held(&held)).freshness(Duration::ZERO);
@@ -436,8 +564,13 @@ impl Access {
 
     /// HP5's first conditions for `v`: retention `Heads`; `v` a data version with its
     /// payload in pieces; no held version of the same object with the same payload an H1
-    /// head. Else `FixRequest` 69.
-    async fn allowed(&self, v: &VersionName) -> Result<Facts, Refused> {
+    /// head. Else `FixRequest` 69. `heads` keeps each policy's H1 heads computed (one
+    /// computation per policy for a whole sweep).
+    async fn allowed(
+        &self,
+        v: &VersionName,
+        heads: &mut HashMap<PolicyId, BTreeSet<Name>>,
+    ) -> Result<Facts, Refused> {
         if self.objects.store().retention() != KeepPolicy::Heads {
             return Err(refusal::forget_not_allowed(
                 "retention is not KeepPolicy::Heads; set it to forget by proofs",
@@ -450,7 +583,6 @@ impl Access {
                 v.name()
             )));
         };
-        let mut heads: HashMap<PolicyId, BTreeSet<Name>> = HashMap::new();
         for full in self.objects.store().held(&f.prefix) {
             let c = full.components();
             if c.len() != f.prefix.len() + 2 {
@@ -479,6 +611,10 @@ impl Access {
                 )));
             }
             if !heads.contains_key(&pw) {
+                #[cfg(test)]
+                self.held
+                    .head_runs
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let hs = self
                     .data_heads(&pw)
                     .await?
@@ -501,7 +637,11 @@ impl Access {
     /// in-force head of its policy is disposable, or when unexpired proofs, re-checked now,
     /// show `k` other persons all ranked below this device holding it (the rank rule).
     pub async fn forget(&self, v: &VersionName) -> Result<(), Refused> {
-        let f = self.allowed(v).await?;
+        let f = self.allowed(v, &mut HashMap::new()).await?;
+        self.held
+            .wholes_held
+            .lock()
+            .remove(&(f.prefix.clone(), f.payload));
         let keep = self.keep(&f.p).await?;
         let store = self.objects.store();
         if keep.disposable {
@@ -573,8 +713,9 @@ impl Access {
     /// (for the retention sweep).
     pub async fn forgettable(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
         let mut out = Vec::new();
+        let mut heads = HashMap::new();
         for v in self.policy.held_data(p).await? {
-            match self.allowed(&v).await {
+            match self.allowed(&v, &mut heads).await {
                 Ok(_) => out.push(v),
                 Err(e) if is(&e, NextStep::FixRequest, 69) => {}
                 Err(e) => return Err(e),
