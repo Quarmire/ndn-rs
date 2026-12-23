@@ -125,7 +125,7 @@ impl ProducerBase {
                     self.mappings.insert(h, m);
                 }
                 self.prefixes.insert(prefix, seq);
-                self.num_own_elements += seq - old;
+                self.num_own_elements = self.num_own_elements.saturating_add(seq - old);
                 Some((name.clone(), old + 1, seq))
             }
             None => {
@@ -140,9 +140,20 @@ impl ProducerBase {
                 if let Some(m) = mapping {
                     self.mappings.insert(h, m);
                 }
-                self.num_own_elements += 1;
+                self.num_own_elements = self.num_own_elements.saturating_add(1);
                 Some((name.clone(), 0, 0))
             }
+        }
+    }
+
+    /// What [`apply`](Self::apply) would report of `name`, applying nothing.
+    fn news(&self, name: &Name) -> Option<(Name, u64, u64)> {
+        match parse_prefix_seq(name) {
+            Some((prefix, seq)) => {
+                let old = self.prefixes.get(&prefix).copied().unwrap_or(0);
+                (seq > old).then(|| (name.clone(), old + 1, seq))
+            }
+            None => (!self.node.contains(hash_name(name))).then(|| (name.clone(), 0, 0)),
         }
     }
 
@@ -194,6 +205,15 @@ pub struct PSyncConfig {
     /// reply is split into `<interest>/<v>/seg=i` and served from a
     /// segment store (C++ `SegmentPublisher`). Default 7000.
     pub max_segment_size: usize,
+    /// Take a name learned from a peer into the set only once it is
+    /// published here too ([`SyncHandle::publish`]). Sync Data is anybody's
+    /// to make, and in the set a number nobody published hides every genuine
+    /// one below it, here and at whoever learns it from here; this leaves a
+    /// caller that authenticates what the names stand for to say which are
+    /// real. Until then a name is reported again each time a peer offers it,
+    /// about once a [`sync_interval`](Self::sync_interval). Default `false`:
+    /// learned names are taken in at once.
+    pub confirm_learned: bool,
 }
 
 /// Raw NDN Interest/Data TLV bytes for the PSync task. When `reply` is
@@ -222,6 +242,7 @@ impl Default for PSyncConfig {
             ibf_count: 80,
             channel_capacity: 256,
             max_segment_size: 7000,
+            confirm_learned: false,
         }
     }
 }
@@ -374,22 +395,31 @@ async fn apply_learned(
 ) {
     let mut advanced = false;
     for name in names.iter().filter(|n| crate::protocol::takes_in(group, n)) {
-        if let Some((rep_name, low, high)) = pb.apply(name, None) {
-            advanced = true;
+        let news = match config.confirm_learned {
+            true => pb.news(name),
+            false => pb.apply(name, None),
+        };
+        if let Some((rep_name, low, high)) = news {
             let mapping = pb.mapping_for(name);
             let publisher = parse_prefix_seq(name)
                 .map(|(p, _)| p.to_string())
                 .unwrap_or_else(|| name.to_string());
-            let _ = update_tx
-                .send(SyncUpdate {
-                    publisher,
-                    name: rep_name,
-                    low_seq: low,
-                    high_seq: high,
-                    mapping,
-                    serving_party: None,
-                })
-                .await;
+            let update = SyncUpdate {
+                publisher,
+                name: rep_name,
+                low_seq: low,
+                high_seq: high,
+                mapping,
+                serving_party: None,
+            };
+            if config.confirm_learned {
+                // One that finds no room is offered again. Never waited for:
+                // the caller may be waiting for room to confirm another.
+                let _ = update_tx.try_send(update);
+            } else {
+                advanced = true;
+                let _ = update_tx.send(update).await;
+            }
         }
     }
     if advanced {
@@ -961,6 +991,54 @@ mod tests {
         let lsa = "/localhop/ndn/nlsr/LSA/r1/NAME";
         let names = [lsa, "/localhop/nfd/rib/register/x"];
         assert_eq!(learned("/localhop/ndn/nlsr/sync", &names).await, [lsa]);
+    }
+
+    /// With `confirm_learned`, a number a peer invents hides no genuine one
+    /// and is not offered on; what the caller publishes is in the set.
+    #[tokio::test]
+    async fn a_learned_number_counts_once_confirmed() {
+        let config = PSyncConfig {
+            confirm_learned: true,
+            ..PSyncConfig::default()
+        };
+        let mut pb = ProducerBase::new(config.ibf_count);
+        let (update_tx, mut updates) = mpsc::channel(8);
+        let (send, _sent) = mpsc::channel(8);
+        let (group, router): (Name, Name) = ("/g".parse().unwrap(), "/r".parse().unwrap());
+        let mut seen = Vec::new();
+        for seq in [u64::MAX, 5, 5, 5] {
+            let names = [append_seq(&router, seq)];
+            let (mut pending, mut store) = (BTreeMap::new(), BTreeMap::new());
+            apply_learned(
+                &group,
+                &mut pb,
+                &names,
+                &update_tx,
+                &mut pending,
+                &send,
+                &mut store,
+                &config,
+            )
+            .await;
+            seen.push(updates.try_recv().map(|u| u.high_seq).ok());
+            if seen.len() == 3 {
+                assert!(pb.state_names().is_empty(), "nothing is confirmed yet");
+                pb.apply(&names[0], None);
+            }
+        }
+        assert_eq!(seen, [Some(u64::MAX), Some(5), Some(5), None]);
+        assert_eq!(pb.state_names(), [append_seq(&router, 5)]);
+    }
+
+    /// The count of publications is a sum of numbers peers name.
+    #[test]
+    fn the_cumulative_count_does_not_overflow() {
+        let mut pb = ProducerBase::new(80);
+        for prefix in ["/a", "/b"] {
+            let name = append_seq(&prefix.parse().unwrap(), u64::MAX);
+            assert!(pb.apply(&name, None).is_some());
+        }
+        assert_eq!(pb.num_own_elements, u64::MAX);
     }
 
     #[tokio::test]
