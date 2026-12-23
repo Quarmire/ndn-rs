@@ -651,6 +651,7 @@ set only when it applies.
 | `punch-relay-down` | — | — | — | — | the relay's link is down |
 | `punch-no-socket` | — | — | — | `error` | no link socket to punch from |
 | `punch-no-key` | — | — | — | `error` | this device has no usable link key |
+| `punch-device-host-scoped` | — | — | — | `device` | the device's name is under `/localhost` or `/localhop`, which is each host's own: a punch to it would command this host's management, so none is sent |
 | `punch-answer-not-validated` | — | — | — | `device`, `nack` | this device's forwarder cannot validate the other device's answer: it holds no trust context of its namespace or lacks its certificates |
 | `punch-unrouted` | — | — | — | `device`, `nack` | nothing routes the punch request to the device now |
 | `punch-unanswered` | — | — | — | `device`, `error` | the punch request got no answer (is the device running and linked to the relay?) |
@@ -813,7 +814,10 @@ sentence, which names what to do.
 **What `/localhop` accepts.** The `/localhop/nfd` path is a neighbour's route
 registration, as NFD's rib-manager serves it: `rib/register` and
 `rib/unregister`, signed by a key the localhop trust anchors vouch for, and
-nothing else. Every other module and verb (`side/*`, `faces/*`, `fib/*`,
+nothing else. A registrant may serve its certificate over the reverse path of
+the command (a ReflexiveName `/rfx/<nonce>`); it is held unverified
+([trust-context.md](trust-context.md) §6.5) and counts for the command only
+when its chain reaches a localhop anchor. Every other module and verb (`side/*`, `faces/*`, `fib/*`,
 `strategy/*`, `security/*`, and the rest) is the local operator's and is
 answered `403` with a sentence that says it is not accepted over `/localhop`
 and to send it on the node's local management socket (`/localhost/nfd`) as its

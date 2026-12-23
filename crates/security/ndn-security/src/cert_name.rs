@@ -99,6 +99,19 @@ pub fn is_unversioned_cert_name(name: &Name) -> bool {
     comps.len() >= 3 && marks_key(comps, comps.len() - 3)
 }
 
+/// The key names a KeyLocator `name` can mean: the key of a certificate name
+/// or of a key name ([`key_name_of`]), and for `<key>/<issuer-id>`
+/// ([`is_unversioned_cert_name`]) that key.
+pub fn key_candidates(name: &Name) -> Vec<Name> {
+    let mut keys = vec![key_name_of(name)];
+    if is_unversioned_cert_name(name) {
+        keys.push(Name::from_components(
+            name.components()[..name.len() - 1].iter().cloned(),
+        ));
+    }
+    keys
+}
+
 /// The name of a certificate of `key_name` issued by `issuer_id` at
 /// `version`: `<key_name>/<issuer_id>/v=<version>`. A certificate-shaped
 /// `key_name` is first reduced to its key ([`key_name_of`]).

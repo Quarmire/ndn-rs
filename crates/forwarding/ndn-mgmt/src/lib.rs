@@ -940,12 +940,16 @@ pub struct LogInspector {
 }
 
 /// Pull a `/localhop` registrant's certificate back over the reverse path
-/// (reflexive forwarding) and insert it into `validator`'s cache, so the
+/// (reflexive forwarding) and hold it in `validator`'s cache, so the
 /// subsequent signature chain-walk resolves without a network cert-fetch. The
 /// registrant serves its certificate as the *content* of the reverse-pull Data
 /// (named under the reflexive name `R`); we decode that content into a
-/// [`Certificate`](ndn_security::Certificate). Best-effort — every failure path
-/// leaves the cache untouched, so the validator falls back to its FIB fetcher.
+/// [`Certificate`](ndn_security::Certificate). It is the registrant's own word:
+/// held only when it is of the key the command names as its signer, and
+/// unverified, so it displaces no certificate vouched for, and vouches for
+/// nothing until the walk judging the command reaches a localhop anchor through
+/// it. Best-effort — every failure path leaves the cache untouched, so the
+/// validator falls back to its FIB fetcher.
 #[cfg(not(target_arch = "wasm32"))]
 async fn reflexive_prefetch_localhop_cert(
     consumer: &mut ndn_app::Consumer,
@@ -977,9 +981,15 @@ async fn reflexive_prefetch_localhop_cert(
     };
     match ndn_security::Certificate::decode(&cert_data) {
         Ok(cert) => {
+            let signer = interest.sig_info().and_then(|s| s.key_locator_name());
+            if !signer.is_some_and(|s| ndn_security::cert_cache::resolves_to(&s, &cert.name)) {
+                tracing::debug!(target: "security", name = %cert.name,
+                    "localhop: the registrant served a certificate that is not of the key its command names as signer; not held");
+                return;
+            }
             tracing::debug!(target: "security", name = %cert.name,
-                "localhop: cached registrant cert via reflexive pull");
-            validator.cert_cache_arc().insert(cert);
+                "localhop: registrant cert pulled over the reverse path; its chain is not verified yet");
+            validator.cert_cache().insert_unverified(cert);
         }
         Err(e) => tracing::debug!(target: "security", error = %e,
             "localhop: reflexive-pulled cert did not decode"),

@@ -572,6 +572,26 @@ mod tests {
         assert!(state.served_cert_under(&tablet.key_name()).is_none());
     }
 
+    /// A signer names its key as a KeyLocator may: the key, a certificate of
+    /// it, or a certificate without its version. Revoked under one, it is
+    /// revoked under each.
+    #[tokio::test]
+    async fn a_revoked_key_is_revoked_however_a_signer_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, issued) = ca_with_store(dir.path()).await;
+        let (phone, tv) = (&issued[0], &issued[1]);
+        let unversioned = |cert: &Certificate| {
+            let comps = cert.name.components();
+            let name = Name::from_components(comps[..comps.len() - 1].iter().cloned());
+            assert!(ndn_security::cert_name::is_unversioned_cert_name(&name));
+            name.to_string()
+        };
+        assert!(state.is_revoked(&tv.key_name().to_string()));
+        assert!(state.is_revoked(&tv.name.to_string()));
+        assert!(state.is_revoked(&unversioned(tv)));
+        assert!(!state.is_revoked(&unversioned(phone)));
+    }
+
     /// Without a held context of exactly the CA's namespace the states
     /// cannot be judged (a key a version revokes would read as valid):
     /// refused, never judged against an empty context or a parent's.

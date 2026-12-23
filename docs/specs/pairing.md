@@ -315,8 +315,10 @@ introduction surface is open while "an offer or a pairing code is open"
 ### 6.1 Steps
 
 1. Read the code (`read_code` over `ShortCode::parse`); refuse a code that does
-   not read (`pair-code-unreadable`) or is not a pairing code
-   (`pair-not-a-pairing-code`) before any dial.
+   not read (`pair-code-unreadable`), names a CA under `/localhost` or
+   `/localhop` (the same code: its record would be asked of the joiner's own
+   management) or is not a pairing code (`pair-not-a-pairing-code`) before any
+   dial.
 2. Dial the contact as a first contact (`PairLinks::dial_first`): empty hello, no
    key expected. The joiner's scope is the introduction prefixes of `/<ns>/CA`
    (`/<ns>/CA/32=intro`, `/<ns>/CA/32=hint`), which carry the record and no
@@ -407,7 +409,7 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 
 | Code | Where | Why (parameters) | NextStep |
 |---|---|---|---|
-| `pair-code-unreadable` | joiner, step 1 | the code does not read (a ShortCode error of invite.md §17.2), or its first contact is no address; nothing dialled (error) | `FixRequest` (check the code on the CA device) |
+| `pair-code-unreadable` | joiner, step 1 | the code does not read (a ShortCode error of invite.md §17.2), names a CA under `/localhost` or `/localhop`, or its first contact is no address; nothing dialled (error) | `FixRequest` (check the code on the CA device) |
 | `pair-not-a-pairing-code` | joiner, step 1 | the device slot names a device, not `/<ns>/CA` (device) | `FixRequest` (an invitation to a space: use join) |
 | `pair-unreachable` | joiner, steps 2–3, 6 | the first contact or the relay did not answer, or no record after 8 tries (contact, tries) | `RetryLater` |
 | `pair-endpoint-invalid` | joiner, after step 5; or the CA's `device-approval` refusal | a node's endpoints include a wildcard, port 0, a multicast or broadcast or IPv4-mapped address, a repeat, or more than 8 (endpoints, error); at the CA, a value that does not read or is not signed by the request key (error). Nothing is opened and the code is not used | `FixLocal` (fix where the link socket listens) |

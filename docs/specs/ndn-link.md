@@ -1138,6 +1138,8 @@ A device punches a peer entry P while all of these hold, and again after a direc
 
 It also punches, without a peer entry, the members its relays list in presence (§14.8). A device answers the punches of devices without a peer entry for them (§14.4): only one side needs one.
 
+A device MUST NOT punch a name under `/localhost` or `/localhop`, wherever it has it from (a peer entry, presence, a relay a trust context advertises by its key): the punch is an Interest this host sends, and such a name is answered by its own management. The attempt is refused locally with the detail `punch-device-host-scoped`.
+
 ### 14.2 Candidates
 
 A candidate is a kind and a UDP address (§5.5 encoding). Kinds: 0 host (an interface address on the link socket's port; loopback and link-local skipped unless the host keeps them, for devices on one machine; a socket bound to one address offers that address), 1 reflexive (an address a full link's other side reports, §5.5, for the same socket), 2 advertised (configured, e.g. a port forward; ndn-fwd `[[face]] kind = "quic" advertise`), 3 mapped (a port-mapping protocol). A sender lists its candidates best first (next) and sends at most `CANDIDATES_MAX` = 8; a receiver uses at most 8 and ignores candidates of an unknown kind. The punch uses the socket of the link to the relay, so the reflexive candidate is the NAT mapping the relay saw.

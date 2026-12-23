@@ -357,7 +357,7 @@ impl CertCache {
     /// The certificates `name` resolves to, each with whether it is vouched
     /// for.
     fn matching(&self, name: &Name) -> impl Iterator<Item = (Certificate, bool)> + '_ {
-        let names: Vec<Arc<Name>> = key_candidates(name)
+        let names: Vec<Arc<Name>> = crate::cert_name::key_candidates(name)
             .into_iter()
             .find_map(|key| self.by_key.get(&key).map(|r| r.value().clone()))
             .unwrap_or_default();
@@ -606,29 +606,15 @@ fn same_copy(a: &Certificate, b: &Certificate) -> bool {
     a.sig_value == b.sig_value && a.signed_region == b.signed_region
 }
 
-/// The key names a lookup for `name` can fall under: the key of a full
-/// certificate name or of a key name ([`crate::cert_name::key_name_of`]), and
-/// for `<key>/<issuer-id>`
-/// ([`crate::cert_name::is_unversioned_cert_name`]) that key.
-fn key_candidates(name: &Name) -> Vec<Name> {
-    let mut keys = vec![crate::cert_name::key_name_of(name)];
-    if crate::cert_name::is_unversioned_cert_name(name) {
-        keys.push(Name::from_components(
-            name.components()[..name.len() - 1].iter().cloned(),
-        ));
-    }
-    keys
-}
-
 /// Whether the certificate named `cert` is one `locator` (a KeyLocator: a
 /// key name, a certificate name, or one without its version) resolves to: a
 /// certificate *of the locator's own key* under that name. A KeyLocator never
 /// resolves to another key's certificate — e.g. `/home/bob` to Data someone
 /// published under `/home/bob/eve` — so the key a signature is checked with
 /// is always the key the hierarchy floor and the schema judged.
-pub(crate) fn resolves_to(locator: &Name, cert: &Name) -> bool {
+pub fn resolves_to(locator: &Name, cert: &Name) -> bool {
     cert.has_prefix(locator)
-        && key_candidates(locator).contains(&crate::cert_name::key_name_of(cert))
+        && crate::cert_name::key_candidates(locator).contains(&crate::cert_name::key_name_of(cert))
 }
 
 impl Default for CertCache {

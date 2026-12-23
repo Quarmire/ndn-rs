@@ -2233,8 +2233,14 @@ A validator's certificate cache holds two kinds of certificate
 own certificates, its anchors, what it provisioned or checked), or
 admitted by a walk that reached a trust anchor through them — and
 **unverified** ones, fetched over the network
-(`CertCache::insert_unverified`, the `CertFetcher`), which no walk has
-vouched for yet. Neither kind vouches for a packet: every walk still ends
+(`CertCache::insert_unverified`: the `CertFetcher`, and a `/localhop`
+registrant's certificate that management pulls), which no walk has
+vouched for yet. A packet judged by one hop (`Validator::validate`,
+`Validator::validate_interest`: route announcements, commands) takes a
+certificate vouched for as it is, and walks from an unverified one to an
+anchor through the certificates held (under `accept-signed`, which reaches for
+no anchor, the signer's is taken as resolved).
+Neither kind vouches for a packet: every walk still ends
 at the anchors of the context judging it. The kinds decide only which copy
 of a certificate answers for its key and which copy a failing signature
 condemns. A copy is refused as a copy, not as a key: its bytes were

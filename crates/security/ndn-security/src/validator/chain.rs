@@ -346,11 +346,22 @@ impl Validator {
     /// Validate a **signed Interest** (e.g. an NFD command) by walking its
     /// certificate chain to a trust anchor, fetching the signer's cert — and any
     /// intermediates — via the `CertFetcher` if configured. Unlike
-    /// [`Validator::validate_interest`] (which trusts any cert already in the
-    /// cache), this verifies the signer cert actually chains to an anchor, so it
-    /// is safe to use with a network fetcher: an unknown self-signed key is
-    /// rejected rather than fetched-and-trusted.
+    /// [`Validator::validate_interest`] (which takes a signer's certificate the
+    /// cache holds vouched for as it is), this verifies that the signer's
+    /// certificate chains to an anchor whoever put it in the cache, and fetches
+    /// what is missing: an unknown self-signed key is rejected rather than
+    /// fetched-and-trusted.
     pub async fn validate_interest_chain(&self, interest: &Interest) -> InterestValidationOutcome {
+        self.walk_interest(interest, true).await
+    }
+
+    /// [`Self::validate_interest_chain`]; without `fetch`, from the
+    /// certificates held alone.
+    pub(super) async fn walk_interest(
+        &self,
+        interest: &Interest,
+        fetch: bool,
+    ) -> InterestValidationOutcome {
         if let Some(refused) = self.unheld_person(&interest.name, false) {
             return InterestValidationOutcome::Invalid(refused);
         }
@@ -393,7 +404,7 @@ impl Validator {
                 &signed_region,
                 sig_value,
                 sig_info.sig_type,
-                true,
+                fetch,
                 None,
                 Rule::Live,
                 false,
@@ -2389,6 +2400,50 @@ mod tests {
             validator.validate_chain(&data).await,
             ValidationResult::Valid(_)
         ));
+    }
+
+    /// The one-hop entry points take a certificate held vouched for as it is;
+    /// an unverified one, which anyone asked may have served, answers for Data
+    /// and for a signed Interest alike only once its chain reaches an anchor.
+    #[tokio::test]
+    async fn an_unverified_certificate_vouches_for_no_packet_judged_by_one_hop() {
+        let root = Ed25519Signer::from_seed(&[70; 32], n("/lab/KEY/root"));
+        let ca = Ed25519Signer::from_seed(&[71; 32], n("/lab/KEY/ca"));
+        let member = Ed25519Signer::from_seed(&[72; 32], n("/lab/m/KEY/k1"));
+        let decoded =
+            |wire: Bytes| Certificate::decode(&Data::decode(wire).unwrap()).expect("a certificate");
+        let member_cert = decoded(
+            make_cert_data_packet(&n("/lab/m/KEY/k1/ca/v=1"), &member.public_key_bytes(), &ca)
+                .await,
+        );
+        let ca_cert = decoded(
+            make_cert_data_packet(&n("/lab/KEY/ca/root/v=1"), &ca.public_key_bytes(), &root).await,
+        );
+        let validator = Validator::new(TrustSchema::accept_all());
+        validator.add_trust_anchor(anchor_cert(
+            root.key_name().clone(),
+            root.public_key_bytes(),
+        ));
+        let data = data_signed_by("/lab/m/photo", &member);
+        let command = make_signed_interest(&member, member.key_name(), "/lab/m/do").await;
+        let command = Interest::decode(command).unwrap();
+
+        assert!(validator.cert_cache().insert_unverified(member_cert));
+        let told = validator.validate(&data).await;
+        assert!(matches!(told, ValidationResult::Pending), "{told:?}");
+        assert!(matches!(
+            validator.validate_interest(&command).await,
+            InterestValidationOutcome::Pending
+        ));
+
+        assert!(validator.cert_cache().insert_unverified(ca_cert));
+        let told = validator.validate(&data).await;
+        assert!(matches!(told, ValidationResult::Valid(_)), "{told:?}");
+        assert!(matches!(
+            validator.validate_interest(&command).await,
+            InterestValidationOutcome::Valid
+        ));
+        assert!(validator.cert_cache().holds_vouched(member.key_name()));
     }
 
     /// A chain of distinct keys longer than the validator's limit ends the

@@ -130,7 +130,9 @@ pub struct PairCode {
 
 /// Read `text` as a pairing code: refused before anything is dialled when it does not read
 /// (`pair-code-unreadable`), names a device rather than a CA (`pair-not-a-pairing-code`: an
-/// invitation to a space), or names no address to dial first.
+/// invitation to a space), names a CA under `/localhost` or `/localhop` (its record is asked for
+/// before anything is verified, and that would be asked of this host's own management), or names
+/// no address to dial first.
 pub fn read_code(text: &str) -> Result<PairCode, TrustRefusal> {
     let code = ShortCode::parse(text, true).map_err(|e| {
         TrustRefusal::new(
@@ -139,6 +141,21 @@ pub fn read_code(text: &str) -> Result<PairCode, TrustRefusal> {
         )
         .with("error", e)
     })?;
+    if code.device.is_host_scoped() {
+        let error = format!(
+            "it names its CA as {}, and a name under /localhost or /localhop is each host's own, \
+             never another device's",
+            code.device
+        );
+        return Err(TrustRefusal::new(
+            code::PAIR_CODE_UNREADABLE,
+            format!(
+                "the pairing code is not usable: {error}; ask for a new code made on the \
+                 namespace's CA device"
+            ),
+        )
+        .with("error", error));
+    }
     let Some(namespace) = pairing_namespace(&code.device) else {
         return Err(TrustRefusal::new(
             code::PAIR_NOT_A_PAIRING_CODE,

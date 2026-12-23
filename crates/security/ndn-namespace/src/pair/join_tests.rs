@@ -663,6 +663,24 @@ fn intro_code_given_to_pair_refused() {
     assert_eq!(read.contact, contact());
 }
 
+/// The CA of a code is asked for its record before anything is verified: a code naming one under
+/// `/localhost` or `/localhop` would have this host's own management asked. It is refused before
+/// anything is dialled.
+#[test]
+fn a_code_naming_a_ca_under_localhost_is_refused() {
+    for ca in [
+        "/localhost/nfd/status/shutdown/CA",
+        "/localhop/nfd/rib/register/CA",
+    ] {
+        let text = pairing_code(n(ca), Contact::Address(contact()), S, &[3; 32])
+            .encode()
+            .unwrap();
+        let refused = read_code(&text).expect_err(ca);
+        assert_eq!(refused.code, code::PAIR_CODE_UNREADABLE.code);
+        assert!(refused.reason.contains(ca), "{}", refused.reason);
+    }
+}
+
 /// R42 review L3: a refusal is classified by what the CA's answer carries, never by its free
 /// text: an admin's denial whose reason reads like an endpoint refusal stays `request-denied`.
 #[test]

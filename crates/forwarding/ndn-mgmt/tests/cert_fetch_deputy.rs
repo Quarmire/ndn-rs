@@ -9,7 +9,9 @@
 //! holds no right to manage, register or read
 //! (`ndn_transport::FaceRights::none`). Management's own pull of a
 //! `/localhop` registrant's certificate follows a name the registrant wrote
-//! too (its ReflexiveName), and only in the reserved form `/rfx/<nonce>`.
+//! too (its ReflexiveName), and only in the reserved form `/rfx/<nonce>`; and
+//! what it brings back is the registrant's own word, so it vouches for no
+//! command until its chain has been verified up to a localhop anchor.
 
 #![cfg(unix)]
 
@@ -44,24 +46,41 @@ struct Rig {
     consumer: Consumer,
     /// The far end of a non-local link.
     neighbour: InProcHandle,
+    /// What judges `/localhop` commands; it has no certificate fetcher.
+    localhop: Arc<Validator>,
 }
 
-/// A forwarder that validates (it trusts the home root), takes unsigned
-/// commands, routes `/home` to a neighbour, and has the engine's certificate
-/// fetcher installed.
-async fn rig() -> Rig {
-    let root = Ed25519Signer::from_seed(&[7; 32], n("/home/KEY/root"));
-    let mgr = SecurityManager::new();
-    assert!(mgr.add_trust_anchor(Certificate {
-        name: Arc::new(root.key_name().clone()),
-        public_key: Bytes::copy_from_slice(&root.public_key_bytes()),
+/// The key of the home namespace's root.
+fn home_root() -> Ed25519Signer {
+    Ed25519Signer::from_seed(&[7; 32], n("/home/KEY/root"))
+}
+
+/// `signer`'s key held as an anchor.
+fn anchor(signer: &Ed25519Signer) -> Certificate {
+    Certificate {
+        name: Arc::new(signer.key_name().clone()),
+        public_key: Bytes::copy_from_slice(&signer.public_key_bytes()),
         valid_from: 0,
         valid_until: u64::MAX,
         issuer: None,
         signed_region: None,
         sig_value: None,
         sig_type: SignatureType::SignatureEd25519,
-    }));
+    }
+}
+
+/// [`rig_judging`] with a localhop validator that holds no anchor.
+async fn rig() -> Rig {
+    rig_judging(Validator::new(TrustSchema::accept_all())).await
+}
+
+/// A forwarder that validates (it trusts the home root), takes unsigned
+/// commands, judges `/localhop` ones by `localhop`, routes `/home` to a
+/// neighbour, and has the engine's certificate fetcher installed.
+async fn rig_judging(localhop: Validator) -> Rig {
+    let localhop = Arc::new(localhop);
+    let mgr = SecurityManager::new();
+    assert!(mgr.add_trust_anchor(anchor(&home_root())));
     let (consumer, consumer_h) = InProcFace::new(CONSUMER, 64);
     let (neighbour, neighbour_h) = InProcFace::new_kind(NEIGHBOUR, 64, FaceKind::Udp);
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
@@ -87,7 +106,7 @@ async fn rig() -> Rig {
         None,
         MgmtHandles {
             require_signed_commands: false,
-            localhop_command_validator: Some(Arc::new(Validator::new(TrustSchema::accept_all()))),
+            localhop_command_validator: Some(Arc::clone(&localhop)),
             ..crate::face_rights::handles()
         },
     ));
@@ -101,6 +120,7 @@ async fn rig() -> Rig {
         cancel,
         consumer: Consumer::from_handle(consumer_h),
         neighbour: neighbour_h,
+        localhop,
     }
 }
 
@@ -146,6 +166,49 @@ impl Rig {
             .is_ok()
     }
 
+    /// The next packet the neighbour is sent, out of its LpPacket.
+    async fn neighbour_hears(&self) -> Bytes {
+        let wire = tokio::time::timeout(Duration::from_secs(5), self.neighbour.recv())
+            .await
+            .expect("a packet for the neighbour within 5 s")
+            .expect("the link is up");
+        if is_lp_packet(&wire) {
+            LpPacket::decode(wire).unwrap().fragment.unwrap()
+        } else {
+            wire
+        }
+    }
+
+    /// The neighbour registers `prefix` over `/localhop`, signing as `signer`,
+    /// and serves `cert` when management pulls its certificate. The answer.
+    async fn neighbour_registers(
+        &self,
+        prefix: &str,
+        signer: &Ed25519Signer,
+        cert: &Bytes,
+    ) -> ControlResponse {
+        let params = ControlParameters {
+            name: Some(n(prefix)),
+            ..Default::default()
+        };
+        let command = InterestBuilder::new(n("/localhop/nfd/rib/register"))
+            .lifetime(Duration::from_secs(4))
+            .reflexive_name(n("/rfx/12345678"))
+            .app_parameters(params.encode().to_vec())
+            .sign_sync(
+                SignatureType::SignatureEd25519,
+                Some(signer.key_name()),
+                |region| signer.sign_sync(region).unwrap(),
+            );
+        self.neighbour.send(command).await.unwrap();
+        let pull = Interest::decode(self.neighbour_hears().await).expect("management's pull");
+        assert_eq!(*pull.name, n("/rfx/12345678/cert"));
+        let served = DataBuilder::new((*pull.name).clone(), cert).sign_digest_sha256();
+        self.neighbour.send(served).await.unwrap();
+        let answer = ndn_packet::Data::decode(self.neighbour_hears().await).expect("the answer");
+        ControlResponse::decode(answer.content().cloned().unwrap_or_default()).unwrap()
+    }
+
     fn routed(&self, name: &str) -> bool {
         let name = n(name);
         self.engine.rib().dump().into_iter().any(|(p, _)| p == name)
@@ -156,6 +219,118 @@ impl Rig {
         self.cancel.cancel();
         self.shutdown.shutdown().await;
     }
+}
+
+const PHONE_CERT: &str = "/home/member/phone/KEY/k1/CA/v=1";
+
+/// The key a neighbour signs its commands with, named as the home's phone.
+fn phone_key(seed: u8) -> Ed25519Signer {
+    Ed25519Signer::from_seed(&[seed; 32], n("/home/member/phone/KEY/k1"))
+}
+
+/// A certificate of `key` under [`PHONE_CERT`], issued by `issuer`.
+async fn phone_cert(key: &Ed25519Signer, issuer: &Ed25519Signer) -> Bytes {
+    ndn_security::encode_cert_data(&n(PHONE_CERT), &key.public_key_bytes(), issuer, 0, u64::MAX)
+        .await
+        .unwrap()
+}
+
+/// A localhop validator that trusts the home root, and fetches nothing.
+fn trusting_home() -> Validator {
+    let validator = Validator::new(TrustSchema::accept_all());
+    assert!(validator.add_trust_anchor(anchor(&home_root())));
+    validator
+}
+
+/// A certificate the registrant serves of itself is its own word: one whose
+/// chain does not end at a localhop anchor vouches for nothing, and the
+/// command signed under it is refused.
+#[tokio::test]
+async fn a_pulled_certificate_that_reaches_no_anchor_vouches_for_no_command() {
+    let phone = phone_key(66);
+    let stranger = Ed25519Signer::from_seed(&[67; 32], n("/elsewhere/KEY/ca"));
+    let forger = Ed25519Signer::from_seed(&[68; 32], n("/home/KEY/root"));
+    for (what, issuer) in [
+        ("issued by a key nobody here knows", &stranger),
+        ("naming the anchor and not signed by it", &forger),
+        ("signed by itself", &phone),
+    ] {
+        let rig = rig_judging(trusting_home()).await;
+        let cert = phone_cert(&phone, issuer).await;
+        let answer = rig.neighbour_registers("/y", &phone, &cert).await;
+        assert!(
+            !rig.localhop.cert_cache().holds_vouched(&n(PHONE_CERT)),
+            "a pulled certificate {what} is held as vouched for"
+        );
+        assert_eq!(
+            answer.status_code, 403,
+            "a command under a pulled certificate {what} ran: {:?}",
+            answer.status_text
+        );
+        assert!(!rig.routed("/y"), "a certificate {what} registered /y");
+        rig.stop().await;
+    }
+}
+
+/// Nor does a pulled certificate take the place of the genuine one held under
+/// its name.
+#[tokio::test]
+async fn a_pulled_certificate_never_displaces_the_one_held() {
+    let genuine = phone_key(65);
+    let localhop = trusting_home();
+    let held = ndn_packet::Data::decode(phone_cert(&genuine, &home_root()).await).unwrap();
+    localhop
+        .cert_cache()
+        .insert(Certificate::decode(&held).unwrap());
+    let rig = rig_judging(localhop).await;
+    let thief = phone_key(66);
+    let forged = phone_cert(&thief, &thief).await;
+    let answer = rig.neighbour_registers("/y", &thief, &forged).await;
+    assert_eq!(answer.status_code, 403, "{:?}", answer.status_text);
+    assert!(!rig.routed("/y"));
+    let kept = rig.localhop.cert_cache().get_vouched(&n(PHONE_CERT));
+    assert_eq!(
+        kept.expect("the genuine certificate").public_key.as_ref(),
+        genuine.public_key_bytes()
+    );
+    rig.stop().await;
+}
+
+/// Only the certificate of the key that signed the command is held: any other
+/// a neighbour serves would stay in the cache, and it could serve without end.
+#[tokio::test]
+async fn a_pulled_certificate_of_another_key_than_the_commands_is_not_held() {
+    let rig = rig_judging(trusting_home()).await;
+    let phone = phone_key(66);
+    let other = n("/home/member/tv/KEY/k2/CA/v=1");
+    let cert = ndn_security::encode_cert_data(
+        &other,
+        &phone.public_key_bytes(),
+        &home_root(),
+        0,
+        u64::MAX,
+    )
+    .await
+    .unwrap();
+    let answer = rig.neighbour_registers("/y", &phone, &cert).await;
+    assert_eq!(answer.status_code, 403, "{:?}", answer.status_text);
+    assert!(rig.localhop.cert_cache().all(&other).is_empty());
+    rig.stop().await;
+}
+
+/// What the pull is for: a registrant whose certificate a localhop anchor
+/// issued registers, before any route to it exists and with nothing to fetch
+/// its certificate by; the walk that verified it vouches for it.
+#[tokio::test]
+async fn a_pulled_certificate_a_localhop_anchor_issued_registers() {
+    let rig = rig_judging(trusting_home()).await;
+    let phone = phone_key(66);
+    let cert = phone_cert(&phone, &home_root()).await;
+    let answer = rig.neighbour_registers("/y", &phone, &cert).await;
+    assert_eq!(answer.status_code, 200, "{:?}", answer.status_text);
+    assert!(rig.routed("/y"));
+    assert!(rig.localhop.cert_cache().holds_vouched(&n(PHONE_CERT)));
+    rig.stop().await;
 }
 
 /// A neighbour's `/localhop/nfd/rib/register` carries a ReflexiveName, under

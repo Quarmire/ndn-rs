@@ -166,6 +166,7 @@ pub mod link_code {
     pub const PUNCH_RELAY_DOWN: &str = "punch-relay-down";
     pub const PUNCH_NO_SOCKET: &str = "punch-no-socket";
     pub const PUNCH_NO_KEY: &str = "punch-no-key";
+    pub const PUNCH_DEVICE_HOST_SCOPED: &str = "punch-device-host-scoped";
     pub const PUNCH_ANSWER_NOT_VALIDATED: &str = "punch-answer-not-validated";
     pub const PUNCH_UNROUTED: &str = "punch-unrouted";
     pub const PUNCH_UNANSWERED: &str = "punch-unanswered";
@@ -323,6 +324,7 @@ pub mod link_code {
         PUNCH_RELAY_DOWN,
         PUNCH_NO_SOCKET,
         PUNCH_NO_KEY,
+        PUNCH_DEVICE_HOST_SCOPED,
         PUNCH_ANSWER_NOT_VALIDATED,
         PUNCH_UNROUTED,
         PUNCH_UNANSWERED,

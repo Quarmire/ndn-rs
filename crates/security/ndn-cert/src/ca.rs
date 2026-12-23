@@ -285,13 +285,15 @@ impl CaState {
         self.pending.retain(|_, v| v.expires_at >= now);
     }
 
-    /// Whether `cert_name` (a certificate or key name, canonical URI) is
+    /// Whether `cert_name` (a certificate or key name, or a certificate name
+    /// without its version, as a KeyLocator may be; canonical URI) is
     /// revoked: it was revoked itself, or its key has a revoked certificate.
     pub fn is_revoked(&self, cert_name: &str) -> bool {
         self.revoked.contains(cert_name)
             || cert_name.parse::<ndn_packet::Name>().is_ok_and(|n| {
-                self.revoked_keys
-                    .contains(&ndn_security::cert_name::key_name_of(&n).to_string())
+                ndn_security::cert_name::key_candidates(&n)
+                    .iter()
+                    .any(|key| self.revoked_keys.contains(&key.to_string()))
             })
     }
 

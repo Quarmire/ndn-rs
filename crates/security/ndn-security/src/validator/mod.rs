@@ -838,6 +838,13 @@ impl Validator {
     /// Validate a Data packet (single-hop; returns `Pending` if the cert is
     /// missing). For chain walking with async cert fetching, use
     /// [`validate_chain`](Self::validate_chain).
+    ///
+    /// The signer's certificate is taken from the cache. One held vouched for
+    /// is taken as it is. An unverified one
+    /// ([`CertCache::insert_unverified`]) is whatever someone served: it is
+    /// walked to a trust anchor through the certificates held, and answers for
+    /// the packet only if it gets there ([`Self::accept_signed`], which reaches
+    /// for no anchor, takes it as resolved, as it does every signer's).
     pub async fn validate(&self, data: &Data) -> ValidationResult {
         let result = self.validate_inner(data).await;
         match &result {
@@ -910,10 +917,16 @@ impl Validator {
         // resolves to, or as its key (`SignedTrustContext::authorizes_hop`).
         // A self-signed certificate Data carries its own verifying key.
         let ctx = self.keyring.context_for(&data.name);
-        let cert = self
-            .cert_cache
-            .get(&key_name)
-            .or_else(|| own_certificate(data, &key_name));
+        let cert = match self.cert_cache.get_any(&key_name) {
+            Some((_, false)) => {
+                return self
+                    .validate_chain_inner(data, false, durable::Rule::Live)
+                    .await
+                    .0;
+            }
+            Some((cert, true)) => Some(cert),
+            None => own_certificate(data, &key_name),
+        };
         if !ctx.authorizes_hop(
             &data.name,
             &key_name,
@@ -980,6 +993,9 @@ impl Validator {
     /// carries no trust path to tell integrity from authentication, so a
     /// caller content with integrity checks the digest itself
     /// ([`verify_digest`]).
+    ///
+    /// One hop, and no fetch; which certificate answers for the signer is as
+    /// [`validate`](Self::validate) says.
     pub async fn validate_interest(&self, interest: &Interest) -> InterestValidationOutcome {
         if let Some(refused) = self.unheld_person(&interest.name, false) {
             return InterestValidationOutcome::Invalid(refused);
@@ -1016,7 +1032,10 @@ impl Validator {
         };
 
         let ctx = self.keyring.context_for(&interest.name);
-        let cert = self.cert_cache.get(&key_name);
+        let cert = match self.cert_cache.get_any(&key_name) {
+            Some((_, false)) => return self.walk_interest(interest, false).await,
+            held => held.map(|(cert, _)| cert),
+        };
         if !ctx.authorizes_hop(
             &interest.name,
             &key_name,
