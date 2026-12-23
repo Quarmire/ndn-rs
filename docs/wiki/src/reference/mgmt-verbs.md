@@ -75,7 +75,7 @@ Interest. An Interest that reached management without a token is not
 answered (the log says `no answer token for <name>`). Notification streams
 (`…/notifications`) answer each subscriber's Interest the same way. Datasets
 and streams are open to every local face but one opened for another program
-without the right to read (`FaceRights::reads`, [management and trust](../../../specs/mgmt-trust.md)):
+without the right to read (`FaceRights::reads`, [management and trust](https://github.com/Quarmire/ndn-rs/blob/main/docs/specs/mgmt-trust.md)):
 that face is answered `face-not-allowed` (403).
 
 ## Selected verbs

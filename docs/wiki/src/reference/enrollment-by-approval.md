@@ -266,7 +266,7 @@ ndn-rs renderer uses (M), so a QR of the anchor link carries the
 fingerprint-only form (`anchor_uri_fp`): `ndn-trust-context build --qr`
 switches to it on its own, and `ndn-fwd init` says which line to show. Share
 the inline form (`anchor_uri`, `anchor_url`) as a link. See
-[trust-envelope.md](../../../specs/trust-envelope.md) §5.6.
+[trust-envelope.md](https://github.com/Quarmire/ndn-rs/blob/main/docs/specs/trust-envelope.md) §5.6.
 
 ## In an app (ndn-mobile)
 

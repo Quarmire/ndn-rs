@@ -13,7 +13,7 @@ ndn-fwd enroll 'ndn-trust://invite/…' [--device <name>] [--force] [-c ndn-fwd.
 An invite is made at the namespace's running CA by a trust administrator of
 its host: the management verb `ca/invite-create`, or `ndn-fwd-tokens -c
 <config> new [--namespace /<ns>] --role member|guest [--ttl <dur>]
-[--device <name>]` (see the [management spec](../../../specs/mgmt-trust.md#invites)).
+[--device <name>]` (see the [management spec](https://github.com/Quarmire/ndn-rs/blob/main/docs/specs/mgmt-trust.md#invites)).
 It carries the CA prefix, the identity namespace `/<ns>/<role>`, a one-time
 token the CA scopes to that role, the fingerprint of the namespace's root
 anchor and, optionally, a suggested device name. Enrolling with it does two

@@ -199,7 +199,7 @@ Turn direct paths off for one peer with `[[peer]] direct = false`, or for the
 whole namespace with `[ca] direct_paths = false` on the root device and
 `ndn-fwd schema update --accept-narrowing` (it is written into the trust
 context, so every device follows it). The protocol is in
-[ndn-link.md](../../../specs/ndn-link.md) §14.
+[ndn-link.md](https://github.com/Quarmire/ndn-rs/blob/main/docs/specs/ndn-link.md) §14.
 
 ## A device outside the namespace
 
