@@ -636,7 +636,10 @@ The `RoutingProtocol` trait populates the RIB. Three implementations ship:
 - **`NlsrProtocol`** — Named-data Link State Routing; implements the NDN testbed
   routing protocol. Runs `NeighborProbeProtocol` for liveness, PSync-based LSA flooding, and
   Dijkstra-based routing-table computation. Enabled via `[routing.nlsr]` in
-  `ndnd.toml`. The G.04 Docker witness runs this implementation against C++
+  `ndnd.toml`. Every hello and LSA must be signed by the NLSR key of the router
+  it is from, certified up to an anchor of the node's PIB by the rules of the
+  reference's `nlsr.conf`, unless `permissive_validation = true`.
+  The G.04 Docker witness runs this implementation against C++
   NLSR and requires bidirectional route convergence; live interop status is
   tracked by the audit witnesses and
   [`testbed/EXPECTED_FAILURES.md`](testbed/EXPECTED_FAILURES.md).

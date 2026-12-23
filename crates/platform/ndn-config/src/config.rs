@@ -979,7 +979,11 @@ pub struct NlsrTomlConfig {
     #[serde(default = "default_nlsr_network")]
     pub network: String,
 
-    /// Default `"/ndn/localhost/router"`.
+    /// This router's name, `/<network>/<site>/%C1.Router/<name>` in NLSR's
+    /// convention. Unless `permissive_validation` is set, the PIB at
+    /// `[security] pib_path` must hold an ECDSA P-256 key and certificate of
+    /// this identity: the router's NLSR key is certified with it at each
+    /// start. Default `"/ndn/localhost/router"`.
     #[serde(default = "default_nlsr_router")]
     pub router: String,
 
@@ -1018,7 +1022,17 @@ pub struct NlsrTomlConfig {
     #[serde(default = "default_sync_interest_lifetime_ms")]
     pub sync_interest_lifetime_ms: u64,
 
-    /// Skip trust-chain validation of received LSAs. Bringup only.
+    /// `false` (default): every hello and LSA received must be signed by the
+    /// NLSR key of the router it is from, and that key's certificate must
+    /// chain to a trust anchor of the PIB at `[security] pib_path` by the
+    /// rules of the reference NLSR's `nlsr.conf`; anything else changes no
+    /// adjacency, LSDB entry or route. NLSR refuses to start when that PIB
+    /// holds no key and certificate of `router`, or no trust anchor.
+    ///
+    /// `true`: nothing received is verified, as with the reference's
+    /// `trust-anchor { type any }`: anyone who can reach this router can
+    /// change its routes. What it sends is still signed when the PIB holds
+    /// a usable key of `router`, else carries a digest only.
     #[serde(default)]
     pub permissive_validation: bool,
 

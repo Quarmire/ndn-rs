@@ -133,6 +133,23 @@ pub fn engine_fetch_fn(engine: &ForwarderEngine, cancel: CancellationToken) -> F
     ))))
 }
 
+/// A [`DirectFetchFn`] over `demux`: the cert Interest of
+/// [`demux_fetch_fn`], sent out of one given face (NDNLPv2 `NextHopFaceId`,
+/// bypassing the FIB). The face `demux` runs over must have opted into
+/// LocalFields, without which the forwarder ignores `NextHopFaceId`.
+pub fn demux_direct_fetch_fn(demux: Arc<DemuxConnection>) -> DirectFetchFn {
+    let conn: Arc<dyn Connection> = demux;
+    Arc::new(move |name: Name, face: u64| {
+        let mut consumer = Consumer::new(Arc::clone(&conn));
+        Box::pin(async move {
+            consumer
+                .fetch_with_on(FaceId(face), cert_interest(name))
+                .await
+                .map_err(miss)
+        })
+    })
+}
+
 /// A [`DirectFetchFn`]: the same cert Interest, expressed through `engine`
 /// out of one given face (NDNLPv2 `NextHopFaceId`, bypassing the FIB) — the
 /// face the Data being validated arrived on, whose producer serves its own
@@ -153,23 +170,18 @@ pub fn engine_direct_fetch_fn(
     let (face, handle) = InProcFace::new(face_id, FETCH_FACE_BUFFER);
     engine.add_face(face, cancel);
     engine.set_local_fields(face_id, true);
-    let conn: Arc<dyn Connection> = DemuxConnection::new(Arc::new(InProcConnection::new(handle)));
+    let direct = demux_direct_fetch_fn(DemuxConnection::new(Arc::new(InProcConnection::new(
+        handle,
+    ))));
     let fib = engine.fib();
     Arc::new(move |name: Name, face: u64| {
-        let face = FaceId(face);
         let routed_there = fib
             .lpm(&name)
-            .is_some_and(|entry| entry.nexthops.iter().any(|hop| hop.face_id == face));
-        let mut consumer = Consumer::new(Arc::clone(&conn));
-        Box::pin(async move {
-            if routed_there {
-                return Err(FetchMiss::NotAsked);
-            }
-            consumer
-                .fetch_with_on(face, cert_interest(name))
-                .await
-                .map_err(miss)
-        })
+            .is_some_and(|entry| entry.nexthops.iter().any(|hop| hop.face_id == FaceId(face)));
+        if routed_there {
+            return Box::pin(std::future::ready(Err(FetchMiss::NotAsked)));
+        }
+        direct(name, face)
     })
 }
 

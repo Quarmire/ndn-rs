@@ -329,6 +329,51 @@ webhook, …).
 | `discovery_transport` | `udp` | `udp`, `ether`, `both`. |
 | `interval_ms` | `5000` | HELLO interval. |
 
+## `[routing.nlsr]` — link-state routing
+
+| Key | Default | Use |
+|---|---|---|
+| `enabled` | `false` | Run NLSR. |
+| `network` | `/ndn` | The network's name; `router` lies under it. |
+| `router` | `/ndn/localhost/router` | This router's name. |
+| `name_prefixes` | `[]` | Prefixes this router announces, beside those applications register. |
+| `[[routing.nlsr.neighbor]]` | (none) | `name`, `face_uri` (`udp4://10.0.0.2:6363`) and `link_cost` of each neighbour. |
+| `permissive_validation` | `false` | `false`: every hello and LSA received must be signed by the NLSR key of the router it is from, and that key certified up to a trust anchor of the PIB at `[security] pib_path`; anything else brings up no adjacency and changes no route, and NLSR (so the daemon) refuses to start when the PIB holds no key and certificate of `router` or no anchor. `true`: nothing is verified, and anyone who can reach this router can change its routes. |
+
+Verification follows the reference NLSR's `nlsr.conf`. The router's key must be
+ECDSA P-256. NLSR makes itself a key `<router>/nlsr/KEY/…` at each start,
+certifies it with the router's, and serves both certificates and those the PIB
+holds above them, so a neighbour needs only the anchor. A name certifies names
+below it; a router named the reference's way, `<site>/%C1.Router/<name>`, must
+be certified by an operator of its site, `<site>/%C1.Operator/<name>`. Set
+`[security] identity` to the router as well: a forwarder that validates Data
+(`profile = "default"`) then has the same anchors, and passes on what NLSR
+verifies.
+
+For routers `/net/a` and `/net/b` under a root `/net`, whose key stays on one
+machine:
+
+```bash
+# Where the root's key is, once:
+ndn-sec keygen --type ecdsa /net
+ndn-sec certdump /net -o root.cert
+
+# On each router (here a), against the PIB its [security] pib_path names:
+ndn-sec --pib "$PIB" keygen --type ecdsa /net/a
+ndn-sec --pib "$PIB" certdump /net/a -o a.req
+
+# Back at the root:
+ndn-sec certify a.req --issuer /net -o a.cert
+
+# On the router again:
+ndn-sec --pib "$PIB" install a.cert
+ndn-sec --pib "$PIB" install --anchor root.cert
+```
+
+An operator's and a site's certificates between router and root are installed
+with `ndn-sec install <certificate>` too. `ndnsec`'s certificates and SafeBags
+work in place of `ndn-sec`'s.
+
 ## `[security]` — trust contexts
 
 | Key | Default | Use |

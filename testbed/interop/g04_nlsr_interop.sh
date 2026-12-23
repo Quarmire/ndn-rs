@@ -7,7 +7,9 @@
 # What this script tests:
 #   1. Stand up ndn-fwd-nlsr (ndn-rs with [routing.nlsr]) at 172.30.0.30.
 #   2. Stand up nfd-nlsr (NFD sidecar) + nlsr-cxx (C++ NLSR) at 172.30.0.13/14.
-#   3. Both routers peer over UDP.
+#   3. Both routers peer over UDP, each verifying the other's hellos and LSAs
+#      up to a shared root (keys: testbed/configs/nlsr-pki). The same without
+#      building an image: ndn-fwd/testbed/tests/interop/nlsr_verified.sh.
 #   4. ndn-fwd-nlsr advertises /test/r2/data.
 #   5. nlsr-cxx advertises /test/r1/data.
 #   6. After ≤ 90 s, each side's RIB must contain the other's prefix.
@@ -101,6 +103,9 @@ stop_pcap() {
 
 echo "=== G.04 NLSR interop witness ==="
 echo "Starting ndn-fwd-nlsr, nfd-nlsr, nlsr-cxx …"
+
+# The two routers' keys, once per volume (--no-deps below skips it).
+$COMPOSE run --rm nlsr-pki
 
 # --build ensures ndn-fwd-nlsr is rebuilt if Rust sources changed.
 $COMPOSE up -d --build --no-deps ndn-fwd-nlsr
