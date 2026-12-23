@@ -121,6 +121,7 @@ The PR gate stays fast by pushing everything slow or broad into
 | `feature-matrix` | `cargo hack check --each-feature --no-dev-deps` over the wire/API crates — catches a feature combination that doesn't compile |
 | `macos` | `cargo nextest run --workspace` on `macos-latest` (the ndrv face + kqueue paths) |
 | `bench-smoke` | `cargo bench --workspace -- --test` — runs each bench once to catch bench rot without trusting timing |
+| `advisories` | `cargo deny --all-features check advisories` — a new RustSec advisory against a dependency |
 | `fuzz` | `cargo +nightly fuzz run <t>` for all four targets, 5 min each from the seed corpora |
 
 ## The PR gate itself (`ci.yml`)
@@ -129,7 +130,8 @@ For completeness, every job the `ci.yml` lane runs (all required, parallel,
 cache-backed): `lint` (fmt + clippy, `-D warnings`), `test` (nextest `ci`
 profile + doctests), `docs` (rustdoc, broken links are errors), `msrv`
 (`cargo check` on 1.90), `wasm32` (the forwarding chain up to `ndn-engine`),
-`no_std` (the `riscv32imc` seed chain), `deny` (cargo-deny), `dep-direction`
+`no_std` (the `riscv32imc` seed chain), `deny` (cargo-deny: bans, licences and
+sources; advisories are nightly), `dep-direction`
 (the spec-set-closed guard), and `book` (this wiki builds, internal links
 resolve, `{{#include}}` snippets still compile). The lint and dependency policy
 those jobs enforce is documented in

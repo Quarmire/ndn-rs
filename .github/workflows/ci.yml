@@ -136,11 +136,14 @@ jobs:
             --no-default-features -p ndn-signals-core -p ndn-fwd-core
 
   deny:
-    name: cargo-deny (advisories + licenses + sources)
+    name: cargo-deny (bans + licenses + sources)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Advisories change without a commit of ours, so nightly.yml checks them.
       - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
 
   dep-direction:
     name: dep-direction guard (spec set is closed)

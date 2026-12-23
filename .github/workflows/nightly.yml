@@ -88,6 +88,17 @@ jobs:
       # rot without paying for (or trusting) timing on shared runners.
       - run: cargo bench --workspace -- --test
 
+  advisories:
+    name: cargo-deny advisories (--all-features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Reviewed advisories are listed, with the reason, in deny.toml. A red run
+      # is a new one: update the dependency or add a reviewed ignore.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
   docs-links:
     name: docs external link check (lychee)
     runs-on: ubuntu-latest
