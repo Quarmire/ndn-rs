@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ndn_engine::ForwarderEngine;
 #[cfg(unix)]
 use ndn_face::local::operators;
-use ndn_transport::{FaceId, PeerCredentials};
+use ndn_transport::{FaceId, FaceRights, PeerCredentials};
 
 use ndn_cert::report::{TrustRefusal, code};
 
@@ -680,19 +680,84 @@ pub(crate) enum RightsCheck {
     /// A registration on itself of a name its rights allow: accepted with
     /// no signature, as the face's rights are its authentication.
     Registers,
-    /// A public dataset read: served as to anyone.
+    /// A public dataset read, by a face that may read: served as to anyone.
     Reads,
     /// Refused (`face-not-allowed`).
     Refused(TrustRefusal),
 }
 
+/// The rights of the face a request arrived on (read now), `None` for one
+/// that carries none or for this node's own requests. A face gone by now can
+/// no longer show its rights, and nothing is granted on them (it may have
+/// been a restricted face): `face-gone`.
+fn rights_of(
+    source_face: Option<FaceId>,
+    engine: &ForwarderEngine,
+) -> Result<Option<(FaceId, FaceRights)>, TrustRefusal> {
+    let Some(fid) = source_face else {
+        return Ok(None);
+    };
+    let Some(face) = engine.faces().get(fid) else {
+        return Err(TrustRefusal::new(
+            code::FACE_GONE,
+            format!(
+                "refused: the face this command arrived on (face {}) closed before the \
+                 command was handled, so what it may do can no longer be checked. \
+                 Connect again and send the command again.",
+                fid.0
+            ),
+        )
+        .with("face", fid.0));
+    };
+    Ok(face.rights().map(|rights| (fid, rights.clone())))
+}
+
+/// Whether the face a request arrived on may read `what` (a dataset or a
+/// notification stream) of this forwarder: any face but one whose rights say
+/// it may not (`FaceRights::reads`).
+pub(crate) fn face_may_read(
+    source_face: Option<FaceId>,
+    engine: &ForwarderEngine,
+    what: &str,
+) -> Result<(), TrustRefusal> {
+    match rights_of(source_face, engine)? {
+        Some((_, rights)) if !rights.reads => Err(may_not_read(what, &rights)),
+        _ => Ok(()),
+    }
+}
+
+fn may_not_read(what: &str, rights: &FaceRights) -> TrustRefusal {
+    TrustRefusal::new(
+        code::FACE_NOT_ALLOWED,
+        format!(
+            "refused: this face was opened for another program, which may not read this \
+             forwarder's own state: `{what}` tells of other programs' and devices' faces, routes \
+             or identities. It may still register the routes its rights allow to itself; ask the \
+             program that opened this face for anything more."
+        ),
+    )
+    .with("operation", what)
+    .with("name", "")
+    .with("local", local_of(rights))
+}
+
+/// The face's local namespace as a refusal's `local` parameter (empty: none).
+fn local_of(rights: &FaceRights) -> String {
+    rights
+        .local
+        .as_ref()
+        .map(|l| l.to_string())
+        .unwrap_or_default()
+}
+
 /// Check a command against the rights of the face it arrived on
-/// (`ndn_transport::FaceRights`, read now). A face without the management
-/// right may only register or unregister, over `/localhost`, a name its
-/// rights allow on itself (no `FaceId`, or its own), and read the public
-/// datasets; everything else, trust verbs included, is refused here, before
-/// the trust-change gate and command authentication. `params` resolves the
-/// command's ControlParameters (asked only for a restricted face).
+/// (`ndn_transport::FaceRights`, read now). A face without the right to read
+/// is refused every public dataset; one without the management right may only
+/// register or unregister, over `/localhost`, a name its rights allow on
+/// itself (no `FaceId`, or its own). Everything else, trust verbs included,
+/// is refused here, before the trust-change gate and command authentication.
+/// `params` resolves the command's ControlParameters (asked only for a
+/// restricted face).
 pub(crate) fn face_rights_check(
     source_face: Option<FaceId>,
     engine: &ForwarderEngine,
@@ -702,30 +767,25 @@ pub(crate) fn face_rights_check(
     params: impl FnOnce() -> Option<ControlParameters>,
 ) -> RightsCheck {
     use ndn_mgmt_wire::nfd_command::{module as m, verb as v};
-    let Some(fid) = source_face else {
-        return RightsCheck::Unrestricted;
+    let (fid, rights) = match rights_of(source_face, engine) {
+        Ok(Some(held)) => held,
+        Ok(None) => return RightsCheck::Unrestricted,
+        Err(gone) => return RightsCheck::Refused(gone),
     };
-    // A face gone by now can no longer show its rights: nothing is granted
-    // on them (it may have been a restricted face).
-    let Some(face) = engine.faces().get(fid) else {
-        return RightsCheck::Refused(
-            TrustRefusal::new(
-                code::FACE_GONE,
-                format!(
-                    "refused: the face this command arrived on (face {}) closed before the \
-                     command was handled, so what it may do can no longer be checked. \
-                     Connect again and send the command again.",
-                    fid.0
-                ),
-            )
-            .with("face", fid.0),
-        );
-    };
-    let Some(rights) = face.rights().filter(|r| !r.manage) else {
-        return RightsCheck::Unrestricted;
-    };
+    let operation = format!(
+        "{}/{}",
+        String::from_utf8_lossy(module),
+        String::from_utf8_lossy(verb)
+    );
     if !is_localhop && is_public_dataset_verb(module, verb) {
-        return RightsCheck::Reads;
+        return if rights.reads {
+            RightsCheck::Reads
+        } else {
+            RightsCheck::Refused(may_not_read(&operation, &rights))
+        };
+    }
+    if rights.manage {
+        return RightsCheck::Unrestricted;
     }
     let params = params();
     let name = params.as_ref().and_then(|p| p.name.as_ref());
@@ -739,16 +799,7 @@ pub(crate) fn face_rights_check(
     if registers {
         return RightsCheck::Registers;
     }
-    let operation = format!(
-        "{}/{}",
-        String::from_utf8_lossy(module),
-        String::from_utf8_lossy(verb)
-    );
-    let local = rights
-        .local
-        .as_ref()
-        .map(|l| l.to_string())
-        .unwrap_or_default();
+    let local = local_of(&rights);
     let own = if local.is_empty() {
         String::new()
     } else {
@@ -758,14 +809,19 @@ pub(crate) fn face_rights_check(
         Some(n) => format!("`{operation}` of {n}"),
         None => format!("`{operation}`"),
     };
+    let reads = if rights.reads {
+        ", and read the public datasets"
+    } else {
+        ""
+    };
     RightsCheck::Refused(
         TrustRefusal::new(
             code::FACE_NOT_ALLOWED,
             format!(
                 "refused: this face was opened for another program, which may only register \
-                 routes to itself{own} under the prefixes it is granted, over /localhost, and \
-                 read the public datasets; {what} is none of these. Register a name it may \
-                 register, or have the person grant it that prefix first."
+                 routes to itself{own} under the prefixes it is granted, over /localhost{reads}; \
+                 {what} is not that. Register a name it may register, or have the person grant \
+                 it that prefix first."
             ),
         )
         .with("operation", operation)

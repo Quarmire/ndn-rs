@@ -1279,12 +1279,6 @@ mod tests {
     /// member's face is routed as before.
     #[tokio::test]
     async fn a_restricted_face_is_not_routed_the_group() {
-        struct Nothing;
-        impl ndn_transport::FaceRegister for Nothing {
-            fn allows(&self, _: &Name) -> bool {
-                false
-            }
-        }
         let (root_dev, relay) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ns: Name = "/home/bob".parse().unwrap();
         let pib =
@@ -1313,9 +1307,8 @@ mod tests {
         let app_id = engine.faces().alloc_id();
         let (app, app_h) = InProcFace::new_kind(app_id, FACE_BUFFER, FaceKind::App);
         let rights = ndn_transport::FaceRights {
-            manage: false,
-            register: Arc::new(Nothing),
             local: Some("/localhost/com.evil".parse().unwrap()),
+            ..ndn_transport::FaceRights::none()
         };
         engine.add_composed_face(
             ndn_transport::Face::from_transport(app).restricted(rights),

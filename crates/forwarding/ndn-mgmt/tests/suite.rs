@@ -10,6 +10,8 @@
 
 #[path = "caller_bound_listener.rs"]
 mod caller_bound_listener;
+#[path = "cert_fetch_deputy.rs"]
+mod cert_fetch_deputy;
 #[path = "cs_erase.rs"]
 mod cs_erase;
 #[path = "cs_list.rs"]

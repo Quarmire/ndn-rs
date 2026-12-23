@@ -23,6 +23,14 @@
 //! [`Consumer`] fetch receives exactly the reply that answers its own
 //! Interest; a shared receive queue would hand the issuer's cert to the leaf
 //! fetch, which discards it as a straggler, and both fetches time out.
+//!
+//! A certificate's name is whatever the packet being validated says it is, so
+//! a sender chooses what is asked for here. Two layers keep that from
+//! commanding this host's management. The [`CertFetcher`] asks only for names
+//! of the network that certificates are fetched by
+//! ([`ndn_security::check_fetchable`]). And the face [`engine_fetch_fn`]
+//! sends from holds no right to manage, register on or read the forwarder
+//! ([`FaceRights::none`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,14 +40,14 @@ use ndn_face::local::InProcFace;
 use ndn_packet::Name;
 use ndn_packet::encode::InterestBuilder;
 use ndn_security::{CertCache, CertFetcher, DirectFetchFn, FetchFn, FetchMiss};
-use ndn_transport::FaceId;
+use ndn_transport::{Face, FaceId, FacePersistency, FaceRights};
 use tokio_util::sync::CancellationToken;
 
 use crate::connection::{Connection, InProcConnection};
-use crate::{AppError, Consumer, DemuxConnection, EngineAppExt};
+use crate::{AppError, Consumer, DemuxConnection};
 
-/// In-process face buffer depth of the direct-fetch face (as an app face's).
-const DIRECT_FACE_BUFFER: usize = 256;
+/// In-process face buffer depth of a fetch face (as an app face's).
+const FETCH_FACE_BUFFER: usize = 256;
 
 /// Upper bound on one certificate fetch, and the back-off before a failed
 /// name is fetched again.
@@ -110,9 +118,19 @@ pub fn demux_cert_fetcher(demux: Arc<DemuxConnection>, cache: Arc<CertCache>) ->
 }
 
 /// A [`FetchFn`] that expresses each cert Interest through `engine` on one
-/// in-process app face (tied to `cancel`): [`demux_fetch_fn`] over it.
+/// in-process face (tied to `cancel`): [`demux_fetch_fn`] over it. The face
+/// holds no right over the forwarder ([`FaceRights::none`]): management
+/// refuses whatever it is sent from there.
 pub fn engine_fetch_fn(engine: &ForwarderEngine, cancel: CancellationToken) -> FetchFn {
-    demux_fetch_fn(DemuxConnection::new(engine.app_face(cancel).connection))
+    let (face, handle) = InProcFace::new(engine.faces().alloc_id(), FETCH_FACE_BUFFER);
+    engine.add_composed_face(
+        Face::from_transport(face).restricted(FaceRights::none()),
+        cancel,
+        FacePersistency::OnDemand,
+    );
+    demux_fetch_fn(DemuxConnection::new(Arc::new(InProcConnection::new(
+        handle,
+    ))))
 }
 
 /// A [`DirectFetchFn`]: the same cert Interest, expressed through `engine`
@@ -122,12 +140,17 @@ pub fn engine_fetch_fn(engine: &ForwarderEngine, cancel: CancellationToken) -> F
 /// without which the forwarder ignores `NextHopFaceId`. A face the FIB
 /// already routes the name to is not asked again
 /// ([`FetchMiss::NotAsked`]): the routed fetch went there.
+///
+/// That face carries no [`FaceRights`]: the forwarder honours `NextHopFaceId`
+/// from a program face only, which a restricted face never is. It needs none:
+/// each of its Interests leaves by the delivering face or is dropped when
+/// that face is gone, and never reaches management through the FIB.
 pub fn engine_direct_fetch_fn(
     engine: &ForwarderEngine,
     cancel: CancellationToken,
 ) -> DirectFetchFn {
     let face_id = engine.faces().alloc_id();
-    let (face, handle) = InProcFace::new(face_id, DIRECT_FACE_BUFFER);
+    let (face, handle) = InProcFace::new(face_id, FETCH_FACE_BUFFER);
     engine.add_face(face, cancel);
     engine.set_local_fields(face_id, true);
     let conn: Arc<dyn Connection> = DemuxConnection::new(Arc::new(InProcConnection::new(handle)));

@@ -45,6 +45,25 @@ use crate::consumer::{Consumer, decode_data_lp};
 /// Re-exported for ergonomics: an unpredictable, single-use reflexive name.
 pub use ndn_packet::encode::random_reflexive_name;
 
+/// The name `forward`'s sender may be asked under, along the reverse path:
+/// its reflexive name `R`, when it has the reserved form `/rfx/<nonce>`
+/// ([`is_reflexive_form`](ndn_engine::reflexive::is_reflexive_form)). A
+/// forwarder installs a reverse route for no other, so an Interest under any
+/// other name goes where the FIB sends it — under `/localhost`, to this
+/// host's own management, as whatever the sender wrote.
+pub fn reverse_prefix(forward: &Interest) -> Result<ndn_packet::Name, AppError> {
+    let reflexive = forward
+        .reflexive_name()
+        .ok_or_else(|| AppError::Protocol("forward Interest carries no reflexive name".into()))?;
+    if !ndn_engine::reflexive::is_reflexive_form(reflexive) {
+        return Err(AppError::Protocol(format!(
+            "the forward Interest's reflexive name {reflexive} is not of the form /rfx/<nonce>, \
+             the only one with a reverse path: nothing is asked under it"
+        )));
+    }
+    Ok((**reflexive).clone())
+}
+
 impl Consumer {
     /// Advertiser side. Send `forward` (a builder for the forward Interest)
     /// carrying the reflexive name `reflexive` (`R`), then serve the
@@ -119,17 +138,15 @@ impl Consumer {
     /// reflexive name `R`), Interest `R/<suffix>` back along the reverse path
     /// and return the Data. Typically called from a `Producer`(crate::Producer)
     /// serve handler using a *side* `Consumer` on the same connection (the
-    /// serve face is busy receiving the forward Interest).
+    /// serve face is busy receiving the forward Interest). `R` is
+    /// [`reverse_prefix`]'s: of the reserved form, or nothing is asked.
     pub async fn pull_reflexive(
         &mut self,
         forward: &Interest,
         suffix: &str,
         timeout: Duration,
     ) -> Result<Data, AppError> {
-        let reflexive = forward.reflexive_name().ok_or_else(|| {
-            AppError::Protocol("forward Interest carries no reflexive name".into())
-        })?;
-        let name = (**reflexive).clone().append(suffix);
+        let name = reverse_prefix(forward)?.append(suffix);
         let wire = InterestBuilder::new(name).lifetime(timeout).build();
         self.fetch_wire(wire, timeout + Duration::from_millis(500))
             .await

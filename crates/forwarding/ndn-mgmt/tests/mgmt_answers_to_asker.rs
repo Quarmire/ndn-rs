@@ -4,7 +4,8 @@
 //! alone: a CanBePrefix subscriber under `/localhost/nfd`, or a face that sent
 //! the same Interest at the same time, never sees an operator's answer. The
 //! later segments of a multi-segment dataset are served only to the face the
-//! dataset was answered to. Notification streams stay public.
+//! dataset was answered to. A notification stream answers each subscriber's
+//! own Interest.
 #![cfg(unix)]
 
 use std::sync::Arc;
@@ -246,7 +247,7 @@ async fn a_face_asking_alongside_the_operator_gets_only_its_own_refusal() {
 }
 
 /// §4.3 notifications: a `faces/notifications` subscriber still receives
-/// face events; notification Data carry no answer token and stay public.
+/// face events, as the answer to its own Interest.
 #[tokio::test]
 async fn a_face_notification_subscriber_still_gets_face_events() {
     let (s_face, s) = InProcFace::new(S_FACE_ID, 64);

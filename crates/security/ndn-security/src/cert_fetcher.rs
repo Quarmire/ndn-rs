@@ -34,6 +34,11 @@
 //! refused `unverifiable`, which is not final — a consumer asks again after
 //! the back-off, and so does the fetcher. A fetch that timed out never
 //! leaves it known absent; the network may only be slow.
+//!
+//! What a walk names missing is a KeyLocator or a manifest's child: a name
+//! the packet's sender chose. Every entry asks only for a name of the network
+//! that a certificate or a cut-manifest packet is fetched by
+//! ([`check_fetchable`]); any other is a miss at once, with no Interest.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -124,6 +129,39 @@ pub fn is_full_name(name: &Name) -> bool {
         .is_some_and(|c| c.typ == ndn_packet::tlv_type::IMPLICIT_SHA256 && c.value.len() == 32)
 }
 
+/// Whether an Interest may be expressed for `name`, which a received packet
+/// chose (a KeyLocator, a cut manifest's child): the one rule every entry of
+/// the [`CertFetcher`] and the forwarder's validation stage apply.
+///
+/// - Never a name under `/localhost` or `/localhop`
+///   ([`Name::is_host_scoped`]), whatever its shape: this host's management
+///   answers those, so the fetch would hand it a command of the sender's
+///   choosing over a face of this host's own.
+/// - Only a key's name ([`is_key_name`](crate::is_key_name)), a
+///   certificate's ([`is_cert_name`](crate::is_cert_name)) or a full name
+///   ([`is_full_name`]).
+///
+/// The error is a miss ([`TrustError::CertNotFound`]) saying why. A
+/// certificate already held answers under any name (a legacy key-named one):
+/// only asking the network is bounded.
+pub fn check_fetchable(name: &Name) -> Result<(), TrustError> {
+    let why = if name.is_host_scoped() {
+        "names under /localhost and /localhop belong to this host and are never fetched for a \
+         packet"
+    } else if !(crate::cert_name::is_key_name(name)
+        || crate::cert_name::is_cert_name(name)
+        || is_full_name(name))
+    {
+        "it is neither a key name (…/KEY/<id>), a certificate name nor a full name, so no \
+         certificate is fetched by it"
+    } else {
+        return Ok(());
+    };
+    Err(TrustError::CertNotFound {
+        name: format!("{name}: not asked for: {why}"),
+    })
+}
+
 /// A fetch that brought no certificate.
 #[derive(Clone, Copy)]
 struct Failed {
@@ -199,8 +237,12 @@ impl CertFetcher {
     /// it asked answering that none is to be had there (a NoRoute Nack) or
     /// serving a certificate this host's forwarder refused — not merely
     /// without an answer in time, which the network's slowness can explain.
-    /// Holds for as long as the fetcher would not ask again.
+    /// Holds for as long as the fetcher would not ask again; a name it never
+    /// asks for ([`check_fetchable`]) is always known absent.
     pub fn known_absent(&self, cert_name: &Arc<Name>, face: Option<u64>) -> bool {
+        if check_fetchable(cert_name).is_err() {
+            return true;
+        }
         let face = face.filter(|_| self.direct_fn.is_some());
         self.failed
             .get(&(Arc::clone(cert_name), face))
@@ -209,10 +251,14 @@ impl CertFetcher {
 
     /// Whether the last fetch of `cert_name` — from any source, asked with
     /// any face — brought no certificate, and the fetcher would not ask for
-    /// it again yet. A walk that waits for it drops the unverified
-    /// certificates below it, which nothing can vouch for while it cannot
-    /// be had (trust-context.md §6.5).
+    /// it again yet, or never asks for that name ([`check_fetchable`]). A
+    /// walk that waits for it drops the unverified certificates below it,
+    /// which nothing can vouch for while it cannot be had (trust-context.md
+    /// §6.5).
     pub fn failed_recently(&self, cert_name: &Name) -> bool {
+        if check_fetchable(cert_name).is_err() {
+            return true;
+        }
         if self.failed.is_empty() {
             return false;
         }
@@ -286,7 +332,9 @@ impl CertFetcher {
 
     /// One fetch of `name` (asking `face` too) per name and face at a time,
     /// behind the failure back-off: `cached` answers without fetching, `run`
-    /// fetches (and caches) it.
+    /// fetches (and caches) it. Every entry comes through here, so here is
+    /// where a name that may not be asked for is refused
+    /// ([`check_fetchable`]).
     async fn dedup<T, F>(
         &self,
         in_flight: &DashMap<FetchKey, broadcast::Sender<Option<T>>>,
@@ -302,6 +350,7 @@ impl CertFetcher {
         if let Some(found) = cached() {
             return Ok(found);
         }
+        check_fetchable(name)?;
         let face = face.filter(|_| self.direct_fn.is_some());
         let key: FetchKey = (Arc::clone(name), face);
 
@@ -1113,5 +1162,120 @@ mod tests {
             }));
         assert!(fetcher.fetch_from(&name, Some(9)).await.is_ok());
         assert!(!fetcher.known_absent(&name, Some(9)));
+    }
+
+    /// A KeyLocator is whatever a packet's sender wrote: no entry of the
+    /// fetcher expresses an Interest for a name under `/localhost` or
+    /// `/localhop` (this host's management answers those, and may take a
+    /// command from the face the fetch goes out on), whatever its shape, nor
+    /// for one that is no key, certificate or full name. The refusal is a
+    /// miss that says why, and the name counts as known absent, so what
+    /// waits on it is refused rather than parked.
+    #[tokio::test]
+    async fn only_key_certificate_and_full_names_of_the_network_are_fetched() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Name>::new()));
+        let fetcher = {
+            let (routed, direct) = (Arc::clone(&seen), Arc::clone(&seen));
+            CertFetcher::new(
+                Arc::new(CertCache::new()),
+                Arc::new(move |name| {
+                    routed.lock().unwrap().push(name);
+                    Box::pin(async { Err(FetchMiss::Unanswered) })
+                }),
+                Duration::from_secs(1),
+            )
+            .with_direct_fetch(Arc::new(move |name, _| {
+                direct.lock().unwrap().push(name);
+                Box::pin(async { Err(FetchMiss::Unanswered) })
+            }))
+        };
+        let n = |s: &str| s.parse::<Name>().unwrap();
+        let typed = |first: &'static [u8]| {
+            Name::root()
+                .append_component(NameComponent::keyword(Bytes::from_static(first)))
+                .append("nfd")
+                .append("KEY")
+                .append("k")
+        };
+        for (name, why) in [
+            (n("/localhost/nfd/rib/register/x"), "/localhost"),
+            (n("/localhost/nfd/status/shutdown"), "/localhost"),
+            (n("/localhost/nfd/status/shutdown/KEY/k1"), "/localhost"),
+            (
+                n("/localhost/nfd/status/shutdown/KEY/k1/self/v=1"),
+                "/localhost",
+            ),
+            (
+                n("/localhost/nfd/status/shutdown").append_implicit_digest([9; 32]),
+                "/localhost",
+            ),
+            (n("/localhop/nfd/rib/register/KEY/k1"), "/localhop"),
+            (typed(b"localhost"), "/localhost"),
+            (typed(b"localhop"), "/localhop"),
+            (Name::root(), "neither a key"),
+            (n("/alice"), "neither a key"),
+            (n("/alice/photo/7"), "neither a key"),
+            (n("/alice/KEY"), "neither a key"),
+            (n("/alice/KEY/k1/self"), "neither a key"),
+        ] {
+            let name = Arc::new(name);
+            for face in [None, Some(9)] {
+                let refused = [
+                    fetcher.fetch(&name).await.map(|_| ()),
+                    fetcher.fetch_from(&name, face).await.map(|_| ()),
+                    fetcher.fetch_missing(&name, face).await,
+                ];
+                for refused in refused {
+                    match refused {
+                        Err(TrustError::CertNotFound { name: words }) => {
+                            assert!(words.contains(why), "{name}: {words}")
+                        }
+                        other => panic!("{name} is a miss, not {other:?}"),
+                    }
+                }
+                assert!(fetcher.known_absent(&name, face), "{name}");
+            }
+            assert!(fetcher.failed_recently(&name), "{name}");
+            assert_eq!(*seen.lock().unwrap(), Vec::<Name>::new(), "{name}");
+        }
+
+        for name in [
+            n("/alice/KEY/k1"),
+            n("/alice/KEY/k1/self/v=1"),
+            n("/alice/localhost/KEY/k1"),
+            n("/alice/cut").append_implicit_digest([9; 32]),
+        ] {
+            seen.lock().unwrap().clear();
+            let asked = Arc::new(name.clone());
+            assert!(!fetcher.known_absent(&asked, Some(9)));
+            assert!(fetcher.fetch_missing(&asked, Some(9)).await.is_err());
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![name.clone(), name],
+                "routed, then the delivering face"
+            );
+        }
+    }
+
+    /// The rule bounds what is asked for, not what is held: a certificate
+    /// already cached answers under any name (a legacy key-named one).
+    #[tokio::test]
+    async fn a_held_certificate_answers_whatever_its_name() {
+        let cache = Arc::new(CertCache::new());
+        let name: Arc<Name> = Arc::new("/alpha/goodkey".parse().unwrap());
+        cache.insert(Certificate {
+            name: Arc::clone(&name),
+            public_key: Bytes::from_static(&[1; 32]),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: None,
+            sig_value: None,
+            sig_type: ndn_packet::SignatureType::SignatureEd25519,
+        });
+        let (fetch_fn, count) = counting_miss_fetch_fn();
+        let fetcher = CertFetcher::new(cache, fetch_fn, Duration::from_secs(1));
+        assert!(fetcher.fetch(&name).await.is_ok());
+        assert_eq!(count.load(Ordering::Relaxed), 0);
     }
 }

@@ -313,9 +313,14 @@ pub trait FaceRegister: std::any::Any + Send + Sync {
 /// command signatures as before.
 #[derive(Clone)]
 pub struct FaceRights {
-    /// May send management commands beyond registering its own names and
-    /// reading the public datasets.
+    /// May send management commands beyond registering its own names.
     pub manage: bool,
+    /// May read this forwarder's management: its public datasets
+    /// (`faces/list`, `rib/list`, `security/identity-list`, …) and its
+    /// notification streams. They tell every face's address and every
+    /// program's prefixes, so an app that is only to carry packets and
+    /// register its own names has it `false`.
+    pub reads: bool,
     /// The names it may register on itself, besides `local`.
     pub register: Arc<dyn FaceRegister>,
     /// Its local namespace (`/localhost/<program>`): always registrable, and
@@ -325,7 +330,34 @@ pub struct FaceRights {
     pub local: Option<ndn_packet::Name>,
 }
 
+/// A [`FaceRegister`] that allows no name.
+struct RegistersNothing;
+
+impl FaceRegister for RegistersNothing {
+    fn allows(&self, _name: &ndn_packet::Name) -> bool {
+        false
+    }
+}
+
 impl FaceRights {
+    /// The rights of a face opened for another app: it registers what
+    /// `register` allows and names under `local`, and neither manages nor
+    /// reads this forwarder.
+    pub fn app(register: Arc<dyn FaceRegister>, local: Option<ndn_packet::Name>) -> Self {
+        Self {
+            manage: false,
+            reads: false,
+            register,
+            local,
+        }
+    }
+
+    /// No right at all: the face carries packets and nothing else. For a face
+    /// of the host's own that sends Interests others chose the names of.
+    pub fn none() -> Self {
+        Self::app(Arc::new(RegistersNothing), None)
+    }
+
     /// Whether the face may register `name` on itself now.
     pub fn may_register(&self, name: &ndn_packet::Name) -> bool {
         self.is_local(name) || self.register.allows(name)
@@ -341,6 +373,7 @@ impl std::fmt::Debug for FaceRights {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FaceRights")
             .field("manage", &self.manage)
+            .field("reads", &self.reads)
             .field("local", &self.local)
             .finish_non_exhaustive()
     }

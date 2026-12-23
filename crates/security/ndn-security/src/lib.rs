@@ -73,7 +73,9 @@ pub mod yubikey;
 pub use active_signer::ActiveSigner;
 pub use capability::{Capability, CapabilityError};
 pub use cert_cache::{CertCache, Certificate};
-pub use cert_fetcher::{CertFetcher, DirectFetchFn, FetchFn, FetchMiss, is_full_name};
+pub use cert_fetcher::{
+    CertFetcher, DirectFetchFn, FetchFn, FetchMiss, check_fetchable, is_full_name,
+};
 pub use cert_set::CertSet;
 pub use confidentiality::{
     ContentKey, EpochPolicy, PAIR_ID_LEN, PairKeys, RecipientKey, RotatingKey, Sealed,

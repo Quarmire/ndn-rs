@@ -1093,8 +1093,9 @@ pub async fn run_ndn_mgmt_handler(
             !is_localhop_command && is_public_dataset_verb(&parsed.module, &parsed.verb);
         // A face opened for another program is held to its rights first,
         // before the trust-change gate and command authentication: without
-        // the management right it may only register its own names on itself
-        // and read the public datasets. See `auth::face_rights_check`.
+        // the management right it may only register its own names on itself,
+        // and without the right to read it gets no dataset. See
+        // `auth::face_rights_check`.
         let rights = face_rights_check(
             source_face,
             &engine,

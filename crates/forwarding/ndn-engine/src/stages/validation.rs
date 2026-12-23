@@ -206,6 +206,11 @@ impl PendingQueue {
 /// and drops it when its original deadline passes. The fetcher dedups
 /// concurrent requests and backs off after a failure, and every re-queue
 /// keeps the original deadline, so a missing cert cannot loop or amplify.
+/// A name no certificate is fetched by
+/// ([`check_fetchable`](ndn_security::check_fetchable): one under
+/// `/localhost` or `/localhop`, or that is no key's, certificate's or full
+/// name) is never asked for: the Data naming it is refused `unverifiable` at
+/// once.
 ///
 /// A cached certificate copy whose own signature its issuer's key does not
 /// verify (altered on the way, e.g. fetched through a transit namespace) is
@@ -268,22 +273,38 @@ impl ValidationStage {
     /// FIB and, where the fetcher can, also asked of `in_face`, the
     /// neighbour that delivered the Data waiting on it (a producer serves its
     /// own issuer chain). Never awaited on the pipeline.
-    /// Whether a fetch was asked.
-    fn request_cert(&self, validator: &Validator, cert_name: &Arc<Name>, in_face: FaceId) -> bool {
+    ///
+    /// Whether a fetch was asked; an error says why the fetcher never asks
+    /// for that name ([`check_fetchable`](ndn_security::check_fetchable)), so
+    /// nothing is gained by waiting.
+    fn request_cert(
+        &self,
+        validator: &Validator,
+        cert_name: &Arc<Name>,
+        in_face: FaceId,
+    ) -> Result<bool, TrustError> {
         if let Some(fetcher) = validator.cert_fetcher() {
+            ndn_security::check_fetchable(cert_name)?;
             let fetcher = Arc::clone(fetcher);
             let cn = Arc::clone(cert_name);
             self.runtime.spawn(Box::pin(async move {
                 let _ = fetcher.fetch_missing(&cn, Some(in_face.0)).await;
             }));
-            return true;
+            return Ok(true);
         }
         if !self.unfetched_said.swap(true, Ordering::Relaxed) {
             warn!(target: t::SECURITY, cert=%cert_name, "validation: a certificate is not cached and nothing fetches it: this forwarder's validator has no certificate fetcher, so no Interest for a missing certificate is sent, and Data waiting on one is dropped at its deadline unless the certificate arrives another way. The host attaches a fetcher once it has built the engine (ndn_app::install_engine_cert_fetcher)");
         } else {
             debug!(target: t::SECURITY, cert=%cert_name, "validation: not cached, and nothing fetches it (no certificate fetcher)");
         }
-        false
+        Ok(false)
+    }
+
+    /// Refuse Data whose signer is named by a name nothing is fetched by.
+    fn refuse_unfetchable(&self, ctx: PacketContext, why: &TrustError) -> Action {
+        self.stats.invalid.fetch_add(1, Ordering::Relaxed);
+        warn!(target: t::SECURITY, name=ctx.name.as_deref().map(field::display), error=%why, "validation: REFUSED — unverifiable: the certificate its signature or chain names can never be fetched");
+        Action::Refuse(ctx, Refusal::Unverifiable)
     }
 
     /// The running validation counters (security status / audit dashboard signal).
@@ -368,12 +389,18 @@ impl ValidationStage {
                 Action::Satisfy(ctx)
             }
             (ValidationResult::Pending, Some(cert_name)) => {
+                let fetched = match self.request_cert(validator, &cert_name, ctx.face_id) {
+                    Ok(fetched) => fetched,
+                    Err(why) => {
+                        span.record("outcome", "invalid");
+                        span.record("reason", Refusal::Unverifiable.as_str());
+                        return self.refuse_unfetchable(ctx, &why);
+                    }
+                };
                 span.record("outcome", "pending");
                 span.record("reason", "awaiting-cert");
                 self.stats.pending.fetch_add(1, Ordering::Relaxed);
                 debug!(target: t::SECURITY, name=%name, cert=%cert_name, "validation: pending, awaiting certificate (queued)");
-
-                let fetched = self.request_cert(validator, &cert_name, ctx.face_id);
 
                 let now = self.runtime.now();
                 let mut pending = self.pending.lock().await;
@@ -445,8 +472,12 @@ impl ValidationStage {
                         // deadline bounds the whole resolution).
                         (ValidationResult::Pending, Some(next)) if now < deadline => {
                             debug!(target: t::SECURITY, name=%data.name, cert=%next, "validation: next cert in chain missing, re-queuing");
-                            let fetched = self.request_cert(validator, &next, ctx.face_id);
-                            self.pending.lock().await.push(ctx, next, deadline, fetched);
+                            match self.request_cert(validator, &next, ctx.face_id) {
+                                Ok(fetched) => {
+                                    self.pending.lock().await.push(ctx, next, deadline, fetched);
+                                }
+                                Err(why) => actions.push(self.refuse_unfetchable(ctx, &why)),
+                            }
                         }
                         (ValidationResult::Pending, _) => {
                             self.stats.dropped_timeout.fetch_add(1, Ordering::Relaxed);
@@ -665,6 +696,39 @@ mod tests {
         panic!("cert {name} never fetched");
     }
 
+    /// What is logged at `warn` while the guard lives.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Capture {
+        fn warnings() -> (Self, tracing::subscriber::DefaultGuard) {
+            let capture = Self::default();
+            let writer = capture.clone();
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .finish(),
+            );
+            (capture, guard)
+        }
+
+        fn said(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
     /// Data → leaf cert → mid cert → anchor, with neither cert cached: the
     /// stage fetches the leaf off the hot path, re-queues for the mid cert
     /// (next hop) under the same deadline, then validates — one fetch per cert.
@@ -784,28 +848,7 @@ mod tests {
     /// search for the missing answer to the node that was never asked.
     #[tokio::test]
     async fn a_validator_without_a_fetcher_says_nothing_fetches_the_missing_certificate() {
-        use std::sync::Mutex;
-
-        #[derive(Clone, Default)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Capture {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let capture = Capture::default();
-        let writer = capture.clone();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .with_max_level(tracing::Level::WARN)
-                .finish(),
-        );
+        let (capture, _guard) = Capture::warnings();
 
         let ghost = Ed25519Signer::from_seed(&[9; 32], n("/t/ghost/KEY/g/root/v1"));
         let validator = Arc::new(Validator::new(TrustSchema::accept_all()));
@@ -835,7 +878,7 @@ mod tests {
                 .all(|a| matches!(a, Action::Drop(DropReason::ValidationTimeout)))
         );
 
-        let said = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let said = capture.said();
         let cert = format!("cert={}", ghost.key_name());
         let warned: Vec<&str> = said
             .lines()
@@ -856,6 +899,86 @@ mod tests {
             "each drop names the certificate and why: {said}"
         );
         assert!(!said.contains("cert fetch timed out"), "{said}");
+    }
+
+    /// A KeyLocator is whatever the Data's sender wrote: Data naming its
+    /// signer under `/localhost` or `/localhop`, or by a name that is no
+    /// key's, certificate's or full name, asks for nothing and waits for
+    /// nothing. It is refused `unverifiable` at once, and the log says why.
+    #[tokio::test]
+    async fn data_naming_a_signer_no_certificate_is_fetched_by_is_refused_at_once() {
+        let (capture, _guard) = Capture::warnings();
+        let root = Ed25519Signer::from_seed(&[1; 32], n("/t/KEY/root"));
+        let (validator, fetches) =
+            validator_with_fetcher(&root, HashMap::new(), ndn_security::FetchMiss::Unanswered);
+        let stage = ValidationStage::new(
+            Some(validator),
+            PendingQueueConfig::default(),
+            ndn_runtime::default_runtime(),
+        );
+        for (locator, why) in [
+            ("/localhost/nfd/status/shutdown", "/localhost"),
+            ("/localhost/nfd/status/shutdown/KEY/k1", "/localhost"),
+            ("/localhop/nfd/rib/register/KEY/k1", "/localhop"),
+            ("/t/member/photo", "neither a key name"),
+        ] {
+            let signer = Ed25519Signer::from_seed(&[9; 32], n(locator));
+            let action = stage.process(ctx_for(signed_data("/t/doc", &signer))).await;
+            assert!(
+                matches!(action, Action::Refuse(_, Refusal::Unverifiable)),
+                "{locator}"
+            );
+            let said = capture.said();
+            let line = said.lines().last().unwrap_or_default();
+            assert!(
+                line.contains(locator) && line.contains(why) && line.contains("unverifiable"),
+                "{locator}: {said}"
+            );
+        }
+        assert!(stage.drain_pending().await.is_empty(), "nothing waits");
+        assert_eq!(stage.stats().invalid.load(Ordering::Relaxed), 4);
+        assert_eq!(stage.stats().pending.load(Ordering::Relaxed), 0);
+        assert_eq!(fetches.load(Ordering::Relaxed), 0, "nothing was asked for");
+    }
+
+    /// The same rule at the next hop up: a fetched certificate that names its
+    /// issuer under `/localhost` ends the wait of the Data below it.
+    #[tokio::test]
+    async fn a_fetched_certificate_naming_such_an_issuer_ends_the_wait() {
+        let root = Ed25519Signer::from_seed(&[1; 32], n("/t/KEY/root"));
+        let deputy = Ed25519Signer::from_seed(&[2; 32], n("/localhost/nfd/status/shutdown/KEY/k"));
+        let leaf = Ed25519Signer::from_seed(&[3; 32], n("/t/leaf/KEY/l/mid/v1"));
+        let leaf_cert = ndn_security::encode_cert_data(
+            leaf.key_name(),
+            &leaf.public_key_bytes(),
+            &deputy,
+            0,
+            u64::MAX,
+        )
+        .await
+        .unwrap();
+        let served = HashMap::from([(leaf.key_name().clone(), leaf_cert)]);
+        let (validator, fetches) =
+            validator_with_fetcher(&root, served, ndn_security::FetchMiss::Unanswered);
+        let stage = ValidationStage::new(
+            Some(Arc::clone(&validator)),
+            PendingQueueConfig::default(),
+            ndn_runtime::default_runtime(),
+        );
+        let action = stage
+            .process(ctx_for(signed_data("/t/leaf/photo", &leaf)))
+            .await;
+        assert!(matches!(
+            action,
+            Action::Drop(DropReason::ValidationPending)
+        ));
+        wait_cached(&validator, leaf.key_name()).await;
+        let actions = stage.drain_pending().await;
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Refuse(_, Refusal::Unverifiable)]
+        ));
+        assert_eq!(fetches.load(Ordering::Relaxed), 1, "the leaf's alone");
     }
 
     /// A cert whose fetch was answered that none is to be had where it was

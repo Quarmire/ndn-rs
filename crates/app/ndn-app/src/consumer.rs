@@ -171,6 +171,23 @@ enum SegmentReply {
     Other,
 }
 
+/// Whether an Interest may follow `named`, the name the answer to `asked`
+/// points to (an object's versioned name in its metadata, a job's thunk).
+/// Whoever answered chose it, and an Interest for a name under `/localhost`
+/// or `/localhop` ([`Name::is_host_scoped`]) goes to this host's management
+/// with whatever the consumer's connection may do there. So such a name is
+/// followed only within the one that was asked, itself of this host; any
+/// other may lead anywhere in the network.
+pub fn check_followable(asked: &Name, named: &Name) -> Result<(), AppError> {
+    if named.is_host_scoped() && !(asked.is_host_scoped() && named.has_prefix(asked)) {
+        return Err(AppError::Protocol(format!(
+            "the answer for {asked} points to {named}: a name under /localhost or /localhop is \
+             this host's own, and is not followed from another"
+        )));
+    }
+    Ok(())
+}
+
 async fn accept_content(
     data: Data,
     validator: Option<Arc<Validator>>,
@@ -961,6 +978,7 @@ impl Consumer {
 
     /// Fetch + decode the object's RDR `<name>/32=metadata` (generous lifetime +
     /// retries — the first and most failure-prone round-trip over a lossy radio).
+    /// The versioned name it points to is one [`check_followable`] allows.
     async fn fetch_metadata(
         &mut self,
         name: &Name,
@@ -982,7 +1000,9 @@ impl Consumer {
         let meta_content = accept_content(meta_data, validator)
             .await?
             .ok_or_else(|| AppError::Protocol("metadata Data has no Content".into()))?;
-        crate::rdr::MetaData::decode(meta_content)
+        let meta = crate::rdr::MetaData::decode(meta_content)?;
+        check_followable(name, &meta.versioned_name)?;
+        Ok(meta)
     }
 
     /// Like [`fetch_object_verified_hinted`](Self::fetch_object_verified_hinted)
@@ -2435,6 +2455,71 @@ mod subscription_tests {
                 &vec![i as u8; 10][..],
                 "segment {i} must land at the right offset (in-order reassembly)"
             );
+        }
+    }
+
+    /// [`SegServer`], keeping the names it is asked for.
+    struct Recorded {
+        server: SegServer,
+        asked: std::sync::Mutex<Vec<Name>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Connection for Recorded {
+        async fn send(&self, wire: Bytes) -> Result<(), AppError> {
+            let interest = Interest::decode(wire.clone()).unwrap();
+            self.asked.lock().unwrap().push((*interest.name).clone());
+            self.server.send(wire).await
+        }
+        async fn recv(&self) -> Option<Bytes> {
+            self.server.recv().await
+        }
+        async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+            self.server.register_prefix(prefix).await
+        }
+    }
+
+    /// An object's metadata names where its segments are, as its producer
+    /// likes: a name under `/localhost` or `/localhop` would command this
+    /// host's management over the consumer's own connection, with whatever
+    /// that may do, so it is followed there only within the object asked for.
+    #[tokio::test]
+    async fn metadata_pointing_under_localhost_is_not_followed() {
+        for (object, versioned, followed) in [
+            ("/peer/file", "/localhost/nfd/rib/register/x/v=1", false),
+            ("/peer/file", "/localhop/nfd/rib/register/x/v=1", false),
+            ("/", "/localhost/nfd/status/shutdown/v=1", false),
+            (
+                "/localhost/com.a/f",
+                "/localhost/nfd/status/shutdown/v=1",
+                false,
+            ),
+            ("/localhost/com.a/f", "/localhost/com.a/f/v=1", true),
+            ("/peer/file", "/elsewhere/file/v=1", true),
+        ] {
+            let object: Name = object.parse().unwrap();
+            let conn = Arc::new(Recorded {
+                server: SegServer {
+                    versioned: versioned.parse().unwrap(),
+                    last_seg: 1,
+                    metadata_name: crate::rdr::metadata_name(&object),
+                    q: Default::default(),
+                },
+                asked: Default::default(),
+            });
+            let got = Consumer::new(Arc::clone(&conn) as Arc<dyn Connection>)
+                .fetch_object(object.clone())
+                .await;
+            assert_eq!(got.is_ok(), followed, "{object} -> {versioned}: {got:?}");
+            if !followed {
+                assert_eq!(
+                    *conn.asked.lock().unwrap(),
+                    [crate::rdr::metadata_name(&object)],
+                    "only the metadata is asked for"
+                );
+                let why = got.unwrap_err().to_string();
+                assert!(why.contains(versioned), "{why}");
+            }
         }
     }
 

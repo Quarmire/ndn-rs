@@ -177,6 +177,8 @@ For certificates issued by an NDNCERT CA rather than self-signed, the certificat
 5. Optionally: validate the certificate signature against a trust anchor.
 6. Convert the certificate to a DID Document (Section 5).
 
+**In ndn-rs**, the resolver answers from the certificates its shared `CertFetcher` already holds and sends no Interest for `N/KEY`: that name is no key's or certificate's, and a `CertFetcher` asks the network for nothing else (`ndn_security::check_fetchable`). A DID whose certificate is not held is `notFound`.
+
 ```rust
 use ndn_security::did::UniversalResolver;
 

@@ -179,7 +179,8 @@ correctness does not depend on it.
 - **ndn-mgmt:** every answer goes through a `Reply { handle, token }` and
   `InProcHandle::answer`. A `Reply` without a token is not sent; the handler logs "no answer
   token for <name>: the engine issues one on every Interest to management; not answering".
-  Notification streams publish without a token and stay public. The later segments of a
+  Notification streams answer each subscriber's Interest the same way, so a face whose rights
+  lack `reads` (mgmt-trust.md) hears no event another subscriber asked for. The later segments of a
   multi-segment dataset are held for the face the dataset Interest came from and served to
   it alone; another face asking for one gets a 403 Nack Data (the version is the daemon's
   clock in milliseconds, so it is guessable, and a segment Interest names no verb to
@@ -190,5 +191,5 @@ correctness does not depend on it.
   it). `Responder::respond` sends ordinary Data that every matching pending Interest may
   receive; use it for public Data.
 
-A Data without a token and marker (pushes, notifications, public Data) is matched exactly as
+A Data without a token and marker (pushes, public Data) is matched exactly as
 before.

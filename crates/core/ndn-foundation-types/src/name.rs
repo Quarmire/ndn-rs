@@ -308,6 +308,20 @@ impl Name {
                 .is_some_and(|head| head == &prefix.components[..])
     }
 
+    /// Whether the name lies under `/localhost` or `/localhop` (whatever the
+    /// first component's TLV-TYPE, as the forwarder's scope checks read it):
+    /// a name of this host or its links, not of the network.
+    ///
+    /// Code that expresses an Interest for a name a received packet chose
+    /// asks this first and expresses none: this host's management answers
+    /// under both prefixes, and may take the name for a command of whoever
+    /// owns the face the Interest goes out on.
+    pub fn is_host_scoped(&self) -> bool {
+        self.components
+            .first()
+            .is_some_and(|c| matches!(c.value.as_ref(), b"localhost" | b"localhop"))
+    }
+
     /// Decode the inner bytes of a NAME TLV (components only, no outer T-L).
     ///
     /// Refuses a component whose TLV-TYPE is outside 1–65535.
@@ -666,6 +680,26 @@ mod implicit_digest_tests {
         let dlast = decoded.components().last().unwrap();
         assert_eq!(dlast.typ, tlv_type::IMPLICIT_SHA256);
         assert_eq!(dlast.value.as_ref(), &digest[..]);
+    }
+}
+
+#[cfg(test)]
+mod host_scope_tests {
+    use super::*;
+
+    #[test]
+    fn localhost_and_localhop_are_host_scoped_whatever_their_type() {
+        for uri in ["/localhost", "/localhost/nfd/rib", "/localhop/nfd"] {
+            assert!(uri.parse::<Name>().unwrap().is_host_scoped(), "{uri}");
+        }
+        let typed = Name::from_components([NameComponent::new(
+            tlv_type::KEYWORD,
+            Bytes::from_static(b"localhost"),
+        )]);
+        assert!(typed.is_host_scoped());
+        for uri in ["/", "/a/localhost", "/localhosts", "/LOCALHOST"] {
+            assert!(!uri.parse::<Name>().unwrap().is_host_scoped(), "{uri}");
+        }
     }
 }
 

@@ -43,9 +43,14 @@ pub enum VerifyError {
     #[error("verification failed: {0}")]
     Invalid(TrustError),
     /// The signing certificate chain (or a cut-manifest packet it needs) is
-    /// not resolved yet: the validator has no fetcher, or the fetch failed.
-    /// Attach a [`CertFetcher`](crate::CertFetcher) or try again later.
-    #[error("certificate chain not resolved (no fetcher attached, or the fetch failed)")]
+    /// not resolved yet: the validator has no fetcher, the fetch failed, or
+    /// the packet names its signer by a name no certificate is fetched by
+    /// ([`check_fetchable`](crate::check_fetchable)). Attach a
+    /// [`CertFetcher`](crate::CertFetcher) or try again later.
+    #[error(
+        "certificate chain not resolved (no fetcher attached, the fetch failed, or the packet \
+         names its signer by a name no certificate is fetched by)"
+    )]
     Pending,
     /// The packet verified only as `DigestSha256` — integrity, not identity. It
     /// carries no authenticated signer, so [`verify`](Unverified::verify) rejects

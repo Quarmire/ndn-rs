@@ -20,14 +20,6 @@ const READER: FaceId = FaceId(12);
 const OTHER: FaceId = FaceId(13);
 const PROGRAM: FaceId = FaceId(14);
 
-struct Nothing;
-
-impl FaceRegister for Nothing {
-    fn allows(&self, _: &Name) -> bool {
-        false
-    }
-}
-
 fn n(s: &str) -> Name {
     s.parse().unwrap()
 }
@@ -81,9 +73,8 @@ async fn net() -> Net {
     let cancel = CancellationToken::new();
     let (producer, producer_h) = InProcFace::new(PRODUCER, 64);
     let rights = FaceRights {
-        manage: false,
-        register: Arc::new(Nothing),
         local: Some(n("/localhost/com.a")),
+        ..FaceRights::none()
     };
     engine.add_composed_face(
         Face::from_transport(producer).restricted(rights),
@@ -186,9 +177,8 @@ async fn another_apps_data_under_the_namespace_is_validated() {
     let net = net().await;
     let (spoof, spoof_h) = InProcFace::new(FaceId(15), 64);
     let rights = FaceRights {
-        manage: false,
-        register: Arc::new(Nothing),
         local: Some(n("/localhost/com.b")),
+        ..FaceRights::none()
     };
     let id = net.engine.add_composed_face(
         Face::from_transport(spoof).restricted(rights),
@@ -299,9 +289,10 @@ async fn rights_follow_inherited_faces_and_absent_faces_hold_nothing() {
         PRODUCER,
     );
     let face = net.engine.faces().get(id).unwrap();
+    let rights = face.rights().expect("the inherited face is restricted too");
     assert!(
-        face.rights().is_some(),
-        "the inherited face is restricted too"
+        !rights.reads && !rights.manage,
+        "with the same rights: {rights:?}"
     );
     drop(face);
     assert!(
@@ -362,11 +353,7 @@ async fn a_reflexive_route_racing_a_prune_does_not_survive_it() {
     register.engine.set(net.engine.clone()).ok().unwrap();
     let (racer, racer_h) = InProcFace::new(FaceId(41), 64);
     let id = net.engine.add_composed_face(
-        Face::from_transport(racer).restricted(FaceRights {
-            manage: false,
-            register,
-            local: None,
-        }),
+        Face::from_transport(racer).restricted(FaceRights::app(register, None)),
         CancellationToken::new(),
         FacePersistency::OnDemand,
     );

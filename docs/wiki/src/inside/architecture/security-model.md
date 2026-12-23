@@ -317,11 +317,20 @@ one and re-queues under the Data's **original** deadline, so the whole chain
 The engine cannot construct that fetcher itself (app faces live above
 `ndn-engine`), so an embedder attaches it after `EngineBuilder::build` with
 `ndn_app::install_engine_cert_fetcher(&engine, cancel)`; `ndn-fwd` and
-`ndn-mobile` do this. It expresses cert Interests through the engine on one
-in-process app face. Without it, a Data signed by an uncached cert is dropped
+`ndn-mobile` do this. It expresses cert Interests through the engine on
+in-process faces of its own; the one its routed fetches leave from holds no
+right over the forwarder's management (`FaceRights::none()`). Without it, a
+Data signed by an uncached cert is dropped
 at its deadline. The `CertFetcher` dedups concurrent requests per name and
 remembers a failure for its timeout, so a stream of Data signed by an
 unreachable key costs one cert Interest per backoff window, not one per packet.
+
+The name of a missing certificate is the sender's choice (a KeyLocator), so
+the fetcher asks only for names of the network a certificate is fetched by: a
+key's, a certificate's or a full name, never one under `/localhost` or
+`/localhop` (`ndn_security::check_fetchable`). Data naming its signer
+otherwise is refused `unverifiable` at once, with no Interest and no wait
+(mgmt-trust.md, "A name a packet chose never commands management").
 
 A fetch whose every source answered that the certificate is not to be had
 there — a `NoRoute` Nack, or a certificate this host's forwarder refused —

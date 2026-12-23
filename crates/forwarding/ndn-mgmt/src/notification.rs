@@ -17,6 +17,13 @@
 //! or not yet numbered while an earlier one is still to come — so the
 //! subscriber re-lists and continues at the next event. Data is signed
 //! `DigestSha256` for v1; signed notifications are a follow-up.
+//!
+//! Each subscriber's Interest is answered on its own, with its answer token
+//! ([`Reply`]), as every management answer is. A stream is open to every
+//! local face but one whose rights say it may not read this forwarder
+//! (`ndn_transport::FaceRights::reads`): that one is answered
+//! `face-not-allowed`, and hears no event by having an Interest pending
+//! beside another subscriber's.
 
 use portable_atomic::AtomicU64;
 use std::collections::VecDeque;
@@ -30,6 +37,9 @@ use ndn_engine::ForwarderEngine;
 use ndn_packet::{Name, encode::encode_data_unsigned};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use crate::auth::face_may_read;
+use crate::wire::{Reply, send_response};
 
 /// Number of recent events the stream keeps for late subscribers.
 const NOTIFICATION_RING_CAP: usize = 100;
@@ -181,13 +191,15 @@ impl<T: NotificationEvent> NotificationStream<T> {
         let serve_rt = Arc::clone(&rt);
         let stream = self;
         let task_cancel = cancel.clone();
+        let engine = engine.clone();
         rt.spawn(Box::pin(async move {
-            stream.serve(handle, task_cancel, serve_rt).await;
+            stream.serve(engine, handle, task_cancel, serve_rt).await;
         }));
     }
 
     async fn serve(
         self: Arc<Self>,
+        engine: ForwarderEngine,
         handle: ndn_face_local::InProcHandle,
         cancel: CancellationToken,
         rt: Arc<dyn ndn_engine::Runtime>,
@@ -207,13 +219,32 @@ impl<T: NotificationEvent> NotificationStream<T> {
                 Err(_) => continue,
             };
 
+            let reply = Reply {
+                handle: Arc::clone(&handle),
+                token: tagged.pit_token,
+            };
+            let source_face = tagged
+                .source_face
+                .or_else(|| engine.source_face_id(&interest));
+            if let Err(refusal) = face_may_read(source_face, &engine, &self.prefix.to_string()) {
+                tracing::warn!(
+                    target: "mgmt.security",
+                    name = %interest.name,
+                    code = %refusal.code,
+                    reason = %refusal.reason,
+                    "nfd-mgmt: subscription beyond the face's rights refused"
+                );
+                let refusal = crate::refusal_response(&refusal);
+                send_response(&reply, &interest.name, &refusal, None).await;
+                continue;
+            }
+
             let requested_seq = parse_seq_num(&interest.name);
             let hold = interest.lifetime().unwrap_or(DEFAULT_HOLD).min(MAX_HOLD);
             let stream = Arc::clone(&self);
-            let h = Arc::clone(&handle);
             let cancel_child = cancel.child_token();
             rt.spawn(Box::pin(async move {
-                serve_one(stream, h, requested_seq, hold, cancel_child).await;
+                serve_one(stream, reply, interest, requested_seq, hold, cancel_child).await;
             }));
         }
     }
@@ -221,7 +252,8 @@ impl<T: NotificationEvent> NotificationStream<T> {
 
 async fn serve_one<T: NotificationEvent>(
     stream: Arc<NotificationStream<T>>,
-    handle: Arc<ndn_face_local::InProcHandle>,
+    reply: Reply,
+    interest: ndn_packet::Interest,
     requested_seq: Option<u64>,
     hold: Duration,
     cancel: CancellationToken,
@@ -231,7 +263,7 @@ async fn serve_one<T: NotificationEvent>(
         Some(s) => s,
         None => match stream.newest() {
             Some(wire) => {
-                publish(&handle, wire).await;
+                reply.send(&interest.name, wire).await;
                 return;
             }
             None => stream.current_seq() + 1,
@@ -248,7 +280,7 @@ async fn serve_one<T: NotificationEvent>(
         tokio::pin!(published);
         published.as_mut().enable();
         if let Some(wire) = stream.answer(requested) {
-            publish(&handle, wire).await;
+            reply.send(&interest.name, wire).await;
             return;
         }
         tokio::select! {
@@ -257,23 +289,6 @@ async fn serve_one<T: NotificationEvent>(
             _ = &mut deadline => return,
             _ = &mut published => {}
         }
-    }
-}
-
-/// Send a notification Data without an answer token: notifications are
-/// public, every subscriber whose Interest the name matches is served. Marked
-/// `CachePolicy = NoCache`, as every management Data, so a long-poll is
-/// answered by the stream, never by a Content Store copy.
-async fn publish(handle: &ndn_face_local::InProcHandle, wire: bytes::Bytes) {
-    let headers = ndn_packet::LpHeaders {
-        cache_policy: Some(ndn_packet::CachePolicyType::NoCache),
-        ..ndn_packet::LpHeaders::default()
-    };
-    if let Err(e) = handle
-        .send(ndn_packet::lp::encode_lp_with_headers(&wire, &headers))
-        .await
-    {
-        tracing::warn!(target: "mgmt", error = %e, "nfd-mgmt: failed to publish a notification; the stream's face is closed or full, the subscriber asks again");
     }
 }
 

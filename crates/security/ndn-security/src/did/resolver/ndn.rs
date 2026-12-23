@@ -1,21 +1,17 @@
-//! `did:ndn` resolver — resolves via NDN Interest/Data exchange.
+//! `did:ndn` resolver over the certificates this host holds.
 //!
-//! Fetches the certificate at `<identity-name>/KEY` and converts it
+//! Takes the certificate named `<identity-name>/KEY` and converts it
 //! to a DID Document via [`cert_to_did_document`].
 //!
 //! ## Wiring
 //!
-//! The resolver delegates the actual cert lookup to a shared
-//! `CertFetcher`, the same machinery the [`Validator`] uses to
-//! chase certificate chains. This buys two things the previous
-//! `NdnFetchFn` parallel did not provide:
-//!
-//! - **In-flight de-duplication** — concurrent resolves for the
-//!   same DID coalesce into one network Interest.
-//! - **Cert-cache integration** — once a cert lands, every other
-//!   consumer of the same `Arc<CertFetcher>` (Validator chain
-//!   walks, future versioned-resolution lookups) sees it
-//!   immediately.
+//! The resolver delegates the cert lookup to a shared `CertFetcher`, the
+//! same machinery the [`Validator`] uses to chase certificate chains, so a
+//! certificate any consumer of that fetcher holds resolves here at once.
+//! `<identity-name>/KEY` is no name a certificate is fetched by
+//! ([`check_fetchable`](crate::check_fetchable): a certificate is
+//! `…/KEY/<id>/<issuer>/<version>`), so a DID whose certificate is not held
+//! is `NotFound`, and no Interest is sent for it.
 //!
 //! [`Validator`]: crate::validator::Validator
 //!
@@ -44,8 +40,8 @@ use crate::{
     error::TrustError,
 };
 
-/// Resolves `did:ndn` DIDs by sending NDN Interests through a
-/// shared `CertFetcher`.
+/// Resolves `did:ndn` DIDs from the certificates a shared
+/// `CertFetcher` holds.
 #[derive(Default, Clone)]
 pub struct NdnDidResolver {
     cert_fetcher: Option<Arc<CertFetcher>>,

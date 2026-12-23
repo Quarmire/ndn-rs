@@ -120,9 +120,17 @@ face. Its `FaceRights` are read at each command, before the trust-change gate
 and the command gate: a face without `manage` may only register or
 unregister, over `/localhost` and on itself (no `FaceId`, or its own), a name
 under its local namespace (`FaceRights::local`, e.g. `/localhost/<package>`)
-or one its `FaceRegister` allows now, and read the public datasets; such a
-registration needs no signature. Everything else, trust verbs included, is
-refused `face-not-allowed`. When what its `FaceRegister` allows narrows, the
+or one its `FaceRegister` allows now; such a registration needs no signature.
+Without `reads` it gets no public dataset (`faces/list`, `rib/list`,
+`fib/list`, `security/identity-list`, `security/anchor-list`, …) and no
+notification stream: they tell every device's address, every program's
+prefixes and every identity. `reads` is a switch of its own: `manage` does
+not imply it. `FaceRights::app(register, local)`, the rights of a face opened
+for another app, has both `false`; `FaceRights::none()` allows nothing but
+carrying packets. Everything else, trust verbs included, is
+refused `face-not-allowed`. Management is handed whole Interests: the
+forwarder reassembles NDNLPv2 fragments before it forwards, so a command sent
+in fragments is held to the same rights. When what its `FaceRegister` allows narrows, the
 host calls `ForwarderEngine::prune_routes_beyond_rights`, which removes the
 routes of every restricted face that its rights no longer allow, and their
 reflexive routes. Every route toward a restricted face — `rib/register`,
@@ -146,6 +154,33 @@ face only, delivered only to faces reading that namespace
 other Data from it is validated. None of this names who the program is: the
 host's `FaceRegister` decides.
 
+**A name a packet chose never commands management.** Data names its signer
+by any name its sender likes, and the forwarder fetches a certificate it does
+not hold over a face of its own, which carries no caller identity; a node
+taking unsigned commands (`require_signed_commands = false`) would obey a
+KeyLocator `/localhost/nfd/rib/register/…`, and so would any node when the
+fetch leaves a local operator's own program. So no Interest is expressed for
+a name under `/localhost` or `/localhop` that a received packet chose
+(`Name::is_host_scoped`):
+
+- a KeyLocator or a cut manifest's packet is fetched only by a key's,
+  certificate's or full name of the network (`ndn_security::check_fetchable`,
+  the one rule of every `CertFetcher` entry, the forwarder's validation stage
+  and the certificate walks of ndn-cert and ndn-namespace); Data naming its
+  signer otherwise is refused `unverifiable` at once;
+- a ReflexiveName is pulled only in its reserved form `/rfx/<nonce>`
+  (`ndn_engine::reflexive::is_reflexive_form`);
+- a name an answer points to (RDR metadata's versioned name, a compute
+  thunk) is followed there only when it lies under the name that was asked
+  (`ndn_app::check_followable`);
+- a sync state's node name there is not taken in.
+
+Behind that rule, the face the forwarder's certificate fetcher sends from
+holds `FaceRights::none()`, so management refuses it whatever it asks. (Its
+second face, which asks the neighbour that delivered the Data, sends each
+Interest to that neighbour alone, by `NextHopFaceId`, and never to
+management.)
+
 **An answer reaches the asking Interest only.** A trust-admin answer can
 carry a secret only its asker may see (`ca/pair-make` answers the pairing
 code, `ca/invite-create` the invite token, `ca/list-approvals` the pending
@@ -161,8 +196,10 @@ command that arrives with no token is not answered: management logs
 management; not answering`. The later segments of a multi-segment dataset
 are served only to the face its first segment was answered to (another face
 is answered a 403 Nack Data), so the gate the dataset Interest passed is the
-gate for every segment. Notifications (`…/notifications`) carry no token and
-are public.
+gate for every segment. Notifications (`…/notifications`) are answered the
+same way, each subscriber's Interest on its own; they are open to every local
+face but one whose rights lack `reads`, which is refused `face-not-allowed`
+and hears no event another subscriber asked for.
 
 | verb | ControlParameters | answer (JSON in the status text) |
 |---|---|---|
@@ -219,7 +256,7 @@ in `cause` and carries its params too.
 | `trust-change-over-localhop` | 403 | no | use-other-device | `operation` (`<module>/<verb>`) | a trust change arrived over `/localhop`; trust changes are made on the node itself |
 | `trust-change-unidentified` | 403 | no | fix-local | `daemon_uid`, `groups` (`, `-separated trust-admin groups; empty: none), `transit_groups` (likewise; `transit` only) | the face carries no caller identity (not the local management socket) |
 | `trust-change-not-operator` | 403 | no | fix-local | `uid`, `daemon_uid`, `groups` | the caller is a local user who is no operator of this node |
-| `face-not-allowed` | 403 | no | fix-request | `operation` (`<module>/<verb>`), `name` (the command's Name, if any), `local` (the face's local namespace, if any) | the face was opened for another program and its rights allow neither this command nor this name |
+| `face-not-allowed` | 403 | no | fix-request | `operation` (`<module>/<verb>`, or the notification stream's prefix), `name` (the command's Name, if any), `local` (the face's local namespace, if any) | the face was opened for another program and its rights allow neither this command nor this name, nor (without `reads`) any dataset or notification |
 | `face-gone` | 403 | yes | retry-later | `face` (the face id) | the face the command arrived on closed before it was handled, so its rights cannot be checked |
 
 Every other signed management command goes through the command gate: on the

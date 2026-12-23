@@ -80,7 +80,7 @@ pub use cert_fetch::{
 pub use connection::IpcConnection;
 pub use consumer::{
     CongestionStrategy, Consumer, DEFAULT_INTEREST_LIFETIME, DEFAULT_TIMEOUT, SubscribeOptions,
-    Subscription, VerifiedConsumer,
+    Subscription, VerifiedConsumer, check_followable,
 };
 pub use demux::{DemuxConnection, Replies, Reply, ServeGuard};
 pub use engine_ext::{AppFace, EngineAppExt};
@@ -90,7 +90,7 @@ pub use object_stream::serve_object_stream;
 pub use producer::{Aggregation, Producer, PublishOptions, Router};
 pub use publisher::{Publisher, PublisherConfig};
 pub use queryable::{Query, Queryable};
-pub use reflexive::random_reflexive_name;
+pub use reflexive::{random_reflexive_name, reverse_prefix};
 pub mod node;
 pub use ndn_transport::{DEFAULT_FACE_SOCKET, FaceId};
 pub use node::{ConnectionProvider, Node, ObjectServeGuard};
