@@ -24,5 +24,11 @@ retries = 1
 period = "120s"
 terminate-after = 2
 
+# Over 4,096 key packets, each signed and its list opened in unoptimized code:
+# minutes on a slow runner, on one core.
+[[profile.ci.overrides]]
+filter = "package(ndn-access) and test(al3_history_current_and_whole)"
+slow-timeout = { period = "240s", terminate-after = 2 }
+
 [profile.ci.junit]
 path = "junit.xml"

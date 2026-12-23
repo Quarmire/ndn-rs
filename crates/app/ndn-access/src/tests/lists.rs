@@ -325,18 +325,22 @@ async fn al3_history_current_and_whole() {
     ));
     let big = laptop.access.change_list(&p, all).await.unwrap();
     assert_eq!(big.history_pending, 1);
-    for e in &extra {
-        laptop.access.refreshed(&w.ns(e));
-    }
+    let made = || -> usize {
+        laptop
+            .versions(&l.prefix())
+            .iter()
+            .map(|a| packets(&laptop, a).len())
+            .sum()
+    };
+    let first = made();
+    // The readers are wrapped in order, so the packet left is the last one's. Only it is
+    // refreshed: each refreshed reader has its 17 lists opened again, slow in a debug build.
+    laptop.access.refreshed(&w.ns(extra.last().unwrap()));
     let r = laptop.access.wrap_pending(&p).await.unwrap();
     assert_eq!(r.history_pending, 0);
-    let made: usize = laptop
-        .versions(&l.prefix())
-        .iter()
-        .map(|a| packets(&laptop, a).len())
-        .sum();
+    assert_eq!(made(), first + 1, "the packet that was left, and no other");
     // Packets: every version's own and readers', plus 241 × 17 history packets.
-    assert!(made >= 241 * 17);
+    assert!(made() >= 241 * 17);
 }
 
 #[tokio::test]
