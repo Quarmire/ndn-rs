@@ -236,6 +236,9 @@ pub struct FaceState {
     /// Data is dropped. Every other face is validated regardless of this flag,
     /// whatever its scope or its peer's address.
     pub require_data_validation: AtomicBool,
+    /// The consumer on this face judges what it asked for itself: see
+    /// [`ForwarderEngine::set_consumer_validates`].
+    consumer_validates: AtomicBool,
     /// NFD `FaceFlags` bitmap (`FaceStatus.Flags`, TLV 0x6C), mutable via
     /// `faces/update` with `Flags`+`Mask`. External callers go through the
     /// named accessors on this struct.
@@ -267,6 +270,7 @@ impl FaceState {
             scheduler: None,
             uses_lp: AtomicBool::new(false),
             require_data_validation: AtomicBool::new(false),
+            consumer_validates: AtomicBool::new(false),
             flags: AtomicU64::new(0),
         }
     }
@@ -280,6 +284,11 @@ impl FaceState {
     pub fn set_require_data_validation(&self, enabled: bool) {
         self.require_data_validation
             .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether the consumer on this face judges its Data itself.
+    pub fn consumer_validates(&self) -> bool {
+        self.consumer_validates.load(Ordering::Relaxed)
     }
 
     /// Raw NFD face-flags bitmap. Prefer the named accessors below.
@@ -1244,6 +1253,20 @@ impl ForwarderEngine {
     pub fn set_require_data_validation(&self, face_id: FaceId, enabled: bool) {
         if let Some(state) = self.inner.face_states.get(&face_id) {
             state.set_require_data_validation(enabled);
+        }
+    }
+
+    /// Leave the Data the consumer on `face_id` asks for to that consumer to
+    /// judge (one that verifies by rules of its own, such as a routing
+    /// protocol). Off by default. Data that answers its Interest is handed to
+    /// it as it arrives, unvalidated, and for its sake neither cached nor
+    /// held back for a certificate; other downstreams of the same Data get it
+    /// validated as ever. Its Interests are not answered from the Content
+    /// Store, where a forgery this forwarder took for valid would outlast
+    /// every retry.
+    pub fn set_consumer_validates(&self, face_id: FaceId, enabled: bool) {
+        if let Some(state) = self.inner.face_states.get(&face_id) {
+            state.consumer_validates.store(enabled, Ordering::Relaxed);
         }
     }
 }

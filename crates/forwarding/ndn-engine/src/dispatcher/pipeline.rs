@@ -298,6 +298,12 @@ impl PacketDispatcher {
         // were pure serialisation on a cache that could not have helped.
         let ctx = match self.cs_lookup.process(ctx).await {
             Action::Continue(ctx) => ctx,
+            Action::Satisfy(mut ctx) if self.consumer_validates(ctx.face_id) => {
+                trace!(target: t::FWD_CS, face=%ctx.face_id, "cs hit not served: the consumer judges Data itself");
+                ctx.cs_hit = false;
+                ctx.out_faces.clear();
+                ctx
+            }
             Action::Satisfy(ctx) => {
                 if !crate::stages::cs::take_hit_in_record(&self.strategy.pit, &ctx) {
                     trace!(target: t::FWD_CS, face=%ctx.face_id, "cs hit for an Interest the PIT match already answered; not answered again");
@@ -880,6 +886,13 @@ impl PacketDispatcher {
             ctx.verified = true;
             ctx
         } else {
+            let mut ctx = ctx;
+            if self.validation.validator.is_some()
+                && self.hand_to_judging_consumers(&mut ctx).await
+                && ctx.out_faces.is_empty()
+            {
+                return;
+            }
             if require_program_validation && self.validation.validator.is_none() {
                 debug!(
                     target: t::SECURITY,
@@ -915,6 +928,36 @@ impl PacketDispatcher {
 
         let action = self.cs_insert.process(ctx).await;
         self.dispatch_action(action).await;
+    }
+
+    fn consumer_validates(&self, face: FaceId) -> bool {
+        self.face_states
+            .get(&face)
+            .is_some_and(|s| s.consumer_validates())
+    }
+
+    /// Hand Data about to be validated to those of its downstreams that
+    /// judge it themselves
+    /// ([`set_consumer_validates`](crate::ForwarderEngine::set_consumer_validates)),
+    /// leaving the others in `ctx`. Whether there were any.
+    async fn hand_to_judging_consumers(&self, ctx: &mut PacketContext) -> bool {
+        let mut judged = PacketContext::new(ctx.raw_bytes.clone(), ctx.face_id, ctx.arrival);
+        for i in (0..ctx.out_faces.len()).rev() {
+            if !self.consumer_validates(ctx.out_faces[i]) {
+                continue;
+            }
+            judged.out_faces.push(ctx.out_faces.remove(i));
+            let token = (i < ctx.out_pit_tokens.len()).then(|| ctx.out_pit_tokens.remove(i));
+            judged.out_pit_tokens.push(token.flatten());
+        }
+        if judged.out_faces.is_empty() {
+            return false;
+        }
+        ctx.out_interests
+            .retain(|i| !judged.out_faces.contains(&i.face));
+        judged.name = ctx.name.clone();
+        self.satisfy(judged).await;
+        true
     }
 
     /// Narrow a local Data's downstreams to the faces that read `local`

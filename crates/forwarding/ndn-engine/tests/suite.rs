@@ -17,6 +17,8 @@ mod broadcast_data_parity;
 mod closed_app_face;
 #[path = "congestion_feedback.rs"]
 mod congestion_feedback;
+#[path = "consumer_validates.rs"]
+mod consumer_validates;
 #[path = "default_profile_without_manager.rs"]
 mod default_profile_without_manager;
 #[path = "egress_scheduler.rs"]

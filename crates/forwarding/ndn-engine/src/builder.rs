@@ -454,12 +454,6 @@ impl EngineBuilder {
         self.routing_protocols.push(proto);
     }
 
-    /// `&mut self` variant of [`Self::schema_rule`] for use inside
-    /// [`crate::InstallableProtocol::install`].
-    pub fn add_schema_rule(&mut self, rule: SchemaRule) {
-        self.schema_rules.push(rule);
-    }
-
     /// `&mut self` variant of [`Self::face`] for use inside
     /// [`crate::InstallableProtocol::install`].
     pub fn add_face<T: Transport>(&mut self, transport: T) {
