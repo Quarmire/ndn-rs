@@ -510,8 +510,10 @@ Name or two; a RelayKey is not 32 octets, or appears twice; it has no
 RelayEndpoint, or one that is empty or not UTF-8; a RelayPreference is not
 a NonNegativeInteger (1, 2, 4 or 8 octets) or exceeds `2^32-1`, or appears
 twice; it has an unknown critical child (`<= 31` or odd); its device is not
-under the namespace and it has no RelayKey. An unknown non-critical child
-(even) is skipped.
+under the namespace and it has no RelayKey; its device is under `/localhost`
+or `/localhop`, whatever its RelayKey (a device routes a relay's name toward
+it, and such a name is its own management's; ndn-rs logs the entry it drops).
+An unknown non-critical child (even) is skipped.
 
 **Semantics.** The context only advertises. Each device decides whether it
 uses the namespace's relays, how many at once and in which link mode

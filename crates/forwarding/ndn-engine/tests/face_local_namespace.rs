@@ -240,8 +240,22 @@ async fn a_restricted_face_captures_no_prefix_by_a_reflexive_name() {
 /// rights do not allow, under the self-learning strategy.
 #[tokio::test]
 async fn a_restricted_face_learns_no_route_beyond_its_rights() {
-    use ndn_packet::NameComponent;
+    use ndn_packet::{NameComponent, SignatureType};
+    use ndn_security::{Ed25519Signer, Signer};
     let net = net().await;
+    // Trusted, so that only the face's rights stand in the way of the route.
+    let signer = Ed25519Signer::from_seed(&[5; 32], n("/learned/KEY/announcer"));
+    let validator = net.engine.validator().expect("the engine validates");
+    assert!(validator.add_trust_anchor(ndn_security::Certificate {
+        name: Arc::new(signer.key_name().clone()),
+        public_key: Bytes::copy_from_slice(&signer.public_key_bytes()),
+        valid_from: 0,
+        valid_until: u64::MAX,
+        issuer: None,
+        signed_region: None,
+        sig_value: None,
+        sig_type: SignatureType::SignatureEd25519,
+    }));
     let sl = ndn_strategy::registry::create_by_name(b"self-learning").expect("self-learning");
     net.engine.strategy_table().insert(&n("/"), sl);
     let pa = DataBuilder::new(
@@ -250,7 +264,11 @@ async fn a_restricted_face_learns_no_route_beyond_its_rights() {
             .append_version(1),
         b"",
     )
-    .sign_digest_sha256();
+    .sign_sync(
+        SignatureType::SignatureEd25519,
+        Some(signer.key_name()),
+        |region| signer.sign_sync(region).unwrap(),
+    );
     net.reader.send(interest("/person/d")).await.unwrap();
     assert!(recv(&net.producer).await.is_some());
     let data = data("/person/d");

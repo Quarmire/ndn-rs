@@ -1662,3 +1662,17 @@ async fn a_node_join_records_its_signed_endpoints_and_a_members_are_refused() {
         "{denied:?}"
     );
 }
+
+/// A context names its CA endpoints, and an enrollment asks the first: one
+/// under `/localhost` would have this host's management asked, so it is passed
+/// over.
+#[test]
+fn a_ca_endpoint_under_localhost_is_never_the_one_asked() {
+    use ndn_cert::approval::ca_prefix_of;
+    let ns: Name = "/home".parse().unwrap();
+    let host: Name = "/localhost/nfd/status/shutdown".parse().unwrap();
+    let ctx = ndn_security::SignedTrustContext::hierarchical(ns.clone()).with_ca_endpoint(host);
+    assert_eq!(ca_prefix_of(&ctx), ns);
+    let ctx = ctx.with_ca_endpoint("/home/two/CA".parse().unwrap());
+    assert_eq!(ca_prefix_of(&ctx), "/home/two".parse::<Name>().unwrap());
+}

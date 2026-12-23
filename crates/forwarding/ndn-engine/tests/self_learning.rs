@@ -1,12 +1,14 @@
 //! Self-learning strategy: discovery-broadcast on no route, and route-learning
 //! from a PrefixAnnouncement carried on Data.
 //!
-//! Two gates protect route installation: (1) the active strategy for the
-//! announced prefix must be self-learning, and (2) the announcement must pass
-//! the engine's `Validator` (try_self_learn calls `validate` and installs only
-//! on `Valid`). This file pins both gates, broadcast behavior, live use of the
-//! learned route, and fail-closed handling for tampered/untrusted
-//! announcements.
+//! Three gates protect route installation: (1) the active strategy for the
+//! announced prefix must be self-learning, (2) the prefix is not one of this
+//! host's own scope, and (3) the announcement must be authenticated: signed by
+//! a key the engine's `Validator` walks to a trust anchor (under
+//! `accept-signed`, any signer's; a digest, which anyone can compute,
+//! announces nothing). This file pins the gates, broadcast
+//! behavior, live use of the learned route, and fail-closed handling for
+//! tampered/untrusted announcements.
 
 use std::time::Duration;
 
@@ -48,12 +50,51 @@ fn data_with_prefix_announcement(data_wire: &[u8], pa_wire: &[u8]) -> Bytes {
     w.finish()
 }
 
-fn pa_for(prefix: &str) -> Bytes {
+/// The key of the namespace `prefix` is in (its first component), which the
+/// engine under test trusts as an anchor.
+fn announcer(prefix: &Name) -> ndn_security::Ed25519Signer {
+    let key = Name::from_components(prefix.components().first().cloned())
+        .append("KEY")
+        .append("announcer");
+    ndn_security::Ed25519Signer::from_seed(&[5; 32], key)
+}
+
+fn pa_builder(prefix: &str) -> DataBuilder {
     let name: Name = prefix.parse().unwrap();
     let pa_name = name
         .append_component(NameComponent::keyword(Bytes::from_static(b"PA")))
         .append_version(1);
-    DataBuilder::new(pa_name, b"").sign_digest_sha256()
+    DataBuilder::new(pa_name, b"")
+}
+
+/// An announcement of `prefix` signed by its trusted [`announcer`].
+fn pa_for(prefix: &str) -> Bytes {
+    use ndn_security::Signer;
+    let signer = announcer(&prefix.parse().unwrap());
+    pa_builder(prefix).sign_sync(
+        ndn_packet::SignatureType::SignatureEd25519,
+        Some(signer.key_name()),
+        |region| signer.sign_sync(region).unwrap(),
+    )
+}
+
+/// Hold the [`announcer`] of each namespace announced here as a trust anchor.
+fn trust_announcers(engine: &ndn_engine::ForwarderEngine) {
+    use ndn_security::Signer;
+    let validator = engine.validator().expect("the engine validates");
+    for ns in ["/learned", "/localhost", "/localhop"] {
+        let signer = announcer(&ns.parse().unwrap());
+        assert!(validator.add_trust_anchor(ndn_security::Certificate {
+            name: std::sync::Arc::new(signer.key_name().clone()),
+            public_key: Bytes::copy_from_slice(&signer.public_key_bytes()),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: None,
+            sig_value: None,
+            sig_type: ndn_packet::SignatureType::SignatureEd25519,
+        }));
+    }
 }
 
 fn use_self_learning(engine: &ndn_engine::ForwarderEngine) {
@@ -84,6 +125,7 @@ async fn run_announcement_flow(
         .build()
         .await
         .expect("engine build");
+    trust_announcers(&engine);
     if self_learning {
         use_self_learning(&engine);
     }
@@ -226,6 +268,31 @@ async fn untrusted_announcement_installs_no_route() {
         "a PrefixAnnouncement signed by an untrusted key must install no route"
     );
     shutdown.shutdown().await;
+}
+
+/// Security: a digest proves who signed nothing: anyone can compute it, so an
+/// announcement carrying one installs no route.
+#[tokio::test]
+async fn a_digest_announcement_installs_no_route() {
+    let pa = pa_builder("/learned").sign_digest_sha256();
+    let (engine, shutdown, _consumer, _neighbor) = run_announcement_flow(true, pa).await;
+    assert!(!learned_route_present(&engine));
+    shutdown.shutdown().await;
+}
+
+/// Security: no announcement, whoever signed it, routes a name of this host's
+/// own scope: it would take the host's commands from its management.
+#[tokio::test]
+async fn an_announcement_under_localhost_installs_no_route() {
+    for prefix in ["/localhost/nfd/rib", "/localhop/nfd"] {
+        let (engine, shutdown, _consumer, _neighbor) =
+            run_announcement_flow(true, pa_for(prefix)).await;
+        assert!(
+            engine.fib().lpm(&prefix.parse().unwrap()).is_none(),
+            "{prefix} was routed to the announcing neighbor"
+        );
+        shutdown.shutdown().await;
+    }
 }
 
 /// Self-learning floods an Interest with no route to all other faces.

@@ -1714,8 +1714,14 @@ pub(crate) fn validator(
 }
 
 /// Fetch `name` through `engine` (MustBeFresh; CanBePrefix as `prefix`
-/// says), waiting at most [`FETCH_LIFETIME`].
+/// says), waiting at most [`FETCH_LIFETIME`]. `None` for a name under
+/// `/localhost` or `/localhop`: what a context lists is its root's word, and
+/// such an Interest would be a command to this host's management.
 pub(crate) async fn fetch(engine: &ForwarderEngine, name: Name, prefix: bool) -> Option<Data> {
+    if name.is_host_scoped() {
+        tracing::warn!(target: "security", %name, "not fetched: a name under /localhost or /localhop is this host's own, never a packet of a namespace");
+        return None;
+    }
     use ndn_app::EngineAppExt as _;
     let cancel = CancellationToken::new();
     let _face = cancel.clone().drop_guard();
@@ -1735,6 +1741,29 @@ mod tests {
 
     fn n(s: &str) -> Name {
         s.parse().unwrap()
+    }
+
+    /// What a namespace's context lists is fetched by name; a name under
+    /// `/localhost` would be a command to this host's management, so nothing
+    /// is asked under it.
+    #[tokio::test]
+    async fn nothing_is_fetched_under_localhost() {
+        let (engine, shutdown) =
+            ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
+                .security_profile(ndn_security::SecurityProfile::Disabled)
+                .build()
+                .await
+                .unwrap();
+        let id = engine.faces().alloc_id();
+        let (face, management) = ndn_face::local::InProcFace::new(id, 8);
+        engine.add_face(face, CancellationToken::new());
+        engine.fib().add_nexthop(&n("/localhost/nfd"), id, 0);
+        let shut = n("/localhost/nfd/status/shutdown");
+        tokio::select! {
+            got = fetch(&engine, shut, true) => assert!(got.is_none()),
+            asked = management.recv() => panic!("management was asked: {asked:?}"),
+        }
+        shutdown.shutdown().await;
     }
 
     fn sealed(r: u8, recipient: &str) -> Sealed {

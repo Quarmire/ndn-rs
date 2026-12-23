@@ -192,6 +192,28 @@ async fn localhop_runs_route_registration_and_refuses_every_other_module() {
         cr.status_text
     );
 
+    // But no name of this host's own scope: it would take the host's commands,
+    // or its other neighbours', from its management.
+    for own in ["/localhop/nfd/rib", "/localhost/app"] {
+        let own: Name = own.parse().unwrap();
+        let register = ControlParameters {
+            name: Some(own.clone()),
+            ..register.clone()
+        };
+        let cr = send_localhop(
+            &app_handle,
+            &signer,
+            &key_name,
+            b"rib",
+            b"register",
+            &register,
+        )
+        .await;
+        assert_eq!(cr.status_code, 403, "{own}: {:?}", cr.status_text);
+        assert!(cr.status_text.contains("/localhost"), "{}", cr.status_text);
+        assert!(engine.rib().dump().iter().all(|(p, _)| *p != own));
+    }
+
     cancel.cancel();
     shutdown.shutdown().await;
 }

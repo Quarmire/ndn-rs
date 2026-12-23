@@ -1855,10 +1855,13 @@ pub fn find_pending_in(
 
 /// The prefix of the CA of `ctx`'s namespace: the CA endpoint the context
 /// names (`/<ns>/CA`, served under `/<ns>`), else the namespace itself.
-/// Where a requester asks for an admin's approval.
+/// Where a requester asks for an admin's approval, and enrolls: so an endpoint
+/// under `/localhost` or `/localhop`, which would be asked of this host's own
+/// management, is passed over.
 pub fn ca_prefix_of(ctx: &ndn_security::SignedTrustContext) -> Name {
     ctx.ca_endpoints()
-        .first()
+        .iter()
+        .find(|endpoint| !endpoint.is_host_scoped())
         .map(|endpoint| {
             let comps = endpoint.components();
             match comps.split_last() {

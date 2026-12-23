@@ -1358,6 +1358,30 @@ pub async fn run_ndn_mgmt_handler(
                 continue;
             }
         };
+        // A neighbour registers its own names, never one of this host's own
+        // scope: a route for it would take this host's commands, or its other
+        // neighbours' registrations, from management.
+        if is_localhop_command
+            && let Some(name) = params.name.as_ref().filter(|n| n.is_host_scoped())
+        {
+            tracing::warn!(target: "mgmt.security", name = %interest.name, prefix = %name,
+                "nfd-mgmt: a neighbour's registration under /localhost or /localhop refused");
+            let resp = ControlResponse::error(
+                status::UNAUTHORIZED,
+                format!(
+                    "refused: {name} is under /localhost or /localhop, which is this host's own; \
+                     register a name of your own over /localhop"
+                ),
+            );
+            send_response(
+                &reply,
+                &interest.name,
+                &resp,
+                mgmt_handles.response_signer().as_deref(),
+            )
+            .await;
+            continue;
+        }
 
         let ctx = MgmtContext {
             engine: &engine,

@@ -658,33 +658,30 @@ impl Follower {
             .filter_map(|wire| Data::decode(wire).ok())
             .collect();
         let keeps = |name: &Name| kept.iter().any(|d| *d.name == *name);
-        ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION)
-            .chain(ctx.keys_with_role(KeyRole::ESCROW))
-            .all(|key| {
-                if !kept.iter().any(|d| d.name.has_prefix(key)) {
-                    return false;
-                }
-                if ndn_security::is_escrow_key_name(ns, key) {
-                    return true;
-                }
-                let sets = set_prefix(ns, key);
-                let Some(set) = kept
-                    .iter()
-                    .filter(|d| d.name.has_prefix(&sets))
-                    .max_by(|a, b| a.name.cmp(&b.name))
-                else {
-                    return false;
-                };
-                if named_set(ctx, &sets).is_some_and(|named| set_version(&set.name) < Some(named.1))
-                {
-                    return false;
-                }
-                set.content()
-                    .cloned()
-                    .unwrap_or_default()
-                    .chunks(16)
-                    .all(|r| keeps(&crate::root::enc::grant_name_of(ns, key, r)))
-            })
+        enc_keys(ns, ctx).all(|key| {
+            if !kept.iter().any(|d| d.name.has_prefix(key)) {
+                return false;
+            }
+            if ndn_security::is_escrow_key_name(ns, key) {
+                return true;
+            }
+            let sets = set_prefix(ns, key);
+            let Some(set) = kept
+                .iter()
+                .filter(|d| d.name.has_prefix(&sets))
+                .max_by(|a, b| a.name.cmp(&b.name))
+            else {
+                return false;
+            };
+            if named_set(ctx, &sets).is_some_and(|named| set_version(&set.name) < Some(named.1)) {
+                return false;
+            }
+            set.content()
+                .cloned()
+                .unwrap_or_default()
+                .chunks(16)
+                .all(|r| keeps(&crate::root::enc::grant_name_of(ns, key, r)))
+        })
     }
 
     /// Keep the certificates, grant sets and grants of every person and
@@ -710,8 +707,7 @@ impl Follower {
             .collect();
         versions.push(Arc::clone(&ctx));
         for version in &versions {
-            keys.extend(version.keys_with_role(KeyRole::PERSON_ENCRYPTION).cloned());
-            keys.extend(version.keys_with_role(KeyRole::ESCROW).cloned());
+            keys.extend(enc_keys(ns, version).cloned());
         }
         keys.extend(
             ctx.revocations()
@@ -831,6 +827,16 @@ fn named_set<'a>(ctx: &'a SignedTrustContext, sets: &Name) -> Option<(&'a Name, 
     ctx.keys_with_role(KeyRole::GRANT_SET)
         .filter(|s| s.has_prefix(sets) && s.len() == sets.len() + 1)
         .find_map(|s| Some((s, set_version(s)?)))
+}
+
+/// The person and escrow keys `ctx`, of `ns`, lists: those named as keys of
+/// `ns`. Another name listed in the role is no key of it, and is not asked for.
+fn enc_keys<'a>(ns: &'a Name, ctx: &'a SignedTrustContext) -> impl Iterator<Item = &'a Name> {
+    ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION)
+        .chain(ctx.keys_with_role(KeyRole::ESCROW))
+        .filter(|key| {
+            ndn_security::is_enc_key_name(ns, key) || ndn_security::is_escrow_key_name(ns, key)
+        })
 }
 
 fn now_ms() -> u64 {

@@ -814,7 +814,9 @@ sentence, which names what to do.
 **What `/localhop` accepts.** The `/localhop/nfd` path is a neighbour's route
 registration, as NFD's rib-manager serves it: `rib/register` and
 `rib/unregister`, signed by a key the localhop trust anchors vouch for, and
-nothing else. A registrant may serve its certificate over the reverse path of
+nothing else. A name under `/localhost` or `/localhop` is answered `403`,
+whoever signed: it is this host's own, and a route for it would take commands
+from its management. A registrant may serve its certificate over the reverse path of
 the command (a ReflexiveName `/rfx/<nonce>`); it is held unverified
 ([trust-context.md](trust-context.md) §6.5) and counts for the command only
 when its chain reaches a localhop anchor. Every other module and verb (`side/*`, `faces/*`, `fib/*`,

@@ -946,7 +946,8 @@ impl PacketDispatcher {
     /// the active strategy for the announced prefix is self-learning, **validate
     /// the announcement** (a separate signed object — *not* the outer Data) and
     /// only then install a route toward the arriving face. Fails closed: no
-    /// validator, or an invalid/untrusted announcement, installs nothing.
+    /// validator, an invalid/untrusted announcement, one no key signed, or one
+    /// of a name of this host's own scope installs nothing.
     async fn try_self_learn(&self, ctx: &PacketContext) {
         use crate::stages::decode::PrefixAnnouncement as PaTag;
         let Some(pa_tag) = ctx.tags.get::<PaTag>() else {
@@ -955,6 +956,10 @@ impl PacketDispatcher {
         let Ok(pa) = ndn_packet::PrefixAnnouncement::decode(pa_tag.0.clone()) else {
             return;
         };
+        if pa.announced_prefix.is_host_scoped() {
+            debug!(target: t::SECURITY, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: an announcement of a name under /localhost or /localhop, this host's own, installs no route");
+            return;
+        }
         // Gate: only the self-learning strategy learns from announcements.
         let is_self_learning = self
             .strategy
@@ -971,17 +976,21 @@ impl PacketDispatcher {
         }
         // Validate the announcement against trust anchors. No validator → no
         // install (an unverified announcement must never install a route).
-        // Live, not durable (`validate`, not `validate_durable`): the
-        // announcement is a routing command acted on now — it installs a
-        // route, it is not Data kept for later — so, as signed Interests and
-        // commands, it needs its signer's certificate (and anchor) valid now
-        // and its key unrevoked, whatever a revocation cut admits.
+        // The whole chain is walked, through the certificates held, and a key
+        // must have signed: a digest is anyone's, and so is a key the
+        // announcement itself carries (under `accept-signed`, which asks for no
+        // anchor, any signer's is taken, that one included). Live, not
+        // durable: the announcement is a
+        // routing command acted on now — it installs a route, it is not Data
+        // kept for later — so, as signed Interests and commands, it needs its
+        // signer's certificate (and anchor) valid now and its key unrevoked,
+        // whatever a revocation cut admits.
         let Some(validator) = self.validation.validator.as_ref() else {
             debug!(target: t::SECURITY, "self-learning: no validator, ignoring PrefixAnnouncement");
             return;
         };
-        match validator.validate(&pa.data).await {
-            ndn_security::ValidationResult::Valid(_) => {
+        match validator.validate_chain_cached(&pa.data).await.0 {
+            ndn_security::ValidationResult::Valid(safe) if safe.is_authenticated() => {
                 // Origin prefix-ann (NFD ROUTE_ORIGIN_PREFIXANN = 129). Monotonic deadline
                 // via the runtime (deterministic under a virtual runtime). (ndn-lab slice 0c.)
                 let expires_at = pa.expiration.map(|d| self.runtime.now() + d);

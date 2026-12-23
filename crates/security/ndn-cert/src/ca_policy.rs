@@ -110,6 +110,8 @@ pub enum PolicyError {
     RelayWithoutEndpoint { device: Name },
     /// A stated relay outside the namespace has no expected fingerprint.
     RelayNeedsKey { device: Name, namespace: Name },
+    /// A stated relay is named under `/localhost` or `/localhop`.
+    RelayHostScoped { device: Name },
     /// The stated relays are not the ones the context `version` advertises.
     RelaysDisagree {
         version: u64,
@@ -193,6 +195,12 @@ impl fmt::Display for PolicyError {
                 "[ca] relay {device} is not a device of {namespace}, so devices admit it only by \
                  its expected fingerprint: set key = \"<64 hex digits>\" (the link key that \
                  relay's `ndn-fwd` prints)"
+            ),
+            Self::RelayHostScoped { device } => write!(
+                f,
+                "[ca] relay {device} is named under /localhost or /localhop, which is each \
+                 host's own, so devices would not take it: give the relay's device name, \
+                 /<namespace>/node/<device>"
             ),
             Self::RelaysDisagree { version, held } => write!(
                 f,
@@ -340,6 +348,11 @@ impl PolicyInput {
         for relay in relays {
             if relay.endpoints.is_empty() || relay.endpoints.iter().any(String::is_empty) {
                 return Err(PolicyError::RelayWithoutEndpoint {
+                    device: relay.device.clone(),
+                });
+            }
+            if relay.device.is_host_scoped() {
+                return Err(PolicyError::RelayHostScoped {
                     device: relay.device.clone(),
                 });
             }
@@ -960,11 +973,16 @@ mod tests {
         let mut no_endpoint = own.clone();
         no_endpoint.endpoints.clear();
         let foreign = relay("/club/node/r", None, "club.example.org:6367", 1);
+        let host_scoped = relay("/localhost/nfd", Some([9; 32]), "m.example:6367", 1);
         for (relays, start) in [
             (vec![no_endpoint], "[ca] relay /home/node/r has no endpoint"),
             (
                 vec![foreign.clone()],
                 "[ca] relay /club/node/r is not a device of /home",
+            ),
+            (
+                vec![host_scoped],
+                "[ca] relay /localhost/nfd is named under /localhost or /localhop",
             ),
         ] {
             let err = PolicyInput {

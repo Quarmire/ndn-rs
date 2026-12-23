@@ -688,6 +688,32 @@ impl std::fmt::Display for AdvertisedRelay {
     }
 }
 
+/// `relays` without those named under `/localhost` or `/localhop`
+/// ([`Name::is_host_scoped`]): whoever uses a relay routes its name toward it
+/// and sends it Interests, and such a name is each host's own management's.
+/// The one place an advertised relay is taken in: only that entry is lost, so
+/// it cannot hold back the context, nor a version of it.
+fn relays_of_the_network(
+    namespace: &Name,
+    mut relays: Vec<AdvertisedRelay>,
+) -> Vec<AdvertisedRelay> {
+    relays.retain(|relay| {
+        let taken = !relay.device.is_host_scoped();
+        if !taken {
+            tracing::warn!(
+                target: "security",
+                %namespace,
+                relay = %relay.device,
+                "the trust context advertises a relay under /localhost or /localhop, a name of \
+                 this host's own: that relay is not used, the rest of the context is; its root \
+                 device can give the relay its device name (/<namespace>/node/<device>)"
+            );
+        }
+        taken
+    });
+    relays
+}
+
 /// NDN NonNegativeInteger: 1, 2, 4 or 8 big-endian octets by magnitude.
 fn nni(v: u64) -> Vec<u8> {
     let b = v.to_be_bytes();
@@ -1552,11 +1578,12 @@ impl SignedTrustContext {
     /// Set the relays the namespace advertises (replacing any), kept and
     /// encoded in canonical order — by preference, then device — so the
     /// same set encodes identically. The caller checks each entry (an
-    /// endpoint, a `key` for a device outside the namespace): a decoder
-    /// drops an entry without them.
-    pub fn with_relays(mut self, mut relays: Vec<AdvertisedRelay>) -> Self {
-        relays.sort_by(AdvertisedRelay::canonical_cmp);
-        self.relays = relays;
+    /// endpoint, a `key` for a device outside the namespace, a name not
+    /// under `/localhost` or `/localhop`): a decoder drops an entry without
+    /// them, and one named so is dropped here too, with a warning.
+    pub fn with_relays(mut self, relays: Vec<AdvertisedRelay>) -> Self {
+        self.relays = relays_of_the_network(&self.namespace, relays);
+        self.relays.sort_by(AdvertisedRelay::canonical_cmp);
         self
     }
 
@@ -2253,6 +2280,7 @@ impl SignedTrustContext {
         // A relay outside the namespace is admitted only by its expected
         // fingerprint: an entry without one cannot be used, so it is dropped.
         relays.retain(|r| r.key.is_some() || r.device.has_prefix(&namespace));
+        let mut relays = relays_of_the_network(&namespace, relays);
         relays.sort_by(AdvertisedRelay::canonical_cmp);
         if schema_blobs.is_empty() {
             return Err(SignedTrustContextError::MissingField("TrustSchemaBlob"));
@@ -3163,6 +3191,24 @@ mod tests {
                 .relays()
                 .is_empty()
         );
+    }
+
+    /// A relay named under `/localhost` or `/localhop` is a relay lost, not a
+    /// rejected context: a device that used it would route the name toward it
+    /// and send it Interests, and the name is this host's management's.
+    #[test]
+    fn a_relay_under_a_name_of_the_hosts_own_scope_is_skipped() {
+        let good = relay("/home/node/r", None, &["r.example.net:6367"], 1);
+        let host = relay("/localhost/nfd", Some([7; 32]), &["m.example:6367"], 0);
+        let hop = relay("/localhop/nfd", Some([8; 32]), &["m.example:6367"], 0);
+        let relays = vec![host, hop, good.clone()];
+        let mut signed = SignedTrustContext::hierarchical(n("/home")).with_version(2);
+        signed.relays = relays.clone();
+        let decoded = SignedTrustContext::decode_content(&signed.encode_content(), 2)
+            .expect("the context is taken all the same");
+        assert_eq!(decoded.relays(), std::slice::from_ref(&good));
+        let made = SignedTrustContext::hierarchical(n("/home")).with_relays(relays);
+        assert_eq!(made.relays(), [good]);
     }
 
     /// A malformed relay entry is dropped, not the context; an unknown
