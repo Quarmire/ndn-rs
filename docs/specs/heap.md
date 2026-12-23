@@ -1938,6 +1938,10 @@ a restart, a lost packet or a refusal changes nothing about what is owed.
   already knew while it still wants the entry, or evidence; and for an exact
   entry a removal cut names, other bytes than the cut's signed digest are not
   handed to the log at all, so the next source is asked.
+- **Never this host's own names.** A removal's tips name whatever devices the
+  space's owner wrote there. No entry, piece, held copy or grant is asked for
+  under `/localhost` or `/localhop`: that Interest would be a command to this
+  host's own management. What such a name wants stays unheld.
 
 Pieces of a value not yet whole (§8), epoch keys that are owed (§7.8) and the
 certificates and cut manifests a judgement waits for are owed the same way.

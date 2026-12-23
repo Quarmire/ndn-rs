@@ -630,7 +630,15 @@ impl Fetcher {
     /// path). An ask through a heard member's copy (`<H>/32=held/..`) says nothing of the
     /// path to the writer, and a holder that Nacks must not hold a good writer's window
     /// down. The packet is unverified: the caller hands it to the node.
+    ///
+    /// A name of this host's own scope ([`Name::is_host_scoped`]) is never expressed: a
+    /// removal's tips name whatever devices the space's owner wrote there, and such an Interest
+    /// would be a command to this host's management.
     pub(crate) async fn once(&self, name: Name, kind: &Kind, direct: bool) -> Result<Data, Miss> {
+        if name.is_host_scoped() {
+            tracing::debug!(%name, "not asked for: a name under /localhost or /localhop belongs to this host's own management, never to a device; an entry of the space names one (a removal's tip): ask the space's owner to correct it");
+            return Err(Miss::Gone);
+        }
         let _slot = self.slot(kind).await?;
         let rto = self.rtt.lock().rto(&name, self.lifetime);
         let cuts = self.cuts(kind);

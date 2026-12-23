@@ -756,6 +756,48 @@ async fn a_removed_writers_junk_at_its_cut_frontier_moves_the_ask_to_a_relay() {
     );
 }
 
+/// A removal's tips name the devices the space's owner wrote there, whatever
+/// they are: an ask for a name under `/localhost` or
+/// `/localhop` would be a command to this host's own management, sent with this
+/// node's rights. It is never expressed, and what else is wanted goes on.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_asked_under_a_name_of_this_hosts_own_scope() {
+    let r = rig().await;
+    let hosts = [
+        n("/localhost/nfd/status/shutdown"),
+        n("/localhop/nfd/rib/register"),
+    ];
+    let good = genuine(PHONE, 5);
+    {
+        let mut st = r.host.st.lock();
+        for device in &hosts {
+            st.exact.push((device.clone(), 1, [9; 32]));
+            st.owed.push(EpochId {
+                creator: device.clone(),
+                seq: 1,
+            });
+        }
+        st.exact
+            .push((n(PHONE), 5, crate::wire::signed_digest(&good)));
+    }
+    r.wire.script(move |name| {
+        if direct(name) == Some((n(PHONE), 5)) {
+            return Reply::Data(good.clone());
+        }
+        Reply::Nack(NackReason::NoRoute)
+    });
+    r.group.nudge();
+    pass(30).await;
+    let sent: Vec<Name> = (r.wire.names().into_iter())
+        .filter(Name::is_host_scoped)
+        .collect();
+    assert_eq!(sent, Vec::<Name>::new(), "asked of this host's management");
+    assert!(
+        r.host.holds(PHONE, 5),
+        "the other device's entry is fetched"
+    );
+}
+
 /// An answer the log calls a duplicate while it still wants that very entry
 /// resolved nothing: it counts as a miss, so the next ask goes to another
 /// source (L2).
