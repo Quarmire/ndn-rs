@@ -8,7 +8,15 @@ use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::confidentiality::ConfidentialityError;
 use ndn_security::{ContentKey, Sealed};
 
-use crate::BoxFuture;
+/// The boxed future a [`KeyOpener`] returns: `Send` on native, `?Send` on wasm32, where an
+/// opener's fetches wait on the browser's timers, which are not `Send` (the workspace's
+/// `cfg_attr(target_arch = "wasm32", async_trait(?Send))` rule, for a hand-boxed future).
+#[cfg(not(target_arch = "wasm32"))]
+pub type OpenFuture<'a, T> = crate::BoxFuture<'a, T>;
+/// The boxed future a [`KeyOpener`] returns: `Send` on native, `?Send` on wasm32, where an
+/// opener's fetches wait on the browser's timers, which are not `Send`.
+#[cfg(target_arch = "wasm32")]
+pub type OpenFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// A content key an opener unwrapped. It is not `Clone`, and its bytes are zeroized on drop
 /// (the inner `ContentKey` zeroizes); it never exposes them, only seals and opens.
@@ -74,11 +82,11 @@ pub enum Unwrapped {
 /// Opens key packets (the wire of one Data) for a reader. M4's refusals pass through unchanged.
 pub trait KeyOpener: Send + Sync {
     /// Opens `key_packet` to its content key, or says what to fetch first, or refuses.
-    fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> BoxFuture<'a, Result<Unwrapped, Refused>>;
+    fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> OpenFuture<'a, Result<Unwrapped, Refused>>;
 
     /// This person's reader tags under a list version's tag key `t_pub`, in the order
     /// `unwrap` tries its keys: the `<B>` components under which its key packets lie, so a
     /// caller fetches and unwraps exactly its own packet. Computed from the person's private
     /// keys only; a tag of another person is never testable here.
-    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> BoxFuture<'a, Result<Vec<[u8; 16]>, Refused>>;
+    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>>;
 }

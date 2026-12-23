@@ -7,7 +7,7 @@ use ndn_object::{KIND_KEY, Objects, VersionName, envelope};
 use ndn_policy::{Policy, PolicyId, Verdict};
 use ndn_refusal::Refused;
 use ndn_security::{EncHistory, EncKeys, Validator};
-use ndn_signer::{BoxFuture, KeyOpener, OpenedKey, Unwrapped};
+use ndn_signer::{KeyOpener, OpenFuture, OpenedKey, Unwrapped};
 
 use crate::wire::{KeyName, decode_wrapped};
 use crate::{Got, envelope_of, list_value, refusal};
@@ -134,11 +134,11 @@ impl LocalOpener {
 }
 
 impl KeyOpener for LocalOpener {
-    fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> BoxFuture<'a, Result<Unwrapped, Refused>> {
+    fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> OpenFuture<'a, Result<Unwrapped, Refused>> {
         Box::pin(self.unwrap_in(key_packet))
     }
 
-    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> BoxFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
+    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
         Box::pin(async move {
             let (_, history) = self.own()?;
             self.keys.reader_tags(&history, t_pub)

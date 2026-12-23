@@ -22,7 +22,7 @@ mod local;
 pub use local::LocalSigner;
 
 mod opener;
-pub use opener::{KeyOpener, OpenedKey, Unwrapped};
+pub use opener::{KeyOpener, OpenFuture, OpenedKey, Unwrapped};
 
 #[cfg(any(test, feature = "test-kit"))]
 mod counting;

@@ -376,7 +376,7 @@ async fn ko1_opener_object_safe_and_round_trip() {
         fn unwrap<'a>(
             &'a self,
             _key_packet: &'a Bytes,
-        ) -> crate::BoxFuture<'a, Result<Unwrapped, ndn_refusal::Refused>> {
+        ) -> crate::OpenFuture<'a, Result<Unwrapped, ndn_refusal::Refused>> {
             Box::pin(async move {
                 Ok(Unwrapped::Unproven {
                     want: self.0.clone(),
@@ -387,7 +387,7 @@ async fn ko1_opener_object_safe_and_round_trip() {
         fn tags<'a>(
             &'a self,
             _t_pub: &'a [u8; 32],
-        ) -> crate::BoxFuture<'a, Result<Vec<[u8; 16]>, ndn_refusal::Refused>> {
+        ) -> crate::OpenFuture<'a, Result<Vec<[u8; 16]>, ndn_refusal::Refused>> {
             Box::pin(async move { Ok(vec![[1; 16]]) })
         }
     }
@@ -414,4 +414,19 @@ async fn ko1_opener_object_safe_and_round_trip() {
     );
     let other = OpenedKey::new(ContentKey::generate());
     assert_eq!(other.open(&sealed, b"aad").unwrap_err().reason, tampered);
+}
+
+/// Native keeps `Send`: a `dyn KeyOpener`'s futures can cross threads (only wasm32 drops it).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ko2_opener_futures_are_send_on_native() {
+    use crate::{KeyOpener, Unwrapped};
+
+    fn send<T: Send>(_: &T) {}
+    fn check(o: &dyn KeyOpener, kp: &Bytes, t: &[u8; 32]) {
+        let u: crate::OpenFuture<'_, Result<Unwrapped, ndn_refusal::Refused>> = o.unwrap(kp);
+        send(&u);
+        send(&o.tags(t));
+    }
+    let _ = check;
 }

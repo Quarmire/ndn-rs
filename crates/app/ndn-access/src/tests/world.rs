@@ -27,7 +27,7 @@ use ndn_security::{
     MemorySuspectStore, RecipientKey, RevocationCut, SchemaRule, SignedTrustContext, SuspectMarks,
     SuspectStore, TrustSchema, Validator,
 };
-use ndn_signer::{BoxFuture, Claim, KeyOpener, LocalSigner, PacketSigner, Unwrapped};
+use ndn_signer::{Claim, KeyOpener, LocalSigner, OpenFuture, PacketSigner, Unwrapped};
 use ndn_sync::{DataStore, MemoryStore, StoreOp};
 use sha2::{Digest, Sha256};
 
@@ -854,11 +854,11 @@ impl Counting {
 }
 
 impl KeyOpener for Counting {
-    fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> BoxFuture<'a, Result<Unwrapped, Refused>> {
+    fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> OpenFuture<'a, Result<Unwrapped, Refused>> {
         self.unwraps.fetch_add(1, Ordering::SeqCst);
         self.inner.unwrap(key_packet)
     }
-    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> BoxFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
+    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
         self.inner.tags(t_pub)
     }
 }
