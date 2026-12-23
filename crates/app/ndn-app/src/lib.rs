@@ -79,8 +79,8 @@ pub use cert_fetch::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use connection::IpcConnection;
 pub use consumer::{
-    CongestionStrategy, Consumer, DEFAULT_INTEREST_LIFETIME, DEFAULT_TIMEOUT, SubscribeOptions,
-    Subscription, VerifiedConsumer, check_followable,
+    CongestionStrategy, Consumer, DEFAULT_INTEREST_LIFETIME, DEFAULT_TIMEOUT, MAX_OBJECT_SEGMENTS,
+    SubscribeOptions, Subscription, VerifiedConsumer, check_followable,
 };
 pub use demux::{DemuxConnection, Replies, Reply, ServeGuard};
 pub use engine_ext::{AppFace, EngineAppExt};

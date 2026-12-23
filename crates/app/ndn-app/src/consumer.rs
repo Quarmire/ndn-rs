@@ -286,6 +286,30 @@ const SEG_MAX_STALLS: u32 = 45;
 // loss promptly; the bounded window keeps any spurious retransmit cheap.
 const SEG_RECV_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// The most segments one object fetch takes (at 8 KB each, 128 GB). How many
+/// an object has is its publisher's word, and a fetch keeps a flag for each:
+/// a larger count is refused before any segment is asked for.
+pub const MAX_OBJECT_SEGMENTS: u64 = 1 << 24;
+
+/// The segments of an object in order, as one buffer.
+fn joined(segments: std::collections::BTreeMap<u64, Bytes>) -> Bytes {
+    let mut out = bytes::BytesMut::with_capacity(segments.values().map(Bytes::len).sum());
+    for segment in segments.values() {
+        out.extend_from_slice(segment);
+    }
+    out.freeze()
+}
+
+/// Where segment `seg` of an object in `seg_size`-byte segments goes in a file.
+#[cfg(unix)]
+fn file_offset(seg: u64, seg_size: u64) -> Result<u64, AppError> {
+    seg.checked_mul(seg_size).ok_or_else(|| {
+        AppError::Protocol(format!(
+            "segment {seg} of {seg_size} bytes each lies past the end of any file"
+        ))
+    })
+}
+
 /// Which congestion-control strategy the object-fetch pipeline runs — the shared
 /// [`ndn_transport::CongestionController`] variants. Default AIMD.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -852,21 +876,19 @@ impl Consumer {
             AppError::Protocol("metadata FinalBlockID missing or unparseable".into())
         })?;
 
-        // In-memory reassembly: the sink stashes each segment into `chunks`,
+        // In-memory reassembly: the sink keeps each segment as it arrives,
         // joined in order once the window completes.
-        let total = last_seg + 1;
-        let mut chunks: Vec<Option<Bytes>> = (0..total).map(|_| None).collect();
+        let mut chunks = std::collections::BTreeMap::new();
 
         // FLIC manifest path: the (validated) metadata IS the signed manifest
         // root, so segments are served plain and authenticated by hash-match
         // against the listed SHA-256 — not by a per-segment signature. Pass no
         // per-segment validator; the manifest's one signature is the anchor.
         if let Some(hashes) = meta.segment_hashes.clone() {
-            if hashes.len() as u64 != total {
+            if (hashes.len() as u64).checked_sub(1) != Some(last_seg) {
                 return Err(AppError::Protocol(format!(
-                    "manifest lists {} hashes but object has {} segments",
+                    "manifest lists {} hashes but the object's last segment is number {last_seg}",
                     hashes.len(),
-                    total
                 )));
             }
             self.fetch_segments_windowed(
@@ -883,16 +905,12 @@ impl Consumer {
                             "segment {seg} hash does not match manifest"
                         )));
                     }
-                    chunks[seg as usize] = Some(bytes);
+                    chunks.insert(seg, bytes);
                     Ok(())
                 },
             )
             .await?;
-            let mut out = bytes::BytesMut::new();
-            for c in chunks {
-                out.extend_from_slice(&c.unwrap_or_default());
-            }
-            return Ok(out.freeze());
+            return Ok(joined(chunks));
         }
 
         self.fetch_segments_windowed(
@@ -903,16 +921,12 @@ impl Consumer {
             |_| false,
             on_progress,
             |seg, bytes| {
-                chunks[seg as usize] = Some(bytes);
+                chunks.insert(seg, bytes);
                 Ok(())
             },
         )
         .await?;
-        let mut out = bytes::BytesMut::new();
-        for c in chunks {
-            out.extend_from_slice(&c.unwrap_or_default());
-        }
-        Ok(out.freeze())
+        Ok(joined(chunks))
     }
 
     /// Streaming whole-object fetch: each segment's bytes are handed to
@@ -1040,7 +1054,7 @@ impl Consumer {
             |_| false,
             on_progress,
             |seg, bytes| {
-                file.write_all_at(&bytes, seg * seg_size)
+                file.write_all_at(&bytes, file_offset(seg, seg_size)?)
                     .map_err(|e| AppError::Protocol(format!("write segment {seg}: {e}")))
             },
         )
@@ -1057,7 +1071,10 @@ impl Consumer {
     /// handed to `sink` (reassemble in memory or stream to disk); out-of-order
     /// arrival is tolerated and a stall retransmits the in-flight set. The loop
     /// itself holds no payloads — only a per-segment `done` bitmap — so a
-    /// streaming `sink` keeps memory flat regardless of object size.
+    /// streaming `sink` keeps memory flat regardless of object size. That
+    /// bitmap is as long as the publisher says the object is, so a count past
+    /// [`MAX_OBJECT_SEGMENTS`] is refused before it is made; a `sink` keeps
+    /// what arrived, and reserves nothing for what is declared.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_segments_windowed(
         &self,
@@ -1070,6 +1087,13 @@ impl Consumer {
         mut sink: impl FnMut(u64, Bytes) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
         use std::collections::{HashMap, HashSet};
+        if last_seg >= MAX_OBJECT_SEGMENTS {
+            return Err(AppError::Protocol(format!(
+                "the publisher of {versioned} declares its last segment to be number {last_seg}: \
+                 a fetch takes at most {MAX_OBJECT_SEGMENTS} segments; it is to be published in \
+                 larger segments or as several objects"
+            )));
+        }
         let conn = Arc::clone(&self.conn);
         // Every segment Interest is registered here before it is sent, so a
         // concurrent fetch on the same connection never takes our segments
@@ -1343,8 +1367,8 @@ impl Consumer {
             return Ok(seg0_content);
         }
 
-        let mut chunks: Vec<Bytes> = Vec::with_capacity(last_seg + 1);
-        chunks.push(seg0_content);
+        // Grown with what arrives: `last_seg` is only the publisher's word.
+        let mut chunks = vec![seg0_content];
         for i in 1..=last_seg {
             let name = prefix.clone().append(i.to_string());
             let data = self.fetch(name).await?;
@@ -2356,7 +2380,7 @@ mod subscription_tests {
                     versioned_name: self.versioned.clone(),
                     final_block_id: Some(Bytes::from(fbi)),
                     segment_size: Some(10),
-                    size: Some((self.last_seg + 1) * 10),
+                    size: Some(self.last_seg.saturating_add(1).saturating_mul(10)),
                     segment_hashes: None,
                 };
                 let data = DataBuilder::new(self.metadata_name.clone(), &meta.encode()).build();
@@ -2456,6 +2480,57 @@ mod subscription_tests {
                 "segment {i} must land at the right offset (in-order reassembly)"
             );
         }
+    }
+
+    /// How many segments an object has is what its publisher declares: a
+    /// fetch that made room for them before any arrived would let a hundred
+    /// bytes of metadata end the process. A count no fetch takes is refused
+    /// before a segment is asked for.
+    #[tokio::test]
+    async fn a_declared_segment_count_reserves_no_memory() {
+        for last_seg in [1u64 << 50, u64::MAX] {
+            let object: Name = "/peer/file/huge".parse().unwrap();
+            let conn = Arc::new(Recorded {
+                server: SegServer {
+                    versioned: object.clone().append_version(1),
+                    last_seg,
+                    metadata_name: crate::rdr::metadata_name(&object),
+                    q: Default::default(),
+                },
+                asked: Default::default(),
+            });
+            let mut consumer = Consumer::new(conn.clone());
+            let whole = consumer.fetch_object(object.clone()).await.map(|_| ());
+            let streamed = consumer
+                .fetch_object_streaming(
+                    object.clone(),
+                    None,
+                    &[],
+                    |_| false,
+                    |_, _| {},
+                    |_, _| Ok(()),
+                )
+                .await
+                .map(|_| ());
+            for got in [whole, streamed] {
+                match got {
+                    Err(AppError::Protocol(why)) => assert!(why.contains("segments"), "{why}"),
+                    other => panic!("{last_seg}: {other:?}"),
+                }
+            }
+            let asked = conn.asked.lock().unwrap();
+            assert_eq!(asked.len(), 2, "the metadata twice, no segment: {asked:?}");
+        }
+    }
+
+    /// A segment's place in a file is computed from what the publisher
+    /// declares: one past any file is an error, never another segment's place.
+    #[cfg(unix)]
+    #[test]
+    fn a_segment_past_the_end_of_any_file_is_refused() {
+        assert_eq!(file_offset(3, 8192).unwrap(), 24576);
+        let why = file_offset(2, u64::MAX).unwrap_err();
+        assert!(matches!(why, AppError::Protocol(_)), "{why:?}");
     }
 
     /// [`SegServer`], keeping the names it is asked for.
