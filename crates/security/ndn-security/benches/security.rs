@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use ndn_packet::{Name, NameComponent};
+use ndn_packet::{Name, NameComponent, SignatureType};
 use ndn_security::{
     Blake3DigestVerifier, Blake3KeyedSigner, Blake3KeyedVerifier, Blake3Signer, Certificate,
     Ed25519Signer, Ed25519Verifier, HmacSha256Signer, Signer, TrustSchema, ValidationResult,
@@ -47,7 +47,7 @@ fn build_signed_data(signer: &Ed25519Signer, data_comp: &str, key_comp: &str) ->
     };
     let stype_tlv = {
         let mut w = TlvWriter::new();
-        w.write_tlv(0x1b, &[7u8]);
+        w.write_tlv(0x1b, &[SignatureType::SignatureEd25519.code() as u8]);
         w.finish()
     };
     let sinfo_inner: Vec<u8> = stype_tlv.iter().chain(kloc_tlv.iter()).copied().collect();
@@ -335,7 +335,7 @@ fn build_validator_with_cert(seed: &[u8; 32]) -> (Validator, Bytes) {
         issuer: None,
         signed_region: None,
         sig_value: None,
-        sig_type: ndn_packet::SignatureType::SignatureEd25519,
+        sig_type: SignatureType::SignatureEd25519,
     };
     validator.cert_cache().insert(cert);
     (validator, wire)
