@@ -1469,7 +1469,7 @@ mod tests {
                 w.seal(&cipher).unwrap()
             })
         };
-        let (_, one) = build(1);
+        let (first, one) = build(1);
         let (frame, fourteen) = build(14);
         assert_eq!(
             one, fourteen,
@@ -1479,6 +1479,8 @@ mod tests {
             fourteen, 2,
             "the buffer and the frozen buffer's shared header"
         );
+        // Not counted: the first `open` of a process also makes the pool every later one shares.
+        crate::chan::frame::open(&cipher, first, 1_200).unwrap();
         let (n, read) = count_allocations(|| {
             let opened = crate::chan::frame::open(&cipher, frame, 1_200).unwrap();
             let mut n = 0;
