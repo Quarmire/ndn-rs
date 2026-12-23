@@ -286,6 +286,11 @@ const PENDING_LIFETIME: Duration = Duration::from_millis(1100);
 /// reassembly task so the loop never blocks waiting for its own segments.
 type SegPending = Arc<Mutex<HashMap<Name, oneshot::Sender<Bytes>>>>;
 
+/// The most segments of one reply fetched. Of the reference's (4400 octets,
+/// `segment-publisher.cpp`) that is 280 kB: 4000 names of 70 octets, were
+/// they not even compressed.
+const MAX_STATE_SEGMENTS: u64 = 64;
+
 /// Cap on the producer's served-segment store (bounded like the IBF set).
 const SEG_STORE_CAP: usize = 512;
 
@@ -306,20 +311,24 @@ async fn psync_task(
     let seg_pending: SegPending = Arc::new(Mutex::new(HashMap::new()));
     // Reassembled multi-segment replies flow back here from spawned fetchers.
     let (reasm_tx, mut reasm_rx) = mpsc::channel::<Vec<Name>>(64);
+    // Shared with the reassembly under way, if one is.
+    let reassembly = Arc::new(());
+    let interval =
+        || config.sync_interval + Duration::from_millis(fastrand::u64(0..=config.jitter_ms));
+    // Kept across passes: what arrives does not put the next Interest off.
+    let mut sync_at = Instant::now() + interval();
 
     loop {
-        let jitter = Duration::from_millis(fastrand::u64(0..=config.jitter_ms));
-        let interval = config.sync_interval + jitter;
-
         tokio::select! {
             // `biased` (see `svs_task`): same order every run. Shutdown, the timer
-            // (re-armed each pass, so it cannot starve the others), the node's own
-            // reassemblies and publications, then the network.
+            // (re-armed when it fires, so it cannot starve the others), the node's
+            // own reassemblies and publications, then the network.
             biased;
             _ = cancel.cancelled() => break,
 
-            _ = rt::sleep(interval) => {
+            _ = rt::sleep(sync_at.saturating_duration_since(Instant::now())) => {
                 let now = Instant::now();
+                sync_at = now + interval();
                 pending.retain(|_, e| e.expires_at > now);
                 send_sync_interest(&group, &pb, &send).await;
             }
@@ -351,8 +360,13 @@ async fn psync_task(
                     // of a multi-segment reply, fetch + reassemble the rest off
                     // the loop (its segments arrive through this same recv path).
                     match crate::transfer::final_block_segment(&data) {
+                        // A head is anybody's to send. One reply is fetched at
+                        // a time; another is had for the next Interest.
                         Some(last) if last > 0 => {
-                            spawn_reassembly(data, &send, &seg_pending, &config, reasm_tx.clone());
+                            if last < MAX_STATE_SEGMENTS && Arc::strong_count(&reassembly) == 1 {
+                                let busy = Arc::clone(&reassembly);
+                                spawn_reassembly(data, last, &send, &seg_pending, &config, reasm_tx.clone(), busy);
+                            }
                         }
                         _ => {
                             if let Some(names) = parse_sync_data_names(&raw) {
@@ -394,7 +408,16 @@ async fn apply_learned(
     config: &PSyncConfig,
 ) {
     let mut advanced = false;
-    for name in names.iter().filter(|n| crate::protocol::takes_in(group, n)) {
+    // Unconfirmed names come again and again, and those there is no room for
+    // are left out: not always the same ones, or invented names would keep
+    // the genuine ones after them out for good.
+    let start = match config.confirm_learned {
+        true => fastrand::usize(..names.len().max(1)),
+        false => 0,
+    };
+    let (before, from) = names.split_at(start.min(names.len()));
+    let in_turn = from.iter().chain(before);
+    for name in in_turn.filter(|n| crate::protocol::takes_in(group, n)) {
         let news = match config.confirm_learned {
             true => pb.news(name),
             false => pb.apply(name, None),
@@ -430,28 +453,36 @@ async fn apply_learned(
 /// Fetch segments `1..=last` of a multi-segment Sync Data and reassemble the
 /// full `PSyncContent` off the driver loop, sending the parsed names back
 /// through `reasm_tx`. Runs as its own task so the recv loop stays free to
-/// deliver the segment responses it depends on (via `seg_pending`).
+/// deliver the segment responses it depends on (via `seg_pending`); it holds
+/// `busy` until it is done.
 fn spawn_reassembly(
     seg0: ndn_packet::Data,
+    last: u64,
     send: &mpsc::Sender<Bytes>,
     seg_pending: &SegPending,
     config: &PSyncConfig,
     reasm_tx: mpsc::Sender<Vec<Name>>,
+    busy: Arc<()>,
 ) {
-    let last = crate::transfer::final_block_segment_clamped(&seg0).unwrap_or(0);
     // `base` is the reply name without its trailing `seg=0` component.
     let base = strip_segment(seg0.name.as_ref());
     let head = seg0.content().cloned().unwrap_or_default();
     let express = seg_express(send.clone(), Arc::clone(seg_pending));
     let window = config.ibf_count.clamp(1, 16);
     rt::spawn(async move {
-        let rest = crate::transfer::windowed_fetch(&base, 1, last, window, express).await;
+        let _busy = busy;
         let mut full = head.to_vec();
-        for seg in rest {
-            match seg {
-                Some(content) => full.extend_from_slice(&content),
-                // A gap leaves the state unreassemblable; drop and retry next tick.
-                None => return,
+        // A window at a time, to ask for no more once one did not come.
+        for from in (1..=last).step_by(window) {
+            let to = last.min(from + window as u64 - 1);
+            let express = Arc::clone(&express);
+            let segments = crate::transfer::windowed_fetch(&base, from, to, window, express).await;
+            for seg in segments {
+                match seg {
+                    Some(content) => full.extend_from_slice(&content),
+                    // A gap leaves the state unreassemblable; drop and retry next tick.
+                    None => return,
+                }
             }
         }
         if let Some(names) = parse_psync_payload(&Bytes::from(full)) {
@@ -573,8 +604,9 @@ async fn handle_sync_interest(
         }
         None => {
             // Can't decode the difference. If we're not behind, dump the
-            // whole state so the peer resynchronises (#2).
-            if num_elems <= pb.num_own_elements {
+            // whole state so the peer resynchronises (#2). Behind a peer that
+            // took in names we never will, we stay, and so would it.
+            if num_elems <= pb.num_own_elements || config.confirm_learned {
                 Action::Send(pb.state_names())
             } else {
                 Action::Nothing
@@ -696,11 +728,15 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
     enc.finish().expect("zlib finish")
 }
 
+/// The most a state inflates to: 15,000 names of 70 octets. The largest reply
+/// ([`MAX_STATE_SEGMENTS`]) is less than that before compression.
+const MAX_INFLATED: usize = 1 << 20;
+
 fn zlib_decompress(data: &[u8]) -> Option<Vec<u8>> {
-    let mut dec = ZlibDecoder::new(data);
+    let mut dec = ZlibDecoder::new(data).take(MAX_INFLATED as u64 + 1);
     let mut out = Vec::new();
     dec.read_to_end(&mut out).ok()?;
-    Some(out)
+    (out.len() <= MAX_INFLATED).then_some(out)
 }
 
 /// `PSyncContent` (0x80) wrapping concatenated Name TLVs, zlib-compressed
@@ -1028,6 +1064,176 @@ mod tests {
         }
         assert_eq!(seen, [Some(u64::MAX), Some(5), Some(5), None]);
         assert_eq!(pb.state_names(), [append_seq(&router, 5)]);
+    }
+
+    /// A peer that takes in whatever it learns (the reference's does) can be
+    /// filled with invented names until the difference decodes no more, and
+    /// then counts more than a node that confirms them ever will. It is still
+    /// told what that node has.
+    #[tokio::test]
+    async fn a_peer_full_of_invented_names_still_learns_ours() {
+        let config = PSyncConfig {
+            confirm_learned: true,
+            ..PSyncConfig::default()
+        };
+        let (group, ours): (Name, Name) = ("/g".parse().unwrap(), "/r/ours".parse().unwrap());
+        let mut pb = ProducerBase::new(config.ibf_count);
+        pb.apply(&append_seq(&ours, 1), None);
+        let mut peer = ProducerBase::new(config.ibf_count);
+        for i in 0..500 {
+            let invented: Name = format!("/r/{i}").parse().unwrap();
+            peer.apply(&append_seq(&invented, 9), None);
+        }
+        assert!(pb.reconcile(&peer.build_ibf()).is_none(), "undecodable");
+        let (send, mut sent) = mpsc::channel(8);
+        send_sync_interest(&group, &peer, &send).await;
+        let asked = sent.recv().await.unwrap();
+        let (reply, answer) = oneshot::channel();
+        handle_sync_interest(
+            &group,
+            &asked,
+            &config,
+            &pb,
+            &mut BTreeMap::new(),
+            &send,
+            &mut BTreeMap::new(),
+            Some(reply),
+        )
+        .await;
+        let data = ndn_packet::Data::decode(answer.await.unwrap()).unwrap();
+        let names = parse_psync_payload(data.content().unwrap()).unwrap();
+        assert_eq!(names, [append_seq(&ours, 1)]);
+    }
+
+    /// A group's task with what goes to and comes from its network.
+    fn joined() -> (
+        SyncHandle,
+        mpsc::Receiver<Bytes>,
+        mpsc::Sender<PSyncInbound>,
+    ) {
+        let (out_tx, out) = mpsc::channel(4096);
+        let (net, in_rx) = mpsc::channel(16);
+        let config = PSyncConfig::default();
+        let handle = join_psync_group("/g".parse().unwrap(), out_tx, in_rx, config);
+        (handle, out, net)
+    }
+
+    /// The head of a reply that says it has `last + 1` segments.
+    fn head(version: u64, last: u64) -> PSyncInbound {
+        let name: Name = "/g/ibf/1".parse().unwrap();
+        DataBuilder::new(name.append_version(version).append_segment(0), b"x")
+            .final_block_id_typed_seg(last)
+            .sign_digest_sha256()
+            .into()
+    }
+
+    /// How many segments were asked for of `out` so far.
+    fn segments_asked(out: &mut mpsc::Receiver<Bytes>) -> usize {
+        std::iter::from_fn(|| out.try_recv().ok())
+            .filter_map(|wire| ndn_packet::Interest::decode(wire).ok())
+            .filter(|i| i.name.components().last().unwrap().as_segment().is_some())
+            .count()
+    }
+
+    /// What a head says is anybody's to say: it has us ask for no more than a
+    /// state can take, nor go on once a segment does not come, nor for
+    /// several replies at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_forged_head_does_not_have_us_flood() {
+        let (_group, mut out, net) = joined();
+        net.send(head(1, 1 << 20)).await.unwrap();
+        rt::sleep(Duration::from_secs(20)).await;
+        assert_eq!(segments_asked(&mut out), 0, "no state is that large");
+
+        for version in 2..10 {
+            net.send(head(version, 40)).await.unwrap();
+        }
+        rt::sleep(Duration::from_secs(60)).await;
+        let asked = segments_asked(&mut out);
+        assert!((1..=16).contains(&asked), "asked for {asked} segments");
+
+        // The next one is fetched.
+        net.send(head(10, 3)).await.unwrap();
+        rt::sleep(Duration::from_secs(1)).await;
+        assert_eq!(segments_asked(&mut out), 3);
+    }
+
+    /// The whole state of a network of 250 routers, as the reference sends it
+    /// (compressed or not, 4400 octets a segment), is far below what is
+    /// fetched and inflated at most.
+    #[test]
+    fn a_large_networks_state_is_well_within_the_caps() {
+        let names: Vec<Name> = (0..250u64)
+            .flat_map(|i| {
+                let router = hash_name(&format!("/{i}").parse().unwrap());
+                ["NAME", "ADJACENCY"].map(|lsa| {
+                    let name =
+                        format!("/localhop/ndn/nlsr/LSA/site{i}/%C1.Router/{router:x}/{lsa}");
+                    append_seq(&name.parse().unwrap(), 1000 + i)
+                })
+            })
+            .collect();
+        let plain: usize = names.iter().map(|n| n.encode_to_tlv().len()).sum();
+        let sent = build_psync_content(&names).len();
+        println!("{} names: {plain} octets, {sent} compressed", names.len());
+        assert!(plain.div_ceil(4400) as u64 * 5 < MAX_STATE_SEGMENTS);
+        assert!(plain * 5 < MAX_INFLATED);
+    }
+
+    /// The group asks for news once an interval, whatever arrives meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn incoming_packets_do_not_silence_the_group() {
+        let (_group, mut out, net) = joined();
+        for _ in 0..50 {
+            let noise = InterestBuilder::new("/g/noise".parse::<Name>().unwrap());
+            net.send(noise.build().into()).await.unwrap();
+            rt::sleep(Duration::from_millis(200)).await;
+        }
+        let asked = std::iter::from_fn(|| out.try_recv().ok()).count();
+        assert!((8..=11).contains(&asked), "{asked} Sync Interests in 10 s");
+    }
+
+    /// A few kilobytes can inflate to gigabytes.
+    #[test]
+    fn inflating_stops_at_what_a_state_can_take() {
+        let state = vec![7u8; MAX_INFLATED];
+        assert_eq!(zlib_decompress(&zlib_compress(&state)), Some(state));
+        let bomb = vec![7u8; MAX_INFLATED + 1];
+        assert_eq!(zlib_decompress(&zlib_compress(&bomb)), None);
+    }
+
+    /// Names never confirmed fill the caller's channel in every pass, and
+    /// with it every place, were they always offered in the same order.
+    #[tokio::test]
+    async fn invented_names_do_not_always_come_first() {
+        let config = PSyncConfig {
+            confirm_learned: true,
+            ..PSyncConfig::default()
+        };
+        let mut pb = ProducerBase::new(config.ibf_count);
+        let (send, _sent) = mpsc::channel(8);
+        let named = |i| append_seq(&format!("/r/{i}").parse().unwrap(), 1);
+        let mut names: Vec<Name> = (0..400).map(named).collect();
+        let genuine: Name = "/r/genuine".parse().unwrap();
+        names.push(append_seq(&genuine, 1));
+        let mut offered = false;
+        for _ in 0..200 {
+            let (update_tx, mut updates) = mpsc::channel(100);
+            apply_learned(
+                &"/g".parse().unwrap(),
+                &mut pb,
+                &names,
+                &update_tx,
+                &mut BTreeMap::new(),
+                &send,
+                &mut BTreeMap::new(),
+                &config,
+            )
+            .await;
+            offered |= std::iter::from_fn(|| updates.try_recv().ok())
+                .any(|u| u.publisher == genuine.to_string());
+        }
+        assert!(offered);
     }
 
     /// The count of publications is a sum of numbers peers name.
