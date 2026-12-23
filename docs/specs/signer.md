@@ -3,8 +3,8 @@
 Crate: `ndn-signer` (`crates/security/ndn-signer`). Depends on `ndn-packet`, `ndn-security`,
 `ndn-refusal`, `bytes`; never on ndn-heap.
 Status: stage 1 of the data-layer refounding ships `PacketSigner`, `LocalSigner` and
-`CountingSigner`; stage 3 adds `StreamLedger` (§4a). `KeyOpener` comes at stage 4, the agent
-wire at stage 7.
+`CountingSigner`; stage 3 adds `StreamLedger` (§4a); stage 4 adds `KeyOpener` (§4b). The agent
+wire comes at stage 7.
 
 ## 1. Two layers
 
@@ -98,6 +98,29 @@ The in-process ledger is `ndn-object`'s `LocalLedger` (object.md, Ledger). In sh
   a ticket only for an `OBJECT` whose `O_WSEQ` lies in it, by the ticket's key and `pid`, above
   its durable per-stream high-water (synced every 64 signatures).
 
+## 4b. `KeyOpener` (stage 4; SHAPES-DATA-CORE §13.4)
+
+```rust
+pub struct OpenedKey(ContentKey);   // not Clone; zeroized on drop
+impl OpenedKey {
+    pub fn new(ck: ContentKey) -> Self;
+    pub fn open(&self, sealed: &[u8] /* nonce ‖ tag ‖ ct */, aad: &[u8]) -> Result<Vec<u8>, Refused>;
+    pub fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Bytes;   // nonce ‖ tag ‖ ct
+}
+pub enum Unwrapped { Key(OpenedKey), Unproven { want: Vec<Name> } }
+pub trait KeyOpener: Send + Sync {
+    fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> BoxFuture<'a, Result<Unwrapped, Refused>>;
+}
+```
+
+- `unwrap` takes a key packet's wire. `Unproven` is a wait, not a refusal: the caller fetches
+  each Name in `want` and asks again. M4's refusals pass through unchanged (one taxonomy).
+- `OpenedKey` never exposes its bytes; it seals and opens values (ChaCha20-Poly1305, fresh random
+  nonce). `open` of a short input, under another key or AAD, or of a damaged byte is
+  `FixRequest` 67 (`seal-tampered`), the reason ndn-access's V2 gives, so it passes through.
+- The opener's checks (U0–U6) are ndn-access's `LocalOpener` (access.md); the agent's opener
+  (stage 7) adds U7. Neither module here does I/O.
+
 ## 5. Agent-side scope rules (normative for stage 7)
 
 Published with stage 1 so ndn-agent can build its sign service. An agent-side `PacketSigner`
@@ -156,6 +179,7 @@ Run at stage 1:
 | c1 | frozen corpus `tests/corpus/`: one signed Data (fixed key, compared byte for byte), one signed Interest (fixed key and SignatureTime; compared byte for byte except the Nonce, SignatureNonce, ParametersSha256Digest and SignatureValue values, which `InterestBuilder` draws at random), and the 10 classes' `n = 0` reasons |
 | l0 | `ticket_input`'s layout; `StreamKey` orders by key digest, `pid`, lane (stage 3) |
 | c2 | frozen corpus `tests/corpus/ticket.hex`: `ticket_input` for a fixed reservation (stage 3) |
+| ko1 | `Box<dyn KeyOpener>` compiles; `OpenedKey` is not `Clone` (compile-fail doc test); `seal`/`open` round trip; another AAD, key, a damaged byte or a short input is `FixRequest` 67; `Unproven` carries `want` (stage 4) |
 
 Specified here, run at stage 7 against the agent's signer (each must be refused, with the class
 given, and the key must sign nothing):

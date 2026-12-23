@@ -737,6 +737,21 @@ every cut it holds (§7.3).
    carries every tip verbatim (rule 2): a tip is never lowered, raised,
    dropped or given another digest, and a packet at or above a tip's number
    is re-admitted by CutExact like any other.
+6. MUST list in a cut only names in its key's device log (`<D>/32=log/…`:
+   range prefixes, tips, exact entries), except that a CutExact entry MAY
+   also name a `pol` or an `acl` version of the namespace
+   (`<ns>/32=pol/…`, `<ns>/32=acl/…`), by full name only, never by range,
+   tip or manifest. The `pol` entries are the policy owner's checkpoint
+   manifest (§3.3.12a step 4) and the `pol` versions the revoked key signed
+   before its bound; the `acl` entries are the reader-list versions it
+   signed before its bound. The owner's re-key lists both so they still
+   cross forwarders as content (SHAPES-DATA-CORE §13.4 RK6, D4.7;
+   `ndn_access::Access::readmits`). None puts a version in force:
+   ndn-policy's K4 keeps every `pol` and `acl` version of a revoked key out
+   of force (a listed `pol` version keeps its body as content, policy.md §6),
+   and the re-key lists only versions `Policy::recorded_kind` recorded
+   before the bound. A name under `32=key`, `32=cap` or any other keyword is
+   refused (`BumpError::CutOutsideLog`, `ndn_cert::check_cut`).
 
 Which packets a range lists is not judged here; the data layer's producer
 lists only packets the root itself verified before the moment the owner
@@ -1130,6 +1145,21 @@ info)`, never `ss`. It refuses a low-order or non-canonical ephemeral
 (`agree-bad-input`), and unknown, absent or unheld keys (`agree-unknown-key`,
 `agree-no-key`, `agree-key-not-held`). No other label begins with
 `ndn-agree-v1/`.
+
+**Key packets (ndn-access, SHAPES-DATA-CORE §13.4).** The reader tag of key `R` under a
+list version's tag key `t` is `HKDF-SHA256(X25519(t, R), none, "ndn-access/reader-tag/1" ‖
+t_pub ‖ R)[..16]`: the owner computes it with `reader_tag_for`, a reader only inside
+`EncKeys::unwrap` from a held private half; no public function takes `t_pub` and a public key.
+`wrap_key_packet` makes the 92-octet `WRAPPED` (ephemeral ‖ nonce ‖ tag ‖ wrapped CK, the
+`X25519_KEK_LABEL` KEK), and `EncKeys::unwrap` opens it (U4–U6): candidates `current`, `known`,
+then other held `<ns>/32=enc/KEY/<id>` keys, never delivery or escrow keys; AAD the key packet's
+Name without its last component. Refusals: `unwrap-not-a-reader` (AskOwner 8),
+`unwrap-bad-point` (FixRequest 14: also a bad reader key or tag key), `unwrap-tampered`
+(FixRequest 15), `enc-grant-missing` (RetryLater 2, an admin or member device missing a listed
+key) and `agree-key-not-held` (UseOtherDevice 1, a guest or node device).
+`x25519_point_ok` is the one received-point test (canonical, bit 255 clear, not low order). The
+KEK and tag labels are crate-private; `tools/check-agree-label.sh` keeps all three labels in
+`person_enc.rs`/`confidentiality.rs`, their tests and docs.
 
 ### 3.4 Decoder rules
 

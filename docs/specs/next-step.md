@@ -114,6 +114,9 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-security` `EncKeys::agree`, `EncKeys::grant` | `UseOtherDevice` 1 | `agree-key-not-held`: a well-formed name of the person's keys, or an id, not held on this device; another device of the person may hold it (also `grant` of a key not held) |
 | `ndn-security` `EncKeys` | `FixLocal` 5 | `enc-store-failed`: the PIB secret store failed (or the RNG) |
 | `ndn-security` `EncKeys` | `FixRequest` 12 | `enc-key-held`: generate, import or apply a grant for a name already held with another secret (held keys are never replaced) |
+| `ndn-security` `EncKeys::unwrap` | `AskOwner` 8 | `unwrap-not-a-reader`: no person key held here is a reader of the key packet (also a device the context revokes) |
+| `ndn-security` `EncKeys::unwrap`, `reader_tag_for`, `wrap_key_packet` | `FixRequest` 14 | `unwrap-bad-point`: a non-canonical or low-order ephemeral, tag key or reader key (a forged key packet) |
+| `ndn-security` `EncKeys::unwrap` | `FixRequest` 15 | `unwrap-tampered`: the key packet does not open (relabelled or damaged) |
 | `ndn-object` `LocalLedger` | `FixRequest` 32 | a draft whose stream is not its claim's |
 | `ndn-object` `LocalLedger` | `FixRequest` 33 | a reservation of `n` outside 1..=64 |
 | `ndn-object` `LocalLedger` | `FixRequest` 35 | `signed` outside an open reservation, not above `last`, or a wrong `WPREV` |
@@ -144,10 +147,37 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-policy` | `AskOwner` 37 | not a writer of the policy |
 | `ndn-policy` | `AskOwner` 38 | the key is revoked and the position is outside its cut |
 | `ndn-policy` | `AskOwner` 39 | the writer is removed and the position is outside the cut |
+| `ndn-policy` | `FixRequest` 48 | a sealed version's `ACL_REF` is not a list version of the policy's owner (J1) |
+| `ndn-policy` | `FixRequest` 49 | a merge of heads naming different lists without a list version superseding them (P1) |
+| `ndn-policy` | `AskOwner` 40 | `OldList`: sealed under a list the policy does not name (J1) |
+| `ndn-policy` | `AskOwner` 41 | sealed under a policy with no list (J1) |
+| `ndn-policy` | `AskOwner` 42 | a plain value under a policy version with a list (J1) |
+| `ndn-signer` `OpenedKey::open` | `FixRequest` 67 | `seal-tampered`: the sealed value does not open (ndn-access's number, passed through) |
+| `ndn-access` | `FixRequest` 64 | `unwrap-not-key-packet`: not a key packet (U0) |
+| `ndn-access` | `FixRequest` 65 | a key packet and its list version of different owners or policies (U3) |
+| `ndn-access` | `FixRequest` 66 | a malformed `ACL`, `A_READERS`, `WRAPPED` or `HELD`, or a bound broken |
+| `ndn-access` | `FixRequest` 67 | `seal-tampered` |
+| `ndn-access` | `FixRequest` 69 | `forget` not allowed (a head's payload, inline, non-data kind, or not `Heads`) |
+| `ndn-access` | `FixRequest` 70 | `reversion` without a rotated key ("rotate first") |
+| `ndn-access` | `FixRequest` 71 | RK6's readmission (`readmits`) would not fit one trust-context version: too many `pol`/`acl` versions signed by the lost key; nothing signed |
+| `ndn-access` | `Upgrade` 64 | an unknown critical field in `ACL` |
+| `ndn-access` | `RetryLater` 64 | not enough fresh hold proofs |
+| `ndn-access` | `RetryLater` 65 | the in-force heads name different lists (`seal`) |
+| `ndn-access` | `RetryLater` 66 | the list is stale (`seal`) |
+| `ndn-access` | `RetryLater` 67 | something the call needs is not held yet (a reader's context or key certificate, the policy), or a reader's context not refreshed within `REFRESH`; a pending reader's reason |
+| `ndn-access` | `RetryLater` 68 | no head may be merged yet: refresh first (`change_list`) |
+| `ndn-access` | `AskOwner` 64 | `seal-not-a-reader` |
+| `ndn-access` | `AskOwner` 65 | a list change by a device whose person is not the policy's owner |
+| `ndn-access` | `AskOwner` 66 | no access list (`seal`) |
+| `ndn-access` | `AskOwner` 67 | `confirm`: a reader only some merged lists carry (L5, RK5) |
+| `ndn-access` | `AskOwner` 68 | a listed reader whose recorded key is empty or no longer current; `change_list` lists them again (L3) |
+| `ndn-access` | `RetryLater` 2, `UseOtherDevice` 1 | ndn-security's `enc-grant-missing` (L1, L2) and a history list version no key here opens (L4) |
+| `ndn-access` | `FixLocal` 64 | this device failed: its random source, its own store, or it holds no context of its own person |
 
 Numbers are global per class. **32–63 in each class** belong to the refounding's object
 layer: `ndn-object`'s stream ledger and `ndn-policy` ([object.md](object.md),
-[policy.md](policy.md)); other modules take numbers below 32 or from 64.
+[policy.md](policy.md)); **64–95** to `ndn-access` ([access.md](access.md)); other modules
+take numbers below 32 or from 96.
 
 Every `Refused.why` from `person_enc` begins with its code and `": "`.
 

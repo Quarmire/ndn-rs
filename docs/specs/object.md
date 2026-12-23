@@ -78,8 +78,13 @@ disagreement is `BadKind` (`FixRequest` 4).
 
 - A version whose value is `O_SEALED` has no readable component (`FixRequest` 6, at `put`
   and at `admit`).
-- `put` of a sealed draft with no parents draws `ObjectRoot::random()` itself and records
-  the root in `roots/<root>`. A caller that supplies a root for it is refused `FixRequest` 6.
+- `put` of a sealed draft with no parents and `oid: None` draws `ObjectRoot::random()` itself
+  and records the root in `roots/<root>` = 1.
+- `Objects::reserve_sealed_root() -> Result<ObjectRoot, Refused>` draws a random root and
+  records `roots/<root>` = 2 (reserved), so the writer knows the root (and the AAD built on
+  it) before `put`. A parentless sealed draft with `oid: Some(Oid { root, readable: [] })`
+  is accepted only for a reserved, unused root; `put` sets the record to 1 under the store's
+  write lock, so one reservation takes one object. Any other supplied root: `FixRequest` 6.
 - A continuation (parents given) requires every parent to share one root. That root must be
   in `roots/`, or at least one parent version is held and every held parent is sealed.
   Otherwise `FixRequest` 6.
@@ -103,7 +108,8 @@ disagreement is `BadKind` (`FixRequest` 4).
 pub struct Store;                      // Clone: one Arc over an Arc<dyn DataStore>
 pub enum Inserted { New, Same, Equivocation { first: [u8; 32] } }
 pub enum Forget { Value, Whole }
-#[non_exhaustive] pub enum KeepPolicy { Everything }
+pub struct Forgotten { pub name: Name, pub holders: Vec<Name> }
+#[non_exhaustive] pub enum KeepPolicy { Everything, Heads }
 impl Store {
     pub fn open(inner: Arc<dyn DataStore>) -> Result<Self, Refused>;
     pub fn insert(&self, wire: Bytes) -> Result<Inserted, Refused>;
@@ -111,6 +117,8 @@ impl Store {
     pub fn fetch(&self, name: &Name) -> Result<Option<Bytes>, Refused>;
     pub fn copies(&self, name: &Name) -> Result<Vec<[u8; 32]>, Refused>;
     pub fn forget(&self, name: &Name, how: Forget) -> Result<(), Refused>;
+    pub fn forget_value_held_by(&self, name: &Name, holders: &[Name]) -> Result<(), Refused>;
+    pub fn forgotten(&self, full: &Name) -> Result<Option<Forgotten>, Refused>;
     pub fn retention(&self) -> KeepPolicy;
     pub fn set_retention(&self, p: KeepPolicy) -> Result<(), Refused>;
     pub fn held(&self, prefix: &Name) -> Vec<Name>;
@@ -125,9 +133,9 @@ holding its Name TLV.
 | Key | Value |
 |---|---|
 | `at/<Name>` | the implicit digests of the copies at `Name`, 32 octets each, in arrival order |
-| `forgot/<full name>` | 1 octet: 1 value forgotten, 2 whole copy forgotten |
-| `keep` | 1 octet: 0 `Everything` |
-| `roots/<root>` | 1 octet 1: a root `put` drew for a sealed object |
+| `forgot/<full name>` | 1 octet: 1 value forgotten, 2 whole copy forgotten; then the holders' Name TLVs |
+| `keep` | 1 octet: 0 `Everything`, 1 `Heads` |
+| `roots/<root>` | 1 octet: 1 a sealed root used by a version `put` wrote; 2 reserved, unused |
 | `ledger/r/<stream>` | `R`, u64 BE (`<stream>` = key digest ‖ `pid` Name TLV ‖ lane u16, three components) |
 | `ledger/last/<stream>` | last position u64 BE ‖ Name TLV of the version there (0 and the empty Name before the first version) |
 | `ledger/claim/<stream>` | epoch u64 ‖ instance (16) ‖ live u8 |
@@ -156,10 +164,19 @@ Rules:
    (`New`).
 4. `fetch(full name)` returns exactly those octets. `fetch(name)` without a digest returns the
    **first-arrived** copy.
+   - **Read order:** the copy, then its `forgot/` record. When they disagree (a copy listed
+     but not read, or a record without its removal), a `forget` or a re-arrival ran between
+     the reads: both are read again under the store's write lock, the one `insert` and
+     `forget` take. So a fetch racing either answers the octets or `Forgotten`.
    - Not held: `Ok(None)`.
-   - Forgotten whole: `RetryLater` 1 `Forgotten`. Holders are stage 4.
-   - A copy that `at/` lists but the store lacks, and that was not forgotten: `FixLocal` 1.
-5. **Forget** is a forced, local act; `Everything` forgets nothing by itself. It addresses
+   - Forgotten whole: `RetryLater` 1 `Forgotten`; its why names the record's holders, which
+     `forgotten(full)` returns as `Forgotten { name, holders }` (empty when forgotten by
+     hand).
+   - Still disagreeing under the lock (a copy `at/` lists but the store lacks, not
+     forgotten; or a record beside its copy): `FixLocal` 1.
+5. **Forget** is a forced, local act; neither `Everything` nor `Heads` forgets anything by
+   itself (`Heads` permits `ndn-access`'s retention to call `forget_value_held_by`, which
+   is `Forget::Value` recording the holders on every record it writes). It addresses
    one full name; a bare name means its first copy.
    - `Forget::Value` on a version removes its pieces and records `forgot/<full name>` = 1.
      The envelope stays and is served.
@@ -188,6 +205,8 @@ impl Net {
     pub async fn serve(&self, store: Store, prefix: &Name, cancel: CancellationToken) -> Result<(), Refused>;
     pub async fn fetch(&self, name: &Name, digest: Option<[u8; 32]>) -> Result<Bytes, Refused>;
     pub async fn fetch_where(&self, name: &Name, digest: Option<[u8; 32]>, accept: impl Fn(&Bytes) -> bool) -> Result<Bytes, Refused>;
+    // An encoded (e.g. signed) Interest sent as is; the reply named its whole Name, within its lifetime.
+    pub async fn express(&self, interest: Bytes) -> Result<Bytes, Refused>;
 }
 ```
 
@@ -403,6 +422,9 @@ Unit tests, written first and seen failing:
 - p1–p6 (put, failed sync, `put_many`, `RolledBack`, concurrency and one writer, damaged
   piece and `Net` over an in-process face);
 - lg1–lg14, lc1–lc8 (the ledger, SHAPES-DATA-CORE §13.3; `src/tests/ledger*.rs`);
+- or1–or3 (`src/tests/retention.rs`, SHAPES-DATA-CORE §13.4: `Heads` and holders,
+  `reserve_sealed_root`, rule 4's read order under a hooked `DataStore` racing `forget`
+  and re-insert at every read and in 1,000 random interleavings);
 - c1 (`tests/corpus`, frozen envelopes under a fixed Ed25519 key; 42-octet `O_WSEQ` since
   stage 3).
 
@@ -502,6 +524,22 @@ Ratios to heap, medians:
 | fjall | 1 KiB | 6.45× | 1.51× | 1.61× |
 | fjall | 64 KiB | 2.94× | 1.62× | 1.57× |
 | fjall | 1 MiB | 1.71× | 1.65× | 1.58× |
+
+
+**Stage 4, sealed m1** (`cd ndn-sim && cargo run --release -p ndn-data-conformance --bin
+store_cost -- --rounds 100`; medians in µs, p99 in brackets; the machine was shared and
+loaded, so the p99s are noisy):
+
+| Store | Size | plain put+admit+judge+value | sealed seal+put+admit+open_value | seal | open_value |
+|---|---|---:|---:|---:|---:|
+| MemoryStore | 1 KiB | 234 (416) | 4,044 (7,646) | 2,464 | 1,304 |
+| MemoryStore | 64 KiB | 503 (852) | 2,983 (7,125) | 1,248 | 1,343 |
+| fjall | 1 KiB | 328 (709) | 1,805 (7,612) | 781 | 717 |
+| fjall | 64 KiB | 684 (5,511) | 2,326 (2,908) | 776 | 906 |
+
+Sealed overhead ≈ 2–4 ms vs 0.2–0.7 ms plain. Best guess (not profiled): per call, one
+key-packet lookup, a judge of the key packet and of the list version (U2/U3) and one unwrap
+(X25519 + HKDF + AEAD), in both `seal` and `open_value`. Not optimised now.
 
 The authority's work (admit + judge + heads) is about 0.48–0.54 ms per version on both
 stores, the same at every size; it dominates m1 at 1 KiB and 64 KiB. Heap's `put` + `kept`

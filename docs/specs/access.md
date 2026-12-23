@@ -1,0 +1,252 @@
+# Access (`ndn-access`, M3)
+
+Status: built at refounding stage 4 (SHAPES-DATA-CORE §13.4). Crate `crates/app/ndn-access`,
+depending on `ndn-object`, `ndn-policy`, `ndn-signer`, `ndn-security`, `ndn-refusal`,
+`ndn-packet`, `ndn-tlv`; never on `ndn-heap`, `ndn-namespace` or `ndn-sync`. The forwarder
+depends on none of it.
+
+Access is per **reader person**: a policy's access list names persons; one key packet per
+reader wraps the list version's content key (CK) to that person's KeyRole-3 key (the person
+encryption key, [trust-context.md](trust-context.md)), so every admin and member device of the
+person opens it. Writers seal values under the list `P_ACL` names; readers open them through a
+`KeyOpener`. Hold proofs let a holder forget a payload that others provably keep.
+
+## 1. Names
+
+Every data root is a 16-octet `ObjectRoot` drawn at random; `vd` is component 162
+([object.md](object.md)).
+
+| What | Name | Signed by | Content |
+|---|---|---|---|
+| list version | `/<O>/32=acl/<lid>/162=<vd>` (no readable component) | a device key of `O` | `OBJECT { O_KIND 2, O_PARENT* (the list versions it supersedes), O_POLICY, O_WSEQ, O_WPREV?, O_INLINE or O_BLOB = ACL }` |
+| key packet | `/<O>/32=key/<lid>/<A vd>/<B>/162=<vd>`: `<A vd>` (32 octets) the `vd` of list version `A`; `<B>` (16 octets) the reader tag | a device key of `O` | `OBJECT { O_KIND 3, no O_PARENT, O_POLICY, O_WSEQ, O_WPREV?, O_INLINE = WRAPPED }` |
+| sealed version | `/<W>/32=obj/<root>/162=<vd>` | a writer's device key | `OBJECT { …, O_SEALED { Name = ACL_REF, O_INLINE or O_BLOB = nonce ‖ tag ‖ ct } }` |
+| hold-proof ask | `/<H>/32=held/<components of V's Name>/<nonce>` then the signed-Interest components; `H` the holder's device, `nonce` 16 random octets | the asker's device key | — |
+| hold-proof answer | the ask's full Name | the holder's device key | `HELD` |
+
+- **One list per policy** (D4.2): `lid = ObjectRoot::derived(O, pid Name TLV ‖ 32=acl TLV)`.
+  Every version of a policy's list shares one oid, so any two can be named as `O_PARENT` of a
+  superseding version. Every list change is a new list version **and** a policy change moving
+  `P_ACL` to it; "the current list" is read from the policy's in-force heads.
+- The key packet's oid is `lid ‖ <A vd> ‖ <B>`.
+- `O` is never a reader: it reads every list it owns through a packet wrapped to its own
+  current KeyRole-3 key, made with every list version.
+
+**AADs** (D4.4; never the `VersionDigest`, which hashes the ciphertext): a key packet's is the
+Name TLV of its object prefix `/<O>/32=key/<lid>/<A vd>/<B>`; `A_READERS`' is the list
+version's object prefix TLV `/<O>/32=acl/<lid>`; a sealed value's is `/<W>/32=obj/<root>` TLV
+‖ the `ACL_REF` Name TLV (writer, object and list version bound).
+
+**The reader tag is pairwise** (D4.5). Each list version carries a fresh X25519 tag key `t`:
+`t_pub` in plain text (`A_TAG_KEY`), `t` inside the sealed reader list. For a reader key `R`,
+`B = HKDF-SHA256(ikm = X25519(t, R), salt = none, info = "ndn-access/reader-tag/1" ‖ t_pub ‖
+R)[..16]`: the owner computes it from `t` (`ndn_security::reader_tag_for`), the reader from
+its private half (`EncKeys::reader_tags`, through `KeyOpener::tags`). Without `t` or the
+reader's private key a tag tests nothing; no public function takes `t_pub` and a public key.
+The reader list is sealed under the version's CK (D4.6).
+
+## 2. Wire (0x08A0–0x08AD)
+
+Odd types critical, even reserved for additive skippable fields; **no odd number is left** in
+the block (a new critical field needs a new block).
+
+| Type | Name | Value |
+|---|---|---|
+| 0x08A1 | `ACL` | a list version's value is exactly one `ACL` of ≤ 1 MiB: `A_TAG_KEY` then `A_READERS` |
+| 0x08A3 | `A_READER` | Name TLV (a person) ‖ Name TLV (the key Name this version's packet for them is wrapped to; empty while pending) ‖ `A_FROM`. Only inside `A_READERS`' plaintext: 0–1,024 times, sorted by person Name (NDN canonical order), no duplicate, never `O` |
+| 0x08A5 | `A_FROM` | exactly 1 octet: 0 from now, 1 current too, 2 whole history |
+| 0x08A7 | `A_TAG_KEY` | exactly 32 octets, `t_pub`; non-canonical or low order → `FixRequest` 66 at decoding |
+| 0x08A9 | `WRAPPED` | exactly 92 octets: ephemeral X25519 public (32) ‖ nonce (12) ‖ tag (16) ‖ wrapped CK (32), `ndn_security::wrap_key_packet` with the key packet's AAD |
+| 0x08AB | `HELD` | exactly 32 octets (HP3) |
+| 0x08AD | `A_READERS` | nonce (12) ‖ tag (16) ‖ ciphertext: the CK seals `t` (32) ‖ Name TLV (`O`'s key Name its own packet is wrapped to) ‖ `A_READER`* under the list version's AAD |
+
+Unknown even fields are skipped and kept (re-encoded where they stood); an unknown odd one is
+`Upgrade` 64. Out of order, over a count, a broken length, trailing bytes, `O` among the
+readers, unsorted or duplicate readers, or a `t` whose public half is not `A_TAG_KEY` →
+`FixRequest` 66. The frozen corpus is `tests/corpus/` (c1).
+
+## 3. Policy rules this crate relies on
+
+[policy.md](policy.md) holds them: step 4's scope test applies to data kinds only; `P_ACL`
+must name a list version of the policy's owner (`FixRequest` 36); **P1** (a merge of heads
+naming different lists needs a superseding list version, `FixRequest` 49) and **P2**
+(`P_KEEP` in merges); A4 extended to `acl` and `key` (separate caps, bodies kept when named);
+**J1**, the sealed-version step (`AskOwner` 40, 41, 42; `FixRequest` 48), which compares
+Names only; `Policy::authenticated_owner`, `recorded_kind`, `held_data`, `policies`,
+`authenticate_packet`.
+
+## 4. Lists (owner side)
+
+`Access::open(policy, objects, signer, keys: PersonKeys, opener: KeyOpener)`. It claims its
+own lane per policy from the `Objects`' ledger, signs versions through `Objects` and `Policy`,
+and `HELD` answers and proof asks through `signer`. It never holds a person private key:
+tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`.
+
+- **L1 `create_list(p, readers)`**: this device's person is `p`'s `O` (else `AskOwner` 65),
+  `p` has no `P_ACL`, and this device holds its person's current code-3 key (else `RetryLater`
+  2 `enc-grant-missing`); then L2's version with no parents and the policy change.
+- **L2 `change_list(p, readers)`**: the readers are the complete list. Before signing, the
+  device opens its own packet under every `P_ACL` of the in-force heads and holds the current
+  key (else `RetryLater` 2). A fresh CK and tag key; `A`'s parents are those list versions (so
+  a merge passes P1); `O_POLICY` an in-force head. One packet per reader whose key
+  `PersonKeys::current` resolves and `reader_tag_for` accepts, and one to `O`'s current key.
+  Signed in `put_many` batches of ≤ 64: the list version, the packets, the policy change last
+  (`P_ACL` = `A`), so `P_ACL` never names a list whose packets are unsigned.
+- **L3 pending**: a reader whose key does not resolve (`Unproven` → `RetryLater` 67, an
+  `enc-*` refusal, a bad point `FixRequest` 14, a wrap failure) gets no packet and is listed
+  in `Changed.pending`, and in `A_READERS` with the listed code-3 Name when known, else an
+  empty Name. `wrap_pending(p)` wraps the current list's CK, under the same version, only to
+  the key Name the version records for a reader while it is still their current key
+  (else `AskOwner` 68: call `change_list`), and only if the caller fetched that reader's
+  context MustBeFresh and called `Access::refreshed(reader)` within `REFRESH` (else
+  `RetryLater` 67 naming the context to fetch), then the history left.
+- **L4 history** (`A_FROM`): a newly added reader with `Current` also gets packets under each
+  list version that is the `ACL_REF` of a valid data head held under `p`; with `History`, under
+  every earlier held version of the list. ≤ 4,096 per call, the rest in `history_pending`. An
+  earlier version this device cannot open is named in `pending` with `UseOtherDevice` 1.
+- **L5 `readers(p)`**: the intersection of the reader lists of every `P_ACL` the heads name
+  (`Readers.agreed`; a concurrent removal is never undone) and the additions only some carry
+  (`Readers.confirm`, never counted as readers).
+- **L6 `serve_prefixes()`**: `/<O>/32=key/<lid>` and `/<O>/32=acl/<lid>` of each list of each
+  policy this person owns, writes under, or reads.
+- **L7 `stale(p)`**: a list version is stale when its signer is revoked (`judge` gives
+  `AskOwner` 38) or a key Name its `A_READERS` records is revoked in that person's newest held
+  context: Name comparisons only. `refresh_targets()` lists the persons whose contexts must be
+  refreshed at least once per `REFRESH` (600 s), off the seal path; the pin-7 service runs it.
+- **`let_go(p, person, bound)`**: one policy change carrying `person`'s `P_REMOVE` entry (from
+  `removal_cut`) and `P_ACL` = a new list version without them.
+
+## 5. Re-key on device revocation (RK1–RK7)
+
+The root device's flow (the run is the pin-7 service's; the sim drives it at stage 4): RK1
+mark every key of the run; RK2 generate and certify `E′`, seal the grants (nothing listed);
+RK3 `ratify` every owned policy (checkpoints follow P1, P2); **RK4 `reissue(revoking)`**
+re-signs every key packet a run key signed before its bound, at the same prefix with its
+`WRAPPED` unchanged, naming an in-force head signed outside the run (no unwrap, no CK);
+post-bound ones are `not_adopted`; **RK5 `reversion(E′, revoking)`**: per owned policy with a
+list, one new list version `A′` with L5's readers over the lists of the heads and their held
+parents (one-sided additions returned as "confirm", `AskOwner` 67), a fresh CK and tag key,
+`O`'s packet wrapped to `E′` and never to a key in `revoking`, superseding every list the heads
+name (past 8, through link versions with only `O`'s packet), then policy changes until every
+head names `A′`; `FixRequest` 70 when `E′` is the key listed now or one being revoked; a source
+list not held (or whose packet is not) is `RetryLater` 67 naming what to fetch, nothing signed,
+and only a source a run key signed after its bound (no packet opens, `AskOwner` 38) adds no
+reader; a policy
+whose list already records `E′` is skipped (a resumed run); **RK6 `readmits(revoking,
+tops)`** gives the full Names `N+1`'s cut lists by CutExact: RK3's tops, then every `pol` and
+`acl` version held here that a run key signed before its bound (`recorded_kind`), so they
+cross forwarders as content; `FixRequest` 71, nothing signed, past 48 KiB of entries (one
+context version is one packet; residual until pin 9's stream cuts); then sign `N+1`; RK7
+publish, `N+1` last. A K-signed list version stays readable as content (U3 authenticates it
+as `O`'s); a listed K-signed `pol` version keeps its body, out of force (policy.md A4).
+
+## 6. KeyOpener (`LocalOpener`, U0–U6; the first failure decides)
+
+`KeyOpener` ([signer.md](signer.md)): `unwrap(key packet) -> Unwrapped::{Key(OpenedKey),
+Unproven}` and `tags(t_pub)`, this person's reader tags in U4's order, so a caller finds and
+unwraps exactly its own packet (one unwrap per call).
+
+- **U0** a Data whose Content is an `OBJECT` of kind 3, Name `/<O>/32=key/<lid>/<A vd>/<B>/162`
+  (16/32/16), value one inline `WRAPPED`; else `FixRequest` 64.
+- **U1** not held → `Policy::admit`. **U2** `judge` `Valid`; `Unproven` is returned, not refused.
+- **U3** `A` passes `authenticated_owner` with its value whole (else `Unproven { want: [A] }`)
+  and names the key packet's policy; else `FixRequest` 65.
+- **U4–U6** `EncKeys::unwrap` ([trust-context.md](trust-context.md)): candidates current,
+  known, then other held keys of the person; never delivery or escrow keys. No tag matches:
+  `RetryLater` 2 on an admin or member device lacking a listed key, `UseOtherDevice` 1 on a
+  guest or node device, else `AskOwner` 8. A bad ephemeral `FixRequest` 14; an AEAD failure
+  `FixRequest` 15.
+- U7 (a CAP's `read`) is the stage-7 agent's.
+
+## 7. Sealing and opening values
+
+- **V1 `seal(pv, root, plaintext)`**: `pv` is held and `Valid`; every in-force head and `pv`
+  name one `P_ACL` `A` (else `RetryLater` 65; none → `AskOwner` 66); this device's packet
+  under `A` opens (else `AskOwner` 64 `seal-not-a-reader`); a context of `O` and of every
+  reader recorded with a key Name is held (else `Sealed::Unproven` wanting it, once: Q16);
+  `A` is not stale (else `RetryLater` 66). `ct = OpenedKey::seal(plaintext, AAD)` for a
+  `Draft` naming `pv`; `root` is a `reserve_sealed_root` root or the parents'.
+- **V2 `open_value(v)`**: `judge(v)` `Valid`; this person's packet under `ACL_REF` held
+  (else `Unproven` naming `/<O>/32=key/<lid>/<A vd>/<B>` for each of its tags); an AEAD
+  failure is `FixRequest` 67 `seal-tampered`.
+- **V3** an `OpenedKey` and a `t` live for one call and are zeroized; no CK cache.
+
+## 8. Hold proofs and retention (HP1–HP6)
+
+Proofs and forgets are about a payload, keyed by (object prefix, payload digest) (D4.8).
+`KeepPolicy::Heads` forgets values only: payloads in pieces of data versions no head carries;
+envelopes, inline values and `pol`/`acl`/`key`/`cap` versions stay (D4.9).
+
+- **HP1 holders** of `p`: devices of `O`, of `members(p).writers`, and of L5's agreed readers,
+  whose packet signature passes `Policy::authenticate_packet` (trust and every revocation
+  source). A device that cannot open the list counts `O` and members only. The agreed readers
+  are memoised per policy by the in-force heads' Names (a list version's content is fixed by
+  its Name) and reused only while the heads are the same and every list they name still
+  authenticates as its owner's (U3, judged on each use); members are read each time.
+- **HP2 `prove(net, V, H)`**: `V` held, `Valid`, data kind, payload in pieces held whole; a
+  signed ask, MustBeFresh, lifetime 4 s.
+- **HP3 `answer(ask, face)`**: budgets first (256 asks per minute per face, then 64 per
+  (face, claimed asker key), so junk claiming a key on one face spends nothing of that key's
+  asks on another; the rest dropped), then the Name parses with `H` this device, the asker is
+  authenticated and a holder, and `V`'s payload is held whole and verified; else nothing. The
+  payload read whole and verified is kept per (prefix, digest) with the full Names of its
+  pieces held then (≤ 8 payloads), and read again whenever those Names change (a forget, a
+  copy inserted).
+  `HELD = SHA-256("ndn-access/held/1" ‖ nonce ‖ i ‖ chunk i)`, chunks of 4,096 octets, `i` =
+  u64 BE of SHA-256(nonce)[..8] mod chunks; FreshnessPeriod 0.
+- **HP4 accept**: the Name is the ask's, `H` passes HP1, `HELD` matches the asker's own copy;
+  the proof lasts `T` = the smallest `P_KEEP` validity over the heads (600 s by default), in
+  memory only.
+- **HP5 `forget(V)`**: retention `Heads`; `V` data kind with its payload in pieces; no held
+  version with the same object prefix and payload is an H1 head (else `FixRequest` 69). Then
+  (b) every head disposable, or (a) the rank rule: rank = SHA-256(device Name TLV ‖ object
+  prefix TLV ‖ payload digest); this device forgets only with unexpired proofs, re-checked
+  against HP1, from `k` other persons all ranked below it (else `RetryLater` 64);
+  `Store::forget_value_held_by` records the proved holders. `forgettable(p)` lists the
+  candidates, computing each policy's H1 heads once per call.
+- **HP6**: the `k` lowest-ranked holder persons never forget by proofs, so losing a payload
+  needs them to discard it.
+
+## 9. Reasons (64–95 of each class)
+
+`FixRequest` 64 not a key packet; 65 key packet and list of different owners or policies; 66
+malformed access wire or a bound broken; 67 `seal-tampered`; 69 `forget` not allowed; 70
+`reversion` without a rotated key; 71 RK6's readmission too large. `Upgrade` 64 unknown
+critical `ACL` field. `RetryLater` 64 too few fresh proofs; 65 heads name different lists; 66
+stale list; 67 not held yet (or a reader not refreshed); 68 no head may be merged yet.
+`AskOwner` 64 `seal-not-a-reader`; 65 not the owner; 66 no list; 67 confirm; 68 recorded key
+not current. `FixLocal` 64 this device failed. Passed through: ndn-security's `enc-*`,
+`unwrap-*` (`AskOwner` 8, `FixRequest` 14, 15, `RetryLater` 2, `UseOtherDevice` 1) and M4's
+refusals ([next-step.md](next-step.md) §6).
+
+## 10. Risks and residuals
+
+- **CK exposure** (R4a): a writer or app holding a CK opens every value under that list
+  version until the list changes; a removed reader or revoked device keeps the CKs it opened
+  (forward-only); `History` gives a new reader every earlier CK; the escrow kit opens everything
+  sealed to the person; every reader can name its co-readers (R4e). Bounded by a new CK per list
+  version, RK5, L7 and stage 7's rotation on a revoked `read`.
+- **Key-packet serving**: any holder serves what it holds; list versions and packets show the
+  list, the owner and the reader count, never who reads; a holder may serve forged packets,
+  refused at U1/U2 at the cost of a fetch.
+- R3a closed by J1. R4b a writer that has not seen a list change seals under the previous
+  list, which a removed reader opens. R4c a reader's device revocation makes lists naming them
+  stale and writers wait until the owner re-versions (L7's refresh bounds the window). R4d
+  packets and list versions travel by notices (stage 5) or as held copies. R4f `P_ACL` may name
+  an unpublished list version. R4g new devices never receive retired keys, so history wrapped
+  only to one is unreadable there. R4h hold proofs assume `k` honest lowest-ranked holders; a
+  member may grind a device name; proofs are lost on restart. R4i `O`'s other devices open
+  re-keyed lists only after `N+1` and their grant. R4j anything sealed through `agree` is outside
+  M3. R4k under D3.10 a `Pv` known only as a Name gives J1 the heads' `P_ACL`. R4l a thief may
+  set the disposable bit before the mark. R4m `EncKeys::unwrap` is public in-process API. R4n
+  a writer may name an older list-less policy version. R4o a reader may make lists stale at will
+  by rotating. R4p between RK3 and RK5 a checkpoint restates one list. R4q one asker can use up a
+  relay face's ask budget (only delays forgetting). R4r the root lost between RK5 and RK6 leaves
+  lists wrapped to an unlisted `E′`. R4s L6's registration of `/<O>/32=key/<lid>` by a reader's
+  device links that device to the list for anyone who sees prefix announcements (against D4.5
+  and D4.6's hiding).
+- P1 is enforced when this device signs a merge (`Policy::change`); another device's merge is
+  judged by its signature and authority, not re-checked for P1 (`O`'s own devices are trusted
+  for authority until revoked).
+- A signed ask is authenticated by its key's certificate and the asker's held context (the
+  schema walk of the name does not apply: the asker signs under the holder's name).
