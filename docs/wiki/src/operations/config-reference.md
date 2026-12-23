@@ -345,10 +345,9 @@ ECDSA P-256. NLSR makes itself a key `<router>/nlsr/KEY/…` at each start,
 certifies it with the router's, and serves both certificates and those the PIB
 holds above them, so a neighbour needs only the anchor. A name certifies names
 below it; a router named the reference's way, `<site>/%C1.Router/<name>`, must
-be certified by an operator of its site, `<site>/%C1.Operator/<name>`. Set
-`[security] identity` to the router as well: a forwarder that validates Data
-(`profile = "default"`) then has the same anchors, and passes on what NLSR
-verifies.
+be certified by an operator of its site, `<site>/%C1.Operator/<name>`. NLSR
+judges what it receives by the PIB's anchors alone, whatever `[security]
+identity` and `profile` have the forwarder itself trust.
 
 For routers `/net/a` and `/net/b` under a root `/net`, whose key stays on one
 machine:
@@ -362,8 +361,8 @@ ndn-sec certdump /net -o root.cert
 ndn-sec --pib "$PIB" keygen --type ecdsa /net/a
 ndn-sec --pib "$PIB" certdump /net/a -o a.req
 
-# Back at the root:
-ndn-sec certify a.req --issuer /net -o a.cert
+# Back at the root. A request for any other name is refused:
+ndn-sec certify a.req --identity /net/a --issuer /net -o a.cert
 
 # On the router again:
 ndn-sec --pib "$PIB" install a.cert
