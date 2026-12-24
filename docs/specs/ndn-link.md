@@ -458,7 +458,8 @@ ndn-rs versions before this rule dropped the connection. A receiver therefore MU
 
 1. No task of the links runs.
 2. No face, route or namespace in transit of a link is left with the host's `FaceSink`, though the host's forwarder keeps running: once a link's face, routes and transit are given, a teardown guard holds them, and removes the face (with its routes) and ends the transit when the link ends or its task is dropped at the links' token, not only when the link's own end is seen; a link still coming up when they stopped, its face already given, included.
-3. The token the host gave `Links::start` is not cancelled. The links run under a child of it: the host's cancelling it still stops them, and their shutdown stops nothing else of the host's.
+3. Every socket of the links is closed, also while the host still holds the `Links`: the address of the host's link socket can be bound again at once, and the links open no other. The peers were told before that, or the grace ran out. Closing a socket waits for nothing, so it adds nothing to the grace. A duplicate of the descriptor the host kept is the host's to close.
+4. The token the host gave `Links::start` is not cancelled. The links run under a child of it: the host's cancelling it still stops them, and their shutdown stops nothing else of the host's.
 
 `Links::shutdown` called from a task of the links (a callback or observer they run) would wait for itself. It is refused with `ShutdownRefused`, which says so and to call it from a task of the host's own; nothing is stopped. Each task the links spawn is marked as theirs, which is how the call is recognised.
 
