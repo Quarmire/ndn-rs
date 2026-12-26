@@ -118,6 +118,44 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Lock the whole of `file`, `exclusive` or shared, waiting for it; the lock
+/// is held until `file` is closed. It keeps out every other opener of the
+/// file that locks it, threads of this process and other processes alike.
+///
+/// `flock(2)` through libc on every unix (`EINTR` retried), because std's
+/// `File::lock` always answers `Unsupported` on Android; on Linux and the
+/// BSDs it is this same `flock`. Where there is no unix, std's lock.
+#[allow(unsafe_code)]
+pub fn lock_file(file: &std::fs::File, exclusive: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let op = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            // SAFETY: `file` is an open descriptor for the whole call; flock
+            // touches no memory.
+            if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::disallowed_methods)] // no phone builds this arm
+    if exclusive {
+        file.lock()
+    } else {
+        file.lock_shared()
+    }
+}
+
 /// Remove the secret file `path` after overwriting its contents with zeros
 /// and syncing, so the old bytes are not left in the freed blocks of a
 /// filesystem that rewrites in place (ext4, xfs). The file is first renamed
@@ -296,6 +334,48 @@ mod tests {
         create_private_dir_all(&d).unwrap();
         assert_eq!(mode(&d), 0o700);
         assert_eq!(mode(&dir.path().join("x")), 0o700);
+    }
+
+    /// [`lock_file`] is a `flock(2)` lock taken through libc, the call Android
+    /// supports where std's `File::lock` does not: an exclusive holder keeps
+    /// out every other flocker, shared holders admit each other and keep out
+    /// an exclusive one, and a dropped file releases its lock.
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_file_lock_is_a_flock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let try_flock = |file: &std::fs::File, op: libc::c_int| {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a valid open descriptor; LOCK_NB never blocks.
+            unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) == 0 }
+        };
+        let held = open();
+        lock_file(&held, true).unwrap();
+        assert!(
+            !try_flock(&open(), libc::LOCK_SH),
+            "exclusive keeps out a reader"
+        );
+        drop(held);
+        let reader = open();
+        lock_file(&reader, false).unwrap();
+        let second = open();
+        lock_file(&second, false).unwrap();
+        assert!(
+            !try_flock(&open(), libc::LOCK_EX),
+            "readers keep out a writer"
+        );
+        drop((reader, second));
+        assert!(try_flock(&open(), libc::LOCK_EX), "dropped files release");
     }
 
     #[test]

@@ -1,0 +1,7 @@
+# std's file locks always answer `Unsupported` on Android.
+disallowed-methods = [
+    { path = "std::fs::File::lock", reason = "always fails on Android: use ndn_security::secure_fs::lock_file" },
+    { path = "std::fs::File::lock_shared", reason = "always fails on Android: use ndn_security::secure_fs::lock_file" },
+    { path = "std::fs::File::try_lock", reason = "always fails on Android: use flock through libc" },
+    { path = "std::fs::File::try_lock_shared", reason = "always fails on Android: use flock through libc" },
+]

@@ -1632,6 +1632,48 @@ async fn e10_grants_signed_while_the_daemon_is_stopped_publish_at_its_next_start
     root.stop().await;
 }
 
+/// A root device whose grant sets could never be written (every Android
+/// phone while std's file lock was used: refused after the grants went to
+/// the outbox, before the set was kept) made its person, started and paired
+/// a member, none of them granted. Its next start, once a set can be kept,
+/// writes and publishes the missing set by itself: the member opens its
+/// grant, and the root device is listed too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_made_without_grants_writes_them_at_its_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file where the grant sets' directory belongs: refused where the
+    // lock was.
+    let sets = dir.path().join("enc/grants");
+    std::fs::create_dir_all(sets.parent().unwrap()).unwrap();
+    std::fs::write(&sets, b"").unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    assert!(!phone.holds(&key), "no grant at pairing");
+    let set_prefix = grants_of(&key).append_component(ndn_packet::NameComponent::keyword(
+        Bytes::from_static(b"set"),
+    ));
+    assert!(
+        phone.fetch(set_prefix, true).await.is_none(),
+        "no grant set was published"
+    );
+    root.stop().await;
+
+    std::fs::remove_file(&sets).unwrap();
+    let root = Root::start(dir.path()).await;
+    rejoin(phone.p.engine(), &root.engine, &phone.identity);
+    assert_eq!(
+        grants(&phone, &key).await.len(),
+        2,
+        "the root device and the member, once each"
+    );
+    ndn_namespace::enc_device::ensure_current(&phone.p).await;
+    assert!(phone.holds(&key), "granted by the start pass");
+    root.stop().await;
+}
+
 /// x11, p5: a member that joined without a delivery key (its host held no
 /// `EncKeys` then) makes one at its first start on 1d; it reports
 /// `enc-grant-missing` until the root's next start, whose catch-up pass

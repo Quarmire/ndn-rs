@@ -626,7 +626,7 @@ async fn list_grants(
             .write(true)
             .open(dir.join(format!("{}.lock", key_id(&key))))
             .map_err(|e| local("a grant set cannot be locked", e))?;
-        lock.lock()
+        ndn_security::secure_fs::lock_file(&lock, true)
             .map_err(|e| local("a grant set cannot be locked", e))?;
         let mut state =
             SetState::read(&path).map_err(|e| local("a grant set cannot be read", e))?;
@@ -1811,5 +1811,26 @@ mod tests {
         assert_eq!(listed.len(), 2, "{listed:?}");
         assert!(listed.contains(&n("/home/bob/member/phone/32=enc/cc")));
         assert!(listed.contains(&n("/home/bob/member/tv/32=enc/bb")));
+    }
+
+    /// Grants listed at once are all in the set: each change waits for the
+    /// file lock, so none writes over another's entry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn grants_listed_at_once_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = n("/home/bob");
+        let key = n("/home/bob/32=enc/KEY/0011223344556677");
+        let device: Arc<dyn Signer> = Arc::new(ndn_security::Ed25519Signer::from_seed(
+            &[1; 32],
+            n("/home/bob/admin/desk/KEY/device"),
+        ));
+        let all = (0..16u8).map(|r| {
+            let grant = sealed(r, &format!("/home/bob/member/d{r}/32=enc/aa"));
+            list_grants(dir.path(), &ns, &key, vec![grant], &device, None)
+        });
+        for listed in futures::future::join_all(all).await {
+            assert_eq!(listed.unwrap(), 1);
+        }
+        assert_eq!(granted(dir.path(), &ns, &key).unwrap().len(), 16);
     }
 }
