@@ -270,6 +270,12 @@ impl Ed25519PublicKey {
             .map(Self)
     }
 
+    /// Whether this is a point of low order, which no signer has: anyone can make signatures that
+    /// [`verify`](Self::verify) under it.
+    pub fn is_weak(&self) -> bool {
+        self.0.is_weak()
+    }
+
     /// Whether `sig_value` (64 octets) is this key's signature over `region`.
     pub fn verify(&self, region: &[u8], sig_value: &[u8]) -> VerifyOutcome {
         use ed25519_dalek::{Signature, Verifier as _};

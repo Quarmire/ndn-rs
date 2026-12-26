@@ -383,7 +383,7 @@ work in place of `ndn-sec`'s.
 | `adv_sync_secs`, `pfx_sync_secs` | `30` | How often this router announces its state. A change is announced at once. |
 | `router_dead_secs` | `60` | A neighbour silent this long is dropped. |
 | `[[routing.dv.neighbor]]` | (none) | `name` and `face_uri` (`udp4://10.0.0.2:6363`) of each neighbour. |
-| `[routing.dv.trust] mode` | (none) | `static`: a router is believed when a key listed for it signed what it says. `lvs`: the LVS schema in `schema_file` says what each listed key may sign. `insecure`: nothing is verified, and anyone who can reach this router can change its routes. Unset, unknown, or with anything it needs missing, `ndn-fwd` does not start and says what to do. |
+| `[routing.dv.trust] mode` | (none) | `static`: a router is believed when a key listed for it signed what it says. `lvs`: the LVS schema in `schema_file` says what each listed key may sign; one that lets the key of one router sign as another is refused. `insecure`: nothing is verified, and anyone who can reach this router can change its routes. Unset, unknown, or with anything it needs missing, `ndn-fwd` does not start and says what to do. |
 | `[routing.dv.trust] schema_file` | (none) | For `lvs`: the schema, in LVS binary form. The reference's is ndnd's `dv/config/schema.tlv`; it knows networks of up to three components and names certificates, so list the keys by certificate name. |
 | `[[routing.dv.trust.trusted_key]]` | (none) | `name` of another router's DV key, `<router>/32=DV/KEY/<key-id>`, or of its certificate; `public_key_file`: that certificate, or the bare public key. The file's key stays trusted when the certificate expires, until the entry is removed. This router's own key may be listed and is ignored, so one list can serve all. |
 
@@ -412,6 +412,13 @@ name            = "/net/b/32=DV/KEY/6d0f3c5e8a1b2c4d"
 public_key_file = "/etc/ndn-fwd/keys/b.cert"
 ```
 
+Which mode runs is the field `trust` of the DV status. Keep the routers'
+clocks right: one that says it started more than a day ahead of another's
+clock is refused by it. A recorded announcement of a neighbour's, sent again,
+does not move that neighbour while it is heard, but can keep it from being
+dropped when it falls silent, and can bring it back at an old state once it
+was dropped or this router restarted, until the neighbour is next heard.
+
 What DV refuses, and why, is logged at `debug` (`RUST_LOG=routing.dv=debug`).
 With an ndnd router, whose `trust_anchors` name the network's root, also have
 this router's key certified by that root and install the certificate
@@ -421,13 +428,22 @@ this router's key certified by that root and install the certificate
 also took digests from anyone. A config with DV enabled and no `mode` now
 stops the daemon from starting, as does one whose keys or schema are missing.
 Earlier versions refuse signed messages through their forwarders, so change
-one thing at a time, on all routers before the next:
+one thing at a time, on all routers before the next. `insecure` is only a step
+on the way: until every router has `mode = "static"` or `"lvs"`, anyone who
+can reach one can change routes, and the upgrade is not finished.
 
 1. Set `mode = "insecure"` and upgrade. Routing goes on as before.
 2. Make each router's `<router>/32=DV` key and restart it: it signs from then
    on, still verifying nothing. Keys named otherwise, such as a node
    identity's `<router>/KEY/…`, no longer count.
-3. List every router's key and set `mode = "static"`.
+3. List every router's key and set `mode = "static"` (or `"lvs"`). A router
+   that is at this step ignores those still at step 1.
+
+A network already on `static` verifies nothing between steps 1 and 3; before,
+it took a digest from anyone as well as what the listed keys signed, so it was
+already open to a forger. To run at no time
+with `insecure`, stop DV on all routers, make and list the keys, upgrade, and
+start them all with `mode = "static"`: there are no DV routes in between.
 
 ## `[security]` — trust contexts
 

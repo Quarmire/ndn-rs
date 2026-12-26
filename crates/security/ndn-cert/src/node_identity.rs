@@ -1,7 +1,8 @@
 //! The node identity: the identity a device signs its own traffic as —
-//! management responses, discovery records, routing updates, its link key —
-//! as opposed to the Data it publishes under each trusted prefix, whose
-//! name chooses the key (`ndn_security::SecurityManager::signer_for`).
+//! management responses, discovery records, its link key — as opposed to the
+//! Data it publishes under each trusted prefix, whose name chooses the key
+//! (`ndn_security::SecurityManager::signer_for`), and to routing messages,
+//! signed with the router's own keys.
 //!
 //! It is decided from durable data, first match wins
 //! ([`choose_node_identity`]):
