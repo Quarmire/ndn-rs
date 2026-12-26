@@ -3299,6 +3299,119 @@ async fn m3_the_start_pass_grants_escrow_every_held_key() {
     );
 }
 
+/// The file a root device at `pib` keeps `key`'s grant set in: a line per
+/// recipient. The PIB holds one namespace.
+fn set_file(pib: &Path, key: &Name) -> PathBuf {
+    let sets = std::fs::read_dir(pib.join("enc/grants"))
+        .unwrap()
+        .next()
+        .expect("one namespace's sets")
+        .unwrap();
+    sets.path()
+        .join(String::from_utf8(kid(key).value.to_vec()).unwrap())
+}
+
+/// Review M6: the running root device still holds an old version while the
+/// PIB stores a newer one that revokes a member and the escrow kit. A pass
+/// that makes the old key's set anew grants it to neither, though the version
+/// held lists both, and the new keys to neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_a_pass_on_an_old_version_grants_nothing_the_stored_one_revokes() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let made = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, true),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("an escrow kit");
+    let escrow = made.escrow.clone().expect("escrow listed").to_string();
+    let first = current(&root.held());
+    let old = root.p.keyring().version_of(&ns());
+
+    // Both revoked as with no device running: stored, not taken by it.
+    let unreached = Running {
+        pib: dir.path().to_path_buf(),
+        p: None,
+        hub: None,
+    };
+    let second = ndn_namespace::root::kit::revoke(
+        dir.path(),
+        None,
+        &made.key,
+        Some(&ns()),
+        Ending::none(),
+        &unreached,
+        &Secrets::default(),
+    )
+    .await
+    .expect("the kit is revoked")
+    .enc
+    .expect("rotated")
+    .key;
+    revoke(&root, &phone.identity, &unreached).await;
+    let third = current(&root.held());
+    assert_eq!(root.p.keyring().version_of(&ns()), old);
+    assert!(root.held().is_revoked(&n(&escrow)));
+
+    std::fs::remove_file(set_file(dir.path(), &first)).unwrap();
+    root.enc.pass().await;
+    let sets: Vec<String> = [&first, &third]
+        .map(|key| std::fs::read_to_string(set_file(dir.path(), key)).unwrap())
+        .into();
+    for set in &sets {
+        assert!(set.contains("/admin/desk/"), "{set}");
+        assert!(
+            !set.contains("/member/phone/") && !set.contains(&escrow),
+            "{set}"
+        );
+    }
+    let set = std::fs::read_to_string(set_file(dir.path(), &second)).unwrap();
+    assert!(!set.contains(&escrow), "{set}");
+    root.stop().await;
+}
+
+/// A version stored by the running root device runs a pass then, not hours
+/// later: what a pass skipped while the version was not stored, or an
+/// operation could not write, is granted at once.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_version_runs_a_pass() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let sets = set_file(dir.path(), &current(&root.held()));
+    let sets = sets.parent().unwrap();
+    let mode = |mode| std::fs::set_permissions(sets, std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    revoke(&root, &phone.identity, &root.running()).await;
+    let new = current(&root.held());
+    // The pass that version ran is over: it could not write the set either.
+    root.enc.pass().await;
+    let set = set_file(dir.path(), &new);
+    assert!(!set.exists());
+    mode(0o700).unwrap();
+
+    ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, false),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("a kit");
+    until("the stored version ran a pass", || set.exists()).await;
+    root.stop().await;
+}
+
 /// Runs a pass of the running root device while an operation waits for a
 /// secret, counting them.
 struct PassWhileAsked(RootEnc, std::sync::atomic::AtomicUsize);
@@ -3331,16 +3444,7 @@ async fn m6_a_pass_during_a_kit_revocation_grants_it_nothing_new() {
     .expect("an escrow kit");
     let escrow = made.escrow.clone().expect("escrow listed");
     let first = current(&root.held());
-    let recipients = |key: &Name| {
-        let kid = String::from_utf8(kid(key).value.to_vec()).unwrap();
-        let sets = std::fs::read_dir(dir.path().join("enc/grants"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        std::fs::read_to_string(sets.join(kid)).unwrap()
-    };
+    let recipients = |key: &Name| std::fs::read_to_string(set_file(dir.path(), key)).unwrap();
     assert!(recipients(&first).contains(&escrow.to_string()));
     let waiting = PassWhileAsked(root.enc.clone(), Default::default());
     let gone = ndn_namespace::root::kit::revoke(

@@ -351,6 +351,7 @@ impl ContextPublisher {
             face_id: self.face_id,
             list: Arc::new(RwLock::new(Arc::new(self.contexts))),
             bypassed: Arc::clone(&bypassed),
+            changed: tokio::sync::watch::Sender::new(()),
         };
         let list = Arc::clone(&published.list);
         // The held routes follow the FIB: on every change each one (the
@@ -525,9 +526,28 @@ pub struct PublishedContexts {
     /// `/<ns>/32=trust-context` prefixes whose FIB entry toward this
     /// publisher is withdrawn, with how many adoption fetches need it so.
     bypassed: Arc<Mutex<HashMap<Name, usize>>>,
+    /// Told when the newest version of a namespace changes.
+    changed: tokio::sync::watch::Sender<()>,
 }
 
 impl PublishedContexts {
+    /// Wakes each time the newest published version of a namespace changes;
+    /// a version is published once it is stored.
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// The newest version of `namespace` published.
+    pub(crate) fn newest(&self, namespace: &Name) -> Option<u64> {
+        let list = self
+            .list
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.iter()
+            .find(|c| c.namespace == *namespace)
+            .map(|c| c.newest)
+    }
+
     /// Serve version `ctx` (signed Data `data`) from now on, beside the
     /// versions of its namespace served already; the metadata names it when
     /// it is the newest.
@@ -572,6 +592,7 @@ impl PublishedContexts {
         drop(bypassed);
         if newest_changed {
             forget_cached_metadata(&self.engine, ctx.namespace());
+            self.changed.send_replace(());
         }
     }
 

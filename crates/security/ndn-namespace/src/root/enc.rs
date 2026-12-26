@@ -654,6 +654,7 @@ async fn list_grants(
         if missing_only {
             let versions = stored_versions(&pib_dir, &ns)?;
             let Some(newest) = versions.last().filter(|_| names_key(&versions, &key)) else {
+                skipped_unnamed(&key);
                 return Ok(0);
             };
             fresh.extend(
@@ -721,15 +722,30 @@ async fn list_grants(
 /// is named and whom the newest version lists are both read from one answer:
 /// the version that first names a new key is in it, so what that version
 /// revokes is seen with it. A version file that cannot be read names
-/// nothing; the current one unreadable is an error.
+/// nothing; the current one unreadable or absent is an error, for the
+/// others may all predate a revocation.
 fn stored_versions(pib_dir: &Path, ns: &Name) -> Result<Vec<SignedTrustContext>, RootError> {
+    let Some((current, _)) = ndn_cert::read_stored_context(pib_dir, ns)? else {
+        return Err(local(
+            &format!(
+                "no current trust context of {ns} is stored here, so no key is granted to \
+                 anyone; restore this device's identity files from a backup"
+            ),
+            pib_dir.display(),
+        ));
+    };
     let mut versions: Vec<SignedTrustContext> = ndn_cert::read_stored_versions(pib_dir, ns)?
         .into_iter()
         .filter_map(|(_, read)| read.ok().map(|(ctx, _)| ctx))
         .collect();
-    versions.extend(ndn_cert::read_stored_context(pib_dir, ns)?.map(|(ctx, _)| ctx));
+    versions.push(current);
     versions.sort_by_key(SignedTrustContext::version);
     Ok(versions)
+}
+
+/// Say that `key` is granted to nobody for now: no stored version names it.
+fn skipped_unnamed(key: &Name) {
+    tracing::info!(target: "security", key = %key, "this encryption key is granted to nobody yet: no stored version of the trust context names it; the pass after such a version is stored grants it");
 }
 
 /// Whether one of `versions` lists `key` as the person key or revokes it.
@@ -1005,8 +1021,14 @@ pub(crate) async fn grant_to_escrow(
         .into_iter()
         .map(|(key, _)| key)
         .filter(|key| {
-            ndn_security::is_enc_key_name(ns, key)
-                && names_key(versions.iter().chain(signed.map(|(ctx, ..)| ctx)), key)
+            if !ndn_security::is_enc_key_name(ns, key) {
+                return false;
+            }
+            let named = names_key(versions.iter().chain(signed.map(|(ctx, ..)| ctx)), key);
+            if !named {
+                skipped_unnamed(key);
+            }
+            named
         })
         .collect();
     held.sort_by_key(|key| signed.is_none_or(|(_, k, _)| k != key));
@@ -1513,11 +1535,12 @@ struct Inner {
 }
 
 /// The encryption duties of a running root device
-/// ([`crate::ca_host::CaHost::run_enc`]): at start and every few hours, a
-/// pass that publishes the outbox, makes the root device's delivery key,
-/// renews the certificate, grants the current key to every admin or
-/// member device that has no grant of it, and grants every key held here to
-/// the escrow key, when one is listed.
+/// ([`crate::ca_host::CaHost::run_enc`]): at start, once a new version of
+/// the namespace is stored, and every few hours, a pass that publishes the
+/// outbox, makes the root device's delivery key, renews the certificate,
+/// grants the current key to every admin or member device that has no grant
+/// of it, and grants every key held here to the escrow key, when one is
+/// listed.
 #[derive(Clone)]
 pub struct RootEnc {
     inner: Option<Arc<Inner>>,
@@ -1564,11 +1587,13 @@ impl RootEnc {
         });
         let (tx, started) = tokio::sync::watch::channel(false);
         let task = Arc::clone(&inner);
+        let mut stored = task.published.changes();
+        let mut version = task.published.newest(&task.namespace);
         let mut vouched = task
             .engine
             .security()
             .map(|mgr| mgr.cert_cache().vouched_changes());
-        tokio::spawn(async move {
+        let duties = async move {
             task.pass().await;
             let _ = tx.send(true);
             let mut next = tokio::time::Instant::now() + PASS_EVERY;
@@ -1583,11 +1608,18 @@ impl RootEnc {
                     }
                 };
                 tokio::select! {
-                    _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep_until(next) => {
                         tried.clear();
                         task.pass().await;
                         next = tokio::time::Instant::now() + PASS_EVERY;
+                    }
+                    // Never closed: `task` keeps the publisher.
+                    Ok(()) = stored.changed() => {
+                        let newest = task.published.newest(&task.namespace);
+                        if newest != version {
+                            version = newest;
+                            task.pass().await;
+                        }
                     }
                     live = newly_vouched => {
                         if !live {
@@ -1605,6 +1637,15 @@ impl RootEnc {
                         }
                     }
                 }
+            }
+        };
+        // A pass under way ends with the device too: one going on would take
+        // from the outbox what the device started next on this PIB serves.
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                () = duties => {}
             }
         });
         Self {
@@ -2037,6 +2078,26 @@ mod tests {
         assert_eq!(list(4, &old, false).await, 1);
         assert_eq!(list(5, &new, true).await, 1);
         assert_eq!(phones(), [new]);
+    }
+
+    /// With no current version stored, a pass grants nothing and says so: the
+    /// versions kept beside it may all predate a revocation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_grants_nothing_when_no_current_version_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pib, ctx) = made(dir.path()).await;
+        let (ns, key) = (n("/home/bob"), listed(&ctx).unwrap());
+        std::fs::remove_file(set_path(dir.path(), &ns, &key)).unwrap();
+        std::fs::remove_file(ndn_cert::context_file_path(dir.path(), &ns)).unwrap();
+        assert!(
+            !ndn_cert::read_stored_versions(dir.path(), &ns)
+                .unwrap()
+                .is_empty()
+        );
+        let refused = grant_missing(&pib, &ctx, &key).await.unwrap_err();
+        let why = &refused.refusal.reason;
+        assert!(why.contains("no current trust context"), "{why}");
+        assert!(granted(dir.path(), &ns, &key).unwrap().is_empty());
     }
 
     /// Review M6: a pass lists nothing of a key no stored version names (a
