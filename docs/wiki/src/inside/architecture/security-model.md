@@ -171,6 +171,10 @@ router signs only its own LSAs. Temporary patterns (`_`, `_x`) are tied to
 nothing. Each certificate hop is checked anew: what bound the packet to its
 signer does not bind that signer to its issuer.
 
+Loading goes one way: `compile_lvs_to_binary` leaves out the nodes' parent
+ids, so python-ndn, NDNts and ndnd refuse what it makes. Compile with
+python-ndn for a schema that those stacks are to enforce too.
+
 The import is fail-closed — a schema that uses user functions
 (`$eq`, `$regex`, …) is rejected with `LvsError::UserFunctionsNotSupported`
 rather than loaded and silently mis-enforced, unless a handler registry is

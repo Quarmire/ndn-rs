@@ -1,6 +1,9 @@
 //! Native textual **LightVerSec compiler** (G8 part 2): LVS source → the binary
-//! [`LvsModel`], so a trust schema can be authored in-tree without
-//! python-ndn / NDNts `@ndn/lvs`.
+//! [`LvsModel`], so a trust schema can be authored in-tree without python-ndn.
+//!
+//! The binary is for ndn-rs nodes. It is written in python-ndn's format but without the
+//! nodes' parent ids, which ndnd and NDNts demand and python-ndn walks back by: they refuse
+//! it. Compile with python-ndn for a schema that other stacks are to enforce.
 //!
 //! ## Grammar (the deployable core)
 //!
@@ -15,10 +18,12 @@
 //!   `"KEY"` is generic, `"32=trust-context"` a keyword component, `"v=1"` a version;
 //! - a **capture** (`<router>`): any one component, the same one wherever the capture stands
 //!   in a rule and in the rule that signs it. It is python-ndn's bare `router`, written as in
-//!   the native rules ([`SchemaRule`](crate::SchemaRule)). One that ties nothing together is a
-//!   **compile error**: it is a typo, and would leave the schema open;
+//!   the native rules ([`SchemaRule`](crate::SchemaRule)). In each rule it must stand twice, or
+//!   stand in one of its signers or in a rule it signs too, else it ties nothing there, which is
+//!   a **compile error**: it is a typo, and would leave the rule open;
 //! - a **temporary pattern** (`_`, or `_name`, the name being for the reader only): any one
-//!   component, tied to nothing — not to another `_name` either, as in python-ndn.
+//!   component, tied to nothing, as in python-ndn. The same `_name` twice in a rule, or in a
+//!   rule and its signer, reads as if it tied them and is a **compile error**.
 //!
 //! An unquoted bareword is a **compile error** (it would silently change the trust graph on
 //! a typo). `<=` lists the rules whose keys may sign data matching this rule. Example, where
@@ -36,7 +41,7 @@
 //! rules with the same literal, the same capture, or both a temporary pattern there — so the
 //! binary is a trie and a rule costs only the steps no earlier rule took. A capture has one
 //! tag throughout, numbered from 1; every temporary pattern edge has its own above them, and
-//! no symbol: a reader that names patterns by their symbols (NDNts) would tie two of one name.
+//! no symbol: NDNts names patterns by their symbols, and would tie two of one name.
 //! Signing relations become the data node's key-node
 //! constraints, and each rule's terminal node carries the rule id as its rule name
 //! (so [`LvsModel::to_text`] and `explain` can say which rule matched). The result
@@ -63,22 +68,28 @@ pub enum LvsCompileError {
     #[error("duplicate rule '{0}'")]
     DuplicateRule(String),
     #[error(
-        "capture <{0}> ties nothing together: it stands neither twice in a rule nor in a rule and \
-         one that signs it (write _{0} for any component)"
+        "rule '{rule}': capture <{name}> ties nothing there: it stands once, and in no rule that \
+         signs or is signed by this one (write _ for any component)"
     )]
-    LooseCapture(String),
+    LooseCapture { rule: String, name: String },
+    #[error(
+        "rule '{rule}': _{name} stands more than once in it or its signers, and ties nothing \
+         (write <{name}> for one same component, or _ for any)"
+    )]
+    RepeatedTemporary { rule: String, name: String },
     /// The emitted binary did not re-parse — an internal lowering bug.
     #[error("internal: emitted schema did not decode: {0}")]
     Lowering(#[from] LvsError),
 }
 
 /// One parsed component of a rule's name pattern.
+#[derive(PartialEq)]
 enum Comp {
     Literal(NameComponent),
     /// `<name>`: one component throughout a check.
     Capture(String),
-    /// `_` or `_name`: any component.
-    Any,
+    /// `_name`, or `_` with an empty name: any component.
+    Any(String),
 }
 
 struct Rule {
@@ -92,20 +103,54 @@ pub fn compile(source: &str) -> Result<LvsModel, LvsCompileError> {
     Ok(build(source)?.1)
 }
 
-/// Compile LVS `source` to the binary TLV (the `@ndn/lvs`-compatible form consumed by
-/// [`LvsModel::decode`] / `TrustSchema::from_lvs_binary`).
+/// Compile LVS `source` to the binary TLV consumed by [`LvsModel::decode`] /
+/// `TrustSchema::from_lvs_binary` (by ndn-rs only; see the module docs).
 pub fn compile_to_binary(source: &str) -> Result<Vec<u8>, LvsCompileError> {
     Ok(build(source)?.0)
 }
 
 fn build(source: &str) -> Result<(Vec<u8>, LvsModel), LvsCompileError> {
-    let wire = lower(&parse(source)?)?;
+    let rules = parse(source)?;
+    let wire = lower(&rules)?;
+    check_ties(&rules)?;
     let model = LvsModel::decode(&wire)?;
-    let ties = model.tying_tags();
-    if let Some(loose) = model.tag_symbols.iter().find(|s| !ties.contains(&s.tag)) {
-        return Err(LvsCompileError::LooseCapture(loose.ident.clone()));
-    }
     Ok((wire, model))
+}
+
+/// Refuse a pattern whose name says other than what it does: a capture that
+/// ties nothing in its rule, and a temporary name repeated where a capture
+/// would tie.
+fn check_ties(rules: &[Rule]) -> Result<(), LvsCompileError> {
+    for rule in rules {
+        let signs = |signer: &Rule, data: &Rule| data.signers.contains(&signer.id);
+        for comp in &rule.pattern {
+            let twice = rule.pattern.iter().filter(|c| *c == comp).count() > 1;
+            let in_signer = || {
+                let mut signers = rules.iter().filter(|other| signs(other, rule));
+                signers.any(|s| s.pattern.contains(comp))
+            };
+            let in_signed = || {
+                let mut signed = rules.iter().filter(|other| signs(rule, other));
+                signed.any(|d| d.pattern.contains(comp))
+            };
+            match comp {
+                Comp::Capture(name) if !twice && !in_signer() && !in_signed() => {
+                    return Err(LvsCompileError::LooseCapture {
+                        rule: rule.id.clone(),
+                        name: name.clone(),
+                    });
+                }
+                Comp::Any(name) if !name.is_empty() && (twice || in_signer()) => {
+                    return Err(LvsCompileError::RepeatedTemporary {
+                        rule: rule.id.clone(),
+                        name: name.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse(source: &str) -> Result<Vec<Rule>, LvsCompileError> {
@@ -181,8 +226,8 @@ fn parse_comp(seg: &str) -> Option<Comp> {
         };
         return Some(Comp::Literal(comp.clone()));
     }
-    if seg.starts_with('_') {
-        return Some(Comp::Any);
+    if let Some(name) = seg.strip_prefix('_') {
+        return Some(Comp::Any(name.to_string()));
     }
     if let Some(name) = seg.strip_prefix('<') {
         let name = name.strip_suffix('>')?;
@@ -213,7 +258,7 @@ fn lower(rules: &[Rule]) -> Result<Vec<u8>, LvsCompileError> {
     // Pass 1: one chain per rule from the shared start node, as a trie: a step
     // an earlier rule already took from the same node — the same literal, the
     // same capture, or a temporary pattern — is shared, so
-    // `/"ns"/_/_device/"KEY"/_/"approve"` and `…/"deny"` part only at their
+    // `/"ns"/_/_/"KEY"/_/"approve"` and `…/"deny"` part only at their
     // last step. That keeps the binary small without changing what any name
     // reaches or binds.
     for rule in rules {
@@ -223,7 +268,7 @@ fn lower(rules: &[Rule]) -> Result<Vec<u8>, LvsCompileError> {
             let node = &mut nodes[cur as usize];
             cur = match comp {
                 Comp::Literal(v) => shared_step(&mut node.value_edges, v, new),
-                Comp::Any => shared_step(&mut node.pattern_edges, &None, new),
+                Comp::Any(_) => shared_step(&mut node.pattern_edges, &None, new),
                 Comp::Capture(name) => {
                     let known = captures.iter().position(|c| c == name);
                     let at = known.unwrap_or_else(|| {
@@ -353,7 +398,7 @@ mod tests {
         // root signs admin; admin signs docs. `_x` is a wildcard.
         let src = r#"
             // a small hierarchy
-            #root:  /"site"/"KEY"/_keyid
+            #root:  /"site"/"KEY"/_
             #admin: /"site"/"admin"/_/"KEY"/_keyid   <= #root
             #doc:   /"site"/_user/"doc"/_name        <= #admin
         "#;
@@ -456,7 +501,7 @@ mod tests {
     #[test]
     fn rules_share_their_common_steps_without_changing_verdicts() {
         let src = r#"
-            #admin:   /"ns"/"admin"/_device/"KEY"/_
+            #admin:   /"ns"/"admin"/_/"KEY"/_
             #approve: /"ns"/_/_device/"KEY"/_/"approve"/_ <= #admin
             #deny:    /"ns"/_/_device/"KEY"/_/"deny"/_ <= #admin
         "#;

@@ -246,5 +246,5 @@ pub const MANIFEST_BOUND: u64 = 0x043E;
 
 /// `SchemaFormat` value: native ndn-rs text grammar (local authoring).
 pub const SCHEMA_FORMAT_NATIVE: u8 = 1;
-/// `SchemaFormat` value: stock LightVerSec binary (portable / published form).
+/// `SchemaFormat` value: LightVerSec binary.
 pub const SCHEMA_FORMAT_LVS: u8 = 2;

@@ -2,7 +2,9 @@
 //!
 //! Imports the TLV binary format defined by python-ndn
 //! (<https://python-ndn.readthedocs.io/en/latest/src/lvs/binary-format.html>)
-//! and interoperable with NDNts `@ndn/lvs` and ndnd.
+//! and read by NDNts `@ndn/lvs` and ndnd: their models load here. What the
+//! in-tree compiler makes does not load there (see
+//! [`lvs_compile`](crate::lvs_compile)).
 //!
 //! Supports the full TLV parse, tree-walk evaluation of
 //! `(data_name, key_name)` pairs, `ConstraintOption::Value` and
@@ -22,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use ndn_packet::{Name, NameComponent};
@@ -110,6 +113,8 @@ pub struct LvsModel {
     /// Callers that require exact parity with python-ndn should refuse
     /// to load such schemas until user-function dispatch lands.
     uses_user_functions: bool,
+    /// A check of this model has run out of budget, which was logged.
+    ran_out: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -288,7 +293,7 @@ impl LvsModel {
             });
         }
         let start_id = start_id.ok_or(LvsError::Truncated("missing StartId"))?;
-        let named_pattern_cnt =
+        let mut named_pattern_cnt =
             named_pattern_cnt.ok_or(LvsError::Truncated("missing NamedPatternCnt"))?;
 
         // Sanity: every node's id equals its index.
@@ -345,6 +350,16 @@ impl LvsModel {
             }
         }
 
+        // Contexts signed until December 2026 carry the output of a compiler
+        // that tied nothing and counted every pattern as named: read as
+        // written, a rule would be tied to a signer it shares steps with.
+        if is_untied_output(&nodes, named_pattern_cnt, &tag_symbols) {
+            named_pattern_cnt = 0;
+            let edges = nodes.iter_mut().flat_map(|n| &mut n.pattern_edges);
+            edges.for_each(|e| e.tag += 1);
+            tag_symbols.iter_mut().for_each(|s| s.tag += 1);
+        }
+
         Ok(Self {
             version,
             start_id,
@@ -352,6 +367,7 @@ impl LvsModel {
             nodes,
             tag_symbols,
             uses_user_functions,
+            ran_out: Arc::default(),
         })
     }
 
@@ -413,14 +429,27 @@ impl LvsModel {
         key_name: &Name,
         registry: &UserFnRegistry,
     ) -> Option<(u64, u64)> {
-        Walk {
+        let mut walk = Walk {
             model: self,
             registry,
             key: key_name.components(),
             budget: MAX_WALK_STEPS,
+            ran_out: false,
             bound: Vec::new(),
+        };
+        let pair = walk.step(self.start_id, data_name.components(), None);
+        // Once a model: crafted names could repeat it at will.
+        if walk.ran_out && !self.ran_out.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                target: "ndn_security::lvs",
+                data = %data_name,
+                key = %key_name,
+                visits = MAX_WALK_STEPS,
+                "an LVS check ran out of budget, so the pair is refused whatever the schema says \
+                 (its patterns overlap too much; said once for this schema)"
+            );
         }
-        .step(self.start_id, data_name.components(), None)
+        pair
     }
 
     /// `#<rule name>` for node `id` when the binary names it (the in-tree compiler
@@ -521,7 +550,7 @@ impl LvsModel {
 
     /// The named patterns that tie two components together: repeated within
     /// a name, shared by a name and its signer's, or read by a constraint.
-    pub(crate) fn tying_tags(&self) -> HashSet<u64> {
+    fn tying_tags(&self) -> HashSet<u64> {
         let mut ties = HashSet::new();
         let mut on_path: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut stack = vec![(self.start_id, Vec::new())];
@@ -570,19 +599,20 @@ impl LvsModel {
     /// How the source syntax writes each tag. One that ties components is a
     /// capture, `<ident>` — `<number>` when the model names it by no
     /// identifier of its own, since captures of one name are one pattern.
-    /// Any other is `_ident`, for the reader only.
+    /// Any other is `_ident`, for the reader only, or `_` when another tag
+    /// has that identifier: a repeated `_ident` reads as if it tied.
     fn tag_texts(&self) -> HashMap<u64, String> {
         let ties = self.tying_tags();
         let mut out: HashMap<u64, String> = ties.iter().map(|t| (*t, format!("<{t}>"))).collect();
         for symbol in &self.tag_symbols {
             let ident = symbol.ident.as_str();
+            if self.tag_symbols.iter().filter(|s| s.ident == ident).count() > 1 {
+                continue;
+            }
             if !ties.contains(&symbol.tag) {
                 let ident = ident.strip_prefix('_').unwrap_or(ident);
                 out.insert(symbol.tag, format!("_{ident}"));
-            } else if is_capture_name(ident)
-                && !ident.starts_with(|c: char| c.is_ascii_digit())
-                && self.tag_symbols.iter().filter(|s| s.ident == ident).count() == 1
-            {
+            } else if is_capture_name(ident) && !ident.starts_with(|c: char| c.is_ascii_digit()) {
                 out.insert(symbol.tag, format!("<{ident}>"));
             }
         }
@@ -599,6 +629,8 @@ struct Walk<'a> {
     key: &'a [NameComponent],
     /// Nodes that may still be visited, over both names.
     budget: u32,
+    /// A visit was refused for want of budget.
+    ran_out: bool,
     /// The named patterns bound on the way to the current node.
     bound: Vec<(u64, &'a NameComponent)>,
 }
@@ -617,7 +649,11 @@ impl<'a> Walk<'a> {
         rest: &'a [NameComponent],
         data: Option<&'a LvsNode>,
     ) -> Option<(u64, u64)> {
-        self.budget = self.budget.checked_sub(1)?;
+        let Some(budget) = self.budget.checked_sub(1) else {
+            self.ran_out = true;
+            return None;
+        };
+        self.budget = budget;
         let node = self.model.nodes.get(id as usize)?;
         let Some((comp, rest)) = rest.split_first() else {
             return match data {
@@ -692,6 +728,21 @@ impl<'a> Walk<'a> {
             }
         }
     }
+}
+
+/// Whether a model is what the in-tree compiler made until December 2026:
+/// every pattern edge numbered once, from 0, all counted as named, with no
+/// parent ids and no constraints. The format numbers patterns from 1, and
+/// its readers other than this one need the parent ids.
+fn is_untied_output(nodes: &[LvsNode], named: u64, symbols: &[LvsTagSymbol]) -> bool {
+    let edges = || nodes.iter().flat_map(|n| &n.pattern_edges);
+    let mut tags: Vec<u64> = edges().map(|e| e.tag).collect();
+    tags.sort_unstable();
+    !tags.is_empty()
+        && tags.into_iter().eq(0..named)
+        && nodes.iter().all(|n| n.parent.is_none())
+        && edges().all(|e| e.constraints.is_empty())
+        && symbols.iter().all(|s| s.tag < named)
 }
 
 /// Whether the source syntax can write a capture `<name>`.

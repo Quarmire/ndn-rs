@@ -34,7 +34,8 @@
 //! working.
 //!
 //! The fixed-shape rules (root, context, CA and device certificates,
-//! approvals) are LightVerSec, compiled in-tree to the portable binary. Two
+//! approvals) are LightVerSec, compiled in-tree to its binary (for ndn-rs
+//! nodes: [`ndn_security::lvs_compile`] says why other stacks refuse it). Two
 //! kinds of rule are beyond the in-tree LVS compiler and evaluator, and are
 //! native-text rules OR'd with it instead:
 //!
@@ -432,9 +433,9 @@ pub fn namespace_schema(namespace: &Name) -> Result<NamespaceSchema, RoleError> 
         .collect();
     let ns = namespace.to_string();
 
-    // Every pattern is temporary (`_`; `_device` only says which component it
-    // is): no rule here asks its signer for a component of the data name. An
-    // admin device approves other devices, and the CA certifies them all.
+    // Every pattern is temporary (`_`): no rule here asks its signer for a
+    // component of the data name. An admin device approves other devices, and
+    // the CA certifies them all.
     // Certificates and their signers are cert-v2 certificate names,
     // as in python-ndn / NDNts schemas (a device certificate is the CA's
     // `…/KEY/<k>/NDNCERT/<v>`); a chain walk matches a signer named by its key
@@ -447,7 +448,7 @@ pub fn namespace_schema(namespace: &Name) -> Result<NamespaceSchema, RoleError> 
     );
     for role in Role::ALL {
         lvs.push_str(&format!(
-            "#{role}: {lvs_ns}/\"{role}\"/_device/\"KEY\"/_/\"{NDNCERT_ISSUER}\"/_ <= #ca\n"
+            "#{role}: {lvs_ns}/\"{role}\"/_/\"KEY\"/_/\"{NDNCERT_ISSUER}\"/_ <= #ca\n"
         ));
     }
     // Enrollment decisions for any device key (whatever its role), signed by
@@ -455,8 +456,8 @@ pub fn namespace_schema(namespace: &Name) -> Result<NamespaceSchema, RoleError> 
     // carrying the schema must stay QR-sized). The CA's pending list is
     // answered only to an Interest an admin device signed.
     lvs.push_str(&format!(
-        "#approve: {lvs_ns}/_/_device/\"KEY\"/_/\"ndncert-approve\"/_ <= #admin\n\
-         #deny: {lvs_ns}/_/_device/\"KEY\"/_/\"ndncert-deny\"/_ <= #admin\n\
+        "#approve: {lvs_ns}/_/_/\"KEY\"/_/\"ndncert-approve\"/_ <= #admin\n\
+         #deny: {lvs_ns}/_/_/\"KEY\"/_/\"ndncert-deny\"/_ <= #admin\n\
          #pending: {lvs_ns}/\"CA\"/\"PENDING\"/_ <= #admin\n"
     ));
     // The person encryption key and the escrow key (R47 B2): certificates
@@ -877,11 +878,9 @@ mod tests {
              #ca: {ns}/\"CA\"/\"KEY\"/_ <= #root\n"
         );
         for role in Role::ALL {
+            lvs.push_str(&format!("#{role}: {ns}/\"{role}\"/_/\"KEY\"/_ <= #ca\n"));
             lvs.push_str(&format!(
-                "#{role}: {ns}/\"{role}\"/_device/\"KEY\"/_ <= #ca\n"
-            ));
-            lvs.push_str(&format!(
-                "#approve_{role}: {ns}/\"{role}\"/_device/\"KEY\"/_/\"ndncert-approve\"/_ <= #admin\n"
+                "#approve_{role}: {ns}/\"{role}\"/_/\"KEY\"/_/\"ndncert-approve\"/_ <= #admin\n"
             ));
         }
         let mut native = String::from("/home/bob/CA/<!KEY>/<**data> => /home/bob/CA/KEY/<key>\n");

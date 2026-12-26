@@ -8,9 +8,10 @@
 //!
 //! A context is also a signed, versioned NDN object: its fields encode to the
 //! `Content` of `/<namespace>/32=trust-context/v=N` (TLV block
-//! `0x0410–0x041F`, see [`tlv`]). The schema travels as stock LightVerSec
-//! binary for cross-implementation interop; native ndn-rs text rules are a
-//! local authoring convenience. See
+//! `0x0410–0x041F`, see [`tlv`]). The schema travels as LightVerSec binary
+//! and native ndn-rs text rules. Another stack's LVS binary is taken and
+//! passed on unchanged; the in-tree compiler's is for ndn-rs nodes, since
+//! other stacks refuse it ([`lvs_compile`](crate::lvs_compile)). See
 //! `docs/wiki/src/reference/trust-policies.md`.
 
 pub mod tlv;
@@ -83,7 +84,8 @@ pub fn sync_group(namespace: &Name) -> Name {
 pub enum SchemaFormat {
     /// ndn-rs native text grammar (`/d => /k` per line); local authoring only.
     NativeText,
-    /// Stock LightVerSec binary — the portable, published form.
+    /// LightVerSec binary, by the in-tree compiler (ndn-rs nodes only) or
+    /// python-ndn's (every stack).
     Lvs,
     /// A format code this node does not understand. The blob authorizes
     /// nothing here (the schema is the OR of the blobs understood, so fewer
@@ -2612,7 +2614,7 @@ mod tests {
     fn authoritative_multi_blob_schema_roundtrips() {
         let lvs = crate::lvs_compile::compile_to_binary(
             "#root: /\"home\"/\"bob\"/\"KEY\"/_k\n\
-             #ca: /\"home\"/\"bob\"/\"CA\"/\"KEY\"/_k <= #root",
+             #ca: /\"home\"/\"bob\"/\"CA\"/\"KEY\"/_ <= #root",
         )
         .unwrap();
         let native = "/home/bob/shared/<**d> => /home/bob/admin/<dev>/KEY/<**k>";

@@ -388,6 +388,47 @@ fn wide_model() -> LvsModel {
     LvsModel::decode(&out).unwrap()
 }
 
+/// Counts the warnings of target `ndn_security::lvs`.
+struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() == tracing::Level::WARN && m.target() == "ndn_security::lvs"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A refusal for want of budget is no verdict of the schema's: it is said,
+/// once for a model, since crafted names could repeat it at will.
+#[test]
+fn an_exhausted_budget_is_warned_of_once() {
+    let warned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = || warned.load(std::sync::atomic::Ordering::Relaxed);
+    let mut fns = UserFnRegistry::new();
+    fns.register(
+        "$n",
+        Arc::new(|_: &NameComponent, _: &[NameComponent]| true),
+    );
+    tracing::subscriber::with_default(Warnings(Arc::clone(&warned)), || {
+        let wide = wide_model();
+        assert!(!wide.check_with(&n("/a"), &n("/a"), &fns));
+        assert_eq!(count(), 0, "a plain refusal");
+        for _ in 0..3 {
+            assert!(!wide.check_with(&n("/a/b"), &n("/a/b"), &fns));
+        }
+        assert_eq!(count(), 1);
+    });
+}
+
 /// The binary format demands a tree (`binary-format.rst`, "Sanity Check").
 #[test]
 fn a_model_that_is_no_tree_is_refused() {
@@ -421,13 +462,12 @@ fn a_capture_ties_the_data_to_its_signer() {
     assert!(!twice.check(&n("/a/to/b"), &n("/k")));
 }
 
-/// `_x` is temporary, as in python-ndn: the same `_x` in a rule and its
-/// signer, or twice in a rule, is unrelated.
+/// `_` and `_x` are temporary, as in python-ndn, and tie nothing.
 #[test]
 fn an_underscore_name_is_temporary() {
     let m = compile_lvs(
-        "#key: /\"net\"/_x/\"KEY\"/_\n\
-         #lsa: /\"net\"/_x/\"LSA\"/_x <= #key",
+        "#key: /\"net\"/_router/\"KEY\"/_\n\
+         #lsa: /\"net\"/_/\"LSA\"/_number <= #key",
     )
     .unwrap();
     assert_eq!(m.named_pattern_cnt, 0);
@@ -441,6 +481,22 @@ fn an_underscore_name_is_temporary() {
     assert!(!same.check(&n("/net/KEY/k2/v2"), &n("/net/KEY/k1/v1")));
 }
 
+/// A `_x` repeated where a capture would tie reads as if it did.
+#[test]
+fn a_repeated_temporary_name_does_not_compile() {
+    for source in [
+        "#key: /\"net\"/_x/\"KEY\"/_\n#lsa: /\"net\"/_x/\"LSA\"/_ <= #key",
+        "#key: /\"k\"\n#two: /_x/\"to\"/_x <= #key",
+        "#root: /\"k\"/_x <= #root",
+        "#a: /\"a\"\n#b: /\"b\"/_x\n#d: /\"d\"/_x <= #a, #b",
+    ] {
+        let err = compile_lvs(source).unwrap_err().to_string();
+        assert!(err.contains("<x>") && err.contains("_x"), "{err}");
+    }
+    // Rules that do not sign one another may use one name.
+    compile_lvs("#k: /\"k\"\n#a: /\"a\"/_x <= #k\n#b: /\"b\"/_x <= #k").unwrap();
+}
+
 /// A capture that ties nothing is a typo, and one would open the schema.
 #[test]
 fn a_loose_capture_does_not_compile() {
@@ -448,10 +504,19 @@ fn a_loose_capture_does_not_compile() {
         "#key: /\"net\"/<ruoter>/\"KEY\"\n#lsa: /\"net\"/<router>/\"LSA\" <= #key",
         // Shared, but by rules that do not sign one another.
         "#k: /\"k\"\n#a: /\"a\"/<x> <= #k\n#b: /\"b\"/<x> <= #k",
+        // Tied in other rules, not in `#adv`, whose signer has none.
+        "#site: /\"s\"/<x>/\"KEY\"\n#doc: /\"s\"/<x>/\"doc\" <= #site\n\
+         #key: /\"k\"\n#adv: /\"adv\"/<x> <= #key",
     ] {
         let err = compile_lvs(source).unwrap_err().to_string();
         assert!(err.contains("ties nothing"), "{err}");
     }
+    // Enough: one signer of several, or a rule this one signs.
+    compile_lvs(
+        "#root: /\"r\"\n#admin: /\"admin\"/_ <= #root\n#user: /\"user\"/<u> <= #admin\n\
+         #doc: /\"doc\"/<u> <= #user, #admin",
+    )
+    .unwrap();
     for bad in ["<>", "<_x>", "<**x>", "<!x>", "<x", "<a b>"] {
         assert!(
             compile_lvs(&format!("#a: /{bad}/{bad} <= #a")).is_err(),

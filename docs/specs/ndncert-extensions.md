@@ -632,8 +632,8 @@ evicted the pair, since it answered it.
 - `<key>` is the requesting key name, in its Name components. `ndncert-approve`
   and `ndncert-deny` are GenericNameComponents. `<request id>` is one
   GenericNameComponent holding the request id as ASCII.
-- Schema rules: `#approve: <ns>/_/_device/"KEY"/_/"ndncert-approve"/_ <=
-  #admin` and `#deny: <ns>/_/_device/"KEY"/_/"ndncert-deny"/_ <= #admin`.
+- Schema rules: `#approve: <ns>/_/_/"KEY"/_/"ndncert-approve"/_ <=
+  #admin` and `#deny: <ns>/_/_/"KEY"/_/"ndncert-deny"/_ <= #admin`.
 - For the same record and key, the decision Data is deterministic with a
   deterministic signature scheme (Ed25519).
 

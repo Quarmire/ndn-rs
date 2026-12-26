@@ -274,12 +274,18 @@ Each blob carries exactly one SchemaFormat and one SchemaBody. A decoder:
   children of TrustContext (§3.4);
 - MUST reject a TrustContext with no blob at all.
 
-- **Format 2, LightVerSec binary.** This is the portable form, the binary
-  LVS model that python-ndn and NDNts produce and read. A pattern numbered up
+- **Format 2, LightVerSec binary.** The binary LVS model of python-ndn, which
+  ndnd and NDNts read. A decoder MUST take a model whose nodes carry no
+  parent id: ndn-rs's own compiler writes none. Those stacks refuse such a
+  model, so the LVS blob of a context `ndn-fwd init` generates is for ndn-rs
+  nodes; one python-ndn compiled is for all. A pattern numbered up
   to `NamedPatternCnt` MUST match the same component wherever it stands in
   the data name and the key name of one hop, and MUST satisfy its constraints
   there too; a pattern numbered above it is temporary and tied to nothing. A
-  hop starts with nothing bound.
+  hop starts with nothing bound. Contexts made before December 2026 number
+  every pattern edge once, from 0, count them all in `NamedPatternCnt`, and
+  carry no constraint and no parent id; every pattern of such a model MUST be
+  taken as temporary.
 - **Format 1, native text.** UTF-8 lines; empty lines are ignored and each
   line is trimmed. Each line is `<data pattern> => <key pattern>`, split at
   the first `=>`. A pattern is `/`-separated. In a pattern:
@@ -1051,7 +1057,9 @@ version lists every `<r>` for its `<kid>`. Guest and node devices are never
 targets; a delivery key under their names is refused (`enc-delivery-role`).
 At each root-device start and after each rotation, a catch-up pass fetches
 the delivery keys of the devices it knows and grants the current key to
-any that lack one. After a recovery, surviving devices are not re-paired:
+any that lack one, and grants every person key it holds (retired and
+revoked too) to the listed escrow key where it lacks one. After a
+recovery, surviving devices are not re-paired:
 the recovered root also grants to every unrevoked admin or member device
 named by the certificates it holds or fetches under the context. The
 recovery itself has no network, so it grants only the recovered root's own
