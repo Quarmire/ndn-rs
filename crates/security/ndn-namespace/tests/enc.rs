@@ -1633,8 +1633,7 @@ async fn e10_grants_signed_while_the_daemon_is_stopped_publish_at_its_next_start
 }
 
 /// A root device whose grant sets could never be written (every Android
-/// phone while std's file lock was used: refused after the grants went to
-/// the outbox, before the set was kept) made its person, started and paired
+/// phone while std's file lock was used) made its person, started and paired
 /// a member, none of them granted. Its next start, once a set can be kept,
 /// writes and publishes the missing set by itself: the member opens its
 /// grant, and the root device is listed too.
@@ -3210,6 +3209,85 @@ async fn r52_an_escrow_kit_with_no_rotation_recovers_onto_an_empty_computer() {
             );
         }
     }
+}
+
+/// Review M3: a kit made with escrow and a rotation after it, both while no
+/// grant set could be kept: neither key was granted to escrow. The root
+/// device's next start grants it the rotated-away key as well as the
+/// current one, so with every device lost the kit opens both.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn m3_the_start_pass_grants_escrow_every_held_key() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    // No set can be written, and none reads as absent: as on a phone.
+    let sets = dir.path().join("enc/grants");
+    let mode = |mode| std::fs::set_permissions(&sets, std::fs::Permissions::from_mode(mode));
+    std::fs::create_dir_all(&sets).unwrap();
+    mode(0o500).unwrap();
+    let made = init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let first = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let made_kit = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, true),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("an escrow kit");
+    revoke(&root, &phone.identity, &root.running()).await;
+    let second = current(&root.held());
+    assert_ne!(first, second);
+    root.stop().await;
+
+    mode(0o700).unwrap();
+    let root = Root::start(dir.path()).await;
+    let before = agreed(dir.path(), &[first.clone(), second.clone()]);
+    assert!(before.iter().all(Result::is_ok), "{before:?}");
+    // Another pass has nothing left to grant.
+    let served = kept_enc_names(dir.path());
+    root.enc.pass().await;
+    assert_eq!(kept_enc_names(dir.path()), served);
+
+    let hub_dir = tempfile::tempdir().unwrap();
+    let (hub, hub_engine) = replacement(hub_dir.path(), Some(&root.engine)).await;
+    let link = ndn_cert::AnchorLink::from_envelope(&made.fingerprint_link).unwrap();
+    let hub = hub.p.unwrap();
+    ndn_namespace::keep::adopt_link(&hub, &link)
+        .await
+        .expect("the hub adopts");
+    let mut s = KitThenLoss {
+        root: Some(root),
+        root_dir: dir,
+        hub_dir,
+        hub,
+        hub_engine,
+        _kit_dir: tempfile::tempdir().unwrap(),
+        words: made_kit.words.as_ref().unwrap().to_words().to_string(),
+        kit: KitSpec::Words,
+        envelope: made.fingerprint_link.clone(),
+        link,
+        key: first.clone(),
+        escrow: made_kit.escrow.clone().expect("escrow listed"),
+        before,
+    };
+    until("the hub keeps every packet the root serves", || {
+        keeps_all(s.root_dir.path(), s.hub_dir.path())
+    })
+    .await;
+    s.lose_every_device().await;
+    let new = tempfile::tempdir().unwrap();
+    s.recover_onto(new.path(), ndn_cert::recovery_prefixes(&ns()), false)
+        .await
+        .expect("recovered");
+    assert_eq!(
+        agreed(new.path(), &[first, second]),
+        s.before,
+        "the kit opens the rotated-away key too"
+    );
 }
 
 /// R52: a recovery with an escrow kit whose network serves no escrow grant

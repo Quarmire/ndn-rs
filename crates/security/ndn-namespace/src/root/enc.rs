@@ -585,29 +585,44 @@ pub(crate) fn set_version(set: &Name) -> Option<u64> {
     set.components().last()?.as_version()
 }
 
+/// The version of a set of `key` signed now, no context version naming it:
+/// today's time, or the version `ctx` names for `key`
+/// ([`KeyRole::GRANT_SET`]) when that is later, so a set made in place of
+/// one never written is not older than the named one.
+fn set_version_now(ctx: &SignedTrustContext, key: &Name) -> u64 {
+    crate::enc_device::named_set(ctx, &set_prefix(ctx.namespace(), key))
+        .map_or(0, |(_, at)| at)
+        .max(now_ms())
+}
+
 /// Put `sealed` (grants of `key`) in the outbox, then a new version of
 /// `key`'s grant set listing them beside every grant listed before, one
 /// per device (a device's earlier entry is replaced) — read, changed,
 /// signed and written under `<kid>.lock`, so no concurrent change
 /// (another task, or a root operation in another process) drops an `<r>`.
-/// The set's version is `at` (a version named it, [`next_set`]) unless
-/// the kept set is at or past it, then the next. The lock is a blocking
-/// file lock, so the whole read-modify-write runs on
-/// a blocking thread: a runtime worker never waits on it, and the signature
-/// it waits for is made on that thread. How many grants were added.
+/// `missing_only` (a catch-up pass, which sealed what it found missing
+/// before it held the lock): a recipient listed since, or no longer its
+/// device's delivery key in the directory, is left out, and an entry of a
+/// delivery key the directory holds is not replaced, so a device paired
+/// meanwhile keeps its fresh grant.
+/// The set's version is `at` (a version named it, [`next_set`], or
+/// [`set_version_now`]) unless the kept set is at or past it, then the
+/// next. The lock is a blocking file lock, so the whole read-modify-write
+/// runs on a blocking thread: a runtime worker never waits on it, and the
+/// signature it waits for is made on that thread. How many grants were added.
 async fn list_grants(
     pib_dir: &Path,
     ns: &Name,
     key: &Name,
     sealed: Vec<Sealed>,
     device: &Arc<dyn Signer>,
-    at: Option<u64>,
+    at: u64,
+    missing_only: bool,
 ) -> Result<usize, RootError> {
     if sealed.is_empty() {
         return Ok(0);
     }
-    let wires: Vec<Bytes> = sealed.iter().map(|s| s.wire.clone()).collect();
-    to_outbox(pib_dir, ns, &wires).map_err(|e| local("its grants were not kept", e))?;
+    let mut sealed = sealed;
     let (pib_dir, ns, key, device) = (
         pib_dir.to_path_buf(),
         ns.clone(),
@@ -630,12 +645,30 @@ async fn list_grants(
             .map_err(|e| local("a grant set cannot be locked", e))?;
         let mut state =
             SetState::read(&path).map_err(|e| local("a grant set cannot be read", e))?;
+        // The delivery keys whose entries stay as they are.
+        let mut fresh: Vec<Name> = Vec::new();
+        if missing_only {
+            fresh.extend(
+                directory(&pib_dir)?
+                    .into_iter()
+                    .map(|(_, data)| (*data.name).clone()),
+            );
+            sealed.retain(|s| {
+                !state.entries.iter().any(|(_, l)| *l == s.recipient)
+                    && (fresh.contains(&s.recipient)
+                        || ndn_security::is_escrow_key_name(&ns, &s.recipient))
+            });
+            if sealed.is_empty() {
+                return Ok(0);
+            }
+        }
         // One entry per device: a device paired again (another SUCCESS,
         // with a fresh delivery key or the same) replaces its earlier one.
         state.entries.retain(|(_, listed)| {
-            !sealed
-                .iter()
-                .any(|s| identity_of(&s.recipient) == identity_of(listed))
+            fresh.contains(listed)
+                || !sealed
+                    .iter()
+                    .any(|s| identity_of(&s.recipient) == identity_of(listed))
         });
         if state.entries.len() + sealed.len() > packets::MAX_SET_GRANTS {
             return Err(local(
@@ -649,18 +682,22 @@ async fn list_grants(
             ));
         }
         let added = sealed.len();
-        state
-            .entries
-            .extend(sealed.into_iter().map(|s| (s.r, s.recipient)));
-        state.version = at.unwrap_or_else(now_ms).max(state.version + 1);
+        let mut wires: Vec<Bytes> = Vec::with_capacity(added + 1);
+        for s in sealed {
+            wires.push(s.wire);
+            state.entries.push((s.r, s.recipient));
+        }
+        state.version = at.max(state.version + 1);
         let content: Vec<u8> = state.entries.iter().flat_map(|(r, _)| *r).collect();
         let set = runtime.block_on(sign_packet(
             &device,
             DataBuilder::new(set_prefix(&ns, &key).append_version(state.version), &content)
                 .freshness(Duration::from_secs(1)),
         ))?;
-        to_outbox(&pib_dir, &ns, std::slice::from_ref(&set))
-            .map_err(|e| local("a grant set was not kept", e))?;
+        // The grants before the set that lists them.
+        wires.push(set);
+        to_outbox(&pib_dir, &ns, &wires)
+            .map_err(|e| local("a grant set and its grants were not kept", e))?;
         ndn_security::secure_fs::write_private(&path, state.encode())
             .map_err(|e| local("a grant set was not kept", e))?;
         drop(lock);
@@ -695,18 +732,26 @@ pub(crate) fn targets(
         })
         .filter_map(|(_, data)| delivery_target(&data))
         .collect();
-    if let Some(escrow) = ctx.keys_with_role(KeyRole::ESCROW).next()
-        && !excluded.contains(escrow)
-        && !ctx.is_revoked(escrow)
-        && let Some(cert) = certificate(pib_dir, ns, escrow)?
-        && let Some(public) = cert.content().and_then(|c| ndn_security::unwrap_x25519(c))
-    {
-        out.push(Target {
+    out.extend(escrow_target(pib_dir, ctx)?.filter(|t| !excluded.contains(&t.recipient)));
+    Ok(out)
+}
+
+/// The escrow key `ctx` lists and does not revoke, when its certificate is
+/// kept here.
+fn escrow_target(pib_dir: &Path, ctx: &SignedTrustContext) -> Result<Option<Target>, RootError> {
+    let Some(escrow) = ctx
+        .keys_with_role(KeyRole::ESCROW)
+        .next()
+        .filter(|escrow| !ctx.is_revoked(escrow))
+    else {
+        return Ok(None);
+    };
+    Ok(certificate(pib_dir, ctx.namespace(), escrow)?
+        .and_then(|cert| ndn_security::unwrap_x25519(cert.content()?))
+        .map(|public| Target {
             recipient: escrow.clone(),
             public,
-        });
-    }
-    Ok(out)
+        }))
 }
 
 /// Whether `device_key` is an admin's or member's key of `ns`.
@@ -826,8 +871,17 @@ pub(crate) async fn commit(pib: &FilePib, prepared: Prepared) -> EncRotated {
     }
     let grants = match device_signer(pib, &namespace) {
         Ok(device) => {
-            let at = set_version(&rotation.grant_set);
-            list_grants(pib_dir, &namespace, &rotation.new_key, sealed, &device, at).await
+            let at = set_version(&rotation.grant_set).unwrap_or_else(now_ms);
+            list_grants(
+                pib_dir,
+                &namespace,
+                &rotation.new_key,
+                sealed,
+                &device,
+                at,
+                false,
+            )
+            .await
         }
         Err(e) => Err(e),
     }
@@ -886,14 +940,15 @@ async fn grant_missing(
     }
     let device = device_signer(pib, ns)?;
     let sealed = seal(&enc_keys(pib), &device, ns, key, &missing).await?;
-    list_grants(pib_dir, ns, key, sealed, &device, None).await
+    let at = set_version_now(ctx, key);
+    list_grants(pib_dir, ns, key, sealed, &device, at, true).await
 }
 
 /// Grant every key the root device holds of `ns` (current, retired and
-/// revoked) to the escrow key `escrow` (public `public`), the grant set of
-/// the key `named` names at the version the escrow's version named, that
-/// key first; a key that fails stops no other. How many; the first
-/// failure once every key was tried.
+/// revoked) whose grant set does not list the escrow key `escrow` (public
+/// `public`) to it, the grant set of the key `named` names at the version
+/// the escrow's version named, that key first; a key that fails stops no
+/// other. How many; the first failure once every key was tried.
 pub(crate) async fn grant_to_escrow(
     pib: &FilePib,
     ns: &Name,
@@ -919,12 +974,17 @@ pub(crate) async fn grant_to_escrow(
     held.sort_by_key(|key| named.is_none_or(|(k, _)| k != key));
     let (mut total, mut first) = (0, None);
     for key in held {
-        let at = named.and_then(|(k, at)| (*k == key).then_some(at));
-        let granted = match seal(&keys, &device, ns, &key, &target).await {
-            Ok(sealed) => list_grants(pib.root(), ns, &key, sealed, &device, at).await,
-            Err(e) => Err(e),
+        let at = named
+            .filter(|(k, _)| **k == key)
+            .map_or_else(now_ms, |(_, at)| at);
+        let made = async {
+            if granted(pib.root(), ns, &key)?.contains(escrow) {
+                return Ok(0);
+            }
+            let sealed = seal(&keys, &device, ns, &key, &target).await?;
+            list_grants(pib.root(), ns, &key, sealed, &device, at, true).await
         };
-        match granted {
+        match made.await {
             Ok(n) => total += n,
             Err(e) => {
                 tracing::error!(target: "security", key = %key, error = %e.refusal.reason, "this key was not granted to the escrow key");
@@ -1365,7 +1425,8 @@ impl RootGrants {
         }];
         let sealed = seal(&enc_keys(&self.pib), &device, ns, &key, &target).await?;
         let grant = sealed.first().map(|s| s.wire.clone());
-        list_grants(self.pib.root(), ns, &key, sealed, &device, None).await?;
+        let at = set_version_now(&ctx, &key);
+        list_grants(self.pib.root(), ns, &key, sealed, &device, at, false).await?;
         drain(
             &PibContextStore::new(self.pib.root()),
             Some(&self.published),
@@ -1411,8 +1472,9 @@ struct Inner {
 /// The encryption duties of a running root device
 /// ([`crate::ca_host::CaHost::run_enc`]): at start and every few hours, a
 /// pass that publishes the outbox, makes the root device's delivery key,
-/// renews the certificate and grants the current key to every admin or
-/// member device that has no grant of it.
+/// renews the certificate, grants the current key to every admin or
+/// member device that has no grant of it, and grants every key held here to
+/// the escrow key, when one is listed.
 #[derive(Clone)]
 pub struct RootEnc {
     inner: Option<Arc<Inner>>,
@@ -1640,9 +1702,20 @@ impl Inner {
                     .map_err(|e| local("a delivery key was not kept", e))?;
             }
         }
-        let made = grant_missing(pib, &ctx, &key).await?;
+        let made = grant_missing(pib, &ctx, &key).await;
+        // The kit opens everything sealed to the person: a key rotated away
+        // while its grants could not be written is granted to escrow too.
+        let escrowed = match escrow_target(pib.root(), &ctx)? {
+            Some(escrow) => grant_to_escrow(pib, ns, &escrow.recipient, &escrow.public, None).await,
+            None => Ok(0),
+        };
+        let made = made?;
         if made > 0 {
             tracing::info!(target: "security", namespace = %ns, key = %key, grants = made, "granted the encryption key to devices that had none");
+        }
+        let escrowed = escrowed?;
+        if escrowed > 0 {
+            tracing::info!(target: "security", namespace = %ns, grants = escrowed, "granted earlier encryption keys to the escrow key, which had none of them");
         }
         Ok(())
     }
@@ -1802,7 +1875,8 @@ mod tests {
                 &key,
                 vec![sealed(r, recipient)],
                 &device,
-                None,
+                now_ms(),
+                false,
             )
             .await
             .unwrap();
@@ -1811,6 +1885,113 @@ mod tests {
         assert_eq!(listed.len(), 2, "{listed:?}");
         assert!(listed.contains(&n("/home/bob/member/phone/32=enc/cc")));
         assert!(listed.contains(&n("/home/bob/member/tv/32=enc/bb")));
+    }
+
+    struct Passphrase;
+
+    #[async_trait::async_trait]
+    impl super::super::SecretSource for Passphrase {
+        async fn secret(
+            &self,
+            _: &super::super::SecretRequest,
+        ) -> Result<ndn_cert::RootSecret, RootError> {
+            Ok(ndn_cert::RootSecret::new(b"pw".to_vec()))
+        }
+    }
+
+    /// `/home/bob`'s root device made in `dir`: its PIB and first version.
+    async fn made(dir: &Path) -> (FilePib, SignedTrustContext) {
+        use super::super::init::{InitNamespace, InitRequest, RootStoreChoice, init};
+        init(
+            InitRequest {
+                pib_dir: dir.to_path_buf(),
+                namespace: InitNamespace::Named(n("/home/bob")),
+                device: "desk".into(),
+                force: false,
+                stated: Default::default(),
+                root: RootStoreChoice::File,
+                keeper: None,
+                key_store: Some(ndn_security::keeper::KeyStore::File),
+            },
+            &Passphrase,
+        )
+        .await
+        .unwrap();
+        let (ctx, _) = ndn_cert::read_stored_context(dir, &n("/home/bob"))
+            .unwrap()
+            .unwrap();
+        (FilePib::open(dir, None).unwrap(), ctx)
+    }
+
+    /// Review L2: a set the pass makes anew is at least at the version the
+    /// context names for the key, though the clock that named it was ahead
+    /// of today's: a node keeps the named set or a newer one, so an older
+    /// one would never complete what it keeps.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repaired_set_is_not_older_than_the_one_the_context_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pib, ctx) = made(dir.path()).await;
+        let (ns, key) = (n("/home/bob"), listed(&ctx).unwrap());
+        let named = now_ms() + 3_600_000;
+        let ctx = ctx.with_key_role(
+            KeyRole::GRANT_SET,
+            set_prefix(&ns, &key).append_version(named),
+        );
+        let set = set_path(dir.path(), &ns, &key);
+        std::fs::remove_file(&set).unwrap();
+        assert_eq!(grant_missing(&pib, &ctx, &key).await.unwrap(), 1);
+        assert_eq!(SetState::read(&set).unwrap().version, named);
+    }
+
+    /// Review L3: a pass sealed a grant to a delivery key it read before it
+    /// held the lock, and the device paired again meanwhile: its fresh entry
+    /// stays, the older key is not listed and its grant not kept. A fresh
+    /// key the pass found missing still replaces the older one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_never_replaces_a_fresh_entry_with_an_older_delivery_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = n("/home/bob");
+        let key = n("/home/bob/32=enc/KEY/0011223344556677");
+        let phone_key = n("/home/bob/member/phone/KEY/k");
+        let phone: Arc<dyn Signer> = Arc::new(ndn_security::Ed25519Signer::from_seed(
+            &[2; 32],
+            phone_key.clone(),
+        ));
+        let (old, new) = (
+            n("/home/bob/member/phone/32=enc/aa"),
+            n("/home/bob/member/phone/32=enc/bb"),
+        );
+        let keep = async |delivery: &Name| {
+            let spki = ndn_security::wrap_x25519(&[9; 32]);
+            let wire = sign_packet(&phone, DataBuilder::new(delivery.clone(), &spki))
+                .await
+                .unwrap();
+            keep_delivery(dir.path(), &phone_key, &wire).unwrap();
+        };
+        let list = async |r: u8, to: &Name, missing_only: bool| {
+            let grant = vec![sealed(r, &to.to_string())];
+            list_grants(dir.path(), &ns, &key, grant, &phone, now_ms(), missing_only)
+                .await
+                .unwrap()
+        };
+        let kept = || {
+            let outbox = packets::ns_dir(dir.path(), OUTBOX, &ns);
+            packets::read_packets(&outbox).unwrap().len()
+        };
+        keep(&new).await;
+        assert_eq!(list(1, &new, false).await, 1);
+        let before = kept();
+        assert_eq!(list(2, &old, true).await, 0);
+        assert_eq!(list(3, &new, true).await, 0, "listed already");
+        assert_eq!(
+            granted(dir.path(), &ns, &key).unwrap(),
+            std::slice::from_ref(&new)
+        );
+        assert_eq!(kept(), before, "nothing of what was left out is kept");
+
+        assert_eq!(list(4, &old, false).await, 1);
+        assert_eq!(list(5, &new, true).await, 1);
+        assert_eq!(granted(dir.path(), &ns, &key).unwrap(), [new]);
     }
 
     /// Grants listed at once are all in the set: each change waits for the
@@ -1826,7 +2007,7 @@ mod tests {
         ));
         let all = (0..16u8).map(|r| {
             let grant = sealed(r, &format!("/home/bob/member/d{r}/32=enc/aa"));
-            list_grants(dir.path(), &ns, &key, vec![grant], &device, None)
+            list_grants(dir.path(), &ns, &key, vec![grant], &device, now_ms(), false)
         });
         for listed in futures::future::join_all(all).await {
             assert_eq!(listed.unwrap(), 1);

@@ -823,7 +823,7 @@ impl Follower {
 /// The grant set under `sets` (`<ns>/32=enc/32=grant/<kid>/32=set`) `ctx`
 /// names as current when it was signed ([`KeyRole::GRANT_SET`]), with its
 /// version.
-fn named_set<'a>(ctx: &'a SignedTrustContext, sets: &Name) -> Option<(&'a Name, u64)> {
+pub(crate) fn named_set<'a>(ctx: &'a SignedTrustContext, sets: &Name) -> Option<(&'a Name, u64)> {
     ctx.keys_with_role(KeyRole::GRANT_SET)
         .filter(|s| s.has_prefix(sets) && s.len() == sets.len() + 1)
         .find_map(|s| Some((s, set_version(s)?)))
