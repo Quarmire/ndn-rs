@@ -65,8 +65,8 @@ let validator = Validator::new(TrustSchema::from_lvs_binary(&bytes)?);
 
 Custom acceptance logic is a set of `SchemaRule`s. Each rule reads
 `"<data pattern> => <key pattern>"`; `<var>` captures one component,
-`<**var>` captures the rest, and a variable captured in both patterns
-must bind to the same component:
+`<**var>` matches the rest and binds nothing, and a variable captured in both
+patterns must bind to the same component:
 
 ```rust,ignore
 use ndn_security::{SchemaRule, TrustSchema, Validator};

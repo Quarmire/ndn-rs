@@ -217,7 +217,7 @@ governing it, and which rule decides (exit status 1 on deny):
 ```text
 $ ndn-fwd schema explain /home/bob/member/tablet/KEY/k1/ndncert-approve/req-1 \
       /home/bob/admin/laptop/KEY/device --pib ~/.ndn/pib
-rule           = LVS rule #approve: /"home"/"bob"/_/_device/"KEY"/_/"ndncert-approve"/_ <= #admin: /"home"/"bob"/"admin"/_device/"KEY"/_
+rule           = LVS rule #approve: /"home"/"bob"/_/_/"KEY"/_/"ndncert-approve"/_ <= #admin: /"home"/"bob"/"admin"/_/"KEY"/_/"NDNCERT"/_
 verdict        = allow
 ```
 

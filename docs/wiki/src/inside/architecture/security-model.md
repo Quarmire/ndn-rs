@@ -164,7 +164,14 @@ model from the TLV binary format used by python-ndn, NDNts (`@ndn/lvs`), and
 ndnd, via `TrustSchema::from_lvs_binary(wire)`
 (`crates/security/ndn-security/src/lvs.rs`). The two rule sources are OR'd:
 `allows` returns true if either the native rules or the imported LVS model
-permits the pair. The import is fail-closed — a schema that uses user functions
+permits the pair. A named pattern stands for one component throughout a check:
+what the data name binds, the key name must repeat, so with
+`#lsa: /"net"/router/"LSA"/_ <= #key` and `#key: /"net"/router/"KEY"/_` a
+router signs only its own LSAs. Temporary patterns (`_`, `_x`) are tied to
+nothing. Each certificate hop is checked anew: what bound the packet to its
+signer does not bind that signer to its issuer.
+
+The import is fail-closed — a schema that uses user functions
 (`$eq`, `$regex`, …) is rejected with `LvsError::UserFunctionsNotSupported`
 rather than loaded and silently mis-enforced, unless a handler registry is
 supplied via `from_lvs_binary_with_user_fns`.

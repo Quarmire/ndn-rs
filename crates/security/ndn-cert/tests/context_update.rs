@@ -24,6 +24,106 @@ fn n(s: &str) -> Name {
     s.parse().unwrap()
 }
 
+/// The LVS binary `namespace_schema("/home/bob")` made while the compiler
+/// numbered every pattern as a named one (up to December 2026), as contexts
+/// signed then carry it.
+fn lvs_of_an_earlier_release() -> Vec<u8> {
+    let digits: Vec<u8> = include_str!("fixtures/namespace_lvs_before_captures.hex")
+        .chars()
+        .filter_map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect();
+    digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect()
+}
+
+/// A context signed by an earlier release keeps its verdicts: an admin
+/// approves other devices, and the CA certifies them. Its update to today's
+/// schema takes nothing away, so it needs no consent.
+#[test]
+fn an_earlier_releases_lvs_keeps_its_verdicts_and_updates() {
+    use ndn_security::{EnrollmentHint, SchemaBlob, SignedTrustContext};
+
+    let current = ndn_cert::namespace_schema(&n("/home/bob")).unwrap();
+    let held = SignedTrustContext::hierarchical(n("/home/bob"))
+        .with_schema_blobs(vec![
+            SchemaBlob::lvs(lvs_of_an_earlier_release()),
+            SchemaBlob::native_text(current.native_rules.clone()),
+        ])
+        .unwrap()
+        .schema_authoritative();
+    let root = "/home/bob/KEY/r/self/v=1";
+    let ca = "/home/bob/CA/KEY/c/NA/v=1";
+    let laptop = "/home/bob/admin/laptop/KEY/k/NDNCERT/v=1";
+    for (data, key, allowed) in [
+        (root, root, true),
+        (ca, root, true),
+        ("/home/bob/32=trust-context/v=2", root, true),
+        (laptop, ca, true),
+        ("/home/bob/member/phone/KEY/k2/NDNCERT/v=9", ca, true),
+        (
+            "/home/bob/member/phone/KEY/k2/ndncert-approve/r1",
+            laptop,
+            true,
+        ),
+        ("/home/bob/admin/desk/KEY/k2/ndncert-deny/r1", laptop, true),
+        ("/home/bob/CA/PENDING/d", laptop, true),
+        (
+            "/home/bob/member/phone/KEY/k2/ndncert-approve/r1",
+            "/home/bob/member/tv/KEY/k/NDNCERT/v=1",
+            false,
+        ),
+        ("/home/bob/member/phone/notes", laptop, false),
+    ] {
+        assert_eq!(
+            held.authorizes_hop(&n(data), &n(key), None),
+            allowed,
+            "{data} by {key}"
+        );
+    }
+
+    let hint = EnrollmentHint {
+        challenges: vec!["token".into()],
+        require_all: true,
+        approval_roles: Vec::new(),
+    };
+    let change =
+        ndn_cert::schema_change(&held, &current.blobs(), &hint, None, None, false).unwrap();
+    assert!(change.removed.is_empty(), "{:?}", change.removed);
+    // The one rule signed by itself tied a root certificate to its own name.
+    assert_eq!(change.added.len(), 1, "{:?}", change.added);
+    assert!(change.added[0].starts_with("#root:"), "{:?}", change.added);
+}
+
+/// Tying a signer to the data it signs, or no longer allowing any, is a
+/// narrowing.
+#[test]
+fn a_rule_that_ties_its_signer_is_narrower() {
+    use ndn_security::{EnrollmentHint, SchemaBlob, SignedTrustContext, compile_lvs_to_binary};
+
+    let schema = |x: &str| {
+        let source = format!("#key: /\"k\"/{x}\n#doc: /\"d\"/{x} <= #key");
+        vec![SchemaBlob::lvs(compile_lvs_to_binary(&source).unwrap())]
+    };
+    let hint = EnrollmentHint {
+        challenges: vec!["token".into()],
+        require_all: true,
+        approval_roles: Vec::new(),
+    };
+    let change = |held: &str, next: &str| {
+        let held = SignedTrustContext::hierarchical(n("/d"))
+            .with_schema_blobs(schema(held))
+            .unwrap();
+        ndn_cert::schema_change(&held, &schema(next), &hint, None, None, false)
+    };
+    assert!(matches!(
+        change("_x", "<x>"),
+        Err(BumpError::Narrowing { removed, .. }) if removed.len() == 1
+    ));
+    let widened = change("<x>", "_x").unwrap();
+    assert!(widened.removed.is_empty());
+    assert_eq!(widened.added.len(), 1);
+    assert!(change("_x", "_y").unwrap().added.is_empty());
+}
+
 /// A root device: namespace `/home/bob` initialized into a PIB at `dir`,
 /// its root in the PIB (`file` store).
 fn root_device(dir: &Path) -> (FilePib, PersistedNamespace) {

@@ -9,41 +9,49 @@
 //! #rule_id: /comp/comp/...  [ <= #signer_id, #signer_id ]
 //! ```
 //!
-//! A component is a quoted **literal** (`"KEY"`) or a **pattern variable** (`_name`, or `_`
-//! anonymous); an unquoted bareword is a **compile error** (it would silently change the
-//! trust graph on a typo). A literal is one name component in NDN URI form, as in
-//! python-ndn: `"KEY"` is generic, `"32=trust-context"` a keyword component, `"v=1"` a
-//! version. `<=` lists the rules whose keys may sign data matching this
-//! rule. Example:
+//! A component is one of:
+//!
+//! - a quoted **literal** (`"KEY"`): one name component in NDN URI form, as in python-ndn —
+//!   `"KEY"` is generic, `"32=trust-context"` a keyword component, `"v=1"` a version;
+//! - a **capture** (`<router>`): any one component, the same one wherever the capture stands
+//!   in a rule and in the rule that signs it. It is python-ndn's bare `router`, written as in
+//!   the native rules ([`SchemaRule`](crate::SchemaRule)). One that ties nothing together is a
+//!   **compile error**: it is a typo, and would leave the schema open;
+//! - a **temporary pattern** (`_`, or `_name`, the name being for the reader only): any one
+//!   component, tied to nothing — not to another `_name` either, as in python-ndn.
+//!
+//! An unquoted bareword is a **compile error** (it would silently change the trust graph on
+//! a typo). `<=` lists the rules whose keys may sign data matching this rule. Example, where
+//! any admin signs a user's certificate and a user signs only his own documents:
 //!
 //! ```text
 //! #root:  /"ndn"/"KEY"/_/_/_
-//! #admin: /"ndn"/"admin"/_/"KEY"/_/_/_   <= #root
-//! #doc:   /"ndn"/_site/"doc"/_name/"KEY"/_/_/_  <= #admin
+//! #admin: /"ndn"/"admin"/_/"KEY"/_/_/_     <= #root
+//! #user:  /"ndn"/"user"/<user>/"KEY"/_/_/_ <= #admin
+//! #doc:   /"ndn"/"doc"/<user>/_title       <= #user
 //! ```
 //!
 //! Each rule lowers to a chain of nodes from the shared start: rules share every step of
-//! their common prefix — a literal is a value edge shared between rules with the same
-//! literal there, a variable a pattern edge shared between rules with the same variable
-//! (both anonymous, or the same name) there — so the binary is a trie and a rule costs
-//! only the steps no earlier rule took. The evaluator walks data and key names
-//! independently and emits no constraint on a variable, so sharing changes no verdict.
+//! their common prefix — a literal is a value edge, a pattern a pattern edge, shared between
+//! rules with the same literal, the same capture, or both a temporary pattern there — so the
+//! binary is a trie and a rule costs only the steps no earlier rule took. A capture has one
+//! tag throughout, numbered from 1; every temporary pattern edge has its own above them, and
+//! no symbol: a reader that names patterns by their symbols (NDNts) would tie two of one name.
 //! Signing relations become the data node's key-node
 //! constraints, and each rule's terminal node carries the rule id as its rule name
 //! (so [`LvsModel::to_text`] and `explain` can say which rule matched). The result
 //! round-trips through [`LvsModel::decode`], so the evaluator and the user-function
 //! dispatch seam (`$eq`, …) apply unchanged.
 //!
-//! **Deferred** (compile errors / not yet lowered): inline constraints (`& {...}` /
-//! `$eq(...)` in source — the *runtime* supports user functions, the compiler doesn't emit
-//! them yet), `#id` pattern references (inlining one rule's pattern into another), and
-//! cross-pattern tag equality. These are additive; the core hierarchical schema compiles.
+//! **Deferred** (compile errors): inline constraints (`& {...}` / `$eq(...)` in source — the
+//! *runtime* supports user functions, the compiler doesn't emit them yet) and `#id` pattern
+//! references (inlining one rule's pattern into another).
 
 use bytes::BytesMut;
 use ndn_packet::{Name, NameComponent};
 use ndn_tlv::TlvWriter;
 
-use crate::lvs::{LVS_VERSION, LvsError, LvsModel, type_number as tn};
+use crate::lvs::{LVS_VERSION, LvsError, LvsModel, is_capture_name, type_number as tn};
 
 /// Why an LVS source failed to compile.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +62,11 @@ pub enum LvsCompileError {
     UnknownSigner { rule: String, signer: String },
     #[error("duplicate rule '{0}'")]
     DuplicateRule(String),
+    #[error(
+        "capture <{0}> ties nothing together: it stands neither twice in a rule nor in a rule and \
+         one that signs it (write _{0} for any component)"
+    )]
+    LooseCapture(String),
     /// The emitted binary did not re-parse — an internal lowering bug.
     #[error("internal: emitted schema did not decode: {0}")]
     Lowering(#[from] LvsError),
@@ -62,8 +75,10 @@ pub enum LvsCompileError {
 /// One parsed component of a rule's name pattern.
 enum Comp {
     Literal(NameComponent),
-    /// A pattern variable; `Some(name)` is captured (a tag symbol), `None` is anonymous.
-    Var(Option<String>),
+    /// `<name>`: one component throughout a check.
+    Capture(String),
+    /// `_` or `_name`: any component.
+    Any,
 }
 
 struct Rule {
@@ -74,16 +89,23 @@ struct Rule {
 
 /// Compile LVS `source` to the binary trust-schema model.
 pub fn compile(source: &str) -> Result<LvsModel, LvsCompileError> {
-    let rules = parse(source)?;
-    let wire = lower(&rules)?;
-    Ok(LvsModel::decode(&wire)?)
+    Ok(build(source)?.1)
 }
 
 /// Compile LVS `source` to the binary TLV (the `@ndn/lvs`-compatible form consumed by
 /// [`LvsModel::decode`] / `TrustSchema::from_lvs_binary`).
 pub fn compile_to_binary(source: &str) -> Result<Vec<u8>, LvsCompileError> {
-    let rules = parse(source)?;
-    lower(&rules)
+    Ok(build(source)?.0)
+}
+
+fn build(source: &str) -> Result<(Vec<u8>, LvsModel), LvsCompileError> {
+    let wire = lower(&parse(source)?)?;
+    let model = LvsModel::decode(&wire)?;
+    let ties = model.tying_tags();
+    if let Some(loose) = model.tag_symbols.iter().find(|s| !ties.contains(&s.tag)) {
+        return Err(LvsCompileError::LooseCapture(loose.ident.clone()));
+    }
+    Ok((wire, model))
 }
 
 fn parse(source: &str) -> Result<Vec<Rule>, LvsCompileError> {
@@ -159,12 +181,16 @@ fn parse_comp(seg: &str) -> Option<Comp> {
         };
         return Some(Comp::Literal(comp.clone()));
     }
-    if let Some(name) = seg.strip_prefix('_') {
-        return Some(Comp::Var((!name.is_empty()).then(|| name.to_string())));
+    if seg.starts_with('_') {
+        return Some(Comp::Any);
     }
-    // Reject barewords: a literal must be quoted (`"KEY"`) and a variable underscore-led
-    // (`_x`). Silently treating an unquoted token as a literal lets a typo change the trust
-    // graph without error — unacceptable for a security schema.
+    if let Some(name) = seg.strip_prefix('<') {
+        let name = name.strip_suffix('>')?;
+        return is_capture_name(name).then(|| Comp::Capture(name.to_string()));
+    }
+    // Reject barewords: a literal must be quoted (`"KEY"`), a capture bracketed (`<x>`) and a
+    // temporary pattern underscore-led (`_x`). Silently treating an unquoted token as either
+    // lets a typo change the trust graph without error — unacceptable for a security schema.
     None
 }
 
@@ -174,61 +200,42 @@ fn parse_comp(seg: &str) -> Option<Comp> {
 struct NodeB {
     rule_names: Vec<String>,
     value_edges: Vec<(NameComponent, u64)>, // (literal component, dest id)
-    pattern_edges: Vec<u64>,                // dest id (tag assigned at emit by position)
-    pattern_tags: Vec<u64>,                 // parallel to pattern_edges: the tag id
-    key_nodes: Vec<u64>,                    // sign constraints (signer terminal node ids)
+    /// (a capture's tag, `None` for a temporary pattern; dest id).
+    pattern_edges: Vec<(Option<u64>, u64)>,
+    key_nodes: Vec<u64>, // sign constraints (signer terminal node ids)
 }
 
 fn lower(rules: &[Rule]) -> Result<Vec<u8>, LvsCompileError> {
     let mut nodes: Vec<NodeB> = vec![NodeB::default()]; // node 0 = start
     let mut terminal: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
-    let mut next_tag: u64 = 0;
-    let mut tag_symbols: Vec<(u64, String)> = Vec::new(); // named pattern vars
+    let mut captures: Vec<&str> = Vec::new(); // tag `i + 1` is `captures[i]`
 
     // Pass 1: one chain per rule from the shared start node, as a trie: a step
-    // an earlier rule already took from the same node — the same literal, or
-    // the same variable (both anonymous, or the same name) — is shared, so
+    // an earlier rule already took from the same node — the same literal, the
+    // same capture, or a temporary pattern — is shared, so
     // `/"ns"/_/_device/"KEY"/_/"approve"` and `…/"deny"` part only at their
     // last step. That keeps the binary small without changing what any name
-    // reaches: no constraint ties a variable's tag to anything else.
+    // reaches or binds.
     for rule in rules {
         let mut cur = 0u64;
         for comp in &rule.pattern {
-            let node = &nodes[cur as usize];
-            let taken = match comp {
-                Comp::Literal(v) => node
-                    .value_edges
-                    .iter()
-                    .find(|(existing, _)| existing == v)
-                    .map(|(_, dest)| *dest),
-                Comp::Var(name) => node
-                    .pattern_edges
-                    .iter()
-                    .zip(&node.pattern_tags)
-                    .find(|(_, tag)| {
-                        let symbol = tag_symbols.iter().find(|(t, _)| t == *tag).map(|(_, s)| s);
-                        symbol == name.as_ref()
-                    })
-                    .map(|(dest, _)| *dest),
-            };
-            if let Some(dest) = taken {
-                cur = dest;
-                continue;
-            }
-            let dest = nodes.len() as u64;
-            nodes.push(NodeB::default());
-            match comp {
-                Comp::Literal(v) => nodes[cur as usize].value_edges.push((v.clone(), dest)),
-                Comp::Var(name) => {
-                    nodes[cur as usize].pattern_edges.push(dest);
-                    nodes[cur as usize].pattern_tags.push(next_tag);
-                    if let Some(name) = name {
-                        tag_symbols.push((next_tag, name.clone()));
-                    }
-                    next_tag += 1;
+            let new = nodes.len() as u64;
+            let node = &mut nodes[cur as usize];
+            cur = match comp {
+                Comp::Literal(v) => shared_step(&mut node.value_edges, v, new),
+                Comp::Any => shared_step(&mut node.pattern_edges, &None, new),
+                Comp::Capture(name) => {
+                    let known = captures.iter().position(|c| c == name);
+                    let at = known.unwrap_or_else(|| {
+                        captures.push(name);
+                        captures.len() - 1
+                    });
+                    shared_step(&mut node.pattern_edges, &Some(at as u64 + 1), new)
                 }
+            };
+            if cur == new {
+                nodes.push(NodeB::default());
             }
-            cur = dest;
         }
         terminal.insert(rule.id.as_str(), cur);
         nodes[cur as usize].rule_names.push(rule.id.clone());
@@ -249,14 +256,24 @@ fn lower(rules: &[Rule]) -> Result<Vec<u8>, LvsCompileError> {
         }
     }
 
-    Ok(emit(&nodes, next_tag, &tag_symbols))
+    Ok(emit(&nodes, &captures))
 }
 
-fn emit(nodes: &[NodeB], tag_count: u64, tag_symbols: &[(u64, String)]) -> Vec<u8> {
+/// Where `step` leads among `edges`: where it already does, else to `new`.
+fn shared_step<S: Clone + PartialEq>(edges: &mut Vec<(S, u64)>, step: &S, new: u64) -> u64 {
+    if let Some((_, dest)) = edges.iter().find(|(s, _)| s == step) {
+        return *dest;
+    }
+    edges.push((step.clone(), new));
+    new
+}
+
+fn emit(nodes: &[NodeB], captures: &[&str]) -> Vec<u8> {
     let mut out = BytesMut::new();
     write_uint(&mut out, tn::VERSION, LVS_VERSION);
     write_uint(&mut out, tn::NODE_ID, 0); // start node
-    write_uint(&mut out, tn::NAMED_PATTERN_NUM, tag_count);
+    write_uint(&mut out, tn::NAMED_PATTERN_NUM, captures.len() as u64);
+    let mut temporary = captures.len() as u64;
 
     for (id, node) in nodes.iter().enumerate() {
         let mut nb = BytesMut::new();
@@ -270,10 +287,14 @@ fn emit(nodes: &[NodeB], tag_count: u64, tag_symbols: &[(u64, String)]) -> Vec<u
             write_component_value(&mut ve, value);
             write_tlv(&mut nb, tn::VALUE_EDGE, &ve);
         }
-        for (dest, tag) in node.pattern_edges.iter().zip(&node.pattern_tags) {
+        for (tag, dest) in &node.pattern_edges {
+            let tag = tag.unwrap_or_else(|| {
+                temporary += 1;
+                temporary
+            });
             let mut pe = BytesMut::new();
             write_uint(&mut pe, tn::NODE_ID, *dest);
-            write_uint(&mut pe, tn::PATTERN_TAG, *tag);
+            write_uint(&mut pe, tn::PATTERN_TAG, tag);
             write_tlv(&mut nb, tn::PATTERN_EDGE, &pe);
         }
         for key in &node.key_nodes {
@@ -282,10 +303,10 @@ fn emit(nodes: &[NodeB], tag_count: u64, tag_symbols: &[(u64, String)]) -> Vec<u
         write_tlv(&mut out, tn::NODE, &nb);
     }
 
-    // Tag symbols give named pattern variables a readable identifier in the model.
-    for (tag, ident) in tag_symbols {
+    // Tag symbols give the captures a readable identifier in the model.
+    for (i, ident) in captures.iter().enumerate() {
         let mut ts = BytesMut::new();
-        write_uint(&mut ts, tn::PATTERN_TAG, *tag);
+        write_uint(&mut ts, tn::PATTERN_TAG, i as u64 + 1);
         write_tlv(&mut ts, tn::IDENTIFIER, ident.as_bytes());
         write_tlv(&mut out, tn::TAG_SYMBOL, &ts);
     }
@@ -329,7 +350,7 @@ mod tests {
 
     #[test]
     fn compiles_a_hierarchical_schema_and_enforces_it() {
-        // root signs admin; admin signs docs. Pattern vars are wildcards.
+        // root signs admin; admin signs docs. `_x` is a wildcard.
         let src = r#"
             // a small hierarchy
             #root:  /"site"/"KEY"/_keyid
@@ -405,14 +426,14 @@ mod tests {
         assert_eq!(model.node_label(key_node), "#root");
         assert_eq!(
             model.node_pattern(data_node).as_deref(),
-            Some("/\"net\"/\"keyword=trust-context\"/_v")
+            Some("/\"net\"/\"keyword=trust-context\"/_")
         );
 
         // The rendered text is source the compiler accepts, with the same verdicts.
         let text = model.to_text();
         assert_eq!(
             text,
-            "#root: /\"net\"/\"KEY\"/_k\n#ctx: /\"net\"/\"keyword=trust-context\"/_v <= #root\n"
+            "#root: /\"net\"/\"KEY\"/_\n#ctx: /\"net\"/\"keyword=trust-context\"/_ <= #root\n"
         );
         let again = compile(&text).expect("rendered text recompiles");
         assert!(again.check(&ctx, &root));
@@ -431,7 +452,7 @@ mod tests {
     }
 
     /// Rules that part only at their last step share the steps before it —
-    /// variables included — and every verdict stays what each rule says.
+    /// patterns included — and every verdict stays what each rule says.
     #[test]
     fn rules_share_their_common_steps_without_changing_verdicts() {
         let src = r#"

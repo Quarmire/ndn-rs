@@ -6,8 +6,10 @@
 //!
 //! Supports the full TLV parse, tree-walk evaluation of
 //! `(data_name, key_name)` pairs, `ConstraintOption::Value` and
-//! `ConstraintOption::Tag`, and `SignConstraint`. Named and temporary
-//! pattern edges are treated uniformly, matching python-ndn.
+//! `ConstraintOption::Tag`, and `SignConstraint`. A named pattern (numbered
+//! up to `NamedPatternCnt`) stands for one component throughout a check:
+//! what the data name binds, the rest of it and the key name must repeat.
+//! A temporary pattern matches any component and is shared with nothing.
 //!
 //! `ConstraintOption::UserFnCall` is not dispatched;
 //! `TrustSchema::from_lvs_binary` returns
@@ -24,11 +26,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_packet::{Name, NameComponent};
 
-/// Max `walk_inner` node visits per name (DoS guard for overlapping-pattern-edge schemas
-/// against a crafted name — bounds CPU + the per-step bindings clones).
+/// Most nodes one check visits, over the walk of the data name and every walk
+/// of the key name (DoS guard: a schema with overlapping pattern edges
+/// branches ~k^depth on a crafted name). Beyond it the pair is refused.
 const MAX_WALK_STEPS: u32 = 100_000;
-/// Max terminal endings collected per name (further caps a pathological fan-out).
-const MAX_WALK_ENDINGS: usize = 256;
 
 /// LVS binary format version supported by this parser.
 ///
@@ -76,6 +77,8 @@ pub enum LvsError {
     NodeIdOutOfRange { node_id: u64, n: usize },
     #[error("node at index {idx} has id {id} (must equal its index)")]
     NodeIdMismatch { idx: usize, id: u64 },
+    #[error("node {node_id} has more than one way in (the nodes must form a tree)")]
+    NotATree { node_id: u64 },
     #[error("ConstraintOption must have exactly one of Value/Tag/UserFn")]
     MalformedConstraintOption,
     #[error("invalid UTF-8 in identifier")]
@@ -328,6 +331,19 @@ impl LvsModel {
                 n: n_nodes,
             });
         }
+        // Sanity: the nodes form a tree, so no walk goes round.
+        let mut entered = vec![false; n_nodes];
+        if let Some(start) = entered.get_mut(start_id as usize) {
+            *start = true;
+        }
+        for node in &nodes {
+            let values = node.value_edges.iter().map(|e| e.dest);
+            for dest in values.chain(node.pattern_edges.iter().map(|e| e.dest)) {
+                if std::mem::replace(&mut entered[dest as usize], true) {
+                    return Err(LvsError::NotATree { node_id: dest });
+                }
+            }
+        }
 
         Ok(Self {
             version,
@@ -368,157 +384,14 @@ impl LvsModel {
         ids
     }
 
-    /// Walk the LVS graph for `name`, collecting the set of reachable
-    /// `(node_id, bindings)` pairs where the walk has consumed all of
-    /// `name`'s components. Multiple endings are possible because different
-    /// pattern-edge choices can lead to different terminal nodes.
-    fn walk(
-        &self,
-        name: &Name,
-        registry: &UserFnRegistry,
-    ) -> Vec<(u64, HashMap<u64, NameComponent>)> {
-        let mut out = Vec::new();
-        if self.nodes.is_empty() {
-            return out;
-        }
-        let start = self.start_id;
-        let bindings: HashMap<u64, NameComponent> = HashMap::new();
-        // `check_with` runs this on the Data/cert validation hot path with an
-        // attacker-influenced name, so cap total work: a schema with overlapping pattern
-        // edges branches ~k^depth, each step cloning the bindings map.
-        let mut budget = MAX_WALK_STEPS;
-        self.walk_inner(
-            start,
-            name.components(),
-            0,
-            bindings,
-            registry,
-            &mut budget,
-            &mut out,
-        );
-        out
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk_inner(
-        &self,
-        node_id: u64,
-        comps: &[NameComponent],
-        depth: usize,
-        bindings: HashMap<u64, NameComponent>,
-        registry: &UserFnRegistry,
-        budget: &mut u32,
-        out: &mut Vec<(u64, HashMap<u64, NameComponent>)>,
-    ) {
-        // Bound the branching walk (DoS guard) — and stop once enough endings are found.
-        if *budget == 0 || out.len() >= MAX_WALK_ENDINGS {
-            return;
-        }
-        *budget -= 1;
-
-        if depth == comps.len() {
-            out.push((node_id, bindings));
-            return;
-        }
-        let Some(node) = self.nodes.get(node_id as usize) else {
-            return;
-        };
-        let comp = &comps[depth];
-
-        // Per the spec: check ValueEdges for exact matches first.
-        for ve in &node.value_edges {
-            if &ve.value == comp {
-                self.walk_inner(
-                    ve.dest,
-                    comps,
-                    depth + 1,
-                    bindings.clone(),
-                    registry,
-                    budget,
-                    out,
-                );
-            }
-        }
-
-        // Then PatternEdges. NOTE: this walk is **existential** — it explores every
-        // matching pattern edge and collects *all* reachable terminals; `check_with` then
-        // authorizes if ANY data ending pairs with ANY key ending under a sign constraint.
-        // This is more permissive than python-ndn's first-matching-edge rule: a schema with
-        // overlapping pattern edges that lead to different sign-constraint sets authorizes
-        // their union, so schema authors should avoid such overlaps. (The earlier comment
-        // claiming the caller picks `out[0]` was incorrect — there is no first-match cut.)
-        for pe in &node.pattern_edges {
-            if self.pattern_edge_matches(pe, comp, &bindings, registry) {
-                let mut new_bindings = bindings.clone();
-                new_bindings.insert(pe.tag, comp.clone());
-                self.walk_inner(
-                    pe.dest,
-                    comps,
-                    depth + 1,
-                    new_bindings,
-                    registry,
-                    budget,
-                    out,
-                );
-            }
-        }
-    }
-
-    fn pattern_edge_matches(
-        &self,
-        edge: &LvsPatternEdge,
-        comp: &NameComponent,
-        bindings: &HashMap<u64, NameComponent>,
-        registry: &UserFnRegistry,
-    ) -> bool {
-        // Every constraint must be satisfied (AND). If there are no
-        // constraints, the edge always matches.
-        edge.constraints.iter().all(|c| {
-            c.options
-                .iter()
-                .any(|opt| self.option_matches(opt, comp, bindings, registry))
-        })
-    }
-
-    fn option_matches(
-        &self,
-        opt: &LvsConstraintOption,
-        comp: &NameComponent,
-        bindings: &HashMap<u64, NameComponent>,
-        registry: &UserFnRegistry,
-    ) -> bool {
-        match opt {
-            LvsConstraintOption::Value(v) => v == comp,
-            LvsConstraintOption::Tag(t) => bindings.get(t).is_some_and(|prev| prev == comp),
-            // Dispatch through the registry (G8). Resolve each argument — a literal
-            // value, or a tag's bound component — then call the handler. An unregistered
-            // function, or a tag argument not yet bound, fails closed (never matches), so
-            // user functions can't fail open.
-            LvsConstraintOption::UserFn(call) => {
-                let Some(handler) = registry.get(&call.fn_id) else {
-                    return false;
-                };
-                let mut args = Vec::with_capacity(call.args.len());
-                for a in &call.args {
-                    match a {
-                        LvsUserFnArg::Value(c) => args.push(c.clone()),
-                        LvsUserFnArg::Tag(t) => match bindings.get(t) {
-                            Some(c) => args.push(c.clone()),
-                            None => return false,
-                        },
-                    }
-                }
-                handler(comp, &args)
-            }
-        }
-    }
-
     /// Check whether `data_name` is allowed to be signed by `key_name`
     /// under this LVS schema. Returns `true` if:
     ///
     /// 1. `data_name` reaches some node `D` in the graph, and
     /// 2. `D` has at least one `SignConstraint`, and
-    /// 3. `key_name` reaches a node whose id is listed in `D.sign_constraints`.
+    /// 3. `key_name`, read with the named patterns `data_name` bound on its
+    ///    way to `D`, reaches a node whose id is listed in
+    ///    `D.sign_constraints`.
     pub fn check(&self, data_name: &Name, key_name: &Name) -> bool {
         // No registry ⇒ user functions fail closed (the conservative default).
         self.check_with(data_name, key_name, &UserFnRegistry::new())
@@ -540,28 +413,14 @@ impl LvsModel {
         key_name: &Name,
         registry: &UserFnRegistry,
     ) -> Option<(u64, u64)> {
-        let data_endings = self.walk(data_name, registry);
-        if data_endings.is_empty() {
-            return None;
+        Walk {
+            model: self,
+            registry,
+            key: key_name.components(),
+            budget: MAX_WALK_STEPS,
+            bound: Vec::new(),
         }
-        let key_endings = self.walk(key_name, registry);
-        if key_endings.is_empty() {
-            return None;
-        }
-        for (data_node_id, _data_bindings) in &data_endings {
-            let Some(node) = self.nodes.get(*data_node_id as usize) else {
-                continue;
-            };
-            if node.sign_constraints.is_empty() {
-                continue;
-            }
-            for (key_node_id, _) in &key_endings {
-                if node.sign_constraints.contains(key_node_id) {
-                    return Some((*data_node_id, *key_node_id));
-                }
-            }
-        }
-        None
+        .step(self.start_id, data_name.components(), None)
     }
 
     /// `#<rule name>` for node `id` when the binary names it (the in-tree compiler
@@ -578,7 +437,8 @@ impl LvsModel {
     }
 
     /// The name pattern from the start node to node `id`, in the in-tree LVS source
-    /// syntax (`/"KEY"/_tag`; pattern-edge constraints as `&{…}`), or `None` when `id`
+    /// syntax (`/"KEY"/_tag`, `<tag>` for a pattern that ties components together;
+    /// pattern-edge constraints as `&{…}`), or `None` when `id`
     /// is unreachable from the start node.
     pub fn node_pattern(&self, id: u64) -> Option<String> {
         self.patterns_from_start().remove(&id)
@@ -586,7 +446,9 @@ impl LvsModel {
 
     /// Render the whole model as LVS source text: one `#rule: pattern [<= #signer, …]`
     /// line per named, signed or signing node, in node order. For a model compiled
-    /// in-tree, compiling the rendered text yields an equivalent model.
+    /// in-tree, compiling the rendered text yields an equivalent model. A model of
+    /// python-ndn's may name several nodes by one rule, and have constraints: its
+    /// text is for reading.
     pub fn to_text(&self) -> String {
         let patterns = self.patterns_from_start();
         let signers: HashSet<u64> = self
@@ -622,26 +484,20 @@ impl LvsModel {
         out
     }
 
-    /// Pattern text for every node reachable from the start node (breadth-first;
-    /// a node reachable along several paths keeps the first).
+    /// Pattern text for every node reachable from the start node.
     fn patterns_from_start(&self) -> HashMap<u64, String> {
+        let tags = self.tag_texts();
         let mut out: HashMap<u64, String> = HashMap::new();
-        if self.nodes.is_empty() {
-            return out;
-        }
-        let mut queue = std::collections::VecDeque::from([(self.start_id, String::new())]);
-        while let Some((id, path)) = queue.pop_front() {
-            if out.contains_key(&id) {
-                continue;
-            }
+        let mut stack = vec![(self.start_id, String::new())];
+        while let Some((id, path)) = stack.pop() {
             let Some(node) = self.nodes.get(id as usize) else {
                 continue;
             };
             for ve in &node.value_edges {
-                queue.push_back((ve.dest, format!("{path}/\"{}\"", component_uri(&ve.value))));
+                stack.push((ve.dest, format!("{path}/\"{}\"", component_uri(&ve.value))));
             }
             for pe in &node.pattern_edges {
-                let mut seg = format!("{path}/{}", self.tag_text(pe.tag));
+                let mut seg = format!("{path}/{}", tag_text(&tags, pe.tag));
                 if !pe.constraints.is_empty() {
                     let cnf: Vec<String> = pe
                         .constraints
@@ -649,43 +505,222 @@ impl LvsModel {
                         .map(|c| {
                             c.options
                                 .iter()
-                                .map(|o| self.option_text(o))
+                                .map(|o| option_text(&tags, o))
                                 .collect::<Vec<_>>()
                                 .join("|")
                         })
                         .collect();
                     seg.push_str(&format!("&{{{}}}", cnf.join(", ")));
                 }
-                queue.push_back((pe.dest, seg));
+                stack.push((pe.dest, seg));
             }
             out.insert(id, if path.is_empty() { "/".into() } else { path });
         }
         out
     }
 
-    /// `_<ident>` for a named pattern tag, `_` for an anonymous one.
-    fn tag_text(&self, tag: u64) -> String {
-        match self.tag_symbols.iter().find(|s| s.tag == tag) {
-            Some(s) => format!("_{}", s.ident.strip_prefix('_').unwrap_or(&s.ident)),
-            None => "_".into(),
+    /// The named patterns that tie two components together: repeated within
+    /// a name, shared by a name and its signer's, or read by a constraint.
+    pub(crate) fn tying_tags(&self) -> HashSet<u64> {
+        let mut ties = HashSet::new();
+        let mut on_path: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut stack = vec![(self.start_id, Vec::new())];
+        while let Some((id, tags)) = stack.pop() {
+            let Some(node) = self.nodes.get(id as usize) else {
+                continue;
+            };
+            for ve in &node.value_edges {
+                stack.push((ve.dest, tags.clone()));
+            }
+            for pe in &node.pattern_edges {
+                if tags.contains(&pe.tag) {
+                    ties.insert(pe.tag);
+                }
+                for option in pe.constraints.iter().flat_map(|c| &c.options) {
+                    match option {
+                        LvsConstraintOption::Value(_) => {}
+                        LvsConstraintOption::Tag(t) => {
+                            ties.insert(*t);
+                        }
+                        LvsConstraintOption::UserFn(call) => {
+                            ties.extend(call.args.iter().filter_map(|a| match a {
+                                LvsUserFnArg::Tag(t) => Some(*t),
+                                LvsUserFnArg::Value(_) => None,
+                            }));
+                        }
+                    }
+                }
+                let mut tags = tags.clone();
+                tags.push(pe.tag);
+                stack.push((pe.dest, tags));
+            }
+            on_path.insert(id, tags);
         }
+        for node in &self.nodes {
+            for signer in &node.sign_constraints {
+                if let (Some(data), Some(key)) = (on_path.get(&node.id), on_path.get(signer)) {
+                    ties.extend(data.iter().filter(|t| key.contains(t)));
+                }
+            }
+        }
+        ties.retain(|t| *t <= self.named_pattern_cnt);
+        ties
     }
 
-    fn option_text(&self, opt: &LvsConstraintOption) -> String {
+    /// How the source syntax writes each tag. One that ties components is a
+    /// capture, `<ident>` — `<number>` when the model names it by no
+    /// identifier of its own, since captures of one name are one pattern.
+    /// Any other is `_ident`, for the reader only.
+    fn tag_texts(&self) -> HashMap<u64, String> {
+        let ties = self.tying_tags();
+        let mut out: HashMap<u64, String> = ties.iter().map(|t| (*t, format!("<{t}>"))).collect();
+        for symbol in &self.tag_symbols {
+            let ident = symbol.ident.as_str();
+            if !ties.contains(&symbol.tag) {
+                let ident = ident.strip_prefix('_').unwrap_or(ident);
+                out.insert(symbol.tag, format!("_{ident}"));
+            } else if is_capture_name(ident)
+                && !ident.starts_with(|c: char| c.is_ascii_digit())
+                && self.tag_symbols.iter().filter(|s| s.ident == ident).count() == 1
+            {
+                out.insert(symbol.tag, format!("<{ident}>"));
+            }
+        }
+        out
+    }
+}
+
+/// One check of a data name and a key name: the walk of the data name and,
+/// from each of its endings, the walk of the key name with what the data
+/// name bound.
+struct Walk<'a> {
+    model: &'a LvsModel,
+    registry: &'a UserFnRegistry,
+    key: &'a [NameComponent],
+    /// Nodes that may still be visited, over both names.
+    budget: u32,
+    /// The named patterns bound on the way to the current node.
+    bound: Vec<(u64, &'a NameComponent)>,
+}
+
+impl<'a> Walk<'a> {
+    /// The first `(data node, key node)` pair the schema allows from node
+    /// `id` with `rest` left to match: of the data name while `data` is
+    /// `None`, then of the key name that is to sign the node `data`.
+    ///
+    /// Every edge that matches is tried, value edges first, as python-ndn
+    /// and ndnd do by backtracking: a pair is allowed when any reading of
+    /// the two names is.
+    fn step(
+        &mut self,
+        id: u64,
+        rest: &'a [NameComponent],
+        data: Option<&'a LvsNode>,
+    ) -> Option<(u64, u64)> {
+        self.budget = self.budget.checked_sub(1)?;
+        let node = self.model.nodes.get(id as usize)?;
+        let Some((comp, rest)) = rest.split_first() else {
+            return match data {
+                None if node.sign_constraints.is_empty() => None,
+                None => self.step(self.model.start_id, self.key, Some(node)),
+                Some(data) => data.sign_constraints.contains(&id).then_some((data.id, id)),
+            };
+        };
+        for edge in &node.value_edges {
+            if edge.value == *comp
+                && let Some(pair) = self.step(edge.dest, rest, data)
+            {
+                return Some(pair);
+            }
+        }
+        for edge in &node.pattern_edges {
+            let bound = self.bound_to(edge.tag);
+            // The constraints hold for a bound pattern too. python-ndn and
+            // ndnd skip them then, so a key rule's `role: "admin"` would
+            // not be asked once the data name bound `role`; the format
+            // (binary-format.rst, "Constraint") makes no such exception.
+            if bound.is_some_and(|b| b != comp) || !self.satisfies(comp, &edge.constraints) {
+                continue;
+            }
+            let before = self.bound.len();
+            if bound.is_none() && edge.tag <= self.model.named_pattern_cnt {
+                self.bound.push((edge.tag, comp));
+            }
+            let pair = self.step(edge.dest, rest, data);
+            self.bound.truncate(before);
+            if pair.is_some() {
+                return pair;
+            }
+        }
+        None
+    }
+
+    /// What the pattern `tag` is bound to. A temporary pattern (numbered
+    /// above the named ones) never is.
+    fn bound_to(&self, tag: u64) -> Option<&'a NameComponent> {
+        self.bound.iter().find(|(t, _)| *t == tag).map(|(_, c)| *c)
+    }
+
+    /// Whether `comp` satisfies every constraint by one of its options.
+    fn satisfies(&self, comp: &NameComponent, constraints: &[LvsConstraint]) -> bool {
+        constraints
+            .iter()
+            .all(|c| c.options.iter().any(|o| self.option_matches(o, comp)))
+    }
+
+    fn option_matches(&self, opt: &LvsConstraintOption, comp: &NameComponent) -> bool {
         match opt {
-            LvsConstraintOption::Value(v) => format!("\"{}\"", component_uri(v)),
-            LvsConstraintOption::Tag(t) => self.tag_text(*t),
+            LvsConstraintOption::Value(v) => v == comp,
+            LvsConstraintOption::Tag(t) => self.bound_to(*t) == Some(comp),
+            // Dispatch through the registry (G8). Resolve each argument — a literal
+            // value, or a tag's bound component — then call the handler. An unregistered
+            // function, or a tag argument not yet bound, fails closed (never matches), so
+            // user functions can't fail open.
             LvsConstraintOption::UserFn(call) => {
-                let args: Vec<String> = call
+                let Some(handler) = self.registry.get(&call.fn_id) else {
+                    return false;
+                };
+                let args: Option<Vec<NameComponent>> = call
                     .args
                     .iter()
                     .map(|a| match a {
-                        LvsUserFnArg::Value(v) => format!("\"{}\"", component_uri(v)),
-                        LvsUserFnArg::Tag(t) => self.tag_text(*t),
+                        LvsUserFnArg::Value(c) => Some(c.clone()),
+                        LvsUserFnArg::Tag(t) => self.bound_to(*t).cloned(),
                     })
                     .collect();
-                format!("{}({})", call.fn_id, args.join(", "))
+                args.is_some_and(|args| handler(comp, &args))
             }
+        }
+    }
+}
+
+/// Whether the source syntax can write a capture `<name>`.
+pub(crate) fn is_capture_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `tag` as `tags` ([`LvsModel::tag_texts`]) writes it, `_` when it has no
+/// identifier.
+fn tag_text(tags: &HashMap<u64, String>, tag: u64) -> &str {
+    tags.get(&tag).map_or("_", String::as_str)
+}
+
+fn option_text(tags: &HashMap<u64, String>, opt: &LvsConstraintOption) -> String {
+    match opt {
+        LvsConstraintOption::Value(v) => format!("\"{}\"", component_uri(v)),
+        LvsConstraintOption::Tag(t) => tag_text(tags, *t).to_string(),
+        LvsConstraintOption::UserFn(call) => {
+            let args: Vec<String> = call
+                .args
+                .iter()
+                .map(|a| match a {
+                    LvsUserFnArg::Value(v) => format!("\"{}\"", component_uri(v)),
+                    LvsUserFnArg::Tag(t) => tag_text(tags, *t).to_string(),
+                })
+                .collect();
+            format!("{}({})", call.fn_id, args.join(", "))
         }
     }
 }

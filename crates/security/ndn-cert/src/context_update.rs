@@ -1161,11 +1161,59 @@ pub struct SchemaBump {
     pub change: SchemaChange,
 }
 
-/// Every grant of a schema, as `(comparison key, rule as shown)`: an LVS
-/// rule's data pattern with each of its signers (`#rule: <pattern> <=
-/// #signer`, compared by both patterns, not by rule names or node ids),
-/// and each native rule (`<data> => <key>`, compared in its canonical form).
-fn schema_grants(blobs: &[SchemaBlob]) -> Result<Vec<(String, String)>, BumpError> {
+/// One grant of a schema.
+struct Grant {
+    /// What it is compared by.
+    key: String,
+    /// The key of the grant that differs only by letting every capture be
+    /// any component: whoever has that one has this one.
+    wider: String,
+    /// The rule as shown.
+    shown: String,
+}
+
+impl Grant {
+    fn new(key: String, shown: String) -> Self {
+        Self {
+            wider: key.clone(),
+            key,
+            shown,
+        }
+    }
+
+    /// An LVS rule's data pattern with one of its signers. A temporary
+    /// pattern is compared without its name, and so is a capture that ties
+    /// nothing in this grant: the name grants and withholds nothing.
+    fn lvs(data: &str, signer: &str, shown: String) -> Self {
+        let steps = || data.split('/').chain(signer.split('/'));
+        // A constraint (`&{…}`) may read a capture, which then stays one.
+        let constrained = steps().any(|s| s.contains('&'));
+        let key = |ties: &dyn Fn(&str) -> bool| {
+            let pattern = |p: &str| {
+                p.split('/')
+                    .map(|s| match s.as_bytes().first() {
+                        Some(b'_') if !s.contains('&') => "_",
+                        Some(b'<') if !constrained && !ties(s) => "_",
+                        _ => s,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
+            format!("lvs {} <= {}", pattern(data), pattern(signer))
+        };
+        Self {
+            key: key(&|capture| steps().filter(|s| *s == capture).count() > 1),
+            wider: key(&|_| false),
+            shown,
+        }
+    }
+}
+
+/// Every grant of a schema: an LVS rule's data pattern with each of its
+/// signers (`#rule: <pattern> <= #signer`, compared by both patterns, not by
+/// rule names or node ids), and each native rule (`<data> => <key>`,
+/// compared in its canonical form).
+fn schema_grants(blobs: &[SchemaBlob]) -> Result<Vec<Grant>, BumpError> {
     let mut grants = Vec::new();
     for (i, blob) in blobs.iter().enumerate() {
         match blob.format {
@@ -1185,8 +1233,9 @@ fn schema_grants(blobs: &[SchemaBlob]) -> Result<Vec<(String, String)>, BumpErro
                         let signer_pattern = model
                             .node_pattern(*signer)
                             .unwrap_or_else(|| signer_label.clone());
-                        grants.push((
-                            format!("lvs {pattern} <= {signer_pattern}"),
+                        grants.push(Grant::lvs(
+                            &pattern,
+                            &signer_pattern,
                             format!("{label}: {pattern} <= {signer_label}"),
                         ));
                     }
@@ -1202,14 +1251,14 @@ fn schema_grants(blobs: &[SchemaBlob]) -> Result<Vec<(String, String)>, BumpErro
                             BumpError::Schema(format!("schema blob {i}: rule {line:?}: {e}"))
                         })?
                         .to_string();
-                    grants.push((format!("native {rule}"), rule));
+                    grants.push(Grant::new(format!("native {rule}"), rule));
                 }
             }
             // Kept verbatim, not understood here: dropping it is a narrowing
             // for the nodes that do understand it.
             SchemaFormat::Unknown(code) => {
                 let body: String = blob.body.iter().map(|b| format!("{b:02x}")).collect();
-                grants.push((
+                grants.push(Grant::new(
                     format!("format {code} {body}"),
                     format!(
                         "schema blob {i} in format {code} ({} bytes, not understood here)",
@@ -1222,13 +1271,15 @@ fn schema_grants(blobs: &[SchemaBlob]) -> Result<Vec<(String, String)>, BumpErro
     Ok(grants)
 }
 
-/// The rules of `next` not in `held`, each once, in `next`'s order.
-fn grants_missing(next: &[(String, String)], held: &[(String, String)]) -> Vec<String> {
-    let held: HashSet<&str> = held.iter().map(|(key, _)| key.as_str()).collect();
+/// The rules of `next` that `held` does not give, each once, in `next`'s
+/// order.
+fn grants_missing(next: &[Grant], held: &[Grant]) -> Vec<String> {
+    let held: HashSet<&str> = held.iter().map(|g| g.key.as_str()).collect();
     let mut seen = HashSet::new();
     next.iter()
-        .filter(|(key, _)| !held.contains(key.as_str()) && seen.insert(key.as_str()))
-        .map(|(_, shown)| shown.clone())
+        .filter(|g| !held.contains(g.key.as_str()) && !held.contains(g.wider.as_str()))
+        .filter(|g| seen.insert(g.key.as_str()))
+        .map(|g| g.shown.clone())
         .collect()
 }
 

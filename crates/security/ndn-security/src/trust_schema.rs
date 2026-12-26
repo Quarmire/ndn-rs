@@ -512,6 +512,17 @@ mod tests {
         assert!(!rule.check(&n("/net/phone"), &n("/net/phone/KEY/k1")));
     }
 
+    /// A capture is one component, within a name and between the data and
+    /// its signer; the label of a `<**…>` ties nothing.
+    #[test]
+    fn a_rule_ties_its_captures_across_both_names() {
+        let rule = SchemaRule::parse("/net/<r>/to/<r>/<**x> => /net/<r>/KEY/<**x>").unwrap();
+        assert!(rule.check(&n("/net/r1/to/r1/1"), &n("/net/r1/KEY/k")));
+        assert!(!rule.check(&n("/net/r1/to/r1/1"), &n("/net/r2/KEY/k")));
+        assert!(!rule.check(&n("/net/r1/to/r2/1"), &n("/net/r1/KEY/k")));
+        assert!(!rule.check(&n("/net/r1/to/r2/1"), &n("/net/r2/KEY/k")));
+    }
+
     #[test]
     fn explain_agrees_with_allows_and_names_the_rule() {
         let mut schema = TrustSchema::new();

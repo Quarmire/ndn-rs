@@ -275,7 +275,11 @@ Each blob carries exactly one SchemaFormat and one SchemaBody. A decoder:
 - MUST reject a TrustContext with no blob at all.
 
 - **Format 2, LightVerSec binary.** This is the portable form, the binary
-  LVS model that python-ndn and NDNts produce and read.
+  LVS model that python-ndn and NDNts produce and read. A pattern numbered up
+  to `NamedPatternCnt` MUST match the same component wherever it stands in
+  the data name and the key name of one hop, and MUST satisfy its constraints
+  there too; a pattern numbered above it is temporary and tied to nothing. A
+  hop starts with nothing bound.
 - **Format 1, native text.** UTF-8 lines; empty lines are ignored and each
   line is trimmed. Each line is `<data pattern> => <key pattern>`, split at
   the first `=>`. A pattern is `/`-separated. In a pattern:

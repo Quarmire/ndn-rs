@@ -40,10 +40,8 @@
 //!
 //! - **variable-depth data** (`<**data>`): LVS patterns have a fixed number of
 //!   components;
-//! - **"the device's own key"**: the data name's `<dev>` must equal the key
-//!   name's, which needs cross-pattern tag equality (not lowered by the
-//!   compiler, not checked by the evaluator), and the device's `KEY` subtree
-//!   must stay excluded (`<!KEY>`) so only the CA certifies device keys — no
+//! - **all but one name** (`<!KEY>`): a device signs what is under its own
+//!   name except its `KEY` subtree, so only the CA certifies device keys — no
 //!   device can self-sign a sub-key or an approval of its own re-key.
 //!
 //! The context carrying the schema is authoritative
@@ -434,9 +432,10 @@ pub fn namespace_schema(namespace: &Name) -> Result<NamespaceSchema, RoleError> 
         .collect();
     let ns = namespace.to_string();
 
-    // Only `_device` is a named pattern: the key id, issuer id, version and
-    // request id stay anonymous (`_`), which spares the envelope a tag symbol
-    // for each. Certificates and their signers are cert-v2 certificate names,
+    // Every pattern is temporary (`_`; `_device` only says which component it
+    // is): no rule here asks its signer for a component of the data name. An
+    // admin device approves other devices, and the CA certifies them all.
+    // Certificates and their signers are cert-v2 certificate names,
     // as in python-ndn / NDNts schemas (a device certificate is the CA's
     // `…/KEY/<k>/NDNCERT/<v>`); a chain walk matches a signer named by its key
     // through the certificate that key resolves to.

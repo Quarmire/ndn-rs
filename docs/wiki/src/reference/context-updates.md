@@ -211,7 +211,7 @@ $ ndn-fwd schema update -c /etc/ndn-fwd/ndn-fwd.toml
 namespace      = /home/bob
 trust_context  = v2 -> v3 (signed by the root /home/bob/KEY/…)
 rules_added    = 2
-  + #deny: /"home"/"bob"/_/_device/"KEY"/_/"ndncert-deny"/_ <= #admin
+  + #deny: /"home"/"bob"/_/_/"KEY"/_/"ndncert-deny"/_ <= #admin
   + #pending: /"home"/"bob"/"CA"/"PENDING"/_ <= #admin
 narrowed       = none (every rule of v2 is kept)
 enrollment     = admin, node by an admin's approval; member, guest by invite
