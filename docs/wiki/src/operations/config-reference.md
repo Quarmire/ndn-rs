@@ -383,7 +383,7 @@ work in place of `ndn-sec`'s.
 | `adv_sync_secs`, `pfx_sync_secs` | `30` | How often this router announces its state. A change is announced at once. |
 | `router_dead_secs` | `60` | A neighbour silent this long is dropped. |
 | `[[routing.dv.neighbor]]` | (none) | `name` and `face_uri` (`udp4://10.0.0.2:6363`) of each neighbour. |
-| `[routing.dv.trust] mode` | (none) | `static`: a router is believed when a key listed for it signed what it says. `lvs`: the LVS schema in `schema_file` says what each listed key may sign; one that lets the key of one router sign as another is refused. `insecure`: nothing is verified, and anyone who can reach this router can change its routes. Unset, unknown, or with anything it needs missing, `ndn-fwd` does not start and says what to do. |
+| `[routing.dv.trust] mode` | (none) | `static`: a router is believed when a key listed for it signed what it says. `lvs`: the LVS schema in `schema_file` says besides what each listed key may sign for its router. `insecure`: nothing is verified, and anyone who can reach this router can change its routes. Unset, unknown, or with anything it needs missing, `ndn-fwd` does not start and says what to do. |
 | `[routing.dv.trust] schema_file` | (none) | For `lvs`: the schema, in LVS binary form. The reference's is ndnd's `dv/config/schema.tlv`; it knows networks of up to three components and names certificates, so list the keys by certificate name. |
 | `[[routing.dv.trust.trusted_key]]` | (none) | `name` of another router's DV key, `<router>/32=DV/KEY/<key-id>`, or of its certificate; `public_key_file`: that certificate, or the bare public key. The file's key stays trusted when the certificate expires, until the entry is removed. This router's own key may be listed and is ignored, so one list can serve all. |
 
@@ -412,12 +412,32 @@ name            = "/net/b/32=DV/KEY/6d0f3c5e8a1b2c4d"
 public_key_file = "/etc/ndn-fwd/keys/b.cert"
 ```
 
-Which mode runs is the field `trust` of the DV status. Keep the routers'
-clocks right: one that says it started more than a day ahead of another's
-clock is refused by it. A recorded announcement of a neighbour's, sent again,
-does not move that neighbour while it is heard, but can keep it from being
-dropped when it falls silent, and can bring it back at an old state once it
-was dropped or this router restarted, until the neighbour is next heard.
+Which mode runs is the field `trust` of the DV status.
+
+**Clocks.** Start DV after the clock is set (on a machine without a battery
+clock, start `ndn-fwd` after time synchronisation, from a source that is
+reachable without DV's routes). A router refuses whoever says it started more
+than a day ahead of its own clock, so with a clock far behind it refuses
+everyone, and warns once. And a router that starts with an earlier time than
+in a run before is outranked by recordings of that run. The same goes for a
+router that once started with its clock ahead, by up to a day: until it
+starts later than that time, a recording from then outranks it.
+
+**What verification does not stop.** Announcements carry no signed time, as
+in ndnd.
+
+- One recorded and sent again does not move a neighbour that is heard, but
+  can keep one that fell silent from being dropped. Once it was dropped, or
+  this router restarted, it can bring the neighbour back at an old state, on
+  the sender's link, until the neighbour next says something newer.
+- Whoever delivers a neighbour's newest announcement before the neighbour
+  does has its routes until its next new one. When this router has just
+  started, or has dropped the neighbour, a recording of the newest will do.
+- A neighbour that turns up on another link without having changed anything is
+  ignored there while its old link stays up: until `router_dead_secs` have
+  passed, and then until its next announcement.
+- Someone on the link who forges four answers in a row keeps this router from
+  fetching that state until the next announcement.
 
 What DV refuses, and why, is logged at `debug` (`RUST_LOG=routing.dv=debug`).
 With an ndnd router, whose `trust_anchors` name the network's root, also have

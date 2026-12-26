@@ -900,10 +900,8 @@ pub struct DvNeighborConfig {
 ///   after it (`<router>/32=DV/KEY/<key-id>`) signed what it says. This
 ///   router signs with the key of `<router>/32=DV` in the PIB at
 ///   `[security] pib_path`.
-/// - `lvs`: the same keys, named likewise, but the LVS schema in
-///   `schema_file` says what each may sign; the reference's is ndnd's
-///   `dv/config/schema.tlv`. One that lets the key of one router sign as
-///   another is refused.
+/// - `lvs`: as `static`, but the LVS schema in `schema_file` must let the key
+///   sign it too; the reference's is ndnd's `dv/config/schema.tlv`.
 /// - `insecure`: nothing is verified, as with ndnd's `KeyChainUri =
 ///   "insecure"`: anyone who can reach this router can change its routes.
 ///   What it sends is still signed when the PIB holds the key.
