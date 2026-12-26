@@ -629,10 +629,12 @@ The `RoutingProtocol` trait populates the RIB. Three implementations ship:
   [`ndnd/dv/SPEC.md`](https://github.com/named-data/ndnd) (reference impl: ndnd, Go;
   *Distance-Vector Routing for Named Data Networking*, CoNEXT '24,
   DOI `10.1145/3680121.3699885`). Documented divergences from ndnd in
-  `ndn-ext/crates/routing/ndn-routing/src/protocols/dv/mod.rs`. Trust modes: `insecure`
-  (default, ndnd-compatible), `static`, `lvs`. A live ndnd-dv interop
-  witness (mirroring G.04's shape) is not yet wired — the SPEC-compliance
-  claim currently has no cross-implementation leg.
+  `ndn-ext/crates/routing/ndn-routing/src/protocols/dv/mod.rs`. Every Sync
+  Interest, advertisement and Prefix Data must be signed by the key of the
+  router it is from (`<router>/32=DV`), listed by the operator (`static`) or
+  allowed by an LVS schema (`lvs`), unless the operator chose `insecure`; there
+  is no default. `ndn-fwd/testbed/tests/interop/dv_verified.sh` runs it against
+  ndnd, each verifying the other.
 - **`NlsrProtocol`** — Named-data Link State Routing; implements the NDN testbed
   routing protocol. Runs `NeighborProbeProtocol` for liveness, PSync-based LSA flooding, and
   Dijkstra-based routing-table computation. Enabled via `[routing.nlsr]` in

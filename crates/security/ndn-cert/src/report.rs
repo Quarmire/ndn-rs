@@ -1566,8 +1566,8 @@ pub struct EnrolledInfo {
     #[serde(default)]
     pub node_identity: bool,
     /// What changes only at the next start, and why (empty: nothing). The
-    /// host's details (a forwarder's: its routing keeps the startup key,
-    /// its configuration names another identity).
+    /// host's details (a forwarder's: its configuration names another
+    /// identity).
     pub at_next_start: Vec<Detail>,
     /// Certificates in this namespace this node held before a `force`
     /// enrollment that still validate: each until its validity end (or a
@@ -1986,9 +1986,6 @@ pub mod detail_code {
     /// new identity is recorded as the default, the node identity once the
     /// configuration names none. Params: `configured`, `identity`.
     pub const NEXT_START_CONFIGURED_IDENTITY: &str = "next-start-configured-identity";
-    /// Routing keeps signing with the key the device started with until a
-    /// restart; its neighbours must trust the new key first. Params: `key`.
-    pub const NEXT_START_ROUTING_KEY: &str = "next-start-routing-key";
     /// The identity was kept but the running device could not take it into
     /// use; it does at the next start. Params: `identity`, `error`.
     pub const NEXT_START_NOT_ACTIVATED: &str = "next-start-not-activated";

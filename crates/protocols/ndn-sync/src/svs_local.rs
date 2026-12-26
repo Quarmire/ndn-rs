@@ -161,6 +161,14 @@ impl SvsLocal {
             .apply(entry)
     }
 
+    /// Forget what was known of `name`: any number it announces next is new.
+    pub fn forget(&self, name: &Name) {
+        self.neighbors
+            .write()
+            .expect("SvsLocal::neighbors RwLock poisoned")
+            .remove(name);
+    }
+
     pub fn neighbor(&self, name: &Name) -> Option<NeighborSnapshot> {
         let neighbors = self
             .neighbors
@@ -422,6 +430,22 @@ mod tests {
                 seq: 1,
             }],
         );
+    }
+
+    #[test]
+    fn a_forgotten_neighbour_starts_anew_at_any_number() {
+        let local = SvsLocal::new(name("/me"), 100);
+        let at = |boot, seq| {
+            encode_svs_data(&[StateEntry {
+                name: name("/peer"),
+                boot,
+                seq,
+            }])
+        };
+        let _ = local.process_sync(&at(200, 5)).unwrap();
+        local.forget(&name("/peer"));
+        assert!(local.neighbor(&name("/peer")).is_none());
+        assert_eq!(local.process_sync(&at(150, 1)).unwrap().len(), 1);
     }
 
     #[test]

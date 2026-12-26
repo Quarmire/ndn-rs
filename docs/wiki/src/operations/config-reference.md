@@ -373,6 +373,62 @@ An operator's and a site's certificates between router and root are installed
 with `ndn-sec install <certificate>` too. `ndnsec`'s certificates and SafeBags
 work in place of `ndn-sec`'s.
 
+## `[routing.dv]` — distance-vector routing
+
+| Key | Default | Use |
+|---|---|---|
+| `enabled` | `false` | Run ndn-dv. Then `[routing.dv.trust] mode` must be set. |
+| `network` | `/ndn` | The network's name. Best not under a trusted prefix this node holds: its forwarder would then judge by that prefix's rules the Prefix Data other routers fetch through it. |
+| `router` | `/ndn/localhost/router` | This router's name. ndnd accepts only names one component longer than `network`. |
+| `adv_sync_secs`, `pfx_sync_secs` | `30` | How often this router announces its state. A change is announced at once. |
+| `router_dead_secs` | `60` | A neighbour silent this long is dropped. |
+| `[[routing.dv.neighbor]]` | (none) | `name` and `face_uri` (`udp4://10.0.0.2:6363`) of each neighbour. |
+| `[routing.dv.trust] mode` | (none) | `static`: a router is believed when a key listed for it signed what it says. `lvs`: the LVS schema in `schema_file` says what each listed key may sign. `insecure`: nothing is verified, and anyone who can reach this router can change its routes. Unset, unknown, or with anything it needs missing, `ndn-fwd` does not start and says what to do. |
+| `[routing.dv.trust] schema_file` | (none) | For `lvs`: the schema, in LVS binary form. The reference's is ndnd's `dv/config/schema.tlv`; it knows networks of up to three components and names certificates, so list the keys by certificate name. |
+| `[[routing.dv.trust.trusted_key]]` | (none) | `name` of another router's DV key, `<router>/32=DV/KEY/<key-id>`, or of its certificate; `public_key_file`: that certificate, or the bare public key. The file's key stays trusted when the certificate expires, until the entry is removed. This router's own key may be listed and is ignored, so one list can serve all. |
+
+A router signs with the key of `<router>/32=DV` in the PIB that `[security]
+pib_path` names, as the reference does, whatever the node identity is. That
+name is also what says, in `static`, for which router a key speaks. List the
+keys of every router of the network, not only the neighbours': Prefix Data is
+verified by each router that takes it.
+
+For routers `/net/a` and `/net/b`:
+
+```bash
+# On each router (here b), against the PIB its [security] pib_path names:
+ndn-sec --pib "$PIB" keygen /net/b/32=DV      # prints the key's name
+ndn-sec --pib "$PIB" certdump /net/b/32=DV -o b.cert
+# Copy b.cert to every other router.
+```
+
+```toml
+# On a:
+[routing.dv.trust]
+mode = "static"
+
+[[routing.dv.trust.trusted_key]]
+name            = "/net/b/32=DV/KEY/6d0f3c5e8a1b2c4d"
+public_key_file = "/etc/ndn-fwd/keys/b.cert"
+```
+
+What DV refuses, and why, is logged at `debug` (`RUST_LOG=routing.dv=debug`).
+With an ndnd router, whose `trust_anchors` name the network's root, also have
+this router's key certified by that root and install the certificate
+(`ndn-sec install`): ndnd fetches it from this router.
+
+**Upgrading a DV network.** `mode` used to default to `insecure`, and `static`
+also took digests from anyone. A config with DV enabled and no `mode` now
+stops the daemon from starting, as does one whose keys or schema are missing.
+Earlier versions refuse signed messages through their forwarders, so change
+one thing at a time, on all routers before the next:
+
+1. Set `mode = "insecure"` and upgrade. Routing goes on as before.
+2. Make each router's `<router>/32=DV` key and restart it: it signs from then
+   on, still verifying nothing. Keys named otherwise, such as a node
+   identity's `<router>/KEY/…`, no longer count.
+3. List every router's key and set `mode = "static"`.
+
 ## `[security]` — trust contexts
 
 | Key | Default | Use |

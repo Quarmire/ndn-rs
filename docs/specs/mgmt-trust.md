@@ -489,7 +489,6 @@ served it from this node.
 | `genesis-confirmed` | 〃 | `namespace` | every version adopted offline from an introduction's lineage is the one its network serves (fetched by exact name past this node's own publisher and Content Store): its offline mark is gone |
 | `next-start-unsigned` | `EnrolledInfo.at_next_start` | `identity` | the device started unsigned: it signs as the identity after a restart |
 | `next-start-configured-identity` | 〃 | `configured`, `identity` | the configuration names the node identity; the new one is recorded as default |
-| `next-start-routing-key` | 〃 | `key` | routing keeps the startup key until a restart; neighbours must trust `key` |
 | `next-start-not-activated` | 〃 | `identity`, `error` | kept, but not taken into use now |
 | `request-unanswered` | `OutgoingState` reason | `request`, `expired` | the CA never answered before the request expired |
 | `request-ended` | 〃 | `error`, `key`?, `deleted`, `delete_error`?, `location`?, `cause`? and its params | the CA's signed answer (denied, expired) or a final failure ended it |

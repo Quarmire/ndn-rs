@@ -847,8 +847,8 @@ pub struct RoutingTomlConfig {
     pub dv: DvTomlConfig,
 }
 
-/// Spec-compliant ndn-dv distance-vector routing. Default trust is
-/// `DvInsecure`, matching ndnd's `KeyChainUri = "insecure"` mode.
+/// Spec-compliant ndn-dv distance-vector routing. Whom it believes must be
+/// said: see [`DvTrustTomlConfig`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DvTomlConfig {
     #[serde(default)]
@@ -892,49 +892,43 @@ pub struct DvNeighborConfig {
     pub face_uri: String,
 }
 
-/// DV trust policy. Modes:
+/// Whom DV believes. `mode` has no default, as in ndnd (`KeyChainUri`): with
+/// DV enabled and none set, or with anything the mode needs missing, the
+/// forwarder does not start.
 ///
-/// - `insecure` (default): no signing or validation; wire-compat with
-///   ndnd's `KeyChainUri = "insecure"`.
-/// - `static`: pre-shared public keys (`[[trusted_key]]`) for verify,
-///   paired with the security manager's signer for outgoing Data.
-/// - `lvs`: schema-driven; `schema_file` is an LVS binary (python-ndn
-///   / ndnts `@ndn/lvs` / ndnd `std/security/trust_schema` format).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// - `static`: a router is believed when one of the `[[trusted_key]]`s named
+///   after it (`<router>/32=DV/KEY/<key-id>`) signed what it says. This
+///   router signs with the key of `<router>/32=DV` in the PIB at
+///   `[security] pib_path`.
+/// - `lvs`: the same keys, but the LVS schema in `schema_file` says what
+///   each may sign; the reference's is ndnd's `dv/config/schema.tlv`.
+/// - `insecure`: nothing is verified, as with ndnd's `KeyChainUri =
+///   "insecure"`: anyone who can reach this router can change its routes.
+///   What it sends is still signed when the PIB holds the key.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DvTrustTomlConfig {
-    /// `"insecure"` (default), `"static"`, or `"lvs"`.
-    #[serde(default = "default_dv_trust_mode")]
-    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 
     #[serde(default, rename = "trusted_key")]
     pub trusted_keys: Vec<DvTrustedKey>,
 
-    /// Required when `mode = "lvs"`; ignored otherwise.
+    /// An LVS binary (python-ndn / NDNts `@ndn/lvs` / ndnd format). Required
+    /// when `mode = "lvs"`; ignored otherwise.
     #[serde(default)]
     pub schema_file: Option<String>,
 }
 
-/// `public_key_file` holds raw public-key bytes per the algorithm —
-/// e.g. 32 bytes for Ed25519.
+/// The public key another router signs its DV messages with.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DvTrustedKey {
-    /// `KeyLocator` name this key matches against.
+    /// The key's name or its certificate's; an LVS schema is asked about
+    /// this name.
     pub name: String,
+    /// A certificate of the key (as `ndn-sec certdump -o` writes it; only
+    /// its key is used, not its validity), or the public key alone: 32 raw
+    /// bytes for Ed25519, else a DER SubjectPublicKeyInfo.
     pub public_key_file: String,
-}
-
-impl Default for DvTrustTomlConfig {
-    fn default() -> Self {
-        Self {
-            mode: default_dv_trust_mode(),
-            trusted_keys: Vec::new(),
-            schema_file: None,
-        }
-    }
-}
-
-fn default_dv_trust_mode() -> String {
-    "insecure".to_owned()
 }
 
 impl Default for DvTomlConfig {

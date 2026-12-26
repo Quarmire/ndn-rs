@@ -295,8 +295,9 @@ replaces the hex. Any other malformed entry is refused
 
 ## 4. Generated trust schema
 
-Produced from the role layout; carried in the context as LVS binary (portable
-to ndnd/NDNts/python-ndn) with a native-text twin for the rules LVS cannot
+Produced from the role layout; carried in the context as LVS binary (for
+ndn-rs nodes: ndnd, NDNts and python-ndn refuse it, since it carries no parent
+ids) with native text for the rules LVS cannot
 express (**have**: `ndn_cert::roles::namespace_schema`, emitted by `init`).
 
 ```
@@ -416,8 +417,7 @@ same as ndf-rs's `record::personal_root` gives for that key.
   identity to those the device signs as: Data under the namespace is signed
   with the new key from the next packet on, the device's identities in other
   trusted prefixes and its node identity stay as they were (only a device's
-  first identity becomes the PIB's default and node identity; DV with
-  `static`/`lvs` trust keeps its startup key until a restart) (**have**:
+  first identity becomes the PIB's default and node identity) (**have**:
   `ndn_cert::enroll_with_invite`, `ndn_identity::enroll_with_invite_via_engine`,
   `security/enroll` gated like `security/context-adopt` by the management
   socket's peer credentials and never accepted over `/localhop`, mobile
@@ -481,7 +481,7 @@ same as ndf-rs's `record::personal_root` gives for that key.
   namespaces run independently (one at a time per namespace); a late
   approval in one changes nothing about another.
 - Node identity (**have**): the device's own packets (management
-  responses, discovery records, links, DV routing) are signed as its node
+  responses, discovery records, links) are signed as its node
   identity, chosen from durable data — `[security] identity`, else the PIB's
   default identity, else its device identity in a namespace whose root it
   holds, else the first enrolled, else an ephemeral key — logged at start

@@ -60,8 +60,8 @@ production:
 
 - `TrustSchema::accept_all()` — skips the name check; any key chaining to an
   anchor may sign anything.
-- DV routing `trust.mode = "insecure"` (`DvInsecure`) — accepts unsigned
-  routing updates.
+- DV routing `[routing.dv.trust] mode = "insecure"` — accepts anyone's
+  routing updates; `ndn-fwd` warns of it at every start.
 - `AcceptAllIssuance` — a CA that issues to anyone.
 
 They are loud in the API for a reason; confirm none survive into a deployed

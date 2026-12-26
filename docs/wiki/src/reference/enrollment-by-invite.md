@@ -136,12 +136,9 @@ signed it (`ndn-ctl status` shows `signing: identity=… key=…`). It changes
 only for a node's first identity, or at the next start after
 `ndn-fwd node-identity`.
 
-DV routing with `[routing.dv.trust] mode = "static"` or `"lvs"` keeps signing
-with the key the node started with: its neighbours accept only the keys in
-their `trusted_keys`, so a new node key would silently cut the node off from
-routing. It signs with the new node key after the next start; the enroll
-output reminds the operator to add that key to every DV neighbour's
-`trusted_keys` first.
+Routing does not sign as the node: DV signs with the key of `<router>/32=DV`
+and NLSR with one certified by the router's key, so enrolling changes nothing
+for their neighbours.
 
 ## Refusals
 
