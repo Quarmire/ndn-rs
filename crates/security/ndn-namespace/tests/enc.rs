@@ -456,6 +456,15 @@ async fn init(pib: &Path) -> ndn_namespace::root::init::Initialized {
 /// Make a namespace of `kind` in `pib` (members and admins by invite
 /// alone); it is this test's [`ns`] from now on.
 async fn init_as(pib: &Path, kind: Kind) -> ndn_namespace::root::init::Initialized {
+    init_with(pib, kind, RootStoreChoice::File).await
+}
+
+/// [`init_as`], its root kept in `root`.
+async fn init_with(
+    pib: &Path,
+    kind: Kind,
+    root: RootStoreChoice,
+) -> ndn_namespace::root::init::Initialized {
     let namespace = match kind {
         Kind::Named => InitNamespace::Named(n(NS)),
         Kind::SelfCertifying => InitNamespace::self_certifying(None).expect("a root key"),
@@ -470,7 +479,7 @@ async fn init_as(pib: &Path, kind: Kind) -> ndn_namespace::root::init::Initializ
                 approval_roles: Some(Vec::new()),
                 ..Default::default()
             },
-            root: RootStoreChoice::File,
+            root,
             keeper: None,
             key_store: Some(ndn_security::keeper::KeyStore::File),
         },
@@ -3288,6 +3297,73 @@ async fn m3_the_start_pass_grants_escrow_every_held_key() {
         s.before,
         "the kit opens the rotated-away key too"
     );
+}
+
+/// Runs a pass of the running root device while an operation waits for a
+/// secret, counting them.
+struct PassWhileAsked(RootEnc, std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl SecretSource for PassWhileAsked {
+    async fn secret(&self, _: &SecretRequest) -> Result<RootSecret, RootError> {
+        self.0.pass().await;
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(RootSecret::new(b"pw".to_vec()))
+    }
+}
+
+/// Review M6: the owner revokes a stolen escrow kit. The new person key is
+/// kept before the root's passphrase is asked, and the running root device
+/// still holds the version listing the kit's escrow key: a pass it runs
+/// meanwhile, or later, seals the new key to nobody but its own devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_a_pass_during_a_kit_revocation_grants_it_nothing_new() {
+    let dir = tempfile::tempdir().unwrap();
+    init_with(dir.path(), Kind::Named, RootStoreChoice::SealedFile).await;
+    let root = Root::start(dir.path()).await;
+    let made = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, true),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("an escrow kit");
+    let escrow = made.escrow.clone().expect("escrow listed");
+    let first = current(&root.held());
+    let recipients = |key: &Name| {
+        let kid = String::from_utf8(kid(key).value.to_vec()).unwrap();
+        let sets = std::fs::read_dir(dir.path().join("enc/grants"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::read_to_string(sets.join(kid)).unwrap()
+    };
+    assert!(recipients(&first).contains(&escrow.to_string()));
+    let waiting = PassWhileAsked(root.enc.clone(), Default::default());
+    let gone = ndn_namespace::root::kit::revoke(
+        dir.path(),
+        None,
+        &made.key,
+        Some(&ns()),
+        Ending::none(),
+        &root.running(),
+        &waiting,
+    )
+    .await
+    .expect("revoked");
+    assert_eq!(waiting.1.into_inner(), 1, "a pass ran during the wait");
+    let new = gone.enc.expect("rotated").key;
+    root.enc.pass().await;
+    let listed = recipients(&new);
+    assert!(listed.contains("/admin/desk/"), "{listed}");
+    assert!(
+        !listed.contains(&escrow.to_string()),
+        "the new key is sealed to the stolen kit: {listed}"
+    );
+    root.stop().await;
 }
 
 /// R52: a recovery with an escrow kit whose network serves no escrow grant

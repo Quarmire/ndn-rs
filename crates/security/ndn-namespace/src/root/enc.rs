@@ -601,10 +601,14 @@ fn set_version_now(ctx: &SignedTrustContext, key: &Name) -> u64 {
 /// signed and written under `<kid>.lock`, so no concurrent change
 /// (another task, or a root operation in another process) drops an `<r>`.
 /// `missing_only` (a catch-up pass, which sealed what it found missing
-/// before it held the lock): a recipient listed since, or no longer its
-/// device's delivery key in the directory, is left out, and an entry of a
-/// delivery key the directory holds is not replaced, so a device paired
-/// meanwhile keeps its fresh grant.
+/// before it held the lock, under a version that may be replaced since):
+/// nothing is listed of a key no stored version names ([`names_key`]: a
+/// root operation still making its version keeps the new key first), nor to
+/// an escrow key the newest stored version does not list or revokes. A
+/// recipient listed since, or no longer the delivery key in the directory
+/// of a device that version does not revoke, is left out too, and an entry
+/// of such a delivery key is not replaced, so a device paired meanwhile
+/// keeps its fresh grant.
 /// The set's version is `at` (a version named it, [`next_set`], or
 /// [`set_version_now`]) unless the kept set is at or past it, then the
 /// next. The lock is a blocking file lock, so the whole read-modify-write
@@ -648,15 +652,21 @@ async fn list_grants(
         // The delivery keys whose entries stay as they are.
         let mut fresh: Vec<Name> = Vec::new();
         if missing_only {
+            let versions = stored_versions(&pib_dir, &ns)?;
+            let Some(newest) = versions.last().filter(|_| names_key(&versions, &key)) else {
+                return Ok(0);
+            };
             fresh.extend(
                 directory(&pib_dir)?
                     .into_iter()
+                    .filter(|(device, _)| !newest.is_revoked(device))
                     .map(|(_, data)| (*data.name).clone()),
             );
             sealed.retain(|s| {
                 !state.entries.iter().any(|(_, l)| *l == s.recipient)
                     && (fresh.contains(&s.recipient)
-                        || ndn_security::is_escrow_key_name(&ns, &s.recipient))
+                        || (newest.has_key_role(&s.recipient, KeyRole::ESCROW)
+                            && !newest.is_revoked(&s.recipient)))
             });
             if sealed.is_empty() {
                 return Ok(0);
@@ -705,6 +715,28 @@ async fn list_grants(
     })
     .await
     .map_err(|e| local("the grant set update did not finish", e))?
+}
+
+/// The versions of `ns` stored at `pib_dir`, the newest last. Whether a key
+/// is named and whom the newest version lists are both read from one answer:
+/// the version that first names a new key is in it, so what that version
+/// revokes is seen with it. A version file that cannot be read names
+/// nothing; the current one unreadable is an error.
+fn stored_versions(pib_dir: &Path, ns: &Name) -> Result<Vec<SignedTrustContext>, RootError> {
+    let mut versions: Vec<SignedTrustContext> = ndn_cert::read_stored_versions(pib_dir, ns)?
+        .into_iter()
+        .filter_map(|(_, read)| read.ok().map(|(ctx, _)| ctx))
+        .collect();
+    versions.extend(ndn_cert::read_stored_context(pib_dir, ns)?.map(|(ctx, _)| ctx));
+    versions.sort_by_key(SignedTrustContext::version);
+    Ok(versions)
+}
+
+/// Whether one of `versions` lists `key` as the person key or revokes it.
+fn names_key<'a>(versions: impl IntoIterator<Item = &'a SignedTrustContext>, key: &Name) -> bool {
+    versions
+        .into_iter()
+        .any(|v| v.has_key_role(key, KeyRole::PERSON_ENCRYPTION) || v.is_revoked(key))
 }
 
 /// The devices whose delivery keys a grant of `ns`'s key goes to, from the
@@ -946,17 +978,22 @@ async fn grant_missing(
 
 /// Grant every key the root device holds of `ns` (current, retired and
 /// revoked) whose grant set does not list the escrow key `escrow` (public
-/// `public`) to it, the grant set of the key `named` names at the version
-/// the escrow's version named, that key first; a key that fails stops no
-/// other. How many; the first failure once every key was tried.
+/// `public`) to it; a key that fails stops no other. A key no version names
+/// yet is never granted. `signed`: the version just signed that lists the
+/// escrow key, not stored yet, with the person key and the version of its
+/// grant set it names; that key goes first, its set at that version.
+/// `None`: a catch-up pass, which rechecks the stored versions under the
+/// lock ([`list_grants`]). How many; the first failure once every key was
+/// tried.
 pub(crate) async fn grant_to_escrow(
     pib: &FilePib,
     ns: &Name,
     escrow: &Name,
     public: &[u8; 32],
-    named: Option<(&Name, u64)>,
+    signed: Option<(&SignedTrustContext, &Name, u64)>,
 ) -> Result<usize, RootError> {
     let keys = enc_keys(pib);
+    let versions = stored_versions(pib.root(), ns)?;
     let device = device_signer(pib, ns)?;
     let target = [Target {
         recipient: escrow.clone(),
@@ -968,21 +1005,22 @@ pub(crate) async fn grant_to_escrow(
         .into_iter()
         .map(|(key, _)| key)
         .filter(|key| {
-            ndn_security::is_enc_key_name(ns, key) && !ndn_security::is_escrow_key_name(ns, key)
+            ndn_security::is_enc_key_name(ns, key)
+                && names_key(versions.iter().chain(signed.map(|(ctx, ..)| ctx)), key)
         })
         .collect();
-    held.sort_by_key(|key| named.is_none_or(|(k, _)| k != key));
+    held.sort_by_key(|key| signed.is_none_or(|(_, k, _)| k != key));
     let (mut total, mut first) = (0, None);
     for key in held {
-        let at = named
-            .filter(|(k, _)| **k == key)
-            .map_or_else(now_ms, |(_, at)| at);
+        let at = signed
+            .filter(|(_, k, _)| **k == key)
+            .map_or_else(now_ms, |(.., at)| at);
         let made = async {
             if granted(pib.root(), ns, &key)?.contains(escrow) {
                 return Ok(0);
             }
             let sealed = seal(&keys, &device, ns, &key, &target).await?;
-            list_grants(pib.root(), ns, &key, sealed, &device, at, true).await
+            list_grants(pib.root(), ns, &key, sealed, &device, at, signed.is_none()).await
         };
         match made.await {
             Ok(n) => total += n,
@@ -1035,17 +1073,22 @@ pub(crate) async fn make_escrow(
     })
 }
 
-/// After the version listing `escrow` is signed: its certificate kept and
-/// published, and every key the root device holds granted to it (the
-/// warning covers the past), the listed key's grant set at the version the
-/// version names. How many grants; what fails is logged.
-pub(crate) async fn commit_escrow(pib: &FilePib, ns: &Name, escrow: &Escrow) -> usize {
-    let name = &escrow.listing.key;
+/// After the version `ctx` listing `escrow` is signed: its certificate kept
+/// and published, and every key the root device holds that a version names
+/// granted to it (the warning covers the past), the listed key's grant set
+/// at the version the version names. How many grants; what fails is logged.
+pub(crate) async fn commit_escrow(
+    pib: &FilePib,
+    ctx: &SignedTrustContext,
+    escrow: &Escrow,
+) -> usize {
+    let (ns, name) = (ctx.namespace(), &escrow.listing.key);
     if let Err(e) = keep_certificate(pib.root(), ns, &escrow.cert) {
         tracing::error!(target: "security", key = %name, error = %e, "the escrow key's certificate was not kept");
     }
-    let named = set_version(&escrow.listing.grant_set).map(|at| (&escrow.listed, at));
-    grant_to_escrow(pib, ns, name, &escrow.public, named)
+    let at = set_version(&escrow.listing.grant_set).unwrap_or_else(now_ms);
+    let signed = Some((ctx, &escrow.listed, at));
+    grant_to_escrow(pib, ns, name, &escrow.public, signed)
         .await
         .unwrap_or_else(|e| {
             tracing::error!(target: "security", key = %name, error = %e.refusal.reason, "the grants to the escrow key were not all made");
@@ -1950,8 +1993,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pass_never_replaces_a_fresh_entry_with_an_older_delivery_key() {
         let dir = tempfile::tempdir().unwrap();
-        let ns = n("/home/bob");
-        let key = n("/home/bob/32=enc/KEY/0011223344556677");
+        let (_, ctx) = made(dir.path()).await;
+        let (ns, key) = (n("/home/bob"), listed(&ctx).unwrap());
         let phone_key = n("/home/bob/member/phone/KEY/k");
         let phone: Arc<dyn Signer> = Arc::new(ndn_security::Ed25519Signer::from_seed(
             &[2; 32],
@@ -1978,20 +2021,47 @@ mod tests {
             let outbox = packets::ns_dir(dir.path(), OUTBOX, &ns);
             packets::read_packets(&outbox).unwrap().len()
         };
+        let phones = || -> Vec<Name> {
+            let mut listed = granted(dir.path(), &ns, &key).unwrap();
+            listed.retain(|l| l.has_prefix(&n("/home/bob/member/phone")));
+            listed
+        };
         keep(&new).await;
         assert_eq!(list(1, &new, false).await, 1);
         let before = kept();
         assert_eq!(list(2, &old, true).await, 0);
         assert_eq!(list(3, &new, true).await, 0, "listed already");
-        assert_eq!(
-            granted(dir.path(), &ns, &key).unwrap(),
-            std::slice::from_ref(&new)
-        );
+        assert_eq!(phones(), std::slice::from_ref(&new));
         assert_eq!(kept(), before, "nothing of what was left out is kept");
 
         assert_eq!(list(4, &old, false).await, 1);
         assert_eq!(list(5, &new, true).await, 1);
-        assert_eq!(granted(dir.path(), &ns, &key).unwrap(), [new]);
+        assert_eq!(phones(), [new]);
+    }
+
+    /// Review M6: a pass lists nothing of a key no stored version names (a
+    /// root operation keeps the new key before it signs), to a device or to
+    /// escrow, and of a listed key nothing to an escrow key the stored
+    /// version does not list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_lists_no_unnamed_key_and_no_unlisted_escrow_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pib, ctx) = made(dir.path()).await;
+        let (ns, key) = (n("/home/bob"), listed(&ctx).unwrap());
+        let device = device_signer(&pib, &ns).unwrap();
+        let desk = (*directory(dir.path()).unwrap()[0].1.name).clone();
+        let escrow = ndn_security::escrow_key_name(&ns, &[5; 32]).unwrap();
+        let (unnamed, _) = new_key(&pib, &ns).unwrap();
+        for (key, to) in [(&unnamed, &desk), (&unnamed, &escrow), (&key, &escrow)] {
+            let grant = Sealed {
+                recipient: to.clone(),
+                ..sealed(1, "/unused")
+            };
+            let before = granted(dir.path(), &ns, key).unwrap();
+            let made = list_grants(dir.path(), &ns, key, vec![grant], &device, now_ms(), true);
+            assert_eq!(made.await.unwrap(), 0, "{key} to {to}");
+            assert_eq!(granted(dir.path(), &ns, key).unwrap(), before);
+        }
     }
 
     /// Grants listed at once are all in the set: each change waits for the

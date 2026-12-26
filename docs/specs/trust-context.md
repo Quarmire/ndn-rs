@@ -1058,8 +1058,11 @@ targets; a delivery key under their names is refused (`enc-delivery-role`).
 At each root-device start and after each rotation, a catch-up pass fetches
 the delivery keys of the devices it knows and grants the current key to
 any that lack one, and grants every person key it holds (retired and
-revoked too) to the listed escrow key where it lacks one. After a
-recovery, surviving devices are not re-paired:
+revoked too) to the listed escrow key where it lacks one. It grants only
+keys a stored version lists or revokes, and only to an escrow key the
+newest stored version lists: a root operation keeps the new key before its
+version is signed, while the running device still holds the version before.
+After a recovery, surviving devices are not re-paired:
 the recovered root also grants to every unrevoked admin or member device
 named by the certificates it holds or fetches under the context. The
 recovery itself has no network, so it grants only the recovered root's own

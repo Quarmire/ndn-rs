@@ -453,7 +453,7 @@ pub async fn create(
         None => None,
     };
     if let Some(escrowed) = &escrowed {
-        super::enc::commit_escrow(&pib, &namespace, escrowed).await;
+        super::enc::commit_escrow(&pib, &bump.context, escrowed).await;
     }
     let handed = match hand_over(device, &pib_dir, &bump).await {
         Ok(handed) => Ok((
