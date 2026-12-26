@@ -10,7 +10,7 @@ use ndn_security::{EncHistory, EncKeys, Validator};
 use ndn_signer::{KeyOpener, OpenFuture, OpenedKey, Unwrapped};
 
 use crate::wire::{KeyName, decode_wrapped};
-use crate::{Got, envelope_of, list_value, refusal};
+use crate::{Got, envelope_of, list_value, refusal, unforgotten};
 
 /// The core's [`KeyOpener`]: over this device's [`Policy`], its person keys ([`EncKeys`]) and
 /// the newest context the validator holds for its own person. U7 (a CAP's `read`) is the
@@ -90,9 +90,9 @@ impl LocalOpener {
             .transpose()?
             .map(|v| PolicyId::of(&v))
             .ok_or_else(|| refusal::not_key_packet("it names no policy"))?;
-        let store = self.access.objects.store();
-        // U1 admit (authentication before storage).
-        if store.fetch(env.name.name())?.is_none() {
+        // U1 admit (authentication before storage). A revoked key's packet was forgotten
+        // here (policy.md A4): it is admitted again, so U2 says why it does not open.
+        if unforgotten(&self.access.objects, env.name.name())?.is_none() {
             self.access.policy.admit(wire.clone()).await?;
         }
         // U2 in force.

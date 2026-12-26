@@ -183,7 +183,9 @@ impl Access {
                 if full.len() != prefix.len() + 2 {
                     continue;
                 }
-                let Some(wire) = self.objects.store().fetch(&full)? else {
+                // Trying one copy may bring a revocation up to date, which forgets the
+                // revoked key's other copies (policy.md A4): those are no longer held.
+                let Some(wire) = unforgotten(&self.objects, &full)? else {
                     continue;
                 };
                 match self.opener.unwrap(&wire).await {
@@ -249,6 +251,14 @@ impl Access {
 /// Whether `e` is `class` `n`.
 pub(crate) fn is(e: &Refused, class: NextStep, n: u8) -> bool {
     e.reason == Reason::new(class, n)
+}
+
+/// The held copy at `n`; `None` also when it was forgotten here.
+pub(crate) fn unforgotten(objects: &Objects, n: &Name) -> Result<Option<Bytes>, Refused> {
+    match objects.store().fetch(n) {
+        Err(e) if is(&e, NextStep::RetryLater, 1) => Ok(None),
+        r => r,
+    }
 }
 
 /// The envelope of the held version `n`.

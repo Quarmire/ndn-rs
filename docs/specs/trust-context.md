@@ -760,7 +760,7 @@ every cut it holds (§7.3).
    cross forwarders as content (SHAPES-DATA-CORE §13.4 RK6, D4.7;
    `ndn_access::Access::readmits`). None puts a version in force:
    ndn-policy's K4 keeps every `pol` and `acl` version of a revoked key out
-   of force (a listed `pol` version keeps its body as content, policy.md §6),
+   of force (a listed version keeps its body as content, policy.md §6),
    and the re-key lists only versions `Policy::recorded_kind` recorded
    before the bound. A name under `32=key`, `32=cap` or any other keyword is
    refused (`BumpError::CutOutsideLog`, `ndn_cert::check_cut`).

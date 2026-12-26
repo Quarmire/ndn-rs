@@ -138,7 +138,7 @@ tops)`** gives the full Names `N+1`'s cut lists by CutExact: RK3's tops, then ev
 cross forwarders as content; `FixRequest` 71, nothing signed, past 48 KiB of entries (one
 context version is one packet; residual until pin 9's stream cuts); then sign `N+1`; RK7
 publish, `N+1` last. A K-signed list version stays readable as content (U3 authenticates it
-as `O`'s); a listed K-signed `pol` version keeps its body, out of force (policy.md A4).
+as `O`'s); a listed K-signed `pol` or `acl` version keeps its body, out of force (policy.md A4).
 
 ## 6. KeyOpener (`LocalOpener`, U0–U6; the first failure decides)
 

@@ -592,7 +592,8 @@ impl Dev {
     pub(crate) async fn sync_names(&self, from: &Dev, names: &[Name]) -> Vec<(Name, String)> {
         let mut envs: Vec<(u64, Name, Bytes)> = Vec::new();
         for full in names {
-            if self.objects.store().fetch(full).unwrap().is_some() {
+            // A copy forgotten here is taken again.
+            if crate::unforgotten(&self.objects, full).unwrap().is_some() {
                 continue;
             }
             let Some(w) = from.objects.store().fetch(full).unwrap() else {

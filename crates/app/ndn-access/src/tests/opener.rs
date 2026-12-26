@@ -1,16 +1,23 @@
-//! ao1 (U0–U6, the first failure decides) and ao2 (U3: a K-signed list version; a list
-//! version of another policy).
+//! ao1 (U0–U6, the first failure decides) and ao2 (U3: a K-signed list version, whatever
+//! order its policy, the revocation and the re-signed packet arrive in; a list version of
+//! another policy).
+
+use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_object::{Draft, KIND_ACL, Oid, Value, VersionName, envelope};
 use ndn_packet::Name;
+use ndn_policy::PolicyId;
 use ndn_refusal::NextStep::{AskOwner, FixRequest};
-use ndn_signer::{KeyOpener, Unwrapped};
+use ndn_refusal::Refused;
+use ndn_security::{Keyring, SignedTrustContext};
+use ndn_signer::{KeyOpener, OpenFuture, Unwrapped};
 
 use super::assert_reason;
 use super::world::*;
 use crate::lists::key_draft;
 use crate::wire::{KeyName, ListName, decode_wrapped, lid_of};
+use crate::{LocalOpener, Reissued};
 
 /// The `WRAPPED` of a key packet wire.
 fn wrapped_of(wire: &Bytes) -> [u8; 92] {
@@ -133,7 +140,10 @@ async fn ao1_u0_to_u6_each_step_fails_there() {
     unwrapped(&*bob.opener, &k_packet).await;
     let ctx = w.revoke_device("alice", "tablet", &[], |_| {});
     bob.adopt(&ctx);
-    assert_reason(shown(bob.opener.unwrap(&k_packet).await), AskOwner, 38);
+    // The same again: the first forgot the revoked packet here (A4), which changes nothing.
+    for _ in 0..2 {
+        assert_reason(shown(bob.opener.unwrap(&k_packet).await), AskOwner, 38);
+    }
 
     // U3 refused: a key packet naming another policy (`notes`) under `photos`' list → 65.
     let other_policy = sign_packets(&laptop, &[(&l, bob_tag, wrapped_of(&good), &pv2)]).await;
@@ -165,8 +175,25 @@ async fn ao1_u0_to_u6_each_step_fails_there() {
     let _ = p2;
 }
 
-#[tokio::test]
-async fn ao2_a_k_signed_list_version_still_gives_t_pub() {
+/// The owner's re-key after her tablet (K) changed `photos`' list and was revoked.
+struct Rekeyed {
+    w: World,
+    phone: Dev,
+    /// A reader's device that recorded A before the revocation.
+    bob: Dev,
+    p: PolicyId,
+    pv2: VersionName,
+    /// The K-signed list version A.
+    ka: Name,
+    re: Reissued,
+}
+
+/// Bob records A and holds `N+1`, then everything the root has. `k_last`: K's policy
+/// version is the last of the policy's to reach him, else the first (by Name, as `take`
+/// sorts them, either comes up at random). `judged_first`: Bob reads the policy between
+/// `N+1` and the root's checkpoint and packets.
+async fn rekeyed(k_last: bool, judged_first: bool) -> Rekeyed {
+    set_clock(1_000_000);
     let mut w = World::new().await;
     let phone = w.device("alice", "phone").await; // the root device
     let tablet = w.device("alice", "tablet").await;
@@ -187,7 +214,18 @@ async fn ao2_a_k_signed_list_version_still_gives_t_pub() {
         .unwrap();
     let ka = kc.version.name().clone();
     phone.take(&tablet, &w.ns("alice")).await;
-    bob.take(&tablet, &w.ns("alice")).await;
+    let by_k = full(&tablet, kc.policy.name());
+    let (by_k, rest): (Vec<Name>, Vec<Name>) = tablet
+        .objects
+        .store()
+        .held(&w.ns("alice"))
+        .into_iter()
+        .partition(|f| *f == by_k);
+    let order = if k_last { [rest, by_k] } else { [by_k, rest] };
+    for names in &order {
+        assert!(bob.sync_names(&tablet, names).await.is_empty());
+    }
+    bob.refresh().await;
     // RK1, RK3, RK4 on the root: K's pre-bound packets re-signed; then N+1.
     set_clock(3_000_000);
     let tablet_key = w.p("alice").device("tablet").clone();
@@ -206,7 +244,123 @@ async fn ao2_a_k_signed_list_version_still_gives_t_pub() {
     phone.adopt(&ctx);
     // The device that recorded A (before the revocation).
     bob.adopt(&ctx);
+    if judged_first {
+        bob.policy.policy_heads(&p).await.unwrap();
+    }
     assert!(bob.sync(&phone, &w.ns("alice")).await.is_empty());
+    Rekeyed {
+        w,
+        phone,
+        bob,
+        p,
+        pv2,
+        ka,
+        re,
+    }
+}
+
+#[tokio::test]
+async fn ao2_a_reader_keeps_the_list_a_re_signed_packet_names_in_every_order() {
+    for k_last in [true, false] {
+        for judged_first in [true, false] {
+            let r = rekeyed(k_last, judged_first).await;
+            let at = format!("k_last {k_last}, judged_first {judged_first}");
+            assert!(r.bob.holds(&r.re.resigned[0]), "{at}");
+            let l = ListName::parse(&r.ka).unwrap();
+            let got = r
+                .bob
+                .access
+                .open_list(&l, |_| panic!("{at}: Bob holds a packet"))
+                .await;
+            match got {
+                Ok(crate::Got::Yes(_)) => {}
+                Ok(crate::Got::Want(want)) => panic!("{at}: Bob lacks {want:?}"),
+                Err(e) => panic!("{at}: {e:?}"),
+            }
+        }
+    }
+}
+
+/// A `KeyOpener` whose first unwrap finds a new context just adopted (it arrived while an
+/// open was under way).
+struct Arriving {
+    inner: Arc<LocalOpener>,
+    keyring: Arc<Keyring>,
+    ctx: Arc<SignedTrustContext>,
+}
+
+impl KeyOpener for Arriving {
+    fn unwrap<'a>(&'a self, packet: &'a Bytes) -> OpenFuture<'a, Result<Unwrapped, Refused>> {
+        let held = self.keyring.held(self.ctx.namespace()).unwrap();
+        if held.version() < self.ctx.version() {
+            self.keyring
+                .adopt_update_from(&held, Arc::clone(&self.ctx))
+                .unwrap();
+        }
+        self.inner.unwrap(packet)
+    }
+    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
+        self.inner.tags(t_pub)
+    }
+}
+
+/// A revocation that arrives while a person's copies are tried forgets the revoked key's
+/// other copies: they are passed over, and the answer is the revocation (`AskOwner` 38), not
+/// "forgotten here; fetch it again".
+#[tokio::test]
+async fn ao2_copies_forgotten_while_they_are_tried_are_not_held() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = laptop.create("photos", &[]).await;
+    tablet.take(&laptop, &w.ns("alice")).await;
+    let kc = tablet
+        .access
+        .create_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    let l = ListName::parse(kc.version.name()).unwrap();
+    let spec = w.device("bob", "laptop").await.spec.clone();
+    let ctx = w.revoke_device("alice", "tablet", &[], |_| {});
+    let keyring = Arc::clone(&spec.keyring);
+    let wrap = |inner: Arc<LocalOpener>| {
+        Arc::new(Arriving {
+            inner,
+            keyring: Arc::clone(&keyring),
+            ctx: Arc::clone(&ctx),
+        }) as Arc<dyn KeyOpener>
+    };
+    let bob = Dev::build_with(spec, Some(&wrap)).await;
+    // Two copies by K under Bob's tag.
+    let acl = list_acl(&tablet, kc.version.name()).await;
+    let tag = bob.opener.tags(&acl.tag_key).await.unwrap()[0];
+    let first = tablet.versions(&l.key_prefix(&tag)).remove(0);
+    let wrapped = wrapped_of(&tablet.wire(&first));
+    let pv = tablet.head(&p).await;
+    sign_packets(&tablet, &[(&l, tag, wrapped, &pv)]).await;
+    bob.take(&tablet, &w.ns("alice")).await;
+    assert_eq!(bob.versions(&l.key_prefix(&tag)).len(), 2);
+    let e = bob
+        .access
+        .open_own(&l, &acl)
+        .await
+        .map(|_| "no refusal")
+        .unwrap_err();
+    assert!(crate::is(&e, AskOwner, 38), "{e:?}");
+    assert!(bob.versions(&l.key_prefix(&tag)).is_empty(), "forgotten");
+}
+
+#[tokio::test]
+async fn ao2_a_k_signed_list_version_still_gives_t_pub() {
+    let Rekeyed {
+        w,
+        phone,
+        bob,
+        p,
+        pv2,
+        ka,
+        re,
+    } = rekeyed(true, false).await;
     let (resigned, wire) = own_packet(&bob, &*bob.opener, &ka).await.unwrap();
     assert!(
         re.resigned.contains(&resigned),

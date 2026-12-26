@@ -154,13 +154,15 @@ cached. A verdict is a pure function of the held set, trust and source state and
   evicts a `pol` tombstone), past that a **verified-Name set** of 4,096 per (`O`, key, kind),
   oldest out (manifest Names never evicted; awaited Names pinned, ≤ 4,096 pins). Conversion
   forgets every held copy; a re-sent copy of a tombstoned Name stays a tombstone (no second
-  count). A `pol` tombstone keeps its `P_ACL` (J1). An `acl` envelope keeps its body when this
-  device recorded it before its key's mark, or when an authenticated reference names it (the
-  `P_ACL` of an in-force version, or the `<A vd>` of a held in-force key packet), checked at
-  every copy and conversion, so a tombstoned list's next copy is kept whole once a reference
-  is held. A `pol` envelope keeps its body when the key's revocation cut lists that copy's
-  full Name in its exact list (SHAPES-DATA-CORE §13.4 RK6), at conversion and on admit; it
-  stays out of force (K4) and step 4 resolves it as any held version of a revoked key.
+  count). A `pol` tombstone keeps its `P_ACL` (J1). A `pol` or `acl` envelope keeps its body
+  when the key's revocation cut lists that copy's full Name in its exact list
+  (SHAPES-DATA-CORE §13.4 RK6), at conversion and on admit; it stays out of force (K4) and
+  step 4 resolves such a `pol` version as any held version of a revoked key. An `acl` envelope
+  also keeps its body when this device recorded it before its key's mark, or when an
+  authenticated reference names it (the `P_ACL` of an in-force version, or the `<A vd>` of a
+  held in-force key packet), checked at every copy and conversion against what is in force
+  once the revocation is held (never a version the revocation put out of force), so a
+  tombstoned list's next copy is kept whole once a reference is held.
   `O`'s root device keeps the bodies of a key it marked, held at the mark, until a
   `done` record (one per `ratify` run and `p`) names that key for every policy `O` owns, then
   converts them (`acl` and `key` bodies after `reissued`; pre-bound `pol` bodies once a held

@@ -1,4 +1,4 @@
-//! pw3, pj9, pj10, pa58, pa59: access lists in `ndn-policy` (stage 4): `P_ACL`'s owner,
+//! pw3, pj9, pj10, pa58, pa59, pa61: access lists in `ndn-policy` (stage 4): `P_ACL`'s owner,
 //! the sealed-version step (J1), step 4's scope for data kinds only, lists and `P_KEEP` in
 //! merges (P1, P2), and A4 extended to `acl` and `key`.
 
@@ -528,6 +528,70 @@ async fn pa59_a4_extended_to_acl_and_key() {
 #[ignore = "release mode at Caps::DEFAULT: cargo test --release -p ndn-policy --lib -- --ignored default_caps"]
 async fn pa59_at_default_caps() {
     a4_extended(Caps::DEFAULT).await;
+}
+
+/// pa61, A4: whether a revoked key's list version keeps its body is read from what is in
+/// force once the revocation is held and from the key's signed cut, never from whether the
+/// policy's authority was looked at between the last admission and the revocation (`settled`).
+#[tokio::test]
+async fn pa61_what_keeps_a_revoked_key_s_list_is_the_same_in_every_order() {
+    let s = setup().await;
+    let S { pp, owner, p, .. } = &s;
+    let laptop = Device::new(pp, &pp.k1).await;
+    laptop.take(&[s.pv_wire()]).await;
+    let ak = list(&laptop, p, &s.pv, Vec::new(), b"k").await;
+    let akw = laptop.wire(ak.name());
+    let pk = laptop.change(p, listed(&[&pp.bob], Some(&ak))).await;
+    owner.take(std::slice::from_ref(&akw)).await;
+    let h = owner.change(p, listed(&[&pp.bob], Some(&ak))).await;
+    let unlisted = std::sync::Arc::new(revoking(&pp.o_root, 2, &pp.k1, &[]));
+    let cut_lists = std::sync::Arc::new(revoking(
+        &pp.o_root,
+        2,
+        &pp.k1,
+        &[full(&laptop.objects, &ak)],
+    ));
+    // The policy version naming the list, the revocation, whether the body stays.
+    let cases = [
+        (
+            "an in-force version names it",
+            owner.wire(h.name()),
+            &unlisted,
+            true,
+        ),
+        (
+            "only the revoked key's own version names it",
+            laptop.wire(pk.name()),
+            &unlisted,
+            false,
+        ),
+        (
+            "the key's cut lists it",
+            laptop.wire(pk.name()),
+            &cut_lists,
+            true,
+        ),
+    ];
+    for (why, naming, ctx, kept) in cases {
+        for settled in [false, true] {
+            let d = Device::new(pp, &pp.k3).await;
+            d.take(&[s.pv_wire(), akw.clone(), naming.clone()]).await;
+            if settled {
+                d.policy.policy_heads(p).await.unwrap();
+            }
+            d.adopt(ctx.clone());
+            let v = d.policy.authenticated_owner(&ak).await;
+            assert_eq!(valid(&v), kept, "{why}, settled {settled}: {v:?}");
+            assert!(!valid(&d.judge(&ak).await), "{why}: never in force");
+        }
+    }
+    // A late joiner keeps a listed copy before anything in force names it.
+    let late = Device::new(pp, &pp.k3).await;
+    late.adopt(cut_lists);
+    late.take(&[s.pv_wire()]).await;
+    assert!(matches!(late.admit(&akw).await, Ok(Admitted::Stored(_))));
+    assert!(valid(&late.policy.authenticated_owner(&ak).await));
+    refused(&late.judge(&ak).await, AskOwner, 38);
 }
 
 /// pa58, P1: a merge whose parents name `A′` and another list `B` passes with `P_ACL` = `A′`

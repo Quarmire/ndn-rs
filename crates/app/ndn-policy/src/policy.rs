@@ -855,6 +855,21 @@ impl Policy {
             .any(|(d, ns)| d == *key && ns.contains(full))
     }
 
+    /// The full Names the revocations of `signer`'s key for `owner` re-admit exactly: a
+    /// revoked key's list version so listed keeps its body as content, still out of force
+    /// (§13.4 RK6, D4.7).
+    fn readmitted(&self, owner: &Name, signer: &Signer) -> HashSet<Name> {
+        self.revocations(signer, owner)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| match r {
+                Revocation::Revoked { exact, .. } => Some(exact),
+                Revocation::NotRevoked => None,
+            })
+            .flatten()
+            .collect()
+    }
+
     /// Whether a held revocation cut of `key` lists any `pol` version of `owner`: the
     /// owner's run has signed RK6 for it.
     fn cut_signed(&self, owner: &Name, key: &[u8; 32]) -> bool {
@@ -1121,19 +1136,19 @@ impl Policy {
                     st.verified.contains_key(&name),
                 )
             };
-            // A revoked key's list version keeps its body when recorded before the key's
-            // bound or named by an authenticated reference (checked again at every copy, so
-            // a tombstone's next copy is taken whole once a reference arrives); its `pol`
-            // version, when the key's revocation cut lists this copy's full Name (§13.4
-            // RK6). Either stays out of force (K4).
+            // A revoked key's list or `pol` version keeps its body when the key's
+            // revocation cut lists this copy's full Name (§13.4 RK6); a list version also
+            // when recorded before the key's bound or named by an authenticated reference
+            // (checked again at every copy, so a tombstone's next copy is taken whole once a
+            // reference arrives). Either stays out of force (K4).
+            let full = || name.clone().append_implicit_digest(copy.0);
             let whole = revoked
                 && match env.kind {
-                    KIND_ACL => self.keeps_list(&p, &name, &signer).await,
-                    KIND_POL => self.cut_keeps(
-                        &w,
-                        &signer.key_digest,
-                        &name.clone().append_implicit_digest(copy.0),
-                    ),
+                    KIND_ACL => {
+                        self.readmitted(&w, &signer).contains(&full())
+                            || self.keeps_list(&p, &name, &signer).await
+                    }
+                    KIND_POL => self.cut_keeps(&w, &signer.key_digest, &full()),
                     _ => false,
                 };
             if revoked && verified && !whole {
@@ -1320,8 +1335,9 @@ impl Policy {
         Admitted::Verified(env.name)
     }
 
-    /// A4: whether a revoked key's list version `a` of `p` keeps its body: this device
-    /// recorded it before its key's bound, or an authenticated reference names it.
+    /// A4: whether a revoked key's list version `a` of `p`, not listed by the key's cut,
+    /// keeps its body: this device recorded it before its key's bound, or an authenticated
+    /// reference names it.
     async fn keeps_list(&self, p: &PolicyId, a: &Name, signer: &Signer) -> bool {
         if self.pre_bound(signer, a) {
             return true;
@@ -1729,7 +1745,7 @@ impl Policy {
             {
                 self.st().full_recomputes += 1;
             }
-            self.convert(p, &revoked);
+            self.release(p, &revoked);
         }
         let mut st = self.st();
         let mut a = st.auth.remove(p).unwrap_or_default();
@@ -1772,6 +1788,7 @@ impl Policy {
             }
             a.st7.insert(n.clone(), r);
         }
+        let converting = full.then(|| revoked.clone());
         a.revoked = revoked;
         a.fp = fp;
         a.computed = true;
@@ -1789,14 +1806,60 @@ impl Policy {
             a.heads = None;
         }
         st.auth.insert(p.clone(), a);
+        drop(st);
+        // After the in-force set: what keeps a list version is a reference in force now, not
+        // one in force when `p` was last looked at, which would depend on arrival order.
+        if let Some(revoked) = converting {
+            self.convert(p, &revoked);
+        }
+    }
+
+    /// Drop the tombstones and verified Names of `p`'s keys no longer revoked: a body is
+    /// fetched again when wanted.
+    fn release(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
+        let mut st = self.st();
+        let mut ops = Vec::new();
+        let gone: Vec<Name> = a4_names(&st, p)
+            .filter_map(|n| st.vers.get(n))
+            .filter(|v| {
+                matches!(v.body, Body::Tomb)
+                    && !revoked
+                        .get(&v.signer.key_digest)
+                        .is_some_and(Option::is_some)
+            })
+            .map(|v| v.v.name().clone())
+            .collect();
+        for n in gone {
+            unindex(&mut st, &n);
+            ops.extend(uncount_tomb(&mut st, &n));
+            ops.push(StoreOp::Remove(key("idx", Some(&n))));
+        }
+        if !revoked.values().any(Option::is_some) {
+            let gone: Vec<Name> = st
+                .verified
+                .iter()
+                .filter(|(_, v)| v.owner == p.owner)
+                .map(|(n, _)| n.clone())
+                .filter(|n| n.has_prefix(&p.owner))
+                .collect();
+            for n in gone {
+                if let Some(v) = st.verified.get(&n)
+                    && !self.revoked_any(&v.signer.clone(), &p.owner)
+                {
+                    ops.extend(unverify(&mut st, &n));
+                }
+            }
+        }
+        drop(st);
+        self.put_record(ops);
     }
 
     /// Reduce the held `pol`, `acl` and `key` envelopes of `p` signed by revoked keys to
     /// tombstones (in admission order, each kind under its own cap; past it, verified Names,
-    /// every copy forgotten), and drop those of keys no longer revoked. A list version
-    /// recorded before its key's bound or named by an authenticated reference keeps its
-    /// body; so does a `pol` version whose full Name the key's revocation cut lists (§13.4
-    /// RK6). `O`'s root device keeps the bodies of a key it marked until the flow naming
+    /// every copy forgotten). A list or `pol` version whose full Name the key's revocation
+    /// cut lists keeps its body (§13.4 RK6); so does a list version recorded before its
+    /// key's bound or named by an authenticated reference (`p`'s in-force set is up to
+    /// date). `O`'s root device keeps the bodies of a key it marked until the flow naming
     /// that key is done for every policy `O` owns (`ratify`'s `Kpre` and `not_adopted`, A4;
     /// the re-signing of key packets), and the key's pre-bound `pol` bodies until a held
     /// revocation cut of the key lists `pol` versions (RK6 signed); a body arriving after
@@ -1832,46 +1895,35 @@ impl Policy {
                     .all(|q| done.is_some_and(|d| d.contains(q)))
             })
             .collect();
-        let mut vs: Vec<(u64, Name, [u8; 32], bool, u64)> = st
-            .pols
-            .get(p)
-            .into_iter()
-            .flatten()
-            .chain(
-                st.lists
-                    .get(p)
-                    .into_iter()
-                    .flat_map(|m| m.values().flat_map(|x| x.names.iter())),
-            )
+        let mut vs: Vec<(u64, Name, [u8; 32], u64)> = a4_names(&st, p)
             .filter_map(|n| st.vers.get(n))
-            .map(|v| {
-                (
-                    v.at,
-                    v.v.name().clone(),
-                    v.signer.key_digest,
-                    matches!(v.body, Body::Tomb),
-                    v.kind,
-                )
+            .filter(|v| {
+                let k = &v.signer.key_digest;
+                !matches!(v.body, Body::Tomb)
+                    && revoked.get(k).is_some_and(Option::is_some)
+                    && !kept.contains(k)
+                    // `acl` and `key` bodies stay past `ratify` until RK4 re-signed them
+                    // (`reissued`).
+                    && (v.kind == KIND_POL || !rk4.contains(k))
             })
+            .map(|v| (v.at, v.v.name().clone(), v.signer.key_digest, v.kind))
             .collect();
         vs.sort();
         let mut ops = Vec::new();
-        for (_, n, k, tomb, kind) in vs {
-            let is_revoked = revoked.get(&k).is_some_and(Option::is_some);
-            if tomb && !is_revoked {
-                // No longer revoked: the tombstone goes; the body is fetched when wanted.
-                unindex(&mut st, &n);
-                ops.extend(uncount_tomb(&mut st, &n));
-                ops.push(StoreOp::Remove(key("idx", Some(&n))));
-                continue;
-            }
-            // `acl` and `key` bodies stay past `ratify` until RK4 re-signed them (`reissued`).
-            if tomb || !is_revoked || kept.contains(&k) || (kind != KIND_POL && rk4.contains(&k)) {
-                continue;
-            }
+        let mut readmitted: HashMap<[u8; 32], HashSet<Name>> = HashMap::new();
+        for (_, n, k, kind) in vs {
             if let Some(v) = st.vers.get(&n)
                 && match kind {
-                    KIND_ACL => self.pre_bound(&v.signer, &n) || self.referenced(&st, p, &n),
+                    KIND_ACL => {
+                        let exact = readmitted
+                            .entry(k)
+                            .or_insert_with(|| self.readmitted(&p.owner, &v.signer));
+                        v.copies
+                            .iter()
+                            .any(|c| exact.contains(&n.clone().append_implicit_digest(c.0)))
+                            || self.pre_bound(&v.signer, &n)
+                            || self.referenced(&st, p, &n)
+                    }
                     KIND_POL => {
                         (rk6.contains(&k) && self.pre_bound(&v.signer, &n))
                             || v.copies.iter().any(|c| {
@@ -1913,22 +1965,6 @@ impl Policy {
                 drop(st);
                 self.verify_name(&mut self.st(), &n, p.owner.clone(), v.signer, p, kind);
                 st = self.st();
-            }
-        }
-        if !revoked.values().any(Option::is_some) {
-            let gone: Vec<Name> = st
-                .verified
-                .iter()
-                .filter(|(_, v)| v.owner == p.owner)
-                .map(|(n, _)| n.clone())
-                .filter(|n| n.has_prefix(&p.owner))
-                .collect();
-            for n in gone {
-                if let Some(v) = st.verified.get(&n)
-                    && !self.revoked_any(&v.signer.clone(), &p.owner)
-                {
-                    ops.extend(unverify(&mut st, &n));
-                }
             }
         }
         drop(st);
@@ -2801,6 +2837,16 @@ fn packet_list(v: &VersionName) -> Option<Name> {
             .append_component(NameComponent::keyword(Bytes::from_static(b"acl")))
             .append_component(NameComponent::generic(Bytes::copy_from_slice(&v.root().0)))
             .append_component(NameComponent::new(VERSION_DIGEST, vd.value.clone())),
+    )
+}
+
+/// The held `pol`, `acl` and `key` versions of `p` (what A4 reduces), tombstones included.
+fn a4_names<'a>(st: &'a State, p: &PolicyId) -> impl Iterator<Item = &'a Name> {
+    st.pols.get(p).into_iter().flatten().chain(
+        st.lists
+            .get(p)
+            .into_iter()
+            .flat_map(|m| m.values().flat_map(|x| x.names.iter())),
     )
 }
 
