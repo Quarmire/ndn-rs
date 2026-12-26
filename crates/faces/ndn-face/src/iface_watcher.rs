@@ -81,7 +81,9 @@ async fn watch_interfaces_linux(
     }
 
     let owned: OwnedFd = unsafe { std::os::unix::io::FromRawFd::from_raw_fd(fd) };
-    let async_fd = match AsyncFd::new(owned) {
+    // SAFETY: the `AsyncFd` owns the open descriptor, and nothing replaces or closes it before
+    // the `AsyncFd` is dropped.
+    let async_fd = match unsafe { AsyncFd::register(owned) } {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(target: "face.system", error=%e, "failed to register netlink fd with tokio");

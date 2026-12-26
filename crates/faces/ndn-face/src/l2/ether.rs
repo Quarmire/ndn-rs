@@ -60,7 +60,9 @@ impl NamedEtherFace {
         let fd = open_packet_socket(ifindex, NDN_ETHERTYPE)?;
 
         let ring = setup_packet_ring(fd.as_raw_fd())?;
-        let socket = AsyncFd::new(fd)?;
+        // SAFETY: the `AsyncFd` owns the open descriptor, and nothing replaces or closes it
+        // before the `AsyncFd` is dropped.
+        let socket = unsafe { AsyncFd::register(fd)? };
 
         Ok(Self::with_port(
             id,

@@ -214,7 +214,9 @@ impl NdrvSocket {
 
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
 
-        let socket = AsyncFd::new(fd)?;
+        // SAFETY: the `AsyncFd` owns the open descriptor, and nothing replaces or closes it
+        // before the `AsyncFd` is dropped.
+        let socket = unsafe { AsyncFd::register(fd)? };
         Ok(Self {
             socket,
             iface,

@@ -165,8 +165,9 @@ ndn-pair-code = { path = "crates/security/ndn-pair-code" }
 ndn-mgmt     = { path = "crates/forwarding/ndn-mgmt" }
 ndn-observability = { path = "crates/platform/ndn-observability" }
 
-# Core async runtime — individual crates enable only the features they need
-tokio      = { version = "1.44", default-features = false }
+# Core async runtime — individual crates enable only the features they need.
+# 1.53.3 is the first with `AsyncFd::register`; older ones are unsound (RUSTSEC-2026-0386).
+tokio      = { version = "1.53.3", default-features = false }
 tokio-util = { version = "0.7.17", default-features = false }
 
 # Zero-copy byte buffers (no default features — crates opt in to bytes/std explicitly)
