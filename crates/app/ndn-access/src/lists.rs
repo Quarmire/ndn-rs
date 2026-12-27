@@ -824,7 +824,8 @@ impl Access {
     }
 
     /// L6: the prefixes this device registers: `/<O>/32=key/<lid>` and `/<O>/32=acl/<lid>`
-    /// of each list of each policy its person owns, writes under, or reads.
+    /// of each list of each policy its person owns or writes under. Not of those it only
+    /// reads: answering for a list would show that this person reads it.
     pub async fn serve_prefixes(&self) -> Result<Vec<Name>, Refused> {
         let me = self.person().clone();
         let mut out = BTreeSet::new();
@@ -832,8 +833,7 @@ impl Access {
             let Ok(heads) = self.heads(&p).await else {
                 continue;
             };
-            let acls: Vec<Name> = Access::acls(&heads).into_iter().flatten().collect();
-            if acls.is_empty() {
+            if heads.iter().all(|(_, b)| b.acl.is_none()) {
                 continue;
             }
             let mine = p.owner == me
@@ -842,18 +842,7 @@ impl Access {
                     .members(&p)
                     .await
                     .is_ok_and(|m| m.writers.contains(&me));
-            let reads = || async {
-                for acl in &acls {
-                    if let Ok(a) = ListName::parse(acl)
-                        && let Ok(Got::Yes(_)) =
-                            self.open_list(&a, |_| refusal::grant_missing("")).await
-                    {
-                        return true;
-                    }
-                }
-                false
-            };
-            if mine || reads().await {
+            if mine {
                 let lid = lid_of(&p);
                 out.insert(crate::wire::key_list_prefix(&p.owner, &lid));
                 out.insert(list_prefix(&p.owner, &lid));

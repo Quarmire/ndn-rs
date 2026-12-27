@@ -108,7 +108,8 @@ tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`
   (`Readers.agreed`; a concurrent removal is never undone) and the additions only some carry
   (`Readers.confirm`, never counted as readers).
 - **L6 `serve_prefixes()`**: `/<O>/32=key/<lid>` and `/<O>/32=acl/<lid>` of each list of each
-  policy this person owns, writes under, or reads.
+  policy this person owns or writes under; none for one it only reads, since a device that
+  answers for a list shows that its person reads it.
 - **L7 `stale(p)`**: a list version is stale when its signer is revoked (`judge` gives
   `AskOwner` 38) or a key Name its `A_READERS` records is revoked in that person's newest held
   context: Name comparisons only. `refresh_targets()` lists the persons whose contexts must be
@@ -245,9 +246,7 @@ refusals ([next-step.md](next-step.md) §6).
   a writer may name an older list-less policy version. R4o a reader may make lists stale at will
   by rotating. R4p between RK3 and RK5 a checkpoint restates one list. R4q one asker can use up a
   relay face's ask budget (only delays forgetting). R4r the root lost between RK5 and RK6 leaves
-  lists wrapped to an unlisted `E′`. R4s L6's registration of `/<O>/32=key/<lid>` by a reader's
-  device links that device to the list for anyone who sees prefix announcements (against D4.5
-  and D4.6's hiding).
+  lists wrapped to an unlisted `E′`. R4s is closed by L6: a reader's device registers nothing.
 - P1 is enforced when this device signs a merge (`Policy::change`); another device's merge is
   judged by its signature and authority, not re-checked for P1 (`O`'s own devices are trusted
   for authority until revoked).

@@ -449,7 +449,7 @@ async fn al4_concurrent_lists_intersect_and_serving() {
     );
     let _ = tops;
 
-    // L6: owner, writer, reader, stranger.
+    // L6: owner and writer; a reader's device stays out of sight (D5.10), as a stranger's.
     let lid = crate::lid_of(&p);
     let want = vec![
         key_list_prefix(&w.ns("alice"), &lid),
@@ -469,9 +469,17 @@ async fn al4_concurrent_lists_intersect_and_serving() {
         want_sorted,
         "writer"
     );
-    assert_eq!(
-        bob.access.serve_prefixes().await.unwrap(),
-        want_sorted,
+    assert!(
+        bob.access
+            .open_list(&crate::ListName::parse(m.version.name()).unwrap(), |_| {
+                panic!("Bob holds a packet")
+            })
+            .await
+            .is_ok(),
+        "Bob reads the list"
+    );
+    assert!(
+        bob.access.serve_prefixes().await.unwrap().is_empty(),
         "reader"
     );
     assert!(
