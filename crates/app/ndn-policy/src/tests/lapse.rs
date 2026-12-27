@@ -316,6 +316,26 @@ async fn pc8b_what_waits_for_a_new_certificate_is_left_out_by_name() {
     assert!(cut.left_out.is_empty() && !cut.cuts.is_empty());
 }
 
+/// She enrols another device and writes once: that key has no record before the bound, so
+/// nothing of it is kept, and it doesn't stop the removal.
+#[tokio::test]
+async fn pc8b_a_new_key_stops_no_removal() {
+    let w = world().await;
+    let (m, root) = (&w.pp.mallory, &w.pp.roots["mallory"]);
+    let d = w.device(false).await;
+    let new = Key::new("/mallory/member/e/KEY/2", 48);
+    d.certs.insert(new.certified_by(root, 0, u64::MAX));
+    let (v, wire) = Pen::new(&new).data(&w.pv, &w.o, b"late").await;
+    d.take(&w.wires(0..5)).await;
+    d.take(&[wire]).await;
+    assert!(valid(&d.judge(&v).await));
+    w.end(&d);
+    let cut = d.policy.removal_cut(&w.p, &m.person(), before(END)).await;
+    let cut = cut.unwrap();
+    assert_eq!(cut.cuts, w.removal(5).cuts);
+    assert_eq!(cut.dropped, vec![stream(&new, &w.p.pid, 0)]);
+}
+
 /// What a thief of the ended key signs now: nothing of it is taken, or listed by a later cut.
 #[tokio::test]
 async fn pc8c_nothing_signed_after_the_end_is_taken() {

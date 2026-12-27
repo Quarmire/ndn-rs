@@ -622,19 +622,6 @@ async fn pc9_a_version_refused_for_good_is_no_longer_only_lapsed() {
     d.take(std::slice::from_ref(&other.1)).await;
     told(&d).await;
     refused(&d.judge(&bad.0).await, FixRequest, 39);
-    let cut = d
-        .policy
-        .removal_cut(
-            &w.p,
-            &n("/mallory"),
-            CutBound {
-                held_before_ms: Some(END),
-                upto: Vec::new(),
-            },
-        )
-        .await;
-    // Her second key is alive and has no record: name both streams instead.
-    assert!(cut.is_err());
     let upto = [m, &second].map(|k| (super::authority::stream(k, &w.p.pid, 0), 9));
     let cut = d
         .policy

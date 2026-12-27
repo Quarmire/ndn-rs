@@ -270,8 +270,15 @@ impl Access {
         }
         self.none_removed(p, &readers).await?;
         let own = self.own_current().await?;
-        self.change_with(p, &heads, &readers, own, Vec::new(), None, |_| Ok(()))
-            .await
+        // A head that may not be merged yet may name a list all the same.
+        let added_again = self.added_again(p, &readers).await?;
+        let changed = self
+            .change_with(p, &heads, &readers, own, Vec::new(), None, |_| Ok(()))
+            .await?;
+        Ok(Changed {
+            added_again,
+            ..changed
+        })
     }
 
     /// No reader of a new list is named by a head's removal that no readmit lifts (`AskOwner`
@@ -334,7 +341,8 @@ impl Access {
     /// First the host looks at what is still owed of the collection (ndn-notice's
     /// `Status::owed`), which this device can't know of, and calls `Policy::removal_cut` with
     /// this `bound`; it shows the owner its `left_out` and `dropped`: those versions are lost to
-    /// everyone. `leave_out`: the ones of `left_out` the owner agreed to lose. A standing
+    /// everyone; and it calls this at once, without waiting in between. `leave_out`: the ones of
+    /// `left_out` the owner agreed to lose. A standing
     /// removal is never cut again, so while any other is left out nothing is signed
     /// (`RetryLater` 69). What is `dropped` is only reported: a writer with more streams than
     /// a cut has room for could otherwise never be removed.

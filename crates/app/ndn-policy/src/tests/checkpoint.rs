@@ -1506,6 +1506,34 @@ async fn pa46_ratify_keeps_heads_with_conflicting_entries_apart() {
     );
 }
 
+/// The same two heads once a fresh fetch lets both be merged: no union carries both entries, so
+/// a change goes above one, the other stays beside it, and both removals stand.
+#[tokio::test]
+async fn pa46_conflicting_entries_freeze_no_policy() {
+    let f = flow().await;
+    let phone = Device::new(&f.pp, &f.pp.k2).await;
+    phone.take(&[f.w(&f.pv)]).await;
+    let bob = Pen::new(&f.pp.bob);
+    let (b1, b1w) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"1").await;
+    let st = stream(&f.pp.bob, &f.p.pid, 0);
+    let one = with_removal(body(&[&f.pp.mallory]), removal("/bob", 1, None));
+    let pl = f.laptop.change(&f.p, one).await;
+    let cut = removal("/bob", 1, Some((st, 1, &b1, &b1w)));
+    let other = with_removal(body(&[&f.pp.mallory]), cut);
+    let pp2 = phone.change(&f.p, other).await;
+    f.root.take(&[f.w(&pl), phone.wire(pp2.name())]).await;
+    f.root.fresh().await;
+    let (parents, mut b) = f.root.policy.merge_base(&f.p).await.unwrap();
+    assert_eq!(parents.len(), 1);
+    b.writers.push(n("/carol"));
+    b.writers.sort();
+    let v = f.root.change(&f.p, b).await;
+    let heads = f.root.policy.policy_heads(&f.p).await.unwrap();
+    assert!(heads.len() == 2 && heads.contains(&v), "{heads:?}");
+    let m = f.root.policy.members(&f.p).await.unwrap();
+    assert_eq!(m.removed, vec![n("/bob")]);
+}
+
 /// Two heads readmit (Bob, rid 1) from 129 streams each: their union's 258 `FROM` is over
 /// 256, so `ratify` keeps them apart (L4).
 #[tokio::test]

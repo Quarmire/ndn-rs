@@ -683,7 +683,8 @@ impl Policy {
     /// The host looks first at what is still owed of the collection (ndn-notice's
     /// `Status::owed`), and shows the owner `left_out` and `dropped` before they sign: those
     /// versions are lost to everyone, also ones that a new certificate would have made count.
-    /// Neither refuses the removal here, or a writer could make itself irremovable.
+    /// Neither refuses the removal here, or a writer could make itself irremovable. What comes
+    /// in between is in neither, so they sign what this answered without waiting.
     pub async fn removal_cut(
         &self,
         p: &PolicyId,
@@ -726,6 +727,7 @@ impl Policy {
             ended
         };
         let mut always: HashSet<[u8; 32]> = HashSet::new();
+        let mut unrecorded: HashSet<Name> = HashSet::new();
         let recorded: Option<HashSet<Name>> = match bound.held_before_ms {
             None => None,
             Some(ms) => {
@@ -741,12 +743,12 @@ impl Policy {
                     )));
                 }
                 let mut all = HashSet::new();
-                for k in keys {
+                for k in &keys {
                     let (cands, _) = self
                         .inner
                         .trust
                         .recorded(
-                            &k,
+                            k,
                             RecordBound {
                                 held_before_ms: Some(ms),
                             },
@@ -755,11 +757,16 @@ impl Policy {
                             refusal::bad_bound(format_args!("{k} has no record ({})", e.why))
                         })?;
                     if cands.is_empty() {
-                        return Err(refusal::bad_bound(format_args!(
-                            "{k} has no first-verified record before {ms}"
-                        )));
+                        unrecorded.insert(k.clone());
                     }
                     all.extend(cands.iter().map(|c| bare(&c.full_name)));
+                }
+                // One key without a record keeps nothing, or a device enrolled today would
+                // stop its person's removal; no key with one is a wrong bound.
+                if always.is_empty() && unrecorded.len() == keys.len() {
+                    return Err(refusal::bad_bound(format_args!(
+                        "no key of {person} has a first-verified record before {ms}"
+                    )));
                 }
                 Some(all)
             }
@@ -774,6 +781,10 @@ impl Policy {
                     .as_ref()
                     .is_none_or(|r| always.contains(&v.signer.key_digest) || r.contains(v.v.name()))
         };
+        let nothing_kept: BTreeSet<_> = (vs.iter())
+            .filter(|v| unrecorded.contains(&v.signer.key))
+            .map(|v| v.stream.clone())
+            .collect();
         // The copies standing removals name as tips: of several at one Name, theirs.
         let standing: HashSet<(Name, [u8; 32])> = self
             .head_bodies(p)
@@ -830,10 +841,10 @@ impl Policy {
         let (_, base) = self.merge_base(p).await?;
         let entry = person.encode_to_tlv().len() + 16 + 8;
         let room = POLICY_CORE_MAX.saturating_sub(base.core_len() + entry);
-        Ok(RemovalCut {
-            left_out: left_out.into_iter().collect(),
-            ..fit(cuts_from(kept), room)
-        })
+        let mut cut = fit(cuts_from(kept), room);
+        cut.dropped.extend(nothing_kept);
+        cut.left_out = left_out.into_iter().collect();
+        Ok(cut)
     }
 
     /// K3: K2's cuts of `key` (its stage 1c records under `bound`), for a trust-context

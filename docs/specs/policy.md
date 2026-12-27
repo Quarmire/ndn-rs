@@ -194,8 +194,9 @@ change a verdict, or now while something waits for no Name.
   the one it answered. **On `O`'s root device**, where new versions of the context are made, the
   host calls `refreshed` with the version it holds. **Any other host** must fetch past its own
   publisher and caches, or the device answers itself and the gate protects nothing.
-  `change` merges, in canonical Name order, ≤ 8 versions that fit one: the newest in-force ones
-  that may be merged, those no other such version comes after, and every head that may be: one
+  `change` merges, in canonical Name order, ≤ 8 versions that fit one, which carries every removal
+  of each byte for byte (two that differ in one entry stay beside each other): the newest in-force
+  ones that may be merged, those no other such version comes after, and every head that may be: one
   left out would stay a head for good. A head that may not be merged so
   holds back no change: the new version goes below it, to what it was made from, and stands
   beside it with nothing of it; removals count at once, and a change after the next fetch merges
@@ -281,8 +282,10 @@ change a verdict, or now while something waits for no Name.
   versions of the person under `p` that no other
   kept version names by `WPREV` are tips; runs = [1, tip wseq], coalesced. If the entry would
   break the wire bounds, tips are dropped lowest `WSEQ` first, then streams lowest key digest
-  first; `RemovalCut.dropped` names them, and what is dropped is refused. It is reported and
-  never refuses the removal: a writer must not make itself irremovable by writing much.
+  first; `RemovalCut.dropped` names them, and the streams of a key without a record before
+  `held_before_ms` while another key of the person has one; what is dropped is refused. It is
+  reported and never refuses the removal: a writer must not make itself irremovable by writing
+  much, or by enrolling a device.
 - **C5** `KeepPolicy` stays `Everything` in stage 3.
 
 ## 4a. What a removal keeps outlives the certificate
@@ -356,10 +359,11 @@ checkpoints and the revocation whose `exact` list carries every checkpoint top f
 
 `ratify` restates the heads (K-signed versions out of force) and `Kpre` (K's versions stage 1c
 recorded before `bound(K)`): removals and readmits as their union, writers as their union minus
-removed persons, scope from the first source, `P_ACL` the first any source names (other lists in
-`not_adopted`): a collection with a list never turns plain. `P_KEEP` by P2. Every key must be marked on this
-device first (else `FixRequest` 47, naming the key). It plans a tree of ≤ 8 parents per
-version; a version joins a group only if its union fits every per-version bound (`FROM` ≤ 256
+removed persons, scope from the first source, and of the lists the sources name the one that
+supersedes the others, else the first (other lists in `not_adopted`): an older one may list a
+reader dropped since, and a source without a list doesn't make the collection plain. `P_KEEP` by
+P2. Every key must be marked on this device first (else `FixRequest` 47, naming the key). It
+plans a tree of ≤ 8 parents per version; a version joins a group only if its union fits every per-version bound (`FROM` ≤ 256
 per readmit included) and carries each parent in `H` byte-identical (D3.4), so heads with
 conflicting same-(person, rid) entries stay apart, and nothing `judge` would refuse is signed.
 It signs the tree and returns `Ratified { checkpoints, not_adopted, tainted, record_full }`. It
@@ -427,6 +431,8 @@ impl Policy {
     pub async fn heads(&self, p, oid: &Name) -> Result<Heads, Refused>;
     pub async fn members(&self, p) -> Result<Members, Refused>;
     pub async fn removed(&self, p) -> Result<BTreeSet<Name>, Refused>;  // members' `removed`, also during a hold
+    pub fn signers(&self, p) -> Vec<Signer>;  // of its held versions, each key once
+    pub fn copies(&self, name: &Name) -> Vec<[u8; 32]>;  // those taken here, by implicit digest
     pub async fn removal_cut(&self, p, person, bound: CutBound) -> Result<RemovalCut, Refused>;
     pub async fn revocation_cut(&self, key, bound: RecordBound) -> Result<Vec<Cut>, Refused>;
     pub fn take_alerts(&self) -> Vec<PolicyAlert>;          // ≤ 64

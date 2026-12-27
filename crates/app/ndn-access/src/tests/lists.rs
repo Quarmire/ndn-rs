@@ -709,6 +709,38 @@ async fn al5_change_list_gives_nobody_let_go_a_key() {
     t.change_list(&p, readers(&all)).await.unwrap();
 }
 
+/// Heads that name a list and one made from it: their union names the newer, which a reader
+/// dropped since can't open. By chance the first would be it half the time, so eight of them.
+#[tokio::test]
+async fn al5_a_merge_names_the_newest_list() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    for i in 0..8 {
+        let (p, _) = laptop.create(&format!("p{i}"), &[w.ns("bob")]).await;
+        let two = readers(&[w.ns("bob"), w.ns("carol")]);
+        laptop.access.create_list(&p, two).await.unwrap();
+        tablet.take(&laptop, &w.ns("alice")).await;
+        // The tablet adds a writer, while the laptop drops Bob from the list.
+        let (_, mut b) = tablet.policy.merge_base(&p).await.unwrap();
+        b.writers.push(w.ns("dave"));
+        b.writers.sort();
+        let claim = tablet.claim(&p.pid).await;
+        tablet.policy.change(&claim, &p, b).await.unwrap();
+        let carol = readers(&[w.ns("carol")]);
+        let newest = laptop.access.change_list(&p, carol).await.unwrap().version;
+        laptop.take(&tablet, &w.ns("alice")).await;
+        laptop.fetched_fresh(&w.ns("alice"));
+        let (parents, b) = laptop.policy.merge_base(&p).await.unwrap();
+        assert_eq!(parents.len(), 2, "{i}");
+        assert_eq!(b.acl.as_ref(), Some(newest.name()), "{i}");
+        let claim = laptop.claim(&p.pid).await;
+        laptop.policy.change(&claim, &p, b).await.unwrap();
+        tablet.take(&laptop, &w.ns("alice")).await;
+        tablet.fetched_fresh(&w.ns("alice"));
+    }
+}
+
 /// A hold hides who is a member, not who was let go: no list gives them a key meanwhile.
 #[tokio::test]
 async fn al5_a_hold_gives_nobody_let_go_a_key() {

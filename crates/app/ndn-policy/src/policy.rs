@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::changes::{self, Needs};
 use crate::judge::{Pass, locator};
-use crate::lineage::{beyond, carries, fits, keeps_removals, restates, supersedes, union};
+use crate::lineage::{beyond, carries, keeps_removals, restates, supersedes, union};
 use crate::records::{R, W, key, scan, signer_r, signer_w, stream_r, stream_w};
 use crate::refusal::{self, lagging};
 use crate::revocation::{Revocation, RevocationSource};
@@ -574,6 +574,8 @@ pub(crate) struct State {
     /// stored and not indexed (C2).
     pub members: HashMap<PolicyId, BTreeSet<Name>>,
     pub by_key: HashMap<[u8; 32], BTreeSet<Name>>,
+    /// Per policy, by key Name: who signed its held versions, and how many.
+    pub signers: HashMap<PolicyId, BTreeMap<Name, (Signer, usize)>>,
     pub unindexed: HashMap<Name, Unindexed>,
     /// The versions the next `refresh` judges, whatever moved; `pol` ones: their step 2.
     pub due: BTreeSet<Name>,
@@ -2695,6 +2697,20 @@ impl Policy {
             .collect()
     }
 
+    /// Who signed the held versions of `p`, each key once, removed and revoked ones included.
+    pub fn signers(&self, p: &PolicyId) -> Vec<Signer> {
+        (self.st().signers.get(p).into_iter().flatten())
+            .map(|(_, (s, _))| s.clone())
+            .collect()
+    }
+
+    /// The implicit digests of the copies taken here of the version `name`: those whose
+    /// signature was checked, whatever else the store holds at that Name.
+    pub fn copies(&self, name: &Name) -> Vec<[u8; 32]> {
+        let st = self.st();
+        (st.vers.get(name)).map_or_else(Vec::new, |v| v.copies.iter().map(|c| c.0).collect())
+    }
+
     /// The persons a held version of `p` signed by the key of digest `by` removed: whose removal
     /// it carries and none of its parents does. The cut of such a removal keeps what that
     /// key's device held, which others may lack.
@@ -2930,13 +2946,17 @@ impl Policy {
             }
             let mut tried: Vec<&PolicyBody> = bodies.iter().map(|x| &**x).collect();
             tried.push(&b);
-            if fits(&union(&tried, Vec::new())) {
+            // What `change` asks of its parents: one whose entry differs from another's for the
+            // same removal stays beside, or no change could ever carry both.
+            let u = merged(&self.st(), &tried, Vec::new());
+            if restates(&u, &tried).is_ok() && keeps_removals(&u, &tried) {
                 parents.push(h);
                 bodies.push(b);
             }
         }
         let refs: Vec<&PolicyBody> = bodies.iter().map(|x| &**x).collect();
-        Ok((parents, union(&refs, Vec::new())))
+        let u = merged(&self.st(), &refs, Vec::new());
+        Ok((parents, u))
     }
 
     /// A new policy `(O, oid.pid())` with `body`, signed under `claim`; refused while an
@@ -3031,15 +3051,7 @@ impl Policy {
             return Err(refusal::lists_differ("the version names no list"));
         };
         let named = crate::lineage::to_reach(a.name(), &lists);
-        let of_list = |x: &Name| -> Option<Vec<Name>> {
-            let v = st.vers.get(x)?;
-            (v.kind == KIND_ACL
-                && !matches!(v.body, Body::Tomb)
-                && v.v.writer() == a.writer()
-                && v.v.root() == a.root())
-            .then(|| v.parents.clone())
-        };
-        if supersedes(a.name(), &named, of_list) {
+        if supersedes(a.name(), &named, |x| list_parents(&st, &a, x)) {
             Ok(())
         } else {
             Err(refusal::lists_differ(format_args!(
@@ -3214,7 +3226,7 @@ impl Policy {
                 .filter_map(|n| Some((in_h(n), body_of(n)?)))
                 .collect();
             let refs: Vec<&PolicyBody> = bs.iter().map(|(_, x)| &**x).collect();
-            let u = union(&refs, cps.clone());
+            let u = merged(&self.st(), &refs, cps.clone());
             let unrevoked: Vec<&PolicyBody> =
                 bs.iter().filter(|(h, _)| *h).map(|(_, x)| &**x).collect();
             (restates(&u, &unrevoked).is_ok() && keeps_removals(&u, &refs)).then_some(u)
@@ -3258,7 +3270,7 @@ impl Policy {
             'pairs: for a in 0..tops.len() {
                 for b in a + 1..tops.len() {
                     let (x, y) = (&planned[tops[a]].1, &planned[tops[b]].1);
-                    let u = union(&[x, y], cps.clone());
+                    let u = merged(&self.st(), &[x, y], cps.clone());
                     if restates(&u, &[x, y]).is_ok() {
                         merge = Some((a, b, u));
                         break 'pairs;
@@ -3288,7 +3300,7 @@ impl Policy {
         // Not adopted: what a key in 𝒦 signed outside Kpre, a source no checkpoint can
         // restate, and source disagreements.
         let all: Vec<&PolicyBody> = tops.iter().map(|&i| &planned[i].1).collect();
-        let carried = union(&all, Vec::new());
+        let carried = merged(&self.st(), &all, Vec::new());
         for n in outside.iter().chain(&unfit) {
             out.not_adopted.push(NotAdopted {
                 version: n.clone(),
@@ -3492,7 +3504,7 @@ impl Policy {
             })
             .collect();
         let refs: Vec<&PolicyBody> = clean.iter().map(|x| &**x).collect();
-        let base = union(&refs, Vec::new());
+        let base = merged(&st, &refs, Vec::new());
         Some(beyond(b, &base))
     }
 }
@@ -3618,6 +3630,33 @@ fn packet_list(v: &VersionName) -> Option<Name> {
     )
 }
 
+/// The parents of the held list version `x` of `a`'s list; `None` for anything else.
+fn list_parents(st: &State, a: &VersionName, x: &Name) -> Option<Vec<Name>> {
+    let v = st.vers.get(x)?;
+    (v.kind == KIND_ACL
+        && !matches!(v.body, Body::Tomb)
+        && v.v.writer() == a.writer()
+        && v.v.root() == a.root())
+    .then(|| v.parents.clone())
+}
+
+/// The union of `bodies` with the list among theirs that supersedes the others, since the older
+/// ones may list a reader dropped since; the first one named when none does.
+pub(crate) fn merged(
+    st: &State,
+    bodies: &[&PolicyBody],
+    checkpoints: Vec<Checkpoint>,
+) -> PolicyBody {
+    let named: BTreeSet<Name> = bodies.iter().filter_map(|b| b.acl.clone()).collect();
+    let newest = named.iter().find(|a| {
+        let others = named.iter().filter(|x| x != a).cloned().collect();
+        VersionName::parse((*a).clone())
+            .is_ok_and(|v| supersedes(a, &others, |x| list_parents(st, &v, x)))
+    });
+    let acl = (newest.cloned()).or_else(|| bodies.iter().find_map(|b| b.acl.clone()));
+    union(bodies, acl, checkpoints)
+}
+
 /// The persons an entry of `bodies` names that its own body does not lift.
 fn removed_in(bodies: &[(VersionName, Arc<PolicyBody>)]) -> BTreeSet<Name> {
     (bodies.iter())
@@ -3686,8 +3725,19 @@ fn list_key(st: &mut State, v: &Ver, add: bool) {
     }
 }
 
-/// Count `v` into (or out of) its policy's per-key index.
+/// Count `v` into (or out of) its policy's signers and, a `pol` version, per-key index.
 fn pol_key(st: &mut State, v: &Ver, add: bool) {
+    if let Some(p) = v.policy_id() {
+        let of = st.signers.entry(p.clone()).or_default();
+        let (_, n) = (of.entry(v.signer.key.clone())).or_insert_with(|| (v.signer.clone(), 0));
+        *n = if add { *n + 1 } else { n.saturating_sub(1) };
+        if *n == 0 {
+            of.remove(&v.signer.key);
+            if of.is_empty() {
+                st.signers.remove(&p);
+            }
+        }
+    }
     if v.kind != KIND_POL {
         return;
     }

@@ -118,9 +118,10 @@ tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`
 - **`let_go(p, person, bound, leave_out)`**: one policy change carrying `person`'s `P_REMOVE`
   entry (from `removal_cut`) and `P_ACL` = a new list version without them. A standing entry is
   never cut again. So the host looks first at what is still owed of the collection
-  (ndn-notice's `Status.owed`), then calls `removal_cut` and shows the owner its `left_out` and
-  `dropped`: those versions are lost to everyone. While a version is left out that `leave_out`,
-  what the owner agreed to, doesn't name, nothing is signed (`RetryLater` 69). What is `dropped`
+  (ndn-notice's `Status.owed`), then calls `removal_cut`, shows the owner its `left_out` and
+  `dropped` (those versions are lost to everyone), and calls `let_go` without waiting in
+  between. While a version is left out that `leave_out`, what the owner agreed to, doesn't name,
+  nothing is signed (`RetryLater` 69). What is `dropped`
   is reported only, or a writer with more streams than a cut has room for could make itself
   irremovable. The new list names only whom every
   head's list names, and nobody a head's removal names, also of a head that may not be merged
