@@ -177,14 +177,14 @@ pub(crate) fn local(why: impl std::fmt::Display) -> Refused {
 }
 
 /// `RetryLater` 68: no in-force head of the policy may be merged yet (each was admitted after
-/// this device's last `Policy::refresh`, A2's gate).
+/// the last fresh fetch of the owner's trust context began, A2's gate).
 pub(crate) fn refresh_first(pid: &ndn_packet::Name) -> Refused {
     refused(
         NextStep::RetryLater,
         68,
         format!(
-            "no head of the policy {pid} may be merged yet: each arrived after this device's \
-             last refresh; call Policy::refresh, then try again"
+            "no head of the policy {pid} may be merged yet: each arrived after the owner's trust \
+             context was last fetched; fetch it fresh, tell Policy::refreshed, then try again"
         ),
     )
 }

@@ -405,6 +405,8 @@ pub(crate) struct Pending {
     pub lagging: bool,
     /// Its walk took its last step: the next `refresh` goes on.
     pub capped: bool,
+    /// It waits for the end of its policy's hold.
+    pub held: bool,
     pub claimed: [u8; 32],
     pub trust_gen: u64,
     pub policy: Option<PolicyId>,
@@ -423,6 +425,7 @@ struct Awaits {
     also: Vec<Name>,
     lagging: bool,
     capped: bool,
+    held: bool,
 }
 
 /// A version this device stored and has not indexed: step 2 has not passed.
@@ -546,6 +549,8 @@ pub(crate) struct State {
     /// The next admission sequence `refresh` reads, and the one saved for the next open.
     pub cursor: u64,
     pub saved: u64,
+    /// The lowest sequence of a version that could not be read: the next open looks again.
+    pub unread: Option<u64>,
     pub caps: Caps,
     pub walk_steps: u64,
     /// The valid set per (`PolicyId`, oid) (H5).
@@ -626,6 +631,14 @@ pub(crate) fn oid_of(pid: &Name) -> Result<Oid, Refused> {
     Ok(Oid {
         root: ObjectRoot(b),
         readable: c[1..].to_vec(),
+    })
+}
+
+/// Whether `n` is of a trust context (a version, or its metadata).
+fn is_context(n: &Name) -> bool {
+    n.components().iter().any(|c| {
+        c.typ == tlv_type::KEYWORD
+            && c.value.as_ref() == ndn_security::trust_context::TRUST_CONTEXT_KEYWORD
     })
 }
 
@@ -1098,7 +1111,7 @@ impl Policy {
         }
         // Read before step 2: a change meanwhile leaves the result stale, never current.
         let g = self.inner.trust.generation(&env.signer);
-        let read = Step2Read {
+        let mut read = Step2Read {
             trust_gen: g,
             until: self.inner.trust.recheck_at(&env.signer),
         };
@@ -1114,8 +1127,10 @@ impl Policy {
                 return Ok(Admitted::Pending { want });
             }
             TrustVerdict::Refused(e) if lagging(&e) => {
-                // ndf_7: a listed writer's unheld self-certifying context is adopted by name.
-                let want = self.context_want(&w).await.unwrap_or_default();
+                // Another certificate of its key may mend it, or a later context. ndf_7: a
+                // listed writer's unheld self-certifying context is adopted by name.
+                let mut want: Vec<Name> = locator(&wire).into_iter().collect();
+                want.extend(self.context_want(&w).await.unwrap_or_default());
                 let awaits = Awaits {
                     want: want.clone(),
                     lagging: true,
@@ -1132,10 +1147,12 @@ impl Policy {
                 (Pass::Yes, _) => return self.store(wire, env, s, false, None).await,
                 (Pass::Want(want, _), needs) => {
                     let awaits = Awaits {
-                        want: want.clone(),
+                        // Each manifest Name is wanted for the hold already.
+                        want: if needs.held { Vec::new() } else { want.clone() },
                         also: needs.stops.into_iter().map(|(_, n)| n).collect(),
                         lagging: false,
                         capped: needs.capped,
+                        held: needs.held,
                     };
                     self.pend(&wire, &env, face, awaits, g)?;
                     return Ok(Admitted::Pending { want });
@@ -1150,6 +1167,10 @@ impl Policy {
                 return Err(e);
             }
         };
+        // A marked key's certificate is known only once step 2 took it.
+        read.until = read
+            .until
+            .or_else(|| self.inner.trust.recheck_at(&env.signer));
         // D3.6: a pol version not signed by its owner's device costs no authority work.
         if env.kind == KIND_POL && signer.person != w {
             let e = refusal::not_owner(&name);
@@ -1177,6 +1198,7 @@ impl Policy {
         self.st().ended.insert(signer.key_digest, end);
         self.ensure_auth(&p).await?;
         if let Some(hold) = self.st().auth.get(&p).and_then(|a| a.hold.clone()) {
+            needs.held = true;
             return Ok((Pass::Want(hold, None), needs));
         }
         let pass = self.kept_by_removal(&ver, &p, &mut needs);
@@ -1295,6 +1317,7 @@ impl Policy {
             also: awaits.also,
             lagging: awaits.lagging,
             capped: awaits.capped,
+            held: awaits.held,
             claimed: env.signer,
             trust_gen,
             policy,
@@ -1434,11 +1457,14 @@ impl Policy {
         } else {
             Body::Plain
         };
-        // The store keeps a few copies of one Name: only those are the version's.
-        let kept = !self.st().vers.contains_key(&name) || {
-            let full = name.clone().append_implicit_digest(copy.0);
-            self.inner.objects.store().fetch(&full)?.is_some()
-        };
+        // The store keeps a few copies of one Name: only those are the version's, and the one
+        // a cut's tip names, by whose digest the cut is walked.
+        let kept = !self.st().vers.contains_key(&name)
+            || {
+                let full = name.clone().append_implicit_digest(copy.0);
+                self.inner.objects.store().fetch(&full)?.is_some()
+            }
+            || self.is_tip(&p, &signer, &w, &name, &copy.1);
         // A marked key's cuts grow with what its record lists.
         let grows = env.kind >= KIND_DATA_MIN
             && self.inner.trust.marked(&signer.key_digest)
@@ -1513,6 +1539,31 @@ impl Policy {
             self.flag_new(&name);
         }
         Ok(Admitted::Stored(admitted))
+    }
+
+    /// Whether a cut of `w`'s removal in a head of `p`, or of `signer`'s revocation, names the
+    /// copy of `name` with the signed-region digest `signed` as a tip.
+    fn is_tip(
+        &self,
+        p: &PolicyId,
+        signer: &Signer,
+        w: &Name,
+        name: &Name,
+        signed: &[u8; 32],
+    ) -> bool {
+        let named = |cuts: &[crate::Cut]| {
+            cuts.iter()
+                .flat_map(|c| &c.tips)
+                .any(|t| t.name == *name && t.signed_digest == *signed)
+        };
+        self.head_bodies(p)
+            .iter()
+            .flat_map(|(_, b)| &b.removes)
+            .any(|e| e.person == *w && named(&e.cuts))
+            || self
+                .revocations(signer, w)
+                .iter()
+                .any(|r| matches!(r, Ok(Revocation::Revoked { cuts, .. }) if named(cuts)))
     }
 
     /// A revoked key's `pol`, `acl` or `key` version: a tombstone under the per-(`O`, key,
@@ -1807,7 +1858,7 @@ impl Policy {
             }
         };
         let env = envelope(&wire)?;
-        let read = Step2Read {
+        let mut read = Step2Read {
             trust_gen: self.inner.trust.generation(&env.signer),
             until: self.inner.trust.recheck_at(&env.signer),
         };
@@ -1824,8 +1875,16 @@ impl Policy {
             Err(e)
         };
         let (s, read) = match self.inner.trust.authenticate(&wire).await {
-            TrustVerdict::Ok(s) => (s, Some(read)),
-            TrustVerdict::Refused(e) => return refused(e, Needs::default()),
+            TrustVerdict::Ok(s) => {
+                read.until = read
+                    .until
+                    .or_else(|| self.inner.trust.recheck_at(&env.signer));
+                (s, Some(read))
+            }
+            TrustVerdict::Refused(e) => {
+                let cert = locator(&wire).filter(|_| lagging(&e));
+                return refused(e, signer(cert.into_iter().collect()));
+            }
             TrustVerdict::Unproven(mut want) => {
                 let w = env.name.writer();
                 want.extend(self.context_want(&w).await.unwrap_or_default());
@@ -1874,19 +1933,23 @@ impl Policy {
         // A hole in the sequence: no Name's own number is known.
         let whole = names.len() as u64 == next - cursor;
         for (i, n) in names.into_iter().enumerate() {
-            if let Err(e) = self.index_stored(&n, false).await {
+            let failed = self.index_stored(&n, false).await.err();
+            if let Some(e) = &failed {
                 tracing::debug!(name = %n, why = %e.why, "stored version not indexed");
             }
             let seq = if whole { cursor + i as u64 } else { cursor };
-            if let Some(u) = self.st().unindexed.get_mut(&n) {
+            let mut st = self.st();
+            if let Some(u) = st.unindexed.get_mut(&n) {
                 u.seq = u.seq.min(seq);
+            } else if failed.is_some_and(|e| e.reason.next() == ndn_refusal::NextStep::FixLocal) {
+                st.unread = Some(st.unread.map_or(seq, |u| u.min(seq)));
             }
         }
         let save = {
             let mut st = self.st();
             st.cursor = next;
             // The next open looks again at what is not indexed.
-            let oldest = st.unindexed.values().map(|u| u.seq).min();
+            let oldest = st.unindexed.values().map(|u| u.seq).chain(st.unread).min();
             let save = oldest.map_or(next, |o| o.min(next));
             (std::mem::replace(&mut st.saved, save) != save).then_some(save)
         };
@@ -1896,8 +1959,15 @@ impl Policy {
                 Bytes::copy_from_slice(&save.to_be_bytes()),
             );
         }
-        // Pending copies whose key's generation moved, whose wants are here, or whose walk
-        // goes on.
+        let on_hold: BTreeSet<PolicyId> = (self.st().pending.iter())
+            .filter(|p| p.held)
+            .filter_map(|p| p.policy.clone())
+            .collect();
+        for p in &on_hold {
+            self.ensure_auth(p).await?;
+        }
+        // Pending copies whose key's generation moved, whose wants are here, whose policy's
+        // hold is over, or whose walk goes on.
         let retry: Vec<Pending> = {
             let mut st = self.st();
             let pending = std::mem::take(&mut st.pending);
@@ -1905,7 +1975,11 @@ impl Policy {
             let (r, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| {
                 p.capped
                     || trust.generation(&p.claimed) != p.trust_gen
-                    || (p.want.iter().chain(&p.also))
+                    || (p.held
+                        && (p.policy.as_ref())
+                            .and_then(|q| st.auth.get(q))
+                            .is_none_or(|a| a.hold.is_none()))
+                    || (p.want.iter())
                         .any(|n| st.vers.contains_key(n) || st.verified.contains_key(n))
             });
             st.pending = keep.into();
@@ -1926,7 +2000,8 @@ impl Policy {
             let want = self.context_want(&w).await.unwrap_or_default();
             for p in self.st().pending.iter_mut() {
                 if p.lagging && p.w == w {
-                    p.want = want.clone();
+                    p.want.retain(|n| !is_context(n));
+                    p.want.extend(want.iter().cloned());
                 }
             }
         }
@@ -2097,7 +2172,10 @@ impl Policy {
                     None => Authentic::Unproven(vec![n.clone()]),
                     Some(w) => match self.inner.trust.authenticate(&w).await {
                         TrustVerdict::Ok(_) => Authentic::Passed,
-                        TrustVerdict::Refused(e) => Authentic::Refused(e, None),
+                        TrustVerdict::Refused(e) => {
+                            let cert = locator(&w).filter(|_| lagging(&e));
+                            Authentic::Refused(e, cert)
+                        }
                         TrustVerdict::Renewable { why, .. } => Authentic::Refused(why, locator(&w)),
                         TrustVerdict::Unproven(want) => Authentic::Unproven(want),
                     },
@@ -2280,7 +2358,9 @@ impl Policy {
         if turned {
             changes::changed(&mut st, p, p.pid.clone());
         }
-        let mut changed = turned || stirred;
+        // `force`: step 2 passes now, or no longer. A revoked key's version is out of force
+        // either way, but what names it is judged by it (D3.10).
+        let mut changed = turned || stirred || force;
         if hold_due {
             changed |= a.hold != hold;
             a.hold = hold;
@@ -2705,20 +2785,25 @@ impl Policy {
         Ok(p)
     }
 
-    /// A version of `p` with `body` over A2's parents (`merge_base`); refused locally (34)
-    /// when it does not carry them (D3.4), (36) when it does not encode, and (49) when the
-    /// parents name different lists and its `P_ACL` does not supersede them (P1).
+    /// A version of `p` with `body` over A2's parents (`merge_base`); refused locally
+    /// (`RetryLater` 38) while `p` has heads and none may be merged, (34) when it does not
+    /// carry them (D3.4), (36) when it does not encode, and (49) when the parents name
+    /// different lists and its `P_ACL` does not supersede them (P1).
     pub async fn change(
         &self,
         claim: &Claim,
         p: &PolicyId,
         body: PolicyBody,
     ) -> Result<VersionName, Refused> {
+        // First: a body made from what `merge_base` answered then is refused for what it lacks.
+        let (parents, _) = self.merge_base(p).await?;
+        if parents.is_empty() && !self.head_bodies(p).is_empty() {
+            return Err(refusal::refresh_first(&p.pid));
+        }
         let b = PolicyBody::decode(&body.encode(), p)?;
         if !b.checkpoints.is_empty() {
             return Err(refusal::malformed("only ratify writes P_CHECKPOINT"));
         }
-        let (parents, _) = self.merge_base(p).await?;
         for q in &parents {
             if let Body::Full(qb) = &self.st().vers[q.name()].body {
                 carries(&b, qb)?;

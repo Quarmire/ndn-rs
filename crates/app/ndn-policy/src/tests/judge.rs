@@ -683,9 +683,9 @@ async fn pj9_equivocation_per_stream_position() {
 }
 
 /// L2: only "no held context certifies the key" and a missing adoption are this device's
-/// lagging context (`AskOwner` 33, pending); a self-made key's chain, a cycle, a chain too
-/// deep or a context without anchors is refused (37), a non-signing key 46, a revoked,
-/// suspected or lapsed key 38.
+/// lagging context (`AskOwner` 33, pending), a namespace without anchors too; a self-made
+/// key's chain, a cycle or a chain too deep is refused (37), a non-signing key 46, a
+/// revoked, suspected or lapsed key 38.
 #[tokio::test]
 async fn pj10_only_a_lagging_context_waits() {
     use ndn_security::TrustError as T;
@@ -710,7 +710,7 @@ async fn pj10_only_a_lagging_context_waits() {
         ),
         (T::ChainCycle { name: s("/c") }, FixRequest, 37),
         (T::ChainTooDeep { limit: 5 }, FixRequest, 37),
-        (T::NoTrustAnchors { namespace: s("/o") }, FixRequest, 37),
+        (T::NoTrustAnchors { namespace: s("/o") }, AskOwner, 33),
         (T::NotASigningKey, FixRequest, 46),
         (
             T::Revoked {

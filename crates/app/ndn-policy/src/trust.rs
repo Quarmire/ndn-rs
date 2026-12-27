@@ -275,16 +275,16 @@ pub(crate) fn device_of(key: &Name) -> Name {
 }
 
 /// Step 2's refusal for `e`. Only what a context this device does not yet hold may change
-/// (no held context certifies the key, a namespace not adopted, a certificate not held,
-/// the schema) is `AskOwner` 33/34 and waits as lagging; everything else is permanent.
+/// (no held context certifies the key, a namespace not adopted or without anchors, a
+/// certificate not held, the schema) is `AskOwner` 33/34 and waits as lagging; everything
+/// else is permanent.
 pub(crate) fn map(name: &Name, e: &TrustError) -> Refused {
     match e {
         TrustError::InvalidSignature
         | TrustError::InvalidKey
         | TrustError::UntrustedSelfSigned { .. }
         | TrustError::ChainCycle { .. }
-        | TrustError::ChainTooDeep { .. }
-        | TrustError::NoTrustAnchors { .. } => refusal::bad_signature(name, e),
+        | TrustError::ChainTooDeep { .. } => refusal::bad_signature(name, e),
         TrustError::UnsupportedSignatureType { .. } | TrustError::NotPublicKeySignature { .. } => {
             refusal::wrong_signer(name, format_args!("it is not Ed25519-signed ({e})"))
         }
@@ -300,6 +300,7 @@ pub(crate) fn map(name: &Name, e: &TrustError) -> Refused {
             )
         }
         TrustError::CertNotFound { .. }
+        | TrustError::NoTrustAnchors { .. }
         | TrustError::PersonalNamespaceNotHeld { .. }
         | TrustError::ExpectedContextRefused { .. } => refusal::foreign_key(name, e),
         TrustError::KeyStore(_)

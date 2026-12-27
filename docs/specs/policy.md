@@ -62,7 +62,8 @@ policy versions.
 1. **Decoded and authenticated before storage.** `Policy::admit` is the only admission path on
    a device running `ndn-policy`, for every kind. It decodes (`Objects`) and runs step 2
    before the copy is stored. A copy failing step 2 takes no copy slot; it goes to a 64-entry
-   evidence ring (`Policy::evidence`). `AskOwner` 33/34 copies (a lagging context) and copies
+   evidence ring (`Policy::evidence`). `AskOwner` 33/34 copies (a lagging context; they wait for
+   the certificate their KeyLocator names too, since another one may mend them) and copies
    whose step 2 is `Unproven` wait in the **pending set** (4,096 copies, 64 MiB; 256 copies and
    4 MiB per `W` and per face) and are retried when the key's or context's generation moves
    (`Admitted::Pending`); a failed fetch they await drops them to the evidence ring
@@ -80,16 +81,16 @@ policy versions.
    key is revoked with a cut (then the cut decides alone, whatever the clock says), or a
    removal of its writer keeps the version (§4a). A key of any other role stays good after its
    certificate ended.
-   **It decides only on an authentic certificate:** the KeyLocator's certificate it used is an
-   anchor's, one vouched for, or one where every certificate signature up to such a one
-   verifies ([trust-context.md](trust-context.md) §6.8). Else, and with no certificate held, the
+   **It decides only on authentic certificates:** each one it used is an anchor's, one vouched
+   for, or one signed, up to such a one, by issuers the context lets certify it
+   ([trust-context.md](trust-context.md) §6.8). Else, and with no certificate held, the
    version is `Unproven` and waits for the certificate its KeyLocator names, whatever error the
    walk met: anyone can serve a certificate that causes any of them.
    Failures: bad signature, or a chain that ends at a self-signed
-   key no held context anchors, cycles, runs too deep or meets a context without anchors
-   `FixRequest` 37; digest mismatch, a non-Ed25519 or a non-signing key `FixRequest` 46; a
-   revoked issuer, or a lapsed or suspected key, `AskOwner` 38; no held context
-   certifies the key, or its namespace is not adopted, `AskOwner` 33; schema refuses
+   key no held context anchors, cycles or runs too deep `FixRequest` 37; digest mismatch, a
+   non-Ed25519 or a non-signing key `FixRequest` 46; a revoked issuer, or a lapsed or
+   suspected key, `AskOwner` 38; no held context certifies the key, or its namespace is not
+   adopted or has no anchor here, `AskOwner` 33; schema refuses
    `AskOwner` 34. Only 33 and 34 wait as lagging. ndf_7 gate: when `W` is a self-certifying
    namespace not held and a held in-force `pol` version lists `W` as a writer, or removes `W`
    with a cut that has tips, `judge` of an unheld `V` (and a pending copy) wants
@@ -150,24 +151,25 @@ change a verdict, or now while something waits for no Name.
 | `Unproven`: a hold | its last listed Name is held, tombstoned or verified | `wanted` |
 | its `Pv` not held | that Name is stored or verified | `wanted` |
 | its `Pv` undecided, or its body not read | that changes (it moves the authority) | `wanted` |
-| step 2 undecided | `fetched` of the KeyLocator's certificate; an adoption | `wanted` |
+| step 2 undecided, or refused 33 or 34 | `fetched` of the KeyLocator's certificate; an adoption | `wanted` |
 | a cut's walk stopped at Names not held, the budget spent or not | a copy at any of them is stored | `wanted`, but not once the budget is spent |
 | a cut's walk took 65,536 steps | the next `refresh` | nobody |
 | a `pol` value in pieces | its envelope is admitted again, once its pieces are held | `wanted`, by its own Name |
 | its envelope gone from the store, not forgotten by the person | it is stored again | `wanted` |
-| a pending copy | as its row above; after the step cap the next `refresh` | `wanted` |
+| a pending copy | as its row above; after the step cap the next `refresh`; one of an ended key pending in a hold, at the hold's end | `wanted` |
 | stored by this device, not indexed (step 2 not passed, for no final reason) | as for step 2 or a lapse; the saved `cursor` stays before it | `wanted` |
 | `Refused` 38: certificate ended or not valid yet, or its issuer revoked | the clock passes the edge; `fetched` of its certificate; its key revoked with a cut; a removal of its writer | `wanted`, unless not valid yet |
 | 38, 39: key revoked or marked, writer removed, outside the cut | another copy at a tip's Name, or one the marked key's record lists, is stored; a mark lifted | nobody |
 | 35–37, 40–42, and a `pol` version refused 34 | the authority moves | nobody |
-| `FixLocal` 1, 34 | the person repairs it and opens again | nobody |
+| `FixLocal` 1, 34 | the person repairs it and opens again; the saved `cursor` stays before a stored version that could not be read | nobody |
 | `Valid` with a `WPREV` not held | a copy at that Name is stored | `wanted` |
 | final: `FixRequest` 1–6, 36, 37, 39, 41, 43, 46, 48; `Upgrade` | never, but once after `open` | nobody |
 
 - **`wanted(p)`**, as the last `refresh` left it: every Name a held manifest lists, first; then
   `<O>/32=trust-context` if an in-force checkpoint names a key no source revokes here (a
   revocation exists that this device lacks); then ≤ 64 Names per writer, writers in turn, each
-  with the writer to charge. The caller tells versions, certificates and contexts apart by
+  with the writer to charge; pending copies, which anyone can make in a writer's name, take at
+  most half of them. The caller tells versions, certificates and contexts apart by
   shape. A `WPREV` under another writer is never asked for.
 - **`fetched(name)`**: a certificate (by the KeyLocator's Name it was asked for) or a context
   came; what waits for it is judged. An unverified certificate moves no generation, so only
@@ -188,7 +190,9 @@ change a verdict, or now while something waits for no Name.
   answered: `refreshed(O, &began, version)` opens the merge for them only when that is the
   version held. A failed or older answer opens nothing, nor does `refresh`, and a head that came
   during the fetch waits for the next one: a thief's head admitted by a device that has not
-  heard of the revocation is not merged for that alone. Heads signed by a key marked when
+  heard of the revocation is not merged for that alone. While `p` has heads and none may be
+  merged (after every restart, until a fetch answers), `change` is refused `RetryLater` 38: a
+  version beside them would carry nothing of theirs. Heads signed by a key marked when
   admitted after the mark are never merged; while
   a checkpoint for K is held, `change` never names a K-signed parent. **P1:** parents naming
   different `P_ACL`s (a missing one counts as different) need a `P_ACL` naming a held list
@@ -232,7 +236,8 @@ change a verdict, or now while something waits for no Name.
   keeps no body. Data naming a tombstone or a verified Name is judged by D3.10.
 - **A5 Memo.** Per policy: the in-force set, in-force child counts, `R(p)`, the hold state;
   updated in O(parents) per `pol` admission and per generation change of a key that signed one.
-  The **authority generation** moves whenever any of these changes, so a cached verdict never
+  The **authority generation** moves whenever any of these changes, or a `pol` version passes
+  step 2 now or no longer (a revoked key's too: D3.10 judges by it), so a cached verdict never
   outlives the start of a hold.
 
 ## 4. Cuts (rules C)
@@ -248,7 +253,8 @@ change a verdict, or now while something waits for no Name.
   reach each envelope, from the tip down as the walk goes: the next walk of the tip goes on from
   the lowest, stops at a link another tip of the same run has reached, and counts only newly
   reached links as steps. At a tip's own Name its digest decides, whatever the index says; while
-  another copy is held there, the tip's own is awaited. An unheld link → `Unproven { want: [it] }`
+  another copy is held there, the tip's own is awaited, and once it comes its digest is recorded
+  even if the store holds its four copies of that Name. An unheld link → `Unproven { want: [it] }`
   (every tip's, ≤ 4 told). Budget: 256 unheld links per
   (cut, tip), then `Unproven { want: [], why: RetryLater 33 }` until the link the walk stopped
   at is held by any route, when the budget starts again. ≤ 65,536 new steps per `judge`, then
@@ -473,6 +479,7 @@ cache and what versions wait for are in memory.
 | 16 live claims for this instance (ledger) | `RetryLater` 35 |
 | 4 open reservations (ledger) | `RetryLater` 36 |
 | a packet's signer not provable yet (`authenticate_packet`; names what to fetch) | `RetryLater` 37 |
+| `change` while the policy has heads and none may be merged (A2) | `RetryLater` 38 |
 | claim lapsed (ledger) | `FixLocal` 32 |
 | stream exhausted (ledger) | `FixLocal` 33 |
 | revocation source unreadable | `FixLocal` 34 |
@@ -527,6 +534,7 @@ cache and what versions wait for are in memory.
 Unit tests in `src/tests/` (wire pw1–pw2, judge pj1–pj8, authority pa1–pa8 and pa21–pa37,
 sticky removal ps1–ps4, cuts pk1–pk5, sources rv1–rv6, heads ph1–ph7 with proptest under fixed
 seeds; stage 4's pw3, pj9, pj10, pa58, pa59 in `sealed.rs`; stage 5's pa62–pa65 in
-`revoked.rs`, pc1–pc5 and pc7 in `changes.rs`, pc6 and pc8 in `lapse.rs`) and the frozen corpus c1
+`revoked.rs`, pc1–pc5 and pc7 in `changes.rs`, pc6 and pc8 in `lapse.rs`, pc9 (what waits, wakes
+and is kept at the edges of both) in `review.rs`) and the frozen corpus c1
 (`tests/corpus.rs`). The ndn-sim harness (po*, fng5, ndf_2, ndf_6/ndf_7 halves) is stage 3
 commit 7.

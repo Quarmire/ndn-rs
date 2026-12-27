@@ -195,12 +195,24 @@ impl TestSigner {
     }
 }
 
-/// A records store that counts its writes (pj7, pa7).
-#[derive(Default)]
+/// A records store that counts its writes (pj7, pa7), and writes at most the first `tear`
+/// operations of a batch, as a backend without atomic batches does when killed.
 pub(crate) struct Counting {
     inner: MemoryStore,
     pub writes: AtomicU64,
     pub reads: AtomicU64,
+    pub tear: AtomicU64,
+}
+
+impl Default for Counting {
+    fn default() -> Self {
+        Counting {
+            inner: MemoryStore::new(),
+            writes: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            tear: AtomicU64::new(u64::MAX),
+        }
+    }
 }
 
 impl Counting {
@@ -227,7 +239,8 @@ impl DataStore for Counting {
     }
     fn apply(&self, ops: Vec<StoreOp>) {
         self.writes.fetch_add(ops.len() as u64, Ordering::SeqCst);
-        self.inner.apply(ops)
+        let whole = usize::try_from(self.tear.load(Ordering::SeqCst)).unwrap();
+        self.inner.apply(ops.into_iter().take(whole).collect())
     }
     fn sync(&self) -> std::io::Result<()> {
         self.inner.sync()

@@ -66,7 +66,11 @@ impl Access {
         let run: BTreeSet<[u8; 32]> = revoking.iter().map(|(k, _)| *k).collect();
         for (k, bound) in revoking {
             for packet in self.policy.recorded_kind(k, *bound, KIND_KEY) {
-                for full in store.held(&KeyName::parse(&packet)?.list.name()) {
+                // Whoever had the key could sign a `key` version named as no packet is.
+                let Ok(k) = KeyName::parse(&packet) else {
+                    continue;
+                };
+                for full in store.held(&k.list.name()) {
                     if self
                         .envelope_of(&full)?
                         .is_some_and(|e| run.contains(&e.signer))
@@ -132,7 +136,9 @@ impl Access {
                 let Some(inline) = env.inline.clone() else {
                     continue;
                 };
-                let k = KeyName::parse(&n)?;
+                let Ok(k) = KeyName::parse(&n) else {
+                    continue;
+                };
                 let pv = match tops.get(&p) {
                     Some(v) => v.clone(),
                     None => {

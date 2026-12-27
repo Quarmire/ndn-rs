@@ -2504,12 +2504,13 @@ Additive API for a layer that judges revocation itself (SHAPES-DATA-CORE §13.3,
   the durable walk of §6.3 (signature, chain to the anchors of the context governing
   the name, schema and hierarchy, certificate authorization, revoked issuers,
   DataRequiresCut) **without** the revocation or cut of the packet's own signer and
-  **without** the suspect gate (§6.7). A signer revoked with a cut is not judged by its
-  certificate's end here either (§3.3.13): the cut decides alone. Never fetches: with
+  **without** the suspect gate (§6.7). A signer revoked with a cut of its public key is not
+  judged by its certificate's end here either (§3.3.13): the cut decides alone. Never fetches: with
   `Pending`, `missing` names what to fetch.
-  - **`decided`**: the KeyLocator's certificate used is an anchor's, one vouched for, or one
-    where every certificate signature up to such a one verifies (or the packet was refused
-    before any certificate was looked at). `false`: nothing held decides it, and a refusal
+  - **`decided`**: every certificate used is an anchor's, one vouched for, or one signed, up to
+    such a one, by issuers the context lets certify it (any person's vouched device can sign a
+    certificate for any key), or the packet was refused before any certificate was looked at.
+    `false`: nothing held decides it, and a refusal
     says nothing of the packet: a certificate anyone may serve can cause any error. The caller
     keeps the packet undecided and fetches the KeyLocator's certificate. An authentic
     unverified certificate a walk refused stays held, so the answer stays the same.

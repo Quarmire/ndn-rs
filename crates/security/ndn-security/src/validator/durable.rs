@@ -126,8 +126,8 @@ fn cut_admits(
 ///
 /// `revocation`: whether the signer's revocation is judged here; without
 /// it (an authentication that leaves revocation to its caller) only the
-/// DataRequiresCut rule applies, and not to a key revoked with a cut: there
-/// too the cut decides alone, whatever the clock says.
+/// DataRequiresCut rule applies, and not to a key revoked with a cut of this
+/// public key: there too the cut decides alone, whatever the clock says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn signer_rule(
     ctx: &SignedTrustContext,
@@ -143,7 +143,13 @@ pub(crate) fn signer_rule(
     let revoked = [locator, verifying.name.as_ref()]
         .into_iter()
         .find(|n| ctx.is_revoked(n));
-    if !revocation && revoked.is_some() && ctx.revocation_cut(&key).is_some() {
+    let cut_of_this = || {
+        ctx.revocation_cut(&key).is_some_and(|cut| {
+            cut.key_digest()
+                .is_none_or(|d| *d == crate::public_key_digest(&verifying.public_key))
+        })
+    };
+    if !revocation && revoked.is_some() && cut_of_this() {
         return SignerRule::Clear;
     }
     if let Some(revoked) = revoked.filter(|_| revocation) {
@@ -496,13 +502,13 @@ pub struct Authentication {
     pub result: super::ValidationResult,
     /// With `Pending`, the certificate (or cut-manifest packet) to fetch.
     pub missing: Option<Arc<Name>>,
-    /// Whether what was held decides the result: the KeyLocator's certificate
-    /// it used is an anchor's, one vouched for, or one where every certificate
-    /// signature up to such a one verifies; or it was refused before any
-    /// certificate was looked at. `false` with a certificate not held, and with
-    /// one anybody could have served: such a certificate can cause any error,
-    /// so a refusal then says nothing of the packet, and the KeyLocator's
-    /// certificate is to be fetched (again).
+    /// Whether what was held decides the result: every certificate it used is
+    /// an anchor's, one vouched for, or one that issuers allowed to certify it
+    /// signed, up to such a one; or it was refused before any certificate was
+    /// looked at. `false` with a certificate not held, and with one anybody
+    /// could have served: such a certificate can cause any error, so a refusal
+    /// then says nothing of the packet, and the KeyLocator's certificate is to
+    /// be fetched (again).
     pub decided: bool,
     /// The key name and [`public_key_digest`] that verified the packet's own
     /// signature, also when the result refuses it. With
@@ -515,8 +521,9 @@ pub struct Authentication {
 impl super::Validator {
     /// Whether `cert` is authentic: its signature verifies under an anchor of
     /// `ctx`, under a certificate vouched for, or under a held certificate that
-    /// is authentic in turn. Authentic is not authorised: no schema, hierarchy,
-    /// revocation or validity is judged.
+    /// is authentic in turn, each issuer being one `ctx` lets certify it: any
+    /// person's vouched device can sign a certificate for any key. Authentic is
+    /// not accepted: no schema, revocation or validity is judged.
     pub(super) fn is_authentic(&self, ctx: &SignedTrustContext, cert: &Certificate) -> bool {
         self.climbs(ctx, cert, 0, &mut Vec::new())
     }
@@ -535,7 +542,10 @@ impl super::Validator {
         else {
             return false;
         };
-        if depth >= MAX_CHAIN || key_name_of(issuer) == cert.key_name() {
+        if depth >= MAX_CHAIN
+            || key_name_of(issuer) == cert.key_name()
+            || !ctx.authorizes_certification(&cert.name, issuer)
+        {
             return false;
         }
         let under = |key: &[u8]| self.verified_sigs.verifies(cert.sig_type, region, sig, key);

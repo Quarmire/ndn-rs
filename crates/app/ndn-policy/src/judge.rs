@@ -1,7 +1,7 @@
 //! `judge` (§4.1, steps in order; the first failing step decides), the verdict cache, the
 //! cut walk (C2, C3) and the cut builders (C4, K3).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use bytes::Bytes;
 use ndn_object::{KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, VersionName};
@@ -289,10 +289,16 @@ impl Policy {
                 let verdict = Verdict::Unproven { want, why: None };
                 Found { verdict, needs }
             }
-            Some(TrustVerdict::Refused(e)) => Found {
-                verdict: Verdict::Refused(e),
-                needs: Needs::default(),
-            },
+            Some(TrustVerdict::Refused(e)) => {
+                // Another certificate of its key may mend it, or a later context.
+                let cert = locator(&wire).filter(|_| refusal::lagging(&e));
+                let needs = Needs {
+                    names: cert.into_iter().map(|n| (Need::Signer, n)).collect(),
+                    ..Needs::default()
+                };
+                let verdict = Verdict::Refused(e);
+                Found { verdict, needs }
+            }
             Some(TrustVerdict::Renewable { why, ended }) => {
                 let mut found = match ended {
                     Some((_, end)) if ver.kind >= KIND_DATA_MIN => {
@@ -631,7 +637,7 @@ impl Policy {
     fn any_cut(&self, v: &Ver, cuts: &[Cut], steps: &mut usize, needs: &mut Needs) -> Pass {
         let mut st = self.st();
         let mut walk = Walk {
-            ops: BTreeMap::new(),
+            ops: Vec::new(),
             steps,
             want: Vec::new(),
             why: None,
@@ -653,6 +659,7 @@ impl Policy {
                 .into_iter()
                 .map(|(n, tids)| StoreOp::Insert(key("chain", Some(&n)), tids))
                 .collect();
+            // In the walk's order: a batch a kill tears leaves no hole.
             self.inner.records.apply(ops);
         }
         if yes {
@@ -965,8 +972,9 @@ fn sealed_step(
 
 /// One judgement's walks of cuts: what they record, spend and stop at.
 struct Walk<'a> {
-    /// The chain records to write: a link's Name and the tips that reach it.
-    ops: BTreeMap<Name, Bytes>,
+    /// The chain records to write, from each tip down: a link's Name and the tips that reach
+    /// it.
+    ops: Vec<(Name, Bytes)>,
     /// Links newly reached, across every cut.
     steps: &'a mut usize,
     /// Unheld Names to ask for, and the last one a spent budget keeps back.
@@ -1085,10 +1093,10 @@ fn reaches(
         st.walk_steps += 1;
         let by = st.chain.entry(prev.clone()).or_default();
         by.insert(*tid);
-        walk.ops.insert(
+        walk.ops.push((
             prev.clone(),
             by.iter().flatten().copied().collect::<Vec<u8>>().into(),
-        );
+        ));
         st.front.insert(*tid, prev.clone());
         if met {
             return true;

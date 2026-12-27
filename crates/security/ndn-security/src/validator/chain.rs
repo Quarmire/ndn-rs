@@ -71,8 +71,8 @@ pub(super) struct Report {
     /// It looked for the certificate of the packet's KeyLocator: what it came
     /// to may rest on that certificate.
     pub(super) walked: bool,
-    /// The KeyLocator's certificate it used is authentic
-    /// ([`Validator::is_authentic`]), or an anchor.
+    /// The KeyLocator's certificate and each one above it that it used are
+    /// authentic ([`Validator::is_authentic`]), or an anchor.
     pub(super) authentic: bool,
     /// The key name and public-key digest that verified the packet's own
     /// signature.
@@ -944,9 +944,8 @@ impl Validator {
             };
             // Before anything it took may be dropped.
             if rule == Rule::Authentic {
-                if depth == 0 {
-                    report.authentic = source == Source::Vouched || self.is_authentic(&ctx, &cert);
-                }
+                report.authentic = (depth == 0 || report.authentic)
+                    && (source == Source::Vouched || self.is_authentic(&ctx, &cert));
                 if matches!(source, Source::Unverified { .. }) {
                     report.taken.push(cert.clone());
                 }

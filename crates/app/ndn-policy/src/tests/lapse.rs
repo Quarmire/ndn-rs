@@ -22,17 +22,17 @@ use crate::{
 
 /// When Mallory's certificate ends (ms). The validator's own clock is the real one, far past
 /// it: a device ends her certificate by holding this one.
-const END: u64 = 5_000;
+pub(crate) const END: u64 = 5_000;
 
 /// `O`'s phone owns `photos` with Bob and Mallory as writers; Mallory wrote a chain of six.
-struct W {
-    pp: People,
-    owner: Device,
-    p: PolicyId,
-    pv: VersionName,
-    o: Oid,
-    raws: Vec<Raw>,
-    vs: Vec<(VersionName, Bytes)>,
+pub(crate) struct W {
+    pub pp: People,
+    pub owner: Device,
+    pub p: PolicyId,
+    pub pv: VersionName,
+    pub o: Oid,
+    pub raws: Vec<Raw>,
+    pub vs: Vec<(VersionName, Bytes)>,
 }
 
 /// Mallory's `count` versions of `o` under `pv`, each naming the one before.
@@ -49,7 +49,7 @@ fn chain(k: &Key, pv: &VersionName, o: &Oid, count: u64) -> (Vec<Raw>, Vec<(Vers
     (raws, vs)
 }
 
-async fn world() -> W {
+pub(crate) async fn world() -> W {
     set_clock(1_000);
     let pp = people();
     let owner = Device::new(&pp, &pp.k2).await;
@@ -77,14 +77,14 @@ impl W {
         d.adopt(context(&self.pp.roots["mallory"], 2).with_data_requires_cut("member"));
     }
 
-    fn end(&self, d: &Device) {
+    pub(crate) fn end(&self, d: &Device) {
         let root = &self.pp.roots["mallory"];
         d.certs
             .insert(self.pp.mallory.certified_by(root, 0, END * 1_000_000));
     }
 
     /// The tablet, knowing the policy.
-    async fn device(&self, ended: bool) -> Device {
+    pub(crate) async fn device(&self, ended: bool) -> Device {
         let d = Device::new(&self.pp, &self.pp.k3).await;
         self.lists_roles(&d);
         if ended {
@@ -95,18 +95,18 @@ impl W {
         d
     }
 
-    fn wires(&self, r: std::ops::Range<usize>) -> Vec<Bytes> {
+    pub(crate) fn wires(&self, r: std::ops::Range<usize>) -> Vec<Bytes> {
         self.vs[r].iter().map(|(_, w)| w.clone()).collect()
     }
 
     /// Mallory's removal keeping what lies below version `upto`.
-    fn removal(&self, upto: u64) -> Removal {
+    pub(crate) fn removal(&self, upto: u64) -> Removal {
         let (v, w) = &self.vs[upto as usize - 1];
         cut_of(&self.pp.mallory, &self.p, 0, upto, vec![tip(v, upto, w)])
     }
 
     /// The owner's removal of Mallory with `e`: its wire.
-    async fn removed(&self, e: Removal) -> Bytes {
+    pub(crate) async fn removed(&self, e: Removal) -> Bytes {
         let r = self
             .owner
             .change(&self.p, with_removal(body(&[&self.pp.bob]), e))
@@ -124,7 +124,7 @@ impl W {
     }
 
     /// Versions 1 to `n` count, and the rest are neither valid nor held.
-    async fn counts_to(&self, d: &Device, n: usize, what: &str) {
+    pub(crate) async fn counts_to(&self, d: &Device, n: usize, what: &str) {
         for (i, v) in self.verdicts(d).await.iter().enumerate() {
             assert_eq!(valid(v), i < n, "{what}: version {}: {v:?}", i + 1);
         }
@@ -610,14 +610,17 @@ fn emptied(pp: &People, without: &Key) -> Arc<CertCache> {
 }
 
 /// The certificates anyone may serve for `k`, all with its real public key: one of an absent
-/// issuer, a self-issued one, and one naming the genuine CA with a signature that is not its.
+/// issuer, a self-issued one, one another person's vouched key issued, and one naming the
+/// genuine CA with a signature that is not its.
 fn forgeries(k: &Key, ca: &Key) -> Vec<ndn_security::Certificate> {
     let absent = Key::new("/o/KEY/9", 90);
+    let mallory = Key::new("/mallory/member/d/KEY/1", 41);
     let mut bad = k.certified_at(ca, 33, 0, u64::MAX);
     bad.sig_value = Some(Bytes::from(vec![1; 64]));
     vec![
         k.certified_at(&absent, 31, 0, u64::MAX),
         k.certified_at(k, 32, 0, u64::MAX),
+        k.certified_at(&mallory, 34, 0, u64::MAX),
         bad,
     ]
 }

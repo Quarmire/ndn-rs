@@ -60,6 +60,8 @@ pub(crate) struct Needs {
     pub stops: Vec<(Need, Name)>,
     /// A walk took its last step: the next `refresh` goes on.
     pub capped: bool,
+    /// The policy is on hold: its end decides.
+    pub held: bool,
     /// When refused only because its key's certificate ended: that end (ms).
     pub ended: Option<u64>,
 }
@@ -117,6 +119,7 @@ pub(crate) fn note(st: &mut State, name: &Name, verdict: &Verdict, needs: Needs)
     match verdict {
         Verdict::Refused(e) if is_final(e) => {
             st.finals.insert(name.clone());
+            st.lapsed.remove(name);
             return;
         }
         _ => {
@@ -249,12 +252,21 @@ impl Policy {
                 .map(|(w, ns)| (w, ns.into()))
                 .collect();
             // A pending copy waits for its signer or a link: before what counts already.
+            // Anyone can make one in a writer's name, so they take half its places at most.
+            let mut asked: BTreeMap<&Name, BTreeSet<&Name>> = BTreeMap::new();
             for c in st.pending.iter().filter(|c| c.policy.as_ref() == Some(p)) {
-                let q = per.entry(c.w.clone()).or_default();
+                let mine = asked.entry(&c.w).or_default();
                 for n in &c.want {
-                    if !q.contains(n) {
-                        q.push_front(n.clone());
+                    if mine.len() < PER_WRITER / 2 {
+                        mine.insert(n);
                     }
+                }
+            }
+            for (w, names) in asked {
+                let q = per.entry(w.clone()).or_default();
+                q.retain(|n| !names.contains(n));
+                for n in names {
+                    q.push_front(n.clone());
                 }
                 q.truncate(PER_WRITER);
             }
@@ -346,7 +358,6 @@ impl Policy {
     /// C2: judge what can have changed and nothing else: what an arrival woke, and what the
     /// moves of a policy's authority, of a key's generations or of the clock touch.
     pub(crate) async fn judge_due(&self) -> Result<(), Refused> {
-        let now = self.now_ms();
         let (policies, keys): (BTreeSet<PolicyId>, Vec<[u8; 32]>) = {
             let st = self.st();
             (
@@ -367,6 +378,8 @@ impl Policy {
                 (k, w)
             })
             .collect();
+        // Read last: an edge that passed meanwhile is no longer in `watched`.
+        let now = self.now_ms();
         let due = {
             let mut st = self.st();
             let mut due = std::mem::take(&mut st.due);

@@ -310,6 +310,29 @@ async fn ar2_a_list_recorded_after_its_packet_is_readmitted() {
         .await
         .unwrap();
     tablet.take(&phone, &w.ns("alice")).await;
+    // Whoever has the tablet also signs `key` versions whose Names are no key packet's,
+    // under a list's root and under one nobody uses.
+    let pv = phone.policy.policy_heads(&p).await.unwrap()[0].clone();
+    for root in [lid_of(&p), ndn_object::ObjectRoot([9; 16])] {
+        let claim = tablet.access.claim(&pv.pid()).await.unwrap();
+        let v = tablet
+            .objects
+            .put(ndn_object::Draft {
+                oid: Some(ndn_object::Oid {
+                    root,
+                    readable: Vec::new(),
+                }),
+                kind: ndn_object::KIND_KEY,
+                parents: Vec::new(),
+                policy: Some(pv.clone()),
+                claim,
+                value: ndn_object::Value::Plain(bytes::Bytes::from_static(b"no packet")),
+            })
+            .await
+            .unwrap();
+        let wire = tablet.objects.store().fetch(v.name()).unwrap().unwrap();
+        phone.policy.admit(wire).await.unwrap();
+    }
     let kc = tablet
         .access
         .change_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))

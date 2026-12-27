@@ -457,6 +457,10 @@ async fn sc1_a_forged_certificate_decides_nothing() {
     for (what, forged) in [
         ("an absent issuer", leaf.certified_by_v(&absent, 1)),
         ("self-issued", leaf.certified_by_v(&leaf, 2)),
+        (
+            "issued by a vouched device that certifies nobody else",
+            leaf.certified_by_v(&w.dev, 5),
+        ),
         ("a bad signature of the genuine issuer", bad),
     ] {
         assert!(w.certs.insert_unverified(forged));
@@ -486,6 +490,23 @@ async fn sc1_a_forged_certificate_decides_nothing() {
     assert!(!w.certs.holds_vouched(&other.name));
 }
 
+/// A genuine certificate decides nothing while one above it is forged.
+#[tokio::test]
+async fn sc1_a_forged_issuer_decides_nothing() {
+    let w = World::new();
+    let issuer = Key::new("/home/bob/member/i/KEY/7", 14);
+    let leaf = Key::new("/home/bob/member/i/x/KEY/8", 15);
+    let data = leaf.data("/home/bob/member/i/x/d", b"d");
+    // The device's certificate was given by its host; its issuer's is served by anyone.
+    w.certs.insert(leaf.certified_by(&issuer));
+    assert!(w.certs.insert_unverified(issuer.certified_by_v(&issuer, 9)));
+    let a = w.v.authenticate_durable(&data).await;
+    assert!(!a.decided, "{}", verdict(&a.result));
+    assert!(w.certs.insert_unverified(issuer.certified_by(&w.root)));
+    let a = w.v.authenticate_durable(&data).await;
+    assert!(a.decided && matches!(a.result, ValidationResult::Valid(_)));
+}
+
 /// The lapse of a key whose role needs a cut: told with the key that verified the packet, a
 /// forged renewal aside; none for a key the context revokes with a cut.
 #[tokio::test]
@@ -510,12 +531,24 @@ async fn sc1_a_lapsed_signer_is_told() {
         "{}",
         verdict(&a.result)
     );
-    w.update(|c| {
-        c.with_data_requires_cut("member")
-            .with_revocation(leaf.name.clone())
-            .with_revocation_cut(crate::RevocationCut::new(leaf.name.clone()))
-    });
-    w.safe(&data).await;
+    // The same key name revoked with a cut of another public key: that cut says nothing of
+    // this one.
+    for (of, clear) in [(w.dev.digest(), false), (leaf.digest(), true)] {
+        let mut cut = crate::RevocationCut::new(leaf.name.clone());
+        cut.set_key_digest(of);
+        w.update(|c| {
+            c.with_data_requires_cut("member")
+                .with_revocation(leaf.name.clone())
+                .with_revocation_cut(cut)
+        });
+        let r = w.v.authenticate_durable(&data).await.result;
+        assert_eq!(
+            matches!(r, ValidationResult::Valid(_)),
+            clear,
+            "{}",
+            verdict(&r)
+        );
+    }
 }
 
 #[tokio::test]
