@@ -103,7 +103,8 @@ impl Access {
 
     /// RK4: re-sign every key packet of this person that a key of the run signed before its
     /// bound, at the same prefix with its `WRAPPED` unchanged, naming an in-force head of its
-    /// policy signed outside the run. No unwrap, no CK.
+    /// policy signed outside the run. No unwrap, no CK, so nobody gets a key they had not: a
+    /// hold doesn't stop it.
     pub async fn reissue(&self, revoking: &[([u8; 32], RecordBound)]) -> Result<Reissued, Refused> {
         let me = self.person().clone();
         let run: BTreeSet<[u8; 32]> = revoking.iter().map(|(k, _)| *k).collect();
@@ -222,6 +223,8 @@ impl Access {
             if tops.is_empty() {
                 continue;
             }
+            // An earlier revocation's hold: this run's own begins once its context is adopted.
+            self.no_hold(&p).await?;
             if let [one] = tops.as_slice()
                 && self.wraps_own_to(one, new_own).await
             {
@@ -355,7 +358,9 @@ impl Access {
     }
 
     /// RK5's `A′` and its policy changes: one change per round, each merging what A2 lets
-    /// it (≤ 8 heads), until every head names `A′` or no change merges further.
+    /// it (≤ 8 heads), until every head names `A′` or no change merges further. A head that
+    /// still names another list is told in `Changed::pending` (`RetryLater` 65): sealing waits
+    /// while it stands.
     async fn rekey_list(
         &self,
         p: &PolicyId,
@@ -364,7 +369,7 @@ impl Access {
         new_own: &PersonEncKey,
         parents: Vec<VersionName>,
     ) -> Result<Changed, Refused> {
-        let first = self
+        let mut first = self
             .change_with(
                 p,
                 heads,
@@ -379,11 +384,21 @@ impl Access {
         let mut last = heads.len() + 1;
         loop {
             let now = self.heads(p).await?;
-            let todo = now
-                .iter()
+            let todo: Vec<&Name> = (now.iter())
                 .filter(|(_, b)| b.acl.as_ref() != Some(a.name()))
-                .count();
-            if todo == 0 || now.len() >= last {
+                .map(|(h, _)| h.name())
+                .collect();
+            if todo.is_empty() || now.len() >= last {
+                let why = |h: &Name| {
+                    refusal::lists_disagree(format_args!(
+                        "the head {h} of {} could not be merged and names another list than {}",
+                        p.pid,
+                        a.name()
+                    ))
+                };
+                first
+                    .pending
+                    .extend(todo.into_iter().map(|h| (h.clone(), why(h))));
                 break;
             }
             last = now.len();

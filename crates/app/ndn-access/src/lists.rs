@@ -254,6 +254,15 @@ impl Access {
         Ok((a, plan))
     }
 
+    /// No call gives a key while `p` is on hold: a removal the revoked device made is out of
+    /// force, and what restates it isn't here yet (`RetryLater` 70).
+    pub(crate) async fn no_hold(&self, p: &PolicyId) -> Result<(), Refused> {
+        if self.policy.on_hold(p).await? {
+            return Err(refusal::on_hold(&p.pid));
+        }
+        Ok(())
+    }
+
     /// L1: a new list for `p` (it has none), then the policy change naming it.
     pub async fn create_list(
         &self,
@@ -261,6 +270,7 @@ impl Access {
         readers: Vec<Reader>,
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
+        self.no_hold(p).await?;
         let heads = self.base(p).await?;
         if heads.iter().any(|(_, b)| b.acl.is_some()) {
             return Err(refusal::malformed(format_args!(
@@ -322,6 +332,7 @@ impl Access {
         readers: Vec<Reader>,
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
+        self.no_hold(p).await?;
         let heads = self.base(p).await?;
         self.none_removed(p, &readers).await?;
         let own = self.own_current().await?;
@@ -347,6 +358,8 @@ impl Access {
     /// (`RetryLater` 69). What is `dropped` is only reported: a writer with more streams than
     /// a cut has room for could otherwise never be removed.
     ///
+    /// While `p` is on hold nothing is signed (`RetryLater` 70).
+    ///
     /// The list names nobody a head's removal names or a head's list lacks, also of a head that
     /// may not be merged: whoever was let go there gets no new key. A reader left out that way
     /// is in `Changed::pending` (`AskOwner` 67), for the next `change_list`.
@@ -358,6 +371,7 @@ impl Access {
         leave_out: &[Name],
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
+        self.no_hold(p).await?;
         let heads = self.base(p).await?;
         let own = self.own_current().await?;
         let parents = self.open_heads_lists(&heads).await?;
@@ -687,6 +701,7 @@ impl Access {
     /// history packets left.
     pub async fn wrap_pending(&self, p: &PolicyId) -> Result<Changed, Refused> {
         self.owner_only(p)?;
+        self.no_hold(p).await?;
         let heads = self.heads(p).await?;
         let acls = Access::acls(&heads);
         let a = match acls.as_slice() {

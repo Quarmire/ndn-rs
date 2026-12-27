@@ -127,8 +127,11 @@ tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`
   head's list names, and nobody a head's removal names, also of a head that may not be merged
   yet ([policy.md](policy.md) A2) or whose list doesn't open here: whoever was let go there gets
   no new key. The readers left out so are in `Changed.pending` (`AskOwner` 67).
-- **No list gives a key to anyone a head's removal names** until a readmit lifts it, during a
-  hold neither:
+- **No key is given while the policy is on hold** ([policy.md](policy.md) §6): a removal the
+  revoked device made is out of force until the checkpoint that restates it is here, so nobody
+  can tell whom it let go. `create_list`, `change_list`, `let_go`, `wrap_pending` and RK5 answer
+  `RetryLater` 70; RK4 gives nobody a key they had not, and goes on.
+- **No list gives a key to anyone a head's removal names** until a readmit lifts it:
   `create_list` and `change_list` refuse such a reader (`AskOwner` 69), `wrap_pending` tells
   them in `pending`, RK5 leaves them out. A reader only another list dropped may be listed
   again, and is named in `Changed.added_again` for the host to show.
@@ -266,6 +269,10 @@ refusals ([next-step.md](next-step.md) §6).
   by rotating. R4p between RK3 and RK5 a checkpoint restates one list. R4q one asker can use up a
   relay face's ask budget (only delays forgetting). R4r the root lost between RK5 and RK6 leaves
   lists wrapped to an unlisted `E′`. R4s is closed by L6: a reader's device registers nothing.
+  R4t (for stage 7) `reversion` can't move every head: one that may not be merged yet, or whose
+  removals conflict with another's, keeps its list. A thief's head beside the owner's so holds up
+  sealing (`RetryLater` 65) until the thief's key is revoked; `Changed.pending` names each such
+  head. Nobody gets a key by it.
 - P1 is enforced when this device signs a merge (`Policy::change`); another device's merge is
   judged by its signature and authority, not re-checked for P1 (`O`'s own devices are trusted
   for authority until revoked).

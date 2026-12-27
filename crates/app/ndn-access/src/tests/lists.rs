@@ -783,8 +783,165 @@ async fn al5_a_hold_gives_nobody_let_go_a_key() {
     for x in [&p, &q] {
         assert!(laptop.policy.on_hold(x).await.unwrap());
     }
-    assert_reason(access.create_list(&q, two.clone()).await, AskOwner, 69);
-    assert_reason(access.change_list(&p, two).await, AskOwner, 69);
+    assert_reason(access.create_list(&q, two.clone()).await, RetryLater, 70);
+    assert_reason(access.change_list(&p, two).await, RetryLater, 70);
+}
+
+/// The revoked tablet itself had let Bob go. Until the checkpoint that restates it is here, no
+/// version in force says so, and no call that gives a key goes through.
+#[tokio::test]
+async fn al5_a_hold_hides_who_the_revoked_device_let_go() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = laptop.create("photos", &[w.ns("bob")]).await;
+    let (q, _) = laptop.create("notes", &[w.ns("bob")]).await;
+    let access = &laptop.access;
+    let two = readers(&[w.ns("bob"), w.ns("carol")]);
+    access.create_list(&p, two.clone()).await.unwrap();
+    tablet.take(&laptop, &w.ns("alice")).await;
+    let t = &tablet.access;
+    t.let_go(&p, &w.ns("bob"), nothing_of(&p), &[])
+        .await
+        .unwrap();
+    let (_, mut b) = tablet.policy.merge_base(&q).await.unwrap();
+    b.writers.clear();
+    b.removes = vec![ndn_policy::Removal {
+        person: w.ns("bob"),
+        rid: [1; 16],
+        cuts: Vec::new(),
+    }];
+    let claim = tablet.claim(&q.pid).await;
+    tablet.policy.change(&claim, &q, b).await.unwrap();
+    laptop.take(&tablet, &w.ns("alice")).await;
+    for x in [&p, &q] {
+        assert!(
+            laptop
+                .policy
+                .removed(x)
+                .await
+                .unwrap()
+                .contains(&w.ns("bob"))
+        );
+    }
+    let checkpoints = [&p, &q].map(|x| {
+        (x.pid.components().iter().cloned())
+            .fold(
+                w.ns("alice")
+                    .append_component(ndn_packet::NameComponent::keyword(
+                        bytes::Bytes::from_static(b"pol"),
+                    )),
+                Name::append_component,
+            )
+            .append_component(ndn_packet::NameComponent::new(
+                162,
+                bytes::Bytes::from_static(&[9; 32]),
+            ))
+            .append_implicit_digest([9; 32])
+    });
+    let ctx = w.revoke_device("alice", "tablet", &checkpoints, |_| {});
+    laptop.adopt(&ctx);
+    laptop.refresh().await;
+    laptop.fetched_fresh(&w.ns("bob"));
+    let alice = w.ns("alice");
+    let given = || laptop.versions(&alice).len();
+    let before = given();
+    for x in [&p, &q] {
+        assert!(laptop.policy.on_hold(x).await.unwrap());
+        assert!(laptop.policy.removed(x).await.unwrap().is_empty());
+    }
+    let e2 = w.new_enc("alice").await;
+    let cert = e2.key.clone().append("NDNCERT").append_version(1);
+    assert_reason(access.create_list(&q, two.clone()).await, RetryLater, 70);
+    assert_reason(access.change_list(&p, two).await, RetryLater, 70);
+    assert_reason(access.wrap_pending(&p).await, RetryLater, 70);
+    let r = access.reversion(&e2.person_key(cert), &[]).await;
+    assert_reason(r, RetryLater, 70);
+    let r = access.let_go(&p, &w.ns("carol"), nothing_of(&p), &[]).await;
+    assert_reason(r, RetryLater, 70);
+    assert_eq!(given(), before, "nothing was signed");
+}
+
+/// Two heads whose entries for one removal differ can't be merged: a re-key that moves only one
+/// to the new list says that the other still names the old one. Which it can move goes by Name, so
+/// eight collections.
+#[tokio::test]
+async fn al5_a_re_key_tells_of_a_head_it_could_not_move() {
+    let mut w = World::new().await;
+    let phone = w.device("alice", "phone").await;
+    let laptop = w.device("alice", "laptop").await;
+    let mut ps = Vec::new();
+    for i in 0..8 {
+        let (p, _) = phone.create(&format!("p{i}"), &[w.ns("carol")]).await;
+        let bob = readers(&[w.ns("bob")]);
+        phone.access.create_list(&p, bob).await.unwrap();
+        ps.push(p);
+    }
+    laptop.take(&phone, &w.ns("alice")).await;
+    let tip = w
+        .ns("carol")
+        .append_component(ndn_packet::NameComponent::keyword(
+            bytes::Bytes::from_static(b"obj"),
+        ))
+        .append([5u8; 16])
+        .append_component(ndn_packet::NameComponent::new(
+            162,
+            bytes::Bytes::from_static(&[6; 32]),
+        ));
+    let cut = |p: &ndn_policy::PolicyId| ndn_policy::Cut {
+        stream: ndn_signer::StreamKey {
+            key_digest: [1; 32],
+            pid: p.pid.clone(),
+            lane: 0,
+        },
+        runs: vec![(1, 1)],
+        tips: vec![ndn_policy::Tip {
+            wseq: 1,
+            name: tip.clone(),
+            signed_digest: [7; 32],
+        }],
+    };
+    for p in &ps {
+        for (d, cuts) in [(&phone, Vec::new()), (&laptop, vec![cut(p)])] {
+            let (_, mut b) = d.policy.merge_base(p).await.unwrap();
+            b.writers.clear();
+            b.removes = vec![ndn_policy::Removal {
+                person: w.ns("carol"),
+                rid: [1; 16],
+                cuts,
+            }];
+            let claim = d.claim(&p.pid).await;
+            d.policy.change(&claim, p, b).await.unwrap();
+        }
+    }
+    phone.take(&laptop, &w.ns("alice")).await;
+    phone.fetched_fresh(&w.ns("alice"));
+    let old = w.p("alice").enc_now().clone();
+    let e2 = w.new_enc("alice").await;
+    phone.spec.pib.store_secret(&e2.key, &e2.secret).unwrap();
+    phone.insert(&[w.p("alice").certs.last().unwrap().clone()]);
+    let cert = e2.key.clone().append("NDNCERT").append_version(1);
+    let key = e2.person_key(cert);
+    let r = phone.access.reversion(&key, &[old.public()]).await.unwrap();
+    assert_eq!(r.len(), ps.len());
+    let mut stuck = 0;
+    for p in &ps {
+        let heads = phone.policy.policy_heads(p).await.unwrap();
+        assert_eq!(heads.len(), 2);
+        let of = |c: &&crate::Changed| crate::lid_of(p) == c.version.root();
+        let c = r.iter().find(of).unwrap();
+        let left: Vec<&Name> = (heads.iter())
+            .filter(|h| phone.policy.acl_of(h).as_ref() != Some(c.version.name()))
+            .map(|h| h.name())
+            .collect();
+        let told: Vec<&Name> = (c.pending.iter())
+            .filter(|(_, e)| e.reason == ndn_refusal::Reason::new(RetryLater, 65))
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(told, left);
+        stuck += left.len();
+    }
+    assert!(stuck > 0, "none was left behind, so this shows nothing");
 }
 
 /// A removal that would lose what the person wrote and this device cannot judge yet is signed

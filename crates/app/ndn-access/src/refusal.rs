@@ -206,6 +206,19 @@ pub(crate) fn left_out(person: &ndn_packet::Name, names: &[&ndn_packet::Name]) -
     )
 }
 
+/// `RetryLater` 70: a call that gives a key while the policy is on hold.
+pub(crate) fn on_hold(pid: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        70,
+        format!(
+            "the policy {pid} is on hold until the versions a revocation lists are here, and until \
+             then nobody can tell whom the revoked device had let go; fetch what Policy::wanted \
+             names, then try again"
+        ),
+    )
+}
+
 /// `RetryLater` 67: something this call needs is not held here yet (a reader's context or
 /// key certificate, the policy); names what to fetch.
 pub(crate) fn not_held(want: &[ndn_packet::Name]) -> Refused {
