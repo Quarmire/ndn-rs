@@ -246,6 +246,54 @@ async fn np4_a_revoked_phone_s_versions_are_named_by_the_same_person_s_laptop() 
     assert_eq!(named(&laptop, &p), names(&vs[..1]));
 }
 
+/// The cut keeps what the removing device held. When the root never had it and the writer is
+/// gone, nobody else can tell of it.
+#[tokio::test(start_paused = true)]
+async fn np4_what_a_cut_keeps_is_named_by_whoever_made_it() {
+    let w = World::new().await;
+    let o = w.device(&w.pp.laptop).await;
+    let (p, pv) = o.create("photos", &[&w.pp.bob, &w.pp.mallory]).await;
+    let (phone, bob) = (w.device(&w.pp.phone).await, w.device(&w.pp.bob).await);
+    let m = w.device(&w.pp.mallory).await;
+    for d in [&phone, &bob, &m] {
+        d.notices.join(&p).await.unwrap();
+        until("the policy", LONG, async || d.has(pv.name())).await;
+    }
+    w.hub.online(&o.device(), false);
+    let v = m.put(&pv, "m", b"m").await;
+    for d in [&phone, &bob] {
+        until("they have it", LONG, async || d.valid(&v).await).await;
+    }
+    w.hub.online(&m.device(), false);
+    let mallory = m.key.person();
+    let stream = ndn_signer::StreamKey {
+        key_digest: m.key.digest(),
+        pid: p.pid.clone(),
+        lane: 0,
+    };
+    let bound = ndn_policy::CutBound {
+        held_before_ms: None,
+        upto: vec![(stream, 9)],
+    };
+    phone.fresh(&p);
+    phone.policy.refresh().await.unwrap();
+    let cut = phone.policy.removal_cut(&p, &mallory, bound).await.unwrap();
+    let mut b = without(body(&[&w.pp.bob]), &m.key);
+    b.removes[0].cuts = cut.cuts;
+    let r = phone.change(&p, b).await;
+    until("the removal", LONG, async || bob.has(r.name())).await;
+    secs(60).await;
+    w.hub.online(&o.device(), true);
+    until("the root has it", LONG, async || o.valid(&v).await).await;
+    secs(120).await;
+    let of_hers = |d: &Dev| {
+        let mine = named(d, &p);
+        mine.iter().filter(|n| n.has_prefix(&mallory)).count()
+    };
+    assert_eq!(of_hers(&phone) + of_hers(&o), 1, "once is enough");
+    assert_eq!(of_hers(&bob), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn np4_a_removed_writer_s_versions_are_named_by_the_root_alone() {
     let w = World::new().await;
@@ -314,6 +362,7 @@ async fn np4_a_removed_writer_s_versions_are_named_by_the_root_alone() {
     };
     assert_eq!((of_hers(&phone), of_hers(&bob)), (0, 0));
     assert_eq!(of_hers(&o), vs.len(), "each once");
+    assert_eq!(o.notices.status(&p).owed, 0, "what nobody asks for");
     let o = o.restart(None, false).await;
     o.notices.join(&p).await.unwrap();
     secs(120).await;

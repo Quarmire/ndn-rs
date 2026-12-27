@@ -124,6 +124,24 @@ impl Prefix for Name {
     }
 }
 
+/// A relay that keeps a forgery at the notices' names, which every forwarder behind it drops, is
+/// a name that brings nothing: the device itself is asked for its copy.
+#[tokio::test(start_paused = true)]
+async fn nf1_a_name_that_brings_nothing_is_asked_of_the_device() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let (b, c) = (w.device(&w.pp.bob).await, w.device(&w.pp.carol).await);
+    follows(&b, &p, &pv).await;
+    follows(&c, &p, &pv).await;
+    let me = b.device();
+    w.hub.lose(&me.clone().append_component(ntc()));
+    for i in 1..4u64 {
+        b.put(&pv, "a", &[i as u8]).await;
+        let most = Duration::from_secs(20);
+        until("Bob's next", most, async || held(&c, &me, &p) == i).await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn nf2_a_device_that_may_not_announce_moves_nothing() {
     let w = World::new().await;

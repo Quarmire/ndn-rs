@@ -173,6 +173,13 @@ impl Group {
         })
     }
 
+    /// Whether what is owed for `device` (or, being `person` itself, what a writer's versions
+    /// wait for) is asked: what the notices of a device that may no longer announce still owe
+    /// is not.
+    fn asks_for(&self, person: &Name, device: &Name) -> bool {
+        person == device || self.heard(device)
+    }
+
     /// The announcing person `device` is of.
     fn person_of(&self, device: &Name) -> Option<Name> {
         self.announcers
@@ -656,7 +663,10 @@ impl Notices {
         };
         Status {
             devices: g.devices().len(),
-            owed: g.owed.values().map(Queue::len).sum(),
+            owed: (g.owed.iter())
+                .filter(|((w, d), _)| g.asks_for(w, d))
+                .map(|(_, q)| q.len())
+                .sum(),
             unproven,
             policy_missing: (g.owed.iter())
                 .filter(|((w, _), _)| *w == p.owner)

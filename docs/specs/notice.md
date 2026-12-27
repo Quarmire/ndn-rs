@@ -75,7 +75,8 @@ TLV ‖ `pid`'s Name TLV)[..16].
    on the chain `N_PREV` makes below that device's highest; with several at the highest number,
    only what lies below where they meet is. A valid version no live notice names, whose device
    may no longer announce or whose notice lies off the chain, is announced again: by its
-   person's other devices, and by `O`'s root device. A chain not held whole is waited for.
+   person's other devices, by `O`'s root device, and by the device that removed the writer, as
+   its cut keeps what it held and the root may lack. A chain not held whole is waited for.
 6. **Own notices come back.** If the group names this device's own number above what it holds,
    and it may announce, it asks other members for them, and counts on above them.
 
@@ -85,7 +86,8 @@ TLV ‖ `pid`'s Name TLV)[..16].
   components below a person who may announce (while no version of `p` is held: `O` alone), at
   most 100 octets, not host-scoped, without a keyword.
 - **A look** at a device whose highest held number is `t` asks for `t + 1` by name and, at once,
-  as another announcing device's held copy; the first look also asks for the claimed number.
+  as a held copy: of another announcing device, the next one at each look, and at every second
+  look of the device itself. The first look also asks for the claimed number.
   `t + 1` is asked whatever is claimed, so a false number hides nothing. If what the name brings
   is not accepted, the device's own held copy is asked. A miss pauses the device 1 s, doubling
   to 16 s; only an accepted notice ends the pause. Devices not vouched for share 4 looks per

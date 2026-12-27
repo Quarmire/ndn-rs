@@ -325,7 +325,7 @@ struct Look {
     next: u64,
     /// The claimed number, when it is asked too.
     high: Option<u64>,
-    /// Another announcing device asked for a held copy.
+    /// Another announcing device, or the device itself, asked for a held copy.
     other: Option<Name>,
 }
 
@@ -366,8 +366,14 @@ impl Inner {
             let look = Look {
                 next,
                 high: (c.tries == 0 && c.high != next).then_some(c.high),
-                other: (!others.is_empty())
-                    .then(|| others[c.tries as usize % others.len()].clone()),
+                // Every second look the device itself: its name may bring nothing for good, when
+                // a relay keeps a forgery there that every forwarder behind it drops.
+                other: if c.tries % 2 == 1 && device != self.device {
+                    Some(device.clone())
+                } else {
+                    (!others.is_empty())
+                        .then(|| others[c.tries as usize / 2 % others.len()].clone())
+                },
                 device,
             };
             st.asks.group = Some(p.clone());
@@ -758,9 +764,7 @@ impl Inner {
         let mut open: BTreeMap<Name, Vec<(PolicyId, Name)>> = BTreeMap::new();
         for (p, g) in &st.groups {
             for ((w, d), q) in &g.owed {
-                // A device that may no longer announce: what its notices still owe stays unasked.
-                let asked = w == d || g.heard(d);
-                if asked
+                if g.asks_for(w, d)
                     && q.has_ready()
                     && st.asks.per.get(w).copied().unwrap_or(0) < PER_PERSON_MAX
                 {

@@ -294,6 +294,7 @@ impl Inner {
             c
         };
         let root = self.is_root(&p.owner);
+        let removed = self.policy.removed_by(p, &self.me.key_digest);
         let versions = if all {
             self.policy.versions(p, None)
         } else {
@@ -303,7 +304,8 @@ impl Inner {
                 .collect()
         };
         for (v, signer) in versions {
-            if v.keyword() == b"cap" || !(root || signer.person == self.person) {
+            let may = root || signer.person == self.person || removed.contains(&signer.person);
+            if v.keyword() == b"cap" || !may {
                 continue;
             }
             // The copies held, as one of them may be what a notice names.
