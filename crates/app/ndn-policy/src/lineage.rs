@@ -103,8 +103,9 @@ pub(crate) fn carries(child: &PolicyBody, parent: &PolicyBody) -> Result<(), Ref
 
 /// The union `bodies` carry (a merge's or a checkpoint's content, D3.4, D3.9): every
 /// removal entry byte-identical (the first body's, where two disagree), every readmit with
-/// the highest `FROM` per stream, the writers minus persons with an unlifted entry, scope
-/// and `P_ACL` of the first body, `P_KEEP` by P2; `checkpoints` as given.
+/// the highest `FROM` per stream, the writers minus persons with an unlifted entry, the first
+/// body's scope, the first `P_ACL` any body names (nothing takes a list away, so a body
+/// without one is older or beside it), `P_KEEP` by P2; `checkpoints` as given.
 pub(crate) fn union(bodies: &[&PolicyBody], checkpoints: Vec<Checkpoint>) -> PolicyBody {
     let mut removes: BTreeMap<(Name, [u8; 16]), Removal> = BTreeMap::new();
     for b in bodies {
@@ -148,7 +149,7 @@ pub(crate) fn union(bodies: &[&PolicyBody], checkpoints: Vec<Checkpoint>) -> Pol
     }
     let mut out = PolicyBody {
         scope: bodies.first().map(|b| b.scope.clone()).unwrap_or_default(),
-        acl: bodies.first().and_then(|b| b.acl.clone()),
+        acl: bodies.iter().find_map(|b| b.acl.clone()),
         keep: merge_keep(bodies),
         removes: removes.into_values().collect(),
         readmits: readmits.into_values().collect(),

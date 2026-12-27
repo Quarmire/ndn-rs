@@ -294,6 +294,40 @@ async fn ar1_rk6_readmits_pre_bound_pol_and_acl_versions_and_refuses_71_past_the
     assert_eq!(phone.versions(&w.ns("alice")), before, "nothing signed");
 }
 
+/// The version before the lost tablet's is a head again once those are out of force, beside the
+/// root's own later one that names the list. Whichever comes first by Name, the checkpoint names
+/// the list: a collection with readers never turns plain.
+#[tokio::test]
+async fn ar3_a_checkpoint_keeps_the_list() {
+    let w = World::new().await;
+    let phone = w.device("alice", "phone").await; // the root device
+    let tablet = w.device("alice", "tablet").await;
+    let mut all = Vec::new();
+    for i in 0..8 {
+        let (p, _) = phone.create(&format!("photos{i}"), &[]).await;
+        tablet.take(&phone, &w.ns("alice")).await;
+        tablet.refresh().await;
+        let (_, mut body) = tablet.policy.merge_base(&p).await.unwrap();
+        body.writers = vec![w.ns("bob")];
+        let claim = tablet.claim(&p.pid).await;
+        tablet.policy.change(&claim, &p, body).await.unwrap();
+        assert!(phone.sync(&tablet, &w.ns("alice")).await.is_empty());
+        phone.refresh().await;
+        let bob = readers(&[w.ns("bob")]);
+        let list = phone.access.create_list(&p, bob).await.unwrap();
+        all.push((p, list.version));
+    }
+    set_clock(3_000_000);
+    let k = w.p("alice").device("tablet").clone();
+    let of: Vec<_> = all.iter().map(|(p, _)| p).collect();
+    ratify(&phone, &k, 2_000_000, &of).await;
+    for (p, list) in &all {
+        for h in phone.policy.policy_heads(p).await.unwrap() {
+            assert_eq!(phone.policy.acl_of(&h).as_ref(), Some(list.name()));
+        }
+    }
+}
+
 /// RK6 also lists a list version the root recorded after the bound when a key packet it
 /// recorded before the bound names it: the packet names it by digest, so its content was
 /// fixed by then. A reader that judges `N+1` before the re-signed packet arrives keeps it.

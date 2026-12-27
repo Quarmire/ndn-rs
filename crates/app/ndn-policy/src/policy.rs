@@ -2695,6 +2695,31 @@ impl Policy {
             .collect()
     }
 
+    /// The persons a held version of `p` signed by the key of digest `by` removed: whose removal
+    /// it carries and none of its parents does. The cut of such a removal keeps what that
+    /// key's device held, which others may lack.
+    pub fn removed_by(&self, p: &PolicyId, by: &[u8; 32]) -> BTreeSet<Name> {
+        let st = self.st();
+        let body = |n: &Name| match &st.vers.get(n)?.body {
+            Body::Full(b) => Some(b),
+            _ => None,
+        };
+        let mut out = BTreeSet::new();
+        for n in st.pols.get(p).into_iter().flatten() {
+            let Some(v) = st.vers.get(n).filter(|v| v.signer.key_digest == *by) else {
+                continue;
+            };
+            let before: Vec<_> = v.parents.iter().filter_map(body).collect();
+            for r in body(n).into_iter().flat_map(|b| &b.removes) {
+                let carried = |b: &&Arc<PolicyBody>| b.removes.iter().any(|x| x.rid == r.rid);
+                if !before.iter().any(carried) {
+                    out.insert(r.person.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Whether the very copy `full` names was taken here: a surplus one a cut's tip names is
     /// known by its digest though the store kept no octets of it.
     pub fn holds(&self, full: &Name) -> bool {

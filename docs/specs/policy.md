@@ -355,8 +355,8 @@ checkpoints and the revocation whose `exact` list carries every checkpoint top f
 
 `ratify` restates the heads (K-signed versions out of force) and `Kpre` (K's versions stage 1c
 recorded before `bound(K)`): removals and readmits as their union, writers as their union minus
-removed persons, scope/`P_ACL` from the first source (the other sources' lists in
-`not_adopted`), `P_KEEP` by P2. Every key must be marked on this
+removed persons, scope from the first source, `P_ACL` the first any source names (other lists in
+`not_adopted`): a collection with a list never turns plain. `P_KEEP` by P2. Every key must be marked on this
 device first (else `FixRequest` 47, naming the key). It plans a tree of ≤ 8 parents per
 version; a version joins a group only if its union fits every per-version bound (`FROM` ≤ 256
 per readmit included) and carries each parent in `H` byte-identical (D3.4), so heads with
