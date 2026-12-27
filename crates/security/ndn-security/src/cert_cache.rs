@@ -544,8 +544,12 @@ impl CertCache {
     /// Vouch for `cert`, which a walk just verified up to a trust anchor:
     /// held from now on as vouched for, in place of any unverified copy
     /// under its name. A certificate vouched for under its name already
-    /// stays as it is.
-    pub(crate) fn admit(&self, cert: &Certificate) {
+    /// stays as it is. Unlike one its holder [`insert`](Self::insert)s, it
+    /// is unverified again once a context of its namespace is adopted.
+    ///
+    /// Only for code that has just walked this very certificate to an anchor
+    /// under the context governing its name: nothing is checked here.
+    pub fn admit(&self, cert: &Certificate) {
         if self.local.contains_key(&cert.name) {
             return;
         }
