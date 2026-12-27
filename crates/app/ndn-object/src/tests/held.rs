@@ -54,6 +54,20 @@ fn holder(face: InProcFace, s: Store) -> tokio::sync::mpsc::UnboundedReceiver<Na
     rx
 }
 
+/// Notices are given by whoever announces them, once they are synced: serving a person's name
+/// gives none of its devices' away.
+#[test]
+fn no1_serving_a_name_gives_no_notice() {
+    let (_, s) = test_store();
+    let notice = n("/bob/member/d/32=ntc/%01%02/seq=3");
+    let beside = n("/bob/member/d/note/1");
+    for x in [&notice, &beside] {
+        s.insert(data(x.clone(), b"x")).unwrap();
+    }
+    assert!(crate::net::answer(&s, &interest(notice)).is_none());
+    assert!(crate::net::answer(&s, &interest(beside)).is_some());
+}
+
 #[tokio::test]
 async fn no1_a_held_copy_comes_back_byte_for_byte() {
     let (_, s) = test_store();

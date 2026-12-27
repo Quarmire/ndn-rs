@@ -222,7 +222,8 @@ impl Net {
   first copy.
 - A `CanBePrefix` Interest is answered only by a copy at exactly its name (discovery is
   stage 5).
-- It answers nothing for what it does not hold or forgot, and nothing under `/localhost`.
+- It answers nothing for what it does not hold or forgot, nothing under `/localhost`, and no
+  notice (`32=ntc`): those are [notice.md](notice.md)'s, once they are synced.
 - A refused prefix registration is `FixLocal` 1.
 
 `fetch`:
@@ -309,6 +310,8 @@ impl Objects {
 Rules:
 
 1. **`put` never touches the network**; it holds no `Net`.
+   - It refuses a Name over 4,096 octets (`VERSION_NAME_MAX`; `FixRequest` 5): nobody could be
+     told of it in a notice.
    - It encodes `OBJECT`. A value of at most 1,024 octets goes inline and a larger one in
      pieces; a sealed `ct` goes the same way, inside `O_SEALED`.
    - It computes `vd` and signs through `PacketSigner::sign`. `put_many` makes one

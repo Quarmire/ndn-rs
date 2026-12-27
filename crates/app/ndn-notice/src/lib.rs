@@ -82,7 +82,9 @@ pub enum NoticeAlert {
 pub struct Status {
     /// Devices with an accepted notice.
     pub devices: usize,
-    /// What is still to be fetched.
+    /// What is still asked for, of every writer together; not a promise that nothing else is
+    /// missing. A certificate held versions wait for counts for as long as nobody gives it, and
+    /// of a gap in a device's notices at most 65 numbers.
     pub owed: usize,
     /// Held versions that wait for something to be judged.
     pub unproven: usize,
@@ -153,8 +155,6 @@ struct Group {
     best: HashMap<Name, Option<Name>>,
     /// What the vectors heard say of each device: read for this one's own number.
     observed: Option<Arc<ObservedState>>,
-    /// Persons who signed a version held, at this admission number.
-    signers: Option<(u64, HashSet<Name>)>,
     acks: mpsc::UnboundedSender<(Name, u64)>,
     left: CancellationToken,
 }
@@ -515,7 +515,6 @@ impl Notices {
             contexts: HashMap::new(),
             best: HashMap::new(),
             observed: None,
-            signers: None,
             acks,
             left: left.clone(),
         };

@@ -48,12 +48,15 @@ pub(crate) struct Claim {
     tries: u32,
     pub until: Option<Instant>,
     asking: bool,
+    /// When it was last looked at (a count).
+    turn: u64,
 }
 
 /// The asks in flight and whose turn is next.
 #[derive(Debug, Default)]
 pub(crate) struct Asks {
     looks: usize,
+    turn: u64,
     owed: usize,
     per: HashMap<Name, usize>,
     /// The group last looked in, the person last served, and of each person the queue.
@@ -168,8 +171,10 @@ impl Inner {
         }
         if !g.claims.contains_key(device) && g.claims.len() >= CLAIMS_MAX {
             let vouched = g.vouched.lock().clone();
+            // The one that brought nothing most often: a new device keeps its turn.
             let gone = (g.claims.iter())
-                .find(|(d, c)| !c.asking && !vouched.contains(*d))
+                .filter(|(d, c)| !c.asking && !vouched.contains(*d))
+                .max_by_key(|(_, c)| c.tries)
                 .map(|(d, _)| d.clone());
             let Some(gone) = gone else {
                 return;
@@ -203,6 +208,11 @@ impl Inner {
         for (at, (name, writer)) in wanted.into_iter().enumerate() {
             let w = writer.unwrap_or_else(|| p.owner.clone());
             if name.is_host_scoped() {
+                continue;
+            }
+            // Senders write what their versions wait for: a writer's own, and the owner's, or
+            // they could make every follower ask for any name.
+            if !name.has_prefix(&w) && !name.has_prefix(&p.owner) && !asked.contains(&name) {
                 continue;
             }
             let what = if is_context(&name) {
@@ -350,25 +360,34 @@ impl Inner {
             let strangers = (g.claims.iter())
                 .filter(|(d, c)| c.asking && !vouched.contains(*d))
                 .count();
-            let due = g.claims.iter().find(|(d, c)| {
-                !c.asking
-                    && c.until.is_none()
-                    && (vouched.contains(*d) || strangers < STRANGERS_MAX)
-                    && g.person_of(d).is_some()
-                    && c.high > g.highest(d)
-            });
+            // The one not looked at for longest: invented names take one turn each.
+            let due = (g.claims.iter())
+                .filter(|(d, c)| {
+                    !c.asking
+                        && c.until.is_none()
+                        && (vouched.contains(*d) || strangers < STRANGERS_MAX)
+                        && g.person_of(d).is_some()
+                        && c.high > g.highest(d)
+                })
+                .min_by_key(|(_, c)| c.turn);
             let Some(device) = due.map(|(d, _)| d.clone()) else {
                 continue;
             };
-            let next = g.highest(&device) + 1;
+            // After a new key none of the old one's counts, and the device goes on above them.
+            // This one may lack some or all, so it asks for the claimed number at every look too.
+            let counts = g.highest(&device) > 0;
+            let next = g.end(&device) + 1;
             let others: Vec<Name> = (g.devices().into_iter())
                 .filter(|d| *d != device && *d != self.device)
                 .collect();
+            st.asks.turn += 1;
             let c = g.claims.get_mut(&device)?;
             c.asking = true;
+            c.turn = st.asks.turn;
+            let first = c.tries == 0 || !counts;
             let look = Look {
                 next,
-                high: (c.tries == 0 && c.high != next).then_some(c.high),
+                high: (first && c.high != next).then_some(c.high),
                 // Every second look the device itself: its name may bring nothing for good, when
                 // a relay keeps a forgery there that every forwarder behind it drops.
                 other: if c.tries % 2 == 1 && device != self.device {
@@ -591,7 +610,7 @@ impl Inner {
             if held && g.may(&h.key) == MayAnnounce::Yes {
                 return Ok(Took::Yes);
             }
-            if !held && g.logs.get(device).is_some_and(|l| l.full_at(n.seq)) {
+            if !held && (g.logs.get(device)).is_some_and(|l| l.full_at(n.seq, |k| g.may(k))) {
                 return Err(refusal::malformed(
                     "enough other notices of this number are held to show that they differ",
                 ));
@@ -755,6 +774,13 @@ impl Group {
         self.logs
             .get(device)
             .and_then(|l| l.highest(|k| self.may(k)))
+            .map_or(0, |(s, _)| s)
+    }
+
+    /// The number `device`'s next notice follows, as far as is held.
+    fn end(&self, device: &Name) -> u64 {
+        (self.logs.get(device))
+            .and_then(|l| l.end(|k| self.may(k)))
             .map_or(0, |(s, _)| s)
     }
 }
@@ -1029,15 +1055,22 @@ impl Inner {
     }
 
     /// Whether a genuine certificate of `key` is held that is valid now and of an issuer nobody
-    /// revoked: no other one changes what is waiting.
-    fn has_good(&self, key: &Name) -> bool {
+    /// revoked, which is an anchor or has a good one itself: no other one changes what waits.
+    pub(crate) fn has_good(&self, key: &Name) -> bool {
+        self.has_good_within(key, ISSUERS_MAX)
+    }
+
+    fn has_good_within(&self, key: &Name, issuers: usize) -> bool {
         let ctx = self.validator.keyring().held_for(key);
         let certs = self.validator.cert_cache().all(&key_name_of(key));
         certs.iter().any(|c| {
-            let revoked = |i: &Name| ctx.as_ref().is_some_and(|x| x.is_revoked(i));
-            c.is_valid_now()
-                && !c.issuer.as_ref().is_some_and(|i| revoked(i))
-                && self.validator.is_genuine(c)
+            let by_good = c.issuer.as_ref().is_some_and(|i| {
+                let of = |x: &Arc<ndn_security::SignedTrustContext>| x.anchor_for(i).is_some();
+                !ctx.as_ref().is_some_and(|x| x.is_revoked(i))
+                    && (ctx.as_ref().is_some_and(of)
+                        || (issuers > 0 && self.has_good_within(i, issuers - 1)))
+            });
+            c.is_valid_now() && by_good && self.validator.is_genuine(c)
         })
     }
 

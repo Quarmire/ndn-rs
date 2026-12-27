@@ -420,6 +420,166 @@ async fn nf6_what_a_name_brings_is_checked_before_it_is_taken() {
     until("it counts", LONG, async || c.valid(&v).await).await;
 }
 
+/// `/bob`'s phone after its key was replaced: `old` is revoked, and `new` signs on.
+async fn rekeyed(w: &World, c: &Dev) -> Key {
+    let new = Key::new("/bob/member/phone/KEY/3", 23);
+    c.adopt(w.pp.revoking("bob", 2, &w.pp.bob, &[]));
+    c.certs
+        .insert(new.certified(w.pp.root("bob"), 1, FAR).await);
+    new
+}
+
+/// The first notice of a replaced key was lost at the first look: it is asked for all the same,
+/// not number 1 for ever.
+#[tokio::test(start_paused = true)]
+async fn nf2_a_device_with_a_new_key_is_followed_on() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let c = w.device(&w.pp.carol).await;
+    follows(&c, &p, &pv).await;
+    let me = w.pp.bob.device();
+    let mut h = Hand::new(&w.hub, &w.pp.bob, &p);
+    let mut end = Bytes::new();
+    for i in 0..3 {
+        end = h.say(absent(&w.pp.bob, i..i + 1));
+    }
+    until("the old key's", LONG, async || held(&c, &me, &p) == 3).await;
+    let new = rekeyed(&w, &c).await;
+    let at = Notice::name_of(&me, &gid_of(&p), 4);
+    w.hub.lose(&at);
+    let mut h = Hand::new(&w.hub, &new, &p).after(3, &end);
+    h.say(absent(&w.pp.bob, 3..4));
+    secs(10).await;
+    w.hub.find(&at);
+    until("the new key's", LONG, async || held(&c, &me, &p) == 4).await;
+}
+
+/// Whoever joins only after a key was replaced finds the new key's notices too: number 1, by the
+/// old one, never counts.
+#[tokio::test(start_paused = true)]
+async fn nf2_a_newcomer_finds_a_device_with_a_new_key() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let me = w.pp.bob.device();
+    let end = Hand::new(&w.hub, &w.pp.bob, &p).write(absent(&w.pp.bob, 0..1));
+    let c = w.device(&w.pp.carol).await;
+    let new = rekeyed(&w, &c).await;
+    follows(&c, &p, &pv).await;
+    let at = Notice::name_of(&me, &gid_of(&p), 2);
+    w.hub.lose(&at);
+    let mut h = Hand::new(&w.hub, &new, &p).after(1, &end);
+    h.say(absent(&w.pp.bob, 3..4));
+    secs(10).await;
+    w.hub.find(&at);
+    // The phone goes on telling its number, as a device does; the owner's laptop, which has the
+    // old key's only, tells a lower one.
+    until("the new key's", LONG, async || {
+        h.tell();
+        held(&c, &me, &p) == 2
+    })
+    .await;
+}
+
+/// Four notices a thief signed at one number take no place from the genuine one once its key is
+/// revoked.
+#[tokio::test(start_paused = true)]
+async fn nf2_a_revoked_key_fills_no_number() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let c = w.device(&w.pp.carol).await;
+    follows(&c, &p, &pv).await;
+    let me = w.pp.bob.device();
+    let mut h = Hand::new(&w.hub, &w.pp.bob, &p);
+    let end = h.say(absent(&w.pp.bob, 0..1));
+    until("the first", LONG, async || held(&c, &me, &p) == 1).await;
+    for i in 0..4 {
+        let mut thief = Hand::new(&w.hub, &w.pp.bob, &p).after(1, &end);
+        let wire = thief.write(absent(&w.pp.bob, 10 + i..11 + i));
+        let r = c.notices.inner.accept(&p, &me, &wire).await;
+        assert!(matches!(r, Ok(crate::follow::Took::Yes)));
+    }
+    let new = rekeyed(&w, &c).await;
+    secs(5).await;
+    let mut h = Hand::new(&w.hub, &new, &p).after(1, &end);
+    let second = h.write(absent(&w.pp.bob, 20..21));
+    h.say(absent(&w.pp.bob, 21..22));
+    let store = c.objects.store();
+    let full = publish(&w.hub, &second);
+    until("the genuine one", LONG, async || {
+        held(&c, &me, &p) == 3 && store.fetch(&full).unwrap().is_some()
+    })
+    .await;
+}
+
+/// One vector full of invented names keeps nobody waiting for good: each is looked at in turn.
+#[tokio::test(start_paused = true)]
+async fn nf3_invented_devices_starve_no_new_one() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let c = w.device(&w.pp.carol).await;
+    follows(&c, &p, &pv).await;
+    let invented: Vec<(Name, u64)> = (0..40)
+        .map(|i| (n("/bob").append(format!("a{i:02}")), 1))
+        .collect();
+    w.hub.shout(&p, &invented);
+    secs(1).await;
+    let b = w.device(&w.pp.bob).await;
+    follows(&b, &p, &pv).await;
+    b.put(&pv, "a", b"a").await;
+    until("Bob's phone", LONG, async || held(&c, &b.device(), &p) == 1).await;
+}
+
+/// A version's KeyLocator is what its sender wrote: it makes nobody ask for another person's
+/// trust context or versions.
+#[tokio::test(start_paused = true)]
+async fn nf5_a_locator_makes_nobody_ask_elsewhere() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let (b, c) = (w.device(&w.pp.bob).await, w.device(&w.pp.carol).await);
+    follows(&b, &p, &pv).await;
+    follows(&c, &p, &pv).await;
+    w.hub.online(&b.device(), false);
+    let word = |w: &'static [u8]| NameComponent::keyword(Bytes::from_static(w));
+    let context = n("/mallory").append_component(word(b"trust-context"));
+    let version = absent(&w.pp.mallory, 0..1)[0].clone();
+    let version = Name::from_components(version.components()[..5].iter().cloned());
+    let locators = [context.clone().append_version(1), version.clone()];
+    let mut names = Vec::new();
+    for (i, l) in locators.iter().enumerate() {
+        let v = b.put(&pv, &format!("x{i}"), b"x").await;
+        let wire = b.objects.store().fetch(v.name()).unwrap().unwrap();
+        let content = Data::decode(wire).unwrap().content().unwrap().clone();
+        let copy = forged(&w.pp.bob, l, v.name(), &content);
+        let _ = c.policy.admit(copy.clone()).await;
+        names.push(publish(&w.hub, &copy));
+    }
+    Hand::new(&w.hub, &w.pp.bob, &p).say(names.clone());
+    until("the copies", LONG, async || {
+        names.iter().all(|x| c.asked_for(x) > 0)
+    })
+    .await;
+    secs(60).await;
+    assert_eq!(c.asked_for(&version), 0);
+    let wants = c.host.wants.lock();
+    assert!(wants.iter().all(|(x, _)| !x.has_prefix(&context)));
+}
+
+/// A certificate is good only while its issuer's is: a CA whose own has ended needs another.
+#[tokio::test(start_paused = true)]
+async fn nf7_a_good_certificate_has_a_good_issuer() {
+    let w = World::new().await;
+    let c = w.device(&w.pp.carol).await;
+    let ca = Key::new("/bob/KEY/ca", 61);
+    let root = w.pp.root("bob");
+    let key = Key::new("/bob/member/new/KEY/1", 62);
+    c.certs.insert(key.certified(&ca, 1, FAR).await);
+    c.certs.insert(ca.certified(root, 1, 5_000).await);
+    let good = || c.notices.inner.has_good(&key.name);
+    assert!(!good(), "the CA's has ended");
+    c.certs.insert(ca.certified(root, 2, FAR).await);
+    assert!(good());
+}
+
 #[tokio::test(start_paused = true)]
 async fn nf6_a_pending_version_stays_owed() {
     let w = World::new().await;

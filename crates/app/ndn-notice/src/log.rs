@@ -115,8 +115,13 @@ impl Log {
         self.at.is_empty()
     }
 
-    pub(crate) fn full_at(&self, seq: u64) -> bool {
-        self.at.get(&seq).is_some_and(|v| v.len() >= COPIES_MAX)
+    /// Whether enough notices of keys that may announce, or may yet, are held at `seq`: those a
+    /// thief signed with a key revoked since take no place.
+    pub(crate) fn full_at(&self, seq: u64, may: impl Fn(&Name) -> MayAnnounce) -> bool {
+        self.at.get(&seq).is_some_and(|v| {
+            let count = v.iter().filter(|h| may(&h.key) != MayAnnounce::No);
+            count.count() >= COPIES_MAX
+        })
     }
 
     fn find(&self, seq: u64, digest: &[u8; 32]) -> Option<&Held> {

@@ -106,20 +106,9 @@ impl Inner {
 
     /// The persons who signed a version of `p` held here, removed ones included.
     fn signers(&self, p: &PolicyId) -> HashSet<Name> {
-        let now = *self.objects.store().admissions().borrow();
-        if let Some(g) = self.st.lock().groups.get(p)
-            && let Some((at, s)) = &g.signers
-            && *at == now
-        {
-            return s.clone();
-        }
-        let of: HashSet<Name> = (self.policy.versions(p, None).into_iter())
-            .map(|(_, s)| s.person)
-            .collect();
-        if let Some(g) = self.st.lock().groups.get_mut(p) {
-            g.signers = Some((now, of.clone()));
-        }
-        of
+        (self.policy.signers(p).into_iter())
+            .map(|s| s.person)
+            .collect()
     }
 
     /// Keep for others what they need to check what `key` signed: its genuine certificates held
@@ -201,8 +190,8 @@ impl Inner {
     /// their issuers': unverified, as any copy.
     pub(crate) fn load_certificates(&self) -> Result<(), Refused> {
         let mut next: Vec<Name> = (self.policy.policies().iter())
-            .flat_map(|p| self.policy.versions(p, None))
-            .map(|(_, s)| s.key)
+            .flat_map(|p| self.policy.signers(p))
+            .map(|s| s.key)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();

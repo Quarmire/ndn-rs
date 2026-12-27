@@ -21,8 +21,8 @@ use crate::refusal;
 use crate::store::{Inserted, Store, admissible, key, read};
 use crate::wire::{
     Blob, Body, Carried, INLINE_MAX, KIND_POL, Object, ObjectRoot, Oid, PARENTS_MAX, POL,
-    VALUE_MAX, VersionName, decode_object, encode_object, keyword_of, object_prefix, read_version,
-    sha256, version_digest, version_name,
+    VALUE_MAX, VERSION_NAME_MAX, VersionName, decode_object, encode_object, keyword_of,
+    object_prefix, read_version, sha256, version_digest, version_name,
 };
 
 /// The most drafts in one `put_many`.
@@ -417,6 +417,11 @@ impl Objects {
             )));
         }
         let prefix = object_prefix(&self.inner.writer, keyword, &oid);
+        // The VersionDigest component is 34 octets, and the Name's own length may grow by 2.
+        let long = prefix.encode_to_tlv().len() + 36;
+        if long > VERSION_NAME_MAX {
+            return Err(refusal::name_too_long(long, VERSION_NAME_MAX));
+        }
         let stream = StreamKey {
             key_digest: self.inner.digest,
             pid: match &d.policy {

@@ -60,6 +60,12 @@ impl State {
             && self.queue.front().is_none_or(|(at, _)| *at >= until)
     }
 
+    /// `names` are to be named again.
+    #[cfg(test)]
+    pub(crate) fn name_too(&mut self, names: &[Name]) {
+        self.again.extend(names.iter().cloned());
+    }
+
     pub(crate) fn failed(&self) -> Option<Refused> {
         self.failed.as_ref().map(|(e, _, _)| e.clone())
     }
@@ -209,6 +215,19 @@ impl Inner {
             let named = |n: &Name| digest_of(n).is_some_and(|d| live.names.contains(&d));
             publish.queue.retain(|(_, n)| !named(n));
             publish.again.retain(|n| !named(n));
+            let fixed = FRAME
+                + Notice::name_of(&self.device, &g.gid, SEQ_MAX)
+                    .encode_to_tlv()
+                    .len()
+                + self.me.key.encode_to_tlv().len();
+            // Another person's, made without `Objects::put`'s limit: nobody could be told of it.
+            publish.again.retain(|n| {
+                let fits = fixed + n.encode_to_tlv().len() <= NOTICE_MAX;
+                if !fits {
+                    tracing::warn!(name = %n, "too long for any notice; not announced again");
+                }
+                fits
+            });
             let (last, prev) = match log.end(of) {
                 Some((s, d)) => (s, Some(d)),
                 None => (0, None),
@@ -221,11 +240,7 @@ impl Inner {
             }
             let mut names = Vec::new();
             let mut seen = HashSet::new();
-            let mut octets = FRAME
-                + Notice::name_of(&self.device, &g.gid, SEQ_MAX)
-                    .encode_to_tlv()
-                    .len()
-                + self.me.key.encode_to_tlv().len();
+            let mut octets = fixed;
             let all = (publish.queue.iter().map(|(_, n)| n)).chain(&publish.again);
             for n in all {
                 let len = n.encode_to_tlv().len();
@@ -293,6 +308,29 @@ impl Inner {
             }
             c
         };
+        if !all && objects.is_empty() {
+            return;
+        }
+        // The keys whose notices no longer tell of what they signed.
+        let mut gone: HashSet<Name> = HashSet::new();
+        for s in self.policy.signers(p) {
+            if s.key_digest != self.me.key_digest
+                && self.policy.may_announce(p, &s).await == Ok(MayAnnounce::No)
+            {
+                gone.insert(s.key);
+            }
+        }
+        {
+            let mut st = self.st.lock();
+            let Some(g) = st.groups.get_mut(p) else {
+                return;
+            };
+            let crate::Group { logs, may, .. } = g;
+            let of = |k: &Name| may.get(k).copied().unwrap_or(MayAnnounce::NotYet);
+            if gone.is_empty() && logs.values_mut().all(|l| l.live(of).off.is_empty()) {
+                return;
+            }
+        }
         let root = self.is_root(&p.owner);
         let removed = self.policy.removed_by(p, &self.me.key_digest);
         let versions = if all {
@@ -308,13 +346,8 @@ impl Inner {
             if v.keyword() == b"cap" || !may {
                 continue;
             }
-            // The copies held, as one of them may be what a notice names.
-            let copies = self.objects.store().copies(v.name()).unwrap_or_default();
-            let Some(first) = copies.first() else {
-                continue;
-            };
-            let gone = signer.key_digest != self.me.key_digest
-                && self.policy.may_announce(p, &signer).await == Ok(MayAnnounce::No);
+            // Each copy taken here for itself: a cut may keep another one than the first.
+            let mut copies = self.policy.copies(v.name());
             {
                 let mut st = self.st.lock();
                 let Some(g) = st.groups.get_mut(p) else {
@@ -322,25 +355,26 @@ impl Inner {
                 };
                 let crate::Group { logs, may, .. } = g;
                 let of = |k: &Name| may.get(k).copied().unwrap_or(MayAnnounce::NotYet);
-                let (mut named, mut off, mut open) = (false, false, false);
-                for log in logs.values_mut() {
-                    let l = log.live(of);
-                    let has = |s: &HashSet<[u8; 32]>| copies.iter().any(|c| s.contains(c));
-                    named |= has(&l.names);
-                    off |= has(&l.off);
-                    // Not known whole: what it names may be on it yet.
-                    open |= !l.whole && has(&l.off);
-                }
-                if named || open || !(gone || off) {
-                    continue;
-                }
+                copies.retain(|c| {
+                    let (mut named, mut off, mut open) = (false, false, false);
+                    for log in logs.values_mut() {
+                        let l = log.live(of);
+                        named |= l.names.contains(c);
+                        off |= l.off.contains(c);
+                        // Not known whole: what it names may be on it yet.
+                        open |= !l.whole && l.off.contains(c);
+                    }
+                    !named && !open && (off || gone.contains(&signer.key))
+                });
             }
-            if self.policy.judge(&v).await != Verdict::Valid {
+            if copies.is_empty() || self.policy.judge(&v).await != Verdict::Valid {
                 continue;
             }
             if let Some(g) = self.st.lock().groups.get_mut(p) {
-                let again = v.name().clone().append_implicit_digest(*first);
-                g.publish.again.insert(again);
+                let again = copies
+                    .into_iter()
+                    .map(|c| v.name().clone().append_implicit_digest(c));
+                g.publish.again.extend(again);
             }
         }
     }

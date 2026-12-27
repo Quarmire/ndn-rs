@@ -28,7 +28,8 @@ pub use store::{Forget, Forgotten, Inserted, KeepPolicy, Store, VERSION_COPIES_M
 pub use wire::{
     Envelope, INLINE_MAX, KIND_ACL, KIND_CAP, KIND_DATA_MIN, KIND_KEY, KIND_POL, O_BATCH, O_BLOB,
     O_INLINE, O_KIND, O_PARENT, O_POLICY, O_SEALED, O_WPREV, O_WSEQ, OBJECT, ObjectRoot, Oid,
-    PARENTS_MAX, VALUE_MAX, VERSION_DIGEST, VersionName, envelope, version_digest,
+    PARENTS_MAX, VALUE_MAX, VERSION_DIGEST, VERSION_NAME_MAX, VersionName, envelope,
+    version_digest,
 };
 
 #[cfg(test)]

@@ -23,6 +23,24 @@ fn envelope(s: &Store, v: &VersionName) -> Object {
     decode_object(Data::decode(wire).unwrap().content().unwrap()).unwrap()
 }
 
+/// A version's Name must fit in a notice, or nobody could be told of it.
+#[tokio::test]
+async fn p1_a_name_too_long_to_announce_is_refused() {
+    let (_, s) = test_store();
+    let a = alice(&s);
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let named = async |id: usize| data_draft(&a, &"x".repeat(id), &p, vec![1]).await;
+    let e = a.put(named(4_096).await).await.unwrap_err();
+    assert_eq!(e.reason.next(), NextStep::FixRequest);
+    assert!(
+        e.why.contains("4096") && e.why.contains("shorten"),
+        "{}",
+        e.why
+    );
+    let v = a.put(named(3_900).await).await.unwrap();
+    assert!(v.name().encode_to_tlv().len() <= 4_096);
+}
+
 #[tokio::test]
 async fn p1_wseq_wprev_and_reopen() {
     let (ts, s) = test_store();

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ndn_object::VersionName;
 use ndn_packet::encode::InterestBuilder;
-use ndn_packet::{Interest, Name};
+use ndn_packet::{Data, Interest, Name};
 use ndn_policy::{PolicyBody, PolicyId, Removal};
 use ndn_refusal::NextStep;
 
@@ -292,6 +292,80 @@ async fn np4_what_a_cut_keeps_is_named_by_whoever_made_it() {
     };
     assert_eq!(of_hers(&phone) + of_hers(&o), 1, "once is enough");
     assert_eq!(of_hers(&bob), 0);
+}
+
+/// A cut may keep another copy than the first one held: each is named again.
+#[tokio::test(start_paused = true)]
+async fn np4_every_copy_is_named_again() {
+    let w = World::new().await;
+    let o = w.device(&w.pp.laptop).await;
+    let (p, pv) = o.create("photos", &[&w.pp.bob, &w.pp.mallory]).await;
+    let opts = Opts {
+        hold: true,
+        ..Opts::default()
+    };
+    let m = w.device_with(&w.pp.mallory, opts).await;
+    m.notices.join(&p).await.unwrap();
+    until("the policy", LONG, async || m.has(pv.name())).await;
+    let v = m.put(&pv, "m", b"m").await;
+    let wire = m.objects.store().fetch(v.name()).unwrap().unwrap();
+    let content = Data::decode(wire.clone())
+        .unwrap()
+        .content()
+        .unwrap()
+        .clone();
+    let other = w.pp.mallory.fresh_data(v.name().clone(), &content);
+    assert_ne!(other, wire);
+    for x in [other, wire] {
+        o.policy.admit(x).await.unwrap();
+    }
+    let mallory = m.key.person();
+    let stream = ndn_signer::StreamKey {
+        key_digest: m.key.digest(),
+        pid: p.pid.clone(),
+        lane: 0,
+    };
+    let bound = ndn_policy::CutBound {
+        held_before_ms: None,
+        upto: vec![(stream, 9)],
+    };
+    o.policy.refresh().await.unwrap();
+    let cut = o.policy.removal_cut(&p, &mallory, bound).await.unwrap();
+    let mut b = without(body(&[&w.pp.bob]), &m.key);
+    b.removes[0].cuts = cut.cuts;
+    o.change(&p, b).await;
+    let of_hers = || -> Vec<Name> {
+        (o.log(&o.device(), &p).into_iter().flat_map(|x| x.names))
+            .filter(|x| x.has_prefix(&mallory))
+            .collect()
+    };
+    until("both named", LONG, async || of_hers().len() == 2).await;
+    assert!(of_hers().contains(&m.full(&v)));
+}
+
+/// A foreign Name too long for any notice holds back nothing.
+#[tokio::test(start_paused = true)]
+async fn np4_a_name_that_fits_no_notice_holds_back_nothing() {
+    let w = World::new().await;
+    let o = w.device(&w.pp.laptop).await;
+    let (p, pv) = o.create("photos", &[&w.pp.bob]).await;
+    o.notices.announced(&p).await.unwrap();
+    let long = n("/a").append([0u8; crate::wire::NOTICE_MAX]);
+    let short = absent(&w.pp.bob, 0..1)[0].clone();
+    {
+        let mut st = o.notices.inner.st.lock();
+        let g = st.groups.get_mut(&p).unwrap();
+        g.publish.name_too(&[long, short.clone()]);
+    }
+    let v = o.put(&pv, "a", b"a").await;
+    o.notices.announced(&p).await.unwrap();
+    until("both", LONG, async || {
+        let of: Vec<Name> = (o.log(&o.device(), &p).into_iter())
+            .flat_map(|x| x.names)
+            .collect();
+        of.contains(&short) && of.contains(&o.full(&v))
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -39,6 +39,9 @@ pub const VERSION_DIGEST: u64 = 162;
 pub const INLINE_MAX: usize = 1024;
 /// The most octets of one value (64 MiB).
 pub const VALUE_MAX: u64 = 64 << 20;
+/// The longest Name of a version made here, as a Name TLV: with its digest it fits in one of
+/// `ndn-notice`'s packets, whoever announces it.
+pub const VERSION_NAME_MAX: usize = 4_096;
 /// The most parents of one version.
 pub const PARENTS_MAX: usize = 8;
 

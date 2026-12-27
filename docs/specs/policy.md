@@ -363,8 +363,8 @@ removed persons, scope from the first source, and of the lists the sources name 
 supersedes the others, else the first (other lists in `not_adopted`): an older one may list a
 reader dropped since, and a source without a list doesn't make the collection plain. `P_KEEP` by
 P2. Every key must be marked on this device first (else `FixRequest` 47, naming the key). It
-plans a tree of ≤ 8 parents per version; a version joins a group only if its union fits every per-version bound (`FROM` ≤ 256
-per readmit included) and carries each parent in `H` byte-identical (D3.4), so heads with
+plans a tree of ≤ 8 parents per version; a version joins a group only if its union fits every
+per-version bound (`FROM` ≤ 256 per readmit included) and carries each parent in `H` byte-identical (D3.4), so heads with
 conflicting same-(person, rid) entries stay apart, and nothing `judge` would refuse is signed.
 It signs the tree and returns `Ratified { checkpoints, not_adopted, tainted, record_full }`. It
 re-signs nothing new: what is not restated is listed in `not_adopted` for an explicit `change`.

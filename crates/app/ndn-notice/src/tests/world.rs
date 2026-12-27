@@ -167,6 +167,12 @@ impl Key {
     pub(crate) fn data(&self, name: Name, content: &[u8]) -> Bytes {
         self.signer().sign_now(DataBuilder::new(name, content))
     }
+
+    /// The same in other octets: it says how long it is fresh.
+    pub(crate) fn fresh_data(&self, name: Name, content: &[u8]) -> Bytes {
+        let b = DataBuilder::new(name, content).freshness(Duration::from_secs(1));
+        self.signer().sign_now(b)
+    }
 }
 
 /// The persons: `/o` owns the collections; its laptop is its root device.
@@ -522,6 +528,11 @@ impl Hub {
 
     pub(crate) fn lose(&self, prefix: &Name) {
         self.st.lock().lost.push(prefix.clone());
+    }
+
+    /// What is lost under `prefix` answers again.
+    pub(crate) fn find(&self, prefix: &Name) {
+        self.st.lock().lost.retain(|p| p != prefix);
     }
 
     pub(crate) fn online(&self, device: &Name, on: bool) {

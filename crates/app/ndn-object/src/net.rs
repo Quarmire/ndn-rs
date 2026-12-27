@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_app::{Node, Reply};
 use ndn_packet::encode::InterestBuilder;
-use ndn_packet::{Data, Interest, Name};
+use ndn_packet::{Data, Interest, Name, NameComponent, tlv_type};
 use ndn_refusal::Refused;
 use tokio_util::sync::CancellationToken;
 
@@ -35,9 +35,11 @@ impl std::fmt::Debug for Net {
 }
 
 /// What `serve` answers an Interest with: the store's copy by rule 4, nothing for what it
-/// does not hold, forgot, or keeps under `/localhost`.
-fn answer(store: &Store, interest: &Interest) -> Option<Bytes> {
-    if is_local(&interest.name) {
+/// does not hold, forgot, or keeps under `/localhost`; nor for a notice (`/<D>/32=ntc/…`), which
+/// only `ndn-notice` gives, once it is synced.
+pub(crate) fn answer(store: &Store, interest: &Interest) -> Option<Bytes> {
+    let notice = |c: &NameComponent| c.typ == tlv_type::KEYWORD && c.value.as_ref() == b"ntc";
+    if is_local(&interest.name) || interest.name.components().iter().any(notice) {
         return None;
     }
     store.fetch(&interest.name).ok().flatten()

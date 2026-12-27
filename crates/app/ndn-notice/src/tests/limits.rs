@@ -113,7 +113,8 @@ async fn nb2_invented_names_displace_nobody() {
     for a in c.asked() {
         assert!(mine.iter().any(|x| a.name.has_prefix(x)), "{}", a.name);
     }
-    assert!(c.asked().len() < 200, "{}", c.asked().len());
+    // Four looks of 4 s and three asks each for a minute, whoever's turn it is.
+    assert!(c.asked().len() < 240, "{}", c.asked().len());
     // Bob is heard as ever.
     let v = b.put(&pv, "a", b"1").await;
     let most = Duration::from_secs(20);

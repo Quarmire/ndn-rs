@@ -59,6 +59,18 @@ pub(crate) fn bad_kind(kw: &[u8], kind: u64) -> Refused {
     )
 }
 
+/// `FixRequest` 5: a version's Name too long to announce.
+pub(crate) fn name_too_long(is: usize, max: usize) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        5,
+        format!(
+            "the version's Name would be {is} octets, over the {max} that a notice can tell of; \
+             shorten the readable components of the object's id"
+        ),
+    )
+}
+
 /// `FixRequest` 5: malformed `OBJECT`, version Name or piece.
 pub(crate) fn malformed(why: impl std::fmt::Display) -> Refused {
     refused(

@@ -76,7 +76,9 @@ TLV ‖ `pid`'s Name TLV)[..16].
    only what lies below where they meet is. A valid version no live notice names, whose device
    may no longer announce or whose notice lies off the chain, is announced again: by its
    person's other devices, by `O`'s root device, and by the device that removed the writer, as
-   its cut keeps what it held and the root may lack. A chain not held whole is waited for.
+   its cut keeps what it held and the root may lack. Every copy taken here counts for itself, as
+   a cut may keep another one than the first. A chain not held whole is waited for. A Name no
+   notice has room for (`Objects::put` makes none) is left out with a warning.
 6. **Own notices come back.** If the group names this device's own number above what it holds,
    and it may announce, it asks other members for them, and counts on above them.
 
@@ -87,35 +89,39 @@ TLV ‖ `pid`'s Name TLV)[..16].
   most 100 octets, not host-scoped, without a keyword.
 - **A look** at a device whose highest held number is `t` asks for `t + 1` by name and, at once,
   as a held copy: of another announcing device, the next one at each look, and at every second
-  look of the device itself. The first look also asks for the claimed number.
+  look of the device itself. The first look also asks for the claimed number, and so does every
+  look while no notice of the device counts: it may have a new key, whose notices go on above
+  the old one's (`t` is then the last held without a hole).
   `t + 1` is asked whatever is claimed, so a false number hides nothing. If what the name brings
   is not accepted, the device's own held copy is asked. A miss pauses the device 1 s, doubling
   to 16 s; only an accepted notice ends the pause. Devices not vouched for share 4 looks per
-  group.
+  group, the one not looked at for longest first.
 - **Accepting a notice**: its shape, its key under its device, the signature, who may announce,
   then its Names; only then is it kept. A second genuine notice at one number is kept too, at
-  most 4, and raises `NoticeAlert::Forked`. The one `N_PREV` names is fetched by its digest, so
+  most 4 of keys not revoked, and raises `NoticeAlert::Forked`. The one `N_PREV` names is fetched by its digest, so
   a fork is followed down to where it began. A notice held of a key in doubt is no answer.
 - **Certificates.** For a signer whose certificate is missing, lapsed or of a revoked issuer,
   the certificate and at most 4 issuers, all under the person's own namespace, are asked of one
   source at a time, one search per key. What proves not genuine is dropped again. The genuine
   certificates of whoever signed something kept, and their trust contexts, are kept and given to
   others, however they came. The search ends with the first genuine certificate that
-  is valid now and whose issuer nobody revoked. A trust context is wanted from the host
+  is valid now and whose issuer nobody revoked and is an anchor or has such a one itself. A trust context is wanted from the host
   (`Contexts`).
 - **Owed**, computed from what is held, so a restart loses nothing: missing notices (of each gap
   the 64 highest numbers and the lowest); every listed version neither held, forgotten, known,
   nor refused for good in this run; what held versions wait for (`Policy::wanted`); and the
   value of every `pol` version and of the lists in force. Newest notice first; `pol`, `acl` and
   `key` before `obj`. A key packet is fetched whoever it is for, and `want` moves none forward.
-  Each name pauses 0.25 s, doubling to 64 s.
+  Each name pauses 0.25 s, doubling to 64 s, whatever else arrives. What a writer's versions wait
+  for is asked only under that writer or `O`: their KeyLocators are the sender's own words.
 - **A version** must be the octets its digest names and belong to `p`, then `Policy::admit`
-  decides. A final refusal settles those octets, never the bare Name. A version of a lapsed key
+  decides. A final refusal settles those octets, never the bare Name, and a copy at a bare Name
+  that must wait doesn't end the round: the next source may hold another. A version of a lapsed key
   is asked again only once a better certificate, a new context or a change of the policy came.
 - **Sources** in turn: the name, the announcer's held copy, then those of up to 8 other
   announcing devices, `O`'s first. The one that last served that announcer goes first.
-- **Limits** over all groups: 64 asks for looks, 64 for owed names, at most 32 of these for one
-  person's notices, persons in turn. No name under `/localhost` or `/localhop` is ever asked.
+- **Limits** over all groups: 64 looks, of at most 5 asks each, and 64 asks for owed names, at
+  most 32 of these for one person's notices, persons in turn. No name under `/localhost` or `/localhop` is ever asked.
 
 ## 6. Serving
 
@@ -128,7 +134,10 @@ announced in. For anything else it is silent, so nobody learns who only reads.
 
 `status(p)`: devices heard, what is owed, held versions not judged, missing policy versions, and
 whether the policy is on hold. Before a removal the host looks at `owed` ([access.md](access.md),
-`let_go`). `take_changed()` replaces `Policy::take_changed`, which these notices empty.
+`let_go`): what is still asked for, of all writers together. It is a hint, not a proof: 0 says
+nothing of versions no notice held here names, and a certificate nobody gives keeps it above 0.
+A device whose key was copied is revoked and enrolled again under a new device name: the thief may
+have numbered its notices past any the device could still make. `take_changed()` replaces `Policy::take_changed`, which these notices empty.
 `take_alerts()`: at most 64 forks. After its certificate was renewed the host calls `renewed()`.
 
 `records` keeps when each device was last heard and how far own versions were announced: neither
