@@ -597,6 +597,8 @@ async fn nf7_a_marked_key_s_genuine_certificate_is_kept() {
     let root = w.pp.root("bob");
     let lie = forgeries(&w.pp.bob, root).await.swap_remove(1);
     let c = c.restart(None, false).await;
+    // Its store gave the certificate back; this case is about one it must ask for.
+    c.certs.remove(&w.certs[2].name);
     set_clock(5_000);
     c.validator.suspect(&w.pp.bob.name, 4_000).unwrap();
     w.hub.lie(&b.device(), &w.pp.bob.name, lie);
@@ -667,8 +669,7 @@ async fn nf8_a_reader_tells_nothing() {
     // Once it announced here, all it holds of this one.
     until("the version", LONG, async || b.has(v.name())).await;
     b.objects.value(&v, Some(&b.notices.net(&p))).await.unwrap();
-    let cert = b.certs.get_vouched(&w.pp.laptop.name).unwrap();
-    b.objects.store().insert(cert.data_wire().unwrap()).unwrap();
+    // Also the certificate it never had to look for.
     b.put(&pv, "mine", b"m").await;
     b.notices.announced(&p).await.unwrap();
     assert_eq!(answers(&b), [true; 8]);

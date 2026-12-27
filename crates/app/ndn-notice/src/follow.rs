@@ -641,6 +641,7 @@ impl Inner {
             Bytes::copy_from_slice(&count.to_be_bytes()),
         );
         self.objects.store().insert(wire.clone())?;
+        self.keep_signer(&h.key);
         let owed = self.unsettled(n.seq, &n.names);
         let mut st = self.st.lock();
         let Some(g) = st.groups.get_mut(p) else {
@@ -941,9 +942,14 @@ impl Inner {
                 "it is a version of another collection",
             ));
         }
+        let key = log::locator(&wire);
         let r = self.policy.admit(wire).await;
         self.st.lock().judge = true;
-        Ok(!matches!(r?, Admitted::Pending { .. }))
+        let taken = !matches!(r?, Admitted::Pending { .. });
+        if let Some(key) = key.filter(|_| taken) {
+            self.keep_signer(&key);
+        }
+        Ok(taken)
     }
 
     /// Fetch the pieces of the held version `name`, then let the policy read it.
@@ -1077,16 +1083,8 @@ impl Inner {
                 self.validator.cert_cache().drop_unverified(&c);
                 continue;
             }
-            any = true;
-            let mut packets: Vec<Bytes> = c.data_wire().into_iter().collect();
-            if let Some(x) = self.validator.keyring().held_for(&c.name) {
-                packets.extend(self.contexts.held(x.namespace()));
-            }
-            for w in packets {
-                if let Err(e) = self.objects.store().insert(w) {
-                    tracing::warn!(name = %c.name, why = %e.why, "not kept for others");
-                }
-            }
+            // One known already changes nothing that waits.
+            any |= self.keep_for_others(&c);
         }
         if any {
             self.policy.fetched(key).await;

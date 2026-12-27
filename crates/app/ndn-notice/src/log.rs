@@ -32,17 +32,20 @@ pub(crate) struct Held {
 /// A notice packet read: the notice and how it is held. Its shape only is checked.
 pub(crate) fn read(wire: &Bytes) -> Result<(Notice, Held), Refused> {
     let n = Notice::decode(wire)?;
-    let key = Data::decode(wire.clone())
-        .ok()
-        .and_then(|d| d.sig_info()?.key_locator_name())
-        .ok_or_else(|| malformed("its KeyLocator names no key"))?;
+    let key = locator(wire).ok_or_else(|| malformed("its KeyLocator names no key"))?;
     let held = Held {
         digest: Sha256::digest(wire).into(),
         prev: n.prev,
         names: n.names.clone(),
-        key: (*key).clone(),
+        key,
     };
     Ok((n, held))
+}
+
+/// The Name a packet's KeyLocator names.
+pub(crate) fn locator(wire: &Bytes) -> Option<Name> {
+    let d = Data::decode(wire.clone()).ok()?;
+    Some((*d.sig_info()?.key_locator_name()?).clone())
 }
 
 /// The implicit digest a full name ends in.

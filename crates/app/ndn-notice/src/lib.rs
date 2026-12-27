@@ -288,6 +288,8 @@ struct Inner {
     st: Mutex<State>,
     /// One turn at a time, and joins between them.
     busy: tokio::sync::Mutex<()>,
+    /// The certificates kept for others in this run.
+    kept: Mutex<HashSet<Name>>,
     /// The owners whose groups the sync connection registered.
     registered: Mutex<BTreeSet<Name>>,
     wake: Notify,
@@ -435,6 +437,7 @@ impl Notices {
                 asks: follow::Asks::default(),
             }),
             busy: tokio::sync::Mutex::default(),
+            kept: Mutex::default(),
             registered: Mutex::default(),
             wake: Notify::new(),
             told: Notify::new(),
@@ -920,6 +923,9 @@ impl Inner {
             }
             std::mem::take(&mut st.weigh) | edge
         };
+        if weigh {
+            self.keep_contexts();
+        }
         if let Err(e) = self.policy.refresh().await {
             tracing::warn!(why = %e.why, "the policy could not judge again");
         }

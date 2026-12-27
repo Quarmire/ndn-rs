@@ -96,8 +96,9 @@ TLV ‖ `pid`'s Name TLV)[..16].
   a fork is followed down to where it began. A notice held of a key in doubt is no answer.
 - **Certificates.** For a signer whose certificate is missing, lapsed or of a revoked issuer,
   the certificate and at most 4 issuers, all under the person's own namespace, are asked of one
-  source at a time, one search per key. What proves not genuine is dropped again; what is
-  genuine is kept and given to others. The search ends with the first genuine certificate that
+  source at a time, one search per key. What proves not genuine is dropped again. The genuine
+  certificates of whoever signed something kept, and their trust contexts, are kept and given to
+  others, however they came. The search ends with the first genuine certificate that
   is valid now and whose issuer nobody revoked. A trust context is wanted from the host
   (`Contexts`).
 - **Owed**, computed from what is held, so a restart loses nothing: missing notices (of each gap

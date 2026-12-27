@@ -10,7 +10,7 @@ use ndn_packet::{Interest, Name, NameComponent, tlv_type};
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 use ndn_security::Certificate;
-use ndn_security::cert_name::{is_cert_name, is_key_name};
+use ndn_security::cert_name::{is_cert_name, is_key_name, key_name_of};
 use ndn_security::trust_context::TRUST_CONTEXT_KEYWORD;
 
 use crate::wire::Notice;
@@ -120,6 +120,57 @@ impl Inner {
             g.signers = Some((now, of.clone()));
         }
         of
+    }
+
+    /// Keep for others what they need to check what `key` signed: its genuine certificates held
+    /// here, however they came, their issuers' and the person's trust context.
+    pub(crate) fn keep_signer(&self, key: &Name) {
+        let cache = self.validator.cert_cache();
+        let mut next = cache.all(&key_name_of(key));
+        while let Some(c) = next.pop() {
+            if self.kept.lock().contains(&*c.name) || !self.validator.is_genuine(&c) {
+                continue;
+            }
+            self.keep_for_others(&c);
+            if let Some(i) = &c.issuer {
+                next.extend(cache.all(&key_name_of(i)));
+            }
+        }
+    }
+
+    /// Keep the genuine certificate `c` and its person's trust context for others. Whether it is
+    /// new here.
+    pub(crate) fn keep_for_others(&self, c: &Certificate) -> bool {
+        if !self.kept.lock().insert((*c.name).clone()) {
+            return false;
+        }
+        if let Err(e) = self.keep(c) {
+            tracing::warn!(name = %c.name, why = %e.why, "not kept for others");
+        }
+        if let Some(x) = self.validator.keyring().held_for(&c.name) {
+            self.keep_context(x.namespace());
+        }
+        true
+    }
+
+    /// Keep the versions of `person`'s trust context held for others.
+    fn keep_context(&self, person: &Name) {
+        for w in self.contexts.held(person) {
+            if let Err(e) = self.objects.store().insert(w) {
+                tracing::warn!(%person, why = %e.why, "a trust context is not kept for others");
+            }
+        }
+    }
+
+    /// Trust contexts moved: keep the new versions of those given to others.
+    pub(crate) fn keep_contexts(&self) {
+        let of: HashSet<Name> = (self.kept.lock().iter())
+            .filter_map(|c| self.validator.keyring().held_for(c))
+            .map(|x| x.namespace().clone())
+            .collect();
+        for person in of {
+            self.keep_context(&person);
+        }
     }
 
     /// Put `cert` where held copies are given from.
