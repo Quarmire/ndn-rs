@@ -728,9 +728,12 @@ impl Inner {
             .enumerate()
             .filter_map(|(at, full)| {
                 let (v, digest) = version_of(full)?;
+                // Nearly all of them, at an opening: known in memory, so the store isn't read.
+                if self.policy.holds(full) {
+                    return None;
+                }
                 let copies = self.objects.store().copies(v.name()).unwrap_or_default();
-                let gone = matches!(self.objects.store().forgotten(full), Ok(Some(_)) | Err(_))
-                    || self.policy.holds(full);
+                let gone = matches!(self.objects.store().forgotten(full), Ok(Some(_)) | Err(_));
                 // Known and no copy held: kept as a tombstone or by its Name.
                 let reduced = copies.is_empty() && self.policy.known(&v);
                 if copies.contains(&digest) || gone || reduced {
