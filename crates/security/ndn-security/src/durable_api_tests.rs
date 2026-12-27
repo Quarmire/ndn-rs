@@ -507,6 +507,50 @@ async fn sc1_a_forged_issuer_decides_nothing() {
     assert!(a.decided && matches!(a.result, ValidationResult::Valid(_)));
 }
 
+/// A walk vouches for no certificate whose name another held context governs: what one person's
+/// context lets its keys certify counts under that context alone. What it accepts stays.
+#[tokio::test]
+async fn sc1_a_walk_vouches_for_no_other_context_s_certificate() {
+    let w = World::new();
+    let theirs = Key::new("/mallory/member/d/KEY/1", 41);
+    let mut open = TrustSchema::new();
+    open.add_rule(crate::SchemaRule::parse("/<**r> => /<**k>").unwrap());
+    let ctx = SignedTrustContext::hierarchical(n("/mallory"))
+        .with_version(1)
+        .schema_authoritative();
+    assert!(ctx.add_anchor(theirs.anchor()));
+    ctx.set_schema(open);
+    w.keyring.adopt(Arc::new(ctx)).unwrap();
+    // Named as Bob's CA, by her hand, with a public key of hers.
+    let ca = Key::new("/home/bob/CA/KEY/ca", 98);
+    let mut forged = ca.certified_by(&theirs);
+    forged.valid_until = u64::MAX;
+    let data = ca.data("/mallory/member/d/x", b"x");
+    // Accepted under her context, as before, each time and by each of a forwarder's walks.
+    for _ in 0..2 {
+        w.certs.insert_unverified(forged.clone());
+        let live = w.v.validate_chain_cached(&data).await.0;
+        let durable = w.v.validate_durable_cached(&data).await.0;
+        for r in [live, durable] {
+            assert!(matches!(r, ValidationResult::Valid(_)), "{}", verdict(&r));
+        }
+        assert!(w.v.authenticate_durable(&data).await.decided);
+    }
+    assert!(!w.certs.holds_vouched(&ca.name));
+    assert!(!w.v.is_genuine(&forged));
+    // So nothing it certifies in Bob's name is authentic.
+    let leaf = Key::new("/home/bob/member/e/KEY/5", 13);
+    assert!(w.certs.insert_unverified(leaf.certified_by(&ca)));
+    let data = leaf.data("/home/bob/member/e/x", b"x");
+    let a = w.v.authenticate_durable(&data).await;
+    assert!(!a.decided, "{}", verdict(&a.result));
+    // A certificate of her own namespace is vouched for as ever.
+    let own = Key::new("/mallory/member/e/KEY/2", 42);
+    assert!(w.certs.insert_unverified(own.certified_by(&theirs)));
+    w.safe(&own.data("/mallory/member/e/x", b"x")).await;
+    assert!(w.certs.holds_vouched(&own.name));
+}
+
 /// The lapse of a key whose role needs a cut: told with the key that verified the packet, a
 /// forged renewal aside; none for a key the context revokes with a cut.
 #[tokio::test]
