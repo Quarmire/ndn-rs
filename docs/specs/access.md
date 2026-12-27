@@ -235,7 +235,8 @@ stale list; 67 not held yet (or a reader not refreshed); 68 nothing may be merge
 ([policy.md](policy.md) A2): a change of a list goes below a head that may not be merged, and
 names what that one was made from; 69 `let_go` would lose versions the owner didn't agree to.
 `AskOwner` 64 `seal-not-a-reader`; 65 not the owner; 66 no list; 67 confirm; 68 recorded key
-not current; 69 the reader was let go: lift the removal first. `FixLocal` 64 this device failed. Passed through: ndn-security's `enc-*`,
+not current; 69 the reader was let go: lift the removal first. `FixLocal` 64 this device failed.
+Passed through: ndn-security's `enc-*`,
 `unwrap-*` (`AskOwner` 8, `FixRequest` 14, 15, `RetryLater` 2, `UseOtherDevice` 1) and M4's
 refusals ([next-step.md](next-step.md) §6).
 

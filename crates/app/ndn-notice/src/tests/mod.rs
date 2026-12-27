@@ -1,6 +1,10 @@
 //! Unit tests (`docs/specs/notice.md`, Tests). c1 is `tests/corpus.rs`.
 
+mod follow;
+mod limits;
+mod publish;
 mod wire;
+mod world;
 
 use ndn_refusal::{NextStep, Reason, Refused};
 

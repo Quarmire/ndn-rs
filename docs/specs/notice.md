@@ -1,9 +1,8 @@
 # Notices (`ndn-notice`, M2)
 
-Status: normative; being built at refounding stage 5 (SHAPES-DATA-CORE §13.5). Names, wire and
-reasons are here; publishing and following are added as they are built. Crate
-`crates/app/ndn-notice`, depending on `ndn-object`, `ndn-policy`, `ndn-refusal`, `ndn-packet`
-and `ndn-tlv`; never on `ndn-heap`, `ndn-access` or `ndn-namespace`.
+Status: normative; built at refounding stage 5 (SHAPES-DATA-CORE §13.5). Crate
+`crates/app/ndn-notice`, over `ndn-object`, `ndn-policy`, `ndn-security`, `ndn-sync` and
+`ndn-app`; never on `ndn-heap`, `ndn-access` or `ndn-namespace`.
 
 A device that writes in a collection says so in signed, numbered **notices**, each listing the
 full names of new versions; the devices that follow the collection's group fetch what they name.
@@ -44,18 +43,109 @@ TLV ‖ `pid`'s Name TLV)[..16].
   under `/localhost` or `/localhop`. A person other than `O` lists only `obj` versions of its
   own namespace; `O`'s devices may list any version. One bad Name refuses the whole notice.
 
-## 3. Reasons
+## 3. The group
+
+- `Notices::open(…)` needs a validator that walks to a trust anchor, and is the only one on its
+  store. `join(p)` registers `/<O>/32=sync` once per owner and joins the group with the highest
+  own number held. Before it joins a collection of another namespace, the host marks
+  `group_of(p)` on its forwarder and keeps the mark until after `leave`; if the mark is refused
+  it shows the refusal and does not join, as a group nobody relays looks followed and stays
+  silent.
+- The vector holds this device and at most 64 others. Devices with an accepted notice that may
+  announce keep their places: at most 8 per person, those heard last, and 48 in all, the
+  owner's first, then persons in turn. A number is sent only once its notice is held and
+  verified.
+- Who may announce: `admin` and `member` devices of `O` and of the policy's writers, with a key
+  nobody revoked. A removed writer's devices may not.
+
+## 4. Publishing
+
+1. **What.** Every version of `p` signed by this device's own key, in the order it was stored,
+   never a `cap`. A list change so announces the list, its packets, then the policy version.
+2. **Order.** Sign number `last + 1` with `N_PREV`; store it; sync the store; tell the group;
+   record how far the store was covered. What comes meanwhile goes into the next notice. A
+   failed sync announces nothing, is `FixLocal` 96, and is tried again after 1 s, doubling to
+   64 s. An own notice is given to nobody before it is announced.
+3. **Restart.** The next number is one above the highest own notice held. A device with a new
+   key goes on above the last own notice without a hole from the first on.
+4. **Hold.** While `hold(true)`, no notice is made. `announced(p)` returns once every version
+   signed before the call is announced; the owner's revocation run waits for it before it
+   publishes the context that revokes.
+5. **What outlives its notice.** A held notice is *live* if its device may announce and it lies
+   on the chain `N_PREV` makes below that device's highest; with several at the highest number,
+   only what lies below where they meet is. A valid version no live notice names, whose device
+   may no longer announce or whose notice lies off the chain, is announced again: by its
+   person's other devices, and by `O`'s root device. A chain not held whole is waited for.
+6. **Own notices come back.** If the group names this device's own number above what it holds,
+   and it may announce, it asks other members for them, and counts on above them.
+
+## 5. Following
+
+- **A claim is a reason to look.** An entry of a vector is taken only for a device one to three
+  components below a person who may announce (while no version of `p` is held: `O` alone), at
+  most 100 octets, not host-scoped, without a keyword.
+- **A look** at a device whose highest held number is `t` asks for `t + 1` by name and, at once,
+  as another announcing device's held copy; the first look also asks for the claimed number.
+  `t + 1` is asked whatever is claimed, so a false number hides nothing. If what the name brings
+  is not accepted, the device's own held copy is asked. A miss pauses the device 1 s, doubling
+  to 16 s; only an accepted notice ends the pause. Devices not vouched for share 4 looks per
+  group.
+- **Accepting a notice**: its shape, its key under its device, the signature, who may announce,
+  then its Names; only then is it kept. A second genuine notice at one number is kept too, at
+  most 4, and raises `NoticeAlert::Forked`. The one `N_PREV` names is fetched by its digest, so
+  a fork is followed down to where it began. A notice held of a key in doubt is no answer.
+- **Certificates.** For a signer whose certificate is missing, lapsed or of a revoked issuer,
+  the certificate and at most 4 issuers, all under the person's own namespace, are asked of one
+  source at a time, one search per key. What proves not genuine is dropped again; what is
+  genuine is kept and given to others. The search ends with the first genuine certificate that
+  is valid now and whose issuer nobody revoked. A trust context is wanted from the host
+  (`Contexts`).
+- **Owed**, computed from what is held, so a restart loses nothing: missing notices (of each gap
+  the 64 highest numbers and the lowest); every listed version neither held, forgotten, known,
+  nor refused for good in this run; what held versions wait for (`Policy::wanted`); and the
+  value of every `pol` version and of the lists in force. Newest notice first; `pol`, `acl` and
+  `key` before `obj`. A key packet is fetched whoever it is for, and `want` moves none forward.
+  Each name pauses 0.25 s, doubling to 64 s.
+- **A version** must be the octets its digest names and belong to `p`, then `Policy::admit`
+  decides. A final refusal settles those octets, never the bare Name. A version of a lapsed key
+  is asked again only once a better certificate, a new context or a change of the policy came.
+- **Sources** in turn: the name, the announcer's held copy, then those of up to 8 other
+  announcing devices, `O`'s first. The one that last served that announcer goes first.
+- **Limits** over all groups: 64 asks for looks, 64 for owed names, at most 32 of these for one
+  person's notices, persons in turn. No name under `/localhost` or `/localhop` is ever asked.
+
+## 6. Serving
+
+`Notices::answer` answers under `/<D>/32=ntc` (own notices, announced ones only) and
+`/<D>/32=held` (held copies, [object.md](object.md)): notices, versions, their pieces, and the
+certificates and trust contexts of whoever signed a version, all of collections this device has
+announced in. For anything else it is silent, so nobody learns who only reads.
+
+## 7. What the host sees
+
+`status(p)`: devices heard, what is owed, held versions not judged, missing policy versions, and
+whether the policy is on hold. Before a removal the host looks at `owed` ([access.md](access.md),
+`let_go`). `take_changed()` replaces `Policy::take_changed`, which these notices empty.
+`take_alerts()`: at most 64 forks. After its certificate was renewed the host calls `renewed()`.
+
+`records` keeps when each device was last heard and how far own versions were announced: neither
+is evidence, and losing them costs asks, never a version.
+
+## 8. Reasons
 
 `ndn-notice` takes 96–127 in each class ([next-step.md](next-step.md) §6).
 
 | Reason | Class, n |
 |---|---|
 | malformed `NOTICE` or notice Name, or a bound broken | `FixRequest` 96 |
-| a Name the announcer may not list | `FixRequest` 97 |
+| a Name the announcer may not list; an owner under `/localhost` or `/localhop` | `FixRequest` 97 |
 | unknown critical field | `Upgrade` 96 |
+| this device may not announce in the collection | `AskOwner` 96 |
+| not opened, joined or stored rightly; a damaged record, named | `FixLocal` 96 |
 
-## 4. Tests
+## 9. Tests
 
 `src/tests/wire.rs`: nw1 (round trip, bounds, order, unknown fields, the notice's Name), nw2 (who
 may list what; group ids). `tests/corpus.rs`: c1, one frozen notice and the `gid` of a fixed
-policy, made without this crate.
+policy, made without this crate. `src/tests/publish.rs`: np1–np7; `follow.rs`: nf1–nf10;
+`limits.rs`: nb1–nb3, nb5, over a simulated network in paused time.

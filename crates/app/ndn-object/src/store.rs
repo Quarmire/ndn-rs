@@ -14,6 +14,7 @@ use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_refusal::Refused;
 use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 use crate::pieces::{Piece, Shape, piece_name, pieces_base};
 use crate::refusal;
@@ -273,6 +274,8 @@ struct Shared {
     write: Mutex<()>,
     /// The next admission sequence number (`adm/`, durable in `adm-next`).
     adm: Mutex<u64>,
+    /// That number again, for those who wait for the next admission.
+    admitted: watch::Sender<u64>,
 }
 
 /// `adm/<seq u64>`: the version Name stored at admission sequence `seq`.
@@ -333,8 +336,19 @@ impl Store {
                 keep: Mutex::new(keep),
                 write: Mutex::new(()),
                 adm: Mutex::new(adm),
+                admitted: watch::Sender::new(adm),
             }),
         })
+    }
+
+    /// The next admission sequence number, and a signal of each admission.
+    pub fn admissions(&self) -> watch::Receiver<u64> {
+        self.inner.admitted.subscribe()
+    }
+
+    /// [`sync`](Self::sync) on the blocking pool, unless the store has nothing to flush.
+    pub async fn barrier(&self) -> Result<(), Refused> {
+        crate::ledger::sync(self).await
     }
 
     /// The version Names stored at admission sequence `seq` and after, and the next number.
@@ -415,7 +429,10 @@ impl Store {
         if !ops.is_empty() {
             ds.apply(ops);
         }
-        *adm = next;
+        if next != *adm {
+            *adm = next;
+            self.inner.admitted.send_replace(next);
+        }
         Ok((out, plan.displaced))
     }
 

@@ -33,6 +33,40 @@ pub(crate) fn not_listable(name: &Name, why: impl std::fmt::Display) -> Refused 
     )
 }
 
+/// `FixRequest` 97: a collection whose owner is one of this host's own names.
+pub(crate) fn host_scoped(owner: &Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        97,
+        format!(
+            "{owner} is a name of this host alone (under /localhost or /localhop), so no other \
+             device can follow its collections; join one of a person's namespace"
+        ),
+    )
+}
+
+/// `AskOwner` 96: the device may not announce in this collection.
+pub(crate) fn not_announcer(device: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        96,
+        format!(
+            "{device} may not announce here: only admin and member devices of the collection's \
+             owner and writers do, with a key nobody revoked; ask the collection's owner to add \
+             its person, or use an admin or member device"
+        ),
+    )
+}
+
+/// `FixLocal` 96: this device's own notices, records or store failed, or it was opened wrongly.
+pub(crate) fn local(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixLocal,
+        96,
+        format!("{why}; repair this device's store or setup and open the notices again"),
+    )
+}
+
 /// `Upgrade` 96: an unknown critical field in `NOTICE`.
 pub(crate) fn upgrade(typ: u64) -> Refused {
     refused(
