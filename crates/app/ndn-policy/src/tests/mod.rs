@@ -21,6 +21,7 @@ mod cut;
 mod heads;
 mod judge;
 mod revocation;
+mod revoked;
 mod sealed;
 mod wire;
 mod world;

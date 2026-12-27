@@ -127,7 +127,17 @@ impl Policy {
         if !self.st().vers.contains_key(&name) {
             let _ = self.index_stored(&name, false).await;
         }
-        let Some(ver) = self.st().vers.get(&name).cloned() else {
+        let held = self.st().vers.get(&name).cloned();
+        let Some(ver) = held else {
+            // A revoked key's list or key packet past the tombstone cap (A4): fetched
+            // again, it would only be kept as a Name again.
+            let gone = self.st().verified.get(&name).cloned();
+            if let Some(x) = gone
+                && x.kind != KIND_POL
+                && self.revoked_any(&x.signer, &x.owner)
+            {
+                return Verdict::Refused(refusal::revoked(&name));
+            }
             let mut want = self.context_want(&v.writer()).await.unwrap_or_default();
             want.push(name);
             return Verdict::Unproven { want, why: None };

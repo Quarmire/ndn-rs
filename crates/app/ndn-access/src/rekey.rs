@@ -49,9 +49,12 @@ impl Access {
     /// RK6's readmission: the full Names `N+1`'s revocation cut lists by CutExact, so they
     /// stay fetchable as content across forwarders holding `N+1` (D4.7): `checkpoints` (RK3's
     /// tops, full Names, the hold's manifest), then every `pol` and `acl` version held here
-    /// that `Policy::recorded_kind` shows a key of the run signed before its bound. K4 keeps
-    /// the run keys' versions out of force; the listing only lets them cross. Refused
-    /// `FixRequest` 71, nothing signed, when the listing would not fit one context version.
+    /// that `Policy::recorded_kind` shows a key of the run signed before its bound, and every
+    /// list version a run key signed that such a key packet names: RK4 re-signs the packet,
+    /// which names the list by its digest, so the list's content was fixed before the bound
+    /// even when it was recorded after. K4 keeps the run keys' versions out of force; the
+    /// listing only lets them cross. Refused `FixRequest` 71, nothing signed, when the
+    /// listing would not fit one context version.
     pub fn readmits(
         &self,
         revoking: &[([u8; 32], RecordBound)],
@@ -60,7 +63,19 @@ impl Access {
         let mut seen: BTreeSet<Name> = checkpoints.iter().cloned().collect();
         let mut out: Vec<Name> = checkpoints.to_vec();
         let store = self.objects.store();
+        let run: BTreeSet<[u8; 32]> = revoking.iter().map(|(k, _)| *k).collect();
         for (k, bound) in revoking {
+            for packet in self.policy.recorded_kind(k, *bound, KIND_KEY) {
+                for full in store.held(&KeyName::parse(&packet)?.list.name()) {
+                    if self
+                        .envelope_of(&full)?
+                        .is_some_and(|e| run.contains(&e.signer))
+                        && seen.insert(full.clone())
+                    {
+                        out.push(full);
+                    }
+                }
+            }
             for kind in [KIND_POL, KIND_ACL] {
                 for bare in self.policy.recorded_kind(k, *bound, kind) {
                     for full in store.held(&bare) {

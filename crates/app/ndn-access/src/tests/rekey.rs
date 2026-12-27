@@ -294,6 +294,73 @@ async fn ar1_rk6_readmits_pre_bound_pol_and_acl_versions_and_refuses_71_past_the
     assert_eq!(phone.versions(&w.ns("alice")), before, "nothing signed");
 }
 
+/// RK6 also lists a list version the root recorded after the bound when a key packet it
+/// recorded before the bound names it: the packet names it by digest, so its content was
+/// fixed by then. A reader that judges `N+1` before the re-signed packet arrives keeps it.
+#[tokio::test]
+async fn ar2_a_list_recorded_after_its_packet_is_readmitted() {
+    let mut w = World::new().await;
+    let phone = w.device("alice", "phone").await; // the root device
+    let tablet = w.device("alice", "tablet").await;
+    let bob = w.device("bob", "laptop").await;
+    let (p, _) = phone.create("photos", &[]).await;
+    phone
+        .access
+        .create_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    tablet.take(&phone, &w.ns("alice")).await;
+    let kc = tablet
+        .access
+        .change_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    let ka = kc.version.name().clone();
+    let is_ka = |f: &Name| f.has_prefix(&ka);
+    let (list, rest): (Vec<Name>, Vec<Name>) = tablet
+        .objects
+        .store()
+        .held(&w.ns("alice"))
+        .into_iter()
+        .partition(is_ka);
+    assert!(phone.sync_names(&tablet, &rest).await.is_empty());
+    bob.take(&tablet, &w.ns("alice")).await;
+    set_clock(2_500_000);
+    assert!(phone.sync_names(&tablet, &list).await.is_empty());
+    phone.refresh().await;
+
+    set_clock(3_000_000);
+    let k = w.p("alice").device("tablet").clone();
+    let tops = ratify(&phone, &k, 2_000_000, &[&p]).await;
+    let re = phone.access.reissue(&[run(&k, 2_000_000)]).await.unwrap();
+    assert!(!re.resigned.is_empty());
+    let listed = phone.access.readmits(&[run(&k, 2_000_000)], &tops).unwrap();
+    assert!(listed.contains(&full(&phone, &ka)), "{listed:?}");
+
+    let ctx = w.revoke_device("alice", "tablet", &listed, |_| {});
+    phone.adopt(&ctx);
+    bob.adopt(&ctx);
+    bob.policy.policy_heads(&p).await.unwrap();
+    let sent: Vec<Name> = phone
+        .objects
+        .store()
+        .held(&w.ns("alice"))
+        .into_iter()
+        .filter(|f| !is_ka(f))
+        .collect();
+    assert!(bob.sync_names(&phone, &sent).await.is_empty());
+    let l = ListName::parse(&ka).unwrap();
+    match bob
+        .access
+        .open_list(&l, |_| panic!("Bob holds a packet"))
+        .await
+    {
+        Ok(crate::Got::Yes((_, _, rl))) => assert_eq!(rl.readers.len(), 2),
+        Ok(crate::Got::Want(want)) => panic!("Bob lacks {want:?}"),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
 /// The `PolicyId` a policy version belongs to.
 #[allow(non_snake_case)]
 fn PolicyIdOf(v: &ndn_object::VersionName) -> ndn_policy::PolicyId {

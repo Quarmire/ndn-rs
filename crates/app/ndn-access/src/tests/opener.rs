@@ -17,7 +17,7 @@ use super::assert_reason;
 use super::world::*;
 use crate::lists::key_draft;
 use crate::wire::{KeyName, ListName, decode_wrapped, lid_of};
-use crate::{LocalOpener, Reissued};
+use crate::{LocalOpener, Opened, Reissued};
 
 /// The `WRAPPED` of a key packet wire.
 fn wrapped_of(wire: &Bytes) -> [u8; 92] {
@@ -304,9 +304,77 @@ impl KeyOpener for Arriving {
     }
 }
 
+/// Bob's laptop, holding only K's packet under his tag, whose opener finds `N+1` on its
+/// first unwrap.
+async fn arriving(spec: DevSpec, ctx: &Arc<SignedTrustContext>) -> Dev {
+    let keyring = Arc::clone(&spec.keyring);
+    let wrap = |inner: Arc<LocalOpener>| {
+        Arc::new(Arriving {
+            inner,
+            keyring: Arc::clone(&keyring),
+            ctx: Arc::clone(ctx),
+        }) as Arc<dyn KeyOpener>
+    };
+    Dev::build_with(spec, Some(&wrap)).await
+}
+
+/// `N+1` arrives while Bob opens a value with K's packet: that call already asks for his
+/// packets' prefix, where the owner's re-signed packet lies, and the value then opens.
+#[tokio::test]
+async fn ao2_a_revocation_during_an_open_asks_for_the_re_signed_packet() {
+    set_clock(1_000_000);
+    let mut w = World::new().await;
+    let phone = w.device("alice", "phone").await; // the root device
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = phone.create("photos", &[]).await;
+    tablet.take(&phone, &w.ns("alice")).await;
+    let kc = tablet
+        .access
+        .create_list(&p, readers(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    phone.take(&tablet, &w.ns("alice")).await;
+    let x = phone.put_sealed(&phone.head(&p).await, b"hello").await;
+    let mut early = tablet.objects.store().held(&w.ns("alice"));
+    early.push(full(&phone, x.name()));
+    tablet.take(&phone, &w.ns("alice")).await;
+    // RK1, RK3, RK4, RK6 on the root.
+    set_clock(3_000_000);
+    let k = w.p("alice").device("tablet").clone();
+    let spec = w.device("bob", "laptop").await.spec.clone();
+    let tops = ratify(&phone, &k, 2_000_000, &[&p]).await;
+    phone.access.reissue(&[run(&k, 2_000_000)]).await.unwrap();
+    let listed = phone.access.readmits(&[run(&k, 2_000_000)], &tops).unwrap();
+    let ctx = w.revoke_device("alice", "tablet", &listed, |_| {});
+    phone.adopt(&ctx);
+
+    let bob = arriving(spec, &ctx).await;
+    assert!(bob.sync_names(&tablet, &early).await.is_empty());
+    let l = ListName::parse(kc.version.name()).unwrap();
+    let acl = list_acl(&tablet, kc.version.name()).await;
+    let prefixes: Vec<Name> = bob
+        .opener
+        .tags(&acl.tag_key)
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| l.key_prefix(t))
+        .collect();
+    assert_eq!(
+        bob.access.open_value(&x).await.unwrap(),
+        Opened::Unproven { want: prefixes },
+        "the first call"
+    );
+    bob.take(&phone, &w.ns("alice")).await;
+    assert_eq!(
+        bob.access.open_value(&x).await.unwrap(),
+        Opened::Value(Bytes::from_static(b"hello"))
+    );
+}
+
 /// A revocation that arrives while a person's copies are tried forgets the revoked key's
-/// other copies: they are passed over, and the answer is the revocation (`AskOwner` 38), not
-/// "forgotten here; fetch it again".
+/// other copies: they are passed over, and no packet is held (never "forgotten here; fetch
+/// it again").
 #[tokio::test]
 async fn ao2_copies_forgotten_while_they_are_tried_are_not_held() {
     let mut w = World::new().await;
@@ -322,15 +390,7 @@ async fn ao2_copies_forgotten_while_they_are_tried_are_not_held() {
     let l = ListName::parse(kc.version.name()).unwrap();
     let spec = w.device("bob", "laptop").await.spec.clone();
     let ctx = w.revoke_device("alice", "tablet", &[], |_| {});
-    let keyring = Arc::clone(&spec.keyring);
-    let wrap = |inner: Arc<LocalOpener>| {
-        Arc::new(Arriving {
-            inner,
-            keyring: Arc::clone(&keyring),
-            ctx: Arc::clone(&ctx),
-        }) as Arc<dyn KeyOpener>
-    };
-    let bob = Dev::build_with(spec, Some(&wrap)).await;
+    let bob = arriving(spec, &ctx).await;
     // Two copies by K under Bob's tag.
     let acl = list_acl(&tablet, kc.version.name()).await;
     let tag = bob.opener.tags(&acl.tag_key).await.unwrap()[0];
@@ -340,13 +400,8 @@ async fn ao2_copies_forgotten_while_they_are_tried_are_not_held() {
     sign_packets(&tablet, &[(&l, tag, wrapped, &pv)]).await;
     bob.take(&tablet, &w.ns("alice")).await;
     assert_eq!(bob.versions(&l.key_prefix(&tag)).len(), 2);
-    let e = bob
-        .access
-        .open_own(&l, &acl)
-        .await
-        .map(|_| "no refusal")
-        .unwrap_err();
-    assert!(crate::is(&e, AskOwner, 38), "{e:?}");
+    let (got, _) = bob.access.open_own(&l, &acl).await.unwrap();
+    assert!(got.is_none(), "no packet is held any more");
     assert!(bob.versions(&l.key_prefix(&tag)).is_empty(), "forgotten");
 }
 

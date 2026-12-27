@@ -167,7 +167,8 @@ impl Access {
     /// under every tag is tried (RK4 re-signs at the same prefix, so an out-of-force copy may
     /// sit beside an in-force one): the first `Key`; else, if any copy was `Unproven`, the
     /// union of their wants; else the last refusal. `Ok(None)` when no packet under any of
-    /// this person's tags is held here; `tags` names them.
+    /// this person's tags is held here (a revocation that arrived meanwhile may have
+    /// forgotten the last); `tags` names them.
     pub(crate) async fn open_own(
         &self,
         a: &ListName,
@@ -205,10 +206,24 @@ impl Access {
         if unproven {
             return Ok((Some(Got::Want(want)), tags));
         }
-        if let Some(e) = refused {
+        if let Some(e) = refused
+            && !(is(&e, NextStep::AskOwner, 38) && self.none_held(a, &tags)?)
+        {
             return Err(e);
         }
         Ok((None, tags))
+    }
+
+    /// Whether no packet under `tags` of list version `a` is held (any more).
+    fn none_held(&self, a: &ListName, tags: &[[u8; 16]]) -> Result<bool, Refused> {
+        for tag in tags {
+            for full in self.objects.store().held(&a.key_prefix(tag)) {
+                if unforgotten(&self.objects, &full)?.is_some() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Open list version `a` with this person's packet: its CK and reader list. `Err` with

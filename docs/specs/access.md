@@ -136,7 +136,9 @@ whose list already records `E′` is skipped (a resumed run); **RK6 `readmits(re
 tops)`** gives the full Names `N+1`'s cut lists by CutExact: RK3's tops, then every `pol` and
 `acl` version held here that a run key signed before its bound (`recorded_kind`), so they
 cross forwarders as content; `FixRequest` 71, nothing signed, past 48 KiB of entries (one
-context version is one packet; residual until pin 9's stream cuts); then sign `N+1`; RK7
+context version is one packet; residual until pin 9's stream cuts); it also gives each
+held list version a run key signed that one of those pre-bound key packets names, recorded
+before the bound or not (the packet fixes its content by digest); then sign `N+1`; RK7
 publish, `N+1` last. A K-signed list version stays readable as content (U3 authenticates it
 as `O`'s); a listed K-signed `pol` or `acl` version keeps its body, out of force (policy.md A4).
 
@@ -167,8 +169,9 @@ unwraps exactly its own packet (one unwrap per call).
   `A` is not stale (else `RetryLater` 66). `ct = OpenedKey::seal(plaintext, AAD)` for a
   `Draft` naming `pv`; `root` is a `reserve_sealed_root` root or the parents'.
 - **V2 `open_value(v)`**: `judge(v)` `Valid`; this person's packet under `ACL_REF` held
-  (else `Unproven` naming `/<O>/32=key/<lid>/<A vd>/<B>` for each of its tags); an AEAD
-  failure is `FixRequest` 67 `seal-tampered`.
+  (else `Unproven` naming `/<O>/32=key/<lid>/<A vd>/<B>` for each of its tags, also when a
+  revocation arriving during the call forgot the last one); an AEAD failure is `FixRequest`
+  67 `seal-tampered`.
 - **V3** an `OpenedKey` and a `t` live for one call and are zeroized; no CK cache.
 
 ## 8. Hold proofs and retention (HP1–HP6)

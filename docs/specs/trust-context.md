@@ -756,13 +756,15 @@ every cut it holds (§7.3).
    tip or manifest. The `pol` entries are the policy owner's checkpoint
    manifest (§3.3.12a step 4) and the `pol` versions the revoked key signed
    before its bound; the `acl` entries are the reader-list versions it
-   signed before its bound. The owner's re-key lists both so they still
+   signed before its bound, and those that a key packet it signed before
+   its bound names by digest. The owner's re-key lists both so they still
    cross forwarders as content (SHAPES-DATA-CORE §13.4 RK6, D4.7;
    `ndn_access::Access::readmits`). None puts a version in force:
    ndn-policy's K4 keeps every `pol` and `acl` version of a revoked key out
    of force (a listed version keeps its body as content, policy.md §6),
-   and the re-key lists only versions `Policy::recorded_kind` recorded
-   before the bound. A name under `32=key`, `32=cap` or any other keyword is
+   and the re-key lists only content fixed before the bound: versions
+   `Policy::recorded_kind` recorded before it, and lists such a recorded key
+   packet names. A name under `32=key`, `32=cap` or any other keyword is
    refused (`BumpError::CutOutsideLog`, `ndn_cert::check_cut`).
 
 Which packets a range lists is not judged here; the data layer's producer

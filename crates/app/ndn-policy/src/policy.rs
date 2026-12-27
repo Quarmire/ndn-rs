@@ -460,12 +460,18 @@ pub(crate) struct State {
     pub auth_visits: u64,
 }
 
+/// Per key digest: the trust generation its record was read at, and the bare Names it holds
+/// from before the key's mark.
+type PreBound = HashMap<[u8; 32], (u64, HashSet<Name>)>;
+
 pub(crate) struct Inner {
     pub objects: Arc<Objects>,
     pub records: Arc<dyn DataStore>,
     pub trust: Arc<dyn Trust>,
     pub sources: Vec<Arc<dyn RevocationSource>>,
     pub st: Mutex<State>,
+    /// `Policy::pre_bound`'s memo.
+    pub pre_bound: Mutex<PreBound>,
 }
 
 /// Writer authority over one device's `Objects` (`docs/specs/policy.md`).
@@ -659,6 +665,7 @@ impl Policy {
                 trust,
                 sources: revocations,
                 st: Mutex::new(st),
+                pre_bound: Mutex::default(),
             }),
         };
         // L7: the ledger's records, through admission. Only a stored (or kept) version clears
@@ -1142,15 +1149,19 @@ impl Policy {
             // (checked again at every copy, so a tombstone's next copy is taken whole once a
             // reference arrives). Either stays out of force (K4).
             let full = || name.clone().append_implicit_digest(copy.0);
-            let whole = revoked
+            let cut_lists = revoked
                 && match env.kind {
-                    KIND_ACL => {
-                        self.readmitted(&w, &signer).contains(&full())
-                            || self.keeps_list(&p, &name, &signer).await
-                    }
+                    KIND_ACL => self.readmitted(&w, &signer).contains(&full()),
                     KIND_POL => self.cut_keeps(&w, &signer.key_digest, &full()),
                     _ => false,
                 };
+            if revoked && !cut_lists && env.kind != KIND_KEY && self.whole_here(&name)? {
+                // The content is held; a further copy says nothing new, and its signer can
+                // make any number of them.
+                return Ok(Admitted::Tombstoned(env.name));
+            }
+            let whole = cut_lists
+                || (revoked && env.kind == KIND_ACL && self.keeps_list(&p, &name, &signer).await);
             if revoked && verified && !whole {
                 // Already in the verified set: nothing moves, nothing is written.
                 return Ok(Admitted::Verified(env.name));
@@ -1345,12 +1356,31 @@ impl Policy {
         self.ensure_auth(p).await.is_ok() && self.referenced(&self.st(), p, a)
     }
 
-    /// Whether stage 1c's record shows `a` verified under `signer` before its mark.
+    /// Whether the version `name` is held with its body, and a copy of it is in the store.
+    fn whole_here(&self, name: &Name) -> Result<bool, Refused> {
+        let body = self
+            .st()
+            .vers
+            .get(name)
+            .is_some_and(|v| matches!(v.body, Body::Plain | Body::Full(_)));
+        Ok(body && !self.inner.objects.store().copies(name)?.is_empty())
+    }
+
+    /// Whether stage 1c's record shows `a` verified under `signer` before its mark. A mark
+    /// closes that set, so it is read once per trust generation of the key.
     fn pre_bound(&self, signer: &Signer, a: &Name) -> bool {
-        self.inner
-            .trust
-            .recorded(&signer.key, RecordBound::default())
-            .is_ok_and(|(cands, _)| cands.iter().any(|c| bare(&c.full_name) == *a))
+        let g = self.inner.trust.generation(&signer.key_digest);
+        let mut memo = self.inner.pre_bound.lock();
+        if memo.get(&signer.key_digest).is_none_or(|(at, _)| *at != g) {
+            let names = self
+                .inner
+                .trust
+                .recorded(&signer.key, RecordBound::default())
+                .map(|(cands, _)| cands.iter().map(|c| bare(&c.full_name)).collect())
+                .unwrap_or_default();
+            memo.insert(signer.key_digest, (g, names));
+        }
+        memo[&signer.key_digest].1.contains(a)
     }
 
     /// Whether an authenticated reference names list version `a` of `p`: the `P_ACL` of an
@@ -1684,7 +1714,7 @@ impl Policy {
             }
             keys.into_iter().collect()
         };
-        let fp: BTreeMap<[u8; 32], Vec<u64>> =
+        let mut fp: BTreeMap<[u8; 32], Vec<u64>> =
             keys.iter().map(|(k, _)| (*k, self.key_fp(k))).collect();
         let hold_fp: Vec<u64> = self
             .inner
@@ -1718,7 +1748,7 @@ impl Policy {
         } else {
             self.st().auth.get(p).and_then(|a| a.hold.clone())
         };
-        let revoked: HashMap<[u8; 32], Option<Refused>> = if full {
+        let mut revoked: HashMap<[u8; 32], Option<Refused>> = if full {
             keys.iter()
                 .map(|(k, s)| (*k, self.key_state(s, &p.owner)))
                 .collect()
@@ -1740,14 +1770,25 @@ impl Policy {
                 })
                 .collect()
         };
+        let mut st = self.st();
+        // A key first seen while the sources were asked is asked about now: without an
+        // answer its versions would count as an unrevoked key's, and nothing would move to
+        // judge them again.
+        for m in [st.pol_keys.get(p), st.lists.get(p)].into_iter().flatten() {
+            for (k, x) in m {
+                if !revoked.contains_key(k) {
+                    fp.insert(*k, self.key_fp(k));
+                    revoked.insert(*k, self.key_state(&x.signer, &p.owner));
+                }
+            }
+        }
         if full {
             #[cfg(test)]
             {
-                self.st().full_recomputes += 1;
+                st.full_recomputes += 1;
             }
-            self.release(p, &revoked);
+            self.release(&mut st, p, &revoked);
         }
-        let mut st = self.st();
         let mut a = st.auth.remove(p).unwrap_or_default();
         let old = full.then(|| std::mem::take(&mut a.inforce));
         let mut changed = false;
@@ -1788,7 +1829,12 @@ impl Policy {
             }
             a.st7.insert(n.clone(), r);
         }
-        let converting = full.then(|| revoked.clone());
+        // Also when a revoked key's versions are first looked at: nothing else moves.
+        let converting = (full
+            || revoked
+                .iter()
+                .any(|(k, r)| r.is_some() && !a.revoked.contains_key(k)))
+        .then(|| revoked.clone());
         a.revoked = revoked;
         a.fp = fp;
         a.computed = true;
@@ -1816,10 +1862,9 @@ impl Policy {
 
     /// Drop the tombstones and verified Names of `p`'s keys no longer revoked: a body is
     /// fetched again when wanted.
-    fn release(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
-        let mut st = self.st();
+    fn release(&self, st: &mut State, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
         let mut ops = Vec::new();
-        let gone: Vec<Name> = a4_names(&st, p)
+        let gone: Vec<Name> = a4_names(st, p)
             .filter_map(|n| st.vers.get(n))
             .filter(|v| {
                 matches!(v.body, Body::Tomb)
@@ -1830,8 +1875,8 @@ impl Policy {
             .map(|v| v.v.name().clone())
             .collect();
         for n in gone {
-            unindex(&mut st, &n);
-            ops.extend(uncount_tomb(&mut st, &n));
+            unindex(st, &n);
+            ops.extend(uncount_tomb(st, &n));
             ops.push(StoreOp::Remove(key("idx", Some(&n))));
         }
         if !revoked.values().any(Option::is_some) {
@@ -1846,11 +1891,10 @@ impl Policy {
                 if let Some(v) = st.verified.get(&n)
                     && !self.revoked_any(&v.signer.clone(), &p.owner)
                 {
-                    ops.extend(unverify(&mut st, &n));
+                    ops.extend(unverify(st, &n));
                 }
             }
         }
-        drop(st);
         self.put_record(ops);
     }
 

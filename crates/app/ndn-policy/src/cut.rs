@@ -9,6 +9,7 @@ use ndn_packet::Name;
 use ndn_security::{Candidate, signed_region_digest};
 use ndn_signer::StreamKey;
 
+use crate::policy::bare;
 use crate::wire::{CUTS_MAX, Cut, TIPS_MAX, Tip};
 
 /// What bounds a removal cut (heap `revocation.rs:65`): keep only versions at or below
@@ -80,6 +81,10 @@ pub(crate) fn cuts_of(
     let mut kept = Vec::new();
     let mut exact = Vec::new();
     for c in cands.iter().filter(|c| c.key_digest == *key_digest) {
+        // An owner's kinds go nowhere, whatever they hold: they are not read.
+        if ndn_object::VersionName::parse(bare(&c.full_name)).is_ok_and(|v| v.keyword() != b"obj") {
+            continue;
+        }
         let Ok(Some(wire)) = objects.store().fetch(&c.full_name) else {
             continue;
         };

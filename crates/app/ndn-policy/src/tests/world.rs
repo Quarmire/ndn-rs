@@ -115,10 +115,11 @@ pub(crate) fn signed_digest(wire: &Bytes) -> [u8; 32] {
     ndn_security::signed_region_digest(&ndn_packet::Data::decode(wire.clone()).unwrap())
 }
 
-/// A `Trust` that counts `authenticate` calls (pj7, pj8).
+/// A `Trust` that counts `authenticate` calls (pj7, pj8) and `recorded` ones (pa65).
 pub(crate) struct Counted {
     pub inner: ValidatorTrust,
     pub calls: Arc<AtomicU64>,
+    pub recorded: Arc<AtomicU64>,
 }
 
 impl Trust for Counted {
@@ -157,6 +158,7 @@ impl Trust for Counted {
         key: &Name,
         bound: ndn_security::RecordBound,
     ) -> Result<(Vec<ndn_security::Candidate>, u64), ndn_refusal::Refused> {
+        self.recorded.fetch_add(1, Ordering::SeqCst);
         self.inner.recorded(key, bound)
     }
     fn record_full(&self, key: &Name) -> bool {
@@ -385,6 +387,7 @@ pub(crate) struct Device {
     pub suspects: Arc<dyn SuspectStore>,
     pub policy: Policy,
     pub trust_calls: Arc<AtomicU64>,
+    pub recorded_calls: Arc<AtomicU64>,
     instance: u8,
 }
 
@@ -396,6 +399,24 @@ impl Device {
 
     /// As `new`, over the objects store `ds`.
     pub(crate) async fn on_store(people: &People, key: &Key, ds: Arc<dyn DataStore>) -> Device {
+        Self::knowing(people, key, ds, Vec::new()).await
+    }
+
+    /// As `new`, with `extra` revocation sources.
+    pub(crate) async fn with_sources(
+        people: &People,
+        key: &Key,
+        extra: Vec<Arc<dyn RevocationSource>>,
+    ) -> Device {
+        Self::knowing(people, key, Arc::new(MemoryStore::new()), extra).await
+    }
+
+    async fn knowing(
+        people: &People,
+        key: &Key,
+        ds: Arc<dyn DataStore>,
+        extra: Vec<Arc<dyn RevocationSource>>,
+    ) -> Device {
         let keyring = Arc::new(Keyring::new());
         for root in people.roots.values() {
             keyring.adopt(Arc::new(context(root, 1))).unwrap();
@@ -410,7 +431,7 @@ impl Device {
             certs,
             ds,
             Arc::new(Counting::default()),
-            Vec::new(),
+            extra,
         )
         .await
     }
@@ -480,9 +501,11 @@ impl Device {
             .unwrap(),
         );
         let trust_calls = Arc::new(AtomicU64::new(0));
+        let recorded_calls = Arc::new(AtomicU64::new(0));
         let trust = Arc::new(Counted {
             inner: ValidatorTrust::new(Arc::clone(&validator), key.name.clone(), clock),
             calls: Arc::clone(&trust_calls),
+            recorded: Arc::clone(&recorded_calls),
         }) as Arc<dyn Trust>;
         let mut sources: Vec<Arc<dyn RevocationSource>> = vec![
             Arc::new(MarkRevocations::new(
@@ -513,6 +536,7 @@ impl Device {
             suspects,
             policy,
             trust_calls,
+            recorded_calls,
             instance: 1,
         }
     }

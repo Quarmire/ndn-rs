@@ -17,7 +17,7 @@ use super::{is, n};
 use crate::{Admitted, Caps, Keep, PolicyBody, PolicyId, Verdict};
 
 /// The list of `p` (one per policy, D4.2).
-fn lid(p: &PolicyId) -> Oid {
+pub(crate) fn lid(p: &PolicyId) -> Oid {
     let mut id = p.pid.encode_to_tlv().to_vec();
     id.extend_from_slice(b"acl");
     Oid {

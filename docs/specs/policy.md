@@ -162,7 +162,10 @@ cached. A verdict is a pure function of the held set, trust and source state and
   authenticated reference names it (the `P_ACL` of an in-force version, or the `<A vd>` of a
   held in-force key packet), checked at every copy and conversion against what is in force
   once the revocation is held (never a version the revocation put out of force), so a
-  tombstoned list's next copy is kept whole once a reference is held.
+  tombstoned list's next copy is kept whole once a reference is held. Once a revoked key's
+  `pol` or `acl` body is held, a further copy of that version is taken only if the cut lists
+  that very copy; any other is `Tombstoned` and writes nothing. An `acl` or `key` version
+  past the tombstone cap is refused as revoked (`AskOwner` 38), not asked for again.
   `O`'s root device keeps the bodies of a key it marked, held at the mark, until a
   `done` record (one per `ratify` run and `p`) names that key for every policy `O` owns, then
   converts them (`acl` and `key` bodies after `reissued`; pre-bound `pol` bodies once a held
