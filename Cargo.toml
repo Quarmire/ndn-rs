@@ -251,7 +251,8 @@ parking_lot = "0.12"
 # before `current` names it. 3.1.5 did not, so a power loss could leave
 # `current` naming a torn version and the store refusing to open
 # (crates/protocols/ndn-sync/tests/durability.rs found it).
-fjall = "3.1.8"
+# 3.1.13: before it, dropping a database under load could hang for good.
+fjall = "3.1.13"
 
 # Benchmarking
 criterion = { version = "0.5", features = ["html_reports"] }
