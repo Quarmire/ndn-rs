@@ -1974,6 +1974,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-notice"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-policy",
+ "ndn-refusal",
+ "ndn-tlv",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "ndn-object"
 version = "0.1.0"
 dependencies = [

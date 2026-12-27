@@ -1,0 +1,27 @@
+[package]
+name = "ndn-notice"
+description = "Notices (M2): signed, numbered notices of new object versions in a policy's group, and following them; whether a version counts stays ndn-policy's verdict"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-object  = { path = "../ndn-object" }
+ndn-policy  = { path = "../ndn-policy" }
+ndn-refusal = { path = "../../core/ndn-refusal" }
+ndn-tlv     = { workspace = true, features = ["std"] }
+bytes       = { workspace = true, features = ["std"] }
+sha2        = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ndn-packet = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ndn-packet = { workspace = true, features = ["std-wasm"] }
+
+[lints]
+workspace = true
