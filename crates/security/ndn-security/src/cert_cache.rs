@@ -220,9 +220,9 @@ pub struct CertCache {
     unverified: DashMap<Arc<Name>, Certificate>,
     /// Key name → names of its cached certificates, of either kind.
     by_key: DashMap<Name, Vec<Arc<Name>>>,
-    /// SHA-256 of a public key → the key name a certificate vouched for
-    /// certifies it under.
-    by_digest: DashMap<[u8; 32], Name>,
+    /// SHA-256 of a public key → the key names certificates vouched for
+    /// certify it under, the last inserted last.
+    by_digest: DashMap<[u8; 32], Vec<Name>>,
     /// Cut-manifest packets, by full name: resolved and fetched like
     /// certificates by a durable walk ([`crate::cut_manifest`]).
     manifests: crate::cut_manifest::CutManifests,
@@ -376,20 +376,49 @@ impl CertCache {
     /// Only matches certs already in the cache — `KeyDigest` cannot drive a
     /// network fetch because the cert's name is not known to the caller —
     /// and never an unverified one, whose public key anyone could have
-    /// written under any key name.
+    /// written under any key name. A public key certified under several key
+    /// names (in two namespaces) answers for the last one inserted: a caller
+    /// that decides something about the key itself asks for all of them
+    /// ([`certificates_of_key`](Self::certificates_of_key)).
     pub fn get_by_key_digest(&self, digest: &[u8]) -> Option<Certificate> {
-        use sha2::{Digest, Sha256};
         let digest: &[u8; 32] = digest.try_into().ok()?;
-        let key_name = self.by_digest.get(digest)?.value().clone();
-        // A key name may (rarely) be certified for other public keys too;
-        // only certificates of the digested public key answer.
-        let of_key = |c: &Certificate| <[u8; 32]>::from(Sha256::digest(&c.public_key)) == *digest;
-        pick_newest(
-            self.matching(&key_name)
-                .filter(|(c, vouched)| *vouched && of_key(c))
-                .map(|(c, _)| c),
-            now_ns(),
-        )
+        let names = self.by_digest.get(digest)?.value().clone();
+        let now = now_ns();
+        names
+            .iter()
+            .rev()
+            .find_map(|key_name| pick_newest(self.vouched_of(key_name, digest), now))
+    }
+
+    /// Every certificate vouched for of the public key whose SHA-256 is
+    /// `digest`, under every key name it is certified under, valid now or
+    /// not, in no particular order: a lookup in what is held, never a fetch.
+    /// For a caller that admits or refuses by the key alone: any one of them
+    /// may be the revoked one, which a newer certificate in another namespace
+    /// must not hide.
+    pub fn certificates_of_key(&self, digest: &[u8; 32]) -> Vec<Certificate> {
+        let names = self
+            .by_digest
+            .get(digest)
+            .map(|n| n.value().clone())
+            .unwrap_or_default();
+        names
+            .iter()
+            .flat_map(|key_name| self.vouched_of(key_name, digest))
+            .collect()
+    }
+
+    /// The certificates vouched for of the key `key_name` whose public key has
+    /// `digest`: a key name may (rarely) be certified for other public keys
+    /// too.
+    fn vouched_of<'a>(
+        &'a self,
+        key_name: &Name,
+        digest: &'a [u8; 32],
+    ) -> impl Iterator<Item = Certificate> + 'a {
+        self.matching(key_name)
+            .filter(|(c, vouched)| *vouched && crate::public_key_digest(&c.public_key) == *digest)
+            .map(|(c, _)| c)
     }
 
     /// Hold `cert` as vouched for: its holder inserts it (its own
@@ -400,7 +429,12 @@ impl CertCache {
         use sha2::{Digest, Sha256};
         let cert = cert.normalised();
         let digest: [u8; 32] = Sha256::digest(&cert.public_key).into();
-        self.by_digest.insert(digest, cert.key_name());
+        {
+            let key_name = cert.key_name();
+            let mut names = self.by_digest.entry(digest).or_default();
+            names.retain(|k| *k != key_name);
+            names.push(key_name);
+        }
         self.index(&cert);
         let unverified = self.unverified.remove(&cert.name).map(|(_, c)| c);
         let local = self.local.insert(Arc::clone(&cert.name), cert.clone());
@@ -586,13 +620,13 @@ impl CertCache {
             self.by_key
                 .remove_if(&key_name, |_, names| names.is_empty());
         }
-        let still_vouched = self
-            .by_key
-            .get(&key_name)
-            .is_some_and(|names| names.iter().any(|cn| self.local.contains_key(cn)));
         let digest: [u8; 32] = Sha256::digest(&cert.public_key).into();
-        if vouched && !still_vouched {
-            self.by_digest.remove_if(&digest, |_, k| *k == key_name);
+        if vouched && self.vouched_of(&key_name, &digest).next().is_none() {
+            if let Some(mut names) = self.by_digest.get_mut(&digest) {
+                names.retain(|k| *k != key_name);
+            }
+            self.by_digest
+                .remove_if(&digest, |_, names| names.is_empty());
         }
         self.moved(&digest);
         self.dropped
@@ -804,6 +838,49 @@ mod tests {
                 .is_none()
         );
         assert!(cache.remove(&name).is_none(), "second remove finds nothing");
+    }
+
+    /// A public key certified in two namespaces: both certificates answer,
+    /// whichever came last, and each leaves when it is dropped.
+    #[test]
+    fn certificates_of_key_answers_for_every_name_of_the_key() {
+        let cache = CertCache::new();
+        let named = |ns: &str, pk: u8| Certificate {
+            name: Arc::new(format!("{ns}/KEY/k/NA/v{pk}").parse().unwrap()),
+            public_key: Bytes::from(vec![pk; 32]),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: None,
+            sig_value: None,
+            sig_type: SignatureType::SignatureEd25519,
+        };
+        let digest = crate::public_key_digest(&[1; 32]);
+        let held = || {
+            let mut names: Vec<String> = cache
+                .certificates_of_key(&digest)
+                .iter()
+                .map(|c| c.name.to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let (home, work, other) = (named("/home", 1), named("/work", 1), named("/home", 2));
+        cache.insert(home.clone());
+        cache.insert(work.clone());
+        cache.insert(other);
+        assert!(cache.insert_unverified(named("/forged", 1)));
+        assert_eq!(held(), ["/home/KEY/k/NA/v1", "/work/KEY/k/NA/v1"]);
+        assert_eq!(cache.get_by_key_digest(&digest).unwrap().name, work.name);
+        cache.insert(home.clone());
+        assert_eq!(held(), ["/home/KEY/k/NA/v1", "/work/KEY/k/NA/v1"]);
+        assert_eq!(cache.get_by_key_digest(&digest).unwrap().name, home.name);
+        cache.remove(&home.name);
+        assert_eq!(held(), ["/work/KEY/k/NA/v1"]);
+        assert_eq!(cache.get_by_key_digest(&digest).unwrap().name, work.name);
+        cache.remove(&work.name);
+        assert!(held().is_empty());
+        assert!(cache.get_by_key_digest(&digest).is_none());
     }
 
     #[test]
