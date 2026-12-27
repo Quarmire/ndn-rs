@@ -548,7 +548,11 @@ impl CertCache {
     /// is unverified again once a context of its namespace is adopted.
     ///
     /// Only for code that has just walked this very certificate to an anchor
-    /// under the context governing its name: nothing is checked here.
+    /// under the context governing its name: nothing is checked here. If a
+    /// context of its namespace is adopted between that walk and this call,
+    /// the certificate stays vouched for, as the adoption found nothing to
+    /// take back; so walk it again afterwards, and [`remove`](Self::remove)
+    /// it if it fails, or keep adoptions out meanwhile.
     pub fn admit(&self, cert: &Certificate) {
         if self.local.contains_key(&cert.name) {
             return;

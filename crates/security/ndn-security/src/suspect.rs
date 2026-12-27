@@ -632,6 +632,36 @@ impl SuspectMarks {
         key: &Name,
         bound: RecordBound,
     ) -> Result<Vec<Candidate>, Refused> {
+        let out = self.candidates(key, bound)?;
+        let digests: HashSet<[u8; 32]> = out.iter().map(|c| c.key_digest).collect();
+        if digests.len() > 1 {
+            return Err(refusal(
+                NextStep::FixRequest,
+                7,
+                format!(
+                    "{key} verified packets under {} different public keys: a cut names one; \
+                     revoke each certificate of the key separately",
+                    digests.len()
+                ),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// As [`Self::cut_candidates`], of the one public key with SHA-256
+    /// `key_digest`: another under the same key name doesn't refuse it.
+    pub fn cut_candidates_of(
+        &self,
+        key: &Name,
+        key_digest: &[u8; 32],
+        bound: RecordBound,
+    ) -> Result<Vec<Candidate>, Refused> {
+        let mut out = self.candidates(key, bound)?;
+        out.retain(|c| c.key_digest == *key_digest);
+        Ok(out)
+    }
+
+    fn candidates(&self, key: &Name, bound: RecordBound) -> Result<Vec<Candidate>, Refused> {
         let key = key_name_of(key);
         let state = self.lock();
         let mark = state.marks.get(&key);
@@ -661,18 +691,6 @@ impl SuspectMarks {
                 key_digest: r.key_digest,
             })
             .collect();
-        let digests: HashSet<[u8; 32]> = out.iter().map(|c| c.key_digest).collect();
-        if digests.len() > 1 {
-            return Err(refusal(
-                NextStep::FixRequest,
-                7,
-                format!(
-                    "{key} verified packets under {} different public keys: a cut names one; \
-                     revoke each certificate of the key separately",
-                    digests.len()
-                ),
-            ));
-        }
         out.sort_by(|a, b| a.full_name.cmp(&b.full_name));
         out.dedup();
         Ok(out)

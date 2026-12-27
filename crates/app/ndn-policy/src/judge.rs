@@ -739,65 +739,62 @@ impl Policy {
                 .collect();
             ended
         };
+        // Which of them have a record from before the bound, and which none at all, by Name and
+        // key digest.
         let mut always: HashSet<[u8; 32]> = HashSet::new();
-        let mut unrecorded: HashSet<Name> = HashSet::new();
-        let recorded: Option<HashSet<Name>> = match bound.held_before_ms {
-            None => None,
+        let mut recorded: Option<(Recorded, Recorded)> = None;
+        match bound.held_before_ms {
+            None => {}
             Some(ms) => {
                 always = ended_by(ms);
-                let keys: BTreeSet<Name> = vs
+                let keys: BTreeSet<(Name, [u8; 32])> = vs
                     .iter()
                     .filter(|v| !always.contains(&v.signer.key_digest))
-                    .map(|v| v.signer.key.clone())
+                    .map(|v| (v.signer.key.clone(), v.signer.key_digest))
                     .collect();
                 if vs.is_empty() {
                     return Err(refusal::bad_bound(format_args!(
                         "{person} has no version here recorded before {ms}"
                     )));
                 }
-                let mut all = HashSet::new();
-                for k in &keys {
-                    let (cands, _) = self
-                        .inner
-                        .trust
-                        .recorded(
-                            k,
-                            RecordBound {
-                                held_before_ms: Some(ms),
-                            },
-                        )
-                        .map_err(|e| {
-                            refusal::bad_bound(format_args!("{k} has no record ({})", e.why))
-                        })?;
-                    if cands.is_empty() {
-                        unrecorded.insert(k.clone());
+                let before = |ms: u64| -> Result<Recorded, Refused> {
+                    let bound = RecordBound {
+                        held_before_ms: Some(ms),
+                    };
+                    let mut out = Recorded::new();
+                    for (k, digest) in &keys {
+                        let cands = self.inner.trust.recorded_of(k, digest, bound)?;
+                        out.extend(cands.iter().map(|c| (bare(&c.full_name), *digest)));
                     }
-                    all.extend(cands.iter().map(|c| bare(&c.full_name)));
-                }
-                // One key without a record keeps nothing, or a device enrolled today would
-                // stop its person's removal; no key with one is a wrong bound.
-                if always.is_empty() && unrecorded.len() == keys.len() {
+                    Ok(out)
+                };
+                let of = |v: &Ver| (v.v.name().clone(), v.signer.key_digest);
+                let in_time = before(ms)?;
+                // Records of her other versions say nothing of these.
+                if always.is_empty() && !vs.iter().any(|v| in_time.contains(&of(v))) {
                     return Err(refusal::bad_bound(format_args!(
-                        "no key of {person} has a first-verified record before {ms}"
+                        "none of what {person} wrote here has a first-verified record before {ms}"
                     )));
                 }
-                Some(all)
+                recorded = Some((in_time, before(u64::MAX)?));
             }
+        }
+        // `Some(true)`: within the bound; `Some(false)`: outside it only as this device has no
+        // record of when it came; `None`: outside.
+        let within = |v: &Ver| -> Option<bool> {
+            let upto = |(s, u): &(ndn_signer::StreamKey, u64)| *s == v.stream && v.wseq <= *u;
+            if !bound.upto.is_empty() && !bound.upto.iter().any(upto) {
+                return None;
+            }
+            let Some((in_time, ever)) = &recorded else {
+                return Some(true);
+            };
+            let of = (v.v.name().clone(), v.signer.key_digest);
+            if always.contains(&v.signer.key_digest) || in_time.contains(&of) {
+                return Some(true);
+            }
+            (!ever.contains(&of)).then_some(false)
         };
-        let within = |v: &Ver| {
-            (bound.upto.is_empty()
-                || bound
-                    .upto
-                    .iter()
-                    .any(|(s, u)| *s == v.stream && v.wseq <= *u))
-                && recorded
-                    .as_ref()
-                    .is_none_or(|r| always.contains(&v.signer.key_digest) || r.contains(v.v.name()))
-        };
-        let nothing_kept: BTreeSet<_> = (vs.iter())
-            .filter(|v| unrecorded.contains(&v.signer.key))
-            .map(|v| v.stream.clone())
-            .collect();
         // The copies standing removals name as tips: of several at one Name, theirs.
         let standing: HashSet<(Name, [u8; 32])> = self
             .head_bodies(p)
@@ -811,7 +808,10 @@ impl Policy {
         // ended certificate is all that refuses it (C5).
         let mut kept: Vec<Kept> = Vec::with_capacity(vs.len());
         let mut left_out: BTreeSet<Name> = BTreeSet::new();
-        for (v, verdict) in vs.into_iter().zip(verdicts).filter(|(v, _)| within(v)) {
+        for (v, verdict) in vs.into_iter().zip(verdicts) {
+            let Some(in_time) = within(&v) else {
+                continue;
+            };
             let name = v.v.name();
             let counts = match verdict {
                 Verdict::Valid => true,
@@ -830,6 +830,10 @@ impl Policy {
                 }
             };
             if !counts {
+                continue;
+            }
+            if !in_time {
+                left_out.insert(name.clone());
                 continue;
             }
             if let Some(w) = &v.wprev
@@ -855,7 +859,6 @@ impl Policy {
         let entry = person.encode_to_tlv().len() + 16 + 8;
         let room = POLICY_CORE_MAX.saturating_sub(base.core_len() + entry);
         let mut cut = fit(cuts_from(kept), room);
-        cut.dropped.extend(nothing_kept);
         cut.left_out = left_out.into_iter().collect();
         Ok(cut)
     }
@@ -951,6 +954,9 @@ impl Policy {
         out
     }
 }
+
+/// Versions with a first-verified record: bare Name and key digest.
+type Recorded = HashSet<(Name, [u8; 32])>;
 
 /// The keyword of `kind`'s versions.
 fn keyword_of(kind: u64) -> &'static [u8] {

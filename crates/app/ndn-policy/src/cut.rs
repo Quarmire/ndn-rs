@@ -21,10 +21,10 @@ pub struct CutBound {
     pub upto: Vec<(StreamKey, u64)>,
 }
 
-/// A removal's cuts, the streams dropped to fit the wire or because their key has no record
-/// before the bound (refused, fail-closed), and what may
-/// count and is not kept: held versions still `Unproven`, and the Names, not held here, that
-/// kept versions name by `O_WPREV`. Show both before the owner signs.
+/// A removal's cuts, the streams dropped to fit the wire (refused, fail-closed), and what may
+/// count and is not kept: held versions still `Unproven` or waiting for a certificate, those a
+/// bound by time leaves out only because this device has no record of when they came, and the
+/// Names, not held here, that kept versions name by `O_WPREV`. Show both before the owner signs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemovalCut {
     pub cuts: Vec<Cut>,

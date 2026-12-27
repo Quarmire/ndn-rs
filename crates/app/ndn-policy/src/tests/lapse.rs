@@ -316,8 +316,77 @@ async fn pc8b_what_waits_for_a_new_certificate_is_left_out_by_name() {
     assert!(cut.left_out.is_empty() && !cut.cuts.is_empty());
 }
 
+/// Carol's key has records, but of what she wrote here none, as held copies leave none: a bound
+/// by time keeps none of it and names all of it.
+#[tokio::test]
+async fn pc8b_what_has_no_record_is_left_out_by_name() {
+    let w = world().await;
+    let (m, root) = (&w.pp.mallory, &w.pp.roots["mallory"]);
+    let new = Key::new("/mallory/member/e/KEY/2", 48);
+    let d = w.device(false).await;
+    d.certs.insert(new.certified_by(root, 0, u64::MAX));
+    // A policy of her own, whose version is recorded.
+    set_clock(1_000);
+    let pen = Pen::new(&new);
+    let (_, own) = pen
+        .pol(&oid(&m.person(), "own"), Vec::new(), &body(&[]))
+        .await;
+    d.take(&[own]).await;
+    let (v, wire) = Pen::new(&new).data(&w.pv, &w.o, b"here").await;
+    d.take(&w.wires(0..5)).await;
+    d.take(&[wire]).await;
+    assert!(valid(&d.judge(&v).await));
+    let recorded = |k: &Key| {
+        let bound = ndn_security::RecordBound {
+            held_before_ms: Some(END),
+        };
+        d.policy.inner.trust.recorded(&k.name, bound).unwrap().0
+    };
+    assert_eq!(recorded(&new).len(), 1, "her policy alone");
+    // Another key of hers has ended, so the bound is no wrong one.
+    w.end(&d);
+    let cut = d.policy.removal_cut(&w.p, &m.person(), before(END)).await;
+    let cut = cut.unwrap();
+    assert_eq!(cut.cuts, w.removal(5).cuts);
+    assert_eq!(cut.left_out, vec![v.name().clone()]);
+}
+
+/// Two public keys under one of Carol's key Names: each has its own records, and her removal by
+/// a time goes through.
+#[tokio::test]
+async fn pc8b_two_public_keys_under_one_name_stop_no_removal() {
+    let w = world().await;
+    let (m, root) = (&w.pp.mallory, &w.pp.roots["mallory"]);
+    let d = w.device(false).await;
+    let twin = Key::new(&m.name.to_string(), 49);
+    let mut expect = Vec::new();
+    set_clock(1_000);
+    let again = twin.certified_at(root, 2, 0, u64::MAX);
+    d.certs.insert(again);
+    for k in [m, &twin] {
+        let (v, wire) = Pen::new(k).data(&w.pv, &w.o, &k.digest()).await;
+        d.take(std::slice::from_ref(&wire)).await;
+        let data = ndn_packet::Data::decode(wire).unwrap();
+        assert!(matches!(
+            d.validator.validate_durable(&data).await,
+            ndn_security::ValidationResult::Valid(_)
+        ));
+        expect.push((stream(k, &w.p.pid, 0), v.name().clone()));
+    }
+    set_clock(9_000);
+    let cut = d.policy.removal_cut(&w.p, &m.person(), before(END)).await;
+    let cut = cut.unwrap();
+    let mut kept: Vec<_> = (cut.cuts.iter())
+        .flat_map(|c| c.tips.iter().map(|t| (c.stream.clone(), t.name.clone())))
+        .collect();
+    kept.sort();
+    expect.sort();
+    assert_eq!(kept, expect);
+    assert!(cut.left_out.is_empty());
+}
+
 /// She enrols another device and writes once: that key has no record before the bound, so
-/// nothing of it is kept, and it doesn't stop the removal.
+/// nothing of it is kept, it is named, and it doesn't stop the removal once the owner agrees.
 #[tokio::test]
 async fn pc8b_a_new_key_stops_no_removal() {
     let w = world().await;
@@ -333,7 +402,7 @@ async fn pc8b_a_new_key_stops_no_removal() {
     let cut = d.policy.removal_cut(&w.p, &m.person(), before(END)).await;
     let cut = cut.unwrap();
     assert_eq!(cut.cuts, w.removal(5).cuts);
-    assert_eq!(cut.dropped, vec![stream(&new, &w.p.pid, 0)]);
+    assert_eq!(cut.left_out, vec![v.name().clone()]);
 }
 
 /// What a thief of the ended key signs now: nothing of it is taken, or listed by a later cut.

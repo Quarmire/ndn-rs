@@ -176,6 +176,15 @@ impl Trust for Counted {
         self.recorded.fetch_add(1, Ordering::SeqCst);
         self.inner.recorded(key, bound)
     }
+    fn recorded_of(
+        &self,
+        key: &Name,
+        key_digest: &[u8; 32],
+        bound: ndn_security::RecordBound,
+    ) -> Result<Vec<ndn_security::Candidate>, ndn_refusal::Refused> {
+        self.recorded.fetch_add(1, Ordering::SeqCst);
+        self.inner.recorded_of(key, key_digest, bound)
+    }
     fn record_full(&self, key: &Name) -> bool {
         self.inner.record_full(key)
     }

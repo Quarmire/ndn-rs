@@ -86,6 +86,14 @@ pub trait Trust: Send + Sync {
     /// Stage 1c's first-verified records of `key` under `bound` (data and authority), and
     /// the bound in ms they were cut at.
     fn recorded(&self, key: &Name, bound: RecordBound) -> Result<(Vec<Candidate>, u64), Refused>;
+    /// As `recorded`, of the one public key with this digest: another under the same key Name
+    /// doesn't refuse it.
+    fn recorded_of(
+        &self,
+        key: &Name,
+        key_digest: &[u8; 32],
+        bound: RecordBound,
+    ) -> Result<Vec<Candidate>, Refused>;
     /// Whether the key's authority record cap was reached.
     fn record_full(&self, key: &Name) -> bool;
     /// Whether this device is one of `owner`'s root devices: its own key Name has
@@ -257,6 +265,10 @@ impl std::fmt::Debug for ValidatorTrust {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ValidatorTrust").finish_non_exhaustive()
     }
+}
+
+fn no_marks() -> Refused {
+    refusal::local("no suspect marks are attached to the validator, so no record exists")
 }
 
 /// `data` waits for the certificate its KeyLocator names, whatever its walk missed: who asks
@@ -474,10 +486,18 @@ impl Trust for ValidatorTrust {
             .min()
     }
 
+    fn recorded_of(
+        &self,
+        key: &Name,
+        key_digest: &[u8; 32],
+        bound: RecordBound,
+    ) -> Result<Vec<Candidate>, Refused> {
+        let marks = self.validator.suspect_marks().ok_or_else(no_marks)?;
+        marks.cut_candidates_of(key, key_digest, bound)
+    }
+
     fn recorded(&self, key: &Name, bound: RecordBound) -> Result<(Vec<Candidate>, u64), Refused> {
-        let marks = self.validator.suspect_marks().ok_or_else(|| {
-            refusal::local("no suspect marks are attached to the validator, so no record exists")
-        })?;
+        let marks = self.validator.suspect_marks().ok_or_else(no_marks)?;
         let ms = bound
             .held_before_ms
             .or_else(|| marks.suspected(key))

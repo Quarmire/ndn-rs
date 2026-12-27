@@ -270,22 +270,22 @@ change a verdict, or now while something waits for no Name.
   at is held by any route, when the budget starts again. ≤ 65,536 new steps per `judge`, then
   the next `refresh` goes on.
 - **C4 `removal_cut(p, person, bound)`.** The bound keeps versions at or below `bound.upto`
-  per stream, and with `held_before_ms` only those stage 1c recorded before it (no record →
+  per stream, and with `held_before_ms` only those stage 1c recorded before it, by Name and key
+  digest (none of the person's versions here has such a record and no key of theirs has ended →
   `FixRequest` 42; neither `held_before_ms` nor `upto` → `FixRequest` 42). Only versions
   `judge` finds `Valid`, or refuses for their key's ended certificate alone (§4a), are kept.
   `RemovalCut.left_out` lists what is not kept though it may count: held versions still
-  `Unproven`, or refused only until another certificate or context comes, and `WPREV` Names
-  not held. The host looks first at what is still owed
+  `Unproven`, or refused only until another certificate or context comes; `WPREV` Names not
+  held; and, with `held_before_ms`, every version that would count and has no record at all, as
+  what came as a held copy has none. The host looks first at what is still owed
   (ndn-notice's `Status.owed`), which no cut can know of, and shows the owner `left_out` and
   `dropped` before they sign. Of several
   copies at one Name it takes the one a standing removal's tip names. Per stream, kept data
   versions of the person under `p` that no other
   kept version names by `WPREV` are tips; runs = [1, tip wseq], coalesced. If the entry would
   break the wire bounds, tips are dropped lowest `WSEQ` first, then streams lowest key digest
-  first; `RemovalCut.dropped` names them, and the streams of a key without a record before
-  `held_before_ms` while another key of the person has one; what is dropped is refused. It is
-  reported and never refuses the removal: a writer must not make itself irremovable by writing
-  much, or by enrolling a device.
+  first; `RemovalCut.dropped` names them, and what is dropped is refused. It is reported and
+  never refuses the removal: a writer must not make itself irremovable by writing much.
 - **C5** `KeepPolicy` stays `Everything` in stage 3.
 
 ## 4a. What a removal keeps outlives the certificate
