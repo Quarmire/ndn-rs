@@ -106,6 +106,7 @@ impl Access {
     /// policy signed outside the run. No unwrap, no CK, so nobody gets a key they had not: a
     /// hold doesn't stop it.
     pub async fn reissue(&self, revoking: &[([u8; 32], RecordBound)]) -> Result<Reissued, Refused> {
+        let _turn = self.turn.lock().await;
         let me = self.person().clone();
         let run: BTreeSet<[u8; 32]> = revoking.iter().map(|(k, _)| *k).collect();
         let mut pre: BTreeSet<Name> = BTreeSet::new();
@@ -203,6 +204,7 @@ impl Access {
         new_own: &PersonEncKey,
         revoking: &[[u8; 32]],
     ) -> Result<Vec<Changed>, Refused> {
+        let _turn = self.turn.lock().await;
         let me = self.person().clone();
         let listed_now = self
             .keys

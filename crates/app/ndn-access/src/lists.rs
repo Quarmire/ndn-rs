@@ -289,6 +289,7 @@ impl Access {
         readers: Vec<Reader>,
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
+        let _turn = self.turn.lock().await;
         self.no_hold(p).await?;
         let heads = self.base(p).await?;
         if heads.iter().any(|(_, b)| b.acl.is_some()) {
@@ -351,6 +352,7 @@ impl Access {
         readers: Vec<Reader>,
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
+        let _turn = self.turn.lock().await;
         self.no_hold(p).await?;
         let heads = self.base(p).await?;
         self.none_removed(p, &readers).await?;
@@ -393,6 +395,7 @@ impl Access {
         leave_out: &[Name],
     ) -> Result<LetGo, Refused> {
         self.owner_only(p)?;
+        let _turn = self.turn.lock().await;
         self.no_hold(p).await?;
         let cut = self.policy.removal_cut(p, person, bound).await?;
         let lost: Vec<&Name> = (cut.left_out.iter())
@@ -739,6 +742,7 @@ impl Access {
     /// history packets left.
     pub async fn wrap_pending(&self, p: &PolicyId) -> Result<Changed, Refused> {
         self.owner_only(p)?;
+        let _turn = self.turn.lock().await;
         self.no_hold(p).await?;
         let heads = self.heads(p).await?;
         let acls = Access::acls(&heads);

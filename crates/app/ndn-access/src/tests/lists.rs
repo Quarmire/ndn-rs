@@ -620,7 +620,7 @@ async fn al5_let_go_goes_below_a_head_that_may_not_be_merged() {
     assert!(m.removed.contains(&w.ns("carol")));
 }
 
-fn nothing_of(p: &ndn_policy::PolicyId) -> CutBound {
+pub(super) fn nothing_of(p: &ndn_policy::PolicyId) -> CutBound {
     CutBound {
         held_before_ms: None,
         upto: vec![(

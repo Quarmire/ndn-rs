@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use ndn_object::{
@@ -27,7 +27,7 @@ use ndn_security::{
     MemorySuspectStore, RecipientKey, RevocationCut, SchemaRule, SignedTrustContext, SuspectMarks,
     SuspectStore, TrustSchema, Validator,
 };
-use ndn_signer::{Claim, KeyOpener, LocalSigner, OpenFuture, PacketSigner, Unwrapped};
+use ndn_signer::{BoxFuture, Claim, KeyOpener, LocalSigner, OpenFuture, PacketSigner, Unwrapped};
 use ndn_sync::{DataStore, MemoryStore, StoreOp};
 use sha2::{Digest, Sha256};
 
@@ -375,6 +375,7 @@ impl World {
             records: Arc::new(MemoryStore::new()),
             _dir: dir,
             pib,
+            stops: Arc::default(),
         };
         let dev = Dev::build(spec).await;
         for person in self.persons.values() {
@@ -408,6 +409,7 @@ pub(crate) struct DevSpec {
     /// Keeps the PIB's directory alive.
     _dir: Arc<tempfile::TempDir>,
     pub pib: Arc<FilePib>,
+    pub stops: Arc<Stops>,
 }
 
 /// One device.
@@ -441,7 +443,10 @@ impl Dev {
             SuspectMarks::open(Arc::clone(&spec.suspects), spec.namespaces.clone(), clock).unwrap();
         validator.attach_suspect_marks(Arc::clone(&marks)).unwrap();
         let store = Store::open(Arc::clone(&spec.ds)).unwrap();
-        let signer = Arc::new(LocalSigner::new(Arc::new(spec.key.signer())));
+        let signer = Arc::new(Stopping {
+            inner: LocalSigner::new(Arc::new(spec.key.signer())),
+            stops: Arc::clone(&spec.stops),
+        });
         let ledger = Arc::new(LocalLedger::open(store, &[spec.key.raw()]).unwrap());
         let objects = Arc::new(
             Objects::open_unreplayed(
@@ -483,15 +488,17 @@ impl Dev {
             Arc::clone(&validator),
             spec.key.name.clone(),
         ));
-        let keys = Arc::new(ValidatorPersonKeys::new(
-            Arc::clone(&validator),
-            Arc::clone(&objects),
-            clock,
-        )) as Arc<dyn crate::PersonKeys>;
-        let used: Arc<dyn KeyOpener> = match wrap {
-            Some(f) => f(Arc::clone(&opener)),
-            None => Arc::clone(&opener) as Arc<dyn KeyOpener>,
-        };
+        let keys = Arc::new(Stopping {
+            inner: ValidatorPersonKeys::new(Arc::clone(&validator), Arc::clone(&objects), clock),
+            stops: Arc::clone(&spec.stops),
+        }) as Arc<dyn crate::PersonKeys>;
+        let used: Arc<dyn KeyOpener> = Arc::new(Stopping {
+            inner: match wrap {
+                Some(f) => f(Arc::clone(&opener)),
+                None => Arc::clone(&opener) as Arc<dyn KeyOpener>,
+            },
+            stops: Arc::clone(&spec.stops),
+        });
         let access = Access::open(
             Arc::clone(&policy),
             Arc::clone(&objects),
@@ -874,6 +881,95 @@ impl KeyOpener for Counting {
     }
     fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
         self.inner.tags(t_pub)
+    }
+}
+
+/// Where a device's signer, person keys and key opener stop once before they answer, as real
+/// ones wait; and whose key they do not find.
+#[derive(Default)]
+pub(crate) struct Stops {
+    on: AtomicBool,
+    hidden: parking_lot::Mutex<Option<Name>>,
+}
+
+impl Stops {
+    pub(crate) fn set(&self, on: bool) {
+        self.on.store(on, Ordering::SeqCst);
+    }
+
+    pub(crate) fn hide(&self, person: Option<Name>) {
+        *self.hidden.lock() = person;
+    }
+
+    async fn stop(&self) {
+        if self.on.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+struct Stopping<T> {
+    inner: T,
+    stops: Arc<Stops>,
+}
+
+impl PacketSigner for Stopping<LocalSigner<Ed25519Signer>> {
+    fn key(&self) -> &Name {
+        self.inner.key()
+    }
+    fn sign<'a>(
+        &'a self,
+        data: ndn_packet::encode::DataBuilder,
+    ) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        Box::pin(async move {
+            self.stops.stop().await;
+            self.inner.sign(data).await
+        })
+    }
+    fn sign_many<'a>(
+        &'a self,
+        data: Vec<ndn_packet::encode::DataBuilder>,
+    ) -> BoxFuture<'a, Result<Vec<Bytes>, Refused>> {
+        Box::pin(async move {
+            self.stops.stop().await;
+            self.inner.sign_many(data).await
+        })
+    }
+    fn sign_interest<'a>(
+        &'a self,
+        interest: ndn_packet::encode::InterestBuilder,
+    ) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        self.inner.sign_interest(interest)
+    }
+}
+
+impl crate::PersonKeys for Stopping<ValidatorPersonKeys> {
+    fn current<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, crate::KeyAnswer> {
+        Box::pin(async move {
+            self.stops.stop().await;
+            if self.stops.hidden.lock().as_ref() == Some(person) {
+                return crate::KeyAnswer::Unproven(vec![person.clone()]);
+            }
+            self.inner.current(person).await
+        })
+    }
+    fn held(&self, person: &Name) -> Option<Arc<SignedTrustContext>> {
+        self.inner.held(person)
+    }
+}
+
+impl KeyOpener for Stopping<Arc<dyn KeyOpener>> {
+    fn unwrap<'a>(&'a self, key_packet: &'a Bytes) -> OpenFuture<'a, Result<Unwrapped, Refused>> {
+        Box::pin(async move {
+            self.stops.stop().await;
+            self.inner.unwrap(key_packet).await
+        })
+    }
+    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
+        Box::pin(async move {
+            self.stops.stop().await;
+            self.inner.tags(t_pub).await
+        })
     }
 }
 

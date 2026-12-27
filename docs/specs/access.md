@@ -82,6 +82,12 @@ own lane per policy from the `Objects`' ledger, signs versions through `Objects`
 and `HELD` answers and proof asks through `signer`. It never holds a person private key:
 tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`.
 
+**One at a time.** `create_list`, `change_list`, `let_go`, `wrap_pending`, `reissue` and
+`reversion` take turns on one device: each reads who was let go and who may read, and signs
+later, so a removal that finished in between would be followed by a list or a key packet for the
+person let go. A change the host signs itself (`Policy::change`, `ratify`) takes no turn: it makes
+none while one of these calls runs.
+
 - **L1 `create_list(p, readers)`**: this device's person is `p`'s `O` (else `AskOwner` 65),
   `p` has no `P_ACL`, and this device holds its person's current code-3 key (else `RetryLater`
   2 `enc-grant-missing`); then L2's version with no parents and the policy change.

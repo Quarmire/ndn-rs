@@ -61,6 +61,9 @@ pub struct Access {
     /// When a caller last refreshed each person's context (`Access::refreshed`, ms; L3).
     pub(crate) refreshed: Mutex<HashMap<Name, u64>>,
     pub(crate) held: held::State,
+    /// Held for the whole of every call that signs a list, a key packet or a policy change:
+    /// what one of them read about the readers and the removals is still so when it signs.
+    pub(crate) turn: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Access {
@@ -94,6 +97,7 @@ impl Access {
             claims: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
             held: held::State::default(),
+            turn: tokio::sync::Mutex::new(()),
         })
     }
 
