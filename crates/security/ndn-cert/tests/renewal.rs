@@ -286,11 +286,12 @@ async fn per_role_lifetimes_are_honoured() {
 
 /// The Data `device` signs under its own name, for the reader's `validate_durable`.
 fn signed_by(device: &Device, who: &str) -> Data {
-    let key = device.key.as_ref();
+    signed_as(device.key.as_ref(), &format!("member/{who}"))
+}
+
+fn signed_as(key: &dyn Signer, who: &str) -> Data {
     let wire = DataBuilder::new(
-        format!("/home/bob/member/{who}/msg")
-            .parse::<Name>()
-            .unwrap(),
+        format!("/home/bob/{who}/msg").parse::<Name>().unwrap(),
         b"payload",
     )
     .sign_sync(key.sig_type(), Some(key.key_name()), |region| {
@@ -417,6 +418,114 @@ async fn sc1_an_old_key_of_the_device_certifies_no_new_one() {
         "{:?}",
         a.result
     );
+}
+
+const DAY: u64 = 86_400_000_000_000;
+
+/// An admin laptop with an old key the CA certified, and a new one; a reader's cache with the
+/// CA's certificate and the old key's.
+struct Admin {
+    ca: Arc<dyn Signer>,
+    old: Ed25519Signer,
+    key: Ed25519Signer,
+    /// When its certificates begin.
+    from: u64,
+    certs: Arc<CertCache>,
+    reader: Validator,
+}
+
+impl Admin {
+    async fn new() -> Admin {
+        let ns = namespace(role_policy).await;
+        let key = |i: u8| {
+            let name = format!("/home/bob/admin/laptop/KEY/{i}");
+            Ed25519Signer::from_seed(&[i; 32], name.parse().unwrap())
+        };
+        let keyring = Arc::new(Keyring::new());
+        adopt_with_tofu(&keyring, &ns.context, &self::ns(), &ns.fingerprint).unwrap();
+        let certs = Arc::new(CertCache::new());
+        certs.insert(ns.ca_cert.clone());
+        let w = Admin {
+            ca: Arc::clone(&ns.ca_key),
+            old: key(1),
+            key: key(2),
+            from: ns.ca_cert.valid_from,
+            reader: Validator::with_keyring(keyring, Arc::clone(&certs), None, 5),
+            certs,
+        };
+        let (from, until) = (w.from, w.from + 30 * DAY);
+        w.certs
+            .insert(certified(&w.old, "NDNCERT", w.ca.as_ref(), from, until).await);
+        w
+    }
+
+    /// The new key's public key at `<new key>/<issuer>/<version>`, signed by the CA or, with
+    /// `ndncert-approve`, by the old key.
+    async fn packet(&self, issuer: &str, from: u64, until: u64) -> ndn_security::Certificate {
+        let by: &dyn Signer = if issuer == "NDNCERT" {
+            self.ca.as_ref()
+        } else {
+            &self.old
+        };
+        certified(&self.key, issuer, by, from, until).await
+    }
+}
+
+/// `key`'s public key at `<key>/<issuer>/1`, signed by `by`.
+async fn certified(
+    key: &Ed25519Signer,
+    issuer: &str,
+    by: &dyn Signer,
+    from: u64,
+    until: u64,
+) -> ndn_security::Certificate {
+    let at = key.key_name().clone().append(issuer).append_version(1);
+    let public = key.public_key_bytes();
+    let wire = ndn_security::encode_cert_data(&at, &public, by, from, until).await;
+    cert_of(&Data::decode(wire.unwrap()).unwrap())
+}
+
+/// The same for an admin device, whose key the schema lets sign decisions named like
+/// certificates (`<key>/ndncert-approve/<id>`): such a packet ends no search for the CA's.
+#[tokio::test]
+async fn sc1_an_admin_s_decision_is_no_certificate() {
+    let w = Admin::new().await;
+    let (v, certs, from) = (&w.reader, &w.certs, w.from);
+    let genuine = w.packet("NDNCERT", from, from + 30 * DAY).await;
+    let decision = w
+        .packet("ndncert-approve", from + DAY, from + 400 * DAY)
+        .await;
+    let data = signed_as(&w.key, "admin/laptop");
+    assert!(certs.insert_unverified(decision.clone()));
+    let a = v.authenticate_durable(&data).await;
+    assert!(!a.decided, "{:?}", a.result);
+    assert!(!v.is_genuine(&decision) && v.is_genuine(&genuine));
+    assert!(certs.insert_unverified(genuine));
+    let a = v.authenticate_durable(&data).await;
+    assert!(a.decided && matches!(a.result, ValidationResult::Valid(_)));
+}
+
+/// Nor does such a packet, valid now and with the same public key, renew a lapsed key.
+#[tokio::test]
+async fn sc1_an_admin_s_decision_renews_no_lapsed_key() {
+    let w = Admin::new().await;
+    let (v, certs, from) = (&w.reader, &w.certs, w.from);
+    let ended = w.packet("NDNCERT", from - 9 * DAY, from - 8 * DAY).await;
+    certs.insert(ended.clone());
+    let decision = w.packet("ndncert-approve", from, from + 400 * DAY).await;
+    let data = signed_as(&w.key, "admin/laptop");
+    assert!(certs.insert_unverified(decision));
+    for result in [
+        v.validate_durable_cached(&data).await.0,
+        v.validate_durable(&data).await,
+    ] {
+        assert!(
+            matches!(result, ValidationResult::Invalid(TrustError::Lapsed { .. })),
+            "{result:?}"
+        );
+    }
+    let held = certs.all(w.key.key_name());
+    assert!(held.len() == 1 && held[0].name == ended.name);
 }
 
 /// A guest is not renewable by default, so guest access ends at expiry; a

@@ -1921,9 +1921,13 @@ impl SignedTrustContext {
 
     /// Whether the key `issuer`, whose certificate (or anchor) is
     /// `issuer_cert`, may certify `cert` under this context, or which of its
-    /// two rules refuses it: the one predicate of a certificate hop.
+    /// two rules refuses it: the one predicate of a certificate hop. An
+    /// admin's decision, which the schema lets an admin key sign, is named
+    /// like a certificate and is none: nobody certifies it.
     pub(crate) fn certifies(&self, cert: &Name, issuer: &Name, issuer_cert: &Name) -> Certifies {
-        if !self.authorizes_certification(cert, issuer) {
+        if crate::cert_name::is_reserved_non_cert(cert)
+            || !self.authorizes_certification(cert, issuer)
+        {
             Certifies::NotAnIssuer
         } else if self.schema_authoritative && !self.authorizes_hop(cert, issuer, Some(issuer_cert))
         {
@@ -2563,7 +2567,8 @@ fn under_shared_user(name: &Name) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Certifies {
     Yes,
-    /// [`SignedTrustContext::authorizes_certification`] refuses the issuer.
+    /// [`SignedTrustContext::authorizes_certification`] refuses the issuer,
+    /// or what it signed is no certificate.
     NotAnIssuer,
     /// The authoritative schema refuses the hop.
     NotBySchema,
